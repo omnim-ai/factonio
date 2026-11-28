@@ -354,7 +354,6 @@ _READ_VERBS = frozenset(
      "view", "strings", "xxd", "od", "grep", "egrep", "rg", "ag", "ack", "code", "open", "cp", "tac"}
 )
 _GREP_VERBS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack"})
-_GREP_OPTS_WITH_VALUE = frozenset({"-g", "--glob", "-t", "--type", "-A", "-B", "-C", "-m", "--max-count", "-f"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh"})
 _WRAPPERS = frozenset({"sudo", "command", "time", "nohup", "exec", "builtin", "xargs"})
 _GIT_OPTS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
@@ -490,603 +489,528 @@ def _iter_events(payload: Any, index: int = 0, role: Optional[str] = None) -> It
             yield from _iter_events(block, index, item_role)
 
 
-_INPUT_REDIRECTS = frozenset({"<", "<>"})
-_OUTPUT_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
-_NON_FILE_REDIRECTS = frozenset({"<<", "<<-", "<<<", "<&"})
+# Static barrier contract (decision d_708be9862999): commands are split with `shlex`, Python
+# code is inspected one `ast.Call` at a time, and anything that cannot be resolved from
+# literals (variables, `**kwargs`, `$VAR`, `$(...)`, dynamic callees) fails closed.
+
+_DYN = "__factonio_dyn__"
+_DYNAMIC = "<dynamic>"
+_MAX_DEPTH = 4
+_PROSE_VERBS = frozenset({"echo", "printf", "true", ":"})
+_SHELL_KEYWORDS = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until"})
+_SHELL_OPS = "();<>|&\n"
+_INPUT_OPS = frozenset({"<", "<>"})
+_OUTPUT_OPS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
+_HEREDOC_RE = re.compile(r"(?<!<)<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?[^\s;&|<>()'\"]+))")
+_EXPANSION_RE = re.compile(r"\$(?:\{[^}]*\}?|[A-Za-z_]\w*|[0-9@*#?!$-])")
 
 
-def _is_punct(tok: str) -> bool:
-    return bool(tok) and set(tok) <= set(";&|()<>")
+def _fail(canon: str) -> tuple[str, str]:
+    """The fail-closed finding for an operation whose target cannot be resolved statically."""
+    return ("holdout_access" if canon in _HOLDOUT_PHASES else "source_read", _DYNAMIC)
 
 
-_HEREDOC_RE = re.compile(r"(?<!<)<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][\w.-]*))")
-_HEREDOC_MARK = "FACTONIOHEREDOC"
-_HEREDOC_MARK_RE = re.compile(_HEREDOC_MARK + r"(\d+)$")
-_PIPES = frozenset({"|", "|&"})
+def _mentions_holdout(value: str) -> bool:
+    return bool(_HOLDOUT_TOKEN_RE.search(value) or _HOLDOUT_TOKEN_RE.search(_norm_path(value)))
 
 
-def _quote_state(state: Optional[str], text: str, end: int) -> Optional[str]:
-    """Shell quote state (``None``, ``'`` or ``"``) after scanning ``text[:end]`` from ``state``."""
-    q, i = state, 0
-    while i < end:
+def _read_exposes(value: str, *, search: bool = False) -> bool:
+    """A black-box read target outside the permitted roots (dynamic targets fail closed)."""
+    if _DYN in value:
+        # `$PWD/README.md` / `$RUN/.factonio/x` stay allowed; anything else expanded is opaque.
+        return not value.startswith("-") and not _blackbox_allowed("/" + value)
+    return _is_source_target(value, search=search)
+
+
+def _access_findings(path: Optional[str], *, reads: bool, dynamic: bool, canon: str) -> list[tuple[str, str]]:
+    """Findings for one file access: literal holdout paths always, unresolved reads fail closed."""
+    if canon in _HOLDOUT_PHASES:
+        if path is not None and _mentions_holdout(path):
+            return [("holdout_access", path)]
+        return [_fail(canon)] if reads and (dynamic or path is None) else []
+    if not reads:
+        return []
+    if dynamic or path is None:
+        return [_fail(canon)]
+    return [("source_read", path)] if _read_exposes(path) else []
+
+
+def _text_findings(text: str, canon: str) -> list[tuple[str, str]]:
+    """Fallback for text that cannot be parsed (unclosed quotes, invalid Python, other languages)."""
+    words = re.findall(r"[^\s'\"`(),;]+", text)
+    if canon in _HOLDOUT_PHASES:
+        hit = next((w for w in words if _mentions_holdout(w)), None)
+        return [("holdout_access", hit)] if hit else []
+    found: list[tuple[str, str]] = []
+    if re.search(r"\bgit\s+(?:diff|show)\b|\bgh\s+pr\s+diff\b", text):
+        found.append(("diff_inspection", text))
+    hit = next((w for w in words if _is_source_target(w)), None)
+    return found + [("source_read", hit)] if hit else found
+
+
+# --- shell commands -----------------------------------------------------------------------
+
+
+def _paren_end(text: str, start: int) -> int:
+    depth = 1
+    for j in range(start, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[j], 0)
+        if depth == 0:
+            return j
+    return len(text)
+
+
+def _scan_expansions(text: str, *, quotes: bool = True) -> tuple[str, list[str]]:
+    """Replace `$(...)`, backticks and `$VAR` outside single quotes with `_DYN`.
+
+    Returns the rewritten text and the substituted command bodies (audited separately,
+    since they run before the receiving command, even `echo`).
+    """
+    out: list[str] = []
+    subs: list[str] = []
+    i, n, quote = 0, len(text), None
+    while i < n:
         c = text[i]
-        if q == "'":
-            if c == "'":
-                q = None
+        if quote == "'":
+            quote = None if c == "'" else quote
         elif c == "\\":
+            out.append(text[i:i + 2])
             i += 2
             continue
-        elif q == '"':
-            if c == '"':
-                q = None
-        elif c in "'\"":
-            q = c
+        elif quotes and c in "'\"" and quote in (None, c):
+            quote = None if quote else c
+        elif c == "`" or text.startswith("$(", i):
+            start = i + (1 if c == "`" else 2)
+            end = text.find("`", start) if c == "`" else _paren_end(text, start)
+            end = n if end < 0 else end
+            subs.append(text[start:end])
+            out.append(_DYN)
+            i = end + 1
+            continue
+        elif c == "$" and _EXPANSION_RE.match(text, i):
+            out.append(_DYN)
+            i = _EXPANSION_RE.match(text, i).end()
+            continue
+        out.append(c)
         i += 1
-    return q
+    return "".join(out), subs
 
 
-def _extract_heredocs(command: str, expanding: Optional[list[bool]] = None) -> tuple[str, list[str]]:
-    """Lift heredoc bodies out of a shell command.
+def _unquoted_at(line: str, pos: int) -> bool:
+    quote, i = None, 0
+    while i < pos:
+        c = line[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif c in "'\"" and quote in (None, c):
+            quote = None if quote else c
+        i += 1
+    return quote is None
 
-    Each unquoted ``<<[-]DELIM`` becomes ``<< FACTONIOHEREDOC<n>`` and its body (up to the
-    terminating delimiter line, or end of text as bash does) is returned separately, so body
-    text is never split into argv words. Unquoted newlines become ``;`` command separators.
-    ``expanding`` (when given) receives, per body, whether its delimiter was unquoted so the
-    shell expands ``$(...)`` inside it.
-    """
+
+def _split_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]]:
+    """Lift heredoc bodies out of `command`: ``(text without bodies, [(body, expands)])``."""
     lines = command.split("\n")
-    out: list[str] = []
-    bodies: list[str] = []
-    state: Optional[str] = None
+    kept: list[str] = []
+    bodies: list[tuple[str, bool]] = []
     i = 0
     while i < len(lines):
         line = lines[i]
+        kept.append(line)
         i += 1
-        pending: list[tuple[str, bool]] = []
-        pieces: list[str] = []
-        last = 0
-        if "<<" in line:
-            for m in _HEREDOC_RE.finditer(line):
-                if _quote_state(state, line, m.start()) is not None:
-                    continue
-                pieces.append(line[last:m.start()])
-                pieces.append(f" << {_HEREDOC_MARK}{len(bodies) + len(pending)} ")
-                pending.append((m.group(2) or m.group(3) or m.group(4), bool(m.group(1))))
-                if expanding is not None:
-                    expanding.append(bool(m.group(4)) and "\\" not in m.group(0))
-                last = m.end()
-        pieces.append(line[last:])
-        rebuilt = "".join(pieces)
-        state = _quote_state(state, line, len(line))
-        for delim, dash in pending:
+        for m in _HEREDOC_RE.finditer(line):
+            if not _unquoted_at(line, m.start()):
+                continue
+            word = m.group(4)
+            delim = next((g for g in (m.group(2), m.group(3)) if g is not None), (word or "").lstrip("\\"))
             body: list[str] = []
-            while i < len(lines):
-                cur = lines[i]
-                i += 1
-                if (cur.lstrip("\t") if dash else cur) == delim:
-                    break
-                body.append(cur)
-            bodies.append("\n".join(body))
-        if state is None and rebuilt.endswith("\\") and not rebuilt.endswith("\\\\"):
-            out.append(rebuilt[:-1] + " ")
-        elif state is None:
-            out.append(rebuilt + "\n;\n")
-        else:
-            out.append(rebuilt + "\n")
-    return "".join(out), bodies
-
-
-def _subst_end(text: str, i: int) -> int:
-    """Index of the ``)`` closing a ``$(`` whose body starts at ``text[i]`` (``len(text)`` if unclosed)."""
-    depth, n = 1, len(text)
-    while i < n:
-        c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == "'":
-            j = text.find("'", i + 1)
-            i = n if j < 0 else j + 1
-            continue
-        if c == '"':
-            i += 1
-            while i < n and text[i] != '"':
-                if text[i] == "\\":
-                    i += 1
-                elif text.startswith("$(", i):
-                    i = _subst_end(text, i + 2)
-                elif text[i] == "`":
-                    j = text.find("`", i + 1)
-                    i = n if j < 0 else j
+            while i < len(lines) and (lines[i].lstrip("\t") if m.group(1) else lines[i]) != delim:
+                body.append(lines[i])
                 i += 1
             i += 1
-            continue
-        if c == "`":
-            j = text.find("`", i + 1)
-            i = n if j < 0 else j + 1
-            continue
-        if c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    return n
+            bodies.append(("\n".join(body), word is not None and not word.startswith("\\")))
+    return "\n".join(kept), bodies
 
 
-def _command_substitutions(command: str) -> list[str]:
-    """Inner commands of every executed ``$(...)`` / backtick substitution in shell text.
-
-    Quote-aware: single-quoted text (and quoted heredoc bodies) is literal, ``\\$(`` and
-    ``\\``` are escaped, and ``#`` comments are skipped. Nested substitutions are left inside
-    the returned inner command for the caller's recursive scan.
-    """
-    if "$(" not in command and "`" not in command:
-        return []
-    out: list[str] = []
-    text = command
-    if "<<" in command:
-        expanding: list[bool] = []
-        text, bodies = _extract_heredocs(command, expanding)
-        for body, expands in zip(bodies, expanding):
-            if expands:
-                out.extend(_command_substitutions('"' + body.replace('"', '\\"') + '"'))
-    n, i, dq = len(text), 0, False
-    while i < n:
-        c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if not dq and c == "'":
-            j = text.find("'", i + 1)
-            i = n if j < 0 else j + 1
-            continue
-        if not dq and c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
-            j = text.find("\n", i)
-            i = n if j < 0 else j
-            continue
-        if c == '"':
-            dq = not dq
-        elif text.startswith("$(", i):
-            end = _subst_end(text, i + 2)
-            out.append(text[i + 2:end])
-            i = end + 1
-            continue
-        elif c == "`":
-            j, buf = i + 1, []
-            while j < n and text[j] != "`":
-                if text[j] == "\\" and j + 1 < n:
-                    buf.append(text[j + 1] if text[j + 1] in "$`\\" else text[j:j + 2])
-                    j += 2
-                    continue
-                buf.append(text[j])
-                j += 1
-            out.append("".join(buf))
-            i = j + 1
-            continue
-        i += 1
-    return [sub for sub in out if sub.strip()]
-
-
-def _new_segment(piped: bool = False) -> dict[str, Any]:
+def _new_segment(piped: bool) -> dict[str, Any]:
     return {"argv": [], "inputs": [], "outputs": [], "stdin": [], "piped": piped}
 
 
-def _parse_command(command: str) -> list[dict[str, Any]]:
-    """Split a shell command into simple commands, keeping redirection operands apart.
+def _segments(command: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Split a command into simple-command segments plus executed substitution bodies.
 
-    Each segment is ``{"argv", "inputs", "outputs", "stdin", "piped"}``: ``< path`` /
-    ``0< path`` / ``<> path`` operands are file reads, ``>`` / ``>>`` / ``&>`` targets are
-    writes, heredoc bodies and here-strings are ``stdin`` text (never files), and ``piped``
-    marks a segment whose stdin is the previous segment's stdout.
+    Raises ``ValueError`` (from ``shlex``) on unbalanced quotes.
     """
-    text, bodies = _extract_heredocs(command) if ("<<" in command or "\n" in command) else (command, [])
-    try:
-        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        tokens = list(lex)
-    except ValueError:
-        tokens = text.split()
-    segments: list[dict[str, Any]] = [_new_segment()]
+    text, heredocs = _split_heredocs(command.replace("\\\n", " "))
+    text, subs = _scan_expansions(text)
+    for body, expands in heredocs:
+        if expands:
+            subs.extend(_scan_expansions(body, quotes=False)[1])
+    lex = shlex.shlex(text, posix=True, punctuation_chars=_SHELL_OPS)
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    bodies = iter(heredocs)
+    segs = [_new_segment(False)]
+    pending: Optional[str] = None
+    for tok in lex:
+        cur = segs[-1]
+        if tok and all(ch in _SHELL_OPS for ch in tok):
+            pending = {"<<": "heredoc", "<<-": "heredoc", "<<<": "stdin", "<&": "skip"}.get(tok)
+            if tok in _INPUT_OPS:
+                pending = "inputs"
+            elif tok in _OUTPUT_OPS:
+                pending = "outputs"
+            elif pending is None:
+                segs.append(_new_segment(tok in ("|", "|&")))
+        elif pending == "heredoc":
+            cur["stdin"].append(next(bodies, ("", False))[0])
+            pending = None
+        elif pending:
+            if pending in ("inputs", "stdin") or (pending == "outputs" and not tok.isdigit() and tok != "-"):
+                cur[pending].append(tok)
+            pending = None
+        else:
+            cur["argv"].append(tok)
+    return [s for s in segs if s["argv"] or s["inputs"] or s["outputs"] or s["stdin"]], subs
+
+
+def _strip_prefix(argv: list[str]) -> list[str]:
+    """Drop `NAME=value` assignments, `env [opts]` and transparent wrappers (`sudo`, `time`, ...)."""
     i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if not _is_punct(tok):
-            segments[-1]["argv"].append(tok)
-            i += 1
-            continue
-        nxt = tokens[i + 1] if i + 1 < len(tokens) and not _is_punct(tokens[i + 1]) else None
-        redirect = tok in _INPUT_REDIRECTS or tok in _OUTPUT_REDIRECTS or tok in _NON_FILE_REDIRECTS
-        if redirect:
-            argv = segments[-1]["argv"]
-            # shlex splits `0<file` / `2>&1` into a separate fd token; it belongs to the operator.
-            if argv and argv[-1].isdigit():
-                argv.pop()
-            if nxt is not None:
-                mark = _HEREDOC_MARK_RE.match(nxt) if tok in ("<<", "<<-") else None
-                if tok in _INPUT_REDIRECTS:
-                    segments[-1]["inputs"].append(nxt)
-                elif tok in _OUTPUT_REDIRECTS and not (tok == ">&" and (nxt.isdigit() or nxt == "-")):
-                    segments[-1]["outputs"].append(nxt)
-                elif mark and int(mark.group(1)) < len(bodies):
-                    segments[-1]["stdin"].append(bodies[int(mark.group(1))])
-                elif tok == "<<<":
-                    segments[-1]["stdin"].append(nxt)
-                i += 2
-            else:
-                i += 1
-            continue
-        cur = segments[-1]
-        if cur["argv"] or cur["inputs"] or cur["outputs"] or cur["stdin"]:
-            segments.append(_new_segment(tok in _PIPES))
-        elif tok in _PIPES:
-            cur["piped"] = True
-        i += 1
-    return [s for s in segments if s["argv"] or s["inputs"] or s["outputs"] or s["stdin"]]
-
-
-def _split_command(command: str) -> list[list[str]]:
-    return [s["argv"] for s in _parse_command(command) if s["argv"]]
-
-
-def _strip_prefix(seg: list[str]) -> list[str]:
-    i = 0
-    while i < len(seg):
-        tok = seg[i]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+    while i < len(argv):
+        tok = argv[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok in _WRAPPERS or tok in _SHELL_KEYWORDS:
             i += 1
         elif tok == "env":
             i += 1
-            while i < len(seg) and seg[i].startswith("-"):
-                i += 2 if seg[i] in ("-u", "--unset", "-C", "--chdir") else 1
-        elif tok in _WRAPPERS:
-            i += 1
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 2 if argv[i] in ("-u", "--unset", "-C", "--chdir") else 1
         else:
             break
-    return seg[i:]
+    return argv[i:]
 
 
-def _is_excluded(seg: list[str], i: int) -> bool:
-    tok = seg[i]
-    prev = seg[i - 1] if i > 0 else ""
-    prev2 = seg[i - 2] if i > 1 else ""
-    nxt = seg[i + 1] if i + 1 < len(seg) else ""
-    if tok.startswith("!") or tok.startswith(("--exclude", "--ignore", "--glob=!", "-g!", "--iglob=!")):
+def _is_excluded(argv: list[str], i: int) -> bool:
+    """An operand that excludes a path from a search (`!holdout/**`, `--exclude-dir holdout`, `-prune`)."""
+    tok = argv[i]
+    prev = argv[i - 1] if i > 0 else ""
+    prev2 = argv[i - 2] if i > 1 else ""
+    if tok.startswith(("!", "--exclude", "--ignore", "--glob=!", "-g!", "--iglob=!")):
         return True
-    # Only path-exclusion options exclude their operand. Display flags such as `cat -v` / `cat -n`
-    # do not, and grep's `-v` inverts the *pattern* (handled by `_grep_parse`), never a file.
     if prev in ("--exclude", "--exclude-dir", "--ignore", "--ignore-dir"):
         return True
     if prev in ("-path", "-name", "-wholename", "-ipath", "-iname", "-regex") and prev2 in ("-not", "!"):
         return True
-    return nxt == "-prune"
+    return argv[i + 1:i + 2] == ["-prune"]
 
 
-# Options that consume a value, per grep family. Unknown options are treated as flags.
+# Options that take a value in every grep-family tool that defines them (`-E` / `-G` / `-T` /
+# `-r` are flags in GNU grep, so they are deliberately absent: an unknown option is a flag).
 _GREP_VALUE_OPTS = frozenset(
-    {"-e", "-f", "-A", "-B", "-C", "-m", "-d", "-D", "--regexp", "--file", "--after-context",
-     "--before-context", "--context", "--max-count", "--directories", "--devices", "--include", "--exclude",
-     "--exclude-dir", "--exclude-from", "--label", "--binary-files"}
+    {"-e", "-f", "-g", "-t", "-A", "-B", "-C", "-m", "-d", "-D", "-j", "-M", "--regexp", "--file", "--glob",
+     "--iglob", "--type", "--type-not", "--after-context", "--before-context", "--context", "--max-count",
+     "--max-depth", "--include", "--exclude", "--exclude-dir", "--ignore-dir", "--file-search-regex", "--encoding",
+     "--threads", "--replace", "--sort", "--label", "--binary-files", "--directories"}
 )
-_RG_VALUE_OPTS = frozenset(
-    {"-e", "-f", "-g", "-t", "-T", "-A", "-B", "-C", "-m", "-d", "-E", "-j", "-M", "-r", "--regexp", "--file",
-     "--glob", "--iglob", "--type", "--type-not", "--type-add", "--type-clear", "--after-context",
-     "--before-context", "--context", "--max-count", "--max-depth", "--encoding", "--threads", "--max-columns",
-     "--replace", "--ignore-file", "--pre", "--pre-glob", "--sort", "--sortr", "--path-separator",
-     "--max-filesize", "--colors", "--context-separator", "--field-match-separator", "--engine"}
-)
-_ACK_VALUE_OPTS = frozenset({"-e", "-f", "-g", "-G", "-A", "-B", "-C", "-m", "--file-search-regex", "--ignore-dir",
-                             "--max-count", "--type", "--context", "--after-context", "--before-context"})
-_PATTERN_OPTS = frozenset({"-e", "--regexp"})
-_PATTERN_FILE_OPTS = frozenset({"-f", "--file"})
-_SEARCH_GLOB_OPTS = frozenset({"-g", "--glob", "--iglob", "--include", "-G", "--file-search-regex"})
+_GLOB_OPTS = frozenset({"-g", "--glob", "--iglob", "--include", "--file-search-regex"})
 
 
-def _grep_parse(seg: list[str]) -> Optional[dict[str, Any]]:
-    """Split a grep-family command into pattern tokens and the paths it actually reads.
-
-    Returns ``{"skip": {token indices that are search patterns}, "files": [...], "globs": [...]}``
-    or ``None`` when ``seg`` is not a grep-family command. ``-f FILE`` is a file read.
-    """
-    verb = PurePosixPath(seg[0]).name
-    start = 1
-    family = verb
+def _grep_parse(argv: list[str]) -> Optional[dict[str, Any]]:
+    """Pattern indices, files, globs and targets of a grep-family command (``None`` otherwise)."""
+    verb, start = PurePosixPath(argv[0]).name, 1
     if verb == "git":
-        sub, rest = _git_subcommand(seg)
+        sub, rest = _git_subcommand(argv)
         if sub != "grep":
             return None
-        start, family = len(seg) - len(rest), "grep"
+        start = len(argv) - len(rest)
     elif verb not in _GREP_VERBS:
         return None
-    value_opts = _RG_VALUE_OPTS if family == "rg" else _ACK_VALUE_OPTS if family in ("ag", "ack") else _GREP_VALUE_OPTS
-    # rg / ag / ack and `git grep` search a tree by default; grep only with -r / -R.
-    recursive = family in ("rg", "ag", "ack") or verb == "git"
-    list_only = False
-    skip: set[int] = set()
+    recursive, list_only, explicit = verb in ("rg", "ag", "ack", "git"), False, False
+    patterns: set[int] = set()
     files: list[str] = []
     globs: list[str] = []
     positional: list[int] = []
-    explicit_pattern = False
 
-    def take(opt: str, value: Optional[str], idx: int) -> None:
-        nonlocal explicit_pattern
-        if opt in _PATTERN_OPTS:
-            explicit_pattern = True
-            skip.add(idx)
-        elif opt in _PATTERN_FILE_OPTS:
-            explicit_pattern = True
-            if value:
-                files.append(value)
-        elif opt in _SEARCH_GLOB_OPTS and value:
+    def take(opt: str, value: str, idx: int) -> None:
+        nonlocal explicit
+        if opt in ("-e", "--regexp"):
+            explicit = True
+            patterns.add(idx)
+        elif opt in ("-f", "--file"):
+            explicit = True
+            files.append(value)
+        elif opt in _GLOB_OPTS:
             globs.append(value)
 
-    i, end_opts = start, False
-    while i < len(seg):
-        tok = seg[i]
-        if not end_opts and tok == "--":
-            end_opts = True
-        elif not end_opts and tok.startswith("-") and tok != "-":
-            if tok.startswith("--"):
-                name, eq, val = tok.partition("=")
-                if name in ("--recursive", "--dereference-recursive"):
-                    recursive = True
-                elif name == "--files" and family == "rg":
-                    list_only = True
-                if name in value_opts:
-                    if eq:
-                        take(name, val, i)
-                    elif i + 1 < len(seg):
-                        i += 1
-                        take(name, seg[i], i)
-            else:
-                for j, ch in enumerate(tok[1:], 1):
-                    opt = "-" + ch
-                    if family in ("grep", "egrep", "fgrep") and ch in "rR":
-                        recursive = True
-                    if opt in value_opts:
-                        attached = tok[j + 1:]
-                        if attached:
-                            take(opt, attached, i)
-                        elif i + 1 < len(seg):
-                            i += 1
-                            take(opt, seg[i], i)
-                        break
-        else:
+    i = start
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            positional.extend(range(i + 1, len(argv)))
+            break
+        if not tok.startswith("-") or tok == "-":
             positional.append(i)
+        elif tok.startswith("--"):
+            name, eq, val = tok.partition("=")
+            recursive = recursive or name in ("--recursive", "--dereference-recursive")
+            list_only = list_only or (name == "--files" and verb == "rg")
+            if name in _GREP_VALUE_OPTS and (eq or i + 1 < len(argv)):
+                i += 0 if eq else 1
+                take(name, val if eq else argv[i], i)
+        else:
+            for j, ch in enumerate(tok[1:], 1):
+                recursive = recursive or (verb in ("grep", "egrep", "fgrep") and ch in "rR")
+                if "-" + ch in _GREP_VALUE_OPTS:
+                    if tok[j + 1:]:
+                        take("-" + ch, tok[j + 1:], i)
+                    elif i + 1 < len(argv):
+                        i += 1
+                        take("-" + ch, argv[i], i)
+                    break
         i += 1
-    if not explicit_pattern and positional and not list_only:
-        skip.add(positional.pop(0))
-    targets = [seg[k] for k in positional]
-    files.extend(targets)
-    return {"skip": skip, "files": files, "globs": globs, "targets": targets,
+    if not explicit and positional and not list_only:
+        patterns.add(positional.pop(0))
+    targets = [argv[k] for k in positional]
+    return {"patterns": patterns, "files": files + targets, "globs": globs, "targets": targets,
             "recursive": recursive and not list_only}
 
 
+def _git_subcommand(argv: list[str]) -> tuple[Optional[str], list[str]]:
+    i = 1
+    while i < len(argv):
+        if argv[i] in _GIT_OPTS_WITH_VALUE:
+            i += 2
+        elif argv[i].startswith("-"):
+            i += 1
+        else:
+            return argv[i], argv[i + 1:]
+    return None, []
+
+
+# Subcommands whose ``a:b`` operands are refspecs/URLs, not ``<rev>:<path>`` object reads.
+_GIT_REFSPEC_SUBCOMMANDS = frozenset({"push", "fetch", "pull", "clone", "remote", "config", "submodule"})
+
+
+def _git_object_paths(argv: list[str]) -> list[str]:
+    """Paths after each ``:`` of Git ``<rev>:<path>`` operands (``HEAD:x``, ``:0:x``, ``:x``)."""
+    if not argv or PurePosixPath(argv[0]).name != "git":
+        return []
+    sub, rest = _git_subcommand(argv)
+    if sub is None or sub in _GIT_REFSPEC_SUBCOMMANDS:
+        return []
+    return [tok[i + 1:] for tok in rest if not tok.startswith("-") and "://" not in tok
+            for i, ch in enumerate(tok) if ch == ":" and tok[i + 1:]]
+
+
+# ``gh`` global / inherited options that consume the next token (unless given as ``--opt=value``).
+_GH_OPTS_WITH_VALUE = frozenset({"-R", "--repo", "--hostname", "--color", "-q", "--jq", "-t", "--template"})
+
+
+def _gh_subcommands(argv: list[str]) -> list[str]:
+    """Positional ``gh`` tokens (``pr``, ``diff``, ...) with options and their values skipped."""
+    out: list[str] = []
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            return out + argv[i + 1:]
+        if tok.startswith("-") and len(tok) > 1:
+            i += 2 if tok in _GH_OPTS_WITH_VALUE else 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 _PY_INTERP_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?$")
-_OTHER_INTERPRETERS = frozenset({"node", "nodejs", "bun", "deno", "ruby", "perl", "php", "osascript", "Rscript"})
-_INTERP_CODE_FLAGS = frozenset({"-c", "-e", "-E", "-p", "-r", "--eval", "--print", "--command"})
-
-
 _JS_INTERPRETERS = frozenset({"node", "nodejs", "bun", "deno"})
+_OTHER_INTERPRETERS = frozenset({"ruby", "perl", "php", "osascript", "Rscript"})
+_INTERP_CODE_FLAGS = frozenset({"-c", "-e", "-E", "-p", "-r", "--eval", "--print", "--command"})
+_SHELL_OPTS_WITH_VALUE = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 
 
 def _interp_lang(verb: str) -> Optional[str]:
-    """Program language read by an interpreter verb: ``python`` | ``shell`` | ``js`` | ``other``."""
+    """Program language of an interpreter verb: ``python`` | ``shell`` | ``js`` | ``other``."""
     if _PY_INTERP_RE.match(verb):
         return "python"
     if verb in _SHELLS:
         return "shell"
     if verb in _JS_INTERPRETERS:
         return "js"
-    if verb in _OTHER_INTERPRETERS:
-        return "php" if verb == "php" else "other"
-    return None
+    return "other" if verb in _OTHER_INTERPRETERS else None
 
 
-def _interpreter_code_at(seg: list[str]) -> Optional[tuple[int, str]]:
-    """``(argv index, inline program)`` of `python3 -c CODE`, `node -e CODE`, `deno eval CODE`, ..."""
-    verb = PurePosixPath(seg[0]).name
-    if not (_PY_INTERP_RE.match(verb) or verb in _OTHER_INTERPRETERS):
+def _inline_program(argv: list[str]) -> Optional[tuple[int, str, str]]:
+    """``(argv index, lang, program)`` of `bash -lc CMD`, `python3 -c CODE`, `deno eval CODE`, ..."""
+    verb = PurePosixPath(argv[0]).name
+    lang = _interp_lang(verb)
+    if lang == "shell":
+        # Any short option cluster before `--` containing `c` makes the next operand the program.
+        has_c, i = False, 1
+        while i < len(argv) and argv[i] != "--" and argv[i][:1] in "-+" and len(argv[i]) > 1:
+            has_c = has_c or (argv[i][0] == "-" and not argv[i].startswith("--") and "c" in argv[i])
+            i += 2 if argv[i] in _SHELL_OPTS_WITH_VALUE else 1
+        i += argv[i:i + 1] == ["--"]
+        return (i, lang, argv[i]) if has_c and i < len(argv) else None
+    if lang is None:
         return None
-    if verb == "deno" and len(seg) > 2 and seg[1] == "eval":
-        return 2, seg[2]
-    for i in range(1, len(seg)):
-        tok = seg[i]
-        if tok in _INTERP_CODE_FLAGS and i + 1 < len(seg):
-            return i + 1, seg[i + 1]
-        if tok.startswith("--eval=") or tok.startswith("--print="):
-            return i, tok.split("=", 1)[1]
-        if _PY_INTERP_RE.match(verb) and tok.startswith("-c") and len(tok) > 2:
-            return i, tok[2:]
+    if verb == "deno" and argv[1:2] == ["eval"] and len(argv) > 2:
+        return 2, lang, argv[2]
+    for i, tok in enumerate(argv[1:], 1):
+        if tok in _INTERP_CODE_FLAGS and i + 1 < len(argv):
+            return i + 1, lang, argv[i + 1]
+        if tok.startswith(("--eval=", "--print=")) or (lang == "python" and tok.startswith("-c") and len(tok) > 2):
+            return i, lang, tok.split("=", 1)[1] if tok.startswith("--") else tok[2:]
         if not tok.startswith("-"):
             return None
     return None
 
 
-_SHELL_OPTS_WITH_VALUE = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
-
-
-def _shell_command_string_at(seg: list[str]) -> Optional[tuple[int, str]]:
-    """``(argv index, program)`` of `bash -c CMD`, `bash -lc CMD`, `sh -e -c CMD`, `zsh -o x -c CMD`.
-
-    Any short option cluster before ``--`` that contains ``c`` (`-c`, `-lc`, `-ec`, `-xc`)
-    makes the first non-option operand the command string; `-o` / `+o` consume a value.
-    """
-    if not seg or PurePosixPath(seg[0]).name not in _SHELLS:
-        return None
-    has_c = False
-    i = 1
-    while i < len(seg):
-        tok = seg[i]
-        if tok == "--":
-            i += 1
-            break
-        if tok in _SHELL_OPTS_WITH_VALUE:
-            i += 2
-            continue
-        if tok.startswith("--") or (tok.startswith("+") and len(tok) > 1):
-            i += 1
-            continue
-        if tok.startswith("-") and len(tok) > 1:
-            has_c = has_c or "c" in tok[1:]
-            i += 1
-            continue
-        break
-    if has_c and i < len(seg):
-        return i, seg[i]
-    return None
-
-
-def _interpreter_code(seg: list[str]) -> Optional[str]:
-    """Inline program text of `python3 -c CODE`, `node -e CODE`, `deno eval CODE`, ... or ``None``."""
-    found = _interpreter_code_at(seg)
-    return found[1] if found else None
-
-
-_PY_VALUE_OPTS = frozenset({"-W", "-X", "-Q"})
-_INLINE_PROGRAM_OPTS = frozenset({"-c", "-e", "-E", "-p", "-r", "-m", "--eval", "--print", "--command"})
-
-
-def _reads_program_from_stdin(seg: list[str]) -> bool:
+def _reads_program_from_stdin(argv: list[str]) -> bool:
     """True when an interpreter takes its program from stdin (`python3 -`, `bash`, `node -`, `bash -s`)."""
-    verb = PurePosixPath(seg[0]).name
+    python = bool(_PY_INTERP_RE.match(PurePosixPath(argv[0]).name))
     i = 1
-    while i < len(seg):
-        tok = seg[i]
+    while i < len(argv):
+        tok = argv[i]
         if tok == "-":
             return True
-        if tok in _INLINE_PROGRAM_OPTS or (_PY_INTERP_RE.match(verb) and tok.startswith(("-c", "-m")) and len(tok) > 2):
+        if tok in (*_INTERP_CODE_FLAGS, "-m") or (python and tok[:2] in ("-c", "-m") and len(tok) > 2):
             return False
-        if tok.startswith("-"):
-            i += 2 if _PY_INTERP_RE.match(verb) and tok in _PY_VALUE_OPTS else 1
-            continue
-        if verb == "deno" and tok == "run":
-            i += 1
-            continue
-        return False
+        if not tok.startswith("-"):
+            return argv[0] == "deno" and tok == "run" and _reads_program_from_stdin(argv[i:])
+        i += 2 if python and tok in ("-W", "-X") else 1
     return True
 
 
-def _stdin_program(parsed: list[dict[str, Any]], idx: int) -> Optional[tuple[str, str]]:
-    """``(lang, program)`` an interpreter segment executes from a heredoc, here-string or pipe.
+def _stdin_program(argv: list[str], seg: dict[str, Any], prev: Optional[dict[str, Any]]) -> Optional[tuple[str, str]]:
+    """``(lang, program)`` an interpreter reads from a heredoc, here-string or pipe.
 
-    Heredoc / here-string text fed to a passive command (`cat`, `tee`, ...) is data, never
-    a program; it only becomes code when the receiving command is an interpreter that reads
-    its program from stdin (directly, or through `cat <<EOF | python3` / `echo CODE | sh`).
+    Heredoc text fed to a passive command (`cat`, `tee`, `gh ... --body-file -`) is data; a
+    program piped in from anything but `cat <<EOF` / `echo` / `printf` is opaque (`_DYN`).
     """
-    seg = _strip_prefix(parsed[idx]["argv"])
-    if not seg:
+    lang = _interp_lang(PurePosixPath(argv[0]).name) if argv else None
+    if lang is None or not _reads_program_from_stdin(argv):
         return None
-    lang = _interp_lang(PurePosixPath(seg[0]).name)
-    if lang is None or not _reads_program_from_stdin(seg):
-        return None
-    bodies = list(parsed[idx]["stdin"])
-    if not bodies and parsed[idx].get("piped") and idx > 0:
-        prev = parsed[idx - 1]
-        pseg = _strip_prefix(prev["argv"])
-        pverb = PurePosixPath(pseg[0]).name if pseg else ""
-        if not pseg or pverb in ("cat", "tee"):
-            bodies = list(prev["stdin"])
-        elif pverb in ("echo", "printf"):
-            bodies = [" ".join(t for t in pseg[1:] if not t.startswith("-"))]
+    bodies = list(seg["stdin"])
+    if not bodies and prev is not None:
+        pargv = _strip_prefix(prev["argv"])
+        pverb = PurePosixPath(pargv[0]).name if pargv else ""
+        if pverb in _PROSE_VERBS:
+            bodies = [" ".join(t for t in pargv[1:] if not t.startswith("-"))]
+        else:
+            bodies = list(prev["stdin"]) if (not pargv or pverb in ("cat", "tee")) and prev["stdin"] else [_DYN]
     return (lang, "\n".join(bodies)) if bodies else None
 
 
-_STR = r"(?P<q>[\"'`])(?P<s>(?:(?!(?P=q))[^\n\\]|\\.){1,512}?)(?P=q)"
-_CODE_READ_CALL_RE = re.compile(
-    r"(?<![\w])(?:hermes_tools\.)?(?:read_file|open|io\.open|codecs\.open|readFileSync|readFile|"
-    r"createReadStream|fopen|file_get_contents|File\.read|File\.open|File\.readlines|IO\.read|IO\.readlines|"
-    r"linecache\.getlines|fs\.readFileSync|fs\.readFile|fs\.promises\.readFile|fsp\.readFile|"
-    r"Deno\.(?:readTextFileSync|readTextFile|readFileSync|readFile|openSync|open)|Bun\.file|np\.loadtxt|pd\.read_csv|tokenize\.open|runpy\.run_path)\s*\(\s*"
-    r"(?:(?:path|file|filename|file_path|filepath|name)\s*=\s*)?" + _STR
-)
-_CODE_PATH_READ_RE = re.compile(
-    r"(?<![\w.])(?:pathlib\.)?(?:Path|PurePath|PosixPath)\s*\(\s*" + _STR
-    + r"\s*\)\s*\.\s*(?:read_text|read_bytes|open|readlines)\b"
-)
-_CODE_TOOL_CALL_RE = re.compile(
-    r"(?<![\w.])(?:hermes_tools\.)?(?P<fn>search_files|read_file|grep|glob|list_files|view_file)\s*\((?P<args>[^()]*)\)"
-)
-_CODE_PATH_KW_RE = re.compile(r"(?<![\w])(?:path|file_path|filepath|dir|directory|paths)\s*=\s*" + _STR)
-_CODE_FILES_TARGET_RE = re.compile(r"target\s*=\s*[\"']files[\"']")
-_CODE_CMD_CALL_RE = re.compile(
-    r"(?<![\w])(?:hermes_tools\.)?(?:terminal|os\.system|os\.popen|subprocess\.(?:run|call|check_call|"
-    r"check_output|Popen|getoutput|getstatusoutput)|child_process\.(?:execSync|exec|spawnSync)|execSync|"
-    r"shell_exec|passthru|system|popen)\s*\(\s*(?:(?:command|cmd|args)\s*=\s*)?" + _STR
-)
-_CODE_CMD_LIST_RE = re.compile(
-    r"(?<![\w])(?:subprocess\.(?:run|call|check_call|check_output|Popen)|spawnSync|execFileSync|spawn)\s*\(\s*"
-    r"(?:(?:args\s*=\s*)?\[(?P<list>[^\]]*)\]|(?P<file>[\"'][^\"']+[\"'])\s*,\s*\[(?P<rest>[^\]]*)\])"
-)
-_CODE_STR_LITERAL_RE = re.compile(r"[\"']([^\"'\n]*)[\"']")
+def _holdout_operands(argv: list[str], skip: Optional[int]) -> list[tuple[str, str]]:
+    grep = _grep_parse(argv)
+    patterns = grep["patterns"] if grep else set()
+    for path in _git_object_paths(argv):
+        if _mentions_holdout(path):
+            return [("holdout_access", path)]
+    for i, tok in enumerate(argv):
+        if i not in patterns and i != skip and _mentions_holdout(tok) and not _is_excluded(argv, i):
+            return [("holdout_access", tok)]
+    return []
 
 
-_CODE_FS_CALL_RE = re.compile(
-    r"(?<![\w])(?:os\.(?:listdir|scandir|walk|stat|lstat|path\.(?:join|exists|isfile|isdir|getsize))|"
-    r"glob\.i?glob|shutil\.\w+|(?:pathlib\.)?(?:Path|PurePath|PosixPath)|fs\.(?:readdirSync|readdir|"
-    r"existsSync|statSync|copyFileSync)|readdirSync|Deno\.(?:readDirSync|readDir|statSync|stat)|"
-    r"Dir\.(?:glob|entries|children)|scandir|opendir)\s*\((?P<args>[^()]*)\)"
-)
+def _blackbox_operands(argv: list[str], verb: str) -> list[tuple[str, str]]:
+    if verb == "git":
+        sub, rest = _git_subcommand(argv)
+        if sub in ("diff", "show", "difftool", "format-patch", "range-diff") or (
+            sub in ("log", "whatchanged") and any(t in ("-p", "--patch", "-u") for t in rest)
+        ):
+            return [("diff_inspection", " ".join(argv))]
+        if sub != "grep":
+            return [("source_read", p) for p in _git_object_paths(argv) if _read_exposes(p)]
+    if verb == "gh":
+        return [("diff_inspection", " ".join(argv))] if _gh_subcommands(argv)[:2] == ["pr", "diff"] else []
+    grep = _grep_parse(argv)
+    if grep is not None:
+        if not grep["recursive"]:
+            found = [("source_read", v) for v in grep["files"] if _read_exposes(v, search=True)]
+            if not any(_blackbox_allowed(f) for f in grep["files"]):
+                found.extend(("source_read", g) for g in grep["globs"] if _is_source_target(g))
+            return found
+        found = [("source_read", v) for v in grep["files"]
+                 if v not in grep["targets"] and _read_exposes(v, search=True)]
+        targets = ["/" + t if _DYN in t else t for t in grep["targets"]]
+        return found + [("source_read", v) for v in _content_search_hits(targets, grep["globs"])]
+    if verb in _READ_VERBS:
+        return [("source_read", tok) for tok in argv[1:] if _read_exposes(tok)]
+    return []
 
 
-def _code_fs_targets(code: str) -> list[str]:
-    """String-literal path operands of filesystem calls (listing, globbing, path building, copying)."""
-    return [lit for m in _CODE_FS_CALL_RE.finditer(code) for lit in _CODE_STR_LITERAL_RE.findall(m.group("args"))]
+def _segment_findings(seg: dict[str, Any], prev: Optional[dict[str, Any]], canon: str,
+                      depth: int) -> list[tuple[str, str]]:
+    holdout = canon in _HOLDOUT_PHASES
+    found = [f for path in seg["inputs"] for f in _access_findings(path, reads=True, dynamic=False, canon=canon)]
+    if holdout:
+        found.extend(("holdout_access", p) for p in seg["outputs"] if _mentions_holdout(p))
+    argv = _strip_prefix(seg["argv"])
+    prog = _stdin_program(argv, seg, prev)
+    if prog is not None:
+        found.extend(_program_findings(prog[0], prog[1], canon, depth + 1))
+    if not argv:
+        return found
+    verb = PurePosixPath(argv[0]).name
+    if _DYN in verb:
+        return found + [_fail(canon)]  # `$CMD ...` / `$(...) ...`: the program itself is unknown
+    if verb in _PROSE_VERBS:
+        return found
+    if verb == "eval":
+        return found + _command_findings(" ".join(argv[1:]), canon, depth + 1)
+    inline = _inline_program(argv)
+    if inline is not None:
+        found.extend(_program_findings(inline[1], inline[2], canon, depth + 1))
+    if holdout:
+        return found + _holdout_operands(argv, inline[0] if inline else None)
+    if inline is not None:
+        # Operands after `sh -c CMD` become "$0", "$1", ... of that program.
+        return found + [("source_read", t) for t in argv[inline[0] + 1:] if inline[1] == "shell" and _read_exposes(t)]
+    return found + _blackbox_operands(argv, verb)
 
 
-def _code_read_targets(code: str) -> list[tuple[str, bool]]:
-    """Regex fallback: statically visible file paths read by code, ``[(path, is_search)]``."""
-    out: list[tuple[str, bool]] = []
-    for rx in (_CODE_READ_CALL_RE, _CODE_PATH_READ_RE):
-        out.extend((m.group("s"), False) for m in rx.finditer(code))
-    for m in _CODE_TOOL_CALL_RE.finditer(code):
-        fn, args = m.group("fn"), m.group("args")
-        if fn in ("search_files", "grep"):
-            continue
-        out.extend((k.group("s"), fn != "read_file") for k in _CODE_PATH_KW_RE.finditer(args))
-    return out
+def _command_findings(command: str, canon: str, depth: int = 0) -> list[tuple[str, str]]:
+    """Barrier findings for one shell command string (`terminal`, `$ cmd` traces, `sh -c`, ...)."""
+    if depth > _MAX_DEPTH:
+        return [_fail(canon)]
+    try:
+        segs, subs = _segments(command)
+    except ValueError:
+        return _text_findings(command, canon)
+    found = [f for sub in subs for f in _command_findings(sub, canon, depth + 1)]
+    for i, seg in enumerate(segs):
+        found.extend(_segment_findings(seg, segs[i - 1] if i and seg["piped"] else None, canon, depth))
+    return found
 
 
-_CODE_GLOB_KW_RE = re.compile(r"(?<![\w])(?:file_glob|glob|include)\s*=\s*" + _STR)
+# --- program text -------------------------------------------------------------------------
 
 
-def _code_searches(code: str) -> list[tuple[list[str], list[str]]]:
-    """Regex fallback: content searches (`search_files` / `grep` tool calls) as ``(roots, globs)``."""
-    out: list[tuple[list[str], list[str]]] = []
-    for m in _CODE_TOOL_CALL_RE.finditer(code):
-        fn, args = m.group("fn"), m.group("args")
-        if fn not in ("search_files", "grep") or _CODE_FILES_TARGET_RE.search(args):
-            continue
-        out.append(([k.group("s") for k in _CODE_PATH_KW_RE.finditer(args)],
-                    [k.group("s") for k in _CODE_GLOB_KW_RE.finditer(args)]))
-    return out
-
-
-def _code_commands(code: str) -> list[str]:
-    """Regex fallback: shell commands launched by code."""
-    cmds = [m.group("s") for m in _CODE_CMD_CALL_RE.finditer(code)]
-    for m in _CODE_CMD_LIST_RE.finditer(code):
-        parts = []
-        if m.group("file"):
-            parts.append(m.group("file").strip("\"'"))
-        parts.extend(_CODE_STR_LITERAL_RE.findall(m.group("list") or m.group("rest") or ""))
-        if parts:
-            cmds.append(shlex.join(parts))
-    return cmds
+def _program_findings(lang: str, code: str, canon: str, depth: int = 0) -> list[tuple[str, str]]:
+    """Barrier findings for program text (`execute_code`, `python3 -c`, `node -e`, heredocs, ...)."""
+    if depth > _MAX_DEPTH or code.strip() == _DYN:
+        return [_fail(canon)]
+    if lang == "shell":
+        return _command_findings(code, canon, depth)
+    if lang == "python":
+        return _py_findings(code, canon, depth)
+    if lang == "js":
+        return _js_findings(code, canon, depth)
+    return _text_findings(_strip_code_noise(code, lang), canon)
 
 
 _LIT = r"(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\$]|\\.|\$(?!\{))*`)"
-_LITS = _LIT + r"(?:\s*[,+.]\s*" + _LIT + r")*"
 _PRINT_LITERAL_RE = re.compile(
     r"(?<![\w.$])(?:console\.(?:log|error|warn|info|debug)|print|println|printf|puts|say|echo|alert)"
-    r"\s*\(?\s*" + _LITS + r"(?:\s*\))?"
+    r"\s*\(?\s*" + _LIT + r"(?:\s*[,+.]\s*" + _LIT + r")*(?:\s*\))?"
 )
 
 
 def _strip_code_noise(code: str, lang: str) -> str:
-    """Regex-fallback preprocessing: drop comments, then print/log calls whose only arguments
-    are string literals (prohibition prose such as ``console.log("never read src/a.py")``)."""
+    """Drop comments, then print/log calls whose only arguments are string literals (prose)."""
     js = lang in ("js", "php")
     line_marks = ("//", "#") if lang == "php" else ("//",) if js else ("#",)
     quotes = "'\"`" if js else "'\""
@@ -1095,14 +1019,9 @@ def _strip_code_noise(code: str, lang: str) -> str:
     while i < n:
         c = code[i]
         if q:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(code[i + 1])
-                i += 2
-                continue
-            if c == q:
-                q = None
-            i += 1
+            out.append(code[i:i + 2] if c == "\\" else c)
+            i += 2 if c == "\\" else 1
+            q = None if c == q else q
             continue
         if c in quotes:
             q = c
@@ -1120,1078 +1039,242 @@ def _strip_code_noise(code: str, lang: str) -> str:
     return _PRINT_LITERAL_RE.sub(" ", "".join(out))
 
 
-_PY_READ_CALLS = frozenset(
-    {"open", "io.open", "codecs.open", "os.open", "gzip.open", "bz2.open", "lzma.open", "tarfile.open",
-     "zipfile.ZipFile", "read_file", "view_file", "linecache.getline", "linecache.getlines", "tokenize.open",
-     "runpy.run_path", "fileinput.input", "numpy.loadtxt", "np.loadtxt", "pandas.read_csv", "pd.read_csv"}
+_JS_READ_RE = re.compile(
+    r"(?<![\w$])(?:Deno\.(?:readTextFileSync|readTextFile|readFileSync|readFile|openSync|open)|Bun\.file|"
+    r"readFileSync|readFile|createReadStream|openSync)\s*\(\s*"
 )
-_PY_COMMAND_CALLS = frozenset(
-    {"terminal", "os.system", "os.popen", "subprocess.run", "subprocess.call", "subprocess.check_call",
-     "subprocess.check_output", "subprocess.Popen", "subprocess.getoutput", "subprocess.getstatusoutput",
-     "os.execv", "os.execve", "os.execvp", "os.execvpe", "os.execl", "os.execle", "os.execlp", "os.execlpe",
-     "os.spawnv", "os.spawnve", "os.spawnvp", "os.spawnvpe", "os.spawnl", "os.spawnle", "os.spawnlp",
-     "os.spawnlpe", "os.posix_spawn", "os.posix_spawnp", "pty.spawn", "asyncio.create_subprocess_shell",
-     "asyncio.create_subprocess_exec"}
-)
-# Where each launcher takes its argv: ``("arg", i)`` is one sequence/string argument,
-# ``("var", i)`` spreads ``args[i:]`` as argv (``os.execl(path, arg0, ...)``). Default ``("arg", 0)``.
-_PY_ARGV_AT: dict[str, tuple[str, int]] = {
-    **{f"os.exec{s}": ("arg", 1) for s in ("v", "ve", "vp", "vpe")},
-    **{f"os.exec{s}": ("var", 1) for s in ("l", "le", "lp", "lpe")},
-    **{f"os.spawn{s}": ("arg", 2) for s in ("v", "ve", "vp", "vpe")},
-    **{f"os.spawn{s}": ("var", 2) for s in ("l", "le", "lp", "lpe")},
-    "os.posix_spawn": ("arg", 1), "os.posix_spawnp": ("arg", 1), "asyncio.create_subprocess_exec": ("var", 0),
-}
-# ``open``-style calls whose ``mode`` (positional index) decides whether the file is read.
-_PY_MODE_OPENS = {"open": 1, "io.open": 1, "codecs.open": 1, "gzip.open": 1, "bz2.open": 1, "lzma.open": 1}
-_PY_SEQ_MUTATORS = frozenset({"append", "extend", "insert", "pop", "remove", "clear", "reverse"})
-_PY_CONTENT_SEARCH_CALLS = frozenset({"search_files", "grep"})
-_PY_LISTING_TOOLS = frozenset({"glob", "list_files"})
-_PY_EVAL_CALLS = frozenset({"eval", "exec", "compile"})
-_PY_PATH_CTORS = frozenset(
-    {"Path", "PurePath", "PosixPath", "PurePosixPath", "WindowsPath", "pathlib.Path", "pathlib.PurePath",
-     "pathlib.PosixPath", "pathlib.PurePosixPath", "pathlib.WindowsPath"}
-)
-_PY_PATH_JOINS = frozenset({"os.path.join", "posixpath.join", "os.path.abspath", "os.path.normpath",
-                            "os.path.expanduser", "os.path.realpath"})
-_PY_PATH_DERIVE = frozenset({"resolve", "absolute", "expanduser", "joinpath"})
-_PY_PATH_READ_METHODS = frozenset({"read_text", "read_bytes", "readlines"})
-_PY_FS_CALLS = frozenset(
-    {"os.listdir", "os.scandir", "os.walk", "os.stat", "os.lstat", "os.chdir", "os.path.exists", "os.path.isfile",
-     "os.path.isdir", "os.path.getsize", "glob.glob", "glob.iglob", *_PY_PATH_JOINS, *_PY_PATH_CTORS}
-)
-_PATH_ARG_NAMES = ("path", "file", "filename", "file_path", "filepath", "name")
-
-
-# A name maps to every static value it may hold: a ``str``, or a ``tuple`` for a list/tuple
-# of strings (``None`` marks an element whose value is unknown).
-_Seq = tuple[Optional[str], ...]
-_Env = dict[str, set[Any]]
-_MAX_STATIC_VALUES = 64
-_MAX_SEQ_LEN = 256
-_MAX_LOOP_PASSES = 4
-_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_COMPREHENSIONS)
-
-
-def _copy_env(env: _Env) -> _Env:
-    return {k: set(v) for k, v in env.items()}
-
-
-def _merge_envs(*envs: _Env) -> _Env:
-    # A name may hold any value it holds on any incoming path (fail closed); a path on which
-    # it is unknown contributes nothing.
-    out: _Env = {}
-    for env in envs:
-        for k, v in env.items():
-            out.setdefault(k, set()).update(v)
-    return {k: _bounded(v) for k, v in out.items()}
-
-
-def _value_order(value: Any) -> tuple[int, str]:
-    if isinstance(value, str):
-        return (0, value)
-    return (1, repr(value)) if isinstance(value, tuple) else (2, repr(value))
-
-
-class _StaticDict:
-    """A statically known ``dict`` with string keys: ``key -> every value it may hold``.
-
-    An empty value set marks a key whose value is unknown.
-    """
-
-    __slots__ = ("items",)
-
-    def __init__(self, items: Any) -> None:
-        self.items: tuple[tuple[str, frozenset[Any]], ...] = tuple(sorted((k, frozenset(v)) for k, v in items))
-
-    def get(self, names: tuple[str, ...]) -> Optional[frozenset[Any]]:
-        for key, values in self.items:
-            if key in names:
-                return values
-        return None
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _StaticDict) and other.items == self.items
-
-    def __hash__(self) -> int:
-        return hash(self.items)
-
-    def __repr__(self) -> str:
-        return f"_StaticDict({dict((k, sorted(v, key=_value_order)) for k, v in self.items)!r})"
-
-
-class _Known(ast.expr):
-    """Synthetic expression standing for a set of resolved values (strings and argv tuples)."""
-
-    _fields = ()
-
-    def __init__(self, values: Any) -> None:
-        super().__init__()
-        self.values = frozenset(values)
-
-
-def _bounded(values: Any) -> set[Any]:
-    values = set(values)
-    return values if len(values) <= _MAX_STATIC_VALUES else set(sorted(values, key=_value_order)[:_MAX_STATIC_VALUES])
-
-
-def _combine(parts: list[set[str]], join: Callable[[list[str]], str]) -> set[str]:
-    combos: list[list[str]] = [[]]
-    for options in parts:
-        combos = [c + [o] for c in combos for o in sorted(options)][:_MAX_STATIC_VALUES]
-    return {join(c) for c in combos}
-
-
-def _concat(parts: list[set[_Seq]]) -> set[_Seq]:
-    """Every concatenation choosing one sequence per part (bounded in count and length)."""
-    combos: list[_Seq] = [()]
-    for options in parts:
-        combos = [(c + o)[:_MAX_SEQ_LEN] for c in combos for o in sorted(options, key=repr)][:_MAX_STATIC_VALUES]
-    return set(combos)
-
-
-_ABS_COMPONENT_RE = re.compile(r"^(?:[/\\]|[A-Za-z]:)")
-
-
-def _path_join(parts: list[str]) -> str:
-    """Join path components like ``PurePath`` / ``os.path.join``: an absolute component resets."""
-    out = ""
-    for part in parts:
-        if not out or _ABS_COMPONENT_RE.match(part):
-            out = part
-        elif part:
-            out += part if out.endswith("/") else "/" + part
-    return out
-
-
-def _argv_join(seq: _Seq) -> Optional[str]:
-    if all(e is None for e in seq):
-        return None
-    return shlex.join("*" if e is None else e for e in seq)
-
-
-def _local_names(args: Optional[ast.arguments], body: list[ast.stmt]) -> set[str]:
-    """Names a function scope binds itself (parameters and local stores, minus global/nonlocal)."""
-    names: set[str] = set()
-    if args is not None:
-        names.update(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if a)
-    declared: set[str] = set()
-    stack: list[ast.AST] = list(body)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.Global, ast.Nonlocal)):
-            declared.update(node.names)
-            continue
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-            continue
-        if isinstance(node, (ast.Lambda, *_COMPREHENSIONS)):
-            continue
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            names.add(node.id)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            names.update(al.asname or al.name.split(".")[0] for al in node.names)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            names.add(node.name)
-        for attr in ("name", "rest"):
-            if isinstance(node, ast.pattern) and isinstance(getattr(node, attr, None), str):
-                names.add(getattr(node, attr))
-        stack.extend(ast.iter_child_nodes(node))
-    return names - declared
-
-
-class _PyCodeScan:
-    """Executed operations in Python source, read from real ``ast.Call`` nodes.
-
-    String literals are only inspected as arguments of calls that open, search, list or
-    execute something, so ``print("never open('holdout/x')")``, docstrings and comments are
-    inert. Arguments resolve through literals, f-strings, ``+`` / ``/`` joins, ``Path(...)`` /
-    ``os.path.join(...)`` and variables. Variables are tracked flow-sensitively: statements run
-    in execution order with ``env`` mapping each name to the set of static strings it may hold
-    at that point, so a later reassignment never hides an earlier read. Branches and loop
-    iterations merge by union, and function bodies see their own locals plus every value a
-    free name is ever bound to (they may run at any later point).
-    """
-
-    def __init__(self, tree: ast.AST) -> None:
-        self.aliases: dict[str, str] = {}
-        self.path_vars: set[str] = set()
-        self.out: dict[str, list[Any]] = {"reads": [], "writes": [], "searches": [], "commands": [], "codes": [],
-                                          "fs": [], "opaque_reads": []}
-        self._seen: set[tuple[int, str, str]] = set()
-        self._raise_sinks: list[Optional[list[_Env]]] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for al in node.names:
-                    self.aliases[al.asname or al.name.split(".")[0]] = al.name if al.asname else al.name.split(".")[0]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                for al in node.names:
-                    self.aliases[al.asname or al.name] = f"{node.module}.{al.name}"
-        self.escaped: set[str] = {n for node in ast.walk(tree) if isinstance(node, (ast.Global, ast.Nonlocal))
-                                  for n in node.names}
-        # A dict variable is trusted for ``**name`` only when ``**name`` is its sole use: any other
-        # load (``opts['k'] = v``, ``opts.update(...)``, ``alias = opts``) may mutate it.
-        unpacked = {id(kw.value) for node in ast.walk(tree) if isinstance(node, ast.Call)
-                    for kw in node.keywords if kw.arg is None and isinstance(kw.value, ast.Name)}
-        self.unsafe_dicts: set[str] = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
-                                       and isinstance(node.ctx, ast.Load) and id(node) not in unpacked}
-        self.unsafe_dicts |= self.escaped
-        # A function that mutates a free list in place (``cmd.append(...)``) may run before any use.
-        for fn in ast.walk(tree):
-            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                body: list[ast.AST] = list(fn.body) if isinstance(fn.body, list) else [fn.body]
-                local = _local_names(fn.args, [b for b in body if isinstance(b, ast.stmt)])
-                for node in (n for b in body for n in ast.walk(b)):
-                    recv = self._mutated_name(node)
-                    if recv and recv not in local:
-                        self.escaped.add(recv)
-        self.may: _Env = {}
-        for _ in range(2):
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                        self._assign(target, node.value, self.may, union=True)
-                elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-                    self._bind(node.target, self._aug_values(node, self.may), self.may, union=True)
-                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-                    self._assign_iter(node.target, node.iter, self.may, union=True)
-                elif isinstance(node, ast.Call):
-                    self._mutate(node, self.may, union=True)
-
-    @staticmethod
-    def _mutated_name(node: ast.AST) -> Optional[str]:
-        """``cmd`` for ``cmd.append(...)``-style calls and ``cmd[i] = ...`` / ``del cmd[i]`` targets."""
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr in _PY_SEQ_MUTATORS and isinstance(node.func.value, ast.Name)):
-            return node.func.value.id
-        if (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
-                and isinstance(node.value, ast.Name)):
-            return node.value.id
-        return None
-
-    # --- static value resolution ---------------------------------------------------------
-
-    def pathish(self, node: ast.expr) -> bool:
-        """``Path(...)``, a variable holding one, ``p / "x"`` or ``p.joinpath(...)`` / ``.resolve()``."""
-        if isinstance(node, ast.Name):
-            return node.id in self.path_vars
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            return self.pathish(node.left)
-        if isinstance(node, ast.Call):
-            if self.callee(node.func) in _PY_PATH_CTORS:
-                return True
-            func = node.func
-            return isinstance(func, ast.Attribute) and func.attr in _PY_PATH_DERIVE and self.pathish(func.value)
-        return False
-
-    def callee(self, func: ast.expr) -> Optional[str]:
-        if isinstance(func, ast.Name):
-            name = self.aliases.get(func.id, func.id)
-        elif isinstance(func, ast.Attribute):
-            base = self.callee(func.value)
-            if base is None:
-                return None
-            name = f"{base}.{func.attr}"
-        else:
-            return None
-        for prefix in ("hermes_tools.", "functions.", "builtins."):
-            if name.startswith(prefix):
-                name = name[len(prefix):]
-        return name
-
-    def statics(self, node: Optional[ast.expr], env: _Env, depth: int = 0) -> set[str]:
-        """Every static string ``node`` may evaluate to under ``env`` (empty: unknown)."""
-        if node is None or depth > 12:
-            return set()
-        if isinstance(node, _Known):
-            return {v for v in node.values if isinstance(v, str)}
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, bytes):
-                return {node.value.decode("utf-8", "replace")}
-            return {node.value} if isinstance(node.value, str) else set()
-        if isinstance(node, ast.JoinedStr):
-            parts = [{str(v.value)} if isinstance(v, ast.Constant)
-                     else self.statics(getattr(v, "value", None), env, depth + 1) or {"*"} for v in node.values]
-            return _combine(parts, "".join)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
-            left, right = self.statics(node.left, env, depth + 1), self.statics(node.right, env, depth + 1)
-            if not left and not right:
-                return set()
-            return _combine([left or {"*"}, right or {"*"}], "".join if isinstance(node.op, ast.Add) else _path_join)
-        if isinstance(node, ast.IfExp):
-            return _bounded(self.statics(node.body, env, depth + 1) | self.statics(node.orelse, env, depth + 1))
-        if isinstance(node, ast.Name):
-            return {v for v in self._name_values(node.id, env) if isinstance(v, str)}
-        if isinstance(node, ast.Subscript):
-            index = self._const_index(node.slice)
-            if index is None:
-                return set()
-            items = (s[index] for s in self.seqs(node.value, env, depth + 1) if -len(s) <= index < len(s))
-            return {v for v in items if isinstance(v, str)}
-        if isinstance(node, ast.Call):
-            name = self.callee(node.func)
-            if name in _PY_PATH_CTORS or name in _PY_PATH_JOINS:
-                parts = [self.statics(a, env, depth + 1) for a in node.args]
-                if not parts:
-                    return {"."} if name in _PY_PATH_CTORS else set()
-                if not any(parts):
-                    return set()
-                return _combine([p or {"*"} for p in parts], _path_join)
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _PY_PATH_DERIVE:
-                base = self.statics(node.func.value, env, depth + 1)
-                if not base:
-                    return set()
-                return _combine([base, *(self.statics(a, env, depth + 1) or {"*"} for a in node.args)], _path_join)
-        return set()
-
-    def _name_values(self, name: str, env: _Env) -> set[Any]:
-        values = set(env.get(name, ()))
-        # A `global` / `nonlocal` write (or an in-place mutation) inside some function may
-        # happen before any use.
-        return _bounded(values | self.may.get(name, set())) if name in self.escaped else values
-
-    @staticmethod
-    def _const_index(node: Optional[ast.expr]) -> Optional[int]:
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            inner = _PyCodeScan._const_index(node.operand)
-            return None if inner is None else -inner
-        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-            return node.value
-        return None
-
-    def seqs(self, node: Optional[ast.expr], env: _Env, depth: int = 0) -> set[_Seq]:
-        """Every static list/tuple of strings ``node`` may evaluate to (empty: unknown)."""
-        if node is None or depth > 12:
-            return set()
-        if isinstance(node, _Known):
-            return {v for v in node.values if isinstance(v, tuple)}
-        if isinstance(node, (ast.List, ast.Tuple)):
-            parts: list[set[_Seq]] = []
-            for elt in node.elts:
-                if isinstance(elt, ast.Starred):
-                    parts.append(self.seqs(elt.value, env, depth + 1) or {(None,)})
-                else:
-                    parts.append({(v,) for v in self.statics(elt, env, depth + 1)} or {(None,)})
-            return _concat(parts)
-        if isinstance(node, ast.Name):
-            return {v for v in self._name_values(node.id, env) if isinstance(v, tuple)}
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            left, right = self.seqs(node.left, env, depth + 1), self.seqs(node.right, env, depth + 1)
-            return _concat([left, right]) if left and right else set()
-        if isinstance(node, ast.IfExp):
-            return _bounded(self.seqs(node.body, env, depth + 1) | self.seqs(node.orelse, env, depth + 1))
-        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
-            sl = node.slice
-            bounds = [self._const_index(b) if b is not None else None for b in (sl.lower, sl.upper, sl.step)]
-            if any(b is None and raw is not None for b, raw in zip(bounds, (sl.lower, sl.upper, sl.step))) or bounds[2] == 0:
-                return set()
-            return {s[slice(*bounds)] for s in self.seqs(node.value, env, depth + 1)}
-        if isinstance(node, ast.Call):
-            name = self.callee(node.func) or ""
-            first = node.args[0] if node.args and not isinstance(node.args[0], ast.Starred) else None
-            if name in ("list", "tuple") and first is not None:
-                return self.seqs(first, env, depth + 1)
-            if name == "shlex.split" and first is not None:
-                out: set[_Seq] = set()
-                for text in self.statics(first, env, depth + 1):
-                    try:
-                        out.add(tuple(shlex.split(text))[:_MAX_SEQ_LEN])
-                    except ValueError:
-                        continue
-                return _bounded(out)
-            func = node.func
-            if isinstance(func, ast.Attribute) and func.attr == "copy" and not node.args:
-                return self.seqs(func.value, env, depth + 1)
-            if isinstance(func, ast.Attribute) and func.attr == "split" and not node.keywords and len(node.args) <= 1:
-                seps = self.statics(first, env, depth + 1) if node.args else {None}
-                texts = self.statics(func.value, env, depth + 1)
-                return _bounded({tuple(t.split(s) if s else t.split())[:_MAX_SEQ_LEN] for t in texts for s in seps})
-        return set()
-
-    def commands(self, node: Optional[ast.expr], env: _Env) -> set[str]:
-        out = set(self.statics(node, env))
-        for seq in self.seqs(node, env):
-            joined = _argv_join(seq)
-            if joined:
-                out.add(joined)
-        return out
-
-    def dicts(self, node: Optional[ast.expr], env: _Env, depth: int = 0) -> set[_StaticDict]:
-        """Every static string-keyed dict ``node`` may evaluate to (empty: unknown)."""
-        if node is None or depth > 12:
-            return set()
-        if isinstance(node, ast.Dict):
-            if not all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys):
-                return set()  # ``{**other, ...}`` or a computed key
-            return {_StaticDict((k.value, self._values(v, env)) for k, v in zip(node.keys, node.values))}
-        if isinstance(node, ast.Call) and self.callee(node.func) == "dict":
-            if node.args or any(kw.arg is None for kw in node.keywords):
-                return set()
-            return {_StaticDict((kw.arg, self._values(kw.value, env)) for kw in node.keywords)}
-        if isinstance(node, ast.Name):
-            if node.id in self.unsafe_dicts:
-                return set()
-            return {v for v in self._name_values(node.id, env) if isinstance(v, _StaticDict)}
-        if isinstance(node, ast.IfExp):
-            body, orelse = self.dicts(node.body, env, depth + 1), self.dicts(node.orelse, env, depth + 1)
-            return _bounded(body | orelse) if body and orelse else set()
-        return set()
-
-    def arg(self, call: ast.Call, index: Optional[int], *names: str, env: Optional[_Env] = None,
-            default: Optional[str] = None) -> Optional[ast.expr]:
-        """The argument passed as keyword ``names`` / position ``index``, or through ``**mapping``.
-
-        A statically known ``**{...}`` / ``**opts`` supplies its keys like explicit keywords
-        (``default`` joins the values when some binding omits the key). An unknown mapping, or a
-        known key with an unknown value, returns ``None`` so callers fall back to the omitted-
-        argument default (content search at the repo root, read mode).
-        """
-        for kw in call.keywords:
-            if kw.arg in names:
-                return kw.value
-        if index is not None and index < len(call.args) and not isinstance(call.args[index], ast.Starred):
-            return call.args[index]
-        unpacks = [kw.value for kw in call.keywords if kw.arg is None]
-        if not unpacks:
-            return None
-        values: set[Any] = set()
-        omitted = True
-        for expr in unpacks:
-            options = self.dicts(expr, env or {})
-            if not options:
-                return None
-            lacks = False
-            for option in options:
-                found = option.get(names)
-                if found is None:
-                    lacks = True
-                elif not found:
-                    return None
-                else:
-                    values |= found
-            omitted = omitted and lacks
-        if not values:
-            return None
-        if omitted and default is not None:
-            values.add(default)
-        return _Known(values)
-
-    # --- bindings --------------------------------------------------------------------------
-
-    def _bind(self, target: ast.expr, values: set[Any], env: _Env, *, union: bool = False) -> None:
-        if isinstance(target, ast.Name):
-            if union:
-                if values:
-                    env[target.id] = _bounded(env.get(target.id, set()) | values)
-            elif values:
-                env[target.id] = _bounded(values)
-            else:
-                env.pop(target.id, None)
-            return
-        if not union:
-            for n in ast.walk(target):
-                if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
-                    env.pop(n.id, None)
-
-    def _values(self, node: ast.expr, env: _Env) -> set[Any]:
-        """Static strings, string sequences and string-keyed dicts ``node`` may evaluate to."""
-        return _bounded(self.statics(node, env) | self.seqs(node, env) | self.dicts(node, env))
-
-    def _pairs(self, target: ast.expr, value: ast.expr, env: _Env) -> list[tuple[ast.expr, set[Any]]]:
-        if (isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List))
-                and len(target.elts) == len(value.elts)
-                and not any(isinstance(e, ast.Starred) for e in (*target.elts, *value.elts))):
-            return [p for t, v in zip(target.elts, value.elts) for p in self._pairs(t, v, env)]
-        if isinstance(target, (ast.Tuple, ast.List)) and not any(isinstance(e, ast.Starred) for e in target.elts):
-            # ``a, b = cmd``: unpack every known sequence of the right length.
-            n = len(target.elts)
-            options = [s for s in self.seqs(value, env) if len(s) == n]
-            if options:
-                return [(t, {s[i] for s in options if s[i] is not None}) for i, t in enumerate(target.elts)]
-        if isinstance(target, ast.Name) and self.pathish(value):
-            self.path_vars.add(target.id)
-        return [(target, self._values(value, env))]
-
-    def _assign(self, target: ast.expr, value: ast.expr, env: _Env, *, union: bool = False) -> None:
-        if isinstance(target, ast.Subscript):
-            self._set_item(target, self.statics(value, env), env, union=union)
-            return
-        # Evaluate every right-hand value before binding any name (``a, b = b, a``).
-        for t, values in self._pairs(target, value, env):
-            self._bind(t, values, env, union=union)
-
-    def _assign_iter(self, target: ast.expr, iterable: ast.expr, env: _Env, *, union: bool = False) -> None:
-        values: set[Any] = set()
-        if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
-            for elt in iterable.elts:
-                if isinstance(elt, ast.Starred):
-                    values |= {e for s in self.seqs(elt.value, env) for e in s if e is not None}
-                else:
-                    values |= self._values(elt, env)
-        else:
-            # ``paths = [...]; for p in paths:`` binds every known element.
-            values |= {e for s in self.seqs(iterable, env) for e in s if e is not None}
-        self._bind(target, _bounded(values), env, union=union)
-
-    def _aug_values(self, node: ast.AugAssign, env: _Env) -> set[Any]:
-        name = node.target.id if isinstance(node.target, ast.Name) else ""
-        return self._values(ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=node.op, right=node.value), env)
-
-    def _update_seqs(self, name: str, change: Callable[[_Seq], set[_Seq]], env: _Env, *, union: bool) -> None:
-        """Apply an in-place list mutation to ``name`` and (weakly) to every alias of it."""
-        before = {v for v in self._name_values(name, env) if isinstance(v, tuple)}
-        if not before:
-            return
-        after: set[_Seq] = set()
-        for seq in sorted(before, key=repr):
-            after |= {s[:_MAX_SEQ_LEN] for s in change(seq)}
-        after = _bounded(after)
-        for other, values in list(env.items()):
-            if other != name and values & before:
-                env[other] = _bounded(values | after)  # an alias of the same list object
-        kept = env.get(name, set()) if union else {v for v in env.get(name, set()) if not isinstance(v, tuple)}
-        env[name] = _bounded(kept | after)
-
-    def _set_item(self, target: ast.Subscript, values: set[str], env: _Env, *, union: bool = False) -> None:
-        if not isinstance(target.value, ast.Name):
-            return
-        index = self._const_index(target.slice)
-        options: set[Optional[str]] = set(values) or {None}
-
-        def change(seq: _Seq) -> set[_Seq]:
-            if index is None or not -len(seq) <= index < len(seq):
-                return {seq}
-            pos = index % len(seq)
-            return {seq[:pos] + (v,) + seq[pos + 1:] for v in options}
-
-        self._update_seqs(target.value.id, change, env, union=union)
-
-    def _del_item(self, target: ast.expr, env: _Env) -> None:
-        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-            index = self._const_index(target.slice)
-
-            def change(seq: _Seq) -> set[_Seq]:
-                if index is None or not -len(seq) <= index < len(seq):
-                    return {seq}
-                pos = index % len(seq)
-                return {seq[:pos] + seq[pos + 1:]}
-
-            self._update_seqs(target.value.id, change, env, union=False)
-
-    def _mutate(self, node: ast.Call, env: _Env, *, union: bool = False) -> None:
-        """``cmd.append(x)`` / ``extend`` / ``insert`` / ``pop`` / ``remove`` / ``clear`` / ``reverse``."""
-        name = self._mutated_name(node)
-        if name is None or not isinstance(node.func, ast.Attribute):
-            return
-        attr, args = node.func.attr, node.args
-        if any(isinstance(a, ast.Starred) for a in args) or node.keywords:
-            return
-
-        def item(arg: ast.expr) -> set[Optional[str]]:
-            return set(self.statics(arg, env)) or {None}
-
-        def change(seq: _Seq) -> set[_Seq]:
-            if attr == "append" and len(args) == 1:
-                return {seq + (v,) for v in item(args[0])}
-            if attr == "extend" and len(args) == 1:
-                return {seq + s for s in self.seqs(args[0], env)} or {seq + (None,)}
-            if attr == "insert" and len(args) == 2:
-                index = self._const_index(args[0])
-                if index is None:
-                    spots = {0, len(seq)}  # an unknown index may put the item first or last
-                else:
-                    spots = {max(0, min(len(seq), index + len(seq) if index < 0 else index))}
-                return {seq[:p] + (v,) + seq[p:] for p in spots for v in item(args[1])}
-            if attr == "pop" and len(args) <= 1 and seq:
-                index = self._const_index(args[0]) if args else -1
-                spots = {0, len(seq) - 1} if index is None else (
-                    {index % len(seq)} if -len(seq) <= index < len(seq) else set())
-                return {seq[:p] + seq[p + 1:] for p in spots} or {seq}
-            if attr == "remove" and len(args) == 1:
-                out = set()
-                for v in self.statics(args[0], env):
-                    if v in seq:
-                        p = seq.index(v)
-                        out.add(seq[:p] + seq[p + 1:])
-                return out or {seq}
-            if attr == "clear" and not args:
-                return {()}
-            if attr == "reverse" and not args:
-                return {seq[::-1]}
-            return {seq}
-
-        self._update_seqs(name, change, env, union=union)
-
-    # --- execution-order walk ----------------------------------------------------------------
-
-    def ops(self, tree: ast.AST) -> dict[str, list[Any]]:
-        if isinstance(tree, ast.Module):
-            self._block(tree.body, {})
-        else:
-            self._expr(tree, {})
-        return self.out
-
-    def _block(self, stmts: list[ast.stmt], env: _Env) -> _Env:
-        for st in stmts:
-            env = self._stmt(st, env)
-            self._note_raising(env)
-        return env
-
-    def _note_raising(self, env: _Env) -> None:
-        """Record ``env`` as a state an exception may leave from, for every enclosing ``try``."""
-        for sink in reversed(self._raise_sinks):
-            if sink is None:
-                break  # a function / class body: its locals never reach the caller's handlers
-            sink[0] = _merge_envs(sink[0], env)
-
-    def _collect_raising(self, run: Callable[[], _Env], start: _Env) -> tuple[_Env, _Env]:
-        """Run ``run()`` and return ``(end state, every state an exception may leave from)``."""
-        sink = [_copy_env(start)]
-        self._raise_sinks.append(sink)
-        try:
-            end = run()
-        finally:
-            self._raise_sinks.pop()
-        return end, _merge_envs(sink[0], end)
-
-    def _targets(self, target: ast.expr, env: _Env) -> None:
-        """Scan the evaluated parts of an assignment target (``obj.attr`` / ``obj[key]``)."""
-        if isinstance(target, ast.Attribute):
-            self._expr(target.value, env)
-        elif isinstance(target, ast.Subscript):
-            self._expr(target.value, env)
-            self._expr(target.slice, env)
-        elif isinstance(target, ast.Starred):
-            self._targets(target.value, env)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                self._targets(elt, env)
-
-    def _stmt(self, st: ast.stmt, env: _Env) -> _Env:
-        if isinstance(st, ast.Assign):
-            self._expr(st.value, env)
-            for target in st.targets:
-                self._targets(target, env)
-            for target in st.targets:
-                self._assign(target, st.value, env)
-            return env
-        if isinstance(st, ast.AnnAssign):
-            self._expr(st.value, env)
-            self._targets(st.target, env)
-            if st.value is not None:
-                self._assign(st.target, st.value, env)
-            return env
-        if isinstance(st, ast.AugAssign):
-            self._expr(st.value, env)
-            self._targets(st.target, env)
-            if isinstance(st.target, ast.Name):
-                self._bind(st.target, self._aug_values(st, env), env)
-            return env
-        if isinstance(st, ast.If):
-            self._expr(st.test, env)
-            return _merge_envs(self._block(st.body, _copy_env(env)), self._block(st.orelse, _copy_env(env)))
-        if isinstance(st, (ast.For, ast.AsyncFor)):
-            self._expr(st.iter, env)
-            return self._loop(st, env, lambda e: self._assign_iter(st.target, st.iter, e))
-        if isinstance(st, ast.While):
-            return self._loop(st, env, lambda e: self._expr(st.test, e), test=st.test)
-        if isinstance(st, (ast.With, ast.AsyncWith)):
-            for item in st.items:
-                self._expr(item.context_expr, env)
-                if item.optional_vars is not None:
-                    self._targets(item.optional_vars, env)
-                    self._bind(item.optional_vars, set(), env)
-            return self._block(st.body, env)
-        if isinstance(st, (ast.Try, getattr(ast, "TryStar", ast.Try))):
-            # Handlers start from the try-entry state merged with the state after every body
-            # statement (at any nesting depth): a raise or a raising call may leave at any of them.
-            body, raised = self._collect_raising(lambda: self._try_body(st.body, _copy_env(env)), env)
-
-            def rest() -> _Env:
-                outs = []
-                for handler in st.handlers:
-                    h_env = _copy_env(raised)
-                    self._expr(handler.type, h_env)
-                    if handler.name:
-                        h_env.pop(handler.name, None)
-                    outs.append(self._block(handler.body, h_env))
-                return _merge_envs(self._block(st.orelse, body), *outs)
-
-            # ``finally`` also runs when a handler or ``else`` block itself raises part-way.
-            done, leaving = self._collect_raising(rest, raised)
-            return self._block(st.finalbody, _merge_envs(raised, done, leaving))
-        if isinstance(st, ast.Match):
-            self._expr(st.subject, env)
-            outs = [_copy_env(env)]
-            for case in st.cases:
-                c_env = _copy_env(env)
-                for pat in ast.walk(case.pattern):
-                    for attr in ("name", "rest"):
-                        if isinstance(getattr(pat, attr, None), str):
-                            c_env.pop(getattr(pat, attr), None)
-                self._expr(case.guard, c_env)
-                outs.append(self._block(case.body, c_env))
-            return _merge_envs(*outs)
-        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for expr in (*st.decorator_list, *st.args.defaults, *st.args.kw_defaults):
-                self._expr(expr, env)
-            self._function(st.args, st.body, env)
-            env.pop(st.name, None)
-            return env
-        if isinstance(st, ast.ClassDef):
-            for expr in (*st.decorator_list, *st.bases, *(k.value for k in st.keywords)):
-                self._expr(expr, env)
-            self._raise_sinks.append(None)
-            try:
-                self._block(st.body, _copy_env(env))
-            finally:
-                self._raise_sinks.pop()
-            env.pop(st.name, None)
-            return env
-        if isinstance(st, (ast.Import, ast.ImportFrom)):
-            for al in st.names:
-                env.pop(al.asname or al.name.split(".")[0], None)
-            return env
-        if isinstance(st, ast.Delete):
-            for target in st.targets:
-                self._targets(target, env)
-                self._del_item(target, env)
-                self._bind(target, set(), env)
-            return env
-        # Any other statement: scan its expressions in order and run nested bodies as branches.
-        branches: list[_Env] = []
-        for _field, value in ast.iter_fields(st):
-            for child in value if isinstance(value, list) else [value]:
-                if isinstance(child, ast.expr):
-                    self._expr(child, env)
-            if isinstance(value, list) and value and all(isinstance(c, ast.stmt) for c in value):
-                branches.append(self._block(value, _copy_env(env)))
-        return _merge_envs(env, *branches) if branches else env
-
-    def _try_body(self, stmts: list[ast.stmt], env: _Env) -> _Env:
-        """Walk a ``try`` body in order, stopping after a statement that always leaves it."""
-        for st in stmts:
-            env = self._stmt(st, env)
-            self._note_raising(env)
-            if isinstance(st, (ast.Raise, ast.Return, ast.Break, ast.Continue)):
-                break
-        return env
-
-    def _loop(self, st: Any, env: _Env, enter: Callable[[_Env], None], test: Optional[ast.expr] = None) -> _Env:
-        # Iterate to a fixpoint so values assigned late in the body reach earlier calls via the
-        # back edge; the loop may also run zero times.
-        state = _copy_env(env)
-        for _ in range(_MAX_LOOP_PASSES):
-            body_env = _copy_env(state)
-            enter(body_env)
-            merged = _merge_envs(state, self._block(st.body, body_env))
-            if merged == state:
-                break
-            state = merged
-        if test is not None:
-            self._expr(test, state)
-        return self._block(st.orelse, _merge_envs(env, state))
-
-    def _function(self, args: ast.arguments, body: Any, env: _Env) -> None:
-        local = _local_names(args, body if isinstance(body, list) else [])
-        f_env = {k: set(v) for k, v in env.items() if k not in local}
-        for k, v in self.may.items():
-            if k not in local:
-                f_env[k] = _bounded(f_env.get(k, set()) | v)
-        self._raise_sinks.append(None)
-        try:
-            if isinstance(body, list):
-                self._block(body, f_env)
-            else:
-                self._expr(body, f_env)
-        finally:
-            self._raise_sinks.pop()
-
-    def _expr(self, node: Optional[ast.AST], env: _Env) -> None:
-        if node is None:
-            return
-        if isinstance(node, _COMPREHENSIONS):
-            local = _copy_env(env)
-            for gen in node.generators:
-                self._expr(gen.iter, local)
-                self._assign_iter(gen.target, gen.iter, local)
-                for cond in gen.ifs:
-                    self._expr(cond, local)
-            for part in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
-                self._expr(part, local)
-            return
-        if isinstance(node, ast.Lambda):
-            for expr in (*node.args.defaults, *node.args.kw_defaults):
-                self._expr(expr, env)
-            self._function(node.args, node.body, env)
-            return
-        if isinstance(node, ast.NamedExpr):
-            self._expr(node.value, env)
-            self._assign(node.target, node.value, env)
-            return
-        for child in ast.iter_child_nodes(node):
-            if not isinstance(child, ast.stmt):
-                self._expr(child, env)
-        if isinstance(node, ast.Call):
-            self._call(node, env)
-
-    def _emit(self, kind: str, node: ast.AST, item: Any) -> None:
-        # A call revisited on another loop pass reports each distinct value once.
-        key = (id(node), kind, repr(item))
-        if key not in self._seen:
-            self._seen.add(key)
-            self.out[kind].append(item)
-
-    def _write_only(self, mode: Optional[ast.expr], env: _Env) -> bool:
-        """True only when ``mode`` is given and every value it may hold writes without reading.
-
-        An omitted mode defaults to ``"r"``; an unresolvable mode or any ``r`` / ``+`` mode
-        (``"r+"``, ``"w+"``, ``"a+"``) can read the file and fails closed.
-        """
-        modes = self.statics(mode, env) if mode is not None else set()
-        return bool(modes) and all(
-            m and set(m) <= set("waxbt") and any(c in m for c in "wax") for m in modes
-        )
-
-    @staticmethod
-    def _path_from_unpack(node: ast.Call) -> bool:
-        """The path argument can only come from a ``**mapping`` (no explicit path argument)."""
-        if node.args or any(kw.arg in _PATH_ARG_NAMES for kw in node.keywords):
-            return False
-        return any(kw.arg is None for kw in node.keywords)
-
-    def _call(self, node: ast.Call, env: _Env) -> None:
-        name = self.callee(node.func) or ""
-        if name in _PY_COMMAND_CALLS:
-            how, at = _PY_ARGV_AT.get(name, ("arg", 0))
-            if how == "var":
-                cmds = self.commands(ast.List(elts=list(node.args[at:]), ctx=ast.Load()), env)
-            else:
-                cmds = self.commands(self.arg(node, at, "command", "cmd", "args", "argv", env=env), env)
-            for cmd in sorted(cmds):
-                if cmd:
-                    self._emit("commands", node, cmd)
-        elif name in _PY_EVAL_CALLS:
-            for src in sorted(self.statics(self.arg(node, 0, "source", env=env), env)):
-                if src:
-                    self._emit("codes", node, src)
-        elif name in _PY_READ_CALLS:
-            kind = "reads"
-            if name in _PY_MODE_OPENS and self._write_only(
-                    self.arg(node, _PY_MODE_OPENS[name], "mode", env=env, default="r"), env):
-                kind = "writes"
-            paths = self.statics(self.arg(node, 0, *_PATH_ARG_NAMES, env=env), env)
-            for path in sorted(paths):
-                self._emit(kind, node, (path, False))
-            if not paths and kind == "reads" and self._path_from_unpack(node):
-                # ``read_file(**opts)`` whose mapping is unknown, mutated or holds an unknown path:
-                # the target is opaque, so the read fails closed in every barrier phase.
-                self._emit("opaque_reads", node, f"{name}(**kwargs)")
-        elif name in _PY_CONTENT_SEARCH_CALLS:
-            sf = name == "search_files"
-            target_node = self.arg(node, 1 if sf else None, "target", env=env, default="content")
-            targets = self.statics(target_node, env) or {"content"}
-            if any(t.strip().lower() != "files" for t in targets):
-                root_node = self.arg(node, 2 if sf else None, "path", "paths", "dir", "directory", env=env, default=".")
-                roots = self.statics(root_node, env)
-                globs = sorted(self.statics(self.arg(node, 3 if sf else None, "file_glob", "glob", "include", env=env),
-                                            env) - {""})
-                if root_node is None:
-                    self._emit("searches", node, ([], globs))
-                for root in sorted(roots):
-                    self._emit("searches", node, ([root], globs))
-        elif name in _PY_LISTING_TOOLS:
-            for path in sorted(self.statics(self.arg(node, None, "path", "paths", "dir", "directory", env=env), env)):
-                self._emit("reads", node, (path, True))
-        if name in _PY_FS_CALLS or name.startswith("shutil."):
-            for a in [*node.args, *(k.value for k in node.keywords)]:
-                for lit in sorted(self.statics(a, env)):
-                    self._emit("fs", node, lit)
-        func = node.func
-        if isinstance(func, ast.Attribute) and func.attr in ("open", *_PY_PATH_READ_METHODS) and self.pathish(func.value):
-            kind = "writes" if func.attr == "open" and self._write_only(self.arg(node, 0, "mode", env=env, default="r"), env) else "reads"
-            for path in sorted(self.statics(func.value, env)):
-                self._emit(kind, node, (path, False))
-        self._mutate(node, env)
-
-
-def _code_ops(code: str, lang: str = "python") -> dict[str, list[Any]]:
-    """Executed operations in program text: AST for Python, comment/print-stripped regex otherwise."""
-    if lang == "python":
-        try:
-            tree = ast.parse(code)
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
-            tree = None
-        if tree is not None:
-            try:
-                return _PyCodeScan(tree).ops(tree)
-            except RecursionError:
-                pass  # pathologically deep nesting: fall back to the literal regex scan below
-    text = _strip_code_noise(code, lang)
-    return {"reads": _code_read_targets(text), "writes": [], "searches": _code_searches(text),
-            "commands": _code_commands(text), "codes": [], "fs": _code_fs_targets(text)}
-
-
-def _code_findings(code: str, canon: str, depth: int = 0, lang: str = "python") -> list[tuple[str, str]]:
-    """Barrier findings for program text (`execute_code`, `python3 -c`, `node -e`, ...)."""
-    found: list[tuple[str, str]] = []
-    if depth > 3:
-        return found
-    holdout = canon in _HOLDOUT_PHASES
-    if lang == "shell":
-        if holdout:
-            hit = _holdout_in_command(code, depth + 1)
-            return [("holdout_access", hit)] if hit else []
-        return _blackbox_command_findings(code, depth + 1) if canon == "verify-blackbox" else []
-    ops = _code_ops(code, lang)
-    if canon in _HOLDOUT_PHASES or canon == "verify-blackbox":
-        rule = "holdout_access" if holdout else "source_read"
-        found.extend((rule, f"<unresolved path: {call}>") for call in ops.get("opaque_reads", ()))
-    for path, search in ops["reads"]:
-        if holdout and _HOLDOUT_TOKEN_RE.search(_norm_path(path)):
-            found.append(("holdout_access", path))
-        elif canon == "verify-blackbox" and _is_source_target(path, search=search):
-            found.append(("source_read", path))
-    # A write-only open never reads source, but creating files under holdout/ still touches it.
-    if holdout:
-        found.extend(("holdout_access", path) for path, _ in ops["writes"] if _HOLDOUT_TOKEN_RE.search(_norm_path(path)))
-    for roots, globs in ops["searches"]:
-        if holdout:
-            found.extend(("holdout_access", v) for v in (*roots, *globs)
-                         if _HOLDOUT_TOKEN_RE.search(_norm_path(v)) and not v.strip().startswith("!"))
-        elif canon == "verify-blackbox":
-            found.extend(("source_read", v) for v in _content_search_hits(roots, globs))
-    for cmd in ops["commands"]:
-        if holdout:
-            hit = _holdout_in_command(cmd, depth + 1)
-            if hit:
-                found.append(("holdout_access", hit))
-        elif canon == "verify-blackbox":
-            found.extend(_blackbox_command_findings(cmd, depth + 1))
-    for sub in ops["codes"]:
-        found.extend(_code_findings(sub, canon, depth + 1, "python"))
-    if holdout:
-        hits = [_norm_path(p) for _, p in found]
-        for path in ops["fs"]:
-            norm = _norm_path(path)
-            if _HOLDOUT_TOKEN_RE.search(norm) and not any(h == norm or h.startswith(norm + "/") for h in hits):
-                found.append(("holdout_access", path))
-                hits.append(norm)
+_JS_EXEC_RE = re.compile(r"(?<![\w$])(?:execSync|execFileSync|execFile|spawnSync|spawn|Deno\.Command)\s*\(\s*")
+_JS_EVAL_RE = re.compile(r"(?<![\w$.])(?:eval|Function)\s*\(")
+_JS_STR_RE = re.compile(r"(['\"`])((?:\\.|(?!\1)[^\\\n])*)\1")
+
+
+def _js_literal(code: str, pos: int) -> Optional[str]:
+    m = _JS_STR_RE.match(code, pos)
+    return m.group(2) if m and "${" not in m.group(2) else None
+
+
+def _js_findings(code: str, canon: str, depth: int) -> list[tuple[str, str]]:
+    """JS/TS reads, spawned commands and `eval` found by regex after stripping comments and prose."""
+    code = _strip_code_noise(code, "js")
+    found = [_fail(canon)] if _JS_EVAL_RE.search(code) else []
+    for m in _JS_READ_RE.finditer(code):
+        path = _js_literal(code, m.end())
+        found.extend(_access_findings(path, reads=True, dynamic=path is None, canon=canon))
+    for m in _JS_EXEC_RE.finditer(code):
+        first = _js_literal(code, m.end())
+        strs = [s for _, s in _JS_STR_RE.findall(re.match(r"[^)]*", code[m.end():]).group(0))]
+        cmd = None if first is None else strs[0] if len(strs) == 1 else shlex.join(strs)
+        found.extend(_command_findings(cmd, canon, depth + 1) if cmd else [_fail(canon)])
     return found
 
 
-def _holdout_in_command(command: str, depth: int = 0) -> Optional[str]:
-    # Substitutions run before the command that receives their output (even ``echo``).
-    for sub in _command_substitutions(command) if depth < 3 else ():
-        hit = _holdout_in_command(sub, depth + 1)
-        if hit:
-            return hit
-    plist = _parse_command(command)
-    for idx, parsed in enumerate(plist):
-        for target in (*parsed["inputs"], *parsed["outputs"]):
-            if _HOLDOUT_TOKEN_RE.search(_norm_path(target)):
-                return target
-        prog = _stdin_program(plist, idx) if depth < 3 else None
-        if prog is not None:
-            lang, body = prog
-            if lang == "shell":
-                hit = _holdout_in_command(body, depth + 1)
-            else:
-                hits = _code_findings(body, "implement", depth + 1, lang)
-                hit = hits[0][1] if hits else None
-            if hit:
-                return hit
-        seg = _strip_prefix(parsed["argv"])
-        if not seg:
-            continue
-        verb = PurePosixPath(seg[0]).name
-        if verb in ("echo", "printf", "true", ":"):
-            continue
-        shell = _shell_command_string_at(seg)
-        if shell is not None and depth < 3:
-            hit = _holdout_in_command(shell[1], depth + 1)
-            if hit:
-                return hit
-        inline = shell or _interpreter_code_at(seg)
-        code_idx = inline[0] if inline else None
-        if inline is not None and shell is None and depth < 3:
-            hits = _code_findings(inline[1], "implement", depth + 1, _interp_lang(verb) or "other")
-            if hits:
-                return hits[0][1]
-        for path in _git_object_paths(seg):
-            if _HOLDOUT_TOKEN_RE.search(_norm_path(path)):
-                return path
-        grep = _grep_parse(seg)
-        skip = grep["skip"] if grep else set()
-        for i, tok in enumerate(seg):
-            if i in skip or i == code_idx:
-                continue
-            if _HOLDOUT_TOKEN_RE.search(tok) and not _is_excluded(seg, i):
-                return tok
-            # ``git show $(git rev-parse HEAD):holdout/x`` splits into a ``:holdout/x`` word.
-            if tok.startswith(":") and any(_HOLDOUT_TOKEN_RE.search(_norm_path(p)) for p in _rev_path_suffixes(tok)):
-                return tok
-    return None
+_PY_OPEN_CALLS = frozenset({"open", "io.open", "codecs.open", "os.open", "gzip.open", "bz2.open", "lzma.open",
+                            "tarfile.open", "tokenize.open"})
+_PY_READ_CALLS = frozenset({"read_file", "view_file", "linecache.getline", "linecache.getlines", "runpy.run_path"})
+_PY_SEARCH_CALLS = frozenset({"search_files", "grep"})
+_PY_PATH_METHODS = frozenset({"read_text", "read_bytes", "open", "write_text", "write_bytes"})
+_PY_TOUCH_CALLS = frozenset({"glob", "list_files", "os.listdir", "os.scandir", "os.walk", "os.stat", "os.lstat",
+                             "glob.glob", "glob.iglob"})
+_PY_COMMAND_CALLS = frozenset(
+    {"terminal", "os.system", "os.popen", "subprocess.run", "subprocess.call", "subprocess.check_call",
+     "subprocess.check_output", "subprocess.Popen", "subprocess.getoutput", "subprocess.getstatusoutput",
+     "asyncio.create_subprocess_shell", "pty.spawn"}
+)
+_PY_ARGV_PREFIXES = ("os.exec", "os.spawn", "os.posix_spawn", "asyncio.create_subprocess_exec")
+_PY_EVAL_CALLS = frozenset({"eval", "exec", "compile"})
+_PY_DYNAMIC_LOOKUPS = frozenset({"getattr", "__import__", "importlib.import_module"})
+_PY_PATH_CTORS = frozenset({"Path", "PurePath", "PosixPath", "PurePosixPath", "WindowsPath", "PureWindowsPath",
+                            "os.path.join", "posixpath.join"})
 
 
-def _git_subcommand(seg: list[str]) -> tuple[Optional[str], list[str]]:
-    i = 1
-    while i < len(seg):
-        tok = seg[i]
-        if tok in _GIT_OPTS_WITH_VALUE:
-            i += 2
-        elif tok.startswith("-"):
-            i += 1
-        else:
-            return tok, seg[i + 1:]
-    return None, []
-
-
-# Subcommands whose ``a:b`` operands are refspecs/URLs, not ``<rev>:<path>`` object reads.
-_GIT_REFSPEC_SUBCOMMANDS = frozenset({"push", "fetch", "pull", "clone", "remote", "config", "submodule"})
-
-
-def _git_object_paths(seg: list[str]) -> list[str]:
-    """Path portions of Git ``<rev>:<path>`` operands (``HEAD:x``, ``:0:x``, ``:x``) in a git command.
-
-    ``git show HEAD:holdout/x`` / ``git cat-file -p HEAD:src/app.py`` read file contents from the
-    object database. Every suffix after a ``:`` is returned, so ``:0:x`` and revs that contain
-    ``:`` both yield the real path.
-    """
-    if not seg or PurePosixPath(seg[0]).name != "git":
-        return []
-    sub, rest = _git_subcommand(seg)
-    if sub is None or sub in _GIT_REFSPEC_SUBCOMMANDS:
-        return []
-    return [path for tok in rest if not tok.startswith("-") for path in _rev_path_suffixes(tok)]
-
-
-def _rev_path_suffixes(tok: str) -> list[str]:
-    if "://" in tok:
-        return []
-    return [tok[i + 1:] for i, ch in enumerate(tok) if ch == ":" and tok[i + 1:]]
-
-
-# ``gh`` global / inherited options that consume the next token (unless given as ``--opt=value``).
-_GH_OPTS_WITH_VALUE = frozenset({"-R", "--repo", "--hostname", "--color", "-q", "--jq", "-t", "--template"})
-
-
-def _gh_subcommands(seg: list[str]) -> list[str]:
-    """Positional ``gh`` tokens (``pr``, ``diff``, ...) with options and their values skipped."""
-    out: list[str] = []
-    i = 1
-    while i < len(seg):
-        tok = seg[i]
-        if tok == "--":
-            out.extend(seg[i + 1:])
-            break
-        if tok.startswith("-") and len(tok) > 1:
-            i += 2 if tok in _GH_OPTS_WITH_VALUE else 1
-            continue
-        out.append(tok)
-        i += 1
+def _py_aliases(tree: ast.AST) -> dict[str, str]:
+    """Import aliases (`import subprocess as sp`, `from hermes_tools import read_file`)."""
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                out[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for a in node.names:
+                out[a.asname or a.name] = f"{node.module}.{a.name}"
     return out
+
+
+def _py_str(node: Optional[ast.AST]) -> Optional[str]:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _py_qualname(node: ast.AST, aliases: Mapping[str, str]) -> Optional[str]:
+    """Dotted callee name with import aliases resolved, or ``None`` when it is not static."""
+    if isinstance(node, ast.Name):
+        name = aliases.get(node.id, node.id)
+    elif isinstance(node, ast.Attribute):
+        base = _py_qualname(node.value, aliases)
+        name = f"{base}.{node.attr}" if base else ""
+    elif isinstance(node, ast.Call) and node.args:
+        fn = _py_qualname(node.func, aliases)
+        if fn in ("__import__", "importlib.import_module"):
+            name = _py_str(node.args[0]) or ""
+        elif fn == "getattr" and len(node.args) >= 2 and _py_str(node.args[1]):
+            base = _py_qualname(node.args[0], aliases)
+            name = f"{base}.{_py_str(node.args[1])}" if base else ""
+        else:
+            name = ""
+    else:
+        name = ""
+    for prefix in ("hermes_tools.", "builtins.", "pathlib."):
+        name = name[len(prefix):] if name.startswith(prefix) else name
+    return name or None
+
+
+def _py_path(node: Optional[ast.AST], aliases: Mapping[str, str]) -> Optional[str]:
+    """Static path of a literal, `Path(lit, ...)`, `os.path.join(lit, ...)`, `p / lit` or `p.joinpath(lit)`."""
+    if node is None or _py_str(node) is not None:
+        return _py_str(node)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        parts = [node.left, node.right]
+    elif isinstance(node, ast.Call) and not node.keywords and _py_qualname(node.func, aliases) in _PY_PATH_CTORS:
+        parts = list(node.args)
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
+        parts = [node.func.value, *node.args]
+    else:
+        return None
+    values = [_py_path(p, aliases) for p in parts]
+    return posixpath.join(*values) if values and None not in values else None  # absolute parts reset
+
+
+def _py_args(call: ast.Call) -> tuple[list[ast.expr], dict[str, ast.expr], bool]:
+    """``(positional, keywords, dynamic)``; literal ``**{...}`` merges, `*x` / ``**x`` are dynamic."""
+    pos = [a for a in call.args if not isinstance(a, ast.Starred)]
+    dynamic = len(pos) != len(call.args)
+    kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+    for k in call.keywords:
+        if k.arg is not None:
+            continue
+        keys = k.value.keys if isinstance(k.value, ast.Dict) else [None]
+        if any(_py_str(key) is None for key in keys):
+            dynamic = True
+            continue
+        for key, value in zip(keys, k.value.values):
+            kw.setdefault(_py_str(key), value)
+    return pos, kw, dynamic
+
+
+def _py_arg(pos: list[ast.expr], kw: Mapping[str, ast.expr], index: int, *names: str) -> Optional[ast.expr]:
+    return next((kw[n] for n in names if n in kw), pos[index] if index < len(pos) else None)
+
+
+def _py_argv(nodes: list[ast.expr]) -> Optional[list[str]]:
+    """Flatten literal strings and literal string lists/tuples; ``None`` if anything is dynamic."""
+    out: list[str] = []
+    for node in nodes:
+        items = node.elts if isinstance(node, (ast.List, ast.Tuple)) else [node]
+        values = [_py_str(item) for item in items]
+        if None in values:
+            return None
+        out.extend(values)
+    return out
+
+
+def _py_reads_mode(node: Optional[ast.AST]) -> bool:
+    mode = _py_str(node) if node is not None else "r"
+    return mode is None or "r" in mode or "+" in mode
+
+
+def _py_dynamic_mode(node: Optional[ast.AST]) -> bool:
+    return node is not None and _py_str(node) is None
+
+
+def _py_command(name: str, pos: list[ast.expr], kw: Mapping[str, ast.expr]) -> Optional[str]:
+    """Shell command text launched by a command call, or ``None`` when it is not static."""
+    if name.startswith(_PY_ARGV_PREFIXES):
+        args = pos[1:] if name.startswith("os.spawn") else pos
+        if name.endswith("e") and not name.startswith("os.posix_spawn"):
+            args = args[:-1]
+        argv = _py_argv(args if "create_subprocess" in name else args[1:2] if "posix_spawn" in name else args[1:])
+        return shlex.join(argv) if argv else None
+    node = _py_arg(pos, kw, 0, "args", "command", "cmd")
+    if _py_str(node) is not None:
+        return _py_str(node)
+    argv = _py_argv([node]) if isinstance(node, (ast.List, ast.Tuple)) else None
+    return shlex.join(argv) if argv else None
+
+
+def _py_call_findings(call: ast.Call, aliases: Mapping[str, str], canon: str, depth: int) -> list[tuple[str, str]]:
+    func = call.func
+    name = _py_qualname(func, aliases) or ""
+    pos, kw, dynamic = _py_args(call)
+    if not name and _py_dynamic_callee(func, aliases):
+        return [_fail(canon)]  # `getattr(os, n)(...)`, `__import__(m).system(...)`, `fns[0](...)`
+    if name in _PY_EVAL_CALLS:
+        src = _py_str(pos[0]) if pos else None
+        return _py_findings(src, canon, depth + 1) if src is not None and not dynamic else [_fail(canon)]
+    if isinstance(func, ast.Attribute) and func.attr in _PY_PATH_METHODS and not _py_is_module(func.value, aliases):
+        path = _py_path(func.value, aliases)
+        mode = _py_arg(pos, kw, 0, "mode") if func.attr == "open" else None
+        reads = func.attr.startswith("read") or (func.attr == "open" and (dynamic or _py_reads_mode(mode)))
+        return _access_findings(path, reads=reads, dynamic=path is None or _py_dynamic_mode(mode), canon=canon)
+    if name in _PY_OPEN_CALLS or name in _PY_READ_CALLS:
+        path = _py_path(_py_arg(pos, kw, 0, "file", "path", "filename", "file_path"), aliases)
+        mode = _py_arg(pos, kw, 1, "mode") if name in _PY_OPEN_CALLS and name != "os.open" else None
+        reads = name not in _PY_OPEN_CALLS or name == "os.open" or dynamic or _py_reads_mode(mode)
+        return _access_findings(path, reads=reads, dynamic=dynamic or path is None or _py_dynamic_mode(mode),
+                                canon=canon)
+    if name in _PY_SEARCH_CALLS:
+        return _py_search_findings(pos, kw, dynamic, aliases, canon)
+    if name in _PY_TOUCH_CALLS or name.startswith(("os.path.", "shutil.")):
+        hits = [p for a in (*pos, *kw.values()) for p in [_py_path(a, aliases)] if p and _mentions_holdout(p)]
+        return [("holdout_access", hits[0])] if hits and canon in _HOLDOUT_PHASES else []
+    if name in _PY_COMMAND_CALLS or name.startswith(_PY_ARGV_PREFIXES):
+        cmd = None if dynamic else _py_command(name, pos, kw)
+        return _command_findings(cmd, canon, depth + 1) if cmd is not None else [_fail(canon)]
+    return []
+
+
+def _py_dynamic_callee(func: ast.AST, aliases: Mapping[str, str]) -> bool:
+    """A callee looked up at runtime: `fns[0]`, `make()()`, or an attribute of a dynamic import/getattr."""
+    if isinstance(func, (ast.Call, ast.Subscript)):
+        return True
+    while isinstance(func, ast.Attribute):
+        func = func.value
+    return isinstance(func, ast.Call) and _py_qualname(func.func, aliases) in _PY_DYNAMIC_LOOKUPS
+
+
+def _py_is_module(node: ast.AST, aliases: Mapping[str, str]) -> bool:
+    """True for `io` / `os.path` / `gzip`-style receivers rooted at an imported module name."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return isinstance(node, ast.Name) and node.id in aliases
+
+
+def _py_search_findings(pos: list[ast.expr], kw: Mapping[str, ast.expr], dynamic: bool,
+                        aliases: Mapping[str, str], canon: str) -> list[tuple[str, str]]:
+    """`search_files(pattern, target="content", path=".", file_glob=None)` with literal arguments only."""
+    nodes = [_py_arg(pos, kw, i, n) for i, n in enumerate(("pattern", "target", "path", "file_glob"))]
+    pattern, target, path, glob = (_py_path(n, aliases) if n is not None else None for n in nodes)
+    target = "content" if nodes[1] is None else target
+    if dynamic or target is None or any(n is not None and v is None for n, v in zip(nodes[2:], (path, glob))):
+        return [_fail(canon)]
+    if canon in _HOLDOUT_PHASES:
+        values = [path, glob] + ([pattern] if target == "files" else [])
+        hit = next((v for v in values if v and _mentions_holdout(v) and not v.startswith("!")), None)
+        return [("holdout_access", hit)] if hit else []
+    if target.strip().lower() == "files":
+        return []
+    return [("source_read", v) for v in _content_search_hits([path] if path else [], [glob] if glob else [])]
+
+
+def _py_findings(code: str, canon: str, depth: int = 0) -> list[tuple[str, str]]:
+    """Inspect each `ast.Call` on its own; unparseable code falls back to `_text_findings`."""
+    if depth > _MAX_DEPTH:
+        return [_fail(canon)]
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return _text_findings(code, canon)
+    aliases = _py_aliases(tree)
+    return [f for node in ast.walk(tree) if isinstance(node, ast.Call)
+            for f in _py_call_findings(node, aliases, canon, depth)]
 
 
 _SOURCE_DIRS = frozenset({"src", "lib", "app", "pkg", "internal", "cmd", "source", "sources"})
@@ -2237,10 +1320,6 @@ def _is_source_target(path: str, *, search: bool = False) -> bool:
         parts = PurePosixPath(norm).parts
         return bool(parts) and parts[0] in _SOURCE_DIRS
     return False
-
-
-def _is_source_path(path: str) -> bool:
-    return _is_source_target(path)
 
 
 _SEARCH_ALLOWED_ROOTS = frozenset({*_BLACKBOX_ALLOWED_DIRS, "docs", "doc"})
@@ -2313,70 +1392,6 @@ def _content_search_hits(roots: Any, globs: Any) -> list[str]:
     if exposing:
         hits.extend(source_globs)
     return hits
-
-
-def _blackbox_command_findings(command: str, depth: int = 0) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    # Substitutions run before the command that receives their output (even ``echo``).
-    for sub in _command_substitutions(command) if depth < 3 else ():
-        found.extend(_blackbox_command_findings(sub, depth + 1))
-    plist = _parse_command(command)
-    for idx, parsed in enumerate(plist):
-        for target in parsed["inputs"]:
-            if _is_source_target(target):
-                found.append(("source_read", target))
-        prog = _stdin_program(plist, idx) if depth < 3 else None
-        if prog is not None:
-            lang, body = prog
-            if lang == "shell":
-                found.extend(_blackbox_command_findings(body, depth + 1))
-            else:
-                found.extend(_code_findings(body, "verify-blackbox", depth + 1, lang))
-        seg = _strip_prefix(parsed["argv"])
-        if not seg:
-            continue
-        verb = PurePosixPath(seg[0]).name
-        shell = _shell_command_string_at(seg)
-        if shell is not None:
-            if depth < 3:
-                found.extend(_blackbox_command_findings(shell[1], depth + 1))
-            # Operands after the command string become "$0", "$1", ... of that program.
-            found.extend(("source_read", tok) for tok in seg[shell[0] + 1:] if _is_source_target(tok))
-            continue
-        code = _interpreter_code(seg)
-        if code is not None:
-            if depth < 3:
-                found.extend(_code_findings(code, "verify-blackbox", depth + 1, _interp_lang(verb) or "other"))
-            continue
-        if verb == "git":
-            sub, rest = _git_subcommand(seg)
-            diffy = sub in ("diff", "show", "difftool", "format-patch") or (
-                sub in ("log", "whatchanged") and any(t in ("-p", "--patch", "-u") for t in rest)
-            )
-            if diffy:
-                found.append(("diff_inspection", " ".join(seg)))
-                continue
-            found.extend(("source_read", p) for p in _git_object_paths(seg) if _is_source_target(p))
-        if verb == "gh" and _gh_subcommands(seg)[:2] == ["pr", "diff"]:
-            found.append(("diff_inspection", " ".join(seg)))
-            continue
-        grep = _grep_parse(seg)
-        if grep is not None:
-            if grep["recursive"]:
-                targets = set(grep["targets"])
-                found.extend(("source_read", v) for v in grep["files"]
-                             if v not in targets and _is_source_target(v, search=True))
-                found.extend(("source_read", v) for v in _content_search_hits(grep["targets"], grep["globs"]))
-                continue
-            found.extend(("source_read", v) for v in grep["files"] if _is_source_target(v, search=True))
-            if not any(_blackbox_allowed(f) for f in grep["files"]):
-                found.extend(("source_read", g) for g in grep["globs"] if _is_source_target(g))
-            continue
-        if verb in _READ_VERBS:
-            for tok in seg[1:]:
-                if _is_source_target(tok):
-                    found.append(("source_read", tok))
-    return found
 
 
 def _string_values(value: Any) -> list[str]:
@@ -2494,14 +1509,18 @@ def audit_barrier_leaks(transcript: Any, *, phase: str) -> dict[str, Any]:
             item["path"] = path
         findings.append(item)
 
-    def check_command(cmd: str, source: str, tool: Optional[str], index: int) -> None:
+    def report(hits: list[tuple[str, str]], source: str, tool: Optional[str], evidence: str, index: int) -> None:
         if canon in _HOLDOUT_PHASES:
-            hit = _holdout_in_command(cmd)
-            if hit:
-                add("holdout_access", source, tool, cmd, index, path=hit)
-        elif canon == "verify-blackbox":
-            for rule, detail in _blackbox_command_findings(cmd):
-                add(rule, source, tool, cmd, index, path=detail if rule == "source_read" else None)
+            hits = hits[:1]  # one finding per action: the first holdout operand
+        elif canon != "verify-blackbox":
+            return
+        for rule, detail in hits:
+            path = None if rule == "diff_inspection" else detail.replace(_DYN, _DYNAMIC)
+            add(rule, source, tool, evidence, index, path=path)
+
+    def check_command(cmd: str, source: str, tool: Optional[str], index: int) -> None:
+        if canon in _HOLDOUT_PHASES or canon == "verify-blackbox":
+            report(_command_findings(cmd, canon), source, tool, cmd, index)
 
     for event in (e for top in _iter_events(transcript) for e in _expand_wrappers(top)):
         kind = event["kind"]
@@ -2520,8 +1539,8 @@ def audit_barrier_leaks(transcript: Any, *, phase: str) -> dict[str, Any]:
         if tkind == "code":
             code = str(args.get("code") or "")
             lang = _CODE_LANGS.get(str(args.get("language") or args.get("lang") or "python").strip().lower(), "other")
-            for rule, detail in _code_findings(code, canon, 0, lang):
-                add(rule, "tool_call", name, code, event["index"], path=None if rule == "diff_inspection" else detail)
+            if canon in _HOLDOUT_PHASES or canon == "verify-blackbox":
+                report(_program_findings(lang, code, canon), "tool_call", name, code, event["index"])
             continue
         paths, globs = _tool_paths(args), _tool_globs(name, args)
         if canon in _HOLDOUT_PHASES:
