@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -22,11 +23,9 @@ import stat
 import subprocess
 import tempfile
 import time
-from collections import Counter
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple, Optional
+from typing import Any, Iterable, Optional
 
 try:
     import tomllib
@@ -601,7 +600,7 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 
 # Optional per-kind hook metadata: formal invariants (`covers` / `sync_commit`) and frozen visual baselines.
 INVARIANT_META_KEYS: tuple[str, ...] = ("covers", "sync_commit")
-VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline")
+VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
 HOOK_META_KEYS: tuple[str, ...] = (*INVARIANT_META_KEYS, *VISUAL_META_KEYS)
 
 
@@ -621,9 +620,15 @@ def _unnormalized_baseline_glob(glob: str) -> bool:
     return any(part in ("", ".", "..") for part in (pat[:-1] if pat.endswith("/") else pat).split("/"))
 
 
+def _valid_max_diff(value: Any) -> bool:
+    """Whether ``value`` is a real finite non-negative int/float (never a bool, string or None)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
 def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[str, Any]:
     """Normalize the optional kind-specific metadata of one hook; ``ValueError`` on misuse."""
-    present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None}
+    present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None or (k == "max_diff" and k in raw)}
     for key in present:
         owner = "invariant" if key in INVARIANT_META_KEYS else "visual_diff"
         if kind != owner:
@@ -658,6 +663,10 @@ def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[
         meta["frozen_baseline"] = present["frozen_baseline"]
     elif "baseline_paths" in meta:
         meta["frozen_baseline"] = True
+    if "max_diff" in present:
+        if not _valid_max_diff(present["max_diff"]):
+            raise ValueError(f"{label}.max_diff must be a finite non-negative number; got {present['max_diff']!r}")
+        meta["max_diff"] = present["max_diff"]
     return meta
 
 
@@ -675,7 +684,10 @@ def _hook_metadata_md(hook: dict[str, Any]) -> str:
     return f" [{'; '.join(parts)}]" if parts else ""
 
 
-_HOOK_META_RE = re.compile(r"\b(covers|sync_commit|baseline_paths|frozen_baseline):\s*((?:`[^`\n]*`\s*,?\s*)+)")
+_HOOK_META_RE = re.compile(
+    r"\b(covers|sync_commit|baseline_paths|frozen_baseline|max_diff):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+)
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
 
 def _parse_hook_metadata_md(rest: str) -> dict[str, Any]:
@@ -686,6 +698,9 @@ def _parse_hook_metadata_md(rest: str) -> dict[str, Any]:
             meta[key] = values
         elif key == "frozen_baseline":
             meta[key] = {"true": True, "false": False}.get(values[0].strip().lower(), values[0]) if values else None
+        elif key == "max_diff":  # a non-number stays a string so validation rejects it
+            meta[key] = json.loads(values[0]) if values and _JSON_NUMBER_RE.fullmatch(values[0]) else (
+                values[0] if values else None)
         elif values:
             meta[key] = values[0]
     return meta
@@ -1265,7 +1280,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         time.sleep(0.02)
 
 
-def _run_command(command: Any, cwd: Path, timeout: int) -> dict[str, Any]:
+def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, str]] = None) -> dict[str, Any]:
     started = time.monotonic()
     shell = isinstance(command, str)
     # A dedicated session/process group lets a timeout kill every descendant, not just `/bin/sh`.
@@ -1278,7 +1293,7 @@ def _run_command(command: Any, cwd: Path, timeout: int) -> dict[str, Any]:
     try:
         proc = subprocess.Popen(
             command, cwd=str(cwd), shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, errors="replace", **isolation,
+            stderr=subprocess.PIPE, text=True, errors="replace", env=env, **isolation,
         )
     except OSError as exc:
         code, err = 127, str(exc)
@@ -1333,7 +1348,9 @@ def run_harness_hooks(
     warnings: list[str] = []
     failed_required: list[str] = []
     for hook in hook_list:
-        res = _run_command(hook["command"], root, int(hook.get("timeout") or timeout))
+        # A declared `max_diff` reaches the hook as `FACTONIO_MAX_DIFF`, so the committed command can read it.
+        env = {**os.environ, "FACTONIO_MAX_DIFF": repr(hook["max_diff"])} if "max_diff" in hook else None
+        res = _run_command(hook["command"], root, int(hook.get("timeout") or timeout), env)
         entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res}
         results.append(entry)
         if not res["ok"]:
@@ -1910,626 +1927,33 @@ def _merge_baseline_changes(*groups: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# Fail-closed structural `visual_diff` command guard
+# Fail-closed `visual_diff` hook guard (decision d_708be9862999)
 # ---------------------------------------------------------------------------
-# Proving that an arbitrary rewritten shell script keeps a committed threshold is undecidable, so the guard does
-# not emulate the shell. A committed command left byte-identical is always clean. An edited one is clean only as
-# a pure in-place threshold tightening: the same tokens 1-to-1 with the same raw spelling (no insertions,
-# deletions, quote or operator edits, heredocs or line continuations), the same `--flag=val` / `--flag val`
-# syntax, and each changed committed threshold a max-difference one (`_MAX_DIFF_FLAGS`/`_MAX_DIFF_ENVS`) and a
-# plain fixed-point decimal no larger than before. On top of that,
-# every byte outside the tightened threshold value spans must match the committed command verbatim
-# (`_verbatim_tightening_ok`): whitespace, comments and quoting are never normalized. Edited commands allow this
-# only under a positive grammar (`_value_spans`): one simple command (optionally wrapped once in exactly
-# `sh -c SCRIPT` / `bash -c SCRIPT`), leading `NAME=val` assignments or a bare flagless `env`, a non-denied head,
-# then only threshold flags with plain numbers and plain positionals. Any other option word fails closed, as no
-# option denylist can know which flag turns the next word into code or a filter. Everything
-# else fails closed, and every validation regex anchors with `\A...\Z` + `fullmatch` (`$` also matches before a final LF).
-
-_THRESHOLD_KEY_RE = re.compile(
-    r"threshold|toleran|max[-_]?diff|fuzz|max[-_]?pixel|diff[-_]?ratio|mismatch", re.IGNORECASE
-)
-# Only these names provably mean "maximum allowed difference" (smaller = stricter). A bare `--threshold`,
-# `--tolerance` or `THRESHOLD` may be a minimum similarity (SSIM `0.99 -> 0.90` loosens it), so any edit to
-# such a value fails closed; it stays clean only while byte-identical.
-_MAX_DIFF_FLAGS = frozenset({"--max-diff-pixels", "--max-diff-pixel-ratio", "--max-diff", "--max-mismatch"})
-_MAX_DIFF_ENVS = frozenset({"MAX_DIFF_PIXELS", "MAX_DIFF_PIXEL_RATIO", "MAX_DIFF", "MAX_MISMATCH"})
-_REGEN_FLAG_RE = re.compile(r"\A--?(?:update|regen(?:erate)?|accept(?:-snapshots)?|snapshot[-_]?update|"
-                            r"(?:force[-_]?)?update[-_]?(?:snapshots?|baselines?|goldens?)|"
-                            r"overwrite[-_]?baselines?)\Z", re.IGNORECASE)
-_REGEN_ENV_RE = re.compile(r"(?:\A|_)(?:UPDATE_?SNAPSHOTS?|SNAPSHOTS?_?UPDATE|UPDATE_?BASELINES?|UPDATE_?GOLDENS?|"
-                           r"REGENERATE)(?:_|\Z)", re.IGNORECASE)
-_DISABLED = frozenset({"", "0", "false", "no", "off", "none"})
-_ASSIGN_RE = re.compile(r"\A([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z", re.DOTALL)
-_PYTHON_RE = re.compile(r"\A(?:python(?:\d+(?:\.\d+)*)?|pypy3?)\Z")
-_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "busybox"})
-# A shell word whose meaning is identical as an argv item and as unquoted shell text.
-_PLAIN_WORD_RE = re.compile(r"[A-Za-z0-9_./:=+%,@-]+", re.ASCII)
-# Plain fixed-point only: no exponent, no bare leading `.`. For two such spellings, a smaller exact value is never
-# larger under `parseInt`/integer-prefix, `parseFloat`/`Number` or `Decimal` (`parseInt("9e-2", 10)` is 9).
-_ASCII_THRESHOLD_RE = re.compile(r"\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z", re.ASCII)
-# A replaceable threshold value span: the same digits plus an optional `%`; no quote, escape or whitespace.
-_ASCII_VALUE_RE = re.compile(r"\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?%?\Z", re.ASCII)
-_MAX_SCRIPT_DEPTH = 4
-_OPERATORS = ("<<<", "&>>", "&&", "||", "|&", ";;", ">>", "<<", "<>", ">&", "<&", "&>", ">|",
-              "|", ";", "&", "(", ")", ">", "<")
-_UNVERIFIABLE = "mutates committed visual_diff command with an unverifiable shell/structural rewrite"
-
-
-class _UnsupportedEdit(ValueError):
-    """Syntax whose bytes the token comparison cannot preserve; allowed only in a byte-identical command."""
-
-
-class _Tok(NamedTuple):
-    text: str     # the word after quote removal, or the operator
-    raw: str      # the source slice
-    is_op: bool
-    quoted: bool
-    from_argv: bool = False  # an argv-list item: never seen by a shell
-    glued: bool = False      # a `(`/`)` with no whitespace before it: `((`/`$(` differ from `( (`/`$ (`
-    start: int = 0           # source offsets of ``raw`` in the command string (argv items: in the item)
-    end: int = 0
-
-    @property
-    def key(self) -> tuple[str, bool, bool, bool]:
-        """Comparison identity: the exact source spelling. No quoting is harmless in general (`'T=1'` is a
-        command, `"^FAIL"` a literal `=~` pattern, `\\!=` invalid arithmetic), so none is normalized away."""
-        return self.raw, self.is_op, self.from_argv, self.glued
-
-
-class _Slot(NamedTuple):
-    """A threshold: `--flag val` / `--flag=val` (kind `flag`, ``eq`` tells which) or `VAR=val` (kind `env`),
-    keyed by the exact unquoted spelling (dashes, case, `-` vs `_`: `--THRESHOLD` is another, unknown, flag).
-    ``raw`` is the source spelling of the value and ``text`` the word the program receives; ``value`` is its
-    exact number (`1%` -> 1 with ``percent``) or None when not strict ASCII decimal syntax."""
-    kind: str
-    key: str
-    eq: bool
-    raw: str
-    text: str
-    value: Optional[Decimal]
-    percent: bool
-
-
-def _tokenize_visual_cmd(command: Any) -> list[_Tok]:
-    """Shell words and operators of ``command`` (argv lists are literal words). An unquoted newline is a
-    separator (raw `\\n`, never equal to `;`; blank lines collapse and edge newlines are dropped), `#` at a word
-    start comments to the end of the line, and a redirection keeps its fd (`2>`). Raises ValueError on an
-    unclosed quote or a trailing lone backslash, and `_UnsupportedEdit` on a heredoc/herestring or a line
-    continuation, whose meaning depends on bytes (delimiter lines, joined words) the tokens do not keep."""
-    if isinstance(command, list):
-        return [_Tok(str(c), str(c), False, True, True, start=0, end=len(str(c))) for c in command]
-    text = str(command or "")
-    toks: list[_Tok] = []
-    word: Optional[list[str]] = None
-    i, n, start, quoted = 0, len(text), 0, False
-
-    def flush(end: int) -> None:
-        nonlocal word, quoted
-        if word is not None:
-            toks.append(_Tok("".join(word), text[start:end], False, quoted, start=start, end=end))
-        word, quoted = None, False
-
-    while i < n:
-        ch = text[i]
-        if ch in " \t\n":  # not `\r`: sh/bash keep it inside the word
-            flush(i)
-            if ch == "\n":
-                toks.append(_Tok(";", "\n", True, False, start=i, end=i + 1))
-            i += 1
-        elif word is None and ch == "#":
-            end = text.find("\n", i)
-            i = n if end < 0 else end
-        elif word is None and ch in "{}" and (i + 1 == n or text[i + 1] in " \t\n;&|()"):
-            toks.append(_Tok(ch, ch, True, False, start=i, end=i + 1))
-            i += 1
-        elif ch == "\\" and text.startswith("\n", i + 1):
-            raise _UnsupportedEdit("line continuation")
-        elif op := next((o for o in _OPERATORS if text.startswith(o, i)), None):
-            if op.startswith("<<"):
-                raise _UnsupportedEdit("heredoc/herestring")
-            op_start, i = i, i + len(op)
-            fd = "".join(word) if word is not None and not quoted else ""
-            if re.fullmatch(r"\d+|\{[A-Za-z_]\w*\}", fd) and ("<" in op or ">" in op):
-                word, op = None, fd + op  # `2>`: the fd belongs to the redirection
-            flush(op_start)
-            glued = op in "()" and op_start > 0 and text[op_start - 1] not in " \t\n"
-            toks.append(_Tok(op, op, True, False, False, glued, start=i - len(op), end=i))
-        else:
-            if word is None:
-                word, start = [], i
-            if ch == "\\":
-                if i + 1 >= n:
-                    raise ValueError("trailing backslash")
-                word.append(text[i + 1])
-                quoted, i = True, i + 2
-            elif ch == "'":
-                end = text.find("'", i + 1)
-                if end < 0:
-                    raise ValueError("unclosed single quote")
-                word.append(text[i + 1:end])
-                quoted, i = True, end + 1
-            elif ch == '"':
-                i += 1
-                while i < n and text[i] != '"':
-                    if text.startswith("\\\n", i):
-                        raise _UnsupportedEdit("line continuation")
-                    esc = text[i] == "\\" and i + 1 < n and text[i + 1] in '$`"\\'
-                    word.append(text[i + 1] if esc else text[i])
-                    i += 2 if esc else 1
-                if i >= n:
-                    raise ValueError("unclosed double quote")
-                quoted, i = True, i + 1
-            else:
-                word.append(ch)
-                i += 1
-    flush(n)
-    out: list[_Tok] = []
-    for tok in toks:
-        if not (tok.raw == "\n" and (not out or out[-1].raw == "\n")):
-            out.append(tok)
-    while out and out[-1].raw == "\n":
-        out.pop()
-    return out
-
-
-def _segments(toks: list[_Tok]) -> tuple[list[_Tok], list[list[_Tok]]]:
-    """Operator tokens and the word segments around them (always ``len(ops) + 1`` segments)."""
-    ops: list[_Tok] = []
-    segs: list[list[_Tok]] = [[]]
-    for tok in toks:
-        if tok.is_op:
-            ops.append(tok)
-            segs.append([])
-        else:
-            segs[-1].append(tok)
-    return ops, segs
-
-
-def _parse_value(raw: str) -> tuple[Optional[Decimal], bool]:
-    """Strict ASCII fixed-point decimal syntax only (Python also takes `0.0_1`, `1e-2`, `inf` and non-ASCII
-    digits, which integer-prefix, JS, Go or Rust checkers read differently, as NaN or an error), as an exact
-    `Decimal`: binary64 `float` equates adjacent integers past 2**53, and `Decimal` construction and ordering
-    never round to the context precision."""
-    pct = raw.endswith("%")
-    number = raw[:-1] if pct else raw
-    if not _ASCII_THRESHOLD_RE.fullmatch(number):
-        return None, pct
-    try:
-        value = Decimal(number)
-    except InvalidOperation:  # an exponent beyond the context's Emax/Emin
-        return None, pct
-    if not value.is_finite() or value < 0:
-        return None, pct
-    return value, pct
-
-
-def _slot_items(words: list[str], texts: Optional[list[str]] = None) -> list[Any]:
-    """``words`` (source spellings) with each threshold (`--flag val`, `--flag=val`, `VAR=val`) collapsed into one
-    `_Slot`; ``texts`` are the same words after quote removal (default: ``words``). Names are matched on the
-    source spelling, so only an unquoted `NAME=` is an assignment (`'T=0.01'`, `"T"=0.01` and `T\\=0.01` are
-    command words the shell cannot find) and only an unquoted `--flag` / `--flag=` is a threshold flag."""
-    texts = words if texts is None else texts
-
-    def value_text(k: int, prefix: str) -> str:
-        return texts[k][len(prefix):] if texts[k].startswith(prefix) else words[k][len(prefix):]
-
-    items: list[Any] = []
-    i = 0
-    while i < len(words):
-        tok = words[i]
-        m = _ASSIGN_RE.fullmatch(tok)
-        if m and _THRESHOLD_KEY_RE.search(m.group(1)):
-            text = value_text(i, m.group(1) + "=")
-            items.append(_Slot("env", m.group(1), True, m.group(2), text, *_parse_value(text)))
-        elif tok.startswith("-") and tok not in ("-", "--") and _THRESHOLD_KEY_RE.search(tok.partition("=")[0]):
-            name, eq, raw = tok.partition("=")
-            text = value_text(i, name + "=") if eq else raw
-            if not eq and i + 1 < len(words) and not words[i + 1].startswith("--"):
-                i, raw, text = i + 1, words[i + 1], texts[i + 1]
-            items.append(_Slot("flag", name, bool(eq), raw, text, *_parse_value(text)))
-        else:
-            items.append(tok)
-        i += 1
-    return items
-
-
-def _slot_ok(base: _Slot, live: _Slot) -> bool:
-    """``live`` keeps ``base``'s bar: same slot and syntax, and the same text or a comparable, no looser value."""
-    if (base.kind, base.key, base.eq) != (live.kind, live.key, live.eq):
-        return False  # `--t=v` <-> `--t v` drops the threshold for parsers that read only one form
-    if live.raw == base.raw:
-        return True
-    if base.value is None or live.value is None or not _max_diff_slot(base):
-        return False
-    if base.percent != live.percent:
-        return False  # checkers read `1%` and `0.01` differently (`Number("1%")` is NaN): keep the committed unit
-    if _integer_syntax_lost(base, live):
-        return False
-    return live.value <= base.value
-
-
-def _max_diff_slot(slot: _Slot) -> bool:
-    return slot.key in (_MAX_DIFF_FLAGS if slot.kind == "flag" else _MAX_DIFF_ENVS)
-
-
-def _integer_syntax_lost(base: _Slot, live: _Slot) -> bool:
-    """A committed integer threshold rewritten as a decimal (`5` -> `0.5`): Go/Rust/Python `int()` parsing
-    errors out, and a crashing checker is not a tightened one."""
-    def number(slot: _Slot) -> str:
-        return slot.text[:-1] if slot.percent else slot.text
-
-    return number(base).isascii() and number(base).isdigit() and not (
-        number(live).isascii() and number(live).isdigit())
-
-
-def _item_ok(base: Any, live: Any) -> bool:
-    if isinstance(base, _Slot) and isinstance(live, _Slot):
-        return _slot_ok(base, live)
-    return not isinstance(base, _Slot) and not isinstance(live, _Slot) and base == live
-
-
-def _is_regen(tok: str, prev: Optional[str]) -> bool:
-    """An active snapshot-regeneration option or environment assignment (`=false`/`=0`/... disable it)."""
-    m = _ASSIGN_RE.fullmatch(tok)
-    if m:
-        return bool(_REGEN_ENV_RE.search(m.group(1))) and m.group(2).strip().lower() not in _DISABLED
-    name, eq, value = tok.partition("=")
-    if _REGEN_FLAG_RE.fullmatch(name):
-        return not (eq and value.strip().lower() in _DISABLED)
-    word = name[1:]
-    if not name.startswith("-") or eq or not word.isalpha() or "u" not in word or len(word) > 3:
-        return False
-    prev_name = os.path.basename(prev or "")
-    exempt = bool(_PYTHON_RE.fullmatch(prev_name)) or prev_name in _SHELLS | {"set", "env", "diff"}
-    return not exempt and word.lower() not in {"run", "sub", "cpu", "out", "url", "num"}
-
-
-def _outer_expands(tok: _Tok) -> bool:
-    """Whether the outer shell expands part of ``tok`` (`$`/`` ` `` unquoted or in double quotes; globs, `~` and
-    braces unquoted), so the word a nested `sh -c` receives is not its literal text."""
-    if tok.from_argv:
-        return False
-    raw, i, dq = tok.raw, 0, False
-    while i < len(raw):
-        ch = raw[i]
-        if ch == "\\":
-            i += 2
-            continue
-        if ch == "'" and not dq:
-            i = raw.index("'", i + 1) + 1
-            continue
-        if ch == '"':
-            dq = not dq
-        elif ch in "$`" or (not dq and ch in "*?[~{"):
-            return True
-        i += 1
-    return False
-
-
-def _sh_c_script_ok(base_toks: list[_Tok], live_toks: list[_Tok], depth: int) -> Optional[bool]:
-    """For an unchanged `sh|bash [-flags] -c SCRIPT [args]` wrapper whose only difference is SCRIPT, whether the
-    script edit is clean (checked recursively); None when the segment is not such a wrapper."""
-    base = [t.raw for t in base_toks]
-    head = next((k for k, t in enumerate(base) if not _ASSIGN_RE.fullmatch(t)), None)
-    if head is None or len(base_toks) != len(live_toks) or os.path.basename(base[head]) not in _SHELLS:
-        return None
-    diff = [k for k in range(len(base)) if base_toks[k].key != live_toks[k].key]
-    if len(diff) != 1 or diff[0] <= head + 1 or not re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", base[diff[0] - 1]):
-        return None
-    b, s = base_toks[diff[0]], live_toks[diff[0]]
-    # the outer shell expands `$T`/globs in a double-quoted or unquoted script before the child sees it, so
-    # neither side may expand, and the script keeps its committed outer quote style
-    return (not _outer_expands(b) and not _outer_expands(s)
-            and b.from_argv == s.from_argv and (b.from_argv or b.raw[:1] == s.raw[:1])
-            and all(re.fullmatch(r"[-+][A-Za-z]+", t) and "c" not in t for t in base[head + 1:diff[0] - 1])
-            and _structure_ok(b.text, s.text, depth + 1))
-
-
-def _segment_ok(base_toks: list[_Tok], live_toks: list[_Tok], depth: int) -> bool:
-    """Pure in-place tightening: the same items 1-to-1, each word with its exact spelling and each committed
-    threshold kept or tightened in place. Nothing may be inserted, deleted or moved."""
-    if [t.key for t in base_toks] == [t.key for t in live_toks]:
-        return True
-    script = _sh_c_script_ok(base_toks, live_toks, depth)
-    if script is not None:
-        return script
-    b_items = _slot_items([t.raw for t in base_toks], [t.text for t in base_toks])
-    l_items = _slot_items([t.raw for t in live_toks], [t.text for t in live_toks])
-    return len(b_items) == len(l_items) and all(map(_item_ok, b_items, l_items))
-
-
-def _structure_ok(base_cmd: Any, live_cmd: Any, depth: int = 0) -> bool:
-    """The fail-closed structural rule: identical operators (exact spelling), each segment aligned 1-to-1."""
-    if depth > _MAX_SCRIPT_DEPTH:
-        return False
-    try:
-        base, live = _tokenize_visual_cmd(base_cmd), _tokenize_visual_cmd(live_cmd)
-    except ValueError:
-        return False
-    if isinstance(base_cmd, list) != isinstance(live_cmd, list) and not all(
-            not t.is_op and _PLAIN_WORD_RE.fullmatch(t.text) for t in (*base, *live)):
-        return False  # argv list <-> shell string: only plain words mean the same thing in both
-    (b_ops, b_segs), (l_ops, l_segs) = _segments(base), _segments(live)
-    if [o.key for o in b_ops] != [o.key for o in l_ops]:
-        return False
-    return all(_segment_ok(b, s, depth) for b, s in zip(b_segs, l_segs))
-
-
-def _payload_offset(tok: _Tok) -> Optional[int]:
-    """Offset of an `sh -c` script's first character in the outer string when its characters map 1:1 to the
-    outer source (an argv item, `'...'`, or `"..."` without `\\`, `$`, `` ` ``); None otherwise."""
-    raw = tok.raw
-    if tok.from_argv:
-        return tok.start
-    if len(raw) >= 2 and raw[0] == raw[-1] == "'" and "'" not in raw[1:-1]:
-        return tok.start + 1
-    if len(raw) >= 2 and raw[0] == raw[-1] == '"' and not any(c in raw[1:-1] for c in '\\$`"'):
-        return tok.start + 1
-    return None
-
-
-def _value_span(raw: str, off: int, from_argv: bool) -> list[tuple[int, int]]:
-    """The offsets of a threshold value's bare number in the source (inside one pair of shell quotes)."""
-    if _ASCII_VALUE_RE.fullmatch(raw):
-        return [(off, off + len(raw))]
-    if (not from_argv and len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\""
-            and _ASCII_VALUE_RE.fullmatch(raw[1:-1])):
-        return [(off + 1, off + len(raw) - 1)]
-    return []
-
-
-# Command heads an edited command may never have: shell keywords/builtins, shells, test/comparison utilities,
-# text filters, expression/script interpreters whose positional argument is code, and wrappers that run another
-# command (any argument could be comparison data or code).
-_EDIT_DENIED_HEADS = frozenset({
-    "[", "[[", "test", "if", "then", "elif", "else", "fi", "while", "until", "for", "do", "done", "case", "esac",
-    "select", "time", "coproc", "!", "{", "}", "function", "echo", "printf", "grep", "egrep", "fgrep", "rg",
-    "sed", "awk", "gawk", "mawk", "tr", "cut", "cat", "head", "tail", "true", "false", "exit", "return", "eval",
-    "exec", "source", ".", "alias", "set", "unset", "declare", "typeset", "local", "readonly", "export", "let",
-    "command", "builtin", "env", "xargs", "find", "nice", "nohup", "timeout", "sudo", "doas", "stdbuf", "setsid",
-    "chroot", "ionice", "taskset", "strace", "watch", "expr", "jq", "yq", "perl", "ruby", "php", "lua", "git",
-    *_SHELLS,
-})
-_SH_C_SHELLS = frozenset({"sh", "bash"})
-# Positional words that make a runner evaluate or filter (`deno eval`, `npm exec`, `git grep`), never a file.
-_EDIT_DENIED_POSITIONALS = frozenset({"eval", "exec", "grep"})
-_FLAG_NAME_RE = re.compile(r"\A--?[A-Za-z0-9][A-Za-z0-9_-]*\Z", re.ASCII)
-
-
-def _value_spans(command: Any, depth: int = 0) -> list[tuple[int, int, int]]:
-    """``(item, start, end)`` source offsets of every editable threshold value in ``command`` (item is the argv
-    index, 0 for a string). A positive grammar, never a denylist of options: only a single simple command has
-    editable values, optionally wrapped once (top level only) in exactly `sh -c SCRIPT` / `bash -c SCRIPT` whose
-    offsets map 1:1. It is `[NAME=val ...] <cmd> ARG...` or `env [NAME=val ...] <cmd> ARG...` (a bare `env`: no
-    flags, no assignment before it), where `<cmd>` is not a denied head (shell keyword, shell, test, text filter,
-    expression interpreter, wrapper) and every ARG is either a threshold flag with a plain number
-    (`--max-diff=0.05` / `--max-diff 0.05`; only max-difference values are editable spans, any other threshold
-    value must stay verbatim) or a plain positional (no leading `-`, no `=`, not `eval`/`exec`/
-    `grep`). Any other option (`-c`, `-Bc'...'`, `-E`, `--grep`, `--`, ...) could make the next word code or a
-    filter, so it raises `_UnsupportedEdit`, as do shell operators, newlines, comments and `$`/`` ` ``/glob
-    expansion; ValueError like `_tokenize_visual_cmd`."""
-    toks = _tokenize_visual_cmd(command)
-    argv = isinstance(command, list)
-    if not argv:
-        text, pos = str(command or ""), 0
-        for tok in toks:
-            if tok.is_op or text[pos:tok.start].strip(" \t") or _outer_expands(tok):
-                raise _UnsupportedEdit("compound command")
-            pos = tok.end
-        if text[pos:].strip(" \t"):
-            raise _UnsupportedEdit("comment")  # `#` comments are the only bytes the tokenizer drops
-    spans: list[tuple[int, int, int]] = []
-
-    def env_slot(k: int) -> bool:
-        tok = toks[k]
-        m = _ASSIGN_RE.fullmatch(tok.raw)
-        if not m:
-            return False
-        if m.group(1) in _MAX_DIFF_ENVS:
-            spans.extend((k if argv else 0, s, e) for s, e in
-                         _value_span(m.group(2), tok.start + len(m.group(1)) + 1, tok.from_argv))
-        return True
-
-    k = 0
-    while not argv and k < len(toks) and env_slot(k):
-        k += 1  # an argv item `NAME=val` is a command name for execvp, never an assignment
-    if k < len(toks) and os.path.basename(toks[k].text) == "env":
-        if k:
-            raise _UnsupportedEdit("assignment before env")  # `env -i`/`-u` would clear it
-        k += 1
-        while k < len(toks) and env_slot(k):
-            k += 1
-    if k >= len(toks):
-        raise _UnsupportedEdit("no command head")
-    head = os.path.basename(toks[k].text)
-    rest = toks[k + 1:]
-    if head in _SH_C_SHELLS and depth == 0:
-        if len(rest) != 2 or rest[0].raw != "-c" or (off := _payload_offset(rest[1])) is None:
-            raise _UnsupportedEdit("shell wrapper")
-        unit = k + 2 if argv else 0
-        inner = _value_spans(rest[1].text, depth + 1)
-        return sorted([*spans, *((unit, off + s, off + e) for _, s, e in inner)])
-    if head in _EDIT_DENIED_HEADS or _ASSIGN_RE.fullmatch(toks[k].text) or toks[k].text.startswith("-"):
-        raise _UnsupportedEdit("command head")
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        unit = k + 1 + i if argv else 0
-        i += 1
-        if not tok.text.startswith("-"):
-            if "=" in tok.text or tok.text in _EDIT_DENIED_POSITIONALS:
-                raise _UnsupportedEdit("non-positional argument")
-            continue
-        name, eq, val = tok.raw.partition("=")
-        if not (_FLAG_NAME_RE.fullmatch(name) and _THRESHOLD_KEY_RE.search(name)):
-            raise _UnsupportedEdit("non-threshold option")
-        if eq:
-            found = [(unit, s, e) for s, e in _value_span(val, tok.start + len(name) + 1, tok.from_argv)]
-        else:
-            nxt = rest[i] if i < len(rest) else None
-            found = [] if nxt is None else [
-                (k + 1 + i if argv else 0, s, e) for s, e in _value_span(nxt.raw, nxt.start, nxt.from_argv)]
-            i += 1
-        if not found:
-            raise _UnsupportedEdit("threshold option without a plain number")
-        if name in _MAX_DIFF_FLAGS:
-            spans += found  # any other threshold value is outside bytes and must stay verbatim
-    return sorted(spans)
-
-
-def _verbatim_tightening_ok(base_cmd: Any, live_cmd: Any) -> bool:
-    """The verbatim invariant for an edited command: at least one committed threshold value span, every byte
-    outside those spans identical to the committed command, and each span replaced by a plain fixed-point ASCII
-    number (same `%` unit, integer stays integer) no larger than the committed one."""
-    if isinstance(base_cmd, list) != isinstance(live_cmd, list):
-        return False
-    b_units = [str(c) for c in base_cmd] if isinstance(base_cmd, list) else [str(base_cmd or "")]
-    l_units = [str(c) for c in live_cmd] if isinstance(live_cmd, list) else [str(live_cmd or "")]
-    try:
-        b_spans, l_spans = _value_spans(base_cmd), _value_spans(live_cmd)
-    except ValueError:
-        return False
-    if len(b_units) != len(l_units) or not b_spans or len(b_spans) != len(l_spans):
-        return False
-
-    def outside(units: list[str], spans: list[tuple[int, int, int]]) -> list[list[str]]:
-        parts: list[list[str]] = []
-        for u, unit in enumerate(units):
-            pos, cur = 0, []
-            for su, s, e in spans:
-                if su == u:
-                    cur.append(unit[pos:s])
-                    pos = e
-            parts.append([*cur, unit[pos:]])
-        return parts
-
-    if outside(b_units, b_spans) != outside(l_units, l_spans):
-        return False
-    for (bu, bs, be), (lu, ls, le) in zip(b_spans, l_spans):
-        b_val, l_val = b_units[bu][bs:be], l_units[lu][ls:le]
-        if not (_ASCII_VALUE_RE.fullmatch(b_val) and _ASCII_VALUE_RE.fullmatch(l_val)):
-            return False
-        if b_val.endswith("%") != l_val.endswith("%"):
-            return False
-        b_num, l_num = b_val.rstrip("%"), l_val.rstrip("%")
-        if b_num.isdigit() and not l_num.isdigit():
-            return False
-        if Decimal(l_num) > Decimal(b_num):
-            return False
-    return True
-
-
-def _flat_segments(command: Any, depth: int = 0) -> tuple[list[list[str]], int]:
-    """Word segments of ``command`` and of every nested `sh -c` script, plus its `||` count (diagnostics)."""
-    try:
-        ops, segs = _segments(_tokenize_visual_cmd(command))
-    except ValueError:
-        return [], 0
-    out, ors = [[t.text for t in s] for s in segs if s], sum(o.raw == "||" for o in ops)
-    for n, seg in enumerate(out[:]):
-        if depth < _MAX_SCRIPT_DEPTH and os.path.basename(seg[0]) in _SHELLS:
-            k = next((k for k in range(1, len(seg) - 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", seg[k])), None)
-            if k is not None:
-                out[n] = seg[:k + 1] + seg[k + 2:]  # the script is code, diagnosed below, not one outer word
-                inner, inner_ors = _flat_segments(seg[k + 1], depth + 1)
-                out, ors = out + inner, ors + inner_ors
-    return out, ors
-
-
-def _slot_problem(base: _Slot, live: _Slot) -> str:
-    """Why ``live`` fails `_slot_ok` against ``base`` (same kind and key)."""
-    if live.value is None:
-        return "value"
-    if base.percent != live.percent:
-        return "unit"
-    if base.eq != live.eq:
-        return "syntax"
-    if not _max_diff_slot(base):
-        return "direction"
-    return "integer" if _integer_syntax_lost(base, live) else "loosen"
-
-
-def _threshold_reasons(base_segs: list[list[str]], live_segs: list[list[str]]) -> list[str]:
-    def slots(segs: list[list[str]]) -> dict[tuple[str, str], list[_Slot]]:
-        out: dict[tuple[str, str], list[_Slot]] = {}
-        for item in (i for seg in segs for i in _slot_items(seg) if isinstance(i, _Slot)):
-            out.setdefault((item.kind, item.key), []).append(item)
-        return out
-
-    base, live = slots(base_segs), slots(live_segs)
-    reasons: list[str] = []
-    for (kind, key), b_vals in base.items():
-        l_vals = live.get((kind, key), [])
-        label = f"`{key}`" + (" environment variable" if kind == "env" else "")
-        if not l_vals:
-            reasons.append(f"removes threshold `{key}={b_vals[0].raw}` (falls back to the tool default)")
-            continue
-        if len(l_vals) < len(b_vals):
-            reasons.append(f"removes {len(b_vals) - len(l_vals)} of {len(b_vals)} {label} threshold(s)")
-        strictest = min(b_vals, key=lambda s: Decimal("Infinity") if s.value is None else s.value)
-        pairs = [*zip(b_vals, l_vals), *((strictest, s) for s in l_vals[len(b_vals):])]
-        problems: dict[str, list[_Slot]] = {}
-        for b, s in pairs:
-            if not _slot_ok(b, s):
-                problems.setdefault(_slot_problem(b, s), []).append(s)
-        if "value" in problems:
-            reasons.append(f"sets non-finite or unparseable threshold {label} "
-                           f"({', '.join(s.raw for s in problems['value'])})")
-        if "unit" in problems:
-            reasons.append(f"changes threshold unit {label} (`%` vs plain number) from "
-                           f"{', '.join(s.raw for s in b_vals)} to {', '.join(s.raw for s in l_vals)}")
-        if "syntax" in problems:
-            reasons.append(f"changes threshold syntax {label} (`--flag=value` vs `--flag value`; checkers "
-                           "often read only one form)")
-        if "integer" in problems:
-            reasons.append(f"rewrites integer threshold {label} as a non-integer "
-                           f"({', '.join(s.raw for s in problems['integer'])}; integer parsers reject `0.5`)")
-        if "direction" in problems:
-            reasons.append(f"edits threshold {label} from {', '.join(s.raw for s in b_vals)} to "
-                           f"{', '.join(s.raw for s in l_vals)}; its direction (minimum similarity or maximum "
-                           "difference) is ambiguous, so only `max-diff`/`max-mismatch` thresholds may be tightened")
-        if "loosen" in problems:
-            reasons.append(f"loosens threshold {label} from {', '.join(s.raw for s in b_vals)} to "
-                           f"{', '.join(s.raw for s in l_vals)}")
-    for (kind, key), l_vals in live.items():
-        extra = l_vals[len(base.get((kind, key), [])):]
-        if extra:
-            reasons.append(f"adds threshold `{key}={extra[0].raw}` "
-                           "(committed thresholds may only be tightened in place)")
-    return reasons
+# A committed `visual_diff` command must stay byte-identical: proving that an edited shell command keeps its
+# threshold is undecidable, so every edit is gate loosening. Threshold tightening is declared instead through
+# the hook's numeric `max_diff` field, which may only stay equal or go down.
 
 
 def _visual_hook_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
     """Ways ``live_hook`` weakens the committed `visual_diff` ``base_hook`` (empty when it does not)."""
     reasons: list[str] = []
-    base_cmd, live_cmd = base_hook.get("command"), live_hook.get("command")
-    unchanged = base_cmd == live_cmd  # byte-identical: any shell construct is the committed, reviewed one
-    if not unchanged:
-        try:
-            _tokenize_visual_cmd(live_cmd)
-        except _UnsupportedEdit as exc:
-            reasons.append(f"mutates visual_diff command with a {exc} (allowed only when byte-identical to the "
-                           "committed command)")
-        except ValueError:
-            reasons.append("mutates visual_diff command with unparseable shell syntax")
-    if not unchanged and not reasons and not (_structure_ok(base_cmd, live_cmd)
-                                              and _verbatim_tightening_ok(base_cmd, live_cmd)):
-        (base_segs, base_ors), (live_segs, live_ors) = _flat_segments(base_cmd), _flat_segments(live_cmd)
-
-        def regen(segs: list[list[str]]) -> Counter[str]:
-            return Counter(t for seg in segs for k, t in enumerate(seg) if _is_regen(t, seg[k - 1] if k else None))
-
-        added = sorted((regen(live_segs) - regen(base_segs)).elements())
-        if added:
-            reasons.append("adds snapshot-regeneration flag(s) " + ", ".join(f"`{f}`" for f in added))
-        reasons.extend(_threshold_reasons(base_segs, live_segs))
-        if live_ors > base_ors:
-            reasons.append("adds shell `||` fallback to visual_diff hook (a failing check can still pass)")
-        reasons.append(_UNVERIFIABLE)
+    if base_hook.get("command") != live_hook.get("command"):
+        reasons.append("edits its committed command (the command and any threshold inside it must stay "
+                       "byte-identical; tighten through the numeric `max_diff` field instead)")
+    live_visual = live_hook.get("kind") == "visual_diff"
+    base_max, live_max = base_hook.get("max_diff"), live_hook.get("max_diff") if live_visual else None
+    has_base, has_live = "max_diff" in base_hook, live_visual and "max_diff" in live_hook
+    if has_live and not _valid_max_diff(live_max):
+        reasons.append(f"sets `max_diff` to {live_max!r} (must be a finite non-negative number)")
+    elif has_base and not has_live:
+        reasons.append(f"removes its committed `max_diff` ({base_max!r})")
+    elif has_base and _valid_max_diff(base_max) and live_max > base_max:
+        reasons.append(f"raises `max_diff` from {base_max!r} to {live_max!r}")
+    elif has_base and not _valid_max_diff(base_max) and live_max != base_max:
+        reasons.append(f"replaces a committed non-numeric `max_diff` ({base_max!r}) with {live_max!r}")
     base_frozen = _frozen_baseline_globs(base_hook)
     if base_frozen:
-        live_frozen = _frozen_baseline_globs(live_hook) if live_hook.get("kind") == "visual_diff" else []
+        live_frozen = _frozen_baseline_globs(live_hook) if live_visual else []
         if not live_frozen:
             reasons.append("no longer freezes its baseline (`frozen_baseline`/`baseline_paths` removed)")
         else:
@@ -2572,7 +1996,8 @@ def _baseline_gates(root: Path, sha: str) -> Optional[dict[str, Any]]:
 
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
     """Strictly read-only: flag required hooks removed or downgraded to optional, dropped Doctor commands,
-    `visual_diff` hooks mutated to regenerate baselines or loosen thresholds (or unfreeze them), and frozen
+    committed `visual_diff` hooks whose command is edited, `max_diff` raised/removed/invalidated, or baseline
+    unfrozen, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
     `.factonio/` with the harness committed at ``base_ref``."""
     root = Path(repo_path).expanduser()
