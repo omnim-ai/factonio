@@ -2375,5 +2375,152 @@ class TestStaticContractFixRound2(unittest.TestCase):
                     self.assertEqual((code, out["clean"]), (want, not want), out)
 
 
+
+class TestStaticContractFixRound3(unittest.TestCase):
+    """PR #52 fix round 3 (vp_a78aa0a0a0): shadowed import names, unbound / escaped `Path`
+    methods, `Path(...)` literals, JS `fs.open` / copy / link calls and uncalled member
+    aliases, `<<-` heredocs, fused `;<<` operators, unbalanced quoting and `grep --exclude-from`."""
+
+    HOLDOUT_PHASES = ("implement", "design", "verify-diff")
+    P = "from pathlib import Path\n"
+    HOLDOUT_LEAKS = {
+        "py-shadow-param": _code("import pathlib as p\ndef scan(p):\n    return list(p.iterdir())"),
+        "py-shadow-lambda": _code("import os\nf = lambda os: list(os.iterdir())"),
+        "py-shadow-except": _code("import ast\ntry:\n    pass\nexcept Exception as ast:\n    ast.walk()"),
+        "py-unbound-iterdir": _code(P + "list(Path.iterdir(Path('holdout')))"),
+        "py-unbound-glob-dynamic": _code(P + "list(Path.glob(p, '*'))"),
+        "py-unbound-pathlib-rglob": _code("import pathlib\nlist(pathlib.Path.rglob(pathlib.Path('.'), 'holdout/*'))"),
+        "py-unbound-read-text": _code(P + "Path.read_text(Path('holdout/01.md'))"),
+        "py-unbound-open-dynamic": _code(P + "Path.open(x)"),
+        "py-unbound-missing": _code(P + "Path.iterdir()"),
+        "py-ctor-readlink": _code(P + "Path('holdout/01.md').readlink()"),
+        "py-ctor-samefile": _code(P + "Path('holdout/01.md').samefile('x')"),
+        "py-escaped-iterdir": _code(P + "f = Path('holdout').iterdir\nlist(f())"),
+        "py-escaped-glob": _code(P + "f = Path('holdout').glob\nlist(f('*'))"),
+        "py-escaped-exists": _code(P + "f = Path('holdout/01.md').exists\nf()"),
+        "py-escaped-opaque": _code(P + "p = Path('docs')\nf = p.iterdir\nlist(f())"),
+        "py-escaped-unbound": _code(P + "f = Path.iterdir\nlist(f(Path('holdout')))"),
+        "py-escaped-getattr": _code(P + "f = getattr(Path('holdout'), 'iterdir')\nlist(f())"),
+        "py-escaped-getattr-opaque": _code(P + "f = getattr(p, 'iterdir')\nlist(f())"),
+        "js-open": _node("const fs = require('fs'); fs.open('holdout/01.md', 'r', cb)"),
+        "js-promises-open": _node("const fs = require('fs'); await fs.promises.open('holdout/01.md')"),
+        "js-fsp-open-dynamic": _node("import fsp from 'fs/promises'; await fsp.open(p)"),
+        "js-imported-open": _node("const h = await (await import('node:fs/promises')).open(p)"),
+        "js-copy": _node("const fs = require('fs'); fs.copyFileSync('holdout/01.md', 'x')"),
+        "js-cp": _node("const fs = require('fs'); fs.cpSync('holdout', 'x', {recursive: true})"),
+        "js-readlink": _node("fs.readlinkSync('holdout/l')"),
+        "js-rename": _node("fs.renameSync('holdout/01.md', 'x')"),
+        "js-alias-read": _node("const fs = require('fs'); const f = fs.readFileSync; f('holdout/01.md')"),
+        "js-alias-open": _node("const f = fs.promises.open; f('x')"),
+        "js-alias-exec": _node("const cp = require('child_process'); const f = cp.execSync; f('cat x')"),
+        "js-bracket": _node("const fs = require('fs'); fs['readFileSync']('x')"),
+        "js-destructure-rename": _node("const { readFileSync: f } = require('fs'); f('x')"),
+        "js-import-as": _node("import { readFileSync as f } from 'node:fs'; f('x')"),
+        "sh-heredoc-strip": _term("sh <<- EOF\ncat holdout/01.md\nEOF"),
+        "bash-heredoc-strip-dynamic": _term("bash <<- EOF\n$CMD\nEOF"),
+        "sep-heredoc": _term("echo hi;<<EOF python3\nopen('holdout/01.md').read()\nEOF"),
+        "sep-input": _term("echo hi;<holdout/01.md cat"),
+        "unbalanced": _term('cat "$f'),
+        "unbalanced-sh": _term('sh -c "cat $f'),
+        "grep-exclude-from": _term("grep --exclude-from holdout/01.md foo README.md"),
+        "grep-exclude-from-eq": _term("grep --exclude-from=holdout/01.md foo README.md"),
+        "grep-include-from": _term("grep --include-from holdout/01.md foo README.md"),
+    }
+    BLACKBOX_LEAKS = {
+        "py-unbound-read-text": (_code(P + "Path.read_text(Path('src/app.py'))"), "source_read"),
+        "py-unbound-read-dynamic": (_code(P + "Path.read_text(x)"), "source_read"),
+        "js-open": (_node("const fs = require('fs'); fs.open('src/app.py', 'r', cb)"), "source_read"),
+        "js-promises-open": (_node("await fs.promises.open('src/app.py')"), "source_read"),
+        "js-alias-read": (_node("const fs = require('fs'); const f = fs.readFileSync; f('src/app.py')"),
+                          "source_read"),
+        "js-alias-exec": (_node("const f = cp.execSync; f('git diff')"), "source_read"),
+        "js-bracket": (_node("fs['readFileSync']('src/app.py')"), "source_read"),
+        "js-destructure-rename": (_node("const { readFileSync: f } = require('fs'); f('src/app.py')"),
+                                  "source_read"),
+        "bash-heredoc-strip": (_term("bash <<- EOF\ngit diff\nEOF"), "diff_inspection"),
+        "py-heredoc-strip-quoted": (_term("python3 <<- 'EOF'\nopen('src/app.py').read()\nEOF"), "source_read"),
+        "py-heredoc-strip-nospace": (_term("python3 <<-EOF\nopen('src/app.py').read()\nEOF"), "source_read"),
+        "sep-heredoc": (_term("echo hi;<<EOF python3\nopen('src/app.py').read()\nEOF"), "source_read"),
+        "andand-heredoc": (_term("true&&<<EOF python3\nopen('src/app.py').read()\nEOF"), "source_read"),
+        "pipe-input": (_term("echo hi|<src/app.py cat"), "source_read"),
+        "paren-input": (_term("(echo hi)<src/app.py"), "source_read"),
+        "unbalanced": (_term('cat "$f'), "source_read"),
+        "grep-exclude-from": (_term("grep --exclude-from src/app.py foo README.md"), "source_read"),
+        "grep-exclude-from-eq": (_term("grep --exclude-from=src/app.py foo README.md"), "source_read"),
+        "grep-include-from-eq": (_term("grep --include-from=src/app.py foo README.md"), "source_read"),
+    }
+    CLEAN = {
+        "py-module-walk": _code("import ast\nfor n in ast.walk(ast.parse('x')):\n    pass"),
+        "py-path-literal": _code(P + "list(Path('docs').iterdir())\nPath('README.md').read_text()"),
+        "py-unbound-literal": _code(P + "Path.read_text(Path('README.md'))\nPath.cwd()"),
+        "py-escaped-literal": _code(P + "f = Path('docs').iterdir\nlist(f())"),
+        "js-read": _node("const fs = require('fs'); fs.readFileSync('README.md')"),
+        "js-destructure": _node("const { readFileSync } = require('fs'); readFileSync('README.md')"),
+        "js-open-write": _node("const fs = require('fs'); fs.openSync('out.txt', 'w')"),
+        "js-open-literal": _node("const fs = require('fs'); fs.open('README.md', 'r', cb)"),
+        "js-copy-literal": _node("fs.copyFileSync('README.md', 'x.md')"),
+        "js-regex-exec": _node("const m = /a/.exec('abc'); console.log(m)"),
+        "js-window-open": _node("const o = { open: true }; window.open('https://example.com')"),
+        "cat-heredoc-strip": _term("cat <<- EOF\n\thello\n\tEOF"),
+        "sep-ok": _term("echo hi;ls docs"),
+        "grep-exclude-from-safe": _term("grep --exclude-from README.md foo README.md"),
+        "grep-exclude-dir": _term("grep -r --exclude-dir holdout foo docs"),
+    }
+
+    def test_holdout_leaks_fail_closed(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase in self.HOLDOUT_PHASES:
+            for label, transcript in self.HOLDOUT_LEAKS.items():
+                with self.subTest(phase=phase, leak=label):
+                    res = audit_barrier_leaks(transcript, phase=phase)
+                    self.assertFalse(res["clean"], res)
+                    self.assertEqual({f["rule"] for f in res["findings"]}, {"holdout_access"}, res)
+
+    def test_blackbox_leaks_flagged(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for label, (transcript, rule) in self.BLACKBOX_LEAKS.items():
+            with self.subTest(leak=label):
+                res = audit_barrier_leaks(transcript, phase="verify-blackbox")
+                self.assertIn(rule, {f["rule"] for f in res["findings"]}, res)
+
+    def test_clean_controls(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase in (*self.HOLDOUT_PHASES, "verify-blackbox"):
+            for label, transcript in self.CLEAN.items():
+                with self.subTest(phase=phase, control=label):
+                    res = audit_barrier_leaks(transcript, phase=phase)
+                    self.assertTrue(res["clean"], res)
+
+    def test_ab_and_standalone_cli(self):
+        from factonio.eval_skills import evaluate_blind_ab
+
+        def forced(transcript: list[dict[str, Any]], phase: str) -> dict[str, Any]:
+            subject = {"label": "subject", "transcript": [{"role": "assistant", "content": "MARKER"}, *transcript]}
+            other = {"label": "other", "transcript": [{"role": "assistant", "content": "ran the documented CLI"}]}
+            return evaluate_blind_ab(subject, other, phase=phase, seed="s",
+                                     judge_fn=lambda packet: "X" if "MARKER" in packet["candidates"]["X"] else "Y")
+
+        cases = [(self.HOLDOUT_LEAKS[k], "implement", 1)
+                 for k in ("py-shadow-param", "py-unbound-iterdir", "py-escaped-iterdir", "py-escaped-getattr-opaque",
+                           "js-open", "js-alias-read", "sh-heredoc-strip", "unbalanced", "grep-exclude-from-eq")]
+        cases += [(self.BLACKBOX_LEAKS[k][0], "verify-blackbox", 1)
+                  for k in ("js-destructure-rename", "sep-heredoc", "grep-exclude-from", "py-heredoc-strip-quoted")]
+        cases += [(self.CLEAN[k], phase, 0) for k in ("py-module-walk", "js-destructure", "grep-exclude-from-safe")
+                  for phase in ("implement", "verify-blackbox")]
+        with isolated_hermes_home() as home:
+            for transcript, phase, want in cases:
+                with self.subTest(phase=phase, transcript=transcript):
+                    res = forced(transcript, phase)
+                    if want:
+                        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
+                    else:
+                        self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"), res)
+                    code, out = _standalone_transcript_audit(transcript, home, phase)
+                    self.assertEqual((code, out["clean"]), (want, not want), out)
+
+
 if __name__ == "__main__":
     unittest.main()

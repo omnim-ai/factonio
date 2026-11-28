@@ -501,6 +501,8 @@ _SHELL_KEYWORDS = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", 
 _SHELL_OPS = "();<>|&\n"
 _INPUT_OPS = frozenset({"<", "<>"})
 _OUTPUT_OPS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
+# Longest-first shell operators: shlex fuses adjacent punctuation (`;<<`, `|<`, `)<`) into one token.
+_SHELL_OP_RE = re.compile(r"&>>|<<<|&&|\|\||;;|\|&|&>|>>|>\||>&|<<|<&|<>|[();<>|&\n]")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?[^\s;&|<>()'\"]+))")
 _EXPANSION_RE = re.compile(r"\$(?:\{[^}]*\}?|[A-Za-z_]\w*|[0-9@*#?!$-])")
 
@@ -671,10 +673,12 @@ def _segments(command: str) -> tuple[list[dict[str, Any]], list[str]]:
     bodies = iter(heredocs)
     segs = [_new_segment(False)]
     pending: Optional[str] = None
-    for tok in lex:
+    toks = (op for tok in lex for op in (_SHELL_OP_RE.findall(tok) if tok and all(ch in _SHELL_OPS for ch in tok)
+                                         else [tok]))
+    for tok in toks:
         cur = segs[-1]
         if tok and all(ch in _SHELL_OPS for ch in tok):
-            pending = {"<<": "heredoc", "<<-": "heredoc", "<<<": "stdin", "<&": "skip"}.get(tok)
+            pending = {"<<": "heredoc", "<<<": "stdin", "<&": "skip"}.get(tok)
             if tok in _INPUT_OPS:
                 pending = "inputs"
             elif tok in _OUTPUT_OPS:
@@ -683,6 +687,8 @@ def _segments(command: str) -> tuple[list[dict[str, Any]], list[str]]:
                 segs.append(_new_segment(tok in ("|", "|&")))
             if pending is not None and cur["argv"] and cur["argv"][-1].isdigit():
                 cur["argv"].pop()  # `2>/dev/null`: the fd number is part of the redirection
+        elif pending == "heredoc" and tok == "-":
+            continue  # `<<- EOF`: the `-` (strip tabs) is part of the operator; the delimiter follows
         elif pending == "heredoc":
             # An unquoted delimiter expands `$X` / `$(...)` before the receiver reads the body.
             body, expands = next(bodies, ("", False))
@@ -718,8 +724,8 @@ def _is_excluded(argv: list[str], i: int) -> bool:
     tok = argv[i]
     prev = argv[i - 1] if i > 0 else ""
     prev2 = argv[i - 2] if i > 1 else ""
-    if tok.startswith("--ignore-file"):
-        return False  # `rg --ignore-file=PATH` reads PATH
+    if tok.startswith(_GREP_READ_OPTS) or prev in _GREP_READ_OPTS:
+        return False  # `rg --ignore-file=PATH` / `grep --exclude-from PATH` read PATH
     if tok.startswith(("!", "--exclude", "--ignore", "--glob=!", "-g!", "--iglob=!")):
         return True
     if prev in ("--exclude", "--exclude-dir", "--ignore", "--ignore-dir"):
@@ -735,8 +741,11 @@ _GREP_VALUE_OPTS = frozenset(
     {"-e", "-f", "-g", "-t", "-A", "-B", "-C", "-m", "-d", "-D", "-j", "-M", "--regexp", "--file", "--glob",
      "--iglob", "--type", "--type-not", "--after-context", "--before-context", "--context", "--max-count",
      "--max-depth", "--include", "--exclude", "--exclude-dir", "--ignore-dir", "--file-search-regex", "--encoding",
-     "--threads", "--replace", "--sort", "--label", "--binary-files", "--directories", "--ignore-file"}
+     "--threads", "--replace", "--sort", "--label", "--binary-files", "--directories", "--ignore-file",
+     "--exclude-from", "--include-from"}
 )
+# Options whose value is a file read from disk that is not a pattern source.
+_GREP_READ_OPTS = ("--ignore-file", "--exclude-from", "--include-from")
 _GLOB_OPTS = frozenset({"-g", "--glob", "--iglob", "--include", "--file-search-regex"})
 
 
@@ -764,7 +773,7 @@ def _grep_parse(argv: list[str]) -> Optional[dict[str, Any]]:
         elif opt in ("-f", "--file"):
             explicit = True
             files.append(value)
-        elif opt == "--ignore-file":
+        elif opt in _GREP_READ_OPTS:
             files.append(value)  # read from disk, but not a pattern source
         elif opt in _GLOB_OPTS:
             globs.append(value)
@@ -1005,7 +1014,7 @@ def _command_findings(command: str, canon: str, depth: int = 0) -> list[tuple[st
     try:
         segs, subs = _segments(command)
     except ValueError:
-        return _text_findings(command, canon)
+        return _text_findings(command, canon) or [_fail(canon)]  # unbalanced quoting is opaque
     found = [f for sub in subs for f in _command_findings(sub, canon, depth + 1)]
     for i, seg in enumerate(segs):
         found.extend(_segment_findings(seg, segs[i - 1] if i and seg["piped"] else None, canon, depth))
@@ -1068,13 +1077,45 @@ def _strip_code_noise(code: str, lang: str) -> str:
 
 _JS_READ_RE = re.compile(
     r"(?<![\w$])(?:Deno\.(?:readTextFileSync|readTextFile|readFileSync|readFile|openSync|open)|Bun\.file|"
-    r"readFileSync|readFile|createReadStream|openSync)\s*\(\s*"
+    r"(?:fs(?:\.promises)?|fsp|promises)\.open|readFileSync|readFile|createReadStream|openSync)\s*\(\s*"
 )
-# Listing / stat calls (`fs.readdirSync`, `fs.promises.stat`, `Deno.readDir`): audited in holdout phases.
+# Any `<expr>.open(` once the snippet loads `fs` (`(await import('node:fs/promises')).open(p)`).
+_JS_FS_OPEN_RE = re.compile(r"\.open\s*\(\s*")
+_JS_FS_IMPORT_RE = re.compile(r"""['"](?:node:)?fs(?:/promises)?['"]""")
+# Listing / stat / copy / link calls (`fs.readdirSync`, `fs.promises.stat`, `fs.cpSync`): audited in holdout phases.
 _JS_TOUCH_RE = re.compile(
     r"(?<![\w$])(?:readdirSync|readdir|readDirSync|readDir|opendirSync|opendir|statSync|stat|lstatSync|lstat|"
-    r"accessSync|access|existsSync|realpathSync|realpath|globSync|glob)\s*\(\s*"
+    r"accessSync|access|existsSync|realpathSync|realpath|globSync|glob|copyFileSync|copyFile|cpSync|cp|"
+    r"readlinkSync|readlink|renameSync|rename|linkSync|link|symlinkSync|symlink)\s*\(\s*"
 )
+# Audited fs / child_process members. Referencing one without calling it (`const f = fs.readFileSync`,
+# `fs['open']`, `{ readFileSync: f } = require('fs')`) hides the eventual call, so it fails closed.
+# Common short names (`open`, `stat`, `exec`, ...) count only once the snippet names `fs` / `child_process`.
+_JS_MEMBERS = (
+    "readTextFileSync|readTextFile|readFileSync|readFile|openSync|createReadStream|readdirSync|readdir|readDirSync|"
+    "readDir|opendirSync|opendir|statSync|lstatSync|lstat|accessSync|existsSync|realpathSync|realpath|globSync|"
+    "copyFileSync|copyFile|cpSync|readlinkSync|readlink|renameSync|linkSync|symlinkSync|symlink|execSync|"
+    "execFileSync|execFile|spawnSync"
+)
+_JS_SHORT_MEMBERS = "open|stat|access|glob|cp|rename|link|exec|spawn"
+_JS_FS_CONTEXT_RE = re.compile(r"""\b(?:fs|fsp|child_process|Deno)\b|['"](?:node:)?(?:fs|fs/promises|child_process)['"]""")
+
+
+def _js_member_alias_re(names: str) -> re.Pattern[str]:
+    return re.compile(rf"\.\s*(?:{names})\b(?!\s*\()|\[\s*(['\"`])(?:{names})\1\s*\]")
+
+
+_JS_ALIAS_RE = _js_member_alias_re(_JS_MEMBERS)
+_JS_SHORT_ALIAS_RE = _js_member_alias_re(_JS_SHORT_MEMBERS)
+_JS_DESTRUCTURE_RE = re.compile(r"\{([^{}]*)\}\s*=\s*(?:await\s+)?(?:require|import)\s*\(|import\s*\{([^{}]*)\}\s*from")
+_JS_RENAMED_RE = re.compile(rf"\b(?:{_JS_MEMBERS}|{_JS_SHORT_MEMBERS})\s*(?::|\bas\b)")
+
+
+def _js_hidden_member(code: str) -> bool:
+    """An audited fs / child_process member referenced without an immediate call."""
+    if _JS_ALIAS_RE.search(code) or (_JS_FS_CONTEXT_RE.search(code) and _JS_SHORT_ALIAS_RE.search(code)):
+        return True
+    return any(_JS_RENAMED_RE.search(m.group(1) or m.group(2)) for m in _JS_DESTRUCTURE_RE.finditer(code))
 # `exec` / `execSync` take one shell string; the rest take a program plus a literal argv array.
 # Any `.execSync(` counts; for `exec(` only a bare call, `child_process.exec(`, `cp.exec(` or
 # `require(...).exec(` does (other `.exec(` receivers are `RegExp.prototype.exec`).
@@ -1122,9 +1163,12 @@ def _js_argv(first: str, rest: str) -> Optional[list[str]]:
 def _js_findings(code: str, canon: str, depth: int) -> list[tuple[str, str]]:
     """JS/TS reads, spawned commands and `eval` found by regex after stripping comments and prose."""
     code = _strip_code_noise(code, "js")
-    found = [_fail(canon)] if _JS_EVAL_RE.search(code) else []
-    for m in _JS_READ_RE.finditer(code):
-        path = _js_literal(code, m.end())
+    found = [_fail(canon)] if _JS_EVAL_RE.search(code) or _js_hidden_member(code) else []
+    reads = {m.end() for m in _JS_READ_RE.finditer(code)}
+    if _JS_FS_IMPORT_RE.search(code):
+        reads.update(m.end() for m in _JS_FS_OPEN_RE.finditer(code))
+    for end in sorted(reads):
+        path = _js_literal(code, end)
         found.extend(_access_findings(path, reads=True, dynamic=path is None, canon=canon))
     if canon in _HOLDOUT_PHASES:
         for m in _JS_TOUCH_RE.finditer(code):
@@ -1167,8 +1211,8 @@ _PY_COMMAND_CALLS = frozenset(
 _PY_ARGV_PREFIXES = ("os.exec", "os.spawn", "os.posix_spawn", "asyncio.create_subprocess_exec")
 _PY_EVAL_CALLS = frozenset({"eval", "exec", "compile"})
 _PY_DYNAMIC_LOOKUPS = frozenset({"getattr", "__import__", "importlib.import_module"})
-_PY_PATH_CTORS = frozenset({"Path", "PurePath", "PosixPath", "PurePosixPath", "WindowsPath", "PureWindowsPath",
-                            "os.path.join", "posixpath.join"})
+_PY_PATH_CLASSES = frozenset({"Path", "PurePath", "PosixPath", "PurePosixPath", "WindowsPath", "PureWindowsPath"})
+_PY_PATH_CTORS = _PY_PATH_CLASSES | {"os.path.join", "posixpath.join"}
 
 
 def _py_aliases(tree: ast.AST) -> dict[str, str]:
@@ -1298,8 +1342,22 @@ def _py_opaque(node: ast.expr, path: Optional[str]) -> bool:
     return path is None and not (isinstance(node, ast.Constant) and not isinstance(node.value, bytes))
 
 
+def _py_unbound_path_method(func: ast.AST, call: ast.Call, aliases: Mapping[str, str]) -> Optional[ast.Call]:
+    """`Path.iterdir(x)` / `Path.read_text(x)` rewritten as `x.iterdir()` (a missing or `*` receiver is opaque)."""
+    if not (isinstance(func, ast.Attribute) and func.attr in _PY_PATH_METHODS | _PY_PATH_TOUCH_METHODS
+            and _py_qualname(func.value, aliases) in _PY_PATH_CLASSES):
+        return None
+    first = call.args[0] if call.args and not isinstance(call.args[0], ast.Starred) else None
+    receiver = first if first is not None else ast.Name(id=_DYN, ctx=ast.Load())
+    rest = call.args[1:] if first is not None else call.args
+    return ast.Call(func=ast.Attribute(value=receiver, attr=func.attr, ctx=ast.Load()), args=rest,
+                    keywords=call.keywords)
+
+
 def _py_call_findings(call: ast.Call, aliases: Mapping[str, str], canon: str, depth: int,
                       modules: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
+    func = _py_static_getattr(call.func, aliases)
+    call = _py_unbound_path_method(func, call, aliases) or call
     func = _py_static_getattr(call.func, aliases)
     name = _py_qualname(func, aliases) or ""
     pos, kw, dynamic = _py_args(call)
@@ -1324,7 +1382,7 @@ def _py_call_findings(call: ast.Call, aliases: Mapping[str, str], canon: str, de
                                 canon=canon)
     if name in _PY_SEARCH_CALLS:
         return _py_search_findings(pos, kw, dynamic, aliases, canon)
-    if name in _PY_PURE_PATH_CALLS or _py_touches(name):
+    if name in _PY_PURE_PATH_CALLS or name in _PY_PATH_CTORS or _py_touches(name):
         args = [*pos, *kw.values()]
         paths = [_py_path(a, aliases) for a in args]
         if canon not in _HOLDOUT_PHASES:
@@ -1388,7 +1446,8 @@ def _py_sensitive(name: str) -> bool:
     return name in _PY_SENSITIVE_CALLS or name.startswith(_PY_ARGV_PREFIXES) or _py_touches(name)
 
 
-def _py_escaped_findings(tree: ast.AST, aliases: Mapping[str, str], canon: str) -> list[tuple[str, str]]:
+def _py_escaped_findings(tree: ast.AST, aliases: Mapping[str, str], canon: str,
+                         modules: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
     """Audited callables used as values (`f = open`, `map(open, ...)`, `f = Path(p).read_text`).
 
     Only direct `ast.Call.func` uses are inspected per call, so any other reference fails closed
@@ -1414,6 +1473,10 @@ def _py_escaped_findings(tree: ast.AST, aliases: Mapping[str, str], canon: str) 
         elif isinstance(ref, ast.Attribute) and ref.attr in _PY_PATH_READ_METHODS:
             path = _py_path(ref.value, aliases)
             found.extend(_access_findings(path, reads=True, dynamic=path is None, canon=canon))
+        elif (isinstance(ref, ast.Attribute) and ref.attr in _PY_PATH_TOUCH_METHODS and canon in _HOLDOUT_PHASES
+              and _py_root_name(ref.value) not in modules):
+            path = _py_path(ref.value, aliases)  # `f = Path(p).iterdir`, `f = Path.iterdir`
+            found.extend(_access_findings(path, reads=True, dynamic=path is None, canon=canon))
     return found
 
 
@@ -1434,6 +1497,24 @@ def _py_search_findings(pos: list[ast.expr], kw: Mapping[str, ast.expr], dynamic
     return [("source_read", v) for v in _content_search_hits([path] if path else [], [glob] if glob else [])]
 
 
+def _py_bound_names(tree: ast.AST) -> set[str]:
+    """Every name bound outside an import: stores, parameters, handlers, patterns, defs, `global`."""
+    out: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            out.add(n.id)
+        elif isinstance(n, ast.arg):
+            out.add(n.arg)
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.FunctionDef, ast.AsyncFunctionDef,
+                            ast.ClassDef)) and n.name:
+            out.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            out.add(n.rest)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            out.update(n.names)
+    return out
+
+
 def _py_findings(code: str, canon: str, depth: int = 0) -> list[tuple[str, str]]:
     """Inspect each `ast.Call` on its own; unparseable code falls back to `_text_findings`."""
     if depth > _MAX_DEPTH:
@@ -1443,9 +1524,12 @@ def _py_findings(code: str, canon: str, depth: int = 0) -> list[tuple[str, str]]
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return _text_findings(code, canon)
     aliases = _py_aliases(tree)
-    rebound = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
-    modules = frozenset(aliases) - rebound  # `ast.walk(...)` is a module function, not `Path.walk`
-    return _py_escaped_findings(tree, aliases, canon) + [
+    # `ast.walk(...)` is a module function, not `Path.walk`; any other binding of the name (a
+    # parameter, `except ... as`, `case ... as`, assignment) and `pathlib` itself stay audited.
+    rebound = _py_bound_names(tree)
+    modules = frozenset(k for k, v in aliases.items() if k not in rebound and k not in _PY_PATH_CLASSES
+                        and v.split(".")[0] != "pathlib")
+    return _py_escaped_findings(tree, aliases, canon, modules) + [
         f for node in ast.walk(tree) if isinstance(node, ast.Call)
         for f in _py_call_findings(node, aliases, canon, depth, modules)]
 
