@@ -519,6 +519,39 @@ def _committed_harness(root: Path) -> dict[str, Any]:
     }
 
 
+def _match_feature(feat: dict[str, Any], text_low: str) -> Optional[dict[str, Any]]:
+    fid = str(feat.get("id") or "").strip()
+    paths = _str_items(feat.get("paths"))
+    hits: list[str] = []
+    if fid and len(fid) >= 3 and _mentions(text_low, fid):
+        hits.append(f"id:{fid}")
+    surface = str(feat.get("surface") or "").strip()
+    if surface and len(surface) >= 4 and surface.lower() in text_low:
+        hits.append(f"surface:{surface}")
+    for token in _literal_path_tokens(paths):
+        if _mentions(text_low, token):
+            hits.append(f"path:{token}")
+    if not hits:
+        return None
+    return {
+        "id": fid,
+        "surface": surface,
+        "paths": paths,
+        "commands": _str_items(feat.get("commands")),
+        "scenarios": _str_items(feat.get("scenarios")),
+        "matched_on": hits,
+    }
+
+
+def _route_mentions(routes_known: list[str], text_low: str) -> list[str]:
+    route_mentions = []
+    for route in routes_known:
+        path = route.split(" ", 1)[-1].lower()
+        if route.lower() in text_low or (len(path) > 1 and _mentions(text_low, path)):
+            route_mentions.append(route)
+    return route_mentions
+
+
 def translate_issue_environment(repo_path: str | Path, issue: Mapping[str, Any]) -> dict[str, Any]:
     """Map an issue's mentions onto the repo's committed `.factonio/` Launch/Doctor/Drive + feature_map.
 
@@ -539,26 +572,9 @@ def translate_issue_environment(repo_path: str | Path, issue: Mapping[str, Any])
     features = [f for f in ((manifest or {}).get("feature_map") or []) if isinstance(f, dict)]
     matched: list[dict[str, Any]] = []
     for feat in features:
-        fid = str(feat.get("id") or "").strip()
-        paths = _str_items(feat.get("paths"))
-        hits: list[str] = []
-        if fid and len(fid) >= 3 and _mentions(text_low, fid):
-            hits.append(f"id:{fid}")
-        surface = str(feat.get("surface") or "").strip()
-        if surface and len(surface) >= 4 and surface.lower() in text_low:
-            hits.append(f"surface:{surface}")
-        for token in _literal_path_tokens(paths):
-            if _mentions(text_low, token):
-                hits.append(f"path:{token}")
-        if hits:
-            matched.append({
-                "id": fid,
-                "surface": surface,
-                "paths": paths,
-                "commands": _str_items(feat.get("commands")),
-                "scenarios": _str_items(feat.get("scenarios")),
-                "matched_on": hits,
-            })
+        entry = _match_feature(feat, text_low)
+        if entry is not None:
+            matched.append(entry)
 
     surfaces = (manifest or {}).get("discovered_surfaces")
     surfaces = surfaces if isinstance(surfaces, dict) else {}
@@ -573,11 +589,7 @@ def translate_issue_environment(repo_path: str | Path, issue: Mapping[str, Any])
         except (OSError, ValueError):
             pass
     cli_mentions = [c for c in cli_known if _cli_mentioned(text_low, c)]
-    route_mentions = []
-    for route in routes_known:
-        path = route.split(" ", 1)[-1].lower()
-        if route.lower() in text_low or (len(path) > 1 and _mentions(text_low, path)):
-            route_mentions.append(route)
+    route_mentions = _route_mentions(routes_known, text_low)
 
     phases = info.get("phases") or {}
     feature_commands: list[str] = []
@@ -787,6 +799,19 @@ _FIX_RECOMMENDATIONS = {
 }
 
 
+def _before_run_rejects(normalized_before: list[dict[str, Any]], sha: str, base: Optional[str]) -> dict[int, str]:
+    before_rejects: dict[int, str] = {}
+    for r in normalized_before:
+        problem = _run_sha_problem(r)
+        if problem:
+            before_rejects[r["index"]] = problem
+        elif r["head_sha"] == sha:
+            before_rejects[r["index"]] = "before_on_pr_head"
+        elif base is not None and r["head_sha"] != base:
+            before_rejects[r["index"]] = "not_base_sha"
+    return before_rejects
+
+
 def evaluate_existing_fix_verification(
     before_runs: Sequence[Any],
     after_runs: Sequence[Any],
@@ -825,15 +850,7 @@ def evaluate_existing_fix_verification(
     if reused:
         raise ValueError(f"run_id(s) reused across before_runs and after_runs: {', '.join(reused)}")
 
-    before_rejects: dict[int, str] = {}
-    for r in normalized_before:
-        problem = _run_sha_problem(r)
-        if problem:
-            before_rejects[r["index"]] = problem
-        elif r["head_sha"] == sha:
-            before_rejects[r["index"]] = "before_on_pr_head"
-        elif base is not None and r["head_sha"] != base:
-            before_rejects[r["index"]] = "not_base_sha"
+    before_rejects = _before_run_rejects(normalized_before, sha, base)
     base_source = "pinned" if base is not None else None
     if base is None:
         candidates = sorted({

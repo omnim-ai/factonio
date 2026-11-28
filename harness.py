@@ -382,29 +382,8 @@ def _cli_in(text: str, ext: str) -> list[str]:
     return [*_ADD_PARSER_RE.findall(text), *_CLICK_RE.findall(text)]
 
 
-def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
-    """Detect stack, manifests, entrypoints, CI commands, HTTP routes and CLI commands (stdlib only)."""
-    root = Path(repo_path).expanduser().resolve()
-    if not root.is_dir():
-        raise ValueError(f"Repository path {root} is not a directory")
-    files, truncated = _list_repo_files(root)
-    file_set = set(files)
-
-    stack: list[str] = []
-    manifests: list[str] = []
-    entrypoints: list[str] = []
-    cli_commands: dict[str, str] = {}
-    routes: dict[str, str] = {}
-    commands: dict[str, list[str]] = {"setup": [], "build": [], "test": [], "lint": [], "start": []}
-
-    def add_stack(name: str) -> None:
-        if name not in stack:
-            stack.append(name)
-
-    def add_cmd(kind: str, cmd: str) -> None:
-        if cmd and cmd not in commands[kind]:
-            commands[kind].append(cmd)
-
+def _profile_python_manifests(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
+                              cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> dict[str, Any]:
     pyproject = _load_toml(root / "pyproject.toml") if "pyproject.toml" in file_set else {}
     if "pyproject.toml" in file_set:
         manifests.append("pyproject.toml")
@@ -421,43 +400,55 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         if name in file_set:
             manifests.append(name)
             add_stack("python")
+    return pyproject
 
-    if "package.json" in file_set:
-        pkg = _load_json(root / "package.json")
-        manifests.append("package.json")
-        entrypoints.append("package.json")
-        add_stack("node")
-        bin_field = pkg.get("bin")
-        if isinstance(bin_field, str) and pkg.get("name"):
-            cli_commands.setdefault(str(pkg["name"]).split("/")[-1], "package.json")
-        elif isinstance(bin_field, dict):
-            for name in bin_field:
-                cli_commands.setdefault(str(name), "package.json")
-        scripts = _as_dict(pkg.get("scripts"))
-        add_cmd("setup", "npm ci" if "package-lock.json" in file_set else "npm install")
-        for script, kind in (("build", "build"), ("test", "test"), ("lint", "lint"), ("start", "start"), ("dev", "start")):
-            if script in scripts:
-                add_cmd(kind, "npm test" if script == "test" else ("npm start" if script == "start" else f"npm run {script}"))
-        if isinstance(pkg.get("main"), str):
-            entrypoints.append(str(pkg["main"]))
 
-    if "Cargo.toml" in file_set:
-        manifests.append("Cargo.toml")
-        entrypoints.append("Cargo.toml")
-        add_stack("rust")
-        cargo = _load_toml(root / "Cargo.toml")
-        bins = cargo.get("bin")
-        bins = bins if isinstance(bins, list) else []
-        for b in bins:
-            if isinstance(b, dict) and b.get("name"):
-                cli_commands.setdefault(str(b["name"]), "Cargo.toml")
-        if not bins and "src/main.rs" in file_set and isinstance(cargo.get("package"), dict):
-            name = cargo["package"].get("name")
-            if name:
-                cli_commands.setdefault(str(name), "Cargo.toml")
-        add_cmd("build", "cargo build")
-        add_cmd("test", "cargo test")
+def _profile_package_json(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
+                          cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> None:
+    if "package.json" not in file_set:
+        return
+    pkg = _load_json(root / "package.json")
+    manifests.append("package.json")
+    entrypoints.append("package.json")
+    add_stack("node")
+    bin_field = pkg.get("bin")
+    if isinstance(bin_field, str) and pkg.get("name"):
+        cli_commands.setdefault(str(pkg["name"]).split("/")[-1], "package.json")
+    elif isinstance(bin_field, dict):
+        for name in bin_field:
+            cli_commands.setdefault(str(name), "package.json")
+    scripts = _as_dict(pkg.get("scripts"))
+    add_cmd("setup", "npm ci" if "package-lock.json" in file_set else "npm install")
+    for script, kind in (("build", "build"), ("test", "test"), ("lint", "lint"), ("start", "start"), ("dev", "start")):
+        if script in scripts:
+            add_cmd(kind, "npm test" if script == "test" else ("npm start" if script == "start" else f"npm run {script}"))
+    if isinstance(pkg.get("main"), str):
+        entrypoints.append(str(pkg["main"]))
 
+
+def _profile_cargo(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
+                   cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> None:
+    if "Cargo.toml" not in file_set:
+        return
+    manifests.append("Cargo.toml")
+    entrypoints.append("Cargo.toml")
+    add_stack("rust")
+    cargo = _load_toml(root / "Cargo.toml")
+    bins = cargo.get("bin")
+    bins = bins if isinstance(bins, list) else []
+    for b in bins:
+        if isinstance(b, dict) and b.get("name"):
+            cli_commands.setdefault(str(b["name"]), "Cargo.toml")
+    if not bins and "src/main.rs" in file_set and isinstance(cargo.get("package"), dict):
+        name = cargo["package"].get("name")
+        if name:
+            cli_commands.setdefault(str(name), "Cargo.toml")
+    add_cmd("build", "cargo build")
+    add_cmd("test", "cargo test")
+
+
+def _profile_other_manifests(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
+                             add_stack: Any, add_cmd: Any) -> None:
     if "go.mod" in file_set:
         manifests.append("go.mod")
         entrypoints.append("go.mod")
@@ -483,7 +474,8 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         entrypoints.append("plugin.yaml")
         add_stack("hermes-plugin")
 
-    workflows = sorted(f for f in files if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", f))
+
+def _profile_ci_commands(root: Path, workflows: list[str]) -> list[str]:
     ci_commands: list[str] = []
     for wf in workflows:
         for cmd in _WORKFLOW_RUN_RE.findall(_read_text(root / wf)):
@@ -492,9 +484,11 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
                 cmd = cmd[1:-1].strip()
             if cmd and "${{" not in cmd and cmd not in ci_commands and len(ci_commands) < 25:
                 ci_commands.append(cmd)
-    if workflows:
-        add_stack("github-actions")
+    return ci_commands
 
+
+def _profile_scan_sources(root: Path, files: list[str], routes: dict[str, str], cli_commands: dict[str, str],
+                          add_stack: Any) -> list[str]:
     source_files: list[str] = []
     for rel in files:
         ext = Path(rel).suffix.lower()
@@ -511,6 +505,51 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
             routes.setdefault(route, rel)
         for cmd in _cli_in(text, ext):
             cli_commands.setdefault(cmd, rel)
+    return source_files
+
+
+def _profile_entrypoint_files(files: list[str], entrypoints: list[str]) -> None:
+    for name in ("__main__.py", "main.py", "app.py", "manage.py", "cli.py", "server.py", "index.js", "main.go"):
+        for rel in files:
+            if rel == name or rel.endswith("/" + name):
+                if rel.count("/") <= 2 and rel not in entrypoints:
+                    entrypoints.append(rel)
+
+
+def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
+    """Detect stack, manifests, entrypoints, CI commands, HTTP routes and CLI commands (stdlib only)."""
+    root = Path(repo_path).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository path {root} is not a directory")
+    files, truncated = _list_repo_files(root)
+    file_set = set(files)
+
+    stack: list[str] = []
+    manifests: list[str] = []
+    entrypoints: list[str] = []
+    cli_commands: dict[str, str] = {}
+    routes: dict[str, str] = {}
+    commands: dict[str, list[str]] = {"setup": [], "build": [], "test": [], "lint": [], "start": []}
+
+    def add_stack(name: str) -> None:
+        if name not in stack:
+            stack.append(name)
+
+    def add_cmd(kind: str, cmd: str) -> None:
+        if cmd and cmd not in commands[kind]:
+            commands[kind].append(cmd)
+
+    pyproject = _profile_python_manifests(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
+    _profile_package_json(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
+    _profile_cargo(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
+    _profile_other_manifests(root, file_set, manifests, entrypoints, add_stack, add_cmd)
+
+    workflows = sorted(f for f in files if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", f))
+    ci_commands = _profile_ci_commands(root, workflows)
+    if workflows:
+        add_stack("github-actions")
+
+    source_files = _profile_scan_sources(root, files, routes, cli_commands, add_stack)
 
     if "python" in stack and not commands["test"]:
         if any(f.startswith("tests/") for f in files):
@@ -519,11 +558,7 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
             )
             add_cmd("test", "python3 -m pytest -q" if uses_pytest else "python3 -m unittest discover -s tests -q")
         add_cmd("build", "python3 -W error -m compileall -q .")
-    for name in ("__main__.py", "main.py", "app.py", "manage.py", "cli.py", "server.py", "index.js", "main.go"):
-        for rel in files:
-            if rel == name or rel.endswith("/" + name):
-                if rel.count("/") <= 2 and rel not in entrypoints:
-                    entrypoints.append(rel)
+    _profile_entrypoint_files(files, entrypoints)
 
     return {
         "repo_path": str(root),
@@ -546,6 +581,16 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Hook validation
 # ---------------------------------------------------------------------------
+
+
+def _validate_hook_command(command: Any, idx: int) -> Any:
+    if isinstance(command, str):
+        if not command.strip():
+            raise ValueError(f"hooks[{idx}].command must be non-empty")
+        return command.strip()
+    if isinstance(command, list) and command and all(isinstance(c, str) and c for c in command):
+        return list(command)
+    raise ValueError(f"hooks[{idx}].command must be a non-empty string or argv list")
 
 
 def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
@@ -572,15 +617,7 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
         kind = str(raw.get("kind") or "custom").strip()
         if kind not in HOOK_KINDS:
             raise ValueError(f"hooks[{idx}].kind must be one of {', '.join(HOOK_KINDS)}; got {kind!r}")
-        command = raw.get("command")
-        if isinstance(command, str):
-            if not command.strip():
-                raise ValueError(f"hooks[{idx}].command must be non-empty")
-            command = command.strip()
-        elif isinstance(command, list) and command and all(isinstance(c, str) and c for c in command):
-            command = list(command)
-        else:
-            raise ValueError(f"hooks[{idx}].command must be a non-empty string or argv list")
+        command = _validate_hook_command(raw.get("command"), idx)
         optional = raw.get("optional", False)
         if not isinstance(optional, bool):
             raise ValueError(f"hooks[{idx}].optional must be a boolean")
@@ -1387,6 +1424,27 @@ def _run_doctor(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIM
 # ---------------------------------------------------------------------------
 
 
+def _feature_map_errors(fmap: list[Any]) -> list[str]:
+    errors: list[str] = []
+    ids: set[str] = set()
+    for idx, feat in enumerate(fmap):
+        fid = feat.get("id") if isinstance(feat, dict) else None
+        if not isinstance(fid, str) or not fid.strip():
+            errors.append(f"feature_map[{idx}] must be an object with a non-empty string `id`; got {fid!r}")
+            continue
+        if fid in ids:
+            errors.append(f"feature_map has duplicate id {fid!r}")
+        ids.add(fid)
+        if not _is_str_list(feat.get("paths"), non_empty_items=True) or not feat.get("paths"):
+            errors.append(f"feature_map[{idx}] ({fid}) `paths` must be a non-empty list of glob strings")
+        for key in ("commands", "scenarios"):
+            if key in feat and not _is_str_list(feat[key]):
+                errors.append(f"feature_map[{idx}] ({fid}) `{key}` must be a list of strings")
+        if "surface" in feat and not isinstance(feat["surface"], str):
+            errors.append(f"feature_map[{idx}] ({fid}) `surface` must be a string")
+    return errors
+
+
 def _validate_manifest(manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     version = manifest.get("schema_version")
@@ -1403,22 +1461,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> list[str]:
     if not isinstance(fmap, list):
         errors.append(f"harness.json `feature_map` must be a list; got {type(fmap).__name__}")
     else:
-        ids: set[str] = set()
-        for idx, feat in enumerate(fmap):
-            fid = feat.get("id") if isinstance(feat, dict) else None
-            if not isinstance(fid, str) or not fid.strip():
-                errors.append(f"feature_map[{idx}] must be an object with a non-empty string `id`; got {fid!r}")
-                continue
-            if fid in ids:
-                errors.append(f"feature_map has duplicate id {fid!r}")
-            ids.add(fid)
-            if not _is_str_list(feat.get("paths"), non_empty_items=True) or not feat.get("paths"):
-                errors.append(f"feature_map[{idx}] ({fid}) `paths` must be a non-empty list of glob strings")
-            for key in ("commands", "scenarios"):
-                if key in feat and not _is_str_list(feat[key]):
-                    errors.append(f"feature_map[{idx}] ({fid}) `{key}` must be a list of strings")
-            if "surface" in feat and not isinstance(feat["surface"], str):
-                errors.append(f"feature_map[{idx}] ({fid}) `surface` must be a string")
+        errors.extend(_feature_map_errors(fmap))
     surfaces = manifest.get("discovered_surfaces")
     if surfaces is not None:
         if not isinstance(surfaces, dict):
@@ -1452,6 +1495,42 @@ def _dead_globs(manifest: Optional[dict[str, Any]], files: list[str]) -> list[di
     return dead
 
 
+def _check_sections(info: dict[str, Any], errors: list[str], warnings: list[str]) -> None:
+    if not info["present"]:
+        errors.append(f"Missing {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}; run `hermes factonio harness init <repo>`.")
+        return
+    for section in info["missing_sections"]:
+        errors.append(f"verify.md is missing required `## {section}` section")
+    for section in EXTRA_SECTIONS:
+        if section not in info["sections"]:
+            warnings.append(f"verify.md has no `## {section}` section")
+
+
+def _check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnings: list[str]) -> dict[str, Any]:
+    cmds = info["phases"].get("doctor") or []
+    doctor = _run_doctor(root, cmds)
+    if not cmds:
+        warnings.append("Doctor section declares no commands")
+    for r in doctor["results"]:
+        if not r["ok"]:
+            errors.append(f"Doctor command failed: `{_fmt_cmd(r['command'])}` (exit {r['exit_code']})")
+    return doctor
+
+
+def _check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
+                     warnings: list[str]) -> Optional[dict[str, Any]]:
+    hooks_res = None
+    try:
+        hooks_res = run_harness_hooks(root, hooks=info["hooks"])
+        warnings.extend(hooks_res["warnings"])
+        for name in hooks_res["failed_required"]:
+            errors.append(f"Required hook {name!r} failed")
+    except ValueError as exc:
+        if not md_hook_errors:
+            errors.append(str(exc))
+    return hooks_res
+
+
 def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None
 ) -> dict[str, Any]:
@@ -1464,14 +1543,7 @@ def check_harness(
     errors: list[str] = []
     warnings: list[str] = []
     dead: list[dict[str, str]] = []
-    if not info["present"]:
-        errors.append(f"Missing {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}; run `hermes factonio harness init <repo>`.")
-    else:
-        for section in info["missing_sections"]:
-            errors.append(f"verify.md is missing required `## {section}` section")
-        for section in EXTRA_SECTIONS:
-            if section not in info["sections"]:
-                warnings.append(f"verify.md has no `## {section}` section")
+    _check_sections(info, errors, warnings)
     manifest_errors: list[str] = []
     if info["manifest_error"]:
         errors.append(info["manifest_error"])
@@ -1500,22 +1572,9 @@ def check_harness(
     pre_sha, pre_frozen = (_pre_execution_frozen_contract(root, gate, info["hooks"]) if run_doctor or run_hooks
                            else (None, {}))
     if run_doctor:
-        cmds = info["phases"].get("doctor") or []
-        doctor = _run_doctor(root, cmds)
-        if not cmds:
-            warnings.append("Doctor section declares no commands")
-        for r in doctor["results"]:
-            if not r["ok"]:
-                errors.append(f"Doctor command failed: `{_fmt_cmd(r['command'])}` (exit {r['exit_code']})")
+        doctor = _check_run_doctor(root, info, errors, warnings)
     if run_hooks:
-        try:
-            hooks_res = run_harness_hooks(root, hooks=info["hooks"])
-            warnings.extend(hooks_res["warnings"])
-            for name in hooks_res["failed_required"]:
-                errors.append(f"Required hook {name!r} failed")
-        except ValueError as exc:
-            if not md_hook_errors:
-                errors.append(str(exc))
+        hooks_res = _check_run_hooks(root, info, md_hook_errors, errors, warnings)
     if run_doctor or run_hooks:
         # A Doctor command or hook may regenerate a frozen baseline while it runs: re-check after execution,
         # both against the live harness and against the contract fixed before anything ran (execution may also
@@ -1695,7 +1754,7 @@ def _changed_status(root: Path, base_sha: Optional[str]) -> dict[str, str]:
         proc = _git_ro(root, ["diff", "--name-status", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
         if proc.returncode == 0:
             parts = proc.stdout.split("\0")
-            for status, path in zip(parts[0::2], parts[1::2]):
+            for status, path in zip(parts[0::2], parts[1::2], strict=False):
                 if path:
                     out[path] = status[:1]
     proc = _git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
@@ -1784,7 +1843,7 @@ def _concrete_prefix_match(globs: Iterable[str], rel: str) -> bool:
         pat = glob.strip()
         gparts = [*pat.split("/")[:-1], "**"] if pat.endswith("/") else pat.split("/")
         if len(gparts) > len(parts) and all("**" not in gp and glob_matches(gp, part)
-                                            for gp, part in zip(gparts, parts)):
+                                            for gp, part in zip(gparts, parts, strict=False)):
             return True
     return False
 
@@ -2006,6 +2065,49 @@ def _baseline_gates(root: Path, sha: str) -> Optional[dict[str, Any]]:
     }
 
 
+def _gate_required_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                                 live_by_name: dict[str, Any], short: str) -> None:
+    seen: set[str] = set()
+    for hook in baseline_hooks:
+        name = str(hook.get("name") or "").strip()
+        if not name or name in seen or hook.get("optional", False) is not False:
+            continue
+        seen.add(name)
+        current = live_by_name.get(name)
+        if current is None:
+            result["removed_required_hooks"].append(name)
+            result["findings"].append(f"Gate loosening: required hook {name!r} (required at {short}) was removed")
+        elif current.get("optional", False) is not False:
+            result["downgraded_hooks"].append(name)
+            result["findings"].append(
+                f"Gate loosening: required hook {name!r} was downgraded to optional (required at {short})"
+            )
+
+
+def _gate_doctor_findings(result: dict[str, Any], baseline_doctor: list[str], live_doctor: list[str],
+                          short: str) -> None:
+    live_doctor_set = {c.strip() for c in live_doctor}
+    for cmd in baseline_doctor:
+        if cmd.strip() not in live_doctor_set and cmd not in result["removed_doctor_commands"]:
+            result["removed_doctor_commands"].append(cmd)
+            result["findings"].append(f"Gate loosening: Doctor command `{cmd}` (present at {short}) was removed")
+
+
+def _gate_visual_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                               live_by_name: dict[str, Any], short: str) -> None:
+    for hook in baseline_hooks:
+        name = str(hook.get("name") or "").strip()
+        if not name or hook.get("kind") != "visual_diff":
+            continue
+        current = live_by_name.get(name)
+        reasons = _visual_hook_loosening(hook, current) if current is not None else []
+        if reasons and name not in result["loosened_visual_hooks"]:
+            result["loosened_visual_hooks"].append(name)
+            result["findings"].extend(
+                f"Gate loosening: visual_diff hook {name!r} {why} (vs {short})" for why in reasons
+            )
+
+
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
     """Strictly read-only: flag required hooks removed or downgraded to optional, dropped Doctor commands,
     committed `visual_diff` hooks whose command is edited, `max_diff` raised/removed/invalidated, or baseline
@@ -2055,38 +2157,10 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
 
     live_by_name = {str(h.get("name") or "").strip(): h for h in live_hooks}
     short = sha[:12]
-    seen: set[str] = set()
-    for hook in baseline["hooks"]:
-        name = str(hook.get("name") or "").strip()
-        if not name or name in seen or hook.get("optional", False) is not False:
-            continue
-        seen.add(name)
-        current = live_by_name.get(name)
-        if current is None:
-            result["removed_required_hooks"].append(name)
-            result["findings"].append(f"Gate loosening: required hook {name!r} (required at {short}) was removed")
-        elif current.get("optional", False) is not False:
-            result["downgraded_hooks"].append(name)
-            result["findings"].append(
-                f"Gate loosening: required hook {name!r} was downgraded to optional (required at {short})"
-            )
-    live_doctor_set = {c.strip() for c in live_doctor}
-    for cmd in baseline["doctor"]:
-        if cmd.strip() not in live_doctor_set and cmd not in result["removed_doctor_commands"]:
-            result["removed_doctor_commands"].append(cmd)
-            result["findings"].append(f"Gate loosening: Doctor command `{cmd}` (present at {short}) was removed")
+    _gate_required_hook_findings(result, baseline["hooks"], live_by_name, short)
+    _gate_doctor_findings(result, baseline["doctor"], live_doctor, short)
     frozen: dict[str, list[str]] = {}
-    for hook in baseline["hooks"]:
-        name = str(hook.get("name") or "").strip()
-        if not name or hook.get("kind") != "visual_diff":
-            continue
-        current = live_by_name.get(name)
-        reasons = _visual_hook_loosening(hook, current) if current is not None else []
-        if reasons and name not in result["loosened_visual_hooks"]:
-            result["loosened_visual_hooks"].append(name)
-            result["findings"].extend(
-                f"Gate loosening: visual_diff hook {name!r} {why} (vs {short})" for why in reasons
-            )
+    _gate_visual_hook_findings(result, baseline["hooks"], live_by_name, short)
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = _collect_frozen_globs(baseline["hooks"], live_hooks)
     result["visual_baseline_changes"] = _frozen_baseline_changes(root, frozen, sha)
@@ -2276,23 +2350,7 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
         "gate_loosening": _unchecked_gate(base_ref),
     }
     if not info["present"]:
-        gate = detect_harness_gate_loosening(root, base_ref) if _is_git_repo(root) else _unchecked_gate(base_ref)
-        recs = [
-            f"No {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}: run `hermes factonio harness init {target['repo']}` "
-            "(or `factonio_bootstrap_verify` action=init) and commit the result."
-        ]
-        if gate["loosened"]:
-            result["warnings"].extend(gate["findings"])
-            recs.append(_GATE_LOOSENING_RECOMMENDATION)
-        result.update(
-            drifted=True,
-            severity="missing",
-            recommendations=recs,
-            gate_loosening=gate,
-            visual_baseline_changes=list(gate.get("visual_baseline_changes") or []),
-        )
-        result["drift_classification"] = classify_harness_drift(result)
-        return result
+        return _audit_missing_harness(result, root, base_ref, target["repo"])
 
     manifest = info["manifest"] if not info["manifest_error"] else None
     if info["manifest_error"]:
@@ -2302,21 +2360,112 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
     result["manifest_errors"].extend(_verify_md_hook_errors(info))
     result["warnings"].extend(result["manifest_errors"])
     is_git = _is_git_repo(root)
-    if not is_git:
-        result["warnings"].append("Not a git repository: change-based drift checks skipped")
-        if base_ref:
-            raise ValueError(f"base_ref {base_ref!r} given but {root} is not a git repository")
-        base_sha, base_source = None, "none"
-    else:
-        base_sha, base_source = _audit_base(root, base_ref, manifest)
-        result["head_commit"] = _head_commit(root)
-        if base_sha is None:
-            result["warnings"].append("No base commit found; only uncommitted changes are considered")
+    base_sha, base_source = _audit_resolve_base(result, root, base_ref, manifest, is_git)
     result["base_commit"] = base_sha
     result["base_source"] = base_source
 
     changed = _changed_files(root, base_sha) if is_git else []
     result["changed_files"] = changed
+    _audit_feature_drift(result, manifest, changed)
+
+    files, _ = _list_repo_files(root)
+    dead = _dead_globs(manifest, files)
+    result["orphaned_glob_details"] = dead
+    result["orphaned_globs"] = sorted({d["glob"] for d in dead})
+
+    _audit_surface_drift(result, root, manifest)
+
+    formal = _audit_formal_invariants(
+        root, info["hooks"], files=_invariant_files(root), harness_base=base_sha, harness_base_source=base_source,
+        is_git=is_git,
+    )
+    result["formal_invariants"] = formal
+    for key in ("stale_invariants", "dead_cover_globs", "unresolved_sync_commits"):
+        result[key] = formal[key]
+    if formal["manifest_errors"]:
+        result["manifest_errors"].extend(formal["manifest_errors"])
+        result["warnings"].extend(formal["manifest_errors"])
+
+    recs: list[str] = result["recommendations"]
+    _audit_doc_recommendations(result, recs)
+    doc_drifted = any(
+        result[k]
+        for k in (
+            "uncovered_changed_files", "stale_features", "orphaned_globs",
+            "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
+            "stale_invariants", "dead_cover_globs",
+        )
+    )
+    if doc_drifted:
+        recs.append(
+            f"Refresh with `hermes factonio harness init {target['repo']} --force` (hooks are preserved) "
+            "or edit .factonio/ by hand, then commit it so the audit baseline moves forward."
+        )
+    gate = _audit_gate(root, base_ref, base_sha, is_git, result["head_commit"])
+    result["gate_loosening"] = gate
+    if gate["loosened"]:
+        result["warnings"].extend(gate["findings"])
+        recs.append(_GATE_LOOSENING_RECOMMENDATION)
+    if is_git:
+        frozen = {str(h.get("name")): _frozen_baseline_globs(h) for h in info["hooks"] if _frozen_baseline_globs(h)}
+        result["visual_baseline_changes"] = _merge_baseline_changes(
+            list(gate.get("visual_baseline_changes") or []),
+            _frozen_baseline_changes(root, frozen, _frozen_baseline_base(root, base_ref, base_sha)),
+        )
+    if result["visual_baseline_changes"]:
+        recs.append(_FROZEN_BASELINE_RECOMMENDATION)
+    if result["manifest_errors"]:
+        recs.append(
+            f"Repair the malformed {HARNESS_DIR_NAME}/ manifest or hooks ({len(result['manifest_errors'])} "
+            f"error(s)); `hermes factonio harness check {target['repo']}` lists them."
+        )
+    drifted = (
+        doc_drifted or gate["loosened"] or bool(result["manifest_errors"]) or bool(result["visual_baseline_changes"])
+    )
+    result["drifted"] = drifted
+    result["severity"] = "stale" if drifted else "clean"
+    classification = classify_harness_drift(result)
+    result["drift_classification"] = classification
+    if classification["classification"] != "clean":
+        recs.append(f"Drift classification `{classification['classification']}`: {classification['recommended_action']}")
+    return result
+
+
+def _audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional[str], repo: str) -> dict[str, Any]:
+    gate = detect_harness_gate_loosening(root, base_ref) if _is_git_repo(root) else _unchecked_gate(base_ref)
+    recs = [
+        f"No {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}: run `hermes factonio harness init {repo}` "
+        "(or `factonio_bootstrap_verify` action=init) and commit the result."
+    ]
+    if gate["loosened"]:
+        result["warnings"].extend(gate["findings"])
+        recs.append(_GATE_LOOSENING_RECOMMENDATION)
+    result.update(
+        drifted=True,
+        severity="missing",
+        recommendations=recs,
+        gate_loosening=gate,
+        visual_baseline_changes=list(gate.get("visual_baseline_changes") or []),
+    )
+    result["drift_classification"] = classify_harness_drift(result)
+    return result
+
+
+def _audit_resolve_base(result: dict[str, Any], root: Path, base_ref: Optional[str],
+                        manifest: Optional[dict[str, Any]], is_git: bool) -> tuple[Optional[str], Optional[str]]:
+    if not is_git:
+        result["warnings"].append("Not a git repository: change-based drift checks skipped")
+        if base_ref:
+            raise ValueError(f"base_ref {base_ref!r} given but {root} is not a git repository")
+        return None, "none"
+    base_sha, base_source = _audit_base(root, base_ref, manifest)
+    result["head_commit"] = _head_commit(root)
+    if base_sha is None:
+        result["warnings"].append("No base commit found; only uncommitted changes are considered")
+    return base_sha, base_source
+
+
+def _audit_feature_drift(result: dict[str, Any], manifest: Optional[dict[str, Any]], changed: list[str]) -> None:
     raw_features = (manifest or {}).get("feature_map")
     features = [f for f in raw_features if isinstance(f, dict)] if isinstance(raw_features, list) else []
     all_globs = [p for f in features for p in _str_list(f.get("paths"))]
@@ -2331,11 +2480,8 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
                 {"id": str(feat.get("id")), "surface": feat.get("surface"), "changed_files": hits}
             )
 
-    files, _ = _list_repo_files(root)
-    dead = _dead_globs(manifest, files)
-    result["orphaned_glob_details"] = dead
-    result["orphaned_globs"] = sorted({d["glob"] for d in dead})
 
+def _audit_surface_drift(result: dict[str, Any], root: Path, manifest: Optional[dict[str, Any]]) -> None:
     surfaces = (manifest or {}).get("discovered_surfaces")
     if (
         isinstance(surfaces, dict)
@@ -2353,18 +2499,8 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
     else:
         result["warnings"].append("No harness.json discovered_surfaces baseline: route/CLI drift not computed")
 
-    formal = _audit_formal_invariants(
-        root, info["hooks"], files=_invariant_files(root), harness_base=base_sha, harness_base_source=base_source,
-        is_git=is_git,
-    )
-    result["formal_invariants"] = formal
-    for key in ("stale_invariants", "dead_cover_globs", "unresolved_sync_commits"):
-        result[key] = formal[key]
-    if formal["manifest_errors"]:
-        result["manifest_errors"].extend(formal["manifest_errors"])
-        result["warnings"].extend(formal["manifest_errors"])
 
-    recs: list[str] = result["recommendations"]
+def _audit_doc_recommendations(result: dict[str, Any], recs: list[str]) -> None:
     if result["uncovered_changed_files"]:
         recs.append(
             f"Add feature_map entries covering {len(result['uncovered_changed_files'])} changed source file(s): "
@@ -2402,19 +2538,10 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
             "Point `sync_commit` at a commit reachable in this checkout (squash merges rewrite SHAs): "
             + ", ".join(u["name"] for u in result["unresolved_sync_commits"])
         )
-    doc_drifted = any(
-        result[k]
-        for k in (
-            "uncovered_changed_files", "stale_features", "orphaned_globs",
-            "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
-            "stale_invariants", "dead_cover_globs",
-        )
-    )
-    if doc_drifted:
-        recs.append(
-            f"Refresh with `hermes factonio harness init {target['repo']} --force` (hooks are preserved) "
-            "or edit .factonio/ by hand, then commit it so the audit baseline moves forward."
-        )
+
+
+def _audit_gate(root: Path, base_ref: Optional[str], base_sha: Optional[str], is_git: bool,
+                head_commit: Optional[str]) -> dict[str, Any]:
     gate = detect_harness_gate_loosening(root, base_sha) if base_sha else _unchecked_gate(base_ref)
     tried = {base_sha}
     live_gate: Optional[dict[str, Any]] = None  # a `baseline_source: live` result compares no committed gates
@@ -2432,39 +2559,13 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
         if step == "fallback":
             nxt = _frozen_baseline_base(root, base_ref, base_sha) if is_git else None
         else:
-            nxt = result["head_commit"]
+            nxt = head_commit
         if nxt and nxt not in tried:
             tried.add(nxt)
             gate = detect_harness_gate_loosening(root, nxt)
     if live_gate is not None and live_gate is not gate:
         gate = _merge_gate(gate, live_gate) if gate["checked"] else live_gate
-    result["gate_loosening"] = gate
-    if gate["loosened"]:
-        result["warnings"].extend(gate["findings"])
-        recs.append(_GATE_LOOSENING_RECOMMENDATION)
-    if is_git:
-        frozen = {str(h.get("name")): _frozen_baseline_globs(h) for h in info["hooks"] if _frozen_baseline_globs(h)}
-        result["visual_baseline_changes"] = _merge_baseline_changes(
-            list(gate.get("visual_baseline_changes") or []),
-            _frozen_baseline_changes(root, frozen, _frozen_baseline_base(root, base_ref, base_sha)),
-        )
-    if result["visual_baseline_changes"]:
-        recs.append(_FROZEN_BASELINE_RECOMMENDATION)
-    if result["manifest_errors"]:
-        recs.append(
-            f"Repair the malformed {HARNESS_DIR_NAME}/ manifest or hooks ({len(result['manifest_errors'])} "
-            f"error(s)); `hermes factonio harness check {target['repo']}` lists them."
-        )
-    drifted = (
-        doc_drifted or gate["loosened"] or bool(result["manifest_errors"]) or bool(result["visual_baseline_changes"])
-    )
-    result["drifted"] = drifted
-    result["severity"] = "stale" if drifted else "clean"
-    classification = classify_harness_drift(result)
-    result["drift_classification"] = classification
-    if classification["classification"] != "clean":
-        recs.append(f"Drift classification `{classification['classification']}`: {classification['recommended_action']}")
-    return result
+    return gate
 
 
 _DRIFT_PRIORITY: tuple[str, ...] = ("product_regression", "harness_gap", "doc_drift")
@@ -2515,6 +2616,50 @@ def _unchecked_gate(base_ref: Optional[str]) -> dict[str, Any]:
     }
 
 
+def _classify_audit_doc_drift(audit: dict[str, Any], reasons: dict[str, list[str]]) -> None:
+    for key, label in (
+        ("uncovered_changed_files", "changed source files outside every feature_map glob"),
+        ("stale_features", "features whose files changed since the baseline"),
+        ("orphaned_globs", "feature_map globs matching no files"),
+        ("new_routes", "new HTTP routes"),
+        ("removed_routes", "removed HTTP routes"),
+        ("new_cli_commands", "new CLI commands"),
+        ("removed_cli_commands", "removed CLI commands"),
+    ):
+        items = _str_list(audit.get(key))
+        if items:
+            reasons["doc_drift"].append(f"{len(items)} {label}: " + ", ".join(items[:5]))
+    for key, label in (
+        ("stale_invariants", "formal invariants whose covered files changed since their sync_commit"),
+        ("dead_cover_globs", "formal-invariant covers globs matching no files"),
+        ("visual_baseline_changes", "frozen visual_diff baselines modified"),
+    ):
+        items = [i for i in audit.get(key) or [] if isinstance(i, dict)]
+        if items:
+            names = sorted({str(i.get("name") or i.get("hook")) for i in items})
+            reasons["doc_drift"].append(f"{len(items)} {label}: " + ", ".join(names[:5]))
+
+
+def _classify_runtime_results(check: dict[str, Any], reasons: dict[str, list[str]]) -> None:
+    doctor = _as_dict(check.get("doctor"))
+    for r in doctor.get("results") or []:
+        if isinstance(r, dict) and not r.get("ok"):
+            why = "timed out" if r.get("timed_out") else f"exit {r.get('exit_code')}"
+            reasons["harness_gap"].append(f"Doctor command `{_fmt_cmd(r.get('command'))}` failed ({why})")
+    hook_results = _as_dict(check.get("hook_results"))
+    for r in hook_results.get("results") or []:
+        if not isinstance(r, dict) or r.get("ok"):
+            continue
+        name = r.get("name")
+        kind = "optional" if r.get("optional") else "required"
+        if r.get("timed_out") or r.get("exit_code") in _ENV_EXIT_CODES or r.get("exit_code") is None:
+            why = "timed out" if r.get("timed_out") else f"could not run (exit {r.get('exit_code')})"
+            reasons["harness_gap"].append(f"{kind.capitalize()} hook {name!r} {why}")
+        elif kind == "required":
+            reasons["product_regression"].append(f"Required hook {name!r} failed (exit {r.get('exit_code')})")
+        # An optional hook that ran and failed is a disclosed limit, not a gate: it does not classify drift.
+
+
 def classify_harness_drift(
     audit_result: Optional[dict[str, Any]], check_result: Optional[dict[str, Any]] = None
 ) -> dict[str, Any]:
@@ -2545,27 +2690,7 @@ def classify_harness_drift(
     severity = audit.get("severity")
     if severity == "missing" or (check and check.get("present") is False):
         reasons["doc_drift"].append(f"No {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}: the harness is missing")
-    for key, label in (
-        ("uncovered_changed_files", "changed source files outside every feature_map glob"),
-        ("stale_features", "features whose files changed since the baseline"),
-        ("orphaned_globs", "feature_map globs matching no files"),
-        ("new_routes", "new HTTP routes"),
-        ("removed_routes", "removed HTTP routes"),
-        ("new_cli_commands", "new CLI commands"),
-        ("removed_cli_commands", "removed CLI commands"),
-    ):
-        items = _str_list(audit.get(key))
-        if items:
-            reasons["doc_drift"].append(f"{len(items)} {label}: " + ", ".join(items[:5]))
-    for key, label in (
-        ("stale_invariants", "formal invariants whose covered files changed since their sync_commit"),
-        ("dead_cover_globs", "formal-invariant covers globs matching no files"),
-        ("visual_baseline_changes", "frozen visual_diff baselines modified"),
-    ):
-        items = [i for i in audit.get(key) or [] if isinstance(i, dict)]
-        if items:
-            names = sorted({str(i.get("name") or i.get("hook")) for i in items})
-            reasons["doc_drift"].append(f"{len(items)} {label}: " + ", ".join(names[:5]))
+    _classify_audit_doc_drift(audit, reasons)
     gate_findings: list[str] = []
     for source in (audit, check):
         gate = _as_dict(source.get("gate_loosening"))
@@ -2573,23 +2698,7 @@ def classify_harness_drift(
             gate_findings.extend(f for f in _str_list(gate.get("findings")) if f not in gate_findings)
     reasons["doc_drift"].extend(gate_findings)
 
-    doctor = _as_dict(check.get("doctor"))
-    for r in doctor.get("results") or []:
-        if isinstance(r, dict) and not r.get("ok"):
-            why = "timed out" if r.get("timed_out") else f"exit {r.get('exit_code')}"
-            reasons["harness_gap"].append(f"Doctor command `{_fmt_cmd(r.get('command'))}` failed ({why})")
-    hook_results = _as_dict(check.get("hook_results"))
-    for r in hook_results.get("results") or []:
-        if not isinstance(r, dict) or r.get("ok"):
-            continue
-        name = r.get("name")
-        kind = "optional" if r.get("optional") else "required"
-        if r.get("timed_out") or r.get("exit_code") in _ENV_EXIT_CODES or r.get("exit_code") is None:
-            why = "timed out" if r.get("timed_out") else f"could not run (exit {r.get('exit_code')})"
-            reasons["harness_gap"].append(f"{kind.capitalize()} hook {name!r} {why}")
-        elif kind == "required":
-            reasons["product_regression"].append(f"Required hook {name!r} failed (exit {r.get('exit_code')})")
-        # An optional hook that ran and failed is a disclosed limit, not a gate: it does not classify drift.
+    _classify_runtime_results(check, reasons)
     runtime_prefixes = ("Doctor command failed:", "Required hook ")
     for err in _str_list(check.get("errors")):
         if err.startswith(runtime_prefixes) or err in gate_findings or err in manifest_errors:

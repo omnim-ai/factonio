@@ -19,7 +19,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. It defi
 5. Run all verification commands before reporting done:
    - `python3 -m unittest discover -s tests -v`
    - `python3 -W error -m compileall -q .`
-   - `uvx ruff check --select E9,F .`
+   - `uvx ruff check .` (Ruff `E9,F,B,C901` with `max-complexity = 15`, configured in `pyproject.toml`)
+   - `uvx mypy` (incremental type check over `pyproject.toml` `[tool.mypy] files`)
    - `node --check desktop/plugin.js`
    - `python3 tools/check_repo_integrity.py`
 6. Report exact commands run, outcomes, and any remaining limitations. Do not weaken assertions to make a failing test pass.
@@ -37,3 +38,10 @@ Each rule sits on the strongest rung of the `/correct` enforcement ladder (`Arch
 | Isolated `HERMES_HOME` in tests (never touch real `~/.hermes`) | `tests/_env.py` `isolated_hermes_home()`, `.factonio/harness.json` Drive wrapper | Test | 0 | - |
 | Bundled skill bloat budget (`<= 4,500` tokens per `skills/*/SKILL.md`) | `.factonio/harness.json` required `skill-bloat` invariant hook (`python3 tools/eval_skills.py bloat skills --fail-on-over-budget`) | Harness | 1 | 2026-11-27 |
 | Wave 5 simplicity rule: small, fail-closed contracts over custom mini-parsers/regex dialects (decisions `d_9dc6423042b1` / `d_1b69f416199c`) | `AGENTS.md` §Completing a change #2 (watch item; promote if repeated) | Prose | 1 | 2026-11-26 |
+| Lint & complexity floor: Ruff `E9,F,B,C901` with `max-complexity = 15` (only FastAPI `B008` ignored in `dashboard/plugin_api.py`) | `pyproject.toml` `[tool.ruff]`, `.github/workflows/ci.yml` `Lint & manifest` (`uvx ruff check .`), `.factonio/harness.json` required `ruff-static` hook, `tests/test_architecture_invariants.py` `TestQualityFloor` | Lint/CI + Harness | 0 | - |
+| Incremental `mypy` over the typed core (`pyproject.toml` `[tool.mypy] files`) | `.github/workflows/ci.yml` `Mypy incremental type check` (`uvx mypy`), `.factonio/harness.json` required `mypy-core` hook, `tests/test_architecture_invariants.py` `TestQualityFloor` | Types | 0 | - |
+| Acyclic 5-layer import DAG: zero top-level / lazy cycles, zero cross-module `_private` imports, one `kanban.db` opener, one `FULL_SHA_RE`, one `git` / `gh` seam, stdlib-only `python3 -S tools/eval_skills.py` closure | `tests/test_architecture_invariants.py` (AST scan, `TestLayeredDag`) | Architecture + Test | 0 | - |
+| Unified domain trail recording (`pr_gate` / `merge_pr` / `harness_audit` rows written once by the domain function on every surface) | `tests/test_unified_trail_recording.py`, `tests/test_trail.py` | Architecture + Test | 0 | - |
+| Atomic, locked `config.save_settings` (`settings_lock()` + `flock`, fsynced temp file + `os.replace`) and one canonical Dashboard package identity | `tests/test_dashboard_identity_and_settings.py` | Test | 0 | - |
+| Simplified `visual_diff` gate: byte-identical `command` + declarative `max_diff` tightening (decision `d_708be9862999`) | `harness.py` `detect_harness_gate_loosening`, `tests/test_verify_harness.py` | Harness + Test | 0 | - |
+| Allowlist-first, fail-closed `eval_skills.py` barrier audit + minimal `execute_code` AST whitelist (decisions `d_708be9862999` / `d_7bb5a9480480` / `d_620b2f058fc4`) | `eval_skills.py` `audit_barrier_leaks`, `tests/test_eval_skills.py` | Architecture + Test | 0 | - |

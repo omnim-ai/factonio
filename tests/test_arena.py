@@ -438,7 +438,7 @@ class TestArenaFixRound1(unittest.TestCase):
         for fail_at in (2, 3):
             calls = {"n": 0}
 
-            def flaky(*args: Any, **kwargs: Any) -> str:
+            def flaky(*args: Any, calls=calls, fail_at=fail_at, **kwargs: Any) -> str:
                 calls["n"] += 1
                 if calls["n"] == fail_at:
                     raise sqlite3.OperationalError("disk I/O error")

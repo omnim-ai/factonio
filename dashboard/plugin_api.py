@@ -557,7 +557,7 @@ def _read_confined_report(tenant_dir: str) -> Optional[tuple[bytes, os.stat_resu
         if not stat.S_ISREG(st.st_mode):
             raise forbidden
         # Re-check every pinned component still names the opened inode (no swap during the walk).
-        for parent, name, fd in zip(fds, (*parts, _REPORT_NAME), fds[1:]):
+        for parent, name, fd in zip(fds, (*parts, _REPORT_NAME), fds[1:], strict=False):
             try:
                 now = os.stat(name, dir_fd=parent, follow_symlinks=False)
             except OSError as exc:

@@ -129,7 +129,7 @@ def parse_json_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def parse_panel_tag(body: Any) -> Optional[dict[str, str]]:
+def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
     """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card stamp."""
     text = str(body or "")
     m = _PANEL_TAG_RE.search(text)
@@ -614,6 +614,63 @@ def _load_local_verify_cards(
     return tasks, runs_by_task
 
 
+def _match_local_verify_cards(
+    tasks: list[dict[str, Any]],
+    runs_by_task: dict[Any, list[dict[str, Any]]],
+    *,
+    branch: str,
+    sha: str,
+    repo_key: str,
+) -> list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]]:
+    matched: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]] = []
+    for task in tasks:
+        phase = classify_phase(task)
+        local = local_target_from_body(task.get("body"))
+        if phase not in VERIFY_PHASES or local is None:
+            continue
+        if local["branch"] != branch or local["head_sha"] != sha or str(local.get("repo") or "").lower() != repo_key:
+            continue
+        runs = runs_by_task.get(task["id"], [])
+        tag = parse_panel_tag(task.get("body"))
+        lane = {
+            "task_id": task["id"],
+            "phase": phase,
+            "status": str(task.get("status") or ""),
+            "verdict": explicit_verify_verdict(runs),
+            "panel_id": tag["panel_id"] if tag else None,
+            "vendor": tag["vendor"] if tag else None,
+        }
+        matched.append((task, runs, {**lane, "_base": local["base_branch"]}))
+    return matched
+
+
+def _apply_panel_status(
+    out: dict[str, Any],
+    panels: dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]],
+    *,
+    blockers: list[dict[str, Any]],
+    blocker_note: str,
+    sha: str,
+    trail_db: Optional[Path],
+) -> None:
+    def _recency(pid: str) -> tuple[float, int]:
+        return max((float(t.get("created_at") or 0), int(t.get("seq") or 0)) for t, _ in panels[pid])
+
+    pid = max(panels, key=_recency)
+    panel_lanes = [panel_lane(t, r, parse_panel_tag(t.get("body")) or {}) for t, r in panels[pid]]
+    expected = expected_panel_lane_ids(pid, panel_lanes, db_path=trail_db)
+    summary = summarize_panel(pid, panel_lanes, expected_lane_ids=expected)
+    out.update(mode="panel", panel_id=pid, consensus=str(summary["consensus"]))
+    if expected is None:
+        out["reason"] = f"Panel {pid} has no recorded lane roster (spawn_verify); it cannot be confirmed complete."
+    elif summary["consensus"] != "pass" or summary.get("merge_allowed") is not True or summary["missing_lane_ids"]:
+        out["reason"] = f"Panel {pid} consensus is {summary['consensus']}: {summary.get('reason') or 'not passing'}"
+    elif blockers:
+        out["reason"] = blocker_note
+    else:
+        out.update(verified=True, reason=f"Panel {pid} passed with every expected lane at {sha}.")
+
+
 def local_branch_verification_status(
     db_path: Path,
     *,
@@ -647,25 +704,7 @@ def local_branch_verification_status(
     except sqlite3.Error:
         return _status_result(reason="kanban.db unreadable: local verification cannot be confirmed.")
 
-    matched: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]] = []
-    for task in tasks:
-        phase = classify_phase(task)
-        local = local_target_from_body(task.get("body"))
-        if phase not in VERIFY_PHASES or local is None:
-            continue
-        if local["branch"] != branch or local["head_sha"] != sha or str(local.get("repo") or "").lower() != repo_key:
-            continue
-        runs = runs_by_task.get(task["id"], [])
-        tag = parse_panel_tag(task.get("body"))
-        lane = {
-            "task_id": task["id"],
-            "phase": phase,
-            "status": str(task.get("status") or ""),
-            "verdict": explicit_verify_verdict(runs),
-            "panel_id": tag["panel_id"] if tag else None,
-            "vendor": tag["vendor"] if tag else None,
-        }
-        matched.append((task, runs, {**lane, "_base": local["base_branch"]}))
+    matched = _match_local_verify_cards(tasks, runs_by_task, branch=branch, sha=sha, repo_key=repo_key)
     if not matched:
         return _status_result(reason=f"No local verification cards found for {branch} at {sha}.")
 
@@ -686,22 +725,7 @@ def local_branch_verification_status(
         if lane["panel_id"]:
             panels.setdefault(lane["panel_id"], []).append((task, runs))
     if panels:
-        def _recency(pid: str) -> tuple[float, int]:
-            return max((float(t.get("created_at") or 0), int(t.get("seq") or 0)) for t, _ in panels[pid])
-
-        pid = max(panels, key=_recency)
-        panel_lanes = [panel_lane(t, r, parse_panel_tag(t.get("body")) or {}) for t, r in panels[pid]]
-        expected = expected_panel_lane_ids(pid, panel_lanes, db_path=trail_db)
-        summary = summarize_panel(pid, panel_lanes, expected_lane_ids=expected)
-        out.update(mode="panel", panel_id=pid, consensus=str(summary["consensus"]))
-        if expected is None:
-            out["reason"] = f"Panel {pid} has no recorded lane roster (spawn_verify); it cannot be confirmed complete."
-        elif summary["consensus"] != "pass" or summary.get("merge_allowed") is not True or summary["missing_lane_ids"]:
-            out["reason"] = f"Panel {pid} consensus is {summary['consensus']}: {summary.get('reason') or 'not passing'}"
-        elif blockers:
-            out["reason"] = blocker_note
-        else:
-            out.update(verified=True, reason=f"Panel {pid} passed with every expected lane at {sha}.")
+        _apply_panel_status(out, panels, blockers=blockers, blocker_note=blocker_note, sha=sha, trail_db=trail_db)
         return out
 
     diff_ok = any(c["phase"] == "verify-diff" and c["status"] == "done" and c["verdict"] == "pass" for c in standard)

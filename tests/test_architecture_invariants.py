@@ -2,13 +2,18 @@
 
 Pins the layered module graph from the SOLID refactor: no internal import cycles (top-level, and
 top-level plus function-local lazy imports combined), no cross-module ``_private`` imports or
-``module._private`` attribute reads, one read-only `kanban.db` opener, and one full-SHA regex.
+``module._private`` attribute reads, the 5-layer DAG, one read-only `kanban.db` opener, one
+full-SHA regex, and the `pyproject.toml` Ruff + mypy quality floor enforced by CI and the harness.
 """
 
 from __future__ import annotations
 
 import ast
+import json
 import re
+import subprocess
+import sys
+import tomllib
 import unittest
 from pathlib import Path
 from typing import NamedTuple
@@ -58,61 +63,87 @@ class _Scan(NamedTuple):
     private: list[str]
 
 
+def _import_from_target(mod: str, node: ast.ImportFrom) -> str | None:
+    """Internal module named by ``from <x> import ...`` (relative or absolute ``factonio.``), else ``None``."""
+    if node.level:
+        base = _package_of(mod)
+        base = base[: len(base) - (node.level - 1)] if node.level > 1 else base
+        return ".".join(base + ([node.module] if node.module else []))
+    if node.module and (node.module == "factonio" or node.module.startswith("factonio.")):
+        return node.module[len("factonio"):].lstrip(".")
+    return None
+
+
+def _is_private(name: str) -> bool:
+    return name.startswith("_") and not name.startswith("__")
+
+
+class _Scanner:
+    """Collects one module's internal import edges, import aliases and cross-module private accesses."""
+
+    def __init__(self, mod: str, tree: ast.Module) -> None:
+        self.mod = mod
+        self.toplevel: set[int] = set()
+        for stmt in tree.body:
+            nodes = ast.walk(stmt) if isinstance(stmt, (ast.If, ast.Try)) else [stmt]
+            self.toplevel.update(id(n) for n in nodes)
+        self.top: set[str] = set()
+        self.lazy: set[str] = set()
+        self.private: list[str] = []
+        self.aliases: dict[str, str] = {}
+
+    def add(self, target: str, node: ast.AST) -> None:
+        if target != self.mod:
+            (self.top if id(node) in self.toplevel else self.lazy).add(target)
+
+    def import_from(self, node: ast.ImportFrom) -> None:
+        target = _import_from_target(self.mod, node)
+        if target is None:
+            return
+        for alias in node.names:
+            sub = f"{target}.{alias.name}" if target else alias.name
+            if sub in MODULES:
+                self.add(sub, node)
+                self.aliases[alias.asname or alias.name] = sub
+            elif target in MODULES:
+                self.add(target, node)
+                if _is_private(alias.name) and target != self.mod:
+                    self.private.append(f"{self.mod}:{node.lineno} from {target} import {alias.name}")
+
+    def import_(self, node: ast.Import) -> None:
+        for alias in node.names:
+            name = alias.name[len("factonio."):] if alias.name.startswith("factonio.") else None
+            if name in MODULES:
+                self.add(name, node)
+
+    def assign(self, node: ast.Assign) -> None:
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target = _dynamic_module(node.value)
+            if target is not None:
+                self.add(target, node)
+                self.aliases[node.targets[0].id] = target
+
+    def attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.value, ast.Name) and node.value.id in self.aliases and _is_private(node.attr):
+            self.private.append(f"{self.mod}:{node.lineno} {self.aliases[node.value.id]}.{node.attr}")
+
+
 def _scan(mod: str) -> _Scan:
     """Internal import edges (``top`` / ``lazy``) and cross-module private name accesses."""
     tree = ast.parse(MODULES[mod].read_text(encoding="utf-8"))
-    toplevel: set[int] = set()
-    for stmt in tree.body:
-        nodes = ast.walk(stmt) if isinstance(stmt, (ast.If, ast.Try)) else [stmt]
-        toplevel.update(id(n) for n in nodes)
-    top: set[str] = set()
-    lazy: set[str] = set()
-    private: list[str] = []
-    aliases: dict[str, str] = {}
-
-    def add(target: str, node: ast.AST) -> None:
-        if target != mod:
-            (top if id(node) in toplevel else lazy).add(target)
-
+    scanner = _Scanner(mod, tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            if node.level:
-                base = _package_of(mod)
-                base = base[: len(base) - (node.level - 1)] if node.level > 1 else base
-                target = ".".join(base + ([node.module] if node.module else []))
-            elif node.module and (node.module == "factonio" or node.module.startswith("factonio.")):
-                target = node.module[len("factonio"):].lstrip(".")
-            else:
-                continue
-            for alias in node.names:
-                sub = f"{target}.{alias.name}" if target else alias.name
-                if sub in MODULES:
-                    add(sub, node)
-                    aliases[alias.asname or alias.name] = sub
-                elif target in MODULES:
-                    add(target, node)
-                    if alias.name.startswith("_") and not alias.name.startswith("__") and target != mod:
-                        private.append(f"{mod}:{node.lineno} from {target} import {alias.name}")
+            scanner.import_from(node)
         elif isinstance(node, ast.Import):
-            for alias in node.names:
-                name = alias.name[len("factonio."):] if alias.name.startswith("factonio.") else None
-                if name in MODULES:
-                    add(name, node)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target = _dynamic_module(node.value)
-            if target is not None:
-                add(target, node)
-                aliases[node.targets[0].id] = target
+            scanner.import_(node)
+        elif isinstance(node, ast.Assign):
+            scanner.assign(node)
+    # Aliases are complete only after every import is seen, so attribute reads are a second pass.
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in aliases
-            and node.attr.startswith("_")
-            and not node.attr.startswith("__")
-        ):
-            private.append(f"{mod}:{node.lineno} {aliases[node.value.id]}.{node.attr}")
-    return _Scan(top, lazy, private)
+        if isinstance(node, ast.Attribute):
+            scanner.attribute(node)
+    return _Scan(scanner.top, scanner.lazy, scanner.private)
 
 
 SCANS = {mod: _scan(mod) for mod in MODULES}
@@ -236,6 +267,79 @@ class TestSingleSources(unittest.TestCase):
         raw_argv = re.compile(r"""\[\s*["'](?:git|gh)["']\s*,""")
         offenders = [m for m in MODULES if m != "git_cli" and raw_argv.search(_source(m))]
         self.assertEqual(offenders, [], "git/gh argv must be built by git_cli")
+
+
+# Strict 5-layer DAG (spec "Shape A"): a module may import only from its own layer or below.
+LAYERS: dict[str, int] = {
+    "vocabulary": 0, "validators": 0, "git_cli": 0, "store_kanban": 0,
+    "config": 1, "trail": 1,
+    "verification": 2, "harness": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
+    "repos": 3, "watchdog": 3, "issues": 3, "orchestrator": 3,
+    "commands": 4, "agent_tools": 4, "dashboard": 4, "": 4,
+}
+
+
+def _layer(mod: str) -> int:
+    return LAYERS[mod.split(".")[0]]
+
+
+class TestLayeredDag(unittest.TestCase):
+    def test_every_production_module_has_a_layer(self):
+        self.assertEqual(sorted(m for m in MODULES if m.split(".")[0] not in LAYERS), [])
+
+    def test_imports_never_point_up_a_layer(self):
+        upward = sorted(
+            f"{mod} (L{_layer(mod)}) -> {dep} (L{_layer(dep)})"
+            for mod, scan in SCANS.items()
+            for dep in scan.top | scan.lazy
+            if _layer(dep) > _layer(mod)
+        )
+        self.assertEqual(upward, [])
+
+    def test_eval_skills_standalone_import_closure_is_stdlib_only(self):
+        # `python3 -S` drops site-packages, so any non-stdlib import in eval_skills' closure fails here.
+        proc = subprocess.run(
+            [sys.executable, "-S", str(ROOT / "tools" / "eval_skills.py"), "bloat", "skills/implement", "--json"],
+            cwd=ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsInstance(json.loads(proc.stdout), dict)
+
+
+class TestQualityFloor(unittest.TestCase):
+    def setUp(self):
+        self.pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    def test_ruff_selects_bugbear_and_complexity_with_a_bounded_threshold(self):
+        lint = self.pyproject["tool"]["ruff"]["lint"]
+        self.assertTrue({"E9", "F", "B", "C901"} <= set(lint["select"]), lint["select"])
+        self.assertLessEqual(lint["mccabe"]["max-complexity"], 15)
+        self.assertEqual(lint.get("ignore", []), [])
+        # The only per-file ignore is FastAPI's Query(...)/Depends(...) default idiom.
+        self.assertEqual(lint.get("per-file-ignores", {}), {"dashboard/plugin_api.py": ["B008"]})
+
+    def test_mypy_files_exist_and_cover_the_typed_core(self):
+        mypy = self.pyproject["tool"]["mypy"]
+        files = mypy["files"]
+        self.assertEqual([f for f in files if not (ROOT / f).exists()], [])
+        for core in ("vocabulary.py", "validators.py", "git_cli.py", "store_kanban.py", "config.py",
+                     "verification.py", "trail", "repos"):
+            self.assertIn(core, files)
+        self.assertTrue(mypy["check_untyped_defs"])
+        self.assertTrue(mypy["warn_unused_ignores"])
+
+    def test_ci_and_required_harness_hooks_run_the_floor_without_extra_arguments(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for cmd in ("uvx ruff check .", "uvx mypy"):
+            self.assertRegex(ci, rf"(?m)^\s+run: {re.escape(cmd)}$")
+        self.assertNotIn("--select", ci)
+        manifest = json.loads((ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        hooks = {h["name"]: h for h in manifest["hooks"]}
+        for name, cmd in (("ruff-static", "uvx ruff check ."), ("mypy-core", "uvx mypy")):
+            self.assertEqual(hooks[name]["command"], cmd)
+            self.assertEqual(hooks[name]["kind"], "invariant")
+            self.assertFalse(hooks[name]["optional"])
+            self.assertIn(cmd, manifest["phases"]["drive"])
 
 
 if __name__ == "__main__":

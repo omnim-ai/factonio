@@ -410,6 +410,46 @@ def _batched_card_activity(
     return out
 
 
+def _blocked_finding(
+    base: dict[str, Any],
+    task: dict[str, Any],
+    last_activity: Any,
+    *,
+    now_ts: float,
+    blocked_s: int,
+    max_fix_rounds: int,
+) -> Optional[dict[str, Any]]:
+    failures = int(task.get("consecutive_failures") or 0)
+    if failures >= max_fix_rounds:
+        return {
+            **base,
+            "kind": "fix_cap_reached",
+            "reason": f"Blocked after {failures} consecutive failures (cap {max_fix_rounds}): "
+            f"{task.get('result') or 'no reason'}",
+        }
+    if last_activity and (now_ts - float(last_activity)) >= blocked_s:
+        mins = int((now_ts - float(last_activity)) // 60)
+        return {
+            **base,
+            "kind": "blocked_waiting",
+            "reason": f"Blocked ({task.get('block_kind') or 'unknown'}) for {mins}m: "
+            f"{task.get('result') or 'waiting on input'}",
+        }
+    return None
+
+
+def _probe_local_pid(
+    pid: Optional[int], claim: Any, pid_probe: Callable[[int], Optional[bool]]
+) -> Optional[bool]:
+    pid_alive: Optional[bool] = None
+    if pid is not None and not _claim_is_remote(claim):
+        try:
+            pid_alive = pid_probe(pid)
+        except Exception:
+            pid_alive = None
+    return pid_alive
+
+
 def scan_stuck_cards(
     db_path: Path,
     *,
@@ -526,22 +566,11 @@ def scan_stuck_cards(
                     continue
 
                 if status == "blocked":
-                    failures = int(task.get("consecutive_failures") or 0)
-                    if failures >= max_fix_rounds:
-                        findings.append({
-                            **base,
-                            "kind": "fix_cap_reached",
-                            "reason": f"Blocked after {failures} consecutive failures (cap {max_fix_rounds}): "
-                            f"{task.get('result') or 'no reason'}",
-                        })
-                    elif last_activity and (now_ts - float(last_activity)) >= blocked_s:
-                        mins = int((now_ts - float(last_activity)) // 60)
-                        findings.append({
-                            **base,
-                            "kind": "blocked_waiting",
-                            "reason": f"Blocked ({task.get('block_kind') or 'unknown'}) for {mins}m: "
-                            f"{task.get('result') or 'waiting on input'}",
-                        })
+                    blocked_finding = _blocked_finding(
+                        base, task, last_activity, now_ts=now_ts, blocked_s=blocked_s, max_fix_rounds=max_fix_rounds
+                    )
+                    if blocked_finding is not None:
+                        findings.append(blocked_finding)
                     continue
 
                 # status == "running"
@@ -558,12 +587,7 @@ def scan_stuck_cards(
                 raw_pid = _float_or_none(run.get("worker_pid")) or _float_or_none(task.get("worker_pid"))
                 pid = int(raw_pid) if raw_pid and raw_pid > 0 else None
                 claim = run.get("claim_lock") or task.get("claim_lock")
-                pid_alive: Optional[bool] = None
-                if pid is not None and not _claim_is_remote(claim):
-                    try:
-                        pid_alive = pid_probe(pid)
-                    except Exception:
-                        pid_alive = None
+                pid_alive = _probe_local_pid(pid, claim, pid_probe)
 
                 running = {**base, "phase": phase, "threshold_minutes": threshold_min,
                            "worker_pid": pid, "pid_alive": pid_alive}

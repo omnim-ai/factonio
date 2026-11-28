@@ -79,7 +79,8 @@ If any defect appears, adjust the UI or harness viewport/step timing, re-run `--
 ```bash
 rm -rf /tmp/factonio-media-qa
 python3 -W error -m compileall -q .
-uvx ruff check --select E9,F .
+uvx ruff check .
+uvx mypy
 node --check desktop/plugin.js
 python3 tools/check_repo_integrity.py
 python3 -m unittest tests/test_desktop_plugin.py -v
