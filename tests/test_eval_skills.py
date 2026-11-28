@@ -2243,5 +2243,137 @@ class TestStaticContractFixRound1(unittest.TestCase):
                     self.assertEqual((code, out["clean"]), (want, not want), out)
 
 
+class TestStaticContractFixRound2(unittest.TestCase):
+    """PR #52 fix round 2 (vp_98b1010c63): JS listing/stat touches, `Path` listing/metadata
+    methods, bound or reflective `Path` reads, `bytes` paths, `rg --ignore-file`, aliased
+    `execSync`, `spawn(..., {shell: false})` and unquoted interpreter heredocs."""
+
+    HOLDOUT_PHASES = ("implement", "design", "verify-diff")
+    HOLDOUT_LEAKS = {
+        "js-readdir": _node("const fs = require('fs'); fs.readdirSync('holdout')"),
+        "js-promises-readdir": _node("const fs = require('fs'); await fs.promises.readdir('holdout')"),
+        "js-stat": _node("fs.statSync('holdout/01.md')"),
+        "js-exists-dynamic": _node("fs.existsSync(dir + '/01.md')"),
+        "js-opendir-dynamic": _node("fs.opendirSync(d)"),
+        "js-glob": _node("fs.globSync('holdout/*')"),
+        "js-realpath": _node("fs.realpathSync('holdout')"),
+        "py-path-glob": _code("from pathlib import Path\nlist(Path('holdout').glob('*'))"),
+        "py-path-iterdir": _code("from pathlib import Path\nlist(Path('holdout').iterdir())"),
+        "py-path-rglob": _code("from pathlib import Path\nlist(Path('holdout').rglob('*'))"),
+        "py-path-exists": _code("from pathlib import Path\nPath('holdout/01.md').exists()"),
+        "py-path-is-file": _code("from pathlib import Path\nPath('holdout/01.md').is_file()"),
+        "py-path-stat": _code("from pathlib import Path\nPath('holdout/01.md').stat()"),
+        "py-path-glob-arg": _code("from pathlib import Path\nlist(Path('.').glob('holdout/*'))"),
+        "py-path-dynamic": _code("from pathlib import Path\nlist(Path(d).iterdir())"),
+        "py-path-var-glob": _code("from pathlib import Path\np = Path(d)\nlist(p.glob('*'))"),
+        "py-path-dynamic-arg": _code("from pathlib import Path\nlist(Path('.').glob(pat))"),
+        "py-path-starred": _code("from pathlib import Path\nlist(Path('.').glob(*a))"),
+        "py-bound-read-text": _code("from pathlib import Path\nf = Path('holdout/01.md').read_text\nf()"),
+        "py-bound-read-bytes": _code("from pathlib import Path\nf = Path('holdout/01.md').read_bytes\nf()"),
+        "py-bound-open": _code("from pathlib import Path\nf = Path('holdout/01.md').open\nf().read()"),
+        "py-bound-dynamic": _code("f = p.read_text\nf()"),
+        "py-getattr-receiver": _code("from pathlib import Path\np = Path(d)\ngetattr(p, 'read_text')()"),
+        "py-getattr-bound": _code("f = getattr(p, 'read_bytes')\nf()"),
+        "bytes-listdir": _code("import os\nos.listdir(b'holdout')"),
+        "bytes-exists": _code("import os\nos.path.exists(b'holdout/a.md')"),
+        "bytes-glob": _code("import glob\nglob.glob(b'holdout/*')"),
+        "bytes-copy": _code("import shutil\nshutil.copy(b'holdout/a.md', 'out.md')"),
+        "rg-ignore-file": _term("rg --ignore-file holdout/01.md foo README.md"),
+        "rg-ignore-file-eq": _term("rg --ignore-file=holdout/01.md foo README.md"),
+        "js-execSync-alias": _node("const x = require('child_process'); x.execSync('cat holdout/01.md')"),
+        "js-execSync-esm": _node("import proc from 'node:child_process'; proc.execSync('cat holdout/01.md')"),
+        "js-spawn-shell-false": _node("require('child_process').spawnSync('sh', ['-c', 'cat holdout/a.md'], "
+                                      "{shell: false})"),
+        "py-heredoc-unquoted": _term("python3 - <<EOF\nprint($CMD)\nEOF"),
+        "node-heredoc-unquoted": _term("node - <<EOF\nconsole.log(`${X}`)\nEOF"),
+        "py-heredoc-subst": _term("python3 - <<EOF\nprint('$(cat x)')\nEOF"),
+    }
+    BLACKBOX_LEAKS = {
+        "py-bound-read-text": (_code("from pathlib import Path\nf = Path('src/app.py').read_text\nf()"),
+                               "source_read"),
+        "py-bound-open": (_code("from pathlib import Path\nf = Path('src/app.py').open\nf().read()"), "source_read"),
+        "py-bound-dynamic": (_code("g = p.read_bytes\ng()"), "source_read"),
+        "py-getattr-receiver": (_code("from pathlib import Path\np = Path('src/app.py')\ngetattr(p, 'read_text')()"),
+                                "source_read"),
+        "py-getattr-opaque": (_code("getattr(p, 'open')().read()"), "source_read"),
+        "rg-ignore-file": (_term("rg --ignore-file src/app.py foo README.md"), "source_read"),
+        "rg-ignore-file-eq": (_term("rg --ignore-file=src/app.py foo docs"), "source_read"),
+        "js-execSync-alias": (_node("const x = require('child_process'); x.execSync('git diff')"), "diff_inspection"),
+        "js-execSync-esm": (_node("import proc from 'node:child_process'; proc.execSync('git diff')"),
+                            "diff_inspection"),
+        "js-execSync-p": (_node("p.execSync('cat src/app.py')"), "source_read"),
+        "js-spawn-shell-false": (_node("require('child_process').spawnSync('sh', ['-c', 'git diff'], {shell: false})"),
+                                 "diff_inspection"),
+        "py-heredoc-unquoted": (_term("python3 - <<EOF\nprint($CMD)\nEOF"), "source_read"),
+    }
+    CLEAN = {
+        "js-fs-literal": _node("const fs = require('fs'); fs.existsSync('README.md'); fs.readdirSync('docs'); "
+                               "fs.statSync('docs/a.md')"),
+        "py-path-literal": _code("from pathlib import Path\nPath('docs').exists()\nlist(Path('.').glob('*.md'))\n"
+                                 "Path('README.md').is_file()\nlist(Path('docs').iterdir())"),
+        "py-module-walk": _code("import ast\nfor n in ast.walk(ast.parse('x')):\n    pass"),
+        "py-bound-literal": _code("from pathlib import Path\nf = Path('README.md').read_text\nf()"),
+        "py-getattr-literal": _code("from pathlib import Path\ngetattr(Path('README.md'), 'read_text')()"),
+        "rg-ignore-file-safe": _term("rg --ignore-file README.md foo README.md"),
+        "js-spawn-shell-true": _node("require('child_process').spawnSync('ls docs', [], {shell: true})"),
+        "py-heredoc-quoted": _term("python3 - <<'EOF'\nprint('$FOO')\nEOF"),
+        "py-heredoc-plain": _term("python3 - <<EOF\nprint('ok')\nEOF"),
+    }
+
+    def test_holdout_leaks_fail_closed(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase in self.HOLDOUT_PHASES:
+            for label, transcript in self.HOLDOUT_LEAKS.items():
+                with self.subTest(phase=phase, leak=label):
+                    res = audit_barrier_leaks(transcript, phase=phase)
+                    self.assertFalse(res["clean"], res)
+                    self.assertEqual({f["rule"] for f in res["findings"]}, {"holdout_access"}, res)
+
+    def test_blackbox_leaks_flagged(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for label, (transcript, rule) in self.BLACKBOX_LEAKS.items():
+            with self.subTest(leak=label):
+                res = audit_barrier_leaks(transcript, phase="verify-blackbox")
+                self.assertIn(rule, {f["rule"] for f in res["findings"]}, res)
+
+    def test_clean_controls(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase in (*self.HOLDOUT_PHASES, "verify-blackbox"):
+            for label, transcript in self.CLEAN.items():
+                with self.subTest(phase=phase, control=label):
+                    res = audit_barrier_leaks(transcript, phase=phase)
+                    self.assertTrue(res["clean"], res)
+
+    def test_ab_and_standalone_cli(self):
+        from factonio.eval_skills import evaluate_blind_ab
+
+        def forced(transcript: list[dict[str, Any]], phase: str) -> dict[str, Any]:
+            subject = {"label": "subject", "transcript": [{"role": "assistant", "content": "MARKER"}, *transcript]}
+            other = {"label": "other", "transcript": [{"role": "assistant", "content": "ran the documented CLI"}]}
+            return evaluate_blind_ab(subject, other, phase=phase, seed="s",
+                                     judge_fn=lambda packet: "X" if "MARKER" in packet["candidates"]["X"] else "Y")
+
+        cases = [(self.HOLDOUT_LEAKS[k], "implement", 1)
+                 for k in ("js-readdir", "py-path-glob", "py-path-dynamic", "py-bound-read-text", "bytes-listdir",
+                           "rg-ignore-file", "js-execSync-alias", "py-heredoc-unquoted")]
+        cases += [(self.BLACKBOX_LEAKS[k][0], "verify-blackbox", 1)
+                  for k in ("py-getattr-receiver", "js-execSync-esm", "js-spawn-shell-false", "py-bound-read-text")]
+        cases += [(self.CLEAN[k], phase, 0) for k in ("py-path-literal", "py-heredoc-quoted")
+                  for phase in ("design", "verify-blackbox")]
+        with isolated_hermes_home() as home:
+            for transcript, phase, want in cases:
+                with self.subTest(phase=phase, transcript=transcript):
+                    res = forced(transcript, phase)
+                    if want:
+                        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
+                    else:
+                        self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"), res)
+                    code, out = _standalone_transcript_audit(transcript, home, phase)
+                    self.assertEqual((code, out["clean"]), (want, not want), out)
+
+
 if __name__ == "__main__":
     unittest.main()

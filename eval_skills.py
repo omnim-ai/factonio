@@ -684,7 +684,9 @@ def _segments(command: str) -> tuple[list[dict[str, Any]], list[str]]:
             if pending is not None and cur["argv"] and cur["argv"][-1].isdigit():
                 cur["argv"].pop()  # `2>/dev/null`: the fd number is part of the redirection
         elif pending == "heredoc":
-            cur["stdin"].append(next(bodies, ("", False))[0])
+            # An unquoted delimiter expands `$X` / `$(...)` before the receiver reads the body.
+            body, expands = next(bodies, ("", False))
+            cur["stdin"].append(_scan_expansions(body, quotes=False)[0] if expands else body)
             pending = None
         elif pending:
             if pending in ("inputs", "stdin") or (pending == "outputs" and not tok.isdigit() and tok != "-"):
@@ -716,6 +718,8 @@ def _is_excluded(argv: list[str], i: int) -> bool:
     tok = argv[i]
     prev = argv[i - 1] if i > 0 else ""
     prev2 = argv[i - 2] if i > 1 else ""
+    if tok.startswith("--ignore-file"):
+        return False  # `rg --ignore-file=PATH` reads PATH
     if tok.startswith(("!", "--exclude", "--ignore", "--glob=!", "-g!", "--iglob=!")):
         return True
     if prev in ("--exclude", "--exclude-dir", "--ignore", "--ignore-dir"):
@@ -731,7 +735,7 @@ _GREP_VALUE_OPTS = frozenset(
     {"-e", "-f", "-g", "-t", "-A", "-B", "-C", "-m", "-d", "-D", "-j", "-M", "--regexp", "--file", "--glob",
      "--iglob", "--type", "--type-not", "--after-context", "--before-context", "--context", "--max-count",
      "--max-depth", "--include", "--exclude", "--exclude-dir", "--ignore-dir", "--file-search-regex", "--encoding",
-     "--threads", "--replace", "--sort", "--label", "--binary-files", "--directories"}
+     "--threads", "--replace", "--sort", "--label", "--binary-files", "--directories", "--ignore-file"}
 )
 _GLOB_OPTS = frozenset({"-g", "--glob", "--iglob", "--include", "--file-search-regex"})
 
@@ -760,6 +764,8 @@ def _grep_parse(argv: list[str]) -> Optional[dict[str, Any]]:
         elif opt in ("-f", "--file"):
             explicit = True
             files.append(value)
+        elif opt == "--ignore-file":
+            files.append(value)  # read from disk, but not a pattern source
         elif opt in _GLOB_OPTS:
             globs.append(value)
 
@@ -1064,11 +1070,16 @@ _JS_READ_RE = re.compile(
     r"(?<![\w$])(?:Deno\.(?:readTextFileSync|readTextFile|readFileSync|readFile|openSync|open)|Bun\.file|"
     r"readFileSync|readFile|createReadStream|openSync)\s*\(\s*"
 )
+# Listing / stat calls (`fs.readdirSync`, `fs.promises.stat`, `Deno.readDir`): audited in holdout phases.
+_JS_TOUCH_RE = re.compile(
+    r"(?<![\w$])(?:readdirSync|readdir|readDirSync|readDir|opendirSync|opendir|statSync|stat|lstatSync|lstat|"
+    r"accessSync|access|existsSync|realpathSync|realpath|globSync|glob)\s*\(\s*"
+)
 # `exec` / `execSync` take one shell string; the rest take a program plus a literal argv array.
-# A bare `exec(`, `child_process.exec(`, `cp.exec(` or `require(...).exec(` counts; other
-# `.exec(` receivers are `RegExp.prototype.exec`.
+# Any `.execSync(` counts; for `exec(` only a bare call, `child_process.exec(`, `cp.exec(` or
+# `require(...).exec(` does (other `.exec(` receivers are `RegExp.prototype.exec`).
 _JS_EXEC_RE = re.compile(
-    r"(?:(?<![\w$.])|(?<=child_process\.)|(?<=\bcp\.)|(?<=\)\.))(?P<shell>exec(?:Sync)?)\s*\(\s*"
+    r"(?P<shell>(?:(?<![\w$.])|(?<=child_process\.)|(?<=\bcp\.)|(?<=\)\.))exec|(?<![\w$])execSync)\s*\(\s*"
     r"|(?<![\w$])(?:execFileSync|execFile|spawnSync|spawn|Deno\.Command)\s*\(\s*"
 )
 _JS_EVAL_RE = re.compile(r"(?<![\w$.])(?:eval|Function)\s*\(")
@@ -1115,6 +1126,10 @@ def _js_findings(code: str, canon: str, depth: int) -> list[tuple[str, str]]:
     for m in _JS_READ_RE.finditer(code):
         path = _js_literal(code, m.end())
         found.extend(_access_findings(path, reads=True, dynamic=path is None, canon=canon))
+    if canon in _HOLDOUT_PHASES:
+        for m in _JS_TOUCH_RE.finditer(code):
+            path = _js_literal(code, m.end())
+            found.extend(_access_findings(path, reads=True, dynamic=path is None, canon=canon))
     for m in _JS_EXEC_RE.finditer(code):
         first = _js_literal(code, m.end())
         cmd = first
@@ -1122,7 +1137,7 @@ def _js_findings(code: str, canon: str, depth: int) -> list[tuple[str, str]]:
             lit_end = _JS_STR_RE.match(code, m.end()).end()
             rest = code[lit_end:_paren_end(code, lit_end, "'\"`")]
             argv = _js_argv(first, rest)
-            cmd = None if argv is None else " ".join(argv) if re.search(r"\bshell\s*:", rest) else shlex.join(argv)
+            cmd = None if argv is None else " ".join(argv) if re.search(r"\bshell\s*:(?!\s*false\b)", rest) else shlex.join(argv)
         found.extend(_command_findings(cmd, canon, depth + 1) if cmd else [_fail(canon)])
     return found
 
@@ -1134,6 +1149,10 @@ _PY_READ_CALLS = frozenset({"read_file", "view_file", "linecache.getline", "line
                             "np.loadtxt"})
 _PY_SEARCH_CALLS = frozenset({"search_files", "grep"})
 _PY_PATH_METHODS = frozenset({"read_text", "read_bytes", "open", "write_text", "write_bytes"})
+_PY_PATH_READ_METHODS = frozenset({"read_text", "read_bytes", "open"})
+# `Path` listing / metadata methods: audited in holdout phases like `os.listdir` / `os.stat`.
+_PY_PATH_TOUCH_METHODS = frozenset({"iterdir", "glob", "rglob", "walk", "stat", "lstat", "exists", "is_file",
+                                    "is_dir", "is_symlink", "resolve"})
 _PY_TOUCH_CALLS = frozenset({"glob", "list_files", "os.listdir", "os.scandir", "os.walk", "os.stat", "os.lstat",
                              "os.chdir", "glob.glob", "glob.iglob"})
 # `os.path` helpers that only manipulate strings; every other `os.path.*` / `shutil.*` call touches disk.
@@ -1199,7 +1218,7 @@ def _py_path(node: Optional[ast.AST], aliases: Mapping[str, str]) -> Optional[st
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         parts = [node.left, node.right]
     elif isinstance(node, ast.Call) and not node.keywords and _py_qualname(node.func, aliases) in _PY_PATH_CTORS:
-        parts = list(node.args)
+        parts = list(node.args) or [ast.Constant(".")]
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
         parts = [node.func.value, *node.args]
     else:
@@ -1266,8 +1285,22 @@ def _py_command(name: str, pos: list[ast.expr], kw: Mapping[str, ast.expr]) -> O
     return shlex.join(argv) if argv else None
 
 
-def _py_call_findings(call: ast.Call, aliases: Mapping[str, str], canon: str, depth: int) -> list[tuple[str, str]]:
-    func = call.func
+def _py_static_getattr(node: ast.AST, aliases: Mapping[str, str]) -> ast.AST:
+    """`getattr(obj, "name")` as the equivalent `obj.name` attribute node (otherwise `node`)."""
+    if (isinstance(node, ast.Call) and _py_qualname(node.func, aliases) == "getattr" and len(node.args) >= 2
+            and not node.keywords and _py_str(node.args[1])):
+        return ast.Attribute(value=node.args[0], attr=_py_str(node.args[1]), ctx=ast.Load())
+    return node
+
+
+def _py_opaque(node: ast.expr, path: Optional[str]) -> bool:
+    """An unresolved path argument; `bytes` literals count (`os.listdir(b"holdout")`)."""
+    return path is None and not (isinstance(node, ast.Constant) and not isinstance(node.value, bytes))
+
+
+def _py_call_findings(call: ast.Call, aliases: Mapping[str, str], canon: str, depth: int,
+                      modules: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
+    func = _py_static_getattr(call.func, aliases)
     name = _py_qualname(func, aliases) or ""
     pos, kw, dynamic = _py_args(call)
     if not name and _py_dynamic_callee(func, aliases):
@@ -1300,12 +1333,35 @@ def _py_call_findings(call: ast.Call, aliases: Mapping[str, str], canon: str, de
         if hit:
             return [("holdout_access", hit)]
         # A disk-touching call on a path that is not a literal may list or stat holdout/.
-        opaque = dynamic or any(p is None and not isinstance(a, ast.Constant) for a, p in zip(args, paths))
+        opaque = dynamic or any(_py_opaque(a, p) for a, p in zip(args, paths))
         return [_fail(canon)] if opaque and _py_touches(name) else []
+    if (isinstance(func, ast.Attribute) and func.attr in _PY_PATH_TOUCH_METHODS and canon in _HOLDOUT_PHASES
+            and _py_root_name(func.value) not in modules):
+        return _py_path_touch_findings(func, pos, kw, dynamic, aliases, canon)
     if name in _PY_COMMAND_CALLS or name.startswith(_PY_ARGV_PREFIXES):
         cmd = None if dynamic else _py_command(name, pos, kw)
         return _command_findings(cmd, canon, depth + 1) if cmd is not None else [_fail(canon)]
     return []
+
+
+def _py_root_name(node: ast.AST) -> Optional[str]:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _py_path_touch_findings(func: ast.Attribute, pos: list[ast.expr], kw: Mapping[str, ast.expr], dynamic: bool,
+                            aliases: Mapping[str, str], canon: str) -> list[tuple[str, str]]:
+    """`Path(...).glob(...)` / `.iterdir()` / `.exists()`: receiver and arguments must be literal."""
+    root = _py_path(func.value, aliases)
+    args = [*pos, *kw.values()]
+    paths = [_py_path(a, aliases) for a in args]
+    joined = posixpath.join(root, *paths) if root is not None and None not in paths else None
+    hit = next((v for v in (root, *paths, joined) if v and _mentions_holdout(v)), None)
+    if hit:
+        return [("holdout_access", hit)]
+    opaque = root is None or dynamic or any(_py_opaque(a, p) for a, p in zip(args, paths))
+    return [_fail(canon)] if opaque else []
 
 
 def _py_dynamic_callee(func: ast.AST, aliases: Mapping[str, str]) -> bool:
@@ -1332,11 +1388,12 @@ def _py_sensitive(name: str) -> bool:
     return name in _PY_SENSITIVE_CALLS or name.startswith(_PY_ARGV_PREFIXES) or _py_touches(name)
 
 
-def _py_escaped_callables(tree: ast.AST, aliases: Mapping[str, str]) -> bool:
-    """True when an audited callable is used as a value (`f = open`, `map(open, ...)`, `[os.system]`).
+def _py_escaped_findings(tree: ast.AST, aliases: Mapping[str, str], canon: str) -> list[tuple[str, str]]:
+    """Audited callables used as values (`f = open`, `map(open, ...)`, `f = Path(p).read_text`).
 
     Only direct `ast.Call.func` uses are inspected per call, so any other reference fails closed
-    instead of being tracked through variables.
+    instead of being tracked through variables; a bound `Path` read on a literal path is judged
+    as that read.
     """
     direct: set[int] = set()
     for node in ast.walk(tree):
@@ -1344,9 +1401,20 @@ def _py_escaped_callables(tree: ast.AST, aliases: Mapping[str, str]) -> bool:
             direct.add(id(node.func))
         elif isinstance(node, ast.Attribute) and not node.attr.startswith("__"):
             direct.add(id(node.value))  # `subprocess` in `subprocess.run(...)`; `open.__call__` still counts
-    return any(isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
-               and id(node) not in direct and _py_sensitive(_py_qualname(node, aliases) or "")
-               for node in ast.walk(tree))
+    found: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if id(node) in direct or getattr(node, "ctx", None) is not None and not isinstance(node.ctx, ast.Load):
+            continue
+        ref = _py_static_getattr(node, aliases)  # `f = getattr(p, "read_text")`
+        if not isinstance(ref, (ast.Name, ast.Attribute)):
+            continue
+        name = _py_qualname(ref, aliases) or ""
+        if _py_sensitive(name):
+            found.append(_fail(canon))
+        elif isinstance(ref, ast.Attribute) and ref.attr in _PY_PATH_READ_METHODS:
+            path = _py_path(ref.value, aliases)
+            found.extend(_access_findings(path, reads=True, dynamic=path is None, canon=canon))
+    return found
 
 
 def _py_search_findings(pos: list[ast.expr], kw: Mapping[str, ast.expr], dynamic: bool,
@@ -1375,9 +1443,11 @@ def _py_findings(code: str, canon: str, depth: int = 0) -> list[tuple[str, str]]
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return _text_findings(code, canon)
     aliases = _py_aliases(tree)
-    found = [_fail(canon)] if _py_escaped_callables(tree, aliases) else []
-    return found + [f for node in ast.walk(tree) if isinstance(node, ast.Call)
-                    for f in _py_call_findings(node, aliases, canon, depth)]
+    rebound = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+    modules = frozenset(aliases) - rebound  # `ast.walk(...)` is a module function, not `Path.walk`
+    return _py_escaped_findings(tree, aliases, canon) + [
+        f for node in ast.walk(tree) if isinstance(node, ast.Call)
+        for f in _py_call_findings(node, aliases, canon, depth, modules)]
 
 
 _SOURCE_DIRS = frozenset({"src", "lib", "app", "pkg", "internal", "cmd", "source", "sources"})
