@@ -19,7 +19,13 @@ orchestrator.py              Workstream lifecycle, Kanban DAG creation, holdout/
 arena.py                     Opt-in arena: cross-vendor define/design candidate fan-out, dependent judge, read-only progress
 profile_setup.py             Dedicated headless `factonio` profile initializer and `doctor` diagnostics
 harness.py                   Repo-local `.factonio/` verification harness: stack/route/CLI detection, init/check/show, hooks, read-only drift audit
-repos.py                     GitHub repo registration, validation, exact-HEAD PR gate, squash-merge, and stacked-PR restack helpers
+repos/                       GitHub repo operations; `__init__.py` is the public facade and patch-seam owner
+  registry.py                Repo registration, validation, `gh` inspection, registry CRUD
+  git_ops.py                 Pure git helpers: patch-id continuity, trunk drift, default-branch sync, stacked-branch seeding
+  pr_gate.py                 Exact-HEAD GraphQL PR gate and stack gate (pagination, retry, tiers, trail rows)
+  publish_merge.py           Exact-HEAD `merge_pr` and exact-SHA `publish_pr`
+  restack.py                 True-base patch-ids and clean-worktree restacks
+  worktrees.py               Worktree audit and safety-gated pruning
 trail/                       Append-only SQLite `trail.db` package; `__init__.py` is the facade and seam home
   store.py                   WAL setup, init lock + `flock`, schema_meta v1 -> v2 migration, bounded retry budget, row shape
   decisions.py               Append-only `decisions`: log/query/summary, `/trail` payload, workstream modes

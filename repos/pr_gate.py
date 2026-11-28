@@ -1,0 +1,959 @@
+"""GitHub GraphQL PR gate and stack gate: pagination, retry, tier classification, and trail recording."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from ..config import get_repo
+from ..validators import normalize_repo, validate_default_branch, validate_pr_number
+from ..vocabulary import scrub_loosening_hints
+from .git_ops import (
+    assess_trunk_drift,
+    fetch_branch,
+    fetch_pull_head,
+    validate_git_ref,
+    validate_remote,
+    verify_commit,
+    verify_patch_continuity,
+)
+from .registry import registered_checkout
+
+# Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
+_facade = sys.modules[__package__]
+
+
+PR_GATE_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $threadsCursor: String, $contextsCursor: String) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    pullRequest(number: $number) {
+      number
+      url
+      title
+      state
+      isDraft
+      headRefName
+      headRefOid
+      baseRefName
+      mergeable
+      mergeStateStatus
+      reviewDecision
+      reviewThreads(first: 100, after: $threadsCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          path
+          line
+          originalLine
+          comments(first: 1) { nodes { databaseId author { login __typename } body createdAt } }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              state
+              contexts(first: 100, after: $contextsCursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
+      }
+      commitHistory: commits(last: 50) { nodes { commit { oid statusCheckRollup { state } } } }
+    }
+  }
+}
+"""
+
+_PR_GATE_MAX_PAGES = 20
+_CHECK_PASS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+_CHECK_FAIL = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE"})
+_STATUS_FAIL = frozenset({"FAILURE", "ERROR"})
+_ROLLUP_FAIL = frozenset({"FAILURE", "ERROR"})
+_THREAD_SNIPPET_MAX = 200
+# Owner-approval gates are human (Tier 4) gates, never Tier 3 CI failures.
+_APPROVAL_GATE_CONCLUSIONS = frozenset({"ACTION_REQUIRED"})
+_APPROVAL_GATE_TOKENS = ("code review gate", "owner approval", "manual approval")
+_REVIEW_AUTOMATION_TOKENS = ("bugbot", "security review", "pr review automation", "review automation")
+_PENDING_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
+_KNOWN_REVIEW_BOTS = frozenset({
+    "cursor", "bugbot", "cursor-bugbot", "coderabbitai", "copilot", "copilot-pull-request-reviewer",
+    "greptile-apps", "sourcery-ai", "github-actions", "dependabot", "renovate", "sonarcloud", "qodo-merge-pro",
+})
+
+@dataclass(frozen=True)
+class GraphQLRetryPolicy:
+    """Bounded retry for retryable PR gate GraphQL failures with capped exponential backoff."""
+
+    max_attempts: int = 3
+    base_delay_s: float = 0.25
+    max_delay_s: float = 4.0
+
+    def delay(self, attempt: int) -> float:
+        """Sleep before retry number ``attempt`` (1-based): ``base * 2**(attempt-1)``, capped."""
+        return min(self.max_delay_s, self.base_delay_s * (2 ** max(0, attempt - 1)))
+
+
+GRAPHQL_RETRY = GraphQLRetryPolicy()
+graphql_sleep_default = time.sleep
+
+_GRAPHQL_RATE_LIMIT_MARKERS = (
+    "rate limit", "rate-limit", "ratelimit", "rate_limited", "http 429", "too many requests", "abuse detection",
+)
+_GRAPHQL_FATAL_MARKERS = (
+    "not found", "could not resolve", "http 401", "http 403", "bad credentials", "no auth", "not logged",
+    "gh auth login", "authentication", "unauthorized", "forbidden", "resource not accessible",
+    "doesn't exist on type", "does not exist on type", "parse error", "syntax error", "argument",
+    "variable", "undefinedfield", "validation",
+)
+_GRAPHQL_TRANSIENT_MARKERS = (
+    "http 500", "http 502", "http 503", "http 504", "bad gateway", "service unavailable", "gateway timeout",
+    "internal server error", "timeout", "timed out", "deadline exceeded", "connection", "network", "eof",
+    "tls", "handshake", "temporarily", "try again", "something went wrong", "invalid json",
+    "unexpected end", "broken pipe", "no such host", "dial tcp", "i/o", "reset by peer", "unreachable",
+)
+
+
+class GateQueryError(RuntimeError):
+    """A `gh api graphql` PR gate query failed (exit code, JSON, GraphQL errors, or missing PR)."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _is_retryable_graphql_error(message: Any) -> bool:
+    """True for transient transport/5xx/rate-limit/invalid-JSON failures; False for not-found/auth/validation."""
+    text = str(message or "").lower()
+    if not text:
+        return False
+    if any(m in text for m in _GRAPHQL_RATE_LIMIT_MARKERS):
+        return True
+    if any(m in text for m in _GRAPHQL_FATAL_MARKERS):
+        return False
+    return any(m in text for m in _GRAPHQL_TRANSIENT_MARKERS)
+
+
+def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Optional[str]]) -> dict[str, Any]:
+    owner, name = full_repo.split("/", 1)
+    args = [
+        "api", "graphql",
+        "-f", f"query={PR_GATE_QUERY}",
+        "-f", f"owner={owner}",
+        "-f", f"name={name}",
+        "-F", f"number={int(pr_number)}",
+    ]
+    for key, value in cursors.items():
+        if value:
+            args.extend(["-f", f"{key}={value}"])
+    try:
+        proc = _facade._run_gh(args)
+    except FileNotFoundError as exc:
+        raise GateQueryError(f"gh api graphql failed: {exc}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GateQueryError(f"gh api graphql failed: {exc}", retryable=True) from exc
+    if proc.returncode != 0:
+        message = (proc.stderr or proc.stdout or f"gh exit {proc.returncode}").strip()
+        raise GateQueryError(message, retryable=_is_retryable_graphql_error(message))
+    try:
+        payload = json.loads(proc.stdout or "")
+    except ValueError as exc:
+        raise GateQueryError(f"gh api graphql returned invalid JSON: {exc}", retryable=True) from exc
+    if not isinstance(payload, dict):
+        raise GateQueryError("gh api graphql returned an unexpected payload", retryable=True)
+    errors = payload.get("errors")
+    if errors:
+        msgs = [str(e.get("message") or e) if isinstance(e, dict) else str(e) for e in errors]
+        types = " ".join(str(e.get("type") or "") for e in errors if isinstance(e, dict)).lower()
+        message = "GraphQL error: " + "; ".join(msgs)
+        retryable = "rate_limited" in types or any(m in message.lower() for m in _GRAPHQL_RATE_LIMIT_MARKERS)
+        raise GateQueryError(message, retryable=retryable)
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    repo_node = data.get("repository") if isinstance(data.get("repository"), dict) else {}
+    pr = repo_node.get("pullRequest")
+    if not isinstance(pr, dict):
+        raise GateQueryError(f"Pull request #{int(pr_number)} not found in {full_repo}")
+    default_ref = repo_node.get("defaultBranchRef")
+    if isinstance(default_ref, dict) and default_ref.get("name"):
+        pr = {**pr, "_default_branch": str(default_ref["name"])}
+    return pr
+
+
+def gate_graphql(
+    full_repo: str,
+    pr_number: int,
+    *,
+    max_attempts: Optional[int] = None,
+    sleep_fn: Optional[Any] = None,
+    **cursors: Optional[str],
+) -> dict[str, Any]:
+    """Run one PR gate GraphQL page and return the `pullRequest` node.
+
+    Retryable failures (transport/timeouts, 429/5xx/rate limits, invalid JSON) are retried with capped
+    exponential backoff (``GRAPHQL_RETRY.base_delay_s`` doubling up to ``max_delay_s``) for at most
+    ``max_attempts`` (default ``GRAPHQL_RETRY.max_attempts``) attempts; not-found, auth and GraphQL validation
+    errors fail fast on the first attempt.
+    """
+    attempts = max(1, int(max_attempts if max_attempts is not None else GRAPHQL_RETRY.max_attempts))
+    sleep = sleep_fn if sleep_fn is not None else _facade._graphql_sleep
+    attempt = 1
+    while True:
+        try:
+            return _gate_graphql_once(full_repo, pr_number, cursors)
+        except GateQueryError as exc:
+            if not exc.retryable or attempt >= attempts:
+                raise
+            sleep(GRAPHQL_RETRY.delay(attempt))
+            attempt += 1
+
+
+def _connection(node: Any) -> tuple[list[Any], bool, Optional[str]]:
+    if not isinstance(node, dict):
+        return [], False, None
+    nodes = [n for n in (node.get("nodes") or []) if n is not None]
+    info = node.get("pageInfo") if isinstance(node.get("pageInfo"), dict) else {}
+    cursor = info.get("endCursor")
+    return nodes, bool(info.get("hasNextPage")), (str(cursor) if cursor else None)
+
+
+def _head_rollup(pr: dict[str, Any]) -> Optional[dict[str, Any]]:
+    commits = pr.get("commits") if isinstance(pr.get("commits"), dict) else {}
+    nodes = [n for n in (commits.get("nodes") or []) if isinstance(n, dict)]
+    if not nodes:
+        return None
+    commit = nodes[-1].get("commit") if isinstance(nodes[-1].get("commit"), dict) else {}
+    rollup = commit.get("statusCheckRollup")
+    return rollup if isinstance(rollup, dict) else None
+
+
+def _had_previous_passing_ci(pr: dict[str, Any]) -> bool:
+    """True iff any PR commit before the head had a ``SUCCESS`` status-check rollup (flake signal)."""
+    history = pr.get("commitHistory") if isinstance(pr.get("commitHistory"), dict) else None
+    if history is None:
+        history = pr.get("commits") if isinstance(pr.get("commits"), dict) else {}
+    nodes = [n for n in (history.get("nodes") or []) if isinstance(n, dict)]
+    head_oid = pr.get("headRefOid")
+    for node in nodes[:-1]:
+        commit = node.get("commit") if isinstance(node.get("commit"), dict) else {}
+        if head_oid and commit.get("oid") == head_oid:
+            continue
+        rollup = commit.get("statusCheckRollup") if isinstance(commit.get("statusCheckRollup"), dict) else {}
+        if str(rollup.get("state") or "").upper() == "SUCCESS":
+            return True
+    return False
+
+
+def _thread_snippet(body: Any) -> str:
+    text = " ".join(str(body or "").split())
+    if len(text) > _THREAD_SNIPPET_MAX:
+        text = text[: _THREAD_SNIPPET_MAX - 3].rstrip() + "..."
+    return text
+
+
+def _is_review_bot(author: Any) -> bool:
+    if not isinstance(author, dict):
+        return False
+    if str(author.get("__typename") or "") == "Bot":
+        return True
+    login = str(author.get("login") or "").strip().lower()
+    if not login:
+        return False
+    return login.endswith("[bot]") or login.endswith("-bot") or login in _KNOWN_REVIEW_BOTS
+
+
+def comment_id(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _normalize_thread(node: dict[str, Any]) -> dict[str, Any]:
+    comments = node.get("comments") if isinstance(node.get("comments"), dict) else {}
+    first = next((c for c in (comments.get("nodes") or []) if isinstance(c, dict)), None)
+    author = first.get("author") if isinstance(first, dict) else None
+    return {
+        "id": str(node.get("id") or ""),
+        "comment_id": comment_id(first.get("databaseId")) if isinstance(first, dict) else None,
+        "path": node.get("path"),
+        "line": node.get("line") if node.get("line") is not None else node.get("originalLine"),
+        "author": author.get("login") if isinstance(author, dict) else None,
+        "is_review_bot": _is_review_bot(author),
+        "body": _thread_snippet(first.get("body")) if isinstance(first, dict) else "",
+        "created_at": first.get("createdAt") if isinstance(first, dict) else None,
+    }
+
+
+def _name_matches(name: str, tokens: tuple[str, ...]) -> bool:
+    lowered = name.lower()
+    return any(token in lowered for token in tokens)
+
+
+def _classify_contexts(
+    contexts: list[Any],
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """Split check contexts into ``(passed, failed, pending, approval_gates, pending_review_automations)``.
+
+    Passing checks always land in ``passed``. Non-passing owner-approval checks (``ACTION_REQUIRED`` or an
+    approval-token name) land only in ``approval_gates``. Pending review-automation checks stay in
+    ``pending`` and are also listed in ``pending_review_automations``.
+    """
+    passed: list[str] = []
+    failed: list[str] = []
+    pending: list[str] = []
+    approval_gates: list[str] = []
+    automations: list[str] = []
+
+    def _pending(name: str, label: str) -> None:
+        pending.append(label)
+        if _name_matches(name, _REVIEW_AUTOMATION_TOKENS):
+            automations.append(name)
+
+    for item in contexts:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("__typename")
+        if kind == "StatusContext" or (kind is None and "context" in item and "conclusion" not in item):
+            name = str(item.get("context") or item.get("name") or "unnamed")
+            state = str(item.get("state") or "").upper()
+            if state == "SUCCESS":
+                passed.append(name)
+            elif _name_matches(name, _APPROVAL_GATE_TOKENS):
+                approval_gates.append(name)
+            elif state in _STATUS_FAIL:
+                failed.append(f"{name} ({state.lower()})")
+            else:
+                _pending(name, name)
+            continue
+        name = str(item.get("name") or item.get("context") or "unnamed")
+        status = str(item.get("status") or "").upper()
+        conclusion = str(item.get("conclusion") or "").upper()
+        if conclusion in _CHECK_PASS:
+            passed.append(name)
+        elif conclusion in _APPROVAL_GATE_CONCLUSIONS or _name_matches(name, _APPROVAL_GATE_TOKENS):
+            approval_gates.append(name)
+        elif conclusion in _CHECK_FAIL:
+            failed.append(f"{name} ({conclusion.lower()})")
+        elif not conclusion or status in _PENDING_STATUSES:
+            _pending(name, name)
+        else:
+            _pending(name, f"{name} ({conclusion.lower()})")
+    return passed, failed, pending, approval_gates, automations
+
+
+def _fetch_gate_refs(
+    cwd: Optional[Path],
+    *,
+    head_sha: Optional[str],
+    head_branch: Optional[str],
+    base_branch: str,
+    pr_number: int,
+    remote: str,
+) -> None:
+    """Best-effort fetch of ``<remote>/<base>`` and the PR head commit for local gate checks.
+
+    The head branch is tried first, but a fork PR's ``headRefName`` may collide with an unrelated
+    branch on ``remote`` (e.g. ``main``), so ``refs/pull/<n>/head`` is fetched whenever the exact
+    head commit is still missing afterwards.
+    """
+    if cwd is None:
+        return
+    try:
+        fetch_branch(cwd, remote, validate_default_branch(base_branch))
+        if not head_sha:
+            return
+        head = validate_git_ref(str(head_sha), "head_sha")
+        if verify_commit(cwd, head):
+            return
+        if head_branch:
+            try:
+                fetch_branch(cwd, remote, validate_default_branch(str(head_branch)))
+            except ValueError:
+                pass
+        if not verify_commit(cwd, head):
+            fetch_pull_head(cwd, remote, pr_number)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return
+
+
+def _local_trunk_drift(
+    cwd: Optional[Path],
+    *,
+    head_sha: Optional[str],
+    base_branch: str,
+    default_branch: str,
+    remote: str,
+) -> Optional[dict[str, Any]]:
+    """Run `assess_trunk_drift` only when the checkout resolves both `<remote>/<base>` and the PR head."""
+    if cwd is None or not head_sha:
+        return None
+    try:
+        head = validate_git_ref(str(head_sha), "head_sha")
+        base = validate_default_branch(base_branch)
+        if not verify_commit(cwd, f"refs/remotes/{remote}/{base}") or not verify_commit(cwd, head):
+            return None
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    return assess_trunk_drift(cwd, head, base_branch=base, default_branch=default_branch, remote=remote)
+
+
+def _gate_patch_continuity(
+    cwd: Optional[Path],
+    verified_head_sha: str,
+    head_sha: Optional[str],
+    *,
+    base_branch: str,
+    remote: str,
+) -> dict[str, Any]:
+    if head_sha and verified_head_sha == head_sha:
+        return {
+            "ok": True,
+            "continuous": True,
+            "same_commit": True,
+            "verified_sha": verified_head_sha,
+            "head_sha": head_sha,
+            "reason": "same commit",
+        }
+    unavailable = {"ok": False, "continuous": False, "verified_sha": verified_head_sha, "head_sha": head_sha}
+    if cwd is None:
+        return {**unavailable, "error": "local checkout not registered or missing"}
+    if not head_sha:
+        return {**unavailable, "error": "live PR head_sha unavailable"}
+    try:
+        if not verify_commit(cwd, validate_git_ref(verified_head_sha, "verified_head_sha")):
+            return {**unavailable, "error": f"verified commit {verified_head_sha} is not available locally"}
+        if not verify_commit(cwd, validate_git_ref(str(head_sha), "head_sha")):
+            return {**unavailable, "error": f"PR head {head_sha} is not available locally (try fetch=True)"}
+        base_ref = f"{remote}/{validate_default_branch(base_branch)}"
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return {**unavailable, "error": str(exc)}
+    return verify_patch_continuity(cwd, verified_head_sha, str(head_sha), base_ref=base_ref)
+
+
+def _gate_result(gate: dict[str, Any]) -> str:
+    if not gate.get("ok"):
+        return "error"
+    return "ready" if gate.get("ready_to_merge") else "blocked"
+
+
+def record_gate_row(
+    decision: str,
+    *,
+    phase: str,
+    repo_spec: str,
+    why: str,
+    fallback: str,
+    evidence: dict[str, Any],
+    result: str,
+    tenant: Optional[str],
+    card_id: Optional[str],
+    actor: Optional[str],
+) -> None:
+    """One best-effort trail row; prose that merely names an override knob is scrubbed from ``why``.
+
+    Recorded under ``trail.best_effort()`` so a held or contended ``trail.db`` lock skips the row
+    within a bounded budget instead of stalling the gate or a confirmed merge.
+    """
+    from ..trail import best_effort, record_transition
+
+    with best_effort():
+        record_transition(
+            decision,
+            repo_slug=str(repo_spec or ""),
+            phase=phase,
+            why=scrub_loosening_hints(why, fallback)[:500],
+            evidence=evidence,
+            result=result,
+            tenant=tenant or "",
+            card_id=card_id or "",
+            actor=actor or "orchestrator",
+        )
+
+
+def _record_pr_gate(
+    repo_spec: str, pr_number: Any, gate: dict[str, Any], *,
+    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+) -> None:
+    checks = gate.get("checks") if isinstance(gate.get("checks"), dict) else {}
+    blockers = list(gate.get("blockers") or [])
+    result = _gate_result(gate)
+    why = (
+        "All merge gate tiers clear"
+        if result == "ready"
+        else ("; ".join(blockers) if blockers else str(gate.get("error") or "gate inspection failed"))
+    )
+    record_gate_row(
+        "pr_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"PR gate {result}",
+        evidence={
+            "pr_number": int(pr_number),
+            "head_sha": gate.get("head_sha"),
+            "blocker_tier": gate.get("blocker_tier"),
+            "checks_passed": len(checks.get("passed") or []),
+            "checks_failed": len(checks.get("failed") or []),
+            "checks_pending": len(checks.get("pending") or []),
+        },
+        result=result, tenant=tenant, card_id=card_id, actor=actor,
+    )
+
+
+def inspect_pr_gate(
+    repo_spec: str,
+    pr_number: int,
+    *,
+    verified_head_sha: Optional[str] = None,
+    check_trunk_drift: bool = True,
+    fetch: bool = False,
+    remote: str = "origin",
+    record_trail: bool = True,
+    tenant: Optional[str] = None,
+    card_id: Optional[str] = None,
+    actor: str = "orchestrator",
+) -> dict[str, Any]:
+    """Inspect a PR's merge gate; with ``record_trail`` append one ``pr_gate`` row to ``trail.db``.
+
+    Internal callers (stack gate, merge, patch-id, restack) pass ``record_trail=False`` so each
+    user-facing call records exactly one row. See ``_inspect_pr_gate`` for the gate semantics.
+    """
+    gate = _inspect_pr_gate(
+        repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
+        fetch=fetch, remote=remote,
+    )
+    if record_trail:
+        _record_pr_gate(repo_spec, pr_number, gate, tenant=tenant, card_id=card_id, actor=actor)
+    return gate
+
+
+def _inspect_pr_gate(
+    repo_spec: str,
+    pr_number: int,
+    *,
+    verified_head_sha: Optional[str] = None,
+    check_trunk_drift: bool = True,
+    fetch: bool = False,
+    remote: str = "origin",
+) -> dict[str, Any]:
+    """Inspect a GitHub PR's exact HEAD, merge state, review threads, and CI checks via GraphQL.
+
+    Uses ``gh api graphql`` with cursor pagination for review threads and head-commit
+    check contexts (each capped at 20 pages of 100). Blockers are classified in strict
+    priority tiers: 1 merge conflicts / rebase-required trunk drift, 2 unresolved review
+    threads, 3 failing/pending CI, 4 merge gates (closed/merged, draft, changes requested,
+    owner-approval gates).
+
+    ``trunk_drift`` is computed only when a registered local checkout resolves both
+    ``<remote>/<base_branch>`` and the live head (``fetch=True`` fetches them first);
+    otherwise it is ``None``. ``patch_continuity`` is computed when ``verified_head_sha``
+    is supplied.
+    """
+    remote = validate_remote(remote)
+    repo_entry = get_repo(repo_spec)
+    full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
+
+    def _error(message: str) -> dict[str, Any]:
+        return {"ok": False, "repo": full_repo, "pr_number": int(pr_number), "error": message}
+
+    try:
+        data = gate_graphql(full_repo, pr_number)
+        threads, threads_more, threads_cursor = _connection(data.get("reviewThreads"))
+        pages = 1
+        while threads_more and threads_cursor and pages < _PR_GATE_MAX_PAGES:
+            page = gate_graphql(full_repo, pr_number, threadsCursor=threads_cursor)
+            nodes, threads_more, threads_cursor = _connection(page.get("reviewThreads"))
+            threads.extend(nodes)
+            pages += 1
+        threads_truncated = bool(threads_more and threads_cursor)
+
+        rollup = _head_rollup(data)
+        contexts, ctx_more, ctx_cursor = _connection((rollup or {}).get("contexts"))
+        pages = 1
+        while ctx_more and ctx_cursor and pages < _PR_GATE_MAX_PAGES:
+            page = gate_graphql(full_repo, pr_number, contextsCursor=ctx_cursor)
+            nodes, ctx_more, ctx_cursor = _connection((_head_rollup(page) or {}).get("contexts"))
+            contexts.extend(nodes)
+            pages += 1
+        contexts_truncated = bool(ctx_more and ctx_cursor)
+    except GateQueryError as exc:
+        return _error(str(exc))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _error(f"gh api graphql failed: {exc}")
+
+    unresolved_threads = [
+        _normalize_thread(n) for n in threads if isinstance(n, dict) and not n.get("isResolved")
+    ]
+    passed, failed, pending, approval_gates, pending_automations = _classify_contexts(contexts)
+    head_rollup_state = str((rollup or {}).get("state") or "").upper() or None
+
+    state = data.get("state")
+    state_u = str(state or "").upper()
+    is_draft = bool(data.get("isDraft"))
+    mergeable_u = str(data.get("mergeable") or "").upper()
+    merge_state_u = str(data.get("mergeStateStatus") or "").upper()
+    review_decision = data.get("reviewDecision") or None
+    review_decision_u = str(review_decision or "").upper()
+    head_sha = data.get("headRefOid")
+    base_branch = data.get("baseRefName")
+    default_branch = str(data.get("_default_branch") or (repo_entry or {}).get("default_branch") or "main")
+    true_base = str(base_branch or default_branch)
+
+    _, cwd = registered_checkout(repo_spec) if repo_entry else (None, None)
+    want_drift = check_trunk_drift and state_u == "OPEN"
+    if fetch and (want_drift or verified_head_sha):
+        _fetch_gate_refs(
+            cwd,
+            head_sha=head_sha,
+            head_branch=data.get("headRefName"),
+            base_branch=true_base,
+            pr_number=int(pr_number),
+            remote=remote,
+        )
+    trunk_drift: Optional[dict[str, Any]] = None
+    if want_drift:
+        trunk_drift = _local_trunk_drift(
+            cwd, head_sha=head_sha, base_branch=true_base, default_branch=default_branch, remote=remote,
+        )
+    patch_continuity: Optional[dict[str, Any]] = None
+    if verified_head_sha:
+        patch_continuity = _gate_patch_continuity(
+            cwd, str(verified_head_sha), head_sha, base_branch=true_base, remote=remote,
+        )
+
+    # A BLOCKED/failing rollup is the approval gate's doing when every actual CI check is clean.
+    rollup_from_approval = bool(approval_gates) and not failed and not pending and not contexts_truncated
+
+    tiers: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
+    if mergeable_u == "CONFLICTING" or merge_state_u in {"DIRTY", "CONFLICTING"}:
+        tiers[1].append("PR has merge conflicts")
+    if trunk_drift and trunk_drift.get("ok") and trunk_drift.get("rebase_required"):
+        files = trunk_drift.get("workflow_files") or trunk_drift.get("overlapping_files") or []
+        tiers[1].append(
+            f"Trunk drift requires rebase ({trunk_drift.get('policy')}): "
+            + (", ".join(files[:10]) if files else f"{trunk_drift.get('trunk_ref')} moved")
+        )
+    if unresolved_threads:
+        tiers[2].append(f"Unresolved review threads ({len(unresolved_threads)})")
+    if threads_truncated:
+        tiers[2].append(f"Review threads exceed {_PR_GATE_MAX_PAGES} pages; unresolved count may be incomplete")
+    if failed:
+        tiers[3].append("Failed checks: " + ", ".join(failed))
+    if pending:
+        tiers[3].append("Pending checks: " + ", ".join(pending))
+    if contexts_truncated:
+        tiers[3].append(f"Check contexts exceed {_PR_GATE_MAX_PAGES} pages; check status is incomplete")
+    if merge_state_u == "BLOCKED" and head_rollup_state in _ROLLUP_FAIL and not rollup_from_approval:
+        tiers[3].append(f"Merge blocked with head statusCheckRollup={head_rollup_state}")
+    if state_u != "OPEN":
+        tiers[4].append(f"PR state is {state}")
+    if is_draft:
+        tiers[4].append("PR is still a draft")
+    if review_decision_u == "CHANGES_REQUESTED":
+        tiers[4].append("Review decision is CHANGES_REQUESTED")
+    if approval_gates:
+        tiers[4].append("Approval gate required: " + ", ".join(approval_gates))
+
+    blockers = [b for tier in (1, 2, 3, 4) for b in tiers[tier]]
+    blocker_tier = next((tier for tier in (1, 2, 3, 4) if tiers[tier]), None)
+    checks_green = (
+        not failed
+        and not pending
+        and not contexts_truncated
+        and (head_rollup_state not in _ROLLUP_FAIL or rollup_from_approval)
+    )
+    return {
+        "ok": True,
+        "repo": full_repo,
+        "pr_number": int(data.get("number") or pr_number),
+        "url": data.get("url"),
+        "title": data.get("title"),
+        "state": state,
+        "is_draft": is_draft,
+        "head_branch": data.get("headRefName"),
+        "head_sha": head_sha,
+        "base_branch": base_branch,
+        "mergeable": data.get("mergeable"),
+        "merge_state_status": data.get("mergeStateStatus"),
+        "checks": {"passed": passed, "failed": failed, "pending": pending},
+        "checks_green": checks_green,
+        "ready_to_merge": not blockers,
+        "blockers": blockers,
+        "review_decision": review_decision,
+        "unresolved_threads": unresolved_threads,
+        "blocker_tier": blocker_tier,
+        "head_rollup_state": head_rollup_state,
+        "default_branch": default_branch,
+        "is_stacked": bool(base_branch and base_branch != default_branch),
+        "approval_gates": approval_gates,
+        "review_automation_running": bool(pending_automations),
+        "pending_review_automations": pending_automations,
+        "had_previous_passing_ci": _had_previous_passing_ci(data),
+        "trunk_drift": trunk_drift,
+        "patch_continuity": patch_continuity,
+        "blocker_tiers": {str(tier): list(tiers[tier]) for tier in (1, 2, 3, 4)},
+    }
+
+
+@dataclass(frozen=True)
+class StackTier:
+    """One stack-gate blocker bucket: summary key, gate tier number, and the stack's next action."""
+
+    key: str
+    number: int
+    next_action: str
+
+
+# Tier-major order across a stack; pending checks rank after Tier 4 human gates.
+_STACK_TIERS: tuple[StackTier, ...] = (
+    StackTier("tier_1", 1, "resolve_conflicts_or_rebase"),
+    StackTier("tier_2", 2, "triage_review_threads"),
+    StackTier("tier_3_failed", 3, "fix_or_rerun_failed_ci"),
+    StackTier("tier_4", 4, "human_gate"),
+    StackTier("tier_3_pending", 3, "wait_for_pending_checks"),
+)
+_STACK_TIER_BY_KEY = {tier.key: tier for tier in _STACK_TIERS}
+
+
+def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[list[int], list[str]]:
+    """Order PRs root-to-tip via ``base_branch -> head_branch`` links; cycle-safe (never loops)."""
+    warnings: list[str] = []
+    by_head: dict[str, int] = {}
+    for n in numbers:
+        head = gates[n].get("head_branch")
+        if head:
+            if head in by_head:
+                warnings.append(f"PRs #{by_head[head]} and #{n} share head branch {head!r}")
+            by_head.setdefault(str(head), n)
+    parent: dict[int, Optional[int]] = {}
+    for n in numbers:
+        p = by_head.get(str(gates[n].get("base_branch") or ""))
+        parent[n] = p if p is not None and p != n else None
+    children: dict[int, list[int]] = {n: [] for n in numbers}
+    for n in numbers:
+        if parent[n] is not None:
+            children[parent[n]].append(n)
+    order: list[int] = []
+    seen: set[int] = set()
+    for root in (n for n in numbers if parent[n] is None):
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            order.append(cur)
+            kids = [k for k in children[cur] if k not in seen]
+            if len(kids) > 1:
+                warnings.append(f"PR #{cur} has multiple stacked children {kids}; stack is a tree")
+            stack.extend(reversed(kids))
+    leftover = [n for n in numbers if n not in seen]
+    if leftover:
+        warnings.append(f"Stack cycle detected among PRs {leftover}; appended in input order")
+        order.extend(leftover)
+    return order, warnings
+
+
+def _record_stack_gate(
+    repo_spec: str, stack: dict[str, Any], pr_numbers: list[int], *,
+    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+) -> None:
+    result = _gate_result(stack)
+    next_action = stack.get("next_action") if isinstance(stack.get("next_action"), dict) else {}
+    if result == "ready":
+        why = "All stacked PRs clear every merge gate tier"
+    elif result == "error":
+        why = str(stack.get("error") or "stack gate inspection failed")
+    else:
+        why = f"next_action={next_action.get('action')} on PR #{next_action.get('pr_number')}: " + "; ".join(
+            str(b) for b in (next_action.get("blockers") or [])
+        )
+    record_gate_row(
+        "pr_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"Stack gate {result}",
+        evidence={
+            "stack_pr_numbers": pr_numbers,
+            "order": stack.get("order"),
+            "contiguous_ready_run": stack.get("contiguous_ready_run"),
+            "ceiling": stack.get("ceiling"),
+            "highest_blocker_tier": stack.get("highest_blocker_tier"),
+        },
+        result=result, tenant=tenant, card_id=card_id, actor=actor,
+    )
+
+
+def inspect_stack_gate(
+    repo_spec: str,
+    pr_numbers: Any,
+    *,
+    check_trunk_drift: bool = True,
+    fetch: bool = False,
+    remote: str = "origin",
+    record_trail: bool = True,
+    tenant: Optional[str] = None,
+    card_id: Optional[str] = None,
+    actor: str = "orchestrator",
+) -> dict[str, Any]:
+    """Gate a PR stack; with ``record_trail`` append one stack ``pr_gate`` row (never per-PR rows).
+
+    Invalid ``pr_numbers`` raise ``ValueError`` before any row is written. See ``_inspect_stack_gate``.
+    """
+    stack = _inspect_stack_gate(
+        repo_spec, pr_numbers, check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote,
+    )
+    if record_trail:
+        numbers = list(stack.get("pr_numbers") or pr_numbers)
+        _record_stack_gate(repo_spec, stack, numbers, tenant=tenant, card_id=card_id, actor=actor)
+    return stack
+
+
+def _inspect_stack_gate(
+    repo_spec: str,
+    pr_numbers: Any,
+    *,
+    check_trunk_drift: bool = True,
+    fetch: bool = False,
+    remote: str = "origin",
+) -> dict[str, Any]:
+    """Gate a whole PR stack bottom-to-top in tier-major order.
+
+    Tier order across all PRs: Tier 1 conflicts/drift -> Tier 2 unresolved threads -> Tier 3 CI failures
+    -> Tier 4 human gates -> lowest pending frontier. ``contiguous_ready_run`` is the longest ready prefix
+    from the root, ``ceiling`` the first PR above it that blocks, and ``ready_to_merge`` is True only when
+    every PR in an acyclic stack is ready.
+    """
+    remote = validate_remote(remote)
+    if isinstance(pr_numbers, (str, bytes)) or not isinstance(pr_numbers, (list, tuple)):
+        raise ValueError(f"pr_numbers must be a non-empty list of positive integers; got {pr_numbers!r}")
+    numbers: list[int] = []
+    for value in pr_numbers:
+        n = validate_pr_number(value, "pr_numbers")
+        if n not in numbers:
+            numbers.append(n)
+    if not numbers:
+        raise ValueError("pr_numbers must be a non-empty list of positive integers")
+
+    gates = {
+        n: inspect_pr_gate(
+            repo_spec, n, check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote, record_trail=False,
+        )
+        for n in numbers
+    }
+    repo_entry = get_repo(repo_spec)
+    full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
+    errors = {n: str(g.get("error") or "gate inspection failed") for n, g in gates.items() if not g.get("ok")}
+    if errors:
+        return {
+            "ok": False,
+            "repo": full_repo,
+            "pr_numbers": numbers,
+            "error": "; ".join(f"PR #{n}: {msg}" for n, msg in errors.items()),
+            "errors": {str(n): msg for n, msg in errors.items()},
+            "ready_to_merge": False,
+            "prs": [gates[n] for n in numbers],
+        }
+
+    order, warnings = _order_stack(gates, numbers)
+    cycle = any(w.startswith("Stack cycle") for w in warnings)
+    tiers_summary: dict[str, list[dict[str, Any]]] = {tier.key: [] for tier in _STACK_TIERS}
+    prs: list[dict[str, Any]] = []
+    for position, n in enumerate(order):
+        gate = gates[n]
+        bt = gate.get("blocker_tiers") or {}
+        checks = gate.get("checks") or {}
+        tier3_failed = [b for b in (bt.get("3") or []) if not str(b).startswith("Pending checks:")]
+        tier3_pending = [b for b in (bt.get("3") or []) if str(b).startswith("Pending checks:")]
+        if gate.get("review_automation_running") and not tier3_pending:
+            tier3_pending = ["Review automation running: " + ", ".join(gate.get("pending_review_automations") or [])]
+        buckets = {
+            "tier_1": list(bt.get("1") or []),
+            "tier_2": list(bt.get("2") or []),
+            "tier_3_failed": tier3_failed,
+            "tier_4": list(bt.get("4") or []),
+            "tier_3_pending": tier3_pending,
+        }
+        for key, items in buckets.items():
+            if items:
+                tiers_summary[key].append({"pr_number": n, "position": position, "blockers": items})
+        prs.append({
+            "pr_number": n,
+            "position": position,
+            "url": gate.get("url"),
+            "head_branch": gate.get("head_branch"),
+            "base_branch": gate.get("base_branch"),
+            "head_sha": gate.get("head_sha"),
+            "is_stacked": gate.get("is_stacked"),
+            "ready_to_merge": bool(gate.get("ready_to_merge")),
+            "blocker_tier": gate.get("blocker_tier"),
+            "blockers": list(gate.get("blockers") or []),
+            "pending_checks": list(checks.get("pending") or []),
+            "review_automation_running": bool(gate.get("review_automation_running")),
+            "pending_review_automations": list(gate.get("pending_review_automations") or []),
+            "approval_gates": list(gate.get("approval_gates") or []),
+            "trunk_drift_policy": (gate.get("trunk_drift") or {}).get("policy"),
+        })
+
+    run: list[int] = []
+    for entry in prs:
+        if not entry["ready_to_merge"]:
+            break
+        run.append(entry["pr_number"])
+    ceiling: Optional[dict[str, Any]] = None
+    if len(run) < len(prs):
+        top = prs[len(run)]
+        ceiling = {k: top[k] for k in ("pr_number", "blocker_tier", "blockers", "head_branch", "base_branch", "head_sha")}
+    frontier: Optional[dict[str, Any]] = None
+    pending_entry = next((e for e in prs if e["pending_checks"] or e["review_automation_running"]), None)
+    if pending_entry is not None:
+        frontier = {
+            k: pending_entry[k]
+            for k in (
+                "pr_number", "pending_checks", "pending_review_automations", "review_automation_running",
+                "head_branch", "base_branch", "head_sha",
+            )
+        }
+    active = [tier.key for tier in _STACK_TIERS if tiers_summary[tier.key]]
+    highest = min((_STACK_TIER_BY_KEY[key].number for key in active), default=None)
+    ready = len(run) == len(prs) and not cycle
+    if active:
+        key = active[0]
+        first = tiers_summary[key][0]
+        next_action: dict[str, Any] = {
+            "action": _STACK_TIER_BY_KEY[key].next_action,
+            "tier": key,
+            "pr_number": first["pr_number"],
+            "blockers": first["blockers"],
+        }
+    elif cycle:
+        next_action = {"action": "fix_stack_cycle", "tier": None, "pr_number": None, "blockers": warnings}
+    else:
+        next_action = {"action": "merge_bottom", "tier": None, "pr_number": run[0] if run else None, "blockers": []}
+    return {
+        "ok": True,
+        "repo": full_repo,
+        "pr_numbers": numbers,
+        "order": order,
+        "cycle_detected": cycle,
+        "warnings": warnings,
+        "prs": prs,
+        "tiers_summary": tiers_summary,
+        "lowest_pending_frontier": frontier,
+        "contiguous_ready_run": run,
+        "ceiling": ceiling,
+        "highest_blocker_tier": highest,
+        "next_action": next_action,
+        "ready_to_merge": ready,
+        "gates": {str(n): gates[n] for n in order},
+    }
