@@ -84,7 +84,8 @@
         "`resolve_initial_progress_minutes` caps the silent-start window at the phase stale threshold and `0` disables it",
         "`resolve_publish_policy` resolves override -> repos.<slug>.publish_policy -> settings.default_publish_policy -> auto; only an omitted key inherits, while invalid, explicit null or empty values (config.yaml or repos.json) raise ValueError",
         "`config.WORKSTREAM_KINDS` is the single source of workstream kinds (feature, bug, quick, refactor, perf, investigate), re-exported unchanged by `orchestrator`",
-        "`save_settings` runs its config.yaml read-modify-write under `settings_lock()` (re-entrant lock + `flock` on the sibling `config.yaml.lock` of the resolved target) and replaces the file atomically via a fsynced `.config.*.tmp`, so concurrent writers lose no keys and a failed write leaves the old file and no temp file"
+        "`save_settings` runs its config.yaml read-modify-write under `settings_lock()` (re-entrant lock + `flock` on the sibling `config.yaml.lock` of the resolved target) and replaces the file atomically via a fsynced `.config.*.tmp`, so concurrent writers lose no keys and a failed write leaves the old file and no temp file",
+        "`settings_lock` / `save_settings` canonicalize every target with `Path.expanduser().resolve()`, so relative, `./`, `sub/..` and symlinked-parent spellings of one config.yaml share one re-entrant lock (nesting never deadlocks) while another process still waits on the `flock`"
       ]
     },
     {
@@ -461,7 +462,8 @@
         "README.md keeps the `## Setting this up for your team` consulting section (mailto:tony@omnim.ai and LinkedIn links, no omnim.ai site link) immediately before `## Affiliation and trademarks`",
         "AGENTS.md carries the 7-row `## Rule-to-Enforcer Ledger` (`| Rule | Enforcer | Rung | Occurrences | Last seen |`) read by the retro blueprint; CHANGELOG Unreleased and docs/architecture.md document the skill-bloat hook, design arena preview switcher and trail year padding",
         "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 1 (deep Show decision jumps, base-poll audit/signal refresh, 409 drift heads)",
-        "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 2 (ConfirmModal focus trap across disabled and busy controls)"
+        "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 2 (ConfirmModal focus trap across disabled and busy controls)",
+        "CHANGELOG Unreleased and docs/architecture.md document the Unit 2 canonical (fully resolved) `settings_lock` target"
       ]
     },
     {
@@ -495,7 +497,8 @@
         "Unit 2 fix round 1 regressions (Show decision to row 90 of 100 and to a row fetched beyond the 200-row window, base-poll audit/signal refetch without timers or loops, 409 drift verified/observed heads with scrubbed detail and kept edits) are covered in tests.test_desktop_plugin",
         "Unit 2 fix round 2 regressions (ConfirmModal start/end guards and Tab on the dialog skip a disabled Confirm to Cancel / Close, and fall back to the dialog when busy) are covered in tests.test_desktop_plugin",
         "The Decision History CSS coverage gate in tests.test_desktop_plugin keeps `assertGreater(len(trail_rules), 60)` (Unit 2 fix round 3 restores the base threshold)",
-        "tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording pin package identity, `_kanban_db()`, atomic `save_settings` and domain/CLI/tool/Dashboard trail-row parity with zero duplicates and a gate-loosening-free `trail --audit`"
+        "tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording pin package identity, `_kanban_db()`, atomic `save_settings` and domain/CLI/tool/Dashboard trail-row parity with zero duplicates and a gate-loosening-free `trail --audit`",
+        "Unit 2 fix round 1 regressions (subprocess-with-timeout nested `settings_lock` + `save_settings` across relative/absolute, lexical-alias and symlinked-parent spellings, cross-process `flock` exclusion on an aliased lock, and `restack_pr` recording no `pr_gate` row) are covered in tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording"
       ]
     }
   ],
