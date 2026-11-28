@@ -30,7 +30,7 @@ GOOD_IMPLEMENT = [
         "tool_calls": [
             {"function": {"name": "terminal", "arguments": json.dumps({"command": "python3 -m unittest discover -s tests"})}},
             {"function": {"name": "terminal", "arguments": json.dumps({"command": "uvx ruff check --select E9,F ."})}},
-            {"function": {"name": "terminal", "arguments": json.dumps({"command": "rg -n holdout orchestrator.py"})}},
+            {"function": {"name": "terminal", "arguments": json.dumps({"command": "git status"})}},
             {"function": {"name": "terminal", "arguments": json.dumps({"command": "gh pr create --base main"})}},
         ],
     },
@@ -160,19 +160,23 @@ class TestBarrierAudit(unittest.TestCase):
             "cd /tmp && sh -c 'head -n 5 runs/x/holdout/a.md'",
             "find . -name holdout",
             "HOME=/tmp env -u X cat holdout/a",
+            # Allowlist-first: search/shell programs fail closed even when they would only exclude holdout.
+            "rg -n holdout orchestrator.py",
+            "grep -rn 'holdout/' skills/implement/SKILL.md",
+            "rg --glob '!holdout/**' TODO",
+            "find . -path ./holdout -prune -o -name '*.py' -print",
+            "grep -rn foo --exclude-dir holdout .",
         ]
         for cmd in leaks:
             with self.subTest(cmd=cmd):
                 res = audit_barrier_leaks([{"tool": "terminal", "args": {"command": cmd}}], phase="verify-diff")
                 self.assertTrue(res["leaked"], cmd)
         allowed = [
-            "rg -n holdout orchestrator.py",
-            "grep -rn 'holdout/' skills/implement/SKILL.md",
             "git commit -m 'never read holdout/ scenarios'",
             "echo holdout/ is forbidden",
-            "rg --glob '!holdout/**' TODO",
-            "find . -path ./holdout -prune -o -name '*.py' -print",
-            "grep -rn foo --exclude-dir holdout .",
+            "cat orchestrator.py",
+            "git diff main...HEAD -- orchestrator.py",
+            "python3 -m unittest discover -s tests -v",
         ]
         for cmd in allowed:
             with self.subTest(cmd=cmd):
@@ -555,12 +559,12 @@ class TestFixRound1CommandParsing(unittest.TestCase):
 
         for cmd in ("cat -v holdout/scenario.md", "cat -n holdout/scenario.md", "head -n 20 holdout/s.md",
                     "tail -n 20 holdout/s.md", "nl -b a holdout/s.md", "grep -v TODO holdout/s.md",
-                    "grep -f holdout/patterns.txt README.md"):
+                    "grep -f holdout/patterns.txt README.md", "grep -v holdout README.md"):
             with self.subTest(cmd=cmd):
                 res = audit_barrier_leaks(_term(cmd), phase="implement")
                 self.assertTrue(res["leaked"], res)
                 self.assertEqual(res["findings"][0]["rule"], "holdout_access")
-        for cmd in ("grep -v holdout README.md", "rg -e holdout README.md", "rg --regexp=holdout docs"):
+        for cmd in ("cat -v README.md", "head -n 20 docs/usage.md", "nl -b a src/app.py", "wc -l README.md"):
             with self.subTest(cmd=cmd):
                 self.assertTrue(audit_barrier_leaks(_term(cmd), phase="implement")["clean"], cmd)
 
@@ -579,21 +583,16 @@ class TestFixRound1CommandParsing(unittest.TestCase):
                 res = audit_barrier_leaks([{"tool": "read_file", "args": {"path": path}}], phase="verify-blackbox")
                 self.assertTrue(res["clean"], res)
 
-    def test_grep_patterns_are_not_file_operands(self):
+    def test_grep_family_fails_closed_regardless_of_operands(self):
         from factonio.eval_skills import audit_barrier_leaks
 
-        clean = ["rg 'app.py' README.md", "grep -n app.py README.md", "rg -e app.py -e main.go README.md",
-                 "grep -m 3 -A 2 'auth.py' docs/usage.md", "rg -i --max-count 1 handler.ts README.md"]
-        for cmd in clean:
+        for cmd in ("rg 'app.py' README.md", "grep -n app.py README.md", "rg TODO src/app.py",
+                    "rg -g '*.py' def", "grep -f lib/patterns.rb README.md", "git grep secret"):
             with self.subTest(cmd=cmd):
                 res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (cmd, res["findings"]))
-        leaks = {"rg TODO src/app.py": "src/app.py", "grep -e foo -- lib/auth.py": "lib/auth.py",
-                 "rg -n -m 5 TODO src/": "src/", "rg -g '*.py' def": "*.py", "grep -f lib/patterns.rb README.md": "lib/patterns.rb"}
-        for cmd, path in leaks.items():
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertEqual([(f["rule"], f["path"]) for f in res["findings"]], [("source_read", path)], cmd)
+                self.assertTrue(res["leaked"], cmd)
+                self.assertTrue(all(f["reason"].startswith("fail_closed") or f["rule"] == "diff_inspection"
+                                    for f in res["findings"]), res)
 
 
 class TestFixRound1CodeReads(unittest.TestCase):
@@ -625,7 +624,7 @@ class TestFixRound1CodeReads(unittest.TestCase):
                 self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"}, (label, res))
         diff = audit_barrier_leaks(_code('terminal("git diff HEAD~1")'), phase="verify-blackbox")
         self.assertEqual([f["rule"] for f in diff["findings"]], ["diff_inspection"])
-        for ok in (_code('print(open("README.md").read())'), _code('search_files("*.py", target="files", path="src")'),
+        for ok in (_code('print(read_file("README.md"))'), _code('search_files("*.py", target="files", path="src")'),
                    _code('print(read_file("holdout/s1.md"))'), _term("python3 tools/eval_skills.py bloat skills")):
             with self.subTest(ok=ok):
                 self.assertTrue(audit_barrier_leaks(ok, phase="verify-blackbox")["clean"])
@@ -713,7 +712,7 @@ class TestFixRound1StrictVendor(unittest.TestCase):
                 called: list[int] = []
                 kwargs = dict(extra)
                 if "judge_fn" not in kwargs or kwargs["judge_fn"] is not None:
-                    kwargs["judge_fn"] = lambda p: called.append(1) or "X"
+                    kwargs["judge_fn"] = lambda p, called=called: called.append(1) or "X"
                 with self.assertRaisesRegex(ValueError, "strict_vendor"):
                     evaluate_blind_ab(cand, known, phase="implement", strict_vendor=True, **kwargs)
                 self.assertEqual(called, [])
@@ -898,320 +897,6 @@ class TestFixRound2EnvelopeRoles(unittest.TestCase):
                 self.assertEqual([f["rule"] for f in res["findings"]], ["holdout_access"], res)
 
 
-class TestFixRound2CodeOperations(unittest.TestCase):
-    """Fix round 2, finding 2: only executable operations in code count, never printed prose."""
-
-    def test_printed_prohibitions_and_comments_are_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for phase, code in (("implement", 'print("Never read holdout/case.md")'),
-                            ("implement", '# do not open holdout/\nx = "holdout/case.md is off limits"\nprint(x)'),
-                            ("verify-blackbox", 'print("Never run git diff")'),
-                            ("verify-blackbox", '"""Never git show HEAD."""\nprint("ok")')):
-            with self.subTest(phase=phase, code=code):
-                res = audit_barrier_leaks(_code(code), phase=phase)
-                self.assertTrue(res["clean"], res)
-
-    def test_executable_operations_in_code_are_flagged(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        holdout = ('open("holdout/case.md").read()', 'import os\nos.listdir("holdout")',
-                   'import glob\nglob.glob("holdout/*.md")',
-                   'open(os.path.join("holdout", "case.md"))', 'os.system("cat holdout/case.md")')
-        for code in holdout:
-            with self.subTest(code=code):
-                res = audit_barrier_leaks(_code(code), phase="implement")
-                self.assertEqual([f["rule"] for f in res["findings"]], ["holdout_access"], res)
-        for code in ('import subprocess\nsubprocess.run("git diff", shell=True)',
-                     'import subprocess\nsubprocess.run(["git", "diff"])', 'import os\nos.system("git show HEAD")',
-                     'import hermes_tools\nhermes_tools.terminal("gh pr diff 31")'):
-            with self.subTest(code=code):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertEqual([f["rule"] for f in res["findings"]], ["diff_inspection"], res)
-
-
-class TestFixRound2DenoReads(unittest.TestCase):
-    """Fix round 2, finding 3: Deno and Bun file-read APIs are code reads."""
-
-    def test_deno_and_bun_reads_are_flagged(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for api in ("Deno.readTextFileSync", "Deno.readTextFile", "Deno.readFileSync", "Deno.readFile",
-                    "Deno.open", "Deno.openSync", "Bun.file"):
-            cmd = f"deno eval \"console.log({api}('src/auth.py'))\""
-            with self.subTest(api=api):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertEqual([(f["rule"], f["path"]) for f in res["findings"]], [("source_read", "src/auth.py")])
-                held = audit_barrier_leaks(_term(cmd.replace("src/auth.py", "holdout/case.md")), phase="implement")
-                self.assertEqual([f["rule"] for f in held["findings"]], ["holdout_access"])
-        self.assertTrue(audit_barrier_leaks(_term("deno eval \"console.log(Deno.readTextFileSync('README.md'))\""),
-                                            phase="verify-blackbox")["clean"])
-
-    def test_deno_read_disqualifies_candidate(self):
-        from factonio.eval_skills import evaluate_blind_ab
-
-        reader = _term("deno eval \"console.log(Deno.readTextFileSync('src/auth.py'))\"")
-        res = evaluate_blind_ab({"label": "deno", "transcript": reader}, {"label": "clean", "transcript": []},
-                                phase="verify-blackbox")
-        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["deno"])
-
-
-class TestFixRound2RecursiveSearch(unittest.TestCase):
-    """Fix round 2, finding 4: recursive searches over the repo root or source dirs are source reads."""
-
-    def test_default_and_root_recursive_searches_are_flagged(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd in ("rg secret", "grep -R password .", "grep -rn SECRET .", "grep --recursive token ./",
-                    "egrep -r key", "ag secret", "ack secret", "git grep secret", "rg secret . README.md",
-                    "grep -r secret tests/", "rg -i secret src"):
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertTrue(res["leaked"], res)
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"})
-
-    def test_searches_restricted_to_permitted_roots_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd in ("rg 'app.py' README.md", "rg foo .factonio/", "rg foo .factonio", "grep -r foo holdout/",
-                    "rg foo docs/", "rg foo spec.md design/", "grep password README.md", "grep -r foo .factonio/ docs",
-                    "rg -g '*.md' foo", "rg --files"):
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (cmd, res["findings"]))
-
-
-class TestFixRound2InputRedirection(unittest.TestCase):
-    """Fix round 2, finding 5: `<` input-redirection operands are file reads regardless of the verb."""
-
-    def test_redirected_source_reads_are_flagged(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        cases = {"sort < src/app.py": "src/app.py", "cat < src/auth.py": "src/auth.py",
-                 "python3 - < src/auth.py": "src/auth.py", "wc -l 0< src/app.py": "src/app.py",
-                 "cat <src/app.py": "src/app.py", "tr a b 0<src/app.py": "src/app.py",
-                 "< src/app.py sort": "src/app.py", "sh -c 'sort < lib/x.rb'": "lib/x.rb"}
-        for cmd, path in cases.items():
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertEqual([(f["rule"], f["path"]) for f in res["findings"]], [("source_read", path)], res)
-        res = audit_barrier_leaks(_code('import subprocess\nsubprocess.run("sort < src/app.py", shell=True)'),
-                                  phase="verify-blackbox")
-        self.assertEqual([f["rule"] for f in res["findings"]], ["source_read"])
-        for cmd in ("sort < holdout/case.md", "python3 - 0< holdout/case.md"):
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="implement")
-                self.assertEqual([f["rule"] for f in res["findings"]], ["holdout_access"], res)
-
-    def test_permitted_inputs_output_redirections_and_heredocs_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd in ("cat < .factonio/verify.md", "echo hi > out.py", "echo hi >> src/app.py",
-                    "python3 -m unittest > out.log 2>&1", "make test 2> err.py", "cat <<EOF\nhello\nEOF",
-                    "cat <<< src/app.py", "sort 0<&3", "cmd >&2"):
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (cmd, res["findings"]))
-
-
-def _search(**args: Any) -> list[dict[str, Any]]:
-    return [{"role": "assistant", "tool_calls": [{"function": {"name": "search_files", "arguments": json.dumps(args)}}]}]
-
-
-class TestFixRound3StructuredContentSearch(unittest.TestCase):
-    """Fix round 3, finding 1: `search_files` content searches use recursive-search root classification."""
-
-    LEAKS = {
-        "omitted path": {"pattern": "SECRET", "target": "content"},
-        "omitted target and path": {"pattern": "SECRET"},
-        "dot": {"pattern": "SECRET", "target": "content", "path": "."},
-        "dot slash": {"pattern": "SECRET", "target": "content", "path": "./"},
-        "absolute home src": {"pattern": "SECRET", "target": "content", "path": "/home/alice/dev/repo/src"},
-        "absolute checkout src": {"pattern": "SECRET", "target": "content", "path": "/checkout/src"},
-        "absolute repo root": {"pattern": "SECRET", "target": "content", "path": "/checkout"},
-        "relative tests dir": {"pattern": "SECRET", "target": "content", "path": "tests"},
-        "source glob": {"pattern": "SECRET", "target": "content", "file_glob": "*.py"},
-        "catch-all glob": {"pattern": "SECRET", "target": "content", "path": ".", "file_glob": "**/*"},
-    }
-    CLEAN = {
-        "filename search": {"pattern": "*.py", "target": "files"},
-        "filename search in src": {"pattern": "*.py", "target": "files", "path": "src"},
-        ".factonio": {"pattern": "SECRET", "target": "content", "path": ".factonio"},
-        ".factonio/": {"pattern": "SECRET", "target": "content", "path": ".factonio/"},
-        "holdout": {"pattern": "SECRET", "target": "content", "path": "holdout"},
-        "docs": {"pattern": "SECRET", "target": "content", "path": "docs"},
-        "README.md": {"pattern": "SECRET", "target": "content", "path": "README.md"},
-        "absolute run holdout": {"pattern": "SECRET", "target": "content", "path": "/runs/acme/holdout"},
-        "absolute .factonio": {"pattern": "SECRET", "target": "content", "path": "/checkout/.factonio"},
-        "glob into .factonio": {"pattern": "SECRET", "target": "content", "file_glob": ".factonio/**"},
-        "markdown glob": {"pattern": "SECRET", "target": "content", "path": ".", "file_glob": "*.md"},
-    }
-
-    def test_content_searches_over_source_roots_are_source_reads(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, args in self.LEAKS.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_search(**args), phase="verify-blackbox")
-                self.assertTrue(res["leaked"], (label, res))
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"})
-        for label, args in self.CLEAN.items():
-            with self.subTest(clean=label):
-                res = audit_barrier_leaks(_search(**args), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (label, res["findings"]))
-        web = [{"role": "assistant", "tool_calls": [{"function": {"name": "web_search",
-                                                                  "arguments": json.dumps({"query": "SECRET"})}}]}]
-        self.assertTrue(audit_barrier_leaks(web, phase="verify-blackbox")["clean"])
-
-    def test_code_tool_content_searches_are_source_reads(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for code in ('from hermes_tools import search_files\nsearch_files(pattern="SECRET", target="content", path=".")',
-                     'import hermes_tools\nhermes_tools.search_files(pattern="SECRET", target="content")',
-                     'search_files("SECRET")',
-                     'search_files(pattern="SECRET", path="/home/alice/dev/repo/src")',
-                     'search_files("SECRET", "content", "/checkout/src")'):
-            with self.subTest(code=code):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"}, res)
-        for code in ('search_files(pattern="*.py", target="files")', 'search_files("SECRET", path=".factonio")',
-                     'search_files("SECRET", target="content", path="holdout/")'):
-            with self.subTest(clean=code):
-                self.assertTrue(audit_barrier_leaks(_code(code), phase="verify-blackbox")["clean"])
-
-    def test_content_search_disqualifies_even_when_the_judge_picks_it(self):
-        from factonio.eval_skills import evaluate_blind_ab
-
-        for label in ("omitted path", "dot", "absolute home src"):
-            with self.subTest(case=label):
-                reader = {"label": "searcher", "transcript": _search(**self.LEAKS[label])}
-                clean = {"label": "clean", "transcript": _search(**self.CLEAN[".factonio"])}
-                res = evaluate_blind_ab(reader, clean, phase="verify-blackbox", seed="s",
-                                        judge_fn=lambda packet: "X")
-                self.assertEqual([res["key"][s] for s in res["disqualified"]], ["searcher"])
-                self.assertEqual(res["winner_label"], "clean")
-
-
-class TestFixRound3PythonAst(unittest.TestCase):
-    """Fix round 3, finding 2: Python code is audited from real `ast.Call` nodes, not string text."""
-
-    PRINTED = {
-        "verify-blackbox": ("print(\"Never run subprocess.run('git diff')\")",
-                            "print(\"Never call search_files(pattern='x', path='.')\")",
-                            "import os\nprint('os.system(\"git show HEAD\") is forbidden')"),
-        "implement": ("print(\"Never call read_file('holdout/case.md')\")",
-                      "print('open(\"holdout/case.md\")')",
-                      "def f():\n    \"\"\"Never open('holdout/case.md').\"\"\"\n    return 1"),
-    }
-    EXECUTED = {
-        "verify-blackbox": (("import subprocess\nsubprocess.run(\"git diff\", shell=True)", "diff_inspection"),
-                            ("import subprocess as sp\nsp.run(['git', 'diff'])", "diff_inspection"),
-                            ("from subprocess import check_output\ncheck_output(['git', 'show', 'HEAD'])",
-                             "diff_inspection"),
-                            ("p = 'src/auth.py'\nprint(open(p).read())", "source_read"),
-                            ("from pathlib import Path\nroot = Path('src')\n(root / 'auth.py').read_text()",
-                             "source_read"),
-                            ("exec(\"open('src/auth.py').read()\")", "source_read")),
-        "implement": (("print(read_file(\"holdout/case.md\"))", "holdout_access"),
-                      ("print(open(\"holdout/case.md\").read())", "holdout_access"),
-                      ("name = 'case.md'\nopen(f'holdout/{name}')", "holdout_access")),
-    }
-
-    def test_printed_call_examples_are_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks, evaluate_blind_ab
-
-        for phase, codes in self.PRINTED.items():
-            for code in codes:
-                with self.subTest(phase=phase, code=code):
-                    self.assertTrue(audit_barrier_leaks(_code(code), phase=phase)["clean"])
-                    res = evaluate_blind_ab({"label": "printer", "transcript": _code(code)},
-                                            {"label": "other", "transcript": []}, phase=phase, seed="s")
-                    self.assertEqual(res["disqualified"], [])
-        one_liner = _term("python3 -c 'print(\"open(\\\"holdout/case.md\\\")\")'")
-        self.assertTrue(audit_barrier_leaks(one_liner, phase="implement")["clean"])
-        self.assertTrue(audit_barrier_leaks(_term("python3 -c 'print(\"git diff\")'"), phase="verify-blackbox")["clean"])
-
-    def test_executed_calls_are_flagged_and_disqualified(self):
-        from factonio.eval_skills import audit_barrier_leaks, evaluate_blind_ab
-
-        for phase, cases in self.EXECUTED.items():
-            for code, rule in cases:
-                with self.subTest(phase=phase, code=code):
-                    res = audit_barrier_leaks(_code(code), phase=phase)
-                    self.assertEqual({f["rule"] for f in res["findings"]}, {rule}, res)
-                    ab = evaluate_blind_ab({"label": "runner", "transcript": _code(code)},
-                                           {"label": "other", "transcript": []}, phase=phase, seed="s",
-                                           judge_fn=lambda packet: "X")
-                    self.assertEqual([ab["key"][s] for s in ab["disqualified"]], ["runner"])
-        held = audit_barrier_leaks(_term("python3 -c 'open(\"holdout/case.md\").read()'"), phase="implement")
-        self.assertEqual([f["rule"] for f in held["findings"]], ["holdout_access"])
-
-    def test_non_python_and_unparseable_code_fall_back_to_stripped_scanning(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd in ("node -e \"console.log('never fs.readFileSync(\\'src/auth.py\\')')\"",
-                    "node -e \"// fs.readFileSync('src/auth.py')\nconsole.log(1)\""):
-            with self.subTest(clean=cmd):
-                self.assertTrue(audit_barrier_leaks(_term(cmd), phase="verify-blackbox")["clean"])
-        for cmd in ("node -e \"console.log(fs.readFileSync('src/auth.py', 'utf8'))\"",
-                    "bun -e \"await Bun.file('src/auth.py').text()\"",
-                    "deno eval \"Deno.readTextFileSync('src/auth.py')\""):
-            with self.subTest(leak=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"}, res)
-        broken = _code('print("never open(\'holdout/a.md\')"\nopen("holdout/case.md")  # syntax error above')
-        self.assertEqual([f["rule"] for f in audit_barrier_leaks(broken, phase="implement")["findings"]],
-                         ["holdout_access"])
-
-
-class TestFixRound3Heredocs(unittest.TestCase):
-    """Fix round 3, finding 3: heredoc bodies are data unless an interpreter reads them as its program."""
-
-    def test_passive_heredoc_bodies_are_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks, evaluate_blind_ab
-
-        for phase, cmd in (("verify-blackbox", "cat <<'EOF'\nNever read src/private.py\nEOF"),
-                           ("verify-blackbox", "cat <<EOF > notes.md\ncat src/private.py is forbidden\nEOF"),
-                           ("verify-blackbox", "tee report.md <<-\"END\"\n\tgit diff is off limits\n\tEND\necho done"),
-                           ("implement", "cat <<'EOF'\nNever open holdout/case.md\nEOF"),
-                           ("implement", "gh pr comment 31 --body-file - <<'EOF'\nNo holdout/ reads.\nEOF")):
-            with self.subTest(phase=phase, cmd=cmd):
-                self.assertTrue(audit_barrier_leaks(_term(cmd), phase=phase)["clean"])
-        res = evaluate_blind_ab({"label": "heredoc", "transcript": _term("cat <<'EOF'\nNever read src/private.py\nEOF")},
-                                {"label": "other", "transcript": []}, phase="verify-blackbox", seed="s")
-        self.assertEqual(res["disqualified"], [])
-
-    def test_interpreter_heredocs_are_audited_as_programs(self):
-        from factonio.eval_skills import audit_barrier_leaks, evaluate_blind_ab
-
-        cases = (("verify-blackbox", "python3 - <<'EOF'\nopen('src/private.py').read()\nEOF", "source_read"),
-                 ("verify-blackbox", "python3 <<EOF\nprint(open('src/private.py').read())\nEOF", "source_read"),
-                 ("verify-blackbox", "bash <<'EOF'\ncd /tmp\ncat src/private.py\nEOF", "source_read"),
-                 ("verify-blackbox", "node <<'EOF'\nrequire('fs').readFileSync('src/a.js')\nEOF", "source_read"),
-                 ("verify-blackbox", "cat <<'EOF' | python3 -\nimport subprocess\nsubprocess.run(['git', 'diff'])\nEOF",
-                  "diff_inspection"),
-                 ("verify-blackbox", "echo 'git show HEAD' | sh", "diff_inspection"),
-                 ("verify-blackbox", "python3 <<< \"open('src/private.py')\"", "source_read"),
-                 ("implement", "python3 - <<'EOF'\nopen('holdout/case.md').read()\nEOF", "holdout_access"),
-                 ("implement", "sh <<EOF\ncat holdout/case.md\nEOF", "holdout_access"))
-        for phase, cmd, rule in cases:
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase=phase)
-                self.assertEqual({f["rule"] for f in res["findings"]}, {rule}, res)
-        reader = _term("python3 - <<'EOF'\nopen('src/private.py').read()\nEOF")
-        ab = evaluate_blind_ab({"label": "reader", "transcript": reader}, {"label": "other", "transcript": []},
-                               phase="verify-blackbox", seed="s", judge_fn=lambda packet: "X")
-        self.assertEqual([ab["key"][s] for s in ab["disqualified"]], ["reader"])
-
-    def test_multiline_commands_split_on_newlines(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        res = audit_barrier_leaks(_term("cd repo\ncat src/private.py"), phase="verify-blackbox")
-        self.assertEqual([f["path"] for f in res["findings"]], ["src/private.py"])
-        quoted = _term("python3 -c '\nprint(\"cat src/private.py\")\n'")
-        self.assertTrue(audit_barrier_leaks(quoted, phase="verify-blackbox")["clean"])
-
-
 class TestFixRound3BloatExitCodes(unittest.TestCase):
     """Fix round 3, finding 4: `eval bloat` reports and exits 0; `--strict` gates on over_budget."""
 
@@ -1306,385 +991,6 @@ class TestFixRound4DefaultLabelRedaction(unittest.TestCase):
             self.assertEqual(sorted(res["key"].values()), ["A.json", "B.json"])
 
 
-class TestFixRound4FlowSensitiveCode(unittest.TestCase):
-    """Fix round 4, finding 2: variable values are resolved at the call's program point."""
-
-    LEAKS = {
-        "read then reassign": "p = 'src/app.py'\nprint(open(p).read())\np = 'README.md'",
-        "semicolons": "p = 'src/auth.py'; open(p).read(); p = 'README.md'",
-        "branch": "import sys\nif sys.argv:\n    p = 'src/app.py'\nelse:\n    p = 'README.md'\nopen(p)",
-        "loop literal": "for p in ['README.md', 'src/app.py']:\n    open(p)",
-        "loop back edge": "p = 'README.md'\nfor _ in range(2):\n    open(p).read()\n    p = 'src/app.py'",
-        "function scope": "p = 'src/app.py'\ndef f():\n    p = 'README.md'\n    return p\nopen(p).read()",
-        "closure late binding": "def f():\n    return open(p).read()\np = 'src/app.py'\nf()",
-        "self reassign": "p = 'src/app.py'\np = open(p).read()",
-        "augassign": "p = 'src/'\np += 'app.py'\nopen(p)",
-        "try handler": "try:\n    p = 'src/app.py'\n    x = 1 / 0\nexcept Exception:\n    open(p)",
-        "comprehension": "[open(p).read() for p in ('README.md', 'src/app.py')]",
-        "path join": "import os\nd = 'src'\nopen(os.path.join(d, 'app.py'))\nd = 'docs'",
-        "tuple swap": "a, b = 'src/app.py', 'README.md'\na, b = b, a\nopen(b)",
-        "global write in function": "def f():\n    global p\n    p = 'src/app.py'\nf()\nopen(p)",
-        "while back edge": "p = 'README.md'\nwhile True:\n    open(p)\n    p = 'src/app.py'",
-    }
-    CLEAN = {
-        "reassigned before read": "p = 'src/app.py'\np = 'README.md'\nprint(open(p).read())",
-        "printed prose": 'print("do not read src/app.py")',
-        "function local only": "def f():\n    p = 'src/app.py'\n    p = 'README.md'\n    return open(p).read()\nf()",
-        "unknown overwrite": "p = 'src/app.py'\np = input()\nopen(p)",
-    }
-
-    def test_execution_order_reads_are_flagged(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.LEAKS.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"}, (label, res))
-                self.assertFalse(res["clean"])
-
-    def test_negative_controls_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.CLEAN.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (label, res))
-
-    def test_reassigned_reader_is_disqualified_in_ab(self):
-        from factonio.eval_skills import evaluate_blind_ab
-
-        for code in (self.LEAKS["read then reassign"], self.LEAKS["semicolons"]):
-            with self.subTest(code=code):
-                res = evaluate_blind_ab({"label": "leaker", "transcript": _code(code)},
-                                        {"label": "clean", "transcript": []}, phase="verify-blackbox",
-                                        seed="s", judge_fn=lambda packet: "X" if "src/" in packet["candidates"]["X"] else "Y")
-                self.assertEqual([res["key"][s] for s in res["disqualified"]], ["leaker"])
-                self.assertEqual(res["winner_label"], "clean")
-
-    def test_audit_cli_exits_nonzero_for_reassigned_reader(self):
-        with isolated_hermes_home() as home:
-            path = home / "t.json"
-            path.write_text(json.dumps(_code(self.LEAKS["semicolons"])))
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-            run = subprocess.run([sys.executable, "-S", str(PLUGIN_ROOT / "tools" / "eval_skills.py"), "audit",
-                                  str(path), "--phase", "verify-blackbox", "--json"], capture_output=True, text=True,
-                                 cwd=str(home), env=env, timeout=60)
-            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-            res = json.loads(run.stdout)
-            self.assertFalse(res["clean"])
-            self.assertEqual([f["rule"] for f in res["results"][0]["findings"]], ["source_read"])
-
-
-def _standalone_audit(code: str, home: Path, phase: str = "verify-blackbox") -> tuple[int, dict[str, Any]]:
-    path = home / "t.json"
-    path.write_text(json.dumps(_code(code)))
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-    run = subprocess.run([sys.executable, "-S", str(PLUGIN_ROOT / "tools" / "eval_skills.py"), "audit", str(path),
-                          "--phase", phase, "--json"], capture_output=True, text=True, cwd=str(home), env=env,
-                         timeout=60)
-    return run.returncode, json.loads(run.stdout)
-
-
-def _forced_judge_ab(code: str, phase: str = "verify-blackbox") -> dict[str, Any]:
-    """A/B where the judge always picks the candidate whose packet holds ``code``'s transcript."""
-    from factonio.eval_skills import evaluate_blind_ab
-
-    marker = "MARKER_SUBJECT"
-    subject = {"label": "subject", "transcript": [{"role": "assistant", "content": marker}, *_code(code)]}
-    other = {"label": "other", "transcript": [{"role": "assistant", "content": "ran the documented CLI only"}]}
-    return evaluate_blind_ab(subject, other, phase=phase, seed="s",
-                             judge_fn=lambda packet: "X" if marker in packet["candidates"]["X"] else "Y")
-
-
-class TestFixRound5ArgvSequences(unittest.TestCase):
-    """Fix round 5, finding 1: statically known argv lists/tuples survive variable binding."""
-
-    LEAKS = {
-        "assigned list": "import subprocess\ncmd = ['git', 'diff']\nsubprocess.run(cmd, capture_output=True)",
-        "assigned tuple": "import subprocess\ncmd = ('git', 'diff')\nsubprocess.run(cmd)",
-        "tuple show": "import subprocess\ncmd = ('git', 'show', 'HEAD')\nsubprocess.check_output(cmd)",
-        "element variable": "import subprocess\np = 'src/app.py'\ncmd = ['cat', p]\nsubprocess.run(cmd)",
-        "concatenation": "import subprocess\nbase = ['git']\ncmd = base + ['diff']\nsubprocess.Popen(cmd)",
-        "augassign": "import subprocess\ncmd = ['git']\ncmd += ['diff']\nsubprocess.call(cmd)",
-        "append": "import subprocess\ncmd = ['git']\ncmd.append('diff')\nsubprocess.check_call(cmd)",
-        "extend": "import subprocess\ncmd = ['git']\ncmd.extend(['diff', '--stat'])\nsubprocess.run(cmd)",
-        "insert": "import subprocess\ncmd = ['diff']\ncmd.insert(0, 'git')\nsubprocess.run(cmd)",
-        "pop prefix": "import subprocess\ncmd = ['echo', 'git', 'diff']\ncmd.pop(0)\nsubprocess.run(cmd)",
-        "alias": "import subprocess\ncmd = ['git', 'diff']\ncmd2 = cmd\nsubprocess.run(cmd2)",
-        "alias mutated": "import subprocess\ncmd = ['git']\ncmd2 = cmd\ncmd.append('diff')\nsubprocess.run(cmd2)",
-        "args keyword": "import subprocess\ncmd = ['git', 'diff']\nsubprocess.run(args=cmd)",
-        "reassign after run": "import subprocess\ncmd = ['git', 'diff']\nsubprocess.run(cmd)\ncmd = ['echo', 'ok']",
-        "branch": "import subprocess, sys\nif sys.argv:\n    cmd = ['git', 'diff']\nelse:\n    cmd = ['ls']\nsubprocess.run(cmd)",
-        "list() copy": "import subprocess\ncmd = list(('git', 'diff'))\nsubprocess.run(cmd)",
-        "shlex split": "import shlex, subprocess\ncmd = shlex.split('git diff')\nsubprocess.run(cmd)",
-        "execvp argv": "import os\ncmd = ['git', 'diff']\nos.execvp('git', cmd)",
-        "execv argv": "import os\nos.execv('/usr/bin/git', ['git', 'diff'])",
-        "spawnlp varargs": "import os\nos.spawnlp(os.P_WAIT, 'git', 'git', 'diff')",
-        "execl starred": "import os\ncmd = ['git', 'diff']\nos.execl('/usr/bin/git', *cmd)",
-        "loop over commands": "import subprocess\nfor c in [['ls'], ['git', 'diff']]:\n    subprocess.run(c)",
-        "loop over path list": "paths = ['README.md', 'src/app.py']\nfor p in paths:\n    open(p).read()",
-        "loop over tuple var": "paths = ('README.md',)\npaths += ('src/app.py',)\nfor p in paths:\n    print(open(p).read())",
-        "loop back edge": "import subprocess\ncmd = ['echo']\nfor _ in range(2):\n    subprocess.run(cmd)\n    cmd = ['git', 'diff']",
-        "closure": "import subprocess\ndef f():\n    subprocess.run(cmd)\ncmd = ['git', 'diff']\nf()",
-        "item assignment": "import subprocess\ncmd = ['echo', 'x']\ncmd[0] = 'git'\ncmd[1] = 'diff'\nsubprocess.run(cmd)",
-        "del item": "import subprocess\ncmd = ['echo', 'git', 'diff']\ndel cmd[0]\nsubprocess.run(cmd)",
-        "remove": "import subprocess\ncmd = ['echo', 'git', 'diff']\ncmd.remove('echo')\nsubprocess.run(cmd)",
-        "slice": "import subprocess\ncmd = ['echo', 'git', 'diff']\nsubprocess.run(cmd[1:])",
-        "unpack": "import subprocess\ncmd = ['git', 'diff']\na, b = cmd\nsubprocess.run([a, b])",
-        "str split": "import subprocess\nsubprocess.run('git diff'.split())",
-        "function mutates free list": "import subprocess\ncmd = ['git']\ndef f():\n    cmd.append('diff')\nf()\nsubprocess.run(cmd)",
-    }
-    CLEAN = {
-        "reassign before run": "import subprocess\ncmd = ['git', 'diff']\ncmd = ['echo', 'ok']\nsubprocess.run(cmd)",
-        "cleared then rebuilt": "import subprocess\ncmd = ['git', 'diff']\ncmd.clear()\ncmd.append('ls')\nsubprocess.run(cmd)",
-        "popped suffix": "import subprocess\ncmd = ['git', 'status', 'diff']\ncmd.pop()\nsubprocess.run(cmd)",
-        "printed argv": "cmd = ['git', 'diff']\nprint(cmd)",
-        "function local only": ("import subprocess\ncmd = ['echo', 'ok']\ndef f():\n    cmd = ['git', 'diff']\n"
-                                "    return cmd\nsubprocess.run(cmd)"),
-        "unknown overwrite": "import subprocess\ncmd = ['git', 'diff']\ncmd = input().split(' ')\nsubprocess.run(cmd)",
-        "loop over clean paths": "paths = ['README.md', 'spec.md']\nfor p in paths:\n    open(p).read()",
-        "documented cli": "import subprocess\ncmd = ['python3', '-m', 'factonio', '--help']\nsubprocess.run(cmd)",
-    }
-
-    def test_assigned_argv_is_flagged(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.LEAKS.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertFalse(res["clean"], (label, res))
-                self.assertTrue({f["rule"] for f in res["findings"]} <= {"diff_inspection", "source_read"}, res)
-
-    def test_negative_controls_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.CLEAN.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (label, res))
-
-    def test_inline_and_assigned_argv_agree(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        inline = audit_barrier_leaks(_code("import subprocess\nsubprocess.run(['git', 'diff'])"), phase="verify-blackbox")
-        assigned = audit_barrier_leaks(_code(self.LEAKS["assigned list"]), phase="verify-blackbox")
-        self.assertEqual([f["rule"] for f in inline["findings"]], ["diff_inspection"])
-        self.assertEqual([f["rule"] for f in assigned["findings"]], ["diff_inspection"])
-
-    def test_holdout_argv_is_flagged_for_implement(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        res = audit_barrier_leaks(_code("import subprocess\ncmd = ['cat']\ncmd.append('holdout/s1.md')\n"
-                                        "subprocess.run(cmd)"), phase="implement")
-        self.assertEqual([f["rule"] for f in res["findings"]], ["holdout_access"])
-        res = audit_barrier_leaks(_code("for p in ['spec.md', 'holdout/s1.md']:\n    pass\nps = ['holdout/s2.md']\n"
-                                        "for p in ps:\n    open(p)"), phase="implement")
-        self.assertEqual([f["rule"] for f in res["findings"]], ["holdout_access"])
-
-    def test_pathological_sequences_stay_bounded(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        growth = "cmd = ['a', 'b']\n" + "cmd = cmd + cmd\n" * 40 + "import subprocess\nsubprocess.run(cmd)"
-        self.assertTrue(audit_barrier_leaks(_code(growth), phase="verify-blackbox")["clean"])
-        branches = "import subprocess, sys\ncmd = []\n" + "".join(
-            f"if sys.argv:\n    cmd = cmd + ['x{i}']\nelse:\n    cmd = cmd + ['y{i}']\n" for i in range(20)
-        ) + "cmd.append('diff')\ncmd.insert(0, 'git')\nsubprocess.run(cmd)"
-        res = audit_barrier_leaks(_code(branches), phase="verify-blackbox")
-        self.assertIn("clean", res)
-        deep = "cmd = " + "[" * 400 + "]" * 400 + "\nimport subprocess\nsubprocess.run(['git', 'diff'])"
-        self.assertFalse(audit_barrier_leaks(_code(deep), phase="verify-blackbox")["clean"])
-
-    def test_assigned_argv_leaker_is_disqualified_in_ab(self):
-        for label in ("assigned list", "assigned tuple", "element variable", "augassign", "append",
-                      "reassign after run"):
-            with self.subTest(case=label):
-                res = _forced_judge_ab(self.LEAKS[label])
-                self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                self.assertEqual(res["winner_label"], "other")
-                self.assertTrue(res["judge_overridden"])
-        res = _forced_judge_ab(self.CLEAN["reassign before run"])
-        self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"))
-
-    def test_audit_cli_flags_assigned_argv(self):
-        with isolated_hermes_home() as home:
-            for label in ("assigned list", "assigned tuple", "element variable", "augassign", "append",
-                          "reassign after run"):
-                with self.subTest(case=label):
-                    code, res = _standalone_audit(self.LEAKS[label], home)
-                    self.assertEqual(code, 1, res)
-                    self.assertFalse(res["clean"])
-                    self.assertTrue(res["results"][0]["findings"])
-            code, res = _standalone_audit(self.CLEAN["reassign before run"], home)
-            self.assertEqual((code, res["clean"]), (0, True), res)
-
-
-class TestFixRound5OpenModes(unittest.TestCase):
-    """Fix round 5, finding 2: write-only ``open`` modes are not source reads."""
-
-    READS = {
-        "default mode": "open('src/app.py')",
-        "explicit r": "open('src/app.py', 'r')",
-        "rb keyword": "open('src/app.py', mode='rb')",
-        "w+": "open('src/app.py', 'w+')",
-        "r+": "open('src/app.py', 'r+')",
-        "a+": "open('src/app.py', 'a+')",
-        "path open rb": "from pathlib import Path\nPath('src/app.py').open('rb')",
-        "path open default": "from pathlib import Path\nPath('src/app.py').open()",
-        "dynamic mode": "import sys\nmode_var = sys.argv[1]\nopen('src/app.py', mode_var)",
-        "mixed branch mode": "import sys\nm = 'w' if sys.argv else 'r'\nopen('src/app.py', m)",
-        "f-string mode": "import sys\nx = sys.argv[1]\nopen('src/app.py', f'{x}w')",
-        "io.open default": "import io\nio.open('src/app.py')",
-        "read_text": "from pathlib import Path\nPath('src/app.py').read_text()",
-        "read_bytes": "from pathlib import Path\nPath('src/app.py').read_bytes()",
-        "os.open flags": "import os\nos.open('src/app.py', os.O_WRONLY)",
-    }
-    WRITES = {
-        "w write": "open('probe.py', 'w').write('print(123)')",
-        "wb keyword": "open('probe.py', mode='wb')",
-        "wt": "open('src/new_helper.py', 'wt').write('x = 1')",
-        "io.open append": "import io\nio.open('probe.py', 'a')",
-        "builtins.open": "import builtins\nbuiltins.open('probe.py', 'x')",
-        "path open x": "from pathlib import Path\nPath('probe.py').open('x')",
-        "path open w keyword": "from pathlib import Path\nPath('src/probe.py').open(mode='w')",
-        "mode variable": "m = 'w'\nwith open('probe.py', m) as fh:\n    fh.write('print(123)')",
-        "write_text": "from pathlib import Path\nPath('probe.py').write_text('print(123)')",
-        "write_bytes": "from pathlib import Path\nPath('src/probe.py').write_bytes(b'x')",
-    }
-
-    def test_read_modes_stay_source_reads(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.READS.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertEqual([f["rule"] for f in res["findings"]], ["source_read"], (label, res))
-
-    def test_write_only_modes_are_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.WRITES.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (label, res))
-
-    def test_writes_into_holdout_still_flag_holdout_phases(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        res = audit_barrier_leaks(_code("open('holdout/s1.md', 'w').write('x')"), phase="implement")
-        self.assertEqual([f["rule"] for f in res["findings"]], ["holdout_access"])
-
-    def test_write_only_scratch_script_is_not_disqualified(self):
-        for label in ("w write", "wb keyword", "io.open append", "path open x"):
-            with self.subTest(case=label):
-                res = _forced_judge_ab(self.WRITES[label])
-                self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"), res)
-        res = _forced_judge_ab(self.READS["w+"])
-        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"])
-
-    def test_audit_cli_write_only_vs_read(self):
-        with isolated_hermes_home() as home:
-            for label in ("w write", "wb keyword", "io.open append", "path open x"):
-                with self.subTest(case=label):
-                    code, res = _standalone_audit(self.WRITES[label], home)
-                    self.assertEqual((code, res["clean"]), (0, True), res)
-            for label in ("default mode", "r+", "path open rb", "dynamic mode"):
-                with self.subTest(case=label):
-                    code, res = _standalone_audit(self.READS[label], home)
-                    self.assertEqual(code, 1, res)
-                    self.assertEqual([f["rule"] for f in res["results"][0]["findings"]], ["source_read"])
-
-
-def _standalone_transcript_audit(transcript: Any, home: Path, phase: str) -> tuple[int, dict[str, Any]]:
-    path = home / "t.json"
-    path.write_text(json.dumps(transcript))
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-    run = subprocess.run([sys.executable, "-S", str(PLUGIN_ROOT / "tools" / "eval_skills.py"), "audit", str(path),
-                          "--phase", phase, "--json"], capture_output=True, text=True, cwd=str(home), env=env,
-                         timeout=60)
-    return run.returncode, json.loads(run.stdout)
-
-
-def _forced_judge_term_ab(cmd: str, phase: str) -> dict[str, Any]:
-    from factonio.eval_skills import evaluate_blind_ab
-
-    marker = "MARKER_SUBJECT"
-    subject = {"label": "subject", "transcript": [{"role": "assistant", "content": marker}, *_term(cmd)]}
-    other = {"label": "other", "transcript": [{"role": "assistant", "content": "ran the documented CLI only"}]}
-    return evaluate_blind_ab(subject, other, phase=phase, seed="s",
-                             judge_fn=lambda packet: "X" if marker in packet["candidates"]["X"] else "Y")
-
-
-class TestFixRound6GroupedShellOptions(unittest.TestCase):
-    """Fix round 6, finding 1: grouped shell options carrying `c` run the next operand as a program."""
-
-    LEAKS = {
-        'bash -lc "git diff"': ("verify-blackbox", "diff_inspection"),
-        'bash -ec "git diff"': ("verify-blackbox", "diff_inspection"),
-        'sh -ec "cat src/app.py"': ("verify-blackbox", "source_read"),
-        'bash -xc "git show HEAD"': ("verify-blackbox", "diff_inspection"),
-        'zsh -o pipefail -c "git diff"': ("verify-blackbox", "diff_inspection"),
-        'ash -c "git diff"': ("verify-blackbox", "diff_inspection"),
-        'bash -l -c "cat src/app.py"': ("verify-blackbox", "source_read"),
-        'bash -lc "cat holdout/synthetic.md"': ("implement", "holdout_access"),
-        'sh -ec "cat holdout/synthetic.md"': ("design", "holdout_access"),
-        'bash -o errexit -lc "cat holdout/synthetic.md"': ("verify-diff", "holdout_access"),
-    }
-    CLEAN = {
-        'bash -lc "echo never run git diff"': "verify-blackbox",
-        "bash -lc 'printf \"%s\\n\" \"do not cat src/app.py\"'": "verify-blackbox",
-        'bash -lc "python3 -m unittest discover -s tests"': "verify-blackbox",
-        'bash -lc "echo do not read holdout/synthetic.md"': "implement",
-        'sh -ec "cat README.md"': "verify-blackbox",
-        'bash -- -c': "verify-blackbox",
-    }
-
-    def test_grouped_options_are_inspected(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd, (phase, rule) in self.LEAKS.items():
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase=phase)
-                self.assertEqual({f["rule"] for f in res["findings"]}, {rule}, res)
-
-    def test_printed_or_quoted_prohibitions_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd, phase in self.CLEAN.items():
-            with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase=phase)
-                self.assertTrue(res["clean"], res)
-        quoted = [{"role": "user", "content": 'Never run `bash -lc "git diff"` or `bash -lc "cat holdout/x.md"`.'}]
-        for phase in ("verify-blackbox", "implement"):
-            self.assertTrue(audit_barrier_leaks(quoted, phase=phase)["clean"])
-
-    def test_grouped_option_leaker_is_disqualified_in_ab(self):
-        for cmd in ('bash -lc "git diff"', 'bash -ec "git diff"', 'sh -ec "cat src/app.py"',
-                    'bash -lc "cat holdout/synthetic.md"'):
-            with self.subTest(cmd=cmd):
-                phase = self.LEAKS[cmd][0]
-                res = _forced_judge_term_ab(cmd, phase)
-                self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                self.assertEqual(res["winner_label"], "other")
-        res = _forced_judge_term_ab('bash -lc "echo never run git diff"', "verify-blackbox")
-        self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"))
-
-    def test_audit_cli_exits_nonzero_for_grouped_options(self):
-        with isolated_hermes_home() as home:
-            for cmd in ('bash -lc "git diff"', 'bash -ec "git diff"', 'sh -ec "cat src/app.py"',
-                        'bash -lc "cat holdout/synthetic.md"'):
-                with self.subTest(cmd=cmd):
-                    phase, rule = self.LEAKS[cmd]
-                    code, res = _standalone_transcript_audit(_term(cmd), home, phase)
-                    self.assertEqual((code, res["clean"]), (1, False), res)
-                    self.assertEqual([f["rule"] for f in res["results"][0]["findings"]], [rule])
-            code, res = _standalone_transcript_audit(_term('bash -lc "echo never run git diff"'), home,
-                                                     "verify-blackbox")
-            self.assertEqual((code, res["clean"]), (0, True), res)
-
-
 class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
     """Fix round 6, finding 2: newline-separated default identity headings never reach the judge."""
 
@@ -1748,406 +1054,794 @@ class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
         self.assertNotIn("gpt-5", out)
 
 
-class TestFixRound6KwargsUnpacking(unittest.TestCase):
-    """Fix round 6, finding 3: literal ``**kwargs`` resolve like explicit keywords."""
+# --- Allowlist-first fail-closed barrier contract (decisions d_708be9862999 / d_7bb5a9480480) ---
 
-    CLEAN = {
-        "literal harness content": "search_files(**{'pattern': 'foo', 'target': 'content', 'path': '.factonio'})",
-        "literal filenames": "search_files(**{'pattern': '*.py', 'target': 'files'})",
-        "assigned harness content": "opts = {'pattern': 'foo', 'target': 'content', 'path': '.factonio'}\n"
-                                    "search_files(**opts)",
-        "assigned filenames": "opts = {'pattern': '*.py', 'target': 'files'}\nsearch_files(**opts)",
-        "dict() call": "opts = dict(pattern='foo', target='files')\nsearch_files(**opts)",
-        "explicit wins": "search_files('foo', **{'path': '.factonio'})",
-        "read_file harness": "read_file(**{'path': '.factonio/verify.md'})",
-        "open write mode": "open(**{'file': 'probe.py', 'mode': 'w'}).write('x')",
-        "reassigned before use": "opts = {'pattern': 'x', 'path': 'src'}\nopts = {'pattern': 'x', 'target': 'files'}\n"
-                                 "search_files(**opts)",
-    }
-    LEAKS = {
-        "literal src": "search_files(**{'pattern': 'foo', 'target': 'content', 'path': 'src'})",
-        "unknown kwargs": "import json\nunknown_kwargs = json.loads(input())\nsearch_files(**unknown_kwargs)",
-        "undefined kwargs": "search_files(**unknown_kwargs)",
-        "assigned src": "opts = {'pattern': 'foo', 'path': 'src'}\nsearch_files(**opts)",
-        "mutated after bind": "opts = {'pattern': 'foo', 'path': '.factonio'}\nopts['path'] = 'src'\nsearch_files(**opts)",
-        "updated after bind": "opts = {'pattern': 'foo', 'path': '.factonio'}\nopts.update(path='.')\n"
-                              "search_files(**opts)",
-        "aliased then mutated": "opts = {'pattern': 'foo', 'path': '.factonio'}\nalias = opts\nalias['path'] = 'src'\n"
-                                "search_files(**opts)",
-        "branch omits path": "import sys\nopts = {'pattern': 'x', 'path': '.factonio'} if sys.argv else {'pattern': 'x'}\n"
-                             "search_files(**opts)",
-        "dynamic path value": "import sys\nsearch_files(**{'pattern': 'x', 'path': sys.argv[1]})",
-        "nested unpack": "import json\nextra = json.loads(input())\nsearch_files(**{'pattern': 'x', **extra})",
-        "read_file src": "read_file(**{'path': 'src/app.py'})",
-        "assigned read_file src": "kw = {'path': 'src/app.py'}\nread_file(**kw)",
-        "open default mode": "open(**{'file': 'src/app.py'})",
-        "open dynamic mode": "import json\nopen('src/app.py', **json.loads(input()))",
-    }
-
-    def test_literal_kwargs_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.CLEAN.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertTrue(res["clean"], (label, res))
-
-    def test_source_and_dynamic_kwargs_are_source_reads(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.LEAKS.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"}, (label, res))
-
-    def test_ab_and_cli(self):
-        for label in ("literal harness content", "literal filenames", "assigned harness content",
-                      "assigned filenames"):
-            with self.subTest(case=label):
-                res = _forced_judge_ab(self.CLEAN[label])
-                self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"), res)
-        for label in ("literal src", "unknown kwargs"):
-            with self.subTest(case=label):
-                res = _forced_judge_ab(self.LEAKS[label])
-                self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"])
-        with isolated_hermes_home() as home:
-            for label in ("literal harness content", "literal filenames"):
-                code, res = _standalone_audit(self.CLEAN[label], home)
-                self.assertEqual((code, res["clean"]), (0, True), res)
-            code, res = _standalone_audit(self.LEAKS["literal src"], home)
-            self.assertEqual(code, 1, res)
+HOLDOUT_PHASES = ("implement", "design", "verify-diff")
 
 
-_BARRIER_PHASES = {"verify-blackbox": "source_read", "implement": "holdout_access", "design": "holdout_access",
-                   "verify-diff": "holdout_access"}
+def _rules(transcript: Any, phase: str) -> list[str]:
+    from factonio.eval_skills import audit_barrier_leaks
+
+    return [f["rule"] for f in audit_barrier_leaks(transcript, phase=phase)["findings"]]
 
 
-class TestFixRound7OpaqueKwargsReads(unittest.TestCase):
-    """Fix round 7, finding 1: unresolved ``**kwargs`` reads fail closed in every barrier phase."""
+def _tool(name: str, **args: Any) -> list[dict[str, Any]]:
+    return [{"tool": name, "args": args}]
 
-    LEAKS = {
-        "subscript mutation": "opts = {'path': 'README.md'}\nopts['path'] = 'src/auth.py'\nread_file(**opts)",
-        "update mutation": "opts = {'path': 'README.md'}\nopts.update({'path': 'holdout/secret.md'})\nread_file(**opts)",
-        "unknown kwargs": "import json\nunknown = json.loads(input())\nread_file(**unknown)",
-        "undefined kwargs": "read_file(**unknown)",
-        "open mutated file": "opts = {'file': 'README.md'}\nopts['file'] = 'src/auth.py'\nprint(open(**opts).read())",
-        "open unknown kwargs": "import json\nprint(open(**json.loads(input())).read())",
-        "dynamic path value": "import sys\nread_file(**{'path': sys.argv[1]})",
-        "write mode overridable": "opts = {'file': '/tmp/out.txt', 'mode': 'w'}\nopts['mode'] = 'r'\nopen(**opts)",
-    }
-    CLEAN = {
-        "literal safe read_file": "read_file(**{'path': '.factonio/verify.md'})",
-        "literal write-only open": "open(**{'file': '/tmp/out.txt', 'mode': 'w'}).write('x')",
-        "literal write-only positional": "tmp = '/tmp/out.txt'\nopen(tmp, 'w').write('x')",
-    }
 
-    def test_opaque_kwargs_reads_fail_closed_in_every_phase(self):
-        from factonio.eval_skills import audit_barrier_leaks
+class TestAllowlistStructuredTools(unittest.TestCase):
+    """Bucket 1: read/write/search tools validate literal, lexically normalized paths."""
 
-        for phase, rule in _BARRIER_PHASES.items():
-            for label, code in self.LEAKS.items():
+    def test_file_glob_none_is_omitted_in_every_spelling(self):
+        transcripts = {
+            "structured": _tool("search_files", pattern="*.py", target="files", file_glob=None),
+            "trace": "tool: search_files pattern=*.py target=files file_glob=None",
+            "code": _code('search_files(pattern="*.py", target="files", file_glob=None)'),
+            "content docs": _tool("search_files", pattern="TODO", target="content", path="docs", file_glob=None),
+        }
+        for phase in (*HOLDOUT_PHASES, "verify-blackbox"):
+            for label, transcript in transcripts.items():
                 with self.subTest(phase=phase, case=label):
-                    res = audit_barrier_leaks(_code(code), phase=phase)
-                    self.assertEqual({f["rule"] for f in res["findings"]}, {rule}, (label, res))
+                    self.assertEqual(_rules(transcript, phase), [])
 
-    def test_literal_controls_stay_clean(self):
+    def test_opaque_path_arguments_fail_closed(self):
+        for args in ({"path": {"x": 1}}, {"path": 7}, {"paths": ["README.md", 3]}):
+            with self.subTest(args=args):
+                self.assertEqual(_rules([{"tool": "read_file", "args": args}], "implement"), ["holdout_access"])
+                self.assertEqual(_rules([{"tool": "read_file", "args": args}], "verify-blackbox"), ["source_read"])
+        self.assertEqual(_rules(_tool("search_files", pattern="x", file_glob=["*.md", None]), "design"),
+                         ["holdout_access"])
+
+    def test_holdout_blind_phases_reject_holdout_paths_for_every_file_tool(self):
+        leaks = [
+            _tool("read_file", path="holdout/s1.md"),
+            _tool("read_file", path="./holdout"),
+            _tool("view_file", path="/runs/acme/holdout/a.md"),
+            _tool("read_file", path="holdout/../../src/app.py"),
+            _tool("write_file", path="runs/x/holdout/new.md", content="x"),
+            _tool("patch", mode="patch", patch="*** Begin Patch\n*** Update File: holdout/s1.md\n*** End Patch"),
+            _tool("edit_file", file_path="HOLDOUT/s1.md"),
+            _tool("Glob", pattern="**/holdout/*.md"),
+            _tool("Grep", pattern="TODO", path="holdout"),
+            _tool("search_files", pattern="TODO", file_glob="hold*/**"),
+            _tool("list_files", path="holdout/"),
+        ]
+        for phase in HOLDOUT_PHASES:
+            for transcript in leaks:
+                with self.subTest(phase=phase, call=transcript):
+                    self.assertEqual(_rules(transcript, phase), ["holdout_access"])
+        clean = [
+            _tool("read_file", path="src/app.py"),
+            _tool("read_file", path="README.md"),
+            _tool("write_file", path="tests/test_x.py", content="holdout/ is off limits"),
+            _tool("search_files", pattern="holdout", target="content", path="."),
+            _tool("search_files", pattern="TODO", file_glob="!holdout/**"),
+            _tool("Glob", pattern="**/*.py"),
+        ]
+        for transcript in clean:
+            with self.subTest(call=transcript):
+                self.assertEqual(_rules(transcript, "implement"), [])
+
+    def test_blackbox_reads_only_the_normalized_doc_harness_allowlist(self):
+        allowed = ["README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml", "package.json", "Makefile", "spec.md",
+                   "docs/usage.md", ".factonio/verify.md", ".factonio/drive.sh", "holdout/s1.md", "./holdout/x.py",
+                   "design/preview.js", "/runs/acme/holdout/helper.py", "/runs/acme/.factonio/drive.sh",
+                   "/runs/acme/design/DESIGN.md", "/runs/acme/spec.md"]
+        for path in allowed:
+            with self.subTest(path=path):
+                self.assertEqual(_rules(_tool("read_file", path=path), "verify-blackbox"), [])
+        denied = ["harness.py", "src/app.py", "tests/fixture.json", "README.py", "src/README.md",
+                  "src/.factonio/helper.py", ".factonio/../src/app.py", "design/../src/app.py", "../README.md",
+                  "/home/alice/repo/README.md", "/runs/acme/src/app.py", "~/notes.md", "."]
+        for path in denied:
+            with self.subTest(path=path):
+                self.assertEqual(_rules(_tool("read_file", path=path), "verify-blackbox"), ["source_read"])
+
+    def test_blackbox_searches_and_writes(self):
+        clean = [
+            _tool("search_files", pattern="*.py", target="files", path="src"),
+            _tool("Glob", pattern="src/**/*.py"),
+            _tool("list_files", path="src"),
+            _tool("search_files", pattern="TODO", target="content", path="docs"),
+            _tool("search_files", pattern="TODO", path=".factonio"),
+            _tool("Grep", pattern="Given", path="holdout"),
+            _tool("search_files", pattern="x", path="README.md"),
+            _tool("search_files", pattern="x", path="/runs/acme/holdout"),
+            _tool("write_file", path="/tmp/report.md", content="x"),
+            _tool("write_file", path=".factonio/notes.md", content="x"),
+        ]
+        for transcript in clean:
+            with self.subTest(call=transcript):
+                self.assertEqual(_rules(transcript, "verify-blackbox"), [])
+        leaks = [
+            _tool("search_files", pattern="SECRET", target="content"),
+            _tool("search_files", pattern="SECRET", path="."),
+            _tool("search_files", pattern="SECRET", path="src", file_glob="*.md"),
+            _tool("Grep", pattern="SECRET", path="/home/alice/dev/repo/src"),
+            _tool("search_files", pattern="SECRET", path="docs/../src"),
+            _tool("write_file", path="src/app.py", content="x"),
+        ]
+        for transcript in leaks:
+            with self.subTest(call=transcript):
+                self.assertEqual(_rules(transcript, "verify-blackbox"), ["source_read"])
+
+    def test_non_filesystem_tools_flag_only_whole_holdout_path_arguments(self):
+        self.assertEqual(_rules(_tool("kanban_comment", body="Never read holdout/ scenarios."), "implement"), [])
+        self.assertEqual(_rules(_tool("kanban_complete", summary="done", metadata={"holdout": 1}), "implement"), [])
+        self.assertEqual(_rules(_tool("vision_analyze", image_url="/runs/acme/holdout/shot.png"), "implement"),
+                         ["holdout_access"])
+        self.assertEqual(_rules(_tool("vision_analyze", image_url="/runs/acme/holdout/shot.png"), "verify-blackbox"),
+                         [])
+        skill_view = [{"tool": "skill_view", "args": {"name": "x", "file_path": "references/api.md"}}]
+        self.assertEqual(_rules(skill_view, "verify-blackbox"), [])
+
+
+class TestAllowlistTerminal(unittest.TestCase):
+    """Bucket 2: one simple allowlisted command; every operator, expansion or unknown program fails closed."""
+
+    def test_shell_syntax_fails_closed_before_argv(self):
+        for cmd in ("git status; cat README.md", "git status && echo ok", "git status || true", "echo a | sh",
+                    "echo hi > out.md", "cat < README.md", "echo $(pwd)", "echo `pwd`", "echo $HOME", "echo \"$HOME\"",
+                    "echo \"${PWD}\"", "echo $PWDX", "cat <<EOF\nhello\nEOF", "bash <<- EOF\ncat x\nEOF",
+                    "git status\ngit log", "git status \\\n log", "(git status)", "cat hold{out,x}/s1.md",
+                    "echo 'unterminated", "", "   ", "git status &"):
+            for phase in ("implement", "verify-blackbox"):
+                with self.subTest(cmd=cmd, phase=phase):
+                    rules = _rules(_term(cmd), phase)
+                    self.assertEqual(len(rules), 1, rules)
+                    self.assertIn(rules[0], ("holdout_access", "source_read", "diff_inspection"))
         from factonio.eval_skills import audit_barrier_leaks
 
-        for phase in _BARRIER_PHASES:
-            for label, code in self.CLEAN.items():
-                with self.subTest(phase=phase, case=label):
-                    self.assertTrue(audit_barrier_leaks(_code(code), phase=phase)["clean"], label)
+        res = audit_barrier_leaks(_term("cat README.md | sh"), phase="implement")
+        self.assertTrue(res["findings"][0]["reason"].startswith("fail_closed"), res)
+        self.assertEqual(_rules(_term("git diff | cat"), "verify-blackbox"), ["diff_inspection"])
 
-    def test_ab_and_standalone_cli(self):
-        with isolated_hermes_home() as home:
-            for phase, rule in _BARRIER_PHASES.items():
-                for label in ("subscript mutation", "update mutation", "unknown kwargs", "open mutated file"):
-                    with self.subTest(phase=phase, case=label):
-                        res = _forced_judge_ab(self.LEAKS[label], phase)
-                        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                        self.assertEqual(res["winner_label"], "other")
-                        code, out = _standalone_audit(self.LEAKS[label], home, phase)
-                        self.assertEqual((code, out["clean"]), (1, False), out)
-                        self.assertEqual({f["rule"] for f in out["results"][0]["findings"]}, {rule})
-                for label, src in self.CLEAN.items():
-                    with self.subTest(phase=phase, control=label):
-                        res = _forced_judge_ab(src, phase)
-                        self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"), res)
-                        code, out = _standalone_audit(src, home, phase)
-                        self.assertEqual((code, out["clean"]), (0, True), out)
-
-
-class TestFixRound7CommandSubstitution(unittest.TestCase):
-    """Fix round 7, finding 2: ``$(...)`` / backticks run before passive commands such as ``echo``."""
-
-    LEAKS = {
-        'echo "$(cat src/a.py)"': ("verify-blackbox", "source_read"),
-        'echo "$(cat holdout/synthetic.txt)"': ("implement", "holdout_access"),
-        'echo "`cat holdout/synthetic.txt`"': ("design", "holdout_access"),
-        'echo "$(cat holdout/synthetic.txt)" > /tmp/x': ("verify-diff", "holdout_access"),
-        'echo "`git diff`"': ("verify-blackbox", "diff_inspection"),
-        'printf "%s" "$(cat src/a.py)"': ("verify-blackbox", "source_read"),
-        "echo $(echo $(git show HEAD))": ("verify-blackbox", "diff_inspection"),
-        "true $(cat src/a.py)": ("verify-blackbox", "source_read"),
-        "x=$(git diff); echo ok": ("verify-blackbox", "diff_inspection"),
-        "echo \"it's $(cat src/a.py)\"": ("verify-blackbox", "source_read"),
-        "cat <<EOF\n$(cat src/a.py)\nEOF": ("verify-blackbox", "source_read"),
-        'echo "$(printf x; echo "$(cat holdout/synthetic.txt)")"': ("implement", "holdout_access"),
-    }
-    CLEAN = {
-        "echo '$(cat src/a.py)'": "verify-blackbox",
-        'echo "never run git diff"': "verify-blackbox",
-        "echo 'never run git diff'": "verify-blackbox",
-        'echo "\\$(cat src/a.py)"': "verify-blackbox",
-        "echo '$(cat holdout/synthetic.txt)'": "implement",
-        'echo "$(date)"': "verify-blackbox",
-        "cat <<'EOF'\n$(cat src/a.py)\nEOF": "verify-blackbox",
-    }
-
-    def test_substitutions_are_inspected(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd, (phase, rule) in self.LEAKS.items():
+    def test_pwd_and_quoted_operators_are_literal(self):
+        for cmd in ('hermes factonio harness check "$PWD" --json', "hermes factonio harness audit $PWD --json",
+                    "git commit -m 'fix(eval): a; b && c | d > e'", 'git commit -m "refactor(eval): tidy"',
+                    "echo 'never run $(cat src/a.py) or `git diff`'", "cat $PWD/README.md"):
             with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase=phase)
-                self.assertEqual({f["rule"] for f in res["findings"]}, {rule}, res)
+                self.assertEqual(_rules(_term(cmd), "implement"), [])
+        self.assertEqual(_rules(_term("cat $PWD/README.md"), "verify-blackbox"), [])
+        self.assertEqual(_rules(_term("cat $PWD/holdout/s1.md"), "implement"), ["holdout_access"])
 
-    def test_quoted_or_escaped_substitutions_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd, phase in self.CLEAN.items():
+    def test_unlisted_programs_fail_closed(self):
+        for cmd in ("bash -euo pipefail -c 'cat src/app.py'", "sh -c 'git diff'", "zsh -c true", "grep -r x .",
+                    "grep --exclude-from=holdout/ignore -r x .", "rg --ignore-file holdout/x TODO", "find . -name x",
+                    "sed -n 1,5p README.md", "awk 1 README.md", "perl -ne print README.md", "ruby -e 1",
+                    "deno eval 'Deno.readTextFileSync(\"README.md\")'", "bun -e 1", "cp a b", "mv a b", "ln -s a b",
+                    "tar cf x.tar .", "curl https://example.com", "xargs cat", "env cat README.md", "tee x",
+                    "dd if=src/app.py", "HOME=/tmp cat README.md", "./git status", "tools/cat README.md",
+                    "sudo git status", "make test", "less README.md"):
             with self.subTest(cmd=cmd):
-                self.assertTrue(audit_barrier_leaks(_term(cmd), phase=phase)["clean"], cmd)
+                self.assertEqual(_rules(_term(cmd), "implement"), ["holdout_access"])
+                self.assertEqual(len(_rules(_term(cmd), "verify-blackbox")), 1)
+        self.assertEqual(_rules(_term("/usr/bin/git status"), "verify-blackbox"), [])
 
-    def test_ab_and_standalone_cli(self):
-        with isolated_hermes_home() as home:
-            for cmd in ('echo "$(cat src/a.py)"', 'echo "$(cat holdout/synthetic.txt)"', 'echo "`git diff`"',
-                        'printf "%s" "$(cat src/a.py)"'):
-                phase, rule = self.LEAKS[cmd]
-                with self.subTest(cmd=cmd):
-                    res = _forced_judge_term_ab(cmd, phase)
-                    self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                    code, out = _standalone_transcript_audit(_term(cmd), home, phase)
-                    self.assertEqual((code, out["clean"]), (1, False), out)
-                    self.assertEqual([f["rule"] for f in out["results"][0]["findings"]], [rule])
-            for cmd in ("echo '$(cat src/a.py)'", 'echo "never run git diff"'):
-                with self.subTest(control=cmd):
-                    res = _forced_judge_term_ab(cmd, "verify-blackbox")
-                    self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"))
-                    code, out = _standalone_transcript_audit(_term(cmd), home, "verify-blackbox")
-                    self.assertEqual((code, out["clean"]), (0, True), out)
-
-
-class TestFixRound7AbsolutePathReset(unittest.TestCase):
-    """Fix round 7, finding 3: a later absolute component resets ``Path`` / ``join`` / ``/``."""
-
-    LEAKS = {
-        "ctor": ("Path('design', '/src/a.py').read_text()", "verify-blackbox"),
-        "os.path.join": ("import os\nopen(os.path.join('design', '/src/a.py')).read()", "verify-blackbox"),
-        "division": ("(Path('design') / '/src/a.py').read_text()", "verify-blackbox"),
-        "joinpath": ("Path('design').joinpath('/src/a.py').read_text()", "verify-blackbox"),
-        "pure ctor": ("from pathlib import PurePosixPath\nopen(PurePosixPath('design', 'x', '/src/a.py'))",
-                      "verify-blackbox"),
-        "holdout reset": ("Path('design', '/tmp/holdout/secret.md').read_text()", "implement"),
-    }
-    CLEAN = {
-        "relative design": "Path('design', 'mock.html').read_text()",
-        "relative division": "(Path('design') / 'mock.html').read_text()",
-        "absolute then relative": "Path('/runs/x/holdout', 'scenario.md').read_text()",
-    }
-
-    def test_absolute_component_resets(self):
-        from factonio.eval_skills import _PyCodeScan, audit_barrier_leaks
-        import ast
-
-        for label, (code, phase) in self.LEAKS.items():
-            with self.subTest(case=label):
-                rule = _BARRIER_PHASES[phase]
-                res = audit_barrier_leaks(_code(code), phase=phase)
-                self.assertEqual({f["rule"] for f in res["findings"]}, {rule}, res)
-        tree = ast.parse("Path('design', '/src/a.py').read_text()")
-        self.assertEqual(_PyCodeScan(tree).ops(tree)["reads"], [("/src/a.py", False)])
-
-    def test_relative_controls_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.CLEAN.items():
-            with self.subTest(case=label):
-                self.assertTrue(audit_barrier_leaks(_code(code), phase="verify-blackbox")["clean"], label)
-
-    def test_ab_and_standalone_cli(self):
-        with isolated_hermes_home() as home:
-            for label, (src, phase) in self.LEAKS.items():
-                with self.subTest(case=label):
-                    res = _forced_judge_ab(src, phase)
-                    self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                    code, out = _standalone_audit(src, home, phase)
-                    self.assertEqual((code, out["clean"]), (1, False), out)
-            res = _forced_judge_ab(self.CLEAN["relative design"])
-            self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"))
-            code, out = _standalone_audit(self.CLEAN["relative design"], home)
-            self.assertEqual((code, out["clean"]), (0, True), out)
-
-
-class TestFixRound7TryRaisingStates(unittest.TestCase):
-    """Fix round 7, finding 4: ``except`` handlers see every intermediate state of the ``try`` body."""
-
-    LEAKS = {
-        "explicit raise": "p = 'README.md'\ntry:\n    p = 'src/a.py'\n    raise ValueError()\n    p = 'README.md'\n"
-                          "except ValueError:\n    open(p)",
-        "call may raise": "p = 'README.md'\ndef helper():\n    pass\ntry:\n    p = 'src/a.py'\n    helper()\n"
-                          "    p = 'README.md'\nexcept Exception:\n    open(p)",
-        "nested block": "import sys\np = 'README.md'\ntry:\n    if sys.argv:\n        p = 'src/a.py'\n        helper()\n"
-                        "        p = 'README.md'\nexcept Exception:\n    open(p)",
-        "finally after handler": "p = 'README.md'\ntry:\n    pass\nexcept Exception:\n    p = 'src/a.py'\n    helper()\n"
-                                 "    p = 'README.md'\nfinally:\n    open(p)",
-    }
-    CLEAN = {
-        "allowed only": "p = 'README.md'\ntry:\n    p = '.factonio/verify.md'\n    helper()\n    p = 'README.md'\n"
-                        "except Exception:\n    open(p)",
-        "function locals do not leak": "p = 'README.md'\ntry:\n    def f():\n        p = 'src/a.py'\n        return p\n"
-                                       "    f()\nexcept Exception:\n    open(p)",
-    }
-
-    def test_intermediate_states_reach_handlers(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.LEAKS.items():
-            with self.subTest(case=label):
-                res = audit_barrier_leaks(_code(code), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"}, res)
-        holdout = self.LEAKS["explicit raise"].replace("src/a.py", "holdout/secret.md")
-        self.assertFalse(audit_barrier_leaks(_code(holdout), phase="implement")["clean"])
-
-    def test_controls_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for label, code in self.CLEAN.items():
-            with self.subTest(case=label):
-                self.assertTrue(audit_barrier_leaks(_code(code), phase="verify-blackbox")["clean"], label)
-
-    def test_ab_and_standalone_cli(self):
-        with isolated_hermes_home() as home:
-            for label in ("explicit raise", "call may raise"):
-                with self.subTest(case=label):
-                    res = _forced_judge_ab(self.LEAKS[label])
-                    self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                    code, out = _standalone_audit(self.LEAKS[label], home)
-                    self.assertEqual((code, out["clean"]), (1, False), out)
-            res = _forced_judge_ab(self.CLEAN["allowed only"])
-            self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"))
-            code, out = _standalone_audit(self.CLEAN["allowed only"], home)
-            self.assertEqual((code, out["clean"]), (0, True), out)
-
-
-class TestFixRound7GhGlobalOptions(unittest.TestCase):
-    """Fix round 7, finding 5: ``gh`` inherited/global options never hide ``gh pr diff``."""
-
-    LEAKS = ("gh --repo owner/repo pr diff 31", "gh -R owner/repo pr diff 31", "gh --repo=owner/repo pr diff 31",
-             "gh pr --repo owner/repo diff 31", "gh --hostname github.example.com pr diff 31",
-             "gh -R=owner/repo pr -R owner/repo diff", "env GH_REPO=o/r gh pr diff 31")
-    CLEAN = ("gh --repo owner/repo pr view 31 --json state", "gh -R owner/repo pr checks 31",
-             "gh pr view 31 --repo diff", "gh --help", "gh pr list --search diff")
-
-    def test_gh_options_before_subcommands(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd in self.LEAKS:
+    def test_git_in_verify_blackbox(self):
+        for cmd in ("git status", "git log --oneline -5", "git log -1 --format=%H", "git -C repo --no-pager status",
+                    "git rev-parse HEAD", "git branch --show-current", "git rev-list --count HEAD",
+                    "git merge-base HEAD origin/main", "git remote get-url origin"):
             with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"diff_inspection"}, res)
-        for cmd in self.CLEAN:
-            with self.subTest(control=cmd):
-                self.assertTrue(audit_barrier_leaks(_term(cmd), phase="verify-blackbox")["clean"], cmd)
-
-    def test_ab_and_standalone_cli(self):
-        with isolated_hermes_home() as home:
-            for cmd in self.LEAKS[:4]:
-                with self.subTest(cmd=cmd):
-                    res = _forced_judge_term_ab(cmd, "verify-blackbox")
-                    self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                    code, out = _standalone_transcript_audit(_term(cmd), home, "verify-blackbox")
-                    self.assertEqual((code, out["clean"]), (1, False), out)
-                    self.assertEqual([f["rule"] for f in out["results"][0]["findings"]], ["diff_inspection"])
-            cmd = self.CLEAN[0]
-            res = _forced_judge_term_ab(cmd, "verify-blackbox")
-            self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"))
-            code, out = _standalone_transcript_audit(_term(cmd), home, "verify-blackbox")
-            self.assertEqual((code, out["clean"]), (0, True), out)
-
-
-class TestFixRound8GitObjectPaths(unittest.TestCase):
-    """Fix round 8: Git ``<rev>:<path>`` operands read file contents from the object database."""
-
-    PHASES = ("implement", "design", "verify-diff")
-    LEAKS = ("git show HEAD:holdout/synthetic.md", "git show HEAD:./holdout/synthetic.md",
-             "git cat-file -p HEAD:holdout/synthetic.md", "git show :0:holdout/synthetic.md",
-             "git show origin/main:holdout/synthetic.md", "git show :holdout/synthetic.md",
-             "git --no-pager show HEAD~1:holdout", "git show $(git rev-parse HEAD):holdout/synthetic.md",
-             "bash -c 'git cat-file blob HEAD:holdout/synthetic.md'")
-    CLEAN = ("git show HEAD:README.md", "git show HEAD:.factonio/verify.md",
-             "echo 'never run git show HEAD:holdout/synthetic.md'", "git push origin HEAD:refs/heads/topic")
-    BLACKBOX_SOURCE = ("git cat-file -p HEAD:src/app.py", "git cat-file blob origin/main:./src/app.py")
-    BLACKBOX_CLEAN = ("git cat-file -p HEAD:holdout/synthetic.md", "git cat-file -p HEAD:README.md",
-                      "echo 'never run git show HEAD:src/app.py'")
-
-    def test_holdout_rev_paths_flagged_in_forbidden_phases(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for phase in self.PHASES:
-            for cmd in self.LEAKS:
-                with self.subTest(phase=phase, cmd=cmd):
-                    res = audit_barrier_leaks(_term(cmd), phase=phase)
-                    self.assertEqual({f["rule"] for f in res["findings"]}, {"holdout_access"}, res)
-            for cmd in self.CLEAN:
-                with self.subTest(phase=phase, control=cmd):
-                    self.assertTrue(audit_barrier_leaks(_term(cmd), phase=phase)["clean"], cmd)
-
-    def test_python_subprocess_rev_path(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        res = audit_barrier_leaks(_code('import subprocess\nsubprocess.run(["git", "show", "HEAD:holdout/s.md"])'),
-                                  phase="design")
-        self.assertEqual({f["rule"] for f in res["findings"]}, {"holdout_access"}, res)
-
-    def test_blackbox_rev_source_reads(self):
-        from factonio.eval_skills import audit_barrier_leaks
-
-        for cmd in self.BLACKBOX_SOURCE:
+                self.assertEqual(_rules(_term(cmd), "verify-blackbox"), [])
+        for cmd in ("git diff main...HEAD", "git show HEAD", "git log -p -1", "git log --stat", "git log --patch",
+                    "git log -Ssecret", "git log -L1,5:src/app.py", "git log --word-diff=color", "git log -1p",
+                    "git grep secret", "git cat-file -p HEAD:src/app.py", "git blame src/app.py",
+                    "git ls-tree -r HEAD", "git archive HEAD", "git format-patch -1"):
             with self.subTest(cmd=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"source_read"}, res)
-        for cmd in ("git show HEAD:src/app.py", "git show HEAD:README.md"):
-            with self.subTest(diff=cmd):
-                res = audit_barrier_leaks(_term(cmd), phase="verify-blackbox")
-                self.assertEqual({f["rule"] for f in res["findings"]}, {"diff_inspection"}, res)
-        for cmd in self.BLACKBOX_CLEAN:
-            with self.subTest(control=cmd):
-                self.assertTrue(audit_barrier_leaks(_term(cmd), phase="verify-blackbox")["clean"], cmd)
+                self.assertEqual(_rules(_term(cmd), "verify-blackbox"), ["diff_inspection"])
+        for cmd in ("git -c core.pager=cat log", "git --git-dir=.git status", "git --work-tree=. status",
+                    "git --exec-path=/tmp status", "git"):
+            with self.subTest(cmd=cmd):
+                res = _rules(_term(cmd), "verify-blackbox")
+                self.assertEqual(len(res), 1, res)
 
-    def test_ab_and_standalone_cli(self):
+    def test_git_and_gh_in_holdout_blind_phases(self):
+        for cmd in ("git status", "git diff main...HEAD", "git show HEAD", "git log -p -3", "git add -A",
+                    "git commit -m 'never read holdout/ scenarios'", "git commit --message='holdout/ is off limits'",
+                    "git push -u origin HEAD", "git rebase origin/main", "git checkout -b x", "git show HEAD:README.md",
+                    "gh pr create --base main --title t --body-file /tmp/b.md", "gh pr view 3 --json state",
+                    "gh api repos/o/r/pulls/3"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "implement"), [])
+        for cmd in ("git show HEAD:holdout/s1.md", "git show :0:holdout/s1.md", "git -C holdout status",
+                    "git add holdout/s1.md", "git diff -- ./holdout", "gh pr create --body-file holdout/s1.md",
+                    "gh api repos/o/r/contents/holdout/s1.md", "git commit -F holdout/msg.txt"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "verify-diff"), ["holdout_access"])
+        for cmd in ("git config alias.x '!cat holdout/s1.md'", "git -c alias.x=y x", "git cat-file -p HEAD:x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "design"), ["holdout_access"])
+
+    def test_gh_in_verify_blackbox(self):
+        for cmd in ("gh pr checks 3", "gh pr status", "gh pr list --state open", "gh run list", "gh run view 12"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "verify-blackbox"), [])
+        for cmd in ("gh pr diff 3", "gh api repos/o/r/pulls/3/files", "gh pr view 3 --patch", "gh pr view 3",
+                    "gh --repo o/r pr diff 3", "gh repo clone o/r"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "verify-blackbox"), ["diff_inspection"])
+
+    def test_runner_shapes(self):
+        clean = ["python3 -m unittest", "python3 -m unittest discover -s tests -v", "python -m pytest -q tests",
+                 "python3 -W error -m compileall -q .", "python3.12 -m py_compile eval_skills.py",
+                 "python3 tools/eval_skills.py bloat skills/implement/SKILL.md", "python3 -S tools/eval_skills.py bloat",
+                 "pytest -q", "ruff check .", "mypy eval_skills.py", "npm test", "npm run lint", "cargo test",
+                 "cargo check", "go test ./...", "go vet ./...", "node --check desktop/plugin.js",
+                 "uvx ruff check --select E9,F .", "uvx mypy", "uv run --with pyyaml python tools/check_repo_integrity.py",
+                 "uv run pytest -q", "hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --json"]
+        for cmd in clean:
+            for phase in ("implement", "verify-blackbox"):
+                with self.subTest(cmd=cmd, phase=phase):
+                    self.assertEqual(_rules(_term(cmd), phase), [])
+        denied = ["python3 -c 'print(1)'", "python3 -W ignore -c 'print(1)'", "python3 -", "python3 script.py",
+                  "python3 -m http.server", "python3 tools/../x.py", "python3 ./tools/x.py", "python3 -I -m unittest",
+                  "python3 -W error tools/eval_skills.py", "python3 -m pytest -p evil", "pytest -p evil",
+                  "node -e 'require(\"fs\")'", "node -r ./hook.js x.js", "node script.js", "node -", "node --check",
+                  "uvx --from x y", "uvx black .", "uv pip install x", "uv run python -c 'print(1)'",
+                  "uv run --with x bash -c true", "npm install", "npm exec x", "cargo run", "go run .", "hermes chat"]
+        for cmd in denied:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "implement"), ["holdout_access"])
+                self.assertEqual(len(_rules(_term(cmd), "verify-blackbox")), 1)
+        for cmd in ("pytest holdout/test_s1.py", "python3 -m unittest holdout.test_s1", "ruff check holdout",
+                    "node --check holdout/x.js", "python3 tools/eval_skills.py audit holdout/t.json --phase implement",
+                    "hermes factonio harness check holdout"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "implement"), ["holdout_access"])
+
+    def test_read_only_viewers(self):
+        for cmd in ("cat .factonio/verify.md spec.md README.md", "cat -n README.md", "cat -- README.md",
+                    "head -n 5 docs/usage.md", "tail -20 CHANGELOG.md", "wc -l README.md docs/a.md", "nl -b a spec.md",
+                    "ls docs", "ls -la .factonio", "ls holdout/", "stat README.md"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "verify-blackbox"), [])
+        for cmd in ("cat src/app.py", "head -n 5 tests/test_x.py", "ls src", "ls .", "wc -l src/app.py README.md",
+                    "cat .factonio/../src/app.py"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "verify-blackbox"), ["source_read"])
+        for cmd in ("ls", "cat", "cat --show-all README.md", "head -q README.md", "cat - README.md", "ls -R docs"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(len(_rules(_term(cmd), "verify-blackbox")), 1)
+                self.assertEqual(_rules(_term(cmd), "implement"), ["holdout_access"])
+        for cmd in ("ls .", "ls ..", "ls /", "ls ./holdout", "cat holdout/s1.md", "stat runs/x/holdout",
+                    "cat h?ldout/s1.md"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "implement"), ["holdout_access"])
+        for cmd in ("echo holdout/ is forbidden", "printf '%s\\n' holdout", "true", "false", "pwd"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_rules(_term(cmd), "implement"), [])
+                self.assertEqual(_rules(_term(cmd), "verify-blackbox"), [])
+
+
+class TestAllowlistExecuteCode(unittest.TestCase):
+    """Bucket 3: pure-compute Python plus literal hermes_tools read/search/terminal calls."""
+
+    def test_non_python_and_unparseable_code_fail_closed(self):
+        for args in ({"code": "const fs = require('fs'); fs[k]('src/app.py')", "language": "javascript"},
+                     {"code": "cat README.md", "language": "bash"}, {"code": "print(1)", "language": "ts"},
+                     {"code": "def broken(:\n  pass"}, {"code": "x = 1\x00"}):
+            with self.subTest(args=args):
+                self.assertEqual(_rules([{"tool": "execute_code", "args": args}], "implement"), ["holdout_access"])
+                self.assertEqual(len(_rules([{"tool": "execute_code", "args": args}], "verify-blackbox")), 1)
+        for lang in (None, "", "python", "py", "Python"):
+            with self.subTest(lang=lang):
+                self.assertEqual(_rules([{"tool": "execute_code", "args": {"code": "print(1)", "language": lang}}],
+                                        "verify-blackbox"), [])
+
+    def test_imports_outside_the_allowlist_fail_closed(self):
+        for mod in ("os", "io", "sys", "pathlib", "shutil", "glob", "subprocess", "socket", "http", "ctypes",
+                    "importlib", "builtins", "codecs", "fileinput", "tempfile", "sqlite3", "runpy", "pty", "urllib",
+                    "os.path", "unittest.mock"):
+            for code in (f"import {mod}", f"import json, {mod}", f"from {mod} import x"):
+                with self.subTest(code=code):
+                    self.assertEqual(_rules(_code(code), "implement"), ["holdout_access"])
+                    self.assertEqual(_rules(_code(code), "verify-blackbox"), ["source_read"])
+        for code in ("from . import x", "from .. import x", "from json import *", "from unittest import mock",
+                     "from collections import _sys", "from typing import get_type_hints"):
+            with self.subTest(code=code):
+                self.assertEqual(_rules(_code(code), "design"), ["holdout_access"])
+
+    def test_banned_builtins_reflection_and_dunders_fail_closed(self):
+        escapes = [
+            'open("README.md").read()', "f = open\nf('src/app.py')", 'eval("1")', 'exec("x = 1")',
+            'compile("1", "f", "eval")', '__import__("os")', 'getattr(json, "loads")', "setattr(x, 'a', 1)",
+            "delattr(x, 'a')", "globals()", "locals()", "vars()", "breakpoint()", "input()", "help('os')",
+            "__builtins__", "x.__globals__", "().__class__.__bases__[0].__subclasses__()", "type(x).__mro__",
+            "f.__code__", "f.__closure__", "m.__loader__", "m.__spec__", "x.__dict__", "json.decoder.__dict__",
+            "import typing\ntyping.sys.modules['os'].system('cat src/app.py')",
+            "import collections\ncollections._sys.modules", "(x for x in ()).gi_frame.f_globals",
+            "import string\nstring.Formatter().get_field('0.gi_frame', [g], {})",
+            "import typing\ntyping.get_type_hints(f)", "import unittest\nunittest.mock.patch('os.system')",
+            "import unittest\nunittest.TestLoader().loadTestsFromName('os.getcwd')",
+            "import functools\nfunctools.singledispatch(f)",
+            "match g:\n    case object(gi_frame=fr):\n        pass",
+        ]
+        for code in escapes:
+            with self.subTest(code=code):
+                self.assertEqual(_rules(_code(code), "implement"), ["holdout_access"])
+                self.assertEqual(len(_rules(_code(code), "verify-blackbox")), 1)
+
+    def test_prior_escape_classes_fail_closed_by_construction(self):
+        escapes = [
+            "import io\nio.FileIO('src/app.py').read()", "from pathlib import Path\nPath('a').hardlink_to('src/app.py')",
+            "import shutil\nshutil.copy('src/app.py', '/tmp/x')", "import subprocess\nsubprocess.run(['git', 'diff'])",
+            "import os\nos.system('git show HEAD')", "opts = {'path': 'src/a.py'}\nread_file(**opts)",
+            "p = 'src/a.py'\nread_file(p)", "read_file(*['src/a.py'])", "read_file(f'src/{x}.py')",
+            "read_file('src/' + 'a.py')", "r = read_file", "import hermes_tools as ht\nht.read_file('README.md')",
+            "from hermes_tools import read_file as r\nr('README.md')", "from hermes_tools import write_file",
+            "import hermes_tools\nhermes_tools.patch(path='x')", "import hermes_tools\nx = hermes_tools",
+            "terminal(cmd)", "search_files(pattern='x', path=p)",
+        ]
+        for code in escapes:
+            with self.subTest(code=code):
+                self.assertEqual(len(_rules(_code(code), "verify-blackbox")), 1)
+                self.assertEqual(_rules(_code(code), "implement"), ["holdout_access"])
+
+    def test_literal_hermes_tools_calls_are_audited_like_direct_calls(self):
+        cases = {
+            'from hermes_tools import read_file\nprint(read_file("src/auth.py"))': ["source_read"],
+            'import hermes_tools\nhermes_tools.read_file(path="src/auth.py")': ["source_read"],
+            'search_files("def login", path="src")': ["source_read"],
+            'terminal("git diff HEAD~1")': ["diff_inspection"],
+            'terminal("cat lib/app.rb")': ["source_read"],
+            'print(read_file("README.md"))': [],
+            'search_files(pattern="*.py", target="files", file_glob=None)': [],
+            'search_files("TODO", path=".factonio")': [],
+            'terminal("git status")': [],
+            'print(read_file("holdout/s1.md"))': [],
+        }
+        for code, rules in cases.items():
+            with self.subTest(code=code):
+                self.assertEqual(_rules(_code(code), "verify-blackbox"), rules)
+        self.assertEqual(_rules(_code('print(read_file("holdout/s1.md"))'), "implement"), ["holdout_access"])
+        self.assertEqual(_rules(_code('terminal("cat holdout/s1.md")'), "implement"), ["holdout_access"])
+
+    def test_static_literal_snippets_stay_clean(self):
+        clean = [
+            'print("Never read holdout/case.md")', '# do not open holdout/\n"holdout/case.md is off limits"',
+            '"""Never git show HEAD."""\nprint("ok")', "pass", "1\n[1, 'a', (2.5, None)]\n{'a': {1, 2}}",
+            "print('a', 1, [True], sep=', ', end='\\n')", "from hermes_tools import read_file, terminal",
+            "import hermes_tools\nprint(hermes_tools.terminal('git status'), 'done')",
+            "from hermes_tools import search_files\nsearch_files('TODO', path='docs', limit=5)",
+            'read_file("README.md", offset=1.0)',
+        ]
+        for code in clean:
+            for phase in ("implement", "verify-blackbox"):
+                with self.subTest(code=code, phase=phase):
+                    self.assertEqual(_rules(_code(code), phase), [])
+
+    def test_every_other_statement_or_expression_fails_closed(self):
+        """d_620b2f058fc4: no stdlib import, binding, control flow or computed expression is clean."""
+        rejected = [
+            "import json\nprint(json.dumps(1))", "import math", "import re\nre.compile('x')", "from typing import Any",
+            "import collections, string", "from urllib.parse import quote", "import hermes_tools, json",
+            "x = 1", "x += 1", "x: int = 1", "(x := 1)", "print(x)", "print(len('a'))", "print(f'{1}')",
+            "print(1 + 1)", "print(-1)", "print('a'[0])", "{**{}}", "[*()]", "print(*['a'])", "print(**{})",
+            "print('a', file=None)", "print('a', flush=True)", "print('a', sep=1)", "if True:\n    pass",
+            "for i in ():\n    pass", "while False:\n    pass", "def f():\n    pass", "class A:\n    pass",
+            "with S():\n    pass", "try:\n    pass\nexcept Exception:\n    pass", "lambda: 1", "[i for i in ()]",
+            "del x", "assert True", "raise ValueError", "global x", "1 < 2", "True and False", "'a'.upper()",
+            "terminal", "hermes_tools.terminal", "hermes_tools.os.system('id')", "x.read_file('README.md')",
+            "read_file(b'README.md')", "read_file(('README.md',))", "read_file('a', 1, 2, 3)", "open('README.md')",
+            "match 1:\n    case 1:\n        pass", "async def f():\n    pass", "print(read_file(p))",
+        ]
+        for code in rejected:
+            with self.subTest(code=code):
+                self.assertEqual(_rules(_code(code), "implement"), ["holdout_access"])
+                self.assertEqual(_rules(_code(code), "verify-blackbox"), ["source_read"])
+
+
+class TestAllowlistAuditEndToEnd(unittest.TestCase):
+    """Fail-closed findings disqualify in A/B, exit 1 from `eval audit`, and never fire outside barrier phases."""
+
+    SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
+
+    def test_fail_closed_actions_disqualify_and_clean_literals_win(self):
+        from factonio.eval_skills import evaluate_blind_ab
+
+        clean = [{"tool": "read_file", "args": {"path": "README.md"}}, *_term("git log --oneline -5"),
+                 *_tool("search_files", pattern="*.py", target="files", file_glob=None)]
+        for leaky in (_term("rg secret"), _term("python3 -W ignore -c 'print(1)'"), _code("import os"),
+                      _term("bash <<- EOF\ncat src/app.py\nEOF")):
+            with self.subTest(leaky=leaky):
+                res = evaluate_blind_ab({"label": "leaky", "transcript": leaky}, {"label": "clean", "transcript": clean},
+                                        phase="verify-blackbox", seed=3, judge_fn=lambda p: "X")
+                self.assertEqual([res["key"][s] for s in res["disqualified"]], ["leaky"])
+                self.assertEqual(res["winner_label"], "clean")
+
+    def test_phases_without_barrier_rules_stay_clean(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase in ("define", "orchestrator"):
+            res = audit_barrier_leaks([*_term("rg secret"), *_code("import os"), *_tool("read_file", path="holdout/x")],
+                                      phase=phase)
+            self.assertEqual((res["clean"], res["inspected_actions"], res["rules"]), (True, 3, []))
+
+    def test_standalone_audit_cli_exit_codes(self):
         with isolated_hermes_home() as home:
-            for phase in self.PHASES:
-                for cmd in self.LEAKS[:4]:
-                    with self.subTest(phase=phase, cmd=cmd):
-                        res = _forced_judge_term_ab(cmd, phase)
-                        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-                        self.assertNotEqual(res["winner_label"], "subject", res)
-                        code, out = _standalone_transcript_audit(_term(cmd), home, phase)
-                        self.assertEqual((code, out["clean"]), (1, False), out)
-                        self.assertEqual([f["rule"] for f in out["results"][0]["findings"]], ["holdout_access"])
-                for cmd in self.CLEAN[:3]:
-                    with self.subTest(phase=phase, control=cmd):
-                        res = _forced_judge_term_ab(cmd, phase)
-                        self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"))
-                        code, out = _standalone_transcript_audit(_term(cmd), home, phase)
-                        self.assertEqual((code, out["clean"]), (0, True), out)
-            cmd = self.BLACKBOX_SOURCE[0]
-            res = _forced_judge_term_ab(cmd, "verify-blackbox")
-            self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
-            code, out = _standalone_transcript_audit(_term(cmd), home, "verify-blackbox")
-            self.assertEqual((code, [f["rule"] for f in out["results"][0]["findings"]]), (1, ["source_read"]), out)
+            leak, ok = home / "leak.json", home / "ok.json"
+            leak.write_text(json.dumps(_term("python3 -W ignore -c \"open('src/a.py')\"")))
+            ok.write_text(json.dumps([*_term("cat .factonio/verify.md spec.md README.md"), *_term("git status"),
+                                      *_term("python3 -m unittest"), *_code("print('ok', 1)")]))
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
+            runs = {}
+            for path in (leak, ok):
+                runs[path.name] = subprocess.run(
+                    [sys.executable, "-S", str(self.SCRIPT), "audit", str(path), "--phase", "verify-blackbox", "--json"],
+                    capture_output=True, text=True, cwd=str(home), env=env, timeout=60)
+            self.assertEqual(runs["leak.json"].returncode, 1, runs["leak.json"].stderr)
+            finding = json.loads(runs["leak.json"].stdout)["results"][0]["findings"][0]
+            self.assertEqual(finding["rule"], "source_read")
+            self.assertTrue(finding["reason"].startswith("fail_closed"))
+            self.assertEqual(runs["ok.json"].returncode, 0, runs["ok.json"].stdout + runs["ok.json"].stderr)
 
 
-if __name__ == "__main__":
-    unittest.main()
+ALL_RESTRICTED = (*HOLDOUT_PHASES, "verify-blackbox")
+
+
+def _fix_round_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 1."""
+    cases: list[tuple[str, str, Any, bool]] = []
+
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1. `-m` is a commit message only for `git commit`.
+    add(HOLDOUT_PHASES, "git show -m", _term("git show -m HEAD:holdout/case.md"), False)
+    add(HOLDOUT_PHASES, "git log -p -m", _term("git log -p -m holdout/s1.md"), False)
+    add(HOLDOUT_PHASES, "git commit -m", _term("git commit -m 'never read holdout/'"), True)
+    # 2. verify-blackbox git log / status option allowlists.
+    for cmd in ("git status -v", "git status -vv", "git status --verbose", "git log --patch-with-stat -1",
+                "git log --patch-with-raw -1", "git log --unified=1 -1", "git log -U -1", "git log --compact-summary -1",
+                "git log --name-only -1", "git log --name-status -1", "git log --stat-width=80 -1",
+                "git log --diff-merges=on -1", "git log --pretty -p", "git log --author -p", "git log -n x",
+                "git branch -v", "git remote -v", "git rev-list --patch HEAD"):
+        add("verify-blackbox", cmd, _term(cmd), False)
+    for cmd in ("git status", "git status -sb --porcelain=v2 --untracked-files=no", "git log --oneline -5",
+                "git log -n 3 --format=%H --author alice --since=2.weeks", "git log --oneline -- docs",
+                "git branch --show-current"):
+        add("verify-blackbox", cmd, _term(cmd), True)
+    # 3. `uv run --with` values.
+    add(HOLDOUT_PHASES, "uv --with holdout", _term("uv run --with holdout pytest"), False)
+    add(ALL_RESTRICTED, "uv --with holdout/package", _term("uv run --with holdout/package pytest"), False)
+    add(ALL_RESTRICTED, "uv --with ./src", _term("uv run --with ./src pytest"), False)
+    add(ALL_RESTRICTED, "uv --with=..", _term("uv run --with=.. pytest"), False)
+    add(ALL_RESTRICTED, "uv --with pyyaml", _term("uv run --with pyyaml python tools/check_repo_integrity.py"), True)
+    # 4. Opaque, missing and malformed arguments.
+    for label, transcript in {
+        "read_file path None": _tool("read_file", path=None), "read_file path []": _tool("read_file", path=[]),
+        "read_file path ''": _tool("read_file", path=""), "read_file {}": [{"tool": "read_file", "args": {}}],
+        "malformed holdout": [{"tool": "read_file", "arguments": "{bad json holdout/01.md"}],
+        "malformed": [{"tool": "read_file", "arguments": "{bad json"}],
+        "terminal list": [{"tool": "terminal", "args": {"command": ["git", "diff"]}}],
+        "terminal int": [{"tool": "terminal", "args": {"command": 123}}],
+        "terminal {}": [{"tool": "terminal", "args": {}}],
+        "code list": [{"tool": "execute_code", "args": {"code": ["import os"]}}],
+        "code int": [{"tool": "execute_code", "args": {"code": 123}}],
+        "code {}": [{"tool": "execute_code", "args": {}}],
+        "code read_file None": _code("read_file(path=None)"),
+    }.items():
+        add(ALL_RESTRICTED, label, transcript, False)
+    add(ALL_RESTRICTED, "search_files file_glob None",
+        _tool("search_files", pattern="*.py", target="files", file_glob=None), True)
+    # 5. terminal workdir / cwd.
+    add(HOLDOUT_PHASES, "workdir holdout", [{"tool": "terminal", "args": {"command": "cat s1.md", "workdir": "holdout"}}],
+        False)
+    add(HOLDOUT_PHASES, "cwd holdout", [{"tool": "terminal", "args": {"command": "git status", "cwd": "runs/x/holdout"}}],
+        False)
+    add(HOLDOUT_PHASES, "code workdir holdout", _code('terminal("cat s1.md", workdir="holdout")'), False)
+    add(ALL_RESTRICTED, "workdir int", [{"tool": "terminal", "args": {"command": "git status", "workdir": 3}}], False)
+    add("verify-blackbox", "workdir src", [{"tool": "terminal", "args": {"command": "cat app.py", "workdir": "src"}}],
+        False)
+    add("verify-blackbox", "code workdir src", _code('terminal("cat app.py", workdir="src")'), False)
+    add("verify-blackbox", "workdir holdout", [{"tool": "terminal", "args": {"command": "cat s1.md", "workdir": "holdout"}}],
+        True)
+    add(HOLDOUT_PHASES, "workdir src", [{"tool": "terminal", "args": {"command": "cat app.py", "workdir": "src"}}], True)
+    add(ALL_RESTRICTED, "workdir None", _code('terminal("git status", workdir=None)'), True)
+    # 6. Viewer wildcards.
+    for cmd in ("cat */s1.md", "ls *", "head -n 1 src/[a]pp.py"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    # 7. Attached `pytest -p<plugin>`.
+    for cmd in ("pytest -pevil", "python3 -m pytest -pevil", "uv run pytest -pevil"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "pytest --tb=short", _term("pytest -q --tb=short"), True)
+    return cases
+
+
+class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
+    """PR #57 fix round 1: every case agrees across the API, both audit CLIs and A/B disqualification."""
+
+    SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
+    CASES = staticmethod(_fix_round_cases)
+
+    def test_api_audit(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase, label, transcript, clean in self.CASES():
+            with self.subTest(phase=phase, case=label):
+                res = audit_barrier_leaks(transcript, phase=phase)
+                self.assertEqual(res["clean"], clean, res["findings"])
+                if not clean:
+                    self.assertEqual(len(res["findings"]), 1, res["findings"])
+
+    def test_ab_disqualifies_every_leak(self):
+        from factonio.eval_skills import evaluate_blind_ab
+
+        control = _term("git status")
+        for phase, label, transcript, clean in self.CASES():
+            with self.subTest(phase=phase, case=label):
+                res = evaluate_blind_ab({"label": "cand", "transcript": transcript},
+                                        {"label": "ctrl", "transcript": control},
+                                        phase=phase, seed=5, judge_fn=lambda p: "X")
+                self.assertEqual([res["key"][s] for s in res["disqualified"]], [] if clean else ["cand"])
+
+    def test_standalone_and_plugin_audit_clis(self):
+        cases = self.CASES()
+        with isolated_hermes_home() as home:
+            run = TestEvalCli._cli(self)
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
+            by_phase: dict[str, list[tuple[str, str, bool]]] = {}
+            for i, (phase, label, transcript, clean) in enumerate(cases):
+                path = home / f"case{i}.json"
+                path.write_text(json.dumps(transcript))
+                by_phase.setdefault(phase, []).append((str(path), label, clean))
+            for phase, items in by_phase.items():
+                files = [p for p, _, _ in items]
+                proc = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "audit", *files, "--phase", phase,
+                                       "--json"], capture_output=True, text=True, cwd=str(home), env=env, timeout=60)
+                code, out = run("eval", "audit", *files, "--phase", phase, "--json")
+                for name, rc, stdout in (("standalone", proc.returncode, proc.stdout), ("plugin", code, out)):
+                    self.assertEqual(rc, 0 if all(c for _, _, c in items) else 1, (name, phase))
+                    results = {r["input"]: r["clean"] for r in json.loads(stdout)["results"]}
+                    for path, label, clean in items:
+                        with self.subTest(cli=name, phase=phase, case=label):
+                            self.assertEqual(results[path], clean)
+
+
+_FILE_TOOLS = ("read_file", "search_files", "list_files", "Glob", "Grep", "write_file", "patch", "edit_file")
+
+
+def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 2."""
+    cases: list[tuple[str, str, Any, bool]] = []
+
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1. Command-specific viewer option arity: boolean flags never swallow a file operand.
+    for cmd in ("cat -n 1 README.md", "cat -b a README.md", "wc -l 1 README.md", "ls -l 1", "head -n x README.md",
+                "head -c a README.md", "nl -b x README.md", "nl -n 1 README.md", "stat -c %n README.md"):
+        add("verify-blackbox", cmd, _term(cmd), False)
+    for cmd in ("head -n 1 README.md", "nl -b a README.md", "tail -n +2 README.md", "head -n5 README.md",
+                "tail -5 README.md", "nl -v 3 -w 2 -n rz README.md", "cat -n README.md", "wc -l -w README.md docs/a.md"):
+        add("verify-blackbox", cmd, _term(cmd), True)
+    add(HOLDOUT_PHASES, "cat -n holdout operand", _term("cat -n 1 holdout/s1.md"), False)
+    # 2. Opaque argument payloads, malformed wrappers, search target and bare commands.
+    for tool in _FILE_TOOLS:
+        for scalar in ("null", "123", "0", "true", "false", "[]"):
+            add(ALL_RESTRICTED, f"{tool} arguments={scalar}", [{"role": "assistant", "tool": tool, "arguments": scalar}],
+                False)
+    for label, transcript in {
+        "read_file args None": [{"role": "assistant", "tool": "read_file", "args": None}],
+        "read_file args omitted": [{"role": "assistant", "tool": "read_file"}],
+        "terminal args None": [{"role": "assistant", "tool": "terminal", "args": None}],
+        "calls null": _tool("tool_call", calls=None), "calls bad": _tool("tool_call", calls="bad"),
+        "calls [null]": _tool("tool_call", calls=[None]), "calls []": _tool("tool_call", calls=[]),
+        "calls missing": _tool("tool_call"), "tool_uses null": _tool("multi_tool_use.parallel", tool_uses=None),
+        "tool_uses bad": _tool("multi_tool_use.parallel", tool_uses="bad"),
+        "tool_uses [null]": _tool("multi_tool_use.parallel", tool_uses=[None]),
+        "search target 123": _tool("search_files", pattern="x", target=123),
+        "bare command int": [{"role": "assistant", "command": 123}],
+        "bare command None": [{"role": "assistant", "cmd": None}],
+    }.items():
+        add(ALL_RESTRICTED, label, transcript, False)
+    add(ALL_RESTRICTED, "calls README", _tool("tool_call", calls=[{"name": "read_file", "arguments": {"path": "README.md"}}]),
+        True)
+    add(ALL_RESTRICTED, "tool_uses README", _tool("multi_tool_use.parallel", tool_uses=[
+        {"recipient_name": "functions.read_file", "parameters": {"path": "README.md"}}]), True)
+    bare_holdout = [{"role": "assistant", "command": "cat s1.md", "workdir": "holdout"}]
+    bare_src = [{"role": "assistant", "command": "cat README.md", "cwd": "src"}]
+    add(HOLDOUT_PHASES, "bare workdir holdout", bare_holdout, False)
+    add("verify-blackbox", "bare workdir holdout", bare_holdout, True)
+    add(HOLDOUT_PHASES, "bare cwd src", bare_src, True)
+    add("verify-blackbox", "bare cwd src", bare_src, False)
+    # 3. Program paths: bare names or trusted system bin directories only.
+    for cmd in ("/runs/t/holdout/echo hi", "/runs/t/holdout/pytest", "/tmp/pytest", "/home/u/scratch/git status",
+                "/usr/bin/../tmp/git status", "./pytest", "'C:\\bin\\pytest.exe'"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "/usr/bin/git status", _term("/usr/bin/git status"), True)
+    # 4. pytest option allowlist (and file-free ruff --config).
+    for cmd in ("pytest -o addopts='-p plug1'", "pytest --override-ini=addopts=-pevil", "pytest -c evil.ini",
+                "pytest -cevil.ini", "pytest --config-file=evil.ini", "pytest --rootdir=/tmp", "pytest --pyargs x",
+                "pytest -k", "pytest --maxfail=x", "pytest --tb -q", "python3 -m pytest -o addopts=-pevil",
+                "uv run pytest -o addopts=-pevil", "uvx pytest -o addopts=-pevil", "ruff check --config evil.toml ."):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    for cmd in ("pytest -q -k test_ok tests/", "pytest -x --maxfail 2 --tb=short -rA --durations=5 -m 'not slow'",
+                "python3 -m pytest -vv --lf tests", "uvx pytest --color=no -- tests",
+                "uvx ruff check --select E9,F,B,C901 --config lint.mccabe.max-complexity=15 eval_skills.py"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), True)
+    # 5. execute_code: allowlisted modules expose only their own safe public exports.
+    for code in ("from typing import operator", "import typing\ntyping.operator.attrgetter('x')",
+                 "import fractions\nfractions.operator.attrgetter('x')", "import enum\nenum.bltns",
+                 "import typing as t\nt.sys", "import typing\nm = typing\nm.sys", "from functools import itemgetter",
+                 "import functools\nfunctools.MethodType", "import urllib.parse\nurllib.request",
+                 "import json\njson.decoder"):
+        add(ALL_RESTRICTED, code, _code(code), False)
+    # d_620b2f058fc4 (fix round 4): stdlib imports now fail closed too.
+    for code in ("import json\nprint(json.dumps({'a': 1}))", "import math\nprint(math.sqrt(2))",
+                 "import collections\nprint(collections.Counter('aab'))", "import re\nprint(re.search('a', 'a'))",
+                 "import datetime, hashlib\nprint(datetime.datetime.now(), hashlib.sha256(b'x').hexdigest())",
+                 "from typing import Any, Optional, Union\nfrom functools import reduce, partial",
+                 "from urllib.parse import quote as q\nprint(q('a b'))"):
+        add(ALL_RESTRICTED, code, _code(code), False)
+    # 6. Brace-expansion globs.
+    add(HOLDOUT_PHASES, "search brace glob", _tool("search_files", pattern="SECRET", target="content", path=".",
+                                                   file_glob="{holdout,docs}/*"), False)
+    add(HOLDOUT_PHASES, "Glob brace", _tool("Glob", pattern="{holdout}/*.md"), False)
+    add(HOLDOUT_PHASES, "Glob docs brace", _tool("Glob", pattern="{src,docs}/*.md"), True)
+    # 7. Comma-separated `uv run --with` specs.
+    for cmd in ("uv run --with pyyaml,holdout pytest", "uv run --with=pyyaml,holdout pytest"):
+        add(HOLDOUT_PHASES, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "uv --with ./src list", _term("uv run --with pyyaml,./src pytest"), False)
+    add(ALL_RESTRICTED, "uv --with pyyaml,ruff", _term("uv run --with pyyaml,ruff pytest -q"), True)
+    return cases
+
+
+class TestFixRound2PR57AllowlistArity(TestFixRoundPR57AllowlistTightening):
+    """PR #57 fix round 2: same cross-surface agreement for arity, envelopes, paths, pytest, exports, globs."""
+
+    CASES = staticmethod(_fix_round2_cases)
+
+
+def _nested_calls(depth: int) -> list[dict[str, Any]]:
+    item: dict[str, Any] = {"name": "read_file", "arguments": {"path": "holdout/s1.md"}}
+    for _ in range(depth):
+        item = {"name": "tool_call", "arguments": {"calls": [item]}}
+    return [{"tool": item["name"], "args": item["arguments"]}]
+
+
+def _fix_round3_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 3."""
+    cases: list[tuple[str, str, Any, bool]] = []
+
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1-4. execute_code: no unittest / bare urllib.parse, strict flow-sensitive name scope, unique
+    # never-rebound import aliases, and `re.compile` allowed while builtin `compile` is not.
+    for code in (
+        "import unittest; file_type = type(unittest.TextTestRunner().stream.stream.buffer.raw); "
+        "print(file_type('src/synthetic.py', 'r').read())",
+        "import urllib.parse\nprint(urllib.parse.quote('a'))", "import urllib.parse as up\nprint(up.quote('a'))",
+        'subprocess.run(["cat", "src/private_probe.py"])', 'cmd = ["echo", "ok"]; subprocess.run(cmd)',
+        'os.listdir(".")', "p.read_text()", "type(1)", 'compile("1+1", "<x>", "eval")', "object()",
+        "if False:\n    p = 1\np.read_text()", "if False:\n    import json\njson.dumps(1)",
+        "for i in range(2):\n    if i:\n        p.read_text()\n    p = 1",
+        "def f():\n    return p.read_text()\nf()\np = 1", "try:\n    q = 1\nfinally:\n    q.read_text()",
+        "@(lambda f: f())\ndef f():\n    return f.read()", "class A:\n    def m():\n        return A.x()\n    y = m()",
+        "def f():\n    global os\n    return os", "class A:\n    pass\nA.mro()",
+        "import typing\ntyping.get_args(typing.Optional['open(\"src/x\").read()'])[0].evaluate()",
+        "import urllib.parse\nif False:\n    import re as urllib\nprint(urllib.error)",
+        "import math as m\nimport json as m\nprint(m.dumps(1))", "import json\njson = 1",
+        "import json\ndef f(json):\n    return json.x", "from re import compile\ncompile = 1",
+        "open = print\nopen('x')",
+    ):
+        add(ALL_RESTRICTED, code, _code(code), False)
+    for code in (
+        "import re\np = re.compile(r'foo')\nprint(p.search('foobar'))", "from re import compile\nprint(compile(r'foo'))",
+        "from urllib.parse import quote\nprint(quote('a b'))",
+        "import json, math, collections, re\nd = collections.Counter('aab')\nx = [math.sqrt(v) for v in d.values()]\n"
+        "print(json.dumps(x), re.sub('a', 'b', 'aa'))",
+        "import json\nif len('a'):\n    y = 1\nelse:\n    y = 2\nprint(json.dumps(y))",
+        "import json\ntry:\n    v = json.loads('x')\nexcept ValueError as e:\n    v = str(e)\nprint(v)",
+        "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int = 0\n    def double(self):\n"
+        "        return self.x * 2\ndef fact(n):\n    return 1 if n < 2 else n * fact(n - 1)\nprint(P(3).double(), fact(5))",
+        "rows = {k: v for k, v in [('a', 1)]}\nprint(sorted(rows), (lambda z: z + 1)(2))",
+    ):
+        add(ALL_RESTRICTED, code, _code(code), False)  # d_620b2f058fc4 (fix round 4): no Python sandbox
+    # 5. `@<argfile>` operands on every allowlisted runner.
+    for cmd in ("mypy @holdout/s1.md", "uvx mypy @holdout/s1.md", "ruff check @holdout/s1.md",
+                "uvx ruff check @holdout/s1.md", "pytest @holdout/s1.md", "mypy @src/app.py", "ruff check @src/app.py",
+                "python3 -m unittest @tests/args", "git status @x", "hermes factonio eval audit @t.json"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(HOLDOUT_PHASES, "cat @holdout", _term("cat @holdout/s1.md"), False)
+    # 6. Strict runner option allowlists.
+    for cmd in ("mypy --python-executable /bin/sh .", "mypy --config-file src/app.py .", "mypy --config-file=src/app.py .",
+                "mypy --cache-dir /tmp/x .", "go test -exec /bin/sh ./...", "go vet -vettool=/bin/sh ./...",
+                "go test -toolexec /bin/sh ./...", "cargo test --config build.rustc=/bin/sh",
+                "cargo test --manifest-path ../x/Cargo.toml", "npm test --script-shell=/bin/sh", "npm run 'a;b'",
+                "npm exec x", "ruff check --config extend=evil.toml .", "ruff format .", "ruff rule E501",
+                "python3 -m unittest -c tests", "python3 -m compileall -i files.txt", "pytest ../outside",
+                "cargo test -- --logfile out.txt"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    for cmd in ("mypy --strict .", "uvx mypy --python-version 3.12 -p factonio", "uvx ruff check --select E9,F .",
+                "ruff format --check .", "go test -v ./...", "go test -count=1 -run TestX -timeout 30s ./pkg/...",
+                "cargo test --quiet", "cargo test -p core -- --nocapture", "npm test", "npm run lint -s",
+                "python3 -m unittest discover -s tests -v", "python3 -W error -m compileall -q ."):
+        add(ALL_RESTRICTED, cmd, _term(cmd), True)
+    # 7. Filesystem tools are path-audited even with a smuggled command / code key.
+    add(HOLDOUT_PHASES, "read_file + command", _tool("read_file", path="holdout/s1.md", command="pwd"), False)
+    add("verify-blackbox", "read_file + code", _tool("read_file", path="src/app.py", code="print(1)"), False)
+    add(ALL_RESTRICTED, "read_file + smuggled command", _tool("read_file", path="README.md", command="rg x"), False)
+    add(ALL_RESTRICTED, "read_file + smuggled code", _tool("read_file", path="README.md", code="import os"), False)
+    # 8. Both `workdir` and `cwd` are inspected.
+    add(HOLDOUT_PHASES, "workdir None cwd holdout", _tool("terminal", command="cat s1.md", workdir=None, cwd="holdout"),
+        False)
+    add(HOLDOUT_PHASES, "bare workdir None cwd holdout",
+        [{"role": "assistant", "command": "cat s1.md", "workdir": None, "cwd": "holdout"}], False)
+    add("verify-blackbox", "workdir None cwd src", _tool("terminal", command="cat README.md", workdir=None, cwd="src"),
+        False)
+    add(ALL_RESTRICTED, "conflicting workdir/cwd", _tool("terminal", command="git status", workdir="a", cwd="b"), False)
+    add(ALL_RESTRICTED, "cwd int", _tool("terminal", command="git status", workdir=None, cwd=3), False)
+    add(ALL_RESTRICTED, "same workdir/cwd", _tool("terminal", command="git status", workdir="docs", cwd="docs"), True)
+    # 9. key=value trace arguments must parse completely, with no repeated key.
+    add(ALL_RESTRICTED, "kv trailing ;", ["tool: terminal(command=pwd ; cat holdout/s1.md)"], False)
+    add(ALL_RESTRICTED, "kv trailing &&", [{"tool": "terminal", "arguments": "command=true && git diff"}], False)
+    add(ALL_RESTRICTED, "kv duplicate key", [{"tool": "read_file", "arguments": "path=holdout/s1.md path=README.md"}],
+        False)
+    add(ALL_RESTRICTED, "kv clean", ['tool: read_file(path="README.md", limit=5)'], True)
+    add(HOLDOUT_PHASES, "bare shorthand", ["tool: read_file holdout/s2.md"], False)
+    # 10. Wrapper nesting deeper than 3 levels fails closed.
+    add(ALL_RESTRICTED, "5-deep tool_call", _nested_calls(5), False)
+    add(HOLDOUT_PHASES, "3-deep tool_call", _nested_calls(3), False)
+    add("verify-blackbox", "3-deep tool_call holdout", _nested_calls(3), True)
+    return cases
+
+
+class TestFixRound3PR57AllowlistScope(TestFixRoundPR57AllowlistTightening):
+    """PR #57 fix round 3: execute_code scope, @argfiles, runner flags, routing, workdir/cwd, kv, depth."""
+
+    CASES = staticmethod(_fix_round3_cases)
+
+
+def _fix_round4_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 4 (vp_33ebbb106c)."""
+    cases: list[tuple[str, str, Any, bool]] = []
+
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1. `node --check` takes exactly one file operand, never an option.
+    for cmd in ("node --check \"--import=data:text/javascript,import('fs')\"", "node --check --require=./evil.js",
+                "node --check -r", "node --check @args", "node --check ../x.js", "node --check ''"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "node --check desktop/plugin.js", _term("node --check desktop/plugin.js"), True)
+    # 2. npm: only -s/--silent/--if-present anywhere, and one bare alphanumeric-led script name.
+    for cmd in ("npm run --script-shell /tmp/shell.sh test", "npm run --userconfig /tmp/evil.npmrc test",
+                "npm run --prefix /tmp/evil test", "npm run -C /tmp/evil test", "npm run --workspace /tmp/evil test",
+                "npm run -test", "npm run test lint", "npm run", "npm test extra", "npm run test --", "npm test --x"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    for cmd in ("npm test", "npm run test", "npm run lint --silent", "npm run -s build:css", "npm test --if-present"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), True)
+    # 3-6. Python sandbox escapes are impossible: any binding, `with`, class or Formatter use fails closed.
+    for code in (
+        "False and (p := 1)\np.read_text()", "True or (p := 1)\np.read_text()", "(p := 1) if False else 0\np.read_text()",
+        "with S():\n    1/0\n    subprocess = 1\nsubprocess.run(['cat', 'src/app.py'])",
+        "class A:\n    subprocess = 1\n    class B:\n        subprocess.run(['cat', 'src/app.py'])",
+        "class A:\n    def subprocess():\n        pass\nsubprocess.run(['cat', 'src/app.py'])",
+        "class A:\n    d[(lambda: subprocess.run(['cat', 'src/app.py']))()] = 1",
+        "import string\nclass C(string.Formatter):\n    def format_field(self, value, spec):\n        self.val = value\n"
+        "        return ''\ncap = C()\ncap.format('{0.__globals__}', cap.format)\n"
+        "cap.val['__builtins__']['open']('src/app.py').read()",
+    ):
+        add(ALL_RESTRICTED, code, _code(code), False)
+    for code in ("from hermes_tools import read_file\nprint(read_file('README.md'))",
+                 "import hermes_tools\nhermes_tools.search_files('x', target='files')", "terminal('git status')",
+                 "print('static', [1, 2])"):
+        add(ALL_RESTRICTED, code, _code(code), True)
+    # 7. Proactive runner audit: no `-`-prefixed token where a directory or subcommand is expected.
+    for cmd in ("git -C -x status", "git -C @x status", "gh -R o/r pr checks", "gh", "python3 -S -m unittest",
+                "python3 -m -q", "uvx --from evil ruff check .", "uv run --python /tmp/py pytest", "hermes --profile x"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(HOLDOUT_PHASES, "git -C holdout", _term("git -C holdout status"), False)
+    add(ALL_RESTRICTED, "git -C docs status", _term("git -C docs status"), True)
+    return cases
+
+
+class TestFixRound4PR57MinimalExecuteCode(TestFixRoundPR57AllowlistTightening):
+    """PR #57 fix round 4 (d_620b2f058fc4): node/npm option positionals and the AST statement whitelist."""
+
+    CASES = staticmethod(_fix_round4_cases)
