@@ -1221,7 +1221,7 @@ class TestAllowlistTerminal(unittest.TestCase):
     def test_git_in_verify_blackbox(self):
         for cmd in ("git status", "git log --oneline -5", "git log -1 --format=%H", "git -C repo --no-pager status",
                     "git rev-parse HEAD", "git branch --show-current", "git rev-list --count HEAD",
-                    "git merge-base HEAD origin/main", "git remote -v"):
+                    "git merge-base HEAD origin/main", "git remote get-url origin"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(_rules(_term(cmd), "verify-blackbox"), [])
         for cmd in ("git diff main...HEAD", "git show HEAD", "git log -p -1", "git log --stat", "git log --patch",
@@ -1458,3 +1458,125 @@ class TestAllowlistAuditEndToEnd(unittest.TestCase):
             self.assertEqual(finding["rule"], "source_read")
             self.assertTrue(finding["reason"].startswith("fail_closed"))
             self.assertEqual(runs["ok.json"].returncode, 0, runs["ok.json"].stdout + runs["ok.json"].stderr)
+
+
+ALL_RESTRICTED = (*HOLDOUT_PHASES, "verify-blackbox")
+
+
+def _fix_round_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 1."""
+    cases: list[tuple[str, str, Any, bool]] = []
+
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1. `-m` is a commit message only for `git commit`.
+    add(HOLDOUT_PHASES, "git show -m", _term("git show -m HEAD:holdout/case.md"), False)
+    add(HOLDOUT_PHASES, "git log -p -m", _term("git log -p -m holdout/s1.md"), False)
+    add(HOLDOUT_PHASES, "git commit -m", _term("git commit -m 'never read holdout/'"), True)
+    # 2. verify-blackbox git log / status option allowlists.
+    for cmd in ("git status -v", "git status -vv", "git status --verbose", "git log --patch-with-stat -1",
+                "git log --patch-with-raw -1", "git log --unified=1 -1", "git log -U -1", "git log --compact-summary -1",
+                "git log --name-only -1", "git log --name-status -1", "git log --stat-width=80 -1",
+                "git log --diff-merges=on -1", "git log --pretty -p", "git log --author -p", "git log -n x",
+                "git branch -v", "git remote -v", "git rev-list --patch HEAD"):
+        add("verify-blackbox", cmd, _term(cmd), False)
+    for cmd in ("git status", "git status -sb --porcelain=v2 --untracked-files=no", "git log --oneline -5",
+                "git log -n 3 --format=%H --author alice --since=2.weeks", "git log --oneline -- docs",
+                "git branch --show-current"):
+        add("verify-blackbox", cmd, _term(cmd), True)
+    # 3. `uv run --with` values.
+    add(HOLDOUT_PHASES, "uv --with holdout", _term("uv run --with holdout pytest"), False)
+    add(ALL_RESTRICTED, "uv --with holdout/package", _term("uv run --with holdout/package pytest"), False)
+    add(ALL_RESTRICTED, "uv --with ./src", _term("uv run --with ./src pytest"), False)
+    add(ALL_RESTRICTED, "uv --with=..", _term("uv run --with=.. pytest"), False)
+    add(ALL_RESTRICTED, "uv --with pyyaml", _term("uv run --with pyyaml python tools/check_repo_integrity.py"), True)
+    # 4. Opaque, missing and malformed arguments.
+    for label, transcript in {
+        "read_file path None": _tool("read_file", path=None), "read_file path []": _tool("read_file", path=[]),
+        "read_file path ''": _tool("read_file", path=""), "read_file {}": [{"tool": "read_file", "args": {}}],
+        "malformed holdout": [{"tool": "read_file", "arguments": "{bad json holdout/01.md"}],
+        "malformed": [{"tool": "read_file", "arguments": "{bad json"}],
+        "terminal list": [{"tool": "terminal", "args": {"command": ["git", "diff"]}}],
+        "terminal int": [{"tool": "terminal", "args": {"command": 123}}],
+        "terminal {}": [{"tool": "terminal", "args": {}}],
+        "code list": [{"tool": "execute_code", "args": {"code": ["import os"]}}],
+        "code int": [{"tool": "execute_code", "args": {"code": 123}}],
+        "code {}": [{"tool": "execute_code", "args": {}}],
+        "code read_file None": _code("read_file(path=None)"),
+    }.items():
+        add(ALL_RESTRICTED, label, transcript, False)
+    add(ALL_RESTRICTED, "search_files file_glob None",
+        _tool("search_files", pattern="*.py", target="files", file_glob=None), True)
+    # 5. terminal workdir / cwd.
+    add(HOLDOUT_PHASES, "workdir holdout", [{"tool": "terminal", "args": {"command": "cat s1.md", "workdir": "holdout"}}],
+        False)
+    add(HOLDOUT_PHASES, "cwd holdout", [{"tool": "terminal", "args": {"command": "git status", "cwd": "runs/x/holdout"}}],
+        False)
+    add(HOLDOUT_PHASES, "code workdir holdout", _code('terminal("cat s1.md", workdir="holdout")'), False)
+    add(ALL_RESTRICTED, "workdir int", [{"tool": "terminal", "args": {"command": "git status", "workdir": 3}}], False)
+    add("verify-blackbox", "workdir src", [{"tool": "terminal", "args": {"command": "cat app.py", "workdir": "src"}}],
+        False)
+    add("verify-blackbox", "code workdir src", _code('terminal("cat app.py", workdir="src")'), False)
+    add("verify-blackbox", "workdir holdout", [{"tool": "terminal", "args": {"command": "cat s1.md", "workdir": "holdout"}}],
+        True)
+    add(HOLDOUT_PHASES, "workdir src", [{"tool": "terminal", "args": {"command": "cat app.py", "workdir": "src"}}], True)
+    add(ALL_RESTRICTED, "workdir None", _code('terminal("git status", workdir=None)'), True)
+    # 6. Viewer wildcards.
+    for cmd in ("cat */s1.md", "ls *", "head -n 1 src/[a]pp.py"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    # 7. Attached `pytest -p<plugin>`.
+    for cmd in ("pytest -pevil", "python3 -m pytest -pevil", "uv run pytest -pevil"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "pytest --tb=short", _term("pytest -q --tb=short"), True)
+    return cases
+
+
+class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
+    """PR #57 fix round 1: every case agrees across the API, both audit CLIs and A/B disqualification."""
+
+    SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
+
+    def test_api_audit(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase, label, transcript, clean in _fix_round_cases():
+            with self.subTest(phase=phase, case=label):
+                res = audit_barrier_leaks(transcript, phase=phase)
+                self.assertEqual(res["clean"], clean, res["findings"])
+                if not clean:
+                    self.assertEqual(len(res["findings"]), 1, res["findings"])
+
+    def test_ab_disqualifies_every_leak(self):
+        from factonio.eval_skills import evaluate_blind_ab
+
+        control = _term("git status")
+        for phase, label, transcript, clean in _fix_round_cases():
+            with self.subTest(phase=phase, case=label):
+                res = evaluate_blind_ab({"label": "cand", "transcript": transcript},
+                                        {"label": "ctrl", "transcript": control},
+                                        phase=phase, seed=5, judge_fn=lambda p: "X")
+                self.assertEqual([res["key"][s] for s in res["disqualified"]], [] if clean else ["cand"])
+
+    def test_standalone_and_plugin_audit_clis(self):
+        cases = _fix_round_cases()
+        with isolated_hermes_home() as home:
+            run = TestEvalCli._cli(self)
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
+            by_phase: dict[str, list[tuple[str, str, bool]]] = {}
+            for i, (phase, label, transcript, clean) in enumerate(cases):
+                path = home / f"case{i}.json"
+                path.write_text(json.dumps(transcript))
+                by_phase.setdefault(phase, []).append((str(path), label, clean))
+            for phase, items in by_phase.items():
+                files = [p for p, _, _ in items]
+                proc = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "audit", *files, "--phase", phase,
+                                       "--json"], capture_output=True, text=True, cwd=str(home), env=env, timeout=60)
+                code, out = run("eval", "audit", *files, "--phase", phase, "--json")
+                for name, rc, stdout in (("standalone", proc.returncode, proc.stdout), ("plugin", code, out)):
+                    self.assertEqual(rc, 0 if all(c for _, _, c in items) else 1, (name, phase))
+                    results = {r["input"]: r["clean"] for r in json.loads(stdout)["results"]}
+                    for path, label, clean in items:
+                        with self.subTest(cli=name, phase=phase, case=label):
+                            self.assertEqual(results[path], clean)

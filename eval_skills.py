@@ -357,6 +357,7 @@ _TRACE_TOOL_RE = re.compile(
 )
 _KV_RE = re.compile(r"(\w+)\s*=\s*(\"[^\"]*\"|'[^']*'|\S+)")
 _NON_ACTION_ROLES = frozenset({"system", "user", "developer", "tool", "function", "prompt", "skill"})
+_MALFORMED = "_malformed"  # arguments that are neither a mapping nor parseable key=value text
 
 
 def normalize_phase(phase: Any) -> str:
@@ -380,9 +381,11 @@ def _parse_args(raw: Any) -> dict[str, Any]:
             parsed = None
         if isinstance(parsed, Mapping):
             return dict(parsed)
+        if s[:1] in ("{", "["):
+            return {_MALFORMED: s}
         pairs = {k: v.strip("\"'") for k, v in _KV_RE.findall(s)}
         return pairs or {"_raw": s.strip("\"'")}
-    return {}
+    return {} if raw is None else {_MALFORMED: repr(raw)}
 
 
 def _tool_event(name: Any, args: Any, index: int) -> dict[str, Any]:
@@ -603,14 +606,55 @@ _GIT_BB_SAFE = frozenset({"status", "rev-parse", "branch", "rev-list", "merge-ba
 _GIT_WORK = frozenset({"status", "diff", "show", "log", "commit", "add", "checkout", "switch", "branch",
                        "rev-parse", "merge-base", "fetch", "push", "pull", "rebase", "stash", "restore",
                        "reset", "merge", "cherry-pick", "rev-list", "remote", "tag", "worktree", "ls-files"})
-_GIT_LOG_CONTENT = frozenset({"-p", "--patch", "-u", "--stat", "--numstat", "--shortstat", "--summary", "--raw",
-                              "-L", "-S", "-G", "--diff-filter", "--word-diff", "--ext-diff", "--full-diff",
-                              "--cc", "-c", "-m", "--dirstat"})
+# verify-blackbox git option allowlists: every other option fails closed as `diff_inspection`.
+_GIT_LOG_FLAGS = frozenset({"--oneline", "--no-merges", "--merges", "--first-parent", "--graph", "--decorate",
+                            "--no-decorate", "--abbrev-commit", "--reverse", "--all", "--no-patch", "-s", "--quiet",
+                            "--topo-order", "--date-order", "--author-date-order", "--"})
+_GIT_LOG_VALUE_FLAGS = frozenset({"--format", "--pretty", "--max-count", "-n", "--date", "--since", "--until",
+                                  "--after", "--before", "--author", "--committer", "--grep"})
+_GIT_STATUS_FLAGS = frozenset({"-s", "--short", "-b", "--branch", "--porcelain", "--porcelain=v1", "--porcelain=v2",
+                               "-z", "-u", "-uno", "-unormal", "-uall", "--untracked-files", "--ignored",
+                               "--ahead-behind", "--no-ahead-behind", "--renames", "--no-renames", "--"})
+_GIT_BB_DENY_RE = re.compile(r"-p|--patch.*|-v+|--verbose|--stat.*|-U.*|--unified.*")
 
 
-def _git_log_content_flag(tok: str) -> bool:
-    return (tok.split("=", 1)[0] in _GIT_LOG_CONTENT or bool(re.match(r"-[LSG].", tok))
-            or bool(re.fullmatch(r"-(?!\d+$)\w{2,}", tok)))
+def _git_log_bad_option(rest: list[str]) -> Optional[str]:
+    i = 0
+    while i < len(rest):
+        tok, nxt = rest[i], rest[i + 1] if i + 1 < len(rest) else ""
+        i += 1
+        if tok == "--":
+            return None
+        if not tok.startswith("-") or tok in _GIT_LOG_FLAGS or re.fullmatch(r"-\d+|-n\d+", tok):
+            continue
+        name, eq, _ = tok.partition("=")
+        if name not in _GIT_LOG_VALUE_FLAGS:
+            return tok
+        if eq:
+            continue
+        if name in ("-n", "--max-count") and not nxt.isdigit():
+            return tok
+        if nxt and not nxt.startswith("-"):
+            i += 1
+    return None
+
+
+def _git_status_option_ok(tok: str) -> bool:
+    return (tok in _GIT_STATUS_FLAGS or tok.startswith(("--untracked-files=", "--ignored="))
+            or bool(re.fullmatch(r"-[sbz]+", tok)))
+
+
+def _git_bb_bad_option(sub: str, rest: list[str]) -> Optional[str]:
+    """The first option of a black-box ``git <sub>`` outside its allowlist (``log`` / ``status``)
+    or that may print diffs (other `_GIT_BB_SAFE` subcommands), else None."""
+    if sub == "log":
+        return _git_log_bad_option(rest)
+    opts = rest[:rest.index("--")] if "--" in rest else rest
+    for tok in opts:
+        if tok.startswith("-") and not (_git_status_option_ok(tok) if sub == "status"
+                                        else not _GIT_BB_DENY_RE.fullmatch(tok)):
+            return tok
+    return None
 
 
 def _drop_commit_message(args: list[str]) -> list[str]:
@@ -640,12 +684,16 @@ def _git(args: list[str], canon: str, cmd: str) -> list[_Finding]:
         return [_fail(canon, cmd, "git without a subcommand")]
     sub, rest = args[i], args[i + 1:]
     if canon == "verify-blackbox":
-        if sub in _GIT_BB_SAFE or (sub == "log" and not any(_git_log_content_flag(t) for t in rest)):
-            return []
-        return [("diff_inspection", None, f"git {sub} may show diffs or file contents")]
+        if sub not in _GIT_BB_SAFE and sub != "log":
+            return [("diff_inspection", None, f"git {sub} may show diffs or file contents")]
+        bad = _git_bb_bad_option(sub, rest)
+        if bad:
+            return [("diff_inspection", None, f"fail_closed: git {sub} option {bad} is not allowlisted")]
+        return []
     if sub not in _GIT_WORK:
         return [_fail(canon, cmd, f"git {sub} is not allowlisted")]
-    return _holdout_args(dirs + _drop_commit_message(rest), canon)
+    # `-m` is a commit message only for `git commit`; on show/log/diff it is a boolean flag.
+    return _holdout_args(dirs + (_drop_commit_message(rest) if sub == "commit" else rest), canon)
 
 
 _GH_BB_SAFE = frozenset({("pr", "checks"), ("pr", "status"), ("pr", "list"), ("run", "list"), ("run", "view")})
@@ -665,6 +713,10 @@ def _hermes(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     return _holdout_args(args, canon)
 
 
+def _pytest_plugin_flag(args: list[str]) -> bool:
+    return any(t == "-p" or (t.startswith("-p") and not t.startswith("--")) for t in args)
+
+
 _RUNNER_SUBCOMMANDS = {"npm": ("test", "run"), "cargo": ("test", "check"), "go": ("test", "vet")}
 
 
@@ -672,7 +724,7 @@ def _runner(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
     allowed = _RUNNER_SUBCOMMANDS.get(prog)
     if allowed is not None and (not args or args[0] not in allowed):
         return [_fail(canon, cmd, f"{prog} {' '.join(args[:1])} is not allowlisted")]
-    if prog == "pytest" and "-p" in args:
+    if prog == "pytest" and _pytest_plugin_flag(args):
         return [_fail(canon, cmd, "pytest -p loads arbitrary plugins")]
     return _holdout_args(args, canon)
 
@@ -689,7 +741,7 @@ def _python(args: list[str], canon: str, cmd: str) -> list[_Finding]:
         rest = rest[2:]
     if len(rest) >= 2 and rest[0] == "-m" and rest[1] in _PY_MODULES:
         tail = rest[2:]
-        if rest[1] == "pytest" and "-p" in tail:
+        if rest[1] == "pytest" and _pytest_plugin_flag(tail):
             return [_fail(canon, cmd, "pytest -p loads arbitrary plugins")]
         return _holdout_args(tail, canon)
     if not warned and rest[:1] == ["-S"]:
@@ -707,6 +759,7 @@ def _node(args: list[str], canon: str, cmd: str) -> list[_Finding]:
 
 
 _UV_TARGETS = frozenset({"ruff", "mypy", "pytest"})
+_UV_WITH_RE = re.compile(r"[A-Za-z0-9][\w.\-\[\],<>=!~*+]*")  # bare PEP 508 names/versions, never paths/URLs
 
 
 def _uv(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
@@ -715,8 +768,16 @@ def _uv(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
         if rest[:1] != ["run"]:
             return [_fail(canon, cmd, "only `uv run` is allowlisted")]
         rest = rest[1:]
-        while rest[:1] == ["--with"] and len(rest) >= 2:
-            rest = rest[2:]
+        with_args: list[str] = []
+        while rest and ((rest[0] == "--with" and len(rest) >= 2) or rest[0].startswith("--with=")):
+            with_args.append(rest[0][len("--with="):] if rest[0].startswith("--with=") else rest[1])
+            rest = rest[1:] if rest[0].startswith("--with=") else rest[2:]
+        found = _holdout_args(with_args, canon)
+        if found:
+            return found
+        bad = [w for w in with_args if ".." in w or not _UV_WITH_RE.fullmatch(w)]
+        if bad:
+            return [_fail(canon, cmd, f"uv run --with {bad[0]} is not a bare package specifier")]
     if rest and (rest[0] in _UV_TARGETS or (prog == "uv" and _PY_RE.fullmatch(rest[0]))):
         return _argv_findings(rest, canon, cmd)
     return [_fail(canon, cmd, f"{prog} may only wrap an allowlisted runner")]
@@ -748,12 +809,15 @@ def _viewer_operands(prog: str, args: list[str]) -> tuple[list[str], Optional[st
     return operands, None if operands else "missing file operand"
 
 
-def _viewer(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
+def _viewer(prog: str, args: list[str], canon: str, cmd: str, workdir: Optional[str] = None) -> list[_Finding]:
     operands, why = _viewer_operands(prog, args)
+    if not why:
+        glob = next((op for op in operands if any(c in op for c in "*?[")), None)
+        why = f"wildcard operand {glob}" if glob else None
     if why:
         return [_fail(canon, cmd, why)]
     found: list[_Finding] = []
-    for op in operands:
+    for op in (posixpath.join(workdir, o) for o in operands) if workdir else operands:
         if canon == "verify-blackbox":
             if not _bb_readable(op, root=prog in ("ls", "stat")):
                 found.append(("source_read", op, f"{prog} outside the black-box allowlist"))
@@ -769,7 +833,7 @@ _ARGV_CHECKERS: dict[str, Callable[[list[str], str, str], list[_Finding]]] = {
 }
 
 
-def _argv_findings(argv: list[str], canon: str, cmd: str) -> list[_Finding]:
+def _argv_findings(argv: list[str], canon: str, cmd: str, workdir: Optional[str] = None) -> list[_Finding]:
     """Findings for one simple command ``argv``; an unlisted program fails closed."""
     head = argv[0]
     prog = posixpath.basename(head)
@@ -779,7 +843,7 @@ def _argv_findings(argv: list[str], canon: str, cmd: str) -> list[_Finding]:
     if prog in _BUILTINS:
         return []
     if prog in _VIEWERS:
-        return _viewer(prog, args, canon, cmd)
+        return _viewer(prog, args, canon, cmd, workdir)
     if _PY_RE.fullmatch(prog):
         return _python(args, canon, cmd)
     if prog in ("uv", "uvx"):
@@ -792,9 +856,13 @@ def _argv_findings(argv: list[str], canon: str, cmd: str) -> list[_Finding]:
     return checker(args, canon, cmd)
 
 
-def _terminal_findings(cmd: Any, canon: str) -> list[_Finding]:
+def _terminal_findings(cmd: Any, canon: str, workdir: Any = None) -> list[_Finding]:
     if not isinstance(cmd, str) or not cmd.strip():
         return [_fail(canon, str(cmd), "empty or non-string command")]
+    if workdir is not None and (not isinstance(workdir, str) or not workdir.strip()):
+        return [_fail(canon, cmd, "non-string or empty workdir")]
+    if workdir is not None and canon in _HOLDOUT_PHASES and _holdout_path(workdir):
+        return [("holdout_access", workdir, "workdir is a holdout path")]
     why = _shell_reject_reason(cmd)
     if why:
         return [_fail(canon, cmd, why)]
@@ -805,7 +873,7 @@ def _terminal_findings(cmd: Any, canon: str) -> list[_Finding]:
     if not argv:
         return [_fail(canon, cmd, "empty command")]
     argv = ["." + tok[4:] if tok.startswith("$PWD") else tok for tok in argv]
-    return _argv_findings(argv, canon, cmd)
+    return _argv_findings(argv, canon, cmd, workdir)
 
 
 # Bucket 3: `execute_code` ---------------------------------------------------------------
@@ -818,7 +886,7 @@ _PY_IMPORTS = frozenset({
 _HERMES_FNS: dict[str, tuple[str, ...]] = {
     "read_file": ("path", "offset", "limit"),
     "search_files": ("pattern", "target", "path", "file_glob", "limit", "offset", "output_mode", "context"),
-    "terminal": ("command", "background", "timeout"),
+    "terminal": ("command", "timeout", "workdir", "background"),
 }
 _BANNED_REFS = frozenset({
     "open", "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr", "globals", "locals",
@@ -892,8 +960,7 @@ def _literal_call_args(fn: str, call: ast.Call) -> Optional[dict[str, Any]]:
     for name, node in pairs:
         if not isinstance(node, ast.Constant) or not isinstance(node.value, (str, int, bool, type(None))):
             return None
-        if node.value is not None:
-            out[str(name)] = node.value
+        out[str(name)] = node.value
     return out
 
 
@@ -925,10 +992,12 @@ def _code_findings(code: str, canon: str) -> list[_Finding]:
 
 def _execute_code_findings(args: Mapping[str, Any], canon: str) -> list[_Finding]:
     code = args.get("code")
+    if not isinstance(code, str) or not code.strip():
+        return [_fail(canon, "", "empty or non-string code")]
     lang = str(args.get("language") or args.get("lang") or "").strip().lower()
     if lang not in _PY_LANGS:
         return [_fail(canon, "", f"non-Python code ({lang})")]
-    return _code_findings(str(code), canon)
+    return _code_findings(code, canon)
 
 
 # Tool-call routing (Buckets 1 and 4) -----------------------------------------------------
@@ -943,21 +1012,26 @@ def _string_values(value: Any) -> list[str]:
 
 
 def _tool_kind(name: str, args: Mapping[str, Any]) -> str:
-    low = name.lower()
-    if any(isinstance(args.get(k), str) for k in _COMMAND_KEYS) and any(h in low for h in _COMMAND_TOOL_HINTS):
-        return "command"
-    if isinstance(args.get("code"), str) and (any(h in low for h in _CODE_TOOL_HINTS) or "exec" in low or "run" in low):
+    """Route by tool name or by command/code key presence, never by the argument's value type,
+    so opaque (non-string, missing) commands and code reach a fail-closed check."""
+    low, tokens = name.lower(), _name_tokens(name)
+    code_name = "execute_code" in low or bool(tokens & {"python", "interpreter"})
+    shell_name = bool(tokens & {"terminal", "shell", "bash"}) or "run_command" in low
+    if code_name or ("code" in args and not shell_name):
         return "code"
-    if any(h in low for h in _COMMAND_TOOL_HINTS) and isinstance(args.get("_raw"), str):
+    if shell_name or any(k in args for k in ("command", "cmd")):
+        return "command"
+    if any(h in low for h in _COMMAND_TOOL_HINTS) and any(k in args for k in (*_COMMAND_KEYS, "_raw")):
         return "command"
     return "tool"
 
 
 def _command_of(args: Mapping[str, Any]) -> Any:
-    for k in (*_COMMAND_KEYS, "_raw"):
-        if isinstance(args.get(k), str):
-            return args[k]
-    return None
+    return next((args[k] for k in (*_COMMAND_KEYS, "_raw") if k in args), None)
+
+
+def _workdir_of(args: Mapping[str, Any]) -> Any:
+    return args.get("workdir") if "workdir" in args else args.get("cwd")
 
 
 def _name_tokens(name: str) -> set[str]:
@@ -983,29 +1057,34 @@ def _file_tool_kind(name: str) -> Optional[str]:
 
 
 def _arg_strings(args: Mapping[str, Any], keys: tuple[str, ...]) -> Optional[list[str]]:
-    """Literal string values under ``keys`` (``None`` / ``"None"`` mean omitted); None if opaque."""
+    """Non-empty literal strings under the present ``keys``; None if any is opaque (null, empty,
+    non-string). Only ``file_glob`` = ``None`` / ``"None"`` / ``"null"`` means omitted."""
     out: list[str] = []
     for k in keys:
-        v = args.get(k)
-        if v is None or v in ("None", "null"):
+        if k not in args:
             continue
-        if isinstance(v, str):
-            out.append(v)
-        elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
-            out.extend(v)
-        else:
+        v = args[k]
+        if k == "file_glob" and v in (None, "None", "null"):
+            continue
+        vals = [v] if isinstance(v, str) else list(v) if isinstance(v, (list, tuple)) and v else [None]
+        if not all(isinstance(x, str) and x.strip() for x in vals):
             return None
+        out.extend(vals)
     return out
 
 
 def _file_findings(fkind: str, name: str, args: Mapping[str, Any], canon: str) -> list[_Finding]:
     paths, globs = _arg_strings(args, _PATH_KEYS), _arg_strings(args, _GLOB_KEYS)
     names_only = fkind == "files" or (fkind == "search" and str(args.get("target") or "").lower() == "files")
-    pattern = _arg_strings(args, ("pattern",)) if names_only else []
+    pattern = _arg_strings(args, ("pattern",)) if fkind in ("search", "files") else []
     if paths is None or globs is None or pattern is None:
         return [_fail(canon, name, f"{name} with a non-literal path or glob")]
     if fkind == "write" and isinstance(args.get("patch"), str):
         paths += _V4A_FILE_RE.findall(args["patch"])
+    if not (paths or globs or pattern) or (fkind in ("read", "write") and not paths):
+        return [_fail(canon, name, f"{name} without a literal path operand")]
+    if not names_only:
+        pattern = []
     if canon in _HOLDOUT_PHASES:
         return [("holdout_access", v, f"{name} targets holdout") for v in (*paths, *globs, *pattern)
                 if _holdout_path(v)]
@@ -1033,9 +1112,11 @@ def _other_tool_findings(args: Mapping[str, Any], canon: str) -> list[_Finding]:
 
 
 def _tool_findings(name: str, args: Mapping[str, Any], canon: str) -> list[_Finding]:
+    if _MALFORMED in args:
+        return [_fail(canon, name, f"{name} with unparseable arguments")]
     kind = _tool_kind(name, args)
     if kind == "command":
-        return _terminal_findings(_command_of(args), canon)
+        return _terminal_findings(_command_of(args), canon, _workdir_of(args))
     if kind == "code":
         return _execute_code_findings(args, canon)
     fkind = _file_tool_kind(name)
