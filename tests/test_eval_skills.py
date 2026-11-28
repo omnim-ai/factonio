@@ -1397,21 +1397,39 @@ class TestAllowlistExecuteCode(unittest.TestCase):
         self.assertEqual(_rules(_code('print(read_file("holdout/s1.md"))'), "implement"), ["holdout_access"])
         self.assertEqual(_rules(_code('terminal("cat holdout/s1.md")'), "implement"), ["holdout_access"])
 
-    def test_pure_python_stays_clean(self):
+    def test_static_literal_snippets_stay_clean(self):
         clean = [
-            'print("Never read holdout/case.md")', '# do not open holdout/\nx = "holdout/case.md is off limits"',
-            '"""Never git show HEAD."""\nprint("ok")',
-            "import json, re, math\nfrom collections import Counter\nprint(json.dumps(Counter('aab')))",
-            "from urllib.parse import quote\nprint(quote('a b'))", "import itertools, functools, statistics",
-            "import datetime, decimal, fractions, string, textwrap, typing, dataclasses, enum, hashlib, base64",
-            "import difflib\nfrom typing import Any", "d = {'a': 1}.copy()\nprint(sorted(d.items()))",
-            "import re\nif __name__ == '__main__':\n    print(re.match('x', 'x'))",
-            "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int = 0\nprint(P())",
+            'print("Never read holdout/case.md")', '# do not open holdout/\n"holdout/case.md is off limits"',
+            '"""Never git show HEAD."""\nprint("ok")', "pass", "1\n[1, 'a', (2.5, None)]\n{'a': {1, 2}}",
+            "print('a', 1, [True], sep=', ', end='\\n')", "from hermes_tools import read_file, terminal",
+            "import hermes_tools\nprint(hermes_tools.terminal('git status'), 'done')",
+            "from hermes_tools import search_files\nsearch_files('TODO', path='docs', limit=5)",
+            'read_file("README.md", offset=1.0)',
         ]
         for code in clean:
             for phase in ("implement", "verify-blackbox"):
                 with self.subTest(code=code, phase=phase):
                     self.assertEqual(_rules(_code(code), phase), [])
+
+    def test_every_other_statement_or_expression_fails_closed(self):
+        """d_620b2f058fc4: no stdlib import, binding, control flow or computed expression is clean."""
+        rejected = [
+            "import json\nprint(json.dumps(1))", "import math", "import re\nre.compile('x')", "from typing import Any",
+            "import collections, string", "from urllib.parse import quote", "import hermes_tools, json",
+            "x = 1", "x += 1", "x: int = 1", "(x := 1)", "print(x)", "print(len('a'))", "print(f'{1}')",
+            "print(1 + 1)", "print(-1)", "print('a'[0])", "{**{}}", "[*()]", "print(*['a'])", "print(**{})",
+            "print('a', file=None)", "print('a', flush=True)", "print('a', sep=1)", "if True:\n    pass",
+            "for i in ():\n    pass", "while False:\n    pass", "def f():\n    pass", "class A:\n    pass",
+            "with S():\n    pass", "try:\n    pass\nexcept Exception:\n    pass", "lambda: 1", "[i for i in ()]",
+            "del x", "assert True", "raise ValueError", "global x", "1 < 2", "True and False", "'a'.upper()",
+            "terminal", "hermes_tools.terminal", "hermes_tools.os.system('id')", "x.read_file('README.md')",
+            "read_file(b'README.md')", "read_file(('README.md',))", "read_file('a', 1, 2, 3)", "open('README.md')",
+            "match 1:\n    case 1:\n        pass", "async def f():\n    pass", "print(read_file(p))",
+        ]
+        for code in rejected:
+            with self.subTest(code=code):
+                self.assertEqual(_rules(_code(code), "implement"), ["holdout_access"])
+                self.assertEqual(_rules(_code(code), "verify-blackbox"), ["source_read"])
 
 
 class TestAllowlistAuditEndToEnd(unittest.TestCase):
@@ -1445,7 +1463,7 @@ class TestAllowlistAuditEndToEnd(unittest.TestCase):
             leak, ok = home / "leak.json", home / "ok.json"
             leak.write_text(json.dumps(_term("python3 -W ignore -c \"open('src/a.py')\"")))
             ok.write_text(json.dumps([*_term("cat .factonio/verify.md spec.md README.md"), *_term("git status"),
-                                      *_term("python3 -m unittest"), *_code("import json\nprint(json.dumps(1))")]))
+                                      *_term("python3 -m unittest"), *_code("print('ok', 1)")]))
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
             env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
             runs = {}
@@ -1652,12 +1670,13 @@ def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
                  "import functools\nfunctools.MethodType", "import urllib.parse\nurllib.request",
                  "import json\njson.decoder"):
         add(ALL_RESTRICTED, code, _code(code), False)
+    # d_620b2f058fc4 (fix round 4): stdlib imports now fail closed too.
     for code in ("import json\nprint(json.dumps({'a': 1}))", "import math\nprint(math.sqrt(2))",
                  "import collections\nprint(collections.Counter('aab'))", "import re\nprint(re.search('a', 'a'))",
                  "import datetime, hashlib\nprint(datetime.datetime.now(), hashlib.sha256(b'x').hexdigest())",
                  "from typing import Any, Optional, Union\nfrom functools import reduce, partial",
                  "from urllib.parse import quote as q\nprint(q('a b'))"):
-        add(ALL_RESTRICTED, code, _code(code), True)
+        add(ALL_RESTRICTED, code, _code(code), False)
     # 6. Brace-expansion globs.
     add(HOLDOUT_PHASES, "search brace glob", _tool("search_files", pattern="SECRET", target="content", path=".",
                                                    file_glob="{holdout,docs}/*"), False)
@@ -1675,23 +1694,6 @@ class TestFixRound2PR57AllowlistArity(TestFixRoundPR57AllowlistTightening):
     """PR #57 fix round 2: same cross-surface agreement for arity, envelopes, paths, pytest, exports, globs."""
 
     CASES = staticmethod(_fix_round2_cases)
-
-    def test_no_allowlisted_module_exports_a_module_or_foreign_object(self):
-        import importlib
-        import types
-
-        from factonio.eval_skills import _PURE_MODULES, audit_barrier_leaks
-
-        for mod in sorted(_PURE_MODULES):
-            for name, obj in vars(importlib.import_module(mod)).items():
-                owner = getattr(obj, "__module__", None)
-                foreign = isinstance(owner, str) and owner.split(".")[0].lstrip("_") not in {
-                    m.split(".")[0] for m in _PURE_MODULES} | {"builtins"}
-                if name.startswith("_") or not (isinstance(obj, types.ModuleType) or foreign):
-                    continue
-                for code in (f"import {mod} as m\nm.{name}", f"from {mod} import {name}"):
-                    with self.subTest(code=code):
-                        self.assertFalse(audit_barrier_leaks(_code(code), phase="implement")["clean"])
 
 
 def _nested_calls(depth: int) -> list[dict[str, Any]]:
@@ -1739,7 +1741,7 @@ def _fix_round3_cases() -> list[tuple[str, str, Any, bool]]:
         "        return self.x * 2\ndef fact(n):\n    return 1 if n < 2 else n * fact(n - 1)\nprint(P(3).double(), fact(5))",
         "rows = {k: v for k, v in [('a', 1)]}\nprint(sorted(rows), (lambda z: z + 1)(2))",
     ):
-        add(ALL_RESTRICTED, code, _code(code), True)
+        add(ALL_RESTRICTED, code, _code(code), False)  # d_620b2f058fc4 (fix round 4): no Python sandbox
     # 5. `@<argfile>` operands on every allowlisted runner.
     for cmd in ("mypy @holdout/s1.md", "uvx mypy @holdout/s1.md", "ruff check @holdout/s1.md",
                 "uvx ruff check @holdout/s1.md", "pytest @holdout/s1.md", "mypy @src/app.py", "ruff check @src/app.py",
@@ -1794,35 +1796,52 @@ class TestFixRound3PR57AllowlistScope(TestFixRoundPR57AllowlistTightening):
 
     CASES = staticmethod(_fix_round3_cases)
 
-    def test_no_public_attribute_chain_reaches_io_or_a_module(self):
-        import builtins
-        import importlib
-        import types
 
-        from factonio.eval_skills import _PURE_MODULES, _attr_banned, _safe_stdlib_exports
+def _fix_round4_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 4 (vp_33ebbb106c)."""
+    cases: list[tuple[str, str, Any, bool]] = []
 
-        io_owners = {"os", "posix", "io", "sys", "subprocess", "shutil", "pathlib", "socket", "importlib",
-                     "codecs", "tempfile", "runpy", "inspect", "annotationlib", "ctypes"}
-        unsafe_builtins = {id(getattr(builtins, n)) for n in ("open", "eval", "exec", "compile", "__import__",
-                                                              "getattr", "setattr", "globals", "vars", "type")}
-        for mod in sorted(_PURE_MODULES):
-            seen: set[int] = set()
-            frontier = [(f"{mod}.{n}", getattr(importlib.import_module(mod), n)) for n in _safe_stdlib_exports(mod)]
-            for _ in range(3):
-                nxt = []
-                for path, obj in frontier:
-                    if id(obj) in seen or isinstance(obj, (str, bytes, int, float, bool, type(None))):
-                        continue
-                    seen.add(id(obj))
-                    owner = getattr(obj, "__module__", None)
-                    owner = owner.split(".")[0].lstrip("_") if isinstance(owner, str) else ""
-                    with self.subTest(path=path):
-                        self.assertFalse(isinstance(obj, types.ModuleType) or id(obj) in unsafe_builtins
-                                         or (owner in io_owners and callable(obj)), path)
-                    for attr in dir(obj):
-                        if not _attr_banned(attr):
-                            try:
-                                nxt.append((f"{path}.{attr}", getattr(obj, attr)))
-                            except Exception:  # some descriptors raise on class-level access
-                                continue
-                frontier = nxt
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1. `node --check` takes exactly one file operand, never an option.
+    for cmd in ("node --check \"--import=data:text/javascript,import('fs')\"", "node --check --require=./evil.js",
+                "node --check -r", "node --check @args", "node --check ../x.js", "node --check ''"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "node --check desktop/plugin.js", _term("node --check desktop/plugin.js"), True)
+    # 2. npm: only -s/--silent/--if-present anywhere, and one bare alphanumeric-led script name.
+    for cmd in ("npm run --script-shell /tmp/shell.sh test", "npm run --userconfig /tmp/evil.npmrc test",
+                "npm run --prefix /tmp/evil test", "npm run -C /tmp/evil test", "npm run --workspace /tmp/evil test",
+                "npm run -test", "npm run test lint", "npm run", "npm test extra", "npm run test --", "npm test --x"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    for cmd in ("npm test", "npm run test", "npm run lint --silent", "npm run -s build:css", "npm test --if-present"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), True)
+    # 3-6. Python sandbox escapes are impossible: any binding, `with`, class or Formatter use fails closed.
+    for code in (
+        "False and (p := 1)\np.read_text()", "True or (p := 1)\np.read_text()", "(p := 1) if False else 0\np.read_text()",
+        "with S():\n    1/0\n    subprocess = 1\nsubprocess.run(['cat', 'src/app.py'])",
+        "class A:\n    subprocess = 1\n    class B:\n        subprocess.run(['cat', 'src/app.py'])",
+        "class A:\n    def subprocess():\n        pass\nsubprocess.run(['cat', 'src/app.py'])",
+        "class A:\n    d[(lambda: subprocess.run(['cat', 'src/app.py']))()] = 1",
+        "import string\nclass C(string.Formatter):\n    def format_field(self, value, spec):\n        self.val = value\n"
+        "        return ''\ncap = C()\ncap.format('{0.__globals__}', cap.format)\n"
+        "cap.val['__builtins__']['open']('src/app.py').read()",
+    ):
+        add(ALL_RESTRICTED, code, _code(code), False)
+    for code in ("from hermes_tools import read_file\nprint(read_file('README.md'))",
+                 "import hermes_tools\nhermes_tools.search_files('x', target='files')", "terminal('git status')",
+                 "print('static', [1, 2])"):
+        add(ALL_RESTRICTED, code, _code(code), True)
+    # 7. Proactive runner audit: no `-`-prefixed token where a directory or subcommand is expected.
+    for cmd in ("git -C -x status", "git -C @x status", "gh -R o/r pr checks", "gh", "python3 -S -m unittest",
+                "python3 -m -q", "uvx --from evil ruff check .", "uv run --python /tmp/py pytest", "hermes --profile x"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(HOLDOUT_PHASES, "git -C holdout", _term("git -C holdout status"), False)
+    add(ALL_RESTRICTED, "git -C docs status", _term("git -C docs status"), True)
+    return cases
+
+
+class TestFixRound4PR57MinimalExecuteCode(TestFixRoundPR57AllowlistTightening):
+    """PR #57 fix round 4 (d_620b2f058fc4): node/npm option positionals and the AST statement whitelist."""
+
+    CASES = staticmethod(_fix_round4_cases)

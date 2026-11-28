@@ -11,18 +11,14 @@ from __future__ import annotations
 
 import argparse
 import ast
-import builtins
 import fnmatch
-import functools
 import hashlib
-import importlib
 import json
 import math
 import posixpath
 import re
 import shlex
 import sys
-import types
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping, Optional
 
@@ -702,7 +698,7 @@ def _git(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "--no-pager":
             i += 1
-        elif args[i] == "-C" and i + 1 < len(args):
+        elif args[i] == "-C" and i + 1 < len(args) and args[i + 1] and not args[i + 1].startswith(("-", "@")):
             dirs.append(args[i + 1])
             i += 2
         else:
@@ -727,6 +723,8 @@ _GH_BB_SAFE = frozenset({("pr", "checks"), ("pr", "status"), ("pr", "list"), ("r
 
 
 def _gh(args: list[str], canon: str, cmd: str) -> list[_Finding]:
+    if not args or not re.fullmatch(r"[a-z][a-z-]*", args[0]):
+        return [_fail(canon, cmd, "gh needs a bare subcommand first")]
     if canon == "verify-blackbox":
         if tuple(args[:2]) in _GH_BB_SAFE:
             return []
@@ -781,7 +779,7 @@ _RUNNER_SPECS: dict[str, _RunnerSpec] = {
 }
 _RUNNER_SUBCOMMANDS = {"npm": ("test", "run"), "cargo": ("test", "check"), "go": ("test", "vet"),
                        "ruff": ("check", "format")}
-_NPM_SCRIPT_RE = re.compile(r"[A-Za-z0-9:_-]+")
+_NPM_SCRIPT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_-]*")
 
 
 def _unsafe_operand(tok: str) -> bool:
@@ -831,6 +829,17 @@ def _bad_runner_token(prog: str, args: list[str]) -> Optional[str]:
     return None
 
 
+def _npm(sub: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
+    """`npm test [flags]` / `npm run [flags] <script> [flags]` with only the safe boolean flags."""
+    flags = _RUNNER_SPECS["npm"][0]
+    names = [a for a in args if a not in flags]
+    if sub == "run" and (len(names) != 1 or not _NPM_SCRIPT_RE.fullmatch(names[0])):
+        return [_fail(canon, cmd, "npm run needs exactly one bare script name and only -s/--silent/--if-present")]
+    if sub == "test" and names:
+        return [_fail(canon, cmd, f"npm test argument {names[0]} is not allowlisted")]
+    return _holdout_args(args, canon)
+
+
 def _runner(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
     rest = list(args)
     allowed = _RUNNER_SUBCOMMANDS.get(prog)
@@ -838,10 +847,8 @@ def _runner(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
         if not rest or rest[0] not in allowed:
             return [_fail(canon, cmd, f"{prog} {' '.join(rest[:1])} is not allowlisted")]
         sub, rest = rest[0], rest[1:]
-        if prog == "npm" and sub == "run":
-            if not rest or not _NPM_SCRIPT_RE.fullmatch(rest[0]):
-                return [_fail(canon, cmd, "npm run needs a bare script name")]
-            rest = rest[1:]
+        if prog == "npm":
+            return _npm(sub, rest, canon, cmd)
         if prog == "ruff" and sub == "format" and "--check" not in rest:
             return [_fail(canon, cmd, "only `ruff format --check` is allowlisted")]
     bad = _bad_runner_token(prog, rest)
@@ -871,8 +878,9 @@ def _python(args: list[str], canon: str, cmd: str) -> list[_Finding]:
 
 
 def _node(args: list[str], canon: str, cmd: str) -> list[_Finding]:
-    if len(args) == 2 and args[0] == "--check":
-        return _holdout_args(args[1:], canon)
+    target = args[1] if len(args) == 2 and args[0] == "--check" else ""
+    if target and not target.startswith("-") and not _unsafe_operand(target):
+        return _holdout_args([target], canon)
     return [_fail(canon, cmd, "node is allowlisted only for `node --check <file>`")]
 
 
@@ -1027,447 +1035,94 @@ def _terminal_findings(cmd: Any, canon: str, workdir: Any = None) -> list[_Findi
 
 
 # Bucket 3: `execute_code` ---------------------------------------------------------------
+# Decision d_620b2f058fc4: no Python sandbox. A snippet is clean only when every top-level
+# statement is a `hermes_tools` import, `pass`, or an expression that is a static literal, a
+# static-literal hermes_tools call, or `print(...)` of those. Anything else fails closed.
 
-_PURE_MODULES = frozenset({
-    "json", "math", "re", "collections", "itertools", "functools", "datetime", "decimal", "fractions",
-    "statistics", "string", "textwrap", "typing", "dataclasses", "enum", "hashlib", "base64", "difflib",
-    "urllib.parse",  # `from urllib.parse import <safe>` only: `import urllib.parse` binds all of `urllib`
-})
-_PY_IMPORTS = (_PURE_MODULES - {"urllib.parse"}) | {"hermes_tools"}  # names `import m` may bind
 _HERMES_FNS: dict[str, tuple[str, ...]] = {
     "read_file": ("path", "offset", "limit"),
     "search_files": ("pattern", "target", "path", "file_glob", "limit", "offset", "output_mode", "context"),
     "terminal": ("command", "timeout", "workdir", "background"),
 }
-# The only names a snippet may load without binding them itself: everything else (`subprocess`,
-# `os`, `Path`, `p`, `type`, `open`, ...) may be prebound by an earlier persistent-kernel cell.
-_SAFE_BUILTINS = frozenset({
-    "print", "len", "range", "enumerate", "zip", "map", "filter", "sorted", "reversed", "min", "max", "sum",
-    "abs", "round", "pow", "divmod", "any", "all", "bool", "int", "float", "str", "bytes", "bytearray", "list",
-    "tuple", "dict", "set", "frozenset", "chr", "ord", "repr", "ascii", "hex", "oct", "bin", "format", "hash",
-    "id", "isinstance", "issubclass", "iter", "next", "slice", "Exception", "ValueError", "TypeError",
-    "KeyError", "IndexError", "AssertionError", "RuntimeError", "StopIteration", "ZeroDivisionError",
-    "AttributeError", "LookupError", "ArithmeticError", "NotImplementedError", "True", "False", "None",
-    "__name__",
-})
-_FREE_NAMES = _SAFE_BUILTINS | frozenset(_HERMES_FNS)
-_BANNED_REFS = frozenset({
-    "open", "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr", "globals", "locals",
-    "vars", "breakpoint", "input", "help", "type", "object", "__builtins__", "__globals__", "__subclasses__",
-    "__loader__", "__spec__", "__class__", "__bases__", "__mro__", "__code__", "__closure__", "__dict__",
-})
-# Attribute hardening: private/dunder names, frame/code introspection, string-to-code evaluation
-# (`ForwardRef.evaluate`), MRO walks, and non-allowlisted modules re-exported by allowlisted ones.
-# `compile` stays a banned *name* (builtin) but not a banned attribute, so `re.compile` is allowed.
-_BANNED_ATTRS = (_BANNED_REFS - {"compile"}) | frozenset({
-    "os", "sys", "io", "subprocess", "shutil", "pathlib", "builtins", "importlib", "ctypes", "socket",
-    "codecs", "glob", "tempfile", "runpy", "inspect", "pickle", "marshal", "linecache", "tokenize", "pydoc",
-    "modules", "mock", "get_type_hints", "ForwardRef", "get_field", "singledispatch", "singledispatchmethod",
-    "attrgetter", "methodcaller", "mro",
-})
-_INTROSPECT_ATTR_RE = re.compile(r"(?:f|gi|cr|ag|tb|co)_\w+|evaluate\w*")
-_PY_LANGS = ("", "python", "py", "python3")
+_PY_LANGS = ("", "python", "py")
+_LITERAL_TYPES = (str, int, float, bool, type(None))
 
 
-def _attr_banned(attr: str) -> bool:
-    return attr in _BANNED_ATTRS or attr.startswith("_") or bool(_INTROSPECT_ATTR_RE.fullmatch(attr))
+def _is_static_literal(node: Optional[ast.AST]) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_static_literal(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(k is not None and _is_static_literal(k) for k in node.keys) and all(
+            _is_static_literal(v) for v in node.values)
+    return False
 
 
-@functools.lru_cache(maxsize=None)
-def _safe_stdlib_exports(mod: str) -> frozenset[str]:
-    """Public attributes an allowlisted stdlib module defines itself (or takes from builtins).
-
-    Imports only the fixed stdlib names in `_PURE_MODULES`, never user code. Module objects
-    (`typing.operator`, `enum.bltns`), re-exports owned by any other module (`functools.itemgetter`),
-    interpreter types from `types` (`functools.MethodType`) and banned builtins are never exported.
-    """
-    if mod not in _PURE_MODULES:
-        return frozenset()
-    tops = {m for m in _PURE_MODULES if "." not in m} | {"builtins"}
-    internal = {id(v) for v in vars(types).values()}
-    banned = {id(getattr(builtins, n)) for n in _BANNED_REFS if hasattr(builtins, n)}
-    out: set[str] = set()
-    for name, obj in vars(importlib.import_module(mod)).items():
-        owner = getattr(obj, "__module__", None)
-        # C accelerators (`_hashlib`, `_functools`) count as their public module.
-        foreign = isinstance(owner, str) and owner != mod and owner.split(".")[0].lstrip("_") not in tops
-        if (_attr_banned(name) or isinstance(obj, types.ModuleType) or foreign or id(obj) in banned
-                or (id(obj) in internal and owner == "builtins")):
-            continue
-        out.add(name)
-    return frozenset(out)
+def _hermes_import_ok(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.ImportFrom):
+        return (stmt.level == 0 and stmt.module == "hermes_tools"
+                and all(a.name in _HERMES_FNS and a.asname is None for a in stmt.names))
+    return (isinstance(stmt, ast.Import) and len(stmt.names) == 1
+            and stmt.names[0].name == "hermes_tools" and stmt.names[0].asname is None)
 
 
-class _Unsafe(Exception):
-    """Internal short-circuit: the snippet is not provably pure compute."""
-
-
-def _import_violation(node: ast.AST) -> Optional[str]:
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            if alias.name not in _PY_IMPORTS or (alias.name == "hermes_tools" and alias.asname):
-                return f"import {alias.name}"
-    elif isinstance(node, ast.ImportFrom):
-        if node.level or node.module not in _PY_IMPORTS | _PURE_MODULES:
-            return f"from {'.' * node.level}{node.module or ''} import"
-        for alias in node.names:
-            if node.module == "hermes_tools":
-                bad = alias.name not in _HERMES_FNS or bool(alias.asname)
-            else:
-                bad = alias.name not in _safe_stdlib_exports(node.module)
-            if alias.name == "*" or bad:
-                return f"from {node.module} import {alias.name}"
-    return None
-
-
-def _bound_names(node: ast.AST) -> list[str]:
-    """Names a single non-import AST node binds (or unbinds)."""
-    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-        return [node.id]
-    if isinstance(node, ast.arg):
-        return [node.arg]
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        return [node.name]
-    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
-        return [node.name] if node.name else []
-    if isinstance(node, ast.MatchMapping):
-        return [node.rest] if node.rest else []
-    return []
-
-
-def _binding_violation(tree: ast.AST) -> Optional[str]:
-    """Each import binds a distinct name that is never re-bound anywhere, and no snippet binding
-    shadows a banned builtin or a hermes_tools function (except importing it from its module)."""
-    imported: set[str] = set()
-    sites: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                bound = alias.asname or alias.name.split(".")[0]
-                if bound in imported:
-                    return f"duplicate import binding {bound}"
-                imported.add(bound)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            return "global/nonlocal declaration"
-        else:
-            sites.extend(_bound_names(node))
-    for name in sites:
-        if name in imported:
-            return f"rebinding of imported name {name}"
-        if name in _BANNED_REFS or name in _HERMES_FNS or name == "hermes_tools":
-            return f"binding shadows protected name {name}"
-    return None
-
-
-def _store(target: ast.AST, bound: set[str]) -> None:
-    """Bind assignment-target names; attribute/subscript targets only load their parts."""
-    if isinstance(target, ast.Name):
-        bound.add(target.id)
-    elif isinstance(target, (ast.Tuple, ast.List)):
-        for elt in target.elts:
-            _store(elt, bound)
-    elif isinstance(target, ast.Starred):
-        _store(target.value, bound)
-    else:
-        _ScopeCheck.expr(target, bound, None)
-
-
-def _replace(bound: set[str], new: set[str]) -> None:
-    bound.clear()
-    bound.update(new)
-
-
-class _ScopeCheck:
-    """Flow-sensitive name resolution: every loaded name must be bound earlier on every path of
-    the snippet itself, or be a safe builtin / hermes_tools function. Bindings made inside a loop,
-    a single `if` branch, a try body or a match case never escape it (unless every `if` / `try`
-    path binds them), and nested scopes see only names bound before their definition, so no name
-    prebound by an earlier persistent-kernel cell is ever reachable.
-
-    ``nested`` is what nested function scopes may see: None means ``bound`` itself; a class body
-    passes its enclosing scope (methods do not see class-level names).
-    """
-
-    @staticmethod
-    def expr(node: Optional[ast.AST], bound: set[str], nested: Optional[set[str]]) -> None:
-        if node is None:
-            return
-        vis = bound if nested is None else nested
-        if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Load) and node.id not in bound and node.id not in _FREE_NAMES:
-                raise _Unsafe(f"unbound name {node.id}")
-        elif isinstance(node, ast.NamedExpr):
-            _ScopeCheck.expr(node.value, bound, nested)
-            bound.add(node.target.id)
-        elif isinstance(node, ast.Lambda):
-            _ScopeCheck.signature(node.args, bound, nested)
-            inner = set(vis) | {a.arg for a in _all_args(node.args)}
-            _ScopeCheck.expr(node.body, inner, None)
-        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-            _ScopeCheck.expr(node.generators[0].iter, bound, nested)
-            inner = set(vis)
-            for i, gen in enumerate(node.generators):
-                if i:
-                    _ScopeCheck.expr(gen.iter, inner, None)
-                _store(gen.target, inner)
-                for cond in gen.ifs:
-                    _ScopeCheck.expr(cond, inner, None)
-            for part in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
-                _ScopeCheck.expr(part, inner, None)
-        else:
-            for child in ast.iter_child_nodes(node):
-                _ScopeCheck.expr(child, bound, nested)
-
-    @staticmethod
-    def signature(args: ast.arguments, bound: set[str], nested: Optional[set[str]]) -> None:
-        for part in (*args.defaults, *args.kw_defaults, *(a.annotation for a in _all_args(args))):
-            _ScopeCheck.expr(part, bound, nested)
-
-    @classmethod
-    def block(cls, stmts: list[ast.stmt], bound: set[str], nested: Optional[set[str]]) -> None:
-        for stmt in stmts:
-            handler = getattr(cls, "_" + type(stmt).__name__, None)
-            if handler is None:
-                raise _Unsafe(f"statement {type(stmt).__name__}")
-            handler(stmt, bound, nested)
-
-    @classmethod
-    def _simple(cls, stmt: ast.stmt, bound: set[str], nested: Optional[set[str]]) -> None:
-        for child in ast.iter_child_nodes(stmt):
-            cls.expr(child, bound, nested)
-
-    _Expr = _Return = _Assert = _Raise = _Pass = _Break = _Continue = _simple
-
-    @classmethod
-    def _Delete(cls, stmt: ast.Delete, bound: set[str], nested: Optional[set[str]]) -> None:
-        for target in stmt.targets:
-            if isinstance(target, ast.Name):
-                bound.discard(target.id)
-            else:
-                cls.expr(target, bound, nested)
-
-    @classmethod
-    def _Assign(cls, stmt: ast.Assign, bound: set[str], nested: Optional[set[str]]) -> None:
-        cls.expr(stmt.value, bound, nested)
-        for target in stmt.targets:
-            _store(target, bound)
-
-    @classmethod
-    def _AugAssign(cls, stmt: ast.AugAssign, bound: set[str], nested: Optional[set[str]]) -> None:
-        load = ast.Name(stmt.target.id, ast.Load()) if isinstance(stmt.target, ast.Name) else stmt.target
-        cls.expr(load, bound, nested)
-        cls.expr(stmt.value, bound, nested)
-
-    @classmethod
-    def _AnnAssign(cls, stmt: ast.AnnAssign, bound: set[str], nested: Optional[set[str]]) -> None:
-        cls.expr(stmt.annotation, bound, nested)
-        if stmt.value is not None:
-            cls.expr(stmt.value, bound, nested)
-            _store(stmt.target, bound)
-        elif not isinstance(stmt.target, ast.Name):
-            cls.expr(stmt.target, bound, nested)
-
-    @classmethod
-    def _For(cls, stmt: ast.For, bound: set[str], nested: Optional[set[str]]) -> None:
-        cls.expr(stmt.iter, bound, nested)
-        body = set(bound)
-        _store(stmt.target, body)
-        cls.block(stmt.body, body, nested)
-        cls.block(stmt.orelse, set(bound), nested)
-
-    _AsyncFor = _For
-
-    @classmethod
-    def _While(cls, stmt: ast.While, bound: set[str], nested: Optional[set[str]]) -> None:
-        cls.expr(stmt.test, bound, nested)
-        cls.block(stmt.body, set(bound), nested)
-        cls.block(stmt.orelse, set(bound), nested)
-
-    @classmethod
-    def _If(cls, stmt: ast.If, bound: set[str], nested: Optional[set[str]]) -> None:
-        cls.expr(stmt.test, bound, nested)
-        body, orelse = set(bound), set(bound)
-        cls.block(stmt.body, body, nested)
-        cls.block(stmt.orelse, orelse, nested)
-        _replace(bound, body & orelse)
-
-    @classmethod
-    def _With(cls, stmt: ast.With, bound: set[str], nested: Optional[set[str]]) -> None:
-        for item in stmt.items:
-            cls.expr(item.context_expr, bound, nested)
-            if item.optional_vars is not None:
-                _store(item.optional_vars, bound)
-        cls.block(stmt.body, bound, nested)
-
-    _AsyncWith = _With
-
-    @classmethod
-    def _Try(cls, stmt: ast.Try, bound: set[str], nested: Optional[set[str]]) -> None:
-        ok = set(bound)
-        cls.block(stmt.body, ok, nested)
-        cls.block(stmt.orelse, ok, nested)
-        ends = [ok]
-        for handler in stmt.handlers:
-            cls.expr(handler.type, bound, nested)
-            caught = set(bound) | ({handler.name} if handler.name else set())
-            cls.block(handler.body, caught, nested)
-            caught.discard(handler.name or "")
-            ends.append(caught)
-        final = set(bound)  # `finally` may run before any try-body binding happened
-        cls.block(stmt.finalbody, final, nested)
-        _replace(bound, (set.intersection(*ends) - (bound - final)) | (final - bound))
-
-    _TryStar = _Try
-
-    @classmethod
-    def _Match(cls, stmt: ast.Match, bound: set[str], nested: Optional[set[str]]) -> None:
-        cls.expr(stmt.subject, bound, nested)
-        for case in stmt.cases:
-            arm = set(bound)
-            cls.pattern(case.pattern, arm)
-            cls.expr(case.guard, arm, nested)
-            cls.block(case.body, arm, nested)
-
-    @classmethod
-    def pattern(cls, node: ast.AST, bound: set[str]) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.pattern):
-                cls.pattern(child, bound)
-            else:
-                cls.expr(child, bound, None)
-        bound.update(_bound_names(node))
-
-    @classmethod
-    def _FunctionDef(cls, stmt: ast.FunctionDef, bound: set[str], nested: Optional[set[str]]) -> None:
-        if getattr(stmt, "type_params", None):
-            raise _Unsafe("generic type parameters")
-        for part in (*stmt.decorator_list, stmt.returns):
-            cls.expr(part, bound, nested)
-        cls.signature(stmt.args, bound, nested)
-        inner = set(bound if nested is None else nested) | {a.arg for a in _all_args(stmt.args)}
-        if not stmt.decorator_list:
-            inner.add(stmt.name)  # bound before any call can run, so recursion is safe
-        cls.block(stmt.body, inner, None)
-        bound.add(stmt.name)
-
-    _AsyncFunctionDef = _FunctionDef
-
-    @classmethod
-    def _ClassDef(cls, stmt: ast.ClassDef, bound: set[str], nested: Optional[set[str]]) -> None:
-        if getattr(stmt, "type_params", None):
-            raise _Unsafe("generic type parameters")
-        for part in (*stmt.decorator_list, *stmt.bases, *stmt.keywords):
-            cls.expr(part, bound, nested)
-        cls.block(stmt.body, set(bound), set(bound if nested is None else nested))
-        bound.add(stmt.name)
-
-    @classmethod
-    def _Import(cls, stmt: ast.AST, bound: set[str], nested: Optional[set[str]]) -> None:
-        bound.update(a.asname or a.name.split(".")[0] for a in stmt.names)
-
-    _ImportFrom = _Import
-
-
-def _all_args(args: ast.arguments) -> list[ast.arg]:
-    return [*args.posonlyargs, *args.args, *args.kwonlyargs, *(a for a in (args.vararg, args.kwarg) if a)]
-
-
-def _module_aliases(tree: ast.AST) -> dict[str, str]:
-    """Names bound to allowlisted stdlib modules by `import m` / `import m as a`."""
-    return {alias.asname or alias.name: alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
-            for alias in node.names if alias.name in _PURE_MODULES}
-
-
-def _module_ref_violation(node: ast.AST, aliases: Mapping[str, str], attr_bases: set[int]) -> Optional[str]:
-    """A module alias used other than as `alias.<safe export>` (so it can never be passed around),
-    or an attribute that is not one of the module's safe exports."""
-    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases:
-        if id(node) not in attr_bases:
-            return f"non-attribute reference to module {aliases[node.id]}"
-    elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases:
-        mod = aliases[node.value.id]
-        if node.attr not in _safe_stdlib_exports(mod):
-            return f"attribute {mod}.{node.attr} is not a safe export"
-    return None
-
-
-def _hermes_call_name(func: ast.expr) -> Optional[str]:
-    if isinstance(func, ast.Name) and func.id in _HERMES_FNS:
-        return func.id
-    if (isinstance(func, ast.Attribute) and func.attr in _HERMES_FNS
-            and isinstance(func.value, ast.Name) and func.value.id == "hermes_tools"):
-        return func.attr
-    return None
-
-
-def _ref_violation(node: ast.AST, sanctioned: set[int]) -> Optional[str]:
-    if isinstance(node, ast.Name):
-        if (node.id in _HERMES_FNS or node.id == "hermes_tools") and id(node) not in sanctioned:
-            return f"non-call reference to {node.id}"
-    elif isinstance(node, ast.Attribute) and _attr_banned(node.attr):
-        return f"attribute .{node.attr}"
-    elif isinstance(node, ast.MatchClass):
-        bad = [a for a in node.kwd_attrs if _attr_banned(a)]
-        if bad:
-            return f"match attribute {bad[0]}"
-    return None
-
-
-def _literal_call_args(fn: str, call: ast.Call) -> Optional[dict[str, Any]]:
-    """Keyword dict for a hermes_tools call whose every argument is a static literal, else None."""
-    params = _HERMES_FNS[fn]
-    if len(call.args) > len(params) or any(k.arg is None for k in call.keywords):
+def _hermes_call(node: ast.AST) -> Optional[tuple[str, dict[str, Any]]]:
+    """``(fn, kwargs)`` for a direct hermes_tools call with only static-literal arguments."""
+    if not isinstance(node, ast.Call):
         return None
-    pairs = [*zip(params, call.args, strict=False), *((k.arg, k.value) for k in call.keywords)]
+    func = node.func
+    if isinstance(func, ast.Name):
+        fn = func.id
+    elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "hermes_tools":
+        fn = func.attr
+    else:
+        return None
+    params = _HERMES_FNS.get(fn)
+    if params is None or len(node.args) > len(params) or any(k.arg is None for k in node.keywords):
+        return None
     out: dict[str, Any] = {}
-    for name, node in pairs:
-        if not isinstance(node, ast.Constant) or not isinstance(node.value, (str, int, bool, type(None))):
+    for name, val in [*zip(params, node.args, strict=False), *((k.arg, k.value) for k in node.keywords)]:
+        if not isinstance(val, ast.Constant) or not isinstance(val.value, _LITERAL_TYPES):
             return None
-        out[str(name)] = node.value
-    return out
+        out[str(name)] = val.value
+    return fn, out
 
 
-def _static_violation(tree: ast.Module) -> Optional[str]:
-    sanctioned: set[int] = set()
-    for node in ast.walk(tree):
-        fn = _hermes_call_name(node.func) if isinstance(node, ast.Call) else None
-        if fn and isinstance(node, ast.Call):
-            sanctioned.update({id(node.func), id(getattr(node.func, "value", node.func))})
-    aliases = _module_aliases(tree)
-    attr_bases = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    for node in ast.walk(tree):
-        why = (_import_violation(node) or _ref_violation(node, sanctioned)
-               or _module_ref_violation(node, aliases, attr_bases))
-        if why:
-            return why
-    why = _binding_violation(tree)
-    if why:
-        return why
-    try:
-        _ScopeCheck.block(tree.body, set(), None)
-    except _Unsafe as exc:
-        return str(exc)
-    return None
+def _print_calls(node: ast.AST) -> Optional[list[tuple[str, dict[str, Any]]]]:
+    """The hermes_tools calls inside an allowlisted literal ``print(...)``, else None."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print"):
+        return None
+    if not all(k.arg in ("sep", "end") and isinstance(k.value, ast.Constant)
+               and isinstance(k.value.value, (str, type(None))) for k in node.keywords):
+        return None
+    calls = []
+    for arg in node.args:
+        if _is_static_literal(arg):
+            continue
+        call = _hermes_call(arg)
+        if call is None:
+            return None
+        calls.append(call)
+    return calls
 
 
 def _code_findings(code: str, canon: str) -> list[_Finding]:
-    """Pure-compute Python plus literal hermes_tools read/search/terminal calls; else fail closed."""
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return [_fail(canon, "", "unparseable Python")]
-    why = _static_violation(tree)
-    if why:
-        return [_fail(canon, code, why)]
-    found: list[_Finding] = []
-    for node in ast.walk(tree):
-        fn = _hermes_call_name(node.func) if isinstance(node, ast.Call) else None
-        if fn and isinstance(node, ast.Call):
-            args = _literal_call_args(fn, node)
-            if args is None:
-                return [_fail(canon, code, f"{fn}() with non-literal arguments")]
-            found.extend(_tool_findings(fn, args, canon))
-    return found
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Pass) or _hermes_import_ok(stmt):
+            continue
+        value = stmt.value if isinstance(stmt, ast.Expr) else None
+        call = _hermes_call(value) if value is not None else None
+        printed = _print_calls(value) if value is not None and call is None else None
+        if value is None or not (_is_static_literal(value) or call or printed is not None):
+            return [_fail(canon, code, f"statement {type(stmt).__name__} at line {stmt.lineno} is not allowlisted")]
+        calls += [call] if call else printed or []
+    return [f for fn, args in calls for f in _tool_findings(fn, args, canon)]
 
 
 def _execute_code_findings(args: Mapping[str, Any], canon: str) -> list[_Finding]:
