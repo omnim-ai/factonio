@@ -198,7 +198,7 @@ class TestBootstrap(unittest.TestCase):
             repo = _make_repo(home)
             head = _git(repo, "rev-parse", "HEAD")
             hooks = [
-                {"name": "integrity", "kind": "invariant", "command": "true"},
+                {"name": "integrity", "kind": "static_check", "command": "true"},
                 {"name": "screens", "kind": "visual_diff", "command": "false", "optional": True},
             ]
 
@@ -215,9 +215,9 @@ class TestBootstrap(unittest.TestCase):
                 self.assertIn(f"\n## {section}\n", md)
             self.assertLess(md.index("## Launch"), md.index("## Doctor"))
             self.assertLess(md.index("## Evidence"), md.index("## Cleanup"))
-            self.assertIn("**integrity** (`invariant`, required): `true`", md)
+            self.assertIn("**integrity** (`static_check`, required): `true`", md)
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["schema_version"], 2)
             self.assertEqual(manifest["base_commit"], head)
             self.assertEqual(set(manifest["phases"]), {"launch", "doctor", "drive", "evidence", "cleanup"})
             self.assertEqual(manifest["discovered_surfaces"]["routes"], ["GET /items", "POST /items/{item_id}"])
@@ -285,7 +285,7 @@ class TestDiscoverCheckHooks(unittest.TestCase):
     HAND_MD = (
         "# Hand harness\n\n## Launch\n```bash\necho launch\n```\n\n## Doctor\n```bash\ntrue\n```\n\n"
         "## Drive\n```bash\necho drive\n```\n\n## Evidence\n- logs\n\n## Cleanup\n- none\n\n"
-        "## Hooks\n- **lint** (`invariant`, required): `true`\n- **pixels** (`visual_diff`, optional): `false`\n"
+        "## Hooks\n- **lint** (`static_check`, required): `true`\n- **pixels** (`visual_diff`, optional): `false`\n"
     )
 
     def test_verify_md_only_harness_is_supported(self):
@@ -300,7 +300,7 @@ class TestDiscoverCheckHooks(unittest.TestCase):
             self.assertIsNone(info["harness_json"])
             self.assertEqual(info["missing_sections"], [])
             self.assertEqual([(h["name"], h["kind"], h["optional"]) for h in info["hooks"]],
-                             [("lint", "invariant", False), ("pixels", "visual_diff", True)])
+                             [("lint", "static_check", False), ("pixels", "visual_diff", True)])
             self.assertEqual(info["phases"]["doctor"], ["true"])
 
             chk = check_harness(str(repo), run_doctor=True, run_hooks=True)
@@ -326,7 +326,7 @@ class TestDiscoverCheckHooks(unittest.TestCase):
             md_path.write_text(md_path.read_text(encoding="utf-8").replace("## Cleanup", "## Teardown"), encoding="utf-8")
             hj = repo / ".factonio" / "harness.json"
             manifest = json.loads(hj.read_text(encoding="utf-8"))
-            manifest["schema_version"] = 2
+            manifest["schema_version"] = 3
             manifest["feature_map"].append({"id": "ghost", "paths": ["ghost/**"]})
             hj.write_text(json.dumps(manifest), encoding="utf-8")
             chk = check_harness(str(repo))
@@ -344,7 +344,7 @@ class TestDiscoverCheckHooks(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
             bootstrap_verify_harness(str(repo), hooks=[
-                {"name": "ok", "kind": "invariant", "command": "echo fine"},
+                {"name": "ok", "kind": "static_check", "command": "echo fine"},
                 {"name": "soft", "kind": "visual_diff", "command": "exit 3", "optional": True},
                 {"name": "hard", "kind": "custom", "command": ["sh", "-c", "echo boom >&2; exit 2"]},
             ])
@@ -555,12 +555,12 @@ class TestSurfaces(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
-            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit"])
+            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "prove-red"])
             for key in ("repo", "force", "dry_run", "hooks", "base_ref", "run_doctor", "run_hooks"):
                 self.assertIn(key, props)
             handler = tool["handler"]
 
-            res = json.loads(handler({"repo": str(repo), "hooks": [{"name": "i", "kind": "invariant", "command": "true"}]}))
+            res = json.loads(handler({"repo": str(repo), "hooks": [{"name": "i", "kind": "static_check", "command": "true"}]}))
             self.assertEqual((res["action"], res["written"]), ("init", True))
             self.assertFalse(json.loads(handler({"repo": str(repo)}))["ok"])
             self.assertTrue(json.loads(handler({"action": "check", "repo": str(repo), "run_hooks": True}))["ok"])
@@ -632,7 +632,7 @@ class TestFixRound1Regressions(unittest.TestCase):
         run = TestSurfaces._cli(self)
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
-            bootstrap_verify_harness(str(repo), hooks=[{"name": "ok", "kind": "invariant", "command": "true"}])
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "ok", "kind": "static_check", "command": "true"}])
             _commit_all(repo, "harness")
             hj = repo / ".factonio" / "harness.json"
             pristine = json.loads(hj.read_text(encoding="utf-8"))
@@ -822,7 +822,7 @@ def _copy_tracked_checkout(src: Path, dest: Path) -> Path:
 class TestRepoDogfoodHarness(unittest.TestCase):
     """The committed `.factonio/` harness for this repository stays valid, complete, and drift-free."""
 
-    REQUIRED_HOOKS = ("compileall", "ruff-static", "desktop-syntax", "repo-integrity", "skill-bloat")
+    REQUIRED_HOOKS = ("compileall", "ruff-static", "mypy-core", "desktop-syntax", "repo-integrity", "skill-bloat")
 
     def _manifest(self) -> dict[str, Any]:
         path = PLUGIN_ROOT / ".factonio" / "harness.json"
@@ -834,15 +834,27 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         from factonio.harness import REQUIRED_SECTIONS, discover_harness
 
         manifest = self._manifest()
-        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["schema_version"], 2)
         self.assertIsNone(manifest["base_commit"])
         self.assertEqual(manifest["repo"], "omnim-ai/factonio")
         hooks = {h["name"]: h for h in manifest["hooks"]}
         for name in self.REQUIRED_HOOKS:
-            self.assertEqual(hooks[name]["kind"], "invariant")
+            self.assertEqual(hooks[name]["kind"], "static_check")
             self.assertFalse(hooks[name]["optional"])
+            self.assertNotIn("covers", hooks[name])
         self.assertEqual(hooks["skill-bloat"]["command"], "python3 tools/eval_skills.py bloat skills --fail-on-over-budget")
-        self.assertEqual(hooks["skill-bloat"]["covers"], ["skills/*/SKILL.md"])
+        self.assertEqual(hooks["architecture-invariants"],
+                         {"name": "architecture-invariants", "kind": "architecture",
+                          "command": "python3 -m unittest tests/test_architecture_invariants.py -v", "optional": False})
+        cqs = {f["id"]: f for f in manifest["feature_map"]}["cli-readonly"]
+        self.assertIs(cqs["read_only"], True)
+        for needle in ("status --json", "harness audit . --base HEAD --json", "trail --recall --repo omnim-ai/factonio --json"):
+            self.assertEqual(sum(needle in c and 'HERMES_HOME="$d"' in c and "mktemp -d" in c for c in cqs["commands"]), 1,
+                             needle)
+        md = (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8")
+        self.assertIn("schema_version 2", md)
+        self.assertNotIn("(`invariant`,", md)
+        self.assertIn("| `cli-readonly` | Read-only CLI queries (read-only) |", md)
         drive = "\n".join(manifest["phases"]["drive"])
         for needle in ("mktemp -d", 'ln -s "$PWD" "$d/factonio"', "env -u HERMES_DELEGATED_CHILD_CONTEXT",
                        "python3 -m unittest discover -s tests"):
@@ -910,7 +922,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
                         "new_cli_commands", "removed_cli_commands", "stale_invariants", "dead_cover_globs",
                         "unresolved_sync_commits", "visual_baseline_changes"):
                 self.assertEqual(audit[key], [], key)
-            self.assertTrue(chk["formal_invariants"]["checked"])
+            self.assertFalse(chk["formal_invariants"]["checked"])
             self.assertEqual(chk["formal_invariants"]["dead_cover_globs"], [])
 
 
@@ -1071,7 +1083,8 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             self.assertNotIn("Repo Verification Harness", diff_task.body or "")
 
 
-_UNRAN_PROOF = {"ran": False, "ok": None, "doctor": None, "hooks": None, "evidence_survived": None, "errors": []}
+_UNRAN_PROOF = {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None, "evidence_survived": None,
+                "errors": []}
 
 
 @contextlib.contextmanager
@@ -1108,7 +1121,7 @@ class TestHarnessProof(unittest.TestCase):
 
         with isolated_hermes_home() as home, _scratch_tempdir(home) as scratch:
             repo = _make_repo(home)
-            hooks = [{"name": "inv", "kind": "invariant", "command": "true"},
+            hooks = [{"name": "inv", "kind": "static_check", "command": "true"},
                      {"name": "soft", "kind": "visual_diff", "command": "exit 4", "optional": True}]
             res = harness.bootstrap_verify_harness(str(repo), hooks=hooks, prove=True, tenant="t-p", card_id="c1")
             self.assertTrue(res["ok"], res.get("error"))
@@ -1132,7 +1145,7 @@ class TestHarnessProof(unittest.TestCase):
         with isolated_hermes_home() as home, _scratch_tempdir(home) as scratch:
             repo = _make_repo(home)
             res = harness.bootstrap_verify_harness(
-                str(repo), hooks=[{"name": "gate", "kind": "invariant", "command": "exit 3"}], prove=True
+                str(repo), hooks=[{"name": "gate", "kind": "static_check", "command": "exit 3"}], prove=True
             )
             self.assertFalse(res["ok"])
             self.assertFalse(res["written"])
@@ -1154,7 +1167,7 @@ class TestHarnessProof(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
-            harness.bootstrap_verify_harness(str(repo), hooks=[{"name": "gate", "kind": "invariant", "command": "exit 1"}])
+            harness.bootstrap_verify_harness(str(repo), hooks=[{"name": "gate", "kind": "static_check", "command": "exit 1"}])
             (repo / ".factonio" / "notes.txt").write_text("keep\n", encoding="utf-8")
             before = {n: (repo / ".factonio" / n).read_bytes() for n in ("verify.md", "harness.json")}
             res = harness.bootstrap_verify_harness(str(repo), force=True, prove=True)
@@ -1232,7 +1245,7 @@ class TestHarnessProof(unittest.TestCase):
             self.assertTrue(payload["proof"]["ok"] and payload["written"])
 
             harness.bootstrap_verify_harness(
-                str(repo), force=True, hooks=[{"name": "gate", "kind": "invariant", "command": "exit 2"}]
+                str(repo), force=True, hooks=[{"name": "gate", "kind": "static_check", "command": "exit 2"}]
             )
             before = (repo / ".factonio" / "harness.json").read_bytes()
             code, out, _ = run("harness", "init", str(repo), "--force", "--prove")
@@ -1254,8 +1267,8 @@ class TestHarnessProof(unittest.TestCase):
 
 class TestGateLoosening(unittest.TestCase):
     HOOKS = [
-        {"name": "lint", "kind": "invariant", "command": "true"},
-        {"name": "types", "kind": "invariant", "command": "true"},
+        {"name": "lint", "kind": "static_check", "command": "true"},
+        {"name": "types", "kind": "static_check", "command": "true"},
         {"name": "pixels", "kind": "visual_diff", "command": "true", "optional": True},
     ]
 
@@ -1295,7 +1308,8 @@ class TestGateLoosening(unittest.TestCase):
             self.assertEqual(_git(repo, "status", "--porcelain"), before_status)
             self.assertEqual(set(res), {"checked", "loosened", "base_ref", "base_commit", "baseline_source",
                                         "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands",
-                                        "loosened_visual_hooks", "visual_baseline_changes", "findings"})
+                                        "loosened_visual_hooks", "loosened_formal_hooks", "visual_baseline_changes",
+                                "findings"})
             self.assertTrue(res["checked"] and res["loosened"])
             self.assertEqual(res["removed_required_hooks"], ["lint"])
             self.assertEqual(res["downgraded_hooks"], ["types"])
@@ -1393,7 +1407,7 @@ class TestGateLoosening(unittest.TestCase):
             _commit_all(repo, "hand harness")
             md = repo / ".factonio" / "verify.md"
             md.write_text(
-                TestDiscoverCheckHooks.HAND_MD.replace("- **lint** (`invariant`, required): `true`\n", "")
+                TestDiscoverCheckHooks.HAND_MD.replace("- **lint** (`static_check`, required): `true`\n", "")
                 .replace("```bash\ntrue\n```\n\n## Drive", "```bash\n```\n\n## Drive"),
                 encoding="utf-8",
             )
@@ -1412,7 +1426,7 @@ class TestGateLoosening(unittest.TestCase):
 class TestDriftClassification(unittest.TestCase):
     @staticmethod
     def _hook(name: str, *, ok: bool, exit_code: Any, optional: bool = False, timed_out: bool = False) -> dict:
-        return {"name": name, "kind": "invariant", "optional": optional, "ok": ok, "exit_code": exit_code,
+        return {"name": name, "kind": "static_check", "optional": optional, "ok": ok, "exit_code": exit_code,
                 "timed_out": timed_out, "command": "x"}
 
     def test_priority_and_shape(self):
@@ -1466,7 +1480,7 @@ class TestDriftClassification(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
             bootstrap_verify_harness(str(repo), hooks=[
-                {"name": "tests", "kind": "invariant", "command": "exit 1"},
+                {"name": "tests", "kind": "static_check", "command": "exit 1"},
                 {"name": "tool", "kind": "custom", "command": "definitely-not-a-real-binary-xyz"},
             ])
             _commit_all(repo, "harness")
@@ -1489,10 +1503,10 @@ class TestHybridBaselineAndMalformedManifest(unittest.TestCase):
     """ hybrid JSON/Markdown gate baselines and malformed manifests as `harness_gap`."""
 
     HOOKS = [
-        {"name": "lint", "kind": "invariant", "command": "true"},
+        {"name": "lint", "kind": "static_check", "command": "true"},
         {"name": "pixels", "kind": "visual_diff", "command": "true", "optional": True},
     ]
-    LINT_LINE = "- **lint** (`invariant`, required): `true`"
+    LINT_LINE = "- **lint** (`static_check`, required): `true`"
 
     def _hybrid_repo(self, home: Path) -> Path:
         """A valid committed harness whose harness.json has no `hooks` key, so hooks come from verify.md."""
@@ -1557,7 +1571,7 @@ class TestHybridBaselineAndMalformedManifest(unittest.TestCase):
             repo = self._hybrid_repo(home)
             hj = repo / ".factonio" / "harness.json"
             manifest = json.loads(hj.read_text(encoding="utf-8"))
-            manifest["hooks"] = [{"name": "lint", "kind": "invariant", "command": "true", "optional": False}]
+            manifest["hooks"] = [{"name": "lint", "kind": "static_check", "command": "true", "optional": False}]
             hj.write_text(json.dumps(manifest), encoding="utf-8")
             self._edit_md(repo, self.LINT_LINE + "\n", "")
             chk = check_harness(str(repo), run_doctor=True, run_hooks=True)
@@ -1630,118 +1644,159 @@ class TestHybridBaselineAndMalformedManifest(unittest.TestCase):
             self.assertEqual(audit["drift_classification"]["classification"], "clean")
 
 
-class TestFormalInvariantHookMetadata(unittest.TestCase):
-    """Optional `covers`/`sync_commit` (invariant) and `baseline_paths`/`frozen_baseline` (visual_diff) metadata."""
+def _formal(name: str, covers: list[str], sync: str, **extra: Any) -> dict[str, Any]:
+    """A schema v2 `formal_spec` hook with every required metadata field."""
+    return {"name": name, "kind": "formal_spec", "command": "true", "covers": covers, "sync_commit": sync,
+            "bounds": f"{name} model: single process, bounded queue", "mutation_proof": {"command": "exit 3"}, **extra}
+
+
+class TestFormalSpecHookMetadata(unittest.TestCase):
+    """Required `covers`/`sync_commit`/`bounds`/`mutation_proof` (formal_spec) and optional visual_diff metadata."""
 
     def test_validate_accepts_normalizes_and_rejects_by_kind(self):
         from factonio.harness import validate_hooks
 
         hooks = validate_hooks([
-            {"name": "model", "kind": "invariant", "command": "true", "covers": [" api/** ", "svc/*.py"],
-             "sync_commit": " abc123 "},
+            {**_formal("model", [" api/** ", "svc/*.py"], " " + "AB" * 20 + " "), "bounds": "  one router  ",
+             "mutation_proof": {"command": " exit 3 ", "verified_commit": "cd" * 20, "verified_at": "2026-11-28T00:00:00Z",
+                                "exit_code": 3}},
             {"name": "pixels", "kind": "visual_diff", "command": "true", "baseline_paths": ["snapshots/**"]},
             {"name": "thawed", "kind": "visual_diff", "command": "true", "baseline_paths": ["s/**"], "frozen_baseline": False},
-            {"name": "plain", "kind": "invariant", "command": "true", "covers": None},
+            {"name": "plain", "kind": "static_check", "command": "true", "covers": None},
         ])
-        self.assertEqual((hooks[0]["covers"], hooks[0]["sync_commit"]), (["api/**", "svc/*.py"], "abc123"))
+        self.assertEqual((hooks[0]["covers"], hooks[0]["sync_commit"], hooks[0]["bounds"]),
+                         (["api/**", "svc/*.py"], "ab" * 20, "one router"))
+        self.assertEqual(hooks[0]["mutation_proof"], {"command": "exit 3", "verified_commit": "cd" * 20,
+                                                      "verified_at": "2026-11-28T00:00:00Z", "exit_code": 3})
         self.assertEqual((hooks[1]["baseline_paths"], hooks[1]["frozen_baseline"]), (["snapshots/**"], True))
         self.assertIs(hooks[2]["frozen_baseline"], False)
         self.assertEqual(set(hooks[3]), {"name", "kind", "command", "optional"})
 
+        good = _formal("h", ["a/**"], "ab" * 20)
         bad = [
             {"kind": "custom", "covers": ["a/**"]},
-            {"kind": "visual_diff", "sync_commit": "HEAD", "covers": ["a"]},
-            {"kind": "invariant", "baseline_paths": ["s/**"]},
+            {"kind": "static_check", "bounds": "x"},
+            {"kind": "architecture", "mutation_proof": {"command": "false"}},
+            {"kind": "visual_diff", "sync_commit": "ab" * 20, "covers": ["a"]},
+            {**good, "baseline_paths": ["s/**"]},
             {"kind": "custom", "frozen_baseline": True},
-            {"kind": "invariant", "covers": []},
-            {"kind": "invariant", "covers": ["ok", " "]},
-            {"kind": "invariant", "covers": "a/**"},
-            {"kind": "invariant", "sync_commit": "HEAD"},
-            {"kind": "invariant", "covers": ["a"], "sync_commit": "--output=x"},
-            {"kind": "invariant", "covers": ["a"], "sync_commit": "a b"},
-            {"kind": "invariant", "covers": ["a"], "sync_commit": "a\x07"},
-            {"kind": "invariant", "covers": ["a"], "sync_commit": "  "},
-            {"kind": "invariant", "covers": ["a"], "sync_commit": 7},
+            *({k: v for k, v in good.items() if k != key} for key in ("covers", "sync_commit", "bounds", "mutation_proof")),
+            {**good, "covers": []},
+            {**good, "covers": ["ok", " "]},
+            {**good, "covers": "a/**"},
+            {**good, "covers": ["/abs/**"]},
+            {**good, "covers": ["a/../b"]},
+            {**good, "covers": ["./a"]},
+            {**good, "sync_commit": "HEAD"},
+            {**good, "sync_commit": "main"},
+            {**good, "sync_commit": "abc123"},
+            {**good, "sync_commit": "ab" * 20 + "a"},
+            {**good, "sync_commit": "--output=x"},
+            {**good, "sync_commit": 7},
+            {**good, "bounds": ""},
+            {**good, "bounds": "a\nb"},
+            {**good, "bounds": "a\rb"},
+            {**good, "bounds": "a`b`"},
+            {**good, "bounds": "a\x00"},
+            {**good, "bounds": 5},
+            {**good, "mutation_proof": "false"},
+            {**good, "mutation_proof": {}},
+            {**good, "mutation_proof": {"command": "  "}},
+            {**good, "mutation_proof": {"command": "false", "extra": 1}},
+            {**good, "mutation_proof": {"command": "false", "exit_code": 0}},
+            {**good, "mutation_proof": {"command": "false", "exit_code": True}},
+            {**good, "mutation_proof": {"command": "false", "exit_code": "1"}},
+            {**good, "mutation_proof": {"command": "false", "verified_commit": "HEAD"}},
+            {**good, "mutation_proof": {"command": "false", "verified_at": ""}},
             {"kind": "visual_diff", "baseline_paths": []},
             {"kind": "visual_diff", "baseline_paths": ["s/**"], "frozen_baseline": "yes"},
         ]
         for extra in bad:
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 validate_hooks([{"name": "h", "command": "true", **extra}])
+        with self.assertRaisesRegex(ValueError, r"'invariant' is deprecated in schema v2.*schema_version: 2"):
+            validate_hooks([{"name": "old", "kind": "invariant", "command": "true"}])
 
     def test_render_parse_round_trip_and_force_preserves_metadata(self):
-        from factonio.harness import HOOK_KINDS, _HOOK_LINE_RE, bootstrap_verify_harness, discover_harness
-
-        with isolated_hermes_home() as home:
-            repo = _make_repo(home)
-            _write(repo, "snapshots/home.png", "png-v1\n")
-            hooks = [
-                {"name": "model", "kind": "invariant", "command": "true", "covers": ["api/**"], "sync_commit": "HEAD"},
-                {"name": "pixels", "kind": "visual_diff", "command": "true", "baseline_paths": ["snapshots/**"]},
-            ]
-            bootstrap_verify_harness(str(repo), hooks=hooks)
-            md = (repo / ".factonio" / "verify.md").read_text(encoding="utf-8")
-            self.assertIn("- **model** (`invariant`, required): `true` [covers: `api/**`; sync_commit: `HEAD`]", md)
-            self.assertIn(
-                "- **pixels** (`visual_diff`, required): `true` [baseline_paths: `snapshots/**`; frozen_baseline: `true`]", md
-            )
-            self.assertEqual([m.group("cmd") for m in _HOOK_LINE_RE.finditer(md)], ["true", "true"])
-            self.assertEqual(len(HOOK_KINDS), 3)
-
-            res = bootstrap_verify_harness(str(repo), force=True)
-            self.assertTrue(res["preserved_hooks"])
-            saved = {h["name"]: h for h in json.loads((repo / ".factonio" / "harness.json").read_text())["hooks"]}
-            self.assertEqual((saved["model"]["covers"], saved["model"]["sync_commit"]), (["api/**"], "HEAD"))
-            self.assertEqual((saved["pixels"]["baseline_paths"], saved["pixels"]["frozen_baseline"]), (["snapshots/**"], True))
-
-            (repo / ".factonio" / "harness.json").unlink()
-            parsed = {h["name"]: h for h in discover_harness(repo)["hooks"]}
-            self.assertEqual((parsed["model"]["covers"], parsed["model"]["sync_commit"]), (["api/**"], "HEAD"))
-            self.assertEqual((parsed["pixels"]["baseline_paths"], parsed["pixels"]["frozen_baseline"]), (["snapshots/**"], True))
-
-
-class TestFormalInvariantDrift(unittest.TestCase):
-    """Read-only `stale_invariants` drift vs unresolved `sync_commit` vs failing required hook."""
-
-    def _repo(self, home: Path, hooks: list[dict[str, Any]]) -> tuple[Path, str]:
-        from factonio.harness import bootstrap_verify_harness
-
-        repo = _make_repo(home)
-        initial = _git(repo, "rev-parse", "HEAD")
-        bootstrap_verify_harness(str(repo), hooks=hooks)
-        _commit_all(repo, "harness")
-        return repo, initial
-
-    def test_covered_change_after_sync_commit_is_stale_doc_drift_and_read_only(self):
-        from factonio.harness import audit_harness, check_harness
+        from factonio.harness import HOOK_KINDS, _HOOK_LINE_RE, bootstrap_verify_harness, discover_harness, validate_hooks
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
             sync = _git(repo, "rev-parse", "HEAD")
-            from factonio.harness import bootstrap_verify_harness
+            _write(repo, "snapshots/home.png", "png-v1\n")
+            hooks = [
+                _formal("model", ["api/**"], sync),
+                {"name": "pixels", "kind": "visual_diff", "command": "true", "baseline_paths": ["snapshots/**"]},
+            ]
+            bootstrap_verify_harness(str(repo), hooks=hooks)
+            md = (repo / ".factonio" / "verify.md").read_text(encoding="utf-8")
+            self.assertIn(
+                f"- **model** (`formal_spec`, required): `true` [covers: `api/**`; sync_commit: `{sync}`; "
+                "bounds: `model model: single process, bounded queue`; mutation_proof: `exit 3`]", md
+            )
+            self.assertIn(
+                "- **pixels** (`visual_diff`, required): `true` [baseline_paths: `snapshots/**`; frozen_baseline: `true`]", md
+            )
+            self.assertIn("(`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, "
+                          "`visual_diff`, `custom`)", md)
+            self.assertEqual([m.group("cmd") for m in _HOOK_LINE_RE.finditer(md)], ["true", "true"])
+            self.assertEqual(HOOK_KINDS, ("static_check", "architecture", "code_health", "property_test", "mutation",
+                                          "formal_spec", "visual_diff", "custom"))
 
-            bootstrap_verify_harness(str(repo), hooks=[
-                {"name": "api-model", "kind": "invariant", "command": "true", "covers": ["api/**"], "sync_commit": sync},
-                {"name": "cli-model", "kind": "invariant", "command": "true", "covers": ["svc/**"], "optional": True},
+            res = bootstrap_verify_harness(str(repo), force=True)
+            self.assertTrue(res["preserved_hooks"])
+            saved = {h["name"]: h for h in json.loads((repo / ".factonio" / "harness.json").read_text())["hooks"]}
+            self.assertEqual({k: saved["model"][k] for k in ("covers", "sync_commit", "bounds", "mutation_proof")},
+                             {k: hooks[0][k] for k in ("covers", "sync_commit", "bounds", "mutation_proof")})
+            self.assertEqual((saved["pixels"]["baseline_paths"], saved["pixels"]["frozen_baseline"]), (["snapshots/**"], True))
+
+            (repo / ".factonio" / "harness.json").unlink()
+            parsed = {h["name"]: h for h in discover_harness(repo)["hooks"]}
+            self.assertEqual({k: parsed["model"][k] for k in ("covers", "sync_commit", "bounds", "mutation_proof")},
+                             {k: hooks[0][k] for k in ("covers", "sync_commit", "bounds", "mutation_proof")})
+            self.assertEqual((parsed["pixels"]["baseline_paths"], parsed["pixels"]["frozen_baseline"]), (["snapshots/**"], True))
+            self.assertEqual(len(validate_hooks(list(parsed.values()))), 2)
+
+
+class TestFormalSpecDrift(unittest.TestCase):
+    """Fail-closed `formal_spec` staleness vs unresolved `sync_commit` vs failing required hook."""
+
+    def _repo(self, home: Path, hooks: list[dict[str, Any]]) -> tuple[Path, str]:
+        """Bootstrap and commit ``hooks``; a `sync_commit` of ``"INITIAL"`` becomes the first commit's SHA."""
+        from factonio.harness import bootstrap_verify_harness
+
+        repo = _make_repo(home)
+        initial = _git(repo, "rev-parse", "HEAD")
+        hooks = [{**h, "sync_commit": initial} if h.get("sync_commit") == "INITIAL" else h for h in hooks]
+        bootstrap_verify_harness(str(repo), hooks=hooks)
+        _commit_all(repo, "harness")
+        return repo, initial
+
+    def test_stale_required_formal_spec_fails_closed_optional_only_warns(self):
+        from factonio.harness import audit_harness, check_harness, classify_harness_drift
+
+        with isolated_hermes_home() as home:
+            repo, sync = self._repo(home, [
+                _formal("api-model", ["api/**"], "INITIAL"),
+                _formal("cli-model", ["svc/**"], "INITIAL", optional=True),
             ])
-            _commit_all(repo, "harness")
             chk = check_harness(str(repo), run_doctor=True, run_hooks=True)
             self.assertTrue(chk["valid"], chk["errors"])
             self.assertEqual(chk["warnings"], [])
             formal = chk["formal_invariants"]
             self.assertTrue(formal["checked"])
-            self.assertEqual([(i["name"], i["status"]) for i in formal["invariants"]],
-                             [("api-model", "in_sync"), ("cli-model", "in_sync")])
-            self.assertEqual(formal["invariants"][1]["sync_source"], "harness.json base_commit")
+            self.assertEqual([(i["name"], i["status"], i["sync_source"]) for i in formal["invariants"]],
+                             [("api-model", "in_sync", "sync_commit"), ("cli-model", "in_sync", "sync_commit")])
             clean = audit_harness(str(repo))
-            self.assertEqual((clean["severity"], clean["stale_invariants"]), ("clean", []))
+            self.assertEqual((clean["severity"], clean["stale_invariants"], clean["stale_formal_specs"]), ("clean", [], []))
 
             _write(repo, "api/server.py", "# changed\n")
-            _commit_all(repo, "touch api")
+            touched = _commit_all(repo, "touch api")
             _write(repo, "svc/cli.py", "# changed\n")
             before_status = _git(repo, "status", "--porcelain")  # also refreshes the stat cache before fingerprinting
             before_index = _index_fingerprint(repo)
             audit = audit_harness(str(repo))
+            chk = check_harness(str(repo))
             self.assertEqual(_index_fingerprint(repo), before_index)
             self.assertEqual(_git(repo, "status", "--porcelain"), before_status)
             self.assertEqual((audit["drifted"], audit["severity"]), (True, "stale"))
@@ -1750,32 +1805,46 @@ class TestFormalInvariantDrift(unittest.TestCase):
                 "name": "api-model", "sync_commit": sync, "sync_source": "sync_commit", "covers": ["api/**"],
                 "changed_files": ["api/server.py"], "optional": False,
             })
+            self.assertEqual(audit["stale_formal_specs"], audit["stale_invariants"])
             self.assertEqual(stale["cli-model"]["changed_files"], ["svc/cli.py"])
             self.assertTrue(stale["cli-model"]["optional"])
             self.assertEqual((audit["unresolved_sync_commits"], audit["manifest_errors"]), ([], []))
             self.assertEqual(audit["drift_classification"]["classification"], "doc_drift")
-            self.assertTrue(any("formal invariants" in r for r in audit["drift_classification"]["reasons"]))
+            self.assertTrue(any("formal_spec hooks whose covered files" in r for r in audit["drift_classification"]["reasons"]))
             self.assertTrue(any("bump `sync_commit`" in r for r in audit["recommendations"]))
-            chk = check_harness(str(repo))
-            self.assertTrue(chk["valid"], chk["errors"])
-            self.assertEqual({i["name"] for i in chk["formal_invariants"]["stale_invariants"]}, {"api-model", "cli-model"})
+
+            self.assertEqual((chk["valid"], chk["ok"]), (False, False))
+            self.assertTrue(any(e.startswith("Stale required formal_spec 'api-model'") for e in chk["errors"]), chk["errors"])
+            self.assertFalse(any("cli-model" in e for e in chk["errors"]))
+            self.assertTrue(any(w.startswith("Stale optional formal_spec 'cli-model'") for w in chk["warnings"]))
+            self.assertEqual({i["name"] for i in chk["formal_invariants"]["stale_formal_specs"]}, {"api-model", "cli-model"})
+            self.assertEqual(classify_harness_drift(audit, chk)["classification"], "doc_drift")
 
             run = TestSurfaces()._cli()
             code, out, _ = run("harness", "audit", str(repo), "--json")
             self.assertEqual(code, 1)
-            self.assertEqual(len(json.loads(out)["stale_invariants"]), 2)
+            self.assertEqual(len(json.loads(out)["stale_formal_specs"]), 2)
             code, out, _ = run("harness", "audit", str(repo))
             self.assertIn("stale_invariants: api-model (sync_commit", out)
             code, out, _ = run("harness", "check", str(repo))
-            self.assertEqual(code, 0, out)
-            self.assertIn("Invariant: [stale] api-model covers api/**", out)
+            self.assertEqual(code, 1, out)
+            self.assertIn("formal_spec: [stale] api-model covers api/**", out)
+
+            # Re-proving the required spec (bumping sync_commit) leaves only the optional warning.
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["hooks"][0]["sync_commit"] = touched
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            chk = check_harness(str(repo))
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertTrue(any(w.startswith("Stale optional formal_spec 'cli-model'") for w in chk["warnings"]))
 
     def test_unresolved_sync_commit_is_harness_gap_but_hooks_still_run(self):
         from factonio.harness import audit_harness, check_harness, classify_harness_drift
 
         with isolated_hermes_home() as home:
             repo, _ = self._repo(home, [
-                {"name": "model", "kind": "invariant", "command": "true", "covers": ["api/**"], "sync_commit": "ab" * 20},
+                _formal("model", ["api/**"], "ab" * 20, optional=True),
                 {"name": "tests", "kind": "custom", "command": "true"},
             ])
             chk = check_harness(str(repo), run_doctor=True, run_hooks=True)
@@ -1793,9 +1862,7 @@ class TestFormalInvariantDrift(unittest.TestCase):
         from factonio.harness import audit_harness, check_harness, classify_harness_drift
 
         with isolated_hermes_home() as home:
-            repo, _ = self._repo(home, [
-                {"name": "model", "kind": "invariant", "command": "exit 1", "covers": ["api/**"], "sync_commit": "no-such"},
-            ])
+            repo, _ = self._repo(home, [{**_formal("model", ["api/**"], "ab" * 20), "command": "exit 1"}])
             _write(repo, "api/server.py", "# drift\n")
             audit = audit_harness(str(repo))
             chk = check_harness(str(repo), run_doctor=True, run_hooks=True)
@@ -1804,11 +1871,11 @@ class TestFormalInvariantDrift(unittest.TestCase):
             self.assertEqual(res["classification"], "product_regression")
             self.assertEqual(res["classifications"], ["product_regression", "harness_gap", "doc_drift"])
 
-    def test_dead_cover_glob_is_check_error_and_doc_drift(self):
+    def test_dead_cover_glob_fails_closed_even_when_optional(self):
         from factonio.harness import audit_harness, check_harness
 
         with isolated_hermes_home() as home:
-            repo, _ = self._repo(home, [{"name": "model", "kind": "invariant", "command": "true", "covers": ["nope/**"]}])
+            repo, _ = self._repo(home, [_formal("model", ["nope/**"], "INITIAL", optional=True)])
             chk = check_harness(str(repo))
             self.assertFalse(chk["valid"])
             self.assertEqual(chk["formal_invariants"]["dead_cover_globs"], [{"hook": "model", "glob": "nope/**"}])
@@ -1823,7 +1890,7 @@ class TestFormalInvariantDrift(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, sync = self._repo(home, [
-                {"name": "model", "kind": "invariant", "command": "true", "covers": ["api/**"], "sync_commit": "HEAD~1"},
+                _formal("model", ["api/**"], "INITIAL"),
                 {"name": "pixels", "kind": "visual_diff", "command": "true", "baseline_paths": ["api/**"]},
             ])
             _write(repo, "api/server.py", "# drift\n")
@@ -1838,6 +1905,7 @@ class TestFormalInvariantDrift(unittest.TestCase):
             with mock.patch.object(harness.subprocess, "run", side_effect=spy):
                 audit = harness.audit_harness(str(repo))
                 harness.check_harness(str(repo), base_ref=sync)
+                harness.check_formal_specs_at_commit(repo, "HEAD")
             self.assertTrue(audit["stale_invariants"] and audit["visual_baseline_changes"])
             self.assertTrue(any("diff" in c for c in calls))
             self.assertEqual([c for c in calls if c[1] != "--no-optional-locks"], [])
@@ -1854,7 +1922,7 @@ class TestFrozenVisualBaselines(unittest.TestCase):
         repo = _make_repo(home)
         _write(repo, "snapshots/home.png", "png-v1\n")
         bootstrap_verify_harness(str(repo), hooks=[
-            {"name": "lint", "kind": "invariant", "command": "true"},
+            {"name": "lint", "kind": "static_check", "command": "true"},
             {"name": "pixels", "kind": "visual_diff", "command": self.COMMAND,
              "baseline_paths": ["snapshots/**"], **meta},
         ])
@@ -2053,8 +2121,8 @@ class TestFrozenVisualBaselines(unittest.TestCase):
         from factonio.harness import audit_harness, check_harness
 
         with isolated_hermes_home() as home:
-            repo, _ = TestFormalInvariantDrift()._repo(home, [
-                {"name": "lint", "kind": "invariant", "command": "true"},
+            repo, _ = TestFormalSpecDrift()._repo(home, [
+                {"name": "lint", "kind": "static_check", "command": "true"},
                 {"name": "pixels", "kind": "visual_diff", "command": "true -u"},
             ])
             _write(repo, "snapshots/home.png", "x\n")
@@ -2078,13 +2146,13 @@ class TestFrozenVisualBaselines(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]["hooks"]["items"]["properties"]
-            for key in ("covers", "sync_commit", "baseline_paths", "frozen_baseline"):
+            for key in ("covers", "sync_commit", "bounds", "mutation_proof", "baseline_paths", "frozen_baseline"):
                 self.assertIn(key, props)
             repo = _make_repo(home)
             _write(repo, "snapshots/home.png", "png-v1\n")
             res = json.loads(tool["handler"]({"action": "init", "repo": str(repo), "hooks": [
                 {"name": "pixels", "kind": "visual_diff", "command": "true", "baseline_paths": ["snapshots/**"]},
-                {"name": "model", "kind": "invariant", "command": "true", "covers": ["api/**"]},
+                _formal("model", ["api/**"], _git(repo, "rev-parse", "HEAD")),
             ]}))
             self.assertTrue(res["written"], res)
             self.assertIs(res["manifest"]["hooks"][0]["frozen_baseline"], True)
@@ -2184,10 +2252,10 @@ class TestFixRound2VisualGuardAndHarnessGaps(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
-            bootstrap_verify_harness(str(repo), hooks=[{"name": "model", "kind": "invariant", "command": "true"}])
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "model", "kind": "static_check", "command": "true"}])
             (repo / ".factonio" / "harness.json").unlink()
             md = repo / ".factonio" / "verify.md"
-            line = "- **model** (`invariant`, required): `true`"
+            line = "- **model** (`static_check`, required): `true`"
             text = md.read_text(encoding="utf-8")
             self.assertIn(line, text)
             md.write_text(text.replace(line, line + " [sync_commit: `HEAD`]"), encoding="utf-8")
@@ -2236,7 +2304,7 @@ class TestFixRound3PinnedAuditBase(unittest.TestCase):
         _write(repo, "snapshots/home.png", "png-v1\n")
         _commit_all(repo, "baseline")
         bootstrap_verify_harness(str(repo), hooks=[
-            {"name": "req-inv", "kind": "invariant", "command": "true"},
+            {"name": "req-inv", "kind": "static_check", "command": "true"},
             {"name": "ui-snap", "kind": "visual_diff", "command": "true", "baseline_paths": ["snapshots/**"],
              "frozen_baseline": True},
         ])
@@ -2346,8 +2414,7 @@ class TestHarnessDirFormalInvariants(unittest.TestCase):
             _commit_all(repo, "model")
             sync = _git(repo, "rev-parse", "HEAD")
             bootstrap_verify_harness(str(repo), hooks=[
-                {"name": "model", "kind": "invariant", "command": "true", "covers": [".factonio/model.cfg"],
-                 "sync_commit": sync},
+                _formal("model", [".factonio/model.cfg"], sync),
             ])
             _commit_all(repo, "harness")
             chk = check_harness(str(repo), run_hooks=True)
@@ -2362,7 +2429,8 @@ class TestHarnessDirFormalInvariants(unittest.TestCase):
             _commit_all(repo, "change model")
             before_index = _index_fingerprint(repo)
             chk = check_harness(str(repo))
-            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertFalse(chk["valid"])
+            self.assertTrue(any(e.startswith("Stale required formal_spec 'model'") for e in chk["errors"]), chk["errors"])
             self.assertEqual([i["status"] for i in chk["formal_invariants"]["invariants"]], ["stale"])
             self.assertEqual([i["changed_files"] for i in chk["formal_invariants"]["stale_invariants"]],
                              [[".factonio/model.cfg"]])
@@ -2397,7 +2465,7 @@ class TestFixRound9LiveFrozenBaselines(unittest.TestCase):
 
         repo = _make_repo(home)
         _write(repo, "snapshots/home.png", "png-v1\n")
-        bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "invariant", "command": "true"}])
+        bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
         _commit_all(repo, "harness + committed baseline image")
         return repo
 
@@ -2567,7 +2635,7 @@ class TestFixRound10FirstHarnessFrozenBaselines(unittest.TestCase):
             repo, main_sha = self._uncommitted_harness(home, "true")
             hj = repo / ".factonio" / "harness.json"
             manifest = json.loads(hj.read_text(encoding="utf-8"))
-            manifest["hooks"].append({"name": "lint", "kind": "invariant", "command": "true"})
+            manifest["hooks"].append({"name": "lint", "kind": "static_check", "command": "true"})
             hj.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             _commit_all(repo, "commit harness")
             manifest["hooks"] = [h for h in manifest["hooks"] if h["name"] != "lint"]
@@ -2625,7 +2693,7 @@ class TestFixRound11ImmutablePreExecutionFrozenContract(unittest.TestCase):
                 repo = _make_repo(home)
                 _write(repo, "snapshots/home.png", "png-v1\n")
                 _write(repo, "mutate.py", self._MUTATE)
-                bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "invariant", "command": "true"}])
+                bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
                 _commit_all(repo, "committed harness without a visual hook")
                 hj = repo / ".factonio" / "harness.json"
                 manifest = json.loads(hj.read_text(encoding="utf-8"))
@@ -2717,7 +2785,7 @@ class TestVisualDiffByteIdenticalCommandAndMaxDiff(unittest.TestCase):
         for value in self._INVALID:
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "max_diff must be a finite"):
                 validate_hooks([self._hook(max_diff=value)])
-        for kind in ("invariant", "custom"):
+        for kind in ("static_check", "formal_spec", "custom"):
             for value in (0.05, None):
                 with self.subTest(kind=kind, value=value), self.assertRaisesRegex(
                         ValueError, "max_diff is only allowed on `visual_diff` hooks"):
@@ -3031,7 +3099,7 @@ class TestFixRound15BlobHashBaselinesAndNoNewInsertions(unittest.TestCase):
 
         for flag in ("--assume-unchanged", "--skip-worktree"):
             with self.subTest(flag=flag), isolated_hermes_home() as home:
-                tamper = {"name": "tamper", "kind": "invariant",
+                tamper = {"name": "tamper", "kind": "static_check",
                           "command": f"git update-index {flag} snapshots/home.png && printf regen > snapshots/home.png"}
                 repo = self._repo(home, "svc", "true", [tamper])
                 pre = check_harness(str(repo))
@@ -3240,7 +3308,7 @@ class TestFrozenBaselinesAreRegularFiles(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = self._repo(home, "svc", {"real_snapshots/home.png": "png-v1\n"}, {"snapshots": "real_snapshots"},
-                              [{"name": "lint", "kind": "invariant", "command": "true"}])
+                              [{"name": "lint", "kind": "static_check", "command": "true"}])
             TestFixRound9LiveFrozenBaselines._add_live_visual_hook(repo, "true")
             for run_hooks in (False, True):
                 chk = check_harness(str(repo), run_hooks=run_hooks)
@@ -3511,7 +3579,7 @@ class TestFixRound23MaxDiffDirectionAndUniformSymlinkScan(unittest.TestCase):
     def test_new_frozen_hook_with_symlink_baseline_fails_closed_regular_file_stays_clean(self):
         from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness
 
-        lint = [{"name": "lint", "kind": "invariant", "command": "true"}]
+        lint = [{"name": "lint", "kind": "static_check", "command": "true"}]
         for kind in ("symlink", "regular"):
             with self.subTest(kind), isolated_hermes_home() as home:
                 outside = self._outside(home)

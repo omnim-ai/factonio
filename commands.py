@@ -22,7 +22,14 @@ from .config import (
     resolve_verify_panel,
 )
 from .eval_skills import add_eval_arguments, run_eval_cli
-from .harness import audit_harness, bootstrap_verify_harness, check_harness, show_harness
+from .harness import (
+    DEFAULT_HOOK_TIMEOUT,
+    audit_harness,
+    bootstrap_verify_harness,
+    check_harness,
+    prove_red_before_green,
+    show_harness,
+)
 from .issues import triage_repo_issues
 from .metrics import RANGE_SECONDS, capture_metrics_snapshot, compute_metrics, default_kanban_db_path
 from .orchestrator import WORKSTREAM_KINDS, evaluate_verification_panel, start_workstream, workstream_status
@@ -211,8 +218,24 @@ def _print_harness_check(res: dict[str, Any]) -> None:
             print(f"  {label}: [{'OK  ' if r['ok'] else 'FAIL'}] {name} (exit {r['exit_code']})")
     for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
         since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
-        print(f"  Invariant: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
+        print(f"  formal_spec: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
+    for r in (res.get("cqs_results") or {}).get("results") or []:
+        why = "" if r["ok"] else " (" + "; ".join(r.get("reasons") or []) + ")"
+        print(f"  CQS: [{'OK  ' if r['ok'] else 'FAIL'}] {r.get('feature')}: {r.get('command')}{why}")
     _print_visual_baseline_changes(res)
+
+
+def _print_harness_prove_red(res: dict[str, Any]) -> None:
+    verdict = "RED PROVEN" if res.get("red_proven") else "NOT PROVEN"
+    print(f"{verdict}: {res['repo']} `{res.get('command')}` vs base {str(res.get('base_commit') or '-')[:12]}")
+    for label, key in (("HEAD", "head_result"), ("base", "base_result")):
+        r = res.get(key) or {}
+        if r:
+            print(f"  {label}: exit {r.get('exit_code')}{' (timed out)' if r.get('timed_out') else ''}")
+    if res.get("test_files"):
+        print("  Overlaid test files: " + ", ".join(res["test_files"]))
+    for err in res.get("errors") or []:
+        print(f"  Error: {err}")
 
 
 _AUDIT_LIST_KEYS = (
@@ -250,6 +273,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "show": _print_harness_show,
     "check": _print_harness_check,
     "audit": _print_harness_audit,
+    "prove-red": _print_harness_prove_red,
 }
 
 
@@ -1224,9 +1248,9 @@ def _parser_metrics(sub: Any) -> Any:
 def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
-        help="Bootstrap, validate, show, or drift-audit a repo's .factonio/ verification harness.",
+        help="Bootstrap, validate, show, drift-audit, or prove red-before-green against a repo's .factonio/ harness.",
     )
-    p.add_argument("action", choices=["init", "check", "show", "audit"], help="Harness action.")
+    p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red"], help="Harness action.")
     p.add_argument("repo", help="Repo slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
     p.add_argument("--dry-run", action="store_true", help="init: print the generated harness without writing.")
@@ -1235,7 +1259,8 @@ def _parser_harness(sub: Any) -> Any:
         dest="base_ref",
         default=None,
         help="audit: git ref to compare against (default: harness base_commit); "
-        "check: git ref whose committed harness gates must not be loosened (default: HEAD).",
+        "check: git ref whose committed harness gates must not be loosened (default: HEAD); "
+        "prove-red: required base ref at which --cmd must fail.",
     )
     p.add_argument(
         "--prove",
@@ -1244,6 +1269,12 @@ def _parser_harness(sub: Any) -> Any:
     )
     p.add_argument("--run-doctor", action="store_true", help="check: also run the Doctor commands.")
     p.add_argument("--run-hooks", action="store_true", help="check: also run declared hooks.")
+    p.add_argument("--run-cqs", action="store_true",
+                   help="check: run every read_only feature command twice and fail on mutation or divergence.")
+    p.add_argument("--cmd", default=None, help="prove-red: command that must pass now and fail at --base.")
+    p.add_argument("--test-file", dest="test_files", action="append", default=None,
+                   help="prove-red: repo-relative test file overlaid onto the base worktree (repeatable).")
+    p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT, help="prove-red: per-run timeout in seconds.")
     return p
 
 
@@ -1253,7 +1284,15 @@ def _run_harness(args: Any) -> dict[str, Any]:
         return bootstrap_verify_harness(args.repo, force=bool(args.force), dry_run=bool(args.dry_run), prove=bool(args.prove))
     if action == "check":
         return check_harness(
-            args.repo, run_doctor=bool(args.run_doctor), run_hooks=bool(args.run_hooks), base_ref=args.base_ref
+            args.repo, run_doctor=bool(args.run_doctor), run_hooks=bool(args.run_hooks), base_ref=args.base_ref,
+            run_cqs=bool(getattr(args, "run_cqs", False)),
+        )
+    if action == "prove-red":
+        if not args.base_ref or not getattr(args, "cmd", None):
+            raise ValueError("harness prove-red requires --base <ref> and --cmd \"<command>\"")
+        return prove_red_before_green(
+            args.repo, base_ref=args.base_ref, command=args.cmd, test_files=getattr(args, "test_files", None),
+            timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT),
         )
     if action == "show":
         return show_harness(args.repo)

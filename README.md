@@ -190,7 +190,7 @@ You can also edit settings from chat via `factonio_update_repo`, or inline on `/
 - `factonio_pr_gate` — verify live PR HEAD SHA and CI status checks via `gh`
 - `factonio_merge_pr` — verify exact HEAD SHA and squash-merge a verified PR
 - `factonio_publish_pr` — after explicit human approval, push the exact locally verified `expected_head_sha` of an unpublished branch and open its GitHub PR (fail-closed on HEAD drift, invalid input, or unregistered repo; logs `publish_pr` to `trail.db`)
-- `factonio_bootstrap_verify` — `init` / `check` / `show` / `audit` a repo's `.factonio/` verification harness (Launch / Doctor / Drive / Evidence / Cleanup playbook, feature map, optional `visual_diff` / `invariant` / `custom` hooks); Black-Box Verification cards receive it automatically
+- `factonio_bootstrap_verify` — `init` / `check` / `show` / `audit` a repo's `.factonio/` verification harness (Launch / Doctor / Drive / Evidence / Cleanup playbook, feature map, schema v2 hooks: `static_check` / `architecture` / `code_health` / `property_test` / `mutation` / `formal_spec` / `visual_diff` / `custom`, fail-closed `formal_spec` staleness, `--run-cqs` read-only checks) and `prove-red` a regression test against a base ref; Black-Box Verification cards receive it automatically
 - `factonio_restack_pr` — after a parent PR lands, rebase its child PR(s) onto the new base, push with `--force-with-lease`, retarget, and report whether verification verdicts carry over (`verdict_continuous`)
 - `factonio_log_decision` — append a decision (fork, pivot, Attack the Premise probe, gate countersign) to the append-only `trail.db`; correct one by logging a new row with `supersedes_id`
 

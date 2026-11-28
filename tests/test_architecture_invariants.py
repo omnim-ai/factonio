@@ -337,7 +337,7 @@ class TestQualityFloor(unittest.TestCase):
         hooks = {h["name"]: h for h in manifest["hooks"]}
         for name, cmd in (("ruff-static", "uvx ruff check ."), ("mypy-core", "uvx mypy")):
             self.assertEqual(hooks[name]["command"], cmd)
-            self.assertEqual(hooks[name]["kind"], "invariant")
+            self.assertEqual(hooks[name]["kind"], "static_check")
             self.assertFalse(hooks[name]["optional"])
             self.assertIn(cmd, manifest["phases"]["drive"])
 

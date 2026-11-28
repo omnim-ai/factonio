@@ -1,0 +1,451 @@
+"""Verification Stack Phase 1: schema v2 deprecation, fail-closed `formal_spec`, CQS, prove-red, mutation proofs."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_verify_harness import (
+    TestSurfaces,
+    _commit_all,
+    _formal,
+    _git,
+    _index_fingerprint,
+    _make_repo,
+    _write,
+)
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+
+def _cli(*argv: str) -> tuple[int, str, str]:
+    return TestSurfaces()._cli()(*argv)
+
+
+def _rewrite_manifest(checkout: Path, /, **changes: Any) -> dict[str, Any]:
+    path = checkout / ".factonio" / "harness.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest.update(changes)
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def _v1_harness(repo: Path) -> str:
+    """Commit a schema v1 harness (`invariant` hooks, one with legacy `covers`) and return its commit."""
+    from factonio.harness import bootstrap_verify_harness
+
+    bootstrap_verify_harness(str(repo), hooks=[
+        {"name": "lint", "kind": "static_check", "command": "true"},
+        {"name": "model", "kind": "static_check", "command": "true"},
+        {"name": "extra", "kind": "custom", "command": "true", "optional": True},
+    ])
+    manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+    manifest["schema_version"] = 1
+    manifest["hooks"][0]["kind"] = "invariant"
+    manifest["hooks"][1].update(kind="invariant", covers=["api/**"], sync_commit="HEAD")
+    _rewrite_manifest(repo, **manifest)
+    return _commit_all(repo, "v1 harness")
+
+
+class TestSchemaV1FailsClosed(unittest.TestCase):
+    """Decision d_878d99b03add: live schema v1 manifests and `invariant` hooks fail closed with a migration error."""
+
+    def test_live_v1_manifest_fails_check_audit_hooks_init_and_summary(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _v1_harness(repo)
+            info = harness.discover_harness(repo)
+            self.assertIn("schema_version 1 is deprecated", info["schema_error"])
+            chk = harness.check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+            self.assertEqual((chk["valid"], chk["ok"]), (False, False))
+            self.assertTrue(any("schema_version 1 is deprecated" in e and "schema_version: 2" in e for e in chk["errors"]))
+            self.assertTrue(any("'invariant' is deprecated in schema v2" in e for e in chk["errors"]))
+            self.assertIsNone(chk["doctor"])
+            self.assertIsNone(chk["hook_results"])
+            self.assertIn("Skipped Doctor commands, hooks and CQS checks: harness.json is malformed", chk["warnings"])
+            self.assertEqual(harness.classify_harness_drift(None, chk)["classification"], "harness_gap")
+            audit = harness.audit_harness(str(repo))
+            self.assertEqual((audit["drifted"], audit["drift_classification"]["classification"]), (True, "harness_gap"))
+            with self.assertRaisesRegex(ValueError, "deprecated"):
+                harness.run_harness_hooks(repo)
+            with self.assertRaisesRegex(ValueError, "Refusing to regenerate over a deprecated harness"):
+                harness.bootstrap_verify_harness(str(repo), force=True)
+            self.assertTrue(harness.summarize_harness_readonly(repo)["has_manifest_error"])
+            code, out, _ = _cli("harness", "check", str(repo), "--json")
+            self.assertEqual(code, 1)
+            self.assertFalse(json.loads(out)["valid"])
+
+    def test_verify_md_only_invariant_hook_fails_closed(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+            (repo / ".factonio" / "harness.json").unlink()
+            md = repo / ".factonio" / "verify.md"
+            md.write_text(md.read_text(encoding="utf-8").replace("(`static_check`, required)", "(`invariant`, required)"),
+                          encoding="utf-8")
+            chk = check_harness(str(repo), run_hooks=True)
+            self.assertFalse(chk["valid"])
+            self.assertTrue(any(e.startswith("verify.md hooks invalid:") and "deprecated" in e for e in chk["errors"]))
+
+
+class TestV1BaseToV2HeadTransition(unittest.TestCase):
+    """A committed v1 base is read cleanly by gate-loosening comparison against the live v2 harness."""
+
+    def _migrate(self, repo: Path) -> dict[str, Any]:
+        manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        manifest["schema_version"] = 2
+        manifest["hooks"][0]["kind"] = "static_check"
+        manifest["hooks"][1] = {"name": "model", "kind": "architecture", "command": "true", "optional": False}
+        return _rewrite_manifest(repo, **manifest)
+
+    def test_migration_is_clean_but_dropped_or_downgraded_gates_still_fail(self):
+        from factonio.harness import audit_harness, check_harness, detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            v1 = _v1_harness(repo)
+            self._migrate(repo)
+            gate = detect_harness_gate_loosening(repo, v1)
+            self.assertEqual((gate["checked"], gate["loosened"], gate["findings"]), (True, False, []))
+            chk = check_harness(str(repo), base_ref=v1, run_hooks=True)
+            self.assertTrue(chk["valid"], chk["errors"])
+            _commit_all(repo, "migrate to schema v2")
+            chk = check_harness(str(repo), base_ref=v1, run_doctor=True, run_hooks=True)
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertFalse(audit_harness(str(repo), base_ref=v1)["gate_loosening"]["loosened"])
+            code, out, _ = _cli("harness", "check", str(repo), "--base", v1, "--json")
+            self.assertEqual(code, 0, out)
+
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("removed", lambda m: m["hooks"].pop(0)),
+                ("downgraded", lambda m: m["hooks"][1].update(optional=True)),
+                ("doctor dropped", lambda m: m["phases"]["doctor"].pop(0)),
+            ):
+                with self.subTest(label=label):
+                    changed = json.loads(json.dumps(manifest))
+                    mutate(changed)
+                    _rewrite_manifest(repo, **changed)
+                    chk = check_harness(str(repo), base_ref=v1)
+                    self.assertFalse(chk["valid"])
+                    self.assertTrue(chk["gate_loosening"]["loosened"])
+                    self.assertTrue(audit_harness(str(repo), base_ref=v1)["gate_loosening"]["loosened"])
+            _rewrite_manifest(repo, **manifest)
+
+
+class TestFormalSpecGateLoosening(unittest.TestCase):
+    def test_dropping_covers_or_changing_kind_is_loosening(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness, detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            sync = _git(repo, "rev-parse", "HEAD")
+            bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**", "svc/**"], sync, optional=True)])
+            _commit_all(repo, "harness")
+            self.assertFalse(detect_harness_gate_loosening(repo)["loosened"])
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            for label, hook in (
+                ("dropped glob", {**manifest["hooks"][0], "covers": ["api/**"]}),
+                ("kind changed", {"name": "model", "kind": "static_check", "command": "true", "optional": True}),
+            ):
+                with self.subTest(label=label):
+                    _rewrite_manifest(repo, hooks=[hook])
+                    gate = detect_harness_gate_loosening(repo)
+                    self.assertEqual(gate["loosened_formal_hooks"], ["model"])
+                    self.assertFalse(check_harness(str(repo))["valid"])
+            _rewrite_manifest(repo, hooks=[{**manifest["hooks"][0], "covers": ["api/**", "svc/**", "tests/**"]}])
+            self.assertFalse(detect_harness_gate_loosening(repo)["loosened"])
+
+
+class TestCheckFormalSpecsAtCommit(unittest.TestCase):
+    def test_read_only_commit_targeted_gate(self):
+        from factonio.harness import bootstrap_verify_harness, check_formal_specs_at_commit
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            none = check_formal_specs_at_commit(repo, "HEAD")
+            self.assertEqual((none["checked"], none["blocking"], none["findings"]), (True, False, []))
+            sync = _git(repo, "rev-parse", "HEAD")
+            bootstrap_verify_harness(str(repo), hooks=[
+                _formal("api-model", ["api/**"], sync),
+                _formal("cli-model", ["svc/**"], sync, optional=True),
+            ])
+            clean_sha = _commit_all(repo, "harness")
+            clean = check_formal_specs_at_commit(repo, clean_sha)
+            self.assertEqual((clean["ok"], clean["blocking"], clean["head_sha"]), (True, False, clean_sha))
+            self.assertEqual(clean["formal_specs"], ["api-model"])
+
+            _write(repo, "svc/cli.py", "# optional drift\n")
+            optional_only = _commit_all(repo, "touch svc")
+            self.assertFalse(check_formal_specs_at_commit(repo, optional_only)["blocking"])
+            _write(repo, "api/server.py", "# drift\n")
+            stale_sha = _commit_all(repo, "touch api")
+            _write(repo, "api/server.py", "# uncommitted, ignored at a commit\n")
+            before_status = _git(repo, "status", "--porcelain")  # also refreshes the stat cache before fingerprinting
+            before_index = _index_fingerprint(repo)
+            stale = check_formal_specs_at_commit(repo, stale_sha)
+            self.assertEqual(_index_fingerprint(repo), before_index)
+            self.assertEqual(_git(repo, "status", "--porcelain"), before_status)
+            self.assertTrue(stale["blocking"])
+            self.assertEqual(stale["stale_formal_specs"][0]["changed_files"], ["api/server.py"])
+            self.assertFalse(check_formal_specs_at_commit(repo, clean_sha)["blocking"])
+
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            for label, hook, key in (
+                ("dead covers", _formal("api-model", ["nope/**"], stale_sha), "dead_cover_globs"),
+                ("unresolved", _formal("api-model", ["api/**"], "ab" * 20), "unresolved_sync_commits"),
+                ("invalid", {**_formal("api-model", ["api/**"], stale_sha), "bounds": None}, None),
+            ):
+                with self.subTest(label=label):
+                    _rewrite_manifest(repo, hooks=[hook, manifest["hooks"][1]])
+                    sha = _commit_all(repo, label)
+                    res = check_formal_specs_at_commit(repo, sha)
+                    self.assertTrue(res["blocking"], res)
+                    if key:
+                        self.assertTrue(res[key])
+            with self.assertRaises(ValueError):
+                check_formal_specs_at_commit(repo, "f" * 40)
+            with self.assertRaises(ValueError):
+                check_formal_specs_at_commit(repo, "--output=x")
+
+
+class TestPrGateFormalSpecGate(unittest.TestCase):
+    def test_stale_required_formal_spec_at_pr_head_is_tier3_blocker(self):
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.repos import add_repo, inspect_pr_gate
+        from tests.test_pr_gate_and_git import FakeGh, _git_env, _make_origin, _pr
+
+        with isolated_hermes_home() as home, _git_env():
+            _, local, _ = _make_origin(home)
+            add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
+            sync = _git(local, "rev-parse", "HEAD")
+            bootstrap_verify_harness(str(local), hooks=[_formal("model", ["a.txt"], sync)])
+            clean = _commit_all(local, "harness")
+            (local / "a.txt").write_text("changed\n", encoding="utf-8")
+            stale = _commit_all(local, "touch a.txt")
+
+            def gate(head: str, **fields: Any) -> dict[str, Any]:
+                with mock.patch("factonio.repos._run_gh", FakeGh(_pr(headRefOid=head, **fields))):
+                    return inspect_pr_gate("acme/sample", 12, check_trunk_drift=False, record_trail=False)
+
+            ok = gate(clean)
+            self.assertTrue(ok["ready_to_merge"], ok["blockers"])
+            self.assertEqual((ok["formal_spec_gate"]["checked"], ok["formal_spec_gate"]["blocking"]), (True, False))
+            bad = gate(stale)
+            self.assertFalse(bad["ready_to_merge"])
+            self.assertEqual(bad["blocker_tier"], 3)
+            self.assertTrue(any(b.startswith("formal_spec gate: Stale required formal_spec 'model'")
+                                for b in bad["blocker_tiers"]["3"]))
+            self.assertTrue(bad["formal_spec_gate"]["blocking"])
+            self.assertIsNone(gate("b" * 40)["formal_spec_gate"])  # head not in the local checkout
+            self.assertIsNone(gate(stale, state="MERGED")["formal_spec_gate"])
+
+
+class TestCqsChecks(unittest.TestCase):
+    """`read_only: true` feature commands must be pure, repeatable queries."""
+
+    def _repo(self, home: Path, commands: list[str], **extra: Any) -> Path:
+        from factonio.harness import bootstrap_verify_harness
+
+        repo = _make_repo(home)
+        _write(repo, ".gitignore", "build/\n")
+        bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+        manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        manifest["feature_map"].append({"id": "queries", "surface": "CLI", "paths": ["svc/**"], "read_only": True,
+                                        "commands": commands, **extra})
+        _rewrite_manifest(repo, **manifest)
+        _commit_all(repo, "harness")
+        return repo
+
+    def test_pure_queries_pass_and_violations_fail_closed(self):
+        from factonio.harness import check_harness, run_cqs_checks
+
+        cases = (
+            ("pure", ["git log -1 --format=%H", "cat svc/cli.py"], {}, None),
+            ("writes tracked file", ["echo x >> svc/cli.py"], {}, "svc/cli.py"),
+            ("creates untracked file", ["touch new.txt"], {}, "new.txt"),
+            ("touches index", ["git update-index --chmod=+x svc/cli.py"], {}, "git index"),
+            ("diverges", ["date +%s%N"], {}, "different exit codes or output"),
+            ("fails", ["exit 3"], {}, "exited 3"),
+            ("ignored write unwatched", ["mkdir -p build && echo x > build/out.txt"], {}, None),
+            ("ignored write watched", ["mkdir -p build && date +%N > build/out.txt; true"],
+             {"watch_paths": ["build/**"]}, "build/out.txt"),
+        )
+        for label, commands, extra, reason in cases:
+            with self.subTest(label=label), isolated_hermes_home() as home:
+                repo = self._repo(home, commands, **extra)
+                res = run_cqs_checks(repo)
+                self.assertEqual(res["ran"], len(commands))
+                if reason is None:
+                    self.assertTrue(res["ok"], res["errors"])
+                    continue
+                self.assertFalse(res["ok"])
+                self.assertTrue(any(reason in e for e in res["errors"]), res["errors"])
+                chk = check_harness(str(repo), run_cqs=True)
+                self.assertEqual((chk["valid"], chk["cqs_results"]["ok"]), (False, False))
+        with isolated_hermes_home() as home:
+            repo = self._repo(home, ["git --no-optional-locks status --porcelain"])
+            chk = check_harness(str(repo), run_cqs=True)
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertEqual(chk["cqs_results"]["passed"], 1)
+            self.assertIsNone(check_harness(str(repo))["cqs_results"])
+            code, out, _ = _cli("harness", "check", str(repo), "--run-cqs")
+            self.assertEqual(code, 0, out)
+            self.assertIn("CQS: [OK  ] queries: git --no-optional-locks status --porcelain", out)
+
+    def test_cli_and_tool_fail_on_mutation(self):
+        from factonio.agent_tools import register_tools
+        from tests.test_verify_harness import _FakeCtx
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home, ["touch stray.txt"])
+            code, out, _ = _cli("harness", "check", str(repo), "--run-cqs", "--json")
+            self.assertEqual(code, 1)
+            self.assertFalse(json.loads(out)["cqs_results"]["ok"])
+            (repo / "stray.txt").unlink()
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            res = json.loads(ctx.tools["factonio_bootstrap_verify"]["handler"](
+                {"action": "check", "repo": str(repo), "run_cqs": True}))
+            self.assertFalse(res["valid"])
+
+    def test_feature_map_read_only_validation(self):
+        from factonio.harness import _feature_map_errors
+
+        base = {"id": "f", "paths": ["a/**"]}
+        bad = [
+            {**base, "read_only": "yes"},
+            {**base, "read_only": True},
+            {**base, "read_only": True, "commands": []},
+            {**base, "read_only": True, "commands": [" "]},
+            {**base, "commands": ["true"], "watch_paths": ["a/**"]},
+            {**base, "read_only": True, "commands": ["true"], "watch_paths": ["../x"]},
+            {**base, "read_only": True, "commands": ["true"], "watch_paths": []},
+        ]
+        for feat in bad:
+            with self.subTest(feat=feat):
+                self.assertTrue(_feature_map_errors([feat]))
+        self.assertEqual(_feature_map_errors([{**base, "read_only": True, "commands": ["true"],
+                                               "watch_paths": ["build/**"]}, {**base, "id": "g", "read_only": False}]), [])
+
+
+class TestProveRedBeforeGreen(unittest.TestCase):
+    def _repo(self, home: Path) -> tuple[Path, str]:
+        repo = _make_repo(home)
+        _write(repo, "feature.txt", "old\n")
+        base = _commit_all(repo, "base behavior")
+        _write(repo, "feature.txt", "new\n")
+        _write(repo, "check.sh", "grep -q new feature.txt\n")
+        _commit_all(repo, "fix + regression test")
+        return repo, base
+
+    def _worktrees(self, repo: Path) -> int:
+        return _git(repo, "worktree", "list", "--porcelain").count("worktree ")
+
+    def test_red_proof_requires_green_head_and_real_base_failure(self):
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home)
+            res = prove_red_before_green(str(repo), base_ref=base, command="sh check.sh", test_files=["check.sh"])
+            self.assertTrue(res["red_proven"], res["errors"])
+            self.assertEqual((res["ok"], res["base_result"]["exit_code"], res["worktree_removed"]), (True, 1, True))
+            self.assertEqual(res["test_files"], ["check.sh"])
+
+            missing = prove_red_before_green(str(repo), base_ref=base, command="sh check.sh")
+            self.assertFalse(missing["red_proven"])
+            self.assertIn("could not run", " ".join(missing["errors"]))
+            vacuous = prove_red_before_green(str(repo), base_ref=base, command="true")
+            self.assertIn("already passes at the base", " ".join(vacuous["errors"]))
+            red_head = prove_red_before_green(str(repo), base_ref=base, command="exit 1")
+            self.assertIsNone(red_head["base_result"])
+            self.assertIn("does not pass on the current checkout", " ".join(red_head["errors"]))
+            slow = prove_red_before_green(str(repo), base_ref=base, command="test -f check.sh || sleep 5", timeout=1)
+            self.assertIn("timed out", " ".join(slow["errors"]))
+            self.assertEqual(self._worktrees(repo), 1)
+            self.assertEqual(_git(repo, "status", "--porcelain"), "")
+
+            for bad in (["../x"], ["missing.sh"], ["*.sh"], ["api"], "check.sh"):
+                with self.subTest(test_files=bad), self.assertRaises(ValueError):
+                    prove_red_before_green(str(repo), base_ref=base, command="true", test_files=bad)  # type: ignore[arg-type]
+            os.symlink("check.sh", repo / "link.sh")
+            with self.assertRaises(ValueError):
+                prove_red_before_green(str(repo), base_ref=base, command="true", test_files=["link.sh"])
+            for kwargs in ({"base_ref": "no-such-ref"}, {"base_ref": "-x"}, {"base_ref": base, "timeout": 0}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    prove_red_before_green(str(repo), **{"command": "true", **kwargs})
+
+    def test_cli_and_tool(self):
+        from factonio.agent_tools import register_tools
+        from tests.test_verify_harness import _FakeCtx
+
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home)
+            code, out, _ = _cli("harness", "prove-red", str(repo), "--base", base, "--cmd", "sh check.sh",
+                                "--test-file", "check.sh", "--json")
+            self.assertEqual(code, 0, out)
+            self.assertTrue(json.loads(out)["red_proven"])
+            code, out, _ = _cli("harness", "prove-red", str(repo), "--base", base, "--cmd", "true")
+            self.assertEqual(code, 1)
+            self.assertIn("NOT PROVEN", out)
+            code, _, err = _cli("harness", "prove-red", str(repo), "--cmd", "true")
+            self.assertEqual(code, 1)
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            res = json.loads(ctx.tools["factonio_bootstrap_verify"]["handler"](
+                {"action": "prove-red", "repo": str(repo), "base_ref": base, "cmd": "sh check.sh",
+                 "test_files": ["check.sh"]}))
+            self.assertTrue(res["red_proven"], res)
+            self.assertEqual(self._worktrees(repo), 1)
+
+
+class TestMutationProof(unittest.TestCase):
+    def test_init_prove_runs_mutation_proofs_and_records_receipts(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+        from factonio.trail import query_decisions
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            sync = _git(repo, "rev-parse", "HEAD")
+            hook = _formal("model", ["api/**"], sync)
+            res = bootstrap_verify_harness(str(repo), hooks=[hook], prove=True)
+            self.assertTrue(res["ok"], res.get("error"))
+            self.assertEqual([m["exit_code"] for m in res["proof"]["mutation_proofs"]], [3])
+            saved = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))["hooks"][0]
+            self.assertEqual({k: saved["mutation_proof"][k] for k in ("command", "verified_commit", "exit_code")},
+                             {"command": "exit 3", "verified_commit": sync, "exit_code": 3})
+            self.assertTrue(saved["mutation_proof"]["verified_at"])
+            self.assertIn("mutation_proof: `exit 3`", (repo / ".factonio" / "verify.md").read_text(encoding="utf-8"))
+            _commit_all(repo, "proven harness")
+            self.assertTrue(check_harness(str(repo))["valid"])
+
+            before = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+            for command, why in (("true", "vacuous proof"), ("exit 127", "could not run"), ("exit 126", "could not run")):
+                with self.subTest(command=command):
+                    bad = {**hook, "mutation_proof": {"command": command}}
+                    res = bootstrap_verify_harness(str(repo), hooks=[bad], force=True, prove=True)
+                    self.assertEqual((res["ok"], res["written"], res["rolled_back"]), (False, False, True))
+                    self.assertIn(why, res["error"])
+                    self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, before)
+            rows = [r for r in query_decisions(phase="harness") if r.get("result") == "proof_failed"]
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0]["evidence"]["proof"]["failed_mutation_proofs"], ["model"])
+
+            dry = bootstrap_verify_harness(str(repo), hooks=[hook], dry_run=True, prove=True)
+            self.assertTrue(dry["ok"])
+            self.assertIn('"verified_commit"', dry["harness_json_content"])
+
+
+if __name__ == "__main__":
+    unittest.main()

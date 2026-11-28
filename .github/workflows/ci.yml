@@ -130,6 +130,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           path: factonio
+          # Full history so `harness check --base <pr base sha>` can read the committed base harness.
+          fetch-depth: 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           repository: NousResearch/hermes-agent
@@ -154,6 +156,18 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
         run: |
           "${{ github.workspace }}/hermes-agent/.venv/bin/python" -m unittest discover -s tests -v
+      - name: Verify .factonio/ harness (schema v2, hooks, CQS)
+        working-directory: factonio
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          export PATH="${{ github.workspace }}/hermes-agent/.venv/bin:$PATH"
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          mkdir -p "$d/plugins" && ln -s "$PWD" "$d/plugins/factonio"
+          printf 'plugins:\n  enabled: [factonio]\n' > "$d/config.yaml"
+          HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
+            hermes factonio harness check . ${BASE:+--base "$BASE"} --run-doctor --run-hooks --run-cqs --json
 
   result:
     name: CI passed
