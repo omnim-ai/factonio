@@ -29,6 +29,26 @@ PUBLIC = {
     "seed_stacked_branch", "inspect_pr_patch_id", "restack_pr", "restack_stack", "audit_worktrees",
     "prune_safe_worktrees",
 }
+# Names the former ``repos.py`` imported from other factonio modules; still importable from the facade.
+LEGACY_REEXPORTS = {
+    "config": (
+        "DESIGN_APPROVAL_POLICIES", "DESIGN_PROVIDERS", "MERGE_POLICIES", "PUBLISH_POLICIES", "RIGOR_LEVELS",
+        "get_repo", "list_repos", "load_settings", "repos_store_lock", "resolve_publish_policy", "save_settings",
+        "single_line",
+    ),
+    "git_cli": ("git_err", "run_gh", "run_git"),
+    "metrics": ("capture_metrics_snapshot",),
+    "store_kanban": ("open_kanban_ro", "resolve_kanban_db_path"),
+    "validators": (
+        "OWNER_REPO_RE", "require_clean_str", "validate_branch_field", "validate_default_branch",
+        "validate_full_sha", "validate_git_ref_name", "validate_pr_number",
+    ),
+    "vocabulary": ("INACTIVE_CARD_STATUSES", "scrub_loosening_hints"),
+}
+LEGACY_STDLIB = (
+    "Any", "Iterable", "Optional", "Path", "closing", "fnmatch", "json", "os", "re", "shutil", "sqlite3",
+    "subprocess", "time",
+)
 
 
 def _proc(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess:
@@ -44,12 +64,41 @@ class TestFacadeSurface(unittest.TestCase):
     def test_public_names_are_exported_and_shared_with_their_owner(self):
         from factonio import repos
 
-        self.assertEqual(set(repos.__all__), PUBLIC)
+        reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
+        self.assertEqual(set(repos.__all__), PUBLIC | reexports)
         for name in PUBLIC:
             obj = getattr(repos, name)
             owners = [m for m in SUBMODULES if getattr(getattr(repos, m), name, None) is obj]
             if name not in {"normalize_repo", "parse_status_z", "WORKTREE_BUCKETS"}:
                 self.assertTrue(owners, f"{name} is not the submodule object")
+
+    def test_every_public_name_of_the_former_repos_py_is_importable(self):
+        from factonio import repos
+        from factonio.repos import (  # noqa: F401 - the import itself is the regression check
+            MERGE_POLICIES,
+            capture_metrics_snapshot,
+            get_repo,
+            list_repos,
+            load_settings,
+            open_kanban_ro,
+            resolve_kanban_db_path,
+            resolve_publish_policy,
+            run_gh,
+            run_git,
+            save_settings,
+            validate_full_sha,
+        )
+
+        for module_name, names in LEGACY_REEXPORTS.items():
+            source = __import__(f"factonio.{module_name}", fromlist=["_"])
+            for name in names:
+                self.assertIs(getattr(repos, name), getattr(source, name), name)
+        for name in LEGACY_STDLIB:
+            self.assertTrue(hasattr(repos, name), name)
+        namespace: dict = {}
+        exec("from factonio.repos import *", namespace)
+        self.assertIn("get_repo", namespace)
+        self.assertIn("MERGE_POLICIES", namespace)
 
     def test_legacy_private_names_and_seams_stay_importable(self):
         from factonio import repos

@@ -9,11 +9,50 @@ so ``mock.patch("factonio.repos._run_gh", ...)`` reaches every caller in every s
 
 from __future__ import annotations
 
+# Legacy stdlib/typing names the former ``repos.py`` exposed as module attributes.
+import fnmatch as fnmatch
+import json as json
+import os as os
+import re as re
+import shutil as shutil
+import sqlite3 as sqlite3
+import subprocess as subprocess
 import tempfile as tempfile  # seam: submodules resolve ``factonio.repos.tempfile`` at call time
+import time as time
+from contextlib import closing as closing
+from pathlib import Path as Path
+from typing import Any as Any
+from typing import Iterable as Iterable
+from typing import Optional as Optional
 
-from ..git_cli import parse_status_z
-from ..validators import normalize_repo, require_clean_str
-from ..vocabulary import WORKTREE_BUCKETS
+from ..config import (
+    DESIGN_APPROVAL_POLICIES,
+    DESIGN_PROVIDERS,
+    MERGE_POLICIES,
+    PUBLISH_POLICIES,
+    RIGOR_LEVELS,
+    get_repo,
+    list_repos,
+    load_settings,
+    repos_store_lock,
+    resolve_publish_policy,
+    save_settings,
+    single_line,
+)
+from ..git_cli import git_err, parse_status_z, run_gh, run_git
+from ..metrics import capture_metrics_snapshot
+from ..store_kanban import open_kanban_ro, resolve_kanban_db_path
+from ..validators import (
+    OWNER_REPO_RE,
+    normalize_repo,
+    require_clean_str,
+    validate_branch_field,
+    validate_default_branch,
+    validate_full_sha,
+    validate_git_ref_name,
+    validate_pr_number,
+)
+from ..vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
 from . import git_ops, pr_gate, registry, worktrees
 from .git_ops import (
     assess_trunk_drift,
@@ -57,6 +96,34 @@ __all__ = [
     "seed_stacked_branch",
     "update_repo",
     "verify_patch_continuity",
+    # Re-exports of the former ``repos.py`` imports, kept for ``from factonio.repos import ...`` callers.
+    "DESIGN_APPROVAL_POLICIES",
+    "DESIGN_PROVIDERS",
+    "INACTIVE_CARD_STATUSES",
+    "MERGE_POLICIES",
+    "OWNER_REPO_RE",
+    "PUBLISH_POLICIES",
+    "RIGOR_LEVELS",
+    "capture_metrics_snapshot",
+    "get_repo",
+    "git_err",
+    "list_repos",
+    "load_settings",
+    "open_kanban_ro",
+    "repos_store_lock",
+    "require_clean_str",
+    "resolve_kanban_db_path",
+    "resolve_publish_policy",
+    "run_gh",
+    "run_git",
+    "save_settings",
+    "scrub_loosening_hints",
+    "single_line",
+    "validate_branch_field",
+    "validate_default_branch",
+    "validate_full_sha",
+    "validate_git_ref_name",
+    "validate_pr_number",
 ]
 
 # Patch seams: submodules resolve these names on this module at call time.
