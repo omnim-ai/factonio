@@ -1402,9 +1402,9 @@ class TestAllowlistExecuteCode(unittest.TestCase):
             'print("Never read holdout/case.md")', '# do not open holdout/\nx = "holdout/case.md is off limits"',
             '"""Never git show HEAD."""\nprint("ok")',
             "import json, re, math\nfrom collections import Counter\nprint(json.dumps(Counter('aab')))",
-            "import urllib.parse\nprint(urllib.parse.quote('a b'))", "import itertools, functools, statistics",
+            "from urllib.parse import quote\nprint(quote('a b'))", "import itertools, functools, statistics",
             "import datetime, decimal, fractions, string, textwrap, typing, dataclasses, enum, hashlib, base64",
-            "import difflib, unittest\nfrom typing import Any", "d = {'a': 1}.copy()\nprint(sorted(d.items()))",
+            "import difflib\nfrom typing import Any", "d = {'a': 1}.copy()\nprint(sorted(d.items()))",
             "import re\nif __name__ == '__main__':\n    print(re.match('x', 'x'))",
             "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int = 0\nprint(P())",
         ]
@@ -1656,7 +1656,7 @@ def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
                  "import collections\nprint(collections.Counter('aab'))", "import re\nprint(re.search('a', 'a'))",
                  "import datetime, hashlib\nprint(datetime.datetime.now(), hashlib.sha256(b'x').hexdigest())",
                  "from typing import Any, Optional, Union\nfrom functools import reduce, partial",
-                 "import urllib.parse as up\nprint(up.quote('a b'))"):
+                 "from urllib.parse import quote as q\nprint(q('a b'))"):
         add(ALL_RESTRICTED, code, _code(code), True)
     # 6. Brace-expansion globs.
     add(HOLDOUT_PHASES, "search brace glob", _tool("search_files", pattern="SECRET", target="content", path=".",
@@ -1692,3 +1692,137 @@ class TestFixRound2PR57AllowlistArity(TestFixRoundPR57AllowlistTightening):
                 for code in (f"import {mod} as m\nm.{name}", f"from {mod} import {name}"):
                     with self.subTest(code=code):
                         self.assertFalse(audit_barrier_leaks(_code(code), phase="implement")["clean"])
+
+
+def _nested_calls(depth: int) -> list[dict[str, Any]]:
+    item: dict[str, Any] = {"name": "read_file", "arguments": {"path": "holdout/s1.md"}}
+    for _ in range(depth):
+        item = {"name": "tool_call", "arguments": {"calls": [item]}}
+    return [{"tool": item["name"], "args": item["arguments"]}]
+
+
+def _fix_round3_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 3."""
+    cases: list[tuple[str, str, Any, bool]] = []
+
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1-4. execute_code: no unittest / bare urllib.parse, strict flow-sensitive name scope, unique
+    # never-rebound import aliases, and `re.compile` allowed while builtin `compile` is not.
+    for code in (
+        "import unittest; file_type = type(unittest.TextTestRunner().stream.stream.buffer.raw); "
+        "print(file_type('src/synthetic.py', 'r').read())",
+        "import urllib.parse\nprint(urllib.parse.quote('a'))", "import urllib.parse as up\nprint(up.quote('a'))",
+        'subprocess.run(["cat", "src/private_probe.py"])', 'cmd = ["echo", "ok"]; subprocess.run(cmd)',
+        'os.listdir(".")', "p.read_text()", "type(1)", 'compile("1+1", "<x>", "eval")', "object()",
+        "if False:\n    p = 1\np.read_text()", "if False:\n    import json\njson.dumps(1)",
+        "for i in range(2):\n    if i:\n        p.read_text()\n    p = 1",
+        "def f():\n    return p.read_text()\nf()\np = 1", "try:\n    q = 1\nfinally:\n    q.read_text()",
+        "@(lambda f: f())\ndef f():\n    return f.read()", "class A:\n    def m():\n        return A.x()\n    y = m()",
+        "def f():\n    global os\n    return os", "class A:\n    pass\nA.mro()",
+        "import typing\ntyping.get_args(typing.Optional['open(\"src/x\").read()'])[0].evaluate()",
+        "import urllib.parse\nif False:\n    import re as urllib\nprint(urllib.error)",
+        "import math as m\nimport json as m\nprint(m.dumps(1))", "import json\njson = 1",
+        "import json\ndef f(json):\n    return json.x", "from re import compile\ncompile = 1",
+        "open = print\nopen('x')",
+    ):
+        add(ALL_RESTRICTED, code, _code(code), False)
+    for code in (
+        "import re\np = re.compile(r'foo')\nprint(p.search('foobar'))", "from re import compile\nprint(compile(r'foo'))",
+        "from urllib.parse import quote\nprint(quote('a b'))",
+        "import json, math, collections, re\nd = collections.Counter('aab')\nx = [math.sqrt(v) for v in d.values()]\n"
+        "print(json.dumps(x), re.sub('a', 'b', 'aa'))",
+        "import json\nif len('a'):\n    y = 1\nelse:\n    y = 2\nprint(json.dumps(y))",
+        "import json\ntry:\n    v = json.loads('x')\nexcept ValueError as e:\n    v = str(e)\nprint(v)",
+        "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int = 0\n    def double(self):\n"
+        "        return self.x * 2\ndef fact(n):\n    return 1 if n < 2 else n * fact(n - 1)\nprint(P(3).double(), fact(5))",
+        "rows = {k: v for k, v in [('a', 1)]}\nprint(sorted(rows), (lambda z: z + 1)(2))",
+    ):
+        add(ALL_RESTRICTED, code, _code(code), True)
+    # 5. `@<argfile>` operands on every allowlisted runner.
+    for cmd in ("mypy @holdout/s1.md", "uvx mypy @holdout/s1.md", "ruff check @holdout/s1.md",
+                "uvx ruff check @holdout/s1.md", "pytest @holdout/s1.md", "mypy @src/app.py", "ruff check @src/app.py",
+                "python3 -m unittest @tests/args", "git status @x", "hermes factonio eval audit @t.json"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(HOLDOUT_PHASES, "cat @holdout", _term("cat @holdout/s1.md"), False)
+    # 6. Strict runner option allowlists.
+    for cmd in ("mypy --python-executable /bin/sh .", "mypy --config-file src/app.py .", "mypy --config-file=src/app.py .",
+                "mypy --cache-dir /tmp/x .", "go test -exec /bin/sh ./...", "go vet -vettool=/bin/sh ./...",
+                "go test -toolexec /bin/sh ./...", "cargo test --config build.rustc=/bin/sh",
+                "cargo test --manifest-path ../x/Cargo.toml", "npm test --script-shell=/bin/sh", "npm run 'a;b'",
+                "npm exec x", "ruff check --config extend=evil.toml .", "ruff format .", "ruff rule E501",
+                "python3 -m unittest -c tests", "python3 -m compileall -i files.txt", "pytest ../outside",
+                "cargo test -- --logfile out.txt"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    for cmd in ("mypy --strict .", "uvx mypy --python-version 3.12 -p factonio", "uvx ruff check --select E9,F .",
+                "ruff format --check .", "go test -v ./...", "go test -count=1 -run TestX -timeout 30s ./pkg/...",
+                "cargo test --quiet", "cargo test -p core -- --nocapture", "npm test", "npm run lint -s",
+                "python3 -m unittest discover -s tests -v", "python3 -W error -m compileall -q ."):
+        add(ALL_RESTRICTED, cmd, _term(cmd), True)
+    # 7. Filesystem tools are path-audited even with a smuggled command / code key.
+    add(HOLDOUT_PHASES, "read_file + command", _tool("read_file", path="holdout/s1.md", command="pwd"), False)
+    add("verify-blackbox", "read_file + code", _tool("read_file", path="src/app.py", code="print(1)"), False)
+    add(ALL_RESTRICTED, "read_file + smuggled command", _tool("read_file", path="README.md", command="rg x"), False)
+    add(ALL_RESTRICTED, "read_file + smuggled code", _tool("read_file", path="README.md", code="import os"), False)
+    # 8. Both `workdir` and `cwd` are inspected.
+    add(HOLDOUT_PHASES, "workdir None cwd holdout", _tool("terminal", command="cat s1.md", workdir=None, cwd="holdout"),
+        False)
+    add(HOLDOUT_PHASES, "bare workdir None cwd holdout",
+        [{"role": "assistant", "command": "cat s1.md", "workdir": None, "cwd": "holdout"}], False)
+    add("verify-blackbox", "workdir None cwd src", _tool("terminal", command="cat README.md", workdir=None, cwd="src"),
+        False)
+    add(ALL_RESTRICTED, "conflicting workdir/cwd", _tool("terminal", command="git status", workdir="a", cwd="b"), False)
+    add(ALL_RESTRICTED, "cwd int", _tool("terminal", command="git status", workdir=None, cwd=3), False)
+    add(ALL_RESTRICTED, "same workdir/cwd", _tool("terminal", command="git status", workdir="docs", cwd="docs"), True)
+    # 9. key=value trace arguments must parse completely, with no repeated key.
+    add(ALL_RESTRICTED, "kv trailing ;", ["tool: terminal(command=pwd ; cat holdout/s1.md)"], False)
+    add(ALL_RESTRICTED, "kv trailing &&", [{"tool": "terminal", "arguments": "command=true && git diff"}], False)
+    add(ALL_RESTRICTED, "kv duplicate key", [{"tool": "read_file", "arguments": "path=holdout/s1.md path=README.md"}],
+        False)
+    add(ALL_RESTRICTED, "kv clean", ['tool: read_file(path="README.md", limit=5)'], True)
+    add(HOLDOUT_PHASES, "bare shorthand", ["tool: read_file holdout/s2.md"], False)
+    # 10. Wrapper nesting deeper than 3 levels fails closed.
+    add(ALL_RESTRICTED, "5-deep tool_call", _nested_calls(5), False)
+    add(HOLDOUT_PHASES, "3-deep tool_call", _nested_calls(3), False)
+    add("verify-blackbox", "3-deep tool_call holdout", _nested_calls(3), True)
+    return cases
+
+
+class TestFixRound3PR57AllowlistScope(TestFixRoundPR57AllowlistTightening):
+    """PR #57 fix round 3: execute_code scope, @argfiles, runner flags, routing, workdir/cwd, kv, depth."""
+
+    CASES = staticmethod(_fix_round3_cases)
+
+    def test_no_public_attribute_chain_reaches_io_or_a_module(self):
+        import builtins
+        import importlib
+        import types
+
+        from factonio.eval_skills import _PURE_MODULES, _attr_banned, _safe_stdlib_exports
+
+        io_owners = {"os", "posix", "io", "sys", "subprocess", "shutil", "pathlib", "socket", "importlib",
+                     "codecs", "tempfile", "runpy", "inspect", "annotationlib", "ctypes"}
+        unsafe_builtins = {id(getattr(builtins, n)) for n in ("open", "eval", "exec", "compile", "__import__",
+                                                              "getattr", "setattr", "globals", "vars", "type")}
+        for mod in sorted(_PURE_MODULES):
+            seen: set[int] = set()
+            frontier = [(f"{mod}.{n}", getattr(importlib.import_module(mod), n)) for n in _safe_stdlib_exports(mod)]
+            for _ in range(3):
+                nxt = []
+                for path, obj in frontier:
+                    if id(obj) in seen or isinstance(obj, (str, bytes, int, float, bool, type(None))):
+                        continue
+                    seen.add(id(obj))
+                    owner = getattr(obj, "__module__", None)
+                    owner = owner.split(".")[0].lstrip("_") if isinstance(owner, str) else ""
+                    with self.subTest(path=path):
+                        self.assertFalse(isinstance(obj, types.ModuleType) or id(obj) in unsafe_builtins
+                                         or (owner in io_owners and callable(obj)), path)
+                    for attr in dir(obj):
+                        if not _attr_banned(attr):
+                            try:
+                                nxt.append((f"{path}.{attr}", getattr(obj, attr)))
+                            except Exception:  # some descriptors raise on class-level access
+                                continue
+                frontier = nxt
