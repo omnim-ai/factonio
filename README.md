@@ -217,12 +217,13 @@ hermes skills trust   # auto-loads contributor skills in .agents/skills/ (e.g. u
 Every test runs in an isolated temporary `HERMES_HOME` (`tests._env.isolated_hermes_home()`) and never touches your real `~/.hermes`:
 
 ```bash
-# Full 90-test suite (requires a Hermes Agent checkout + Node 22.15+)
+# Full test suite (requires a Hermes Agent checkout + Node 22.15+)
 PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest discover -s tests -v
 
 # Standalone static & integrity checks
 python3 -W error -m compileall -q .
-uvx ruff check --select E9,F .
+uvx ruff check .
+uvx mypy
 node --check desktop/plugin.js
 python3 tools/check_repo_integrity.py
 ```

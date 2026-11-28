@@ -71,8 +71,10 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
       - name: Python bytecode compile check
         run: python -W error -m compileall -q .
-      - name: Ruff static checks (syntax & pyflakes)
-        run: uvx ruff check --select E9,F .
+      - name: Ruff static checks (pyproject.toml E9,F,B,C901<=15)
+        run: uvx ruff check .
+      - name: Mypy incremental type check
+        run: uvx mypy
       - name: Desktop plugin JS syntax check
         run: node --check desktop/plugin.js
       - name: Manifest, skills, and documentation link integrity

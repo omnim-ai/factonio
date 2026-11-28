@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import unittest
 
@@ -522,7 +523,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 5 and cells[0] not in ("Rule", "---"):
                 rows[cells[0]] = cells[1:]
-        self.assertEqual(len(rows), 7, rows)
+        self.assertEqual(len(rows), 14, rows)
 
         def row(prefix: str) -> list[str]:
             return next(v for k, v in rows.items() if k.startswith(prefix))
@@ -536,6 +537,20 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertEqual(row("Bundled skill bloat budget")[1], "Harness")
         self.assertIn("`skill-bloat`", row("Bundled skill bloat budget")[0])
         self.assertEqual(row("Wave 5 simplicity rule")[1:], ["Prose", "1", "2026-11-26"])
+        # Unit 9 quality floor and SOLID-refactor invariants each name a concrete enforcer.
+        self.assertIn("uvx ruff check .", row("Lint & complexity floor")[0])
+        self.assertIn("`ruff-static`", row("Lint & complexity floor")[0])
+        self.assertIn("uvx mypy", row("Incremental `mypy`")[0])
+        self.assertIn("`mypy-core`", row("Incremental `mypy`")[0])
+        self.assertEqual(row("Incremental `mypy`")[1], "Types")
+        self.assertIn("tests/test_architecture_invariants.py", row("Acyclic 5-layer import DAG")[0])
+        self.assertIn("tests/test_unified_trail_recording.py", row("Unified domain trail recording")[0])
+        self.assertIn("tests/test_dashboard_identity_and_settings.py", row("Atomic, locked `config.save_settings`")[0])
+        self.assertIn("tests/test_verify_harness.py", row("Simplified `visual_diff` gate")[0])
+        self.assertIn("tests/test_eval_skills.py", row("Allowlist-first, fail-closed `eval_skills.py`")[0])
+        for enforcer, *_ in rows.values():
+            for path in re.findall(r"`((?:tests|tools)/[\w./]+\.py|pyproject\.toml|\.github/workflows/ci\.yml)`", enforcer):
+                self.assertTrue((PLUGIN_ROOT / path).is_file(), path)
 
     def test_orchestrator_skill_within_bloat_budget_with_reference_offload(self):
         from factonio.eval_skills import measure_skill_bloat

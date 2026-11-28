@@ -8,3 +8,6 @@ dist/
 build/
 .DS_Store
 .env
+# `uv run` treats the pyproject.toml lint/type config as a virtual project and creates these.
+.venv/
+uv.lock

@@ -42,7 +42,8 @@ PYTHONPATH=/path/to/hermes-agent python3 -m unittest discover -s tests -v
 
 # Static checks (no Hermes checkout needed)
 python3 -W error -m compileall -q .
-uvx ruff check --select E9,F .
+uvx ruff check .
+uvx mypy
 node --check desktop/plugin.js
 python3 tools/check_repo_integrity.py
 ```

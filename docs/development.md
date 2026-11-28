@@ -13,8 +13,8 @@ vocabulary.py                Layer 0 canonical vocabularies + holdout barrier / 
 validators.py                Layer 0 validators: single `FULL_SHA_RE`, repo/tenant/branch/PR checks, `normalize_repo`, `make_tenant`
 git_cli.py                   Layer 0 `git` / `gh` subprocess seam (`run_git`, `run_git_ro`, `run_gh`, injectable runner)
 store_kanban.py              Layer 0 read-only `kanban.db` access: path resolution, `mode=ro` opener, chunked `IN (...)` queries
-verification.py              Phase classification, panel/arena/mode stamps, card targets, panel consensus, local-branch verification
-config.py                    Settings, durable repos.json store (atomic writes + flock), phase model & design resolution
+verification.py              Layer 2 phase classification, panel/arena/mode stamps, card targets, panel consensus, local-branch verification
+config.py                    Layer 1 settings (atomic, locked `save_settings`), durable repos.json store (atomic writes + flock), phase model & design resolution
 orchestrator.py              Workstream lifecycle, Kanban DAG creation, holdout/ isolation, session notify+wake subscriptions
 arena.py                     Opt-in arena: cross-vendor define/design candidate fan-out, dependent judge, read-only progress
 profile_setup.py             Dedicated headless `factonio` profile initializer and `doctor` diagnostics
@@ -47,29 +47,48 @@ skills/
   implement/SKILL.md         Phase 2: scoped worktree coding, tests, PR creation, fix rounds
   verify-diff/SKILL.md       Phase 3a: diff & spec review (blind to holdout/)
   verify-blackbox/SKILL.md   Phase 3b: live artifact & holdout/ execution (blind to git diff)
-tests/
+tests/                       29 `test_*.py` modules (988 tests), all inside `isolated_hermes_home()`
   _env.py                    Clean-room `isolated_hermes_home()` context manager
-  test_architecture_invariants.py  AST-checked acyclic import graph, no cross-module private imports, single kanban.db opener and SHA regex
+  test_architecture_invariants.py  AST-checked 5-layer acyclic import DAG, no cross-module private imports, single kanban.db opener / SHA regex / git seam, `pyproject.toml` quality floor, stdlib-only `-S` eval closure
   test_foundation_layer.py   vocabulary / validators / git_cli / store_kanban / verification units, batched watchdog queries
-  test_plugin_registration.py
+  test_declarative_adapters.py  `CommandSpec` (20 CLI subcommands) and `ToolSpec` (17 agent tools) registries, `--json` parity, patch seams
+  test_repos_facade.py       `repos/` facade re-exports and patch seams
+  test_trail_package.py      `trail/` facade re-exports, seams, standalone `-S` import
+  test_unified_trail_recording.py  Domain-owned `pr_gate` / `merge_pr` / `harness_audit` rows: CLI / tool / API parity, zero duplicates
+  test_dashboard_identity_and_settings.py  Canonical Dashboard package identity, `_kanban_db()`, atomic `save_settings`
+  test_plugin_registration.py  Manifest, prompts, skills, AGENTS.md Rule-to-Enforcer Ledger
   test_profile_and_models.py
   test_orchestrator_and_repos.py
   test_cli_and_tools.py
+  test_workstream_modes.py   feature / bug / quick / refactor / perf / investigate workstreams
+  test_arena.py              Arena spawn / evaluate / judge, rollback, summaries
+  test_issue_intake.py       GitHub Issues triage, 2x reproduction, verify-existing-fix
+  test_eval_skills.py        Sanitizer, blinding, allowlist-first barrier audit, bloat, rubric, A/B eval, standalone CLI
+  test_publish_pr.py         Exact-SHA `publish_pr` gate
+  test_local_publish_gate.py  `publish_policy: ask` local-only delivery and local-branch verification
+  test_pr_gate_and_git.py    Exact-HEAD PR gate and git helpers
+  test_pr_gate_hardening.py  Gate pagination, retries, tiers, approval gates
+  test_recall_and_principles.py  Cross-workstream recall, crash pickup, core principles
   test_watchdog_metrics_api.py
   test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
-  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, read-only drift audit, CLI/tool/blueprint, Black-Box injection
+  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Black-Box injection
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool
   test_verify_panel.py       rigor/verify_panel config + vendor diversity, per-repo default_rigor (tool/CLI/API/doctor), high-rigor fan-out, fail-closed consensus, panel CLI/tool, additive metrics
   test_trail.py              trail.db store, transition hooks, CLI/API/tool, retro, cross-vendor warning
   test_metrics_history.py    trail.db v1 -> v2 migration (incl. concurrent cold start), append-only metric_snapshots, capture hooks, `/metrics/history`, `metrics` CLI
-  test_desktop_plugin.py     Node ESM smoke tests + Desktop SDK surface lint (59 tests)
+  test_desktop_plugin.py     Node ESM smoke tests + Desktop SDK surface lint
 tools/
   check_repo_integrity.py    Manifest, skill frontmatter (runtime + contributor), and Markdown link verifier
   capture_readme_media.py    Offline Chromium harness & ffmpeg GIF encoder for docs/images/
 .agents/
   skills/
     update-readme-media/     Project-local contributor skill for auto-regenerating & QA'ing README visuals
+pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 15`) and incremental mypy configuration
+.github/workflows/
+  ci.yml                     Changelog, Lint & manifest (compileall, ruff, mypy, node --check, integrity), media freshness, pinned test suite
+.factonio/
+  verify.md, harness.json    Dogfooded black-box harness: Launch/Doctor/Drive/Evidence/Cleanup, feature map, required hooks
 docs/
   architecture.md            Deep dive on phases, information barrier, storage, and APIs
   development.md             This file
@@ -83,7 +102,7 @@ docs/
 - **Hermes Agent** (with Python 3.14 runtime via `uv`, matching `.github/workflows/ci.yml`)
 - **Node.js 22.15+** (required by `tests/test_desktop_plugin.py`, which uses `node:module`'s `registerHooks`)
 - **`git`** and **`gh`** (authenticated via `gh auth login` for live GitHub workflows; unit tests do not make network calls)
-- Optional: **`uv`** / **`uvx`** (for `ruff` and syncing a local `hermes-agent` checkout) and **`ffmpeg`** + Chromium (only if regenerating README screenshots/GIFs)
+- Optional: **`uv`** / **`uvx`** (for `ruff`, `mypy` and syncing a local `hermes-agent` checkout) and **`ffmpeg`** + Chromium (only if regenerating README screenshots/GIFs)
 
 ### Link your local checkout into Hermes
 
@@ -103,12 +122,24 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 
 | Check | Command | Needs |
 |---|---|---|
-| Full test suite (90 tests) | `PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest discover -s tests -v` | Hermes Agent checkout + Node 22.15+ |
+| Full test suite (988 tests) | `PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest discover -s tests -v` | Hermes Agent checkout + Node 22.15+ |
 | Single test module | `PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest tests/test_desktop_plugin.py -v` | Hermes Agent checkout + Node 22.15+ |
 | Python syntax check | `python3 -W error -m compileall -q .` | Python 3.11+ |
-| Static lint (pyflakes / syntax) | `uvx ruff check --select E9,F .` | `uv` or `ruff` |
+| Static lint (syntax, pyflakes, bugbear, complexity <= 15) | `uvx ruff check .` | `uv` or `ruff` |
+| Incremental type check | `uvx mypy` | `uv` or `mypy` |
+| Skill bloat budget | `python3 tools/eval_skills.py bloat skills --fail-on-over-budget` | Python 3.12+ |
+| Standalone eval (no site-packages) | `python3 -S tools/eval_skills.py bloat skills/implement --json` | Python 3.12+ |
+| Harness self-check and read-only audit | `hermes factonio harness check "$PWD" --run-doctor --run-hooks --json` and `hermes factonio harness audit "$PWD" --json` (in a throwaway `HERMES_HOME`, see `.factonio/verify.md`) | Hermes Agent |
 | Desktop JS syntax check | `node --check desktop/plugin.js` | Node 22+ |
-| Manifest, skills & doc links | `python3 tools/check_repo_integrity.py` | Python + `pyyaml` |
+| Manifest, skills & doc links | `uv run --with pyyaml python tools/check_repo_integrity.py` | `uv` (or Python + `pyyaml`) |
+
+### Quality floor (`pyproject.toml`)
+
+`pyproject.toml` is the only lint and type-check configuration; CI, the `.factonio/` hooks and local runs all invoke the tools without extra arguments:
+
+- **Ruff:** `select = ["E9", "F", "B", "C901"]` with `[tool.ruff.lint.mccabe] max-complexity = 15`. The only per-file ignore is `B008` in `dashboard/plugin_api.py` (FastAPI `Query(...)` / `Depends(...)` defaults). Split a function that exceeds the threshold into private helpers instead of adding `# noqa`.
+- **mypy:** incremental. `[tool.mypy] files` lists the typed core (`vocabulary.py`, `validators.py`, `git_cli.py`, `store_kanban.py`, `config.py`, `verification.py`, `watchdog.py`, `profile_setup.py`, `commands.py`, `trail/`, `repos/`) with `check_untyped_defs`, `warn_unused_ignores` and `warn_redundant_casts`; `follow_imports = "silent"` keeps unlisted modules out of the report until they are added. Grow the list as modules become clean, never with `# type: ignore`.
+- **Enforcement:** the `Lint & manifest` CI job, the required `ruff-static` and `mypy-core` hooks in `.factonio/harness.json`, and `tests/test_architecture_invariants.py` (`TestQualityFloor`), which fails if the selected rules, the complexity threshold, the per-file ignores or the CI/hook commands are loosened.
 
 ### Running tests against the pinned Hermes Agent commit
 
@@ -145,7 +176,7 @@ Factonio runs two GitHub Actions workflows:
 
 1. **`.github/workflows/ci.yml`** (runs on pushes to `main`, non-draft pull requests, and `workflow_dispatch`):
    - **Changelog entry:** Ensures non-draft PRs update `CHANGELOG.md` (under `## Unreleased`) or carry the `no-changelog` label.
-   - **Lint & manifest:** Runs `compileall`, `ruff check --select E9,F`, `node --check desktop/plugin.js`, and `tools/check_repo_integrity.py`.
+   - **Lint & manifest:** Runs `compileall`, `uvx ruff check .` and `uvx mypy` (both configured only by `pyproject.toml`), `node --check desktop/plugin.js`, and `tools/check_repo_integrity.py`.
    - **README media freshness:** Ensures PRs modifying `desktop/plugin.js` or `tools/capture_readme_media.py` also refresh `docs/images/`, unless the PR carries the `no-visual-change` label.
    - **Test suite on Hermes (pinned):** Checks out `NousResearch/hermes-agent` at `HERMES_REF`, syncs with `uv`, and runs all unit and Desktop UI tests.
    - **CI passed:** Single aggregator check required by branch protection on `main`.
