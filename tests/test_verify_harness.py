@@ -2667,7 +2667,8 @@ class TestFixRound11ImmutablePreExecutionFrozenContract(unittest.TestCase):
 class TestVisualDiffByteIdenticalCommandAndMaxDiff(unittest.TestCase):
     """Decision d_708be9862999: a committed `visual_diff` command must stay byte-identical (any edit is gate
     loosening), and thresholds are tightened only through the declarative numeric `max_diff` field
-    (`0 <= live <= base`; raising, removing or invalidating it is loosening). Frozen baselines are unaffected."""
+    (`0 <= live <= base`; raising, removing, invalidating it or adding one to a committed hook that had none is
+    loosening). Frozen baselines are unaffected."""
 
     _set_command = staticmethod(TestFixRound2VisualGuardAndHarnessGaps._set_command)
     # The measured visual diff is 0.25: the check passes only when the declared `max_diff` allows it.
@@ -2806,7 +2807,7 @@ class TestVisualDiffByteIdenticalCommandAndMaxDiff(unittest.TestCase):
             ({"max_diff": 0.05}, {"max_diff": 0.05}), ({"max_diff": 0.05}, {"max_diff": 0.01}),
             ({"max_diff": 0.05}, {"max_diff": 0}), ({"max_diff": 5}, {"max_diff": 4.5}),
             ({"max_diff": 5}, {"max_diff": 5.0}), ({"max_diff": 0}, {"max_diff": 0.0}),
-            ({}, {"max_diff": 0.05}), ({}, {"max_diff": 0}), ({}, {}),
+            ({"max_diff": 10**400}, {"max_diff": 1e308}), ({"max_diff": 0.05}, {"max_diff": 0}), ({}, {}),
         )
         for base, live in clean:
             with self.subTest(clean=(base, live)):
@@ -2815,6 +2816,13 @@ class TestVisualDiffByteIdenticalCommandAndMaxDiff(unittest.TestCase):
             "raised": ({"max_diff": 0.01}, {"max_diff": 0.05}, "raises `max_diff`"),
             "raised int": ({"max_diff": 5}, {"max_diff": 6}, "raises `max_diff`"),
             "raised past binary64": ({"max_diff": 2**53}, {"max_diff": 2**53 + 1}, "raises `max_diff`"),
+            "raised past float range": ({"max_diff": 0.05}, {"max_diff": 10**309}, "raises `max_diff`"),
+            "raised huge int": ({"max_diff": 10**400}, {"max_diff": 10**400 + 1}, "raises `max_diff`"),
+            "negative huge int": ({"max_diff": 0.05}, {"max_diff": -10**400}, "must be a finite non-negative"),
+            **{f"added {v!r} to an unthresholded hook": ({}, {"max_diff": v}, "adds `max_diff`")
+               for v in (0.05, 0, 999999, 10**400)},
+            **{f"replaced invalid {b!r} with {v!r}": ({"max_diff": b}, {"max_diff": v}, "non-numeric `max_diff`")
+               for b in (True, False) for v in (1, 0, 1.0, 0.0)},
             "removed": ({"max_diff": 0.05}, {}, "removes its committed `max_diff`"),
             **{f"invalid {v!r}": ({"max_diff": 0.05}, {"max_diff": v}, "must be a finite non-negative number")
                for v in self._INVALID},
@@ -2865,10 +2873,73 @@ class TestVisualDiffByteIdenticalCommandAndMaxDiff(unittest.TestCase):
             self.assertEqual(run_harness_hooks(str(repo))["failed_required"], ["pixels"])
             with mock.patch.dict(os.environ, {"FACTONIO_MAX_DIFF": "1"}):
                 self.assertEqual(run_harness_hooks(str(repo))["failed_required"], [])  # inherited env untouched
-            self._set_hook(repo, max_diff=0.3)  # adding one to an unthresholded hook is clean
+            # adding one to an unthresholded committed hook would override the script's own default via
+            # FACTONIO_MAX_DIFF, so it is gate loosening even though the check now passes
+            self._set_hook(repo, max_diff=999999)
             chk = check_harness(str(repo), run_hooks=True)
             self.assertEqual(chk["hook_results"]["failed_required"], [])
+            self.assertFalse(chk["valid"])
+            self.assertEqual(chk["gate_loosening"]["loosened_visual_hooks"], ["pixels"])
+            self.assertTrue(any("adds `max_diff` (999999)" in f for f in chk["gate_loosening"]["findings"]))
+            audit = audit_harness(str(repo))
+            self.assertEqual((audit["severity"], audit["gate_loosening"]["loosened"]), ("stale", True))
+
+    def test_brand_new_visual_hook_may_declare_max_diff(self):
+        from factonio.harness import audit_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            hj = repo / ".factonio" / "harness.json"
+            manifest = json.loads(hj.read_text(encoding="utf-8"))
+            manifest["hooks"].append({**self._hook(), "name": "pixels2", "max_diff": 999999})
+            hj.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            chk = check_harness(str(repo))
+            self.assertFalse(chk["gate_loosening"]["loosened"], chk["gate_loosening"])
             self.assertTrue(chk["valid"], chk["errors"])
+            self.assertFalse(audit_harness(str(repo))["gate_loosening"]["loosened"])
+
+    def test_huge_integer_max_diff_never_crashes(self):
+        from factonio.harness import (
+            _parse_md_hooks, audit_harness, check_harness, discover_harness, split_sections, validate_hooks,
+        )
+
+        self.assertEqual(validate_hooks([self._hook(max_diff=10**400)])[0]["max_diff"], 10**400)
+        with self.assertRaisesRegex(ValueError, "max_diff must be a finite"):
+            validate_hooks([self._hook(max_diff=-10**400)])
+        with isolated_hermes_home() as home:  # 10**400 is valid end to end and round-trips through verify.md
+            repo = self._repo(home, max_diff=10**400)
+            md = (repo / ".factonio" / "verify.md").read_text(encoding="utf-8")
+            self.assertIn(f"max_diff: `{10**400}`", md)
+            self.assertEqual(_parse_md_hooks(split_sections(md)["Hooks"])[0]["max_diff"], 10**400)
+            chk = check_harness(str(repo))
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertEqual(audit_harness(str(repo))["severity"], "clean")
+            (repo / ".factonio" / "harness.json").unlink()
+            self.assertEqual(discover_harness(repo)["hooks"][0]["max_diff"], 10**400)
+            self.assertTrue(check_harness(str(repo))["valid"])
+        with isolated_hermes_home() as home:  # -10**400 in harness.json is a structured error
+            repo = self._repo(home)
+            self._set_hook(repo, max_diff=-10**400)
+            chk = check_harness(str(repo))
+            self.assertFalse(chk["valid"])
+            self.assertTrue(any("harness.json hooks invalid" in e and "max_diff" in e for e in chk["errors"]))
+            audit = audit_harness(str(repo))  # invalidating a committed hook's threshold is gate loosening
+            self.assertEqual((audit["severity"], audit["gate_loosening"]["loosened"]), ("stale", True))
+            self.assertTrue(any("max_diff" in e for e in audit["manifest_errors"]), audit["manifest_errors"])
+        for raw in (str(-10**400), "9" * 5000):  # past the int-string digit limit stays a rejected string
+            with self.subTest(verify_md=raw[:12]), isolated_hermes_home() as home:
+                repo = self._repo(home, max_diff=0.05)
+                (repo / ".factonio" / "harness.json").unlink()
+                md = repo / ".factonio" / "verify.md"
+                md.write_text(md.read_text(encoding="utf-8").replace("max_diff: `0.05`", f"max_diff: `{raw}`"),
+                              encoding="utf-8")
+                chk = check_harness(str(repo))
+                self.assertFalse(chk["valid"])
+                self.assertTrue(any("verify.md hooks invalid" in e and "max_diff" in e for e in chk["errors"]),
+                                chk["errors"])
+                audit = audit_harness(str(repo))
+                self.assertTrue(any("max_diff" in e for e in audit["manifest_errors"]), audit["manifest_errors"])
+                self.assertNotEqual(audit["severity"], "clean")
 
     def test_command_edit_is_rejected_end_to_end_even_when_it_tightens(self):
         from factonio.harness import audit_harness, check_harness

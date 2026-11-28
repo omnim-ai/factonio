@@ -622,8 +622,12 @@ def _unnormalized_baseline_glob(glob: str) -> bool:
 
 def _valid_max_diff(value: Any) -> bool:
     """Whether ``value`` is a real finite non-negative int/float (never a bool, string or None)."""
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) and value >= 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # Only floats can be non-finite; `math.isfinite` on a huge JSON int raises OverflowError.
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return value >= 0
 
 
 def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[str, Any]:
@@ -699,8 +703,12 @@ def _parse_hook_metadata_md(rest: str) -> dict[str, Any]:
         elif key == "frozen_baseline":
             meta[key] = {"true": True, "false": False}.get(values[0].strip().lower(), values[0]) if values else None
         elif key == "max_diff":  # a non-number stays a string so validation rejects it
-            meta[key] = json.loads(values[0]) if values and _JSON_NUMBER_RE.fullmatch(values[0]) else (
-                values[0] if values else None)
+            meta[key] = values[0] if values else None
+            if values and _JSON_NUMBER_RE.fullmatch(values[0]):
+                try:
+                    meta[key] = json.loads(values[0])
+                except ValueError:  # e.g. an int past Python's int-string digit limit
+                    pass
         elif values:
             meta[key] = values[0]
     return meta
@@ -1947,9 +1955,13 @@ def _visual_hook_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any])
         reasons.append(f"sets `max_diff` to {live_max!r} (must be a finite non-negative number)")
     elif has_base and not has_live:
         reasons.append(f"removes its committed `max_diff` ({base_max!r})")
+    elif has_live and not has_base:
+        # The value reaches the committed command as FACTONIO_MAX_DIFF and may override a stricter default.
+        reasons.append(f"adds `max_diff` ({live_max!r}) to a committed hook that had none "
+                       "(cannot prove it tightens the committed bar)")
     elif has_base and _valid_max_diff(base_max) and live_max > base_max:
         reasons.append(f"raises `max_diff` from {base_max!r} to {live_max!r}")
-    elif has_base and not _valid_max_diff(base_max) and live_max != base_max:
+    elif has_base and not _valid_max_diff(base_max):
         reasons.append(f"replaces a committed non-numeric `max_diff` ({base_max!r}) with {live_max!r}")
     base_frozen = _frozen_baseline_globs(base_hook)
     if base_frozen:
