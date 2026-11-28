@@ -363,7 +363,9 @@ class TestProveRedBeforeGreen(unittest.TestCase):
             self.assertEqual((res["ok"], res["base_result"]["exit_code"], res["worktree_removed"]), (True, 1, True))
             self.assertEqual(res["test_files"], ["check.sh"])
 
-            missing = prove_red_before_green(str(repo), base_ref=base, command="sh check.sh")
+            # Without the overlay the base lacks check.sh and falls through to a missing tool (exit 127).
+            missing = prove_red_before_green(str(repo), base_ref=base,
+                                             command="test -f check.sh && sh check.sh || factonio-missing-tool-xyz")
             self.assertFalse(missing["red_proven"])
             self.assertIn("could not run", " ".join(missing["errors"]))
             vacuous = prove_red_before_green(str(repo), base_ref=base, command="true")
