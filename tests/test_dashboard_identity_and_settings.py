@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -257,6 +258,90 @@ class TestAtomicSaveSettings(unittest.TestCase):
             with settings_lock(), settings_lock():  # re-entrant in one thread
                 save_settings({"c": 3})
             self.assertEqual(self._settings(real)["c"], 3)
+
+
+_SETTINGS_CHILD = """
+import sys
+from pathlib import Path
+from factonio.config import save_settings, settings_lock
+
+outer, inner, key = sys.argv[1:4]
+if outer == "-":
+    save_settings({key: True}, config_path=Path(inner))
+else:
+    with settings_lock(Path(outer)):
+        save_settings({key: True}, config_path=Path(inner))
+"""
+
+
+class TestSettingsLockCanonicalPath(unittest.TestCase):
+    """Every spelling of one config file shares one lock: nested holders never self-deadlock."""
+
+    def _layout(self, home: Path) -> tuple[Path, Path]:
+        work = home / "work"
+        (work / "sub").mkdir(parents=True)
+        (work / "config.yaml").write_text("{}\n", encoding="utf-8")
+        alias = home / "alias"
+        alias.symlink_to(work, target_is_directory=True)
+        return work, alias
+
+    def _child(self, work: Path, *args: str) -> subprocess.Popen:
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+        return subprocess.Popen(
+            [sys.executable, "-c", _SETTINGS_CHILD, *args], cwd=work, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+    def _settings(self, path: Path) -> dict:
+        import hermes_yaml as yaml
+
+        return yaml.safe_load(path.read_text(encoding="utf-8"))["plugins"]["entries"]["factonio"]["settings"]
+
+    def test_nested_lock_and_save_across_equivalent_spellings_complete(self):
+        with isolated_hermes_home() as home:
+            work, alias = self._layout(home)
+            cfg = work / "config.yaml"
+            cases = {
+                "relative_vs_absolute": ("config.yaml", str(cfg)),
+                "absolute_vs_relative": (str(cfg), "config.yaml"),
+                "lexical_alias": ("./config.yaml", "sub/../config.yaml"),
+                "symlinked_parent": (str(alias / "config.yaml"), str(cfg)),
+                "symlinked_parent_relative": ("config.yaml", str(alias / "sub" / ".." / "config.yaml")),
+            }
+            for key, (outer, inner) in cases.items():
+                with self.subTest(key):
+                    proc = self._child(work, outer, inner, key)
+                    try:
+                        _, err = proc.communicate(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate()
+                        self.fail(f"{key}: nested settings_lock + save_settings deadlocked")
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertIs(self._settings(cfg)[key], True)
+            self.assertEqual(sorted(p.name for p in work.glob("*.lock")), ["config.yaml.lock"])
+            self.assertEqual(list(alias.glob("sub/*.lock")), [])
+
+    @unittest.skipIf(fcntl is None, "POSIX flock required")
+    def test_other_process_still_waits_on_an_aliased_lock(self):
+        from factonio.config import settings_lock
+
+        with isolated_hermes_home() as home:
+            work, alias = self._layout(home)
+            cfg = work / "config.yaml"
+            with settings_lock(alias / "sub" / ".." / "config.yaml"):
+                proc = self._child(work, "-", "config.yaml", "late")
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired, msg="the other process must wait"):
+                        proc.wait(timeout=1.0)
+                    self.assertEqual(cfg.read_text(encoding="utf-8"), "{}\n")
+                except BaseException:
+                    proc.kill()
+                    proc.communicate()
+                    raise
+            _, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIs(self._settings(cfg)["late"], True)
 
 
 if __name__ == "__main__":

@@ -284,10 +284,14 @@ class TestMergeParity(_Base):
         self.assertEqual(audit["counts"]["gate_loosening"], 1, "a real override is still flagged")
 
     def test_inspect_patch_id_and_restack_never_record_gate_rows(self):
-        from factonio.repos import inspect_pr_patch_id
+        from factonio.repos import inspect_pr_patch_id, restack_pr
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             inspect_pr_patch_id(REPO, 21)
+            self.assertEqual(_rows("pr_gate"), [])
+            restacked = restack_pr(REPO, 21, dry_run=True, tenant=TENANT)
+        self.assertEqual(restacked["old_head_sha"], SHA_A, "restack inspected the live PR gate")
+        self.assertEqual(len(_rows("restack_pr")), 1, "restack records only its own row")
         self.assertEqual(_rows("pr_gate"), [])
 
 

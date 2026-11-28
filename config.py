@@ -345,9 +345,13 @@ _SETTINGS_LOCK_STATE = threading.local()
 
 
 def _settings_target(config_path: Optional[Path] = None) -> Path:
-    """The ``config.yaml`` that ``save_settings`` writes (a symlinked file is written through)."""
+    """The canonical ``config.yaml`` that ``save_settings`` writes (a symlinked file is written through).
+
+    Always fully resolved so every spelling of one file (relative, ``./`` aliases, symlinked
+    parents) maps to one ``settings_lock`` key; otherwise nested holders deadlock on the flock.
+    """
     target = Path(config_path) if config_path is not None else get_root_hermes_home_path() / "config.yaml"
-    return target.resolve() if target.is_symlink() else target
+    return target.expanduser().resolve()
 
 
 @contextlib.contextmanager
