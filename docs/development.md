@@ -20,7 +20,13 @@ arena.py                     Opt-in arena: cross-vendor define/design candidate 
 profile_setup.py             Dedicated headless `factonio` profile initializer and `doctor` diagnostics
 harness.py                   Repo-local `.factonio/` verification harness: stack/route/CLI detection, init/check/show, hooks, read-only drift audit
 repos.py                     GitHub repo registration, validation, exact-HEAD PR gate, squash-merge, and stacked-PR restack helpers
-trail.py                     Append-only SQLite `trail.db` (WAL, schema_meta v2 migration, immutability triggers): decisions + metric_snapshots
+trail/                       Append-only SQLite `trail.db` package; `__init__.py` is the facade and seam home
+  store.py                   WAL setup, init lock + `flock`, schema_meta v1 -> v2 migration, bounded retry budget, row shape
+  decisions.py               Append-only `decisions`: log/query/summary, `/trail` payload, workstream modes
+  audit.py                   Read-only `trail --audit` evidence findings
+  snapshots.py               Append-only `metric_snapshots` KPI time series
+  recall.py                  Read-only cross-workstream `trail --recall`
+  render.py                  CLI text and Markdown renderers
 metrics.py                   Read-only SQLite queries over `kanban.db` (phase timings, pass rates, rework, escapes, enriched cards) + best-effort snapshot capture
 watchdog.py                  In-process `on_kanban_dispatch_tick` PID/side-effect liveness, phase-aware stall detection, bounded triage
 dashboard/

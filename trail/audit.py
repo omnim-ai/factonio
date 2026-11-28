@@ -1,0 +1,279 @@
+"""`trail --audit`: deterministic, read-only pre-handoff evidence audit over active decisions."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import stat
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from ..vocabulary import AUDIT_FINDING_KINDS, GATE_LOOSENING_TOKENS, norm_token_text
+from .store import facade, filter_sql, resolve_db_path, row_to_dict
+
+_HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
+_OVERRIDE_DECISION_TOKENS = ("override", "countersign")
+_ARTIFACT_KEYS = (
+    "pr_number", "head_sha", "commit", "patch_id", "command", "proof", "proof_command", "repro",
+    "panel_id", "tests_passed", "tests_run", "occurrences", "url", "files", "decision_id", "gate",
+    "verdict", "lane_count",
+)
+_ESCALATION_RESULTS = frozenset(
+    {"blocked", "escalated", "needs_input", "reject", "inconclusive", "conflict", "proof_failed"}
+)
+_RESOLVING_RESULTS = frozenset({"pass", "merged", "resolved", "adopted", "continuous", "ready", "published"})
+# Dispatch rows only *describe* work (a card title may be "fix the gate_loosening detector"), and
+# rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
+# not scanned. They are flagged only when evidence carries a truthy override key.
+_NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_verify"})
+_BASE_KEYS = ("ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "result")
+# A resolving row: ``(ts, rowid, (tenant, card_id), evidence pr_number)``.
+_Resolver = tuple[Any, Any, tuple[str, Optional[str]], Optional[int]]
+
+
+def phase_family(phase: Any) -> str:
+    """``verify-diff`` / ``verify:blackbox`` / ``verify_panel`` all belong to ``verify``."""
+    return re.split(r"[-:_./ ]", str(phase or "").strip().lower(), maxsplit=1)[0]
+
+
+def _is_nullish(value: Any) -> bool:
+    return value is None or (isinstance(value, (str, list, dict, tuple)) and len(value) == 0)
+
+
+def _is_non_enacting(decision: str, result: str) -> bool:
+    return (
+        decision in _NON_ENACTING_DECISIONS
+        or result == "refused"
+        or (decision == "verify_panel_consensus" and result == "reject")
+    )
+
+
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off", "none", "null")
+    return bool(value)
+
+
+def _override_keys(evidence: Mapping[str, Any]) -> list[str]:
+    """Gate-loosening tokens named by a truthy top-level evidence *key* (an explicit override)."""
+    keys = {norm_token_text(str(k)) for k, v in evidence.items() if _truthy_flag(v)}
+    return [t for t in GATE_LOOSENING_TOKENS if norm_token_text(t) in keys]
+
+
+def _evidence_pr_number(evidence: Any) -> Optional[int]:
+    """Positive ``pr_number`` from ``evidence`` or ``evidence["gate"]``; ``None`` otherwise."""
+    if not isinstance(evidence, Mapping):
+        return None
+    gate = evidence.get("gate")
+    for value in (evidence.get("pr_number"), gate.get("pr_number") if isinstance(gate, Mapping) else None):
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value > 0:
+            return value
+        if isinstance(value, str):
+            # Evidence is arbitrary logged JSON: accept only short ASCII decimals so
+            # Unicode digits ('²') or overlong strings can never raise inside int().
+            text = value.strip()
+            if not (text.isascii() and text.isdigit() and len(text) <= 18):
+                continue
+            try:
+                number = int(text)
+            except ValueError:
+                continue
+            if number > 0:
+                return number
+    return None
+
+
+def _audit_scope(row: Any) -> tuple[str, Optional[str]]:
+    """``(tenant, card_id)``; a row without a card is scoped to its whole tenant (``card_id=None``)."""
+    return (str(row["tenant"] or ""), str(row["card_id"] or "") or None)
+
+
+def _empty_audit(filters: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "clean": True,
+        "inspected": 0,
+        "active_inspected": 0,
+        "counts": {kind: 0 for kind in AUDIT_FINDING_KINDS},
+        "findings": [],
+        "filters": filters,
+    }
+
+
+def _row_findings(raw: sqlite3.Row, resolvers: list[_Resolver]) -> list[dict[str, Any]]:
+    """Every finding for one active row, in `AUDIT_FINDING_KINDS` check order."""
+    row = row_to_dict(raw)
+    evidence = row["evidence"]
+    decision_l = str(row["decision"] or "").lower()
+    result_l = str(row["result"] or "").strip().lower()
+    family = phase_family(row["phase"])
+    head = {"decision_id": row["id"], **{k: row[k] for k in _BASE_KEYS}}
+    findings: list[dict[str, Any]] = []
+
+    def flag(kind: str, message: str, **extra: Any) -> None:
+        findings.append({"kind": kind, **head, "message": message, **extra})
+
+    gaps = []
+    if not str(row["why"] or "").strip():
+        gaps.append("blank why")
+    if not evidence or all(_is_nullish(v) for v in evidence.values()):
+        gaps.append("empty evidence")
+    if gaps:
+        flag("missing_evidence", "Decision has " + " and ".join(gaps) + ".", gaps=gaps)
+
+    override = any(tok in decision_l for tok in _OVERRIDE_DECISION_TOKENS)
+    if family in _HIGH_STAKES_PHASES or override:
+        artifacts = [k for k in _ARTIFACT_KEYS if not _is_nullish(evidence.get(k))]
+        if not artifacts:
+            why_stakes = "override/countersign decision" if override else f"high-stakes phase '{family}'"
+            flag(
+                "weak_evidence",
+                f"{why_stakes.capitalize()} cites no verifiable artifact "
+                f"(expected one of: {', '.join(_ARTIFACT_KEYS)}).",
+            )
+
+    if (family == "escape" or result_l in _ESCALATION_RESULTS) and result_l not in _RESOLVING_RESULTS:
+        scope = _audit_scope(row)
+        pr_number = _evidence_pr_number(evidence)
+        closed = any(
+            (ts, seq) > (raw["ts"], raw["_seq"])
+            and r_scope[0] == scope[0]
+            and (
+                scope[1] is None
+                or r_scope[1] == scope[1]
+                # A PR outlives its cards: a later merge/rebase card resolving the same PR closes it.
+                or (pr_number is not None and r_pr == pr_number)
+            )
+            for ts, seq, r_scope, r_pr in resolvers
+        )
+        if not closed:
+            what = "escape row" if family == "escape" else f"result '{result_l}'"
+            flag(
+                "unclosed_escalation",
+                f"Unresolved {what}: no later {'/'.join(sorted(_RESOLVING_RESULTS))} row for "
+                f"{'card ' + scope[1] if scope[1] else 'tenant ' + (scope[0] or '(none)')}.",
+            )
+
+    if _is_non_enacting(decision_l.strip(), result_l):
+        tokens = _override_keys(evidence)
+    else:
+        # False/None evidence values record that a gate was *not* loosened; leave them out.
+        asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}
+        haystack = norm_token_text(
+            " ".join(
+                [str(row["decision"] or ""), str(row["why"] or ""), str(row["result"] or ""),
+                 json.dumps(asserted, sort_keys=True, default=str)]
+            )
+        )
+        tokens = [t for t in GATE_LOOSENING_TOKENS if norm_token_text(t) in haystack]
+    if tokens:
+        flag(
+            "gate_loosening",
+            f"Gate-loosening signal ({', '.join(tokens)}): confirm spec.md authorization and a countersign.",
+            tokens=tokens,
+        )
+    return findings
+
+
+def audit_trail_evidence(
+    *,
+    tenant: Optional[str] = None,
+    repo: Optional[str] = None,
+    phase: Optional[str] = None,
+    card_id: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Audit every matching active decision for evidence gaps before a human handoff.
+
+    Strictly read-only: an absent `trail.db` yields a clean empty result and is not created; an
+    existing path that is not a readable regular file (directory, dangling symlink) fails closed
+    with ``ok=False, clean=False`` and an ``error``.
+    Superseded rows are skipped (their correction is audited instead). Findings:
+
+    - ``missing_evidence``: blank ``why`` or empty / all-null ``evidence``.
+    - ``weak_evidence``: a ``verify`` / ``escape`` / ``retro`` / ``merge`` / ``publish`` row, or an override /
+      countersign decision, whose evidence names no verifiable artifact (`_ARTIFACT_KEYS`).
+    - ``unclosed_escalation``: an ``escape`` row or an escalating ``result`` with no later active
+      resolving row in the same scope (``(tenant, card_id)``, or the tenant when no card is set).
+      A row whose evidence names a ``pr_number`` (or ``gate.pr_number``) is also closed by a later
+      resolving row in the same tenant for the same PR, whichever card logged it.
+    - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
+      Non-enacting rows (``start`` / ``spawn_*`` dispatches, ``refused`` results, rejecting
+      ``verify_panel_consensus``) are flagged only for a truthy override key in ``evidence``.
+
+    Resolution rows are looked up across every phase, so ``--phase verify`` still sees a later
+    ``merged`` row. Returns ``{ok, clean, inspected, active_inspected, counts, findings, filters}``.
+    """
+    filters = {
+        "tenant": tenant or None,
+        "repo": repo or None,
+        "phase": phase or None,
+        "card_id": card_id or None,
+    }
+    path = resolve_db_path(db_path)
+
+    def _unreadable(reason: str) -> dict[str, Any]:
+        return {**_empty_audit(filters), "ok": False, "clean": False, "error": f"trail.db unreadable: {reason}"}
+
+    # Only genuine absence is clean-empty; an existing directory, dangling symlink, special file,
+    # or stat failure must fail closed so a misconfigured store is never certified clean.
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return _empty_audit(filters)
+    except OSError as exc:
+        return _unreadable(f"{path}: {exc}")
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return _unreadable(f"{path}: {exc}")
+    if not stat.S_ISREG(st.st_mode):
+        return _unreadable(f"{path} is not a regular file")
+    where_sql, params = filter_sql(tenant=tenant, repo=repo, phase=phase, card_id=card_id, since=None)
+    seams = facade()
+    try:
+        with closing(seams._open_trail_ro(path)) as conn:
+            conn.execute(f"PRAGMA busy_timeout={seams._BUSY_TIMEOUT_MS}")
+            rows = conn.execute(
+                f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts ASC, rowid ASC", params
+            ).fetchall()
+            superseded = {
+                r[0]
+                for r in conn.execute("SELECT supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL")
+            }
+            marks = ", ".join("?" for _ in _RESOLVING_RESULTS)
+            resolvers = [
+                (r["ts"], r["_seq"], _audit_scope(r), _evidence_pr_number(row_to_dict(r)["evidence"]))
+                for r in conn.execute(
+                    f"SELECT rowid AS _seq, * FROM decisions"
+                    f" WHERE lower(trim(result)) IN ({marks})",
+                    sorted(_RESOLVING_RESULTS),
+                ).fetchall()
+                if r["id"] not in superseded
+            ]
+    except (sqlite3.Error, OSError) as exc:
+        return _unreadable(str(exc))
+
+    findings: list[dict[str, Any]] = []
+    active = 0
+    for raw in rows:
+        if raw["id"] in superseded:
+            continue
+        active += 1
+        findings.extend(_row_findings(raw, resolvers))
+
+    counts = {kind: sum(1 for f in findings if f["kind"] == kind) for kind in AUDIT_FINDING_KINDS}
+    return {
+        "ok": True,
+        "clean": not findings,
+        "inspected": len(rows),
+        "active_inspected": active,
+        "counts": counts,
+        "findings": findings,
+        "filters": filters,
+    }
