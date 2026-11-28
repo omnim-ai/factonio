@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "omnim-ai/factonio",
-  "generated_at": "2026-11-28T21:10:00Z",
+  "generated_at": "2026-11-28T21:30:15Z",
   "base_commit": null,
   "stack": [
     "hermes-plugin",
