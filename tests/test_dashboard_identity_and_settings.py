@@ -1,0 +1,263 @@
+"""Dashboard package identity (no split `config`/`trail` locks), `_kanban_db()` resolution, and
+atomic, lock-serialized `config.save_settings()` writes."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import os
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from typing import Iterator
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - POSIX-only lock semantics
+    fcntl = None  # type: ignore[assignment]
+
+
+def _load_plugin_api(name: str):
+    spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "dashboard" / "plugin_api.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@contextlib.contextmanager
+def _isolated_factonio_modules() -> Iterator[None]:
+    """Hide every loaded copy of this checkout, restoring the originals (and dropping new copies) after."""
+    import factonio  # noqa: F401 - make sure the canonical copy exists before snapshotting
+
+    saved = dict(sys.modules)
+    root = PLUGIN_ROOT.resolve()
+
+    def _is_ours(mod: object) -> bool:
+        paths = list(getattr(mod, "__path__", None) or [])
+        file = getattr(mod, "__file__", None)
+        if file:
+            paths.append(str(Path(file).parent))
+        for p in paths:
+            try:
+                resolved = Path(p).resolve()
+            except (OSError, TypeError, ValueError):
+                continue
+            if resolved == root or root in resolved.parents:
+                return True
+        return False
+
+    for key in [k for k, m in sys.modules.items() if m is not None and (k == "factonio" or _is_ours(m))]:
+        sys.modules.pop(key, None)
+    try:
+        yield
+    finally:
+        for key in [k for k in sys.modules if k not in saved]:
+            sys.modules.pop(key, None)
+        sys.modules.update(saved)
+
+
+class TestDashboardPackageIdentity(unittest.TestCase):
+    def test_reuses_canonical_factonio_package_and_its_locks(self):
+        import factonio.config as config
+        import factonio.trail as trail
+
+        mod = _load_plugin_api("factonio_test_identity_api")
+        self.assertEqual(mod._PKG_NAME, "factonio")
+        self.assertIs(mod._config, config)
+        self.assertIs(mod._trail, trail)
+        self.assertIs(mod._config._REPOS_STORE_THREAD_LOCK, config._REPOS_STORE_THREAD_LOCK)
+        self.assertIs(mod._config._REPOS_STORE_LOCK_STATE, config._REPOS_STORE_LOCK_STATE)
+        self.assertIs(mod._config._SETTINGS_THREAD_LOCK, config._SETTINGS_THREAD_LOCK)
+        self.assertIs(mod._trail._INIT_LOCK, trail._INIT_LOCK)
+        self.assertIs(mod._repos.inspect_pr_gate, sys.modules["factonio.repos"].inspect_pr_gate)
+        self.assertNotIn("factonio_dashboard_pkg", sys.modules)
+
+        again = _load_plugin_api("factonio_test_identity_api_again")
+        self.assertIs(again._config, config)
+
+    def test_binds_factonio_when_absent(self):
+        with _isolated_factonio_modules():
+            self.assertNotIn("factonio", sys.modules)
+            mod = _load_plugin_api("factonio_test_identity_absent")
+            self.assertEqual(mod._PKG_NAME, "factonio")
+            pkg = sys.modules["factonio"]
+            self.assertEqual([Path(p).resolve() for p in pkg.__path__], [PLUGIN_ROOT.resolve()])
+            self.assertIs(sys.modules["factonio.config"], mod._config)
+            self.assertIs(sys.modules["factonio.trail"], mod._trail)
+            self.assertTrue(callable(getattr(pkg, "register", None)), "the bound package is fully initialized")
+
+    def test_reuses_host_loaded_copy_of_this_checkout(self):
+        """Hermes loads plugins as `hermes_plugins.<slug>`; the dashboard must share that copy."""
+        with _isolated_factonio_modules():
+            parent = types.ModuleType("factonio_test_host_ns")
+            parent.__path__ = []  # type: ignore[attr-defined]
+            sys.modules["factonio_test_host_ns"] = parent
+            name = "factonio_test_host_ns.factonio"
+            spec = importlib.util.spec_from_file_location(
+                name, PLUGIN_ROOT / "__init__.py", submodule_search_locations=[str(PLUGIN_ROOT)]
+            )
+            assert spec is not None and spec.loader is not None
+            host = importlib.util.module_from_spec(spec)
+            sys.modules[name] = host
+            spec.loader.exec_module(host)
+
+            mod = _load_plugin_api("factonio_test_identity_host")
+            self.assertEqual(mod._PKG_NAME, name)
+            self.assertIs(mod._config, sys.modules[f"{name}.config"])
+            self.assertIs(mod._trail._INIT_LOCK, sys.modules[f"{name}.trail"]._INIT_LOCK)
+            self.assertNotIn("factonio", sys.modules)
+
+    def test_path_keyed_fallback_only_for_a_different_checkout(self):
+        with _isolated_factonio_modules(), tempfile.TemporaryDirectory() as other:
+            foreign = types.ModuleType("factonio")
+            foreign.__path__ = [other]  # type: ignore[attr-defined]
+            sys.modules["factonio"] = foreign
+
+            first = _load_plugin_api("factonio_test_identity_foreign_a")
+            second = _load_plugin_api("factonio_test_identity_foreign_b")
+            self.assertTrue(first._PKG_NAME.startswith("factonio_checkout_"), first._PKG_NAME)
+            self.assertEqual(first._PKG_NAME, second._PKG_NAME, "the fallback name is deterministic")
+            self.assertIs(first._config, second._config)
+            self.assertIs(sys.modules["factonio"], foreign, "a foreign checkout is never replaced")
+
+
+class TestDashboardKanbanDb(unittest.TestCase):
+    def test_kanban_db_matches_store_resolver_and_honors_env(self):
+        from factonio import store_kanban
+
+        with isolated_hermes_home() as home:
+            mod = _load_plugin_api("factonio_test_kanban_db_api")
+            pinned = home / "boards" / "pinned.db"
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(pinned)}):
+                self.assertEqual(mod._kanban_db(), pinned)
+                self.assertEqual(mod._kanban_db(), store_kanban.resolve_kanban_db_path())
+
+    def test_kanban_db_uses_root_home_inside_a_profile(self):
+        from factonio import store_kanban
+
+        with isolated_hermes_home() as home:
+            profile = home / "profiles" / "factonio"
+            profile.mkdir(parents=True)
+            mod = _load_plugin_api("factonio_test_kanban_db_profile")
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(profile)}):
+                os.environ.pop("HERMES_KANBAN_DB", None)
+                with mock.patch("hermes_cli.kanban_db.kanban_db_path", side_effect=RuntimeError("no hermes")):
+                    self.assertEqual(mod._kanban_db(), home / "kanban.db")
+                self.assertEqual(mod._kanban_db(), store_kanban.resolve_kanban_db_path())
+
+
+class TestAtomicSaveSettings(unittest.TestCase):
+    def _settings(self, path: Path) -> dict:
+        import hermes_yaml as yaml
+
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return data["plugins"]["entries"]["factonio"]["settings"]
+
+    def test_concurrent_writers_lose_no_updates(self):
+        from factonio.config import save_settings
+
+        with isolated_hermes_home() as home:
+            cfg = home / "config.yaml"
+            cfg.write_text("model: keep-me\n", encoding="utf-8")
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(8)
+
+            def writer(i: int) -> None:
+                try:
+                    barrier.wait()
+                    for j in range(5):
+                        save_settings({f"k{i}_{j}": j})
+                except BaseException as exc:  # surfaced below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+            self.assertEqual(errors, [])
+            settings = self._settings(cfg)
+            for i in range(8):
+                for j in range(5):
+                    self.assertEqual(settings.get(f"k{i}_{j}"), j)
+            import hermes_yaml as yaml
+
+            self.assertEqual(yaml.safe_load(cfg.read_text(encoding="utf-8"))["model"], "keep-me")
+            self.assertEqual(sorted(p.name for p in home.glob(".config.*.tmp")), [])
+            self.assertTrue((home / "config.yaml.lock").is_file())
+
+    @unittest.skipIf(fcntl is None, "POSIX flock required")
+    def test_waits_for_lockfile_held_by_another_writer(self):
+        from factonio.config import save_settings
+
+        with isolated_hermes_home() as home:
+            cfg = home / "config.yaml"
+            save_settings({"seed": 1})
+            before = cfg.read_bytes()
+            fd = os.open(str(home / "config.yaml.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                done = threading.Event()
+                worker = threading.Thread(target=lambda: (save_settings({"blocked": True}), done.set()))
+                worker.start()
+                self.assertFalse(done.wait(0.5), "save_settings must wait for the lockfile holder")
+                self.assertEqual(cfg.read_bytes(), before)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            worker.join(10)
+            self.assertTrue(done.is_set())
+            self.assertIs(self._settings(cfg)["blocked"], True)
+
+    def test_failed_replace_keeps_original_and_cleans_temp(self):
+        from factonio.config import save_settings
+
+        with isolated_hermes_home() as home:
+            cfg = home / "config.yaml"
+            save_settings({"seed": 1})
+            os.chmod(cfg, 0o640)
+            before = cfg.read_bytes()
+            with mock.patch("factonio.config.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    save_settings({"seed": 2})
+            self.assertEqual(cfg.read_bytes(), before)
+            self.assertEqual(list(home.glob(".config.*.tmp")), [])
+            save_settings({"seed": 3})
+            self.assertEqual(self._settings(cfg)["seed"], 3)
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o640, "an existing file keeps its permissions")
+
+    def test_explicit_and_symlinked_targets_lock_beside_the_real_file(self):
+        from factonio.config import save_settings, settings_lock
+
+        with isolated_hermes_home() as home:
+            explicit = home / "custom" / "settings.yaml"
+            save_settings({"a": 1}, config_path=explicit)
+            self.assertEqual(self._settings(explicit)["a"], 1)
+            self.assertTrue((home / "custom" / "settings.yaml.lock").is_file())
+
+            real = home / "real" / "config.yaml"
+            real.parent.mkdir()
+            real.write_text("{}\n", encoding="utf-8")
+            (home / "config.yaml").symlink_to(real)
+            save_settings({"b": 2})
+            self.assertTrue((home / "config.yaml").is_symlink(), "the symlink itself is preserved")
+            self.assertEqual(self._settings(real)["b"], 2)
+            self.assertTrue((home / "real" / "config.yaml.lock").is_file())
+
+            with settings_lock(), settings_lock():  # re-entrant in one thread
+                save_settings({"c": 3})
+            self.assertEqual(self._settings(real)["c"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

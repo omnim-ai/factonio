@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import codecs
+import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import sqlite3
@@ -15,25 +17,64 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
-from hermes_constants import get_hermes_home
-
-# Ensure the plugin root directory is importable as a package even when the dashboard
-# host imports this module directly by file path.
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-_PKG_NAME = "factonio_dashboard_pkg"
-if _PKG_NAME not in sys.modules:
-    import importlib.util
+_CANONICAL_PKG = "factonio"
 
-    _init_spec = importlib.util.spec_from_file_location(
-        _PKG_NAME,
-        _PLUGIN_ROOT / "__init__.py",
-        submodule_search_locations=[str(_PLUGIN_ROOT)],
+
+def _is_plugin_root_package(mod: Any) -> bool:
+    """True when ``mod`` is a package whose ``__path__`` (or ``__file__``) is this checkout's root."""
+    paths = list(getattr(mod, "__path__", None) or [])
+    if not paths and getattr(mod, "__file__", None):
+        paths = [str(Path(mod.__file__).parent)]
+    for entry in paths:
+        try:
+            if Path(entry).resolve() == _PLUGIN_ROOT:
+                return True
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+    return False
+
+
+def _bind_package(name: str) -> None:
+    """Import ``_PLUGIN_ROOT`` as package ``name`` (``register()`` is never called)."""
+    spec = importlib.util.spec_from_file_location(
+        name, _PLUGIN_ROOT / "__init__.py", submodule_search_locations=[str(_PLUGIN_ROOT)]
     )
-    assert _init_spec is not None and _init_spec.loader is not None
-    _pkg_mod = importlib.util.module_from_spec(_init_spec)
-    sys.modules[_PKG_NAME] = _pkg_mod
-    # Do not call register(); only bind package namespace so submodules import cleanly.
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
+            sys.modules.pop(key, None)
+        raise
 
+
+def _resolve_package_name() -> str:
+    """One package identity per checkout, so `config` / `trail` locks are never split across copies.
+
+    Reuse ``factonio`` when it is this checkout, else any already-loaded package of this checkout
+    (Hermes loads plugins as ``hermes_plugins.<slug>``); bind ``factonio`` when it is free; only when a
+    *different* checkout owns ``factonio`` fall back to a deterministic path-keyed name.
+    """
+    canonical = sys.modules.get(_CANONICAL_PKG)
+    if canonical is not None and _is_plugin_root_package(canonical):
+        return _CANONICAL_PKG
+    loaded = [k for k, m in list(sys.modules.items()) if m is not None and getattr(m, "__path__", None)]
+    for name in sorted(loaded, key=lambda k: (k.startswith("_"), k)):
+        if _is_plugin_root_package(sys.modules[name]):
+            return name
+    if canonical is None:
+        _bind_package(_CANONICAL_PKG)
+        return _CANONICAL_PKG
+    name = "factonio_checkout_" + hashlib.sha256(str(_PLUGIN_ROOT).encode("utf-8")).hexdigest()[:16]
+    if name not in sys.modules:
+        _bind_package(name)
+    return name
+
+
+_PKG_NAME = _resolve_package_name()
 _arena = importlib.import_module(f"{_PKG_NAME}.arena")
 _config = importlib.import_module(f"{_PKG_NAME}.config")
 _harness = importlib.import_module(f"{_PKG_NAME}.harness")
@@ -41,6 +82,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.profile_setup")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
+_store_kanban = importlib.import_module(f"{_PKG_NAME}.store_kanban")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.validators")
 _vocabulary = importlib.import_module(f"{_PKG_NAME}.vocabulary")
@@ -50,7 +92,7 @@ Range = Literal["7d", "30d", "90d", "all"]
 
 
 def _kanban_db() -> Path:
-    return Path(get_hermes_home()) / "kanban.db"
+    return _store_kanban.resolve_kanban_db_path()
 
 
 # --- small fail-closed request validators (never coerce bools/ints/nulls/objects to strings) -----
@@ -579,7 +621,7 @@ def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[s
     if not (isinstance(path, str) and path.strip() and Path(path).expanduser().is_dir()):
         raise HTTPException(status_code=409, detail=f"Local checkout for {repo_slug} is missing.")
     try:
-        audit = _harness.audit_harness(repo_slug, base_ref=base_ref)
+        audit = _harness.audit_harness(repo_slug, base_ref=base_ref, actor="human")
     except ValueError as exc:
         message = str(exc)
         aliases = {path, str(Path(path).expanduser()), str(Path(path).expanduser().resolve())}
@@ -587,25 +629,6 @@ def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[s
             message = message.replace(alias, "<checkout>")
         raise _unprocessable(_scrub_public(message)) from exc
     out = {k: v for k, v in audit.items() if k != "repo_path"}
-    classification = out.get("drift_classification") or {}
-    _trail.record_transition(
-        "harness_audit",
-        repo_slug=repo_slug,
-        phase="harness",
-        actor="human",
-        why=f"On-demand Desktop harness audit: severity {out.get('severity')}",
-        evidence={
-            "drifted": bool(out.get("drifted")),
-            "severity": out.get("severity"),
-            "drift_classification": classification.get("classification") if isinstance(classification, dict) else None,
-            "base_ref": base_ref,
-            "base_commit": out.get("base_commit"),
-            "head_commit": out.get("head_commit"),
-            "stale_invariants": len(out.get("stale_invariants") or []),
-            "manifest_errors": len(out.get("manifest_errors") or []),
-        },
-        result=str(out.get("severity") or ""),
-    )
     return _scrub_public({**out, "ok": bool(out.get("ok", True)), "slug": repo_slug})
 
 

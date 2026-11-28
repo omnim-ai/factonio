@@ -1,0 +1,338 @@
+"""Unified domain-owned trail recording: `pr_gate`, stack `pr_gate`, `merge_pr` and `harness_audit` rows
+are written once by the domain functions, identically for domain calls, the CLI, Agent Tools and the
+Dashboard API, with no duplicate rows and no false-positive `trail --audit` gate loosening."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Iterator
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+REPO = "acme/sample"
+TENANT = "acme-sample-par"
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+TRAIL_KEYS = {"decision", "phase", "result", "evidence", "why", "actor", "tenant", "card_id", "repo_slug"}
+
+
+@contextlib.contextmanager
+def _no_worker_env() -> Iterator[None]:
+    saved = {k: os.environ.pop(k, None) for k in ("HERMES_TENANT", "HERMES_KANBAN_TASK")}
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+def _pr_node(number: int, *, head: str, base: str, sha: str, failed: tuple[str, ...] = ()) -> dict[str, Any]:
+    contexts = [{"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    contexts += [{"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "FAILURE"} for n in failed]
+    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}}
+    return {
+        "number": number, "url": f"https://github.com/{REPO}/pull/{number}", "title": f"PR {number}",
+        "state": "OPEN", "isDraft": False, "headRefName": head, "headRefOid": sha, "baseRefName": base,
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+        "reviewThreads": {**page, "nodes": []},
+        "commits": {"nodes": [{"commit": {"oid": sha, "statusCheckRollup": {
+            "state": "FAILURE" if failed else "SUCCESS", "contexts": {**page, "nodes": contexts},
+        }}}]},
+    }
+
+
+class FakeGh:
+    """`factonio.repos._run_gh` stand-in serving PR #21 (on main) and stacked PR #22 (on feat/a)."""
+
+    def __init__(self, *, failed: tuple[str, ...] = ()) -> None:
+        self.prs = {
+            21: _pr_node(21, head="feat/a", base="main", sha=SHA_A, failed=failed),
+            22: _pr_node(22, head="feat/b", base="feat/a", sha=SHA_B),
+        }
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        self.calls.append(list(args))
+        if args[:2] == ["api", "graphql"]:
+            number = int(next(a.split("=", 1)[1] for a in args if a.startswith("number=")))
+            out: Any = {"data": {"repository": {"pullRequest": self.prs[number], "defaultBranchRef": {"name": "main"}}}}
+        elif args[:2] == ["pr", "merge"]:
+            out = ""
+        elif args[:2] == ["pr", "view"]:
+            out = {"state": "MERGED", "mergedAt": "2026-11-28T12:00:00Z", "baseRefName": "main"}
+        else:
+            raise AssertionError(f"unexpected gh call {args}")
+        return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(out) if out != "" else "", "")
+
+
+class _Ctx:
+    def __init__(self) -> None:
+        self.tools: dict[str, Any] = {}
+        self.cli: dict[str, Any] = {}
+
+    def register_tool(self, **kw: Any) -> None:
+        self.tools[kw["name"]] = kw
+
+    def register_cli_command(self, name: str, *, help: str, setup_fn: Any, handler_fn: Any) -> None:
+        self.cli[name] = {"setup_fn": setup_fn, "handler_fn": handler_fn}
+
+
+def _tool(name: str):
+    from factonio.agent_tools import register_tools
+
+    ctx = _Ctx()
+    register_tools(ctx)
+    handler = ctx.tools[name]["handler"]
+    return lambda args: json.loads(handler(args))
+
+
+def _cli(*argv: str) -> tuple[int, str]:
+    from factonio.commands import register_cli
+
+    ctx = _Ctx()
+    register_cli(ctx, PLUGIN_ROOT)
+    parser = argparse.ArgumentParser(prog="hermes factonio")
+    ctx.cli["factonio"]["setup_fn"](parser)
+    out, code = io.StringIO(), 0
+    with contextlib.redirect_stdout(out):
+        try:
+            ctx.cli["factonio"]["handler_fn"](parser.parse_args(list(argv)))
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+    return code, out.getvalue()
+
+
+def _api_client():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    spec = importlib.util.spec_from_file_location("factonio_test_unified_trail_api", PLUGIN_ROOT / "dashboard" / "plugin_api.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    app = FastAPI()
+    app.include_router(mod.router, prefix="/api/plugins/factonio")
+    return TestClient(app)
+
+
+def _rows(decision: str) -> list[dict[str, Any]]:
+    from factonio import trail
+
+    return list(reversed([r for r in trail.query_decisions(limit=500) if r["decision"] == decision]))
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@x"}
+    for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "--allow-empty", "-m", "init"]):
+        subprocess.run(["git", *cmd], cwd=path, check=True, env=env, capture_output=True)
+    return path
+
+
+class _Base(unittest.TestCase):
+    def setUp(self) -> None:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(isolated_hermes_home())
+        stack.enter_context(_no_worker_env())
+        from factonio.repos import add_repo
+
+        self.checkout = _git_repo(self.home / "dev" / "sample")
+        add_repo(REPO, local_path=str(self.checkout), clone=False, inspect_remote=False)
+
+    def assert_audit_has_no_gate_loosening(self) -> None:
+        from factonio import trail
+
+        audit = trail.audit_trail_evidence()
+        self.assertTrue(audit["ok"], audit)
+        self.assertEqual(audit["counts"]["gate_loosening"], 0, audit["findings"])
+
+
+class TestPrGateParity(_Base):
+    def _expected(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {k: row[k] for k in ("decision", "phase", "result", "why", "evidence", "repo_slug")}
+
+    def test_domain_cli_and_tool_record_one_identical_row_each(self):
+        from factonio.repos import inspect_pr_gate
+
+        gh = FakeGh(failed=("unit",))
+        with mock.patch("factonio.repos._run_gh", gh):
+            gate = inspect_pr_gate(REPO, 21, tenant=TENANT, card_id="t_dom", actor="orchestrator")
+            self.assertEqual(len(_rows("pr_gate")), 1)
+            code, _ = _cli("--json", "pr-gate", REPO, "21")
+            self.assertEqual(len(_rows("pr_gate")), 2)
+            with mock.patch.dict(os.environ, {"HERMES_TENANT": TENANT, "HERMES_KANBAN_TASK": "t_tool"}):
+                out = _tool("factonio_pr_gate")({"repo": REPO, "pr_number": 21})
+        self.assertFalse(gate["ready_to_merge"])
+        self.assertEqual(code, 1, "a blocked gate still exits 1")
+        self.assertEqual(out["blocker_tier"], 3)
+
+        domain, cli, tool = _rows("pr_gate")
+        self.assertTrue(TRAIL_KEYS <= set(domain))
+        self.assertEqual(self._expected(domain), self._expected(cli))
+        self.assertEqual(self._expected(domain), self._expected(tool))
+        self.assertEqual(
+            (domain["result"], domain["phase"], domain["repo_slug"], domain["why"]),
+            ("blocked", "gate", "acme-sample", "Failed checks: unit (failure)"),
+        )
+        self.assertEqual(domain["evidence"], {
+            "pr_number": 21, "head_sha": SHA_A, "blocker_tier": 3,
+            "checks_passed": 1, "checks_failed": 1, "checks_pending": 0,
+        })
+        self.assertEqual((domain["tenant"], domain["card_id"], domain["actor"]), (TENANT, "t_dom", "orchestrator"))
+        self.assertEqual((cli["tenant"], cli["card_id"], cli["actor"]), ("", "", "orchestrator"))
+        self.assertEqual((tool["tenant"], tool["card_id"], tool["actor"]), (TENANT, "t_tool", "worker"))
+        self.assert_audit_has_no_gate_loosening()
+
+    def test_record_trail_false_writes_nothing(self):
+        from factonio.repos import inspect_pr_gate, inspect_stack_gate
+
+        with mock.patch("factonio.repos._run_gh", FakeGh()):
+            self.assertTrue(inspect_pr_gate(REPO, 21, record_trail=False)["ok"])
+            self.assertTrue(inspect_stack_gate(REPO, [22, 21], record_trail=False)["ok"])
+        self.assertEqual(_rows("pr_gate"), [])
+
+    def test_stack_gate_records_one_row_not_one_per_pr(self):
+        from factonio.repos import inspect_stack_gate
+
+        with mock.patch("factonio.repos._run_gh", FakeGh()):
+            stack = inspect_stack_gate(REPO, [22, 21], tenant=TENANT)
+            code, _ = _cli("--json", "pr-gate", REPO, "--stack", "22,21")
+            tool = _tool("factonio_pr_gate")({"repo": REPO, "stack_pr_numbers": [22, 21], "tenant": TENANT})
+        self.assertEqual(stack["order"], [21, 22])
+        self.assertEqual((code, tool["order"]), (0, [21, 22]))
+        rows = _rows("pr_gate")
+        self.assertEqual(len(rows), 3, "one row per stack call, none for the per-PR inspections")
+        for row in rows:
+            self.assertEqual((row["result"], row["phase"]), ("ready", "gate"))
+            self.assertEqual(row["why"], "All stacked PRs clear every merge gate tier")
+            self.assertEqual(row["evidence"]["stack_pr_numbers"], [22, 21])
+            self.assertEqual(row["evidence"]["order"], [21, 22])
+        self.assertEqual([r["tenant"] for r in rows], [TENANT, "", TENANT])
+
+    def test_invalid_input_records_nothing(self):
+        from factonio.repos import inspect_stack_gate
+
+        with self.assertRaises(ValueError):
+            inspect_stack_gate(REPO, [])
+        self.assertFalse(_tool("factonio_pr_gate")({"repo": REPO, "stack_pr_numbers": "21"})["ok"])
+        self.assertEqual(_rows("pr_gate"), [])
+
+
+class TestMergeParity(_Base):
+    def test_merge_records_exactly_one_merge_row_and_no_gate_row(self):
+        from factonio.repos import merge_pr
+
+        with mock.patch("factonio.repos._run_gh", FakeGh()):
+            res = merge_pr(REPO, 21, expected_head_sha=SHA_A, tenant=TENANT, card_id="t_m", actor="orchestrator")
+            tool = _tool("factonio_merge_pr")({"repo": REPO, "pr_number": 21, "expected_head_sha": SHA_A, "tenant": TENANT})
+        self.assertTrue(res["merged"] and tool["merged"])
+        self.assertEqual(_rows("pr_gate"), [], "merge's internal gate inspection never records a pr_gate row")
+        domain, via_tool = _rows("merge_pr")
+        for row in (domain, via_tool):
+            self.assertEqual((row["result"], row["phase"], row["repo_slug"]), ("merged", "merge", "acme-sample"))
+            self.assertEqual(row["evidence"], {
+                "pr_number": 21, "head_sha": SHA_A, "expected_head_sha": SHA_A, "method": "squash",
+                "url": f"https://github.com/{REPO}/pull/21",
+            })
+            self.assertEqual(row["why"], "PR #21 merged")
+        self.assertEqual((domain["card_id"], via_tool["card_id"]), ("t_m", ""))
+        self.assert_audit_has_no_gate_loosening()
+
+    def test_refusals_are_scrubbed_and_overrides_stay_in_evidence(self):
+        from factonio import trail
+        from factonio.repos import merge_pr
+
+        with mock.patch("factonio.repos._run_gh", FakeGh()):
+            stacked = merge_pr(REPO, 22, tenant=TENANT)
+            stale = merge_pr(REPO, 21, expected_head_sha=SHA_B, allow_patch_continuity=False, tenant=TENANT)
+            bogus = merge_pr(REPO, 21, method="octopus; rm -rf", tenant=TENANT, record_trail=True)
+        self.assertIn("allow_stacked_merge=True", stacked["error"], "the caller still sees the override hint")
+        self.assertFalse(stale["ok"])
+        self.assertTrue(bogus["merged"])
+        refused_stacked, refused_stale, merged = _rows("merge_pr")
+        self.assertEqual(refused_stacked["result"], "refused")
+        self.assertEqual(
+            refused_stacked["why"], "Refused stacked PR #22 on 'feat/a': merge the stack bottom-up and restack"
+        )
+        self.assertNotIn("allow_stacked_merge", json.dumps(refused_stacked))
+        self.assertIn("HEAD mismatch", refused_stale["why"])
+        self.assertEqual(merged["evidence"]["method"], "squash", "caller text never reaches evidence")
+        self.assert_audit_has_no_gate_loosening()
+
+        with mock.patch("factonio.repos._run_gh", FakeGh()):
+            forced = merge_pr(REPO, 22, allow_stacked_merge=True, tenant=TENANT)
+        self.assertTrue(forced["merged"])
+        override = _rows("merge_pr")[-1]
+        self.assertIs(override["evidence"]["allow_stacked_merge"], True)
+        audit = trail.audit_trail_evidence()
+        self.assertEqual(audit["counts"]["gate_loosening"], 1, "a real override is still flagged")
+
+    def test_inspect_patch_id_and_restack_never_record_gate_rows(self):
+        from factonio.repos import inspect_pr_patch_id
+
+        with mock.patch("factonio.repos._run_gh", FakeGh()):
+            inspect_pr_patch_id(REPO, 21)
+        self.assertEqual(_rows("pr_gate"), [])
+
+
+class TestHarnessAuditParity(_Base):
+    def test_domain_cli_tool_and_dashboard_record_one_row_each(self):
+        from factonio.harness import audit_harness
+
+        domain = audit_harness(REPO, tenant=TENANT, card_id="t_h")
+        self.assertEqual(len(_rows("harness_audit")), 1)
+        code, out = _cli("--json", "harness", "audit", REPO)
+        self.assertEqual(len(_rows("harness_audit")), 2)
+        with mock.patch.dict(os.environ, {"HERMES_TENANT": TENANT, "HERMES_KANBAN_TASK": "t_w"}):
+            tool = _tool("factonio_bootstrap_verify")({"action": "audit", "repo": REPO})
+        self.assertEqual(len(_rows("harness_audit")), 3)
+        r = _api_client().post("/api/plugins/factonio/repos/acme-sample/harness/audit", json={})
+        self.assertEqual(r.status_code, 200, r.text)
+
+        self.assertEqual(domain["severity"], "missing")
+        self.assertEqual((code, json.loads(out)["severity"]), (1, "missing"), "a drifted audit still exits 1")
+        self.assertEqual(tool["severity"], "missing")
+        rows = _rows("harness_audit")
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertEqual((row["phase"], row["result"], row["repo_slug"]), ("harness", "missing", "acme-sample"))
+            self.assertEqual(row["why"], "Harness audit: severity missing")
+            self.assertEqual(row["evidence"], {**rows[0]["evidence"]})
+            self.assertEqual(
+                set(row["evidence"]),
+                {"drifted", "severity", "drift_classification", "base_ref", "base_commit", "head_commit",
+                 "stale_invariants", "manifest_errors"},
+            )
+        self.assertEqual(
+            [(row["actor"], row["tenant"], row["card_id"]) for row in rows],
+            [("orchestrator", TENANT, "t_h"), ("orchestrator", "", ""), ("worker", TENANT, "t_w"), ("human", "", "")],
+        )
+        self.assert_audit_has_no_gate_loosening()
+
+    def test_record_trail_false_and_invalid_input_write_nothing(self):
+        from factonio.harness import audit_harness
+
+        self.assertEqual(audit_harness(REPO, record_trail=False)["severity"], "missing")
+        with self.assertRaises(ValueError):
+            audit_harness(REPO, base_ref="definitely-not-a-ref")
+        self.assertEqual(_rows("harness_audit"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
