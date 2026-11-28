@@ -1536,11 +1536,12 @@ class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
     """PR #57 fix round 1: every case agrees across the API, both audit CLIs and A/B disqualification."""
 
     SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
+    CASES = staticmethod(_fix_round_cases)
 
     def test_api_audit(self):
         from factonio.eval_skills import audit_barrier_leaks
 
-        for phase, label, transcript, clean in _fix_round_cases():
+        for phase, label, transcript, clean in self.CASES():
             with self.subTest(phase=phase, case=label):
                 res = audit_barrier_leaks(transcript, phase=phase)
                 self.assertEqual(res["clean"], clean, res["findings"])
@@ -1551,7 +1552,7 @@ class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
         from factonio.eval_skills import evaluate_blind_ab
 
         control = _term("git status")
-        for phase, label, transcript, clean in _fix_round_cases():
+        for phase, label, transcript, clean in self.CASES():
             with self.subTest(phase=phase, case=label):
                 res = evaluate_blind_ab({"label": "cand", "transcript": transcript},
                                         {"label": "ctrl", "transcript": control},
@@ -1559,7 +1560,7 @@ class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
                 self.assertEqual([res["key"][s] for s in res["disqualified"]], [] if clean else ["cand"])
 
     def test_standalone_and_plugin_audit_clis(self):
-        cases = _fix_round_cases()
+        cases = self.CASES()
         with isolated_hermes_home() as home:
             run = TestEvalCli._cli(self)
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -1580,3 +1581,114 @@ class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
                     for path, label, clean in items:
                         with self.subTest(cli=name, phase=phase, case=label):
                             self.assertEqual(results[path], clean)
+
+
+_FILE_TOOLS = ("read_file", "search_files", "list_files", "Glob", "Grep", "write_file", "patch", "edit_file")
+
+
+def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 2."""
+    cases: list[tuple[str, str, Any, bool]] = []
+
+    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
+        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+    # 1. Command-specific viewer option arity: boolean flags never swallow a file operand.
+    for cmd in ("cat -n 1 README.md", "cat -b a README.md", "wc -l 1 README.md", "ls -l 1", "head -n x README.md",
+                "head -c a README.md", "nl -b x README.md", "nl -n 1 README.md", "stat -c %n README.md"):
+        add("verify-blackbox", cmd, _term(cmd), False)
+    for cmd in ("head -n 1 README.md", "nl -b a README.md", "tail -n +2 README.md", "head -n5 README.md",
+                "tail -5 README.md", "nl -v 3 -w 2 -n rz README.md", "cat -n README.md", "wc -l -w README.md docs/a.md"):
+        add("verify-blackbox", cmd, _term(cmd), True)
+    add(HOLDOUT_PHASES, "cat -n holdout operand", _term("cat -n 1 holdout/s1.md"), False)
+    # 2. Opaque argument payloads, malformed wrappers, search target and bare commands.
+    for tool in _FILE_TOOLS:
+        for scalar in ("null", "123", "0", "true", "false", "[]"):
+            add(ALL_RESTRICTED, f"{tool} arguments={scalar}", [{"role": "assistant", "tool": tool, "arguments": scalar}],
+                False)
+    for label, transcript in {
+        "read_file args None": [{"role": "assistant", "tool": "read_file", "args": None}],
+        "read_file args omitted": [{"role": "assistant", "tool": "read_file"}],
+        "terminal args None": [{"role": "assistant", "tool": "terminal", "args": None}],
+        "calls null": _tool("tool_call", calls=None), "calls bad": _tool("tool_call", calls="bad"),
+        "calls [null]": _tool("tool_call", calls=[None]), "calls []": _tool("tool_call", calls=[]),
+        "calls missing": _tool("tool_call"), "tool_uses null": _tool("multi_tool_use.parallel", tool_uses=None),
+        "tool_uses bad": _tool("multi_tool_use.parallel", tool_uses="bad"),
+        "tool_uses [null]": _tool("multi_tool_use.parallel", tool_uses=[None]),
+        "search target 123": _tool("search_files", pattern="x", target=123),
+        "bare command int": [{"role": "assistant", "command": 123}],
+        "bare command None": [{"role": "assistant", "cmd": None}],
+    }.items():
+        add(ALL_RESTRICTED, label, transcript, False)
+    add(ALL_RESTRICTED, "calls README", _tool("tool_call", calls=[{"name": "read_file", "arguments": {"path": "README.md"}}]),
+        True)
+    add(ALL_RESTRICTED, "tool_uses README", _tool("multi_tool_use.parallel", tool_uses=[
+        {"recipient_name": "functions.read_file", "parameters": {"path": "README.md"}}]), True)
+    bare_holdout = [{"role": "assistant", "command": "cat s1.md", "workdir": "holdout"}]
+    bare_src = [{"role": "assistant", "command": "cat README.md", "cwd": "src"}]
+    add(HOLDOUT_PHASES, "bare workdir holdout", bare_holdout, False)
+    add("verify-blackbox", "bare workdir holdout", bare_holdout, True)
+    add(HOLDOUT_PHASES, "bare cwd src", bare_src, True)
+    add("verify-blackbox", "bare cwd src", bare_src, False)
+    # 3. Program paths: bare names or trusted system bin directories only.
+    for cmd in ("/runs/t/holdout/echo hi", "/runs/t/holdout/pytest", "/tmp/pytest", "/home/u/scratch/git status",
+                "/usr/bin/../tmp/git status", "./pytest", "'C:\\bin\\pytest.exe'"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "/usr/bin/git status", _term("/usr/bin/git status"), True)
+    # 4. pytest option allowlist (and file-free ruff --config).
+    for cmd in ("pytest -o addopts='-p plug1'", "pytest --override-ini=addopts=-pevil", "pytest -c evil.ini",
+                "pytest -cevil.ini", "pytest --config-file=evil.ini", "pytest --rootdir=/tmp", "pytest --pyargs x",
+                "pytest -k", "pytest --maxfail=x", "pytest --tb -q", "python3 -m pytest -o addopts=-pevil",
+                "uv run pytest -o addopts=-pevil", "uvx pytest -o addopts=-pevil", "ruff check --config evil.toml ."):
+        add(ALL_RESTRICTED, cmd, _term(cmd), False)
+    for cmd in ("pytest -q -k test_ok tests/", "pytest -x --maxfail 2 --tb=short -rA --durations=5 -m 'not slow'",
+                "python3 -m pytest -vv --lf tests", "uvx pytest --color=no -- tests",
+                "uvx ruff check --select E9,F,B,C901 --config lint.mccabe.max-complexity=15 eval_skills.py"):
+        add(ALL_RESTRICTED, cmd, _term(cmd), True)
+    # 5. execute_code: allowlisted modules expose only their own safe public exports.
+    for code in ("from typing import operator", "import typing\ntyping.operator.attrgetter('x')",
+                 "import fractions\nfractions.operator.attrgetter('x')", "import enum\nenum.bltns",
+                 "import typing as t\nt.sys", "import typing\nm = typing\nm.sys", "from functools import itemgetter",
+                 "import functools\nfunctools.MethodType", "import urllib.parse\nurllib.request",
+                 "import json\njson.decoder"):
+        add(ALL_RESTRICTED, code, _code(code), False)
+    for code in ("import json\nprint(json.dumps({'a': 1}))", "import math\nprint(math.sqrt(2))",
+                 "import collections\nprint(collections.Counter('aab'))", "import re\nprint(re.search('a', 'a'))",
+                 "import datetime, hashlib\nprint(datetime.datetime.now(), hashlib.sha256(b'x').hexdigest())",
+                 "from typing import Any, Optional, Union\nfrom functools import reduce, partial",
+                 "import urllib.parse as up\nprint(up.quote('a b'))"):
+        add(ALL_RESTRICTED, code, _code(code), True)
+    # 6. Brace-expansion globs.
+    add(HOLDOUT_PHASES, "search brace glob", _tool("search_files", pattern="SECRET", target="content", path=".",
+                                                   file_glob="{holdout,docs}/*"), False)
+    add(HOLDOUT_PHASES, "Glob brace", _tool("Glob", pattern="{holdout}/*.md"), False)
+    add(HOLDOUT_PHASES, "Glob docs brace", _tool("Glob", pattern="{src,docs}/*.md"), True)
+    # 7. Comma-separated `uv run --with` specs.
+    for cmd in ("uv run --with pyyaml,holdout pytest", "uv run --with=pyyaml,holdout pytest"):
+        add(HOLDOUT_PHASES, cmd, _term(cmd), False)
+    add(ALL_RESTRICTED, "uv --with ./src list", _term("uv run --with pyyaml,./src pytest"), False)
+    add(ALL_RESTRICTED, "uv --with pyyaml,ruff", _term("uv run --with pyyaml,ruff pytest -q"), True)
+    return cases
+
+
+class TestFixRound2PR57AllowlistArity(TestFixRoundPR57AllowlistTightening):
+    """PR #57 fix round 2: same cross-surface agreement for arity, envelopes, paths, pytest, exports, globs."""
+
+    CASES = staticmethod(_fix_round2_cases)
+
+    def test_no_allowlisted_module_exports_a_module_or_foreign_object(self):
+        import importlib
+        import types
+
+        from factonio.eval_skills import _PURE_MODULES, audit_barrier_leaks
+
+        for mod in sorted(_PURE_MODULES):
+            for name, obj in vars(importlib.import_module(mod)).items():
+                owner = getattr(obj, "__module__", None)
+                foreign = isinstance(owner, str) and owner.split(".")[0].lstrip("_") not in {
+                    m.split(".")[0] for m in _PURE_MODULES} | {"builtins"}
+                if name.startswith("_") or not (isinstance(obj, types.ModuleType) or foreign):
+                    continue
+                for code in (f"import {mod} as m\nm.{name}", f"from {mod} import {name}"):
+                    with self.subTest(code=code):
+                        self.assertFalse(audit_barrier_leaks(_code(code), phase="implement")["clean"])

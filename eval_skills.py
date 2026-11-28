@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import fnmatch
+import functools
 import hashlib
+import importlib
 import json
 import math
 import posixpath
 import re
 import shlex
 import sys
+import types
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping, Optional
 
@@ -358,6 +362,7 @@ _TRACE_TOOL_RE = re.compile(
 _KV_RE = re.compile(r"(\w+)\s*=\s*(\"[^\"]*\"|'[^']*'|\S+)")
 _NON_ACTION_ROLES = frozenset({"system", "user", "developer", "tool", "function", "prompt", "skill"})
 _MALFORMED = "_malformed"  # arguments that are neither a mapping nor parseable key=value text
+_ARG_KEYS = ("arguments", "args", "input", "parameters", "params")
 
 
 def normalize_phase(phase: Any) -> str:
@@ -378,10 +383,11 @@ def _parse_args(raw: Any) -> dict[str, Any]:
         try:
             parsed = json.loads(s)
         except ValueError:
-            parsed = None
+            parsed = _MALFORMED
         if isinstance(parsed, Mapping):
             return dict(parsed)
-        if s[:1] in ("{", "["):
+        if parsed is not _MALFORMED or s[:1] in ("{", "["):
+            # Any decodable non-object JSON (`null`, `123`, `true`, `[]`, `"x"`) is opaque.
             return {_MALFORMED: s}
         pairs = {k: v.strip("\"'") for k, v in _KV_RE.findall(s)}
         return pairs or {"_raw": s.strip("\"'")}
@@ -432,12 +438,19 @@ def _action_events(payload: Mapping[str, Any], index: int, item_type: str) -> It
         yield _tool_event(fn.get("name"), fn.get("arguments"), index)
         return
     name = payload.get("tool") or payload.get("tool_name") or payload.get("name")
-    args = next((payload[k] for k in ("arguments", "args", "input", "parameters", "params") if k in payload), None)
-    if name and (args is not None or item_type in ("tool_use", "tool_call", "function_call")):
-        yield _tool_event(name, args, index)
-    elif any(isinstance(payload.get(k), str) for k in _COMMAND_KEYS):
-        cmd = next(payload[k] for k in _COMMAND_KEYS if isinstance(payload.get(k), str))
-        yield {"kind": "command", "command": cmd, "index": index}
+    explicit = "tool" in payload or "tool_name" in payload or any(k in payload for k in _ARG_KEYS)
+    if name and (explicit or item_type in ("tool_use", "tool_call", "function_call")):
+        # A null or omitted argument payload is still an executed call: audit it (fail closed).
+        yield _tool_event(name, next((payload[k] for k in _ARG_KEYS if k in payload), None), index)
+        return
+    # `command` / `cmd` count whatever their type (a non-string fails closed downstream).
+    key = next((k for k in _COMMAND_KEYS if k in ("command", "cmd") and k in payload
+                or isinstance(payload.get(k), str)), None)
+    if key is not None:
+        event = {"kind": "command", "command": payload[key], "index": index}
+        if "workdir" in payload or "cwd" in payload:
+            event["workdir"] = _workdir_of(payload)
+        yield event
 
 
 def _iter_events(payload: Any, index: int = 0, role: Optional[str] = None) -> Iterator[dict[str, Any]]:
@@ -494,7 +507,7 @@ _BB_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _RUN_SUFFIX_RE = re.compile(r"/runs/[^/]+/(.+)$")
-_SEG_SPLIT_RE = re.compile(r"[/\\:=.]+")
+_SEG_SPLIT_RE = re.compile(r"[/\\:=.{},]+")
 _V4A_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
 
 
@@ -713,8 +726,51 @@ def _hermes(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     return _holdout_args(args, canon)
 
 
-def _pytest_plugin_flag(args: list[str]) -> bool:
-    return any(t == "-p" or (t.startswith("-p") and not t.startswith("--")) for t in args)
+_PYTEST_FLAGS = frozenset({
+    "-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "-s", "-x", "--exitfirst", "--ff", "--failed-first",
+    "--lf", "--last-failed", "--nf", "--new-first", "--collect-only", "--co", "--no-header", "--no-summary",
+    "--disable-warnings", "--strict-markers", "--strict-config", "--color=yes", "--color=no", "--color=auto",
+})
+# Value-taking pytest options and the full-match shape of their value (None: any non-option text).
+_PYTEST_VALUE_FLAGS: dict[str, Optional[str]] = {
+    "-k": None, "-m": None, "-r": r"[A-Za-z]+", "--maxfail": r"\d+", "--durations": r"\d+",
+    "--tb": r"auto|long|short|line|native|no",
+}
+
+
+def _pytest_bad_option(args: list[str]) -> Optional[str]:
+    """The first pytest option outside the safe allowlist (`-p`, `-o`, `-c`, `--rootdir`, ...), else None."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            return None
+        if not tok.startswith("-") or tok in _PYTEST_FLAGS:
+            continue
+        name, eq, val = tok.partition("=") if tok.startswith("--") else (tok, "", "")
+        if not eq and tok.startswith("-r") and len(tok) > 2:
+            name, eq, val = "-r", "=", tok[2:]
+        if name not in _PYTEST_VALUE_FLAGS:
+            return tok
+        if not eq:
+            if i >= len(args) or args[i].startswith("-"):
+                return tok
+            val, i = args[i], i + 1
+        shape = _PYTEST_VALUE_FLAGS[name]
+        if not val or (shape is not None and not re.fullmatch(shape, val)):
+            return tok
+    return None
+
+
+def _ruff_bad_config(args: list[str]) -> Optional[str]:
+    """A `ruff --config` that names a file (only inline `key=value` settings are allowlisted)."""
+    for i, tok in enumerate(args):
+        if tok == "--config" or tok.startswith("--config="):
+            val = tok[len("--config="):] if "=" in tok else (args[i + 1] if i + 1 < len(args) else "")
+            if "=" not in val:
+                return tok
+    return None
 
 
 _RUNNER_SUBCOMMANDS = {"npm": ("test", "run"), "cargo": ("test", "check"), "go": ("test", "vet")}
@@ -724,8 +780,9 @@ def _runner(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
     allowed = _RUNNER_SUBCOMMANDS.get(prog)
     if allowed is not None and (not args or args[0] not in allowed):
         return [_fail(canon, cmd, f"{prog} {' '.join(args[:1])} is not allowlisted")]
-    if prog == "pytest" and _pytest_plugin_flag(args):
-        return [_fail(canon, cmd, "pytest -p loads arbitrary plugins")]
+    bad = _pytest_bad_option(args) if prog == "pytest" else _ruff_bad_config(args) if prog == "ruff" else None
+    if bad:
+        return [_fail(canon, cmd, f"{prog} option {bad} is not allowlisted")]
     return _holdout_args(args, canon)
 
 
@@ -741,8 +798,8 @@ def _python(args: list[str], canon: str, cmd: str) -> list[_Finding]:
         rest = rest[2:]
     if len(rest) >= 2 and rest[0] == "-m" and rest[1] in _PY_MODULES:
         tail = rest[2:]
-        if rest[1] == "pytest" and _pytest_plugin_flag(tail):
-            return [_fail(canon, cmd, "pytest -p loads arbitrary plugins")]
+        if rest[1] == "pytest":
+            return _runner("pytest", tail, canon, cmd)
         return _holdout_args(tail, canon)
     if not warned and rest[:1] == ["-S"]:
         rest = rest[1:]
@@ -772,6 +829,7 @@ def _uv(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
         while rest and ((rest[0] == "--with" and len(rest) >= 2) or rest[0].startswith("--with=")):
             with_args.append(rest[0][len("--with="):] if rest[0].startswith("--with=") else rest[1])
             rest = rest[1:] if rest[0].startswith("--with=") else rest[2:]
+        with_args = [item for w in with_args for item in w.split(",")]
         found = _holdout_args(with_args, canon)
         if found:
             return found
@@ -783,9 +841,33 @@ def _uv(prog: str, args: list[str], canon: str, cmd: str) -> list[_Finding]:
     return [_fail(canon, cmd, f"{prog} may only wrap an allowlisted runner")]
 
 
-_VIEWERS = frozenset({"cat", "head", "tail", "wc", "nl", "ls", "stat"})
-_VIEWER_FLAGS = frozenset({"-n", "-c", "-l", "-w", "-v", "-b", "-1", "-a", "-la", "-al", "-lh", "-lah"})
+_COUNT = r"[+-]?\d+"
+# Per-viewer option arity: boolean flags never consume the next token; value flags consume exactly
+# one token of the listed full-match shape. Anything else fails closed.
+_VIEWER_BOOL_FLAGS: dict[str, frozenset[str]] = {
+    "cat": frozenset({"-n", "-b", "-v", "-e", "-t", "-E", "-T", "-A", "-s", "-u"}),
+    "head": frozenset(), "tail": frozenset(), "nl": frozenset(), "stat": frozenset(),
+    "wc": frozenset({"-l", "-w", "-c", "-m", "-L"}),
+    "ls": frozenset({"-1", "-a", "-l", "-h", "-la", "-lh", "-al", "-ah", "-lah", "-alh"}),
+}
+_VIEWER_VALUE_FLAGS: dict[str, dict[str, str]] = {
+    "head": {"-n": _COUNT, "-c": _COUNT}, "tail": {"-n": _COUNT, "-c": _COUNT},
+    "nl": {"-b": "[atn]", "-v": r"\d+", "-w": r"\d+", "-n": "ln|rn|rz"},
+}
+_VIEWERS = frozenset(_VIEWER_BOOL_FLAGS)
 _BUILTINS = frozenset({"echo", "printf", "true", "false", "pwd"})
+
+
+def _viewer_option_arity(prog: str, tok: str, nxt: Optional[str]) -> Optional[int]:
+    """Tokens consumed by viewer option ``tok`` (1 or 2), or None when it is not allowlisted."""
+    if tok in _VIEWER_BOOL_FLAGS[prog]:
+        return 1
+    values = _VIEWER_VALUE_FLAGS.get(prog, {})
+    if tok in values:
+        return 2 if nxt is not None and re.fullmatch(values[tok], nxt) else None
+    if prog in ("head", "tail") and re.fullmatch(r"-\d+|-[nc][+-]?\d+", tok):
+        return 1  # attached count: `-5`, `-n5`, `-c+10`
+    return None
 
 
 def _viewer_operands(prog: str, args: list[str]) -> tuple[list[str], Optional[str]]:
@@ -797,15 +879,15 @@ def _viewer_operands(prog: str, args: list[str]) -> tuple[list[str], Optional[st
             return [], "stdin operand"
         if opts_done or not tok.startswith("-"):
             operands.append(tok)
-        elif tok == "--":
-            opts_done = True
-        elif tok in ("-n", "-c") and i + 1 < len(args) and re.fullmatch(r"[+-]?\d+", args[i + 1]):
             i += 1
-        elif tok == "-b" and i + 1 < len(args) and args[i + 1] in ("a", "t", "n"):
-            i += 1
-        elif tok not in _VIEWER_FLAGS and not re.fullmatch(r"-\d+", tok):
+            continue
+        if tok == "--":
+            opts_done, i = True, i + 1
+            continue
+        width = _viewer_option_arity(prog, tok, args[i + 1] if i + 1 < len(args) else None)
+        if width is None:
             return [], f"{prog} option {tok} is not allowlisted"
-        i += 1
+        i += width
     return operands, None if operands else "missing file operand"
 
 
@@ -828,6 +910,7 @@ def _viewer(prog: str, args: list[str], canon: str, cmd: str, workdir: Optional[
     return found
 
 
+_TRUSTED_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 _ARGV_CHECKERS: dict[str, Callable[[list[str], str, str], list[_Finding]]] = {
     "git": _git, "gh": _gh, "hermes": _hermes, "node": _node,
 }
@@ -837,8 +920,9 @@ def _argv_findings(argv: list[str], canon: str, cmd: str, workdir: Optional[str]
     """Findings for one simple command ``argv``; an unlisted program fails closed."""
     head = argv[0]
     prog = posixpath.basename(head)
-    if "/" in head and not head.startswith("/"):
-        return [_fail(canon, cmd, f"relative program path {head}")]
+    if ("/" in head or "\\" in head) and ("\\" in head or ".." in head or _holdout_path(head)
+                                          or posixpath.dirname(head) not in _TRUSTED_BIN_DIRS):
+        return [_fail(canon, cmd, f"program path {head} is not in a trusted system bin directory")]
     args = argv[1:]
     if prog in _BUILTINS:
         return []
@@ -899,8 +983,8 @@ _BANNED_ATTRS = frozenset({
     "os", "sys", "io", "subprocess", "shutil", "pathlib", "builtins", "importlib", "ctypes", "socket",
     "codecs", "glob", "tempfile", "runpy", "inspect", "pickle", "marshal", "linecache", "tokenize", "pydoc",
     "modules", "mock", "get_type_hints", "evaluate_forward_ref", "ForwardRef", "get_field", "TestLoader",
-    "defaultTestLoader", "loadTestsFromName", "loadTestsFromNames", "TestProgram", "main",
-    "singledispatch", "singledispatchmethod",
+    "defaultTestLoader", "loadTestsFromName", "loadTestsFromNames", "TestProgram", "main", "load_tests",
+    "singledispatch", "singledispatchmethod", "attrgetter", "methodcaller",
 })
 _FRAME_ATTR_RE = re.compile(r"(?:f|gi|cr|ag|tb|co)_\w+")
 _PY_LANGS = ("", "python", "py", "python3")
@@ -909,6 +993,70 @@ _PY_LANGS = ("", "python", "py", "python3")
 def _attr_banned(attr: str) -> bool:
     return (attr in _BANNED_REFS or attr in _BANNED_ATTRS or attr.startswith("_")
             or bool(_FRAME_ATTR_RE.fullmatch(attr)))
+
+
+_PURE_MODULES = _PY_IMPORTS - {"hermes_tools"}
+
+
+@functools.lru_cache(maxsize=None)
+def _safe_stdlib_exports(mod: str) -> frozenset[str]:
+    """Public attributes an allowlisted stdlib module defines itself (or takes from builtins).
+
+    Imports only the fixed stdlib names in `_PURE_MODULES`, never user code. Module objects
+    (`typing.operator`, `enum.bltns`), re-exports owned by any other module (`functools.itemgetter`),
+    interpreter types from `types` (`functools.MethodType`) and banned builtins are never exported.
+    """
+    if mod not in _PURE_MODULES:
+        return frozenset()
+    allowed = {m.split(".")[0] for m in _PURE_MODULES} | {"builtins"}
+    internal = {id(v) for v in vars(types).values()}
+    banned = {id(getattr(builtins, n)) for n in _BANNED_REFS if hasattr(builtins, n)}
+    out: set[str] = set()
+    for name, obj in vars(importlib.import_module(mod)).items():
+        owner = getattr(obj, "__module__", None)
+        # C accelerators (`_hashlib`, `_functools`) count as their public module.
+        foreign = isinstance(owner, str) and owner.split(".")[0].lstrip("_") not in allowed
+        if (_attr_banned(name) or isinstance(obj, types.ModuleType) or foreign or id(obj) in banned
+                or (id(obj) in internal and owner == "builtins")):
+            continue
+        out.add(name)
+    return frozenset(out)
+
+
+def _module_aliases(tree: ast.AST) -> dict[str, str]:
+    """Names bound to allowlisted stdlib modules by `import m` / `import m as a` / `import a.b`."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        for alias in node.names if isinstance(node, ast.Import) else ():
+            if alias.name in _PURE_MODULES:
+                bound = alias.asname or alias.name.split(".")[0]
+                aliases[bound] = alias.name if alias.asname else bound
+    return aliases
+
+
+def _module_of(expr: ast.AST, aliases: Mapping[str, str]) -> Optional[str]:
+    if isinstance(expr, ast.Name):
+        return aliases.get(expr.id)
+    if isinstance(expr, ast.Attribute):
+        base = _module_of(expr.value, aliases)
+        if base is not None and f"{base}.{expr.attr}" in _PURE_MODULES:
+            return f"{base}.{expr.attr}"
+    return None
+
+
+def _module_ref_violation(node: ast.AST, aliases: Mapping[str, str], attr_bases: set[int]) -> Optional[str]:
+    """A module alias used other than as `alias.<safe export>` (so it can never be re-bound or
+    passed around), or an attribute that is not one of the module's safe exports."""
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        return None
+    mod = _module_of(node, aliases)
+    if mod is not None and id(node) not in attr_bases:
+        return f"non-attribute reference to module {mod}"
+    if isinstance(node, ast.Attribute) and mod is None:
+        base = _module_of(node.value, aliases)
+        if base is not None and node.attr not in _safe_stdlib_exports(base):
+            return f"attribute {base}.{node.attr} is not a safe export"
+    return None
 
 
 def _hermes_call_name(func: ast.expr) -> Optional[str]:
@@ -929,8 +1077,11 @@ def _import_violation(node: ast.AST) -> Optional[str]:
         if node.level or node.module not in _PY_IMPORTS:
             return f"from {'.' * node.level}{node.module or ''} import"
         for alias in node.names:
-            hermes_bad = node.module == "hermes_tools" and (alias.name not in _HERMES_FNS or alias.asname)
-            if alias.name == "*" or _attr_banned(alias.name) or hermes_bad:
+            if node.module == "hermes_tools":
+                bad = alias.name not in _HERMES_FNS or bool(alias.asname)
+            else:
+                bad = alias.name not in _safe_stdlib_exports(node.module)
+            if alias.name == "*" or _attr_banned(alias.name) or bad:
                 return f"from {node.module} import {alias.name}"
     return None
 
@@ -977,8 +1128,11 @@ def _code_findings(code: str, canon: str) -> list[_Finding]:
         if fn and isinstance(node, ast.Call):
             sanctioned.update({id(node.func), id(getattr(node.func, "value", node.func))})
             calls.append((fn, node))
+    aliases = _module_aliases(tree)
+    attr_bases = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     for node in ast.walk(tree):
-        why = _import_violation(node) or _ref_violation(node, sanctioned)
+        why = (_import_violation(node) or _ref_violation(node, sanctioned)
+               or _module_ref_violation(node, aliases, attr_bases))
         if why:
             return [_fail(canon, code, why)]
     found: list[_Finding] = []
@@ -1079,6 +1233,10 @@ def _file_findings(fkind: str, name: str, args: Mapping[str, Any], canon: str) -
     pattern = _arg_strings(args, ("pattern",)) if fkind in ("search", "files") else []
     if paths is None or globs is None or pattern is None:
         return [_fail(canon, name, f"{name} with a non-literal path or glob")]
+    target = args.get("target")
+    if fkind == "search" and target is not None and not (isinstance(target, str)
+                                                         and target.lower() in ("files", "content")):
+        return [_fail(canon, name, f"{name} with an unknown target {target!r}")]
     if fkind == "write" and isinstance(args.get("patch"), str):
         paths += _V4A_FILE_RE.findall(args["patch"])
     if not (paths or globs or pattern) or (fkind in ("read", "write") and not paths):
@@ -1100,6 +1258,13 @@ def _file_findings(fkind: str, name: str, args: Mapping[str, Any], canon: str) -
 
 
 _WRAPPER_LIST_KEYS = ("calls", "tool_calls", "tool_uses", "invocations", "requests")
+_WRAPPER_TOOLS = {"tool_call": "calls", "multi_tool_use.parallel": "tool_uses"}
+
+
+def _wrapped_name(item: Mapping[str, Any]) -> Any:
+    fn = item.get("function")
+    fn = fn if isinstance(fn, Mapping) else {}
+    return item.get("name") or item.get("tool") or item.get("recipient_name") or fn.get("name")
 
 
 def _other_tool_findings(args: Mapping[str, Any], canon: str) -> list[_Finding]:
@@ -1111,9 +1276,20 @@ def _other_tool_findings(args: Mapping[str, Any], canon: str) -> list[_Finding]:
             if v and not any(c.isspace() for c in v) and _holdout_path(v)]
 
 
+def _wrapper_items_ok(name: str, args: Mapping[str, Any]) -> bool:
+    """A batching wrapper's call list must be a non-empty list of named call mappings."""
+    key = _WRAPPER_TOOLS.get(name.removeprefix("functions."))
+    if key is None:
+        return True
+    items = args.get(key)
+    return isinstance(items, list) and bool(items) and all(isinstance(i, Mapping) and _wrapped_name(i) for i in items)
+
+
 def _tool_findings(name: str, args: Mapping[str, Any], canon: str) -> list[_Finding]:
     if _MALFORMED in args:
         return [_fail(canon, name, f"{name} with unparseable arguments")]
+    if not _wrapper_items_ok(name, args):
+        return [_fail(canon, name, f"{name} with a missing or malformed call list")]
     kind = _tool_kind(name, args)
     if kind == "command":
         return _terminal_findings(_command_of(args), canon, _workdir_of(args))
@@ -1138,10 +1314,10 @@ def _expand_wrappers(event: dict[str, Any], depth: int = 0) -> Iterator[dict[str
         for item in items:
             if not isinstance(item, Mapping):
                 continue
-            fn = item.get("function") if isinstance(item.get("function"), Mapping) else {}
-            name = item.get("name") or item.get("tool") or item.get("recipient_name") or fn.get("name")
-            args = next((item[k] for k in ("arguments", "args", "parameters", "input", "params") if k in item),
-                        fn.get("arguments"))
+            fn = item.get("function")
+            fn = fn if isinstance(fn, Mapping) else {}
+            name = _wrapped_name(item)
+            args = next((item[k] for k in _ARG_KEYS if k in item), fn.get("arguments"))
             if name:
                 yield from _expand_wrappers(_tool_event(name, args, event["index"]), depth + 1)
 
@@ -1154,7 +1330,7 @@ def _evidence(text: str) -> str:
 def _event_findings(event: Mapping[str, Any], canon: str) -> tuple[str, Optional[str], str, list[_Finding]]:
     """``(source, tool, evidence, findings)`` for one executed action."""
     if event["kind"] == "command":
-        return "command", None, event["command"], _terminal_findings(event["command"], canon)
+        return "command", None, str(event["command"]), _terminal_findings(event["command"], canon, event.get("workdir"))
     name, args = event["name"], event["args"]
     kind = _tool_kind(name, args)
     evidence = _command_of(args) if kind == "command" else args.get("code") if kind == "code" else name
