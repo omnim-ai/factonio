@@ -218,10 +218,10 @@
       "id": "repos",
       "surface": "PR gate, merge, stacked PRs & worktrees",
       "paths": [
-        "repos.py"
+        "repos/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_pr_gate_hardening tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_pr_gate_hardening tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade -v'"
       ],
       "scenarios": [
         "`pr-gate` reports live head_sha and ready_to_merge",

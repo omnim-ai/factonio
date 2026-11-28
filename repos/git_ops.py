@@ -1,0 +1,358 @@
+"""Pure git helpers: patch-ids, patch continuity, trunk drift, default-branch sync, stacked-branch seeding.
+
+Also owns the default `git` / `gh` seam implementations the package facade binds as
+``factonio.repos._run_git`` / ``_run_git_ro`` / ``_run_gh``."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from ..git_cli import git_err, run_gh, run_git
+from ..validators import validate_default_branch
+
+# Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
+_facade = sys.modules[__package__]
+
+
+def run_gh_default(
+    args: list[str], *, cwd: Optional[Path] = None, timeout: int = 30
+) -> subprocess.CompletedProcess[str]:
+    """Default `gh` runner, bound as the facade seam ``factonio.repos._run_gh``."""
+    return run_gh(args, cwd=cwd, timeout=timeout)
+
+
+def run_git_default(
+    args: list[str],
+    *,
+    cwd: Path,
+    input_text: Optional[str] = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``."""
+    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout)
+
+
+def run_git_ro_default(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    """Read-only git probe: never refresh/rewrite the index or take optional locks."""
+    return _facade._run_git(["--no-optional-locks", *args], cwd=cwd, timeout=timeout)
+
+
+def validate_git_ref(value: Any, field: str = "ref") -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty git revision; got {value!r}")
+    ref = value.strip()
+    if ref.startswith("-"):
+        raise ValueError(f"{field} must not start with '-'; got {value!r}")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref):
+        raise ValueError(f"{field} must not contain whitespace or control characters; got {value!r}")
+    return ref
+
+
+def validate_remote(value: Any) -> str:
+    remote = validate_git_ref(value, "remote")
+    if any(ch in remote for ch in "/\\:") or ".." in remote:
+        raise ValueError(f"remote must be a plain remote name; got {value!r}")
+    return remote
+
+
+def is_configured_remote(cwd: Path, remote: str) -> bool:
+    """True only when ``remote`` is a named remote in ``cwd``'s git config (not a path or URL)."""
+    # Exact line membership: a configured name containing spaces must not tokenize into others.
+    proc = _facade._run_git(["remote"], cwd=cwd)
+    if proc.returncode != 0 or remote not in (proc.stdout or "").splitlines():
+        return False
+    return _facade._run_git(["remote", "get-url", "--", remote], cwd=cwd).returncode == 0
+
+
+def sync_local_default_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
+    """Fast-forward the local `branch` to `origin/<branch>` without disturbing any checkout.
+
+    - Checked out on `branch` with a clean tree: `git fetch` + `git merge --ff-only`.
+    - Checked out on `branch` with a dirty tree: skipped.
+    - Any other branch / detached HEAD: strict fast-forward refspec `origin <branch>:<branch>`
+      (git refuses non-fast-forwards and branches checked out in any worktree).
+    Never raises: returns ``(synced, note)``.
+    """
+    try:
+        branch = validate_default_branch(branch)
+        repo_path = Path(repo_path)
+        head = _facade._run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_path)
+        if head.returncode != 0:
+            return False, "skipped: " + git_err(head, "rev-parse")
+        current = head.stdout.strip()
+        if current == branch:
+            status = _facade._run_git(["status", "--porcelain"], cwd=repo_path)
+            if status.returncode != 0:
+                return False, "skipped: " + git_err(status, "status")
+            if status.stdout.strip():
+                return False, f"skipped: working tree on '{branch}' is dirty"
+            fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
+            if fetch.returncode != 0:
+                return False, "skipped: " + git_err(fetch, "fetch")
+            ff = _facade._run_git(["merge", "--ff-only", f"origin/{branch}"], cwd=repo_path, timeout=60)
+            if ff.returncode != 0:
+                return False, "skipped: " + git_err(ff, "merge --ff-only")
+            return True, f"fast-forwarded checked-out '{branch}' to origin/{branch}"
+        fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
+        if fetch.returncode != 0:
+            return False, "skipped: " + git_err(fetch, "fetch")
+        upd = _facade._run_git(["fetch", "origin", f"{branch}:{branch}"], cwd=repo_path, timeout=120)
+        if upd.returncode != 0:
+            return False, "skipped: " + git_err(upd, "fetch (fast-forward refspec)")
+        return True, f"fast-forwarded local '{branch}' to origin/{branch} (checkout on '{current}' untouched)"
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return False, f"skipped: {exc}"
+
+
+def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None) -> Optional[str]:
+    """Return the stable `git patch-id` of a commit, range, or merge-base diff (None if empty).
+
+    - ``base_ref`` given: ``git diff <base_ref>...<rev>`` (all PR commits since the merge-base).
+    - ``rev`` contains ``..``: ``git diff <rev>``.
+    - Otherwise: ``git show --format= --patch <rev>``.
+    Raises ``ValueError`` for unsafe refs and ``RuntimeError`` on git failures.
+    """
+    cwd = Path(repo_path)
+    rev = validate_git_ref(rev, "rev")
+    if base_ref is not None:
+        base = validate_git_ref(base_ref, "base_ref")
+        diff_args = ["diff", f"{base}...{rev}"]
+    elif ".." in rev:
+        diff_args = ["diff", rev]
+    else:
+        diff_args = ["show", "--format=", "--patch", rev]
+    diff = _facade._run_git([*diff_args, "--"], cwd=cwd, timeout=120)
+    if diff.returncode != 0:
+        raise RuntimeError(git_err(diff, diff_args[0]))
+    if not diff.stdout.strip():
+        return None
+    pid = _facade._run_git(["patch-id", "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120)
+    if pid.returncode != 0:
+        raise RuntimeError(git_err(pid, "patch-id"))
+    tokens = pid.stdout.split()
+    return tokens[0] if tokens else None
+
+
+def _resolve_commit(cwd: Path, rev: str) -> str:
+    proc = _facade._run_git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd=cwd)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"git rev-parse: unknown commit {rev!r}")
+    return proc.stdout.strip()
+
+
+def verify_patch_continuity(
+    repo_path: str | Path,
+    verified_sha: str,
+    head_sha: str,
+    *,
+    base_ref: Optional[str] = None,
+    verified_base_ref: Optional[str] = None,
+) -> dict[str, Any]:
+    """Check whether `head_sha` carries the same patch as the verified commit (`git patch-id --stable`).
+
+    A verdict stays valid across mechanical rebases when the stable patch-ids match.
+    """
+    try:
+        cwd = Path(repo_path)
+        verified_rev = _resolve_commit(cwd, validate_git_ref(verified_sha, "verified_sha"))
+        head_rev = _resolve_commit(cwd, validate_git_ref(head_sha, "head_sha"))
+        same_commit = verified_rev == head_rev
+        verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref)
+        head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "continuous": False,
+            "verified_sha": verified_sha,
+            "head_sha": head_sha,
+            "error": str(exc),
+        }
+    if same_commit:
+        continuous, reason = True, "same commit"
+    elif verified_pid is None or head_pid is None:
+        continuous, reason = False, "empty diff; patch-id unavailable"
+    elif verified_pid == head_pid:
+        continuous, reason = True, "patch-id match (mechanical rebase)"
+    else:
+        continuous, reason = False, "patch-id mismatch (content changed since verification)"
+    return {
+        "ok": True,
+        "continuous": continuous,
+        "same_commit": same_commit,
+        "verified_sha": verified_rev,
+        "head_sha": head_rev,
+        "verified_patch_id": verified_pid,
+        "head_patch_id": head_pid,
+        "reason": reason,
+    }
+
+
+_WORKFLOW_DIR_B = b".github/workflows/"
+_LOCKFILE_NAMES_B = frozenset(n.encode("ascii") for n in {
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+    "poetry.lock", "pipfile.lock", "uv.lock", "pdm.lock", "cargo.lock", "gemfile.lock", "composer.lock",
+    "go.sum", "flake.lock", "mix.lock", "pubspec.lock", "podfile.lock", "packages.lock.json", "gradle.lockfile",
+})
+_REBASE_REQUIRED_POLICIES = frozenset({"overlap_rebase_required", "workflow_rebase_required"})
+
+
+def _is_lockfile(path: bytes) -> bool:
+    return path.rsplit(b"/", 1)[-1].lower() in _LOCKFILE_NAMES_B
+
+
+def assess_trunk_drift(
+    repo_path: str | Path,
+    head_ref: str = "HEAD",
+    *,
+    base_branch: Optional[str] = None,
+    default_branch: str = "main",
+    remote: str = "origin",
+    fetch: bool = False,
+) -> dict[str, Any]:
+    """Compare files changed on `<remote>/<base>` vs. the PR since their merge-base.
+
+    ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``.
+    ``policy`` tiers the drift: ``clean`` (trunk not ahead), ``workflow_rebase_required`` (trunk touched
+    ``.github/workflows/``), ``overlap_rebase_required`` (trunk and PR touched the same file),
+    ``lockfile_only`` (trunk only touched lockfiles), ``disjoint`` (anything else), or ``unavailable`` on
+    error; ``rebase_required`` is True only for the two ``*_rebase_required`` policies.
+    """
+    try:
+        cwd = Path(repo_path)
+        branch = validate_default_branch(base_branch or default_branch)
+        remote = validate_remote(remote)
+        head_ref = validate_git_ref(head_ref, "head_ref")
+        trunk_ref = f"{remote}/{branch}"
+        if fetch:
+            proc = _facade._run_git(["fetch", remote, branch], cwd=cwd, timeout=120)
+            if proc.returncode != 0:
+                raise RuntimeError(git_err(proc, "fetch"))
+        proc = _facade._run_git(["merge-base", trunk_ref, head_ref], cwd=cwd)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise RuntimeError(git_err(proc, "merge-base"))
+        merge_base = proc.stdout.strip()
+        proc = _facade._run_git(["rev-list", "--count", f"{merge_base}..{trunk_ref}"], cwd=cwd)
+        if proc.returncode != 0:
+            raise RuntimeError(git_err(proc, "rev-list"))
+        ahead = int(proc.stdout.strip() or 0)
+
+        def _names(rng: str) -> set[bytes]:
+            # -z + bytes: Git paths are arbitrary bytes (not necessarily UTF-8); classify them raw so one
+            # undecodable filename can never make the drift gate unavailable (fail open).
+            out = run_git(
+                ["--no-optional-locks", "diff", "--name-only", "-z", rng, "--"], cwd=cwd, timeout=60, text=False
+            )
+            if out.returncode != 0:
+                detail = out.stderr.decode("utf-8", "replace").strip() or f"exit {out.returncode}"
+                raise RuntimeError(f"git diff --name-only failed: {detail}")
+            return {p for p in out.stdout.split(b"\0") if p}
+
+        trunk_raw = _names(f"{merge_base}..{trunk_ref}")
+        pr_raw = _names(f"{merge_base}..{head_ref}")
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False, "has_drift": False, "has_overlap": False, "overlapping_files": [],
+            "policy": "unavailable", "rebase_required": False, "workflow_files": [], "error": str(exc),
+        }
+
+    def _display(paths: Iterable[bytes]) -> list[str]:
+        return sorted({p.decode("utf-8", "replace") for p in paths})
+
+    overlap_raw = trunk_raw & pr_raw
+    workflow_raw = {p for p in trunk_raw if p.startswith(_WORKFLOW_DIR_B)}
+    overlapping = _display(overlap_raw)
+    workflow_files = _display(workflow_raw)
+    if ahead == 0:
+        policy = "clean"
+    elif workflow_raw:
+        policy = "workflow_rebase_required"
+    elif overlap_raw:
+        policy = "overlap_rebase_required"
+    elif trunk_raw and all(_is_lockfile(p) for p in trunk_raw):
+        policy = "lockfile_only"
+    else:
+        policy = "disjoint"
+    return {
+        "ok": True,
+        "trunk_ref": trunk_ref,
+        "head_ref": head_ref,
+        "merge_base": merge_base,
+        "trunk_commits_ahead": ahead,
+        "trunk_files": _display(trunk_raw),
+        "pr_files": _display(pr_raw),
+        "overlapping_files": overlapping,
+        "has_drift": ahead > 0,
+        "has_overlap": bool(overlapping),
+        "policy": policy,
+        "rebase_required": policy in _REBASE_REQUIRED_POLICIES,
+        "workflow_files": workflow_files,
+    }
+
+
+def verify_commit(cwd: Path, rev: str) -> Optional[str]:
+    proc = _facade._run_git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd=cwd)
+    sha = proc.stdout.strip() if proc.returncode == 0 else ""
+    return sha or None
+
+
+def fetch_refspec(cwd: Path, remote: str, refspec: str) -> bool:
+    return _facade._run_git(["fetch", "--no-tags", remote, refspec], cwd=cwd, timeout=120).returncode == 0
+
+
+def fetch_branch(cwd: Path, remote: str, branch: str) -> bool:
+    return fetch_refspec(cwd, remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+
+
+def fetch_pull_head(cwd: Path, remote: str, pr_number: int) -> bool:
+    n = int(pr_number)
+    return fetch_refspec(cwd, remote, f"+refs/pull/{n}/head:refs/factonio/pull/{n}/head")
+
+
+def seed_stacked_branch(
+    repo_path: str | Path,
+    base_branch: str,
+    branch_name: str,
+    *,
+    remote: str = "origin",
+) -> dict[str, Any]:
+    """Create local ``branch_name`` at the tip of ``base_branch`` without touching any checkout.
+
+    Resolves ``refs/heads/<base_branch>`` then ``refs/remotes/<remote>/<base_branch>``. Hermes's
+    worktree dispatcher checks out an existing branch as-is, so a seeded branch anchors a stacked
+    card's worktree on its parent. Raises ``ValueError`` only for unsafe names; every git problem
+    (not a repo, base ref missing) returns ``{"ok": False, "seeded": False, "reason": ...}``.
+    """
+    base = validate_default_branch(base_branch)
+    branch = validate_default_branch(branch_name)
+    remote = validate_remote(remote)
+    out: dict[str, Any] = {
+        "ok": False, "seeded": False, "branch_name": branch, "base_branch": base,
+        "base_commit": None, "base_ref": None,
+    }
+    cwd = Path(repo_path).expanduser()
+    try:
+        if not (cwd / ".git").exists():
+            return {**out, "reason": f"not a git repository: {cwd}"}
+        probe = _facade._run_git(["rev-parse", "--is-inside-work-tree"], cwd=cwd)
+        if probe.returncode != 0:
+            return {**out, "reason": git_err(probe, "rev-parse")}
+        fmt = _facade._run_git(["check-ref-format", "--branch", branch], cwd=cwd)
+        if fmt.returncode != 0:
+            return {**out, "reason": f"invalid branch name {branch!r}"}
+        existing = verify_commit(cwd, f"refs/heads/{branch}")
+        if existing:
+            return {**out, "ok": True, "already_exists": True, "base_commit": existing,
+                    "base_ref": f"refs/heads/{branch}", "reason": "branch already exists"}
+        for ref in (f"refs/heads/{base}", f"refs/remotes/{remote}/{base}"):
+            sha = verify_commit(cwd, ref)
+            if sha:
+                made = _facade._run_git(["branch", "--no-track", branch, sha], cwd=cwd)
+                if made.returncode != 0:
+                    return {**out, "reason": git_err(made, "branch")}
+                return {**out, "ok": True, "seeded": True, "base_commit": sha, "base_ref": ref}
+        return {**out, "reason": f"base branch {base!r} not found locally (refs/heads or {remote}/)"}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {**out, "reason": str(exc)}
