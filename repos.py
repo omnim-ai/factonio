@@ -43,7 +43,7 @@ from .validators import (
     validate_pr_number,
 )
 from .validators import normalize_repo as normalize_repo  # public re-export
-from .vocabulary import INACTIVE_CARD_STATUSES
+from .vocabulary import INACTIVE_CARD_STATUSES, scrub_loosening_hints
 from .vocabulary import WORKTREE_BUCKETS as WORKTREE_BUCKETS  # public re-export
 
 
@@ -860,7 +860,100 @@ def _gate_patch_continuity(
     return verify_patch_continuity(cwd, verified_head_sha, str(head_sha), base_ref=base_ref)
 
 
+def _gate_result(gate: dict[str, Any]) -> str:
+    if not gate.get("ok"):
+        return "error"
+    return "ready" if gate.get("ready_to_merge") else "blocked"
+
+
+def _record_gate_row(
+    decision: str,
+    *,
+    phase: str,
+    repo_spec: str,
+    why: str,
+    fallback: str,
+    evidence: dict[str, Any],
+    result: str,
+    tenant: Optional[str],
+    card_id: Optional[str],
+    actor: Optional[str],
+) -> None:
+    """One best-effort trail row; prose that merely names an override knob is scrubbed from ``why``.
+
+    Recorded under ``trail.best_effort()`` so a held or contended ``trail.db`` lock skips the row
+    within a bounded budget instead of stalling the gate or a confirmed merge.
+    """
+    from .trail import best_effort, record_transition
+
+    with best_effort():
+        record_transition(
+            decision,
+            repo_slug=str(repo_spec or ""),
+            phase=phase,
+            why=scrub_loosening_hints(why, fallback)[:500],
+            evidence=evidence,
+            result=result,
+            tenant=tenant or "",
+            card_id=card_id or "",
+            actor=actor or "orchestrator",
+        )
+
+
+def _record_pr_gate(
+    repo_spec: str, pr_number: Any, gate: dict[str, Any], *,
+    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+) -> None:
+    checks = gate.get("checks") if isinstance(gate.get("checks"), dict) else {}
+    blockers = list(gate.get("blockers") or [])
+    result = _gate_result(gate)
+    why = (
+        "All merge gate tiers clear"
+        if result == "ready"
+        else ("; ".join(blockers) if blockers else str(gate.get("error") or "gate inspection failed"))
+    )
+    _record_gate_row(
+        "pr_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"PR gate {result}",
+        evidence={
+            "pr_number": int(pr_number),
+            "head_sha": gate.get("head_sha"),
+            "blocker_tier": gate.get("blocker_tier"),
+            "checks_passed": len(checks.get("passed") or []),
+            "checks_failed": len(checks.get("failed") or []),
+            "checks_pending": len(checks.get("pending") or []),
+        },
+        result=result, tenant=tenant, card_id=card_id, actor=actor,
+    )
+
+
 def inspect_pr_gate(
+    repo_spec: str,
+    pr_number: int,
+    *,
+    verified_head_sha: Optional[str] = None,
+    check_trunk_drift: bool = True,
+    fetch: bool = False,
+    remote: str = "origin",
+    record_trail: bool = True,
+    tenant: Optional[str] = None,
+    card_id: Optional[str] = None,
+    actor: str = "orchestrator",
+) -> dict[str, Any]:
+    """Inspect a PR's merge gate; with ``record_trail`` append one ``pr_gate`` row to ``trail.db``.
+
+    Internal callers (stack gate, merge, patch-id, restack) pass ``record_trail=False`` so each
+    user-facing call records exactly one row. See ``_inspect_pr_gate`` for the gate semantics.
+    """
+    gate = _inspect_pr_gate(
+        repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
+        fetch=fetch, remote=remote,
+    )
+    if record_trail:
+        _record_pr_gate(repo_spec, pr_number, gate, tenant=tenant, card_id=card_id, actor=actor)
+    return gate
+
+
+def _inspect_pr_gate(
     repo_spec: str,
     pr_number: int,
     *,
@@ -1078,7 +1171,59 @@ def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[
     return order, warnings
 
 
+def _record_stack_gate(
+    repo_spec: str, stack: dict[str, Any], pr_numbers: list[int], *,
+    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+) -> None:
+    result = _gate_result(stack)
+    next_action = stack.get("next_action") if isinstance(stack.get("next_action"), dict) else {}
+    if result == "ready":
+        why = "All stacked PRs clear every merge gate tier"
+    elif result == "error":
+        why = str(stack.get("error") or "stack gate inspection failed")
+    else:
+        why = f"next_action={next_action.get('action')} on PR #{next_action.get('pr_number')}: " + "; ".join(
+            str(b) for b in (next_action.get("blockers") or [])
+        )
+    _record_gate_row(
+        "pr_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"Stack gate {result}",
+        evidence={
+            "stack_pr_numbers": pr_numbers,
+            "order": stack.get("order"),
+            "contiguous_ready_run": stack.get("contiguous_ready_run"),
+            "ceiling": stack.get("ceiling"),
+            "highest_blocker_tier": stack.get("highest_blocker_tier"),
+        },
+        result=result, tenant=tenant, card_id=card_id, actor=actor,
+    )
+
+
 def inspect_stack_gate(
+    repo_spec: str,
+    pr_numbers: Any,
+    *,
+    check_trunk_drift: bool = True,
+    fetch: bool = False,
+    remote: str = "origin",
+    record_trail: bool = True,
+    tenant: Optional[str] = None,
+    card_id: Optional[str] = None,
+    actor: str = "orchestrator",
+) -> dict[str, Any]:
+    """Gate a PR stack; with ``record_trail`` append one stack ``pr_gate`` row (never per-PR rows).
+
+    Invalid ``pr_numbers`` raise ``ValueError`` before any row is written. See ``_inspect_stack_gate``.
+    """
+    stack = _inspect_stack_gate(
+        repo_spec, pr_numbers, check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote,
+    )
+    if record_trail:
+        numbers = list(stack.get("pr_numbers") or pr_numbers)
+        _record_stack_gate(repo_spec, stack, numbers, tenant=tenant, card_id=card_id, actor=actor)
+    return stack
+
+
+def _inspect_stack_gate(
     repo_spec: str,
     pr_numbers: Any,
     *,
@@ -1105,7 +1250,9 @@ def inspect_stack_gate(
         raise ValueError("pr_numbers must be a non-empty list of positive integers")
 
     gates = {
-        n: inspect_pr_gate(repo_spec, n, check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote)
+        n: inspect_pr_gate(
+            repo_spec, n, check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote, record_trail=False,
+        )
         for n in numbers
     }
     repo_entry = get_repo(repo_spec)
@@ -1492,7 +1639,79 @@ def assess_trunk_drift(
     }
 
 
+_MERGE_METHODS = ("squash", "merge", "rebase")
+
+
+def _record_merge(
+    repo_spec: str, pr_number: Any, res: dict[str, Any], *,
+    expected_head_sha: Optional[str], method: str, allow_patch_continuity: bool, allow_stacked_merge: bool,
+    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+) -> None:
+    if res.get("merged"):
+        result = "merged"
+    elif res.get("queued"):
+        result = "queued"
+    else:
+        result = "refused"
+    pr_number = int(pr_number)
+    gate = res.get("gate") if isinstance(res.get("gate"), dict) else {}
+    if result == "refused" and gate.get("is_stacked") and not allow_stacked_merge:
+        why = f"Refused stacked PR #{pr_number} on {gate.get('base_branch')!r}: merge the stack bottom-up and restack"
+    else:
+        why = str(res.get("error") or f"PR #{pr_number} {result}")
+    used_method = res.get("method") or method or "squash"
+    _record_gate_row(
+        "merge_pr", phase="merge", repo_spec=repo_spec, why=why, fallback=f"PR #{pr_number} {result}",
+        evidence={
+            "pr_number": pr_number,
+            "head_sha": res.get("head_sha") or gate.get("head_sha"),
+            "expected_head_sha": expected_head_sha,
+            # merge_pr falls back to squash for unknown methods; never echo caller text into evidence.
+            "method": used_method if used_method in _MERGE_METHODS else "squash",
+            "url": res.get("url"),
+            # Overrides are logged only when used so trail audits can flag them.
+            **({"allow_stacked_merge": True} if allow_stacked_merge else {}),
+            **({"allow_patch_continuity": True} if allow_patch_continuity else {}),
+        },
+        result=result, tenant=tenant, card_id=card_id, actor=actor,
+    )
+
+
 def merge_pr(
+    repo_spec: str,
+    pr_number: int,
+    *,
+    expected_head_sha: Optional[str] = None,
+    method: str = "squash",
+    delete_branch: bool = True,
+    tenant: Optional[str] = None,
+    allow_patch_continuity: bool = False,
+    allow_stacked_merge: bool = False,
+    check_trunk_drift: bool = True,
+    fetch: bool = False,
+    record_trail: bool = True,
+    card_id: Optional[str] = None,
+    actor: str = "orchestrator",
+) -> dict[str, Any]:
+    """Merge a verified PR; with ``record_trail`` append one ``merge_pr`` row (merged/queued/refused).
+
+    The internal gate inspection never records its own ``pr_gate`` row. See ``_merge_pr``.
+    """
+    res = _merge_pr(
+        repo_spec, pr_number, expected_head_sha=expected_head_sha, method=method, delete_branch=delete_branch,
+        tenant=tenant, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
+        check_trunk_drift=check_trunk_drift, fetch=fetch,
+    )
+    if record_trail:
+        _record_merge(
+            repo_spec, pr_number, res, expected_head_sha=expected_head_sha, method=method,
+            allow_patch_continuity=bool(allow_patch_continuity), allow_stacked_merge=bool(allow_stacked_merge),
+            tenant=tenant, card_id=card_id, actor=actor,
+        )
+    return res
+
+
+def _merge_pr(
     repo_spec: str,
     pr_number: int,
     *,
@@ -1529,6 +1748,7 @@ def merge_pr(
         verified_head_sha=expected_head_sha or None,
         check_trunk_drift=check_trunk_drift,
         fetch=fetch,
+        record_trail=False,
     )
     if not gate.get("ok"):
         return {**gate, "merged": False, "queued": False}
@@ -2049,7 +2269,7 @@ def inspect_pr_patch_id(
     fetch: bool = False,
 ) -> dict[str, Any]:
     """Stable patch-id of a live PR measured against its true base (``<remote>/<baseRefName>``)."""
-    gate = inspect_pr_gate(repo_spec, pr_number, check_trunk_drift=False)
+    gate = inspect_pr_gate(repo_spec, pr_number, check_trunk_drift=False, record_trail=False)
     if not gate.get("ok"):
         return {**gate, "patch_id": None}
     out: dict[str, Any] = {
@@ -2206,7 +2426,7 @@ def restack_pr(
     if old_base_sha is not None:
         old_base_sha = _validate_git_ref(old_base_sha, "old_base_sha")
 
-    gate = inspect_pr_gate(repo_spec, pr_number, check_trunk_drift=False)
+    gate = inspect_pr_gate(repo_spec, pr_number, check_trunk_drift=False, record_trail=False)
     entry, cwd = _registered_checkout(repo_spec)
     full_repo = str(gate.get("repo") or (entry or {}).get("repo") or normalize_repo(repo_spec)[0])
     repo_slug = str((entry or {}).get("slug") or normalize_repo(full_repo)[1])

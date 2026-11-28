@@ -6,6 +6,7 @@ import contextlib
 import copy
 import os
 import re
+import stat
 import tempfile
 import threading
 from pathlib import Path
@@ -339,19 +340,106 @@ def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         return _read_repos_store()
 
 
-def save_settings(updates: Mapping[str, Any], *, config_path: Optional[Path] = None) -> dict[str, Any]:
-    """Persist Factonio settings into config.yaml (and durable repos.json for `repos`)."""
-    import hermes_yaml as yaml
+_SETTINGS_THREAD_LOCK = threading.RLock()
+_SETTINGS_LOCK_STATE = threading.local()
 
+
+def _settings_target(config_path: Optional[Path] = None) -> Path:
+    """The canonical ``config.yaml`` that ``save_settings`` writes (a symlinked file is written through).
+
+    Always fully resolved so every spelling of one file (relative, ``./`` aliases, symlinked
+    parents) maps to one ``settings_lock`` key; otherwise nested holders deadlock on the flock.
+    """
+    target = Path(config_path) if config_path is not None else get_root_hermes_home_path() / "config.yaml"
+    return target.expanduser().resolve()
+
+
+@contextlib.contextmanager
+def settings_lock(config_path: Optional[Path] = None) -> Iterator[None]:
+    """Serialize ``config.yaml`` read-modify-write transactions, like ``repos_store_lock()``.
+
+    In-process re-entrant lock plus an exclusive ``fcntl.flock`` on the sibling
+    ``<config.yaml>.lock`` of the resolved target, so other threads and processes are excluded.
+    Re-entrant per thread and per lockfile: nested holders of the same lock reuse the outer flock.
+    """
+    lock_path = _settings_target(config_path)
+    lock_path = lock_path.with_name(lock_path.name + ".lock")
+    key = str(lock_path)
+    with _SETTINGS_THREAD_LOCK:
+        held: dict[str, int] = getattr(_SETTINGS_LOCK_STATE, "held", None) or {}
+        _SETTINGS_LOCK_STATE.held = held
+        if held.get(key, 0) > 0:
+            held[key] += 1
+            try:
+                yield
+            finally:
+                held[key] -= 1
+            return
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(key, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_text(target: Path, text: str, *, prefix: str) -> None:
+    """Write ``text`` to a fsynced sibling temp file, then ``os.replace`` it onto ``target``.
+
+    An existing target keeps its permission bits; the temp file is removed on any failure.
+    """
+    try:
+        mode: Optional[int] = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, prefix=prefix, suffix=".tmp", delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+def save_settings(updates: Mapping[str, Any], *, config_path: Optional[Path] = None) -> dict[str, Any]:
+    """Persist Factonio settings into config.yaml (and durable repos.json for `repos`).
+
+    The read-modify-write runs under ``settings_lock()`` and lands via an atomic, fsynced
+    ``os.replace`` so concurrent writers never lose updates or leave a torn ``config.yaml``.
+    """
     remaining = dict(updates)
     if "repos" in remaining and isinstance(remaining["repos"], Mapping) and config_path is None:
         save_repos_store(remaining.pop("repos"))
         if not remaining:
             return load_settings(use_root=True)
 
-    target = config_path or (get_root_hermes_home_path() / "config.yaml")
-    if target.is_symlink():
-        target = target.resolve()
+    with settings_lock(config_path):
+        _write_settings(_settings_target(config_path), remaining)
+    return load_settings(use_root=config_path is None)
+
+
+def _write_settings(target: Path, remaining: Mapping[str, Any]) -> None:
+    import hermes_yaml as yaml
+
     target.parent.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {}
     if target.is_file():
@@ -379,8 +467,7 @@ def save_settings(updates: Mapping[str, Any], *, config_path: Optional[Path] = N
     for key, value in remaining.items():
         settings[key] = copy.deepcopy(value)
 
-    target.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    return load_settings(use_root=config_path is None)
+    _atomic_write_text(target, yaml.safe_dump(data, sort_keys=False), prefix=".config.")
 
 
 def list_repos() -> dict[str, dict[str, Any]]:

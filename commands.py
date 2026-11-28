@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -52,6 +53,16 @@ from .trail import (
     render_trail_text,
     trail_payload,
 )
+
+
+def _cli_trail_context() -> dict[str, Any]:
+    """Trail tenant/card/actor for CLI-originated rows, from the Kanban worker env when present."""
+    card = os.environ.get("HERMES_KANBAN_TASK") or None
+    return {
+        "tenant": os.environ.get("HERMES_TENANT") or None,
+        "card_id": card,
+        "actor": "worker" if card else "orchestrator",
+    }
 
 
 def _publish_policy_label(repo: dict[str, Any]) -> str:
@@ -1104,7 +1115,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
             if getattr(args, "stack", None):
                 try:
                     numbers = [int(tok) for tok in str(args.stack).replace(" ", "").split(",") if tok]
-                    stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch))
+                    stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **_cli_trail_context())
                 except ValueError as exc:
                     stack = {"ok": False, "error": str(exc), "ready_to_merge": False}
                 if as_json:
@@ -1123,6 +1134,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
                 sys.exit(1)
             res = inspect_pr_gate(
                 args.repo, args.pr_number, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
+                **_cli_trail_context(),
             )
             if as_json:
                 print(json.dumps(res, indent=2, default=str))
@@ -1320,7 +1332,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
                 elif action == "show":
                     res = show_harness(args.repo)
                 else:
-                    res = audit_harness(args.repo, base_ref=args.base_ref)
+                    res = audit_harness(args.repo, base_ref=args.base_ref, **_cli_trail_context())
             except ValueError as exc:
                 if as_json:
                     print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

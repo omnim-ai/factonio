@@ -43,8 +43,7 @@ from .repos import (
     restack_stack,
     update_repo,
 )
-from .trail import log_decision, record_transition
-from .vocabulary import scrub_loosening_hints
+from .trail import log_decision
 
 
 def _json_ok(payload: dict[str, Any]) -> str:
@@ -65,6 +64,12 @@ def _trail_context(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _domain_trail_kwargs(args: dict[str, Any]) -> dict[str, Any]:
+    """`_trail_context` as domain keyword arguments (empty tenant/card become ``None``)."""
+    ctx = _trail_context(args)
+    return {"tenant": ctx["tenant"] or None, "card_id": ctx["card_id"] or None, "actor": ctx["actor"]}
+
+
 def _strict_int(value: Any, name: str, *, default: Optional[int] = None, minimum: int = 1) -> Optional[int]:
     """Integer tool argument: booleans, floats and non-decimal strings are rejected, never coerced."""
     if value is None:
@@ -78,105 +83,6 @@ def _strict_int(value: Any, name: str, *, default: Optional[int] = None, minimum
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}")
     return value
-
-
-_scrub_loosening_hints = scrub_loosening_hints
-
-
-def _gate_result(gate: dict[str, Any]) -> str:
-    if not gate.get("ok"):
-        return "error"
-    return "ready" if gate.get("ready_to_merge") else "blocked"
-
-
-def _record_pr_gate(args: dict[str, Any], gate: dict[str, Any]) -> None:
-    checks = gate.get("checks") if isinstance(gate.get("checks"), dict) else {}
-    blockers = list(gate.get("blockers") or [])
-    result = _gate_result(gate)
-    why = (
-        "All merge gate tiers clear"
-        if result == "ready"
-        else ("; ".join(blockers) if blockers else str(gate.get("error") or "gate inspection failed"))
-    )
-    record_transition(
-        "pr_gate",
-        repo_slug=str(args.get("repo") or ""),
-        phase="gate",
-        why=_scrub_loosening_hints(why, f"PR gate {result}")[:500],
-        evidence={
-            "pr_number": int(args["pr_number"]),
-            "head_sha": gate.get("head_sha"),
-            "blocker_tier": gate.get("blocker_tier"),
-            "checks_passed": len(checks.get("passed") or []),
-            "checks_failed": len(checks.get("failed") or []),
-            "checks_pending": len(checks.get("pending") or []),
-        },
-        result=result,
-        **_trail_context(args),
-    )
-
-
-def _record_stack_gate(args: dict[str, Any], stack: dict[str, Any], pr_numbers: list[int]) -> None:
-    result = _gate_result(stack)
-    next_action = stack.get("next_action") if isinstance(stack.get("next_action"), dict) else {}
-    if result == "ready":
-        why = "All stacked PRs clear every merge gate tier"
-    elif result == "error":
-        why = str(stack.get("error") or "stack gate inspection failed")
-    else:
-        why = f"next_action={next_action.get('action')} on PR #{next_action.get('pr_number')}: " + "; ".join(
-            str(b) for b in (next_action.get("blockers") or [])
-        )
-    record_transition(
-        "pr_gate",
-        repo_slug=str(args.get("repo") or ""),
-        phase="gate",
-        why=_scrub_loosening_hints(why, f"Stack gate {result}")[:500],
-        evidence={
-            "stack_pr_numbers": pr_numbers,
-            "order": stack.get("order"),
-            "contiguous_ready_run": stack.get("contiguous_ready_run"),
-            "ceiling": stack.get("ceiling"),
-            "highest_blocker_tier": stack.get("highest_blocker_tier"),
-        },
-        result=result,
-        **_trail_context(args),
-    )
-
-
-def _record_merge(args: dict[str, Any], res: dict[str, Any], expected_head_sha: Optional[str]) -> None:
-    if res.get("merged"):
-        result = "merged"
-    elif res.get("queued"):
-        result = "queued"
-    else:
-        result = "refused"
-    pr_number = int(args["pr_number"])
-    gate = res.get("gate") if isinstance(res.get("gate"), dict) else {}
-    if result == "refused" and gate.get("is_stacked") and not args.get("allow_stacked_merge"):
-        why = f"Refused stacked PR #{pr_number} on {gate.get('base_branch')!r}: merge the stack bottom-up and restack"
-    else:
-        why = str(res.get("error") or f"PR #{pr_number} {result}")
-    method = res.get("method") or args.get("method") or "squash"
-    record_transition(
-        "merge_pr",
-        repo_slug=str(args.get("repo") or ""),
-        phase="merge",
-        why=_scrub_loosening_hints(why, f"PR #{pr_number} {result}")[:500],
-        evidence={
-            "pr_number": pr_number,
-            "head_sha": res.get("head_sha") or gate.get("head_sha"),
-            "expected_head_sha": expected_head_sha,
-            # merge_pr falls back to squash for unknown methods; never echo caller text into evidence.
-            "method": method if method in ("squash", "merge", "rebase") else "squash",
-            "url": res.get("url"),
-            # Overrides are logged only when used so trail audits can flag them.
-            **({"allow_stacked_merge": True} if args.get("allow_stacked_merge") else {}),
-            **({"allow_patch_continuity": True} if args.get("allow_patch_continuity") else {}),
-        },
-        result=result,
-        **_trail_context(args),
-    )
 
 
 def register_tools(ctx: Any) -> None:
@@ -731,23 +637,21 @@ def register_tools(ctx: Any) -> None:
             if stack_numbers:
                 if not isinstance(stack_numbers, list):
                     raise ValueError("stack_pr_numbers must be a list of PR numbers")
-                stack = inspect_stack_gate(str(args["repo"]), stack_numbers, fetch=bool(args.get("fetch", False)))
-            elif args.get("pr_number") is not None:
-                gate = inspect_pr_gate(
+                return _json_ok(inspect_stack_gate(
+                    str(args["repo"]), stack_numbers, fetch=bool(args.get("fetch", False)),
+                    **_domain_trail_kwargs(args),
+                ))
+            if args.get("pr_number") is not None:
+                return _json_ok(inspect_pr_gate(
                     str(args["repo"]),
                     int(args["pr_number"]),
                     verified_head_sha=args.get("verified_head_sha") or None,
                     fetch=bool(args.get("fetch", False)),
-                )
-            else:
-                raise ValueError("pass pr_number or stack_pr_numbers")
+                    **_domain_trail_kwargs(args),
+                ))
+            raise ValueError("pass pr_number or stack_pr_numbers")
         except Exception as exc:
             return _json_err(exc)
-        if stack_numbers:
-            _record_stack_gate(args, stack, list(stack.get("pr_numbers") or stack_numbers))
-            return _json_ok(stack)
-        _record_pr_gate(args, gate)
-        return _json_ok(gate)
 
     ctx.register_tool(
         name="factonio_pr_gate",
@@ -796,14 +700,13 @@ def register_tools(ctx: Any) -> None:
                 expected_head_sha=args.get("expected_head_sha"),
                 method=str(args.get("method") or "squash"),
                 delete_branch=bool(args.get("delete_branch", True)),
-                tenant=_trail_context(args)["tenant"] or None,
                 allow_patch_continuity=bool(args.get("allow_patch_continuity", False)),
                 allow_stacked_merge=bool(args.get("allow_stacked_merge", False)),
                 fetch=bool(args.get("fetch", False)),
+                **_domain_trail_kwargs(args),
             )
         except Exception as exc:
             return _json_err(exc)
-        _record_merge(args, res, args.get("expected_head_sha"))
         return _json_ok(res)
 
     ctx.register_tool(
@@ -933,7 +836,7 @@ def register_tools(ctx: Any) -> None:
             elif action == "show":
                 res = show_harness(repo)
             elif action == "audit":
-                res = audit_harness(repo, base_ref=args.get("base_ref") or None)
+                res = audit_harness(repo, base_ref=args.get("base_ref") or None, **_domain_trail_kwargs(args))
             else:
                 raise ValueError(f"action must be one of init, check, show, audit; got {action!r}")
             return _json_ok({"action": action, **res})

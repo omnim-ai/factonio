@@ -413,26 +413,21 @@ class TestAutomaticTransitions(unittest.TestCase):
     def test_pr_gate_and_merge_tools_record_outcomes(self):
         from factonio import trail
 
-        gate_blocked = {
-            "ok": True, "repo": "acme/sample", "pr_number": 21, "head_sha": "abc", "ready_to_merge": False,
-            "blockers": ["CI check failed: unit"], "blocker_tier": 3,
-            "checks": {"passed": ["lint"], "failed": ["unit"], "pending": []},
-        }
-        merged = {"ok": True, "merged": True, "queued": False, "repo": "acme/sample", "pr_number": 21,
-                  "head_sha": "abc", "url": "https://github.com/acme/sample/pull/21", "method": "squash"}
-        refused = {"ok": False, "merged": False, "queued": False, "error": "HEAD mismatch: expected zzz",
-                   "gate": {"head_sha": "abc"}}
+        # Trail rows are recorded by the domain functions, so mock only the real `gh` boundary.
+        gate_blocked = _gh_pr_fixture(head_sha="abc", passed=["lint"], failed=["CI check failed: unit"])
+        green = _gh_pr_fixture(head_sha="abc", passed=["lint", "unit"], failed=[])
 
         with isolated_hermes_home() as home, _no_worker_env():
             _register_repo(home)
             tools = _tools()
-            with mock.patch("factonio.agent_tools.inspect_pr_gate", return_value=gate_blocked):
+            with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
                 out = json.loads(tools["factonio_pr_gate"]["handler"](
                     {"repo": "acme/sample", "pr_number": 21, "tenant": "acme-sample-i18", "card_id": "t_impl"}))
             self.assertEqual(out["blocker_tier"], 3)
-            with mock.patch("factonio.agent_tools.merge_pr", side_effect=[refused, merged]):
+            with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
                 tools["factonio_merge_pr"]["handler"](
                     {"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "zzz", "tenant": "acme-sample-i18"})
+            with mock.patch("factonio.repos._run_gh", _FakeGh(green)):
                 with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18", "HERMES_KANBAN_TASK": "t_w"}):
                     tools["factonio_merge_pr"]["handler"]({"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "abc"})
 
@@ -452,6 +447,42 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertIn("HEAD mismatch", rows[1]["why"])
             self.assertEqual(rows[1]["evidence"]["expected_head_sha"], "zzz")
             self.assertEqual((rows[2]["actor"], rows[2]["card_id"]), ("worker", "t_w"))
+
+
+def _gh_pr_fixture(*, head_sha: str, passed: list[str], failed: list[str]) -> dict[str, Any]:
+    """GraphQL `pullRequest` node for PR #21 with the given completed check runs."""
+    contexts = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "SUCCESS"} for n in passed]
+    contexts += [{"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "FAILURE"} for n in failed]
+    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}}
+    return {
+        "number": 21, "url": "https://github.com/acme/sample/pull/21", "title": "Add retries", "state": "OPEN",
+        "isDraft": False, "headRefName": "feat/retries", "headRefOid": head_sha, "baseRefName": "main",
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+        "reviewThreads": {**page, "nodes": []},
+        "commits": {"nodes": [{"commit": {"oid": head_sha, "statusCheckRollup": {
+            "state": "FAILURE" if failed else "SUCCESS", "contexts": {**page, "nodes": contexts},
+        }}}]},
+    }
+
+
+class _FakeGh:
+    """Stand-in for `factonio.repos._run_gh`: serves the gate query, `pr merge`, and a MERGED readback."""
+
+    def __init__(self, pr: dict[str, Any]) -> None:
+        self.pr = pr
+
+    def __call__(self, args: list[str], **kwargs: Any):
+        import subprocess
+
+        if args[:2] == ["api", "graphql"]:
+            out = {"data": {"repository": {"pullRequest": self.pr, "defaultBranchRef": {"name": "main"}}}}
+        elif args[:2] == ["pr", "merge"]:
+            out = None
+        elif args[:2] == ["pr", "view"]:
+            out = {"state": "MERGED", "mergedAt": "2026-11-28T12:00:00Z", "baseRefName": "main"}
+        else:
+            raise AssertionError(f"unexpected gh call {args}")
+        return subprocess.CompletedProcess(args=["gh", *args], returncode=0, stdout=json.dumps(out) if out else "")
 
 
 class TestLogDecisionTool(unittest.TestCase):

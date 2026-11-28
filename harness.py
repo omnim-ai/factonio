@@ -2752,7 +2752,59 @@ def _changed_files(root: Path, base_sha: Optional[str], *, include_harness_dir: 
     return sorted(p for p in changed if not (p == HARNESS_DIR_NAME or p.startswith(HARNESS_DIR_NAME + "/")))
 
 
-def audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[str, Any]:
+def audit_harness(
+    repo_spec: str,
+    *,
+    base_ref: Optional[str] = None,
+    record_trail: bool = True,
+    tenant: Optional[str] = None,
+    card_id: Optional[str] = None,
+    actor: str = "orchestrator",
+) -> dict[str, Any]:
+    """Read-only drift audit; with ``record_trail`` append one ``harness_audit`` row to ``trail.db``.
+
+    The checkout itself is never written. Invalid input (``ValueError``) records nothing.
+    """
+    audit = _audit_harness(repo_spec, base_ref=base_ref)
+    if record_trail:
+        _record_harness_audit(audit, base_ref=base_ref, tenant=tenant, card_id=card_id, actor=actor)
+    return audit
+
+
+def _record_harness_audit(
+    audit: dict[str, Any], *, base_ref: Optional[str],
+    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+) -> None:
+    from .trail import best_effort, record_transition
+
+    classification = audit.get("drift_classification") or {}
+    evidence = {
+        "drifted": bool(audit.get("drifted")),
+        "severity": audit.get("severity"),
+        "drift_classification": classification.get("classification") if isinstance(classification, dict) else None,
+        "base_ref": base_ref,
+        "base_commit": audit.get("base_commit"),
+        "head_commit": audit.get("head_commit"),
+        "stale_invariants": len(audit.get("stale_invariants") or []),
+        "manifest_errors": len(audit.get("manifest_errors") or []),
+    }
+    # Best-effort budget: a held trail.db lock skips the row instead of stalling a read-only audit.
+    # record_transition maps a registered ``owner/repo`` to its slug and keeps anything else verbatim.
+    with best_effort():
+        record_transition(
+            "harness_audit",
+            tenant=tenant or "",
+            repo_slug=str(audit.get("repo") or ""),
+            phase="harness",
+            card_id=card_id or "",
+            actor=actor or "orchestrator",
+            why=f"Harness audit: severity {audit.get('severity')}",
+            evidence=evidence,
+            result=str(audit.get("severity") or ""),
+        )
+
+
+def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[str, Any]:
     """Strictly read-only drift audit of the repo harness against the live repository."""
     target = _resolve_repo(repo_spec)
     root: Path = target["path"]
