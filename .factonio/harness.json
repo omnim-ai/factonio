@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "omnim-ai/factonio",
-  "generated_at": "2026-11-27T21:00:00Z",
+  "generated_at": "2026-11-28T15:40:00Z",
   "base_commit": null,
   "stack": [
     "hermes-plugin",
@@ -232,7 +232,8 @@
         "`restack` keeps patch-id continuity",
         "`worktrees` audit is read-only unless --prune-safe",
         "`publish_pr` refuses (no git push, no gh call, refused publish_pr trail row) on invalid input (including SCP-style/path remotes, unreadable body_file, any caller string (repo, branch, sha, raw title, body, body_file path and content, base, remote, tenant, card_id, actor) that is not a NUL-free UTF-8-encodable str, a branch or resolved base (explicit or persisted default_branch) failing `git check-ref-format refs/heads/<name>` / `--branch` or equal to `@`, and non-boolean draft), unregistered repo, missing checkout, branch == base, missing refs/heads/<branch>, HEAD drift or a remote that is not an exact configured remote name (line match + git remote get-url), still writing a sanitized refused trail row; otherwise pushes `<expected_head_sha>:refs/heads/<branch>`, opens the PR via a temporary --body-file that is always removed, and reports published only after `gh pr view` confirms head and base",
-        "`inspect_pr_gate`, `inspect_stack_gate` and `merge_pr` own their trail rows (`record_trail=True`, `tenant`, `card_id`, `actor`): one `pr_gate` row per gate or stack call, one `merge_pr` row per merge (merged / queued / refused), none from internal gate inspections (stack, merge, patch-id, restack); refusal `why` is scrubbed of override hints, overrides appear only as truthy evidence keys, and rows use the `trail.best_effort()` budget"
+        "`inspect_pr_gate`, `inspect_stack_gate` and `merge_pr` own their trail rows (`record_trail=True`, `tenant`, `card_id`, `actor`): one `pr_gate` row per gate or stack call, one `merge_pr` row per merge (merged / queued / refused), none from internal gate inspections (stack, merge, patch-id, restack); refusal `why` is scrubbed of override hints, overrides appear only as truthy evidence keys, and rows use the `trail.best_effort()` budget",
+        "`repos/` facade seams (`_run_gh`, `_run_git`, `_run_git_ro`, `_graphql_sleep`, `_require_clean_str`, `inspect_github_repo`, `audit_worktrees`, `_dirty_inventory`, `tempfile`) resolve at call time: `mock.patch.object(factonio.repos, \"tempfile\", fake)` reaches `publish_pr` (mkstemp) and `restack_pr` (mkdtemp)"
       ]
     },
     {
