@@ -316,7 +316,7 @@
       "id": "observability",
       "surface": "Decision trail, metrics & watchdog",
       "paths": [
-        "trail.py",
+        "trail/**",
         "metrics.py",
         "watchdog.py"
       ],

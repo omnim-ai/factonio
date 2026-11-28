@@ -208,9 +208,9 @@ class TestImportGraph(unittest.TestCase):
 
 class TestSingleSources(unittest.TestCase):
     def test_single_kanban_read_only_opener(self):
-        # `trail.py` opens its own `trail.db` read-only; every `kanban.db` opener is `store_kanban.py`.
+        # `trail/store.py` opens its own `trail.db` read-only; every `kanban.db` opener is `store_kanban.py`.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["store_kanban", "trail"])
+        self.assertEqual(holders, ["store_kanban", "trail.store"])
         self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
