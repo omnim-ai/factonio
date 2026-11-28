@@ -1135,7 +1135,8 @@ def bootstrap_verify_harness(
     preserved_hooks = False
     if hooks is None and existing:
         prior = _load_json(harness_json)
-        deprecated = _schema_deprecation_error(prior)
+        # discover_harness also sees deprecated kinds in the effective verify.md hooks (md-only / hybrid harness).
+        deprecated = _schema_deprecation_error(prior) or discover_harness(repo_path)["schema_error"]
         if deprecated:
             # Silently dropping v1 hooks on regeneration would remove every gate they declare.
             raise ValueError(f"Refusing to regenerate over a deprecated harness: {deprecated}; pass explicit hooks")
@@ -1473,14 +1474,15 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
         else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
     )
     code: Optional[int] = None
-    out, err, timed_out = "", "", False
+    # Raw bytes: CQS digests must see CRLF vs LF and invalid UTF-8; only the tails are decoded.
+    out, err, timed_out = b"", b"", False
     try:
         proc = subprocess.Popen(
             command, cwd=str(cwd), shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, errors="replace", env=env, **isolation,
+            stderr=subprocess.PIPE, env=env, **isolation,
         )
     except OSError as exc:
-        code, err = 127, str(exc)
+        code, err = 127, str(exc).encode("utf-8", "replace")
     else:
         try:
             try:
@@ -1492,8 +1494,8 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
                 try:
                     out, err = proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:  # a descendant escaped the group and holds the pipes
-                    out, err = "", ""
-                err = ((err or "") + f"\nTimed out after {timeout}s").strip()
+                    out, err = b"", b""
+                err = ((err or b"") + f"\nTimed out after {timeout}s".encode()).strip()
         finally:
             if proc.poll() is None:
                 _kill_process_tree(proc)
@@ -1507,10 +1509,10 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
         "ok": code == 0 and not timed_out,
         "timed_out": timed_out,
         "duration_s": round(time.monotonic() - started, 3),
-        "stdout": _tail(out),
-        "stderr": _tail(err),
-        "stdout_sha256": hashlib.sha256((out or "").encode("utf-8", "surrogateescape")).hexdigest(),
-        "stderr_sha256": hashlib.sha256((err or "").encode("utf-8", "surrogateescape")).hexdigest(),
+        "stdout": _tail((out or b"").decode("utf-8", errors="replace")),
+        "stderr": _tail((err or b"").decode("utf-8", errors="replace")),
+        "stdout_sha256": hashlib.sha256(out or b"").hexdigest(),
+        "stderr_sha256": hashlib.sha256(err or b"").hexdigest(),
     }
 
 
@@ -1658,7 +1660,7 @@ def _cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout
     for label, changed in changes.items():
         if changed:
             reasons.append(f"{label.replace('_', ' ')} changed {', '.join(changed[:5])}")
-    if s0["truncated"]:
+    if any(s["truncated"] for s in (s0, s1, s2)):
         reasons.append(f"watch_paths scan exceeded {_MAX_LIVE_SCAN} entries")
     diverged = _cqs_digest(r1) != _cqs_digest(r2)
     if diverged:
@@ -1722,6 +1724,8 @@ def _validate_test_files(root: Path, test_files: Any) -> list[str]:
         rel = raw.strip()
         if _unnormalized_repo_glob(rel) or rel.endswith("/") or any(ch in rel for ch in "*?["):
             raise ValueError(f"test file {raw!r} must be a normalized repo-relative path (no globs, '.', '..')")
+        if rel == ".git" or rel.startswith(".git/"):
+            raise ValueError(f"test file {rel!r} must not be git metadata (.git)")
         if not _is_real_file_under(root, rel):
             raise ValueError(f"test file {rel!r} must be a regular file in the checkout (no symlinks)")
         if rel not in out:
@@ -1812,8 +1816,9 @@ def prove_red_before_green(
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
         run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120, capture_errors=True)
-        run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True)
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Prune after rmtree so a failed `worktree remove` still drops `.git/worktrees/<wt>`.
+        run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True)
         result["worktree_removed"] = not tmp_dir.exists()
     result["red_proven"] = result["ok"] = not result["errors"]
     return result
@@ -2017,7 +2022,8 @@ def check_harness(
     manifest_errors, dead = _check_manifest(root, info, errors, warnings)
     md_hook_errors = _verify_md_hook_errors(info)
     errors.extend(md_hook_errors)
-    formal = _check_formal_invariants(root, info)
+    formal_base = _formal_base(root, info)
+    formal = _check_formal_invariants(root, info, formal_base)
     errors.extend(formal["errors"])
     warnings.extend(formal["warnings"])
 
@@ -2039,6 +2045,7 @@ def check_harness(
     if run_cqs:
         cqs = _check_run_cqs(root, info, errors)
     if executes:
+        formal = _recheck_formal_invariants(root, info, formal_base, formal, errors, warnings)
         # A Doctor command or hook may regenerate a frozen baseline while it runs: re-check after execution,
         # both against the live harness and against the contract fixed before anything ran (execution may also
         # unfreeze, remove or rewrite the hook, or move HEAD).
@@ -2103,16 +2110,62 @@ def _merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _check_formal_invariants(root: Path, info: dict[str, Any]) -> dict[str, Any]:
-    """`_audit_formal_invariants` for `check_harness`: dead covers, unresolved and stale `formal_spec` hooks."""
+def _formal_base(root: Path, info: dict[str, Any]) -> Optional[tuple[bool, Optional[str], Optional[str]]]:
+    """``(is_git, harness_base, base_source)`` for auditing ``info``'s `formal_spec` hooks, None when it has none."""
     if not info["present"] or not _formal_spec_hooks(info["hooks"]):
-        return _audit_formal_invariants(root, [], files=[], harness_base=None, harness_base_source=None, is_git=False)
+        return None
     is_git = _is_git_repo(root)
     base_sha, base_source = _audit_base(root, None, info["manifest"]) if is_git else (None, None)
+    return is_git, base_sha, base_source
+
+
+def _check_formal_invariants(root: Path, info: dict[str, Any],
+                             base: Optional[tuple[bool, Optional[str], Optional[str]]]) -> dict[str, Any]:
+    """`_audit_formal_invariants` for `check_harness`: dead covers, unresolved and stale `formal_spec` hooks of
+    ``info`` against the harness ``base`` from `_formal_base`."""
+    if base is None:
+        return _audit_formal_invariants(root, [], files=[], harness_base=None, harness_base_source=None, is_git=False)
+    is_git, base_sha, base_source = base
     return _audit_formal_invariants(
         root, info["hooks"], files=_invariant_files(root), harness_base=base_sha, harness_base_source=base_source,
         is_git=is_git,
     )
+
+
+_FORMAL_STATUS_RANK = {"unchecked": 0, "in_sync": 1, "stale": 2, "unresolved": 3}
+
+
+def _merge_formal(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]:
+    """Union of the pre- and post-execution `formal_spec` audits; each spec keeps its worst status."""
+    if not post["checked"]:
+        return pre
+    merged = dict(post) if not pre["checked"] else dict(pre)
+    for key in ("errors", "warnings", "manifest_errors"):
+        merged[key] = list(dict.fromkeys([*pre[key], *post[key]]))
+    for key in ("dead_cover_globs", "unresolved_sync_commits", "stale_formal_specs"):
+        seen: dict[str, Any] = {}
+        for item in [*pre[key], *post[key]]:
+            seen.setdefault(json.dumps(item, sort_keys=True), item)
+        merged[key] = list(seen.values())
+    merged["stale_invariants"] = merged["stale_formal_specs"]
+    worst: dict[str, dict[str, Any]] = {}
+    for entry in [*pre["invariants"], *post["invariants"]]:
+        cur = worst.get(entry["name"])
+        if cur is None or _FORMAL_STATUS_RANK.get(entry["status"], 0) > _FORMAL_STATUS_RANK.get(cur["status"], 0):
+            worst[entry["name"]] = entry
+    merged["invariants"] = list(worst.values())
+    merged["checked"] = True
+    return merged
+
+
+def _recheck_formal_invariants(root: Path, info: dict[str, Any],
+                               base: Optional[tuple[bool, Optional[str], Optional[str]]], formal: dict[str, Any],
+                               errors: list[str], warnings: list[str]) -> dict[str, Any]:
+    """Re-audit the pre-execution `formal_spec` contract after Doctor/hooks/CQS ran (they may edit covered files)."""
+    post = _check_formal_invariants(root, info, base)
+    errors.extend(e for e in post["errors"] if e not in errors)
+    warnings.extend(w for w in post["warnings"] if w not in warnings)
+    return _merge_formal(formal, post)
 
 
 # ---------------------------------------------------------------------------

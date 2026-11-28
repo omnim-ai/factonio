@@ -449,5 +449,123 @@ class TestMutationProof(unittest.TestCase):
             self.assertIn('"verified_commit"', dry["harness_json_content"])
 
 
+class TestFixRound1Regressions(unittest.TestCase):
+    """Panel vp_1a0a04d332: raw-byte CQS digests, post-run scan truncation, post-execution formal_spec staleness,
+    verify.md deprecated hooks on regeneration, and prove-red `.git` overlay / prune ordering."""
+
+    def _cqs_repo(self, home: Path, commands: list[str], **extra: Any) -> Path:
+        return TestCqsChecks()._repo(home, commands, **extra)
+
+    def test_cqs_hashes_raw_bytes(self):
+        from factonio.harness import run_cqs_checks
+
+        for label, first, second in (
+            ("crlf vs lf stdout", r"x\r\n", r"x\n"),
+            ("invalid utf-8 stdout", r"\377", r"\376"),
+            ("invalid utf-8 stderr", r"\377", r"\376"),
+        ):
+            with self.subTest(label=label), isolated_hermes_home() as home:
+                flag = home / "cqs-flag"
+                redirect = " >&2" if "stderr" in label else ""
+                cmd = (f"if [ -e '{flag}' ]; then printf '{second}'{redirect}; "
+                       f"else : > '{flag}'; printf '{first}'{redirect}; fi")
+                res = run_cqs_checks(self._cqs_repo(home, [cmd]))
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["results"][0]["output_diverged"])
+                runs = res["results"][0]["runs"]
+                self.assertNotEqual(runs[0]["stdout_sha256"] + runs[0]["stderr_sha256"],
+                                    runs[1]["stdout_sha256"] + runs[1]["stderr_sha256"])
+
+    def test_cqs_fails_closed_on_post_run_scan_truncation(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            repo = self._cqs_repo(home, ["mkdir -p build && for i in $(seq 1 40); do : > build/f$i; done"],
+                                  watch_paths=["**/*.lock"])
+            with mock.patch.object(harness, "_MAX_LIVE_SCAN", 20):
+                self.assertFalse(harness._snapshot_cqs_state(repo, ["**/*.lock"], True)["truncated"])
+                res = harness.run_cqs_checks(repo)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("watch_paths scan exceeded 20 entries" in e for e in res["errors"]), res["errors"])
+
+    def test_doctor_editing_covered_file_makes_required_formal_spec_stale(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], _git(repo, "rev-parse", "HEAD"))])
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            manifest["phases"]["doctor"] = ["echo '# drift' >> api/server.py"]
+            _rewrite_manifest(repo, **manifest)
+            _commit_all(repo, "harness")
+            self.assertTrue(check_harness(str(repo))["valid"])
+            chk = check_harness(str(repo), run_doctor=True)
+            self.assertTrue(chk["doctor"]["ok"])
+            self.assertEqual((chk["valid"], chk["ok"]), (False, False))
+            self.assertTrue(any("Stale required formal_spec 'model'" in e for e in chk["errors"]), chk["errors"])
+            self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "stale")
+            self.assertEqual(chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"], ["api/server.py"])
+
+    def test_regeneration_refuses_deprecated_verify_md_hooks(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        for mode in ("verify_md_only", "hybrid"):
+            for kwargs in ({"force": True}, {"dry_run": True}):
+                with self.subTest(mode=mode, **kwargs), isolated_hermes_home() as home:
+                    repo = _make_repo(home)
+                    bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check",
+                                                                "command": "true"}])
+                    hjson = repo / ".factonio" / "harness.json"
+                    if mode == "verify_md_only":
+                        hjson.unlink()
+                    else:
+                        manifest = json.loads(hjson.read_text(encoding="utf-8"))
+                        manifest.pop("hooks")
+                        hjson.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+                    md = repo / ".factonio" / "verify.md"
+                    md.write_text(md.read_text(encoding="utf-8").replace("(`static_check`, required)",
+                                                                         "(`invariant`, required)"), encoding="utf-8")
+                    before = {p.name: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+                    with self.assertRaisesRegex(ValueError, "Refusing to regenerate over a deprecated harness"):
+                        bootstrap_verify_harness(str(repo), **kwargs)
+                    self.assertEqual({p.name: p.read_bytes() for p in (repo / ".factonio").iterdir()}, before)
+
+    def test_prove_red_rejects_git_overlay_from_linked_worktree(self):
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo, base = TestProveRedBeforeGreen()._repo(home)
+            linked = home / "linked"
+            _git(repo, "worktree", "add", "-q", str(linked), "HEAD")
+            self.assertTrue((linked / ".git").is_file())
+            for bad in ([".git"], [".git/config"]):
+                with self.subTest(test_files=bad), self.assertRaisesRegex(ValueError, "git metadata"):
+                    prove_red_before_green(str(linked), base_ref=base, command="sh check.sh", test_files=bad)
+            res = prove_red_before_green(str(linked), base_ref=base, command="sh check.sh", test_files=["check.sh"])
+            self.assertTrue(res["red_proven"], res["errors"])
+            self.assertEqual(_git(repo, "worktree", "list", "--porcelain").count("worktree "), 2)
+
+    def test_prove_red_prunes_after_failed_worktree_remove(self):
+        from factonio import harness
+
+        real_run_git = harness.run_git
+
+        def failing_remove(args: list[str], **kwargs: Any) -> Any:
+            if args[:2] == ["worktree", "remove"]:
+                return real_run_git(["rev-parse", "--verify", "no-such-ref-xyz"], **kwargs)
+            return real_run_git(args, **kwargs)
+
+        with isolated_hermes_home() as home:
+            repo, base = TestProveRedBeforeGreen()._repo(home)
+            with mock.patch.object(harness, "run_git", failing_remove):
+                res = harness.prove_red_before_green(str(repo), base_ref=base, command="sh check.sh",
+                                                     test_files=["check.sh"])
+            self.assertTrue(res["red_proven"], res["errors"])
+            self.assertTrue(res["worktree_removed"])
+            listing = _git(repo, "worktree", "list", "--porcelain")
+            self.assertEqual(listing.count("worktree "), 1, listing)
+            self.assertNotIn("prunable", listing)
+
+
 if __name__ == "__main__":
     unittest.main()
