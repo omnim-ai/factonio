@@ -47,7 +47,7 @@ skills/
   implement/SKILL.md         Phase 2: scoped worktree coding, tests, PR creation, fix rounds
   verify-diff/SKILL.md       Phase 3a: diff & spec review (blind to holdout/)
   verify-blackbox/SKILL.md   Phase 3b: live artifact & holdout/ execution (blind to git diff)
-tests/                       29 `test_*.py` modules (990 tests), all inside `isolated_hermes_home()`
+tests/                       29 `test_*.py` modules (992 tests), all inside `isolated_hermes_home()`
   _env.py                    Clean-room `isolated_hermes_home()` context manager
   test_architecture_invariants.py  AST-checked 5-layer acyclic import DAG, no cross-module private imports, single kanban.db opener / SHA regex / git seam, `pyproject.toml` quality floor, stdlib-only `-S` eval closure
   test_foundation_layer.py   vocabulary / validators / git_cli / store_kanban / verification units, batched watchdog queries
@@ -122,7 +122,7 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 
 | Check | Command | Needs |
 |---|---|---|
-| Full test suite (990 tests) | `PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest discover -s tests -v` | Hermes Agent checkout + Node 22.15+ |
+| Full test suite (992 tests) | `PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest discover -s tests -v` | Hermes Agent checkout + Node 22.15+ |
 | Single test module | `PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest tests/test_desktop_plugin.py -v` | Hermes Agent checkout + Node 22.15+ |
 | Python syntax check | `python3 -W error -m compileall -q .` | Python 3.11+ |
 | Static lint (syntax, pyflakes, bugbear, complexity <= 15) | `uvx ruff check .` | `uv` or `ruff` |

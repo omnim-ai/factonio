@@ -94,13 +94,21 @@ def parse_worktree_porcelain(text: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _is_regenerable_ignored(rel: str) -> bool:
+def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None) -> bool:
+    # Git reports an opaque ignored directory with a trailing "/"; it must never match a file
+    # pattern (an ignored ``uv.lock/`` directory can hold unique data).
+    is_dir = rel.endswith("/")
     parts = [p for p in rel.strip("/").split("/") if p]
     if not parts:
         return False
     if any(fnmatch.fnmatchcase(part, pat) for part in parts for pat in _REGENERABLE_IGNORED_DIRS):
         return True
-    return any(fnmatch.fnmatchcase(parts[-1], pat) for pat in _REGENERABLE_IGNORED_FILES)
+    if is_dir or not any(fnmatch.fnmatchcase(parts[-1], pat) for pat in _REGENERABLE_IGNORED_FILES):
+        return False
+    if worktree_path is None:
+        return True
+    entry = worktree_path / rel
+    return not entry.is_symlink() and entry.is_file()
 
 
 def dirty_inventory(wt_path: Path) -> dict[str, Any]:
@@ -126,7 +134,7 @@ def dirty_inventory(wt_path: Path) -> dict[str, Any]:
         elif code == "??":
             scratch.append(rel)
         elif code == "!!":
-            if not _is_regenerable_ignored(rel):
+            if not _is_regenerable_ignored(rel, wt_path):
                 ignored_data.append(rel)
         else:
             tracked.append(rel)

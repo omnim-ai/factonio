@@ -650,6 +650,49 @@ class TestWorktreeAudit(unittest.TestCase):
             self.assertFalse(wt.exists())
             self.assertNotIn(str(wt), _worktree_paths(paths["main"]))
 
+    def test_ignored_uv_lock_directory_holds_worktree_and_survives_prune(self):
+        from factonio import repos
+
+        with isolated_hermes_home() as home:
+            paths = _build_fixture(home)
+            _exclude(paths["main"], "uv.lock")
+            wt = paths["merged"]
+            data = wt / "uv.lock" / "unique-local-data.txt"
+            data.parent.mkdir()
+            data.write_text("only copy\n", encoding="utf-8")
+
+            inv = repos._dirty_inventory(wt)
+            self.assertEqual(inv["dirty"], "wip:1", inv)
+            self.assertIn("uv.lock/", inv["ignored_data"])
+            by_name = {Path(w["path"]).name: w for w in self._audit(paths)["worktrees"]}
+            self.assertEqual(by_name["merged"]["bucket"], "hold-wip", by_name["merged"])
+
+            with mock.patch.object(repos, "_run_gh", side_effect=_gh_ok):
+                res = repos.prune_safe_worktrees(str(paths["main"]))
+            self.assertNotIn("merged", {Path(r["path"]).name for r in res["removed"]})
+            self.assertEqual({Path(h["path"]).name: h for h in res["held"]}["merged"]["bucket"], "hold-wip")
+            self.assertEqual(data.read_text(encoding="utf-8"), "only copy\n")
+
+    def test_regenerable_file_patterns_never_match_directories_or_symlinks(self):
+        from factonio.repos import worktrees
+
+        for rel in ("uv.lock/", "x.pyc/", ".coverage/", ".DS_Store/", "pkg/uv.lock/"):
+            self.assertFalse(worktrees._is_regenerable_ignored(rel), rel)
+        self.assertTrue(worktrees._is_regenerable_ignored("uv.lock"))
+        self.assertTrue(worktrees._is_regenerable_ignored("__pycache__/"))
+        with isolated_hermes_home() as home:
+            wt = Path(home) / "wt-symlink"
+            (wt / "target").mkdir(parents=True)
+            (wt / "uv.lock").symlink_to(wt / "target")
+            self.assertFalse(worktrees._is_regenerable_ignored("uv.lock", wt))
+            (wt / "uv.lock").unlink()
+            (wt / "uv.lock").symlink_to(wt / "README")
+            (wt / "README").write_text("x", encoding="utf-8")
+            self.assertFalse(worktrees._is_regenerable_ignored("uv.lock", wt))
+            (wt / "uv.lock").unlink()
+            (wt / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+            self.assertTrue(worktrees._is_regenerable_ignored("uv.lock", wt))
+
     def test_tracked_uv_lock_edit_still_holds_worktree(self):
         from factonio import repos
 
