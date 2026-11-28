@@ -75,7 +75,7 @@
         "profile_setup.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_profile_and_models -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_profile_and_models tests.test_dashboard_identity_and_settings -v'"
       ],
       "scenarios": [
         "`init` is idempotent and links plugins/factonio to the checkout",
@@ -83,7 +83,8 @@
         "`doctor` warns when a persistent worker plugin link points into an ephemeral path",
         "`resolve_initial_progress_minutes` caps the silent-start window at the phase stale threshold and `0` disables it",
         "`resolve_publish_policy` resolves override -> repos.<slug>.publish_policy -> settings.default_publish_policy -> auto; only an omitted key inherits, while invalid, explicit null or empty values (config.yaml or repos.json) raise ValueError",
-        "`config.WORKSTREAM_KINDS` is the single source of workstream kinds (feature, bug, quick, refactor, perf, investigate), re-exported unchanged by `orchestrator`"
+        "`config.WORKSTREAM_KINDS` is the single source of workstream kinds (feature, bug, quick, refactor, perf, investigate), re-exported unchanged by `orchestrator`",
+        "`save_settings` runs its config.yaml read-modify-write under `settings_lock()` (re-entrant lock + `flock` on the sibling `config.yaml.lock` of the resolved target) and replaces the file atomically via a fsynced `.config.*.tmp`, so concurrent writers lose no keys and a failed write leaves the old file and no temp file"
       ]
     },
     {
@@ -116,7 +117,7 @@
         "commands.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_metrics_history tests.test_workstream_modes tests.test_recall_and_principles -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_metrics_history tests.test_workstream_modes tests.test_recall_and_principles tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "`add` subcommand runs and exits 0 with --help",
@@ -143,7 +144,8 @@
         "`start <repo> <request> --kind feature|bug|quick|refactor|perf|investigate --json` starts a workstream with additive kind / read_only / report_path; `--kind investigate --skip-define` exits 1 without creating a card",
         "`trail --recall --repo <repo> [--query Q] [--limit N] --json` / `--markdown` returns read-only deduplicated escapes / superseded / rejects_and_blocks / keyword recall excluding --tenant, never creating trail.db, and exits 1 when trail.db is unreadable",
         "`publish-pr <repo> <branch> --expected-head-sha <sha> --title <t> --json` exits 0 only when the PR is published and 1 on refusal/error (`--json` accepted before or after the subcommand); `add` / `update --publish-policy auto|ask` persist the policy and `list` prints `publish=<policy>`; `add` and `list` exit 1 on a persisted null/empty/invalid publish_policy or default_publish_policy",
-        "`panel --branch <branch>` selects the latest unpublished local-branch panel (exit 1 when none, or with --pr), and `status` shows `[owner/repo@branch]` badges for local targets while `status --json` (and `--json status`) carries `settings_publish_policy`"
+        "`panel --branch <branch>` selects the latest unpublished local-branch panel (exit 1 when none, or with --pr), and `status` shows `[owner/repo@branch]` badges for local targets while `status --json` (and `--json status`) carries `settings_publish_policy`",
+        "`pr-gate` (single or `--stack`) and `harness audit` log exactly one `pr_gate` / `harness_audit` trail row each through the domain functions (tenant / card / actor from `HERMES_TENANT` / `HERMES_KANBAN_TASK`), keeping their JSON output and exit codes"
       ]
     },
     {
@@ -153,7 +155,7 @@
         "agent_tools.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_plugin_registration tests.test_workstream_modes -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "Every factonio_* tool in plugin.yaml provides_tools is registered with a JSON schema",
@@ -162,7 +164,8 @@
         "factonio_start `kind` enum equals WORKSTREAM_KINDS (feature, bug, quick, refactor, perf, investigate)",
         "factonio_publish_pr passes raw arguments to repos.publish_pr (no coercion; title=None, non-boolean draft, empty base_branch/remote and missing keys are refused); factonio_add_repo / factonio_update_repo accept publish_policy auto|ask, an omitted publish_policy inherits/preserves and an explicit null is refused without mutating repos.json",
         "factonio_triage_issues supports action triage | verify_existing_fix, is listed in plugin.yaml provides_tools, and rejects boolean or sub-minimum integers (required_runs >= 2; pr_number, issue_number, limit >= 1)",
-        "factonio_spawn_verify requires only repo + tenant and passes raw pr_number / branch / base_branch / head_sha to spawn_verification_pair (both, neither, bool pr_number or short SHA are refused with nothing spawned); factonio_evaluate_panel accepts a branch filter"
+        "factonio_spawn_verify requires only repo + tenant and passes raw pr_number / branch / base_branch / head_sha to spawn_verification_pair (both, neither, bool pr_number or short SHA are refused with nothing spawned); factonio_evaluate_panel accepts a branch filter",
+        "factonio_pr_gate, factonio_merge_pr and factonio_bootstrap_verify action=audit forward the worker trail context (tenant, card_id, actor) to the domain functions, which record the single `pr_gate` / `merge_pr` / `harness_audit` row; the tools keep no recording wrappers of their own"
       ]
     },
     {
@@ -215,7 +218,7 @@
         "repos.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_pr_gate_hardening tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_pr_gate_hardening tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "`pr-gate` reports live head_sha and ready_to_merge",
@@ -225,7 +228,8 @@
         "Merging a stacked PR is refused unless allow_stacked_merge; a rebased head merges only with allow_patch_continuity and an identical patch-id",
         "`restack` keeps patch-id continuity",
         "`worktrees` audit is read-only unless --prune-safe",
-        "`publish_pr` refuses (no git push, no gh call, refused publish_pr trail row) on invalid input (including SCP-style/path remotes, unreadable body_file, any caller string (repo, branch, sha, raw title, body, body_file path and content, base, remote, tenant, card_id, actor) that is not a NUL-free UTF-8-encodable str, a branch or resolved base (explicit or persisted default_branch) failing `git check-ref-format refs/heads/<name>` / `--branch` or equal to `@`, and non-boolean draft), unregistered repo, missing checkout, branch == base, missing refs/heads/<branch>, HEAD drift or a remote that is not an exact configured remote name (line match + git remote get-url), still writing a sanitized refused trail row; otherwise pushes `<expected_head_sha>:refs/heads/<branch>`, opens the PR via a temporary --body-file that is always removed, and reports published only after `gh pr view` confirms head and base"
+        "`publish_pr` refuses (no git push, no gh call, refused publish_pr trail row) on invalid input (including SCP-style/path remotes, unreadable body_file, any caller string (repo, branch, sha, raw title, body, body_file path and content, base, remote, tenant, card_id, actor) that is not a NUL-free UTF-8-encodable str, a branch or resolved base (explicit or persisted default_branch) failing `git check-ref-format refs/heads/<name>` / `--branch` or equal to `@`, and non-boolean draft), unregistered repo, missing checkout, branch == base, missing refs/heads/<branch>, HEAD drift or a remote that is not an exact configured remote name (line match + git remote get-url), still writing a sanitized refused trail row; otherwise pushes `<expected_head_sha>:refs/heads/<branch>`, opens the PR via a temporary --body-file that is always removed, and reports published only after `gh pr view` confirms head and base",
+        "`inspect_pr_gate`, `inspect_stack_gate` and `merge_pr` own their trail rows (`record_trail=True`, `tenant`, `card_id`, `actor`): one `pr_gate` row per gate or stack call, one `merge_pr` row per merge (merged / queued / refused), none from internal gate inspections (stack, merge, patch-id, restack); refusal `why` is scrubbed of override hints, overrides appear only as truthy evidence keys, and rows use the `trail.best_effort()` budget"
       ]
     },
     {
@@ -235,7 +239,7 @@
         "harness.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_verify_harness -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_verify_harness tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "`harness check \"$PWD\" --run-doctor --run-hooks --json` exits 0 with valid: true",
@@ -251,7 +255,8 @@
         "The `visual_diff` command guard is fail-closed and structural: a byte-identical committed command of any shell complexity stays clean (heredocs, pipes, `--reporter=list`, `python3 -u`, `UPDATE_SNAPSHOTS=0`), and an edit is clean only as a pure in-place threshold tightening with every token kept 1-to-1 (`--max-diff 0.05` -> `--max-diff 0.01`, `--max-diff-pixel-ratio=0.05` -> `=0.01`, `5%` -> `1%`, `MAX_DIFF='0.05'` -> `'0.01'`, `MAX_DIFF_PIXELS=5 node check.js` / `env MAX_DIFF_PIXELS=5 node check.js` -> `2`, inside an unchanged `bash -c` / `sh -c` with the same outer quotes, on a single simple command only) whose every byte outside the tightened threshold value spans matches the committed command verbatim; only unambiguous maximum-difference names (`--max-diff-pixels`, `--max-diff-pixel-ratio`, `--max-diff`, `--max-mismatch`, `MAX_DIFF_PIXELS`, `MAX_DIFF_PIXEL_RATIO`, `MAX_DIFF`, `MAX_MISMATCH`) may be lowered, while any edit of an ambiguous `--threshold` / `--tolerance` / `THRESHOLD` / `VISUAL_THRESHOLD` value (a minimum-similarity `--threshold 0.99` -> `0.90` turns SSIM `0.95` green) is gate loosening",
         "Edited `visual_diff` commands that rename, skip, scope, unset or clear a threshold (`export threshold=0.01`, `false && export ...`, `bash -c 'exec -c ...'`, `bash -c 'unset \"$0\"' THRESHOLD`, `(export ...)`, `eval` in a pipeline, `env -u` / `-i` / `-S` / `--split-str`, `export -f`, `f() { export ...; }`), add `-u` / `-vu` / `--update-snapshots` / `UPDATE_SNAPSHOTS=1`, raise, remove or `NaN` a threshold, or add a shell OR (double-pipe) fallback, `--`, option-swallowing words or newline-separated commands are gate loosening (`check` invalid, `audit` stale), as are scope-preserving rewrites such as `(unset THRESHOLD); ...`; fix round 13: unlisted insertions (`--override-ini=addopts=--collect-only`, `--co`, `--fixtures`, `--project=empty`, `-run=NEVER`, `--approve`, `node -v`, `jest -v`), respelled flags (`--THRESHOLD`, `---threshold`, `--max_diff_pixels`), non-ASCII or underscore thresholds that are NaN in Node (`0.0_1`, `０.０１`, `１%`), and `bash -c '...$T...'` or an argv list rewritten to `bash -c \"...$T...\"` are gate loosening; fix round 14: a carriage return inside a word (`--threshold\\r 0.01`, `0.01\\r#comment`), a threshold unit change (`0.05` -> `1%`, `5%` -> `0.01`), any outer-quoting flip of a `bash -c` script that the outer shell expands (`\"...${T:-0.99}...\"` or unquoted -> `'...'`), and Python `-u` after a relative interpreter or non-wrapper head (`./vitest -t python3 -u`, `timeout 30 tests/python3 -u`) are gate loosening; fix round 15: frozen baselines are hashed against their committed blobs, so `git update-index --assume-unchanged` / `--skip-worktree` cannot hide an overwritten baseline, and a newly inserted or duplicated threshold (`--threshold 0.05 --threshold=0%`, `--threshold=0`) or Python `-u` behind a wrapper (`uv run -m python3 -u`, `timeout 30 python3 -u`) is gate loosening; fix round 16: a committed integer threshold rewritten as a decimal or scientific number (`--max-diff-pixels=5` -> `999e-3` / `.0` / `0.5`; `parseInt` reads 999 or NaN) and trailing `-q` / `-v` on anything but a bare/absolute `pytest`, `uv run pytest`, `go test` or `cargo test` before `--` / `-args` (`tests/pytest -v`, `go run ./cmd/visual -v`, `cargo run -- ./visual -v`, `pnpm run go -v`, `pytest tests/visual -- arg -v`) are gate loosening; fix round 17: raising an integer threshold past binary64 precision (`--max-diff-pixels=9007199254740992` -> `9007199254740993`; thresholds compare as exact `Decimal`s) and quoting a command-position word (`'THRESHOLD=0.05'; export THRESHOLD; node check.js`, `if '!' node check.js; then exit 1; fi`) are gate loosening; fix round 18: any quote-only edit of a word (`[[ ! $out =~ \"^FAIL\" ]]`, `(( diff \\!= 0 ))`, `time -p \"!\"`, `export 'THRESHOLD=0.01'; python3 \"check.py\"` from the unquoted command) and an edited threshold in scientific or bare-leading-dot syntax (`--max-diff-pixels=0.5` -> `9e-2` / `.0`, `1.5` -> `999e-3`, `0.05` -> `1e-2` / `.01`) are gate loosening, while `0.5` -> `0.1`, `1.5` -> `0.5` and unchanged quoted or `1e-2` commands stay clean; fix round 19: inserting any token into an edited command (`--color=never` inside `$(...)`, before a pipe or a positional, `--reporter=list` into `grep ... && exit 1`, `UPDATE_SNAPSHOTS=0` before `time`, `--color=never` after `time !`, `python3 -u`, `pytest -q`, `--update-snapshots=false`), an edited heredoc / herestring / line continuation (`\\n EOF\\n` instead of `\\nEOF\\n`), a `;` <-> newline or `( (` <-> `((` operator respelling, a `--threshold=0.05` <-> `--threshold 0.01` syntax swap, or an `sh -c` outer-quote flip are gate loosening; fix round 20: any whitespace, comment, blank-line, value-quoting or argv-list <-> string edit outside the tightened value spans (`--baseline=$(pwd) /snapshots/home.png`, `[ $(...) x != 0x ]`, `@( FAIL|ERROR)`, `# ok` inside `(( ... ))`, `THRESHOLD=0.05` -> `THRESHOLD='0.01'`), an edited word inside `[[ ... ]]` / `(( ... ))`, and a quoted trailing-newline threshold (`--threshold \"0.01\\n\"`; validation regexes use `\\A...\\Z` + `fullmatch`) are gate loosening; fix round 21: any edit of a compound command (`;`, `&&`, `|`, `if ...; fi`, comments, `$` expansions; `export THRESHOLD=0.05; ...` -> `0.01`), of a comparison literal (`out=THRESHOLD=0.05; if [ \"$out\" = THRESHOLD=0.05 ]; then exit 1; fi` -> `THRESHOLD=0.01`), of a positional `NAME=val` or post-`--` flag (`python3 check.py THRESHOLD=0.05`, `-- --threshold=0.05`), under a shell / test / text-filter / wrapper head, or next to an inline-code option (`node -e`, `python3 -c`) is gate loosening; fix round 22: an edited command may carry no option but threshold flags with plain numbers, no `env` option or assignment before `env`, no nested or flagged `sh -c` and no `jq` / `perl` / `ruby` / `php` head (`python3 -Bc'...'`, `-EsBc`, `perl -E`, `jq --exit-status`, `--grep --threshold=0.05`, `THRESHOLD=0.05 env -i`); frozen baselines must be regular tracked files, not symlinks, and every symlink at the base, at `HEAD`, in the index or live on disk (one bounded pruned walk; a PR-added, staged, hook-created or new-frozen-hook link, `snapshots/v2 -> /outside` under `snapshots/*/*.png` or `snapshots/**/*.png`) is checked: a symlink matching `baseline_paths` (`home_link.png -> snapshots/home.png`), at a concrete `baseline_paths` prefix (`snapshots -> real_snapshots`, `alias -> .` under `alias/**`), escaping the repository (`snapshots -> ../outside_snaps`) or exposing matching baselines under `**` (`current -> snapshots`, `dir1/a -> ../dir2`) is gate loosening even unchanged, as is a symlinked baseline parent directory or `git rm --cached` / `git mv` of a baseline that leaves an untracked copy, while unrelated symlinks (`docs/readme_link -> ../README.md`, `docs/tool_link -> /usr/bin/env`, `docs -> real_docs` without matching files, `not-image -> empty` holding an empty `empty/cache.png/`) stay clean and unnormalized `baseline_paths` (`alias/../snapshots/home.png`, `./x`, `a//b`) are rejected",
         "`summarize_harness_readonly` reads only .factonio/verify.md and harness.json (no subprocess, git command or .git/index write) and reports `{present, mode, required_hooks, optional_hooks, invariant_hooks, visual_diff_hooks, frozen_visual_hooks, has_manifest_error}`; invalid JSON, a non-object, an unsupported or non-integer schema_version, or non-list / non-object hooks set has_manifest_error instead of raising",
-        "`summarize_harness_readonly` flags an explicit `\"hooks\": null` as has_manifest_error while an omitted hooks key stays valid"
+        "`summarize_harness_readonly` flags an explicit `\"hooks\": null` as has_manifest_error while an omitted hooks key stays valid",
+        "`audit_harness` logs one `harness_audit` row (phase `harness`, result = severity, `why` `Harness audit: severity <s>`) unless `record_trail=False`; invalid input records nothing and the checkout is never written"
       ]
     },
     {
@@ -343,7 +348,7 @@
         "dashboard/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "`GET /cards` under /api/plugins/factonio responds as documented",
@@ -373,7 +378,8 @@
         "`GET /trail/audit` (registered before `GET /trail/{decision_id}`) is read-only and 503 when trail.db is unreadable; `GET /trail` keeps its legacy `filters` keys and adds `actor`, `q` (matches public scrubbed text only; holdout probes return nothing), `signal` (all/key/attention) and `include_superseded`, all read with `mode=ro`; non-finite evidence floats serialize as null",
         "Fix round 1: `GET /workstreams/{tenant}/report` walks pinned `O_NOFOLLOW` directory fds from the Hermes home and re-checks each inode, so a symlinked `runs/` or Factonio ancestor, a symlinked tenant directory, or a tenant directory swapped mid-walk is 403 and never returns outside content; content is trimmed on a UTF-8 boundary after redaction, so it is always <= 262144 UTF-8 bytes with no stray U+FFFD",
         "Fix round 1: every `POST /publish-pr` 409 detail carries `ok: false, published: false, pushed: false, created: false, refused: true`; `POST /arenas/evaluate` is 404 (never 500) when a manifest's `candidates` is not a list; harness-audit 422 details never contain the raw, `~`-expanded or resolved checkout path",
-        "Fix round 4 (decision `d_fc009afdf6ad`): `GET /workstreams/{tenant}/report` withholds as `[redacted]` (`redacted: true`) every whole line that references holdout (plain or ANSI/space-obfuscated), contains a raw terminal control character (`\\x1b[31m`, C1 `\\x9b`, BEL `\\x07`; `\\t` and `\\r\\n` stay allowed) or echoes the raw or symlink-resolved Hermes home or `plugin-data/factonio/runs`; ordinary Markdown prose (`|https://github.com/org/repo|/api/plugins/factonio/cards|`, stack traces, `src/app.py`, `https://github.com/omnim-ai/factonio/pull/47`, `/factonio`, `We should hold out for review`) is returned unchanged with `redacted: false`, and the envelope carries only `filename: \"investigation.md\"`"
+        "Fix round 4 (decision `d_fc009afdf6ad`): `GET /workstreams/{tenant}/report` withholds as `[redacted]` (`redacted: true`) every whole line that references holdout (plain or ANSI/space-obfuscated), contains a raw terminal control character (`\\x1b[31m`, C1 `\\x9b`, BEL `\\x07`; `\\t` and `\\r\\n` stay allowed) or echoes the raw or symlink-resolved Hermes home or `plugin-data/factonio/runs`; ordinary Markdown prose (`|https://github.com/org/repo|/api/plugins/factonio/cards|`, stack traces, `src/app.py`, `https://github.com/omnim-ai/factonio/pull/47`, `/factonio`, `We should hold out for review`) is returned unchanged with `redacted: false`, and the envelope carries only `filename: \"investigation.md\"`",
+        "`plugin_api.py` reuses the loaded package of its own checkout (`factonio`, or the host's `hermes_plugins.<slug>`), binds `factonio` when free and uses a deterministic path-keyed name only when a different checkout owns `factonio`, so `config` / `trail` locks are never split; `_kanban_db()` is `store_kanban.resolve_kanban_db_path()`; `POST /repos/{slug}/harness/audit` records via `audit_harness(..., actor=\"human\")`"
       ]
     },
     {
@@ -488,7 +494,8 @@
         "Rule-to-Enforcer ledger, orchestrator/design skill budgets and the design arena switcher contract are covered in tests.test_plugin_registration and tests.test_arena; sub-1000-year `_iso` / `resolve_since` / `_now_iso` formatting in tests.test_trail; the required `skill-bloat` hook in tests.test_verify_harness",
         "Unit 2 fix round 1 regressions (Show decision to row 90 of 100 and to a row fetched beyond the 200-row window, base-poll audit/signal refetch without timers or loops, 409 drift verified/observed heads with scrubbed detail and kept edits) are covered in tests.test_desktop_plugin",
         "Unit 2 fix round 2 regressions (ConfirmModal start/end guards and Tab on the dialog skip a disabled Confirm to Cancel / Close, and fall back to the dialog when busy) are covered in tests.test_desktop_plugin",
-        "The Decision History CSS coverage gate in tests.test_desktop_plugin keeps `assertGreater(len(trail_rules), 60)` (Unit 2 fix round 3 restores the base threshold)"
+        "The Decision History CSS coverage gate in tests.test_desktop_plugin keeps `assertGreater(len(trail_rules), 60)` (Unit 2 fix round 3 restores the base threshold)",
+        "tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording pin package identity, `_kanban_db()`, atomic `save_settings` and domain/CLI/tool/Dashboard trail-row parity with zero duplicates and a gate-loosening-free `trail --audit`"
       ]
     }
   ],
