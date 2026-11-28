@@ -1,4 +1,4 @@
-"""CLI subcommand registration (`hermes factonio ...`)."""
+"""CLI subcommand registration (`hermes factonio ...`) as a declarative `CommandSpec` registry."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ import json
 import os
 import sqlite3
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, NoReturn, Optional
 
 from .arena import ARENA_TARGETS, evaluate_arena, spawn_arena
 from .config import (
@@ -89,11 +90,32 @@ def _publish_policy_errors(repos: dict[str, Any]) -> list[str]:
     return errors
 
 
-def _print_result(data: dict[str, Any], as_json: bool) -> None:
-    if as_json:
-        print(json.dumps(data, indent=2, default=str))
-        return
+
+# --- Shared CLI output / error / exit helpers -------------------------------------------------------------
+
+
+def _emit_json(data: Any) -> None:
+    """Print the machine-readable JSON contract every `--json` path shares."""
     print(json.dumps(data, indent=2, default=str))
+
+
+def _emit_error_and_exit(message: Any, as_json: bool, *, stream: Any = None) -> NoReturn:
+    """Report a fail-closed CLI error as ``{"ok": false, "error": ...}`` JSON or ``Error: ...`` text; exit 1."""
+    if as_json:
+        print(json.dumps({"ok": False, "error": str(message)}, indent=2))
+    else:
+        print(f"Error: {message}", file=stream if stream is not None else sys.stderr)
+    sys.exit(1)
+
+
+def _exit_unless(ok: Any) -> None:
+    if not ok:
+        sys.exit(1)
+
+
+def _add_json_flag(parser: Any, help: str = "Output machine-readable JSON.") -> None:
+    """Per-subcommand `--json`; ``SUPPRESS`` keeps a pre-subcommand `--json` from being clobbered."""
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=help)
 
 
 def _print_audit(res: dict[str, Any]) -> None:
@@ -140,62 +162,68 @@ def _print_visual_baseline_changes(res: dict[str, Any]) -> None:
         print(f"  visual_baseline_changes: {change['name']}: {', '.join(change.get('changed_files') or [])}")
 
 
-def _print_harness(action: str, res: dict[str, Any]) -> None:
-    if action == "init":
-        if res.get("refused"):
-            print(f"Refused: {res['error']}")
-            return
-        proof = res.get("proof") or {}
-        m = res["manifest"]
-        if proof.get("ran") and not proof.get("ok"):
-            restored = "" if res.get("dry_run") else "; restored the prior .factonio/ state"
-            print(f"Proof FAILED: nothing written for {res['repo']}{restored}")
-        else:
-            verb = "Would write" if res.get("dry_run") else ("Overwrote" if res.get("overwritten") else "Wrote")
-            print(f"{verb} {res['verify_md']} and {res['harness_json']}")
+def _print_harness_init(res: dict[str, Any]) -> None:
+    if res.get("refused"):
+        print(f"Refused: {res['error']}")
+        return
+    proof = res.get("proof") or {}
+    m = res["manifest"]
+    if proof.get("ran") and not proof.get("ok"):
+        restored = "" if res.get("dry_run") else "; restored the prior .factonio/ state"
+        print(f"Proof FAILED: nothing written for {res['repo']}{restored}")
+    else:
+        verb = "Would write" if res.get("dry_run") else ("Overwrote" if res.get("overwritten") else "Wrote")
+        print(f"{verb} {res['verify_md']} and {res['harness_json']}")
+    print(
+        f"  Stack: {', '.join(m['stack']) or '-'} | features={len(m['feature_map'])} hooks={len(m['hooks'])}"
+        f" routes={len(m['discovered_surfaces']['routes'])} cli={len(m['discovered_surfaces']['cli_commands'])}"
+    )
+    if proof.get("ran"):
+        doctor, hooks = proof.get("doctor") or {}, proof.get("hooks") or {}
         print(
-            f"  Stack: {', '.join(m['stack']) or '-'} | features={len(m['feature_map'])} hooks={len(m['hooks'])}"
-            f" routes={len(m['discovered_surfaces']['routes'])} cli={len(m['discovered_surfaces']['cli_commands'])}"
+            f"  Proof: {'OK' if proof.get('ok') else 'FAILED'} | doctor={doctor.get('ran', 0)} "
+            f"hooks={hooks.get('passed', 0)}/{hooks.get('ran', 0)} evidence_survived={proof.get('evidence_survived')}"
         )
-        if proof.get("ran"):
-            doctor, hooks = proof.get("doctor") or {}, proof.get("hooks") or {}
-            print(
-                f"  Proof: {'OK' if proof.get('ok') else 'FAILED'} | doctor={doctor.get('ran', 0)} "
-                f"hooks={hooks.get('passed', 0)}/{hooks.get('ran', 0)} evidence_survived={proof.get('evidence_survived')}"
-            )
-            for err in proof.get("errors") or []:
-                print(f"  Error: {err}")
-        if res.get("dry_run"):
-            print("\n" + res["verify_md_content"])
-        return
-    if action == "show":
-        if not res.get("ok"):
-            print(f"Error: {res.get('error')}")
-            return
-        print(res.get("verify_md_content") or "")
-        if res.get("harness_json"):
-            print(f"(manifest: {res['harness_json']}, schema_version={(res.get('manifest') or {}).get('schema_version')})")
-        return
-    if action == "check":
-        print(f"{'OK' if res['ok'] else 'FAIL'}: {res['repo']} harness ({res['mode']})")
-        for err in res["errors"]:
+        for err in proof.get("errors") or []:
             print(f"  Error: {err}")
-        for warn in res["warnings"]:
-            print(f"  Warning: {warn}")
-        for label, block in (("Doctor", res.get("doctor")), ("Hooks", res.get("hook_results"))):
-            for r in (block or {}).get("results", []):
-                name = r.get("name") or r["command"]
-                print(f"  {label}: [{'OK  ' if r['ok'] else 'FAIL'}] {name} (exit {r['exit_code']})")
-        for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
-            since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
-            print(f"  Invariant: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
-        _print_visual_baseline_changes(res)
+    if res.get("dry_run"):
+        print("\n" + res["verify_md_content"])
+
+
+def _print_harness_show(res: dict[str, Any]) -> None:
+    if not res.get("ok"):
+        print(f"Error: {res.get('error')}")
         return
+    print(res.get("verify_md_content") or "")
+    if res.get("harness_json"):
+        print(f"(manifest: {res['harness_json']}, schema_version={(res.get('manifest') or {}).get('schema_version')})")
+
+
+def _print_harness_check(res: dict[str, Any]) -> None:
+    print(f"{'OK' if res['ok'] else 'FAIL'}: {res['repo']} harness ({res['mode']})")
+    for err in res["errors"]:
+        print(f"  Error: {err}")
+    for warn in res["warnings"]:
+        print(f"  Warning: {warn}")
+    for label, block in (("Doctor", res.get("doctor")), ("Hooks", res.get("hook_results"))):
+        for r in (block or {}).get("results", []):
+            name = r.get("name") or r["command"]
+            print(f"  {label}: [{'OK  ' if r['ok'] else 'FAIL'}] {name} (exit {r['exit_code']})")
+    for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
+        since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
+        print(f"  Invariant: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
+    _print_visual_baseline_changes(res)
+
+
+_AUDIT_LIST_KEYS = (
+    "uncovered_changed_files", "stale_features", "orphaned_globs",
+    "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
+)
+
+
+def _print_harness_audit(res: dict[str, Any]) -> None:
     print(f"{res['severity'].upper()}: {res['repo']} harness drift (base={str(res.get('base_commit') or '-')[:12]})")
-    for key in (
-        "uncovered_changed_files", "stale_features", "orphaned_globs",
-        "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
-    ):
+    for key in _AUDIT_LIST_KEYS:
         if res.get(key):
             print(f"  {key}: {', '.join(res[key])}")
     for inv in res.get("stale_invariants") or []:
@@ -215,6 +243,18 @@ def _print_harness(action: str, res: dict[str, Any]) -> None:
         print(f"  Warning: {warn}")
     for rec in res.get("recommendations") or []:
         print(f"  -> {rec}")
+
+
+_HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
+    "init": _print_harness_init,
+    "show": _print_harness_show,
+    "check": _print_harness_check,
+    "audit": _print_harness_audit,
+}
+
+
+def _print_harness(action: str, res: dict[str, Any]) -> None:
+    _HARNESS_PRINTERS.get(action, _print_harness_audit)(res)
 
 
 def _target_badge(item: dict[str, Any]) -> str:
@@ -318,64 +358,70 @@ def _print_restack_one(r: dict[str, Any]) -> None:
         print(f"  Error: {r['error']}")
 
 
-def _metrics_fail(message: str, as_json: bool) -> None:
-    if as_json:
-        print(json.dumps({"ok": False, "error": message}, indent=2))
-    else:
-        print(f"Error: {message}", file=sys.stderr)
-    sys.exit(1)
 
-
-def _handle_metrics(args: Any, as_json: bool) -> None:
-    """`hermes factonio metrics`: live KPIs, `--snapshot` capture, and/or `--history` time series."""
-    if not 1 <= int(args.limit) <= 1000:
-        _metrics_fail("--limit must be between 1 and 1000", as_json)
-    snapshot = None
-    if args.snapshot:
-        snapshot = capture_metrics_snapshot(
-            source="manual",
-            range_key=args.range_key or "all",
-            repo_slug=args.repo,
+def _metrics_history_or_fail(args: Any, as_json: bool) -> dict[str, Any]:
+    try:
+        return metrics_history_payload(
             tenant=args.tenant,
-            extra={"trigger": "cli"},
-            lock_budget_s=None,
+            repo=args.repo,
+            source=args.source,
+            since=args.since if args.since is not None else args.range_key,
+            limit=args.limit,
         )
-        if snapshot is None:
-            _metrics_fail("could not capture a metrics snapshot (trail.db unavailable; see logs)", as_json)
-    if args.history:
-        try:
-            payload: dict[str, Any] = metrics_history_payload(
-                tenant=args.tenant,
-                repo=args.repo,
-                source=args.source,
-                since=args.since if args.since is not None else args.range_key,
-                limit=args.limit,
-            )
-        except ValueError as exc:
-            _metrics_fail(str(exc), as_json)
-            return
-        except (sqlite3.Error, OSError) as exc:
-            _metrics_fail(f"trail.db metric history unavailable: {exc}", as_json)
-            return
-        if snapshot is not None:
-            payload = {"snapshot": snapshot, **payload}
-        if as_json:
-            print(json.dumps(payload, indent=2, default=str))
-        else:
-            if snapshot is not None:
-                print(f"Captured metric snapshot {snapshot['id']} at {snapshot['ts']}")
-            _print_history(payload)
+    except ValueError as exc:
+        _emit_error_and_exit(str(exc), as_json)
+    except (sqlite3.Error, OSError) as exc:
+        _emit_error_and_exit(f"trail.db metric history unavailable: {exc}", as_json)
+
+
+def _capture_manual_snapshot(args: Any, as_json: bool) -> dict[str, Any]:
+    snapshot = capture_metrics_snapshot(
+        source="manual",
+        range_key=args.range_key or "all",
+        repo_slug=args.repo,
+        tenant=args.tenant,
+        extra={"trigger": "cli"},
+        lock_budget_s=None,
+    )
+    if snapshot is None:
+        _emit_error_and_exit("could not capture a metrics snapshot (trail.db unavailable; see logs)", as_json)
+    return snapshot
+
+
+def _emit_metrics_history(args: Any, as_json: bool, snapshot: Optional[dict[str, Any]]) -> None:
+    payload = _metrics_history_or_fail(args, as_json)
+    if snapshot is not None:
+        payload = {"snapshot": snapshot, **payload}
+    if as_json:
+        _emit_json(payload)
         return
     if snapshot is not None:
-        if as_json:
-            print(json.dumps({"ok": True, "snapshot": snapshot}, indent=2, default=str))
-        else:
-            print(f"Captured metric snapshot {snapshot['id']} at {snapshot['ts']} (source=manual, range={snapshot['range_key']})")
-            print(render_metric_snapshots_text([snapshot]))
+        print(f"Captured metric snapshot {snapshot['id']} at {snapshot['ts']}")
+    _print_history(payload)
+
+
+def _emit_metrics_snapshot(snapshot: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        _emit_json({"ok": True, "snapshot": snapshot})
+        return
+    print(f"Captured metric snapshot {snapshot['id']} at {snapshot['ts']} (source=manual, range={snapshot['range_key']})")
+    print(render_metric_snapshots_text([snapshot]))
+
+
+def _handle_metrics(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    """`hermes factonio metrics`: live KPIs, `--snapshot` capture, and/or `--history` time series."""
+    if not 1 <= int(args.limit) <= 1000:
+        _emit_error_and_exit("--limit must be between 1 and 1000", as_json)
+    snapshot = _capture_manual_snapshot(args, as_json) if args.snapshot else None
+    if args.history:
+        _emit_metrics_history(args, as_json, snapshot)
+        return
+    if snapshot is not None:
+        _emit_metrics_snapshot(snapshot, as_json)
         return
     metrics = compute_metrics(default_kanban_db_path(), range_key=args.range_key or "30d", tenant=args.tenant)
     if as_json:
-        print(json.dumps(metrics, indent=2, default=str))
+        _emit_json(metrics)
     else:
         _print_metrics(metrics)
 
@@ -432,42 +478,44 @@ def _print_arena(action: str, res: dict[str, Any]) -> None:
         print(f"  Advisory: {note}")
 
 
-def _handle_arena(args: Any, as_json: bool) -> None:
+def _run_arena(args: Any) -> dict[str, Any]:
+    if args.action == "spawn":
+        if not args.repo or not args.request:
+            raise ValueError("arena spawn needs a repo and --request")
+        return spawn_arena(
+            args.repo,
+            args.tenant,
+            args.request,
+            target=args.target,
+            title=args.title,
+            candidate_models=args.candidates,
+            judge_model=args.judge_model,
+            auto_judge=not args.no_judge,
+            strict_cross_vendor=bool(args.strict_cross_vendor),
+            parents=args.parents,
+        )
+    return evaluate_arena(
+        arena_id=args.arena_id,
+        tenant=args.tenant,
+        spawn_judge=bool(args.spawn_judge),
+        judge_model=args.judge_model,
+        strict_cross_vendor=bool(args.strict_cross_vendor),
+    )
+
+
+def _handle_arena(args: Any, as_json: bool, plugin_dir: Path) -> None:
     """`hermes factonio arena {spawn|status}`: exit 1 on a fail-closed spawn or an unknown arena."""
     try:
-        if args.action == "spawn":
-            if not args.repo or not args.request:
-                raise ValueError("arena spawn needs a repo and --request")
-            res = spawn_arena(
-                args.repo,
-                args.tenant,
-                args.request,
-                target=args.target,
-                title=args.title,
-                candidate_models=args.candidates,
-                judge_model=args.judge_model,
-                auto_judge=not args.no_judge,
-                strict_cross_vendor=bool(args.strict_cross_vendor),
-                parents=args.parents,
-            )
-        else:
-            res = evaluate_arena(
-                arena_id=args.arena_id,
-                tenant=args.tenant,
-                spawn_judge=bool(args.spawn_judge),
-                judge_model=args.judge_model,
-                strict_cross_vendor=bool(args.strict_cross_vendor),
-            )
+        res = _run_arena(args)
     except (ValueError, OSError) as exc:
         res = {"ok": False, "error": str(exc)}
     if as_json:
-        print(json.dumps({"action": args.action, **res}, indent=2, default=str))
+        _emit_json({"action": args.action, **res})
     elif not res.get("ok"):
         print(f"Error: {res.get('error')}", file=sys.stderr)
     else:
         _print_arena(args.action, res)
-    if not res.get("ok"):
-        sys.exit(1)
+    _exit_unless(res.get("ok"))
 
 
 def _print_issue_triage(res: dict[str, Any]) -> None:
@@ -500,902 +548,917 @@ def _print_issue_triage(res: dict[str, Any]) -> None:
         print(f"Logged issue_intake_triage to trail.db ({res['trail_decision_id']}).")
 
 
+# --- Per-command parser builders and handlers -----------------------------------------------------------
+# Each builder calls the subparser factory with a literal command name: `harness.py` discovers CLI surfaces by
+# scanning this file for those literals, and multi-action commands keep a positional `action` (no nested subparsers).
+
+_POLICY_HELP = "PR publish policy: 'ask' keeps work on verified local branches until publish-pr."
+
+
+def _parser_init(sub: Any) -> Any:
+    p = sub.add_parser("init", help="Create or update the dedicated headless `factonio` worker profile.")
+    p.add_argument("--apply-config", action="store_true", help="Apply recommended root kanban config keys.")
+    p.add_argument("--force", action="store_true", help="Overwrite the factonio worker SOUL.md.")
+    p.add_argument("--workers", type=int, default=None, help="Set max concurrent workers (default: 4).")
+    p.add_argument(
+        "--force-link",
+        action="store_true",
+        help="Point the worker plugins/factonio link at this checkout even if it is an ephemeral worktree/workspace.",
+    )
+    return p
+
+
+def _print_init(res: dict[str, Any]) -> None:
+    state = "Created" if res["created"] else "Updated"
+    print(f"{state} dedicated profile '{res['profile']}' at {res['profile_dir']}")
+    link = res["plugin_link"]
+    print(f"  Plugin link: {link['action']} -> {link['target'] or '(not linked)'}")
+    for warning in res.get("warnings") or []:
+        print(f"  Warning: {warning}")
+    if res["worker_config"]["changed"]:
+        print(f"  Worker config updated: {', '.join(res['worker_config']['changed'])}")
+    pending = res["root_config"]["pending"]
+    if pending and not res["root_config"]["applied"]:
+        print("  Recommended root config.yaml updates (re-run with --apply-config to apply):")
+        for k, v in pending.items():
+            print(f"    {k}: {v['current']!r} -> {v['recommended']!r}")
+    elif res["root_config"]["applied"]:
+        print(f"  Applied root config: {', '.join(res['root_config']['applied'])}")
+
+
+def _handle_init(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = init_factonio_profile(
+        plugin_dir,
+        apply_root_config=bool(args.apply_config),
+        force_soul=bool(args.force),
+        max_concurrent_workers=args.workers,
+        force_plugin_link=bool(args.force_link),
+    )
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_init(res)
+
+
+def _parser_add(sub: Any) -> Any:
+    p = sub.add_parser("add", help="Register a GitHub repository (`owner/repo`) with Factonio.")
+    p.add_argument("repo", help="GitHub repository ('owner/repo' or URL).")
+    p.add_argument("--path", dest="local_path", default=None, help="Local checkout path override.")
+    p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="PR merge policy.")
+    p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
+    p.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR.")
+    p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
+    return p
+
+
+def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    cli_policy = getattr(args, "publish_policy", None)
+    policy_kwargs = {"publish_policy": cli_policy} if cli_policy is not None else {}
+    try:
+        res = add_repo(
+            args.repo,
+            local_path=args.local_path,
+            merge_policy=args.merge_policy,
+            max_fix_rounds=args.max_fix_rounds,
+            clone=not bool(args.no_clone),
+            **policy_kwargs,
+        )
+    except ValueError as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+        return
+    r = res["repo"]
+    print(f"Registered {r['repo']} (slug: {r['slug']})")
+    print(f"  Path: {r['path']} (project: {r['project_slug']})")
+    print(f"  Default branch: {r['default_branch']} | Required checks: {len(r['required_checks'])}")
+    print(
+        f"  Merge policy: {r['merge_policy']} | Publish policy: {_publish_policy_label(r)}"
+        f" | Max fix rounds: {r['max_fix_rounds']}"
+    )
+
+
+def _parser_update(sub: Any) -> Any:
+    p = sub.add_parser(
+        "update",
+        aliases=["edit"],
+        help="Update configuration parameters for a registered repository.",
+    )
+    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
+    p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="PR merge policy.")
+    p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
+    p.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR (>= 1).")
+    p.add_argument("--default-branch", default=None, help="Base branch for PRs and worktrees.")
+    p.add_argument(
+        "--design-provider",
+        choices=["auto", "claude-design", "hermes", "off", "inherit"],
+        default=None,
+        help="Phase 1b design provider override ('inherit' clears it to use the global default).",
+    )
+    p.add_argument(
+        "--design-approval",
+        choices=["ask", "auto", "inherit"],
+        default=None,
+        help="Design approval override ('inherit' clears it to use the global default).",
+    )
+    p.add_argument(
+        "--default-rigor",
+        choices=["standard", "high", "inherit"],
+        default=None,
+        help="Verification rigor override; 'high' runs a multi-vendor verify panel ('inherit' clears it).",
+    )
+    return p
+
+
+_UPDATE_FIELDS = (
+    "merge_policy", "publish_policy", "max_fix_rounds", "default_branch",
+    "design_provider", "design_approval", "default_rigor",
+)
+
+
+def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    flag_map = {field: getattr(args, field, None) for field in _UPDATE_FIELDS}
+    kwargs = {k: v for k, v in flag_map.items() if v is not None}
+    try:
+        res = update_repo(args.repo, **kwargs)
+    except (RepoNotFoundError, ValueError) as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+        return
+    r = res["repo"]
+    print(f"Updated {r.get('repo')} (slug: {r['slug']}): {', '.join(res['updated_fields'])}")
+    print(
+        f"  Branch: {r.get('default_branch', 'main')} | Merge policy: {r.get('merge_policy', 'auto')}"
+        f" | Publish policy: {_publish_policy_label(r)} | Max fix rounds: {r.get('max_fix_rounds', 3)}"
+    )
+    print(
+        f"  Design provider: {r.get('design_provider') or 'inherit'}"
+        f" | Design approval: {r.get('design_approval') or 'inherit'}"
+        f" | Default rigor: {r.get('default_rigor') or 'inherit'}"
+    )
+
+
+def _parser_remove(sub: Any) -> Any:
+    p = sub.add_parser("remove", help="Unregister a repository from Factonio (keeps local files).")
+    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
+    return p
+
+
+def _handle_remove(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = remove_repo(args.repo)
+    if as_json:
+        _emit_json(res)
+    else:
+        print(f"Removed {res['removed']}" if res.get("ok") else res.get("error"))
+    _exit_unless(res.get("ok"))
+
+
+def _parser_list(sub: Any) -> Any:
+    return sub.add_parser("list", help="List registered Factonio repositories.")
+
+
+def _repo_tags(r: dict[str, Any]) -> list[str]:
+    tags = [
+        f"branch={r.get('default_branch', 'main')}",
+        f"merge={r.get('merge_policy', 'auto')}",
+        f"publish={_publish_policy_label(r)}",
+        f"fix_rounds={r.get('max_fix_rounds', 3)}",
+    ]
+    for key, label in (("design_provider", "design"), ("design_approval", "design_approval"), ("default_rigor", "rigor")):
+        if r.get(key):
+            tags.append(f"{label}={r[key]}")
+    return tags
+
+
+def _print_repo_list(repos: dict[str, Any]) -> None:
+    if not repos:
+        print("No repositories registered. Run: hermes factonio add owner/repo")
+        return
+    for slug, r in sorted(repos.items()):
+        print(f"- {slug}: {r.get('repo')} ({r.get('path')}) [{' '.join(_repo_tags(r))}]")
+    print("\nEdit settings with: hermes factonio update <repo> --merge-policy ... (see --help)")
+
+
+def _handle_list(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    repos = list_repos()
+    policy_errors = _publish_policy_errors(repos)
+    if as_json:
+        payload: dict[str, Any] = {"repos": repos}
+        if policy_errors:
+            payload.update(ok=False, errors=policy_errors)
+        _emit_json(payload)
+    else:
+        _print_repo_list(repos)
+        for err in policy_errors:
+            print(f"Error: {err}", file=sys.stderr)
+    _exit_unless(not policy_errors)
+
+
+def _parser_models(sub: Any) -> Any:
+    p = sub.add_parser("models", help="Show resolved provider/model per Factonio phase.")
+    p.add_argument("--repo", default=None, help="Optional repo slug to include per-repo overrides.")
+    return p
+
+
+def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    models = resolve_all_phase_models(repo_slug=args.repo)
+    warn = check_cross_model_warning(repo_slug=args.repo)
+    panel = resolve_verify_panel(repo_slug=args.repo)
+    try:
+        rigor: Any = resolve_rigor(repo_slug=args.repo)
+    except ValueError:
+        rigor = None
+    if as_json:
+        _emit_json({"models": models, "warning": warn, "verify_panel": panel, "default_rigor": rigor})
+        return
+    for phase, info in models.items():
+        label = f"{info['provider']}/{info['model']}" if info.get("provider") else (info.get("model") or "(unset)")
+        print(f"  {phase:<10} -> {label:<36} ({info['source']})")
+    _print_verify_panel(panel, rigor)
+    if rigor == "high" and not panel["valid"]:
+        print(f"\nWarning: {panel['warning']}")
+    if warn:
+        print(f"\nWarning: {warn}")
+    print("\nConfigure per-phase models in `hermes model` -> Auxiliary Models (factonio_*).")
+
+
+def _parser_panel(sub: Any) -> Any:
+    p = sub.add_parser(
+        "panel",
+        help="Evaluate a high-rigor verification panel's fail-closed consensus (read-only Kanban).",
+    )
+    p.add_argument("panel_id", nargs="?", default=None, help="Panel id (vp_...); default: latest match.")
+    p.add_argument("--tenant", default=None, help="Workstream tenant (latest panel when panel_id is omitted).")
+    p.add_argument("--pr", dest="pr_number", type=int, default=None, help="PR number filter.")
+    p.add_argument("--branch", default=None, help="Unpublished local branch target filter (publish_policy: ask).")
+    p.add_argument(
+        "--record",
+        action="store_true",
+        help="Record a terminal consensus as verify_panel_consensus in trail.db.",
+    )
+    return p
+
+
+def _handle_panel(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    try:
+        res = evaluate_verification_panel(
+            panel_id=args.panel_id,
+            tenant=args.tenant,
+            pr_number=args.pr_number,
+            branch=args.branch,
+            record_trail=bool(args.record),
+        )
+    except ValueError as exc:
+        res = {"ok": False, "error": str(exc)}
+    if as_json:
+        _emit_json(res)
+    elif not res.get("ok"):
+        print(f"Error: {res.get('error')}", file=sys.stderr)
+    else:
+        _print_panel(res)
+    _exit_unless(res.get("ok"))
+
+
+def _parser_start(sub: Any) -> Any:
+    p = sub.add_parser(
+        "start",
+        help="Start a workstream (feature, bug, quick, refactor, perf, or read-only investigate).",
+    )
+    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("request", help="Full problem statement, goal, or issue context.")
+    p.add_argument("--kind", choices=list(WORKSTREAM_KINDS), default="feature", help="Workstream mode.")
+    p.add_argument("--title", default=None, help="Short workstream title.")
+    p.add_argument("--issue", dest="issue_number", type=int, default=None, help="GitHub issue number.")
+    p.add_argument(
+        "--skip-define",
+        action="store_true",
+        help="Skip Definition and open an Implementation card (rejected for --kind investigate).",
+    )
+    p.add_argument("--escaped-from", default=None, help="Verification card id the regression escaped from.")
+    return p
+
+
+def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    try:
+        res = start_workstream(
+            args.repo,
+            args.request,
+            kind=args.kind,
+            title=args.title,
+            issue_number=args.issue_number,
+            skip_define=bool(args.skip_define),
+            escaped_from=args.escaped_from,
+        )
+    except ValueError as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+        return
+    print(f"Started {res['kind']} workstream {res['tenant']} on {res['repo']}")
+    print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
+    if res.get("read_only"):
+        print(f"  Read-only investigation report: {res['report_path']}")
+    elif res["phase"] == "define":
+        print(f"  Spec: {res['spec_path']}")
+
+
+def _parser_status(sub: Any) -> Any:
+    p = sub.add_parser("status", help="Show active Factonio Kanban workstreams and cards.")
+    p.add_argument("--tenant", default=None, help="Filter by workstream tenant.")
+    return p
+
+
+def _print_status(res: dict[str, Any]) -> None:
+    c = res["counts"]
+    print(f"Factonio cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
+    if res.get("settings_publish_policy_error"):
+        print(f"Warning: {res['settings_publish_policy_error']}")
+    for card in res["cards"][:20]:
+        badge = _target_badge(card)
+        target = f" [{badge}]" if badge else ""
+        print(f"  {card['id']} | {card['status']:<7} | {card['phase']:<15} | {card['title']}{target}")
+    for panel_summary in res.get("panels") or []:
+        badge = _target_badge(panel_summary)
+        print(
+            f"  Panel {panel_summary['panel_id']}: {panel_summary['consensus']}"
+            f" ({panel_summary['completed_count']}/{panel_summary['lane_count']} lanes done)"
+            + (f" [{badge}]" if badge else "")
+        )
+
+
+def _handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = workstream_status(tenant=args.tenant)
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_status(res)
+
+
+def _parser_pr_gate(sub: Any) -> Any:
+    p = sub.add_parser("pr-gate", help="Inspect a GitHub PR's live HEAD and CI check status.")
+    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
+    p.add_argument("pr_number", type=int, nargs="?", default=None, help="Pull request number (or --stack).")
+    p.add_argument(
+        "--stack",
+        default=None,
+        help="Comma-separated stacked PR numbers (e.g. 12,13,14) gated bottom-to-top in tier-major order.",
+    )
+    p.add_argument("--verified-sha", default=None, help="HEAD the verdicts were given on (patch continuity).")
+    p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
+    return p
+
+
+def _handle_stack_gate(args: Any, as_json: bool) -> None:
+    try:
+        numbers = [int(tok) for tok in str(args.stack).replace(" ", "").split(",") if tok]
+        stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **_cli_trail_context())
+    except ValueError as exc:
+        stack = {"ok": False, "error": str(exc), "ready_to_merge": False}
+    if as_json:
+        _emit_json(stack)
+    else:
+        _print_stack_gate(stack)
+    _exit_unless(stack.get("ready_to_merge"))
+
+
+def _pr_gate_verdict(res: dict[str, Any]) -> str:
+    if res["ready_to_merge"]:
+        return "READY"
+    tier = res.get("blocker_tier")
+    return f"BLOCKED (tier {tier})" if tier else "BLOCKED"
+
+
+def _print_pr_gate_signals(res: dict[str, Any]) -> None:
+    if res.get("approval_gates"):
+        print(f"  Approval gates: {', '.join(res['approval_gates'])}")
+    if res.get("review_automation_running"):
+        print(f"  Review automation running: {', '.join(res.get('pending_review_automations') or [])}")
+    if res.get("checks", {}).get("failed") and res.get("had_previous_passing_ci"):
+        print("  Flake signal: an earlier commit on this PR had passing CI (rerun failed jobs once)")
+    drift = res.get("trunk_drift")
+    if isinstance(drift, dict):
+        print(
+            f"  Trunk drift: policy={drift.get('policy')} rebase_required={bool(drift.get('rebase_required'))}"
+            f" ahead={drift.get('trunk_commits_ahead')}"
+        )
+    cont = res.get("patch_continuity")
+    if isinstance(cont, dict):
+        print(f"  Patch continuity: continuous={bool(cont.get('continuous'))} ({cont.get('reason') or cont.get('error')})")
+
+
+def _print_pr_gate(res: dict[str, Any]) -> None:
+    if not res.get("ok"):
+        print(f"Error: {res.get('error')}")
+        sys.exit(1)
+    print(f"{_pr_gate_verdict(res)}: {res['repo']}#{res['pr_number']} ({res['state']}, head={str(res['head_sha'])[:10]})")
+    print(f"  Checks: passed={len(res['checks']['passed'])} failed={len(res['checks']['failed'])} pending={len(res['checks']['pending'])}")
+    print(
+        f"  Review: decision={res.get('review_decision') or 'NONE'} "
+        f"unresolved_threads={len(res.get('unresolved_threads') or [])}"
+    )
+    _print_pr_gate_signals(res)
+    for b in res["blockers"]:
+        print(f"  Blocker: {b}")
+
+
+def _handle_pr_gate(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    if getattr(args, "stack", None):
+        _handle_stack_gate(args, as_json)
+        return
+    if args.pr_number is None:
+        _emit_error_and_exit("pass a pr_number or --stack 12,13,14", as_json, stream=sys.stdout)
+    res = inspect_pr_gate(
+        args.repo, args.pr_number, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
+        **_cli_trail_context(),
+    )
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_pr_gate(res)
+    _exit_unless(res.get("ready_to_merge"))
+
+
+def _parser_restack(sub: Any) -> Any:
+    p = sub.add_parser(
+        "restack",
+        help="Rebase a stacked PR (or every child of a parent) onto its new base with patch-id continuity.",
+    )
+    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
+    p.add_argument("pr_number", type=int, nargs="?", default=None, help="Child PR (omit to restack all children).")
+    p.add_argument("--parent-pr", type=int, default=None, help="Parent PR whose head was the old base.")
+    p.add_argument("--from-branch", default=None, help="Restack all open PRs targeting this branch.")
+    p.add_argument("--new-base", default=None, help="New base branch (default: parent's base or repo default).")
+    p.add_argument("--old-base-sha", default=None, help="Commit the PR was stacked on (overrides --parent-pr).")
+    p.add_argument("--verified-sha", default=None, help="HEAD the existing verdict was given on.")
+    p.add_argument("--no-push", action="store_true", help="Do not push the rebased head.")
+    p.add_argument("--no-retarget", action="store_true", help="Do not retarget the PR base via gh pr edit.")
+    p.add_argument("--dry-run", action="store_true", help="Rebase and compare patch-ids only; no push/retarget.")
+    return p
+
+
+def _run_restack(args: Any) -> dict[str, Any]:
+    common = {
+        "new_base": args.new_base,
+        "old_base_sha": args.old_base_sha,
+        "verified_head_sha": args.verified_sha,
+        "push": not args.no_push,
+        "retarget": not args.no_retarget,
+        "dry_run": bool(args.dry_run),
+        "actor": "cli",
+    }
+    if args.pr_number is not None:
+        return restack_pr(args.repo, args.pr_number, parent_pr=args.parent_pr, **common)
+    if args.parent_pr is None and not args.from_branch:
+        raise ValueError("pass a pr_number, --parent-pr, or --from-branch")
+    return restack_stack(args.repo, parent_pr=args.parent_pr, from_branch=args.from_branch, **common)
+
+
+def _print_restack(res: dict[str, Any]) -> None:
+    if "results" not in res:
+        _print_restack_one(res)
+        return
+    print(f"Restack children of {res.get('from_branch')} -> {res.get('new_base') or '(default)'}: {len(res['results'])} PR(s)")
+    if res.get("error"):
+        print(f"  Error: {res['error']}")
+    for item in res["results"]:
+        _print_restack_one(item)
+
+
+def _handle_restack(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    try:
+        res = _run_restack(args)
+    except (RepoNotFoundError, ValueError) as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_restack(res)
+    _exit_unless(res.get("ok"))
+
+
+def _parser_publish_pr(sub: Any) -> Any:
+    p = sub.add_parser(
+        "publish-pr",
+        help="Push a verified local branch by exact SHA and open its GitHub PR (fail-closed on drift).",
+    )
+    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("branch", help="Local feature branch to publish.")
+    p.add_argument("--expected-head-sha", required=True, help="Full commit SHA local verification passed on.")
+    p.add_argument("--title", required=True, help="Single-line PR title.")
+    body_group = p.add_mutually_exclusive_group()
+    body_group.add_argument("--body", default=None, help="PR body text.")
+    body_group.add_argument("--body-file", default=None, help="Path to a UTF-8 PR body file.")
+    p.add_argument("--base", dest="base_branch", default=None, help="PR base branch (default: repo default).")
+    p.add_argument("--draft", action="store_true", help="Open the PR as a draft.")
+    p.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")
+    p.add_argument("--tenant", default=None, help="Workstream tenant for the decision trail.")
+    p.add_argument("--card-id", default=None, help="Kanban card id for the decision trail.")
+    return p
+
+
+def _print_publish(res: dict[str, Any]) -> None:
+    if res.get("published"):
+        state = "draft " if res.get("draft") else ""
+        print(f"Published {state}PR {res['repo']}#{res['pr_number']}: {res['url']}")
+        print(f"  {res['branch']} -> {res['base_branch']} at {res['head_sha']}")
+        return
+    label = "Refused" if res.get("refused") else "Error"
+    print(f"{label}: {res.get('error')}", file=sys.stderr)
+    print(f"  pushed={bool(res.get('pushed'))} created={bool(res.get('created'))}", file=sys.stderr)
+
+
+def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = publish_pr(
+        args.repo,
+        args.branch,
+        expected_head_sha=args.expected_head_sha,
+        title=args.title,
+        body=args.body,
+        body_file=args.body_file,
+        base_branch=args.base_branch,
+        draft=bool(args.draft),
+        remote=args.remote,
+        tenant=args.tenant,
+        card_id=args.card_id,
+        actor="cli",
+    )
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_publish(res)
+    _exit_unless(res.get("published"))
+
+
+def _parser_worktrees(sub: Any) -> Any:
+    p = sub.add_parser(
+        "worktrees",
+        help="Audit git worktrees into safety buckets (read-only unless --prune-safe).",
+    )
+    p.add_argument("repo", nargs="?", default=None, help="Repo slug, 'owner/repo', or local path (default: all registered).")
+    p.add_argument("--base", default=None, help="Base ref for merged detection (default: origin/<default_branch>).")
+    p.add_argument(
+        "--prune-safe",
+        action="store_true",
+        help="Remove ONLY worktrees in the 'safe' bucket; held/review worktrees are never touched.",
+    )
+    return p
+
+
+def _handle_worktrees(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    prune = bool(getattr(args, "prune_safe", False))
+    try:
+        res = (prune_safe_worktrees if prune else audit_worktrees)(args.repo, base_ref=args.base)
+    except (RepoNotFoundError, ValueError) as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+    elif prune:
+        _print_prune(res)
+    else:
+        _print_audit(res)
+    _exit_unless(res.get("ok"))
+
+
+def _parser_trail(sub: Any) -> Any:
+    p = sub.add_parser("trail", help="Show the append-only Factonio decision trail (trail.db).")
+    p.add_argument("--tenant", default=None, help="Filter by workstream tenant.")
+    p.add_argument("--repo", default=None, help="Filter by repo slug or 'owner/repo'.")
+    p.add_argument("--phase", default=None, help="Filter by phase (define, design, implement, verify, gate, merge, escape, ...).")
+    p.add_argument("--card", dest="card_id", default=None, help="Filter by Kanban card id.")
+    p.add_argument(
+        "--limit", type=int, default=None, help="Max decisions to show, newest first (default: 50; --recall: 12)."
+    )
+    p.add_argument("--markdown", action="store_true", help="Render a Markdown table (for PRs, retros, handoffs).")
+    p.add_argument(
+        "--audit",
+        action="store_true",
+        help="Read-only pre-handoff evidence audit over every matching active decision "
+        "(exit 0 when clean, 1 when findings exist).",
+    )
+    p.add_argument(
+        "--recall",
+        action="store_true",
+        help="Read-only cross-workstream recall: prior escapes, superseded dead ends, rejects/blocks, "
+        "and --query-relevant decisions (scope with --repo; --tenant is excluded).",
+    )
+    p.add_argument("--query", default=None, help="recall: free-text request to match relevant decisions.")
+    return p
+
+
+def _emit_rendered(data: Any, as_json: bool, markdown: bool, render_md: Callable, render_text: Callable) -> None:
+    if as_json:
+        _emit_json(data)
+    elif markdown:
+        print(render_md(data), end="")
+    else:
+        print(render_text(data))
+
+
+def _handle_trail_recall(args: Any, as_json: bool) -> None:
+    if getattr(args, "audit", False):
+        _emit_error_and_exit("--recall and --audit are mutually exclusive", as_json)
+    recall = recall_decisions(
+        repo=args.repo,
+        query=args.query,
+        exclude_tenant=args.tenant,
+        limit=args.limit if args.limit is not None else RECALL_DEFAULT_LIMIT,
+    )
+    _emit_rendered(recall, as_json, args.markdown, render_recall_markdown, render_recall_text)
+    _exit_unless(recall.get("ok"))
+
+
+def _handle_trail_audit(args: Any, as_json: bool) -> None:
+    audit = audit_trail_evidence(tenant=args.tenant, repo=args.repo, phase=args.phase, card_id=args.card_id)
+    _emit_rendered(audit, as_json, args.markdown, render_trail_audit_markdown, render_trail_audit_text)
+    _exit_unless(audit.get("clean"))
+
+
+def _render_trail_summary_text(payload: dict[str, Any]) -> str:
+    summary = payload["summary"]
+    return (
+        f"Decision trail: total={summary['total']} active={summary['active']} "
+        f"superseded={summary['superseded']} (showing {len(payload['decisions'])})\n"
+        + render_trail_text(payload["decisions"])
+    )
+
+
+def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    if getattr(args, "recall", False):
+        _handle_trail_recall(args, as_json)
+        return
+    if getattr(args, "audit", False):
+        _handle_trail_audit(args, as_json)
+        return
+    payload = trail_payload(
+        tenant=args.tenant,
+        repo=args.repo,
+        phase=args.phase,
+        card_id=args.card_id,
+        limit=args.limit if args.limit is not None else 50,
+    )
+    _emit_rendered(
+        payload, as_json, args.markdown, lambda p: render_trail_markdown(p["decisions"]), _render_trail_summary_text
+    )
+
+
+def _parser_metrics(sub: Any) -> Any:
+    p = sub.add_parser(
+        "metrics",
+        help="Show factory KPIs, capture a long-term trail.db snapshot, or show snapshot history.",
+    )
+    p.add_argument(
+        "--range", dest="range_key", choices=list(RANGE_SECONDS), default=None,
+        help="KPI window (default 30d; --snapshot defaults to all; with --history it is the --since fallback).",
+    )
+    p.add_argument("--tenant", default=None, help="Filter KPIs/history by tenant; tags a --snapshot.")
+    p.add_argument("--repo", default=None, help="Filter history by repo slug or 'owner/repo'; tags a --snapshot.")
+    p.add_argument("--history", action="store_true", help="Show long-term metric snapshots (oldest first).")
+    p.add_argument("--snapshot", action="store_true", help="Capture a factory-wide snapshot into trail.db now.")
+    p.add_argument("--source", default=None, help="history: filter by source (merge, panel_consensus, retro, manual).")
+    p.add_argument("--since", default=None, help="history: 7d, 30d, 90d, all, or an ISO-8601 timestamp.")
+    p.add_argument("--limit", type=int, default=100, help="history: latest N snapshots, 1..1000 (default: 100).")
+    return p
+
+
+def _parser_harness(sub: Any) -> Any:
+    p = sub.add_parser(
+        "harness",
+        help="Bootstrap, validate, show, or drift-audit a repo's .factonio/ verification harness.",
+    )
+    p.add_argument("action", choices=["init", "check", "show", "audit"], help="Harness action.")
+    p.add_argument("repo", help="Repo slug, 'owner/repo', or local checkout path.")
+    p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
+    p.add_argument("--dry-run", action="store_true", help="init: print the generated harness without writing.")
+    p.add_argument(
+        "--base",
+        dest="base_ref",
+        default=None,
+        help="audit: git ref to compare against (default: harness base_commit); "
+        "check: git ref whose committed harness gates must not be loosened (default: HEAD).",
+    )
+    p.add_argument(
+        "--prove",
+        action="store_true",
+        help="init: run Doctor, required hooks and an evidence-survival probe; fail closed and roll back on failure.",
+    )
+    p.add_argument("--run-doctor", action="store_true", help="check: also run the Doctor commands.")
+    p.add_argument("--run-hooks", action="store_true", help="check: also run declared hooks.")
+    return p
+
+
+def _run_harness(args: Any) -> dict[str, Any]:
+    action = args.action
+    if action == "init":
+        return bootstrap_verify_harness(args.repo, force=bool(args.force), dry_run=bool(args.dry_run), prove=bool(args.prove))
+    if action == "check":
+        return check_harness(
+            args.repo, run_doctor=bool(args.run_doctor), run_hooks=bool(args.run_hooks), base_ref=args.base_ref
+        )
+    if action == "show":
+        return show_harness(args.repo)
+    return audit_harness(args.repo, base_ref=args.base_ref, **_cli_trail_context())
+
+
+def _handle_harness(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    action = args.action
+    try:
+        res = _run_harness(args)
+    except ValueError as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json({"action": action, **res})
+    else:
+        _print_harness(action, res)
+    _exit_unless(res.get("ok") and not (action == "audit" and res.get("drifted")))
+
+
+def _parser_issues(sub: Any) -> Any:
+    p = sub.add_parser(
+        "issues",
+        help="Read-only GitHub Issues intake triage (stop-the-line, allowlist, dedup, .factonio/ translation).",
+    )
+    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("--issue", type=int, default=None, help="Triage one issue number only.")
+    p.add_argument("--label", action="append", default=None, help="Only non-urgent open issues with this label (repeatable; stop-the-line issues are always included).")
+    p.add_argument("--require-label", default=None, help="Opt-in label every automated issue must carry.")
+    p.add_argument(
+        "--allow-author", action="append", default=None, help="Login allowed regardless of association (repeatable)."
+    )
+    p.add_argument(
+        "--allow-label", action="append", default=None, help="Maintainer label that passes the author gate (repeatable)."
+    )
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=30,
+        help=(
+            "Total issues to triage (default 30, max 100): every stop-the-line issue is always included, even "
+            "beyond the limit, and the remaining slots go to the oldest non-urgent issues."
+        ),
+    )
+    return p
+
+
+def _handle_issues(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    try:
+        res = triage_repo_issues(
+            args.repo,
+            issue_number=args.issue,
+            labels=args.label,
+            require_opt_in_label=args.require_label,
+            allowed_authors=args.allow_author,
+            allowed_labels=args.allow_label,
+            limit=args.limit,
+        )
+    except (ValueError, RuntimeError) as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_issue_triage(res)
+
+
+def _parser_eval(sub: Any) -> Any:
+    p = sub.add_parser(
+        "eval",
+        help="Blind A/B skill/model eval, Information Barrier transcript audit, or skill bloat check (offline).",
+    )
+    add_eval_arguments(p, json_default=argparse.SUPPRESS)
+    return p
+
+
+def _handle_eval(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    code = run_eval_cli(args)
+    if code:
+        sys.exit(code)
+
+
+def _parser_doctor(sub: Any) -> Any:
+    return sub.add_parser("doctor", help="Verify git, gh auth, worker profile, Kanban config, and phase models.")
+
+
+def _print_doctor(res: dict[str, Any]) -> None:
+    for chk in res["checks"]:
+        mark = "OK  " if chk["ok"] else "FAIL"
+        print(f"  [{mark}] {chk['name']}: {chk['detail']}")
+    if res["warnings"]:
+        print("\nWarnings:")
+        for w in res["warnings"]:
+            print(f"  - {w}")
+
+
+def _handle_doctor(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = run_doctor(plugin_dir)
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_doctor(res)
+    _exit_unless(res["ok"])
+
+
+def _parser_arena(sub: Any) -> Any:
+    p = sub.add_parser(
+        "arena",
+        help="Opt-in arena: competing cross-vendor define/design candidates plus a judge (spawn), or its progress (status).",
+    )
+    p.add_argument("action", choices=["spawn", "status"], help="Arena action.")
+    p.add_argument("repo", nargs="?", default=None, help="spawn: repo slug or 'owner/repo'.")
+    p.add_argument("--request", default=None, help="spawn: problem statement or design brief for every candidate.")
+    p.add_argument("--target", choices=list(ARENA_TARGETS), default="define", help="spawn: define or design.")
+    p.add_argument("--tenant", default=None, help="Workstream tenant (spawn: omit to derive; status: latest arena).")
+    p.add_argument("--title", default=None, help="spawn: short arena title.")
+    p.add_argument(
+        "--candidate",
+        dest="candidates",
+        action="append",
+        default=None,
+        help="spawn: candidate 'provider/model' (repeat; default: the configured verify_panel).",
+    )
+    p.add_argument("--judge-model", default=None, help="Judge 'provider/model' override.")
+    p.add_argument("--no-judge", action="store_true", help="spawn: do not create the judge card yet.")
+    p.add_argument(
+        "--strict-cross-vendor",
+        action="store_true",
+        help="Fail closed unless the judge's vendor family differs from every candidate's.",
+    )
+    p.add_argument("--parent", dest="parents", action="append", default=None, help="spawn: parent card id (repeat).")
+    p.add_argument("--arena-id", default=None, help="status: arena id (ar_...).")
+    p.add_argument("--spawn-judge", action="store_true", help="status: create the judge card if none exists.")
+    return p
+
+
+# --- Declarative registry ---------------------------------------------------------------------------------
+
+CommandHandler = Callable[[argparse.Namespace, bool, Path], None]
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    """One `hermes factonio <name>` subcommand: its parser builder and its handler."""
+
+    name: str
+    register_parser: Callable[[Any], Any]
+    handler: CommandHandler
+    aliases: tuple[str, ...] = ()
+    json_help: str = "Output machine-readable JSON."
+    adds_own_json: bool = False
+
+
+COMMAND_SPECS: tuple[CommandSpec, ...] = (
+    CommandSpec("init", _parser_init, _handle_init),
+    CommandSpec("add", _parser_add, _handle_add),
+    CommandSpec("update", _parser_update, _handle_update, aliases=("edit",)),
+    CommandSpec("remove", _parser_remove, _handle_remove),
+    CommandSpec("list", _parser_list, _handle_list),
+    CommandSpec("models", _parser_models, _handle_models),
+    CommandSpec("panel", _parser_panel, _handle_panel),
+    CommandSpec("start", _parser_start, _handle_start),
+    CommandSpec("status", _parser_status, _handle_status),
+    CommandSpec("pr-gate", _parser_pr_gate, _handle_pr_gate),
+    CommandSpec("restack", _parser_restack, _handle_restack),
+    CommandSpec("publish-pr", _parser_publish_pr, _handle_publish_pr),
+    CommandSpec("worktrees", _parser_worktrees, _handle_worktrees),
+    CommandSpec("trail", _parser_trail, _handle_trail, json_help="Output the {decisions, summary, filters} JSON contract."),
+    CommandSpec("metrics", _parser_metrics, _handle_metrics),
+    CommandSpec("harness", _parser_harness, _handle_harness),
+    CommandSpec("issues", _parser_issues, _handle_issues),
+    CommandSpec("eval", _parser_eval, _handle_eval, adds_own_json=True),
+    CommandSpec("doctor", _parser_doctor, _handle_doctor),
+    CommandSpec("arena", _parser_arena, _handle_arena),
+)
+
+_COMMANDS_BY_NAME: dict[str, CommandSpec] = {
+    name: spec for spec in COMMAND_SPECS for name in (spec.name, *spec.aliases)
+}
+
+_USAGE = (
+    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|panel|pr-gate|publish-pr|restack|worktrees"
+    "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
+)
+
+
+def setup_parser(parser: Any) -> None:
+    """Build the `hermes factonio` parser: a root `--json` plus every `CommandSpec` subparser."""
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    sub = parser.add_subparsers(dest="factonio_cmd")
+    for spec in COMMAND_SPECS:
+        command_parser = spec.register_parser(sub)
+        if not spec.adds_own_json:
+            _add_json_flag(command_parser, help=spec.json_help)
+
+
+def handle_cli(args: Any, plugin_dir: Path) -> None:
+    """Dispatch parsed `hermes factonio` args to the matching `CommandSpec` handler."""
+    spec = _COMMANDS_BY_NAME.get(getattr(args, "factonio_cmd", None) or "")
+    if spec is None:
+        print(_USAGE)
+        return
+    spec.handler(args, bool(getattr(args, "json", False)), plugin_dir)
+
+
 def register_cli(ctx: Any, plugin_dir: Path) -> None:
     """Register `hermes factonio <subcommand>`."""
-
-    def setup_parser(parser: Any) -> None:
-        parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-        sub = parser.add_subparsers(dest="factonio_cmd")
-
-        p_init = sub.add_parser("init", help="Create or update the dedicated headless `factonio` worker profile.")
-        p_init.add_argument("--apply-config", action="store_true", help="Apply recommended root kanban config keys.")
-        p_init.add_argument("--force", action="store_true", help="Overwrite the factonio worker SOUL.md.")
-        p_init.add_argument("--workers", type=int, default=None, help="Set max concurrent workers (default: 4).")
-        p_init.add_argument(
-            "--force-link",
-            action="store_true",
-            help="Point the worker plugins/factonio link at this checkout even if it is an ephemeral worktree/workspace.",
-        )
-
-        p_add = sub.add_parser("add", help="Register a GitHub repository (`owner/repo`) with Factonio.")
-        p_add.add_argument("repo", help="GitHub repository ('owner/repo' or URL).")
-        p_add.add_argument("--path", dest="local_path", default=None, help="Local checkout path override.")
-        p_add.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="PR merge policy.")
-        p_add.add_argument(
-            "--publish-policy",
-            choices=["auto", "ask"],
-            default=None,
-            help="PR publish policy: 'ask' keeps work on verified local branches until publish-pr.",
-        )
-        p_add.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR.")
-        p_add.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
-
-        p_upd = sub.add_parser(
-            "update",
-            aliases=["edit"],
-            help="Update configuration parameters for a registered repository.",
-        )
-        p_upd.add_argument("repo", help="Repo slug or 'owner/repo'.")
-        p_upd.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="PR merge policy.")
-        p_upd.add_argument(
-            "--publish-policy",
-            choices=["auto", "ask"],
-            default=None,
-            help="PR publish policy: 'ask' keeps work on verified local branches until publish-pr.",
-        )
-        p_upd.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR (>= 1).")
-        p_upd.add_argument("--default-branch", default=None, help="Base branch for PRs and worktrees.")
-        p_upd.add_argument(
-            "--design-provider",
-            choices=["auto", "claude-design", "hermes", "off", "inherit"],
-            default=None,
-            help="Phase 1b design provider override ('inherit' clears it to use the global default).",
-        )
-        p_upd.add_argument(
-            "--design-approval",
-            choices=["ask", "auto", "inherit"],
-            default=None,
-            help="Design approval override ('inherit' clears it to use the global default).",
-        )
-        p_upd.add_argument(
-            "--default-rigor",
-            choices=["standard", "high", "inherit"],
-            default=None,
-            help="Verification rigor override; 'high' runs a multi-vendor verify panel ('inherit' clears it).",
-        )
-        p_upd.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_rm = sub.add_parser("remove", help="Unregister a repository from Factonio (keeps local files).")
-        p_rm.add_argument("repo", help="Repo slug or 'owner/repo'.")
-
-        sub.add_parser("list", help="List registered Factonio repositories.")
-
-        p_models = sub.add_parser("models", help="Show resolved provider/model per Factonio phase.")
-        p_models.add_argument("--repo", default=None, help="Optional repo slug to include per-repo overrides.")
-
-        p_panel = sub.add_parser(
-            "panel",
-            help="Evaluate a high-rigor verification panel's fail-closed consensus (read-only Kanban).",
-        )
-        p_panel.add_argument("panel_id", nargs="?", default=None, help="Panel id (vp_...); default: latest match.")
-        p_panel.add_argument("--tenant", default=None, help="Workstream tenant (latest panel when panel_id is omitted).")
-        p_panel.add_argument("--pr", dest="pr_number", type=int, default=None, help="PR number filter.")
-        p_panel.add_argument(
-            "--branch", default=None, help="Unpublished local branch target filter (publish_policy: ask)."
-        )
-        p_panel.add_argument(
-            "--record",
-            action="store_true",
-            help="Record a terminal consensus as verify_panel_consensus in trail.db.",
-        )
-        p_panel.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_start = sub.add_parser(
-            "start",
-            help="Start a workstream (feature, bug, quick, refactor, perf, or read-only investigate).",
-        )
-        p_start.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
-        p_start.add_argument("request", help="Full problem statement, goal, or issue context.")
-        p_start.add_argument("--kind", choices=list(WORKSTREAM_KINDS), default="feature", help="Workstream mode.")
-        p_start.add_argument("--title", default=None, help="Short workstream title.")
-        p_start.add_argument("--issue", dest="issue_number", type=int, default=None, help="GitHub issue number.")
-        p_start.add_argument(
-            "--skip-define",
-            action="store_true",
-            help="Skip Definition and open an Implementation card (rejected for --kind investigate).",
-        )
-        p_start.add_argument(
-            "--escaped-from", default=None, help="Verification card id the regression escaped from."
-        )
-        p_start.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_status = sub.add_parser("status", help="Show active Factonio Kanban workstreams and cards.")
-        p_status.add_argument("--tenant", default=None, help="Filter by workstream tenant.")
-        p_status.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_pr = sub.add_parser("pr-gate", help="Inspect a GitHub PR's live HEAD and CI check status.")
-        p_pr.add_argument("repo", help="Repo slug or 'owner/repo'.")
-        p_pr.add_argument("pr_number", type=int, nargs="?", default=None, help="Pull request number (or --stack).")
-        p_pr.add_argument(
-            "--stack",
-            default=None,
-            help="Comma-separated stacked PR numbers (e.g. 12,13,14) gated bottom-to-top in tier-major order.",
-        )
-        p_pr.add_argument("--verified-sha", default=None, help="HEAD the verdicts were given on (patch continuity).")
-        p_pr.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
-
-        p_rs = sub.add_parser(
-            "restack",
-            help="Rebase a stacked PR (or every child of a parent) onto its new base with patch-id continuity.",
-        )
-        p_rs.add_argument("repo", help="Repo slug or 'owner/repo'.")
-        p_rs.add_argument("pr_number", type=int, nargs="?", default=None, help="Child PR (omit to restack all children).")
-        p_rs.add_argument("--parent-pr", type=int, default=None, help="Parent PR whose head was the old base.")
-        p_rs.add_argument("--from-branch", default=None, help="Restack all open PRs targeting this branch.")
-        p_rs.add_argument("--new-base", default=None, help="New base branch (default: parent's base or repo default).")
-        p_rs.add_argument("--old-base-sha", default=None, help="Commit the PR was stacked on (overrides --parent-pr).")
-        p_rs.add_argument("--verified-sha", default=None, help="HEAD the existing verdict was given on.")
-        p_rs.add_argument("--no-push", action="store_true", help="Do not push the rebased head.")
-        p_rs.add_argument("--no-retarget", action="store_true", help="Do not retarget the PR base via gh pr edit.")
-        p_rs.add_argument("--dry-run", action="store_true", help="Rebase and compare patch-ids only; no push/retarget.")
-        p_rs.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_pub = sub.add_parser(
-            "publish-pr",
-            help="Push a verified local branch by exact SHA and open its GitHub PR (fail-closed on drift).",
-        )
-        p_pub.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
-        p_pub.add_argument("branch", help="Local feature branch to publish.")
-        p_pub.add_argument(
-            "--expected-head-sha", required=True, help="Full commit SHA local verification passed on."
-        )
-        p_pub.add_argument("--title", required=True, help="Single-line PR title.")
-        body_group = p_pub.add_mutually_exclusive_group()
-        body_group.add_argument("--body", default=None, help="PR body text.")
-        body_group.add_argument("--body-file", default=None, help="Path to a UTF-8 PR body file.")
-        p_pub.add_argument("--base", dest="base_branch", default=None, help="PR base branch (default: repo default).")
-        p_pub.add_argument("--draft", action="store_true", help="Open the PR as a draft.")
-        p_pub.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")
-        p_pub.add_argument("--tenant", default=None, help="Workstream tenant for the decision trail.")
-        p_pub.add_argument("--card-id", default=None, help="Kanban card id for the decision trail.")
-        p_pub.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_wt = sub.add_parser(
-            "worktrees",
-            help="Audit git worktrees into safety buckets (read-only unless --prune-safe).",
-        )
-        p_wt.add_argument("repo", nargs="?", default=None, help="Repo slug, 'owner/repo', or local path (default: all registered).")
-        p_wt.add_argument("--base", default=None, help="Base ref for merged detection (default: origin/<default_branch>).")
-        p_wt.add_argument(
-            "--prune-safe",
-            action="store_true",
-            help="Remove ONLY worktrees in the 'safe' bucket; held/review worktrees are never touched.",
-        )
-        p_wt.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_trail = sub.add_parser("trail", help="Show the append-only Factonio decision trail (trail.db).")
-        p_trail.add_argument("--tenant", default=None, help="Filter by workstream tenant.")
-        p_trail.add_argument("--repo", default=None, help="Filter by repo slug or 'owner/repo'.")
-        p_trail.add_argument("--phase", default=None, help="Filter by phase (define, design, implement, verify, gate, merge, escape, ...).")
-        p_trail.add_argument("--card", dest="card_id", default=None, help="Filter by Kanban card id.")
-        p_trail.add_argument(
-            "--limit", type=int, default=None, help="Max decisions to show, newest first (default: 50; --recall: 12)."
-        )
-        p_trail.add_argument("--markdown", action="store_true", help="Render a Markdown table (for PRs, retros, handoffs).")
-        p_trail.add_argument(
-            "--audit",
-            action="store_true",
-            help="Read-only pre-handoff evidence audit over every matching active decision "
-            "(exit 0 when clean, 1 when findings exist).",
-        )
-        p_trail.add_argument(
-            "--recall",
-            action="store_true",
-            help="Read-only cross-workstream recall: prior escapes, superseded dead ends, rejects/blocks, "
-            "and --query-relevant decisions (scope with --repo; --tenant is excluded).",
-        )
-        p_trail.add_argument("--query", default=None, help="recall: free-text request to match relevant decisions.")
-        p_trail.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output the {decisions, summary, filters} JSON contract.",
-        )
-
-        p_metrics = sub.add_parser(
-            "metrics",
-            help="Show factory KPIs, capture a long-term trail.db snapshot, or show snapshot history.",
-        )
-        p_metrics.add_argument(
-            "--range", dest="range_key", choices=list(RANGE_SECONDS), default=None,
-            help="KPI window (default 30d; --snapshot defaults to all; with --history it is the --since fallback).",
-        )
-        p_metrics.add_argument("--tenant", default=None, help="Filter KPIs/history by tenant; tags a --snapshot.")
-        p_metrics.add_argument("--repo", default=None, help="Filter history by repo slug or 'owner/repo'; tags a --snapshot.")
-        p_metrics.add_argument("--history", action="store_true", help="Show long-term metric snapshots (oldest first).")
-        p_metrics.add_argument("--snapshot", action="store_true", help="Capture a factory-wide snapshot into trail.db now.")
-        p_metrics.add_argument("--source", default=None, help="history: filter by source (merge, panel_consensus, retro, manual).")
-        p_metrics.add_argument("--since", default=None, help="history: 7d, 30d, 90d, all, or an ISO-8601 timestamp.")
-        p_metrics.add_argument("--limit", type=int, default=100, help="history: latest N snapshots, 1..1000 (default: 100).")
-        p_metrics.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_h = sub.add_parser(
-            "harness",
-            help="Bootstrap, validate, show, or drift-audit a repo's .factonio/ verification harness.",
-        )
-        p_h.add_argument("action", choices=["init", "check", "show", "audit"], help="Harness action.")
-        p_h.add_argument("repo", help="Repo slug, 'owner/repo', or local checkout path.")
-        p_h.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
-        p_h.add_argument("--dry-run", action="store_true", help="init: print the generated harness without writing.")
-        p_h.add_argument(
-            "--base",
-            dest="base_ref",
-            default=None,
-            help="audit: git ref to compare against (default: harness base_commit); "
-            "check: git ref whose committed harness gates must not be loosened (default: HEAD).",
-        )
-        p_h.add_argument(
-            "--prove",
-            action="store_true",
-            help="init: run Doctor, required hooks and an evidence-survival probe; fail closed and roll back on failure.",
-        )
-        p_h.add_argument("--run-doctor", action="store_true", help="check: also run the Doctor commands.")
-        p_h.add_argument("--run-hooks", action="store_true", help="check: also run declared hooks.")
-        p_h.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_iss = sub.add_parser(
-            "issues",
-            help="Read-only GitHub Issues intake triage (stop-the-line, allowlist, dedup, .factonio/ translation).",
-        )
-        p_iss.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
-        p_iss.add_argument("--issue", type=int, default=None, help="Triage one issue number only.")
-        p_iss.add_argument("--label", action="append", default=None, help="Only non-urgent open issues with this label (repeatable; stop-the-line issues are always included).")
-        p_iss.add_argument("--require-label", default=None, help="Opt-in label every automated issue must carry.")
-        p_iss.add_argument(
-            "--allow-author", action="append", default=None, help="Login allowed regardless of association (repeatable)."
-        )
-        p_iss.add_argument(
-            "--allow-label", action="append", default=None, help="Maintainer label that passes the author gate (repeatable)."
-        )
-        p_iss.add_argument(
-            "--limit",
-            type=int,
-            default=30,
-            help=(
-                "Total issues to triage (default 30, max 100): every stop-the-line issue is always included, even "
-                "beyond the limit, and the remaining slots go to the oldest non-urgent issues."
-            ),
-        )
-        p_iss.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-        p_eval = sub.add_parser(
-            "eval",
-            help="Blind A/B skill/model eval, Information Barrier transcript audit, or skill bloat check (offline).",
-        )
-        add_eval_arguments(p_eval, json_default=argparse.SUPPRESS)
-
-        sub.add_parser("doctor", help="Verify git, gh auth, worker profile, Kanban config, and phase models.")
-
-        p_ar = sub.add_parser(
-            "arena",
-            help="Opt-in arena: competing cross-vendor define/design candidates plus a judge (spawn), or its progress (status).",
-        )
-        p_ar.add_argument("action", choices=["spawn", "status"], help="Arena action.")
-        p_ar.add_argument("repo", nargs="?", default=None, help="spawn: repo slug or 'owner/repo'.")
-        p_ar.add_argument("--request", default=None, help="spawn: problem statement or design brief for every candidate.")
-        p_ar.add_argument("--target", choices=list(ARENA_TARGETS), default="define", help="spawn: define or design.")
-        p_ar.add_argument("--tenant", default=None, help="Workstream tenant (spawn: omit to derive; status: latest arena).")
-        p_ar.add_argument("--title", default=None, help="spawn: short arena title.")
-        p_ar.add_argument(
-            "--candidate",
-            dest="candidates",
-            action="append",
-            default=None,
-            help="spawn: candidate 'provider/model' (repeat; default: the configured verify_panel).",
-        )
-        p_ar.add_argument("--judge-model", default=None, help="Judge 'provider/model' override.")
-        p_ar.add_argument("--no-judge", action="store_true", help="spawn: do not create the judge card yet.")
-        p_ar.add_argument(
-            "--strict-cross-vendor",
-            action="store_true",
-            help="Fail closed unless the judge's vendor family differs from every candidate's.",
-        )
-        p_ar.add_argument("--parent", dest="parents", action="append", default=None, help="spawn: parent card id (repeat).")
-        p_ar.add_argument("--arena-id", default=None, help="status: arena id (ar_...).")
-        p_ar.add_argument("--spawn-judge", action="store_true", help="status: create the judge card if none exists.")
-        p_ar.add_argument(
-            "--json",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="Output machine-readable JSON.",
-        )
-
-    def handle_cli(args: Any) -> None:
-        cmd = getattr(args, "factonio_cmd", None)
-        as_json = bool(getattr(args, "json", False))
-
-        if not cmd:
-            print(
-                "Usage: hermes factonio {init|add|update|remove|list|models|start|status|panel|pr-gate|publish-pr|restack|worktrees"
-                "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
-            )
-            return
-
-        if cmd == "init":
-            res = init_factonio_profile(
-                plugin_dir,
-                apply_root_config=bool(args.apply_config),
-                force_soul=bool(args.force),
-                max_concurrent_workers=args.workers,
-                force_plugin_link=bool(args.force_link),
-            )
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-                return
-            state = "Created" if res["created"] else "Updated"
-            print(f"{state} dedicated profile '{res['profile']}' at {res['profile_dir']}")
-            link = res["plugin_link"]
-            print(f"  Plugin link: {link['action']} -> {link['target'] or '(not linked)'}")
-            for warning in res.get("warnings") or []:
-                print(f"  Warning: {warning}")
-            if res["worker_config"]["changed"]:
-                print(f"  Worker config updated: {', '.join(res['worker_config']['changed'])}")
-            pending = res["root_config"]["pending"]
-            if pending and not res["root_config"]["applied"]:
-                print("  Recommended root config.yaml updates (re-run with --apply-config to apply):")
-                for k, v in pending.items():
-                    print(f"    {k}: {v['current']!r} -> {v['recommended']!r}")
-            elif res["root_config"]["applied"]:
-                print(f"  Applied root config: {', '.join(res['root_config']['applied'])}")
-            return
-
-        if cmd == "add":
-            cli_policy = getattr(args, "publish_policy", None)
-            policy_kwargs = {"publish_policy": cli_policy} if cli_policy is not None else {}
-            try:
-                res = add_repo(
-                    args.repo,
-                    local_path=args.local_path,
-                    merge_policy=args.merge_policy,
-                    max_fix_rounds=args.max_fix_rounds,
-                    clone=not bool(args.no_clone),
-                    **policy_kwargs,
-                )
-            except ValueError as exc:
-                if as_json:
-                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-                else:
-                    print(f"Error: {exc}", file=sys.stderr)
-                sys.exit(1)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-                return
-            r = res["repo"]
-            print(f"Registered {r['repo']} (slug: {r['slug']})")
-            print(f"  Path: {r['path']} (project: {r['project_slug']})")
-            print(f"  Default branch: {r['default_branch']} | Required checks: {len(r['required_checks'])}")
-            print(
-                f"  Merge policy: {r['merge_policy']} | Publish policy: {_publish_policy_label(r)}"
-                f" | Max fix rounds: {r['max_fix_rounds']}"
-            )
-            return
-
-        if cmd in ("update", "edit"):
-            flag_map = {
-                "merge_policy": getattr(args, "merge_policy", None),
-                "publish_policy": getattr(args, "publish_policy", None),
-                "max_fix_rounds": getattr(args, "max_fix_rounds", None),
-                "default_branch": getattr(args, "default_branch", None),
-                "design_provider": getattr(args, "design_provider", None),
-                "design_approval": getattr(args, "design_approval", None),
-                "default_rigor": getattr(args, "default_rigor", None),
-            }
-            kwargs = {k: v for k, v in flag_map.items() if v is not None}
-            try:
-                res = update_repo(args.repo, **kwargs)
-            except (RepoNotFoundError, ValueError) as exc:
-                if as_json:
-                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-                else:
-                    print(f"Error: {exc}", file=sys.stderr)
-                sys.exit(1)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-                return
-            r = res["repo"]
-            print(f"Updated {r.get('repo')} (slug: {r['slug']}): {', '.join(res['updated_fields'])}")
-            print(
-                f"  Branch: {r.get('default_branch', 'main')} | Merge policy: {r.get('merge_policy', 'auto')}"
-                f" | Publish policy: {_publish_policy_label(r)} | Max fix rounds: {r.get('max_fix_rounds', 3)}"
-            )
-            print(
-                f"  Design provider: {r.get('design_provider') or 'inherit'}"
-                f" | Design approval: {r.get('design_approval') or 'inherit'}"
-                f" | Default rigor: {r.get('default_rigor') or 'inherit'}"
-            )
-            return
-
-        if cmd == "remove":
-            res = remove_repo(args.repo)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            else:
-                print(f"Removed {res['removed']}" if res.get("ok") else res.get("error"))
-            if not res.get("ok"):
-                sys.exit(1)
-            return
-
-        if cmd == "list":
-            repos = list_repos()
-            policy_errors = _publish_policy_errors(repos)
-            if as_json:
-                payload: dict[str, Any] = {"repos": repos}
-                if policy_errors:
-                    payload.update(ok=False, errors=policy_errors)
-                print(json.dumps(payload, indent=2, default=str))
-                if policy_errors:
-                    sys.exit(1)
-                return
-            if not repos:
-                print("No repositories registered. Run: hermes factonio add owner/repo")
-                for err in policy_errors:
-                    print(f"Error: {err}", file=sys.stderr)
-                if policy_errors:
-                    sys.exit(1)
-                return
-            for slug, r in sorted(repos.items()):
-                tags = [
-                    f"branch={r.get('default_branch', 'main')}",
-                    f"merge={r.get('merge_policy', 'auto')}",
-                    f"publish={_publish_policy_label(r)}",
-                    f"fix_rounds={r.get('max_fix_rounds', 3)}",
-                ]
-                if r.get("design_provider"):
-                    tags.append(f"design={r['design_provider']}")
-                if r.get("design_approval"):
-                    tags.append(f"design_approval={r['design_approval']}")
-                if r.get("default_rigor"):
-                    tags.append(f"rigor={r['default_rigor']}")
-                print(f"- {slug}: {r.get('repo')} ({r.get('path')}) [{' '.join(tags)}]")
-            print("\nEdit settings with: hermes factonio update <repo> --merge-policy ... (see --help)")
-            if policy_errors:
-                for err in policy_errors:
-                    print(f"Error: {err}", file=sys.stderr)
-                sys.exit(1)
-            return
-
-        if cmd == "models":
-            models = resolve_all_phase_models(repo_slug=args.repo)
-            warn = check_cross_model_warning(repo_slug=args.repo)
-            panel = resolve_verify_panel(repo_slug=args.repo)
-            try:
-                rigor: Any = resolve_rigor(repo_slug=args.repo)
-            except ValueError:
-                rigor = None
-            if as_json:
-                print(json.dumps(
-                    {"models": models, "warning": warn, "verify_panel": panel, "default_rigor": rigor},
-                    indent=2,
-                    default=str,
-                ))
-                return
-            for phase, info in models.items():
-                label = f"{info['provider']}/{info['model']}" if info.get("provider") else (info.get("model") or "(unset)")
-                print(f"  {phase:<10} -> {label:<36} ({info['source']})")
-            _print_verify_panel(panel, rigor)
-            if rigor == "high" and not panel["valid"]:
-                print(f"\nWarning: {panel['warning']}")
-            if warn:
-                print(f"\nWarning: {warn}")
-            print("\nConfigure per-phase models in `hermes model` -> Auxiliary Models (factonio_*).")
-            return
-
-        if cmd == "panel":
-            try:
-                res = evaluate_verification_panel(
-                    panel_id=args.panel_id,
-                    tenant=args.tenant,
-                    pr_number=args.pr_number,
-                    branch=args.branch,
-                    record_trail=bool(args.record),
-                )
-            except ValueError as exc:
-                res = {"ok": False, "error": str(exc)}
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            elif not res.get("ok"):
-                print(f"Error: {res.get('error')}", file=sys.stderr)
-            else:
-                _print_panel(res)
-            if not res.get("ok"):
-                sys.exit(1)
-            return
-
-        if cmd == "start":
-            try:
-                res = start_workstream(
-                    args.repo,
-                    args.request,
-                    kind=args.kind,
-                    title=args.title,
-                    issue_number=args.issue_number,
-                    skip_define=bool(args.skip_define),
-                    escaped_from=args.escaped_from,
-                )
-            except ValueError as exc:
-                if as_json:
-                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-                else:
-                    print(f"Error: {exc}", file=sys.stderr)
-                sys.exit(1)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-                return
-            print(f"Started {res['kind']} workstream {res['tenant']} on {res['repo']}")
-            print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
-            if res.get("read_only"):
-                print(f"  Read-only investigation report: {res['report_path']}")
-            elif res["phase"] == "define":
-                print(f"  Spec: {res['spec_path']}")
-            return
-
-        if cmd == "status":
-            res = workstream_status(tenant=args.tenant)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-                return
-            c = res["counts"]
-            print(f"Factonio cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
-            if res.get("settings_publish_policy_error"):
-                print(f"Warning: {res['settings_publish_policy_error']}")
-            for card in res["cards"][:20]:
-                badge = _target_badge(card)
-                target = f" [{badge}]" if badge else ""
-                print(f"  {card['id']} | {card['status']:<7} | {card['phase']:<15} | {card['title']}{target}")
-            for panel_summary in res.get("panels") or []:
-                badge = _target_badge(panel_summary)
-                print(
-                    f"  Panel {panel_summary['panel_id']}: {panel_summary['consensus']}"
-                    f" ({panel_summary['completed_count']}/{panel_summary['lane_count']} lanes done)"
-                    + (f" [{badge}]" if badge else "")
-                )
-            return
-
-        if cmd == "pr-gate":
-            if getattr(args, "stack", None):
-                try:
-                    numbers = [int(tok) for tok in str(args.stack).replace(" ", "").split(",") if tok]
-                    stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **_cli_trail_context())
-                except ValueError as exc:
-                    stack = {"ok": False, "error": str(exc), "ready_to_merge": False}
-                if as_json:
-                    print(json.dumps(stack, indent=2, default=str))
-                else:
-                    _print_stack_gate(stack)
-                if not stack.get("ready_to_merge"):
-                    sys.exit(1)
-                return
-            if args.pr_number is None:
-                msg = "pass a pr_number or --stack 12,13,14"
-                if as_json:
-                    print(json.dumps({"ok": False, "error": msg}, indent=2))
-                else:
-                    print(f"Error: {msg}")
-                sys.exit(1)
-            res = inspect_pr_gate(
-                args.repo, args.pr_number, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
-                **_cli_trail_context(),
-            )
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            else:
-                if not res.get("ok"):
-                    print(f"Error: {res.get('error')}")
-                    sys.exit(1)
-                if res["ready_to_merge"]:
-                    verdict = "READY"
-                else:
-                    tier = res.get("blocker_tier")
-                    verdict = f"BLOCKED (tier {tier})" if tier else "BLOCKED"
-                print(f"{verdict}: {res['repo']}#{res['pr_number']} ({res['state']}, head={str(res['head_sha'])[:10]})")
-                print(f"  Checks: passed={len(res['checks']['passed'])} failed={len(res['checks']['failed'])} pending={len(res['checks']['pending'])}")
-                print(
-                    f"  Review: decision={res.get('review_decision') or 'NONE'} "
-                    f"unresolved_threads={len(res.get('unresolved_threads') or [])}"
-                )
-                if res.get("approval_gates"):
-                    print(f"  Approval gates: {', '.join(res['approval_gates'])}")
-                if res.get("review_automation_running"):
-                    print(f"  Review automation running: {', '.join(res.get('pending_review_automations') or [])}")
-                if res.get("checks", {}).get("failed") and res.get("had_previous_passing_ci"):
-                    print("  Flake signal: an earlier commit on this PR had passing CI (rerun failed jobs once)")
-                drift = res.get("trunk_drift")
-                if isinstance(drift, dict):
-                    print(
-                        f"  Trunk drift: policy={drift.get('policy')} rebase_required={bool(drift.get('rebase_required'))}"
-                        f" ahead={drift.get('trunk_commits_ahead')}"
-                    )
-                cont = res.get("patch_continuity")
-                if isinstance(cont, dict):
-                    print(f"  Patch continuity: continuous={bool(cont.get('continuous'))} ({cont.get('reason') or cont.get('error')})")
-                for b in res["blockers"]:
-                    print(f"  Blocker: {b}")
-            if not res.get("ready_to_merge"):
-                sys.exit(1)
-            return
-
-        if cmd == "publish-pr":
-            res = publish_pr(
-                args.repo,
-                args.branch,
-                expected_head_sha=args.expected_head_sha,
-                title=args.title,
-                body=args.body,
-                body_file=args.body_file,
-                base_branch=args.base_branch,
-                draft=bool(args.draft),
-                remote=args.remote,
-                tenant=args.tenant,
-                card_id=args.card_id,
-                actor="cli",
-            )
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            elif res.get("published"):
-                state = "draft " if res.get("draft") else ""
-                print(f"Published {state}PR {res['repo']}#{res['pr_number']}: {res['url']}")
-                print(f"  {res['branch']} -> {res['base_branch']} at {res['head_sha']}")
-            else:
-                label = "Refused" if res.get("refused") else "Error"
-                print(f"{label}: {res.get('error')}", file=sys.stderr)
-                print(f"  pushed={bool(res.get('pushed'))} created={bool(res.get('created'))}", file=sys.stderr)
-            if not res.get("published"):
-                sys.exit(1)
-            return
-
-        if cmd == "restack":
-            common = {
-                "new_base": args.new_base,
-                "old_base_sha": args.old_base_sha,
-                "verified_head_sha": args.verified_sha,
-                "push": not args.no_push,
-                "retarget": not args.no_retarget,
-                "dry_run": bool(args.dry_run),
-                "actor": "cli",
-            }
-            try:
-                if args.pr_number is not None:
-                    res = restack_pr(args.repo, args.pr_number, parent_pr=args.parent_pr, **common)
-                elif args.parent_pr is None and not args.from_branch:
-                    raise ValueError("pass a pr_number, --parent-pr, or --from-branch")
-                else:
-                    res = restack_stack(args.repo, parent_pr=args.parent_pr, from_branch=args.from_branch, **common)
-            except (RepoNotFoundError, ValueError) as exc:
-                if as_json:
-                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-                else:
-                    print(f"Error: {exc}", file=sys.stderr)
-                sys.exit(1)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            elif "results" in res:
-                print(f"Restack children of {res.get('from_branch')} -> {res.get('new_base') or '(default)'}: {len(res['results'])} PR(s)")
-                if res.get("error"):
-                    print(f"  Error: {res['error']}")
-                for item in res["results"]:
-                    _print_restack_one(item)
-            else:
-                _print_restack_one(res)
-            if not res.get("ok"):
-                sys.exit(1)
-            return
-
-        if cmd == "worktrees":
-            try:
-                if getattr(args, "prune_safe", False):
-                    res = prune_safe_worktrees(args.repo, base_ref=args.base)
-                else:
-                    res = audit_worktrees(args.repo, base_ref=args.base)
-            except (RepoNotFoundError, ValueError) as exc:
-                if as_json:
-                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-                else:
-                    print(f"Error: {exc}", file=sys.stderr)
-                sys.exit(1)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            elif getattr(args, "prune_safe", False):
-                _print_prune(res)
-            else:
-                _print_audit(res)
-            if not res.get("ok"):
-                sys.exit(1)
-            return
-
-        if cmd == "trail":
-            if getattr(args, "recall", False):
-                if getattr(args, "audit", False):
-                    _metrics_fail("--recall and --audit are mutually exclusive", as_json)
-                recall = recall_decisions(
-                    repo=args.repo,
-                    query=args.query,
-                    exclude_tenant=args.tenant,
-                    limit=args.limit if args.limit is not None else RECALL_DEFAULT_LIMIT,
-                )
-                if as_json:
-                    print(json.dumps(recall, indent=2, default=str))
-                elif args.markdown:
-                    print(render_recall_markdown(recall), end="")
-                else:
-                    print(render_recall_text(recall))
-                if not recall.get("ok"):
-                    sys.exit(1)
-                return
-            if getattr(args, "audit", False):
-                audit = audit_trail_evidence(
-                    tenant=args.tenant, repo=args.repo, phase=args.phase, card_id=args.card_id
-                )
-                if as_json:
-                    print(json.dumps(audit, indent=2, default=str))
-                elif args.markdown:
-                    print(render_trail_audit_markdown(audit), end="")
-                else:
-                    print(render_trail_audit_text(audit))
-                if not audit.get("clean"):
-                    sys.exit(1)
-                return
-            payload = trail_payload(
-                tenant=args.tenant,
-                repo=args.repo,
-                phase=args.phase,
-                card_id=args.card_id,
-                limit=args.limit if args.limit is not None else 50,
-            )
-            if as_json:
-                print(json.dumps(payload, indent=2, default=str))
-            elif args.markdown:
-                print(render_trail_markdown(payload["decisions"]), end="")
-            else:
-                summary = payload["summary"]
-                print(
-                    f"Decision trail: total={summary['total']} active={summary['active']} "
-                    f"superseded={summary['superseded']} (showing {len(payload['decisions'])})"
-                )
-                print(render_trail_text(payload["decisions"]))
-            return
-
-        if cmd == "metrics":
-            _handle_metrics(args, as_json)
-            return
-
-        if cmd == "harness":
-            action = args.action
-            try:
-                if action == "init":
-                    res = bootstrap_verify_harness(
-                        args.repo, force=bool(args.force), dry_run=bool(args.dry_run), prove=bool(args.prove)
-                    )
-                elif action == "check":
-                    res = check_harness(
-                        args.repo, run_doctor=bool(args.run_doctor), run_hooks=bool(args.run_hooks), base_ref=args.base_ref
-                    )
-                elif action == "show":
-                    res = show_harness(args.repo)
-                else:
-                    res = audit_harness(args.repo, base_ref=args.base_ref, **_cli_trail_context())
-            except ValueError as exc:
-                if as_json:
-                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-                else:
-                    print(f"Error: {exc}", file=sys.stderr)
-                sys.exit(1)
-            if as_json:
-                print(json.dumps({"action": action, **res}, indent=2, default=str))
-            else:
-                _print_harness(action, res)
-            failed = not res.get("ok") or (action == "audit" and res.get("drifted"))
-            if failed:
-                sys.exit(1)
-            return
-
-        if cmd == "arena":
-            _handle_arena(args, as_json)
-            return
-
-        if cmd == "issues":
-            try:
-                res = triage_repo_issues(
-                    args.repo,
-                    issue_number=args.issue,
-                    labels=args.label,
-                    require_opt_in_label=args.require_label,
-                    allowed_authors=args.allow_author,
-                    allowed_labels=args.allow_label,
-                    limit=args.limit,
-                )
-            except (ValueError, RuntimeError) as exc:
-                if as_json:
-                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-                else:
-                    print(f"Error: {exc}", file=sys.stderr)
-                sys.exit(1)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            else:
-                _print_issue_triage(res)
-            return
-
-        if cmd == "eval":
-            code = run_eval_cli(args)
-            if code:
-                sys.exit(code)
-            return
-
-        if cmd == "doctor":
-            res = run_doctor(plugin_dir)
-            if as_json:
-                print(json.dumps(res, indent=2, default=str))
-            else:
-                for chk in res["checks"]:
-                    mark = "OK  " if chk["ok"] else "FAIL"
-                    print(f"  [{mark}] {chk['name']}: {chk['detail']}")
-                if res["warnings"]:
-                    print("\nWarnings:")
-                    for w in res["warnings"]:
-                        print(f"  - {w}")
-            if not res["ok"]:
-                sys.exit(1)
-
     ctx.register_cli_command(
         "factonio",
         help=(
@@ -1404,5 +1467,5 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
             "trail, metrics, arena, doctor)."
         ),
         setup_fn=setup_parser,
-        handler_fn=handle_cli,
+        handler_fn=lambda args: handle_cli(args, plugin_dir),
     )

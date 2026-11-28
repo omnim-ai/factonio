@@ -118,7 +118,7 @@
         "commands.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_metrics_history tests.test_workstream_modes tests.test_recall_and_principles tests.test_unified_trail_recording -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_metrics_history tests.test_workstream_modes tests.test_recall_and_principles tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "`add` subcommand runs and exits 0 with --help",
@@ -146,7 +146,8 @@
         "`trail --recall --repo <repo> [--query Q] [--limit N] --json` / `--markdown` returns read-only deduplicated escapes / superseded / rejects_and_blocks / keyword recall excluding --tenant, never creating trail.db, and exits 1 when trail.db is unreadable",
         "`publish-pr <repo> <branch> --expected-head-sha <sha> --title <t> --json` exits 0 only when the PR is published and 1 on refusal/error (`--json` accepted before or after the subcommand); `add` / `update --publish-policy auto|ask` persist the policy and `list` prints `publish=<policy>`; `add` and `list` exit 1 on a persisted null/empty/invalid publish_policy or default_publish_policy",
         "`panel --branch <branch>` selects the latest unpublished local-branch panel (exit 1 when none, or with --pr), and `status` shows `[owner/repo@branch]` badges for local targets while `status --json` (and `--json status`) carries `settings_publish_policy`",
-        "`pr-gate` (single or `--stack`) and `harness audit` log exactly one `pr_gate` / `harness_audit` trail row each through the domain functions (tenant / card / actor from `HERMES_TENANT` / `HERMES_KANBAN_TASK`), keeping their JSON output and exit codes"
+        "`pr-gate` (single or `--stack`) and `harness audit` log exactly one `pr_gate` / `harness_audit` trail row each through the domain functions (tenant / card / actor from `HERMES_TENANT` / `HERMES_KANBAN_TASK`), keeping their JSON output and exit codes",
+        "Every subcommand is one `CommandSpec` in `commands.COMMAND_SPECS` (20 commands, `update` alias `edit`) whose parser builder keeps a literal `add_parser(\"<name>\")` call, and every subcommand accepts `--json` both before and after it (`list --json` == `--json list`, `pr-gate <repo> --json` errors as JSON) (tests.test_declarative_adapters)"
       ]
     },
     {
@@ -156,7 +157,7 @@
         "agent_tools.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "Every factonio_* tool in plugin.yaml provides_tools is registered with a JSON schema",
@@ -166,7 +167,8 @@
         "factonio_publish_pr passes raw arguments to repos.publish_pr (no coercion; title=None, non-boolean draft, empty base_branch/remote and missing keys are refused); factonio_add_repo / factonio_update_repo accept publish_policy auto|ask, an omitted publish_policy inherits/preserves and an explicit null is refused without mutating repos.json",
         "factonio_triage_issues supports action triage | verify_existing_fix, is listed in plugin.yaml provides_tools, and rejects boolean or sub-minimum integers (required_runs >= 2; pr_number, issue_number, limit >= 1)",
         "factonio_spawn_verify requires only repo + tenant and passes raw pr_number / branch / base_branch / head_sha to spawn_verification_pair (both, neither, bool pr_number or short SHA are refused with nothing spawned); factonio_evaluate_panel accepts a branch filter",
-        "factonio_pr_gate, factonio_merge_pr and factonio_bootstrap_verify action=audit forward the worker trail context (tenant, card_id, actor) to the domain functions, which record the single `pr_gate` / `merge_pr` / `harness_audit` row; the tools keep no recording wrappers of their own"
+        "factonio_pr_gate, factonio_merge_pr and factonio_bootstrap_verify action=audit forward the worker trail context (tenant, card_id, actor) to the domain functions, which record the single `pr_gate` / `merge_pr` / `harness_audit` row; the tools keep no recording wrappers of their own",
+        "Every tool is one `ToolSpec` in `agent_tools.TOOL_SPECS` matching plugin.yaml provides_tools (17), registered through one shared JSON-result/exception wrapper, and handlers resolve module-level seams (`publish_pr`, `restack_pr`, `restack_stack`, `inspect_pr_gate`, `inspect_stack_gate`, `merge_pr`) at call time (tests.test_declarative_adapters)"
       ]
     },
     {
