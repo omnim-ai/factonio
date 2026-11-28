@@ -15,6 +15,40 @@ patchable seam: the submodules look `_connect`, `_open`, `_open_trail_ro`, `log_
 
 from __future__ import annotations
 
+# Names the monolithic `trail.py` had at module scope; kept so `factonio.trail.<name>` stays importable.
+import json as json
+import logging as logging
+import os as os
+import random as random
+import re as re
+import sqlite3 as sqlite3
+import stat as stat
+import threading as threading
+import time as time
+import uuid as uuid
+from collections import Counter as Counter
+from contextlib import closing as closing, contextmanager as contextmanager
+from contextvars import ContextVar as ContextVar
+from dataclasses import dataclass as dataclass
+from datetime import datetime as datetime, timedelta as timedelta, timezone as timezone
+from pathlib import Path as Path
+from typing import (
+    Any as Any,
+    Callable as Callable,
+    Iterable as Iterable,
+    Iterator as Iterator,
+    Mapping as Mapping,
+    Optional as Optional,
+    TypeVar as TypeVar,
+    Union as Union,
+)
+
+from ..config import (
+    PLUGIN_ID as PLUGIN_ID,
+    WORKSTREAM_KINDS as WORKSTREAM_KINDS,
+    get_root_hermes_home_path as get_root_hermes_home_path,
+)
+from ..validators import normalize_repo as normalize_repo
 from ..vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
     AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
     GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
@@ -79,6 +113,8 @@ from .store import (
 
 from . import store as _store
 
+fcntl = _store.fcntl
+
 # Patchable seams and legacy private names (tests and older callers reach them through `trail`).
 _BUSY_TIMEOUT_MS = _store.BUSY_TIMEOUT_MS
 _DURABLE_DEADLINE_S = _store.DURABLE_DEADLINE_S
@@ -110,6 +146,7 @@ __all__ = [
     "HOLDOUT_REDACTED",
     "MAX_LIMIT",
     "MAX_QUERY_CHARS",
+    "PLUGIN_ID",
     "RECALL_CATEGORIES",
     "RECALL_DEFAULT_LIMIT",
     "RECALL_MAX_LIMIT",
@@ -118,6 +155,7 @@ __all__ = [
     "SNAPSHOT_KPI_COLUMNS",
     "TRAIL_PHASES",
     "TRAIL_SIGNALS",
+    "WORKSTREAM_KINDS",
     "audit_trail_evidence",
     "best_effort",
     "contains_holdout_reference",
@@ -125,11 +163,13 @@ __all__ = [
     "fold_text",
     "fold_text_plain",
     "get_decision",
+    "get_root_hermes_home_path",
     "has_holdout_reference",
     "log_decision",
     "logger",
     "metrics_history_payload",
     "norm_token_text",
+    "normalize_repo",
     "query_decisions",
     "query_metric_snapshots",
     "recall_decisions",

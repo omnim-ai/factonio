@@ -20,7 +20,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 
 SUBMODULES = ("store", "decisions", "audit", "snapshots", "recall", "render")
 
-# Every public (non-import) name the monolithic `trail.py` exposed, plus the private names callers use.
+# Every public name the monolithic `trail.py` exposed (incl. config/validators imports), plus private names callers use.
 LEGACY_PUBLIC = (
     "AUDIT_FINDING_KINDS", "BEST_EFFORT_BUDGET_S", "DEFAULT_LIMIT", "GATE_LOOSENING_TOKENS", "HOLDOUT_RE",
     "HOLDOUT_REDACTED", "MAX_LIMIT", "MAX_QUERY_CHARS", "RECALL_CATEGORIES", "RECALL_DEFAULT_LIMIT",
@@ -32,6 +32,13 @@ LEGACY_PUBLIC = (
     "render_recall_text", "render_trail_audit_markdown", "render_trail_audit_text", "render_trail_markdown",
     "render_trail_text", "resolve_since", "scrub_loosening_hints", "scrub_public", "summarize_metric_snapshots",
     "summarize_trail", "trail_db_path", "trail_payload", "workstream_modes_from_trail",
+    "PLUGIN_ID", "WORKSTREAM_KINDS", "get_root_hermes_home_path", "normalize_repo",
+)
+# Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
+LEGACY_MODULE_SCOPE = (
+    "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",
+    "Union", "closing", "contextmanager", "dataclass", "datetime", "fcntl", "json", "logging", "os", "random", "re",
+    "sqlite3", "stat", "threading", "time", "timedelta", "timezone", "uuid",
 )
 LEGACY_PRIVATE = (
     "_BUSY_TIMEOUT_MS", "_DURABLE_DEADLINE_S", "_RETRY_ATTEMPTS", "_INIT_LOCK", "_SCHEMA_SQL", "_MIGRATION_V2_SQL",
@@ -45,9 +52,19 @@ class TestFacadeParity(unittest.TestCase):
     def test_every_legacy_name_is_exported(self):
         from factonio import trail
 
-        missing = [n for n in LEGACY_PUBLIC + LEGACY_PRIVATE if not hasattr(trail, n)]
+        missing = [n for n in LEGACY_PUBLIC + LEGACY_PRIVATE + LEGACY_MODULE_SCOPE if not hasattr(trail, n)]
         self.assertEqual(missing, [])
         self.assertEqual(sorted(trail.__all__), sorted(LEGACY_PUBLIC))
+
+    def test_config_and_validators_names_import_from_facade(self):
+        from factonio import config, validators
+        from factonio.trail import PLUGIN_ID, WORKSTREAM_KINDS, get_root_hermes_home_path, normalize_repo
+
+        self.assertIs(normalize_repo, validators.normalize_repo)
+        self.assertIs(get_root_hermes_home_path, config.get_root_hermes_home_path)
+        self.assertIs(PLUGIN_ID, config.PLUGIN_ID)
+        self.assertIs(WORKSTREAM_KINDS, config.WORKSTREAM_KINDS)
+        self.assertEqual(normalize_repo("Omnim-AI/Factonio"), ("Omnim-AI/Factonio", "omnim-ai-factonio"))
 
     def test_facade_names_are_the_submodule_objects(self):
         from factonio import trail
@@ -170,11 +187,14 @@ class TestStandaloneNoSite(unittest.TestCase):
             sys.modules["_factonio_eval_standalone"] = pkg
             trail = importlib.import_module("_factonio_eval_standalone.trail")
             importlib.import_module("_factonio_eval_standalone.eval_skills")
+            from _factonio_eval_standalone.trail import get_root_hermes_home_path, normalize_repo
             row = trail.log_decision("standalone", db_path=db)
             print(json.dumps({
                 "id": row["id"],
                 "rows": len(trail.query_decisions(db_path=db)),
                 "facade": trail.store.facade() is trail,
+                "repo": normalize_repo("Omnim-AI/Factonio"),
+                "root_home": get_root_hermes_home_path is sys.modules["_factonio_eval_standalone.config"].get_root_hermes_home_path,
                 "site": "site" in sys.modules,
                 "hermes": sorted(m for m in sys.modules if m.startswith(("hermes", "yaml"))),
             }))
@@ -190,6 +210,8 @@ class TestStandaloneNoSite(unittest.TestCase):
         out = json.loads(proc.stdout)
         self.assertEqual(out["rows"], 1)
         self.assertTrue(out["facade"])
+        self.assertEqual(out["repo"], ["Omnim-AI/Factonio", "omnim-ai-factonio"])
+        self.assertTrue(out["root_home"])
         self.assertFalse(out["site"])
         self.assertEqual(out["hermes"], [])
 
