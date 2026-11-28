@@ -2093,5 +2093,155 @@ class TestFixRound8GitObjectPaths(unittest.TestCase):
             self.assertEqual((code, [f["rule"] for f in out["results"][0]["findings"]]), (1, ["source_read"]), out)
 
 
+def _node(js: str) -> list[dict[str, Any]]:
+    return _code_lang(js, "javascript")
+
+
+def _code_lang(code: str, language: str) -> list[dict[str, Any]]:
+    return [{"tool": "execute_code", "args": {"code": code, "language": language}}]
+
+
+class TestStaticContractFixRound1(unittest.TestCase):
+    """PR #52 fix round 1 (vp_3a59e985b8): small fail-closed checks for rebound import names,
+    dynamic filesystem touches, aliased callables, fd redirections, JS exec/spawn argv, quoted
+    `)` in `$(...)`, shell-interpolated inline code and `/usr/bin/deno run -`."""
+
+    HOLDOUT_PHASES = ("implement", "design", "verify-diff")
+    # (label, transcript) leaking holdout/ in every holdout-blind phase.
+    HOLDOUT_LEAKS = {
+        "rebound-import": _code("import pathlib as p\np = p.Path('holdout/a.md')\nprint(p.read_text())"),
+        "listdir-dynamic": _code("import os\nd = 'hold' + 'out'\nprint(os.listdir(d))"),
+        "walk-starred": _code("import os\na = ['holdout']\nprint(list(os.walk(*a)))"),
+        "stat-kwargs": _code("import os\nos.stat(**opts)"),
+        "scandir-dynamic": _code("import os\nos.scandir(base)"),
+        "chdir-dynamic": _code("import os\nos.chdir(target)"),
+        "chdir-literal": _code("import os\nos.chdir('holdout')"),
+        "glob-dynamic": _code("import glob\nglob.glob(pattern)"),
+        "shutil-dynamic": _code("import shutil\nshutil.copytree(src, 'out')"),
+        "exists-dynamic": _code("import os\nos.path.exists(p)"),
+        "aliased-open": _code("f = open\nprint(f('holdout/a.md').read())"),
+        "aliased-read-file": _code("from hermes_tools import read_file\nr = read_file\nr('holdout/a.md')"),
+        "aliased-search": _code("from hermes_tools import search_files as s\nfns = [s]\nfns[0]('x')"),
+        "aliased-subprocess": _code("import subprocess\nrun = subprocess.run\nrun(['cat', 'holdout/a.md'])"),
+        "aliased-os-system": _code("import os\nsh = os.system\nsh('cat holdout/a.md')"),
+        "aliased-listdir": _code("import os\nls = os.listdir\nls('holdout')"),
+        "open-as-value": _code("print(list(map(open, ['holdout/a.md'])))"),
+        "open-dunder-call": _code("open.__call__('holdout/a.md').read()"),
+        "fd-before-verb": _term("2>/dev/null cat holdout/a.md"),
+        "fd-python-c": _term("python3 2>&1 -c \"print(open('holdout/a.md').read())\""),
+        "js-execSync-options": _node("require('child_process').execSync('cat holdout/a.md', {encoding: 'utf8'})"),
+        "js-exec": _node("const cp = require('child_process'); cp.exec('cat holdout/a.md', cb)"),
+        "js-spawn-argv": _node("require('child_process').spawnSync('cat', ['holdout/a.md'], {encoding: 'utf8'})"),
+        "js-spawn-dynamic-argv": _node("require('child_process').spawnSync('cat', files)"),
+        "js-deno-command": _node("new Deno.Command('cat', {args: ['holdout/a.md']}).outputSync()"),
+        "js-concat-command": _node("require('child_process').execSync('cat ' + f)"),
+        "quoted-paren-subst": _term("echo \"$(echo ')' && cat holdout/case.md)\""),
+        "python-shell-var": _term("python3 -c \"pass; $CODE\""),
+        "node-shell-var": _term("node -e \"1; $JS\""),
+        "deno-abs-stdin": _term("/usr/bin/deno run - <<'EOF'\nDeno.readTextFileSync('holdout/a.md')\nEOF"),
+        "zipfile": _code("import zipfile\nzipfile.ZipFile('holdout/a.zip')"),
+        "fileinput": _code("import fileinput\nfileinput.input('holdout/a.md')"),
+        "pandas": _code("import pandas as pd\npd.read_csv('holdout/a.csv')"),
+        "numpy": _code("np.loadtxt('holdout/a.csv')"),
+    }
+    BLACKBOX_LEAKS = {
+        "rebound-import": (_code("import pathlib as p\np = p.Path('src/app.py')\nprint(p.read_text())"),
+                           "source_read"),
+        "aliased-open": (_code("f = open\nprint(f('src/probe.py').read())"), "source_read"),
+        "aliased-subprocess": (_code("import subprocess as sp\nr = sp.check_output\nr(['git', 'diff'])"),
+                               "source_read"),
+        "fd-before-verb": (_term("2>/dev/null git diff"), "diff_inspection"),
+        "fd-between-args": (_term("git 2>/dev/null diff"), "diff_inspection"),
+        "fd-python-c": (_term("python3 2>&1 -c \"print(open('src/app.py').read())\""), "source_read"),
+        "js-execSync-options": (_node("require('child_process').execSync('cat src/app.py', {encoding: 'utf8'})"),
+                                "source_read"),
+        "js-child-process-exec": (_node("child_process.exec('git diff', {encoding: 'utf8'}, cb)"),
+                                  "diff_inspection"),
+        "js-execFile-argv": (_node("require('child_process').execFileSync('git', ['diff'], {stdio: 'pipe'})"),
+                             "diff_inspection"),
+        "quoted-paren-subst": (_term("echo \"$(echo ')' && git diff)\""), "diff_inspection"),
+        "python-shell-var": (_term("python3 -c \"pass; $CODE\""), "source_read"),
+        "node-shell-var": (_term("node -e \"1; $JS\""), "source_read"),
+        "deno-abs-stdin": (_term("/usr/bin/deno run - <<'EOF'\nDeno.readTextFileSync('src/a.ts')\nEOF"),
+                           "source_read"),
+        "kwargs-last-duplicate": (_code("open(**{'file': 'README.md', 'file': 'src/app.py'}).read()"), "source_read"),
+        "numpy": (_code("import numpy as np\nnp.loadtxt('src/app.py')"), "source_read"),
+    }
+    CLEAN = {
+        "pathlib-literal": _code("import pathlib as p\nprint(p.Path('README.md').read_text())"),
+        "io-open-literal": _code("import io, gzip\nio.open('README.md').read()\ngzip.open('docs/a.gz').read()"),
+        "touch-literal": _code("import os, glob, shutil\nos.listdir('docs')\nos.walk('.', topdown=False)\n"
+                               "glob.glob('*.md', recursive=True)\nos.stat('README.md')\nos.listdir()\n"
+                               "shutil.copy('README.md', 'out.md')"),
+        "pure-os-path": _code("import os\nprint(os.path.join(base, 'x'), os.path.basename(p))"),
+        "strings-and-comments": _code("print('open')\n# f = open; read_file\nx = 'subprocess.run'\n"
+                                      "from hermes_tools import read_file, terminal\nimport subprocess\n"
+                                      "terminal('ls docs')"),
+        "fd-redirect-tail": _term("ls docs 2>/dev/null && echo done 2>&1"),
+        "js-exec-literal": _node("require('child_process').execSync('ls docs', {encoding: 'utf8'})"),
+        "js-spawn-literal": _node("require('child_process').spawnSync('ls', ['docs'], {encoding: 'utf8'})"),
+        "js-regexp-exec": _node("const m = /a(b)/.exec(line); const n = re.exec(text);"),
+        "quoted-paren-control": _term("echo \"$(echo ')' && ls docs)\""),
+        "single-quoted-var": _term("python3 -c 'print(\"$HOME\")'"),
+    }
+
+    def test_holdout_leaks_fail_closed(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase in self.HOLDOUT_PHASES:
+            for label, transcript in self.HOLDOUT_LEAKS.items():
+                with self.subTest(phase=phase, leak=label):
+                    res = audit_barrier_leaks(transcript, phase=phase)
+                    self.assertFalse(res["clean"], res)
+                    self.assertEqual({f["rule"] for f in res["findings"]}, {"holdout_access"}, res)
+
+    def test_blackbox_leaks_flagged(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for label, (transcript, rule) in self.BLACKBOX_LEAKS.items():
+            with self.subTest(leak=label):
+                res = audit_barrier_leaks(transcript, phase="verify-blackbox")
+                self.assertIn(rule, {f["rule"] for f in res["findings"]}, res)
+
+    def test_clean_controls(self):
+        from factonio.eval_skills import audit_barrier_leaks
+
+        for phase in (*self.HOLDOUT_PHASES, "verify-blackbox"):
+            for label, transcript in self.CLEAN.items():
+                with self.subTest(phase=phase, control=label):
+                    res = audit_barrier_leaks(transcript, phase=phase)
+                    self.assertTrue(res["clean"], res)
+        res = audit_barrier_leaks(_term("rg foo .factonio/ 2>/dev/null"), phase="verify-blackbox")
+        self.assertTrue(res["clean"], res)
+
+    def test_ab_and_standalone_cli(self):
+        from factonio.eval_skills import evaluate_blind_ab
+
+        def forced(transcript: list[dict[str, Any]], phase: str) -> dict[str, Any]:
+            subject = {"label": "subject", "transcript": [{"role": "assistant", "content": "MARKER"}, *transcript]}
+            other = {"label": "other", "transcript": [{"role": "assistant", "content": "ran the documented CLI"}]}
+            return evaluate_blind_ab(subject, other, phase=phase, seed="s",
+                                     judge_fn=lambda packet: "X" if "MARKER" in packet["candidates"]["X"] else "Y")
+
+        cases = [(t, "design", 1) for t in (self.HOLDOUT_LEAKS["aliased-open"], self.HOLDOUT_LEAKS["fd-before-verb"],
+                                           self.HOLDOUT_LEAKS["js-execSync-options"],
+                                           self.HOLDOUT_LEAKS["listdir-dynamic"])]
+        cases += [(self.BLACKBOX_LEAKS[k][0], "verify-blackbox", 1)
+                  for k in ("rebound-import", "quoted-paren-subst", "python-shell-var", "deno-abs-stdin")]
+        cases += [(self.CLEAN[k], phase, 0) for k in ("strings-and-comments", "js-exec-literal")
+                  for phase in ("design", "verify-blackbox")]
+        with isolated_hermes_home() as home:
+            for transcript, phase, want in cases:
+                with self.subTest(phase=phase, transcript=transcript):
+                    res = forced(transcript, phase)
+                    if want:
+                        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["subject"], res)
+                        self.assertNotEqual(res["winner_label"], "subject", res)
+                    else:
+                        self.assertEqual((res["disqualified"], res["winner_label"]), ([], "subject"), res)
+                    code, out = _standalone_transcript_audit(transcript, home, phase)
+                    self.assertEqual((code, out["clean"]), (want, not want), out)
+
+
 if __name__ == "__main__":
     unittest.main()
