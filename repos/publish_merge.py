@@ -7,7 +7,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -501,7 +500,7 @@ def publish_pr(
 
     tmp_path: Optional[str] = None
     try:
-        fd, tmp_path = tempfile.mkstemp(prefix="factonio-pr-body-", suffix=".md")
+        fd, tmp_path = _facade.tempfile.mkstemp(prefix="factonio-pr-body-", suffix=".md")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body_text)
         args = [

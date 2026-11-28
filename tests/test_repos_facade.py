@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SUBMODULES = ("registry", "git_ops", "pr_gate", "publish_merge", "restack", "worktrees")
 SEAMS = {
     "_run_gh", "_run_git", "_run_git_ro", "_graphql_sleep", "_require_clean_str",
-    "inspect_github_repo", "audit_worktrees", "_dirty_inventory",
+    "inspect_github_repo", "audit_worktrees", "_dirty_inventory", "tempfile",
 }
 LEGACY_PRIVATE = {
     "_CLEARABLE_REPO_FIELDS", "_validate_publish_policy", "_PR_GATE_QUERY", "_GateQueryError",
@@ -53,7 +54,7 @@ class TestFacadeSurface(unittest.TestCase):
     def test_legacy_private_names_and_seams_stay_importable(self):
         from factonio import repos
 
-        for name in LEGACY_PRIVATE | SEAMS | {"tempfile"}:
+        for name in LEGACY_PRIVATE | SEAMS:
             self.assertTrue(hasattr(repos, name), name)
         self.assertTrue(issubclass(repos._GateQueryError, RuntimeError))
         self.assertIs(repos._GateQueryError, repos.pr_gate.GateQueryError)
@@ -118,6 +119,55 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             with mock.patch("factonio.repos.inspect_github_repo", side_effect=RuntimeError("seam")):
                 with self.assertRaisesRegex(RuntimeError, "seam"):
                     repos.add_repo("acme/sample", local_path="/nonexistent/acme-sample", clone=False)
+
+
+class _CountingTempfile:
+    """Stand-in for the `tempfile` module that counts and delegates to the real one."""
+
+    def __init__(self) -> None:
+        import tempfile as real
+
+        self._real = real
+        self.calls: list[str] = []
+
+    def mkstemp(self, *a, **k):
+        self.calls.append("mkstemp")
+        return self._real.mkstemp(*a, **k)
+
+    def mkdtemp(self, *a, **k):
+        self.calls.append("mkdtemp")
+        return self._real.mkdtemp(*a, **k)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestTempfileSeam(unittest.TestCase):
+    """Replacing the whole `factonio.repos.tempfile` module must reach every submodule caller."""
+
+    def test_replaced_tempfile_module_reaches_publish_pr(self):
+        from factonio import repos
+        from tests.test_publish_pr import FakeGh, PublishFixture, _git_env
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = PublishFixture(home)
+            fake = _CountingTempfile()
+            with mock.patch.object(repos, "tempfile", fake), mock.patch("factonio.repos._run_gh", FakeGh(head=fx.sha)):
+                res = repos.publish_pr("acme/sample", "feat/x", expected_head_sha=fx.sha, title="Add x", body="b\n")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(fake.calls, ["mkstemp"])
+
+    def test_replaced_tempfile_module_reaches_restack_pr(self):
+        from factonio import repos
+        from tests.test_stacked_prs import StackFixture, _child_gh, _git_env, _register
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register(fx.local)
+            fx.squash_merge_parent()
+            fake = _CountingTempfile()
+            with mock.patch.object(repos, "tempfile", fake), mock.patch("factonio.repos._run_gh", _child_gh(fx)):
+                res = repos.restack_pr("acme/sample", 7, parent_pr=5)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(fake.calls, ["mkdtemp"])
 
 
 class TestValueModels(unittest.TestCase):

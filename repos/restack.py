@@ -6,7 +6,6 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -267,7 +266,7 @@ def restack_pr(
     except (ValueError, RuntimeError) as exc:
         result["before_patch_note"] = str(exc)
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="factonio-restack-"))
+    tmp_root = Path(_facade.tempfile.mkdtemp(prefix="factonio-restack-"))
     wt = tmp_root / "wt"
     result["temp_worktree"] = str(wt)
     try:

@@ -3,13 +3,13 @@
 Public facade for the ``repos/`` subpackage. Every public name and every legacy test seam of the
 former monolithic ``repos.py`` is importable from here. Submodules call the patchable seams
 (``_run_gh``, ``_run_git``, ``_run_git_ro``, ``_graphql_sleep``, ``_require_clean_str``,
-``inspect_github_repo``, ``audit_worktrees``, ``_dirty_inventory``) through this module at call time,
+``inspect_github_repo``, ``audit_worktrees``, ``_dirty_inventory``, ``tempfile``) through this module at call time,
 so ``mock.patch("factonio.repos._run_gh", ...)`` reaches every caller in every submodule.
 """
 
 from __future__ import annotations
 
-import tempfile as tempfile  # seam: tests patch ``factonio.repos.tempfile.mkstemp``
+import tempfile as tempfile  # seam: submodules resolve ``factonio.repos.tempfile`` at call time
 
 from ..git_cli import parse_status_z
 from ..validators import normalize_repo, require_clean_str
