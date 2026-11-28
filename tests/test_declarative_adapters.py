@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import unittest
+from dataclasses import FrozenInstanceError
 from typing import Any
 from unittest import mock
 
@@ -78,7 +79,7 @@ class TestCommandSpecRegistry(unittest.TestCase):
         self.assertEqual(len(set(names)), 20)
         update = next(s for s in commands.COMMAND_SPECS if s.name == "update")
         self.assertEqual(update.aliases, ("edit",))
-        with self.assertRaises(Exception):
+        with self.assertRaises(FrozenInstanceError):
             update.name = "changed"  # frozen dataclass
         # harness.py discovers CLI surfaces by scanning commands.py for literal .add_parser("<name>") calls.
         source = (PLUGIN_ROOT / "commands.py").read_text(encoding="utf-8")

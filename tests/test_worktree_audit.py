@@ -735,7 +735,7 @@ class TestWorktreeAudit(unittest.TestCase):
                     alias.symlink_to(parent, target_is_directory=True)
                     claimed = alias / "cards" / "t_nested"
 
-                def claim() -> None:
+                def claim(db=db, claimed=claimed) -> None:
                     with connect_closing(db_path=db) as conn:
                         conn.execute(
                             "INSERT INTO tasks (id, title, assignee, status, workspace_path, created_at)"

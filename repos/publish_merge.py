@@ -49,7 +49,9 @@ def _record_merge(
     else:
         result = "refused"
     pr_number = int(pr_number)
-    gate = res.get("gate") if isinstance(res.get("gate"), dict) else {}
+    gate = res.get("gate")
+    if not isinstance(gate, dict):
+        gate = {}
     if result == "refused" and gate.get("is_stacked") and not allow_stacked_merge:
         why = f"Refused stacked PR #{pr_number} on {gate.get('base_branch')!r}: merge the stack bottom-up and restack"
     else:

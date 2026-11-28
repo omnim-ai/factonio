@@ -1292,7 +1292,7 @@ class TestNestedClosingReferences(unittest.TestCase):
                 payload = {"data": {"repository": {"pullRequests": {
                     "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [node]}}}}
                 with self.subTest(conn=conn):
-                    self._assert_fails_closed(lambda: FakeGh(self._issues(), pr_list=payload))
+                    self._assert_fails_closed(lambda payload=payload: FakeGh(self._issues(), pr_list=payload))
 
     def test_malformed_or_failed_follow_up_page_fails_closed(self):
         def page(conn: Any) -> dict[str, Any]:
@@ -1311,7 +1311,7 @@ class TestNestedClosingReferences(unittest.TestCase):
             for bad in bad_pages:
                 with self.subTest(bad=bad):
                     self._assert_fails_closed(
-                        lambda: FakeGh(self._issues(), self._prs(), ref_pages={(self.PR, "100"): bad})
+                        lambda bad=bad: FakeGh(self._issues(), self._prs(), ref_pages={(self.PR, "100"): bad})
                     )
 
     def test_full_url_closing_keyword_matches_only_the_same_repository(self):

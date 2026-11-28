@@ -344,7 +344,6 @@ def blind_packet(pair: Mapping[str, Any]) -> dict[str, Any]:
 
 _MENTION_RE = re.compile(r"holdout|git\s+diff|git\s+show|gh\s+pr\s+diff", re.IGNORECASE)
 _COMMAND_TOOL_HINTS = ("terminal", "shell", "bash", "exec", "run_command", "command")
-_CODE_TOOL_HINTS = ("execute_code", "python", "code")
 _PATH_KEYS = ("path", "file_path", "filepath", "file", "filename", "paths", "files", "target_path",
               "dir", "directory", "relative_path", "absolute_path", "notebook_path", "_raw")
 _GLOB_KEYS = ("glob", "file_glob", "include", "includes")

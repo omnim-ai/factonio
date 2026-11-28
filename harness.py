@@ -1695,7 +1695,7 @@ def _changed_status(root: Path, base_sha: Optional[str]) -> dict[str, str]:
         proc = _git_ro(root, ["diff", "--name-status", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
         if proc.returncode == 0:
             parts = proc.stdout.split("\0")
-            for status, path in zip(parts[0::2], parts[1::2]):
+            for status, path in zip(parts[0::2], parts[1::2], strict=False):
                 if path:
                     out[path] = status[:1]
     proc = _git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
@@ -1784,7 +1784,7 @@ def _concrete_prefix_match(globs: Iterable[str], rel: str) -> bool:
         pat = glob.strip()
         gparts = [*pat.split("/")[:-1], "**"] if pat.endswith("/") else pat.split("/")
         if len(gparts) > len(parts) and all("**" not in gp and glob_matches(gp, part)
-                                            for gp, part in zip(gparts, parts)):
+                                            for gp, part in zip(gparts, parts, strict=False)):
             return True
     return False
 

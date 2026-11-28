@@ -136,6 +136,10 @@ class GateQueryError(RuntimeError):
         self.retryable = retryable
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _is_retryable_graphql_error(message: Any) -> bool:
     """True for transient transport/5xx/rate-limit/invalid-JSON failures; False for not-found/auth/validation."""
     text = str(message or "").lower()
@@ -182,8 +186,8 @@ def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Option
         message = "GraphQL error: " + "; ".join(msgs)
         retryable = "rate_limited" in types or any(m in message.lower() for m in _GRAPHQL_RATE_LIMIT_MARKERS)
         raise GateQueryError(message, retryable=retryable)
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    repo_node = data.get("repository") if isinstance(data.get("repository"), dict) else {}
+    data = _as_dict(payload.get("data"))
+    repo_node = _as_dict(data.get("repository"))
     pr = repo_node.get("pullRequest")
     if not isinstance(pr, dict):
         raise GateQueryError(f"Pull request #{int(pr_number)} not found in {full_repo}")
@@ -225,33 +229,33 @@ def _connection(node: Any) -> tuple[list[Any], bool, Optional[str]]:
     if not isinstance(node, dict):
         return [], False, None
     nodes = [n for n in (node.get("nodes") or []) if n is not None]
-    info = node.get("pageInfo") if isinstance(node.get("pageInfo"), dict) else {}
+    info = _as_dict(node.get("pageInfo"))
     cursor = info.get("endCursor")
     return nodes, bool(info.get("hasNextPage")), (str(cursor) if cursor else None)
 
 
 def _head_rollup(pr: dict[str, Any]) -> Optional[dict[str, Any]]:
-    commits = pr.get("commits") if isinstance(pr.get("commits"), dict) else {}
+    commits = _as_dict(pr.get("commits"))
     nodes = [n for n in (commits.get("nodes") or []) if isinstance(n, dict)]
     if not nodes:
         return None
-    commit = nodes[-1].get("commit") if isinstance(nodes[-1].get("commit"), dict) else {}
+    commit = _as_dict(nodes[-1].get("commit"))
     rollup = commit.get("statusCheckRollup")
     return rollup if isinstance(rollup, dict) else None
 
 
 def _had_previous_passing_ci(pr: dict[str, Any]) -> bool:
     """True iff any PR commit before the head had a ``SUCCESS`` status-check rollup (flake signal)."""
-    history = pr.get("commitHistory") if isinstance(pr.get("commitHistory"), dict) else None
-    if history is None:
-        history = pr.get("commits") if isinstance(pr.get("commits"), dict) else {}
+    history = pr.get("commitHistory")
+    if not isinstance(history, dict):
+        history = _as_dict(pr.get("commits"))
     nodes = [n for n in (history.get("nodes") or []) if isinstance(n, dict)]
     head_oid = pr.get("headRefOid")
     for node in nodes[:-1]:
-        commit = node.get("commit") if isinstance(node.get("commit"), dict) else {}
+        commit = _as_dict(node.get("commit"))
         if head_oid and commit.get("oid") == head_oid:
             continue
-        rollup = commit.get("statusCheckRollup") if isinstance(commit.get("statusCheckRollup"), dict) else {}
+        rollup = _as_dict(commit.get("statusCheckRollup"))
         if str(rollup.get("state") or "").upper() == "SUCCESS":
             return True
     return False
@@ -286,7 +290,7 @@ def comment_id(value: Any) -> Optional[int]:
 
 
 def _normalize_thread(node: dict[str, Any]) -> dict[str, Any]:
-    comments = node.get("comments") if isinstance(node.get("comments"), dict) else {}
+    comments = _as_dict(node.get("comments"))
     first = next((c for c in (comments.get("nodes") or []) if isinstance(c, dict)), None)
     author = first.get("author") if isinstance(first, dict) else None
     return {
@@ -491,7 +495,7 @@ def _record_pr_gate(
     repo_spec: str, pr_number: Any, gate: dict[str, Any], *,
     tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
-    checks = gate.get("checks") if isinstance(gate.get("checks"), dict) else {}
+    checks = _as_dict(gate.get("checks"))
     blockers = list(gate.get("blockers") or [])
     result = _gate_result(gate)
     why = (
@@ -744,8 +748,9 @@ def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[
         parent[n] = p if p is not None and p != n else None
     children: dict[int, list[int]] = {n: [] for n in numbers}
     for n in numbers:
-        if parent[n] is not None:
-            children[parent[n]].append(n)
+        p = parent[n]
+        if p is not None:
+            children[p].append(n)
     order: list[int] = []
     seen: set[int] = set()
     for root in (n for n in numbers if parent[n] is None):
@@ -772,7 +777,7 @@ def _record_stack_gate(
     tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
     result = _gate_result(stack)
-    next_action = stack.get("next_action") if isinstance(stack.get("next_action"), dict) else {}
+    next_action = _as_dict(stack.get("next_action"))
     if result == "ready":
         why = "All stacked PRs clear every merge gate tier"
     elif result == "error":

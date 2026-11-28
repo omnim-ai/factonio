@@ -65,7 +65,7 @@ def _recall_clip(value: Any, limit: int = _RECALL_FIELD_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def _recall_brief(row: Mapping[str, Any]) -> dict[str, Any]:
+def _recall_brief(row: Union[Mapping[str, Any], sqlite3.Row]) -> dict[str, Any]:
     """Every emitted string field is folded, single-lined, clipped and holdout-redacted."""
     return {
         "id": _recall_clip(row["id"], 80),

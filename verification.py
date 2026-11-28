@@ -129,7 +129,7 @@ def parse_json_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def parse_panel_tag(body: Any) -> Optional[dict[str, str]]:
+def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
     """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card stamp."""
     text = str(body or "")
     m = _PANEL_TAG_RE.search(text)

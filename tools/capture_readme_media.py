@@ -1716,7 +1716,7 @@ def encode_gif(frame_paths: list[Path], durations_s: list[float], out_gif: Path,
     concat_file = out_gif.with_suffix(".concat.txt")
     palette_file = out_gif.with_suffix(".palette.png")
     lines: list[str] = []
-    for p, dur in zip(frame_paths, durations_s):
+    for p, dur in zip(frame_paths, durations_s, strict=False):
         lines.append(f"file '{p.resolve()}'")
         lines.append(f"duration {dur:.2f}")
     # Repeat last frame per ffmpeg concat demuxer requirement
