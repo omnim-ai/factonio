@@ -28,11 +28,12 @@ _facade = sys.modules[__package__]
 
 # Ignored paths that tooling regenerates on demand. Any other ignored file (``.env``, local
 # databases, data dumps) is unique local data and holds the worktree like a tracked edit.
+# Only consulted for ignored (``!!``) entries, so a tracked ``uv.lock`` edit still holds.
 _REGENERABLE_IGNORED_DIRS: tuple[str, ...] = (
     "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".venv", "venv",
     "build", "dist", ".tox", ".eggs", "*.egg-info",
 )
-_REGENERABLE_IGNORED_FILES: tuple[str, ...] = ("*.pyc", ".coverage", ".DS_Store")
+_REGENERABLE_IGNORED_FILES: tuple[str, ...] = ("*.pyc", ".coverage", ".DS_Store", "uv.lock")
 _MAX_LISTED_PATHS = 50
 
 

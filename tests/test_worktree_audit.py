@@ -628,6 +628,52 @@ class TestWorktreeAudit(unittest.TestCase):
             self.assertNotIn(str(paths["merged"]), _worktree_paths(paths["main"]))
             self.assertGreater(res["reclaimed_bytes"], 8192)
 
+    def test_ignored_uv_lock_and_venv_are_regenerable_and_pruned(self):
+        from factonio import repos
+
+        with isolated_hermes_home() as home:
+            paths = _build_fixture(home)
+            _exclude(paths["main"], ".venv/", "uv.lock")
+            wt = paths["merged"]
+            (wt / ".venv" / "bin").mkdir(parents=True)
+            (wt / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+            (wt / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+            inv = repos._dirty_inventory(wt)
+            self.assertEqual((inv["dirty"], inv["tracked"], inv["ignored_data"]), ("clean", [], []), inv)
+            by_name = {Path(w["path"]).name: w for w in self._audit(paths)["worktrees"]}
+            self.assertEqual((by_name["merged"]["dirty"], by_name["merged"]["bucket"]), ("clean", "safe"))
+
+            with mock.patch.object(repos, "_run_gh", side_effect=_gh_ok):
+                res = repos.prune_safe_worktrees(str(paths["main"]))
+            self.assertIn("merged", {Path(r["path"]).name for r in res["removed"]})
+            self.assertFalse(wt.exists())
+            self.assertNotIn(str(wt), _worktree_paths(paths["main"]))
+
+    def test_tracked_uv_lock_edit_still_holds_worktree(self):
+        from factonio import repos
+
+        with isolated_hermes_home() as home:
+            paths = _build_fixture(home)
+            wt = paths["merged"]
+            _commit(paths["main"], "uv.lock", "version = 1\n")
+            _git(wt, "merge", "-q", "--ff-only", "main")
+            _git(paths["main"], "push", "-q", "origin", "main")
+            _git(wt, "push", "-q", "origin", "HEAD:feat-merged")
+            _git(paths["main"], "fetch", "-q", str(paths["origin"]), "+refs/heads/*:refs/remotes/origin/*")
+            (wt / "uv.lock").write_text("version = 2\n", encoding="utf-8")
+
+            inv = repos._dirty_inventory(wt)
+            self.assertEqual((inv["dirty"], inv["tracked"]), ("wip:1", ["uv.lock"]), inv)
+            by_name = {Path(w["path"]).name: w for w in self._audit(paths)["worktrees"]}
+            self.assertEqual(by_name["merged"]["bucket"], "hold-wip", by_name["merged"])
+
+            with mock.patch.object(repos, "_run_gh", side_effect=_gh_ok):
+                res = repos.prune_safe_worktrees(str(paths["main"]))
+            self.assertNotIn("merged", {Path(r["path"]).name for r in res["removed"]})
+            self.assertEqual({Path(h["path"]).name: h for h in res["held"]}["merged"]["bucket"], "hold-wip")
+            self.assertEqual((wt / "uv.lock").read_text(encoding="utf-8"), "version = 2\n")
+
     def _add_nested(self, paths: dict[str, Path]) -> tuple[Path, Path]:
         """Clean merged ``nest`` worktree with a second registered worktree ``nest/child`` inside it."""
         parent = paths["main"].parent.parent / "wt" / "nest"
