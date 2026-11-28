@@ -12,7 +12,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..config import get_repo, list_repos
 from ..git_cli import git_err, parse_status_z
@@ -641,6 +641,52 @@ def _is_lock_refusal(proc: subprocess.CompletedProcess[str]) -> bool:
     return "locked" in text or "lock reason" in text
 
 
+def _handle_failed_removal(
+    wt: dict[str, Any],
+    wt_path: Path,
+    main_path: Path,
+    proc: subprocess.CompletedProcess[str],
+    recheck: dict[str, Any],
+    *,
+    db_path: Optional[Path],
+    db_required: bool,
+    hold: Callable[..., None],
+    note_kanban_error: Callable[[Optional[str]], None],
+    errors: list[dict[str, Any]],
+) -> Optional[str]:
+    """Handle a refused/incomplete ``git worktree remove``; return the removal method or ``None`` to skip."""
+    if _is_lock_refusal(proc):
+        hold(wt, "review", "worktree is locked (git refused removal)")
+        return None
+    current, list_err = _live_worktree_entry(main_path, wt["path"])
+    if list_err or current is not None:
+        # Still registered: git refused. Report why, never override it.
+        held_as, _, kanban_error = (
+            (None, [], None) if list_err else _recheck_before_removal(wt, main_path, **recheck)
+        )
+        note_kanban_error(kanban_error)
+        if held_as is not None:
+            hold(wt, *held_as)
+        else:
+            errors.append({"path": wt["path"], "error": list_err or git_err(proc, "worktree remove")})
+        return None
+    if wt_path.exists():
+        refusal = _fallback_refusal(wt_path, main_path, wt["branch"], db_path, db_required)
+        if refusal is not None:
+            note_kanban_error(refusal[2])
+            if refusal[0] is not None:
+                hold(wt, *refusal[0])
+            else:
+                errors.append({"path": wt["path"], "error": f"{git_err(proc, 'worktree remove')}; {refusal[1]}"})
+            return None
+        shutil.rmtree(wt_path, ignore_errors=True)
+        if wt_path.exists():
+            errors.append({"path": wt["path"], "error": git_err(proc, "worktree remove")})
+            return None
+        return "fallback rmtree"
+    return "git worktree remove"
+
+
 def prune_safe_worktrees(
     repo_spec: Optional[str] = None,
     *,
@@ -702,35 +748,13 @@ def prune_safe_worktrees(
             proc = _facade._run_git(["worktree", "remove", "--force", str(wt_path)], cwd=main_path, timeout=120)
             method = "git worktree remove"
             if proc.returncode != 0 or wt_path.exists():
-                if _is_lock_refusal(proc):
-                    hold(wt, "review", "worktree is locked (git refused removal)")
+                fallback = _handle_failed_removal(
+                    wt, wt_path, main_path, proc, recheck, db_path=db_path, db_required=db_required,
+                    hold=hold, note_kanban_error=note_kanban_error, errors=errors,
+                )
+                if fallback is None:
                     continue
-                current, list_err = _live_worktree_entry(main_path, wt["path"])
-                if list_err or current is not None:
-                    # Still registered: git refused. Report why, never override it.
-                    held_as, _, kanban_error = (
-                        (None, [], None) if list_err else _recheck_before_removal(wt, main_path, **recheck)
-                    )
-                    note_kanban_error(kanban_error)
-                    if held_as is not None:
-                        hold(wt, *held_as)
-                    else:
-                        errors.append({"path": wt["path"], "error": list_err or git_err(proc, "worktree remove")})
-                    continue
-                if wt_path.exists():
-                    refusal = _fallback_refusal(wt_path, main_path, wt["branch"], db_path, db_required)
-                    if refusal is not None:
-                        note_kanban_error(refusal[2])
-                        if refusal[0] is not None:
-                            hold(wt, *refusal[0])
-                        else:
-                            errors.append({"path": wt["path"], "error": f"{git_err(proc, 'worktree remove')}; {refusal[1]}"})
-                        continue
-                    shutil.rmtree(wt_path, ignore_errors=True)
-                    method = "fallback rmtree"
-                    if wt_path.exists():
-                        errors.append({"path": wt["path"], "error": git_err(proc, "worktree remove")})
-                        continue
+                method = fallback
             removed.append({
                 "path": wt["path"], "branch": wt["branch"], "size_bytes": wt["size_bytes"],
                 "size_human": wt["size_human"], "method": method, "dropped_scratch": dropped_scratch,

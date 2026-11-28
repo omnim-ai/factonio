@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..config import get_repo
 from ..git_cli import git_err
@@ -158,6 +158,148 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, tenant: Optional[
     )
 
 
+def _validate_restack_args(
+    pr_number: int,
+    parent_pr: Optional[int],
+    remote: str,
+    new_base: Optional[str],
+    verified_head_sha: Optional[str],
+    old_base_sha: Optional[str],
+) -> tuple[int, Optional[int], str, Optional[str], Optional[str], Optional[str]]:
+    pr_number = validate_pr_number(pr_number)
+    if parent_pr is not None:
+        parent_pr = validate_pr_number(parent_pr, "parent_pr")
+    remote = validate_remote(remote)
+    if new_base is not None:
+        new_base = validate_default_branch(new_base)
+    if verified_head_sha is not None:
+        verified_head_sha = validate_git_ref(verified_head_sha, "verified_head_sha")
+    if old_base_sha is not None:
+        old_base_sha = validate_git_ref(old_base_sha, "old_base_sha")
+    return pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha
+
+
+def _fetch_restack_refs(
+    cwd: Path, remote: str, *, target_base: str, target_ref: str, head_branch: str, old_head: str, pr_number: int,
+) -> Optional[str]:
+    if not fetch_branch(cwd, remote, target_base) and not verify_commit(cwd, f"refs/remotes/{target_ref}"):
+        return f"cannot fetch {remote} {target_base}"
+    if not verify_commit(cwd, old_head):
+        if not fetch_branch(cwd, remote, head_branch) or not verify_commit(cwd, old_head):
+            fetch_pull_head(cwd, remote, pr_number)
+    if not verify_commit(cwd, old_head):
+        return f"PR head {old_head} is not available locally after fetch"
+    return None
+
+
+def _rebase_failure(wt: Path, rebased: Any) -> dict[str, Any]:
+    unmerged = _facade._run_git(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
+    files = [line for line in unmerged.stdout.splitlines() if line.strip()]
+    _facade._run_git(["rebase", "--abort"], cwd=wt, timeout=60)
+    output = (rebased.stderr or rebased.stdout or "").strip()
+    conflict = bool(files) or "conflict" in output.lower()
+    last_line = (output.splitlines() or ["unknown"])[-1]
+    return {
+        "conflict": conflict,
+        "conflict_files": files,
+        "error": ("rebase conflict: " if conflict else "rebase failed: ") + last_line,
+    }
+
+
+def _restack_publish(
+    finish: Callable[..., dict[str, Any]],
+    result: dict[str, Any],
+    wt: Path,
+    *,
+    head_branch: str,
+    old_head: str,
+    new_head: str,
+    remote: str,
+    push: bool,
+    retarget: bool,
+    dry_run: bool,
+    pr_number: int,
+    full_repo: str,
+    old_base_branch: Any,
+    target_base: str,
+) -> Optional[dict[str, Any]]:
+    if not dry_run and push and not result["noop"]:
+        pushed = _facade._run_git(
+            ["push", f"--force-with-lease=refs/heads/{head_branch}:{old_head}", remote,
+             f"{new_head}:refs/heads/{head_branch}"],
+            cwd=wt, timeout=180,
+        )
+        if pushed.returncode != 0:
+            return finish(error=git_err(pushed, "push --force-with-lease"))
+        result["pushed"] = True
+    if not dry_run and retarget and old_base_branch != target_base:
+        edit = _facade._run_gh(
+            ["pr", "edit", str(pr_number), "--repo", full_repo, "--base", target_base], timeout=60
+        )
+        if edit.returncode != 0:
+            detail = (edit.stderr or edit.stdout or f"gh exit {edit.returncode}").strip()
+            return finish(error=f"gh pr edit --base {target_base} failed: {detail}")
+        result["retargeted"] = True
+    return None
+
+
+def _restack_in_worktree(
+    finish: Callable[..., dict[str, Any]],
+    result: dict[str, Any],
+    cwd: Path,
+    wt: Path,
+    *,
+    old_head: str,
+    old_base_commit: Optional[str],
+    target_ref: str,
+    head_branch: str,
+    remote: str,
+    push: bool,
+    retarget: bool,
+    dry_run: bool,
+    pr_number: int,
+    full_repo: str,
+    old_base_branch: Any,
+    target_base: str,
+) -> dict[str, Any]:
+    added = _facade._run_git(["worktree", "add", "--detach", str(wt), old_head], cwd=cwd, timeout=120)
+    if added.returncode != 0:
+        return finish(error=git_err(added, "worktree add"))
+    rebase_args = ["-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "rebase", "--no-autosquash"]
+    if old_base_commit:
+        result["rebase_mode"] = "onto"
+        rebase_args += ["--onto", target_ref, old_base_commit]
+    else:
+        result["rebase_mode"] = "plain"
+        rebase_args.append(target_ref)
+    rebased = _facade._run_git(rebase_args, cwd=wt, timeout=300)
+    if rebased.returncode != 0:
+        return finish(**_rebase_failure(wt, rebased))
+    new_head = verify_commit(wt, "HEAD")
+    if not new_head:
+        return finish(error="cannot resolve rebased HEAD")
+    result["new_head_sha"] = new_head
+    result["noop"] = new_head == old_head
+    try:
+        result["after_patch_id"] = compute_patch_id(wt, new_head, base_ref=target_ref)
+    except (ValueError, RuntimeError) as exc:
+        result["after_patch_note"] = str(exc)
+    continuous = bool(
+        result["before_patch_id"] and result["after_patch_id"]
+        and result["before_patch_id"] == result["after_patch_id"]
+    )
+    result.update(verdict_continuous=continuous, reverify_required=not continuous)
+
+    stop = _restack_publish(
+        finish, result, wt, head_branch=head_branch, old_head=old_head, new_head=new_head, remote=remote,
+        push=push, retarget=retarget, dry_run=dry_run, pr_number=pr_number, full_repo=full_repo,
+        old_base_branch=old_base_branch, target_base=target_base,
+    )
+    if stop is not None:
+        return stop
+    return finish(ok=True)
+
+
 def restack_pr(
     repo_spec: str,
     pr_number: int,
@@ -183,16 +325,9 @@ def restack_pr(
     parent was squash-merged and its branch deleted. ``verdict_continuous`` is true when the stable
     patch-id before (vs. the old base) equals the patch-id after (vs. the new base).
     """
-    pr_number = validate_pr_number(pr_number)
-    if parent_pr is not None:
-        parent_pr = validate_pr_number(parent_pr, "parent_pr")
-    remote = validate_remote(remote)
-    if new_base is not None:
-        new_base = validate_default_branch(new_base)
-    if verified_head_sha is not None:
-        verified_head_sha = validate_git_ref(verified_head_sha, "verified_head_sha")
-    if old_base_sha is not None:
-        old_base_sha = validate_git_ref(old_base_sha, "old_base_sha")
+    pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha = _validate_restack_args(
+        pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha,
+    )
 
     gate = inspect_pr_gate(repo_spec, pr_number, check_trunk_drift=False, record_trail=False)
     entry, cwd = registered_checkout(repo_spec)
@@ -243,13 +378,12 @@ def restack_pr(
     result["target_base"] = target_base
     target_ref = f"{remote}/{target_base}"
 
-    if not fetch_branch(cwd, remote, target_base) and not verify_commit(cwd, f"refs/remotes/{target_ref}"):
-        return finish(error=f"cannot fetch {remote} {target_base}")
-    if not verify_commit(cwd, old_head):
-        if not fetch_branch(cwd, remote, head_branch) or not verify_commit(cwd, old_head):
-            fetch_pull_head(cwd, remote, pr_number)
-    if not verify_commit(cwd, old_head):
-        return finish(error=f"PR head {old_head} is not available locally after fetch")
+    fetch_error = _fetch_restack_refs(
+        cwd, remote, target_base=target_base, target_ref=target_ref, head_branch=head_branch,
+        old_head=old_head, pr_number=pr_number,
+    )
+    if fetch_error is not None:
+        return finish(error=fetch_error)
 
     try:
         old_base_commit, source = _resolve_old_base(
@@ -270,62 +404,11 @@ def restack_pr(
     wt = tmp_root / "wt"
     result["temp_worktree"] = str(wt)
     try:
-        added = _facade._run_git(["worktree", "add", "--detach", str(wt), old_head], cwd=cwd, timeout=120)
-        if added.returncode != 0:
-            return finish(error=git_err(added, "worktree add"))
-        rebase_args = ["-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "rebase", "--no-autosquash"]
-        if old_base_commit:
-            result["rebase_mode"] = "onto"
-            rebase_args += ["--onto", target_ref, old_base_commit]
-        else:
-            result["rebase_mode"] = "plain"
-            rebase_args.append(target_ref)
-        rebased = _facade._run_git(rebase_args, cwd=wt, timeout=300)
-        if rebased.returncode != 0:
-            unmerged = _facade._run_git(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
-            files = [line for line in unmerged.stdout.splitlines() if line.strip()]
-            _facade._run_git(["rebase", "--abort"], cwd=wt, timeout=60)
-            output = (rebased.stderr or rebased.stdout or "").strip()
-            conflict = bool(files) or "conflict" in output.lower()
-            last_line = (output.splitlines() or ["unknown"])[-1]
-            return finish(
-                conflict=conflict,
-                conflict_files=files,
-                error=("rebase conflict: " if conflict else "rebase failed: ") + last_line,
-            )
-        new_head = verify_commit(wt, "HEAD")
-        if not new_head:
-            return finish(error="cannot resolve rebased HEAD")
-        result["new_head_sha"] = new_head
-        result["noop"] = new_head == old_head
-        try:
-            result["after_patch_id"] = compute_patch_id(wt, new_head, base_ref=target_ref)
-        except (ValueError, RuntimeError) as exc:
-            result["after_patch_note"] = str(exc)
-        continuous = bool(
-            result["before_patch_id"] and result["after_patch_id"]
-            and result["before_patch_id"] == result["after_patch_id"]
+        return _restack_in_worktree(
+            finish, result, cwd, wt, old_head=old_head, old_base_commit=old_base_commit, target_ref=target_ref,
+            head_branch=head_branch, remote=remote, push=push, retarget=retarget, dry_run=dry_run,
+            pr_number=pr_number, full_repo=full_repo, old_base_branch=old_base_branch, target_base=target_base,
         )
-        result.update(verdict_continuous=continuous, reverify_required=not continuous)
-
-        if not dry_run and push and not result["noop"]:
-            pushed = _facade._run_git(
-                ["push", f"--force-with-lease=refs/heads/{head_branch}:{old_head}", remote,
-                 f"{new_head}:refs/heads/{head_branch}"],
-                cwd=wt, timeout=180,
-            )
-            if pushed.returncode != 0:
-                return finish(error=git_err(pushed, "push --force-with-lease"))
-            result["pushed"] = True
-        if not dry_run and retarget and old_base_branch != target_base:
-            edit = _facade._run_gh(
-                ["pr", "edit", str(pr_number), "--repo", full_repo, "--base", target_base], timeout=60
-            )
-            if edit.returncode != 0:
-                detail = (edit.stderr or edit.stdout or f"gh exit {edit.returncode}").strip()
-                return finish(error=f"gh pr edit --base {target_base} failed: {detail}")
-            result["retargeted"] = True
-        return finish(ok=True)
     except (OSError, subprocess.SubprocessError) as exc:
         return finish(error=str(exc))
     finally:

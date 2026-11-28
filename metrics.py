@@ -265,6 +265,166 @@ def _empty_panel_counts() -> dict[str, int]:
     return {"total": 0, "pass": 0, "reject": 0, "inconclusive": 0, "pending": 0, "disagreements": 0}
 
 
+_METRIC_PHASES = ("define", "design", "implement", "verify-diff", "verify-blackbox")
+
+
+def _empty_kanban_metrics(range_key: str, tenant: Optional[str]) -> dict[str, Any]:
+    return {
+        "range": range_key,
+        "tenant": tenant,
+        "totals": {"cards": 0, "done": 0, "running": 0, "blocked": 0, "triage": 0, "workstreams": 0},
+        "phases": {
+            p: {"count": 0, "done": 0, "median_seconds": None, "p90_seconds": None}
+            for p in _METRIC_PHASES
+        },
+        "verification": {
+            "diff": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
+            "blackbox": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
+        },
+        "rework": {"avg_runs_per_implement_card": None, "cards_with_rework": 0, "first_pass_rate": None},
+        "escapes": {"count": 0, "verified_total": 0, "escape_rate": None},
+        "verification_panels": _empty_panel_counts(),
+    }
+
+
+def _metric_tasks(
+    conn: sqlite3.Connection, *, assignee: str, tenant: Optional[str], cutoff: Optional[float]
+) -> list[dict[str, Any]]:
+    where = ["assignee = ?"]
+    params: list[Any] = [assignee]
+    if tenant:
+        where.append("tenant = ?")
+        params.append(tenant)
+    if cutoff is not None:
+        where.append("created_at >= ?")
+        params.append(cutoff)
+
+    return [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT id, title, status, tenant, skills, created_at, completed_at, consecutive_failures, result, body
+              FROM tasks
+             WHERE {' AND '.join(where)}
+             ORDER BY created_at ASC
+            """,
+            params,
+        ).fetchall()
+    ]
+
+
+def _metric_runs(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
+    runs_by_task: dict[str, list[dict[str, Any]]] = {}
+    for r in chunked_in_query(
+        conn,
+        "SELECT id, task_id, started_at, ended_at, outcome, metadata FROM task_runs"
+        " WHERE task_id IN ({placeholders}) ORDER BY id ASC",
+        task_ids,
+    ):
+        runs_by_task.setdefault(r["task_id"], []).append(dict(r))
+    return runs_by_task
+
+
+def _phase_active_seconds(t: dict[str, Any], runs: list[dict[str, Any]]) -> float:
+    """Active duration from runs (fallback to completed_at - created_at)."""
+    active_s = 0.0
+    for r in runs:
+        if r.get("started_at") and r.get("ended_at") and r["ended_at"] >= r["started_at"]:
+            active_s += float(r["ended_at"]) - float(r["started_at"])
+    if active_s <= 0 and t.get("completed_at") and t.get("created_at"):
+        active_s = max(0.0, float(t["completed_at"]) - float(t["created_at"]))
+    return active_s
+
+
+def _record_phase(
+    phase_counts: dict[str, dict[str, int]],
+    phase_durations: dict[str, list[float]],
+    phase: str,
+    status: str,
+    t: dict[str, Any],
+    runs: list[dict[str, Any]],
+) -> None:
+    phase_counts[phase]["count"] += 1
+    if status == "done":
+        phase_counts[phase]["done"] += 1
+    active_s = _phase_active_seconds(t, runs)
+    if status == "done" and active_s > 0:
+        phase_durations[phase].append(active_s)
+
+
+def _verdict_key(verdict: Optional[str]) -> Optional[str]:
+    if verdict == "pass":
+        return "pass"
+    if verdict in _REJECT_VERDICTS:
+        return "reject"
+    if verdict in _INCONCLUSIVE_VERDICTS:
+        return "inconclusive"
+    return None
+
+
+def _tally_verify_card(
+    t: dict[str, Any],
+    phase: str,
+    status: str,
+    runs: list[dict[str, Any]],
+    panel_lanes: dict[str, list[dict[str, Any]]],
+    verdicts: dict[str, dict[str, int]],
+) -> None:
+    tag = parse_panel_tag(t.get("body"))
+    if tag is not None:
+        panel_lanes.setdefault(tag["panel_id"], []).append(_panel_lane(t, runs, tag))
+    key = _verdict_key(_card_verdict(phase, status, runs))
+    if key is not None:
+        verdicts["diff" if phase == "verify-diff" else "blackbox"][key] += 1
+
+
+def _fill_phases(
+    phases: dict[str, Any], phase_durations: dict[str, list[float]], phase_counts: dict[str, dict[str, int]]
+) -> None:
+    for p, durs in phase_durations.items():
+        phases[p] = {
+            "count": phase_counts[p]["count"],
+            "done": phase_counts[p]["done"],
+            "median_seconds": round(statistics.median(durs), 1) if durs else None,
+            "p90_seconds": _percentile(durs, 90),
+        }
+
+
+def _verification_block(verdicts: dict[str, dict[str, int]]) -> dict[str, Any]:
+    # `inconclusive` counts toward the denominator: it is neither a pass nor hidden.
+    out: dict[str, Any] = {}
+    for name in ("diff", "blackbox"):
+        c = verdicts[name]
+        total = c["pass"] + c["reject"] + c["inconclusive"]
+        out[name] = {
+            "pass": c["pass"],
+            "reject": c["reject"],
+            "inconclusive": c["inconclusive"],
+            "pass_rate": round(c["pass"] / total, 3) if total else None,
+        }
+    return out
+
+
+def _rework_block(impl_run_counts: list[int]) -> dict[str, Any]:
+    impl_rework_cards = sum(1 for n in impl_run_counts if n > 1)
+    return {
+        "avg_runs_per_implement_card": round(sum(impl_run_counts) / len(impl_run_counts), 2),
+        "cards_with_rework": impl_rework_cards,
+        "first_pass_rate": round((len(impl_run_counts) - impl_rework_cards) / len(impl_run_counts), 3),
+    }
+
+
+def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    panel_counts = _empty_panel_counts()
+    for lanes in panel_lanes.values():
+        agg = aggregate_panel_verdicts(lanes)
+        panel_counts["total"] += 1
+        panel_counts[agg["consensus"]] += 1
+        if agg["has_disagreement"]:
+            panel_counts["disagreements"] += 1
+    return panel_counts
+
+
 def _compute_kanban_metrics(
     db_path: Path,
     *,
@@ -280,22 +440,7 @@ def _compute_kanban_metrics(
     window = RANGE_SECONDS[range_key]
     cutoff = (now_ts - window) if window is not None else None
 
-    empty = {
-        "range": range_key,
-        "tenant": tenant,
-        "totals": {"cards": 0, "done": 0, "running": 0, "blocked": 0, "triage": 0, "workstreams": 0},
-        "phases": {
-            p: {"count": 0, "done": 0, "median_seconds": None, "p90_seconds": None}
-            for p in ("define", "design", "implement", "verify-diff", "verify-blackbox")
-        },
-        "verification": {
-            "diff": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
-            "blackbox": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
-        },
-        "rework": {"avg_runs_per_implement_card": None, "cards_with_rework": 0, "first_pass_rate": None},
-        "escapes": {"count": 0, "verified_total": 0, "escape_rate": None},
-        "verification_panels": _empty_panel_counts(),
-    }
+    empty = _empty_kanban_metrics(range_key, tenant)
 
     conn = _open_ro(db_path)
     if conn is None:
@@ -303,160 +448,54 @@ def _compute_kanban_metrics(
 
     try:
         with closing(conn):
-            where = ["assignee = ?"]
-            params: list[Any] = [assignee]
-            if tenant:
-                where.append("tenant = ?")
-                params.append(tenant)
-            if cutoff is not None:
-                where.append("created_at >= ?")
-                params.append(cutoff)
-
-            tasks = [
-                dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT id, title, status, tenant, skills, created_at, completed_at, consecutive_failures, result, body
-                      FROM tasks
-                     WHERE {' AND '.join(where)}
-                     ORDER BY created_at ASC
-                    """,
-                    params,
-                ).fetchall()
-            ]
+            tasks = _metric_tasks(conn, assignee=assignee, tenant=tenant, cutoff=cutoff)
             if not tasks:
                 return empty
 
-            task_ids = [t["id"] for t in tasks]
-            runs_by_task: dict[str, list[dict[str, Any]]] = {}
-            for r in chunked_in_query(
-                conn,
-                "SELECT id, task_id, started_at, ended_at, outcome, metadata FROM task_runs"
-                " WHERE task_id IN ({placeholders}) ORDER BY id ASC",
-                task_ids,
-            ):
-                runs_by_task.setdefault(r["task_id"], []).append(dict(r))
+            runs_by_task = _metric_runs(conn, [t["id"] for t in tasks])
 
-            phase_durations: dict[str, list[float]] = {
-                "define": [],
-                "design": [],
-                "implement": [],
-                "verify-diff": [],
-                "verify-blackbox": [],
-            }
+            phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
             phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
-            tenants_seen: set[str] = set()
-
-            diff_pass = diff_reject = diff_inconclusive = 0
-            bb_pass = bb_reject = bb_inconclusive = 0
+            verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("diff", "blackbox")}
             impl_run_counts: list[int] = []
-            impl_rework_cards = 0
             escape_count = 0
             panel_lanes: dict[str, list[dict[str, Any]]] = {}
 
             for t in tasks:
-                if t.get("tenant"):
-                    tenants_seen.add(str(t["tenant"]))
                 status = str(t.get("status") or "")
                 empty["totals"]["cards"] += 1
                 if status in ("done", "running", "blocked", "triage"):
                     empty["totals"][status] += 1
 
-                title_str = str(t.get("title") or "")
-                if title_str.lower().startswith("[escape]"):
+                if str(t.get("title") or "").lower().startswith("[escape]"):
                     escape_count += 1
 
                 phase = classify_phase(t)
                 runs = runs_by_task.get(t["id"], [])
 
                 if phase in phase_counts:
-                    phase_counts[phase]["count"] += 1
-                    if status == "done":
-                        phase_counts[phase]["done"] += 1
-
-                    # Active duration from runs (fallback to completed_at - created_at)
-                    active_s = 0.0
-                    for r in runs:
-                        if r.get("started_at") and r.get("ended_at") and r["ended_at"] >= r["started_at"]:
-                            active_s += float(r["ended_at"]) - float(r["started_at"])
-                    if active_s <= 0 and t.get("completed_at") and t.get("created_at"):
-                        active_s = max(0.0, float(t["completed_at"]) - float(t["created_at"]))
-                    if status == "done" and active_s > 0:
-                        phase_durations[phase].append(active_s)
+                    _record_phase(phase_counts, phase_durations, phase, status, t, runs)
 
                 if phase == "implement" and runs:
                     impl_run_counts.append(len(runs))
-                    if len(runs) > 1:
-                        impl_rework_cards += 1
 
                 if phase in _VERIFY_PHASES:
-                    tag = parse_panel_tag(t.get("body"))
-                    if tag is not None:
-                        panel_lanes.setdefault(tag["panel_id"], []).append(_panel_lane(t, runs, tag))
-                    verdict = _card_verdict(phase, status, runs)
-                    if phase == "verify-diff":
-                        if verdict == "pass":
-                            diff_pass += 1
-                        elif verdict in _REJECT_VERDICTS:
-                            diff_reject += 1
-                        elif verdict in _INCONCLUSIVE_VERDICTS:
-                            diff_inconclusive += 1
-                    else:
-                        if verdict == "pass":
-                            bb_pass += 1
-                        elif verdict in _REJECT_VERDICTS:
-                            bb_reject += 1
-                        elif verdict in _INCONCLUSIVE_VERDICTS:
-                            bb_inconclusive += 1
+                    _tally_verify_card(t, phase, status, runs, panel_lanes, verdicts)
 
-            empty["totals"]["workstreams"] = len(tenants_seen)
-            for p, durs in phase_durations.items():
-                empty["phases"][p] = {
-                    "count": phase_counts[p]["count"],
-                    "done": phase_counts[p]["done"],
-                    "median_seconds": round(statistics.median(durs), 1) if durs else None,
-                    "p90_seconds": _percentile(durs, 90),
-                }
-
-            # `inconclusive` counts toward the denominator: it is neither a pass nor hidden.
-            diff_total = diff_pass + diff_reject + diff_inconclusive
-            bb_total = bb_pass + bb_reject + bb_inconclusive
-            empty["verification"] = {
-                "diff": {
-                    "pass": diff_pass,
-                    "reject": diff_reject,
-                    "inconclusive": diff_inconclusive,
-                    "pass_rate": round(diff_pass / diff_total, 3) if diff_total else None,
-                },
-                "blackbox": {
-                    "pass": bb_pass,
-                    "reject": bb_reject,
-                    "inconclusive": bb_inconclusive,
-                    "pass_rate": round(bb_pass / bb_total, 3) if bb_total else None,
-                },
-            }
+            empty["totals"]["workstreams"] = len({str(t["tenant"]) for t in tasks if t.get("tenant")})
+            _fill_phases(empty["phases"], phase_durations, phase_counts)
+            empty["verification"] = _verification_block(verdicts)
 
             if impl_run_counts:
-                empty["rework"] = {
-                    "avg_runs_per_implement_card": round(sum(impl_run_counts) / len(impl_run_counts), 2),
-                    "cards_with_rework": impl_rework_cards,
-                    "first_pass_rate": round((len(impl_run_counts) - impl_rework_cards) / len(impl_run_counts), 3),
-                }
+                empty["rework"] = _rework_block(impl_run_counts)
 
-            verified_total = max(diff_pass, bb_pass)
+            verified_total = max(verdicts["diff"]["pass"], verdicts["blackbox"]["pass"])
             empty["escapes"] = {
                 "count": escape_count,
                 "verified_total": verified_total,
                 "escape_rate": round(escape_count / verified_total, 3) if verified_total else None,
             }
-            panel_counts = _empty_panel_counts()
-            for lanes in panel_lanes.values():
-                agg = aggregate_panel_verdicts(lanes)
-                panel_counts["total"] += 1
-                panel_counts[agg["consensus"]] += 1
-                if agg["has_disagreement"]:
-                    panel_counts["disagreements"] += 1
-            empty["verification_panels"] = panel_counts
+            empty["verification_panels"] = _panel_block(panel_lanes)
             return empty
     except sqlite3.Error:
         return empty
@@ -495,6 +534,126 @@ def _arena_summaries(tenants: list[str], db_path: Path) -> list[dict[str, Any]]:
         return []
 
 
+def _session_scope(
+    conn: sqlite3.Connection, session_id: str, where: list[str], params: list[Any]
+) -> None:
+    # Include cards directly stamped with session_id, subscribed via kanban_notify_subs,
+    # and sibling cards sharing their tenant.
+    matched_ids: set[str] = set()
+    seed_tenants_set: set[str] = set()
+    for r in conn.execute(
+        "SELECT id, tenant FROM tasks WHERE session_id = ?",
+        (session_id,),
+    ).fetchall():
+        matched_ids.add(r["id"])
+        if r["tenant"]:
+            seed_tenants_set.add(r["tenant"])
+    try:
+        for r in conn.execute(
+            """
+            SELECT t.id, t.tenant
+              FROM kanban_notify_subs s
+              JOIN tasks t ON t.id = s.task_id
+             WHERE s.chat_id = ?
+            """,
+            (session_id,),
+        ).fetchall():
+            matched_ids.add(r["id"])
+            if r["tenant"]:
+                seed_tenants_set.add(r["tenant"])
+    except sqlite3.Error:
+        pass
+    clauses = ["session_id = ?"]
+    params.append(session_id)
+    if matched_ids:
+        ph_ids = ",".join("?" for _ in matched_ids)
+        clauses.append(f"id IN ({ph_ids})")
+        params.extend(sorted(matched_ids))
+    if seed_tenants_set:
+        ph_t = ",".join("?" for _ in seed_tenants_set)
+        clauses.append(f"tenant IN ({ph_t})")
+        params.extend(sorted(seed_tenants_set))
+    where.append("(" + " OR ".join(clauses) + ")")
+
+
+def _card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
+    parents_by_child: dict[str, list[str]] = {}
+    for link_table in ("task_links", "task_deps"):
+        try:
+            for edge in chunked_in_query(
+                conn,
+                f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})",
+                task_ids,
+            ):
+                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
+            break
+        except sqlite3.Error:
+            continue
+    return parents_by_child
+
+
+def _stamp_card_modes(
+    rows: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]]
+) -> dict[str, dict[str, Any]]:
+    card_modes: dict[str, dict[str, Any]] = {}
+    # Oldest first, so a workstream's root card stamps its mode before any follow-up card.
+    for r in reversed(rows):
+        mode = parse_workstream_mode(r, runs_by_task.get(r["id"], [])) if r.get("tenant") else None
+        if mode is not None:
+            tenant_modes = card_modes.setdefault(str(r["tenant"]), {"kind": mode["kind"], "report_path": None})
+            if tenant_modes["kind"] == mode["kind"] and not tenant_modes["report_path"]:
+                tenant_modes["report_path"] = mode["report_path"]
+    return card_modes
+
+
+def _thread_card(
+    r: dict[str, Any], st: str, runs: list[dict[str, Any]], parents: list[str], now_ts: float
+) -> dict[str, Any]:
+    created = r.get("created_at")
+    completed = r.get("completed_at")
+    elapsed = None
+    if created:
+        end = float(completed) if completed else now_ts
+        elapsed = max(0, int(end - float(created)))
+    phase = classify_phase(r)
+    verdict = _card_verdict(phase, st, runs)
+    panel_tag = parse_panel_tag(r.get("body")) if phase in _VERIFY_PHASES else None
+    arena_tag = parse_arena_tag(r.get("body"))
+    pr_ref, local_target = _card_targets(r, runs)
+    return {
+        "id": r["id"],
+        "title": r["title"],
+        "status": st,
+        "phase": phase,
+        "tenant": r.get("tenant"),
+        "parents": parents,
+        "model": r.get("model_override"),
+        "provider": r.get("provider_override"),
+        "block_kind": r.get("block_kind"),
+        "block_reason": r.get("result") if st in ("blocked", "triage") else None,
+        "pr": pr_ref,
+        "local_target": local_target,
+        "runs": len(runs),
+        "elapsed_seconds": elapsed,
+        "created_at": created,
+        "completed_at": completed,
+        "started_at": r.get("started_at"),
+        "session_id": r.get("session_id"),
+        "active_duration_seconds": _active_duration_seconds(runs, now_ts),
+        "verdict": verdict,
+        "summary": _card_summary(r, st, runs),
+        "last_outcome": runs[-1].get("outcome") if runs else None,
+        "last_error": _card_last_error(r, st, runs),
+        "panel_id": (panel_tag or {}).get("panel_id"),
+        "panel_vendor": (panel_tag or {}).get("vendor"),
+        "arena_id": (arena_tag or {}).get("arena_id"),
+        "arena_role": (arena_tag or {}).get("role"),
+        "arena_slot": (arena_tag or {}).get("slot"),
+        "arena_vendor": (arena_tag or {}).get("vendor"),
+        "arena_target": (arena_tag or {}).get("target"),
+    }
+
+
 def _thread_card_rows(
     db_path: Path,
     *,
@@ -517,43 +676,7 @@ def _thread_card_rows(
                 where.append("tenant = ?")
                 params.append(tenant)
             elif session_id:
-                # Include cards directly stamped with session_id, subscribed via kanban_notify_subs,
-                # and sibling cards sharing their tenant.
-                matched_ids: set[str] = set()
-                seed_tenants_set: set[str] = set()
-                for r in conn.execute(
-                    "SELECT id, tenant FROM tasks WHERE session_id = ?",
-                    (session_id,),
-                ).fetchall():
-                    matched_ids.add(r["id"])
-                    if r["tenant"]:
-                        seed_tenants_set.add(r["tenant"])
-                try:
-                    for r in conn.execute(
-                        """
-                        SELECT t.id, t.tenant
-                          FROM kanban_notify_subs s
-                          JOIN tasks t ON t.id = s.task_id
-                         WHERE s.chat_id = ?
-                        """,
-                        (session_id,),
-                    ).fetchall():
-                        matched_ids.add(r["id"])
-                        if r["tenant"]:
-                            seed_tenants_set.add(r["tenant"])
-                except sqlite3.Error:
-                    pass
-                clauses = ["session_id = ?"]
-                params.append(session_id)
-                if matched_ids:
-                    ph_ids = ",".join("?" for _ in matched_ids)
-                    clauses.append(f"id IN ({ph_ids})")
-                    params.extend(sorted(matched_ids))
-                if seed_tenants_set:
-                    ph_t = ",".join("?" for _ in seed_tenants_set)
-                    clauses.append(f"tenant IN ({ph_t})")
-                    params.extend(sorted(seed_tenants_set))
-                where.append("(" + " OR ".join(clauses) + ")")
+                _session_scope(conn, session_id, where, params)
 
             task_cols = _table_columns(conn, "tasks")
             task_extra = ", last_failure_error" if "last_failure_error" in task_cols else ""
@@ -578,81 +701,22 @@ def _thread_card_rows(
             parents_by_child: dict[str, list[str]] = {}
             if task_ids:
                 runs_by_task = load_runs_by_task(conn, task_ids)
-                for link_table in ("task_links", "task_deps"):
-                    try:
-                        for edge in chunked_in_query(
-                            conn,
-                            f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})",
-                            task_ids,
-                        ):
-                            parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
-                        break
-                    except sqlite3.Error:
-                        continue
+                parents_by_child = _card_parents(conn, task_ids)
 
             counts = _empty_counts()
             cards: list[dict[str, Any]] = []
-            card_modes: dict[str, dict[str, Any]] = {}
             now_ts = time.time()
-            # Oldest first, so a workstream's root card stamps its mode before any follow-up card.
-            for r in reversed(rows):
-                mode = parse_workstream_mode(r, runs_by_task.get(r["id"], [])) if r.get("tenant") else None
-                if mode is not None:
-                    tenant_modes = card_modes.setdefault(str(r["tenant"]), {"kind": mode["kind"], "report_path": None})
-                    if tenant_modes["kind"] == mode["kind"] and not tenant_modes["report_path"]:
-                        tenant_modes["report_path"] = mode["report_path"]
+            card_modes = _stamp_card_modes(rows, runs_by_task)
             for r in rows:
                 st = str(r.get("status") or "")
                 if st in counts:
                     counts[st] += 1
-                runs = runs_by_task.get(r["id"], [])
-                created = r.get("created_at")
-                completed = r.get("completed_at")
-                elapsed = None
-                if created:
-                    end = float(completed) if completed else now_ts
-                    elapsed = max(0, int(end - float(created)))
-                phase = classify_phase(r)
-                verdict = _card_verdict(phase, st, runs)
-                panel_tag = parse_panel_tag(r.get("body")) if phase in _VERIFY_PHASES else None
-                arena_tag = parse_arena_tag(r.get("body"))
-                pr_ref, local_target = _card_targets(r, runs)
-                if verdict in _REJECT_VERDICTS:
+                card = _thread_card(r, st, runs_by_task.get(r["id"], []), parents_by_child.get(r["id"], []), now_ts)
+                if card["verdict"] in _REJECT_VERDICTS:
                     counts["rejected"] += 1
-                elif verdict in _INCONCLUSIVE_VERDICTS:
+                elif card["verdict"] in _INCONCLUSIVE_VERDICTS:
                     counts["inconclusive"] += 1
-                cards.append({
-                    "id": r["id"],
-                    "title": r["title"],
-                    "status": st,
-                    "phase": phase,
-                    "tenant": r.get("tenant"),
-                    "parents": parents_by_child.get(r["id"], []),
-                    "model": r.get("model_override"),
-                    "provider": r.get("provider_override"),
-                    "block_kind": r.get("block_kind"),
-                    "block_reason": r.get("result") if st in ("blocked", "triage") else None,
-                    "pr": pr_ref,
-                    "local_target": local_target,
-                    "runs": len(runs),
-                    "elapsed_seconds": elapsed,
-                    "created_at": created,
-                    "completed_at": completed,
-                    "started_at": r.get("started_at"),
-                    "session_id": r.get("session_id"),
-                    "active_duration_seconds": _active_duration_seconds(runs, now_ts),
-                    "verdict": verdict,
-                    "summary": _card_summary(r, st, runs),
-                    "last_outcome": runs[-1].get("outcome") if runs else None,
-                    "last_error": _card_last_error(r, st, runs),
-                    "panel_id": (panel_tag or {}).get("panel_id"),
-                    "panel_vendor": (panel_tag or {}).get("vendor"),
-                    "arena_id": (arena_tag or {}).get("arena_id"),
-                    "arena_role": (arena_tag or {}).get("role"),
-                    "arena_slot": (arena_tag or {}).get("slot"),
-                    "arena_vendor": (arena_tag or {}).get("vendor"),
-                    "arena_target": (arena_tag or {}).get("target"),
-                })
+                cards.append(card)
             counts["attention"] = (
                 counts["blocked"] + counts["triage"] + counts["rejected"] + counts["inconclusive"]
             )

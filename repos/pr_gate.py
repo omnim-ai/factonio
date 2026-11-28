@@ -544,6 +544,80 @@ def inspect_pr_gate(
     return gate
 
 
+def _paginate_threads(full_repo: str, pr_number: int, data: dict[str, Any]) -> tuple[list[Any], bool]:
+    threads, threads_more, threads_cursor = _connection(data.get("reviewThreads"))
+    pages = 1
+    while threads_more and threads_cursor and pages < _PR_GATE_MAX_PAGES:
+        page = gate_graphql(full_repo, pr_number, threadsCursor=threads_cursor)
+        nodes, threads_more, threads_cursor = _connection(page.get("reviewThreads"))
+        threads.extend(nodes)
+        pages += 1
+    return threads, bool(threads_more and threads_cursor)
+
+
+def _paginate_contexts(
+    full_repo: str, pr_number: int, rollup: Optional[dict[str, Any]],
+) -> tuple[list[Any], bool]:
+    contexts, ctx_more, ctx_cursor = _connection((rollup or {}).get("contexts"))
+    pages = 1
+    while ctx_more and ctx_cursor and pages < _PR_GATE_MAX_PAGES:
+        page = gate_graphql(full_repo, pr_number, contextsCursor=ctx_cursor)
+        nodes, ctx_more, ctx_cursor = _connection((_head_rollup(page) or {}).get("contexts"))
+        contexts.extend(nodes)
+        pages += 1
+    return contexts, bool(ctx_more and ctx_cursor)
+
+
+def _gate_tier1(
+    tiers: dict[int, list[str]], mergeable_u: str, merge_state_u: str, trunk_drift: Optional[dict[str, Any]],
+) -> None:
+    if mergeable_u == "CONFLICTING" or merge_state_u in {"DIRTY", "CONFLICTING"}:
+        tiers[1].append("PR has merge conflicts")
+    if trunk_drift and trunk_drift.get("ok") and trunk_drift.get("rebase_required"):
+        files = trunk_drift.get("workflow_files") or trunk_drift.get("overlapping_files") or []
+        tiers[1].append(
+            f"Trunk drift requires rebase ({trunk_drift.get('policy')}): "
+            + (", ".join(files[:10]) if files else f"{trunk_drift.get('trunk_ref')} moved")
+        )
+
+
+def _gate_tier3(
+    tiers: dict[int, list[str]],
+    failed: list[str],
+    pending: list[str],
+    contexts_truncated: bool,
+    *,
+    merge_blocked_by_rollup: bool,
+    head_rollup_state: Optional[str],
+) -> None:
+    if failed:
+        tiers[3].append("Failed checks: " + ", ".join(failed))
+    if pending:
+        tiers[3].append("Pending checks: " + ", ".join(pending))
+    if contexts_truncated:
+        tiers[3].append(f"Check contexts exceed {_PR_GATE_MAX_PAGES} pages; check status is incomplete")
+    if merge_blocked_by_rollup:
+        tiers[3].append(f"Merge blocked with head statusCheckRollup={head_rollup_state}")
+
+
+def _gate_tier4(
+    tiers: dict[int, list[str]],
+    state: Any,
+    state_u: str,
+    is_draft: bool,
+    review_decision_u: str,
+    approval_gates: list[str],
+) -> None:
+    if state_u != "OPEN":
+        tiers[4].append(f"PR state is {state}")
+    if is_draft:
+        tiers[4].append("PR is still a draft")
+    if review_decision_u == "CHANGES_REQUESTED":
+        tiers[4].append("Review decision is CHANGES_REQUESTED")
+    if approval_gates:
+        tiers[4].append("Approval gate required: " + ", ".join(approval_gates))
+
+
 def _inspect_pr_gate(
     repo_spec: str,
     pr_number: int,
@@ -575,24 +649,9 @@ def _inspect_pr_gate(
 
     try:
         data = gate_graphql(full_repo, pr_number)
-        threads, threads_more, threads_cursor = _connection(data.get("reviewThreads"))
-        pages = 1
-        while threads_more and threads_cursor and pages < _PR_GATE_MAX_PAGES:
-            page = gate_graphql(full_repo, pr_number, threadsCursor=threads_cursor)
-            nodes, threads_more, threads_cursor = _connection(page.get("reviewThreads"))
-            threads.extend(nodes)
-            pages += 1
-        threads_truncated = bool(threads_more and threads_cursor)
-
+        threads, threads_truncated = _paginate_threads(full_repo, pr_number, data)
         rollup = _head_rollup(data)
-        contexts, ctx_more, ctx_cursor = _connection((rollup or {}).get("contexts"))
-        pages = 1
-        while ctx_more and ctx_cursor and pages < _PR_GATE_MAX_PAGES:
-            page = gate_graphql(full_repo, pr_number, contextsCursor=ctx_cursor)
-            nodes, ctx_more, ctx_cursor = _connection((_head_rollup(page) or {}).get("contexts"))
-            contexts.extend(nodes)
-            pages += 1
-        contexts_truncated = bool(ctx_more and ctx_cursor)
+        contexts, contexts_truncated = _paginate_contexts(full_repo, pr_number, rollup)
     except GateQueryError as exc:
         return _error(str(exc))
     except (OSError, subprocess.SubprocessError) as exc:
@@ -642,34 +701,19 @@ def _inspect_pr_gate(
     rollup_from_approval = bool(approval_gates) and not failed and not pending and not contexts_truncated
 
     tiers: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
-    if mergeable_u == "CONFLICTING" or merge_state_u in {"DIRTY", "CONFLICTING"}:
-        tiers[1].append("PR has merge conflicts")
-    if trunk_drift and trunk_drift.get("ok") and trunk_drift.get("rebase_required"):
-        files = trunk_drift.get("workflow_files") or trunk_drift.get("overlapping_files") or []
-        tiers[1].append(
-            f"Trunk drift requires rebase ({trunk_drift.get('policy')}): "
-            + (", ".join(files[:10]) if files else f"{trunk_drift.get('trunk_ref')} moved")
-        )
+    _gate_tier1(tiers, mergeable_u, merge_state_u, trunk_drift)
     if unresolved_threads:
         tiers[2].append(f"Unresolved review threads ({len(unresolved_threads)})")
     if threads_truncated:
         tiers[2].append(f"Review threads exceed {_PR_GATE_MAX_PAGES} pages; unresolved count may be incomplete")
-    if failed:
-        tiers[3].append("Failed checks: " + ", ".join(failed))
-    if pending:
-        tiers[3].append("Pending checks: " + ", ".join(pending))
-    if contexts_truncated:
-        tiers[3].append(f"Check contexts exceed {_PR_GATE_MAX_PAGES} pages; check status is incomplete")
-    if merge_state_u == "BLOCKED" and head_rollup_state in _ROLLUP_FAIL and not rollup_from_approval:
-        tiers[3].append(f"Merge blocked with head statusCheckRollup={head_rollup_state}")
-    if state_u != "OPEN":
-        tiers[4].append(f"PR state is {state}")
-    if is_draft:
-        tiers[4].append("PR is still a draft")
-    if review_decision_u == "CHANGES_REQUESTED":
-        tiers[4].append("Review decision is CHANGES_REQUESTED")
-    if approval_gates:
-        tiers[4].append("Approval gate required: " + ", ".join(approval_gates))
+    _gate_tier3(
+        tiers, failed, pending, contexts_truncated,
+        merge_blocked_by_rollup=(
+            merge_state_u == "BLOCKED" and head_rollup_state in _ROLLUP_FAIL and not rollup_from_approval
+        ),
+        head_rollup_state=head_rollup_state,
+    )
+    _gate_tier4(tiers, state, state_u, is_draft, review_decision_u, approval_gates)
 
     blockers = [b for tier in (1, 2, 3, 4) for b in tiers[tier]]
     blocker_tier = next((tier for tier in (1, 2, 3, 4) if tiers[tier]), None)
@@ -824,6 +868,34 @@ def inspect_stack_gate(
     return stack
 
 
+def _validate_stack_numbers(pr_numbers: Any) -> list[int]:
+    if isinstance(pr_numbers, (str, bytes)) or not isinstance(pr_numbers, (list, tuple)):
+        raise ValueError(f"pr_numbers must be a non-empty list of positive integers; got {pr_numbers!r}")
+    numbers: list[int] = []
+    for value in pr_numbers:
+        n = validate_pr_number(value, "pr_numbers")
+        if n not in numbers:
+            numbers.append(n)
+    if not numbers:
+        raise ValueError("pr_numbers must be a non-empty list of positive integers")
+    return numbers
+
+
+def _stack_gate_buckets(gate: dict[str, Any]) -> dict[str, list[Any]]:
+    bt = gate.get("blocker_tiers") or {}
+    tier3_failed = [b for b in (bt.get("3") or []) if not str(b).startswith("Pending checks:")]
+    tier3_pending = [b for b in (bt.get("3") or []) if str(b).startswith("Pending checks:")]
+    if gate.get("review_automation_running") and not tier3_pending:
+        tier3_pending = ["Review automation running: " + ", ".join(gate.get("pending_review_automations") or [])]
+    return {
+        "tier_1": list(bt.get("1") or []),
+        "tier_2": list(bt.get("2") or []),
+        "tier_3_failed": tier3_failed,
+        "tier_4": list(bt.get("4") or []),
+        "tier_3_pending": tier3_pending,
+    }
+
+
 def _inspect_stack_gate(
     repo_spec: str,
     pr_numbers: Any,
@@ -840,15 +912,7 @@ def _inspect_stack_gate(
     every PR in an acyclic stack is ready.
     """
     remote = validate_remote(remote)
-    if isinstance(pr_numbers, (str, bytes)) or not isinstance(pr_numbers, (list, tuple)):
-        raise ValueError(f"pr_numbers must be a non-empty list of positive integers; got {pr_numbers!r}")
-    numbers: list[int] = []
-    for value in pr_numbers:
-        n = validate_pr_number(value, "pr_numbers")
-        if n not in numbers:
-            numbers.append(n)
-    if not numbers:
-        raise ValueError("pr_numbers must be a non-empty list of positive integers")
+    numbers = _validate_stack_numbers(pr_numbers)
 
     gates = {
         n: inspect_pr_gate(
@@ -876,19 +940,8 @@ def _inspect_stack_gate(
     prs: list[dict[str, Any]] = []
     for position, n in enumerate(order):
         gate = gates[n]
-        bt = gate.get("blocker_tiers") or {}
         checks = gate.get("checks") or {}
-        tier3_failed = [b for b in (bt.get("3") or []) if not str(b).startswith("Pending checks:")]
-        tier3_pending = [b for b in (bt.get("3") or []) if str(b).startswith("Pending checks:")]
-        if gate.get("review_automation_running") and not tier3_pending:
-            tier3_pending = ["Review automation running: " + ", ".join(gate.get("pending_review_automations") or [])]
-        buckets = {
-            "tier_1": list(bt.get("1") or []),
-            "tier_2": list(bt.get("2") or []),
-            "tier_3_failed": tier3_failed,
-            "tier_4": list(bt.get("4") or []),
-            "tier_3_pending": tier3_pending,
-        }
+        buckets = _stack_gate_buckets(gate)
         for key, items in buckets.items():
             if items:
                 tiers_summary[key].append({"pr_number": n, "position": position, "blockers": items})

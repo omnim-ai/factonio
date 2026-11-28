@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..config import get_repo, single_line
 from ..git_cli import git_err
@@ -108,6 +108,89 @@ def merge_pr(
     return res
 
 
+def _merge_refusal(
+    gate: dict[str, Any],
+    pr_number: int,
+    *,
+    expected_head_sha: Optional[str],
+    allow_patch_continuity: bool,
+    allow_stacked_merge: bool,
+) -> Optional[dict[str, Any]]:
+    if gate.get("is_stacked") and not allow_stacked_merge:
+        return {
+            "ok": False,
+            "merged": False,
+            "queued": False,
+            "error": (
+                f"PR #{int(pr_number)} is stacked on {gate.get('base_branch')!r} "
+                f"(default branch {gate.get('default_branch')!r}); merge the stack bottom-up and restack, "
+                "or pass allow_stacked_merge=True to merge into the parent branch deliberately"
+            ),
+            "gate": gate,
+        }
+    continuity = gate.get("patch_continuity")
+    if expected_head_sha and gate.get("head_sha") != expected_head_sha:
+        if not (allow_patch_continuity and isinstance(continuity, dict) and continuity.get("continuous")):
+            detail = ""
+            if allow_patch_continuity and isinstance(continuity, dict):
+                detail = f" (patch continuity not proven: {continuity.get('reason') or continuity.get('error')})"
+            return {
+                "ok": False,
+                "merged": False,
+                "queued": False,
+                "error": (
+                    f"HEAD mismatch: expected {expected_head_sha}, live PR is at {gate.get('head_sha')}{detail}"
+                ),
+                "gate": gate,
+                "patch_continuity": continuity,
+            }
+    if not gate.get("ready_to_merge"):
+        return {
+            "ok": False,
+            "merged": False,
+            "queued": False,
+            "error": "PR failed merge gate: " + "; ".join(gate.get("blockers") or []),
+            "gate": gate,
+        }
+    return None
+
+
+def _merge_confirmed(
+    repo_spec: str, gate: dict[str, Any], live: dict[str, Any], base_result: dict[str, Any], *,
+    tenant: Optional[str],
+) -> dict[str, Any]:
+    repo_entry = get_repo(repo_spec) or get_repo(str(gate["repo"]))
+    branch = (
+        live.get("baseRefName")
+        or gate.get("base_branch")
+        or (repo_entry or {}).get("default_branch")
+        or "main"
+    )
+    local_path = Path(str(repo_entry["path"])) if repo_entry and repo_entry.get("path") else None
+    if local_path is not None and (local_path / ".git").exists():
+        local_synced, local_sync_note = sync_local_default_branch(local_path, str(branch))
+    else:
+        local_synced, local_sync_note = False, "skipped: local checkout not registered or missing"
+    snapshot = capture_metrics_snapshot(
+        source="merge",
+        repo_slug=str((repo_entry or {}).get("slug") or gate["repo"]),
+        tenant=tenant,
+        extra={"pr_number": gate["pr_number"], "head_sha": gate["head_sha"], "url": gate["url"]},
+    )
+    return {
+        "ok": True,
+        "merged": True,
+        "queued": False,
+        **base_result,
+        "base_branch": str(branch),
+        "state": live.get("state"),
+        "merged_at": live.get("mergedAt"),
+        "local_synced": local_synced,
+        "local_sync_note": local_sync_note,
+        "metrics_snapshot_id": (snapshot or {}).get("id"),
+    }
+
+
 def _merge_pr(
     repo_spec: str,
     pr_number: int,
@@ -149,42 +232,13 @@ def _merge_pr(
     )
     if not gate.get("ok"):
         return {**gate, "merged": False, "queued": False}
-    if gate.get("is_stacked") and not allow_stacked_merge:
-        return {
-            "ok": False,
-            "merged": False,
-            "queued": False,
-            "error": (
-                f"PR #{int(pr_number)} is stacked on {gate.get('base_branch')!r} "
-                f"(default branch {gate.get('default_branch')!r}); merge the stack bottom-up and restack, "
-                "or pass allow_stacked_merge=True to merge into the parent branch deliberately"
-            ),
-            "gate": gate,
-        }
+    refusal = _merge_refusal(
+        gate, pr_number, expected_head_sha=expected_head_sha,
+        allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
+    )
+    if refusal is not None:
+        return refusal
     continuity = gate.get("patch_continuity")
-    if expected_head_sha and gate.get("head_sha") != expected_head_sha:
-        if not (allow_patch_continuity and isinstance(continuity, dict) and continuity.get("continuous")):
-            detail = ""
-            if allow_patch_continuity and isinstance(continuity, dict):
-                detail = f" (patch continuity not proven: {continuity.get('reason') or continuity.get('error')})"
-            return {
-                "ok": False,
-                "merged": False,
-                "queued": False,
-                "error": (
-                    f"HEAD mismatch: expected {expected_head_sha}, live PR is at {gate.get('head_sha')}{detail}"
-                ),
-                "gate": gate,
-                "patch_continuity": continuity,
-            }
-    if not gate.get("ready_to_merge"):
-        return {
-            "ok": False,
-            "merged": False,
-            "queued": False,
-            "error": "PR failed merge gate: " + "; ".join(gate.get("blockers") or []),
-            "gate": gate,
-        }
 
     flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}.get(method, "--squash")
     args = ["pr", "merge", str(int(pr_number)), "--repo", str(gate["repo"]), flag]
@@ -237,36 +291,7 @@ def _merge_pr(
 
     live_state = str(live.get("state") or "").upper()
     if live_state == "MERGED" and live.get("mergedAt"):
-        repo_entry = get_repo(repo_spec) or get_repo(str(gate["repo"]))
-        branch = (
-            live.get("baseRefName")
-            or gate.get("base_branch")
-            or (repo_entry or {}).get("default_branch")
-            or "main"
-        )
-        local_path = Path(str(repo_entry["path"])) if repo_entry and repo_entry.get("path") else None
-        if local_path is not None and (local_path / ".git").exists():
-            local_synced, local_sync_note = sync_local_default_branch(local_path, str(branch))
-        else:
-            local_synced, local_sync_note = False, "skipped: local checkout not registered or missing"
-        snapshot = capture_metrics_snapshot(
-            source="merge",
-            repo_slug=str((repo_entry or {}).get("slug") or gate["repo"]),
-            tenant=tenant,
-            extra={"pr_number": gate["pr_number"], "head_sha": gate["head_sha"], "url": gate["url"]},
-        )
-        return {
-            "ok": True,
-            "merged": True,
-            "queued": False,
-            **base_result,
-            "base_branch": str(branch),
-            "state": live.get("state"),
-            "merged_at": live.get("mergedAt"),
-            "local_synced": local_synced,
-            "local_sync_note": local_sync_note,
-            "metrics_snapshot_id": (snapshot or {}).get("id"),
-        }
+        return _merge_confirmed(repo_spec, gate, live, base_result, tenant=tenant)
     if live_state == "CLOSED":
         return {
             "ok": False,
@@ -342,6 +367,210 @@ def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_s
     )
 
 
+_Finish = Callable[..., dict[str, Any]]
+
+
+def _publish_preflight(
+    result: dict[str, Any],
+    repo_spec: str,
+    branch: str,
+    *,
+    expected_head_sha: str,
+    title: str,
+    body: Optional[str],
+    body_file: Optional[str],
+    base_branch: Optional[str],
+    draft: bool,
+    remote: str,
+    tenant: Optional[str],
+    card_id: Optional[str],
+    actor: Optional[str],
+) -> tuple[str, str, str, str, str, Optional[str]]:
+    for field, value, optional in (
+        ("repo", repo_spec, False), ("branch", branch, False), ("expected_head_sha", expected_head_sha, False),
+        ("title", title, False), ("body", body, True), ("body_file", body_file, True),
+        ("base_branch", base_branch, True), ("remote", remote, False),
+        ("tenant", tenant, True), ("card_id", card_id, True),
+    ):
+        _facade._require_clean_str(value, field, optional=optional)
+    _facade._require_clean_str(actor, "actor", optional=True, non_empty=True)
+    spec = repo_spec.strip()
+    if not spec:
+        raise ValueError("repo must be a registered slug or 'owner/repo'")
+    if not isinstance(draft, bool):
+        raise ValueError(f"draft must be a boolean; got {type(draft).__name__}")
+    clean_branch = validate_branch_field(branch, "branch")
+    result["branch"] = clean_branch
+    clean_remote = validate_remote(remote)
+    sha = validate_full_sha(expected_head_sha)
+    result["expected_head_sha"] = sha
+    clean_title = single_line(title) if isinstance(title, str) else ""
+    if not clean_title:
+        raise ValueError("title must be a non-empty single line")
+    if body is not None and body_file is not None:
+        raise ValueError("pass either body or body_file, not both")
+    clean_base = validate_branch_field(base_branch, "base_branch") if base_branch is not None else None
+    return spec, clean_branch, clean_remote, sha, clean_title, clean_base
+
+
+def _publish_body_text(
+    finish: _Finish, body: Optional[str], body_file: Optional[str],
+) -> tuple[str, Optional[dict[str, Any]]]:
+    if body_file is not None:
+        if not (isinstance(body_file, str) and body_file.strip()):
+            return "", finish("refused", "invalid_input", f"body_file must be a non-empty path; got {_echo(body_file)!r}")
+        try:
+            body_text = Path(body_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return "", finish("refused", "body_file_unreadable", f"cannot read body_file {body_file[:200]!r}: {exc}")
+    else:
+        body_text = body or ""
+    try:
+        _facade._require_clean_str(body_text, "body_file content" if body_file is not None else "body")
+    except ValueError as exc:
+        return "", finish("refused", "invalid_input", str(exc))
+    return body_text, None
+
+
+def _apply_normalized_repo(result: dict[str, Any], spec: str, repo_slug: str) -> str:
+    try:
+        result["repo"], repo_slug = normalize_repo(spec)
+    except ValueError:
+        pass
+    return repo_slug
+
+
+def _publish_target_base(
+    finish: _Finish,
+    result: dict[str, Any],
+    entry: dict[str, Any],
+    cwd: Path,
+    clean_branch: str,
+    clean_base: Optional[str],
+) -> tuple[str, Optional[dict[str, Any]]]:
+    try:
+        target_base = clean_base or validate_default_branch(str(entry.get("default_branch") or "main"))
+    except ValueError as exc:
+        return "", finish("refused", "invalid_input", str(exc))
+    result["base_branch"] = target_base
+    try:
+        _facade._require_clean_str(target_base, "base_branch")
+        _validate_git_ref_name(cwd, clean_branch, "branch")
+        _validate_git_ref_name(cwd, target_base, "base_branch")
+    except ValueError as exc:
+        return "", finish("refused", "invalid_input", str(exc))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "", finish("refused", "git_unavailable", f"cannot validate branch names: {exc}")
+    if clean_branch == target_base:
+        return "", finish(
+            "refused", "branch_is_base",
+            f"Refusing to publish {clean_branch!r}: it is the target base branch; publish a feature branch",
+        )
+    return target_base, None
+
+
+def _publish_check_local(
+    finish: _Finish, result: dict[str, Any], cwd: Path, clean_branch: str, clean_remote: str, sha: str,
+) -> Optional[dict[str, Any]]:
+    try:
+        local_head = verify_commit(cwd, f"refs/heads/{clean_branch}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return finish("refused", "git_unavailable", f"cannot inspect local branch: {exc}")
+    if not local_head:
+        return finish("refused", "missing_branch", f"Local branch refs/heads/{clean_branch} does not exist in {cwd}")
+    result["head_sha"] = local_head.lower()
+    if local_head.lower() != sha:
+        return finish(
+            "refused", "head_drift",
+            f"HEAD drift: refs/heads/{clean_branch} is at {local_head}, expected verified {sha}",
+        )
+
+    try:
+        configured = is_configured_remote(cwd, clean_remote)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return finish("refused", "git_unavailable", f"cannot list git remotes: {exc}")
+    if not configured:
+        return finish(
+            "refused", "unknown_remote",
+            f"remote {clean_remote!r} is not a configured git remote in {cwd}; refusing to push",
+        )
+    return None
+
+
+def _publish_push(
+    finish: _Finish, cwd: Path, clean_remote: str, sha: str, clean_branch: str,
+) -> Optional[dict[str, Any]]:
+    try:
+        push = _facade._run_git(["push", clean_remote, f"{sha}:refs/heads/{clean_branch}"], cwd=cwd, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return finish("error", "push_failed", f"git push failed: {exc}")
+    if push.returncode != 0:
+        return finish("error", "push_failed", git_err(push, "push"))
+    return None
+
+
+def _publish_create(
+    finish: _Finish,
+    body_text: str,
+    *,
+    full_repo: str,
+    target_base: str,
+    clean_branch: str,
+    clean_title: str,
+    draft: bool,
+) -> tuple[Any, Optional[dict[str, Any]]]:
+    tmp_path: Optional[str] = None
+    try:
+        fd, tmp_path = _facade.tempfile.mkstemp(prefix="factonio-pr-body-", suffix=".md")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body_text)
+        args = [
+            "pr", "create", "--repo", full_repo, "--base", target_base, "--head", clean_branch,
+            "--title", clean_title, "--body-file", tmp_path,
+        ]
+        if draft:
+            args.append("--draft")
+        created = _facade._run_gh(args, timeout=60)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        # ValueError covers UnicodeError on the body write; preflight should already have refused it.
+        return None, finish("error", "create_failed", f"gh pr create failed: {exc}")
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+    return created, None
+
+
+def _publish_readback(full_repo: str, pr_ref: str) -> tuple[Any, str]:
+    live: Any = None
+    detail = "invalid JSON"
+    try:
+        view = _facade._run_gh(
+            ["pr", "view", pr_ref, "--repo", full_repo, "--json", "number,url,headRefOid,baseRefName,state,isDraft"],
+            timeout=30,
+        )
+        if view.returncode == 0:
+            live = json.loads(view.stdout or "")
+        else:
+            detail = (view.stderr or view.stdout or f"exit {view.returncode}").strip()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        detail = str(exc)
+    return live, detail
+
+
+def _apply_live_pr(result: dict[str, Any], live: dict[str, Any]) -> tuple[str, str]:
+    number = comment_id(live.get("number"))
+    result["pr_number"] = number if number and number > 0 else None
+    result["url"] = str(live.get("url") or "") or None
+    result["state"] = live.get("state")
+    result["draft"] = bool(live.get("isDraft"))
+    live_head = str(live.get("headRefOid") or "").lower()
+    live_base = str(live.get("baseRefName") or "")
+    return live_head, live_base
+
+
 def publish_pr(
     repo_spec: str,
     branch: str,
@@ -395,53 +624,21 @@ def publish_pr(
         return result
 
     try:
-        for field, value, optional in (
-            ("repo", repo_spec, False), ("branch", branch, False), ("expected_head_sha", expected_head_sha, False),
-            ("title", title, False), ("body", body, True), ("body_file", body_file, True),
-            ("base_branch", base_branch, True), ("remote", remote, False),
-            ("tenant", tenant, True), ("card_id", card_id, True),
-        ):
-            _facade._require_clean_str(value, field, optional=optional)
-        _facade._require_clean_str(actor, "actor", optional=True, non_empty=True)
-        spec = repo_spec.strip()
-        if not spec:
-            raise ValueError("repo must be a registered slug or 'owner/repo'")
-        if not isinstance(draft, bool):
-            raise ValueError(f"draft must be a boolean; got {type(draft).__name__}")
-        clean_branch = validate_branch_field(branch, "branch")
-        result["branch"] = clean_branch
-        clean_remote = validate_remote(remote)
-        sha = validate_full_sha(expected_head_sha)
-        result["expected_head_sha"] = sha
-        clean_title = single_line(title) if isinstance(title, str) else ""
-        if not clean_title:
-            raise ValueError("title must be a non-empty single line")
-        if body is not None and body_file is not None:
-            raise ValueError("pass either body or body_file, not both")
-        clean_base = validate_branch_field(base_branch, "base_branch") if base_branch is not None else None
+        spec, clean_branch, clean_remote, sha, clean_title, clean_base = _publish_preflight(
+            result, repo_spec, branch, expected_head_sha=expected_head_sha, title=title, body=body,
+            body_file=body_file, base_branch=base_branch, draft=draft, remote=remote,
+            tenant=tenant, card_id=card_id, actor=actor,
+        )
     except ValueError as exc:
         return finish("refused", "invalid_input", str(exc))
 
-    if body_file is not None:
-        if not (isinstance(body_file, str) and body_file.strip()):
-            return finish("refused", "invalid_input", f"body_file must be a non-empty path; got {_echo(body_file)!r}")
-        try:
-            body_text = Path(body_file).expanduser().read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return finish("refused", "body_file_unreadable", f"cannot read body_file {body_file[:200]!r}: {exc}")
-    else:
-        body_text = body or ""
-    try:
-        _facade._require_clean_str(body_text, "body_file content" if body_file is not None else "body")
-    except ValueError as exc:
-        return finish("refused", "invalid_input", str(exc))
+    body_text, stop = _publish_body_text(finish, body, body_file)
+    if stop is not None:
+        return stop
 
     entry, cwd = registered_checkout(spec)
     if entry is None:
-        try:
-            result["repo"], repo_slug = normalize_repo(spec)
-        except ValueError:
-            pass
+        repo_slug = _apply_normalized_repo(result, spec, repo_slug)
         return finish("refused", "unregistered_repo", f"Repository {spec!r} is not registered with Factonio")
     repo_slug = str(entry.get("slug") or "")
     full_repo = str(entry.get("repo") or "")
@@ -450,77 +647,25 @@ def publish_pr(
     result["repo"] = full_repo
     if cwd is None:
         return finish("refused", "missing_checkout", f"Local checkout for {full_repo} is not registered or missing")
-    try:
-        target_base = clean_base or validate_default_branch(str(entry.get("default_branch") or "main"))
-    except ValueError as exc:
-        return finish("refused", "invalid_input", str(exc))
-    result["base_branch"] = target_base
-    try:
-        _facade._require_clean_str(target_base, "base_branch")
-        _validate_git_ref_name(cwd, clean_branch, "branch")
-        _validate_git_ref_name(cwd, target_base, "base_branch")
-    except ValueError as exc:
-        return finish("refused", "invalid_input", str(exc))
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("refused", "git_unavailable", f"cannot validate branch names: {exc}")
-    if clean_branch == target_base:
-        return finish(
-            "refused", "branch_is_base",
-            f"Refusing to publish {clean_branch!r}: it is the target base branch; publish a feature branch",
-        )
+    target_base, stop = _publish_target_base(finish, result, entry, cwd, clean_branch, clean_base)
+    if stop is not None:
+        return stop
 
-    try:
-        local_head = verify_commit(cwd, f"refs/heads/{clean_branch}")
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("refused", "git_unavailable", f"cannot inspect local branch: {exc}")
-    if not local_head:
-        return finish("refused", "missing_branch", f"Local branch refs/heads/{clean_branch} does not exist in {cwd}")
-    result["head_sha"] = local_head.lower()
-    if local_head.lower() != sha:
-        return finish(
-            "refused", "head_drift",
-            f"HEAD drift: refs/heads/{clean_branch} is at {local_head}, expected verified {sha}",
-        )
+    stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha)
+    if stop is not None:
+        return stop
 
-    try:
-        configured = is_configured_remote(cwd, clean_remote)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("refused", "git_unavailable", f"cannot list git remotes: {exc}")
-    if not configured:
-        return finish(
-            "refused", "unknown_remote",
-            f"remote {clean_remote!r} is not a configured git remote in {cwd}; refusing to push",
-        )
-
-    try:
-        push = _facade._run_git(["push", clean_remote, f"{sha}:refs/heads/{clean_branch}"], cwd=cwd, timeout=120)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("error", "push_failed", f"git push failed: {exc}")
-    if push.returncode != 0:
-        return finish("error", "push_failed", git_err(push, "push"))
+    stop = _publish_push(finish, cwd, clean_remote, sha, clean_branch)
+    if stop is not None:
+        return stop
     result["pushed"] = True
 
-    tmp_path: Optional[str] = None
-    try:
-        fd, tmp_path = _facade.tempfile.mkstemp(prefix="factonio-pr-body-", suffix=".md")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(body_text)
-        args = [
-            "pr", "create", "--repo", full_repo, "--base", target_base, "--head", clean_branch,
-            "--title", clean_title, "--body-file", tmp_path,
-        ]
-        if draft:
-            args.append("--draft")
-        created = _facade._run_gh(args, timeout=60)
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        # ValueError covers UnicodeError on the body write; preflight should already have refused it.
-        return finish("error", "create_failed", f"gh pr create failed: {exc}")
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass
+    created, stop = _publish_create(
+        finish, body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
+        clean_title=clean_title, draft=draft,
+    )
+    if stop is not None:
+        return stop
     if created.returncode != 0:
         detail = (created.stderr or created.stdout or f"exit {created.returncode}").strip()
         return finish("error", "create_failed", f"gh pr create failed: {detail}")
@@ -528,29 +673,11 @@ def publish_pr(
 
     urls = _PR_URL_RE.findall(created.stdout or "")
     pr_ref = urls[-1] if urls else clean_branch
-    live: Any = None
-    detail = "invalid JSON"
-    try:
-        view = _facade._run_gh(
-            ["pr", "view", pr_ref, "--repo", full_repo, "--json", "number,url,headRefOid,baseRefName,state,isDraft"],
-            timeout=30,
-        )
-        if view.returncode == 0:
-            live = json.loads(view.stdout or "")
-        else:
-            detail = (view.stderr or view.stdout or f"exit {view.returncode}").strip()
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        detail = str(exc)
+    live, detail = _publish_readback(full_repo, pr_ref)
     if not isinstance(live, dict):
         return finish("error", "readback_failed", f"gh pr create succeeded but live PR readback failed: {detail}")
 
-    number = comment_id(live.get("number"))
-    result["pr_number"] = number if number and number > 0 else None
-    result["url"] = str(live.get("url") or "") or None
-    result["state"] = live.get("state")
-    result["draft"] = bool(live.get("isDraft"))
-    live_head = str(live.get("headRefOid") or "").lower()
-    live_base = str(live.get("baseRefName") or "")
+    live_head, live_base = _apply_live_pr(result, live)
     if result["pr_number"] is None or live_head != sha or live_base != target_base:
         return finish(
             "error", "readback_mismatch",

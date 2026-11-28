@@ -1889,6 +1889,60 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
     _verify_image(dest, b"\x89PNG")
 
 
+def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
+    """Static PNG screenshots plus the architecture QA preview."""
+    if "dashboard" in targets:
+        dest = out_dir / "dashboard.png"
+        capture_url(chrome, f"{base}/__harness/dashboard.html", dest, 1240, 1620, scale=2)
+        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    if "sidebar" in targets:
+        dest = out_dir / "sidebar.png"
+        capture_url(chrome, f"{base}/__harness/sidebar.html", dest, 1100, 1560, scale=2)
+        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    if "settings" in targets:
+        dest = out_dir / "settings.png"
+        capture_url(chrome, f"{base}/__harness/settings.html", dest, 980, 680, scale=2)
+        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    if "architecture" in targets or qa_dir is not None:
+        arch_dest = (qa_dir or out_dir) / "architecture.png"
+        if "architecture" in targets or (REPO_ROOT / "docs" / "images" / "architecture.svg").is_file():
+            capture_url(chrome, f"{base}/docs/images/architecture.svg", arch_dest, 1080, 530, scale=2)
+            print(f"Wrote QA preview {arch_dest} ({arch_dest.stat().st_size} bytes)")
+
+
+def _capture_gif_demo(
+    chrome: str,
+    base: str,
+    tmp_path: Path,
+    out_dir: Path,
+    qa_dir: Path | None,
+    *,
+    name: str,
+    page: str,
+    size: tuple[int, int],
+    durations: list[float],
+    keyframes: tuple[int, ...],
+) -> None:
+    """Capture one stepped demo page frame-by-frame, encode `demo-<name>.gif`, and copy QA keyframes."""
+    width, height = size
+    frames_dir = tmp_path / name
+    frames_dir.mkdir()
+    frames: list[Path] = []
+    for i in range(len(durations)):
+        frame = frames_dir / f"frame_{i:02d}.png"
+        capture_url(chrome, f"{base}/__harness/{page}?step={i}", frame, width, height, scale=2)
+        frames.append(frame)
+    out_gif = out_dir / f"demo-{name}.gif"
+    encode_gif(frames, durations, out_gif, width=width)
+    _verify_image(out_gif, b"GIF89a")
+    print(f"Wrote {out_gif} ({out_gif.stat().st_size} bytes)")
+    if qa_dir is not None:
+        for idx in keyframes:
+            qa_dest = qa_dir / f"{name}_step{idx}.png"
+            shutil.copy2(frames[idx], qa_dest)
+            print(f"Wrote QA keyframe {qa_dest}")
+
+
 def capture_selected(out_dir: Path, targets: list[str], qa_dir: Path | None = None) -> None:
     """Render the requested static screenshots and animated GIFs into `out_dir`."""
     chrome = find_chrome()
@@ -1912,63 +1966,20 @@ def capture_selected(out_dir: Path, targets: list[str], qa_dir: Path | None = No
     base = f"http://127.0.0.1:{port}"
 
     try:
-        if "dashboard" in targets:
-            dest = out_dir / "dashboard.png"
-            capture_url(chrome, f"{base}/__harness/dashboard.html", dest, 1240, 1620, scale=2)
-            print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-        if "sidebar" in targets:
-            dest = out_dir / "sidebar.png"
-            capture_url(chrome, f"{base}/__harness/sidebar.html", dest, 1100, 1560, scale=2)
-            print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-        if "settings" in targets:
-            dest = out_dir / "settings.png"
-            capture_url(chrome, f"{base}/__harness/settings.html", dest, 980, 680, scale=2)
-            print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-        if "architecture" in targets or qa_dir is not None:
-            arch_dest = (qa_dir or out_dir) / "architecture.png"
-            if "architecture" in targets or (REPO_ROOT / "docs" / "images" / "architecture.svg").is_file():
-                capture_url(chrome, f"{base}/docs/images/architecture.svg", arch_dest, 1080, 530, scale=2)
-                print(f"Wrote QA preview {arch_dest} ({arch_dest.stat().st_size} bytes)")
-
+        _capture_static(chrome, base, out_dir, targets, qa_dir)
         if any(t in GIF_TARGETS for t in targets):
             with tempfile.TemporaryDirectory(prefix="factonio-media-") as tmp:
                 tmp_path = Path(tmp)
-
                 if "workflow" in targets:
-                    wf_dir = tmp_path / "workflow"
-                    wf_dir.mkdir()
-                    wf_frames: list[Path] = []
-                    for i in range(8):
-                        frame = wf_dir / f"frame_{i:02d}.png"
-                        capture_url(chrome, f"{base}/__harness/workflow-demo.html?step={i}", frame, 960, 760, scale=2)
-                        wf_frames.append(frame)
-                    out_gif = out_dir / "demo-workflow.gif"
-                    encode_gif(wf_frames, [2.2, 2.0, 2.0, 2.2, 3.0, 2.0, 2.5, 3.2], out_gif, width=960)
-                    _verify_image(out_gif, b"GIF89a")
-                    print(f"Wrote {out_gif} ({out_gif.stat().st_size} bytes)")
-                    if qa_dir is not None:
-                        for idx in (0, 4, 7):
-                            qa_dest = qa_dir / f"workflow_step{idx}.png"
-                            shutil.copy2(wf_frames[idx], qa_dest)
-                            print(f"Wrote QA keyframe {qa_dest}")
-
+                    _capture_gif_demo(
+                        chrome, base, tmp_path, out_dir, qa_dir, name="workflow", page="workflow-demo.html",
+                        size=(960, 760), durations=[2.2, 2.0, 2.0, 2.2, 3.0, 2.0, 2.5, 3.2], keyframes=(0, 4, 7),
+                    )
                 if "repo-editor" in targets:
-                    re_dir = tmp_path / "repo-editor"
-                    re_dir.mkdir()
-                    re_frames: list[Path] = []
-                    for i in range(6):
-                        frame = re_dir / f"frame_{i:02d}.png"
-                        capture_url(chrome, f"{base}/__harness/repo-editor-demo.html?step={i}", frame, 1080, 640, scale=2)
-                        re_frames.append(frame)
-                    out_gif = out_dir / "demo-repo-editor.gif"
-                    encode_gif(re_frames, [2.0, 1.8, 1.5, 1.5, 2.0, 3.0], out_gif, width=1080)
-                    _verify_image(out_gif, b"GIF89a")
-                    print(f"Wrote {out_gif} ({out_gif.stat().st_size} bytes)")
-                    if qa_dir is not None:
-                        for idx in (0, 4, 5):
-                            qa_dest = qa_dir / f"repo-editor_step{idx}.png"
-                            shutil.copy2(re_frames[idx], qa_dest)
-                            print(f"Wrote QA keyframe {qa_dest}")
+                    _capture_gif_demo(
+                        chrome, base, tmp_path, out_dir, qa_dir, name="repo-editor", page="repo-editor-demo.html",
+                        size=(1080, 640), durations=[2.0, 1.8, 1.5, 1.5, 2.0, 3.0], keyframes=(0, 4, 5),
+                    )
     finally:
         httpd.shutdown()
 

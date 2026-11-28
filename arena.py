@@ -773,6 +773,97 @@ def _count_files(directory: Path) -> int:
         return 0
 
 
+def _candidate_state(
+    c: dict[str, Any],
+    tasks_by_id: dict[str, dict[str, Any]],
+    target: str,
+    advisories: list[str],
+    *,
+    include_paths: bool,
+) -> dict[str, Any]:
+    task = tasks_by_id.get(str(c.get("task_id") or ""))
+    status = str(task["status"]) if task else "missing"
+    extra: dict[str, Any] = {}
+    if target == "define":
+        artifact = _file_info(Path(str(c.get("spec_path") or Path(str(c.get("dir"))) / "spec.md")))
+        if include_paths:
+            extra["holdout_files"] = _count_files(Path(str(c.get("holdout_dir") or Path(str(c.get("dir"))) / "holdout")))
+    else:
+        artifact = _file_info(Path(str(c.get("design_dir") or Path(str(c.get("dir"))) / "design")) / "DESIGN.md")
+    has_artifact = artifact["exists"] and artifact["size_bytes"] > 0
+    if status == "missing":
+        advisories.append(f"Candidate {c.get('slot')} card {c.get('task_id')} is missing from kanban.db.")
+    elif status in _GONE:
+        advisories.append(f"Candidate {c.get('slot')} card {c.get('task_id')} is {status}; the arena cannot be synthesized without it.")
+    elif status in _FAILED:
+        advisories.append(f"Candidate {c.get('slot')} card {c.get('task_id')} ended {status}; re-run or replace it before synthesis.")
+    elif status == _DONE and not has_artifact:
+        where = f" {artifact['path']}" if include_paths else ""
+        advisories.append(f"Candidate {c.get('slot')} is done but its artifact{where} is missing or empty.")
+    entry: dict[str, Any] = {
+        "slot": c.get("slot"),
+        "vendor": c.get("vendor"),
+        "model": c.get("label") or c.get("model"),
+        "task_id": c.get("task_id"),
+        "status": status,
+    }
+    if include_paths:
+        entry["artifact"] = artifact
+    entry["artifact_ready"] = bool(status == _DONE and has_artifact)
+    entry.update(extra)
+    return entry
+
+
+def _judge_state(
+    judge_row: Optional[dict[str, Any]],
+    manifest_judge: dict[str, Any],
+    advisories: list[str],
+) -> Optional[dict[str, Any]]:
+    if judge_row is not None:
+        same = manifest_judge.get("task_id") == judge_row["id"]
+        return {
+            "task_id": judge_row["id"],
+            "status": str(judge_row.get("status") or "unknown"),
+            "vendor": manifest_judge.get("vendor") if same else None,
+            "model": (manifest_judge.get("label") or manifest_judge.get("model")) if same else judge_row.get("model_override"),
+            "cross_vendor": manifest_judge.get("cross_vendor") if same else None,
+        }
+    if manifest_judge.get("task_id"):
+        advisories.append(f"Judge card {manifest_judge['task_id']} is missing from kanban.db.")
+    return None
+
+
+def _arena_status(
+    candidates: list[dict[str, Any]],
+    judge_out: Optional[dict[str, Any]],
+    *,
+    synthesized: bool,
+    all_present: bool,
+    db_error: Optional[str],
+    any_failed: bool,
+    judge_failed: bool,
+    judge_done: bool,
+    ready: bool,
+) -> str:
+    if synthesized:
+        return "synthesized"
+    if not all_present or db_error:
+        return "degraded"
+    if any_failed or judge_failed:
+        return "needs_attention"
+    if any(c["status"] in _STUCK for c in candidates) or (judge_out and judge_out["status"] in _STUCK):
+        return "blocked"
+    if judge_done:
+        return "needs_attention"
+    if not all(c["status"] == _DONE for c in candidates):
+        return "candidates_in_progress"
+    if not ready:
+        return "needs_attention"
+    if judge_out:
+        return "judging"
+    return "ready_for_synthesis"
+
+
 def _evaluate_manifest_state(
     manifest: dict[str, Any],
     tasks_by_id: dict[str, dict[str, Any]],
@@ -791,39 +882,9 @@ def _evaluate_manifest_state(
     cand_meta = _manifest_candidates(manifest)
     advisories: list[str] = [db_error] if db_error else []
 
-    candidates: list[dict[str, Any]] = []
-    for c in cand_meta:
-        task = tasks_by_id.get(str(c.get("task_id") or ""))
-        status = str(task["status"]) if task else "missing"
-        extra: dict[str, Any] = {}
-        if target == "define":
-            artifact = _file_info(Path(str(c.get("spec_path") or Path(str(c.get("dir"))) / "spec.md")))
-            if include_paths:
-                extra["holdout_files"] = _count_files(Path(str(c.get("holdout_dir") or Path(str(c.get("dir"))) / "holdout")))
-        else:
-            artifact = _file_info(Path(str(c.get("design_dir") or Path(str(c.get("dir"))) / "design")) / "DESIGN.md")
-        has_artifact = artifact["exists"] and artifact["size_bytes"] > 0
-        if status == "missing":
-            advisories.append(f"Candidate {c.get('slot')} card {c.get('task_id')} is missing from kanban.db.")
-        elif status in _GONE:
-            advisories.append(f"Candidate {c.get('slot')} card {c.get('task_id')} is {status}; the arena cannot be synthesized without it.")
-        elif status in _FAILED:
-            advisories.append(f"Candidate {c.get('slot')} card {c.get('task_id')} ended {status}; re-run or replace it before synthesis.")
-        elif status == _DONE and not has_artifact:
-            where = f" {artifact['path']}" if include_paths else ""
-            advisories.append(f"Candidate {c.get('slot')} is done but its artifact{where} is missing or empty.")
-        entry: dict[str, Any] = {
-            "slot": c.get("slot"),
-            "vendor": c.get("vendor"),
-            "model": c.get("label") or c.get("model"),
-            "task_id": c.get("task_id"),
-            "status": status,
-        }
-        if include_paths:
-            entry["artifact"] = artifact
-        entry["artifact_ready"] = bool(status == _DONE and has_artifact)
-        entry.update(extra)
-        candidates.append(entry)
+    candidates: list[dict[str, Any]] = [
+        _candidate_state(c, tasks_by_id, target, advisories, include_paths=include_paths) for c in cand_meta
+    ]
 
     raw_judge = manifest.get("judge")
     manifest_judge: dict[str, Any] = raw_judge if isinstance(raw_judge, dict) else {}
@@ -833,18 +894,7 @@ def _evaluate_manifest_state(
     all_present = bool(cand_meta) and all(c["status"] not in _GONE for c in candidates)
     any_failed = any(c["status"] in _FAILED for c in candidates)
 
-    judge_out: Optional[dict[str, Any]] = None
-    if judge_row is not None:
-        same = manifest_judge.get("task_id") == judge_row["id"]
-        judge_out = {
-            "task_id": judge_row["id"],
-            "status": str(judge_row.get("status") or "unknown"),
-            "vendor": manifest_judge.get("vendor") if same else None,
-            "model": (manifest_judge.get("label") or manifest_judge.get("model")) if same else judge_row.get("model_override"),
-            "cross_vendor": manifest_judge.get("cross_vendor") if same else None,
-        }
-    elif manifest_judge.get("task_id"):
-        advisories.append(f"Judge card {manifest_judge['task_id']} is missing from kanban.db.")
+    judge_out = _judge_state(judge_row, manifest_judge, advisories)
 
     canonical_path = _canonical_artifact_path(arena_tenant, target)
     canonical_info = _file_info(canonical_path)
@@ -872,24 +922,17 @@ def _evaluate_manifest_state(
             "re-run or replace it before synthesis."
         )
 
-    if synthesized:
-        status = "synthesized"
-    elif not all_present or db_error:
-        status = "degraded"
-    elif any_failed or judge_failed:
-        status = "needs_attention"
-    elif any(c["status"] in _STUCK for c in candidates) or (judge_out and judge_out["status"] in _STUCK):
-        status = "blocked"
-    elif judge_done:
-        status = "needs_attention"
-    elif not all(c["status"] == _DONE for c in candidates):
-        status = "candidates_in_progress"
-    elif not ready:
-        status = "needs_attention"
-    elif judge_out:
-        status = "judging"
-    else:
-        status = "ready_for_synthesis"
+    status = _arena_status(
+        candidates,
+        judge_out,
+        synthesized=synthesized,
+        all_present=all_present,
+        db_error=db_error,
+        any_failed=any_failed,
+        judge_failed=judge_failed,
+        judge_done=judge_done,
+        ready=ready,
+    )
 
     state: dict[str, Any] = {
         "status": status,
@@ -903,6 +946,78 @@ def _evaluate_manifest_state(
     if include_paths:
         state["canonical_artifact"] = canonical_info
     return state
+
+
+def _spawn_judge_card_txn(
+    manifest: dict[str, Any],
+    manifest_path: Path,
+    *,
+    aid: str,
+    target: str,
+    judge: dict[str, Any],
+    cand_meta: list[dict[str, Any]],
+    repo: dict[str, Any],
+    arena_tenant: str,
+    effective_strict: bool,
+    session_id: Optional[str],
+    board: Optional[str],
+) -> tuple[Any, Any, bool, Optional[dict[str, Any]]]:
+    from hermes_cli.kanban_db_connect import connect_closing, write_txn
+
+    effective_session_id = resolve_calling_session_id(session_id)
+    judge_key = f"arena:{aid}:judge"
+    try:
+        prior_manifest: Optional[bytes] = manifest_path.read_bytes()
+    except OSError:
+        prior_manifest = None
+    updated_manifest: Optional[dict[str, Any]] = None
+    committed = False
+    try:
+        with connect_closing(board=board) as conn:
+            # The manifest write happens inside the judge card's transaction so a failed write
+            # rolls the card back: kanban.db and manifest.json must never diverge.
+            with write_txn(conn):
+                existing = conn.execute(
+                    "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1", (judge_key,)
+                ).fetchone()
+                judge_id = _create_judge_card(
+                    conn,
+                    target=target,
+                    arena_id=aid,
+                    judge=judge,
+                    candidates=cand_meta,
+                    repo=repo,
+                    tenant=arena_tenant,
+                    manifest_path=manifest_path,
+                    request=str(manifest.get("request") or manifest.get("title") or "").strip(),
+                    short_title=str(manifest.get("title") or "arena"),
+                    session_id=effective_session_id,
+                    board=board,
+                )
+                row = conn.execute("SELECT status, model_override FROM tasks WHERE id = ?", (judge_id,)).fetchone()
+                if existing is None:
+                    updated_manifest = {
+                        **manifest,
+                        "judge": {
+                            **{k: judge[k] for k in ("provider", "model", "label", "vendor", "source", "cross_vendor")},
+                            "task_id": judge_id,
+                        },
+                        "strict_cross_vendor": effective_strict,
+                    }
+                    _write_json_atomic(manifest_path, updated_manifest)
+            committed = True
+            created = existing is None
+            if created:
+                auto_subscribe_task(conn, judge_id, session_id=effective_session_id)
+    except BaseException:
+        if not committed and updated_manifest is not None and prior_manifest is not None:
+            try:
+                if manifest_path.read_bytes() != prior_manifest:
+                    _write_bytes_atomic(manifest_path, prior_manifest)
+            except OSError:
+                pass
+        raise
+    return judge_id, row, created, updated_manifest
 
 
 def evaluate_arena(
@@ -967,61 +1082,19 @@ def evaluate_arena(
                 has_unknown_candidate=any(not c.get("vendor") for c in cand_meta),
                 saved_judge=manifest_judge,
             )
-            from hermes_cli.kanban_db_connect import connect_closing, write_txn
-
-            effective_session_id = resolve_calling_session_id(session_id)
-            judge_key = f"arena:{aid}:judge"
-            try:
-                prior_manifest: Optional[bytes] = manifest_path.read_bytes()
-            except OSError:
-                prior_manifest = None
-            updated_manifest: Optional[dict[str, Any]] = None
-            committed = False
-            try:
-                with connect_closing(board=board) as conn:
-                    # The manifest write happens inside the judge card's transaction so a failed write
-                    # rolls the card back: kanban.db and manifest.json must never diverge.
-                    with write_txn(conn):
-                        existing = conn.execute(
-                            "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1", (judge_key,)
-                        ).fetchone()
-                        judge_id = _create_judge_card(
-                            conn,
-                            target=target,
-                            arena_id=aid,
-                            judge=judge,
-                            candidates=cand_meta,
-                            repo=repo,
-                            tenant=arena_tenant,
-                            manifest_path=manifest_path,
-                            request=str(manifest.get("request") or manifest.get("title") or "").strip(),
-                            short_title=str(manifest.get("title") or "arena"),
-                            session_id=effective_session_id,
-                            board=board,
-                        )
-                        row = conn.execute("SELECT status, model_override FROM tasks WHERE id = ?", (judge_id,)).fetchone()
-                        if existing is None:
-                            updated_manifest = {
-                                **manifest,
-                                "judge": {
-                                    **{k: judge[k] for k in ("provider", "model", "label", "vendor", "source", "cross_vendor")},
-                                    "task_id": judge_id,
-                                },
-                                "strict_cross_vendor": effective_strict,
-                            }
-                            _write_json_atomic(manifest_path, updated_manifest)
-                    committed = True
-                    created = existing is None
-                    if created:
-                        auto_subscribe_task(conn, judge_id, session_id=effective_session_id)
-            except BaseException:
-                if not committed and updated_manifest is not None and prior_manifest is not None:
-                    try:
-                        if manifest_path.read_bytes() != prior_manifest:
-                            _write_bytes_atomic(manifest_path, prior_manifest)
-                    except OSError:
-                        pass
-                raise
+            judge_id, row, created, updated_manifest = _spawn_judge_card_txn(
+                manifest,
+                manifest_path,
+                aid=aid,
+                target=target,
+                judge=judge,
+                cand_meta=cand_meta,
+                repo=repo,
+                arena_tenant=arena_tenant,
+                effective_strict=effective_strict,
+                session_id=session_id,
+                board=board,
+            )
             judge_rows = [{"id": judge_id, "status": str(row[0]) if row else "unknown", "model_override": row[1] if row else None}]
             if created and updated_manifest is not None:
                 if judge.get("advisory"):

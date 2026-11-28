@@ -9,6 +9,7 @@ import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Union
 
 from ..validators import normalize_repo
@@ -116,6 +117,121 @@ def _recall_repo_keys(aliases: list[str]) -> set[str]:
     return {k.strip().lower() for k in keys if k and k.strip()}
 
 
+def _recall_cap(limit: Any) -> int:
+    try:
+        return max(1, min(RECALL_MAX_LIMIT, int(limit)))
+    except (TypeError, ValueError):
+        return RECALL_DEFAULT_LIMIT
+
+
+def _recall_stat_problem(path: Path) -> Optional[str]:
+    """Why an existing ``path`` is not a readable regular file, or ``None``."""
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return f"{path}: {exc}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{path} is not a regular file"
+    return None
+
+
+def _recall_where(repo_keys: set[str], excluded: str) -> tuple[str, list[Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if repo_keys:
+        where.append(f"lower(repo_slug) IN ({', '.join('?' * len(repo_keys))})")
+        params.extend(sorted(repo_keys))
+    if excluded:
+        where.append("tenant != ?")
+        params.append(excluded)
+    return (" WHERE " + " AND ".join(where)) if where else "", params
+
+
+def _recall_fetch(
+    seams: ModuleType, path: Path, where_sql: str, params: list[Any]
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+    with closing(seams._open_trail_ro(path)) as conn:
+        conn.execute(f"PRAGMA busy_timeout={seams._BUSY_TIMEOUT_MS}")
+        rows = conn.execute(
+            f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?",
+            [*params, _RECALL_SCAN_ROWS],
+        ).fetchall()
+        # Lineage is resolved over the whole store, but only in-scope rows are ever emitted.
+        links = conn.execute(
+            "SELECT rowid AS _seq, * FROM decisions WHERE supersedes_id IS NOT NULL ORDER BY ts ASC, rowid ASC"
+        ).fetchall()
+    return rows, links
+
+
+def _recall_in_scope(r: sqlite3.Row, excluded: str, repo_keys: set[str]) -> bool:
+    if excluded and str(r["tenant"] or "") == excluded:
+        return False
+    return not repo_keys or str(r["repo_slug"] or "").strip().lower() in repo_keys
+
+
+def _recall_chain_root(row_id: str, parent_of: dict[str, str], scanned: dict[str, sqlite3.Row]) -> str:
+    """Oldest scanned ancestor (the row whose item shows this chain); a cycle resolves to its oldest member."""
+    root, path, cur = row_id, [row_id], row_id
+    while cur in parent_of:
+        cur = parent_of[cur]
+        if cur in path:
+            cycle = [m for m in path[path.index(cur):] if m in scanned]
+            return min(cycle, key=lambda m: scanned[m]["_seq"]) if cycle else root
+        path.append(cur)
+        if cur in scanned:
+            root = cur
+    return root
+
+
+def _recall_terminals(row_id: str, children: dict[str, list[sqlite3.Row]]) -> list[sqlite3.Row]:
+    """Current (never-superseded) corrections reachable from ``row_id``; cycle-safe."""
+    found: list[sqlite3.Row] = []
+    seen, stack = {row_id}, list(children.get(row_id, ()))
+    while stack:
+        node = stack.pop()
+        if node["id"] in seen:
+            continue
+        seen.add(node["id"])
+        fresh = [c for c in children.get(node["id"], ()) if c["id"] not in seen]
+        if fresh:
+            stack.extend(fresh)
+        else:
+            found.append(node)
+    return sorted(found, key=lambda n: (n["ts"], n["_seq"]), reverse=True)
+
+
+def _recall_haystack(row: dict[str, Any]) -> str:
+    return " ".join(
+        [str(row["decision"] or ""), str(row["why"] or ""), str(row["result"] or ""),
+         json.dumps(list(row["evidence"].values()), default=str)]
+    ).lower().replace("-", "_")
+
+
+def _recall_category(row: dict[str, Any], is_superseded: bool, hits: list[str]) -> Optional[str]:
+    decision_l = str(row["decision"] or "").strip().lower()
+    result_l = str(row["result"] or "").strip().lower()
+    verdict_l = str(row["evidence"].get("verdict") or "").strip().lower()
+    if is_superseded:
+        return "superseded"
+    if phase_family(row["phase"]) == "escape" or decision_l.startswith("escape"):
+        return "escapes"
+    if result_l in _RECALL_REJECT_RESULTS or verdict_l in _RECALL_REJECT_RESULTS:
+        return "rejects_and_blocks"
+    if hits:
+        return "keyword"
+    return None
+
+
+def _recall_interleave(buckets: dict[str, list[tuple[int, int, dict[str, Any]]]], cap: int) -> list[dict[str, Any]]:
+    queues = {c: [entry[2] for entry in sorted(buckets[c], key=lambda e: (e[0], e[1]))] for c in RECALL_CATEGORIES}
+    items: list[dict[str, Any]] = []
+    while len(items) < cap and any(queues.values()):
+        for category in RECALL_CATEGORIES:
+            if queues[category] and len(items) < cap:
+                items.append(queues[category].pop(0))
+    return items
+
+
 def recall_decisions(
     *,
     repo: Union[str, Iterable[str], None] = None,
@@ -149,10 +265,7 @@ def recall_decisions(
     single-lined, clipped, and any ``holdout`` reference is redacted. Returns
     ``{ok, count, items, counts, scanned, query_terms, filters}``.
     """
-    try:
-        cap = max(1, min(RECALL_MAX_LIMIT, int(limit)))
-    except (TypeError, ValueError):
-        cap = RECALL_DEFAULT_LIMIT
+    cap = _recall_cap(limit)
     terms = _recall_terms(query)
     excluded = str(exclude_tenant or "").strip()
     repo_inputs = _recall_repo_inputs(repo)
@@ -174,41 +287,16 @@ def recall_decisions(
         return _empty_recall(filters, terms)
     except OSError as exc:
         return _unreadable(f"{path}: {exc}")
-    try:
-        st = os.stat(path)
-    except OSError as exc:
-        return _unreadable(f"{path}: {exc}")
-    if not stat.S_ISREG(st.st_mode):
-        return _unreadable(f"{path} is not a regular file")
+    problem = _recall_stat_problem(path)
+    if problem is not None:
+        return _unreadable(problem)
 
-    where: list[str] = []
-    params: list[Any] = []
-    if repo_keys:
-        where.append(f"lower(repo_slug) IN ({', '.join('?' * len(repo_keys))})")
-        params.extend(sorted(repo_keys))
-    if excluded:
-        where.append("tenant != ?")
-        params.append(excluded)
-    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    where_sql, params = _recall_where(repo_keys, excluded)
     seams = facade()
     try:
-        with closing(seams._open_trail_ro(path)) as conn:
-            conn.execute(f"PRAGMA busy_timeout={seams._BUSY_TIMEOUT_MS}")
-            rows = conn.execute(
-                f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?",
-                [*params, _RECALL_SCAN_ROWS],
-            ).fetchall()
-            # Lineage is resolved over the whole store, but only in-scope rows are ever emitted.
-            links = conn.execute(
-                "SELECT rowid AS _seq, * FROM decisions WHERE supersedes_id IS NOT NULL ORDER BY ts ASC, rowid ASC"
-            ).fetchall()
+        rows, links = _recall_fetch(seams, path, where_sql, params)
     except (sqlite3.Error, OSError) as exc:
         return _unreadable(str(exc))
-
-    def _in_scope(r: sqlite3.Row) -> bool:
-        if excluded and str(r["tenant"] or "") == excluded:
-            return False
-        return not repo_keys or str(r["repo_slug"] or "").strip().lower() in repo_keys
 
     children: dict[str, list[sqlite3.Row]] = {}
     parent_of: dict[str, str] = {}
@@ -217,61 +305,23 @@ def recall_decisions(
         parent_of[r["id"]] = r["supersedes_id"]
     scanned = {r["id"]: r for r in rows}
 
-    def _chain_root(row_id: str) -> str:
-        """Oldest scanned ancestor (the row whose item shows this chain); a cycle resolves to its oldest member."""
-        root, path, cur = row_id, [row_id], row_id
-        while cur in parent_of:
-            cur = parent_of[cur]
-            if cur in path:
-                cycle = [m for m in path[path.index(cur):] if m in scanned]
-                return min(cycle, key=lambda m: scanned[m]["_seq"]) if cycle else root
-            path.append(cur)
-            if cur in scanned:
-                root = cur
-        return root
-
-    def _terminals(row_id: str) -> list[sqlite3.Row]:
-        """Current (never-superseded) corrections reachable from ``row_id``; cycle-safe."""
-        found: list[sqlite3.Row] = []
-        seen, stack = {row_id}, list(children.get(row_id, ()))
-        while stack:
-            node = stack.pop()
-            if node["id"] in seen:
-                continue
-            seen.add(node["id"])
-            fresh = [c for c in children.get(node["id"], ()) if c["id"] not in seen]
-            if fresh:
-                stack.extend(fresh)
-            else:
-                found.append(node)
-        return sorted(found, key=lambda n: (n["ts"], n["_seq"]), reverse=True)
-
     buckets: dict[str, list[tuple[int, int, dict[str, Any]]]] = {c: [] for c in RECALL_CATEGORIES}
     for order, raw in enumerate(rows):
         # Intermediate and terminal corrections are shown only through their chain's root item.
-        if _chain_root(raw["id"]) != raw["id"]:
+        if _recall_chain_root(raw["id"], parent_of, scanned) != raw["id"]:
             continue
         row = row_to_dict(raw)
         evidence = row["evidence"]
-        haystack = " ".join(
-            [str(row["decision"] or ""), str(row["why"] or ""), str(row["result"] or ""),
-             json.dumps(list(evidence.values()), default=str)]
-        ).lower().replace("-", "_")
+        haystack = _recall_haystack(row)
         hits = [t for t in terms if t in haystack]
-        decision_l = str(row["decision"] or "").strip().lower()
-        result_l = str(row["result"] or "").strip().lower()
-        verdict_l = str(evidence.get("verdict") or "").strip().lower()
         is_superseded = bool(children.get(raw["id"]))
-        current = [t for t in _terminals(raw["id"]) if _in_scope(t)] if is_superseded else []
-        if is_superseded:
-            category = "superseded"
-        elif phase_family(row["phase"]) == "escape" or decision_l.startswith("escape"):
-            category = "escapes"
-        elif result_l in _RECALL_REJECT_RESULTS or verdict_l in _RECALL_REJECT_RESULTS:
-            category = "rejects_and_blocks"
-        elif hits:
-            category = "keyword"
-        else:
+        current = (
+            [t for t in _recall_terminals(raw["id"], children) if _recall_in_scope(t, excluded, repo_keys)]
+            if is_superseded
+            else []
+        )
+        category = _recall_category(row, is_superseded, hits)
+        if category is None:
             continue
         corrections = [_recall_brief(t) for t in current]
         item = {
@@ -287,12 +337,7 @@ def recall_decisions(
         }
         buckets[category].append((-len(hits), order, item))
 
-    queues = {c: [entry[2] for entry in sorted(buckets[c], key=lambda e: (e[0], e[1]))] for c in RECALL_CATEGORIES}
-    items: list[dict[str, Any]] = []
-    while len(items) < cap and any(queues.values()):
-        for category in RECALL_CATEGORIES:
-            if queues[category] and len(items) < cap:
-                items.append(queues[category].pop(0))
+    items = _recall_interleave(buckets, cap)
     counts = {c: sum(1 for i in items if i["category"] == c) for c in RECALL_CATEGORIES}
     return {
         "ok": True,
