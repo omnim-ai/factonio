@@ -756,6 +756,19 @@ def _finite_number(value: Any) -> bool:
     return not (isinstance(value, float) and not math.isfinite(value))
 
 
+def _valid_percent(value: Any) -> bool:
+    """A real finite int/float percentage in ``[0, 100]`` (shared by validation and gate-loosening)."""
+    return _finite_number(value) and 0 <= value <= 100
+
+
+def _positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _valid_positive_number(value: Any) -> bool:
+    return _finite_number(value) and value > 0
+
+
 def _validate_bool_meta(present: dict[str, Any], key: str, label: str) -> dict[str, Any]:
     if key not in present:
         return {}
@@ -767,12 +780,12 @@ def _validate_bool_meta(present: dict[str, Any], key: str, label: str) -> dict[s
 def _validate_code_health_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     if "max_crap" in present:
-        if not _finite_number(present["max_crap"]) or present["max_crap"] <= 0:
+        if not _valid_positive_number(present["max_crap"]):
             raise ValueError(f"{label}.max_crap must be a finite positive number; got {present['max_crap']!r}")
         meta["max_crap"] = present["max_crap"]
     if "max_clone_percent" in present:
         value = present["max_clone_percent"]
-        if not _finite_number(value) or not 0 <= value <= 100:
+        if not _valid_percent(value):
             raise ValueError(f"{label}.max_clone_percent must be a finite number in [0, 100]; got {value!r}")
         meta["max_clone_percent"] = value
     return {**meta, **_validate_bool_meta(present, "changed_only", label)}
@@ -803,12 +816,12 @@ def _validate_mutation_meta(present: dict[str, Any], label: str) -> dict[str, An
         meta["manifest_path"] = _validate_repo_file_path(present["manifest_path"], f"{label}.manifest_path")
     if "min_kill_rate" in present:
         value = present["min_kill_rate"]
-        if not _finite_number(value) or not 0 <= value <= 100:
+        if not _valid_percent(value):
             raise ValueError(f"{label}.min_kill_rate must be a finite number in [0, 100]; got {value!r}")
         meta["min_kill_rate"] = value
     if "max_mutants" in present:
         value = present["max_mutants"]
-        if type(value) is not int or value <= 0:
+        if not _positive_int(value):
             raise ValueError(f"{label}.max_mutants must be a positive integer; got {value!r}")
         meta["max_mutants"] = value
     return {**meta, **_validate_bool_meta(present, "changed_only", label)}
@@ -3385,13 +3398,13 @@ def _code_health_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any])
     if live_hook.get("kind") != "code_health":
         return [f"changes its kind from `code_health` to {live_hook.get('kind')!r}"]
     reasons: list[str] = []
-    for key in ("max_crap", "max_clone_percent"):
+    for key, valid in (("max_crap", _valid_positive_number), ("max_clone_percent", _valid_percent)):
         base_v, live_v = base_hook.get(key), live_hook.get(key)
         if key not in base_hook:
             continue
         if key not in live_hook:
             reasons.append(f"removes its committed `{key}` ({base_v!r})")
-        elif not _finite_number(live_v) or (_finite_number(base_v) and live_v > base_v):
+        elif not valid(live_v) or (valid(base_v) and live_v > base_v):
             reasons.append(f"raises `{key}` from {base_v!r} to {live_v!r}")
     return reasons
 
@@ -3430,17 +3443,13 @@ def _threshold_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any], k
     return []
 
 
-def _positive_int(value: Any) -> bool:
-    return type(value) is int and value > 0
-
-
 def _mutation_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
     """Ways ``live_hook`` weakens the committed `mutation` ``base_hook``: a kind change, a lowered / removed /
     invalidated `min_kill_rate` or `max_mutants`, a changed or removed `manifest_path`, or a committed
     `changed_only: false` narrowed to `true` / omitted (the default scope is changed-only)."""
     if live_hook.get("kind") != "mutation":
         return [f"changes its kind from `mutation` to {live_hook.get('kind')!r}"]
-    reasons = _threshold_loosening(base_hook, live_hook, "min_kill_rate", _finite_number)
+    reasons = _threshold_loosening(base_hook, live_hook, "min_kill_rate", _valid_percent)
     reasons += _threshold_loosening(base_hook, live_hook, "max_mutants", _positive_int)
     if "manifest_path" in base_hook and live_hook.get("manifest_path") != base_hook["manifest_path"]:
         reasons.append(f"changes its committed `manifest_path` from {base_hook['manifest_path']!r} to "

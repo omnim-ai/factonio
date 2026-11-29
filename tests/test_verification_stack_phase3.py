@@ -149,6 +149,40 @@ class TestMutationHookContract(unittest.TestCase):
             self.assertFalse(chk["valid"])
             self.assertEqual(chk["gate_loosening"]["loosened_mutation_hooks"], ["mutants"])
 
+    def test_gate_loosening_flags_out_of_range_percentages(self):
+        from factonio.harness import bootstrap_verify_harness, detect_harness_gate_loosening
+
+        health = {"name": "health", "kind": "code_health", "command": "true", "optional": False,
+                  "max_crap": 10, "max_clone_percent": 5}
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[_mut(**FULL), health])
+            _commit_all(repo, "harness")
+            path = repo / ".factonio" / "harness.json"
+            committed = json.loads(path.read_text(encoding="utf-8"))
+
+            def live(mut: dict[str, Any], hp: dict[str, Any]) -> dict[str, Any]:
+                path.write_text(json.dumps({**committed, "hooks": [_mut(**{**FULL, **mut}), {**health, **hp}]}),
+                                encoding="utf-8")
+                return detect_harness_gate_loosening(repo)
+
+            for rate in (80, 90, 100, 99.5):
+                res = live({"min_kill_rate": rate}, {})
+                self.assertFalse(res["loosened"], rate)
+                self.assertEqual(res["loosened_mutation_hooks"], [], rate)
+            for rate in (101, -5, "80", True, None, float("inf")):
+                res = live({"min_kill_rate": rate}, {})
+                self.assertTrue(res["loosened"], rate)
+                self.assertEqual(res["loosened_mutation_hooks"], ["mutants"], rate)
+                self.assertTrue(any("`min_kill_rate` from 80" in f for f in res["findings"]), (rate, res["findings"]))
+            for hp in ({"max_clone_percent": 0}, {"max_clone_percent": 5}, {"max_crap": 1}):
+                self.assertEqual(live({}, hp)["loosened_code_health_hooks"], [], hp)
+            for hp in ({"max_clone_percent": -5}, {"max_clone_percent": True}, {"max_clone_percent": "5"},
+                       {"max_crap": 0}, {"max_crap": -1}, {"max_crap": True}):
+                res = live({}, hp)
+                self.assertTrue(res["loosened"], hp)
+                self.assertEqual(res["loosened_code_health_hooks"], ["health"], hp)
+
     def test_gate_merge_keys(self):
         from factonio.harness import _GATE_LIST_KEYS, _merge_gate, _unchecked_gate
 
