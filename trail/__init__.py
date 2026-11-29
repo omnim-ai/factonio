@@ -72,11 +72,13 @@ from .decisions import (
     get_decision as get_decision,
     log_decision as log_decision,
     logger as logger,
+    merged_prs_from_trail as merged_prs_from_trail,
     query_decisions as query_decisions,
     record_transition as record_transition,
     summarize_trail as summarize_trail,
     trail_payload as trail_payload,
     workstream_modes_from_trail as workstream_modes_from_trail,
+    workstream_repos_from_trail as workstream_repos_from_trail,
 )
 from .recall import (
     RECALL_DEFAULT_LIMIT as RECALL_DEFAULT_LIMIT,
@@ -167,6 +169,7 @@ __all__ = [
     "has_holdout_reference",
     "log_decision",
     "logger",
+    "merged_prs_from_trail",
     "metrics_history_payload",
     "norm_token_text",
     "normalize_repo",
@@ -191,4 +194,5 @@ __all__ = [
     "trail_db_path",
     "trail_payload",
     "workstream_modes_from_trail",
+    "workstream_repos_from_trail",
 ]

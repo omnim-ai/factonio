@@ -769,7 +769,9 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
         conn.commit()
 
 
-_LEGACY_MODE = {"kind": None, "read_only": False, "report_path": None, "report_exists": False}
+# Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
+_UNENRICHED = {"max_fix_rounds": None, "merged_prs": []}
+_LEGACY_MODE = {"kind": None, "read_only": False, "report_path": None, "report_exists": False, **_UNENRICHED}
 
 
 class TestWorkstreamModes(unittest.TestCase):
@@ -849,14 +851,14 @@ class TestWorkstreamModes(unittest.TestCase):
                                        "ws-perf", "ws-trail"})
             self.assertEqual(ws["ws-legacy"], _LEGACY_MODE)
             self.assertEqual(ws["ws-inv"], {"kind": "investigate", "read_only": True, "report_path": str(report),
-                                            "report_exists": True})
+                                            "report_exists": True, **_UNENRICHED})
             fallback = runs_dir / "ws-inv-tag" / "investigation.md"
             self.assertEqual(ws["ws-inv-tag"], {"kind": "investigate", "read_only": True, "report_path": str(fallback),
-                                                "report_exists": False})
+                                                "report_exists": False, **_UNENRICHED})
             self.assertEqual(ws["ws-inv-hold"], {"kind": "investigate", "read_only": True, "report_path": None,
-                                                 "report_exists": False})
+                                                 "report_exists": False, **_UNENRICHED})
             self.assertEqual(ws["ws-feat"], {"kind": "feature", "read_only": False, "report_path": None,
-                                             "report_exists": False})
+                                             "report_exists": False, **_UNENRICHED})
             self.assertEqual(ws["ws-refactor"]["kind"], "refactor")
             self.assertEqual(ws["ws-perf"]["kind"], "perf")
             self.assertEqual(ws["ws-trail"]["kind"], "perf")  # trail.db wins over the card header
@@ -915,11 +917,223 @@ class TestWorkstreamModes(unittest.TestCase):
             client = _client(_load_plugin_api("factonio_test_plugin_api_modes"))
             body = client.get("/api/plugins/factonio/cards?tenant=ws-legacy").json()
             self.assertEqual(body["workstreams"], {"ws-legacy": {"kind": "quick", "read_only": False, "report_path": None,
-                                                                 "report_exists": False}})
+                                                                 "report_exists": False, **_UNENRICHED}})
             self.assertEqual({c["workstream_kind"] for c in body["cards"]}, {"quick"})
             inv = client.get("/api/plugins/factonio/cards?tenant=ws-inv").json()["workstreams"]["ws-inv"]
             self.assertEqual((inv["kind"], inv["report_exists"]), ("investigate", False))
             self.assertFalse((home / "plugin-data" / "factonio" / "runs").exists())
+
+
+def _seed_pr_cards(db_path: Path, now_ts: float, cards: list[tuple[str, str, dict | None]]) -> None:
+    """``(task_id, tenant, run metadata)`` implement cards; metadata ``repo`` / ``pr_number`` becomes ``card.pr``."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=db_path) as conn:
+        for i, (tid, tenant, meta) in enumerate(cards):
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body)"
+                " VALUES (?, ?, 'factonio', 'done', ?, 'sess_e', ?, ?, 'body')",
+                (tid, f"[implement] {tid}", tenant, json.dumps(["factonio:implement"]), now_ts - 1000 + i),
+            )
+            if meta is not None:
+                conn.execute(
+                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                    " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                    (tid, now_ts - 900, now_ts - 800, json.dumps(meta)),
+                )
+        conn.commit()
+
+
+def _write_registry(home: Path, repos: dict | None, settings: dict | None) -> None:
+    if repos is not None:
+        store = home / "plugin-data" / "factonio" / "repos.json"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps(repos), encoding="utf-8")
+    if settings is not None:  # JSON is valid YAML
+        cfg = {"plugins": {"entries": {"factonio": {"settings": settings}}}}
+        (home / "config.yaml").write_text(json.dumps(cfg), encoding="utf-8")
+
+
+class TestWorkstreamEnrichment(unittest.TestCase):
+    """Additive ``max_fix_rounds`` / ``merged_prs`` on ``thread_cards()`` ``workstreams`` (read-only, fail-closed)."""
+
+    def _merge(self, trail, number, *, tenant="", repo="acme/api", result="merged", **evidence):
+        return trail.log_decision("merge_pr", tenant=tenant, repo_slug=repo, phase="merge",
+                                  evidence={"pr_number": number, **evidence}, result=result)
+
+    def test_workstream_repos_newest_public_slug_and_read_only(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = trail.trail_db_path()
+            self.assertEqual(trail.workstream_repos_from_trail(["ws"]), {})
+            self.assertFalse(db.exists())
+            trail.log_decision("start_workstream", tenant="ws", repo_slug="acme-old")
+            trail.log_decision("start_workstream", tenant="ws", repo_slug="acme-api")
+            trail.log_decision("start_workstream", tenant="ws", repo_slug="")
+            trail.log_decision("start_workstream", tenant="ws-leak", repo_slug="acme-ok")
+            trail.log_decision("start_workstream", tenant="ws-leak", repo_slug="acme/holdout-x")
+            trail.log_decision("merge_pr", tenant="ws-merge", repo_slug="acme-api")
+            before = db.read_bytes()
+            self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak", "ws-merge", "", "ws-none"]),
+                             {"ws": "acme-api", "ws-leak": "acme-ok"})
+            self.assertEqual(db.read_bytes(), before)
+            self.assertEqual(trail.workstream_repos_from_trail([]), {})
+            corrupt = home / "corrupt.db"
+            corrupt.write_bytes(b"not sqlite" * 50)
+            self.assertEqual(trail.workstream_repos_from_trail(["ws"], db_path=corrupt), {})
+            self.assertEqual(trail.workstream_repos_from_trail(["ws"], db_path=home), {})
+            missing = home / "nope" / "trail.db"
+            self.assertEqual(trail.workstream_repos_from_trail(["ws"], db_path=missing), {})
+            self.assertFalse(missing.parent.exists())
+
+    def test_merged_prs_match_exclude_dedupe_sort_and_withhold_barrier(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = trail.trail_db_path()
+            self.assertEqual(trail.merged_prs_from_trail(["ws-a"]), {})
+            self.assertFalse(db.exists())
+            self._merge(trail, 5, tenant="ws-a")                       # by tenant
+            self._merge(trail, 5, tenant="ws-a")                       # duplicate
+            self._merge(trail, 5, tenant="ws-a", repo="ACME/api")      # case-insensitive duplicate
+            self._merge(trail, 7)                                      # blank tenant, matched by card PR
+            self._merge(trail, 7, tenant="ws-a", repo="")              # repo-less duplicate of #7
+            self._merge(trail, 8, repo="acme-api")                     # registry slug alias
+            self._merge(trail, 3, tenant="ws-a", repo="weird slug", url="https://github.com/acme/web/pull/3")
+            self._merge(trail, 4, tenant="ws-a", repo="", url="https://github.com/acme/web/pull/40")
+            self._merge(trail, 12, tenant="ws-a", repo="acme/holdout-api")
+            self._merge(trail, 13, tenant="ws-a", repo="", url="https://github.com/acme/holdouts/pull/13")
+            self._merge(trail, 9, tenant="ws-a", result="refused")
+            self._merge(trail, 10, tenant="ws-a", result="queued")
+            sup = self._merge(trail, 11, tenant="ws-a")
+            trail.log_decision("merge_pr", tenant="ws-a", repo_slug="acme/api", evidence={"pr_number": 11},
+                               result="refused", supersedes_id=sup["id"])
+            for bad in (True, "6", 0, -1, 6.0, None):
+                self._merge(trail, bad, tenant="ws-a")
+            self._merge(trail, 20, tenant="ws-b")
+            self._merge(trail, 21, repo="acme/other")                  # blank tenant, on no card
+            trail.log_decision("merge_pr", tenant="ws-a", repo_slug="acme/api", evidence=None, result="merged")
+            trail.log_decision("pr_gate", tenant="ws-a", repo_slug="acme/api", evidence={"pr_number": 30},
+                               result="merged")
+            before = db.read_bytes()
+
+            out = trail.merged_prs_from_trail(
+                ["ws-a", "ws-b", "ws-empty", ""],
+                card_prs_by_tenant={"ws-a": [("acme/api", 7), ("Acme/API", 8), ("bad", True), "junk"]},
+                repo_aliases={"acme-api": "acme/api", "acme/api": "acme/api"},
+            )
+            self.assertEqual(out["ws-a"], [
+                {"repo": None, "number": 4},
+                {"repo": None, "number": 12},
+                {"repo": None, "number": 13},
+                {"repo": "acme/api", "number": 5},
+                {"repo": "acme/api", "number": 7},
+                {"repo": "acme/api", "number": 8},
+                {"repo": "acme/web", "number": 3},
+            ])
+            self.assertEqual(out["ws-b"], [{"repo": "acme/api", "number": 20}])
+            self.assertEqual(out["ws-empty"], [])
+            self.assertEqual(set(out), {"ws-a", "ws-b", "ws-empty"})
+            self.assertNotIn("holdout", json.dumps(out).lower())
+            self.assertEqual(db.read_bytes(), before)
+
+            # Without the alias map the slug-only row still matches a card PR via the card repo's slug.
+            plain = trail.merged_prs_from_trail(["ws-c"], card_prs_by_tenant={"ws-c": [("acme/api", 8)]})
+            self.assertEqual(plain, {"ws-c": [{"repo": None, "number": 8}]})
+            self.assertEqual(trail.merged_prs_from_trail([]), {})
+            corrupt = home / "corrupt.db"
+            corrupt.write_bytes(b"not sqlite" * 50)
+            self.assertEqual(trail.merged_prs_from_trail(["ws-a"], db_path=corrupt), {})
+            missing = home / "nope" / "trail.db"
+            self.assertEqual(trail.merged_prs_from_trail(["ws-a"], db_path=missing), {})
+            self.assertFalse(missing.parent.exists())
+
+    def test_thread_cards_max_fix_rounds_and_merged_prs(self):
+        from factonio import metrics, trail
+
+        repos = {
+            "acme-api": {"repo": "acme/api", "max_fix_rounds": 5},
+            "acme-web": {"repo": "acme/web"},
+            "acme-bad": {"repo": "acme/bad", "max_fix_rounds": True},
+            "acme-zero": {"repo": "acme/zero", "max_fix_rounds": 0},
+            "acme-str": {"repo": "acme/str", "max_fix_rounds": "4"},
+        }
+        cards = [
+            ("t_api", "acme-api-i1", {"repo": "acme/api", "pr_number": 7}),
+            ("t_web", "ws-web", None),
+            ("t_pref", "acme-web-feature", None),
+            ("t_bad", "acme-bad-x", None),
+            ("t_zero", "acme-zero-x", None),
+            ("t_str", "acme-str-x", None),
+            ("t_unreg", "ws-unreg", {"repo": "zzz/unknown", "pr_number": 2}),
+            ("t_none", "ws-none", None),
+        ]
+        with isolated_hermes_home() as home:
+            _write_registry(home, repos, {"default_max_fix_rounds": 4})
+            _seed_pr_cards(home / "kanban.db", time.time(), cards)
+            trail.log_decision("start_workstream", tenant="ws-web", repo_slug="acme-web")
+            self._merge(trail, 7, repo="acme/api")                     # blank tenant, stored under slug acme-api
+            self._merge(trail, 6, tenant="acme-api-i1", result="refused")
+            for i in range(101):                                       # push the merge outside /trail's window
+                trail.log_decision("tick", tenant="noise", why=f"filler {i}")
+            stores = [home / "plugin-data" / "factonio" / "repos.json", home / "config.yaml", trail.trail_db_path(),
+                      home / "kanban.db"]
+            before = [p.read_bytes() for p in stores]
+
+            ws = metrics.thread_cards(home / "kanban.db", session_id="sess_e")["workstreams"]
+            self.assertEqual({t: ws[t]["max_fix_rounds"] for t in ws}, {
+                "acme-api-i1": 5,        # repos.json override (card PR repo)
+                "ws-web": 4,             # config default (start_workstream repo_slug)
+                "acme-web-feature": 4,   # config default (tenant prefix)
+                "acme-bad-x": None, "acme-zero-x": None, "acme-str-x": None,  # invalid stored values
+                "ws-unreg": None, "ws-none": None,                           # unknown / unregistered repo
+            })
+            self.assertEqual(ws["acme-api-i1"]["merged_prs"], [{"repo": "acme/api", "number": 7}])
+            self.assertEqual({t for t in ws if ws[t]["merged_prs"]}, {"acme-api-i1"})
+            self.assertEqual(ws["ws-web"]["kind"], None)
+            self.assertEqual([p.read_bytes() for p in stores], before)
+            self.assertFalse((home / "plugin-data" / "factonio" / "runs").exists())
+
+            # Global default when config.yaml sets none, and fail-closed on an invalid default.
+            (home / "config.yaml").unlink()
+            self.assertEqual(metrics.thread_cards(home / "kanban.db", tenant="ws-web")["workstreams"]["ws-web"]
+                             ["max_fix_rounds"], 3)
+            _write_registry(home, None, {"default_max_fix_rounds": "x"})
+            ws = metrics.thread_cards(home / "kanban.db", session_id="sess_e")["workstreams"]
+            self.assertEqual((ws["ws-web"]["max_fix_rounds"], ws["acme-api-i1"]["max_fix_rounds"]), (None, 5))
+
+    def test_cards_api_fail_closed_on_corrupt_stores(self):
+        with isolated_hermes_home() as home:
+            _seed_pr_cards(home / "kanban.db", time.time(), [("t_api", "acme-api-i1",
+                                                              {"repo": "acme/api", "pr_number": 7})])
+            data_dir = home / "plugin-data" / "factonio"
+            data_dir.mkdir(parents=True)
+            (data_dir / "repos.json").write_text("{not json", encoding="utf-8")
+            (data_dir / "trail.db").write_bytes(b"not sqlite" * 50)
+            (home / "config.yaml").write_text(": : bad yaml [", encoding="utf-8")
+            before = sorted((p.name, p.read_bytes()) for p in [*data_dir.iterdir(), home / "config.yaml"])
+            client = _client(_load_plugin_api("factonio_test_plugin_api_enrich"))
+            r = client.get("/api/plugins/factonio/cards?tenant=acme-api-i1")
+            self.assertEqual(r.status_code, 200, r.text)
+            entry = r.json()["workstreams"]["acme-api-i1"]
+            self.assertEqual((entry["max_fix_rounds"], entry["merged_prs"]), (None, []))
+            self.assertEqual(sorted((p.name, p.read_bytes()) for p in [*data_dir.iterdir(), home / "config.yaml"]),
+                             before)
+
+    def test_registry_lookup_errors_degrade_to_none(self):
+        from unittest import mock
+
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "max_fix_rounds": 5}}, None)
+            def cards():
+                return metrics.thread_cards(home / "kanban.db", tenant="acme-api-i1")["workstreams"]
+
+            self.assertEqual(cards()["acme-api-i1"]["max_fix_rounds"], 5)
+            with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")):
+                self.assertEqual(cards()["acme-api-i1"]["max_fix_rounds"], None)
 
 
 def _write_harness(repo: Path, manifest: object, *, raw: str | None = None) -> None:

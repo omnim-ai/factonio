@@ -34,6 +34,8 @@ LEGACY_PUBLIC = (
     "summarize_trail", "trail_db_path", "trail_payload", "workstream_modes_from_trail",
     "PLUGIN_ID", "WORKSTREAM_KINDS", "get_root_hermes_home_path", "normalize_repo",
 )
+# Public names added after the package split.
+ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",
@@ -52,9 +54,9 @@ class TestFacadeParity(unittest.TestCase):
     def test_every_legacy_name_is_exported(self):
         from factonio import trail
 
-        missing = [n for n in LEGACY_PUBLIC + LEGACY_PRIVATE + LEGACY_MODULE_SCOPE if not hasattr(trail, n)]
+        missing = [n for n in LEGACY_PUBLIC + ADDED_PUBLIC + LEGACY_PRIVATE + LEGACY_MODULE_SCOPE if not hasattr(trail, n)]
         self.assertEqual(missing, [])
-        self.assertEqual(sorted(trail.__all__), sorted(LEGACY_PUBLIC))
+        self.assertEqual(sorted(trail.__all__), sorted(LEGACY_PUBLIC + ADDED_PUBLIC))
 
     def test_config_and_validators_names_import_from_facade(self):
         from factonio import config, validators

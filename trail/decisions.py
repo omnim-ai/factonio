@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Iterable, Iterator, Mapping, Optional, Union
 
 from ..config import WORKSTREAM_KINDS
-from ..vocabulary import TRAIL_SIGNALS, scrub_public
+from ..validators import OWNER_REPO_RE, normalize_repo
+from ..vocabulary import TRAIL_SIGNALS, contains_holdout_reference, scrub_public
 from .store import (
     DEFAULT_LIMIT,
     clamp_limit,
@@ -360,3 +362,158 @@ def workstream_modes_from_trail(tenants: Iterable[str], *, db_path: Optional[Pat
         if kind in WORKSTREAM_KINDS:
             modes[tenant] = {"kind": kind, "read_only": bool(ev.get("read_only")) or kind == "investigate"}
     return modes
+
+
+_PR_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)(?![0-9])")
+_MERGED_PRS_SQL = (
+    "SELECT d.tenant, d.repo_slug, d.evidence_json FROM decisions d "
+    "WHERE d.decision = 'merge_pr' AND d.result = 'merged' "
+    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
+    "ORDER BY d.ts DESC, d.rowid DESC"
+)
+
+
+def _wanted_tenants(tenants: Iterable[Any]) -> list[str]:
+    return sorted({t for t in tenants if isinstance(t, str) and t})
+
+
+def _read_rows_ro(path: Path, sql: str, params: list[Any]) -> Optional[list[sqlite3.Row]]:
+    """Rows from a read-only `trail.db` (never created or migrated), or ``None`` when absent/unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        with closing(facade()._open_trail_ro(path)) as conn:
+            return conn.execute(sql, params).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def workstream_repos_from_trail(tenants: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, str]:
+    """``{tenant: repo_slug}`` from each tenant's newest ``start_workstream`` row with a public, non-empty slug.
+
+    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``; barrier-tainted slugs are skipped.
+    """
+    wanted = _wanted_tenants(tenants)
+    if not wanted:
+        return {}
+    rows = _read_rows_ro(
+        resolve_db_path(db_path),
+        "SELECT tenant, repo_slug FROM decisions WHERE decision = 'start_workstream' "
+        f"AND tenant IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
+        list(wanted),
+    )
+    repos: dict[str, str] = {}
+    for row in rows or []:
+        tenant, slug = str(row["tenant"]), str(row["repo_slug"] or "").strip()
+        if tenant not in repos and slug and not contains_holdout_reference(slug):
+            repos[tenant] = slug
+    return repos
+
+
+def _canonical_repo(raw_slug: str, url: Any, number: int, aliases: Mapping[str, str]) -> Optional[str]:
+    """``owner/repo`` for a ``merge_pr`` row: registry alias, else an ``owner/repo`` slug, else the PR URL."""
+    candidate: Optional[str] = None
+    if raw_slug.lower() in aliases:
+        candidate = aliases[raw_slug.lower()]
+    elif OWNER_REPO_RE.match(raw_slug):
+        candidate = raw_slug
+    elif isinstance(url, str):
+        m = _PR_URL_RE.search(url)
+        if m and int(m.group(2)) == number:
+            candidate = aliases.get(m.group(1).lower(), m.group(1))
+    if candidate is None or contains_holdout_reference(candidate) or not OWNER_REPO_RE.match(candidate):
+        return None
+    return candidate
+
+
+def _extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: Mapping[str, str]) -> Optional[dict[str, Any]]:
+    """``{"repo": owner/repo | None, "number": int}`` from one merged ``merge_pr`` row; ``None`` when malformed."""
+    try:
+        ev = json.loads(row["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(ev, dict):
+        return None
+    number = ev.get("pr_number")
+    if type(number) is not int or number < 1:
+        return None
+    raw_slug = str(row["repo_slug"] or "").strip()
+    return {"repo": _canonical_repo(raw_slug, ev.get("url"), number, repo_aliases), "number": number}
+
+
+def _card_pr_aliases(
+    card_prs: Iterable[tuple[str, int]], repo_aliases: Mapping[str, str]
+) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on one tenant's cards."""
+    canonical: set[tuple[str, int]] = set()
+    alias: set[tuple[str, int]] = set()
+    for item in card_prs:
+        repo, number = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
+        if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number < 1:
+            continue
+        key = repo.strip().lower()
+        canonical.add((key, number))
+        alias.add((key, number))
+        alias.update((a, number) for a, full in repo_aliases.items() if full.lower() == key)
+        try:
+            alias.add((normalize_repo(repo.strip())[1], number))
+        except ValueError:
+            pass
+    return canonical, alias
+
+
+def _merge_pr_matches(
+    row_tenant: str, raw_slug: str, entry: Mapping[str, Any], tenant: str,
+    canonical: set[tuple[str, int]], alias: set[tuple[str, int]],
+) -> bool:
+    """A merged row belongs to ``tenant`` by its own ``tenant`` or by a PR present on the tenant's cards."""
+    if row_tenant == tenant:
+        return True
+    repo, number = entry["repo"], entry["number"]
+    if repo is not None:
+        return (repo.lower(), number) in canonical
+    return bool(raw_slug) and (raw_slug.lower(), number) in alias
+
+
+def _dedupe_merged(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One entry per ``(repo, number)``; a repo-less entry is dropped when the same number has a repo."""
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for e in entries:
+        by_key.setdefault(((e["repo"] or "").lower(), e["number"]), e)
+    numbered = {n for r, n in by_key if r}
+    kept = [e for (r, n), e in by_key.items() if r or n not in numbered]
+    return sorted(kept, key=lambda e: ((e["repo"] or "").lower(), e["number"]))
+
+
+def merged_prs_from_trail(
+    tenants: Iterable[str],
+    *,
+    card_prs_by_tenant: Optional[Mapping[str, Iterable[tuple[str, int]]]] = None,
+    repo_aliases: Optional[Mapping[str, str]] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """``{tenant: [{"repo", "number"}, ...]}`` from non-superseded ``merge_pr`` rows with ``result = 'merged'``.
+
+    A row matches a tenant by its ``tenant`` column or by ``(repo, pr_number)`` against the PRs on that
+    tenant's cards (``repo_aliases`` maps lowercase slugs / ``owner/repo`` to canonical ``owner/repo``).
+    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``. Barrier-tainted repos become ``None``.
+    """
+    wanted = _wanted_tenants(tenants)
+    if not wanted:
+        return {}
+    rows = _read_rows_ro(resolve_db_path(db_path), _MERGED_PRS_SQL, [])
+    if rows is None:
+        return {}
+    aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
+    by_card = card_prs_by_tenant or {}
+    keys = {t: _card_pr_aliases(by_card.get(t) or (), aliases) for t in wanted}
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
+    for row in rows:
+        entry = _extract_merged_pr(row, aliases)
+        if entry is None:
+            continue
+        row_tenant, raw_slug = str(row["tenant"] or ""), str(row["repo_slug"] or "").strip()
+        for t in wanted:
+            if _merge_pr_matches(row_tenant, raw_slug, entry, t, *keys[t]):
+                out[t].append(dict(entry))
+    return {t: _dedupe_merged(v) for t, v in out.items()}
