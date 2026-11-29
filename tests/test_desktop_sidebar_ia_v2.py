@@ -96,6 +96,32 @@ const out = {}
     noNumber: P.isUnitMerged({ number: null }, { merged_prs: [7] }, []),
     neither: P.isUnitMerged(u, null, null),
   }
+  // Rows written by repos/publish_merge.py name their repo via evidence.url and repo_slug.
+  const web = { pr_number: 7, url: 'https://github.com/acme/web/pull/7' }
+  out.mergedRepoFields = {
+    urlOther: P.isUnitMerged(u, {}, [row({ evidence: web, repo_slug: 'acme-web' })]),
+    urlOnlyOther: P.isUnitMerged(u, {}, [row({ evidence: web })]),
+    slugOnlyOther: P.isUnitMerged(u, {}, [row({ repo_slug: 'acme-web' })]),
+    slugPathOther: P.isUnitMerged(u, {}, [row({ repo_slug: 'acme/web' })]),
+    urlSame: P.isUnitMerged(u, {}, [row({ evidence: { pr_number: 7, url: 'https://github.com/Acme/API/pull/7' }, repo_slug: 'acme-api' })]),
+    slugSame: P.isUnitMerged(u, {}, [row({ repo_slug: 'Acme-Api' })]),
+    slugPathSame: P.isUnitMerged(u, {}, [row({ repo_slug: 'acme/api' })]),
+    conflicting: P.isUnitMerged(u, {}, [row({ evidence: { pr_number: 7, url: 'https://github.com/acme/api/pull/7' }, repo_slug: 'acme-web' })]),
+    unknownUnitRepo: P.isUnitMerged({ number: 7, repo: '' }, {}, [row({ evidence: web })]),
+  }
+  // Same PR number in two repos: only the repo the merge row names is merged.
+  const cr = [
+    card('ai', 'implement', { pr: { repo: 'acme/api', number: 7 }, status: 'running', at: 1 }),
+    card('wi', 'implement', { pr: { repo: 'acme/web', number: 7 }, at: 2 }),
+    card('wd', 'verify-diff', { pr: { repo: 'acme/web', number: 7 }, verdict: 'pass', parents: ['wi'], at: 3 }),
+    card('wb', 'verify-blackbox', { pr: { repo: 'acme/web', number: 7 }, verdict: 'pass', parents: ['wi'], at: 4 }),
+  ]
+  const crTrail = [row({ evidence: web, repo_slug: 'acme-web' })]
+  const crPart = P.partitionWorkstreamUnits(cr, cr, {}, crTrail, [])
+  out.crossRepo = {
+    units: Object.fromEntries(crPart.units.map(x => [x.key, { merged: x.merged, state: x.state, complete: x.isComplete, gate: x.flow.gate.state }])),
+    summary: crPart.summaryText,
+  }
 }
 
 // --- rounds + flow -----------------------------------------------------------------------
@@ -207,6 +233,19 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertFalse(m["noNumber"])
         self.assertFalse(m["neither"])
 
+    def test_trail_merge_fallback_requires_the_named_repository(self):
+        f = self.r["mergedRepoFields"]
+        for k in ("urlOther", "urlOnlyOther", "slugOnlyOther", "slugPathOther", "conflicting", "unknownUnitRepo"):
+            self.assertFalse(f[k], k)
+        for k in ("urlSame", "slugSame", "slugPathSame"):
+            self.assertTrue(f[k], k)
+
+    def test_same_number_cross_repo_merge_marks_only_the_named_repo(self):
+        cr = self.r["crossRepo"]
+        self.assertEqual(cr["units"]["pr:acme/web#7"], {"merged": True, "state": "merged", "complete": True, "gate": "merged"})
+        self.assertEqual(cr["units"]["pr:acme/api#7"], {"merged": False, "state": "running", "complete": False, "gate": "pending"})
+        self.assertEqual(cr["summary"], "2 PRs · 1 merged · 1 active")
+
     def test_compute_unit_rounds(self):
         self.assertEqual(self.r["rounds"], [["Round 1", "i1", ["d1", "b1"]], ["Fix 1", "i2", []]])
         self.assertEqual(self.r["roundsEmpty"], [0, 0])
@@ -230,6 +269,168 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual(self.r["legacy"], {"merged": True, "state": "merged", "max": None, "gate": {"label": "Merged", "state": "merged"}, "chip": "merged"})
         self.assertEqual(self.r["meta"], {"merged": False, "max": 4, "complete": True, "state": "done"})
         self.assertEqual(self.r["junk"], {"max": None, "merged": False})
+
+
+RENDER_SCRIPT = r"""
+const plugin = mod.default
+{
+const R = {}
+const at = s => 1_800_000_000 + s
+const c = o => ({ ...base, created_at: at(o.at ?? 0), ...o })
+const mount = (cards, decisions = []) => {
+  cardsState = { data: { cards }, isLoading: false, isError: false }
+  trailState = { data: { decisions }, isLoading: false, isError: false }
+  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+}
+// Every string a DOM serializer would emit: text nodes and string/number attributes.
+const strings = (node, out = []) => {
+  if (node == null || typeof node === 'boolean') return out
+  if (typeof node !== 'object') { out.push(String(node)); return out }
+  if (Array.isArray(node)) { node.forEach(n => strings(n, out)); return out }
+  for (const [k, v] of Object.entries(node.props || {})) {
+    if (k === 'children') strings(v, out)
+    else if (typeof v === 'string' || typeof v === 'number') out.push(`${k}=${v}`)
+  }
+  return out
+}
+
+// --- spotlight: only current-round cards ---------------------------------------------
+{
+  const T = 'acme-api-spot'
+  const pr = { repo: 'acme/api', number: 7, url: 'https://github.com/acme/api/pull/7' }
+  const m = mount([
+    c({ id: 'i1', tenant: T, phase: 'implement', status: 'done', title: '[implement] i1', pr, at: 1 }),
+    c({ id: 'd1', tenant: T, phase: 'verify-diff', status: 'running', title: '[verify-diff] d1', pr, parents: ['i1'], at: 2 }),
+    c({ id: 'b1', tenant: T, phase: 'verify-blackbox', status: 'done', verdict: 'reject', title: '[verify-blackbox] b1', pr, parents: ['i1'], at: 3 }),
+    c({ id: 'i2', tenant: T, phase: 'implement', status: 'running', title: '[implement] i2', pr, at: 4 }),
+  ])
+  let tree = m.render()
+  const unit = () => find(tree, n => n.props.className === 'fc-sb-unit')
+  const spotIds = () => { const s = find(unit().node, n => n.props.className === 'fc-sb-spot'); return s ? findAll(s.node, n => n.type === 'article').map(a => a.node.props['data-id']) : [] }
+  R.spot = { ids: spotIds(), flow: unitsOf(tree)[0].flow }
+  fire(find(unit().node, byAttr('data-action', 'toggle-history'))); tree = m.render()
+  R.spot.history = findAll(unit().node, n => n.props.className === 'fc-sb-rgroup').map(g => [normText(find(g.node, n => n.type === 'h4').node), findAll(g.node, isCardNode).map(r => r.node.props['data-id'])])
+  R.spot.idsAfter = spotIds()
+  const all = sectionsOf(tree)[0].cards
+  R.spot.parity = { rendered: [...new Set(all)].sort(), all: headerOf(tree).tiles.all.n }
+}
+
+// --- disclosure ids are unique across initiatives ---------------------------------------
+{
+  const pr = { repo: 'acme/api', number: 7, url: 'https://github.com/acme/api/pull/7' }
+  const ws = T => [
+    c({ id: `${T}-i`, tenant: T, phase: 'implement', status: 'done', title: '[implement] i', pr, at: 1 }),
+    c({ id: `${T}-d`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] d', pr, parents: [`${T}-i`], at: 2 }),
+    c({ id: `${T}-b`, tenant: T, phase: 'verify-blackbox', status: 'running', title: '[verify-blackbox] b', pr, parents: [`${T}-i`], at: 3 }),
+    c({ id: `${T}-l`, tenant: T, phase: 'implement', status: 'running', title: '[implement] l', local_target: { branch: 'feat/x' }, at: 4 }),
+    c({ id: `${T}-ld`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] ld', parents: [`${T}-l`], at: 5 }),
+  ]
+  const m = mount([...ws('acme-api-one'), ...ws('acme-api-two')])
+  const tree = expandDisclosures(m, m.render())
+  const ids = findAll(tree, n => typeof n.props.id === 'string').map(h => h.node.props.id)
+  const dup = ids.filter((id, i) => ids.indexOf(id) !== i)
+  const controls = []
+  for (const s of findAll(tree, n => n.type === 'section')) {
+    const own = findAll(s.node, n => typeof n.props.id === 'string').map(h => h.node.props.id)
+    for (const h of findAll(s.node, n => n.props['aria-expanded'] === 'true' && n.props['aria-controls'])) {
+      const id = h.node.props['aria-controls']
+      controls.push({ id, inSection: own.filter(x => x === id).length, global: ids.filter(x => x === id).length })
+    }
+  }
+  R.ids = { count: ids.length, dup, controls, units: findAll(tree, n => n.props['data-action'] === 'toggle-unit').length, hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').length }
+}
+
+// --- private-barrier scrubbing in cards, callouts and drawers ---------------------------
+{
+  const T = 'acme-api-privacy'
+  const m = mount([
+    c({ id: 't_leak', tenant: T, phase: 'implement', status: 'blocked', block_kind: 'needs_input', title: '[implement] Port HOLDOUT/scenario-3 fixtures', block_reason: 'Should I read holdout/s3.md?', summary: 'Summary cites holdout/s3.md', last_error: 'Traceback: holdout/s3.md missing', local_target: { branch: 'feat/holdout-s3' }, verdict: 'holdout', last_outcome: 'holdout', at: 1 }),
+    c({ id: 't_rej', tenant: T, phase: 'verify-blackbox', status: 'done', verdict: 'reject', title: '[verify-blackbox] holdout run', summary: 'Failed holdout scenario 2', parents: ['t_leak'], at: 2 }),
+    c({ id: 't_clean', tenant: T, phase: 'implement', status: 'blocked', block_kind: 'needs_input', title: '[implement] Clean title', block_reason: 'Clean question?', summary: 'Clean summary', at: 3 }),
+  ], [
+    { id: 'dl1', tenant: T, card_id: 't_rej', decision: 'verify_blackbox', phase: 'verify', result: 'reject', why: 'All 4 holdout checks failed', ts: '2026-11-29T23:00:00Z', evidence: {} },
+    { id: 'dl2', tenant: T, card_id: 't_rej', decision: 'holdout_probe', phase: 'holdout', result: 'holdout', why: 'Clean why', ts: '2026-11-29T23:01:00Z', evidence: {} },
+    { id: 'dl3', tenant: T, card_id: 't_clean', decision: 'verify_diff', phase: 'verify', result: 'pass', why: 'Clean why', ts: '2026-11-29T23:02:00Z', evidence: {} },
+  ])
+  const leaks = t => strings(t).filter(s => /holdout/i.test(s))
+  let tree = m.render()
+  R.privacy = { collapsed: leaks(tree) }
+  tree = expandDisclosures(m, tree, { cards: true })
+  tree = openDrawer(m, tree, 't_leak')
+  tree = openDrawer(m, tree, 't_rej')
+  tree = openDrawer(m, tree, 't_clean')
+  const art = id => find(tree, n => n.type === 'article' && n.props['data-id'] === id)
+  R.privacy.expanded = leaks(tree)
+  R.privacy.drawers = ['t_leak', 't_rej', 't_clean'].map(id => !!find(art(id).node, n => n.type === 'dl'))
+  const card = id => ({
+    title: normText(find(art(id).node, n => n.type === 'h4').node),
+    attr: find(art(id).node, n => n.type === 'h4').node.props.title,
+    callouts: findAll(art(id).node, n => n.props.className === 'fc-sb-callout').map(h => normText(h.node)),
+    summary: (() => { const s = find(art(id).node, n => n.props['data-field'] === 'summary'); return s ? normText(s.node) : null })(),
+    why: findAll(art(id).node, n => n.props.className === 'fc-sb-trail-why').map(h => normText(h.node)),
+    decisions: findAll(art(id).node, n => n.props.className === 'fc-sb-trail-title').map(h => normText(h.node)),
+  })
+  R.privacy.leak = card('t_leak')
+  R.privacy.rej = card('t_rej')
+  R.privacy.clean = card('t_clean')
+}
+console.log(JSON.stringify(R))
+}
+"""
+
+
+def run_render() -> dict:
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not installed")
+    with isolated_hermes_home():
+        env = {"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.resolve().as_uri()}
+        proc = subprocess.run([node, "--input-type=module"], input=PRELUDE + RENDER_SCRIPT, capture_output=True, text=True, timeout=120, env=env)
+    if proc.returncode != 0:
+        raise AssertionError(f"node render script failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+class TestSidebarIaV2Rendered(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.r = run_render()
+
+    def test_spotlight_holds_only_current_round_cards(self):
+        s = self.r["spot"]
+        self.assertEqual(s["ids"], ["i2"])
+        self.assertEqual(s["idsAfter"], ["i2"])
+        self.assertIn("Implement running, Diff check pending, Black-box check pending", s["flow"])
+        self.assertEqual(s["history"], [["Round 1", ["i1", "d1", "b1"]]])
+        self.assertEqual(s["parity"], {"rendered": ["b1", "d1", "i1", "i2"], "all": "4"})
+
+    def test_disclosure_ids_are_unique_across_initiatives(self):
+        ids = self.r["ids"]
+        self.assertEqual(ids["dup"], [])
+        self.assertEqual((ids["units"], ids["hist"]), (4, 4))
+        self.assertTrue(ids["controls"])
+        for ctl in ids["controls"]:
+            self.assertEqual((ctl["inSection"], ctl["global"]), (1, 1), ctl)
+
+    def test_private_barrier_strings_never_render(self):
+        p = self.r["privacy"]
+        self.assertEqual(p["collapsed"], [])
+        self.assertEqual(p["expanded"], [])
+        self.assertEqual(p["drawers"], [True, True, True])
+        leak = p["leak"]
+        self.assertEqual((leak["title"], leak["attr"]), ("implement", "implement"))
+        self.assertEqual(leak["callouts"], ["needs input Blocked", "error Details withheld"])
+        self.assertEqual(leak["summary"], "Details withheld")
+        rej = p["rej"]
+        self.assertEqual(rej["title"], "black-box")
+        self.assertEqual(rej["callouts"], ["rejected Details withheld"])
+        self.assertEqual(sorted(rej["why"]), ["Clean why"])
+        self.assertIn("Details withheld", rej["decisions"])
+        clean = p["clean"]
+        self.assertEqual((clean["title"], clean["attr"]), ("Clean title", "[implement] Clean title"))
+        self.assertEqual(clean["callouts"], ["needs input Clean question?"])
+        self.assertEqual(clean["summary"], "Clean summary")
+        self.assertEqual(clean["why"], ["Clean why"])
 
 
 def _ia_css() -> str:

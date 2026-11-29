@@ -4644,6 +4644,10 @@ function sidebarTrail(query, queryClient) {
 
 function TrailItem({ d, why, hideCard }) {
   const tone = resultTone(d.result)
+  const phase = barrierStr(d.phase)
+  const result = barrierStr(d.result)
+  const decision = barrierStr(d.decision)
+  const whyText = why ? barrierStr(d.why) : null
   const sup = !!d.is_superseded
   const pills = evidencePills(d, null).filter(p => !(hideCard && p.key === 'card_id'))
   const max = 3
@@ -4669,16 +4673,16 @@ function TrailItem({ d, why, hideCard }) {
       jsxs('div', {
         className: 'fc-sb-trail-top',
         children: [
-          jsx('span', { className: 'fc-sb-tag', 'data-phase': d.phase || '', children: d.phase || '—' }),
-          jsx('span', { className: 'fc-sb-tag', 'data-tone': TRAIL_SB_TONE[tone] || undefined, 'data-result': d.result || '', children: d.result || '—' }),
+          jsx('span', { className: 'fc-sb-tag', 'data-phase': phase || '', children: phase || '—' }),
+          jsx('span', { className: 'fc-sb-tag', 'data-tone': TRAIL_SB_TONE[tone] || undefined, 'data-result': result || '', children: result || '—' }),
           sup
             ? jsx('span', { className: 'fc-sb-trail-sup', title: `Superseded by ${(d.superseded_by || []).join(', ')}`, children: 'superseded' })
             : null,
           jsx('time', { className: 'fc-sb-trail-time', dateTime: d.ts, title: d.ts, children: fmtTrailClock(d.ts) })
         ]
       }),
-      jsx('p', { className: 'fc-sb-trail-title', title: d.decision, children: humanDecision(d.decision) }),
-      why && d.why ? jsx('p', { className: 'fc-sb-trail-why', children: d.why }) : null,
+      jsx('p', { className: 'fc-sb-trail-title', title: decision ?? undefined, children: cardText(d.decision, '') === WITHHELD ? WITHHELD : humanDecision(decision) }),
+      whyText ? jsx('p', { className: 'fc-sb-trail-why', children: whyText }) : null,
       pills.length ? jsx('div', { className: 'fc-sb-trail-ev', children: chips }) : null
     ]
   })
@@ -4723,7 +4727,7 @@ function TrailStrip({ tenant, trail, open, onToggle }) {
   if (!ds.length) return null
   const listId = `fc-sb-trail-${domSafe(tenant || '__ungrouped')}`
   const bad = ds.filter(d => resultTone(d.result) === 'bad' && !d.is_superseded)
-  const uniq = [...new Set(ds.map(d => d.phase).filter(Boolean))]
+  const uniq = [...new Set(ds.map(d => barrierStr(d.phase)).filter(Boolean))]
   const phases = uniq.length > 3 ? `${uniq.slice(0, 3).join(' · ')} · +${uniq.length - 3}` : uniq.join(' · ')
   const cap = 5
   return jsxs('div', {
@@ -5728,7 +5732,21 @@ function isSupersededVerdict(card, unitCards) {
     !(card.panel_id && o.panel_id === card.panel_id))
 }
 
-// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded `merge_pr` /trail row.
+const GH_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i
+// Every repository a `merge_pr` row names (evidence.repo, evidence.url, row.repo_slug), lower-cased.
+function mergeRowRepos(d, ev) {
+  const out = []
+  if (typeof ev.repo === 'string' && GH_SLUG.test(ev.repo.trim())) out.push(low(ev.repo))
+  const m = typeof ev.url === 'string' ? GH_PR_URL.exec(ev.url.trim()) : null
+  if (m) out.push(low(m[1]))
+  if (typeof d.repo_slug === 'string' && d.repo_slug.trim()) out.push(low(d.repo_slug))
+  return out
+}
+// A unit repo is named either `owner/repo` or by the hyphenated `owner-repo` slug.
+const repoSpellings = repo => (repo ? [repo, repo.replace('/', '-')] : [])
+
+// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded `merge_pr` /trail row
+// for the same number whose named repositories all match the unit's (no repo named = any).
 function isUnitMerged(unit, wsMeta, wsTrail) {
   const n = unit?.number
   if (!posInt(n)) return false
@@ -5736,10 +5754,12 @@ function isUnitMerged(unit, wsMeta, wsTrail) {
   const sameRepo = r => !repo || typeof r !== 'string' || !r || low(r) === repo
   const merged = wsMeta && typeof wsMeta === 'object' && Array.isArray(wsMeta.merged_prs) ? wsMeta.merged_prs : []
   if (merged.some(e => e === n || (e && typeof e === 'object' && e.number === n && sameRepo(e.repo)))) return true
+  const mine = repoSpellings(repo)
   return (Array.isArray(wsTrail) ? wsTrail : []).some(d => {
     const ev = d?.evidence
     if (!ev || typeof ev !== 'object' || d.decision !== 'merge_pr' || d.result !== 'merged' || d.is_superseded) return false
-    return (ev.pr_number === n || ev.pr_number === String(n)) && sameRepo(GH_SLUG.test(String(ev.repo ?? '')) ? ev.repo : null)
+    if (ev.pr_number !== n && ev.pr_number !== String(n)) return false
+    return mergeRowRepos(d, ev).every(r => mine.includes(r))
   })
 }
 
@@ -6000,14 +6020,20 @@ function sortCards(list, wsCards) {
     (PHASE_RANK[a.phase] ?? 5) - (PHASE_RANK[b.phase] ?? 5) ||
     (a.created_at || 0) - (b.created_at || 0))
 }
+// Card text as displayed: `absent` when empty, WITHHELD when the information barrier drops it.
+const WITHHELD = 'Details withheld'
+const cardText = (v, absent = null) => (v == null || String(v).trim() === '' ? absent : barrierStr(String(v)) ?? WITHHELD)
+// Display title: a title the barrier withholds falls back to the phase name.
+const cardTitle = c => barrierStr(stripTag(c.title)) || PHASE_LABEL[c.phase] || 'task'
 function cardCallouts(c, wsCards) {
   const out = []
   if (c.status === 'blocked') {
-    out.push({ tone: c.block_kind === 'needs_input' ? 'warn' : 'danger', kind: String(c.block_kind || 'blocked').replace(/_/g, ' '), text: c.block_reason || 'Blocked' })
+    const kind = barrierStr(String(c.block_kind || 'blocked').replace(/_/g, ' ')) || 'blocked'
+    out.push({ tone: c.block_kind === 'needs_input' ? 'warn' : 'danger', kind, text: barrierStr(c.block_reason) || 'Blocked' })
   }
-  if (c.status === 'triage') out.push({ tone: 'warn', kind: 'triage', text: c.block_reason || 'Waiting for triage' })
-  if (isUnresolvedReject(c, wsCards)) out.push({ tone: 'danger', kind: 'rejected', text: c.summary || 'Verification rejected' })
-  if (c.last_error) out.push({ tone: 'danger', kind: 'error', text: String(c.last_error) })
+  if (c.status === 'triage') out.push({ tone: 'warn', kind: 'triage', text: barrierStr(c.block_reason) || 'Waiting for triage' })
+  if (isUnresolvedReject(c, wsCards)) out.push({ tone: 'danger', kind: 'rejected', text: cardText(c.summary, 'Verification rejected') })
+  if (c.last_error) out.push({ tone: 'danger', kind: 'error', text: cardText(c.last_error) })
   return out
 }
 const domSafe = s => String(s || '').replace(/[^A-Za-z0-9_-]/g, '_')
@@ -6965,7 +6991,7 @@ function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onRe
     onClick: e => e?.stopPropagation?.(),
     children: [
       ...modeRows(mode, row, onReport),
-      ...row('model', 'Model', formatPhaseModelLabel(c), { className: 'fc-sb-mono' }),
+      ...row('model', 'Model', cardText(formatPhaseModelLabel(c), '—'), { className: 'fc-sb-mono' }),
       ...localTargetRows(c, publish, row),
       ...arenaRows(c, arena, row),
       ...(panel ? panelRows(c, panel, row) : []),
@@ -6979,10 +7005,10 @@ function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onRe
       ...row('started', 'Started', fmtTime(c.started_at), { className: 'fc-sb-mono' }),
       ...row('completed', 'Completed', fmtTime(c.completed_at), { className: 'fc-sb-mono' }),
       ...(Array.isArray(c.parents) && c.parents.length
-        ? row('parents', 'Parents', c.parents.map(p => jsx('span', { key: p, className: 'fc-sb-chip', children: p })))
+        ? row('parents', 'Parents', c.parents.map(p => jsx('span', { key: p, className: 'fc-sb-chip', children: cardText(p, '—') })))
         : []),
-      ...(c.verdict ? row('verdict', 'Verdict', jsx('span', { className: 'fc-sb-tag', 'data-tone': tone || undefined, children: String(c.verdict) })) : []),
-      ...(c.last_outcome ? row('outcome', 'Outcome', String(c.last_outcome).replace(/_/g, ' '), { className: 'fc-sb-mono' }) : []),
+      ...(c.verdict ? row('verdict', 'Verdict', jsx('span', { className: 'fc-sb-tag', 'data-tone': tone || undefined, children: cardText(c.verdict) })) : []),
+      ...(c.last_outcome ? row('outcome', 'Outcome', cardText(String(c.last_outcome).replace(/_/g, ' ')), { className: 'fc-sb-mono' }) : []),
       ...row('card-id', 'Card ID', [
         jsx('span', { key: 'id', className: 'fc-sb-mono', children: c.id }),
         jsxs('button', {
@@ -7000,7 +7026,7 @@ function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onRe
         })
       ]),
       ...CardDecisions({ card: c, trail }),
-      ...(c.summary ? row('summary', 'Worker summary', String(c.summary), { full: true, className: 'fc-sb-full fc-sb-summary' }) : [])
+      ...(c.summary ? row('summary', 'Worker summary', cardText(c.summary), { full: true, className: 'fc-sb-full fc-sb-summary' }) : [])
     ]
   })
 }
@@ -7032,10 +7058,13 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
   const rework = c.phase === 'implement' && c.runs > 1
   const dur = c.active_duration_seconds ?? c.elapsed_seconds
   const drawerId = `fc-sb-card-${domSafe(c.id)}`
-  const title = stripTag(c.title)
+  const title = cardTitle(c)
+  const verdict = c.verdict ? barrierStr(String(c.verdict)) : null
+  const vendor = c.panel_vendor ? barrierStr(String(c.panel_vendor)) : null
+  const pr = c.pr && !mentionsHoldout(c.pr) ? c.pr : null
   const callouts = cardCallouts(c, wsCards)
   const dotStatus = ask ? 'needs_input' : rej ? 'reject' : inc ? 'inconclusive' : c.status
-  const repoName = c.pr?.repo ? String(c.pr.repo).split('/').pop() : ''
+  const repoName = pr?.repo ? String(pr.repo).split('/').pop() : ''
   const arenaTag = cardArenaTag(c)
   return jsxs('article', {
     className: 'fc-sb-card',
@@ -7063,17 +7092,17 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
         className: 'fc-sb-card-top',
         children: [
           jsx('span', { className: 'fc-sb-dot', 'data-status': dotStatus, role: 'img', 'aria-label': `Status: ${ask ? 'needs input' : rej ? 'rejected' : inc ? 'inconclusive' : c.status}` }),
-          jsx('span', { className: 'fc-sb-tag', 'data-phase': c.phase, children: PHASE_LABEL[c.phase] || c.phase || 'other' }),
+          jsx('span', { className: 'fc-sb-tag', 'data-phase': barrierStr(c.phase) || undefined, children: PHASE_LABEL[c.phase] || barrierStr(c.phase) || 'other' }),
           arenaTag
             ? jsx('span', { className: 'fc-sb-vendor fc-sb-arena-tag', 'data-arena-role': c.arena_role, title: arenaTag.title, children: arenaTag.text })
-            : c.panel_vendor ? jsx('span', { className: 'fc-sb-vendor', 'data-panel-vendor': String(c.panel_vendor), title: 'Panel lane vendor', children: String(c.panel_vendor) }) : null,
-          c.verdict ? jsx('span', { className: 'fc-sb-tag', 'data-tone': tone || undefined, 'data-verdict': c.verdict, children: String(c.verdict) }) : null,
+            : vendor ? jsx('span', { className: 'fc-sb-vendor', 'data-panel-vendor': vendor, title: 'Panel lane vendor', children: vendor }) : null,
+          verdict ? jsx('span', { className: 'fc-sb-tag', 'data-tone': tone || undefined, 'data-verdict': verdict, children: verdict }) : null,
           round > 0 ? jsx('span', { className: 'fc-sb-tag fc-sb-fixtag', 'data-tone': 'warn', title: `Fix round ${round}`, children: `Fix ${round}` }) : null,
           rework && !open ? jsx('span', { className: 'fc-sb-tag', 'data-tone': 'warn', title: `${c.runs} runs`, children: 'rework' }) : null,
           jsx('span', { className: 'fc-sb-dur', title: `Active ${fmtDur(c.active_duration_seconds)} · Wall ${fmtDur(c.elapsed_seconds)}`, children: fmtDur(dur) })
         ]
       }),
-      jsx('h4', { className: 'fc-sb-card-title', title: c.title || '', children: title }),
+      jsx('h4', { className: 'fc-sb-card-title', title: barrierStr(c.title) || title, children: title }),
       ...callouts.map((co, i) => jsxs('div', {
         key: `co-${i}`,
         className: 'fc-sb-callout',
@@ -7110,10 +7139,10 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
             : null,
           jsx(PrLink, {
             ctx,
-            pr: c.pr,
+            pr,
             className: 'fc-sb-pr',
-            title: c.pr ? `Open ${c.pr.repo}#${c.pr.number}` : '',
-            children: [`${repoName}#${c.pr?.number ?? ''}`, jsx(Icon, { key: 'ext', name: 'ext', size: 10 })]
+            title: pr ? `Open ${pr.repo}#${pr.number}` : '',
+            children: [`${repoName}#${pr?.number ?? ''}`, jsx(Icon, { key: 'ext', name: 'ext', size: 10 })]
           }),
           ask
             ? jsxs('button', {
@@ -7284,6 +7313,7 @@ function HistRow({ card: c, unitCards, onOpen }) {
   const tone = verdictTone(c.verdict)
   // A title the barrier withholds falls back to the phase name, never to an empty row.
   const title = barrierStr(stripTag(c.title)) || HIST_NAME[c.phase] || 'Card'
+  const verdict = c.verdict ? barrierStr(String(c.verdict)) : null
   return jsx('li', {
     className: 'fc-sb-hrow',
     'data-id': c.id,
@@ -7293,13 +7323,13 @@ function HistRow({ card: c, unitCards, onOpen }) {
       className: 'fc-sb-hrow-btn',
       'data-action': 'open-history-card',
       'aria-expanded': 'false',
-      'aria-label': `${HIST_KIND[c.phase] || c.phase} · ${title}${c.verdict ? ` · ${c.verdict}` : ''}${sup ? ' · superseded' : ''}. Show details`,
+      'aria-label': `${HIST_KIND[c.phase] || barrierStr(c.phase) || 'CARD'} · ${title}${verdict ? ` · ${verdict}` : ''}${sup ? ' · superseded' : ''}. Show details`,
       title,
       onClick: e => { e?.stopPropagation?.(); onOpen() },
       children: [
         sup ? jsx(SbIcon, { name: 'x', className: 'fc-sb-i--sup' }, 'i') : jsx('span', { className: 'fc-sb-dot', 'data-status': c.status }, 'i'),
         jsx('span', { className: 'fc-sb-k', children: HIST_KIND[c.phase] || 'CARD' }, 'k'),
-        c.verdict ? jsx('span', { className: 'fc-sb-tag', 'data-tone': tone === 'warn' ? 'warn' : tone || undefined, children: String(c.verdict) }, 'v') : null,
+        verdict ? jsx('span', { className: 'fc-sb-tag', 'data-tone': tone === 'warn' ? 'warn' : tone || undefined, children: verdict }, 'v') : null,
         jsx('span', { className: 't', children: title }, 't'),
         jsx('span', { className: 'fc-sb-dur', children: fmtDur(c.active_duration_seconds ?? c.elapsed_seconds) }, 'd')
       ]
@@ -7307,8 +7337,8 @@ function HistRow({ card: c, unitCards, onOpen }) {
   })
 }
 
-function RoundHistoryGroup({ unit, cards, open, onToggle, renderCard, cardOpen }) {
-  const listId = `fc-sb-hist-${domSafe(unit.key)}`
+function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, cardOpen }) {
+  const listId = `fc-sb-hist-${domSafe(wsKey)}-${domSafe(unit.key)}`
   const ids = new Set(cards.map(c => c.id))
   const last = unit.rounds.length - 1
   const groups = unit.rounds.map(r => ({ r, cs: r.cards.filter(c => ids.has(c.id)) })).filter(g => g.cs.length)
@@ -7363,12 +7393,14 @@ function unitAria(unit) {
   return `${ref}, ${unit.title || 'untitled'}, ${unit.word}${loop}`
 }
 
-function DeliveryUnit({ unit, ui, open, onToggle, histOpen, onHist, renderCard, isHuman, panel, arena }) {
-  const bodyId = `fc-sb-unit-${domSafe(unit.key)}`
+function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, renderCard, isHuman, panel, arena }) {
+  const bodyId = `fc-sb-unit-${domSafe(wsKey)}-${domSafe(unit.key)}`
   const vis = new Set(unit.visible)
   const curIdx = unit.rounds.length - 1
   const roundOf = new Map(unit.rounds.flatMap(r => r.cards.map(c => [c.id, r.index])))
-  const spot = unit.cards.filter(c => vis.has(c) && (statusBucket(c, ui.wsCards) !== 'done' || isHuman(c)))
+  // Spotlight holds only the current round's open work; earlier rounds, finished or not, fold into history.
+  const current = new Set(unit.rounds[curIdx]?.cards || [])
+  const spot = unit.cards.filter(c => vis.has(c) && current.has(c) && (statusBucket(c, ui.wsCards) !== 'done' || isHuman(c)))
   const spotIds = new Set(spot.map(c => c.id))
   const hist = unit.cards.filter(c => vis.has(c) && !spotIds.has(c.id))
   const showPanel = panel && panel.lanes.some(l => unit.rounds[curIdx]?.cards.some(c => c.id === l.cardId))
@@ -7423,7 +7455,7 @@ function DeliveryUnit({ unit, ui, open, onToggle, histOpen, onHist, renderCard, 
                     ]
                   }, 'spot')
                 : null,
-              hist.length ? jsx(RoundHistoryGroup, { unit, cards: hist, open: histOpen, onToggle: onHist, renderCard, cardOpen: ui.cardOpen }, 'hist') : null
+              hist.length ? jsx(RoundHistoryGroup, { wsKey, unit, cards: hist, open: histOpen, onToggle: onHist, renderCard, cardOpen: ui.cardOpen }, 'hist') : null
             ]
           }, 'body')
         : null
@@ -7600,6 +7632,7 @@ function Workstream({ ctx, ws, ui }) {
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete)
     const ho = disc(`hist:${key}:${u.key}`, false)
     return jsx(DeliveryUnit, {
+      wsKey: key,
       unit: u,
       ui: unitUi,
       open: uo.open,
