@@ -403,7 +403,7 @@ class TestPanelSpawn(unittest.TestCase):
     STANDARD_KEYS = {
         "ok", "tenant", "repo", "pr_number", "verify_diff_task_id", "verify_blackbox_task_id", "diff_model",
         "blackbox_model", "subscribed", "harness_present", "harness_path",
-        "target_mode", "branch", "base_branch", "head_sha",
+        "target_mode", "branch", "base_branch", "head_sha", "blackbox_card_id", "blackbox_mode",
     }
 
     def test_standard_rigor_unchanged(self):
@@ -414,6 +414,8 @@ class TestPanelSpawn(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", "t-std", 5, session_id="s")
             self.assertEqual(set(res), self.STANDARD_KEYS | {"rigor", "panel"})
             self.assertEqual((res["rigor"], res["panel"]), ("standard", None))
+            self.assertEqual((res["blackbox_mode"], res["blackbox_card_id"]),
+                             ("layer_a_and_b", res["verify_blackbox_task_id"]))
             self.assertEqual(_task_count(), 2)
             diff, bb = _get_task(res["verify_diff_task_id"]), _get_task(res["verify_blackbox_task_id"])
             self.assertEqual(diff.title, "[verify:diff] acme/svc#5")
@@ -424,6 +426,9 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertIn(str(holdout_dir_path("t-std")), bb.body)
             row = _trail_rows("spawn_verify", "t-std")[0]
             self.assertEqual(row["evidence"]["rigor"], "standard")
+            self.assertEqual((row["evidence"]["blackbox_mode"], row["evidence"]["blackbox_card_id"]),
+                             ("layer_a_and_b", res["verify_blackbox_task_id"]))
+            self.assertNotIn("layer_a_receipt", row["evidence"])
             self.assertNotIn("panel_id", row["evidence"])
 
     def test_high_rigor_fails_closed(self):
@@ -514,6 +519,35 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertEqual((ev["rigor"], ev["panel_id"], ev["vendors"]), ("high", panel["panel_id"], ["anthropic", "openai"]))
             self.assertEqual([lane["vendor"] for lane in ev["panel_lanes"]], ["anthropic", "openai"])
             self.assertTrue(ev["harness_present"])
+
+    def test_standard_failed_subscription_still_subscribes_every_card(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            sub = mock.Mock(side_effect=[False, True])
+            with mock.patch("factonio.orchestrator.auto_subscribe_task", sub):
+                res = spawn_verification_pair("acme/svc", "t-sub", 5, session_id="s")
+            self.assertEqual(sub.call_count, 2)
+            self.assertEqual([c.args[1] for c in sub.call_args_list],
+                             [res["verify_diff_task_id"], res["verify_blackbox_task_id"]])
+            self.assertIs(res["subscribed"], False)
+
+    def test_panel_failed_subscription_subscribes_every_lane_and_hides_private_key(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            sub = mock.Mock(side_effect=[False, False, True, True])
+            with mock.patch("factonio.orchestrator.auto_subscribe_task", sub):
+                res = spawn_verification_pair("acme/svc", "t-psub", 8, rigor="high", panel_models=TWO_VENDORS,
+                                              session_id="s")
+            lanes = res["panel"]["lanes"]
+            expected = [tid for lane in lanes for tid in (lane["verify_diff_task_id"], lane["verify_blackbox_task_id"])]
+            self.assertEqual([c.args[1] for c in sub.call_args_list], expected)
+            self.assertIs(res["subscribed"], False)
+            for lane in lanes:
+                self.assertNotIn("_subscribed", lane)
 
     def test_spawn_verify_tool_passes_rigor_and_panel(self):
         with isolated_hermes_home() as home:

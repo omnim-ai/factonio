@@ -23,6 +23,7 @@ from .harness import (
     check_harness,
     prove_probe_sensitivity,
     prove_red_before_green,
+    run_blackbox_layer_a,
     show_harness,
     verify_formal_trace,
 )
@@ -360,7 +361,38 @@ def _tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         rigor=args.get("rigor") or None,
         panel_models=args.get("panel_models") or None,
         session_id=kwargs.get("session_id"),
+        fast_path=args.get("fast_path"),
     )
+
+
+_HOOK_EVIDENCE_ITEMS: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
+# Passed through raw: `spawn_verification_pair` refuses unknown keys and escalates malformed values (fail closed).
+_FAST_PATH_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Optional earned fast-path evidence for formal_verification.evaluate_verification_fast_path (omit for full "
+        "verification). The harness fields come from factonio_bootstrap_verify(action='run-layer-a'). At "
+        "rigor=standard, a fast_path Diff mode with Layer B skipped, no escalation and a clean passing "
+        "layer_a_result spawns only the Diff card (blackbox_mode: layer_a_deterministic)."
+    ),
+    "properties": {
+        "enabled": {"type": "boolean", "description": "Opt in to the fast path (anything but true escalates)."},
+        "changed_files": {"type": "array", "items": {"type": "string"}, "description": "Repo-relative changed files."},
+        "pure_core_globs": {"type": "array", "items": {"type": "string"},
+                            "description": "Globs of pure-core files eligible for the fast path."},
+        "required_hooks": {"type": "array", "items": {**_HOOK_EVIDENCE_ITEMS, "properties": {
+            "name": {"type": "string"}, "kind": {"type": "string", "enum": list(HOOK_KINDS)},
+            "optional": {"type": "boolean"}}}, "description": "Declared hooks ({name, kind, optional})."},
+        "hook_results": {"type": "array", "items": {**_HOOK_EVIDENCE_ITEMS, "properties": {
+            "name": {"type": "string"}, "ok": {"type": "boolean"}}}, "description": "Hook results ({name, ok})."},
+        "layer_a_result": {"type": "object", "description": "run-layer-a layer_a_result receipt (ran, ok, ...)."},
+        "holdout_scenarios": {"type": "array", "items": {"type": "object", "properties": {
+            "name": {"type": "string"}, "executable": {"type": "boolean"}}},
+            "description": "Opaque scenario classification from run-layer-a ({name, executable})."},
+        "has_ui": {"type": "boolean", "description": "True when the change touches UI (forces full verification)."},
+        "formal_specs_in_sync": {"type": "boolean", "description": "Every formal_spec hook is in sync."},
+    },
+}
 
 
 _SPAWN_VERIFY_TOOL = ToolSpec(
@@ -372,7 +404,10 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
         "(+ optional base_branch); passing both, neither, or a branch without a full SHA fails closed. "
         "rigor='high' (or the repo's default_rigor) instead fans out one Diff + Black-Box pair per member of a "
         "multi-vendor verify panel under a shared panel_id, failing closed unless the panel spans >= 2 vendor "
-        "families; aggregate the lanes with factonio_evaluate_panel."
+        "families; aggregate the lanes with factonio_evaluate_panel. Optional fast_path evidence (from "
+        "factonio_bootstrap_verify action=run-layer-a) can earn a fast_path Diff Check and, at rigor=standard with a "
+        "clean passing Layer A receipt, replace the Black-Box card with the deterministic Layer A "
+        "(blackbox_mode: layer_a_deterministic)."
     ),
     parameters={
         "type": "object",
@@ -420,6 +455,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
                 },
                 "description": "rigor=high: explicit panel members overriding the configured verify_panel.",
             },
+            "fast_path": _FAST_PATH_SCHEMA,
         },
         "required": ["repo", "tenant"],
     },
@@ -801,6 +837,13 @@ def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
                                timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
 
 
+def _harness_run_layer_a(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if not args.get("holdout_dir"):
+        raise ValueError("action=run-layer-a requires holdout_dir")
+    return run_blackbox_layer_a(repo, holdout_dir=args["holdout_dir"], base_ref=args.get("base_ref") or None,
+                                timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
+
+
 def _harness_show(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     return show_harness(repo)
 
@@ -817,6 +860,7 @@ _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "prove-red": _harness_prove_red,
     "prove-sensitivity": _harness_prove_sensitivity,
     "verify-trace": _harness_verify_trace,
+    "run-layer-a": _harness_run_layer_a,
 }
 
 
@@ -847,14 +891,17 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "runs cmd (positive control, must exit 0) and negative_cmd (faulted, must exit a real nonzero code; exit 0 "
         "is vacuous, 126/127/timeout unrunnable) in place without writing to the repo; verify-trace validates a "
         "schema-v1 JSONL boundary trace (trace_path) against a formal trace config (config_path) and replays it "
-        "with pinned Quint `--backend typescript` in a temp dir. Black-Box Verification cards receive the harness "
-        "automatically."
+        "with pinned Quint `--backend typescript` in a temp dir; run-layer-a runs the deterministic zero-LLM "
+        "Black-Box Layer A (check with Doctor, hooks and CQS plus every executable .py/.js/.mjs/.cjs scenario in "
+        "holdout_dir, shell-free with zero repo mutations) and returns barrier-safe fast_path evidence "
+        "(layer_a_result, holdout_scenarios with opaque names, required_hooks, hook_results). Black-Box "
+        "Verification cards receive the harness automatically."
     ),
     parameters={
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                                  "verify-trace"],
+                                                  "verify-trace", "run-layer-a"],
                        "default": "init"},
             "repo": {"type": "string", "description": "Registered repo slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
@@ -959,8 +1006,11 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                            "(relative paths resolve against the repo)."},
             "spec_path": {"type": "string",
                           "description": "verify-trace: override the config's repo-relative `.qnt` spec_path."},
+            "holdout_dir": {"type": "string", "description": "run-layer-a (required): hidden scenario directory; "
+                            "executable scripts run, prose scenarios are classified only."},
             "timeout": {"type": "integer", "minimum": 1,
-                        "description": "prove-red / prove-sensitivity / verify-trace: per-run timeout in seconds."},
+                        "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
+                        "in seconds."},
             "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
             "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
         },

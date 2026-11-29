@@ -17,6 +17,9 @@ warn_unused_ignores = true
 warn_redundant_casts = true
 check_untyped_defs = true
 ignore_missing_imports = true
+# Module names come from the listed files, not the checkout directory, so `uvx mypy` also passes in a
+# hyphenated checkout or worktree (e.g. `factonio-audit/`), whose name is not a valid package name.
+explicit_package_bases = true
 # Incremental floor: only the listed modules are checked; imported-but-unlisted modules stay silent.
 follow_imports = "silent"
 files = [

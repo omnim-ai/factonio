@@ -72,3 +72,9 @@ hermes factonio harness verify-trace . --config .factonio/formal/panel_consensus
 ## Drift classifier
 
 `formal_verification.classify_formal_drift(changes, model_updated_from_code=..., model_check_passed=..., reproved_mutation_ok=..., trace_validation_passed=...)` takes `[{file, classification, summary, evidence?, replayed_against_code?}]` and returns `counts`, `model_drift_items`, `bug_candidate_items` (each with `confirmed_product_bug`), `unreplayed_bug_candidates`, `model_update_required`, `can_advance_sync_commit` and `blocking_reasons`.
+
+## Commit provenance: `verified_commit` vs `sync_commit`
+
+- `mutation_proof.verified_commit` and `sensitivity_probes[*].verified_commit` are provenance receipts: the commit a proof last ran at. A squash merge may leave them unreachable (the pre-squash branch commit is gone); `harness check` and `harness audit` stay valid because receipts are never resolved.
+- `sync_commit` is a live contract: it must resolve to a reachable commit, or `harness check` fails closed (`valid: false`, `unresolved_sync_commits`) and `harness audit` reports `drifted: true` / `harness_gap`. After a covered file changes, advance `sync_commit` to the commit that finalized it, as the PR's final harness commit, and merge with a merge commit (not squash) so it stays reachable.
+- The deterministic Black-Box Layer A (`harness run-layer-a`) needs `formal_specs_in_sync`, so a stale or unresolved `sync_commit` also blocks the single-card fast path.

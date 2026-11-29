@@ -18,13 +18,15 @@ from .trail import (
     BEST_EFFORT_BUDGET_S,
     best_effort,
     contains_holdout_reference,
+    query_decisions,
     record_metric_snapshot,
     summarize_metric_snapshots,
     summarize_trail,
     workstream_modes_from_trail,
 )
-from .validators import safe_tenant_dirname
+from .validators import is_full_sha, safe_tenant_dirname
 from .verification import (  # public re-exports: verification projections moved out of metrics
+    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     aggregate_panel_verdicts as aggregate_panel_verdicts,
     card_targets as card_targets,
     card_verdict as card_verdict,
@@ -41,6 +43,7 @@ from .verification import (  # public re-exports: verification projections moved
     load_runs_by_task,
     summarize_panel as summarize_panel,
     text_or_none,
+    valid_layer_a_receipt,
 )
 from .vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
@@ -158,15 +161,15 @@ def _percentile(values: list[float], pct: float) -> Optional[float]:
     return round(s[idx], 1)
 
 
+def _since_iso(cutoff: Optional[float]) -> Optional[str]:
+    return datetime.fromtimestamp(cutoff, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ") if cutoff is not None else None
+
+
 def _trail_metrics(
     *, tenant: Optional[str], cutoff: Optional[float], trail_db: Optional[Path] = None
 ) -> dict[str, Any]:
     """Additive `trail` block summarizing `trail.db` decisions for the same tenant/range window."""
-    since = (
-        datetime.fromtimestamp(cutoff, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        if cutoff is not None
-        else None
-    )
+    since = _since_iso(cutoff)
     try:
         summary = summarize_trail(tenant=tenant, since=since, db_path=trail_db)
     except (sqlite3.Error, OSError):
@@ -191,6 +194,120 @@ def _history_metrics(*, tenant: Optional[str], trail_db: Optional[Path] = None) 
     return {"snapshot_count": int(summary.get("total") or 0), "latest_ts": summary.get("latest_ts")}
 
 
+def _layer_a_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
+    """Active `spawn_verify` rows that replaced the Black-Box card with a deterministic Layer A (read-only);
+    each is its evidence plus the row's ``tenant`` under ``_row_tenant``."""
+    try:
+        rows = query_decisions(tenant=tenant, phase="verify", since=since, limit=500, db_path=trail_db,
+                               include_superseded=False)
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        ev = r.get("evidence") or {}
+        if (r.get("decision") == "spawn_verify" and ev.get("blackbox_mode") == BLACKBOX_MODE_LAYER_A_DETERMINISTIC
+                and ev.get("verify_blackbox_task_id") is None):
+            out.append({**ev, "_row_tenant": r.get("tenant")})
+    return out
+
+
+def _layer_a_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The ``verify_diff_task_id`` cards the rows name, by id (read-only; unreadable -> none, so fail closed)."""
+    ids = sorted({ev["verify_diff_task_id"] for ev in rows if isinstance(ev.get("verify_diff_task_id"), str)
+                  and ev["verify_diff_task_id"]})
+    conn = _open_ro(db_path) if ids else None
+    if conn is None:
+        return {}
+    try:
+        with closing(conn):
+            found = chunked_in_query(conn, "SELECT id, title, assignee, tenant, skills, body, result FROM tasks "
+                                           "WHERE id IN ({placeholders})", ids)
+    except sqlite3.Error:
+        return {}
+    return {str(r["id"]): dict(r) for r in found}
+
+
+def _layer_a_target_mode(ev: Mapping[str, Any]) -> Optional[str]:
+    """``local`` / ``pr`` when the row names exactly one target kind consistent with ``target_mode``, else None."""
+    has_local = ev.get("branch") is not None or ev.get("base_branch") is not None
+    inferred = {(True, False): "local", (False, True): "pr"}.get((has_local, ev.get("pr_number") is not None))
+    return inferred if ev.get("target_mode") in (None, inferred) else None
+
+
+def _same_repo(ev: Mapping[str, Any], repo: Any) -> bool:
+    want = ev.get("repo")
+    return want is None or (isinstance(want, str) and isinstance(repo, str) and want.lower() == repo.lower())
+
+
+def _local_target_matches(ev: Mapping[str, Any], local: Optional[dict[str, Any]]) -> bool:
+    if local is None or not is_full_sha(ev.get("head_sha")):
+        return False
+    return ((ev.get("branch"), ev.get("base_branch")) == (local["branch"], local["base_branch"])
+            and str(ev["head_sha"]).lower() == str(local["head_sha"]).lower() and _same_repo(ev, local.get("repo")))
+
+
+_EXPECTED_HEAD_PREFIX = "- Expected HEAD SHA: `"
+
+
+def _card_expected_head(card: Mapping[str, Any]) -> Optional[str]:
+    """The one full SHA (lowercased) the Diff card's ``- Expected HEAD SHA:`` stamp binds; missing, malformed or
+    conflicting stamps -> None."""
+    stamps = {line[len(_EXPECTED_HEAD_PREFIX):] for line in str(card.get("body") or "").splitlines()
+              if line.startswith(_EXPECTED_HEAD_PREFIX)}
+    value = stamps.pop() if len(stamps) == 1 else ""
+    return value[:-1].lower() if value.endswith("`") and is_full_sha(value[:-1]) else None
+
+
+def _pr_target_matches(ev: Mapping[str, Any], pr: Optional[dict[str, Any]], card: Mapping[str, Any]) -> bool:
+    num, sha, expected = ev.get("pr_number"), ev.get("head_sha"), _card_expected_head(card)
+    if pr is None or isinstance(num, bool) or not isinstance(num, int):
+        return False
+    if expected is None or not is_full_sha(sha) or str(sha).lower() != expected:
+        return False
+    return num == pr["number"] and _same_repo(ev, pr.get("repo"))
+
+
+def _layer_a_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]]) -> bool:
+    """A Layer A row counts as a pass only with a valid receipt, no Black-Box card, and a target that matches the
+    named ``verify-diff`` card (same tenant) exactly, PR targets including the card's expected full HEAD SHA;
+    anything else fails closed."""
+    if not valid_layer_a_receipt(ev.get("layer_a_receipt")) or ev.get("blackbox_card_id") is not None:
+        return False
+    card = diff_cards.get(str(ev.get("verify_diff_task_id")))
+    if card is None or classify_phase(card) != "verify-diff":
+        return False
+    if ev.get("_row_tenant") and card.get("tenant") != ev.get("_row_tenant"):
+        return False
+    pr, local = card_targets(card, [])
+    mode = _layer_a_target_mode(ev)
+    return (mode == "local" and _local_target_matches(ev, local)) or (mode == "pr" and _pr_target_matches(ev, pr, card))
+
+
+def _in_assignee_scope(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]], assignee: str) -> bool:
+    """A Layer A row belongs to ``assignee`` unless its named Diff card exists under another assignee; a missing
+    card stays in scope so a tampered receipt still counts as ``inconclusive`` (fail closed)."""
+    card = diff_cards.get(str(ev.get("verify_diff_task_id")))
+    return card is None or card.get("assignee") == assignee
+
+
+def _apply_layer_a_metrics(result: dict[str, Any], rows: list[dict[str, Any]],
+                           diff_cards: Mapping[str, dict[str, Any]]) -> None:
+    """Count each deterministic Layer A as a Black-Box pass only when `_layer_a_row_verified`, else `inconclusive`;
+    additive ``deterministic_layer_a`` (the verified count) appears only when such rows exist."""
+    if not rows:
+        return
+    bb = result["verification"]["blackbox"]
+    passed = sum(1 for ev in rows if _layer_a_row_verified(ev, diff_cards))
+    bb["deterministic_layer_a"] = passed
+    bb["pass"] += passed
+    bb["inconclusive"] += len(rows) - passed
+    total = bb["pass"] + bb["reject"] + bb["inconclusive"]
+    bb["pass_rate"] = round(bb["pass"] / total, 3) if total else None
+    esc = result["escapes"]
+    esc["verified_total"] = max(result["verification"]["diff"]["pass"], bb["pass"])
+    esc["escape_rate"] = round(esc["count"] / esc["verified_total"], 3) if esc["verified_total"] else None
+
+
 def compute_metrics(
     db_path: Path,
     *,
@@ -204,9 +321,12 @@ def compute_metrics(
     result = _compute_kanban_metrics(db_path, range_key=range_key, tenant=tenant, assignee=assignee, now=now)
     window = RANGE_SECONDS[range_key]
     now_ts = float(now if now is not None else time.time())
-    result["trail"] = _trail_metrics(
-        tenant=tenant, cutoff=(now_ts - window) if window is not None else None, trail_db=trail_db
-    )
+    cutoff = (now_ts - window) if window is not None else None
+    result["trail"] = _trail_metrics(tenant=tenant, cutoff=cutoff, trail_db=trail_db)
+    rows = _layer_a_rows(tenant=tenant, since=_since_iso(cutoff), trail_db=trail_db)
+    diff_cards = _layer_a_diff_cards(db_path, rows)
+    rows = [ev for ev in rows if _in_assignee_scope(ev, diff_cards, assignee)]
+    _apply_layer_a_metrics(result, rows, diff_cards)
     result["history"] = _history_metrics(tenant=tenant, trail_db=trail_db)
     return result
 

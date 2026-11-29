@@ -39,7 +39,7 @@ from factonio import formal_verification as fv
 TOOL = PLUGIN_ROOT / "tools" / "formal_trace_check.py"
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
-SYNC_COMMIT = "3c31eebe3836fe1486b741f3bed0d09665366c28"
+SYNC_COMMIT = "48228c660b1a7334c3fc7f6cf9d9afb724943d65"
 HAS_NPX = shutil.which("npx") is not None
 
 
@@ -773,7 +773,8 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
         if register:
             _register(home)
         res = spawn_verification_pair("acme/svc", "t-fast", 5, head_sha=SHA, **kwargs)
-        return res, _get_task(res["verify_diff_task_id"]), _get_task(res["verify_blackbox_task_id"])
+        bb_id = res["verify_blackbox_task_id"]
+        return res, _get_task(res["verify_diff_task_id"]), _get_task(bb_id) if bb_id else None
 
     def test_default_is_byte_identical_full_verification(self):
         with isolated_hermes_home() as home:
@@ -810,8 +811,11 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             self.assertIn("Escalation: 1 high-risk file(s) touched (public_api)", diff.body)
             self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
         with isolated_hermes_home() as home:
-            res, _, bb = self._spawn(home, fast_path=_eligible())
+            # A Layer A receipt naming holdout earns Layer B skipped, but never the deterministic single card.
+            leaky = {"ran": True, "ok": True, "detail": "holdout/s1.md"}
+            res, _, bb = self._spawn(home, fast_path=_eligible(layer_a_result=leaky))
             self.assertEqual(res["verification_mode"]["blackbox_layer_b_required"], False)
+            self.assertEqual(res["blackbox_mode"], "layer_a_and_b")
             self.assertIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
         with isolated_hermes_home() as home:
             from factonio.orchestrator import spawn_verification_pair

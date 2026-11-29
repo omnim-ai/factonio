@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from .vocabulary import HOOK_KINDS
+from .vocabulary import HOOK_KINDS, QUINT_RUN_COMMAND
 
 CAPABILITY_CATEGORIES: tuple[str, ...] = (
     "typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
@@ -129,7 +129,8 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    installs=_node_installs("jscpd", "jscpd")),
     CapabilitySpec("code_health_tools", "python-code-health", "python", "python3", "python3 tools/code_health_check.py",
                    ("tools/code_health_check.py",)),
-    CapabilitySpec("formal_verifiers", "quint", "any", "quint", "quint verify", ("*.qnt",)),
+    CapabilitySpec("formal_verifiers", "quint", "any", "quint", QUINT_RUN_COMMAND, ("*.qnt",), ("@informalsystems/quint",),
+                   installs=_node_installs("@informalsystems/quint", "quint")),
     CapabilitySpec("formal_verifiers", "tlc", "any", "tlc", "tlc", ("*.tla",)),
     CapabilitySpec("mutation_tools", "python-mutation-check", "python", "python3", f"python3 {MUTATION_CHECK}",
                    (MUTATION_CHECK,)),
