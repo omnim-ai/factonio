@@ -1677,12 +1677,13 @@ def _path_fingerprint(path: Path) -> tuple[Any, ...]:
 
 def _watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
     """Live paths matching ``watch_paths`` (one `os.walk(followlinks=False)` pruned to reachable directories);
-    the flag is True past `_MAX_LIVE_SCAN` entries (fail closed)."""
+    the flag is True past `_MAX_LIVE_SCAN` entries or when any reachable directory cannot be listed (fail closed)."""
     found: set[str] = set()
     if not globs:
         return found, False
     seen = 0
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    walk_errors: list[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append, followlinks=False):
         sub = os.path.relpath(dirpath, root).replace(os.sep, "/")
         prefix = "" if sub == "." else f"{sub}/"
         seen += len(dirnames) + len(filenames)
@@ -1691,7 +1692,7 @@ def _watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
         found.update(prefix + n for n in [*dirnames, *filenames] if _any_match(globs, prefix + n))
         dirnames[:] = [d for d in dirnames if d != ".git" and not os.path.islink(os.path.join(dirpath, d))
                        and _could_prefix_match(globs, prefix + d)]
-    return found, False
+    return found, bool(walk_errors)
 
 
 def _cqs_repo_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
@@ -1704,14 +1705,15 @@ def _cqs_repo_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
         files = sorted({rel for rel in proc.stdout.split("\0") if rel})
         return files[:MAX_SCAN_FILES], len(files) > MAX_SCAN_FILES
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    walk_errors: list[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d != ".git")
         sub = os.path.relpath(dirpath, root).replace(os.sep, "/")
         prefix = "" if sub == "." else f"{sub}/"
         found.extend(prefix + n for n in [*dirnames, *filenames])
         if len(found) > MAX_SCAN_FILES:
             return sorted(found)[:MAX_SCAN_FILES], True
-    return sorted(found), False
+    return sorted(found), bool(walk_errors)
 
 
 def _snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
@@ -1728,6 +1730,7 @@ def _snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dic
     inventory, state["inventory_truncated"] = _cqs_repo_files(root, is_git)
     for rel in sorted({*inventory, *watched}):
         state["files"][rel] = _path_fingerprint(root / rel)
+    state["unreadable"] = sorted(rel for rel, fp in state["files"].items() if fp[0] == "error")
     return state
 
 
@@ -1759,7 +1762,11 @@ def _cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout
         if changed:
             reasons.append(f"{label.replace('_', ' ')} changed {', '.join(changed[:5])}")
     if any(s["truncated"] for s in (s0, s1, s2)):
-        reasons.append(f"watch_paths scan exceeded {_MAX_LIVE_SCAN} entries")
+        reasons.append(f"watch_paths scan exceeded {_MAX_LIVE_SCAN} entries or hit an unreadable directory; "
+                       "unlisted watched paths are unverifiable")
+    unreadable = sorted({rel for s in (s0, s1, s2) for rel in s["unreadable"]})
+    if unreadable:
+        reasons.append(f"could not read {', '.join(unreadable[:5])}; unreadable paths are unverifiable")
     if any(s["inventory_truncated"] for s in (s0, s1, s2)):
         reasons.append(f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; "
                        "unlisted files are unverifiable")
@@ -1975,8 +1982,8 @@ def _feature_cqs_errors(label: str, feat: dict[str, Any]) -> list[str]:
 
 def _deprecated_kinds(hooks: Any) -> list[str]:
     items = hooks if isinstance(hooks, list) else []
-    return sorted({h["kind"] for h in items
-                   if isinstance(h, dict) and isinstance(h.get("kind"), str) and h["kind"] in DEPRECATED_HOOK_KINDS})
+    return sorted({h["kind"].strip() for h in items if isinstance(h, dict) and isinstance(h.get("kind"), str)
+                   and h["kind"].strip() in DEPRECATED_HOOK_KINDS})
 
 
 def _schema_deprecation_error(manifest: Any, hooks: Any = None) -> Optional[str]:
@@ -2371,8 +2378,13 @@ def _covered_worktree_changes(
     result: dict[str, Any],
 ) -> list[str]:
     """Files changed since ``sha`` plus covered hidden-flag paths whose working tree differs. Exec-bit edits count
-    even under `core.filemode=false`. When the `ls-files -v` probe fails, every inventoried file counts as changed so required specs fail closed."""
-    changed = _changed_files(root, sha, include_harness_dir=True, trust_filemode=True)
+    even under `core.filemode=false`. When the `diff`, `status` or `ls-files -v` probe fails, every inventoried
+    file counts as changed so required specs fail closed."""
+    failed: list[str] = []
+    changed = _changed_files(root, sha, include_harness_dir=True, trust_filemode=True, failed=failed)
+    if failed:
+        result["warnings"].append(f"{' and '.join(failed)} failed; every covered file is treated as changed")
+        changed = [*changed, *files]
     if "hidden" not in probe:
         probe["hidden"] = _hidden_worktree_paths(root)
         if probe["hidden"] is None:
@@ -2412,7 +2424,7 @@ def _worktree_differs(root: Path, sha: str, rel: str) -> bool:
                 or os.fsencode(os.readlink(path)) != blob.stdout
         if mode in ("100644", "100755"):
             return not _is_real_file_under(root, rel) or path.read_bytes() != blob.stdout \
-                or bool(os.lstat(path).st_mode & 0o111) != (mode == "100755")
+                or bool(os.lstat(path).st_mode & stat.S_IXUSR) != (mode == "100755")
     except OSError:
         return True
     return True
@@ -3040,21 +3052,28 @@ def _audit_base(root: Path, base_ref: Optional[str], manifest: Optional[dict[str
 
 def _changed_files(
     root: Path, base_sha: Optional[str], *, include_harness_dir: bool = False, trust_filemode: bool = False,
+    failed: Optional[list[str]] = None,
 ) -> list[str]:
     """Paths changed in ``base_sha..HEAD`` plus the working tree; ``trust_filemode`` forces `core.filemode=true` so
-    an exec-bit flip is never hidden by a repository's `core.filemode=false`."""
+    an exec-bit flip is never hidden by a repository's `core.filemode=false`. Each failing git probe is appended
+    to ``failed`` when given."""
+    failures = failed if failed is not None else []
     changed: set[str] = set()
     filemode = ["-c", "core.filemode=true"] if trust_filemode else []
     if base_sha:
         proc = _git_ro(root, ["diff", "--name-only", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
         if proc.returncode == 0:
             changed.update(p for p in proc.stdout.split("\0") if p)
+        else:
+            failures.append("git diff")
     proc = _git_ro(root, [*filemode, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
                    timeout=60)
     if proc.returncode == 0:
         for rec in proc.stdout.split("\0"):
             if len(rec) > 3:
                 changed.add(rec[3:])
+    else:
+        failures.append("git status")
     if include_harness_dir:
         return sorted(changed)
     return sorted(p for p in changed if not (p == HARNESS_DIR_NAME or p.startswith(HARNESS_DIR_NAME + "/")))

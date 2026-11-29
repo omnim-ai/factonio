@@ -979,5 +979,139 @@ class TestFixRound5Regressions(unittest.TestCase):
             self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "in_sync")
 
 
+class TestFixRound6Regressions(unittest.TestCase):
+    """Panel vp_4ae44850db: unreadable CQS subtrees fail closed, hidden exec-bit freshness uses Git's owner-execute
+    bit, failed `git diff` / `git status` probes fail closed, and padded deprecated hook kinds refuse regeneration."""
+
+    def _locked_build_repo(self, home: Path, command: str) -> Path:
+        repo = TestCqsChecks()._repo(home, [command], watch_paths=["build/**"])
+        build = repo / "build"
+        build.mkdir()
+        (build / "data").write_text("orig\n", encoding="utf-8")
+        return repo
+
+    def test_cqs_unreadable_watched_subtree_fails_closed(self):
+        from factonio.harness import run_cqs_checks
+
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        for label, command, locked, ok in (
+            ("readable pure query", "cat build/data", False, True),
+            ("readable mutation", "printf changed >> build/data", False, False),
+            ("locked mutation", "chmod 700 build; printf changed >> build/data; chmod 000 build", True, False),
+        ):
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                repo = self._locked_build_repo(home, command)
+                build = repo / "build"
+                try:
+                    if locked:
+                        os.chmod(build, 0)
+                    res = run_cqs_checks(repo)
+                    self.assertIs(res["ok"], ok, res["errors"])
+                    code, out, _ = _cli("harness", "check", str(repo), "--run-cqs", "--json")
+                    self.assertEqual(code, 0 if ok else 1, out)
+                    if locked:
+                        self.assertTrue(any("unreadable directory" in e for e in res["errors"]), res["errors"])
+                        os.chmod(build, 0o700)
+                        self.assertIn(b"changed", (build / "data").read_bytes())
+                finally:
+                    os.chmod(build, 0o700)
+
+    def test_cqs_non_git_inventory_flags_unreadable_directory(self):
+        from factonio import harness
+
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        with isolated_hermes_home() as home:
+            root = home / "plain"
+            (root / "locked").mkdir(parents=True)
+            (root / "locked" / "f.txt").write_text("x\n", encoding="utf-8")
+            self.assertEqual(harness._cqs_repo_files(root, False)[1], False)
+            os.chmod(root / "locked", 0)
+            try:
+                self.assertEqual(harness._cqs_repo_files(root, False)[1], True)
+            finally:
+                os.chmod(root / "locked", 0o700)
+
+    def test_cqs_unreadable_file_fails_closed(self):
+        from factonio.harness import run_cqs_checks
+
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses file permissions")
+        with isolated_hermes_home() as home:
+            repo = TestCqsChecks()._repo(home, ["true"], watch_paths=["build/**"])
+            (repo / "build").mkdir()
+            secret = repo / "build" / "secret"
+            secret.write_text("x\n", encoding="utf-8")
+            os.chmod(secret, 0)
+            try:
+                res = run_cqs_checks(repo)
+            finally:
+                os.chmod(secret, 0o600)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("could not read build/secret" in e for e in res["errors"]), res["errors"])
+
+    def test_hidden_owner_exec_bit_removal_makes_required_formal_spec_stale(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                script = repo / "api" / "run.sh"
+                _write(repo, "api/run.sh", "#!/bin/sh\n")
+                os.chmod(script, 0o755)
+                sync = _commit_all(repo, "script")
+                self.assertIn("100755", _git(repo, "ls-files", "-s", "api/run.sh"))
+                bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], sync)])
+                _commit_all(repo, "harness")
+                _git(repo, "update-index", flag, "api/run.sh")
+                self.assertTrue(check_harness(str(repo), run_hooks=True)["valid"])
+                os.chmod(script, 0o655)
+                self.assertEqual(_git(repo, "status", "--porcelain"), "")
+                chk = TestFixRound3Regressions()._assert_stale(repo)
+                self.assertEqual(chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"], ["api/run.sh"])
+                os.chmod(script, 0o755)
+                self.assertTrue(check_harness(str(repo), run_hooks=True)["valid"])
+
+    def test_failed_diff_or_status_probe_fails_closed(self):
+        from factonio import harness
+
+        real = harness._git_ro
+        for probe in ("diff", "status"):
+            def broken(root: Path, args: list[str], probe: str = probe, **kw: Any) -> Any:
+                if probe in args and (probe != "diff" or "--name-only" in args):
+                    return real(root, [probe, "--definitely-not-an-option"], **kw)
+                return real(root, args, **kw)
+
+            with self.subTest(probe=probe), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                sync = _git(repo, "rev-parse", "HEAD")
+                harness.bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], sync)])
+                _commit_all(repo, "harness")
+                self.assertTrue(harness.check_harness(str(repo), run_hooks=True)["valid"])
+                with mock.patch.object(harness, "_git_ro", side_effect=broken):
+                    chk = harness.check_harness(str(repo), run_hooks=True)
+                self.assertEqual((chk["valid"], chk["ok"]), (False, False), chk["errors"])
+                self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "stale")
+                self.assertTrue(chk["errors"])
+                self.assertTrue(any(f"git {probe} failed" in w for w in chk["warnings"]), chk["warnings"])
+
+    def test_padded_deprecated_kind_refuses_regeneration(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        for kwargs in ({"force": True}, {"dry_run": True}):
+            with self.subTest(**kwargs), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+                manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+                manifest["hooks"][0]["kind"] = " invariant "
+                _rewrite_manifest(repo, **manifest)
+                before = {p.name: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+                with self.assertRaisesRegex(ValueError, "Refusing to regenerate over a deprecated harness") as ctx:
+                    bootstrap_verify_harness(str(repo), **kwargs)
+                self.assertIn("schema_version: 2", str(ctx.exception))
+                self.assertEqual({p.name: p.read_bytes() for p in (repo / ".factonio").iterdir()}, before)
+
+
 if __name__ == "__main__":
     unittest.main()
