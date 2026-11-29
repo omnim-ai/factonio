@@ -200,25 +200,29 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-head { flex: none; display: flex; flex-direction: column; gap: 7px; padding: 10px 12px 9px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
 .fc-sb-titlebar { display: flex; align-items: center; gap: 6px; min-height: 24px; }
 .fc-sb-title { margin: 0; font-size: 13px; font-weight: 600; }
-.fc-sb-count { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; line-height: 18px; padding: 0 6px; border-radius: 999px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); }
 .fc-sb-spacer { flex: 1; }
 .fc-sb-btn { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: transparent; font-size: 11.5px; cursor: pointer; white-space: nowrap; }
 .fc-sb-btn:hover { background: var(--ui-row-hover-background); }
 .fc-sb-btn--primary { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); font-weight: 600; }
 .fc-sb-btn--primary:hover { background: color-mix(in srgb, var(--ui-accent) 22%, transparent); }
+.fc-sb-btn--warn { border-color: color-mix(in srgb, var(--fc-sb-warn) 55%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-sb-btn--warn:hover { background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); }
 .fc-sb-seg { display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--ui-row-hover-background); border: 1px solid var(--ui-stroke-tertiary); }
 .fc-sb-seg button { flex: 1 1 0; min-width: 0; height: 22px; padding: 0 4px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary); font-size: 11.5px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-seg button:hover { color: var(--ui-text-primary); }
 .fc-sb-seg button[aria-pressed="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-primary); font-weight: 600; box-shadow: 0 0 0 1px var(--ui-stroke-secondary); }
 .fc-sb-seg--fit button { flex: 1 1 auto; font-size: 11px; }
-.fc-sb-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; }
+.fc-sb-row2 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.fc-sb-row2 > .fc-sb-seg { flex: 1 1 auto; min-width: 0; }
+.fc-sb-sel { flex: 0 0 96px; width: 96px; min-width: 0; height: 28px; padding: 0 4px 0 6px; border: 1px solid var(--ui-stroke-tertiary); border-radius: 7px; background: var(--ui-row-hover-background); color: var(--ui-text-primary); font: inherit; font-size: 11.5px; cursor: pointer; }
+.fc-sb-stats { display: grid; grid-template-columns: minmax(0, 0.78fr) minmax(0, 0.92fr) minmax(0, 1.52fr) minmax(0, 0.78fr); gap: 3px; }
 .fc-sb-stat { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 4px 5px 4px 6px; border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
 .fc-sb-stat:hover { background: var(--ui-row-hover-background); }
 .fc-sb-stat[aria-pressed="true"] { border-color: color-mix(in srgb, var(--ui-accent) 60%, transparent); background: color-mix(in srgb, var(--ui-accent) 11%, transparent); }
 .fc-sb-stat-n { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 14px; font-weight: 600; line-height: 1.15; }
 .fc-sb-stat-l { max-width: 100%; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-stat[data-hot="true"] .fc-sb-stat-n { color: var(--fc-sb-danger-text); }
-.fc-sb-stat[data-hot="true"] { border-color: color-mix(in srgb, var(--dt-destructive) 35%, transparent); }
+.fc-sb-stat[data-hot="true"] .fc-sb-stat-n { color: var(--fc-sb-warn-text); }
+.fc-sb-stat[data-hot="true"] { border-color: color-mix(in srgb, var(--fc-sb-warn) 45%, transparent); }
 
 /* loading line + banner */
 .fc-sb-progress { flex: none; height: 2px; overflow: hidden; background: transparent; }
@@ -228,15 +232,21 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-banner .fc-sb-ico { margin-top: 1px; }
 
 /* scroll body */
-.fc-sb-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 8px 6px 16px 8px; display: flex; flex-direction: column; gap: 8px; scrollbar-width: thin; scrollbar-color: var(--ui-stroke-secondary) transparent; }
+.fc-sb-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 2px 0 16px; display: flex; flex-direction: column; gap: 0; scrollbar-width: thin; scrollbar-color: var(--ui-stroke-secondary) transparent; }
 .fc-sb-body::-webkit-scrollbar { width: 5px; }
 .fc-sb-body::-webkit-scrollbar-track { background: transparent; }
 .fc-sb-body::-webkit-scrollbar-thumb { background: var(--ui-stroke-secondary); border-radius: 999px; }
 
 /* workstream */
-.fc-sb-ws { border: 1px solid var(--ui-stroke-tertiary); border-radius: 8px; min-width: 0; }
-.fc-sb-ws[data-state="attention"] { border-color: color-mix(in srgb, var(--dt-destructive) 30%, var(--ui-stroke-tertiary)); }
-.fc-sb-ws-head { display: flex; align-items: center; gap: 4px; padding: 3px 6px 3px 3px; }
+/* Flat workstreams: hairline dividers + tints instead of nested box borders. */
+.fc-sb-ws { min-width: 0; border-bottom: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-ws[data-state="attention"] { background: color-mix(in srgb, var(--fc-sb-warn) 4%, transparent); box-shadow: inset 2px 0 0 color-mix(in srgb, var(--fc-sb-warn) 70%, transparent); }
+.fc-sb-ws[data-human="true"] { box-shadow: inset 2px 0 0 var(--ui-accent); }
+.fc-sb-badge { flex: none; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-sb-badge[data-tone="ok"] { background: color-mix(in srgb, var(--ui-success) 16%, transparent); color: var(--fc-sb-success-text); }
+.fc-sb-badge[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
+.fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
+.fc-sb-ws-head { display: flex; align-items: center; gap: 4px; padding: 4px 8px 4px 4px; }
 .fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 4px; border: 0; border-radius: 5px; background: transparent; text-align: left; cursor: pointer; }
 .fc-sb-ws-toggle:hover { background: var(--ui-row-hover-background); }
 .fc-sb-chev { flex: none; color: var(--ui-text-tertiary); transition: transform 120ms ease; }
@@ -248,7 +258,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-meta > .fc-sb-ws-repo { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-ws-meta .fc-sb-mono { font-size: 10.5px; }
 .fc-sb-attn-text { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-sb-ws-cards { display: flex; flex-direction: column; gap: 5px; padding: 0 6px 6px; }
+.fc-sb-ws-cards { display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px 10px; }
 .fc-sb-tone-done { color: var(--fc-sb-success-text); }
 .fc-sb-tone-running { color: var(--ui-accent); }
 .fc-sb-tone-queued { color: var(--fc-sb-warn-text); }
@@ -256,7 +266,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-tone-pending, .fc-sb-tone-skipped { color: var(--ui-text-secondary); }
 
 /* phase pipeline */
-.fc-sb-pipe { list-style: none; margin: 0; padding: 2px 6px 8px; display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.02fr) minmax(0, 1.08fr) minmax(0, 1.24fr); gap: 4px; }
+.fc-sb-pipe { list-style: none; margin: 0; padding: 2px 8px 8px 10px; display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.02fr) minmax(0, 1.08fr) minmax(0, 1.24fr); gap: 4px; }
 .fc-sb-stage { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .fc-sb-bar { display: flex; gap: 2px; height: 3px; }
 .fc-sb-bar span { flex: 1; border-radius: 2px; background: var(--ui-stroke-secondary); }
@@ -274,14 +284,16 @@ select.fc-input { padding: 0 22px 0 8px; }
 @keyframes fc-sb-pulse { 50% { opacity: 0.4; } }
 
 /* card */
-.fc-sb-card { min-width: 0; display: flex; flex-direction: column; gap: 5px; padding: 7px 8px 5px; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: var(--ui-bg-elevated); cursor: pointer; }
-.fc-sb-card:hover { background: linear-gradient(var(--ui-row-hover-background), var(--ui-row-hover-background)), var(--ui-bg-elevated); }
-.fc-sb-card[data-attn="true"] { border-color: color-mix(in srgb, var(--dt-destructive) 30%, var(--ui-stroke-secondary)); }
-.fc-sb-card[data-open="true"] { border-color: color-mix(in srgb, var(--ui-accent) 50%, var(--ui-stroke-secondary)); cursor: default; }
+.fc-sb-card { min-width: 0; display: flex; flex-direction: column; gap: 5px; padding: 7px 8px 6px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
+.fc-sb-card:hover { background: var(--ui-row-hover-background); }
+.fc-sb-card[data-attn="bad"] { background: color-mix(in srgb, var(--dt-destructive) 8%, transparent); }
+.fc-sb-card[data-human="true"] { background: color-mix(in srgb, var(--ui-accent) 9%, transparent); }
+.fc-sb-card[data-open="true"] { background: var(--ui-bg-elevated); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ui-accent) 45%, var(--ui-stroke-secondary)); cursor: default; }
 .fc-sb-card-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .fc-sb-dot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-text-tertiary); }
 .fc-sb-dot[data-status="running"] { background: var(--ui-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 22%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
 .fc-sb-dot[data-status="blocked"], .fc-sb-dot[data-status="reject"] { background: var(--dt-destructive); }
+.fc-sb-dot[data-status="needs_input"] { background: var(--fc-sb-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fc-sb-warn) 22%, transparent); }
 .fc-sb-dot[data-status="triage"], .fc-sb-dot[data-status="ready"], .fc-sb-dot[data-status="todo"], .fc-sb-dot[data-status="review"] { background: var(--fc-sb-warn); }
 .fc-sb-dot[data-status="done"] { background: var(--ui-success); }
 .fc-sb-tag { flex: none; font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; white-space: nowrap; background: var(--ui-row-active-background); color: var(--ui-text-secondary); }
@@ -297,14 +309,15 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-callout-body { min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .fc-sb-card[data-open="true"] .fc-sb-callout-body { -webkit-line-clamp: unset; display: block; }
 .fc-sb-kind { font-family: var(--dt-font-mono); font-size: 9.5px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; padding: 0 4px; margin-right: 4px; border-radius: 3px; background: color-mix(in srgb, currentColor 12%, transparent); }
-.fc-sb-card-foot { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 0 -3px; }
+.fc-sb-card-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; margin: 0 -3px; }
+.fc-sb-card-foot > .fc-sb-btn { height: 22px; font-size: 11px; }
 .fc-sb-pr { display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-secondary); font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-primary); text-decoration: none; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-pr:hover { background: var(--ui-row-hover-background); border-color: var(--ui-accent); }
-.fc-sb-idbtn { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary) !important; cursor: pointer; min-width: 0; }
+.fc-sb-idbtn { display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 5px; border: 1px solid var(--ui-stroke-secondary); border-radius: 4px; background: transparent; font-size: 10.5px; color: var(--ui-text-secondary) !important; cursor: pointer; white-space: nowrap; }
 .fc-sb-idbtn:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
 .fc-sb-iconbtn { margin-left: auto; flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
 .fc-sb-iconbtn:hover { background: var(--ui-row-hover-background); }
-.fc-sb-drawer { margin: 0; padding: 6px 0 2px; border-top: 1px dashed var(--ui-stroke-secondary); display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 4px 8px; font-size: 11px; cursor: auto; }
+.fc-sb-drawer { margin: 2px 0 0; padding: 6px 0 2px; border-top: 1px solid var(--ui-stroke-tertiary); display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 4px 8px; font-size: 11px; cursor: auto; }
 .fc-sb-drawer dt { color: var(--ui-text-secondary); }
 .fc-sb-drawer dd { margin: 0; min-width: 0; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .fc-sb-drawer .fc-sb-full { grid-column: 1 / -1; }
@@ -312,7 +325,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-chip { font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-secondary); }
 
 /* completed disclosure */
-.fc-sb-done-toggle { width: 100%; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px; border: 1px dashed var(--ui-stroke-secondary); border-radius: 6px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; cursor: pointer; text-align: left; }
+.fc-sb-done-toggle { width: 100%; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; cursor: pointer; text-align: left; }
 .fc-sb-done-toggle:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
 .fc-sb-done-toggle .fc-sb-done-phases { flex: 1; min-width: 0; color: var(--ui-text-secondary); opacity: 0.82; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--dt-font-mono); font-size: 10px; }
 .fc-sb-done-list { display: flex; flex-direction: column; gap: 5px; }
@@ -499,18 +512,21 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-tag--set[data-rigor="high"] svg { flex: none; }
 
 .fc-sb-dot[data-status="inconclusive"] { background: var(--fc-warn); }
-.fc-sb-card[data-attn="warn"] { border-color: color-mix(in srgb, var(--fc-warn) 42%, var(--ui-stroke-secondary)); }
+.fc-sb-card[data-attn="warn"] { background: color-mix(in srgb, var(--fc-warn) 9%, transparent); }
 .fc-sb-vendor { flex: none; display: inline-flex; align-items: center; gap: 3px; max-width: 100%; font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-vendor[data-verdict="pass"] { color: var(--fc-ok-text); }
 .fc-sb-vendor[data-verdict="reject"] { color: var(--fc-bad-text); border-color: color-mix(in srgb, var(--dt-destructive) 40%, var(--ui-stroke-secondary)); }
 .fc-sb-vendor[data-verdict="inconclusive"] { color: var(--fc-warn-text); }
 .fc-sb-lane { color: var(--ui-text-secondary); font-family: var(--dt-font-mono); font-size: 10.5px; }
-.fc-sb-panel { margin: -2px 6px 8px; padding: 6px 7px; display: flex; flex-direction: column; gap: 5px; min-width: 0; border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; background: var(--ui-row-hover-background); }
-.fc-sb-panel[data-disagree="true"] { border-color: color-mix(in srgb, var(--fc-warn) 45%, var(--ui-stroke-tertiary)); }
-.fc-sb-panel-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px; min-width: 0; }
-.fc-sb-panel-k { flex: none; display: inline-flex; color: var(--ui-text-secondary); }
+.fc-sb-panel { margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; border-radius: 6px; background: color-mix(in srgb, var(--ui-text-secondary) 5%, transparent); }
+.fc-sb-panel[data-tone="reject"] { background: color-mix(in srgb, var(--dt-destructive) 7%, transparent); }
+.fc-sb-strip-bar { width: 100%; min-width: 0; display: flex; align-items: center; gap: 5px; min-height: 28px; padding: 3px 6px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
+.fc-sb-strip-bar:hover { background: var(--ui-row-hover-background); }
+.fc-sb-strip-k { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ui-text-tertiary); }
+.fc-sb-strip-sum { flex: 1 1 auto; min-width: 0; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-strip-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 0 7px 7px; }
+.fc-sb-strip-acts { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .fc-sb-panel-id { flex: 0 1 auto; min-width: 0; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-panel-lanes { margin-left: auto; flex: none; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }
 .fc-sb-vendors { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
 .fc-sb-callout[data-kind="disagree"] .fc-sb-callout-body { -webkit-line-clamp: 4; }
 .fc-sb-callout[data-kind="disagree"] .fc-sb-callout-body q { color: var(--ui-text-primary); }
@@ -530,11 +546,6 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-sb-report[data-ready="true"] { color: var(--fc-sb-success-text); }
 .fc-sb-report[data-ready="false"] { color: var(--ui-text-secondary); }
 .fc-sb-arena { container-type: inline-size; }
-.fc-sb-arena .fc-sb-panel-top { flex-wrap: nowrap; }
-.fc-sb-arena .fc-sb-panel-id { flex: 1 1 24px; min-width: 0; }
-.fc-sb-arena-k { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; font-weight: 600; color: var(--ui-text-primary); }
-.fc-sb-arena-k .fc-sb-ico { color: var(--ui-text-secondary); }
-@container (max-width: 270px) { .fc-sb-arena-word { display: none; } }
 .fc-sb-arena-target { flex: none; font-family: var(--dt-font-mono); font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
 .fc-sb-vendor[data-run="ready"] { color: var(--fc-ok-text); }
 .fc-sb-vendor[data-run="running"] { color: var(--fc-info-text); }
@@ -771,12 +782,9 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-sb-reeval { flex: none; height: 20px; padding: 0 6px; font-size: 10.5px; color: var(--ui-text-primary); }
 .fc-sb-reeval:disabled { cursor: default; opacity: 0.7; }
 .fc-sb-reeval .fc-spin { width: 9px; height: 9px; margin-right: 0; }
-@container (max-width: 270px) { .fc-sb-reeval-l { display: none; } }
-.fc-sb-panel-top > .fc-sb-reeval { margin-left: 0; }
-.fc-sb-arena .fc-sb-panel-id { flex: 0 0 auto; }
-.fc-sb-arena .fc-sb-panel-lanes { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@container (max-width: 340px) { .fc-sb-arena .fc-sb-reeval-l, .fc-sb-arena .fc-sb-arena-target { display: none; } }
-@container (max-width: 270px) { .fc-sb-arena .fc-sb-panel-lanes { display: none; } }
+/* One shared Re-evaluate rule for both strips: labelled at 280–344px panes, icon-only (aria-label kept) below 240px. */
+@container (max-width: 240px) { .fc-sb-reeval-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }
+.fc-sb-strip-acts > .fc-sb-reeval { margin-left: auto; }
 .fc-sb-strip-msg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 10.5px; color: var(--ui-text-secondary); }
 .fc-sb-strip-msg[data-tone="ok"] { color: var(--fc-ok-text); }
 .fc-sb-strip-msg[data-tone="bad"] { color: var(--fc-bad-text); }
@@ -4061,6 +4069,7 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
   const [tried, setTried] = useState(false)
   const [state, run] = useAction()
   const [errInfo, setErrInfo] = useState(null)
+  const [copied, setCopied] = useState(false)
   const titleRef = useRef(null)
   const goRef = useRef(null)
   const busy = state.status === 'busy'
@@ -4093,7 +4102,25 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
   const facts = [
     ['Repository', jsx('code', { children: target.repo })],
     ['Branch', [jsx('code', { key: 'b', children: target.branch }), ' → ', jsx('code', { key: 'base', children: target.base_branch || 'default branch' })]],
-    ['Verified head', jsx('span', { className: 'fc-chip', 'data-field': 'head', title: target.head_sha, children: jsx('code', { children: sha }) })],
+    ['Verified head', [
+      jsx('span', { key: 'sha', className: 'fc-chip', 'data-field': 'head', title: target.head_sha, children: jsx('code', { children: sha }) }),
+      jsxs('button', {
+        key: 'copy',
+        type: 'button',
+        className: 'fc-chip fc-copy-sha',
+        'data-action': 'copy-sha',
+        'data-tone': copied ? 'ok' : undefined,
+        'aria-label': `Copy verified head SHA ${target.head_sha}`,
+        title: 'Copy the full verified head SHA',
+        onClick: async () => {
+          if (await copyText(ctx, target.head_sha, 'head SHA')) {
+            setCopied(true)
+            setTimeout(() => setCopied(false), 1200)
+          }
+        },
+        children: [jsx(Icon, { key: 'i', name: copied ? 'check' : 'copy', size: 10 }), copied ? 'Copied' : 'Copy']
+      })
+    ]],
     ['Local verification', jsxs('span', { className: 'fc-chip', 'data-tone': 'ok', children: [jsx(Icon, { name: 'check', size: 10 }), verification.label] })]
   ]
   if (done) {
@@ -4147,7 +4174,7 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
         'data-action': 'publish-go',
         disabled: busy,
         onClick: submit,
-        children: [busy ? jsx('span', { key: 'sp', className: 'fc-spin', 'aria-hidden': 'true' }) : jsx(Icon, { key: 'i', name: 'up', size: 12 }), err ? 'Retry publish' : busy ? 'Publishing…' : 'Publish to GitHub']
+        children: [busy ? jsx('span', { key: 'sp', className: 'fc-spin', 'aria-hidden': 'true' }) : jsx(Icon, { key: 'i', name: 'up', size: 12 }), err ? 'Retry publish' : busy ? 'Publishing…' : form.draft ? 'Publish Draft PR' : 'Publish to GitHub']
       })
     ],
     children: jsxs('form', {
@@ -5552,16 +5579,24 @@ function computePipelineStages(wsCards) {
   const vs = mergeStates(diff.state, bb.state)
   return { define, design, implement, verify: { state: vs, word: vs }, diff, bb }
 }
+// Derived from statusBucket so any card the Active tile counts keeps its workstream active
+// (and open by default); only an all-`done` workstream is completed.
 function wsState(wsCards) {
-  if (wsCards.some(c => isAttention(c, wsCards))) return 'attention'
-  if (wsCards.some(c => ACTIVE.has(c.status))) return 'active'
+  const buckets = wsCards.map(c => statusBucket(c, wsCards))
+  if (buckets.includes('attention')) return 'attention'
+  if (buckets.includes('active')) return 'active'
   return 'completed'
 }
+// Strict partition of every card into exactly one status tile: Needs action (`attention`)
+// wins, then a cleanly completed card (`done`), and everything else is `active`, so
+// Active + Needs action + Done always equals All.
+function statusBucket(c, wsCards) {
+  if (isAttention(c, wsCards)) return 'attention'
+  if (isCollapsibleDone(c, wsCards)) return 'done'
+  return 'active'
+}
 function matchStatus(c, f, wsCards) {
-  if (f === 'active') return ACTIVE.has(c.status)
-  if (f === 'attention') return isAttention(c, wsCards)
-  if (f === 'done') return c.status === 'done'
-  return true
+  return f === 'all' || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards) === f
 }
 function matchPhase(c, f) {
   if (f === 'all') return true
@@ -5590,12 +5625,7 @@ function wsName(tenant, repos) {
 }
 function statusCounts(scoped, byTenant) {
   const n = { all: scoped.length, active: 0, attention: 0, done: 0 }
-  for (const c of scoped) {
-    const ws = byTenant.get(c.tenant || '') || []
-    if (ACTIVE.has(c.status)) n.active++
-    if (isAttention(c, ws)) n.attention++
-    if (c.status === 'done') n.done++
-  }
+  for (const c of scoped) n[statusBucket(c, byTenant.get(c.tenant || '') || [])]++
   return n
 }
 function filterCards(scoped, byTenant, status, phase) {
@@ -5796,6 +5826,60 @@ function VendorChip({ lane, mixed }) {
 
 const mixedPhases = lanes => new Set(lanes.map(l => l.phase)).size > 1
 
+// A clean pass (no disagreement, no missing lanes) folds to a 1-line summary strip.
+const isCompactPanel = p => !!p && p.consensus === 'pass' && !p.hasDisagreement && !(p.missingLaneIds || []).length && !p.reason
+// A synthesized arena with no advisories and a confirmed cross-vendor judge folds likewise.
+const isCompactArena = a => !!a && !a.legacy && a.status === 'synthesized' && !(a.advisories || []).length && a.judge?.cross_vendor === true
+
+function panelSummary(p, total) {
+  const n = b => p.lanes.filter(l => (l.bucket || 'pending') === b).length
+  if (p.hasDisagreement) return `Disagreement · ${['reject', 'inconclusive', 'pass'].filter(n).map(b => `${n(b)} ${b}`).join(', ')}`
+  if (p.reason) return `Missing lanes · ${p.decided} of ${total} lanes decided`
+  if (p.consensus === 'pass') return `Pass · ${p.decided} of ${total} lanes agree`
+  return `${p.consensus[0].toUpperCase()}${p.consensus.slice(1)} · ${p.decided} of ${total} lanes`
+}
+
+// Shared collapsible strip shell for PanelStrip / ArenaStrip: the bar never carries raw
+// ar_* / vp_* IDs (those live in the expanded body), and clean outcomes start folded.
+function DiagStrip({ className, label, data, tone, compact, bodyId, kind, summary, tag, children }) {
+  const [choice, setChoice] = useState(null)
+  const open = choice ?? !compact
+  return jsxs('div', {
+    ...data,
+    className,
+    role: 'group',
+    'aria-label': label,
+    'data-tone': tone,
+    'data-compact': String(!!compact),
+    'data-open': String(open),
+    children: [
+      jsxs('button', {
+        key: 'bar',
+        type: 'button',
+        className: 'fc-sb-strip-bar',
+        'data-action': 'toggle-strip',
+        'aria-expanded': String(open),
+        'aria-controls': bodyId,
+        title: summary,
+        onClick: e => {
+          e?.stopPropagation?.()
+          setChoice(!open)
+        },
+        children: [jsx(Icon, { key: 'c', name: 'chev', className: 'fc-sb-chev' }), kind, jsx('span', { key: 's', className: 'fc-sb-strip-sum', children: summary }), tag]
+      }),
+      open ? jsx('div', { key: 'body', className: 'fc-sb-strip-body', id: bodyId, children }) : null
+    ]
+  })
+}
+
+function stripActs(id, reevalBtn) {
+  return jsxs('div', {
+    key: 'acts',
+    className: 'fc-sb-strip-acts',
+    children: [jsx('span', { key: 'id', className: 'fc-sb-panel-id fc-sb-mono', title: id, children: id }), reevalBtn]
+  })
+}
+
 function PanelStrip({ ctx, panel: p, tenant }) {
   const queryClient = useQueryClient()
   const [action, run] = useAction()
@@ -5808,60 +5892,58 @@ function PanelStrip({ ctx, panel: p, tenant }) {
   })
   const mixed = mixedPhases(p.lanes)
   const total = Math.max(p.lanes.length, p.expectedLaneCount || 0)
-  const label = `Verification panel ${p.id}: ${p.consensus}, ${p.decided} of ${total} lanes${p.hasDisagreement ? ', lanes disagree' : ''}${p.reason ? `, ${p.reason}` : ''}`
+  const label = `Verification panel: ${p.consensus}, ${p.decided} of ${total} lanes${p.hasDisagreement ? ', lanes disagree' : ''}${p.reason ? ', expected lanes missing' : ''}`
   const full = p.dissent ? `${p.dissent.lead}${p.dissent.quote ? `: “${p.dissent.quote}”` : ''}` : ''
-  return jsxs('div', {
-    className: 'fc-sb-panel',
-    role: 'group',
-    'aria-label': label,
-    'data-panel': p.id,
-    'data-consensus': p.consensus,
-    'data-disagree': String(!!p.hasDisagreement),
+  return jsx(DiagStrip, {
+    className: 'fc-sb-panel fc-sb-strip',
+    label,
+    data: { 'data-panel': p.id, 'data-consensus': p.consensus, 'data-disagree': String(!!p.hasDisagreement) },
+    tone: p.consensus === 'reject' || p.hasDisagreement ? 'reject' : undefined,
+    compact: isCompactPanel(p),
+    bodyId: `fc-sb-vp-${domSafe(p.id)}`,
+    kind: jsxs('span', { key: 'k', className: 'fc-sb-strip-k', title: 'Multi-vendor verification panel', children: [jsx(Icon, { key: 'i', name: 'panel', size: 11 }), 'Panel'] }),
+    summary: panelSummary(p, total),
+    tag: jsx('span', { key: 't', className: 'fc-sb-tag', 'data-tone': PANEL_TONE[p.consensus], 'data-consensus': p.consensus, children: p.consensus }),
     children: [
-      jsxs('div', {
-        className: 'fc-sb-panel-top',
-        children: [
-          jsx('span', { className: 'fc-sb-panel-k', title: 'Multi-vendor verification panel', children: jsx(Icon, { name: 'panel', size: 11 }) }),
-          jsx('span', { className: 'fc-sb-tag', 'data-tone': PANEL_TONE[p.consensus], 'data-consensus': p.consensus, children: p.consensus }),
-          jsx('span', { className: 'fc-sb-panel-id fc-sb-mono', title: p.id, children: p.id }),
-          jsx('span', { className: 'fc-sb-panel-lanes', children: `${p.decided}/${total} lanes` }),
-          ctx ? jsx(ReevalButton, { key: 're', label: 'verification panel', state: action, onRun: reeval }) : null
-        ]
-      }),
       jsx('div', {
+        key: 'v',
         className: 'fc-sb-vendors',
         'aria-label': 'Lanes by vendor',
         children: p.lanes.map(l => jsx(VendorChip, { key: l.cardId, lane: l, mixed }))
       }),
       p.reason
         ? jsxs('div', {
+            key: 'miss',
             className: 'fc-sb-callout',
             'data-tone': 'warn',
             'data-kind': 'missing',
             role: 'note',
             children: [
-              jsx(Icon, { name: 'attention' }),
+              jsx(Icon, { key: 'i', name: 'attention' }),
               jsxs('span', {
+                key: 'b',
                 className: 'fc-sb-callout-body',
                 title: `${p.reason}; the panel cannot pass without every lane`,
-                children: [jsx('span', { className: 'fc-sb-kind', children: 'missing' }), p.reason]
+                children: [jsx('span', { key: 'k', className: 'fc-sb-kind', children: 'missing' }), p.reason]
               })
             ]
           })
         : null,
       p.hasDisagreement && p.dissent
         ? jsxs('div', {
+            key: 'dis',
             className: 'fc-sb-callout',
             'data-tone': 'warn',
             'data-kind': 'disagree',
             role: 'note',
             children: [
-              jsx(Icon, { name: 'split' }),
+              jsx(Icon, { key: 'i', name: 'split' }),
               jsxs('span', {
+                key: 'b',
                 className: 'fc-sb-callout-body',
                 title: full,
                 children: [
-                  jsx('span', { className: 'fc-sb-kind', children: 'disagree' }),
+                  jsx('span', { key: 'k', className: 'fc-sb-kind', children: 'disagree' }),
                   p.dissent.lead,
                   p.dissent.quote ? [': ', jsx('q', { key: 'q', children: p.dissent.quote })] : null
                 ]
@@ -5869,6 +5951,7 @@ function PanelStrip({ ctx, panel: p, tenant }) {
             ]
           })
         : null,
+      stripActs(p.id, ctx ? jsx(ReevalButton, { key: 're', label: 'verification panel', state: action, onRun: reeval }) : null),
       ctx ? jsx(ReevalMessage, { key: 'msg', state: action, onRun: reeval, what: 'panel' }) : null
     ]
   })
@@ -6107,34 +6190,28 @@ function ArenaStrip({ ctx, arena: a }) {
   const judgeLabel = judge
     ? ` Judge ${judge.vendor || 'unknown'} ${judge.task_id ? judge.status || 'queued' : 'not spawned'}${judge.cross_vendor === true ? ', cross-vendor' : judge.cross_vendor === false ? ', same vendor as a candidate' : ''}.`
     : ' No judge yet.'
+  const on = a.target ? ` on ${a.target}` : ''
   const label = a.legacy
-    ? `Arena ${a.arena_id}${a.target ? ` on ${a.target}` : ''}: rebuilt from cards. ${cnt.k} of ${cnt.n} candidate cards done.${judgeLabel}`
-    : `Arena ${a.arena_id}${a.target ? ` on ${a.target}` : ''}: ${st.label}. ${cnt.k} of ${cnt.n} candidate artifacts ready.${judgeLabel}`
+    ? `Arena${on}: rebuilt from cards. ${cnt.k} of ${cnt.n} candidate cards done.${judgeLabel}`
+    : `Arena${on}: ${st.label}. ${cnt.k} of ${cnt.n} candidate artifacts ready.${judgeLabel}`
+  const summary = [a.target, `${cnt.n} ${cnt.n === 1 ? 'candidate' : 'candidates'}`, cnt.text, judge?.vendor ? `judge ${judge.vendor}` : null].filter(Boolean).join(' · ')
   const co = arenaCallout(a)
-  return jsxs('div', {
-    className: 'fc-sb-panel fc-sb-arena',
-    role: 'group',
-    'aria-label': label,
-    'data-arena': a.arena_id,
-    'data-status': a.status || (a.legacy ? 'legacy' : ''),
+  return jsx(DiagStrip, {
+    className: 'fc-sb-panel fc-sb-strip fc-sb-arena',
+    label,
+    data: { 'data-arena': a.arena_id, 'data-status': a.status || (a.legacy ? 'legacy' : '') },
+    tone: st.tone === 'reject' ? 'reject' : undefined,
+    compact: isCompactArena(a),
+    bodyId: `fc-sb-ar-${domSafe(a.arena_id)}`,
+    kind: jsxs('span', {
+      key: 'k',
+      className: 'fc-sb-strip-k fc-sb-arena-k',
+      title: a.title ? `Arena · ${a.title}` : 'Arena',
+      children: [jsx(Icon, { key: 'i', name: 'arena', size: 11 }), jsx('span', { key: 'w', className: 'fc-sb-arena-word', children: 'Arena' })]
+    }),
+    summary,
+    tag: jsx('span', { key: 's', className: 'fc-sb-tag', 'data-tone': st.tone, title: st.title, children: st.label }),
     children: [
-      jsxs('div', {
-        key: 'top',
-        className: 'fc-sb-panel-top',
-        children: [
-          jsxs('span', {
-            key: 'k',
-            className: 'fc-sb-arena-k',
-            title: a.title ? `Arena · ${a.title}` : 'Arena',
-            children: [jsx(Icon, { key: 'i', name: 'arena', size: 11 }), jsx('span', { key: 'w', className: 'fc-sb-arena-word', children: 'arena' })]
-          }),
-          a.target ? jsx('span', { key: 't', className: 'fc-sb-arena-target', title: 'Arena target', children: a.target }) : null,
-          jsx('span', { key: 's', className: 'fc-sb-tag', 'data-tone': st.tone, title: st.title, children: st.label }),
-          jsx('span', { key: 'id', className: 'fc-sb-panel-id fc-sb-mono', title: a.arena_id, children: a.arena_id }),
-          jsx('span', { key: 'n', className: 'fc-sb-panel-lanes', title: cnt.title, children: cnt.text }),
-          canEval ? jsx(ReevalButton, { key: 're', label: 'arena', state: action, onRun: reeval }) : null
-        ]
-      }),
       jsx('div', {
         key: 'v',
         className: 'fc-sb-vendors',
@@ -6157,6 +6234,7 @@ function ArenaStrip({ ctx, arena: a }) {
             ]
           })
         : null,
+      stripActs(a.arena_id, canEval ? jsx(ReevalButton, { key: 're', label: 'arena', state: action, onRun: reeval }) : null),
       canEval ? jsx(ReevalMessage, { key: 'msg', state: action, onRun: reeval, what: 'arena' }) : null
     ]
   })
@@ -6194,6 +6272,48 @@ async function copyText(ctx, text, what) {
 }
 const copyCardId = (ctx, id) => copyText(ctx, id, 'card ID')
 
+const REPLY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const needsInput = c => c?.status === 'blocked' && c.block_kind === 'needs_input'
+// Barrier-scrubbed reply prompt for a blocked (needs_input) card: holdout-tainted text is
+// dropped rather than echoed into the user's composer.
+function formatReplyPrompt(card) {
+  const c = card && typeof card === 'object' ? card : {}
+  const id = typeof c.id === 'string' && REPLY_ID_RE.test(c.id) ? c.id : null
+  const phase = barrierStr(PHASE_LABEL[c.phase] || c.phase)
+  const title = barrierStr(stripTag(c.title))
+  const ask = barrierStr(c.block_reason)
+  const head = `Re: Factonio ${phase ? `${phase} ` : ''}card${id ? ` ${id}` : ''}${title ? ` (${title.trim()})` : ''}`
+  return `${head}\n${ask ? `> ${ask.trim().replace(/\s*\n\s*/g, ' ')}\n` : ''}\nMy answer: `
+}
+
+// Prefill + focus the active composer (never submits). Falls back to the clipboard with a
+// clear notice when this host has no composer draft API or no composer is mounted.
+async function replyInChat(ctx, card) {
+  const text = formatReplyPrompt(card)
+  const composer = host.composer
+  let placed = false
+  try {
+    if (typeof composer?.insertText === 'function') placed = (await composer.insertText(null, text, { mode: 'block' })) === true
+    if (!placed && typeof composer?.setDraft === 'function') placed = (await composer.setDraft(null, text)) === true
+  } catch { placed = false }
+  if (placed) {
+    try { if (typeof composer?.focus === 'function') composer.focus(null) } catch { /* focus is best-effort */ }
+    return 'composer'
+  }
+  let copied = false
+  try {
+    if (typeof ctx?.os?.writeClipboard === 'function') copied = (await ctx.os.writeClipboard(text)) !== false
+    if (!copied && typeof globalThis.navigator?.clipboard?.writeText === 'function') {
+      await globalThis.navigator.clipboard.writeText(text)
+      copied = true
+    }
+  } catch { copied = false }
+  host.notify(copied
+    ? { kind: 'info', message: 'No chat composer is open; copied the reply prompt. Paste it into the thread.' }
+    : { kind: 'error', message: 'No chat composer is open and the reply prompt could not be copied.' })
+  return copied ? 'clipboard' : 'failed'
+}
+
 // Icons — 12px viewBox, 1.5 stroke, currentColor (ICON table from preview.html).
 const ICON = {
   check: [['path', { d: 'M2.5 6.3 5 8.7l4.5-5.2' }]],
@@ -6227,7 +6347,8 @@ const ICON = {
   shieldOk: [['path', { d: 'M6 1.5 9.8 3v3c0 2.2-1.6 3.8-3.8 4.5C3.8 9.8 2.2 8.2 2.2 6V3z' }], ['path', { d: 'M4.4 6.1 5.5 7.2 7.6 4.9' }]],
   plus: [['path', { d: 'M6 2.4v7.2M2.4 6h7.2' }]],
   search: [['circle', { cx: 5.2, cy: 5.2, r: 3.3 }], ['path', { d: 'm7.7 7.7 2.5 2.5' }]],
-  doc: [['path', { d: 'M3 1.6h4l2 2v6.8H3z' }], ['path', { d: 'M7 1.6v2h2M4.6 6h2.8M4.6 8h2.8' }]]
+  doc: [['path', { d: 'M3 1.6h4l2 2v6.8H3z' }], ['path', { d: 'M7 1.6v2h2M4.6 6h2.8M4.6 8h2.8' }]],
+  reply: [['path', { d: 'M4.6 3 1.8 5.8l2.8 2.8' }], ['path', { d: 'M1.8 5.8h5.4c1.7 0 3 1.3 3 3v.6' }]]
 }
 
 function Icon({ name, size = 12, className = '' }) {
@@ -6265,8 +6386,12 @@ function Seg({ label, items, value, onSelect, fit }) {
   })
 }
 
+const STATUS_TILES = [['all', 'All', 'All cards in scope'], ['active', 'Active', 'Running, queued and in review'], ['attention', 'Needs action', 'Active blockers and human actions'], ['done', 'Done', 'Cleanly completed']]
+const PHASE_OPTIONS = [['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Implement'], ['verify', 'Verify']]
+
+// Three rows: title + Dashboard · Scope + Phase select · four disjoint status tiles.
 function SidebarHeader({ n, scope, setScope, status, setStatus, phase, setPhase }) {
-  const stat = (v, l) => {
+  const stat = ([v, l, tip]) => {
     const hot = v === 'attention' && !!n && n.attention > 0
     return jsxs('button', {
       key: v,
@@ -6275,11 +6400,11 @@ function SidebarHeader({ n, scope, setScope, status, setStatus, phase, setPhase 
       'data-value': v,
       'aria-pressed': String(status === v),
       'data-hot': hot ? 'true' : undefined,
-      title: l,
+      title: tip,
       onClick: () => setStatus(status === v ? 'all' : v),
       children: [
-        jsx('span', { className: 'fc-sb-stat-n', children: n ? String(n[v]) : '–' }),
-        jsx('span', { className: 'fc-sb-stat-l', children: l })
+        jsx('span', { key: 'n', className: 'fc-sb-stat-n', children: n ? String(n[v]) : '–' }),
+        jsx('span', { key: 'l', className: 'fc-sb-stat-l', children: l })
       ]
     })
   }
@@ -6287,34 +6412,48 @@ function SidebarHeader({ n, scope, setScope, status, setStatus, phase, setPhase 
     className: 'fc-sb-head',
     children: [
       jsxs('div', {
+        key: 'title',
         className: 'fc-sb-titlebar',
         children: [
-          jsx('h2', { className: 'fc-sb-title', children: 'Factonio' }),
-          jsx('span', { className: 'fc-sb-count', title: 'Cards in scope', children: n ? String(n.all) : '…' }),
-          jsx('span', { className: 'fc-sb-spacer' }),
+          jsx('h2', { key: 'h', className: 'fc-sb-title', children: 'Factonio' }),
+          jsx('span', { key: 'sp', className: 'fc-sb-spacer' }),
           jsxs('button', {
+            key: 'dash',
             type: 'button',
             className: 'fc-sb-btn',
             'data-action': 'dashboard',
             title: 'Open the Factonio dashboard',
             onClick: () => host.navigate(ROUTE_PATH),
-            children: [jsx(Icon, { name: 'dash' }), 'Dashboard']
+            children: [jsx(Icon, { key: 'i', name: 'dash' }), 'Dashboard']
           })
         ]
       }),
-      jsx(Seg, { label: 'Scope', items: [['thread', 'This thread'], ['all', 'All sessions']], value: scope, onSelect: setScope }),
       jsxs('div', {
+        key: 'filters',
+        className: 'fc-sb-row2 fc-sb-filters',
+        children: [
+          jsx(Seg, { key: 'scope', label: 'Scope', items: [['thread', 'This thread'], ['all', 'All sessions']], value: scope, onSelect: setScope }),
+          jsx('select', {
+            key: 'phase',
+            className: 'fc-sb-sel',
+            'data-filter': 'phase',
+            'aria-label': 'Filter by phase',
+            title: 'Filter by phase',
+            value: phase,
+            onChange: e => {
+              const v = e?.target?.value
+              if (PHASE_FILTERS.includes(v)) setPhase(v)
+            },
+            children: PHASE_OPTIONS.map(([v, l]) => jsx('option', { key: v, value: v, children: l }))
+          })
+        ]
+      }),
+      jsx('div', {
+        key: 'stats',
         className: 'fc-sb-stats',
         role: 'group',
         'aria-label': 'Filter by status',
-        children: [stat('all', 'All'), stat('active', 'Active'), stat('attention', 'Attention'), stat('done', 'Done')]
-      }),
-      jsx(Seg, {
-        label: 'Filter by phase',
-        fit: true,
-        items: [['all', 'All'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Implement'], ['verify', 'Verify']],
-        value: phase,
-        onSelect: setPhase
+        children: STATUS_TILES.map(stat)
       })
     ]
   })
@@ -6509,7 +6648,7 @@ function localTargetRows(c, publish, row) {
   ]
 }
 
-function CardDrawer({ card: c, id, trail, panel, mode, arena, publish, onReport }) {
+function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport }) {
   const rework = c.phase === 'implement' && c.runs > 1
   const tone = verdictTone(c.verdict)
   const row = (k, label, value, extra) => [
@@ -6541,6 +6680,22 @@ function CardDrawer({ card: c, id, trail, panel, mode, arena, publish, onReport 
         : []),
       ...(c.verdict ? row('verdict', 'Verdict', jsx('span', { className: 'fc-sb-tag', 'data-tone': tone || undefined, children: String(c.verdict) })) : []),
       ...(c.last_outcome ? row('outcome', 'Outcome', String(c.last_outcome).replace(/_/g, ' '), { className: 'fc-sb-mono' }) : []),
+      ...row('card-id', 'Card ID', [
+        jsx('span', { key: 'id', className: 'fc-sb-mono', children: c.id }),
+        jsxs('button', {
+          key: 'copy',
+          type: 'button',
+          className: 'fc-sb-idbtn',
+          'data-action': 'copy-id',
+          'aria-label': `Copy card ID ${c.id}`,
+          title: 'Copy card ID',
+          onClick: e => {
+            e?.stopPropagation?.()
+            return copyCardId(ctx, c.id)
+          },
+          children: [jsx(Icon, { key: 'i', name: 'copy', size: 11 }), 'Copy']
+        })
+      ]),
       ...CardDecisions({ card: c, trail }),
       ...(c.summary ? row('summary', 'Worker summary', String(c.summary), { full: true, className: 'fc-sb-full fc-sb-summary' }) : [])
     ]
@@ -6551,30 +6706,40 @@ function CardDrawer({ card: c, id, trail, panel, mode, arena, publish, onReport 
 function cardArenaTag(c) {
   const id = barrierStr(c.arena_id)
   if (!id) return null
-  if (c.arena_role === 'judge') return { text: 'arena:judge', title: `Arena judge · ${id}` }
+  if (c.arena_role === 'judge') return { text: 'arena:judge', title: 'Arena judge' }
   if (c.arena_role !== 'candidate') return null
   const slot = barrierStr(c.arena_slot)
-  return { text: `arena:${barrierStr(c.arena_vendor) || 'unknown'}`, title: `Arena candidate ${slot ? `${slot} ` : ''}· ${id}` }
+  return { text: `arena:${barrierStr(c.arena_vendor) || 'unknown'}`, title: `Arena candidate${slot ? ` ${slot}` : ''}` }
 }
 
-function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, onPublish, onReport }) {
+// Amber (`warn`) marks cards a human must answer or look at (needs_input, triage,
+// inconclusive); red (`bad`) is reserved for rejects and hard blocks.
+function cardAttn(c, attn, rej) {
+  if (!attn) return 'false'
+  if (rej || (c.status === 'blocked' && !needsInput(c))) return 'bad'
+  return 'warn'
+}
+
+function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, onPublish, onReport }) {
   const rej = isUnresolvedReject(c, wsCards)
   const inc = !rej && isUnresolvedInconclusive(c, wsCards)
   const attn = isAttention(c, wsCards)
+  const ask = needsInput(c)
   const tone = verdictTone(c.verdict)
   const rework = c.phase === 'implement' && c.runs > 1
   const dur = c.active_duration_seconds ?? c.elapsed_seconds
   const drawerId = `fc-sb-card-${domSafe(c.id)}`
   const title = stripTag(c.title)
   const callouts = cardCallouts(c, wsCards)
-  const dotStatus = rej ? 'reject' : inc ? 'inconclusive' : c.status
+  const dotStatus = ask ? 'needs_input' : rej ? 'reject' : inc ? 'inconclusive' : c.status
   const repoName = c.pr?.repo ? String(c.pr.repo).split('/').pop() : ''
   const arenaTag = cardArenaTag(c)
   return jsxs('article', {
     className: 'fc-sb-card',
     'data-id': c.id,
     'data-open': String(open),
-    'data-attn': attn && inc && c.status !== 'blocked' && c.status !== 'triage' ? 'warn' : String(attn),
+    'data-attn': cardAttn(c, attn, rej),
+    'data-human': human ? 'true' : undefined,
     // Mouse convenience: click anywhere outside the drawer/footer toggles; the
     // footer chevron button is the keyboard-accessible toggle.
     onClick: () => {
@@ -6586,7 +6751,7 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
       jsxs('div', {
         className: 'fc-sb-card-top',
         children: [
-          jsx('span', { className: 'fc-sb-dot', 'data-status': dotStatus, role: 'img', 'aria-label': `Status: ${rej ? 'rejected' : inc ? 'inconclusive' : c.status}` }),
+          jsx('span', { className: 'fc-sb-dot', 'data-status': dotStatus, role: 'img', 'aria-label': `Status: ${ask ? 'needs input' : rej ? 'rejected' : inc ? 'inconclusive' : c.status}` }),
           jsx('span', { className: 'fc-sb-tag', 'data-phase': c.phase, children: PHASE_LABEL[c.phase] || c.phase || 'other' }),
           arenaTag
             ? jsx('span', { className: 'fc-sb-vendor fc-sb-arena-tag', 'data-arena-role': c.arena_role, title: arenaTag.title, children: arenaTag.text })
@@ -6609,7 +6774,7 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
         ]
       })),
       design ? jsx(DesignApproval, { key: `design:${c.id}`, ctx, card: c, state: design }) : null,
-      open ? jsx(CardDrawer, { key: 'drawer', card: c, id: drawerId, trail, panel, mode, arena, publish, onReport }) : null,
+      open ? jsx(CardDrawer, { key: 'drawer', ctx, card: c, id: drawerId, trail, panel, mode, arena, publish, onReport }) : null,
       jsxs('div', {
         className: 'fc-sb-card-foot',
         children: [
@@ -6635,18 +6800,20 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
             title: c.pr ? `Open ${c.pr.repo}#${c.pr.number}` : '',
             children: [`${repoName}#${c.pr?.number ?? ''}`, jsx(Icon, { key: 'ext', name: 'ext', size: 10 })]
           }),
-          jsxs('button', {
-            type: 'button',
-            className: 'fc-sb-idbtn',
-            'data-action': 'copy-id',
-            'aria-label': `Copy card ID ${c.id}`,
-            title: 'Copy card ID',
-            onClick: e => {
-              e?.stopPropagation?.()
-              return copyCardId(ctx, c.id)
-            },
-            children: [c.id, jsx(Icon, { name: 'copy', size: 11 })]
-          }),
+          ask
+            ? jsxs('button', {
+                key: 'reply',
+                type: 'button',
+                className: 'fc-sb-btn fc-sb-btn--warn',
+                'data-action': 'reply-in-chat',
+                title: 'Prefill a reply in the chat composer (you review and send it)',
+                onClick: e => {
+                  e?.stopPropagation?.()
+                  return replyInChat(ctx, c)
+                },
+                children: [jsx(Icon, { key: 'i', name: 'reply', size: 11 }), 'Reply in chat']
+              })
+            : null,
           jsx('button', {
             type: 'button',
             className: 'fc-sb-iconbtn',
@@ -6703,11 +6870,16 @@ function Workstream({ ctx, ws, ui }) {
   const trailRows = ui.trail?.status === 'ready' ? wsTrail : null
   // Cards waiting on a human (publish or design approval) keep their workstream open and stay out
   // of the collapsed done group.
-  const needsHuman = c => (c.local_target ? !!publishEligibility(c, ws.wsCards, panels).eligible : false) ||
-    (trailRows ? designApprovalState(c, ws.wsCards, trailRows) === 'awaiting' : false)
+  const canPublish = c => (c.local_target ? !!publishEligibility(c, ws.wsCards, panels).eligible : false)
+  const awaitsDesign = c => (trailRows ? designApprovalState(c, ws.wsCards, trailRows) === 'awaiting' : false)
+  const needsHuman = c => canPublish(c) || awaitsDesign(c)
   const humanTurn = ws.wsCards.some(needsHuman)
-  const open = ui.wsOpen[key] ?? (ws.state !== 'completed' || humanTurn)
-  const doneN = ws.wsCards.filter(c => c.status === 'done').length
+  // Under the Done filter every workstream opens so each card the Done tile counts is rendered.
+  const open = ui.wsOpen[key] ?? (ws.state !== 'completed' || humanTurn || ui.status === 'done')
+  const doneN = ws.wsCards.filter(c => isCollapsibleDone(c, ws.wsCards)).length
+  const badge = ws.wsCards.some(needsInput)
+    ? { tone: 'warn', text: 'needs reply' }
+    : ws.wsCards.some(canPublish) ? { tone: 'ok', text: 'ready to publish' } : ws.wsCards.some(awaitsDesign) ? { tone: 'info', text: 'approve design' } : null
   const attnN = ws.wsCards.filter(c => isAttention(c, ws.wsCards)).length
   const prCard = [...ws.wsCards]
     .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
@@ -6760,7 +6932,8 @@ function Workstream({ ctx, ws, ui }) {
                 className: 'fc-sb-ws-labelrow',
                 children: [
                   jsx('span', { key: 'l', className: 'fc-sb-ws-label', children: ws.name.slug }),
-                  badged ? jsx(ModePill, { key: 'm', mode, suffix: true }) : null
+                  badged ? jsx(ModePill, { key: 'm', mode, suffix: true }) : null,
+                  badge ? jsx('span', { key: 'b', className: 'fc-sb-badge', 'data-tone': badge.tone, children: badge.text }) : null
                 ]
               }),
               jsx('span', { className: 'fc-sb-ws-meta', children: meta })
@@ -6776,6 +6949,7 @@ function Workstream({ ctx, ws, ui }) {
   const sectionProps = {
     className: 'fc-sb-ws',
     'data-state': ws.state,
+    'data-human': humanTurn ? 'true' : undefined,
     'data-tenant': ws.tenant || '',
     'aria-label': `${ws.name.slug} workstream, ${ws.state}${badged ? `, ${mode.kind} mode` : ''}${investigate ? `, read-only, report ${mode.reportExists ? 'ready' : 'pending'}` : ''}`,
     'data-mode': badged ? mode.kind : undefined
@@ -6790,13 +6964,15 @@ function Workstream({ ctx, ws, ui }) {
   const extraOf = c => ({
     publish: c.local_target ? publishEligibility(c, ws.wsCards, panels) : null,
     design: trailRows ? designApprovalState(c, ws.wsCards, trailRows) : null,
+    human: needsHuman(c),
     onPublish: (card, publish) => setModal({ kind: 'publish', card, publish }),
     onReport: investigate && ws.tenant ? () => setModal({ kind: 'report' }) : null
   })
   const sorted = sortCards(ws.visible, ws.wsCards)
   let main = sorted
   let doneCards = []
-  if (ws.state !== 'completed') {
+  // A completed workstream still waiting on a human keeps only the actionable card(s) in view.
+  if (ws.state !== 'completed' || humanTurn) {
     main = sorted.filter(c => !isCollapsibleDone(c, ws.wsCards) || needsHuman(c))
     doneCards = sorted.filter(c => isCollapsibleDone(c, ws.wsCards) && !needsHuman(c))
   }
@@ -6813,13 +6989,15 @@ function Workstream({ ctx, ws, ui }) {
         key: 'body',
         id: bodyId,
         children: [
-          jsx(Pipeline, { pipe: computePipelineStages(ws.wsCards) }),
-          arenas.length ? jsx(ArenaStrip, { key: 'arena', ctx, arena: arenas[0] }) : null,
-          panels.length ? jsx(PanelStrip, { key: 'panel', ctx, panel: panels[0], tenant: ws.tenant }) : null,
+          jsx(Pipeline, { key: 'pipe', pipe: computePipelineStages(ws.wsCards) }),
+          // Binding order: actionable/active cards, then diagnostic strips, then completed cards.
           jsxs('div', {
+            key: 'cards',
             className: 'fc-sb-ws-cards',
             children: [
               ...main.map(c => jsx(CardRow, { key: c.id, ctx, card: c, wsCards: ws.wsCards, open: !!ui.cardOpen[c.id], onToggle: () => toggleCard(c.id), trail: ui.trail, panel: panelOf(c), mode, arena: arenaOf(c), ...extraOf(c) })),
+              arenas.length ? jsx(ArenaStrip, { key: `arena:${arenas[0].arena_id}`, ctx, arena: arenas[0] }) : null,
+              panels.length ? jsx(PanelStrip, { key: `panel:${panels[0].id}`, ctx, panel: panels[0], tenant: ws.tenant }) : null,
               doneCards.length
                 ? jsx(DoneGroup, {
                     key: 'done',
@@ -6880,17 +7058,23 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const [scopeChoice, setScope] = usePersistedChoice(ctx, 'sidebar.scope', SCOPES, null)
   const [status, setStatusChoice] = usePersistedChoice(ctx, 'sidebar.status', STATUS_FILTERS, 'all')
   const [phase, setPhase] = usePersistedChoice(ctx, 'sidebar.phase', PHASE_FILTERS, 'all')
-  const [wsOpen, setWsOpen] = useState({})
+  const [wsOpenByMode, setWsOpenByMode] = useState({ other: {}, done: {} })
   const [doneOpenByMode, setDoneOpenByMode] = useState({ other: {}, done: {} })
   const [cardOpen, setCardOpen] = useState({})
-  // "N completed" overrides are partitioned by filter mode (Done vs everything else), and the
-  // Done partition is reset on entry, so entering Done always auto-expands completed cards
-  // while returning to All/Active/Attention restores the user's earlier choices there.
+  // Workstream and "N completed" overrides are partitioned by filter mode (Done vs everything
+  // else), and the Done partition is reset on entry, so entering Done always auto-expands
+  // completed workstreams and cards while returning to All/Active/Attention restores the
+  // user's earlier choices there.
   const doneMode = status === 'done' ? 'done' : 'other'
+  const wsOpen = wsOpenByMode[doneMode] || {}
+  const setWsOpen = next => setWsOpenByMode({ ...wsOpenByMode, [doneMode]: next })
   const doneOpen = doneOpenByMode[doneMode] || {}
   const setDoneOpen = next => setDoneOpenByMode({ ...doneOpenByMode, [doneMode]: next })
   const setStatus = next => {
-    if (next === 'done' && status !== 'done') setDoneOpenByMode({ ...doneOpenByMode, done: {} })
+    if (next === 'done' && status !== 'done') {
+      setWsOpenByMode({ ...wsOpenByMode, done: {} })
+      setDoneOpenByMode({ ...doneOpenByMode, done: {} })
+    }
     setStatusChoice(next)
   }
 
@@ -6947,7 +7131,7 @@ function ThreadCardsPane({ ctx, visible = true }) {
   } else {
     const visibleCards = filterCards(scoped, byTenant, status, phase)
     if (!visibleCards.length) {
-      const s = { all: '', active: 'Active', attention: 'Attention', done: 'Done' }[status] || ''
+      const s = Object.fromEntries(STATUS_TILES.map(([v, l]) => [v, v === 'all' ? '' : l]))[status] || ''
       const p = phase === 'all' ? '' : phase[0].toUpperCase() + phase.slice(1)
       body = jsx(SidebarEmpty, {
         icon: 'filter',
@@ -7083,7 +7267,8 @@ export {
   buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath,
   safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView, localVerification, publishEligibility,
   publishRequestBody, formatHarnessAudit, designApprovalState,
-  resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta
+  resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta,
+  statusBucket, statusCounts, matchStatus, filterCards, isCompactArena, isCompactPanel, formatReplyPrompt, replyInChat
 }
 
 export default {
@@ -7134,7 +7319,7 @@ export default {
         title: 'Factonio',
         data: {
           placement: 'right',
-          width: '280px',
+          width: '320px',
           collapsible: true,
           hideOnly: true,
           dock: { pane: 'files', pos: 'center', enforce: true }

@@ -76,7 +76,7 @@ Monitor active workstreams beside your chat transcript in the hideable **Factoni
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio Right Sidebar tab beside Files with a perf mode badge, workstream pipeline, synthesized arena and verification panel strips with Re-evaluate buttons and a disagreement callout, a clickable report ready pill on an investigate workstream, and a Publish PR action on a locally verified card](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing the verification panel status above Phase Models, and Agent settings](docs/images/settings.png) |
+| ![Factonio Right Sidebar tab beside Files with a 3-row header (Scope and Phase select, All / Active / Needs action / Done tiles), a needs-input card with Reply in chat above a folded synthesized arena strip and an expanded disagreeing verification panel with Re-evaluate, a clickable report ready pill on an investigate workstream, and a Publish PR action on a locally verified card](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing the verification panel status above Phase Models, and Agent settings](docs/images/settings.png) |
 
 ## Quick start
 

@@ -487,7 +487,7 @@ html, body {
 }
 
 .hd-right-pane {
-  width: 344px; flex: none;
+  width: var(--hd-pane-w, 320px); flex: none;
   display: flex; flex-direction: column;
   background: var(--ui-bg-sidebar);
   border-left: 1px solid var(--ui-stroke-secondary);
@@ -1157,10 +1157,13 @@ SIDEBAR_HTML = f"""<!doctype html>
       return {{}};
     }});
 
+    // `?pane=280` renders the narrowest supported pane for QA (the registered default is 320px).
+    const paneW = Number(new URLSearchParams(location.search).get('pane'));
+    if ([280, 320, 344].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     await new Promise(r => setTimeout(r, 60));
-    // Scroll so the arena + panel strips (Re-evaluate), the clickable report ready pill, Publish PR and the
-    // design approval strip share the frame.
+    // Scroll so the needs-input card (Reply in chat), the strips, the clickable report ready pill,
+    // Publish PR and the design approval strip share the frame.
     const sbBody = document.querySelector('.fc-sb-body');
     const panelStrip = document.querySelector(`section[data-tenant="${{SIDEBAR}}"]`);
     if (sbBody && panelStrip) {{
@@ -1475,9 +1478,9 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         __rerender();
         await new Promise(r => setTimeout(r, 40));
         if (step.expandCompleted) {{
-          // Click the Verify phase filter so the verification cards + expanded drawer sit front-and-center
-          const verifyBtn = [...document.querySelectorAll('.fc-sb-seg button')].find(b => b.textContent.trim() === 'Verify');
-          if (verifyBtn) verifyBtn.click();
+          // Pick Verify in the Phase select so the verification cards + expanded drawer sit front-and-center
+          const phaseSel = document.querySelector('select[data-filter="phase"]');
+          if (phaseSel) {{ phaseSel.value = 'verify'; phaseSel.dispatchEvent(new Event('change', {{ bubbles: true }})); }}
           await new Promise(r => setTimeout(r, 50));
           const wsToggle = document.querySelector('[data-action="toggle-ws"]');
           if (wsToggle && wsToggle.getAttribute('aria-expanded') === 'false') wsToggle.click();
@@ -1893,6 +1896,10 @@ STATIC_CAPTURES = {
     "sidebar": ("sidebar.html", 1100, 1560),
     "settings": ("settings.html", 980, 680),
 }
+# target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
+QA_STATIC_CAPTURES = {
+    "sidebar": (("sidebar-280.png", "sidebar.html?pane=280", 1060, 1560),),
+}
 
 
 def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
@@ -1902,6 +1909,11 @@ def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], q
             dest = out_dir / f"{target}.png"
             capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
             print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    qa_variants = [v for t in targets for v in QA_STATIC_CAPTURES.get(t, ())] if qa_dir is not None else []
+    for name, page, width, height in qa_variants:
+        qa_dest = (qa_dir or out_dir) / name
+        capture_url(chrome, f"{base}/__harness/{page}", qa_dest, width, height, scale=2)
+        print(f"Wrote QA preview {qa_dest}")
     if "architecture" in targets or qa_dir is not None:
         arch_dest = (qa_dir or out_dir) / "architecture.png"
         if "architecture" in targets or (REPO_ROOT / "docs" / "images" / "architecture.svg").is_file():
