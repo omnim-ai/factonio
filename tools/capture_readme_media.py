@@ -874,18 +874,14 @@ export const DASHBOARD_AUDIT = trailAudit(DASHBOARD_TRAIL, [
   { kind: 'weak_evidence', severity: 'medium', decision_id: 'd_c4f08e2a91b7', decision: 'verify_carryover', message: 'Carryover pass cites a patch-id match but records no rerun of the touched files.' },
 ]);
 
-const SB_WS = 'omnim-ai-factonio-docked-sidebar-tab';
-const SB_META = 'omnim-ai-factonio-enrich-cards-metadata';
+const SB_WS = 'omnim-ai-factonio-sidebar-ia-v2';
+const SB_META = 'omnim-ai-factonio-cards-enrichment';
 export const SIDEBAR_TRAIL = [
-  d({ id: 'd_5b10c2e4a801', ts: trailIso(150), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_4ab36a09', decision: 'start_workstream', why: 'Started the docked sidebar workstream from the chat request.', evidence: { card_id: 't_4ab36a09' }, result: 'spawned' }),
-  d({ id: 'd_5b10c2e4a802', ts: trailIso(121), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_4ab36a0b', actor: 'human', decision: 'design_approved', why: 'Approved the docked tab previews in both themes.', evidence: { card_id: 't_4ab36a0b', design_provider: 'claude-design' }, result: 'approved' }),
-  d({ id: 'd_5b10c2e4a803', ts: trailIso(76), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_4ab36a0d', decision: 'spawn_verify', why: 'PR #44 opened at 7c1e9a0; spawned the isolated Diff and Black-Box checks.', evidence: { pr_number: 44, head_sha: '7c1e9a04d2' }, result: 'spawned' }),
-  d({ id: 'd_5b10c2e4a804', ts: trailIso(67), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_4ab36a10', decision: 'verify_diff_verdict', why: 'Diff matches spec.md; no scope creep.', evidence: { pr_number: 44, head_sha: '7c1e9a04d2', tests_passed: 61 }, result: 'pass' }),
-  d({ id: 'd_5b10c2e4a805', ts: trailIso(62), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_4ab36a11', decision: 'verify_blackbox_verdict', why: 'Headless browser timed out before the keyboard scenarios ran.', evidence: { pr_number: 44, head_sha: '7c1e9a04d2' }, result: 'inconclusive' }),
-  d({ id: 'd_5b10c2e4a806', ts: trailIso(55), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_4ab36a11', decision: 'verify_blackbox_verdict', why: 'Rerun: Tab skips the collapsed workstream header (focus order).', evidence: { pr_number: 44, head_sha: '7c1e9a04d2', tests_passed: 11, tests_failed: 1 }, result: 'reject', supersedes_id: 'd_5b10c2e4a805' }),
-  d({ id: 'd_5b10c2e4a809', ts: trailIso(54), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: '', decision: 'verify_panel_consensus', why: 'Panel lanes disagree -- pass: verify-blackbox/google (t_4ab36a12); reject: verify-blackbox/openai (t_4ab36a11).', evidence: { panel_id: 'vp_9a4c1e', pr_number: 44, vendors: ['openai', 'google'], merge_allowed: false, has_disagreement: true, disagreement_summary: 'Panel lanes disagree -- pass: verify-blackbox/google (t_4ab36a12); reject: verify-blackbox/openai (t_4ab36a11). Dissenting evidence: [verify-blackbox/openai (t_4ab36a11)] finding: Tab skips the collapsed workstream header.' }, result: 'reject' }),
-  d({ id: 'd_5b10c2e4a807', ts: trailIso(53), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'implement', card_id: 't_4ab36a14', decision: 'spawn_fix_round', why: 'Fix Round 1 of 3 for the focus-order finding.', evidence: { pr_number: 44, fix_round: 1 }, result: 'spawned' }),
-  d({ id: 'd_5b10c2e4a808', ts: trailIso(38), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'watchdog', card_id: 't_4ab36a14', actor: 'watchdog', decision: 'needs_input', why: 'Worker paused on a product question; no side effects since.', evidence: { worker_pid: 48219, side_effect_age_s: 1380 }, result: 'blocked' }),
+  d({ id: 'd_5b10c2e4a801', ts: trailIso(310), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_7c21a9e4', decision: 'start_workstream', why: 'Started Sidebar IA v2 as two delivery units (PR #63, PR #65).', evidence: { card_id: 't_7c21a9e4', units: 2 }, result: 'spawned' }),
+  d({ id: 'd_5b10c2e4a802', ts: trailIso(276), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_7c21aa10', actor: 'human', decision: 'approve_design', why: 'Approved the unit lanes and flow chart in both themes at 280px and 320px.', evidence: { card_id: 't_7c21aa10', design_provider: 'claude-design' }, result: 'approved' }),
+  d({ id: 'd_5b10c2e4a803', ts: trailIso(132), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'gate', card_id: 't_63f2i', decision: 'pr_gate', why: 'Both checks passed on the exact head after fix round 2.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', checks_passed: 6 }, result: 'ready' }),
+  d({ id: 'd_5b10c2e4a804', ts: trailIso(130), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'merge', card_id: 't_63f2i', decision: 'merge_pr', why: 'PR #63 squash-merged.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', method: 'squash' }, result: 'merged' }),
+  d({ id: 'd_5b10c2e4a805', ts: trailIso(22), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'implement', card_id: 't_65f2i', decision: 'spawn_fix_round', why: 'Fix round 2 of 3 for PR #65: token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 }, result: 'spawned' }),
   d({ id: 'd_7d21c0e5a901', ts: trailIso(95), tenant: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'implement', card_id: 't_a1b2c3d4', actor: 'worker', decision: 'spawn_implement', why: 'Enrich /cards metadata.', evidence: { card_id: 't_a1b2c3d4' }, result: 'spawned' }),
   d({ id: 'd_7d21c0e5a902', ts: trailIso(12), tenant: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_a1b2c3d4', decision: 'spawn_verify', why: 'publish_policy is ask: verifying feat/cards-enrichment locally before any push.', evidence: { branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c' }, result: 'spawned' }),
 ];
@@ -1047,21 +1043,20 @@ SIDEBAR_HTML = f"""<!doctype html>
       <div class="hd-chat">
         <div class="hd-msg">
           <div class="hd-msg-user">
-            Add an editable Registered Repositories table on <code>/factonio</code> and dock the Factonio sidebar tab beside Files.
+            Ship Sidebar IA v2: one lane per PR, a live flow chart per unit, and fold the noise.
           </div>
         </div>
         <div class="hd-msg">
           <div class="hd-msg-role">Hermes · factonio:orchestrator</div>
           <div class="hd-msg-bot">
-            <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · tenant=omnim-ai-factonio-sidebar</div>
-            <div>Definition finished with <code>spec.md</code> and hidden black-box checks under <code>holdout/</code>. Phase 1b Design previews were approved, and Implementation opened <strong>PR #44</strong>.</div>
-            <div class="hd-tool-chip"><span class="dot"></span>factonio_spawn_verify · PR #44 · Diff Check (PASS) + Black-Box Check (REJECT)</div>
-            <div>Isolated Black-Box Verification caught a keyboard focus-order bug on collapsed workstreams that Diff Check could not see from static review. Fix Round 1 is paused on one product question before re-verification:</div>
+            <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 2 delivery units</div>
+            <div>Definition and the approved Phase 1b design are shared by both units. <strong>PR #63</strong> merged after two bounded fix rounds, so its lane folds to one line.</div>
+            <div class="hd-tool-chip"><span class="dot run"></span>PR #65 · Fix round 2 of 3 · Diff Check PASS · Black-Box Check running</div>
+            <div>Each lane draws <code>Impl → Diff | BB → Gate</code> with the information barrier between the checks and the fix loop underneath. Superseded round-1 rejects fold into the round history.</div>
             <div style="border:1px solid var(--ui-stroke-secondary);border-radius:8px;padding:10px 12px;background:var(--ui-bg-elevated);font-size:12px;">
-              <div style="font-weight:600;margin-bottom:4px;">Decision needed · card <span style="font-family:var(--dt-font-mono);color:#b7c2ff;">t_4ab36a14</span></div>
-              <div style="color:var(--ui-text-primary);">Should expanded/collapsed workstreams persist across app restarts via <code>ctx.storage</code>?</div>
+              <div style="font-weight:600;margin-bottom:4px;">Your turn · checkout-retry</div>
+              <div style="color:var(--ui-text-primary);">PR #68's Diff Check panel disagrees, and <code>feat/idempotency-key</code> is waiting on a storage question. <code>feat/cards-enrichment</code> is verified locally and ready to publish.</div>
             </div>
-            <div class="hd-tool-chip"><span class="dot run"></span>omnim-ai/factonio · PR #42 · Re-verifying /cards enrichment (Diff Check running)</div>
           </div>
         </div>
       </div>
@@ -1089,70 +1084,82 @@ SIDEBAR_HTML = f"""<!doctype html>
 
     const NOW = Math.floor(Date.now() / 1000);
     const T = s => NOW - s;
-    const SIDEBAR = 'omnim-ai-factonio-docked-sidebar-tab';
-    const META = 'omnim-ai-factonio-enrich-cards-metadata';
-    const PILL = 'omnim-ai-factonio-statusbar-pill-counts';
+    const IA = 'omnim-ai-factonio-sidebar-ia-v2';
+    const META = 'omnim-ai-factonio-cards-enrichment';
+    const CHK = 'omnim-ai-factonio-checkout-retry';
     const INV = 'omnim-ai-factonio-cache-miss-spike';
-    const DH = 'omnim-ai-factonio-control-plane';
     const LOCAL = {{ repo: 'omnim-ai/factonio', branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c3f5a2e8d61b0c9f47a3e2d1b5c8a90', source: 'metadata', pr_title: 'feat(metrics): enrich /cards metadata', pr_body: 'Adds additive card fields. Verified locally: Diff PASS · Black-Box PASS.' }};
-    const PR44 = {{ repo: 'omnim-ai/factonio', number: 44, url: 'https://github.com/omnim-ai/factonio/pull/44' }};
-    const PR42 = {{ repo: 'omnim-ai/factonio', number: 42, url: 'https://github.com/omnim-ai/factonio/pull/42' }};
-    const PR39 = {{ repo: 'omnim-ai/factonio', number: 39, url: 'https://github.com/omnim-ai/factonio/pull/39' }};
+    const IDEM = {{ repo: 'omnim-ai/factonio', branch: 'feat/idempotency-key', base_branch: 'main', head_sha: null, source: 'metadata' }};
+    const pr = n => ({{ repo: 'omnim-ai/factonio', number: n, url: `https://github.com/omnim-ai/factonio/pull/${{n}}` }});
     const base = {{
       provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [],
       block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null,
-      last_outcome: 'completed', last_error: null, summary: null, completed_at: null,
+      last_outcome: 'completed', last_error: null, summary: null, completed_at: null, session_id: 'sess_demo',
     }};
     const c = o => ({{ ...base, ...o }});
+    const done = (secs, dur) => ({{ status: 'done', created_at: T(secs), started_at: T(secs - 10), completed_at: T(secs - dur - 10), elapsed_seconds: dur, active_duration_seconds: Math.round(dur * 0.8) }});
+    const gpt = {{ model: 'gpt-6.1-sol', provider: 'openai' }};
+    // One delivery unit: implement + Diff/BB per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
+    function unit(prefix, tenant, target, rounds, start) {{
+      const out = [];
+      let parent = null;
+      rounds.forEach(([impl, dv, bv, dt, bt], i) => {{
+        const t0 = start - i * 2400;
+        const id = `${{prefix}}${{i ? `f${{i}}` : 'r1'}}`;
+        out.push(c({{ id: `${{id}}i`, tenant, phase: 'implement', title: `[implement] ${{impl}}`, parents: parent ? [parent] : [], ...target, ...done(t0, 1500) }}));
+        const vd = c({{ id: `${{id}}d`, tenant, phase: 'verify-diff', verdict: dv, title: `[verify-diff] ${{dt || 'Diff check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
+        const vb = c({{ id: `${{id}}b`, tenant, phase: 'verify-blackbox', verdict: bv, title: `[verify-blackbox] ${{bt || 'Black-box check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
+        out.push(vd, vb);
+        parent = dv === 'reject' ? vd.id : vb.id;
+      }});
+      return out;
+    }}
+    const U63 = unit('t_63', IA, {{ pr: pr(63) }}, [
+      ['Settings tab & repos table', 'pass', 'reject', null, 'Repos table overflows at 1024px'],
+      ['Fix table overflow', 'reject', 'pass', 'Settings save skips validation'],
+      ['Validate on save', 'pass', 'pass'],
+    ], 21000);
+    const U65 = unit('t_65', IA, {{ pr: pr(65) }}, [
+      ['Multi-PR delivery units & live cues', 'pass', 'reject', null, 'Fix arc clips at 280px'],
+      ['Responsive viewBox', 'reject', 'pass', 'Hardcoded hex in arc stroke'],
+      ['Token-only arc stroke', 'pass', null],
+    ], 9000);
+    // Fix round 2 is mid-verification: Black-Box Check still running.
+    Object.assign(U65[U65.length - 1], {{ status: 'running', completed_at: null, verdict: null, title: '[verify-blackbox] Black-box check: unit lanes at 280px & 320px', elapsed_seconds: 252, active_duration_seconds: 252 }});
+    const U68 = [
+      c({{ id: 't_68i', tenant: CHK, phase: 'implement', title: '[implement] Retry declined captures', pr: pr(68), ...done(5200, 2280) }}),
+      c({{ id: 't_68da', tenant: CHK, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Diff check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
+      c({{ id: 't_68do', tenant: CHK, phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Diff check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
+      c({{ id: 't_68b', tenant: CHK, phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] Black-box check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
+      c({{ id: 't_idem', tenant: CHK, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
+    ];
     const CARDS = [
-      c({{ id: 't_4ab36a09', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'define', status: 'done', title: '[define] Spec: docked Factonio sidebar tab', model: 'claude-opus-4-1', created_at: T(9000), started_at: T(8980), completed_at: T(8420), elapsed_seconds: 560, active_duration_seconds: 318, summary: 'Acceptance criteria & private holdout/ checks authored.' }}),
-      c({{ id: 't_4ab36a0a', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'design', status: 'done', title: '[design] Candidate: docked tab previews', model: 'claude-opus-4-1', arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design', parents: ['t_4ab36a09'], created_at: T(8410), started_at: T(8400), completed_at: T(7700), elapsed_seconds: 700, active_duration_seconds: 512 }}),
-      c({{ id: 't_4ab36a0c', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'design', status: 'done', title: '[design] Candidate: docked tab previews', model: 'gpt-5', provider: 'openai', arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c2-openai', arena_vendor: 'openai', arena_target: 'design', parents: ['t_4ab36a09'], created_at: T(8410), started_at: T(8395), completed_at: T(7650), elapsed_seconds: 745, active_duration_seconds: 540 }}),
-      c({{ id: 't_4ab36a0b', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'design', status: 'done', title: '[design] Judge arena candidates: sidebar previews', model: 'gemini-2.5-pro', provider: 'google', arena_id: 'ar_7f2c9a10', arena_role: 'judge', arena_vendor: 'google', arena_target: 'design', parents: ['t_4ab36a0a', 't_4ab36a0c'], created_at: T(7600), started_at: T(7590), completed_at: T(7100), elapsed_seconds: 490, active_duration_seconds: 302 }}),
-      c({{ id: 't_4ab36a0d', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'implement', status: 'done', title: '[implement] Tabbed sidebar pane with filters', parents: ['t_4ab36a0b'], pr: PR44, created_at: T(7000), started_at: T(6990), completed_at: T(4600), elapsed_seconds: 2390, active_duration_seconds: 1505 }}),
-      c({{ id: 't_4ab36a10', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] Review PR #44 against spec.md', model: 'gpt-5', provider: 'openai', parents: ['t_4ab36a0d'], pr: PR44, created_at: T(4500), started_at: T(4490), completed_at: T(4010), elapsed_seconds: 480, active_duration_seconds: 402 }}),
-      c({{ id: 't_4ab36a11', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify-blackbox] Keyboard and theme acceptance run', model: 'gpt-5', provider: 'openai', panel_id: 'vp_9a4c1e', panel_vendor: 'openai', parents: ['t_4ab36a0d'], pr: PR44, created_at: T(4500), started_at: T(4480), completed_at: T(3300), elapsed_seconds: 1180, active_duration_seconds: 960, summary: 'Collapsed workstream header is skipped by Tab key.' }}),
-      c({{ id: 't_4ab36a12', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify-blackbox] Keyboard and theme acceptance run', model: 'gemini-2.5-pro', provider: 'google', panel_id: 'vp_9a4c1e', panel_vendor: 'google', parents: ['t_4ab36a0d'], pr: PR44, created_at: T(4500), started_at: T(4470), completed_at: T(3420), elapsed_seconds: 1050, active_duration_seconds: 880, summary: 'All 12 keyboard and theme scenarios pass in dark and light.' }}),
-      c({{ id: 't_4ab36a14', tenant: SIDEBAR, session_id: 'sess_demo', phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Should expanded/collapsed workstreams persist across app restarts?', last_outcome: null, title: '[implement] Fix round 1: focus order and callout contrast', parents: ['t_4ab36a11'], pr: PR44, created_at: T(3200), started_at: T(3190), elapsed_seconds: 3190, active_duration_seconds: 212 }}),
-      c({{ id: 't_7d21c0e5', tenant: META, session_id: 'sess_demo', phase: 'define', status: 'done', title: '[define] Spec: additive /cards metadata fields', created_at: T(6200), started_at: T(6190), completed_at: T(5900), elapsed_seconds: 290, active_duration_seconds: 240 }}),
-      // publish_policy: ask -- verified locally at the exact head, waiting for an explicit Publish PR.
-      c({{ id: 't_a1b2c3d4', tenant: META, session_id: 'sess_demo', phase: 'implement', status: 'done', runs: 2, title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_7d21c0e5'], local_target: LOCAL, created_at: T(5100), started_at: T(1200), completed_at: T(800), elapsed_seconds: 412, active_duration_seconds: 185, summary: 'Added additive card fields and updated unit tests.' }}),
-      c({{ id: 't_a1b2c3e0', tenant: META, session_id: 'sess_demo', phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', model: 'gpt-5', provider: 'openai', parents: ['t_a1b2c3d4'], local_target: LOCAL, created_at: T(700), started_at: T(620), completed_at: T(420), elapsed_seconds: 200, active_duration_seconds: 96 }}),
-      c({{ id: 't_a1b2c3e1', tenant: META, session_id: 'sess_demo', phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify-blackbox] API contract run for /cards', model: 'gpt-5', provider: 'openai', parents: ['t_a1b2c3d4'], local_target: LOCAL, created_at: T(700), started_at: T(610), completed_at: T(400), elapsed_seconds: 210, active_duration_seconds: 108 }}),
-      c({{ id: 't_c0f2d001', tenant: DH, session_id: 'sess_demo', phase: 'define', status: 'done', title: '[define] Spec: interactive control-plane actions', created_at: T(2600), started_at: T(2590), completed_at: T(2300), elapsed_seconds: 290, active_duration_seconds: 240 }}),
-      c({{ id: 't_c0f2d002', tenant: DH, session_id: 'sess_demo', phase: 'design', status: 'done', title: '[design] Phase 1b: Decision History + control plane', parents: ['t_c0f2d001'], created_at: T(2200), started_at: T(2190), completed_at: T(1500), elapsed_seconds: 690, active_duration_seconds: 512 }}),
-      c({{ id: 't_39c1aa01', tenant: PILL, session_id: 'sess_demo', phase: 'define', status: 'done', title: '[define] Status pill counts spec', created_at: T(90000), started_at: T(89990), completed_at: T(89700), elapsed_seconds: 290, active_duration_seconds: 210 }}),
-      c({{ id: 't_39c1aa03', tenant: PILL, session_id: 'sess_demo', phase: 'implement', status: 'done', pr: PR39, title: '[implement] Running/blocked counts in status bar', created_at: T(88900), started_at: T(88890), completed_at: T(87000), elapsed_seconds: 1890, active_duration_seconds: 1220 }}),
-      c({{ id: 't_39c1aa04', tenant: PILL, session_id: 'sess_demo', phase: 'verify-diff', status: 'done', verdict: 'pass', pr: PR39, title: '[verify-diff] Review PR #39', created_at: T(86900), started_at: T(86890), completed_at: T(86500), elapsed_seconds: 390, active_duration_seconds: 330 }}),
-      c({{ id: 't_39c1aa05', tenant: PILL, session_id: 'sess_demo', phase: 'verify-blackbox', status: 'done', verdict: 'pass', pr: PR39, title: '[verify-blackbox] Acceptance run for PR #39', created_at: T(86900), started_at: T(86880), completed_at: T(86100), elapsed_seconds: 780, active_duration_seconds: 640 }}),
-      c({{ id: 't_c4e11a01', tenant: INV, session_id: 'sess_demo', phase: 'define', status: 'running', title: '[define] [investigate] Why do /cards cache misses spike after 0.3.0?', created_at: T(640), started_at: T(630), elapsed_seconds: 630, active_duration_seconds: 402 }}),
+      c({{ id: 't_7c21a9e4', tenant: IA, phase: 'define', title: '[define] Spec: Sidebar IA v2 multi-PR delivery units', model: 'claude-opus-5-5', ...done(26000, 840) }}),
+      c({{ id: 't_7c21aa10', tenant: IA, phase: 'design', title: '[design] DESIGN.md + preview.html for unit lanes & flow chart', parents: ['t_7c21a9e4'], ...done(24500, 1320) }}),
+      ...U63, ...U65,
+      c({{ id: 't_a1b2c3d0', tenant: META, phase: 'define', title: '[define] Spec: refresh /cards metadata', ...done(6200, 290) }}),
+      c({{ id: 't_a1b2c3d4', tenant: META, phase: 'implement', title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_a1b2c3d0'], local_target: LOCAL, summary: 'Added additive card fields and updated unit tests.', ...done(5100, 1980) }}),
+      c({{ id: 't_a1b2c3e0', tenant: META, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 200) }}),
+      c({{ id: 't_a1b2c3e1', tenant: META, phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] API contract run for /cards', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 210) }}),
+      c({{ id: 't_4f80aa02', tenant: CHK, phase: 'define', title: '[define] Spec: idempotent checkout retries', ...done(7400, 720) }}),
+      ...U68,
+      c({{ id: 't_c4e11a01', tenant: INV, phase: 'define', title: '[define] [investigate] Why do /cards cache misses spike after 0.3.0?', ...done(3400, 1620) }}),
     ];
-    // GET /cards additive Wave 5 context: per-workstream modes and Dashboard-safe /arena summaries.
+    // GET /cards additive context: modes, max_fix_rounds and merged_prs per workstream.
     const WORKSTREAMS = {{
-      [SIDEBAR]: {{ kind: 'perf', read_only: false, report_path: null, report_exists: false }},
-      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false }},
-      [PILL]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false }},
-      [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true }},
+      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}] }},
+      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [] }},
+      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [] }},
+      [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_fix_rounds: null, merged_prs: [] }},
     }};
-    const ARENAS = [
-      {{
-        arena_id: 'ar_7f2c9a10', tenant: SIDEBAR, repo: 'omnim-ai/factonio', target: 'design', title: 'Docked tab previews', status: 'synthesized', created_at: T(8410),
-        candidates: [
-          {{ slot: 'c1-anthropic', vendor: 'anthropic', model: 'anthropic/claude-opus-4-1', task_id: 't_4ab36a0a', status: 'done', artifact_ready: true }},
-          {{ slot: 'c2-openai', vendor: 'openai', model: 'openai/gpt-5', task_id: 't_4ab36a0c', status: 'done', artifact_ready: true }},
-        ],
-        judge: {{ task_id: 't_4ab36a0b', status: 'done', vendor: 'google', model: 'google/gemini-2.5-pro', cross_vendor: true }},
-        ready_for_synthesis: true, synthesized: true, canonical_artifact_exists: true, advisories: [],
-      }},
-    ];
 
     window.__fcMock = {{ sessionId: 'sess_demo', visible: true, __version: 1 }};
     const {{ regs }} = await bootPlugin((path) => {{
-      if (path.startsWith('/cards')) return {{ cards: CARDS, counts: {{ running: 3, blocked: 1, triage: 0, rejected: 1, attention: 2, done: 14, total: 18 }}, workstreams: WORKSTREAMS, arenas: ARENAS }};
+      if (path.startsWith('/cards')) return {{ cards: CARDS, counts: {{}}, workstreams: WORKSTREAMS, arenas: [] }};
       if (path.startsWith('/trail')) return trailPayload(SIDEBAR_TRAIL, path);
       if (path === `/workstreams/${{INV}}/report`) return {{
         ok: true, exists: true, tenant: INV, filename: 'investigation.md', size_bytes: 1184, truncated: false, redacted: false,
-        content: '# Cache-miss spike\\n\\n## Finding\\n\\nThe `/cards` cache key omits `session_id`, so every thread switch misses.\\n\\n| Metric | Before | After fix |\\n| --- | --- | --- |\\n| hit rate | 41% | 93% |\\n\\n## Next step\\n\\n- Key the cache on `(tenant, session_id)`.\\n- Add a regression test in `tests/test_watchdog_metrics_api.py`.\\n',
+        content: '# Cache-miss spike\\n\\nThe `/cards` cache key omits `session_id`.\\n',
       }};
       return {{}};
     }});
@@ -1162,13 +1169,6 @@ SIDEBAR_HTML = f"""<!doctype html>
     if ([280, 320, 344].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     await new Promise(r => setTimeout(r, 60));
-    // Scroll so the needs-input card (Reply in chat), the strips, the clickable report ready pill,
-    // Publish PR and the design approval strip share the frame.
-    const sbBody = document.querySelector('.fc-sb-body');
-    const panelStrip = document.querySelector(`section[data-tenant="${{SIDEBAR}}"]`);
-    if (sbBody && panelStrip) {{
-      sbBody.scrollTop = Math.max(0, panelStrip.getBoundingClientRect().top - sbBody.getBoundingClientRect().top + sbBody.scrollTop - 6);
-    }}
     window.__ready = true;
   </script>
 </body>
@@ -1453,7 +1453,9 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
     window.__fcMock = {{ sessionId: 'sess_demo', visible: true, __version: 1 }};
 
     const {{ regs }} = await bootPlugin((path) => {{
-      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}} }};
+      // Additive IA v2 context: the fix-round budget, and PR #42 merged from step 7 on.
+      const merged = currentStep >= 6 ? [{{ repo: 'acme/payments-api', number: 42 }}] : [];
+      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [TENANT]: {{ kind: 'feature', read_only: false, max_fix_rounds: 3, merged_prs: merged }} }} }};
       if (path.startsWith('/trail')) return trailPayload(workflowTrail(currentStep), path);
       return {{}};
     }});
@@ -1485,11 +1487,14 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
           const wsToggle = document.querySelector('[data-action="toggle-ws"]');
           if (wsToggle && wsToggle.getAttribute('aria-expanded') === 'false') wsToggle.click();
           await new Promise(r => setTimeout(r, 50));
-          const doneBtn = document.querySelector('[data-action="toggle-done"]');
-          if (doneBtn && doneBtn.getAttribute('aria-expanded') === 'false') doneBtn.click();
+          // Phase filters open round histories by default; open any a manual toggle left shut.
+          for (const btn of document.querySelectorAll('[data-action="toggle-history"][aria-expanded="false"]')) btn.click();
           await new Promise(r => setTimeout(r, 50));
         }}
         if (step.openCardId) {{
+          // Completed cards fold into the round history; open the row first, then its drawer.
+          document.querySelector(`li.fc-sb-hrow[data-id="${{step.openCardId}}"] button`)?.click();
+          await new Promise(r => setTimeout(r, 40));
           const cardEl = document.querySelector(`article[data-id="${{step.openCardId}}"]`);
           const toggleBtn = cardEl?.querySelector('button[data-action="toggle-card"]');
           if (toggleBtn && toggleBtn.getAttribute('aria-expanded') !== 'true') toggleBtn.click();
