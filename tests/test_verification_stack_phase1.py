@@ -1219,6 +1219,91 @@ class TestFixRound7Regressions(unittest.TestCase):
             self.assertFalse(any("non-canonical" in f for f in harness.check_formal_specs_at_commit(repo, head)["findings"]))
 
 
+class TestFixRound8Regressions(unittest.TestCase):
+    """verify-diff t_c4f263d8: a symlinked/non-directory `.factonio` or symlinked harness file refuses before any
+    write or proof, so a failed proof can never overwrite an external link target."""
+
+    SENTINEL = staticmethod(lambda marker: [{"name": "sentinel", "kind": "static_check",
+                                              "command": f"touch {marker}; false"}])
+
+    def _external_harness(self, home: Path) -> tuple[Path, dict[str, bytes]]:
+        ext = home / "external-harness"
+        ext.mkdir()
+        files = {"harness.json": b'{"external": true}\n', "verify.md": b"# external\n"}
+        for name, data in files.items():
+            (ext / name).write_bytes(data)
+        return ext, files
+
+    def test_symlinked_harness_dir_refuses_before_write_or_proof(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        for prove in (True, False):
+            with self.subTest(prove=prove), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                ext, files = self._external_harness(home)
+                (repo / ".factonio").symlink_to(ext, target_is_directory=True)
+                marker = home / "proof-ran"
+                with self.assertRaisesRegex(ValueError, "must be a real directory"):
+                    bootstrap_verify_harness(str(repo), force=True, prove=prove, hooks=self.SENTINEL(marker))
+                self.assertFalse(marker.exists())
+                self.assertEqual(os.readlink(repo / ".factonio"), str(ext))
+                self.assertEqual({p.name: p.read_bytes() for p in ext.iterdir()}, files)
+
+    def test_regular_file_harness_dir_refuses_untouched(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            (repo / ".factonio").write_bytes(b"not a dir\n")
+            for prove in (True, False):
+                with self.subTest(prove=prove), self.assertRaisesRegex(ValueError, "must be a real directory"):
+                    bootstrap_verify_harness(str(repo), force=True, prove=prove)
+            self.assertEqual((repo / ".factonio").read_bytes(), b"not a dir\n")
+
+    def test_symlinked_harness_file_refuses_before_write_or_proof(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        for name in ("harness.json", "verify.md"):
+            with self.subTest(name=name), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+                ext, files = self._external_harness(home)
+                hdir = repo / ".factonio"
+                other = "verify.md" if name == "harness.json" else "harness.json"
+                other_before = (hdir / other).read_bytes()
+                (hdir / name).unlink()
+                (hdir / name).symlink_to(ext / name)
+                marker = home / "proof-ran"
+                with self.assertRaisesRegex(ValueError, f"{name} must be a regular file"):
+                    bootstrap_verify_harness(str(repo), force=True, prove=True, hooks=self.SENTINEL(marker))
+                self.assertFalse(marker.exists())
+                self.assertTrue((hdir / name).is_symlink())
+                self.assertEqual((hdir / other).read_bytes(), other_before)
+                self.assertEqual({p.name: p.read_bytes() for p in ext.iterdir()}, files)
+
+    def test_directory_in_place_of_harness_file_refuses(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            (repo / ".factonio" / "verify.md").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "verify.md must be a regular file"):
+                bootstrap_verify_harness(str(repo), force=True)
+            self.assertFalse((repo / ".factonio" / "harness.json").exists())
+
+    def test_strict_snapshot_rejects_symlinked_or_file_root(self):
+        from factonio.harness import _snapshot_tree
+
+        with isolated_hermes_home() as home:
+            ext, _ = self._external_harness(home)
+            link = home / "link"
+            link.symlink_to(ext, target_is_directory=True)
+            for top in (link, ext / "verify.md"):
+                with self.subTest(top=top.name), self.assertRaises(OSError):
+                    _snapshot_tree(top, strict=True)
+            self.assertEqual(_snapshot_tree(link, strict=False)[""][0], "link")
+
+
 def stat_mode(path: Path) -> int:
     return os.lstat(path).st_mode & 0o7777
 

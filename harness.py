@@ -1113,6 +1113,8 @@ def _snapshot_tree(top: Path, *, strict: bool = True) -> _TreeSnapshot:
     an incomplete snapshot would make `_restore_tree` delete the entries it could not see."""
     if not os.path.lexists(top):
         return None
+    if strict and (top.is_symlink() or not top.is_dir()):
+        raise OSError(f"{top} is a symlink or non-directory")
     snap: dict[str, tuple[Any, ...]] = {"": _lstat_entry(top, strict)}
     if snap[""][0] != "dir":
         return snap
@@ -1180,6 +1182,20 @@ def _restore_tree(top: Path, snap: _TreeSnapshot) -> None:
             os.chmod(top / rel, want[1])
 
 
+def _require_real_harness_paths(hdir: Path, files: tuple[Path, ...], *, dry_run: bool) -> None:
+    """Refuse (unless ``dry_run``) a symlinked or non-directory `.factonio/` and symlinked or non-regular harness
+    files: writes would go through the link to a target that the rollback snapshot never records."""
+    if dry_run:
+        return
+    if os.path.lexists(hdir) and (hdir.is_symlink() or not hdir.is_dir()):
+        raise ValueError(f"Refusing to initialize harness: {HARNESS_DIR_NAME} must be a real directory, "
+                         "not a symlink or non-directory.")
+    for path in files:
+        if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+            raise ValueError(f"Refusing to initialize harness: {path.name} must be a regular file, "
+                             "not a symlink or directory.")
+
+
 def bootstrap_verify_harness(
     repo_spec: str,
     *,
@@ -1199,6 +1215,7 @@ def bootstrap_verify_harness(
     repo_path: Path = target["path"]
     hdir, verify_md, harness_json = _harness_paths(repo_path)
     hook_list = validate_hooks(hooks)
+    _require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=dry_run)
 
     existing = [str(p) for p in (verify_md, harness_json) if p.exists()]
     base = {
