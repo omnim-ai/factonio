@@ -5361,12 +5361,14 @@ function FactonioPage({ ctx }) {
   const [range, setRange] = useState('30d')
   const [openAuditTick, setOpenAuditTick] = useState(0)
   // Global audit inspection overrides the route `?tenant=` scope it was clicked under; any route
-  // change re-applies route scoping.
+  // change re-applies route scoping and retires the inspection trigger, so a later Decisions
+  // remount never replays it.
   const [inspectedRoute, setInspectedRoute] = useState(undefined)
   const routeTenant = inspectedRoute === tenantParam ? null : tenantParam
   useEffect(() => {
     setTab(resolvePageTab(tabParam, tenantParam))
     setInspectedRoute(undefined)
+    setOpenAuditTick(0)
   }, [tabParam, tenantParam])
   const reposQ = useQuery({
     queryKey: REPOS_QUERY_KEY,

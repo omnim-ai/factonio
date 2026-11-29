@@ -3499,6 +3499,16 @@ async function runAuditScopeAndChainCountScenarios(report) {
     globalThis.location = { hash: `#/factonio?tenant=${encodeURIComponent(ACME_T)}`, search: '' }
     tree = m.render(); tree = m.render()
     R.routeChanged = await snapTrail(m, tree)
+    // Leaving Decisions unmounts it; a later tenant deep link must not replay the old inspection.
+    globalThis.location = { hash: `#/factonio?tab=overview&tenant=${encodeURIComponent(ACME_T)}`, search: '' }
+    tree = m.render(); tree = m.render()
+    R.leftDecisions = { active: activeTab(tree), trail: !!readTrail(tree) }
+    trailQueries.length = 0
+    globalThis.location = { hash: `#/factonio?tenant=${CLEAN_T}`, search: '' }
+    tree = m.render(); tree = m.render(); tree = m.render()
+    R.remounted = await snapTrail(m, tree)
+    fire(find(find(tree, hasCls('fc-gov')).node, byAttr('data-action', 'inspect-audit'))); tree = m.render(); tree = m.render()
+    R.reinspect = await snapTrail(m, tree)
     delete globalThis.location
 
     // Superseded-hidden count: X and Y (beyond the first 60-row page) each correct one hidden prior;
@@ -4744,6 +4754,21 @@ class TestDesktopPlugin(unittest.TestCase):
         c = r["routeChanged"]
         self.assertEqual(c["base"], ["factonio", "trail", 200, "tenant", "acme-api-i42"])
         self.assertEqual(c["tenant"], "acme-api-i42")
+
+    def test_global_inspect_is_not_replayed_when_decisions_remounts_for_new_tenant(self):
+        r = self.report["scopeFix"]
+        self.assertNotIn("error", r)
+        self.assertEqual(r["leftDecisions"], {"active": "overview", "trail": False})
+        d = r["remounted"]
+        self.assertEqual(d["active"], "decisions")
+        self.assertEqual(d["base"], ["factonio", "trail", 200, "tenant", "clean-tenant"])
+        self.assertEqual(d["audit"], ["factonio", "trail", "audit", "clean-tenant"])
+        self.assertEqual(d["auditRest"], ["/trail/audit?tenant=clean-tenant"])
+        self.assertEqual(d["tenant"], "clean-tenant")
+        self.assertIsNone(d["items"], "the clean scoped audit shows no findings list")
+        i = r["reinspect"]
+        self.assertEqual((i["active"], i["base"], i["audit"], i["auditRest"], i["tenant"]), ("decisions", ["factonio", "trail", 200], ["factonio", "trail", "audit", "all"], ["/trail/audit"], ""))
+        self.assertEqual((i["expanded"], i["items"]), ("true", ["d_f012c8a47b99", "d_9a1e4c0b2f31", "d_6f19b3d28e45"]))
 
     def test_superseded_hidden_count_excludes_expanded_chain_predecessors(self):
         r = self.report["scopeFix"]
