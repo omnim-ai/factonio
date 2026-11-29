@@ -165,7 +165,7 @@ Every Python test runs inside `tests._env.isolated_hermes_home()`, which creates
 `tests/test_desktop_plugin.py` executes the real `desktop/plugin.js` directly in Node.js using `node:module` `registerHooks` to stub `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime` in memory. It verifies:
 
 - Settings landing page registration and older-host compatibility
-- `/factonio` dashboard metrics, Auxiliary Models deep-links, and the editable Registered Repositories table (dirty tracking, validation, background-refresh isolation, error preservation, `PATCH` payload filtering)
+- `/factonio` Overview / Decisions / Repositories tabs (ARIA keyboard navigation, `?tab=` / `?tenant=` deep links, governance alerts, model routing strip), dashboard metrics, Auxiliary Models deep-links, and the editable Registered Repositories table (dirty tracking, validation, background-refresh isolation, error preservation, `PATCH` payload filtering)
 - Docked right-sidebar Factonio tab (visibility-aware polling, workstream grouping, phase pipeline resolution across multi-round verification, status/phase filters, card detail drawer, external URL sanitization)
 - Hermes's official Desktop SDK surface lint (`hermes_cli.plugin_validate_desktop`) and theme-token-only CSS checks
 

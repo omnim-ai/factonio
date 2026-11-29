@@ -39,16 +39,49 @@ function auxModelRoute(phase) {
 }
 
 const DEFAULT_AUX_MODEL_ROUTE = auxModelRoute('define')
+// Hermes `pluginSettingsHref('factonio')`: Settings → Plugins → Factonio.
+const PLUGIN_SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
+const PAGE_TABS = ['overview', 'decisions', 'repositories']
+const PAGE_TAB_LABELS = { overview: 'Overview', decisions: 'Decisions', repositories: 'Repositories' }
+
+// `?tab=` wins when it names a known tab; otherwise `?tenant=` opens Decisions, else Overview.
+function resolvePageTab(tabParam, tenantParam) {
+  const t = typeof tabParam === 'string' ? tabParam.trim().toLowerCase() : ''
+  if (PAGE_TABS.includes(t)) return t
+  return typeof tenantParam === 'string' && tenantParam.trim() ? 'decisions' : 'overview'
+}
 
 function formatPhaseModelLabel(info) {
   const i = info || {}
   return i.provider && i.model ? `${i.provider}/${i.model}` : (i.model || '(profile default)')
 }
 
+// Standard sources: unset, profile:*, or the phase's own auxiliary.factonio_<phase> slot.
+function isStandardModelSource(phase, source) {
+  const s = typeof source === 'string' ? source.trim() : ''
+  return !s || s === 'unset' || s.startsWith('profile:') || s === `auxiliary.factonio_${phase}`
+}
+
+function hasCustomModelSource(models) {
+  const map = models && typeof models === 'object' ? models : {}
+  return PHASE_ORDER.some(phase => !isStandardModelSource(phase, map[phase]?.source))
+}
+
+// Vendor pill for one verify-panel member: null when the label already names the vendor.
+function panelMemberVendorPill(entry, duplicateVendors) {
+  const vendor = entry?.vendor ? String(entry.vendor) : ''
+  if (!vendor) return { text: 'unknown', warn: true }
+  if ((Array.isArray(duplicateVendors) ? duplicateVendors : []).includes(vendor)) return { text: `${vendor} · dup`, warn: true }
+  const label = String(entry?.label ?? '').toLowerCase()
+  if (label.startsWith(`${vendor.toLowerCase()}/`)) return null
+  return { text: vendor, warn: false }
+}
+
 const STYLES = `
 .fc-page { height: 100%; overflow: auto; background: var(--ui-chat-surface-background); color: var(--ui-text-primary); font-size: 13px; line-height: 1.45; }
 .fc-wrap { max-width: 1040px; margin: 0 auto; padding: 20px 24px 48px; }
-.fc-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--ui-stroke-secondary); margin-bottom: 18px; }
+.fc-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 12px; border-bottom: 1px solid var(--ui-stroke-secondary); margin-bottom: 14px; }
+.fc-head-t { padding-bottom: 12px; min-width: 0; }
 .fc-title { font-size: 18px; font-weight: 600; margin: 0; }
 .fc-sub { color: var(--ui-text-secondary); font-size: 12px; margin: 2px 0 0; }
 .fc-ranges { display: inline-flex; gap: 4px; }
@@ -91,13 +124,17 @@ const STYLES = `
 .fc-btn:focus-visible, .fc-input:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
 .fc-btn--primary { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); font-weight: 600; }
 .fc-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 22%, transparent); }
-.fc-repos-wrap { overflow-x: auto; max-width: 100%; }
-.fc-repos { table-layout: fixed; min-width: 992px; }
+.fc-repos-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); }
+.fc-repos { table-layout: fixed; min-width: 720px; }
+.fc-repos tbody tr:last-child > td { border-bottom: 0; }
 .fc-repos th { white-space: normal; line-height: 1.25; vertical-align: bottom; }
 .fc-repos td { vertical-align: middle; }
 .fc-repos tbody tr:not(.fc-repo-ed):hover > td { background: var(--ui-row-hover-background); }
-.fc-col-repo { width: 19%; } .fc-col-branch { width: 8%; } .fc-col-merge { width: 7%; } .fc-col-publish { width: 7%; } .fc-col-rounds { width: 6%; }
-.fc-col-prov { width: 12%; } .fc-col-appr { width: 12%; } .fc-col-rigor { width: 14%; } .fc-col-act { width: 15%; }
+.fc-col-repo { width: 23%; } .fc-col-branch { width: 9%; } .fc-col-gates { width: 18%; } .fc-col-design { width: 15%; } .fc-col-rigor { width: 10%; } .fc-col-act { width: 25%; }
+.fc-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; min-width: 0; }
+.fc-pol-k { font-family: var(--dt-font-sans); font-weight: 400; color: var(--ui-text-secondary); }
+.fc-pol:not([data-pol])::before { display: none; }
+.fc-tag--off { border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-tertiary); background: transparent; }
 .fc-pol { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; font-family: var(--dt-font-mono); font-size: 11.5px; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-pol::before { content: ""; flex: none; width: 6px; height: 6px; box-sizing: border-box; border-radius: 999px; border: 1.25px solid color-mix(in srgb, var(--ui-text-secondary) 58%, transparent); }
 .fc-pol[data-pol="ask"] { color: var(--ui-text-primary); font-weight: 600; }
@@ -118,9 +155,14 @@ const STYLES = `
 .fc-ed { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 2px 14px 14px 16px; border: 0; min-width: 0; position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box; }
 .fc-ed-id { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11px; color: var(--ui-text-secondary); }
 .fc-ed-id .fc-mono { color: var(--ui-text-primary); }
-.fc-ed-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 16px; border: 0; margin: 0; padding: 0; min-width: 0; }
-@container (max-width: 640px) { .fc-ed-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@container (max-width: 640px) { .fc-ed-grid > .fc-field[data-field="default_branch"] { grid-column: 1 / -1; } }
+.fc-ed-id .fc-ed-h { font-size: 12.5px; font-weight: 600; color: var(--ui-text-primary); }
+.fc-ed-grid { display: flex; flex-direction: column; gap: 12px; border: 0; margin: 0; padding: 0; min-width: 0; }
+.fc-ed-row { display: grid; gap: 12px 16px; min-width: 0; }
+.fc-ed-row--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.fc-ed-row--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container (max-width: 640px) { .fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }
+.fc-ed-msg--dirty { color: var(--fc-warn-text); }
 .fc-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .fc-field label { font-size: 11.5px; font-weight: 500; color: var(--ui-text-primary); }
 .fc-input { height: 28px; box-sizing: border-box; width: 100%; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--ui-text-secondary) 32%, var(--ui-stroke-secondary)); border-radius: 6px; background: var(--ui-chat-surface-background); color: var(--ui-text-primary); font: inherit; font-size: 12px; }
@@ -363,7 +405,7 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-sb-trail-none { color: var(--ui-text-tertiary); font-style: italic; font-size: 11px; }
 
 /* v0.2.0 polish — verification panels, rigor, trends (.fc-kpi*, .fc-trend*, .fc-spark*, .fc-vp*, .fc-sb-panel*, .fc-sb-vendor*): host tokens, transparent, currentColor and color-mix only. */
-.fc-page, .fc-sb {
+.fc-page, .fc-settings, .fc-sb {
   --fc-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
   --fc-ok-text: color-mix(in srgb, var(--ui-success) 78%, var(--ui-text-primary));
   --fc-bad-text: color-mix(in srgb, var(--dt-destructive) 72%, var(--ui-text-primary));
@@ -586,7 +628,9 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-dh-search button:hover { color: var(--ui-text-primary); background: var(--ui-row-hover-background); }
 .fc-dh .fc-trail-sel .fc-input { min-width: 0; max-width: 220px; }
 .fc-dh-meta { margin-left: auto; font-size: 11px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.fc-dh-scroll { max-height: 720px; overflow: auto; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)) transparent; }
+/* No nested scroll box: the Decisions tab owns the page, so the ledger scrolls with it (supersedes d_889fc8b89d65). */
+.fc-dh-scroll { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); }
+.fc-dh-scroll > .fc-dh-dayblock:first-child .fc-dh-day { border-radius: 8px 8px 0 0; }
 .fc-dh-scroll > .fc-trail-state { border: 0; }
 .fc-dh-day { position: sticky; top: 0; z-index: 2; display: flex; justify-content: space-between; padding: 5px 14px; font-size: 11px; font-weight: 600; letter-spacing: 0.03em; color: var(--ui-text-secondary); background: var(--ui-bg-elevated); border-bottom: 1px solid var(--ui-stroke-tertiary); }
 .fc-dh-day span:last-child { font-weight: 400; color: var(--ui-text-tertiary); }
@@ -704,7 +748,7 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 
 .fc-repos td.fc-act { overflow: visible; }
 .fc-act-btns { display: flex; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: 4px; }
-.fc-act-btns .fc-harness { flex: 0 1 auto; min-width: 22px; margin: 0 auto 0 0; }
+.fc-act-btns .fc-harness { flex: 0 1 auto; min-width: 22px; margin: 0; }
 .fc-act-btns .fc-harness-k { display: none; }
 .fc-act-btns .fc-harness-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fc-act-btns .fc-btn { flex: none; }
@@ -775,6 +819,77 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
   .fc-dh *, .fc-dh-row, .fc-m *, .fc-sb-appr * { transition: none !important; }
   .fc-dh-skel span, .fc-m-skel span { animation: none !important; }
 }
+/* Desktop UI IA (DESIGN.md d_ee55c3f65eba: .fc-tab*, .fc-gov*, .fc-route*, .fc-pillx, .fc-disc*, .fc-confirm, .fc-au-note): host tokens, transparent, currentColor and color-mix only. */
+.fc-tabs { display: flex; gap: 2px; margin-bottom: -1px; }
+.fc-tab { position: relative; height: 34px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ui-text-secondary); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.fc-tab:hover { color: var(--ui-text-primary); }
+.fc-tab[aria-selected="true"] { color: var(--ui-text-primary); font-weight: 600; border-bottom-color: var(--ui-accent); }
+.fc-tab:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; border-radius: 4px 4px 0 0; }
+.fc-tab-n { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--fc-warn) 18%, transparent); color: var(--fc-warn-text); }
+.fc-tabpanel { min-width: 0; }
+.fc-tabpanel > .fc-sec:first-child { margin-top: 4px; }
+.fc-gov { display: flex; flex-direction: column; gap: 6px; margin: 0 0 14px; }
+.fc-gov-row { display: flex; align-items: center; gap: 8px; min-height: 34px; box-sizing: border-box; padding: 4px 6px 4px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--fc-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-warn) 9%, transparent); font-size: 12px; color: var(--fc-warn-text); }
+.fc-gov-row > svg { flex: none; }
+.fc-gov-msg { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; }
+.fc-gov-msg b { flex: none; color: var(--ui-text-primary); font-weight: 600; }
+.fc-gov-msg .fc-trunc { min-width: 0; }
+.fc-gov-chip { flex: none; font-family: var(--dt-font-mono); font-size: 10.5px; line-height: 18px; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--fc-warn) 16%, transparent); color: var(--fc-warn-text); }
+.fc-gov-row .fc-btn { flex: none; display: inline-flex; align-items: center; gap: 5px; color: var(--ui-text-primary); white-space: nowrap; }
+.fc-settings .fc-gov-row { min-height: 32px; padding-right: 10px; }
+.fc-tabhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 4px 0 12px; }
+.fc-tabhead h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.fc-route { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 36px; box-sizing: border-box; padding: 5px 8px 5px 12px; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); font-size: 12px; margin-bottom: 12px; }
+.fc-route-k { color: var(--ui-text-secondary); }
+.fc-route-title { color: var(--ui-text-primary); font-weight: 500; }
+.fc-route b.fc-mono { font-size: 11.5px; font-weight: 600; }
+.fc-route-sep { width: 1px; height: 14px; background: var(--ui-stroke-secondary); }
+.fc-route-acts { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px; }
+.fc-btn--ghost { border-color: transparent; color: var(--ui-text-secondary); display: inline-flex; align-items: center; gap: 5px; }
+.fc-btn--ghost:hover:not(:disabled) { color: var(--ui-text-primary); }
+.fc-pillx { display: inline-flex; align-items: center; gap: 5px; height: 20px; box-sizing: border-box; padding: 0 8px; border-radius: 999px; border: 1px solid var(--ui-stroke-secondary); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--ui-text-secondary); }
+.fc-pillx::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--ui-text-tertiary); }
+.fc-pillx[data-tone="ok"] { border-color: color-mix(in srgb, var(--ui-success) 45%, transparent); color: var(--fc-ok-text); }
+.fc-pillx[data-tone="ok"]::before { background: var(--ui-success); }
+.fc-pillx[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-warn) 50%, transparent); color: var(--fc-warn-text); }
+.fc-pillx[data-tone="warn"]::before { background: var(--fc-warn); }
+.fc-tbox { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); overflow-x: auto; }
+.fc-tbox .fc-table tbody tr:last-child > td { border-bottom: 0; }
+.fc-ph { display: inline-block; padding: 0 6px; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10.5px; line-height: 18px; color: var(--ui-text-secondary); background: var(--ui-row-active-background); }
+.fc-dh-main .fc-dh-phase, .fc-dh-fold .fc-dh-phase { text-align: center; }
+button.fc-chip { background: transparent; }
+button.fc-harness { margin: 0; height: 22px; padding: 0 8px 0 6px; background: transparent; font-family: var(--dt-font-mono); font-size: 10.5px; cursor: pointer; }
+button.fc-harness:hover:not(:disabled), button.fc-harness[aria-expanded="true"] { border-color: var(--ui-accent); color: var(--ui-text-primary); background: var(--ui-row-hover-background); }
+button.fc-harness:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
+button.fc-harness:disabled { cursor: default; opacity: 0.7; }
+button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
+.fc-au-note { margin: 0; padding-top: 8px; border-top: 1px solid var(--ui-stroke-tertiary); font-size: 11px; color: var(--ui-text-tertiary); }
+.fc-au-note code { font-family: var(--dt-font-mono); font-size: 11px; color: var(--ui-text-primary); }
+.fc-disc { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; }
+.fc-disc > summary { list-style: none; display: flex; align-items: center; gap: 6px; padding: 7px 10px; font-size: 12px; font-weight: 500; cursor: pointer; border-radius: 8px; }
+.fc-disc > summary::-webkit-details-marker { display: none; }
+.fc-disc > summary:hover { background: var(--ui-row-hover-background); }
+.fc-disc > summary:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
+.fc-disc-chev { color: var(--ui-text-tertiary); transition: transform 160ms ease; }
+.fc-disc[open] > summary .fc-disc-chev { transform: rotate(90deg); }
+.fc-disc-n { margin-left: auto; font-weight: 400; font-size: 11px; color: var(--ui-text-secondary); }
+.fc-disc-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; padding: 4px 10px 10px; }
+.fc-disc-body .fc-full { grid-column: 1 / -1; }
+@media (max-width: 480px) { .fc-disc-body { grid-template-columns: minmax(0, 1fr); } }
+.fc-confirm { padding: 8px 10px; border-radius: 7px; background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
+.fc-settings { display: flex; flex-direction: column; gap: 14px; max-width: 760px; }
+.fc-settings > .fc-vp { margin-bottom: 0; }
+.fc-aux-note { margin: 0; font-size: 12px; color: var(--ui-text-secondary); }
+.fc-aux-note strong { color: var(--ui-text-primary); font-weight: 600; }
+.fc-models { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; border-collapse: separate; border-spacing: 0; background: var(--ui-bg-elevated); }
+.fc-models tbody tr:last-child > td { border-bottom: 0; }
+.fc-models td[data-unset="true"] { color: var(--ui-text-secondary); }
+.fc-models-src { color: var(--ui-text-secondary); }
+.fc-models-src[data-custom="true"] { color: var(--ui-text-primary); }
+.fc-alert-body { flex: 1; min-width: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .fc-disc-chev { transition: none !important; }
+}
 `
 
 function fmtDur(seconds) {
@@ -793,33 +908,45 @@ function fmtPct(ratio) {
 
 function PhaseModelsTable({ models }) {
   const map = models || {}
+  const showSource = hasCustomModelSource(map)
   return jsxs('table', {
-    className: 'fc-table',
+    className: 'fc-table fc-models',
+    'data-source-col': String(showSource),
     children: [
       jsx('thead', {
         children: jsxs('tr', {
           children: [
-            jsx('th', { children: 'Phase' }),
-            jsx('th', { children: 'Provider / Model' }),
-            jsx('th', { children: 'Source' }),
-            jsx('th', { children: '' })
+            jsx('th', { key: 'p', children: 'Phase' }),
+            jsx('th', { key: 'm', children: 'Provider / Model' }),
+            showSource ? jsx('th', { key: 's', children: 'Source' }) : null,
+            jsx('th', { key: 'c', children: jsx('span', { className: 'fc-sr', children: 'Configure' }) })
           ]
         })
       }),
       jsx('tbody', {
         children: PHASE_ORDER.map(phase => {
           const info = map[phase] || {}
+          const custom = !isStandardModelSource(phase, info.source)
           return jsxs('tr', {
             key: phase,
             children: [
-              jsx('td', { className: 'fc-mono', children: phase }),
-              jsx('td', { className: 'fc-mono', children: formatPhaseModelLabel(info) }),
-              jsx('td', { className: 'fc-mono', children: info.source || '—' }),
+              jsx('td', { key: 'p', className: 'fc-mono', children: phase }),
               jsx('td', {
-                style: { textAlign: 'right' },
+                key: 'm',
+                className: 'fc-mono',
+                'data-unset': info.model ? undefined : 'true',
+                title: info.source || 'profile default',
+                children: formatPhaseModelLabel(info)
+              }),
+              showSource
+                ? jsx('td', { key: 's', className: 'fc-mono fc-models-src', 'data-custom': String(custom), children: info.source || '—' })
+                : null,
+              jsx('td', {
+                key: 'c',
+                className: 'fc-act',
                 children: jsx('button', {
                   type: 'button',
-                  className: 'fc-btn',
+                  className: 'fc-btn fc-btn--s',
                   title: `Configure the ${phase} phase model in Auxiliary Models`,
                   'aria-label': `Configure ${phase} model`,
                   onClick: () => host.navigate(auxModelRoute(phase)),
@@ -834,35 +961,29 @@ function PhaseModelsTable({ models }) {
   })
 }
 
-function ConfigurePhaseModelsButton() {
-  return jsx('button', {
-    type: 'button',
-    className: 'fc-btn',
-    onClick: () => host.navigate(DEFAULT_AUX_MODEL_ROUTE),
-    children: 'Configure phase models'
-  })
-}
-
-// Shared explanatory note: always rendered (independent of /models query
-// state) on both the Settings landing page and the /factonio dashboard.
-function AuxModelsNote({ suffix }) {
-  return jsxs('span', {
+function AuxModelsNote() {
+  return jsxs('p', {
     className: 'fc-aux-note',
     children: [
-      'Factonio phase models (define, design, implement, verify, watchdog) are configured in ',
-      jsx('strong', { children: 'Hermes Auxiliary Models' }),
-      ' (Settings → Model → Auxiliary).',
-      suffix || null
+      'Each phase uses an auxiliary model slot. Change models in ',
+      jsx('strong', { children: 'Auxiliary Models' }),
+      ' (Settings → Model → Auxiliary); Factonio reads them here.'
     ]
   })
 }
 
 // Compact, non-blocking status for the /models query.
 function ModelsQueryStatus({ query }) {
+  const queryClient = useQueryClient()
   if (query?.isError) {
-    return jsx('div', {
-      className: 'fc-settings-err',
-      children: 'Could not load resolved phase models; showing defaults. Configuration links still work.'
+    return jsxs('div', {
+      className: 'fc-alert',
+      role: 'alert',
+      children: [
+        jsx(AlertIcon, {}),
+        jsx('span', { className: 'fc-alert-body', children: 'Could not load resolved phase models; showing defaults. Configuration links still work.' }),
+        jsx('button', { type: 'button', className: 'fc-btn fc-btn--s', 'data-action': 'retry-models', onClick: () => retryQuery(query, queryClient, MODELS_QUERY_KEY), children: 'Retry' })
+      ]
     })
   }
   if (query?.isLoading) {
@@ -871,9 +992,33 @@ function ModelsQueryStatus({ query }) {
   return null
 }
 
+// One-line amber governance row (shared by GovernanceAlertBar and the Settings page).
+function GovRow({ kind, title, message, chips, action }) {
+  return jsxs('div', {
+    className: 'fc-gov-row',
+    'data-kind': kind,
+    role: 'status',
+    children: [
+      jsx(Icon, { key: 'i', name: 'attention', size: 13 }),
+      jsxs('span', {
+        key: 'm',
+        className: 'fc-gov-msg',
+        children: [
+          jsx('b', { key: 'b', children: title }),
+          ...(chips || []),
+          message ? jsx('span', { key: 't', className: 'fc-trunc', title: message, children: message }) : null
+        ]
+      }),
+      action || null
+    ]
+  })
+}
+
+const MODELS_QUERY_KEY = ['factonio', 'models']
+
 function FactonioSettingsPage({ ctx }) {
   const modelsQ = useQuery({
-    queryKey: ['factonio', 'models'],
+    queryKey: MODELS_QUERY_KEY,
     queryFn: () => ctx.rest('/models'),
     refetchInterval: 30000
   })
@@ -883,16 +1028,11 @@ function FactonioSettingsPage({ ctx }) {
   return jsxs('div', {
     className: 'fc-settings',
     children: [
-      jsxs('div', {
-        className: 'fc-settings-note',
-        children: [
-          jsx(AuxModelsNote, { suffix: ' Plugin options are under Agent settings.' }),
-          jsx(ConfigurePhaseModelsButton, {})
-        ]
-      }),
-      warn ? jsx('div', { className: 'fc-warn', children: warn }) : null,
-      jsx(ModelsQueryStatus, { query: modelsQ }),
-      jsx(PhaseModelsTable, { models })
+      jsx(AuxModelsNote, { key: 'note' }),
+      warn ? jsx(GovRow, { key: 'warn', kind: 'model', title: 'Same vendor', message: String(warn) }) : null,
+      jsx(ModelsQueryStatus, { key: 'status', query: modelsQ }),
+      jsx(VerifyPanelStatus, { key: 'vp', query: modelsQ }),
+      jsx(PhaseModelsTable, { key: 'models', models })
     ]
   })
 }
@@ -917,6 +1057,7 @@ const RIGOR_HINT = {
 }
 const REPO_FIELD_ORDER = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor']
 const REPOS_QUERY_KEY = ['factonio', 'repos']
+const REPO_COLS = 6
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`
 const controlChars = s => [...s].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
@@ -1069,7 +1210,7 @@ function DesignTag({ value, effective, resolved }) {
   return jsxs('span', {
     className: 'fc-tag fc-tag--inherit',
     title: resolved ? `Inherited from global default; resolves to ${resolved}` : 'Inherited from global default',
-    children: [String(effective ?? '—'), ' ', jsx('span', { className: 'fc-tag-src', children: '· global' })]
+    children: [String(effective ?? '—'), jsx('span', { key: 'sr', className: 'fc-sr', children: ' (inherited)' })]
   })
 }
 
@@ -1089,17 +1230,16 @@ function RigorTag({ value, effective }) {
 }
 
 // Policies are non-clearable per-repo values, so they render as plain text with a
-// dot (ask) / ring (auto) instead of the inherited/override `.fc-tag` badges.
-function PolicyCell({ field, value }) {
+// dot (ask) / ring (auto) instead of the inherited/override `.fc-tag` badges; an
+// unknown value fails closed to `—` with no dot.
+function PolicyPill({ field, label, value }) {
   const v = value == null || value === '' ? null : String(value)
-  return jsx('td', {
+  return jsxs('span', {
+    className: 'fc-pol',
     'data-field': field,
-    children: jsx('span', {
-      className: 'fc-pol',
-      'data-pol': v ?? undefined,
-      title: (v && POLICY_TITLES[field]?.[v]) || `${field.replace('_', ' ')}: ${v ?? 'unknown'}`,
-      children: v ?? '—'
-    })
+    'data-pol': v ?? undefined,
+    title: (v && POLICY_TITLES[field]?.[v]) || `${field.replace('_', ' ')}: ${v ?? 'unknown'}`,
+    children: [jsx('span', { key: 'k', className: 'fc-pol-k', children: label }), ' ', v ?? '—']
   })
 }
 
@@ -1139,15 +1279,35 @@ function summarizeHarnessBadge(h) {
   return { state: 'absent', key: null, text: 'no harness', ...one(['No .factonio/ harness in this repository.', 'Verification falls back to repository defaults.'], 'No harness: verification falls back to repository defaults.') }
 }
 
-function HarnessBadge({ harness }) {
+function HarnessBadge({ harness, label, audit, auditId, onAudit }) {
   const b = summarizeHarnessBadge(harness)
-  if (!b) return null
-  return jsxs('span', {
+  const busy = audit?.status === 'busy'
+  const common = {
+    type: 'button',
+    'data-action': 'audit-repo',
+    'data-active': audit ? 'true' : undefined,
+    'aria-expanded': String(!!audit),
+    'aria-controls': audit ? auditId : undefined,
+    'aria-label': `Audit harness for ${label}`,
+    disabled: busy,
+    onClick: onAudit
+  }
+  // Older backends omit `harness`: keep an explicit Audit button.
+  if (!b) {
+    return jsxs('button', {
+      ...common,
+      className: 'fc-btn fc-btn--s',
+      title: 'Audit .factonio/ against the checkout (read-only)',
+      children: [busy ? jsx('span', { key: 's', className: 'fc-spin', 'aria-hidden': 'true' }) : jsx(Icon, { key: 'i', name: 'search', size: 11 }), 'Audit']
+    })
+  }
+  return jsxs('button', {
+    ...common,
     className: 'fc-harness',
     'data-state': b.state,
-    title: b.title,
+    title: `${b.title}\nClick to audit (read-only).`,
     children: [
-      jsx(Icon, { key: 'i', name: HARNESS_ICON[b.state], size: 11 }),
+      busy ? jsx('span', { key: 's', className: 'fc-spin', 'aria-hidden': 'true' }) : jsx(Icon, { key: 'i', name: HARNESS_ICON[b.state], size: 11 }),
       b.key ? jsx('span', { key: 'k', className: 'fc-harness-k', 'aria-hidden': 'true', children: b.key }) : null,
       jsx('span', { key: 't', className: 'fc-harness-t', 'aria-hidden': 'true', children: b.text }),
       jsx('span', { key: 'sr', className: 'fc-sr', children: b.sr })
@@ -1156,58 +1316,59 @@ function HarnessBadge({ harness }) {
 }
 
 function RepoRow({ repo: r, defaults, editing, busy, editorId, onEdit, buttonRef, audit, auditId, onAudit }) {
-  const auditing = audit?.status === 'busy'
+  const label = r.repo || r.slug
+  const provider = r.effective_design_provider ?? defaults?.design_provider
+  const rounds = r.max_fix_rounds
   return jsxs('tr', {
     'data-slug': r.slug,
     'data-editing': editing ? 'true' : undefined,
     'data-audit': audit ? 'true' : undefined,
     children: [
       jsxs('td', {
+        key: 'repo',
         children: [
-          jsx('span', { className: 'fc-trunc fc-repo-name', title: r.repo || r.slug, children: r.repo || r.slug }),
+          jsx('span', { className: 'fc-trunc fc-repo-name', title: label, children: label }),
           jsx('span', { className: 'fc-trunc fc-repo-path', title: r.path || '', children: r.path || '—' })
         ]
       }),
-      jsx('td', { children: jsx('span', { className: 'fc-trunc fc-mono', title: r.default_branch || '', children: r.default_branch || '—' }) }),
-      jsx(PolicyCell, { field: 'merge_policy', value: r.merge_policy }),
-      jsx(PolicyCell, { field: 'publish_policy', value: resolvePublishPolicy(r, defaults) }),
-      jsx('td', { className: 'fc-num', children: r.max_fix_rounds ?? '—' }),
+      jsx('td', { key: 'branch', children: jsx('span', { className: 'fc-trunc fc-mono', title: r.default_branch || '', children: r.default_branch || '—' }) }),
       jsx('td', {
-        'data-field': 'design_provider',
-        children: jsx(DesignTag, {
-          value: r.design_provider,
-          effective: r.effective_design_provider ?? defaults?.design_provider,
-          resolved: r.resolved_design_provider
+        key: 'gates',
+        'data-field': 'gates',
+        children: jsxs('div', {
+          className: 'fc-cell',
+          children: [
+            jsx(PolicyPill, { key: 'm', field: 'merge_policy', label: 'merge', value: r.merge_policy }),
+            jsx(PolicyPill, { key: 'p', field: 'publish_policy', label: 'publish', value: resolvePublishPolicy(r, defaults) }),
+            jsx('span', { key: 'r', className: 'fc-pol fc-pol--n', 'data-field': 'max_fix_rounds', title: 'Max fix rounds', children: rounds == null ? '— fix' : `${rounds} fix` })
+          ]
         })
       }),
       jsx('td', {
-        'data-field': 'design_approval',
-        children: jsx(DesignTag, { value: r.design_approval, effective: r.effective_design_approval ?? defaults?.design_approval })
+        key: 'design',
+        'data-field': 'design',
+        children: provider === 'off'
+          ? jsx('span', { className: 'fc-tag fc-tag--off', 'data-field': 'design_provider', title: r.design_provider ? 'Design phase skipped (repository override)' : 'Design phase skipped (inherited)', children: 'off' })
+          : jsxs('div', {
+              className: 'fc-cell',
+              children: [
+                jsx('span', { key: 'p', 'data-field': 'design_provider', children: jsx(DesignTag, { value: r.design_provider, effective: provider, resolved: r.resolved_design_provider }) }),
+                jsx('span', { key: 'a', 'data-field': 'design_approval', children: jsx(DesignTag, { value: r.design_approval, effective: r.effective_design_approval ?? defaults?.design_approval }) })
+              ]
+            })
       }),
       jsx('td', {
+        key: 'rigor',
         'data-field': 'default_rigor',
         children: jsx(RigorTag, { value: r.default_rigor, effective: r.effective_default_rigor ?? defaults?.default_rigor ?? 'standard' })
       }),
       jsx('td', {
+        key: 'act',
         className: 'fc-act',
         children: jsxs('div', {
           className: 'fc-act-btns',
           children: [
-            jsx(HarnessBadge, { key: 'h', harness: r.harness }),
-            jsxs('button', {
-              key: 'a',
-              type: 'button',
-              className: 'fc-btn fc-btn--s',
-              'data-action': 'audit-repo',
-              'data-active': audit ? 'true' : undefined,
-              'aria-expanded': String(!!audit),
-              'aria-controls': audit ? auditId : undefined,
-              'aria-label': `Audit harness for ${r.repo || r.slug}`,
-              title: 'Audit .factonio/ against the checkout (read-only)',
-              disabled: auditing,
-              onClick: onAudit,
-              children: [auditing ? jsx('span', { key: 's', className: 'fc-spin', 'aria-hidden': 'true' }) : jsx(Icon, { key: 'i', name: 'search', size: 11 }), 'Audit']
-            }),
+            jsx(HarnessBadge, { key: 'h', harness: r.harness, label, audit, auditId, onAudit }),
             jsx('button', {
               key: 'e',
               type: 'button',
@@ -1217,10 +1378,10 @@ function RepoRow({ repo: r, defaults, editing, busy, editorId, onEdit, buttonRef
               'data-active': editing ? 'true' : undefined,
               'aria-expanded': String(!!editing),
               'aria-controls': editing ? editorId : undefined,
-              'aria-label': `Edit ${r.repo || r.slug}`,
+              'aria-label': `Edit ${label}`,
               disabled: busy,
               onClick: onEdit,
-              children: 'Edit'
+              children: editing ? 'Close' : 'Edit'
             })
           ]
         })
@@ -1376,7 +1537,10 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
   } else if (errorCount) {
     msg = `Fix ${plural(errorCount, 'field', 'fields')} to save.`
     msgClass = 'fc-ed-msg fc-ed-msg--err'
-  } else if (count) msg = `${plural(count, 'unsaved change', 'unsaved changes')}`
+  } else if (count) {
+    msg = `${plural(count, 'unsaved change', 'unsaved changes')} · ${Object.keys(changes).map(k => k.replace(/_/g, ' ')).join(', ')}`
+    msgClass = 'fc-ed-msg fc-ed-msg--dirty'
+  }
 
   const label = repo.repo || repo.slug
   return jsx('tr', {
@@ -1384,7 +1548,7 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
     'data-editing': 'true',
     'data-slug': repo.slug,
     children: jsx('td', {
-      colSpan: 9,
+      colSpan: REPO_COLS,
       children: jsxs('form', {
         className: 'fc-ed',
         id: editorId,
@@ -1403,14 +1567,14 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
           jsxs('div', {
             className: 'fc-ed-id',
             children: [
-              jsxs('span', { children: ['Editing ', jsx('span', { className: 'fc-mono', children: repo.slug })] }),
-              jsxs('span', { children: ['Path ', jsx('span', { className: 'fc-mono', children: repo.path || '—' })] })
+              jsx('b', { key: 'h', className: 'fc-ed-h', children: `Editing ${label}` }),
+              jsx('span', { key: 'p', className: 'fc-mono', title: repo.path || '', children: repo.path || '—' })
             ]
           }),
           jsxs('fieldset', {
             className: 'fc-ed-grid',
             disabled: saving,
-            children: [
+            children: [jsxs('div', { key: 'r1', className: 'fc-ed-row fc-ed-row--4', 'data-row': 'policy', children: [
               field({
                 name: 'default_branch',
                 label: 'Default branch',
@@ -1427,25 +1591,26 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
                 name: 'publish_policy',
                 label: 'Publish policy',
                 hint: 'auto pushes and opens a PR once verified; ask keeps work local until you approve.',
-                control: select(PUBLISH_POLICY_OPTIONS, null, 'Invalid / unknown — choose policy')
+                control: select(PUBLISH_POLICY_OPTIONS, null, 'unknown — pick one')
               }),
               field({
                 name: 'max_fix_rounds',
                 label: 'Max fix rounds',
                 hint: 'Whole number, 1 or more.',
                 control: props => jsx('input', { ...props, ref: roundsRef, className: 'fc-input', type: 'number', min: 1, step: 1, inputMode: 'numeric' })
-              }),
+              })
+            ] }), jsxs('div', { key: 'r2', className: 'fc-ed-row fc-ed-row--3', 'data-row': 'design', children: [
               field({
                 name: 'design_provider',
                 label: 'Design provider',
                 hint: providerHint(draft, repo, defaults, autoResolved),
-                control: select(DESIGN_PROVIDER_OPTIONS, `Inherit global (${defaults?.design_provider || 'auto'})`)
+                control: select(DESIGN_PROVIDER_OPTIONS, `Inherit (${defaults?.design_provider || 'auto'})`)
               }),
               field({
                 name: 'design_approval',
                 label: 'Design approval',
                 hint: 'ask pauses for your approval before build.',
-                control: select(DESIGN_APPROVAL_OPTIONS, `Inherit global (${defaults?.design_approval || 'ask'})`)
+                control: select(DESIGN_APPROVAL_OPTIONS, `Inherit (${defaults?.design_approval || 'ask'})`)
               }),
               field({
                 name: 'default_rigor',
@@ -1455,7 +1620,7 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
                   ...props,
                   className: 'fc-input',
                   children: [
-                    jsx('option', { key: '__inherit', value: '', children: `Inherit global (${defaults?.default_rigor || 'standard'})` }),
+                    jsx('option', { key: '__inherit', value: '', children: `Inherit (${defaults?.default_rigor || 'standard'})` }),
                     ...RIGOR_OPTIONS.map(([v, l]) => jsx('option', { key: v, value: v, children: l })),
                     props.value && !RIGOR_OPTIONS.some(([v]) => v === props.value)
                       ? jsx('option', { key: props.value, value: props.value, children: props.value })
@@ -1463,13 +1628,21 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
                   ]
                 })
               })
-            ]
+            ] })]
           }),
           jsxs('div', {
             className: 'fc-ed-foot',
             children: [
               jsx('div', { className: msgClass, 'aria-live': 'polite', children: msg }),
               jsx('button', { type: 'button', className: 'fc-btn', 'data-action': 'cancel-edit', disabled: saving, onClick: cancel, children: 'Cancel' }),
+              jsx('button', {
+                type: 'button',
+                className: 'fc-btn',
+                'data-action': 'reset-edit',
+                disabled: saving || (count === 0 && errorCount === 0),
+                onClick: () => { setEdits({}); setErrors({}); setApiError(null) },
+                children: 'Reset'
+              }),
               jsxs('button', {
                 type: 'submit',
                 className: 'fc-btn fc-btn--primary',
@@ -1510,7 +1683,7 @@ function ReposSection({ ctx, reposQ }) {
     return jsxs('div', {
       className: 'fc-sec',
       children: [
-        jsx('h2', { children: 'Registered Repositories' }),
+        jsx('h2', { children: 'Registered repositories' }),
         jsx(EmptyState, {
           title: 'No repositories registered',
           description: 'Run `hermes factonio add owner/repo` or ask in chat to register a GitHub repo.'
@@ -1596,6 +1769,8 @@ function ReposSection({ ctx, reposQ }) {
   }
 
   const col = c => jsx('col', { key: c, className: c })
+  const mono = v => jsx('b', { className: 'fc-mono', children: v })
+  const roundsDefault = defaults.max_fix_rounds
   return jsxs('div', {
     className: 'fc-sec fc-repos-sec',
     children: [
@@ -1604,42 +1779,25 @@ function ReposSection({ ctx, reposQ }) {
         children: [
           jsxs('div', {
             children: [
-              jsx('h2', { children: 'Registered Repositories' }),
+              jsx('h2', { children: 'Registered repositories' }),
               jsxs('p', {
                 className: 'fc-sec-sub',
+                'data-field': 'defaults',
                 children: [
-                  'Global defaults: design provider ',
-                  jsx('span', { className: 'fc-mono', children: defaults.design_provider || 'auto' }),
-                  ' · design approval ',
-                  jsx('span', { className: 'fc-mono', children: defaults.design_approval || 'ask' }),
-                  ' · rigor ',
-                  jsx('span', { className: 'fc-mono', children: defaults.default_rigor || 'standard' })
+                  'Global defaults: merge ', mono(defaults.merge_policy || 'auto'),
+                  ' · publish ', mono(resolvePublishPolicy({}, defaults) || 'unknown'),
+                  ' · ', roundsDefault == null ? 'default fix rounds' : plural(roundsDefault, 'fix round', 'fix rounds'),
+                  ' · design ', mono(`${defaults.design_provider || 'auto'} (${defaults.design_approval || 'ask'})`),
+                  ' · rigor ', mono(defaults.default_rigor || 'standard')
                 ]
-              }),
-              jsxs('p', {
-                className: 'fc-sec-sub',
-                children: [
-                  'New repos start with merge ',
-                  jsx('span', { className: 'fc-mono', children: defaults.merge_policy || 'auto' }),
-                  ' · publish ',
-                  jsx('span', { className: 'fc-mono', children: resolvePublishPolicy({}, defaults) || 'unknown' }),
-                  ', set per repo.'
-                ]
-              }),
-              jsxs('p', {
-                className: 'fc-sec-sub',
-                'data-field': 'audit-note',
-                children: ['Audit runs the harness check live, read-only. It never edits repo files or ', jsx('span', { className: 'fc-mono', children: '.git/index' }), '.']
               })
             ]
           }),
           jsxs('span', {
             className: 'fc-legend',
             children: [
-              jsxs('span', { className: 'fc-tag fc-tag--inherit', children: ['value ', jsx('span', { className: 'fc-tag-src', children: '· global' })] }),
-              ' inherited ',
-              jsx('span', { className: 'fc-tag fc-tag--set', children: 'value' }),
-              ' override'
+              jsx('span', { key: 's', className: 'fc-tag fc-tag--set', children: 'override' }),
+              jsx('span', { key: 'i', className: 'fc-tag fc-tag--inherit', children: 'inherited' })
             ]
           })
         ]
@@ -1650,20 +1808,17 @@ function ReposSection({ ctx, reposQ }) {
           className: 'fc-table fc-repos',
           children: [
             jsxs('colgroup', {
-              children: ['fc-col-repo', 'fc-col-branch', 'fc-col-merge', 'fc-col-publish', 'fc-col-rounds', 'fc-col-prov', 'fc-col-appr', 'fc-col-rigor', 'fc-col-act'].map(col)
+              children: ['fc-col-repo', 'fc-col-branch', 'fc-col-gates', 'fc-col-design', 'fc-col-rigor', 'fc-col-act'].map(col)
             }),
             jsx('thead', {
               children: jsxs('tr', {
                 children: [
-                  jsxs('th', { scope: 'col', children: ['Repository', jsx('span', { className: 'fc-th-sub', children: 'Local path' })] }),
-                  jsx('th', { scope: 'col', children: 'Branch' }),
-                  jsx('th', { scope: 'col', children: 'Merge policy' }),
-                  jsx('th', { scope: 'col', children: 'Publish policy' }),
-                  jsx('th', { scope: 'col', className: 'fc-num', children: 'Max fix rounds' }),
-                  jsx('th', { scope: 'col', children: 'Design provider' }),
-                  jsx('th', { scope: 'col', children: 'Design approval' }),
-                  jsx('th', { scope: 'col', children: 'Rigor' }),
-                  jsx('th', { scope: 'col', className: 'fc-act', children: 'Harness & actions' })
+                  jsx('th', { key: 'r', scope: 'col', children: 'Repository' }),
+                  jsx('th', { key: 'b', scope: 'col', children: 'Branch' }),
+                  jsx('th', { key: 'g', scope: 'col', title: 'Merge policy · publish policy · max fix rounds', children: 'PR gates' }),
+                  jsx('th', { key: 'd', scope: 'col', title: 'Design provider · design approval', children: 'Design' }),
+                  jsx('th', { key: 'g2', scope: 'col', children: 'Rigor' }),
+                  jsx('th', { key: 'a', scope: 'col', className: 'fc-act', children: 'Harness & actions' })
                 ]
               })
             }),
@@ -1937,7 +2092,9 @@ const AUDIT_KIND_LABEL = { gate_loosening: 'gate loosening', missing_evidence: '
 const AUDIT_SEVERITY = { gate_loosening: 'high', unclosed_escalation: 'medium', weak_evidence: 'medium', missing_evidence: 'low' }
 const HUMAN_DECISION_PHASES = ['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog', 'retro']
 const TRAIL_PHASE_OPTGROUPS = [['Delivery', TRAIL_PHASE_GROUPS[0]], ['Factory', TRAIL_PHASE_GROUPS[1]], ['Signals', TRAIL_PHASE_GROUPS[2]]]
-const SIGNAL_PRESETS = [['key', 'Key Decisions'], ['attention', 'Attention'], ['all', 'All']]
+// `attention` stays the wire value (`?signal=attention`); the label reads Flagged.
+const SIGNAL_PRESETS = [['key', 'Key Decisions'], ['attention', 'Flagged'], ['all', 'All']]
+const DECISION_PRESETS = ['approve_design', 'request_design_revision', 'override_gate', 'accept_risk', 'start_workstream']
 const EVIDENCE_MAX_BYTES = 16 * 1024
 const TENANT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const DH_PAGE = 60
@@ -2133,6 +2290,13 @@ function summarizeTrailAudit(data, error) {
   return { available: true, clean: findings.length === 0, findings, counts, inspected, ids: new Set(byId.keys()), byId }
 }
 
+// `14 shown · 10 routine · 2 superseded hidden`; zero parts are omitted.
+function formatDecisionCountMeta({ shown, routineHidden, supersededHidden } = {}) {
+  const n = v => (Number.isSafeInteger(v) && v > 0 ? v : 0)
+  const hidden = [n(routineHidden) ? `${n(routineHidden)} routine` : null, n(supersededHidden) ? `${n(supersededHidden)} superseded` : null].filter(Boolean)
+  return `${n(shown)} shown${hidden.length ? ` · ${hidden.join(' · ')} hidden` : ''}`
+}
+
 function trailPath({ tenant, limit = TRAIL_LIMIT, signal, q } = {}) {
   const parts = []
   if (tenant) parts.push(`tenant=${encodeURIComponent(tenant)}`)
@@ -2145,14 +2309,14 @@ function trailPath({ tenant, limit = TRAIL_LIMIT, signal, q } = {}) {
 // At most 3 scan-line pills in a fixed order (PR, branch -> base, head sha, then the first other key)
 // plus the number of further safe evidence keys left for the inspector.
 const SCAN_ORDER = ['pr_number', 'branch', 'base_branch', 'head_sha']
-function scanEvidence(d, gh) {
+function scanEvidence(d, gh, max = 3) {
   const pills = evidencePills(d, gh)
   const ranked = [...pills].sort((a, b) => {
     const ra = SCAN_ORDER.indexOf(a.key)
     const rb = SCAN_ORDER.indexOf(b.key)
     return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb)
   })
-  const top = ranked.slice(0, 3)
+  const top = ranked.slice(0, max)
   const covered = new Set(top.map(p => p.key))
   if (covered.has('branch')) covered.add('base_branch')
   const raw = d?.evidence && typeof d.evidence === 'object' && !Array.isArray(d.evidence) ? safeEvidence(d.evidence) : {}
@@ -2341,32 +2505,43 @@ function Banner({ tone, icon = 'attention', role, title, children, action }) {
   })
 }
 
-function LogDecisionModal({ ctx, target, tenant, onClose, onAppended }) {
+const OPTIONAL_DECISION_FIELDS = ['result', 'repo', 'tenant', 'card_id', 'evidence']
+
+function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, onAppended }) {
   const [form, setForm] = useState(() => decisionDraftFor(target, tenant))
   const [tried, setTried] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(() => !!(target && (target.repo_slug || target.tenant || target.card_id)))
   const [state, run] = useAction()
   const phaseRef = useRef(null)
   const goRef = useRef(null)
   const cancelRef = useRef(null)
+  const optionalRefs = useRef({})
   const busy = state.status === 'busy'
   const errors = tried ? validateDecisionDraft(form) : {}
   const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }))
+  const ready = !!form.confirm && !!form.phase && !!String(form.decision ?? '').trim() && !!String(form.why ?? '').trim()
   const submit = async e => {
     e?.preventDefault?.()
     if (busy) return
     setTried(true)
     const found = validateDecisionDraft(form)
+    // An invalid optional field is hidden in the disclosure: open it and focus the field.
+    const optionalErr = OPTIONAL_DECISION_FIELDS.find(k => found[k])
+    if (optionalErr) {
+      setMoreOpen(true)
+      try { optionalRefs.current[optionalErr]?.focus?.() } catch { /* focus is best-effort */ }
+    }
     if (Object.keys(found).length || !form.confirm) return
     const body = humanDecisionBody(form, target)
     const res = await run(() => ctx.rest('/trail/decisions', { method: 'POST', body }))
     if (res.ok) onAppended(res.result?.decision || null, target)
   }
-  const field = (name, label, control, { optional, hint } = {}) => jsxs('div', {
+  const field = (name, label, control, { hint, full } = {}) => jsxs('div', {
     key: name,
-    className: 'fc-field',
+    className: full ? 'fc-field fc-full' : 'fc-field',
     'data-field': name,
     children: [
-      jsxs('label', { htmlFor: `fc-hd-${name}`, children: [label, optional ? jsx('span', { key: 'o', className: 'fc-field-hint', children: ' (optional)' }) : null] }),
+      jsx('label', { htmlFor: `fc-hd-${name}`, children: label }),
       control({
         id: `fc-hd-${name}`,
         name,
@@ -2379,20 +2554,30 @@ function LogDecisionModal({ ctx, target, tenant, onClose, onAppended }) {
       errors[name] ? jsx('span', { className: 'fc-field-err', id: `fc-hd-${name}-e`, children: errors[name] }) : hint ? jsx('span', { className: 'fc-field-hint', children: hint }) : null
     ]
   })
-  const input = (extra = {}) => props => jsx('input', { ...props, className: `fc-input${extra.mono ? ' fc-mono' : ''}`, type: 'text', spellCheck: false, autoComplete: 'off', placeholder: extra.placeholder })
-  const textarea = (rows, extra = {}) => props => jsx('textarea', { ...props, className: `fc-input${extra.mono ? ' fc-mono' : ''}`, rows, placeholder: extra.placeholder })
+  const refFor = name => el => { optionalRefs.current[name] = el }
+  const input = (extra = {}) => props => jsx('input', { ...props, ref: extra.ref, list: extra.list, className: `fc-input${extra.mono ? ' fc-mono' : ''}`, type: 'text', spellCheck: false, autoComplete: 'off', placeholder: extra.placeholder })
+  const textarea = (rows, extra = {}) => props => jsx('textarea', { ...props, ref: extra.ref, className: `fc-input${extra.mono ? ' fc-mono' : ''}`, rows, placeholder: extra.placeholder })
+  // Known options first; a value outside them (e.g. prefilled from a superseded row) stays selectable.
+  const choice = (opts, current, label, none) => props => jsx('select', {
+    ...props,
+    ref: refFor(props.name),
+    className: 'fc-input fc-mono',
+    children: [
+      jsx('option', { key: '__none', value: '', children: none }),
+      ...[...new Set([...(Array.isArray(opts) ? opts : []), ...(current ? [current] : [])])].map(o => jsx('option', { key: o, value: o, children: label(o) }))
+    ]
+  })
   const err = state.status === 'error' ? state.error : null
-  const title = target ? 'Supersede decision' : 'Log human decision'
+  const optionalSet = OPTIONAL_DECISION_FIELDS.filter(k => String(form[k] ?? '').trim()).length
   return jsx(ConfirmModal, {
     id: 'fc-hd',
-    title,
-    sub: target ? 'Appends a correction. The original row stays in trail.db, shown struck through beneath yours.' : 'Record an override, approval or note in the append-only ledger.',
+    title: target ? 'Supersede decision' : 'Log decision',
+    sub: target ? 'Record a correction. The original stays in the trail, shown struck through beneath yours.' : 'Record a human decision in the trail.',
     busy,
     onClose,
     initialFocusRef: phaseRef,
     lastRef: [goRef, cancelRef],
     foot: close => [
-      jsxs('span', { key: 'n', className: 'fc-m-note', children: [jsx(Icon, { name: 'person', size: 12 }), 'Appends immutable human decision (actor: human)'] }),
       jsx('span', { key: 's', className: 'fc-spacer' }),
       jsx('button', { key: 'c', type: 'button', className: 'fc-btn', ref: cancelRef, 'data-action': 'cancel-modal', disabled: busy, onClick: close, children: 'Cancel' }),
       jsxs('button', {
@@ -2401,9 +2586,9 @@ function LogDecisionModal({ ctx, target, tenant, onClose, onAppended }) {
         className: 'fc-btn fc-btn--primary',
         ref: goRef,
         'data-action': 'append-decision',
-        disabled: busy || !form.confirm,
+        disabled: busy || !ready,
         onClick: submit,
-        children: [busy ? jsx('span', { key: 'sp', className: 'fc-spin', 'aria-hidden': 'true' }) : null, busy ? 'Appending…' : 'Confirm & append to trail.db']
+        children: [busy ? jsx('span', { key: 'sp', className: 'fc-spin', 'aria-hidden': 'true' }) : null, busy ? 'Logging…' : 'Log decision']
       })
     ],
     children: jsxs('form', {
@@ -2411,7 +2596,7 @@ function LogDecisionModal({ ctx, target, tenant, onClose, onAppended }) {
       noValidate: true,
       onSubmit: submit,
       children: [
-        err ? jsx(Banner, { key: 'err', tone: 'bad', title: err.status ? `Not recorded (${err.status}).` : 'Not recorded.', children: `${err.status ? err.detail : 'Network error.'} Nothing was appended. Your entries are kept.` }) : null,
+        err ? jsx(Banner, { key: 'err', tone: 'bad', title: err.status ? `Not recorded (${err.status}).` : 'Not recorded.', children: `${err.status ? err.detail : 'Network error.'} Nothing was logged. Your entries are kept.` }) : null,
         target
           ? jsxs('blockquote', {
               key: 'q',
@@ -2430,34 +2615,48 @@ function LogDecisionModal({ ctx, target, tenant, onClose, onAppended }) {
           className: 'fc-m-grid2',
           children: [
             field('phase', 'Phase', props => jsx('select', { ...props, ref: phaseRef, className: 'fc-input', children: HUMAN_DECISION_PHASES.map(p => jsx('option', { key: p, value: p, children: p })) })),
-            field('decision', 'Decision', input({ mono: true, placeholder: 'override_gate' }))
+            field('decision', 'Decision', input({ mono: true, placeholder: 'override_gate', list: 'fc-hd-decision-presets' }))
           ]
         }),
+        jsx('datalist', { key: 'dl', id: 'fc-hd-decision-presets', children: DECISION_PRESETS.map(v => jsx('option', { key: v, value: v })) }),
         field('why', 'Why', textarea(3, { placeholder: 'The reason a future reader needs' })),
-        jsxs('div', {
-          key: 'g2',
-          className: 'fc-m-grid2',
+        jsxs('details', {
+          key: 'more',
+          className: 'fc-disc',
+          'data-field': 'context',
+          open: moreOpen,
+          onToggle: ev => { if (typeof ev?.currentTarget?.open === 'boolean' && ev.currentTarget.open !== moreOpen) setMoreOpen(ev.currentTarget.open) },
           children: [
-            field('result', 'Result', input({ placeholder: 'approved' }), { optional: true }),
-            field('repo', 'Repo', input({ mono: true }), { optional: true }),
-            field('tenant', 'Workstream', input({ mono: true }), { optional: true }),
-            field('card_id', 'Card ID', input({ mono: true }), { optional: true })
-          ]
-        }),
-        field('evidence', 'Evidence JSON', textarea(3, { mono: true, placeholder: '{"pr_number": 44}' }), { optional: true, hint: 'A JSON object, 16 KiB or less.' }),
-        jsxs('label', {
-          key: 'ok',
-          className: 'fc-chk fc-chk--wrap',
-          children: [
-            jsx('input', { type: 'checkbox', 'data-field': 'confirm', checked: !!form.confirm, disabled: busy, onChange: ev => set('confirm', !!ev?.target?.checked) }),
-            jsxs('span', {
+            jsxs('summary', {
+              key: 's',
+              'data-action': 'toggle-context',
+              'aria-expanded': String(moreOpen),
+              onClick: ev => { ev?.preventDefault?.(); setMoreOpen(!moreOpen) },
               children: [
-                'I confirm this appends an immutable decision with ',
-                jsx('b', { key: 'a', children: 'actor: human' }),
-                target ? [' superseding ', jsx('code', { key: 'c', children: target.id })] : null,
-                '.'
+                jsx(Icon, { key: 'c', name: 'chev', size: 11, className: 'fc-disc-chev' }),
+                'Context & evidence (optional)',
+                optionalSet ? jsx('span', { key: 'n', className: 'fc-disc-n', children: `${optionalSet} set` }) : null
+              ]
+            }),
+            jsxs('div', {
+              key: 'b',
+              className: 'fc-disc-body',
+              children: [
+                field('result', 'Result', input({ placeholder: 'approved', ref: refFor('result') })),
+                field('card_id', 'Card ID', input({ mono: true, placeholder: 't_…', ref: refFor('card_id') })),
+                field('repo', 'Repo', choice(repoOpts, form.repo, o => o, 'None')),
+                field('tenant', 'Workstream', choice(tenantOpts, form.tenant, o => o, 'None')),
+                field('evidence', 'Evidence JSON', textarea(3, { mono: true, placeholder: '{"pr_number": 44}', ref: refFor('evidence') }), { hint: 'A JSON object, up to 16 KB.', full: true })
               ]
             })
+          ]
+        }),
+        jsxs('label', {
+          key: 'ok',
+          className: 'fc-chk fc-chk--wrap fc-confirm',
+          children: [
+            jsx('input', { type: 'checkbox', 'data-field': 'confirm', checked: !!form.confirm, disabled: busy, onChange: ev => set('confirm', !!ev?.target?.checked) }),
+            jsx('span', { children: 'I confirm this logs a permanent decision attributed to me.' })
           ]
         })
       ]
@@ -2607,7 +2806,9 @@ function DecisionRow({ ctx, d, gh, tier, findings, open, tab, flash, superseded,
   const hardFail = ['escape', 'watchdog'].includes(low(d.phase)) || TIER1_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision))
   const accent = tier !== 1 ? undefined : hardFail || findings.some(f => f.kind === 'gate_loosening') ? 'bad' : 'warn'
   const title = humanDecision(d.decision)
-  const scan = tier === 3 ? { top: [], more: 0 } : scanEvidence(d, gh)
+  const supBy = superseded && Array.isArray(d.superseded_by) && d.superseded_by.length ? String(d.superseded_by[0]) : null
+  // Collapsed rows stay scannable: 2 evidence pills after an audit / superseded badge, else 3.
+  const scan = tier === 3 ? { top: [], more: 0 } : scanEvidence(d, gh, findings.length || supBy ? 2 : 3)
   const why = barrierStr(d.why)
   const inspId = `insp-${domSafe(d.id)}`
   const toggle = e => {
@@ -2658,12 +2859,12 @@ function DecisionRow({ ctx, d, gh, tier, findings, open, tab, flash, superseded,
                 ]
               }),
               why ? jsx('p', { className: 'fc-dh-why', children: why }) : null,
-              findings.length || (superseded && Array.isArray(d.superseded_by) && d.superseded_by.length) || scan.top.length || showWs
+              findings.length || supBy || scan.top.length || showWs
                 ? jsxs('div', {
                     className: 'fc-dh-ev',
                     children: [
                       ...findings.map(f => jsxs('span', { key: `a:${f.kind}`, className: 'fc-chip', 'data-tone': f.kind === 'gate_loosening' ? 'bad' : 'warn', 'data-ev': 'audit', children: [jsx(Icon, { name: 'attention', size: 10 }), `audit · ${f.label}`] })),
-                      superseded && Array.isArray(d.superseded_by) && d.superseded_by.length
+                      supBy
                         ? jsxs('button', {
                             key: 'sb',
                             type: 'button',
@@ -2671,17 +2872,32 @@ function DecisionRow({ ctx, d, gh, tier, findings, open, tab, flash, superseded,
                             'data-tone': 'info',
                             'data-ev': 'superseded-by',
                             'data-action': 'jump-correction',
-                            'data-jump': String(d.superseded_by[0]),
-                            'aria-label': `Superseded by ${d.superseded_by[0]}, jump to it`,
+                            'data-jump': supBy,
+                            'aria-label': `Superseded by ${supBy}, jump to it`,
                             onClick: e => {
                               e?.stopPropagation?.()
-                              return onJump(String(d.superseded_by[0]))
+                              return onJump(supBy)
                             },
-                            children: [jsx(Icon, { key: 'i', name: 'link', size: 10 }), 'superseded by ', jsx('code', { key: 'c', children: String(d.superseded_by[0]) })]
+                            children: [jsx(Icon, { key: 'i', name: 'link', size: 10 }), 'superseded by ', jsx('code', { key: 'c', children: supBy })]
                           })
                         : null,
                       ...scan.top.map(p => jsx(DhPill, { key: p.key, ctx, pill: p })),
-                      scan.more > 0 ? jsx('span', { key: 'more', className: 'fc-chip fc-chip--muted', 'data-ev': 'more', children: `+${scan.more} in inspector` }) : null,
+                      scan.more > 0
+                        ? jsx('button', {
+                            key: 'more',
+                            type: 'button',
+                            className: 'fc-chip fc-chip--muted',
+                            'data-ev': 'more',
+                            'data-action': 'show-more',
+                            'aria-controls': inspId,
+                            'aria-label': `${plural(scan.more, 'more evidence field', 'more evidence fields')}, open the inspector`,
+                            onClick: e => {
+                              e?.stopPropagation?.()
+                              if (!open) onToggle(d.id)
+                            },
+                            children: `+${scan.more} more`
+                          })
+                        : null,
                       showWs && d.tenant
                         ? jsxs('span', {
                             key: 'ws',
@@ -2853,7 +3069,7 @@ function TrailHeader({ headingRef, hasData, loading, audit, total, onLog }) {
         className: 'fc-trail-head-l',
         children: [
           jsx('h2', { id: 'fc-trail-h', ref: headingRef, children: 'Decision History' }),
-          jsxs('p', { className: 'fc-sec-sub', children: ['Append-only ledger from ', jsx('span', { className: 'fc-mono', children: 'trail.db' }), '. Key decisions by default; routine gate ticks are folded.'] })
+          jsx('p', { className: 'fc-sec-sub', children: 'Append-only decision ledger. Key decisions by default; routine gate ticks are folded.' })
         ]
       }),
       jsxs('div', {
@@ -2870,7 +3086,7 @@ function TrailHeader({ headingRef, hasData, loading, audit, total, onLog }) {
             'data-action': 'log-decision',
             disabled: loading,
             onClick: onLog,
-            children: [jsx(Icon, { name: 'plus', size: 12 }), 'Log Human Decision']
+            children: [jsx(Icon, { name: 'plus', size: 12 }), 'Log decision']
           })
         ]
       })
@@ -2896,7 +3112,7 @@ function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }) {
         onClick: onToggle,
         children: [
           jsx(Icon, { key: 'i', name: 'attention', size: 13 }),
-          jsx('b', { key: 't', children: `${plural(audit.findings.length, 'audit finding needs', 'audit findings need')} attention` }),
+          jsx('b', { key: 't', children: `Audit findings · ${audit.findings.length}` }),
           jsx('span', {
             key: 'c',
             className: 'fc-dh-audit-cats',
@@ -2930,7 +3146,7 @@ function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }) {
 // Signal presets, keyword search, repo / workstream / phase selects and the Show superseded toggle.
 function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets, wsOptionLabel, onPreset, onQuery, onFilter, onShowSup }) {
   const { preset, q, repo, tenant, phase, showSup } = filters
-  const { visible, routineHidden, attnN, scopeN, phaseN } = counts
+  const { visible, routineHidden, supersededHidden, attnN, scopeN, phaseN } = counts
   const select = (id, key, label, children, value) => jsxs('span', {
     key,
     className: 'fc-trail-sel',
@@ -2962,7 +3178,7 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
               'aria-pressed': String(preset === v),
               disabled: controlsOff,
               onClick: () => onPreset(v),
-              children: [l, v === 'attention' && hasData && attnN > 0 ? jsx('span', { key: 'n', className: 'fc-count', 'aria-label': `${attnN} need attention`, children: String(attnN) }) : null]
+              children: [l, v === 'attention' && hasData && attnN > 0 ? jsx('span', { key: 'n', className: 'fc-count', 'aria-label': `${attnN} flagged`, children: String(attnN) }) : null]
             }))
           }),
           jsxs('div', {
@@ -3019,7 +3235,7 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
             className: 'fc-dh-meta',
             'aria-live': 'polite',
             'data-field': 'shown',
-            children: loading ? 'Loading…' : hasData ? `${visible} shown${preset === 'key' && routineHidden ? ` · ${plural(routineHidden, 'routine tick', 'routine ticks')} hidden` : ''}` : ''
+            children: loading ? 'Loading…' : hasData ? formatDecisionCountMeta({ shown: visible, routineHidden: preset === 'key' ? routineHidden : 0, supersededHidden: showSup ? 0 : supersededHidden }) : ''
           })
         ]
       })
@@ -3095,9 +3311,15 @@ function TrailLedger({ state, visible, shown, limit, total, loadedN, allN, folds
   ]
 }
 
-function TrailSection({ ctx, reposQ }) {
-  const routeTenant = routeQueryParam('tenant')
+function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryParam('tenant') }) {
   const s = useTrailState(routeTenant)
+  // GovernanceAlertBar "Inspect in Decisions" bumps the tick; the global findings it advertises are
+  // unscoped, so each bump drops every local scope/filter and opens the unscoped findings list.
+  useEffect(() => {
+    if (!openAuditTick) return
+    s.resetFilters()
+    s.setAuditOpen(true)
+  }, [openAuditTick])
   const { preset, q, qServer, repo, tenant, phase, showSup, scoped, limit, shown, pinned, modal } = s
   const queryClient = useQueryClient()
 
@@ -3211,6 +3433,23 @@ function TrailSection({ ctx, reposQ }) {
       attnN: rows.filter(d => isAttentionDecision({ ...d, is_superseded: supersededIds.has(d.id) }, audit.ids)).length
     }
   }, [all, repo, tenant, preset, showSup, supersededIds, audit])
+  const hiddenSupIds = useMemo(
+    () => new Set(showSup ? [] : all.filter(d => supersededIds.has(d.id) && passes(d, { repo, tenant, phase, showSup: true, preset, q })).map(d => d.id)),
+    [all, supersededIds, passes, repo, tenant, phase, showSup, preset, q]
+  )
+  // Hidden predecessors rendered inline by an expanded chain on the rendered page count as shown, once
+  // each even when chains share an ancestor.
+  const chainsOpen = s.chains
+  const revealedN = useMemo(() => {
+    if (!hiddenSupIds.size) return 0
+    const revealed = new Set()
+    for (const d of visible.slice(0, shown)) {
+      if (!chainsOpen[d.id]) continue
+      for (const p of chainMap[d.id]?.priors || []) if (hiddenSupIds.has(p.id)) revealed.add(p.id)
+    }
+    return revealed.size
+  }, [hiddenSupIds, visible, shown, chainsOpen, chainMap])
+  const supersededHidden = hiddenSupIds.size - revealedN
   const controlsOff = !hasData
 
   // Keep a pending jump until its row mounts: grow the rendered page to reach it first, and drop it only
@@ -3322,11 +3561,11 @@ function TrailSection({ ctx, reposQ }) {
       if (target) s.setChains(cur => ({ ...cur, [row.id]: true }))
       s.pendingJump.current = row.id
       s.setFlash(row.id)
-      s.setMsg(`Appended ${row.decision || 'decision'} (actor: human)`)
+      s.setMsg(`Logged ${row.decision || 'decision'}`)
     } else {
-      s.setMsg('Decision appended (actor: human)')
+      s.setMsg('Decision logged')
     }
-    host.notify?.({ kind: 'info', message: `Appended ${row?.decision || 'decision'} to trail.db` })
+    host.notify?.({ kind: 'info', message: `Logged ${row?.decision || 'decision'}` })
     invalidateKeys(queryClient, [['factonio', 'trail']])
   }
 
@@ -3444,7 +3683,7 @@ function TrailSection({ ctx, reposQ }) {
             controlsOff,
             hasData,
             loading,
-            counts: { visible: visible.length, routineHidden: scope.routineHidden, attnN: scope.attnN, scopeN: scope.n, phaseN: p => scope.phases.get(p) || 0 },
+            counts: { visible: visible.length + revealedN, routineHidden: scope.routineHidden, supersededHidden, attnN: scope.attnN, scopeN: scope.n, phaseN: p => scope.phases.get(p) || 0 },
             facets,
             wsOptionLabel,
             onPreset,
@@ -3454,7 +3693,18 @@ function TrailSection({ ctx, reposQ }) {
           }),
       body,
       jsx('p', { key: 'live', className: 'fc-trail-sr', 'aria-live': 'polite', children: s.msg }),
-      modal ? jsx(LogDecisionModal, { key: 'modal', ctx, target: modal.target, tenant: tenant || scoped || '', onClose: () => s.setModal(null), onAppended }) : null
+      modal
+        ? jsx(LogDecisionModal, {
+            key: 'modal',
+            ctx,
+            target: modal.target,
+            tenant: tenant || scoped || '',
+            repoOpts: facets.repoOpts,
+            tenantOpts: facets.tenantOpts,
+            onClose: () => s.setModal(null),
+            onAppended
+          })
+        : null
     ]
   })
 }
@@ -3997,6 +4247,7 @@ function AuditDrawer({ repo, audit, onRun, onClose, id }) {
   let inner
   if (audit.status === 'busy') {
     inner = jsxs('div', {
+      key: 'busy',
       className: 'fc-au-h',
       'aria-busy': 'true',
       children: [jsx('span', { className: 'fc-spin', 'aria-hidden': 'true' }), jsxs('span', { children: ['Auditing ', jsx('code', { children: '.factonio/' }), ' against ', jsx('code', { children: repo.default_branch || 'HEAD' }), ' — read-only, no repo files touched…'] })]
@@ -4055,8 +4306,23 @@ function AuditDrawer({ repo, audit, onRun, onClose, id }) {
     className: 'fc-au-row',
     'data-slug': repo.slug,
     children: jsx('td', {
-      colSpan: 9,
-      children: jsx('div', { className: 'fc-au', id, role: 'region', 'aria-label': `Harness audit result for ${label}`, 'data-status': audit.status, children: inner })
+      colSpan: REPO_COLS,
+      children: jsxs('div', {
+        className: 'fc-au',
+        id,
+        role: 'region',
+        'aria-label': `Harness audit result for ${label}`,
+        'data-status': audit.status,
+        children: [
+          ...[].concat(inner),
+          jsxs('p', {
+            key: 'note',
+            className: 'fc-au-note',
+            'data-field': 'audit-note',
+            children: ['Read-only. The audit reads committed files through ', jsx('code', { key: 'c', children: '.git/index' }), ' and never changes the working tree.']
+          })
+        ]
+      })
     })
   })
 }
@@ -4417,7 +4683,7 @@ function VerificationPanelsKpi({ m }) {
         children: [
           jsxs('div', { className: 'fc-v', children: [String(total), jsx('span', { className: 'fc-kpi-unit', children: total === 1 ? 'panel' : 'panels' })] }),
           dis
-            ? jsxs('span', { className: 'fc-kpi-flag', children: [jsx(Icon, { name: 'split', size: 11 }), plural(dis, 'disagreement', 'disagreements')] })
+            ? jsxs('span', { className: 'fc-kpi-flag', children: [jsx(Icon, { name: 'split', size: 11 }), plural(dis, 'panel disagreement', 'panel disagreements')] })
             : null
         ]
       }),
@@ -4468,14 +4734,15 @@ function VerifyPanelStatus({ query }) {
         className: 'fc-vp-members',
         'aria-label': 'Panel members',
         children: entries.map((e, i) => {
-          const vendor = e?.vendor ? String(e.vendor) : null
+          const pill = panelMemberVendorPill(e, dups)
           return jsxs('li', {
             key: `${i}:${e?.label}`,
             className: 'fc-vp-member',
+            'data-vendor': e?.vendor ? String(e.vendor) : 'unknown',
             children: [
-              jsx('span', { className: 'fc-vp-idx', children: String((Number.isInteger(e?.index) ? e.index : i) + 1) }),
-              jsx('span', { className: 'fc-mono', title: String(e?.label ?? ''), children: String(e?.label ?? '—') }),
-              jsx('span', { className: 'fc-vendor', 'data-dup': String(!vendor || dups.includes(vendor)), children: vendor || 'unknown' })
+              jsx('span', { key: 'i', className: 'fc-vp-idx', children: String((Number.isInteger(e?.index) ? e.index : i) + 1) }),
+              jsx('span', { key: 'l', className: 'fc-mono', title: String(e?.label ?? ''), children: String(e?.label ?? '—') }),
+              pill ? jsx('span', { key: 'v', className: 'fc-vendor', 'data-dup': String(pill.warn), children: pill.text }) : null
             ]
           })
         })
@@ -4586,16 +4853,16 @@ const TREND_METRICS = [
   {
     metric: 'throughput',
     title: 'Workstreams / Throughput',
+    // One primary series: cards done (a different scale) lives in the legend and readout only.
     a: s => finiteOrNull(s.workstreams_total),
-    b: s => finiteOrNull(s.cards_done),
-    domains: (as, bs) => [[0, maxOf(as) * 1.15 || 1], [0, maxOf(bs) * 1.15 || 1]],
+    domains: as => [[0, maxOf(as) * 1.15 || 1]],
     upGood: true,
     fmt: fmtCount,
     delta: d => String(Math.abs(d)),
     flat: d => d === 0,
     sub: s => `${fmtCount(finiteOrNull(s.cards_done))} cards done`,
-    legend: ['Workstreams', 'Cards done'],
-    read: s => [['WS', fmtCount(finiteOrNull(s.workstreams_total))], ['Cards', fmtCount(finiteOrNull(s.cards_done))]]
+    legendText: s => `Workstreams · ${fmtCount(finiteOrNull(s.cards_done))} cards done`,
+    read: s => [['', fmtCount(finiteOrNull(s.workstreams_total)), 'workstreams'], ['', fmtCount(finiteOrNull(s.cards_done)), 'cards done']]
   }
 ]
 
@@ -4725,14 +4992,16 @@ function SparkCard({ cfg, snaps }) {
               jsxs('span', { key: 'b', children: [jsx('i', { 'data-s': '2' }), cfg.legend[1]] })
             ]
           })
-        : null,
+        : cfg.legendText
+          ? jsx('div', { className: 'fc-spark-legend', 'aria-hidden': 'true', children: jsxs('span', { children: [jsx('i', {}), cfg.legendText(last)] }) })
+          : null,
       jsxs('div', {
         className: 'fc-spark-read',
         'aria-live': 'polite',
         children: [
           jsx('span', { key: 'd', children: `${readIdx === n - 1 ? 'Latest · ' : ''}${fmtShortDate(r.ts)}` }),
           r.source ? jsx('span', { key: 's', className: 'fc-trail-pill', children: String(r.source) }) : null,
-          ...cfg.read(r).map(([k, v]) => jsxs('span', { key: k, children: [`${k} `, jsx('b', { children: v })] }))
+          ...cfg.read(r).map(([k, v, unit], i) => jsxs('span', { key: k || unit || i, children: [k ? `${k} ` : null, jsx('b', { key: 'v', children: v }), unit ? ` ${unit}` : null] }))
         ]
       })
     ]
@@ -4856,184 +5125,319 @@ function MetricsTrendSection({ ctx, range }) {
   })
 }
 
-function FactonioPage({ ctx }) {
-  const [range, setRange] = useState('30d')
+const RANGES = ['7d', '30d', '90d', 'all']
+const RANGE_LABEL = { '7d': 'Last 7 days', '30d': 'Last 30 days', '90d': 'Last 90 days', all: 'All time' }
+const PHASE_DURATION_ROWS = ['define', 'design', 'implement', 'verify-diff', 'verify-blackbox']
+
+function KpiCard({ label, value, hint }) {
+  return jsxs('div', {
+    className: 'fc-card',
+    children: [jsx('div', { key: 'k', className: 'fc-k', children: label }), jsx('div', { key: 'v', className: 'fc-v', children: value }), jsx('div', { key: 'h', className: 'fc-hint', children: hint })]
+  })
+}
+
+function KpiGrid({ m }) {
+  return jsxs('div', {
+    className: 'fc-grid fc-grid--6',
+    children: [
+      jsx(KpiCard, { key: 'ws', label: 'Workstreams', value: m?.totals?.workstreams ?? '—', hint: m ? `${m.totals.done} done · ${m.totals.running} running · ${m.totals.blocked} blocked` : 'Loading' }),
+      jsx(KpiCard, { key: 'diff', label: 'Diff Check Pass', value: fmtPct(m?.verification?.diff?.pass_rate), hint: m ? `${m.verification.diff.pass} pass · ${m.verification.diff.reject} reject` : '—' }),
+      jsx(KpiCard, { key: 'bb', label: 'Black-Box Pass', value: fmtPct(m?.verification?.blackbox?.pass_rate), hint: m ? `${m.verification.blackbox.pass} pass · ${m.verification.blackbox.reject} reject` : '—' }),
+      jsx(KpiCard, { key: 'esc', label: 'Escape Rate', value: fmtPct(m?.escapes?.escape_rate), hint: m ? `${plural(m.escapes.count, 'escape', 'escapes')} / ${m.escapes.verified_total} verified` : '—' }),
+      jsx(KpiCard, { key: 'rw', label: 'Rework', value: m?.rework?.avg_runs_per_implement_card ?? '—', hint: m ? `avg runs/card (${m.rework.cards_with_rework} reworked)` : '—' }),
+      jsx(VerificationPanelsKpi, { key: 'vp', m })
+    ]
+  })
+}
+
+function PhaseDurations({ m }) {
+  const num = children => ({ className: 'fc-num', children })
+  return jsxs('div', {
+    className: 'fc-sec',
+    children: [
+      jsx('h2', { key: 'h', children: 'Phase Durations' }),
+      jsx('div', {
+        key: 't',
+        className: 'fc-tbox',
+        children: jsxs('table', {
+          className: 'fc-table fc-durations',
+          children: [
+            jsx('thead', {
+              children: jsxs('tr', {
+                children: [
+                  jsx('th', { key: 'p', children: 'Phase' }),
+                  jsx('th', { key: 'c', ...num('Cards') }),
+                  jsx('th', { key: 'd', ...num('Done') }),
+                  jsx('th', { key: 'm', ...num('Median') }),
+                  jsx('th', { key: 'p90', ...num('P90') })
+                ]
+              })
+            }),
+            jsx('tbody', {
+              children: PHASE_DURATION_ROWS.map(phase => {
+                const row = m?.phases?.[phase] || {}
+                return jsxs('tr', {
+                  key: phase,
+                  children: [
+                    jsx('td', { key: 'p', children: jsx('span', { className: 'fc-ph', children: phase }) }),
+                    jsx('td', { key: 'c', ...num(row.count ?? 0) }),
+                    jsx('td', { key: 'd', ...num(row.done ?? 0) }),
+                    jsx('td', { key: 'm', ...num(fmtDur(row.median_seconds)) }),
+                    jsx('td', { key: 'p90', ...num(fmtDur(row.p90_seconds)) })
+                  ]
+                })
+              })
+            })
+          ]
+        })
+      })
+    ]
+  })
+}
+
+// GET /models verify_panel readiness: ready | incomplete | unconfigured (null when absent).
+function panelReadiness(data) {
+  const p = data?.verify_panel
+  if (!p || typeof p !== 'object') return null
+  const entries = Array.isArray(p.entries) ? p.entries : []
+  if (p.valid) return { state: 'ready', tone: 'ok', text: `Ready · ${plural(p.distinct_vendor_count ?? 0, 'vendor', 'vendors')}` }
+  return entries.length ? { state: 'incomplete', tone: 'warn', text: 'Incomplete' } : { state: 'unconfigured', tone: 'muted', text: 'Unconfigured' }
+}
+
+// One-line model routing + verification panel status on Overview (the full table lives in Settings).
+function ModelRoutingStatusChip({ modelsQ }) {
+  const queryClient = useQueryClient()
+  const data = modelsQ?.data
+  const link = (route, label, action) => jsxs('button', {
+    key: action,
+    type: 'button',
+    className: 'fc-btn fc-btn--s fc-btn--ghost',
+    'data-action': action,
+    onClick: () => host.navigate(route),
+    children: [label, jsx(Icon, { key: 'i', name: 'ext', size: 10 })]
+  })
+  const links = jsxs('span', { key: 'acts', className: 'fc-route-acts', children: [link(PLUGIN_SETTINGS_ROUTE, 'Factonio settings', 'open-settings'), link(DEFAULT_AUX_MODEL_ROUTE, 'Auxiliary models', 'open-aux-models')] })
+  let state
+  let body
+  if (data == null && modelsQ?.isError) {
+    state = 'error'
+    body = [
+      jsx('span', { key: 'p', className: 'fc-pillx', 'data-tone': 'muted', children: 'Unavailable' }),
+      jsx('span', { key: 't', className: 'fc-route-k', children: 'Couldn’t read /models.' }),
+      jsx('button', { key: 'r', type: 'button', className: 'fc-btn fc-btn--s', 'data-action': 'retry-models', onClick: () => retryQuery(modelsQ, queryClient, MODELS_QUERY_KEY), children: 'Retry' })
+    ]
+  } else if (data == null) {
+    state = 'loading'
+    body = [jsx('span', { key: 's', className: 'fc-spin', 'aria-hidden': 'true' }), jsx('span', { key: 't', className: 'fc-route-k', children: 'Checking model routing…' })]
+  } else {
+    const ready = panelReadiness(data)
+    state = ready?.state || 'unknown'
+    const rigor = data.default_rigor ? String(data.default_rigor) : null
+    body = [
+      jsx('span', { key: 'rk', className: 'fc-route-k', children: 'Rigor' }),
+      jsx('b', { key: 'rv', className: 'fc-mono', 'data-field': 'rigor', children: rigor || 'invalid' }),
+      jsx('span', { key: 'sep', className: 'fc-route-sep', 'aria-hidden': 'true' }),
+      jsx('span', { key: 'vk', className: 'fc-route-k', children: 'Verification panel' }),
+      jsx('span', { key: 'vp', className: 'fc-pillx', 'data-tone': ready?.tone || 'muted', 'data-field': 'readiness', children: ready?.text || 'Unknown' })
+    ]
+  }
+  return jsxs('div', {
+    className: 'fc-route',
+    role: 'group',
+    'aria-label': 'Model routing',
+    'aria-busy': state === 'loading' ? 'true' : undefined,
+    'data-state': state,
+    children: [jsx('span', { key: 'k', className: 'fc-route-k fc-route-title', children: 'Model routing' }), ...body, links]
+  })
+}
+
+function OverviewTab({ ctx, range, setRange, modelsQ }) {
   const metricsQ = useQuery({
     queryKey: ['factonio', 'metrics', range],
     queryFn: () => ctx.rest(`/metrics?range=${encodeURIComponent(range)}`),
     refetchInterval: 30000
   })
+  const m = metricsQ.data
+  return [
+    jsxs('div', {
+      key: 'head',
+      className: 'fc-tabhead',
+      children: [
+        jsx('h2', { key: 'h', id: 'fc-range-h', children: RANGE_LABEL[range] || range }),
+        jsx('span', {
+          key: 'r',
+          className: 'fc-seg fc-ranges',
+          role: 'group',
+          'aria-label': 'Time range for KPIs, trends and phase durations',
+          children: RANGES.map(r => jsx('button', {
+            key: r,
+            type: 'button',
+            'data-range': r,
+            'aria-pressed': String(range === r),
+            onClick: () => setRange(r),
+            children: r
+          }))
+        })
+      ]
+    }),
+    jsx(ModelRoutingStatusChip, { key: 'route', modelsQ }),
+    jsx(KpiGrid, { key: 'kpi', m }),
+    jsx(MetricsTrendSection, { key: 'trend', ctx, range }),
+    jsx(PhaseDurations, { key: 'dur', m })
+  ]
+}
+
+// Above-the-fold amber rows for confirmed audit findings and cross-model routing warnings.
+function GovernanceAlertBar({ audit, warning, onInspect }) {
+  const findings = audit?.available && !audit.clean ? audit.findings.length : 0
+  if (!findings && !warning) return null
+  return jsxs('div', {
+    className: 'fc-gov',
+    'aria-label': 'Governance alerts',
+    role: 'region',
+    children: [
+      findings
+        ? jsx(GovRow, {
+            key: 'audit',
+            kind: 'audit',
+            title: plural(findings, 'audit finding', 'audit findings'),
+            chips: audit.counts.map(([k, n]) => jsx('span', { key: k, className: 'fc-gov-chip', 'data-kind': k, children: `${AUDIT_KIND_LABEL[k]} ${n}` })),
+            action: jsxs('button', { type: 'button', className: 'fc-btn fc-btn--s', 'data-action': 'inspect-audit', onClick: onInspect, children: ['Inspect in Decisions', jsx(Icon, { key: 'i', name: 'chev', size: 10 })] })
+          })
+        : null,
+      warning
+        ? jsx(GovRow, {
+            key: 'model',
+            kind: 'model',
+            title: 'Same vendor',
+            message: String(warning),
+            action: jsxs('button', { type: 'button', className: 'fc-btn fc-btn--s', 'data-action': 'open-settings', onClick: () => host.navigate(PLUGIN_SETTINGS_ROUTE), children: ['Factonio settings', jsx(Icon, { key: 'i', name: 'ext', size: 10 })] })
+          })
+        : null
+    ]
+  })
+}
+
+// ARIA tabs with roving tabindex; selection follows focus (ArrowLeft/Right wrap, Home/End jump).
+function PageTabs({ tab, onSelect, findings }) {
+  const refs = useRef({})
+  const onKeyDown = e => {
+    const i = PAGE_TABS.indexOf(tab)
+    const next = { ArrowLeft: PAGE_TABS[(i + PAGE_TABS.length - 1) % PAGE_TABS.length], ArrowRight: PAGE_TABS[(i + 1) % PAGE_TABS.length], Home: PAGE_TABS[0], End: PAGE_TABS[PAGE_TABS.length - 1] }[e?.key]
+    if (!next) return
+    e.preventDefault?.()
+    onSelect(next)
+    try { refs.current[next]?.focus?.() } catch { /* focus is best-effort */ }
+  }
+  return jsx('div', {
+    className: 'fc-tabs',
+    role: 'tablist',
+    'aria-label': 'Factonio sections',
+    onKeyDown,
+    children: PAGE_TABS.map(t => jsxs('button', {
+      key: t,
+      type: 'button',
+      role: 'tab',
+      id: `fc-tab-${t}`,
+      ref: el => { refs.current[t] = el },
+      'data-tab': t,
+      'aria-selected': String(tab === t),
+      'aria-controls': `fc-panel-${t}`,
+      tabIndex: tab === t ? 0 : -1,
+      className: 'fc-tab',
+      onClick: () => onSelect(t),
+      children: [
+        PAGE_TAB_LABELS[t],
+        t === 'decisions' && findings > 0 ? jsx('span', { key: 'n', className: 'fc-tab-n', 'aria-label': `${plural(findings, 'audit finding', 'audit findings')}`, children: String(findings) }) : null
+      ]
+    }))
+  })
+}
+
+function FactonioPage({ ctx }) {
+  const tabParam = routeQueryParam('tab')
+  const tenantParam = routeQueryParam('tenant')
+  const [tab, setTab] = useState(() => resolvePageTab(tabParam, tenantParam))
+  const [range, setRange] = useState('30d')
+  const [openAuditTick, setOpenAuditTick] = useState(0)
+  // Global audit inspection overrides the route `?tenant=` scope it was clicked under; any route
+  // change re-applies route scoping and retires the inspection trigger, so a later Decisions
+  // remount never replays it.
+  const [inspectedRoute, setInspectedRoute] = useState(undefined)
+  const routeTenant = inspectedRoute === tenantParam ? null : tenantParam
+  useEffect(() => {
+    setTab(resolvePageTab(tabParam, tenantParam))
+    setInspectedRoute(undefined)
+    setOpenAuditTick(0)
+  }, [tabParam, tenantParam])
   const reposQ = useQuery({
-    queryKey: ['factonio', 'repos'],
+    queryKey: REPOS_QUERY_KEY,
     queryFn: () => ctx.rest('/repos'),
     refetchInterval: 30000
   })
   const modelsQ = useQuery({
-    queryKey: ['factonio', 'models'],
+    queryKey: MODELS_QUERY_KEY,
     queryFn: () => ctx.rest('/models'),
     refetchInterval: 30000
   })
+  // Same key as the unscoped Decisions audit query, so both share one cached request; no timer.
+  const auditQ = useQuery({
+    queryKey: ['factonio', 'trail', 'audit', 'all'],
+    queryFn: () => ctx.rest('/trail/audit'),
+    staleTime: 30000,
+    retry: false
+  })
+  const auditData = auditQ?.data
+  const auditErr = !!auditQ?.isError
+  const audit = useMemo(() => summarizeTrailAudit(auditData, auditErr), [auditData, auditErr])
+  const findings = audit.available && !audit.clean ? audit.findings.length : 0
 
-  const m = metricsQ.data
-  const models = modelsQ.data?.models || {}
-  const warn = modelsQ.data?.cross_model_warning
+  let panel
+  if (tab === 'decisions') panel = jsx(TrailSection, { ctx, reposQ, openAuditTick, routeTenant })
+  else if (tab === 'repositories') panel = jsx(ReposSection, { ctx, reposQ })
+  else panel = jsx(OverviewTab, { ctx, range, setRange, modelsQ })
 
-  const ranges = ['7d', '30d', '90d', 'all']
-
-  return jsxs('div', {
+  return jsx('div', {
     className: 'fc-page',
-    children: [
-      jsxs('div', {
-        className: 'fc-wrap',
-        children: [
-          jsxs('div', {
-            className: 'fc-head',
-            children: [
-              jsxs('div', {
-                children: [
-                  jsx('h1', { className: 'fc-title', children: 'Factonio' }),
-                  jsx('p', {
-                    className: 'fc-sub',
-                    children: 'Phase-based software factory (Definition, Implementation, isolated parallel Verification)'
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: 'fc-ranges',
-                children: ranges.map(r =>
-                  jsx('button', {
-                    key: r,
-                    type: 'button',
-                    className: 'fc-btn',
-                    'data-active': String(range === r),
-                    onClick: () => setRange(r),
-                    children: r
-                  })
-                )
-              })
-            ]
-          }),
-          warn ? jsx('div', { className: 'fc-warn', children: warn }) : null,
-          jsxs('div', {
-            className: 'fc-grid fc-grid--6',
-            children: [
-              jsxs('div', {
-                className: 'fc-card',
-                children: [
-                  jsx('div', { className: 'fc-k', children: 'Workstreams' }),
-                  jsx('div', { className: 'fc-v', children: m?.totals?.workstreams ?? '—' }),
-                  jsx('div', {
-                    className: 'fc-hint',
-                    children: m ? `${m.totals.done} done · ${m.totals.running} running · ${m.totals.blocked} blocked` : 'Loading'
-                  })
-                ]
-              }),
-              jsxs('div', {
-                className: 'fc-card',
-                children: [
-                  jsx('div', { className: 'fc-k', children: 'Diff Check Pass' }),
-                  jsx('div', { className: 'fc-v', children: fmtPct(m?.verification?.diff?.pass_rate) }),
-                  jsx('div', {
-                    className: 'fc-hint',
-                    children: m ? `${m.verification.diff.pass} pass · ${m.verification.diff.reject} reject` : '—'
-                  })
-                ]
-              }),
-              jsxs('div', {
-                className: 'fc-card',
-                children: [
-                  jsx('div', { className: 'fc-k', children: 'Black-Box Pass' }),
-                  jsx('div', { className: 'fc-v', children: fmtPct(m?.verification?.blackbox?.pass_rate) }),
-                  jsx('div', {
-                    className: 'fc-hint',
-                    children: m ? `${m.verification.blackbox.pass} pass · ${m.verification.blackbox.reject} reject` : '—'
-                  })
-                ]
-              }),
-              jsxs('div', {
-                className: 'fc-card',
-                children: [
-                  jsx('div', { className: 'fc-k', children: 'Escape Rate' }),
-                  jsx('div', { className: 'fc-v', children: fmtPct(m?.escapes?.escape_rate) }),
-                  jsx('div', {
-                    className: 'fc-hint',
-                    children: m ? `${m.escapes.count} escapes / ${m.escapes.verified_total} verified` : '—'
-                  })
-                ]
-              }),
-              jsxs('div', {
-                className: 'fc-card',
-                children: [
-                  jsx('div', { className: 'fc-k', children: 'Rework' }),
-                  jsx('div', { className: 'fc-v', children: m?.rework?.avg_runs_per_implement_card ?? '—' }),
-                  jsx('div', {
-                    className: 'fc-hint',
-                    children: m ? `avg runs/card (${m.rework.cards_with_rework} reworked)` : '—'
-                  })
-                ]
-              }),
-              jsx(VerificationPanelsKpi, { m })
-            ]
-          }),
-          jsx(MetricsTrendSection, { ctx, range }),
-          jsxs('div', {
-            className: 'fc-sec',
-            children: [
-              jsx('h2', { children: 'Phase Durations' }),
-              jsxs('table', {
-                className: 'fc-table',
-                children: [
-                  jsx('thead', {
-                    children: jsxs('tr', {
-                      children: [
-                        jsx('th', { children: 'Phase' }),
-                        jsx('th', { children: 'Cards' }),
-                        jsx('th', { children: 'Done' }),
-                        jsx('th', { children: 'Median' }),
-                        jsx('th', { children: 'P90' })
-                      ]
-                    })
-                  }),
-                  jsx('tbody', {
-                    children: ['define', 'design', 'implement', 'verify-diff', 'verify-blackbox'].map(phase => {
-                      const row = m?.phases?.[phase] || {}
-                      return jsxs('tr', {
-                        key: phase,
-                        children: [
-                          jsx('td', { className: 'fc-mono', children: phase }),
-                          jsx('td', { children: row.count ?? 0 }),
-                          jsx('td', { children: row.done ?? 0 }),
-                          jsx('td', { children: fmtDur(row.median_seconds) }),
-                          jsx('td', { children: fmtDur(row.p90_seconds) })
-                        ]
-                      })
-                    })
-                  })
-                ]
-              })
-            ]
-          }),
-          jsx(TrailSection, { ctx, reposQ }),
-          jsxs('div', {
-            className: 'fc-sec',
-            children: [
-              jsxs('div', {
-                className: 'fc-sec-head',
-                children: [
-                  jsx('h2', { children: 'Phase Model Configuration' }),
-                  jsx(ConfigurePhaseModelsButton, {})
-                ]
-              }),
-              jsx('p', { className: 'fc-hint', children: jsx(AuxModelsNote, {}) }),
-              jsx(ModelsQueryStatus, { query: modelsQ }),
-              jsx(VerifyPanelStatus, { query: modelsQ }),
-              jsx(PhaseModelsTable, { models })
-            ]
-          }),
-          jsx(ReposSection, { ctx, reposQ })
-        ]
-      })
-    ]
+    children: jsxs('div', {
+      className: 'fc-wrap',
+      children: [
+        jsxs('header', {
+          key: 'head',
+          className: 'fc-head',
+          children: [
+            jsxs('div', {
+              key: 't',
+              className: 'fc-head-t',
+              children: [
+                jsx('h1', { className: 'fc-title', children: 'Factonio' }),
+                jsx('p', { className: 'fc-sub', children: 'Workstream quality, decisions and repository policy' })
+              ]
+            }),
+            jsx(PageTabs, { key: 'tabs', tab, onSelect: setTab, findings })
+          ]
+        }),
+        jsx(GovernanceAlertBar, {
+          key: 'gov',
+          audit,
+          warning: modelsQ.data?.cross_model_warning,
+          onInspect: () => {
+            setInspectedRoute(tenantParam)
+            setTab('decisions')
+            setOpenAuditTick(n => n + 1)
+          }
+        }),
+        jsx('section', {
+          key: `panel-${tab}`,
+          className: 'fc-tabpanel',
+          role: 'tabpanel',
+          id: `fc-panel-${tab}`,
+          'aria-labelledby': `fc-tab-${tab}`,
+          'data-tab': tab,
+          children: panel
+        })
+      ]
+    })
   })
 }
 
@@ -6678,7 +7082,8 @@ export {
   isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, stripHoldout, foldRoutineDecisions, groupTrailRows,
   buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath,
   safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView, localVerification, publishEligibility,
-  publishRequestBody, formatHarnessAudit, designApprovalState
+  publishRequestBody, formatHarnessAudit, designApprovalState,
+  resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta
 }
 
 export default {

@@ -60,15 +60,15 @@ Factonio ships a zero-build Hermes Desktop UI (`desktop/plugin.js`) using only p
 
 ### Metrics Dashboard (`/factonio`)
 
-Track workstream throughput, Diff vs Black-Box pass rates, rework rate, post-merge escape rate, high-rigor verification panel outcomes (with disagreements highlighted), a Trends strip of long-term `trail.db` snapshots (inline-SVG sparklines for pass rate, escape rate and throughput), per-phase median/P90 durations, the append-only Decision History (Key Decisions / Attention / All presets, search, an audit Attention banner, folded routine gate ticks, inline supersession chains, an Evidence Inspector and confirmation-gated human decisions), phase model assignments with the configured verify panel's readiness and vendor diversity, and registered repositories in one place:
+Track workstream throughput, Diff vs Black-Box pass rates, rework rate, post-merge escape rate, high-rigor verification panel outcomes (with disagreements highlighted), a Trends strip of long-term `trail.db` snapshots (inline-SVG sparklines for pass rate, escape rate and throughput), per-phase median/P90 durations and a one-line model routing status on the **Overview** tab; the append-only Decision History (Key Decisions / Flagged / All presets, search, an audit findings banner, folded routine gate ticks, inline supersession chains, an Evidence Inspector and confirmation-gated human decisions) on the **Decisions** tab; and registered repositories on the **Repositories** tab. Governance alerts (audit findings, same-vendor verification) sit above all three tabs, and `?tab=` deep-links to any of them:
 
-![Factonio Dashboard showing KPI cards including Verification Panels, the Trends strip, Phase Durations, and the Decision History with its audit Attention banner, Key Decisions preset, search and grouped phase filter, and tiered decision rows with evidence pills](docs/images/dashboard.png)
+![Factonio Dashboard Overview tab showing the Overview / Decisions / Repositories tabs, governance alerts for audit findings and a same-vendor verification panel, the range selector, the model routing strip, KPI cards including Verification Panels, the Trends strip and Phase Durations](docs/images/dashboard.png)
 
 ### Inline Repository Settings Editor
 
 Edit any registered repository's `default_branch`, `merge_policy`, `publish_policy`, `max_fix_rounds`, `design_provider`, `design_approval`, or `default_rigor` directly in `/factonio` — clearly distinguishing inherited global defaults (`value · global`) from per-repo overrides:
 
-![Animated walkthrough of editing a registered repository inline on the Factonio dashboard](docs/images/demo-repo-editor.gif)
+![Animated walkthrough of editing a registered repository inline on the Factonio Repositories tab](docs/images/demo-repo-editor.gif)
 
 ### Docked Right-Sidebar Tab & Settings
 
@@ -76,7 +76,7 @@ Monitor active workstreams beside your chat transcript in the hideable **Factoni
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio Right Sidebar tab beside Files with a perf mode badge, workstream pipeline, synthesized arena and verification panel strips with Re-evaluate buttons and a disagreement callout, a clickable report ready pill on an investigate workstream, and a Publish PR action on a locally verified card](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing Phase Models and Agent settings](docs/images/settings.png) |
+| ![Factonio Right Sidebar tab beside Files with a perf mode badge, workstream pipeline, synthesized arena and verification panel strips with Re-evaluate buttons and a disagreement callout, a clickable report ready pill on an investigate workstream, and a Publish PR action on a locally verified card](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing the verification panel status above Phase Models, and Agent settings](docs/images/settings.png) |
 
 ## Quick start
 

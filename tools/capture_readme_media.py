@@ -1010,13 +1010,9 @@ DASHBOARD_HTML = f"""<!doctype html>
       return {{}};
     }});
 
+    // /factonio opens on the Overview tab (KPIs, trends, phase durations) under the governance alerts.
     __mount(document.getElementById('page-mount'), () => regs.page.render());
-    // Open the Attention banner and the publish correction's supersession chain.
     await new Promise(r => setTimeout(r, 80));
-    document.querySelector('[data-action="toggle-audit"]')?.click();
-    await new Promise(r => setTimeout(r, 40));
-    document.querySelector('li[data-id="d_3c5e7a9b1d20"] [data-action="toggle-chain"]')?.click();
-    await new Promise(r => setTimeout(r, 40));
     // Also render status pill separately
     const pillEl = document.getElementById('pill-mount');
     pillEl.innerHTML = '<button type="button" class="fc-pill"><span class="fc-dot fc-dot-green"></span><span>Factonio 2 run · 0 attn</span></button>';
@@ -1522,7 +1518,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
   <meta charset="utf-8" />
   <title>Factonio Inline Repo Settings Demo</title>
   <style>{DESKTOP_SHELL_CSS}
-    .fc-head, .fc-grid, .fc-trend, .fc-sec:not(.fc-repos-sec) {{ display: none !important; }}
+    .fc-head, .fc-gov {{ display: none !important; }}
     .fc-wrap {{ padding: 18px 24px 28px !important; }}
     .fc-repos-sec {{ margin-top: 0 !important; }}
   </style>
@@ -1589,6 +1585,8 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
       return {{}};
     }});
 
+    // Deep-link straight to the Repositories tab (`?tab=repositories`).
+    history.replaceState(null, '', location.pathname + location.search + '#/factonio?tab=repositories');
     __mount(document.getElementById('page-mount'), () => regs.page.render());
 
     function scrollToRepos() {{
@@ -1889,20 +1887,21 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
     _verify_image(dest, b"\x89PNG")
 
 
+# target -> (harness page, viewport width, viewport height) for the static PNG captures.
+STATIC_CAPTURES = {
+    "dashboard": ("dashboard.html", 1240, 1080),
+    "sidebar": ("sidebar.html", 1100, 1560),
+    "settings": ("settings.html", 980, 680),
+}
+
+
 def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
     """Static PNG screenshots plus the architecture QA preview."""
-    if "dashboard" in targets:
-        dest = out_dir / "dashboard.png"
-        capture_url(chrome, f"{base}/__harness/dashboard.html", dest, 1240, 1620, scale=2)
-        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-    if "sidebar" in targets:
-        dest = out_dir / "sidebar.png"
-        capture_url(chrome, f"{base}/__harness/sidebar.html", dest, 1100, 1560, scale=2)
-        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-    if "settings" in targets:
-        dest = out_dir / "settings.png"
-        capture_url(chrome, f"{base}/__harness/settings.html", dest, 980, 680, scale=2)
-        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    for target, (page, width, height) in STATIC_CAPTURES.items():
+        if target in targets:
+            dest = out_dir / f"{target}.png"
+            capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
+            print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
     if "architecture" in targets or qa_dir is not None:
         arch_dest = (qa_dir or out_dir) / "architecture.png"
         if "architecture" in targets or (REPO_ROOT / "docs" / "images" / "architecture.svg").is_file():
