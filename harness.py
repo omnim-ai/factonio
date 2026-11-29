@@ -12,6 +12,7 @@ base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`),
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -36,8 +37,6 @@ except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
 
 from .git_cli import is_git_repo, run_git, run_git_ro
 from .harness_profiles import (
-    ARCHITECTURE_BASELINE,
-    ARCHITECTURE_CHECK,
     ARCHITECTURE_TEST,
     LOCAL_INSTALL_PATHS,
     defer_legacy_debt_hooks,
@@ -1352,19 +1351,51 @@ def _scaffold_hooks(repo_path: Path, profile: dict[str, Any], runs: Callable[[li
 _TOOLCHAIN_PROBE_TIMEOUT = 20
 
 
-def _legacy_preflight(repo_path: Path) -> tuple[Callable[[dict[str, Any]], bool], list[str]]:
-    """``(passes, deferred)``: ``passes(hook)`` runs a freshly scaffolded native hook's own command once on the
-    unchanged repository and reports exit 0; ``deferred`` collects the name of every hook that did not."""
+def _disposable_copy(repo_path: Path, stack: contextlib.ExitStack) -> Path:
+    """A throwaway copy of ``repo_path`` (removed when ``stack`` closes) for running repo commands without
+    touching the checkout. A `.git` *file* (linked worktree, submodule) is left out: git in the copy would
+    write through it to the real repository's index."""
+    root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="factonio-harness-sandbox-",
+                                                                ignore_cleanup_errors=True)))
+    copy = root / "repo"
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        return {".git"} if Path(directory) == repo_path and (repo_path / ".git").is_file() else set()
+
+    shutil.copytree(repo_path, copy, symlinks=True, ignore_dangling_symlinks=True, ignore=ignore)
+    return copy
+
+
+def _legacy_preflight(repo_path: Path,
+                      stack: contextlib.ExitStack) -> tuple[Callable[[dict[str, Any]], bool], list[str]]:
+    """``(passes, deferred)``: ``passes(hook)`` runs a freshly scaffolded native hook's own command once in a
+    `_disposable_copy` of the unchanged repository (made on first use, never the checkout itself) and reports
+    exit 0; ``deferred`` collects the name of every hook that did not."""
     deferred: list[str] = []
+    sandbox: list[Path] = []
 
     def passes(hook: dict[str, Any]) -> bool:
-        res = _run_command(hook["command"], repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT),
+        if not sandbox:
+            sandbox.append(_disposable_copy(repo_path, stack))
+        res = _run_command(hook["command"], sandbox[0], int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT),
                            _hook_env(hook, None))
         if not res["ok"]:
             deferred.append(str(hook["name"]))
         return bool(res["ok"])
 
     return passes, deferred
+
+
+def _preflighted_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], existing: list[str],
+                       harness_json: Path, profile: dict[str, Any], runs: Callable[[list[str]], bool],
+                       preflight: bool) -> tuple[list[dict[str, Any]], bool, dict[str, str], list[str]]:
+    """`_bootstrap_hooks` plus the deferred hook names. Without ``preflight`` (a plain dry-run preview) no repo
+    hook command runs at all and every scaffolded native hook keeps its ratcheted required/optional state."""
+    with contextlib.ExitStack() as sandboxes:
+        passes, deferred = _legacy_preflight(repo_path, sandboxes) if preflight else (lambda hook: True, [])
+        hook_list, preserved, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile, runs,
+                                                         passes)
+    return hook_list, preserved, planned, deferred
 
 
 def _toolchain_prober(repo_path: Path) -> tuple[Callable[[list[str]], bool], list[str]]:
@@ -1425,33 +1456,23 @@ def _bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[s
     }
 
 
-def _dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
-                            scratch: Path) -> dict[str, Any]:
-    """``manifest`` with the planned files materialized under ``scratch`` (never the repo): the scaffolded
-    architecture hook runs the planned checker against ``repo_path`` with the planned baseline."""
-    for rel, content in planned.items():
-        _atomic_write(scratch / rel, content)
-    planned_cmd = f"python3 {ARCHITECTURE_CHECK}"
-    proof_cmd = ["python3", str(scratch / ARCHITECTURE_CHECK), "--root", str(repo_path),
-                 "--baseline", str(scratch / ARCHITECTURE_BASELINE)]
-    hooks = [{**h, "command": proof_cmd} if planned and h["command"] == planned_cmd else h for h in manifest["hooks"]]
-    return {**manifest, "hooks": hooks}
-
-
 def _bootstrap_dry_run(result: dict[str, Any], repo_path: Path, manifest: dict[str, Any],
                        planned: dict[str, str], prove: bool) -> dict[str, Any]:
     dry = {**result, "written": False, "verify_md_content": render_verify_md(manifest),
            "harness_json_content": json.dumps(manifest, indent=2) + "\n"}
     if not prove:
         return dry
-    with tempfile.TemporaryDirectory(prefix="factonio-harness-dry-run-") as scratch:
-        proof_manifest = _dry_run_proof_manifest(manifest, planned, repo_path, Path(scratch))
-        proof = _run_harness_proof(repo_path, proof_manifest)
-    # The proof copy shares every non-substituted hook object, so `mutation_proof` receipts land in ``manifest``.
+    with contextlib.ExitStack() as sandboxes:
+        # The whole harness (planned files included) is written and proved in a disposable repo copy.
+        sandbox = _disposable_copy(repo_path, sandboxes)
+        hdir, verify_md, harness_json = _harness_paths(sandbox)
+        if os.path.lexists(hdir) and (hdir.is_symlink() or not hdir.is_dir()):
+            _remove_path(hdir)  # a copied symlink would redirect the sandbox writes outside it
+        proof = _write_harness((harness_json, verify_md), sandbox, manifest, planned, True) or _unproven()
     dry["proof"] = proof
     if not proof["ok"]:
         dry.update(ok=False, error="Harness proof failed: " + "; ".join(proof["errors"]))
-    else:
+    else:  # `mutation_proof` receipts were recorded into ``manifest``.
         dry.update(verify_md_content=render_verify_md(manifest), harness_json_content=json.dumps(manifest, indent=2) + "\n")
     return dry
 
@@ -1582,7 +1603,8 @@ def bootstrap_verify_harness(
     scaffolded native hook failing on pre-existing debt is kept ``optional`` and listed in
     ``deferred_legacy_hooks``);
     otherwise it fails closed and restores the prior `.factonio/` state. ``dry_run`` writes nothing to the repo
-    (with ``prove`` the planned files live only in a temporary directory).
+    and, without ``prove``, runs no repo hook command (no legacy-debt preflight). The preflight and the
+    ``dry_run`` proof run only in a disposable copy of the repository, never in the checkout itself.
     """
     target = _resolve_repo(repo_spec)
     repo_path: Path = target["path"]
@@ -1603,9 +1625,8 @@ def bootstrap_verify_harness(
 
     profile = detect_repo_profile(repo_path)
     runs, unrunnable = _toolchain_prober(repo_path)
-    passes, deferred = _legacy_preflight(repo_path)
-    hook_list, preserved_hooks, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile, runs,
-                                                           passes)
+    hook_list, preserved_hooks, planned, deferred = _preflighted_hooks(repo_path, hooks, existing, harness_json,
+                                                                       profile, runs, prove or not dry_run)
     planned_paths = tuple(repo_path / rel for rel in sorted(planned))
     _require_real_harness_paths(hdir, (harness_json, verify_md, *planned_paths), dry_run=dry_run)
     clobbered = [str(p) for p in planned_paths if os.path.lexists(p)]

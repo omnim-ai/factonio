@@ -506,6 +506,68 @@ class TestLegacyDebtPreflight(unittest.TestCase):
         self.assertFalse(hooks[0]["optional"])
 
 
+    @unittest.skipUnless(shutil.which("npm") and shutil.which("node"), "the scaffolded hook runs `npm test`")
+    def test_dry_run_and_preflight_never_mutate_the_real_repository(self):
+        """Fix round 3: a plain dry-run runs no repo hook command; preflight and dry-run proof run in a copy."""
+        from factonio import harness
+        from factonio.harness import bootstrap_verify_harness
+
+        files = {
+            "package.json": json.dumps({"name": "web", "scripts": {"test": "node test.cjs"},
+                                        "devDependencies": {"fast-check": "^3"}}),
+            "node_modules/fast-check/package.json": "{}",
+            "test.cjs": "require('fs').writeFileSync('test-results.json', '{}');\n",
+        }
+
+        def tree(repo: Path) -> dict[str, Any]:
+            snap = harness._snapshot_tree(repo) or {}
+            return {rel: v for rel, v in snap.items() if rel != ".git" and not rel.startswith(".git/")}
+
+        with isolated_hermes_home() as home:
+            repo = _new_repo(home, files, name="js")
+            before = tree(repo)
+            for kw in ({"dry_run": True}, {"dry_run": True, "prove": True}):
+                res = bootstrap_verify_harness(str(repo), **kw)
+                self.assertEqual((res["ok"], res["written"]), (True, False), (kw, res.get("error")))
+                self.assertFalse(_hooks(res)["property-tests-js"]["optional"], kw)
+                self.assertEqual(res["proof"]["ok"], True if kw.get("prove") else None, kw)
+                self.assertFalse((repo / "test-results.json").exists(), kw)
+                self.assertEqual(tree(repo), before, kw)
+                self.assertEqual(_git(repo, "status", "--porcelain").strip(), "", kw)
+            with mock.patch.object(harness, "_run_command", wraps=harness._run_command) as run:
+                bootstrap_verify_harness(str(repo), dry_run=True)
+            self.assertNotIn("npm test", [c.args[0] for c in run.call_args_list])
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["ok"] and res["written"], res.get("error"))
+            self.assertEqual(res["deferred_legacy_hooks"], [])
+            self.assertFalse((repo / "test-results.json").exists())
+            self.assertEqual({rel for rel in tree(repo) if rel not in before},
+                             {".factonio", ".factonio/harness.json", ".factonio/verify.md"})
+
+    def test_sandbox_never_writes_through_a_symlinked_harness_dir_or_worktree_git_file(self):
+        from factonio import harness
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            outside.mkdir()
+            repo = _new_repo(home, LEGACY_PY, name="linked")
+            (repo / ".factonio").symlink_to(outside, target_is_directory=True)
+            res = bootstrap_verify_harness(str(repo), dry_run=True, prove=True)
+            self.assertTrue(res["ok"] and res["proof"]["ok"], res.get("error"))
+            self.assertEqual(list(outside.iterdir()), [])
+            (repo / ".factonio").unlink()
+            worktree = home / "wt"
+            _git(repo, "worktree", "add", "-q", str(worktree))
+            with contextlib.ExitStack() as stack:
+                copy = harness._disposable_copy(worktree, stack)
+                self.assertFalse(os.path.lexists(copy / ".git"))
+                self.assertEqual((copy / "pkg").is_dir(), (worktree / "pkg").is_dir())
+            self.assertFalse(copy.exists())
+            with contextlib.ExitStack() as stack:
+                self.assertTrue((harness._disposable_copy(repo, stack) / ".git").is_dir())
+
+
 class TestPureCoreAutoDiscovery(unittest.TestCase):
     def test_core_module_added_after_init_is_checked(self):
         from factonio.harness import bootstrap_verify_harness
