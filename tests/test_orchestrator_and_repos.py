@@ -411,6 +411,25 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 finally:
                     path.chmod(0o600)
 
+    def test_acceptance_in_symlinked_run_dir_or_malformed_path_falls_back(self):
+        from factonio.orchestrator import _has_acceptance_file, acceptance_file_path, run_data_dir
+
+        with isolated_hermes_home() as home:
+            tenant = "acme-acc-i6"
+            self.assertIsNone(_has_acceptance_file(tenant))
+            run_dir = run_data_dir(tenant)
+            real = home / "elsewhere"
+            real.mkdir()
+            (real / "acceptance.md").write_text("## Goals\n- leaked\n", encoding="utf-8")
+            run_dir.rmdir()
+            run_dir.symlink_to(real, target_is_directory=True)
+            self.assertTrue(acceptance_file_path(tenant).is_file())
+            self.assertIsNone(_has_acceptance_file(tenant))
+            for bad in (Path("/tmp/acc\x00eptance.md"), Path("/tmp/\ud800/acceptance.md")):
+                with self.subTest(path=ascii(str(bad))), \
+                        mock.patch("factonio.orchestrator.acceptance_file_path", return_value=bad):
+                    self.assertIsNone(_has_acceptance_file(tenant))
+
     def test_implementation_cards_keep_spec_md_when_acceptance_exists(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing

@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import shlex
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -617,7 +618,6 @@ _FORMAL_SPEC_SUFFIXES = (".qnt", ".tla")
 _FORMAL_DIR_MAX_ENTRIES = 64
 _TRACE_CONFIG_MAX_BYTES = 65536
 _CONTRACT_TOKEN_MAX_CHARS = 1024
-_CONTRACT_TOKEN_BAD_RE = re.compile(r"[`\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
 
 FormalContractEntry = tuple[str, list[str], Optional[str], Optional[str]]
 
@@ -625,14 +625,28 @@ FormalContractEntry = tuple[str, list[str], Optional[str], Optional[str]]
 def _contract_token(value: Any) -> Optional[str]:
     """A value safe to render inside backticks on one card line; ``None`` (drop it) otherwise.
 
-    Fail closed: non-strings, empty or oversized values, backticks, control / format characters and any
-    holdout reference are dropped, so a malformed `.factonio/` field never reaches an Implementation card.
+    Fail closed: non-strings, empty or oversized values, backticks, any Unicode ``C*`` character (control,
+    format / bidi, surrogate, private-use, unassigned), line / paragraph separators and any holdout reference
+    are dropped, so a malformed `.factonio/` field never reaches an Implementation card.
     """
     if not isinstance(value, str) or not value.strip() or len(value) > _CONTRACT_TOKEN_MAX_CHARS:
         return None
-    if _CONTRACT_TOKEN_BAD_RE.search(value) or contains_holdout_reference(value):
+    if any(_unsafe_contract_char(ch) for ch in value) or contains_holdout_reference(value):
         return None
     return value
+
+
+def _unsafe_contract_char(ch: str) -> bool:
+    category = unicodedata.category(ch)
+    return ch == "`" or category.startswith("C") or category in ("Zl", "Zp")
+
+
+def _contract_relpath(value: Any) -> Optional[str]:
+    """A `_contract_token` that is also a clean repo-relative POSIX path (no ``..``, ``.``, empty or leading ``/``)."""
+    token = _contract_token(value)
+    if token is None or "\\" in token:
+        return None
+    return token if all(part not in ("", ".", "..") for part in token.split("/")) else None
 
 
 def _contract_hooks_line(hooks: list[dict[str, Any]]) -> Optional[str]:
@@ -651,7 +665,7 @@ def _contract_formal_line(entry: FormalContractEntry) -> Optional[str]:
     if not clean_name or not globs:
         return None
     line = f"- Formal spec `{clean_name}` covers {', '.join(f'`{g}`' for g in globs)}"
-    spec, trace = _contract_token(spec_path), _contract_token(trace_config)
+    spec, trace = _contract_relpath(spec_path), _contract_relpath(trace_config)
     if spec:
         line += f"; model `{spec}`"
     if trace:
@@ -679,7 +693,7 @@ def _render_impl_verification_contract(
     hooks = [h for h in info.get("hooks") or [] if isinstance(h, dict)]
     optional_lines = [_contract_hooks_line(hooks), *(_contract_formal_line(e) for e in formal_entries)]
     lines += [line for line in optional_lines if line]
-    specs = [s for s in (_contract_token(p) for p in extra_formal_specs) if s]
+    specs = [s for s in (_contract_relpath(p) for p in extra_formal_specs) if s]
     if specs:
         lines.append(f"- Formal models: {', '.join(f'`{s}`' for s in specs)}")
     lines += [
@@ -708,16 +722,17 @@ def _regular_file_in_root(path: Path, root: Path) -> bool:
     """True for a regular, non-symlink file that resolves strictly inside ``root`` (no I/O beyond ``lstat``)."""
     try:
         st = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: embedded NUL or an unencodable (surrogate) path
         return False
     return stat.S_ISREG(st.st_mode) and _inside_root(path, root)
 
 
 def _trace_config_spec_path(root: Path, trace_config: Optional[str]) -> Optional[str]:
-    """``spec_path`` from a contained, bounded trace config JSON (``None`` when absent or unsafe)."""
-    if not trace_config:
+    """Clean repo-relative ``spec_path`` from a contained, bounded trace config JSON (``None`` when absent or unsafe)."""
+    relpath = _contract_relpath(trace_config)
+    if relpath is None:
         return None
-    path = root / trace_config
+    path = root / relpath
     if not _regular_file_in_root(path, root):
         return None
     try:
@@ -726,8 +741,7 @@ def _trace_config_spec_path(root: Path, trace_config: Optional[str]) -> Optional
         loaded = json.loads(raw.decode("utf-8")) if len(raw) <= _TRACE_CONFIG_MAX_BYTES else None
     except (OSError, ValueError):
         return None
-    spec = loaded.get("spec_path") if isinstance(loaded, dict) else None
-    return spec if isinstance(spec, str) else None
+    return _contract_relpath(loaded.get("spec_path")) if isinstance(loaded, dict) else None
 
 
 def _formal_dir_specs(root: Path) -> list[str]:
@@ -1065,13 +1079,16 @@ _ACCEPTANCE_MAX_BYTES = 1 << 20
 def _has_acceptance_file(tenant: str) -> Optional[Path]:
     """The run's `acceptance.md` when it is a regular non-symlink file with non-blank UTF-8 text, else ``None``.
 
-    Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink, directory, FIFO, unreadable, empty,
-    whitespace-only, oversized or non-UTF-8 file falls back to `spec.md` (fail closed to legacy behavior).
+    Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink (or symlinked run dir), directory, FIFO,
+    unreadable, malformed-path, empty, whitespace-only, oversized or non-UTF-8 file falls back to `spec.md`
+    (fail closed to legacy behavior).
     """
     path = acceptance_file_path(tenant)
     try:
+        if path.parent.is_symlink():
+            return None
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         with os.fdopen(fd, "rb") as fh:

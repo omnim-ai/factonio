@@ -1269,6 +1269,112 @@ class TestImplementationVerificationContract(unittest.TestCase):
             with mock.patch("factonio.orchestrator.discover_harness", side_effect=OSError("boom")):
                 self.assertEqual(_format_impl_verification_contract(root), "")
 
+    def _add_hooks(self, repo: Path, *hooks: dict[str, Any]) -> None:
+        """Append raw hooks to the manifest; `ensure_ascii` writes lone surrogates as JSON ``\\ud800`` escapes."""
+        path = repo / ".factonio" / "harness.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["hooks"].extend(hooks)
+        path.write_text(json.dumps(manifest, ensure_ascii=True), encoding="utf-8")
+
+    def _contract(self, task_id: str) -> str:
+        body = self._task(task_id).body or ""
+        start = body.index("## Repo Verification Contract")
+        end = body.index("trace replay all pass.", start)
+        return body[start:end]
+
+    def test_contract_token_rejects_every_unicode_control_format_and_separator_class(self):
+        from factonio.orchestrator import _contract_relpath, _contract_token
+
+        for bad in ("a\ud800", "a\udfff", "a\u2066b\u2069", "a\u202eb", "a\u00adb", "a\ue000", "a\U000e0001",
+                    "a\u0378", "a\u2028b", "a\u2029b", "a\x00b", "a\x85", "a`b", "\ufeffa", " ", ""):
+            with self.subTest(value=ascii(bad)):
+                self.assertIsNone(_contract_token(bad))
+        for good in ("unit", "svc/*.py", "héllo wörld", "模型", "a-b_c.d"):
+            self.assertEqual(_contract_token(good), good)
+        for bad in ("../../etc/passwd", "/etc/shadow", "a/../b", "./a", "a//b", "a/", "a\\b", "..", "C:\\x"):
+            with self.subTest(path=bad):
+                self.assertIsNone(_contract_relpath(bad))
+        self.assertEqual(_contract_relpath(".factonio/formal/model.qnt"), ".factonio/formal/model.qnt")
+
+    def test_surrogate_and_bidi_hook_names_drop_cleanly_on_impl_and_quick_cards(self):
+        from factonio.orchestrator import spawn_implementation_card, start_workstream
+
+        with isolated_hermes_home() as home:
+            repo = self._formal_repo(home)
+            self._add_hooks(
+                repo,
+                {"name": "sur\ud800rogate", "kind": "static_check", "command": "true"},
+                {"name": "bidi\u2066evil\u2069", "kind": "static_check", "command": "true"},
+                {"name": "kind-bad", "kind": "custom\udfff", "command": "true"},
+                {"name": "f-sur", "kind": "formal_spec", "command": "true", "covers": ["s\ud800.py", "ok.py"],
+                 "trace_config": ".factonio/formal/\ud800.json"},
+                {"name": "f-bidi", "kind": "formal_spec", "command": "true", "covers": ["b.py"],
+                 "trace_config": ".factonio/formal/\u202etrace.json"},
+            )
+            impl = spawn_implementation_card("acme/svc", "acme-svc-u1", "Unit", "Do it.", session_id="s")
+            self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
+            quick = start_workstream("acme/svc", "Fix typo", kind="quick", session_id="s")
+            for task_id in (impl["task_id"], quick["task_id"]):
+                contract = self._contract(task_id)
+                self.assertIn("`unit` (static_check, required)", contract)
+                self.assertIn("- Formal spec `f-sur` covers `ok.py`\n", contract)
+                self.assertIn("- Formal spec `f-bidi` covers `b.py`\n", contract)
+                self.assertIn("; trace config `.factonio/formal/trace.json`", contract)
+                for needle in ("rogate", "bidi\u2066", "evil", "kind-bad", "\u2066", "\u202e"):
+                    self.assertNotIn(needle, contract)
+                self.assertFalse(any(0xD800 <= ord(ch) <= 0xDFFF for ch in contract))
+
+    def test_nul_and_surrogate_trace_config_drop_only_that_trace(self):
+        from factonio.orchestrator import _discover_formal_contract_paths, spawn_implementation_card
+
+        with isolated_hermes_home() as home:
+            repo = self._formal_repo(home)
+            nul = {"name": "f-nul", "kind": "formal_spec", "command": "true", "covers": ["n.py"],
+                   "trace_config": ".factonio/formal/trace.json\x00x"}
+            sur = {"name": "f-sur", "kind": "formal_spec", "command": "true", "covers": ["s.py"],
+                   "trace_config": ".factonio/formal/\ud800.json"}
+            entries, _ = _discover_formal_contract_paths(repo, [nul, sur])
+            self.assertEqual([e[3] for e in entries], [None, None])
+            self._add_hooks(repo, nul, sur)
+            impl = spawn_implementation_card("acme/svc", "acme-svc-u2", "Unit", "Do it.", session_id="s")
+            self.assertEqual((impl["harness_present"], impl["harness_path"]),
+                             (True, str(repo / ".factonio" / "verify.md")))
+            contract = self._contract(impl["task_id"])
+            for needle in (
+                str(repo / ".factonio" / "verify.md"), str(repo / ".factonio" / "harness.json"),
+                "`unit` (static_check, required)", "`f-nul` (formal_spec, required)",
+                "- Formal spec `consensus-formal` covers `svc/*.py`, `api/server.py`; model "
+                "`.factonio/formal/model.qnt`; trace config `.factonio/formal/trace.json`",
+                "- Formal spec `f-nul` covers `n.py`\n", "- Formal spec `f-sur` covers `s.py`\n",
+            ):
+                self.assertIn(needle, contract)
+            self.assertNotIn("\x00", contract)
+
+    def test_escaping_or_absolute_trace_spec_path_is_omitted(self):
+        from factonio.orchestrator import _discover_formal_contract_paths, spawn_implementation_card
+
+        with isolated_hermes_home() as home:
+            repo = self._formal_repo(home)
+            hooks = []
+            for i, spec in enumerate(("../../etc/passwd", "/etc/shadow", ".factonio/../../x.qnt", "a\\b.qnt")):
+                _write(repo, f".factonio/formal/evil{i}.json", json.dumps({"spec_path": spec}))
+                hooks.append({"name": f"evil{i}", "kind": "formal_spec", "command": "true", "covers": ["e.py"],
+                              "trace_config": f".factonio/formal/evil{i}.json"})
+            hooks.append({"name": "abs-trace", "kind": "formal_spec", "command": "true", "covers": ["e.py"],
+                          "trace_config": str(repo / ".factonio" / "formal" / "trace.json")})
+            entries, _ = _discover_formal_contract_paths(repo, hooks)
+            self.assertEqual([e[3] for e in entries], [None] * 5)
+            self._add_hooks(repo, *hooks)
+            contract = self._contract(
+                spawn_implementation_card("acme/svc", "acme-svc-u3", "Unit", "Do it.", session_id="s")["task_id"]
+            )
+            for i in range(4):
+                self.assertIn(f"- Formal spec `evil{i}` covers `e.py`; trace config `.factonio/formal/evil{i}.json`\n",
+                              contract)
+            self.assertIn("- Formal spec `abs-trace` covers `e.py`\n", contract)
+            for needle in ("passwd", "shadow", "x.qnt", "a\\b"):
+                self.assertNotIn(needle, contract)
+
 
 _UNRAN_PROOF = {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None,
                 "sensitivity_proofs": None, "evidence_survived": None, "errors": []}
