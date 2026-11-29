@@ -1304,6 +1304,60 @@ class TestFixRound8Regressions(unittest.TestCase):
             self.assertEqual(_snapshot_tree(link, strict=False)[""][0], "link")
 
 
+class TestFixRound9Regressions(unittest.TestCase):
+    """verify-diff t_7368ad3a: an argv-list `mutation_proof.command` round-trips through verify.md losslessly."""
+
+    VACUOUS = ["python3", "-c", "import sys; sys.exit(0)"]
+    GENUINE = ["python3", "-c", "x = 'a b'; import sys; sys.exit(3)"]
+
+    def _md_only_prove(self, repo: Path, command: list[str]) -> dict[str, Any]:
+        from factonio.harness import bootstrap_verify_harness, discover_harness
+
+        hook = _formal("model", ["api/**"], _git(repo, "rev-parse", "HEAD"), mutation_proof={"command": command})
+        bootstrap_verify_harness(str(repo), hooks=[hook], force=True)
+        (repo / ".factonio" / "harness.json").unlink()
+        parsed = discover_harness(repo)["hooks"]
+        self.assertEqual(parsed[0]["mutation_proof"], {"command": command})
+        return bootstrap_verify_harness(str(repo), hooks=parsed, force=True, prove=True)
+
+    def test_argv_round_trips_through_verify_md(self):
+        from factonio.harness import _parse_md_hooks, render_verify_md, split_sections, validate_hooks
+
+        tricky = ["sh", "-c", 'printf "%s|%s" "$HOME" \'(a; b)\' && exit 4', "--", "a b", "\"q\"", "$VAR", "ü"]
+        for command in (self.VACUOUS, self.GENUINE, tricky, "exit 3", "[ -f x ] || exit 3"):
+            with self.subTest(command=command):
+                hook = validate_hooks([_formal("model", ["api/**"], "ab" * 20, mutation_proof={"command": command})])
+                md = render_verify_md({"repo": "svc", "hooks": hook})
+                parsed = validate_hooks(_parse_md_hooks(split_sections(md)["Hooks"]))
+                self.assertEqual(parsed[0]["mutation_proof"]["command"], command)
+
+    def test_unrenderable_mutation_commands_are_rejected(self):
+        from factonio.harness import validate_hooks
+
+        for command in ('["python3", "-c", "x"]', "exit 3\nexit 0", "echo `id`", ["sh", "-c", "a\rb"],
+                        ["echo", "`x`"], ["a\x00b"]):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                validate_hooks([_formal("model", ["api/**"], "ab" * 20, mutation_proof={"command": command})])
+
+    def test_md_only_vacuous_argv_proof_stays_rejected(self):
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            res = self._md_only_prove(repo, self.VACUOUS)
+            self.assertEqual((res["ok"], res["written"]), (False, False))
+            self.assertEqual([m["exit_code"] for m in res["proof"]["mutation_proofs"]], [0])
+            self.assertIn("vacuous proof", res["error"])
+
+    def test_md_only_genuine_argv_proof_records_exit_3(self):
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            res = self._md_only_prove(repo, self.GENUINE)
+            self.assertTrue(res["ok"], res.get("error"))
+            self.assertEqual([m["exit_code"] for m in res["proof"]["mutation_proofs"]], [3])
+            saved = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))["hooks"][0]
+            self.assertEqual((saved["mutation_proof"]["command"], saved["mutation_proof"]["exit_code"]),
+                             (self.GENUINE, 3))
+
+
 def stat_mode(path: Path) -> int:
     return os.lstat(path).st_mode & 0o7777
 

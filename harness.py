@@ -715,6 +715,29 @@ def _validate_bounds(value: Any, label: str) -> str:
     return value.strip()
 
 
+def _md_json_argv(text: str) -> Optional[list[Any]]:
+    """The JSON array a `verify.md` ``mutation_proof`` code span spells, else None (a shell string)."""
+    if not text.strip().startswith("["):
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def _validate_mutation_command(command: Any, label: str) -> Any:
+    """A `mutation_proof.command` must round-trip losslessly through `verify.md`: argv lists render as a JSON
+    array, strings verbatim, so neither may hold a newline, NUL or backtick, and a string may not be a JSON array."""
+    cmd = _validate_command(command, label)
+    words = cmd if isinstance(cmd, list) else [cmd]
+    if any(ch in w for w in words for ch in "\n\r\x00`"):
+        raise ValueError(f"{label} must not contain newlines, NUL or backticks (verify.md code span); got {cmd!r}")
+    if isinstance(cmd, str) and _md_json_argv(cmd) is not None:
+        raise ValueError(f"{label} string is a JSON array, which verify.md reads as an argv list; got {cmd!r}")
+    return cmd
+
+
 def _validate_mutation_proof(value: Any, label: str) -> dict[str, Any]:
     """`{command, verified_commit?, verified_at?, exit_code?}`: the command must fail when the model is mutated."""
     if not isinstance(value, dict):
@@ -724,7 +747,7 @@ def _validate_mutation_proof(value: Any, label: str) -> dict[str, Any]:
         raise ValueError(f"{label} has unknown key(s) {unknown!r}; allowed: {', '.join(MUTATION_PROOF_KEYS)}")
     if "command" not in value:
         raise ValueError(f"{label}.command is required")
-    proof: dict[str, Any] = {"command": _validate_command(value["command"], f"{label}.command")}
+    proof: dict[str, Any] = {"command": _validate_mutation_command(value["command"], f"{label}.command")}
     if "verified_commit" in value:
         proof["verified_commit"] = validate_full_sha(value["verified_commit"], f"{label}.verified_commit")
     if "verified_at" in value:
@@ -790,7 +813,8 @@ def _hook_metadata_md(hook: dict[str, Any]) -> str:
         if value is None:
             continue
         if key == "mutation_proof":
-            parts.append(f"{key}: `{_fmt_cmd(_as_dict(value).get('command'))}`")
+            command = _as_dict(value).get("command")
+            parts.append(f"{key}: `{json.dumps(command) if isinstance(command, list) else command}`")
         elif isinstance(value, list):
             parts.append(f"{key}: " + ", ".join(f"`{v}`" for v in value))
         else:
@@ -820,7 +844,7 @@ def _parse_hook_metadata_md(rest: str) -> dict[str, Any]:
                 except ValueError:  # e.g. an int past Python's int-string digit limit
                     pass
         elif key == "mutation_proof":
-            meta[key] = {"command": values[0]} if values else None
+            meta[key] = {"command": _md_json_argv(values[0]) or values[0]} if values else None
         elif values:
             meta[key] = values[0]
     return meta
