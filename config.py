@@ -232,19 +232,51 @@ def load_settings(*, use_root: bool = False) -> dict[str, Any]:
 
 
 def _read_plugin_settings_from_file(config_path: Path) -> dict[str, Any]:
-    if not config_path.is_file():
+    return read_plugin_settings_strict(config_path) or {}
+
+
+def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """Raw Factonio plugin settings from ``config_path`` (default: root ``config.yaml``), strictly read-only.
+
+    ``{}`` when the file is absent or has no Factonio settings; ``None`` when it is present but
+    unreadable, not UTF-8, not valid YAML, or a level on the ``plugins.entries.factonio.settings``
+    path is not a mapping, so callers can fail closed instead of silently using defaults.
+    """
+    path = Path(config_path) if config_path is not None else get_root_hermes_home_path() / "config.yaml"
+    if not os.path.lexists(path):
         return {}
     try:
         import hermes_yaml as yaml
 
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        if not isinstance(data, dict):
-            return {}
-        entry = ((data.get("plugins") or {}).get("entries") or {}).get(PLUGIN_ID) or {}
-        settings = entry.get("settings")
-        return copy.deepcopy(settings) if isinstance(settings, dict) else {}
-    except Exception:
+        text = path.read_text(encoding="utf-8")
+    except (ImportError, OSError, UnicodeDecodeError):
+        return None
+    try:
+        node: Any = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError, RecursionError):  # safe constructors raise ValueError (e.g. bad dates)
+        return None
+    if node is None:
         return {}
+    for key in ("plugins", "entries", PLUGIN_ID, "settings"):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+        if node is None:
+            return {}
+    return copy.deepcopy(node) if isinstance(node, dict) else None
+
+
+def resolve_default_max_fix_rounds() -> Optional[int]:
+    """Global ``settings.default_max_fix_rounds`` from the root config.yaml (read-only), fail closed.
+
+    An absent file or omitted key yields the documented default; a corrupt or unreadable file, or an
+    explicit invalid value (``null``, bool, non-int, ``<= 0``), yields ``None``.
+    """
+    raw = read_plugin_settings_strict()
+    if raw is None:
+        return None
+    value = raw.get("default_max_fix_rounds", DEFAULT_SETTINGS["default_max_fix_rounds"])
+    return value if type(value) is int and value >= 1 else None
 
 
 def _repos_store_path() -> Path:

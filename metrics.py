@@ -9,22 +9,30 @@ import time
 from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .arena import list_arena_summaries
-from .config import PLUGIN_ID, WORKER_PROFILE, get_root_hermes_home_path
+from .config import (
+    PLUGIN_ID,
+    WORKER_PROFILE,
+    get_root_hermes_home_path,
+    list_repos,
+    resolve_default_max_fix_rounds,
+)
 from .store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
 from .trail import (
     BEST_EFFORT_BUDGET_S,
     best_effort,
     contains_holdout_reference,
+    merged_prs_from_trail,
     query_decisions,
     record_metric_snapshot,
     summarize_metric_snapshots,
     summarize_trail,
     workstream_modes_from_trail,
+    workstream_repos_from_trail,
 )
-from .validators import is_full_sha, safe_tenant_dirname
+from .validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_tenant_dirname
 from .verification import (  # public re-exports: verification projections moved out of metrics
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     aggregate_panel_verdicts as aggregate_panel_verdicts,
@@ -131,12 +139,119 @@ def _report_exists(path: str) -> bool:
         return False
 
 
+def _positive_int(value: Any) -> Optional[int]:
+    return value if type(value) is int and value >= 1 else None
+
+
+def _card_repo(card: Mapping[str, Any]) -> Optional[str]:
+    for target in (card.get("pr"), card.get("local_target")):
+        repo = target.get("repo") if isinstance(target, Mapping) else None
+        if isinstance(repo, str) and repo.strip():
+            return repo.strip()
+    return None
+
+
+def _registered_repo(needle: Optional[str], repos: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """The registry entry whose slug or ``owner/repo`` equals ``needle`` (case-insensitive)."""
+    key = (needle or "").strip().lower()
+    if not key:
+        return None
+    for slug, info in repos.items():
+        if isinstance(info, Mapping) and key in (str(slug).lower(), str(info.get("repo") or "").lower()):
+            return info
+    return None
+
+
+def _tenant_prefix_repo(tenant: str, repos: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """Longest registered ``slug-`` / ``owner-name-`` prefix of ``tenant`` (`make_tenant` naming)."""
+    best: tuple[int, Optional[Mapping[str, Any]]] = (0, None)
+    for slug, info in repos.items():
+        if not isinstance(info, Mapping):
+            continue
+        for base in {SLUG_RE.sub("-", str(name).lower()).strip("-") for name in (slug, info.get("repo") or "")}:
+            if base and (tenant == base or tenant.startswith(base + "-")) and len(base) > best[0]:
+                best = (len(base), info)
+    return best[1]
+
+
+def _resolve_repo_max_fix_rounds(
+    tenant: str,
+    cards_for_tenant: Sequence[Mapping[str, Any]],
+    trail_repo: Optional[str],
+    repos: Mapping[str, Any],
+    default_max: Any,
+) -> Optional[int]:
+    """Fix-round budget of the tenant's registered repo (newest card target, trail slug, tenant prefix).
+
+    ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
+    (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
+    """
+    card_repo = next((r for r in map(_card_repo, cards_for_tenant) if r), None)
+    info = (
+        _registered_repo(card_repo, repos)
+        or _registered_repo(trail_repo, repos)
+        or _tenant_prefix_repo(tenant.lower(), repos)
+    )
+    if info is None:
+        return None
+    # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
+    return _positive_int(info["max_fix_rounds"] if "max_fix_rounds" in info else default_max)
+
+
+def _collect_card_prs_by_tenant(cards: Iterable[Mapping[str, Any]]) -> dict[str, set[tuple[str, int]]]:
+    """``{tenant: {(owner/repo lowercase, pr_number)}}`` for the PRs present on each tenant's cards."""
+    out: dict[str, set[tuple[str, int]]] = {}
+    for card in cards:
+        pr, tenant = card.get("pr"), card.get("tenant")
+        if not isinstance(pr, Mapping) or not isinstance(tenant, str) or not tenant:
+            continue
+        repo, number = pr.get("repo"), _positive_int(pr.get("number"))
+        if isinstance(repo, str) and repo.strip() and number is not None:
+            out.setdefault(tenant, set()).add((repo.strip().lower(), number))
+    return out
+
+
+def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
+    """Lowercase slug and ``owner/repo`` keys onto each registered repo's canonical ``owner/repo``."""
+    aliases: dict[str, str] = {}
+    for slug, info in repos.items():
+        full = info.get("repo") if isinstance(info, Mapping) else None
+        if isinstance(full, str) and OWNER_REPO_RE.match(full) and not contains_holdout_reference(full):
+            aliases[str(slug).lower()] = full
+            aliases[full.lower()] = full
+    return aliases
+
+
+def _registry_snapshot() -> tuple[dict[str, Any], Any]:
+    """``(repos, default_max_fix_rounds)`` read-only from the root profile; fail-closed ``({}, None)``."""
+    try:
+        repos = list_repos()
+        default_max = resolve_default_max_fix_rounds()
+    except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
+        logger.debug("factonio metrics: repo registry unavailable: %s", exc)
+        return {}, None
+    return (repos if isinstance(repos, dict) else {}), default_max
+
+
 def _resolve_workstreams(
-    tenants: list[str], card_modes: Mapping[str, dict[str, Any]], *, trail_db: Optional[Path] = None
+    tenants: list[str],
+    card_modes: Mapping[str, dict[str, Any]],
+    *,
+    trail_db: Optional[Path] = None,
+    cards: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only, report_path, report_exists}}``; strictly read-only (never mkdir)."""
+    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, merged_prs}}``.
+
+    Strictly read-only (never mkdir, never creates `trail.db` / `repos.json` / `config.yaml`).
+    """
     trail_modes = workstream_modes_from_trail(tenants, db_path=trail_db)
     runs_root = get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
+    repos, default_max = _registry_snapshot() if tenants else ({}, None)
+    trail_repos = workstream_repos_from_trail(tenants, db_path=trail_db)
+    merged = merged_prs_from_trail(
+        tenants, card_prs_by_tenant=_collect_card_prs_by_tenant(cards), repo_aliases=_repo_aliases(repos),
+        db_path=trail_db,
+    )
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
         card = card_modes.get(tenant) or {}
@@ -149,6 +264,11 @@ def _resolve_workstreams(
             if not contains_holdout_reference(path):
                 entry["report_path"] = path
                 entry["report_exists"] = _report_exists(path)
+        tenant_cards = [c for c in cards if c.get("tenant") == tenant]
+        entry["max_fix_rounds"] = _resolve_repo_max_fix_rounds(
+            tenant, tenant_cards, trail_repos.get(tenant), repos, default_max
+        )
+        entry["merged_prs"] = merged.get(tenant, [])
         out[tenant] = entry
     return out
 
@@ -637,7 +757,7 @@ def thread_cards(
     """
     result, card_modes = _thread_card_rows(db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
     tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | ({tenant} if tenant else set()))
-    workstreams = _resolve_workstreams(tenants, card_modes, trail_db=trail_db)
+    workstreams = _resolve_workstreams(tenants, card_modes, trail_db=trail_db, cards=result["cards"])
     for card in result["cards"]:
         card["workstream_kind"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("kind")
     result["workstreams"] = workstreams
