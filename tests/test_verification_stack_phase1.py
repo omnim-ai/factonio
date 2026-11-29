@@ -567,5 +567,122 @@ class TestFixRound1Regressions(unittest.TestCase):
             self.assertNotIn("prunable", listing)
 
 
+class TestFixRound2Regressions(unittest.TestCase):
+    """Panel vp_6a811fdb2f: CQS inventory truncation, full `.factonio/` rollback on failed `init --prove`, and
+    `formal_spec` freshness of covered files hidden by `assume-unchanged` / `skip-worktree`."""
+
+    def test_cqs_fails_closed_when_repo_inventory_is_truncated(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            repo = TestCqsChecks()._repo(home, ["printf q > z-target.txt"])
+            for i in range(4005):
+                (repo / f"a{i:04d}.txt").write_bytes(b"")
+            _write(repo, "z-target.txt", "orig\n")
+            _commit_all(repo, "many files")
+            (repo / "z-target.txt").write_text("dirty\n", encoding="utf-8")
+            snap = harness._snapshot_cqs_state(repo, [], True)
+            self.assertTrue(snap["inventory_truncated"])
+            self.assertNotIn("z-target.txt", snap["files"])
+            res = harness.run_cqs_checks(repo)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["results"][0]["state_changes"], {"run_1": [], "run_2": []})
+            self.assertTrue(any("repository inventory exceeded 4000 files" in e for e in res["errors"]), res["errors"])
+            chk = harness.check_harness(str(repo), run_cqs=True)
+            self.assertFalse(chk["valid"])
+
+    def _tree(self, top: Path) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            for name in [*dirnames, *filenames]:
+                path = Path(dirpath) / name
+                rel = path.relative_to(top).as_posix()
+                if path.is_symlink():
+                    out[rel] = ("link", os.readlink(path))
+                elif path.is_dir():
+                    out[rel] = ("dir",)
+                else:
+                    out[rel] = ("file", path.read_bytes())
+        return out
+
+    def test_failed_prove_restores_entire_factonio_tree(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        mutate = ("printf corrupted > .factonio/model.cfg; rm -f .factonio/keep.txt; mkdir -p .factonio/new/sub; "
+                  ": > .factonio/new/sub/x; rm -f .factonio/link; ln -s elsewhere .factonio/link; ")
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            sync = _git(repo, "rev-parse", "HEAD")
+            hook = _formal("model", ["api/**"], sync)
+            self.assertTrue(bootstrap_verify_harness(str(repo), hooks=[hook], prove=True)["ok"])
+            hdir = repo / ".factonio"
+            (hdir / "model.cfg").write_bytes(b"model v1\n\x00\xff")
+            (hdir / "keep.txt").write_text("keep\n", encoding="utf-8")
+            (hdir / "specs").mkdir()
+            (hdir / "specs" / "a.tla").write_text("---- MODULE a ----\n", encoding="utf-8")
+            os.symlink("model.cfg", hdir / "link")
+            before = self._tree(hdir)
+            for label, tail, timeout in (("vacuous", "exit 0", None), ("unrunnable", "exit 127", None),
+                                         ("timed out", "sleep 5", 1)):
+                with self.subTest(proof=label):
+                    bad = {**hook, "mutation_proof": {"command": mutate + tail}}
+                    if timeout:
+                        bad["timeout"] = timeout
+                    res = bootstrap_verify_harness(str(repo), hooks=[bad], force=True, prove=True)
+                    self.assertEqual((res["ok"], res["rolled_back"]), (False, True), res.get("error"))
+                    self.assertEqual(self._tree(hdir), before)
+
+    def test_failed_prove_removes_factonio_dir_that_did_not_exist(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bad = _formal("model", ["api/**"], _git(repo, "rev-parse", "HEAD"),
+                          mutation_proof={"command": "mkdir -p .factonio/x && : > .factonio/x/y"})
+            res = bootstrap_verify_harness(str(repo), hooks=[bad], prove=True)
+            self.assertEqual((res["ok"], res["rolled_back"]), (False, True))
+            self.assertFalse(os.path.lexists(repo / ".factonio"))
+
+    def test_hidden_covered_file_changes_make_required_formal_spec_stale(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                _write(repo, "api/link", "")
+                (repo / "api" / "link").unlink()
+                os.symlink("server.py", repo / "api" / "link")
+                sync = _commit_all(repo, "symlink")
+                bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], sync)])
+                _commit_all(repo, "harness")
+                _git(repo, "update-index", flag, "api/server.py", "api/link")
+                chk = check_harness(str(repo), run_hooks=True)
+                self.assertTrue(chk["valid"], chk["errors"])
+                self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "in_sync")
+
+                server = repo / "api" / "server.py"
+                original = server.read_bytes()
+                for label in ("modified", "deleted"):
+                    with self.subTest(change=label):
+                        if label == "modified":
+                            server.write_bytes(original + b"# drift\n")
+                        else:
+                            server.unlink()
+                        self.assertEqual(_git(repo, "status", "--porcelain"), "")
+                        chk = check_harness(str(repo), run_hooks=True)
+                        self.assertEqual((chk["valid"], chk["ok"]), (False, False))
+                        self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "stale")
+                        self.assertEqual(chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"],
+                                         ["api/server.py"])
+                        self.assertTrue(any("Stale required formal_spec 'model'" in e for e in chk["errors"]))
+                        server.write_bytes(original)
+
+                (repo / "api" / "link").unlink()
+                os.symlink("cli.py", repo / "api" / "link")
+                chk = check_harness(str(repo), run_hooks=True)
+                self.assertFalse(chk["valid"])
+                self.assertEqual(chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"], ["api/link"])
+
+
 if __name__ == "__main__":
     unittest.main()
