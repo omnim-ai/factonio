@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -282,6 +283,148 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 self.assertTrue(merged["ok"])
                 self.assertTrue(merged["merged"])
                 self.assertFalse(merged["queued"])
+
+
+class TestAcceptanceIsolation(unittest.TestCase):
+    """`acceptance.md` replaces `spec.md` on Black-Box cards only; `spec.md` stays for implement / diff."""
+
+    _BB_ACCEPTANCE_NOTE = "(public Goals, Acceptance Criteria, Non-goals & Verification commands only)"
+    _BB_SPEC_NOTE = "(read ONLY the Goals & Acceptance Criteria sections)"
+
+    def _bodies(self, ver: dict) -> tuple[list[str], list[str]]:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        lanes = (ver.get("panel") or {}).get("lanes") or [ver]
+        with connect_closing() as conn:
+            diffs = [kb.get_task(conn, lane["verify_diff_task_id"]).body or "" for lane in lanes]
+            bbs = [kb.get_task(conn, lane["verify_blackbox_task_id"]).body or "" for lane in lanes]
+        return diffs, bbs
+
+    def _repo(self, home: Path) -> Path:
+        from factonio.repos import add_repo
+
+        repo = home / "dev" / "acc"
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        add_repo("acme/acc", local_path=str(repo), clone=False, inspect_remote=False)
+        return repo
+
+    def test_definition_cards_name_acceptance_output_except_investigate_and_direct(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from factonio.orchestrator import acceptance_file_path, start_workstream
+
+        with isolated_hermes_home() as home:
+            self._repo(home)
+            for kind in ("feature", "bug", "refactor", "perf"):
+                with self.subTest(kind=kind):
+                    res = start_workstream("acme/acc", f"Work {kind}", kind=kind, session_id="s")
+                    self.assertEqual(res["acceptance_path"], str(acceptance_file_path(res["tenant"])))
+                    with connect_closing() as conn:
+                        body = kb.get_task(conn, res["task_id"]).body or ""
+                    self.assertIn(f"- Acceptance spec output path: `{res['acceptance_path']}`", body)
+                    self.assertIn("ONLY the Goals & Acceptance Criteria, the Non-goals", body)
+                    self.assertIn("zero Technical approach", body)
+                    self.assertFalse(Path(res["acceptance_path"]).exists())
+            for kwargs in ({"kind": "investigate"}, {"kind": "quick"}, {"kind": "bug", "skip_define": True}):
+                with self.subTest(**kwargs):
+                    res = start_workstream("acme/acc", f"Other {kwargs}", session_id="s", **kwargs)
+                    self.assertIsNone(res["acceptance_path"])
+                    with connect_closing() as conn:
+                        self.assertNotIn("acceptance.md", kb.get_task(conn, res["task_id"]).body or "")
+
+    def test_blackbox_reads_acceptance_md_for_pr_local_and_panel_targets(self):
+        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair, spec_file_path
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q",
+                            "--allow-empty", "-m", "init"], check=True)
+            subprocess.run(["git", "-C", str(repo), "branch", "feat/x"], check=True)
+            sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+            tenant = "acme-acc-i3"
+            acceptance = acceptance_file_path(tenant)
+            acceptance.write_text("## Goals and acceptance criteria\n- works\n", encoding="utf-8")
+            panel = ["openai/gpt-5", "anthropic/claude-sonnet-4"]
+            targets = {
+                "pr": {"pr_number": 5},
+                "local": {"branch": "feat/x", "head_sha": sha},
+                "panel": {"pr_number": 6, "rigor": "high", "panel_models": panel},
+                "panel-local": {"branch": "feat/x", "head_sha": sha, "rigor": "high", "panel_models": panel},
+            }
+            for label, kwargs in targets.items():
+                with self.subTest(target=label):
+                    ver = spawn_verification_pair("acme/acc", tenant, session_id="s", **kwargs)
+                    self.assertEqual(ver["acceptance_path"], str(acceptance))
+                    diffs, bbs = self._bodies(ver)
+                    self.assertGreaterEqual(len(bbs), 1 if "panel" not in label else 2)
+                    for bb in bbs:
+                        self.assertIn(f"- Acceptance spec: `{acceptance}` {self._BB_ACCEPTANCE_NOTE}", bb)
+                        self.assertNotIn("spec.md", bb)
+                    for diff in diffs:
+                        self.assertIn(str(spec_file_path(tenant)), diff)
+                        self.assertNotIn("acceptance.md", diff)
+
+    def test_blackbox_falls_back_to_spec_md_byte_identically(self):
+        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair, spec_file_path
+
+        with isolated_hermes_home() as home:
+            self._repo(home)
+            tenant = "acme-acc-i4"
+            path = acceptance_file_path(tenant)
+            real = home / "real-acceptance.md"
+            real.write_text("## Goals\n- real\n", encoding="utf-8")
+            baseline = spawn_verification_pair("acme/acc", tenant, pr_number=1, session_id="s")
+            self.assertNotIn("acceptance_path", baseline)
+            base_bb = self._bodies(baseline)[1][0]
+            cases = {
+                "empty": lambda: path.write_text("", encoding="utf-8"),
+                "whitespace": lambda: path.write_text(" \n\t\n", encoding="utf-8"),
+                "non-utf8": lambda: path.write_bytes(b"\xff\xfe\x00bad"),
+                "symlink": lambda: path.symlink_to(real),
+                "directory": lambda: path.mkdir(),
+            }
+            for label, make in cases.items():
+                with self.subTest(case=label):
+                    make()
+                    try:
+                        ver = spawn_verification_pair("acme/acc", tenant, pr_number=1, session_id="s")
+                        self.assertNotIn("acceptance_path", ver)
+                        self.assertEqual(set(ver), set(baseline))
+                        bb = self._bodies(ver)[1][0]
+                        self.assertIn(f"- Acceptance spec: `{spec_file_path(tenant)}` {self._BB_SPEC_NOTE}", bb)
+                        self.assertNotIn("acceptance.md", bb)
+                        self.assertEqual(bb, base_bb)
+                    finally:
+                        if path.is_dir() and not path.is_symlink():
+                            path.rmdir()
+                        else:
+                            path.unlink(missing_ok=True)
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                path.write_text("## Goals\n", encoding="utf-8")
+                path.chmod(0)
+                try:
+                    ver = spawn_verification_pair("acme/acc", tenant, pr_number=1, session_id="s")
+                    self.assertNotIn("acceptance_path", ver)
+                finally:
+                    path.chmod(0o600)
+
+    def test_implementation_cards_keep_spec_md_when_acceptance_exists(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from factonio.orchestrator import acceptance_file_path, spawn_implementation_card, spec_file_path
+
+        with isolated_hermes_home() as home:
+            self._repo(home)
+            tenant = "acme-acc-i5"
+            acceptance_file_path(tenant).write_text("## Goals\n- x\n", encoding="utf-8")
+            impl = spawn_implementation_card("acme/acc", tenant, "Unit", "Body", session_id="s")
+            with connect_closing() as conn:
+                body = kb.get_task(conn, impl["task_id"]).body or ""
+            self.assertIn(f"- Spec: `{spec_file_path(tenant)}`", body)
+            self.assertNotIn("acceptance.md", body)
 
 
 _CONFIG_REPO_YAML = """plugins:

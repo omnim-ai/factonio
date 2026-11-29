@@ -1126,13 +1126,16 @@ class TestAllowlistStructuredTools(unittest.TestCase):
         allowed = ["README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml", "package.json", "Makefile", "spec.md",
                    "docs/usage.md", ".factonio/verify.md", ".factonio/drive.sh", "holdout/s1.md", "./holdout/x.py",
                    "design/preview.js", "/runs/acme/holdout/helper.py", "/runs/acme/.factonio/drive.sh",
-                   "/runs/acme/design/DESIGN.md", "/runs/acme/spec.md"]
+                   "/runs/acme/design/DESIGN.md", "/runs/acme/spec.md", "acceptance.md", "./acceptance.md",
+                   "/runs/acme/acceptance.md"]
         for path in allowed:
             with self.subTest(path=path):
                 self.assertEqual(_rules(_tool("read_file", path=path), "verify-blackbox"), [])
         denied = ["harness.py", "src/app.py", "tests/fixture.json", "README.py", "src/README.md",
                   "src/.factonio/helper.py", ".factonio/../src/app.py", "design/../src/app.py", "../README.md",
-                  "/home/alice/repo/README.md", "/runs/acme/src/app.py", "~/notes.md", "."]
+                  "/home/alice/repo/README.md", "/runs/acme/src/app.py", "~/notes.md", ".", "src/acceptance.md",
+                  "/runs/acme/src/acceptance.md", "acceptance.py", "docs/../src/acceptance.md",
+                  "/home/alice/repo/acceptance.md"]
         for path in denied:
             with self.subTest(path=path):
                 self.assertEqual(_rules(_tool("read_file", path=path), "verify-blackbox"), ["source_read"])

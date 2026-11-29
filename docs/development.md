@@ -73,7 +73,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_watchdog_metrics_api.py
   test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
-  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Black-Box injection
+  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Black-Box harness + Implementation contract injection
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool
   test_verify_panel.py       rigor/verify_panel config + vendor diversity, per-repo default_rigor (tool/CLI/API/doctor), high-rigor fan-out, fail-closed consensus, panel CLI/tool, additive metrics
   test_trail.py              trail.db store, transition hooks, CLI/API/tool, retro, cross-vendor warning
