@@ -652,6 +652,85 @@ class TestLegacyDebtPreflight(unittest.TestCase):
             self.assertEqual(_git(worktree, "rev-parse", "HEAD"), head)
 
 
+LOCAL_WORK = "LOCAL UNCOMMITTED WORK\n"
+PROBE_HOOKS = [{"name": n, "kind": "static_check", "command": c, "optional": False}
+               for n, c in (("checkout", "git checkout -- tracked.txt"),
+                            ("update-ref", "git update-ref refs/heads/sandbox-probe HEAD"),
+                            ("toplevel", "git rev-parse --show-toplevel"))]
+
+
+class TestSandboxGitLayouts(unittest.TestCase):
+    """Fix round 5: one fail-closed `.git` reconstruction for every Git layout, verified before any command runs."""
+
+    def _layouts(self, home: Path) -> dict[str, Path]:
+        files = {"tracked.txt": "committed\n", "pkg/__init__.py": ""}
+        plain = _new_repo(home, files, name="plain")
+        _git(plain, "config", "core.worktree", str(plain))
+        main = _new_repo(home, files, name="main")
+        worktree = home / "wt"
+        _git(main, "worktree", "add", "-q", "-b", "feature", str(worktree))
+        _git(main, "config", "extensions.worktreeConfig", "true")
+        _git(worktree, "config", "--worktree", "core.worktree", str(worktree))
+        linked = _new_repo(home, files, name="symlinked")
+        (linked / ".git").rename(home / "external.git")
+        (linked / ".git").symlink_to(home / "external.git", target_is_directory=True)
+        layouts = {"core.worktree": plain, "config.worktree": worktree, "symlinked .git": linked}
+        for repo in layouts.values():
+            _write(repo, "tracked.txt", LOCAL_WORK)
+        return layouts
+
+    @staticmethod
+    def _git_state(repo: Path) -> Any:
+        return (_git(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+                _git(repo, "--no-optional-locks", "status", "--porcelain"),
+                (repo / "tracked.txt").read_text(encoding="utf-8"))
+
+    def test_sandbox_git_never_writes_to_the_original_checkout_in_any_layout(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            for layout, repo in self._layouts(home).items():
+                before = self._git_state(repo)
+                res = bootstrap_verify_harness(str(repo), dry_run=True, prove=True, hooks=PROBE_HOOKS)
+                self.assertEqual((res["ok"], res["written"]), (True, False), (layout, res.get("error")))
+                out = {r["name"]: r for r in res["proof"]["hooks"]["results"]}
+                self.assertEqual({n: r["exit_code"] for n, r in out.items()},
+                                 {"checkout": 0, "update-ref": 0, "toplevel": 0}, layout)
+                self.assertNotEqual(Path(out["toplevel"]["stdout"].strip()).resolve(), repo.resolve(), layout)
+                self.assertEqual((repo / "tracked.txt").read_text(encoding="utf-8"), LOCAL_WORK, layout)
+                self.assertEqual(_git(repo, "for-each-ref", "refs/heads/sandbox-probe"), "", layout)
+                self.assertEqual(self._git_state(repo), before, layout)
+
+    def test_disposable_copy_builds_a_standalone_git_dir_and_fails_closed_when_uncontained(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            layouts = self._layouts(home)
+            _git(layouts["core.worktree"], "config", "include.path", str(home / "extra.gitconfig"))
+            (home / "extra.gitconfig").write_text(f"[core]\n\tworktree = {layouts['core.worktree']}\n",
+                                                  encoding="utf-8")
+            for layout, repo in layouts.items():
+                with contextlib.ExitStack() as stack:
+                    copy = harness._disposable_copy(repo, stack)
+                    git_dir = copy / ".git"
+                    self.assertTrue(git_dir.is_dir() and not git_dir.is_symlink(), layout)
+                    for name in ("config.worktree", "commondir", "gitdir", "worktrees"):
+                        self.assertFalse(os.path.lexists(git_dir / name), (layout, name))
+                    keys = set(_git(copy, "config", "--local", "--includes", "--name-only", "--list").splitlines())
+                    self.assertFalse(keys & {"core.worktree", "extensions.worktreeconfig", "include.path"}, layout)
+                    self.assertIn("core.bare", keys, layout)
+                    self.assertEqual(_git(copy, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD"), layout)
+            with contextlib.ExitStack() as stack, \
+                    mock.patch.object(harness, "_standalone_git_config", lambda config: None), \
+                    self.assertRaisesRegex(RuntimeError, "uncontained sandbox"):
+                harness._disposable_copy(layouts["core.worktree"], stack)
+            broken = home / "broken"
+            broken.mkdir()
+            (broken / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+            with contextlib.ExitStack() as stack, self.assertRaisesRegex(RuntimeError, "cannot be resolved"):
+                harness._disposable_copy(broken, stack)
+
+
 class TestPureCoreAutoDiscovery(unittest.TestCase):
     def test_core_module_added_after_init_is_checked(self):
         from factonio.harness import bootstrap_verify_harness
@@ -954,6 +1033,41 @@ class TestCodeHealthCheckCli(unittest.TestCase):
             with mock.patch.dict(os.environ, {**env, "FACTONIO_MAX_CRAP": "5"}):
                 self.assertEqual(_run_tool("--root", str(repo))[0], 1)
 
+    def test_files_and_skip_dry_target_explicit_files_and_fail_closed(self):
+        """Fix round 5: `--files` checks every function of the named files; `--skip-dry` aliases `--no-dry`."""
+        with isolated_hermes_home() as home:
+            _write(home, "pkg/flat.py", DISPATCH)
+            _write(home, "pkg/busy.py", COMPLEX)
+
+            def tool(*argv: str) -> tuple[int, dict[str, Any]]:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = code_health.main([*argv, "--json"])
+                return code, json.loads(out.getvalue()) if out.getvalue().strip() else {}
+
+            code, report = tool("--root", str(home), "--files", "pkg/flat.py", "--skip-dry")
+            self.assertEqual((code, report["files"], report["base"]), (0, ["pkg/flat.py"], None), report)
+            self.assertEqual(([e["function"] for e in report["exempt"]], report["dry"]["ran"]), (["f"], False))
+            code, report = tool("--root", str(home), "--files", str(home / "pkg" / "busy.py"), "pkg/flat.py",
+                                "--skip-dry")
+            self.assertEqual((code, report["files"]), (1, ["pkg/busy.py", "pkg/flat.py"]), report)
+            self.assertEqual([(v["path"], v["function"]) for v in report["violations"]], [("pkg/busy.py", "busy")])
+            self.assertEqual(tool("--root", str(home), "--files", "pkg/busy.py", "--skip-dry", "--max-crap", "100")[0],
+                             0)
+            for bad in ("pkg/missing.py", "pkg"):
+                self.assertEqual(tool("--root", str(home), "--files", bad, "--skip-dry"), (2, {}), bad)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                code_health.parse_args(["--files"])
+            self.assertTrue(code_health.parse_args(["--no-dry"]).no_dry)
+            self.assertEqual(code_health.parse_args(["--skip-dry"]).no_dry, True)
+            defaults = code_health.parse_args([])
+            self.assertEqual((defaults.files, defaults.no_dry, defaults.root), (None, False, "."))
+            with mock.patch.object(code_health, "dry_check", return_value={"ran": True, "ok": False, "files": 2}) as dry:
+                code, report = tool("--root", str(home), "--files", "pkg/flat.py", "pkg/busy.py", "--max-crap", "100",
+                                    "--max-clone-percent", "5")
+            self.assertEqual((code, report["dry"]["ok"]), (1, False))
+            dry.assert_called_once_with(home.resolve(), ["pkg/busy.py", "pkg/flat.py"], 5.0)
+
     @unittest.skipUnless(shutil.which("npx"), "the DRY clone check runs npx --yes jscpd@4.0.5")
     def test_dry_clone_check_rejects_duplicated_changed_files(self):
         block = "".join(f"def f{i}(a, b):\n    total = a + b * {i}\n    total = total - {i} + a * b\n"
@@ -966,6 +1080,10 @@ class TestCodeHealthCheckCli(unittest.TestCase):
             self.assertTrue(report["ran"])
             self.assertFalse(report["ok"], report)
             self.assertTrue(code_health.dry_check(repo, ["pkg/one.py"], 5)["ok"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                files = ["--root", str(repo), "--max-clone-percent", "5", "--files"]
+                self.assertEqual(code_health.main([*files, "pkg/one.py", "pkg/two.py", "--json"]), 1)
+                self.assertEqual(code_health.main([*files, "pkg/one.py", "--json"]), 0)
             self.assertEqual(sorted(p.name for p in repo.iterdir()), [".git", "README.md", "pkg"])
 
 

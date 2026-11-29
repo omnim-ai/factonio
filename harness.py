@@ -1353,21 +1353,18 @@ _TOOLCHAIN_PROBE_TIMEOUT = 20
 
 def _disposable_copy(repo_path: Path, stack: contextlib.ExitStack) -> Path:
     """A throwaway copy of ``repo_path`` (removed when ``stack`` closes) for running repo commands without
-    touching the checkout. Every symlink is contained in the copy (`_contain_symlinks`), and a `.git` *file*
-    (linked worktree, submodule) becomes an independent `.git/` directory (`_independent_git_dir`): git in
-    the copy must never write through to the real repository."""
+    touching the checkout. Every symlink is contained in the copy (`_contain_symlinks`). No `.git` entry is
+    ever copied raw (directory, worktree/submodule file or symlink alike): when the checkout has one, the copy
+    gets a freshly built independent `.git/` (`_independent_git_dir`) and git in the copy is verified to stay
+    inside it (`_verify_git_containment`) before any command runs, so git can never write to the real repo."""
     root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="factonio-harness-sandbox-",
                                                                 ignore_cleanup_errors=True)))
     copy = root / "repo"
-    linked = (repo_path / ".git").is_file()
-
-    def ignore(directory: str, names: list[str]) -> set[str]:
-        return {".git"} if linked and Path(directory) == repo_path else set()
-
-    shutil.copytree(repo_path, copy, symlinks=True, ignore=ignore)
+    shutil.copytree(repo_path, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
     _contain_symlinks(repo_path.resolve(), copy)
-    if linked:
+    if os.path.lexists(repo_path / ".git"):
         _independent_git_dir(repo_path, copy / ".git")
+        _verify_git_containment(copy)
     return copy
 
 
@@ -1392,21 +1389,23 @@ def _contain_symlinks(orig_root: Path, copy: Path) -> None:
                 shutil.copy2(target, link)
 
 
+# Never `config.worktree`, `commondir`, `gitdir` or `worktrees/`: each could point git back at the real repo.
 _SANDBOX_GIT_COMMON = ("config", "packed-refs", "shallow", "refs", "info")
-_SANDBOX_GIT_LOCAL = ("HEAD", "index", "config.worktree", "refs", "info")
+_SANDBOX_GIT_LOCAL = ("HEAD", "index", "refs", "info")
+_SANDBOX_GIT_UNSET = ("core.worktree", "extensions.worktreeConfig")
 
 
 def _independent_git_dir(repo_path: Path, dest: Path) -> None:
-    """Build a self-contained `.git/` at ``dest`` for a linked worktree / submodule checkout: refs, `HEAD`,
-    index and config are copied, and objects are borrowed read-only via `objects/info/alternates` (git never
-    writes to an alternate store). No `commondir`/`gitdir` pointer is copied, so nothing links back."""
+    """Build a self-contained `.git/` at ``dest`` for any checkout layout: refs, `HEAD`, index and a standalone
+    config are copied, and objects are borrowed read-only via `objects/info/alternates` (git never writes to an
+    alternate store). Raises `RuntimeError` when the checkout's git dirs cannot be resolved (fail closed)."""
     dirs = [_git_ro(repo_path, ["rev-parse", "--path-format=absolute", flag]).stdout.strip()
             for flag in ("--git-common-dir", "--git-dir")]
     if not all(dirs):
-        return
+        raise RuntimeError(f"Refusing to sandbox {repo_path}: its .git metadata cannot be resolved")
     common, local = (Path(d) for d in dirs)
     (dest / "objects" / "info").mkdir(parents=True)
-    (dest / "objects" / "info" / "alternates").write_text(f"{common / 'objects'}\n", encoding="utf-8")
+    (dest / "objects" / "info" / "alternates").write_text(f"{common.resolve() / 'objects'}\n", encoding="utf-8")
     for src_dir, names in ((common, _SANDBOX_GIT_COMMON), (local, _SANDBOX_GIT_LOCAL)):
         for name in names:
             src = src_dir / name
@@ -1414,9 +1413,30 @@ def _independent_git_dir(repo_path: Path, dest: Path) -> None:
                 shutil.copytree(src, dest / name, symlinks=True, dirs_exist_ok=True)
             elif src.is_file():
                 shutil.copy2(src, dest / name)
-    config = str(dest / "config")
-    run_git(["config", "--file", config, "core.bare", "false"], cwd=dest, capture_errors=True)
-    run_git(["config", "--file", config, "--unset-all", "core.worktree"], cwd=dest, capture_errors=True)
+    _standalone_git_config(dest / "config")
+
+
+def _standalone_git_config(config: Path) -> None:
+    """Make the copied ``config`` standalone: not bare, no `core.worktree`, no per-worktree config and no
+    `include`/`includeIf` section that could pull an external config back in."""
+    def git_config(*args: str) -> subprocess.CompletedProcess[str]:
+        return run_git(["config", "--file", str(config), *args], cwd=config.parent, capture_errors=True)
+
+    git_config("core.bare", "false")
+    for key in _SANDBOX_GIT_UNSET:
+        git_config("--unset-all", key)
+    names = git_config("--name-only", "--list").stdout.splitlines()
+    for section in {n.rsplit(".", 1)[0] for n in names if n.lower().startswith(("include.", "includeif."))}:
+        git_config("--remove-section", section)
+
+
+def _verify_git_containment(copy: Path) -> None:
+    """Fail closed unless git run in ``copy`` resolves its work tree to ``copy`` and its git dir to its `.git/`."""
+    proc = _git_ro(copy, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir"])
+    lines = proc.stdout.splitlines() if proc.returncode == 0 else []
+    expected = [copy.resolve(), (copy / ".git").resolve()]
+    if len(lines) != 2 or [Path(line).resolve() for line in lines] != expected:
+        raise RuntimeError(f"Refusing to run commands in an uncontained sandbox {copy}: git resolves {lines}")
 
 
 def _legacy_preflight(repo_path: Path,

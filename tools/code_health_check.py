@@ -9,10 +9,13 @@ static floor `CC`. A function over `max_crap` fails unless it is a single flat d
 Only production Python files are checked (no `tests/` or hidden directories). With `changed_only` (default) the
 scope is the functions touched since the merge-base of `FACTONIO_BASE_REF` (default `HEAD`: working-tree edits)
 plus untracked files (paths read NUL-delimited, so Git-quoted names are never dropped), so an empty diff exits 0.
-The DRY check runs `npx --yes jscpd@4.0.5` over the changed files against `max_clone_percent`. Strictly read-only
+`--all` checks every production file and `--files PATH...` every function of the named `.py` files instead.
+The DRY check (`--no-dry` / `--skip-dry` skip it) runs `npx --yes jscpd@4.0.5` over the checked files against
+`max_clone_percent`. Strictly read-only
 (every git probe uses `--no-optional-locks`).
 
-Exit 0 when healthy, 1 on a violation, 2 when the scope cannot be computed (fail closed).
+Exit 0 when healthy, 1 on a violation, 2 when the scope cannot be computed or a `--files` path is not an
+existing `.py` file (fail closed).
 """
 
 from __future__ import annotations
@@ -190,6 +193,18 @@ def all_python(root: Path) -> list[str]:
     return production_python(_git(root, "ls-files", "-z").split("\0"), root)
 
 
+def explicit_python(paths: Iterable[str], root: Path) -> list[str]:
+    """``--files`` paths (relative to ``root`` or absolute) as report keys: root-relative POSIX inside ``root``,
+    absolute otherwise. Raises `ScopeError` for a path that is not an existing ``.py`` file (fail closed)."""
+    out: list[str] = []
+    for raw in paths:
+        full = (root / raw).resolve()
+        if full.suffix != ".py" or not full.is_file():
+            raise ScopeError(f"--files {raw!r} is not an existing .py file")
+        out.append(full.relative_to(root).as_posix() if full.is_relative_to(root) else full.as_posix())
+    return sorted(set(out))
+
+
 def load_coverage(path: Optional[str], root: Path) -> dict[str, dict[str, Any]]:
     """coverage.py JSON ``files`` keyed by repo-relative POSIX path (``{}`` without a report)."""
     if not path:
@@ -236,17 +251,23 @@ def parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
     parser.add_argument("--all", action="store_true", default=os.environ.get("FACTONIO_CHANGED_ONLY") == "0",
                         help="check every production file instead of the changed functions")
     parser.add_argument("--coverage-json", default=os.environ.get("FACTONIO_COVERAGE_JSON") or None)
-    parser.add_argument("--no-dry", action="store_true", help="skip the jscpd clone check")
+    parser.add_argument("--files", nargs="+", default=None, metavar="PATH",
+                        help="check every function of these .py files (relative to --root or absolute)")
+    parser.add_argument("--no-dry", "--skip-dry", dest="no_dry", action="store_true", help="skip the jscpd clone check")
     parser.add_argument("--json", action="store_true")
     return parser.parse_args(argv)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     root = Path(args.root).resolve()
-    scope = None if args.all else changed_lines(root, args.base)
-    files = all_python(root) if scope is None else production_python(scope, root)
+    whole = bool(args.all or args.files)
+    scope = None if whole else changed_lines(root, args.base)
+    if args.files:
+        files = explicit_python(args.files, root)
+    else:
+        files = all_python(root) if scope is None else production_python(scope, root)
     coverage = load_coverage(args.coverage_json, root)
-    report: dict[str, Any] = {"base": None if args.all else args.base, "files": files, "checked": [],
+    report: dict[str, Any] = {"base": None if whole else args.base, "files": files, "checked": [],
                               "violations": [], "exempt": [], "errors": []}
     for rel in files:
         try:
@@ -279,7 +300,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         report = run(args)
     except (ScopeError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
-        print(f"code_health: cannot compute the changed-file scope: {exc}", file=sys.stderr)
+        print(f"code_health: cannot compute the file scope: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else _text(report, args.max_crap))
     return 0 if report["ok"] else 1
