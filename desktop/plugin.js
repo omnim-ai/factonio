@@ -3311,12 +3311,14 @@ function TrailLedger({ state, visible, shown, limit, total, loadedN, allN, folds
   ]
 }
 
-function TrailSection({ ctx, reposQ, openAuditTick }) {
-  const routeTenant = routeQueryParam('tenant')
+function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryParam('tenant') }) {
   const s = useTrailState(routeTenant)
-  // GovernanceAlertBar "Inspect in Decisions" bumps the tick; each bump opens the findings list.
+  // GovernanceAlertBar "Inspect in Decisions" bumps the tick; the global findings it advertises are
+  // unscoped, so each bump drops every local scope/filter and opens the unscoped findings list.
   useEffect(() => {
-    if (openAuditTick) s.setAuditOpen(true)
+    if (!openAuditTick) return
+    s.resetFilters()
+    s.setAuditOpen(true)
   }, [openAuditTick])
   const { preset, q, qServer, repo, tenant, phase, showSup, scoped, limit, shown, pinned, modal } = s
   const queryClient = useQueryClient()
@@ -3431,10 +3433,23 @@ function TrailSection({ ctx, reposQ, openAuditTick }) {
       attnN: rows.filter(d => isAttentionDecision({ ...d, is_superseded: supersededIds.has(d.id) }, audit.ids)).length
     }
   }, [all, repo, tenant, preset, showSup, supersededIds, audit])
-  const supersededHidden = useMemo(
-    () => (showSup ? 0 : all.filter(d => supersededIds.has(d.id) && passes(d, { repo, tenant, phase, showSup: true, preset, q })).length),
+  const hiddenSupIds = useMemo(
+    () => new Set(showSup ? [] : all.filter(d => supersededIds.has(d.id) && passes(d, { repo, tenant, phase, showSup: true, preset, q })).map(d => d.id)),
     [all, supersededIds, passes, repo, tenant, phase, showSup, preset, q]
   )
+  // Hidden predecessors rendered inline by an expanded chain on the rendered page count as shown, once
+  // each even when chains share an ancestor.
+  const chainsOpen = s.chains
+  const revealedN = useMemo(() => {
+    if (!hiddenSupIds.size) return 0
+    const revealed = new Set()
+    for (const d of visible.slice(0, shown)) {
+      if (!chainsOpen[d.id]) continue
+      for (const p of chainMap[d.id]?.priors || []) if (hiddenSupIds.has(p.id)) revealed.add(p.id)
+    }
+    return revealed.size
+  }, [hiddenSupIds, visible, shown, chainsOpen, chainMap])
+  const supersededHidden = hiddenSupIds.size - revealedN
   const controlsOff = !hasData
 
   // Keep a pending jump until its row mounts: grow the rendered page to reach it first, and drop it only
@@ -3668,7 +3683,7 @@ function TrailSection({ ctx, reposQ, openAuditTick }) {
             controlsOff,
             hasData,
             loading,
-            counts: { visible: visible.length, routineHidden: scope.routineHidden, supersededHidden, attnN: scope.attnN, scopeN: scope.n, phaseN: p => scope.phases.get(p) || 0 },
+            counts: { visible: visible.length + revealedN, routineHidden: scope.routineHidden, supersededHidden, attnN: scope.attnN, scopeN: scope.n, phaseN: p => scope.phases.get(p) || 0 },
             facets,
             wsOptionLabel,
             onPreset,
@@ -5345,8 +5360,13 @@ function FactonioPage({ ctx }) {
   const [tab, setTab] = useState(() => resolvePageTab(tabParam, tenantParam))
   const [range, setRange] = useState('30d')
   const [openAuditTick, setOpenAuditTick] = useState(0)
+  // Global audit inspection overrides the route `?tenant=` scope it was clicked under; any route
+  // change re-applies route scoping.
+  const [inspectedRoute, setInspectedRoute] = useState(undefined)
+  const routeTenant = inspectedRoute === tenantParam ? null : tenantParam
   useEffect(() => {
     setTab(resolvePageTab(tabParam, tenantParam))
+    setInspectedRoute(undefined)
   }, [tabParam, tenantParam])
   const reposQ = useQuery({
     queryKey: REPOS_QUERY_KEY,
@@ -5371,7 +5391,7 @@ function FactonioPage({ ctx }) {
   const findings = audit.available && !audit.clean ? audit.findings.length : 0
 
   let panel
-  if (tab === 'decisions') panel = jsx(TrailSection, { ctx, reposQ, openAuditTick })
+  if (tab === 'decisions') panel = jsx(TrailSection, { ctx, reposQ, openAuditTick, routeTenant })
   else if (tab === 'repositories') panel = jsx(ReposSection, { ctx, reposQ })
   else panel = jsx(OverviewTab, { ctx, range, setRange, modelsQ })
 
@@ -5400,6 +5420,7 @@ function FactonioPage({ ctx }) {
           audit,
           warning: modelsQ.data?.cross_model_warning,
           onInspect: () => {
+            setInspectedRoute(tenantParam)
             setTab('decisions')
             setOpenAuditTick(n => n + 1)
           }

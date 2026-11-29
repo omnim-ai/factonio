@@ -3447,10 +3447,104 @@ await runTrailMemoScenarios(report)
   cardsState = { data: undefined, isLoading: true, isError: false }
 }
 
+// Fix round PR #63: global audit inspection from a tenant-scoped route, and superseded-hidden
+// accounting for predecessors rendered by expanded chains (pagination + shared ancestors).
+async function runAuditScopeAndChainCountScenarios(report) {
+  const R = report.scopeFix = {}
+  const client = { invalidated: [], invalidateQueries(o) { this.invalidated.push(o.queryKey); return Promise.resolve() } }
+  const ok = data => ({ data, isLoading: false, isError: false })
+  const CLEAN_T = 'clean-tenant'
+  const scopedData = { decisions: [], summary: { total: 0, active: 0, superseded: 0, by_tenant: {} }, filters: { tenant: CLEAN_T } }
+  const savedModels = queryState
+  const mount = () => mountRepos({ data: { repos: TRAIL_REPOS, defaults: REPO_DEFAULTS }, client, tab: 'decisions' })
+  const auditKeys = () => trailQueries.filter(x => x.key[2] === 'audit').map(x => x.key)
+  const runLast = async (pred, m) => { m.rests.length = 0; await trailQueries.filter(pred).slice(-1)[0].fn(); return m.rests.map(r => r.path) }
+  const snapTrail = async (m, tree) => {
+    const t = readTrail(tree)
+    return {
+      active: activeTab(tree),
+      base: baseTrailQuery()?.key ?? null,
+      audit: auditKeys().slice(-1)[0] ?? null,
+      auditRest: await runLast(x => x.key[2] === 'audit', m),
+      tenant: t?.bar?.selects?.tenant?.value ?? null,
+      expanded: t?.audit?.expanded ?? null,
+      items: t?.audit ? t.audit.items.map(i => i.id) : null,
+      auditClean: t?.auditClean ?? null
+    }
+  }
+  try {
+    queryState = ok({ ...MODELS, cross_model_warning: null })
+    // Global audit has findings outside `clean-tenant`; the tenant-scoped audit is clean.
+    trailState = opts => (opts.queryKey[2] === 'audit'
+      ? ok(opts.queryKey[3] === 'all' ? AUDIT_FINDINGS : AUDIT_CLEAN)
+      : ok(opts.queryKey.includes('tenant') ? scopedData : TRAIL_DATA))
+    trailQueries.length = 0
+    globalThis.location = { hash: `#/factonio?tab=overview&tenant=${CLEAN_T}`, search: '' }
+    let m = mount()
+    let tree = m.render()
+    R.overview = { active: activeTab(tree), gov: !!find(tree, hasCls('fc-gov')) }
+    fire(find(find(tree, hasCls('fc-gov')).node, byAttr('data-action', 'inspect-audit'))); tree = m.render(); tree = m.render()
+    R.inspect = await snapTrail(m, tree)
+    tree = m.render(); tree = m.render()
+    R.inspectSettled = await snapTrail(m, tree)
+
+    // Ordinary deep link still scopes; inspecting from the mounted scoped view drops the scope;
+    // a later route change to another tenant re-applies scoping.
+    trailQueries.length = 0
+    globalThis.location = { hash: `#/factonio?tenant=${CLEAN_T}`, search: '' }
+    m = mount(); tree = m.render(); tree = m.render()
+    R.deepLink = await snapTrail(m, tree)
+    fire(find(find(tree, hasCls('fc-gov')).node, byAttr('data-action', 'inspect-audit'))); tree = m.render(); tree = m.render()
+    R.deepLinkInspect = await snapTrail(m, tree)
+    globalThis.location = { hash: `#/factonio?tenant=${encodeURIComponent(ACME_T)}`, search: '' }
+    tree = m.render(); tree = m.render()
+    R.routeChanged = await snapTrail(m, tree)
+    delete globalThis.location
+
+    // Superseded-hidden count: X and Y (beyond the first 60-row page) each correct one hidden prior;
+    // S1 and S2 both correct the shared ancestor A.
+    const at = i => new Date(Date.UTC(2026, 10, 26, 12, 0) - i * 60000).toISOString().replace('Z', '000Z')
+    const row = (i, o) => dec({ ts: at(i), phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'w', result: 'approved', ...o })
+    const fill = Array.from({ length: 60 }, (_, k) => row(10 + k, { id: `d_f${String(k).padStart(11, '0')}` }))
+    const rows = [
+      row(0, { id: 'd_x00000000001', supersedes_id: 'd_px000000001' }),
+      row(1, { id: 'd_s10000000001', supersedes_id: 'd_a00000000001' }),
+      row(2, { id: 'd_s20000000001', supersedes_id: 'd_a00000000001' }),
+      ...fill,
+      row(80, { id: 'd_y00000000001', supersedes_id: 'd_py000000001' }),
+      row(90, { id: 'd_px000000001', is_superseded: true, superseded_by: ['d_x00000000001'] }),
+      row(91, { id: 'd_a00000000001', is_superseded: true, superseded_by: ['d_s10000000001', 'd_s20000000001'] }),
+      row(92, { id: 'd_py000000001', is_superseded: true, superseded_by: ['d_y00000000001'] })
+    ]
+    trailState = routeTrail({ decisions: rows, summary: { total: rows.length, active: rows.length - 3, superseded: 3, by_tenant: { [W2]: rows.length } }, filters: {} }, AUDIT_CLEAN)
+    trailQueries.length = 0
+    m = mount(); tree = m.render()
+    const meta = () => readTrail(tree).bar.meta
+    const step = (name, fn) => { if (fn) { fn(); tree = m.render() } R.count = R.count || []; R.count.push([name, meta(), readTrail(tree).rows.some(r => r.id === 'd_y00000000001')]) }
+    step('initial')
+    step('expand X', () => rowAction(tree, 'd_x00000000001', 'toggle-chain'))
+    step('expand S1', () => rowAction(tree, 'd_s10000000001', 'toggle-chain'))
+    step('expand S2', () => rowAction(tree, 'd_s20000000001', 'toggle-chain'))
+    step('collapse S1', () => rowAction(tree, 'd_s10000000001', 'toggle-chain'))
+    step('collapse X', () => rowAction(tree, 'd_x00000000001', 'toggle-chain'))
+    step('load more', () => trailAction(tree, 'load-more'))
+    step('expand Y', () => rowAction(tree, 'd_y00000000001', 'toggle-chain'))
+    step('preset all resets page', () => trailPreset(tree, 'all'))
+    step('show superseded', () => trailSup(tree, true))
+  } catch (e) { R.error = String(e && e.stack || e) } finally {
+    delete globalThis.location
+    queryState = savedModels
+    trailState = { data: undefined, isLoading: true, isError: false }
+    globalThis.__fcReposState = undefined
+    globalThis.__fcQueryClient = undefined
+  }
+}
+
 await runPolishScenarios(report)
 await runWave5Scenarios(report)
 await runControlPlaneScenarios(report)
 await runPageScenarios(report)
+await runAuditScopeAndChainCountScenarios(report)
 
 process.stdout.write(JSON.stringify(report))
 """
@@ -4618,6 +4712,56 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(err["retry"], {"refetches": 1, "stopped": True})
         self.assertEqual(err["drawer"]["dt"], "Decisions")
         self.assertEqual(err["drawer"]["text"], "Unavailable")
+
+    # --- Fix round PR #63: global audit scope + superseded-hidden accounting ----------------
+    def test_global_inspect_from_scoped_route_opens_unscoped_audit_findings(self):
+        r = self.report["scopeFix"]
+        self.assertNotIn("error", r)
+        self.assertEqual(r["overview"], {"active": "overview", "gov": True})
+        findings = ["d_f012c8a47b99", "d_9a1e4c0b2f31", "d_6f19b3d28e45"]
+        for key in ("inspect", "inspectSettled"):
+            i = r[key]
+            self.assertEqual(i["active"], "decisions", key)
+            self.assertEqual(i["base"], ["factonio", "trail", 200], key)
+            self.assertEqual(i["audit"], ["factonio", "trail", "audit", "all"], key)
+            self.assertEqual(i["auditRest"], ["/trail/audit"], key)
+            self.assertEqual(i["tenant"], "", key)
+            self.assertEqual(i["expanded"], "true", key)
+            self.assertEqual(i["items"], findings, key)
+
+    def test_tenant_deep_link_still_scopes_until_global_inspect(self):
+        r = self.report["scopeFix"]
+        d = r["deepLink"]
+        self.assertEqual(d["active"], "decisions")
+        self.assertEqual(d["base"], ["factonio", "trail", 200, "tenant", "clean-tenant"])
+        self.assertEqual(d["audit"], ["factonio", "trail", "audit", "clean-tenant"])
+        self.assertEqual(d["auditRest"], ["/trail/audit?tenant=clean-tenant"])
+        self.assertEqual(d["tenant"], "clean-tenant")
+        self.assertIsNone(d["items"], "a clean scoped audit shows no findings list")
+        i = r["deepLinkInspect"]
+        self.assertEqual((i["base"], i["audit"], i["auditRest"], i["tenant"]), (["factonio", "trail", 200], ["factonio", "trail", "audit", "all"], ["/trail/audit"], ""))
+        self.assertEqual((i["expanded"], i["items"]), ("true", ["d_f012c8a47b99", "d_9a1e4c0b2f31", "d_6f19b3d28e45"]))
+        c = r["routeChanged"]
+        self.assertEqual(c["base"], ["factonio", "trail", 200, "tenant", "acme-api-i42"])
+        self.assertEqual(c["tenant"], "acme-api-i42")
+
+    def test_superseded_hidden_count_excludes_expanded_chain_predecessors(self):
+        r = self.report["scopeFix"]
+        self.assertNotIn("error", r)
+        self.assertEqual(r["count"], [
+            ["initial", "64 shown · 3 superseded hidden", False],
+            ["expand X", "65 shown · 2 superseded hidden", False],
+            ["expand S1", "66 shown · 1 superseded hidden", False],
+            # S2 shares S1's ancestor: the revealed prior is counted once.
+            ["expand S2", "66 shown · 1 superseded hidden", False],
+            ["collapse S1", "66 shown · 1 superseded hidden", False],
+            ["collapse X", "65 shown · 2 superseded hidden", False],
+            # Y sits beyond the first 60-row page; it reveals its prior only once rendered and expanded.
+            ["load more", "65 shown · 2 superseded hidden", True],
+            ["expand Y", "66 shown · 1 superseded hidden", True],
+            ["preset all resets page", "65 shown · 2 superseded hidden", False],
+            ["show superseded", "67 shown", False],
+        ])
 
     # --- TrailSection decomposition + useMemo --------------------------------
     def test_react_stub_use_memo_matches_react_dependency_semantics(self):
