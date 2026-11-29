@@ -52,6 +52,7 @@ node --check desktop/plugin.js
 uv run --with pyyaml python tools/check_repo_integrity.py
 uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v
 python3 tools/code_health_check.py --json
+python3 tools/mutation_check.py --all --json
 HERMES_HOME="$FACTONIO_VERIFY_HOME" HERMES_KANBAN_DB="$FACTONIO_VERIFY_HOME/kanban.db" hermes factonio harness check "$PWD" --run-doctor --run-hooks --run-cqs --json
 HERMES_HOME="$FACTONIO_VERIFY_HOME" HERMES_KANBAN_DB="$FACTONIO_VERIFY_HOME/kanban.db" hermes factonio harness audit "$PWD" --json
 HERMES_HOME="$FACTONIO_VERIFY_HOME" HERMES_KANBAN_DB="$FACTONIO_VERIFY_HOME/kanban.db" hermes factonio --json models
@@ -113,6 +114,7 @@ Repo-defined checks (`static_check`, `architecture`, `code_health`, `property_te
 - **architecture-invariants** (`architecture`, required): `python3 -m unittest tests/test_architecture_invariants.py -v`
 - **property-tests** (`property_test`, required): `uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v`
 - **code-health** (`code_health`, required): `python3 tools/code_health_check.py` [max_crap: `10`; max_clone_percent: `5`; changed_only: `true`]
+- **mutation-core** (`mutation`, required): `python3 tools/mutation_check.py` [changed_only: `true`; manifest_path: `.factonio/mutation_manifest.json`; min_kill_rate: `80`; max_mutants: `60`]
 - **desktop-syntax** (`static_check`, required): `node --check desktop/plugin.js`
 - **repo-integrity** (`static_check`, required): `uv run --with pyyaml python tools/check_repo_integrity.py`
 - **skill-bloat** (`static_check`, required): `python3 tools/eval_skills.py bloat skills --fail-on-over-budget`

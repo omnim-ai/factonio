@@ -447,6 +447,21 @@ class TestQualityFloor(unittest.TestCase):
             self.assertIn(needle, ci)
         self.assertIn("harness_profiles.py", self.pyproject["tool"]["mypy"]["files"])
 
+    def test_mutation_core_hook_and_manifest_are_required_and_wired_into_ci(self):
+        manifest = json.loads((ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        hook = {h["name"]: h for h in manifest["hooks"]}["mutation-core"]
+        self.assertEqual((hook["kind"], hook["optional"], hook["command"]),
+                         ("mutation", False, "python3 tools/mutation_check.py"))
+        self.assertEqual((hook["manifest_path"], hook["min_kill_rate"], hook["max_mutants"], hook["changed_only"]),
+                         (".factonio/mutation_manifest.json", 80, 60, True))
+        mutants = json.loads((ROOT / hook["manifest_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(t["path"] for t in mutants["targets"]),
+                         ["validators.py", "verification.py", "vocabulary.py"])
+        self.assertTrue((ROOT / "tests" / "test_mutation_hardening.py").is_file())
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('--base "$BASE"', ci)
+        self.assertIn("--run-hooks", ci)
+
 
 if __name__ == "__main__":
     unittest.main()

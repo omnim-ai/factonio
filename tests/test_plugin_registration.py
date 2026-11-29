@@ -523,7 +523,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 5 and cells[0] not in ("Rule", "---"):
                 rows[cells[0]] = cells[1:]
-        self.assertEqual(len(rows), 18, rows)
+        self.assertEqual(len(rows), 20, rows)
 
         def row(prefix: str) -> list[str]:
             return next(v for k, v in rows.items() if k.startswith(prefix))
@@ -550,6 +550,10 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("`code-health`", row("Changed-function CRAP")[0])
         self.assertEqual(row("Changed-function CRAP")[1], "Harness")
         self.assertIn("`TestBlackboxScriptAllowlist`", row("Hidden verification scripts")[0])
+        # Verification Stack Phase 3 mutation and probe-sensitivity gates.
+        self.assertIn("`mutation-core`", row("Differential mutation kill rate")[0])
+        self.assertEqual(row("Differential mutation kill rate")[1], "Harness")
+        self.assertIn("`prove_probe_sensitivity`", row("Non-vacuous verification probes")[0])
         self.assertIn("tests/test_architecture_invariants.py", row("Acyclic 5-layer import DAG")[0])
         self.assertIn("tests/test_unified_trail_recording.py", row("Unified domain trail recording")[0])
         self.assertIn("tests/test_dashboard_identity_and_settings.py", row("Atomic, locked `config.save_settings`")[0])

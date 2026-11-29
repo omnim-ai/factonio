@@ -27,6 +27,7 @@ from .harness import (
     audit_harness,
     bootstrap_verify_harness,
     check_harness,
+    prove_probe_sensitivity,
     prove_red_before_green,
     show_harness,
 )
@@ -238,6 +239,17 @@ def _print_harness_prove_red(res: dict[str, Any]) -> None:
         print(f"  Error: {err}")
 
 
+def _print_harness_prove_sensitivity(res: dict[str, Any]) -> None:
+    flag = " (vacuous)" if res.get("vacuous") else " (unrunnable)" if res.get("unrunnable") else ""
+    print(f"{'SENSITIVE' if res.get('sensitive') else 'NOT SENSITIVE'}{flag}: {res['repo']}")
+    for label, key in (("positive", "positive_result"), ("negative", "negative_result")):
+        r = res.get(key) or {}
+        if r:
+            print(f"  {label}: exit {r.get('exit_code')}{' (timed out)' if r.get('timed_out') else ''}")
+    for err in res.get("errors") or []:
+        print(f"  Error: {err}")
+
+
 _AUDIT_LIST_KEYS = (
     "uncovered_changed_files", "stale_features", "orphaned_globs",
     "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
@@ -274,6 +286,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "check": _print_harness_check,
     "audit": _print_harness_audit,
     "prove-red": _print_harness_prove_red,
+    "prove-sensitivity": _print_harness_prove_sensitivity,
 }
 
 
@@ -1248,9 +1261,11 @@ def _parser_metrics(sub: Any) -> Any:
 def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
-        help="Bootstrap, validate, show, drift-audit, or prove red-before-green against a repo's .factonio/ harness.",
+        help="Bootstrap, validate, show, drift-audit, prove red-before-green, or prove probe sensitivity against a "
+        "repo's .factonio/ harness.",
     )
-    p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red"], help="Harness action.")
+    p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity"],
+                   help="Harness action.")
     p.add_argument("repo", help="Repo slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
     p.add_argument("--dry-run", action="store_true", help="init: print the generated harness without writing.")
@@ -1271,10 +1286,14 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--run-hooks", action="store_true", help="check: also run declared hooks.")
     p.add_argument("--run-cqs", action="store_true",
                    help="check: run every read_only feature command twice and fail on mutation or divergence.")
-    p.add_argument("--cmd", default=None, help="prove-red: command that must pass now and fail at --base.")
+    p.add_argument("--cmd", default=None, help="prove-red: command that must pass now and fail at --base; "
+                   "prove-sensitivity: positive control that must exit 0.")
+    p.add_argument("--negative-cmd", dest="negative_cmd", default=None,
+                   help="prove-sensitivity: the same check with a fault injected; must exit with a real nonzero code.")
     p.add_argument("--test-file", dest="test_files", action="append", default=None,
                    help="prove-red: repo-relative test file overlaid onto the base worktree (repeatable).")
-    p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT, help="prove-red: per-run timeout in seconds.")
+    p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
+                   help="prove-red / prove-sensitivity: per-run timeout in seconds.")
     return p
 
 
@@ -1294,6 +1313,11 @@ def _run_harness(args: Any) -> dict[str, Any]:
             args.repo, base_ref=args.base_ref, command=args.cmd, test_files=getattr(args, "test_files", None),
             timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT),
         )
+    if action == "prove-sensitivity":
+        if not getattr(args, "cmd", None) or not getattr(args, "negative_cmd", None):
+            raise ValueError("harness prove-sensitivity requires --cmd \"<positive>\" and --negative-cmd \"<faulted>\"")
+        return prove_probe_sensitivity(args.repo, command=args.cmd, negative_command=args.negative_cmd,
+                                       timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
     if action == "show":
         return show_harness(args.repo)
     return audit_harness(args.repo, base_ref=args.base_ref, **_cli_trail_context())

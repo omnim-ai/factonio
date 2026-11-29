@@ -163,7 +163,7 @@ jobs:
           py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
           "$py" -m coverage run --data-file="$COV_DIR/.coverage" --source=. -m unittest discover -s tests -v
           "$py" -m coverage json --data-file="$COV_DIR/.coverage" -o "$COV_DIR/coverage.json"
-      - name: Verify .factonio/ harness (schema v2, hooks, CQS, property tests, code health)
+      - name: Verify .factonio/ harness (schema v2, hooks, CQS, property tests, code health, mutation)
         working-directory: factonio
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -174,7 +174,8 @@ jobs:
           trap 'rm -rf "$d"' EXIT
           mkdir -p "$d/plugins" && ln -s "$PWD" "$d/plugins/factonio"
           printf 'plugins:\n  enabled: [factonio]\n' > "$d/config.yaml"
-          # The required `code-health` hook reads per-function coverage for its CRAP scores.
+          # The required `code-health` hook reads per-function coverage for its CRAP scores; the required
+          # `mutation-core` hook mutates the pure-core functions changed since $BASE (FACTONIO_BASE_REF).
           FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
             hermes factonio harness check . ${BASE:+--base "$BASE"} --run-doctor --run-hooks --run-cqs --json
 

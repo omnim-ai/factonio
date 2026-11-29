@@ -18,7 +18,7 @@ from .vocabulary import HOOK_KINDS
 
 CAPABILITY_CATEGORIES: tuple[str, ...] = (
     "typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
-    "formal_verifiers",
+    "formal_verifiers", "mutation_tools",
 )
 DEFAULT_IO_IMPORTS: frozenset[str] = frozenset({
     "subprocess", "socket", "urllib", "http", "sqlite3", "ftplib", "smtplib", "ssl", "shutil", "tempfile",
@@ -31,6 +31,9 @@ ARCHITECTURE_BASELINE = ".factonio/architecture_baseline.json"
 JSCPD = "npx --yes jscpd@4.0.5"
 KNOWN_VIOLATIONS = ".dependency-cruiser-known-violations.json"
 CODE_HEALTH_DEFAULTS: dict[str, Any] = {"max_crap": 10, "max_clone_percent": 5, "changed_only": True}
+MUTATION_DEFAULTS: dict[str, Any] = {"min_kill_rate": 80, "max_mutants": 50, "changed_only": True}
+MUTATION_CHECK = "tools/mutation_check.py"
+MUTATION_MANIFEST = ".factonio/mutation_manifest.json"
 _TEST_DIRS = frozenset({"tests", "test", "spec", "__tests__"})
 
 
@@ -128,6 +131,16 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    ("tools/code_health_check.py",)),
     CapabilitySpec("formal_verifiers", "quint", "any", "quint", "quint verify", ("*.qnt",)),
     CapabilitySpec("formal_verifiers", "tlc", "any", "tlc", "tlc", ("*.tla",)),
+    CapabilitySpec("mutation_tools", "python-mutation-check", "python", "python3", f"python3 {MUTATION_CHECK}",
+                   (MUTATION_CHECK,)),
+    CapabilitySpec("mutation_tools", "mutmut", "python", "mutmut", "mutmut run", (".mutmut.toml",), ("mutmut",),
+                   _has_key("pyproject", "tool", "mutmut")),
+    CapabilitySpec("mutation_tools", "stryker", "js_ts", "stryker", "npx --no-install stryker run",
+                   tuple(f"stryker.{c}.{e}" for c in ("conf", "config") for e in ("js", "mjs", "cjs", "json")),
+                   ("@stryker-mutator/core",), installs=_node_installs("@stryker-mutator/core", "stryker")),
+    CapabilitySpec("mutation_tools", "gremlins", "go", "gremlins", "gremlins unleash", (".gremlins.yaml", ".gremlins.yml")),
+    CapabilitySpec("mutation_tools", "cargo-mutants", "rust", "cargo-mutants", "cargo mutants --in-place",
+                   (".cargo/mutants.toml", "mutants.toml")),
 )
 LOCAL_INSTALL_PATHS: tuple[str, ...] = tuple(sorted({p for spec in CAPABILITY_SPECS for p in spec.installs}))
 
@@ -408,6 +421,31 @@ def _code_health_hook() -> dict[str, Any]:
                  **CODE_HEALTH_DEFAULTS)
 
 
+# Stack -> fallback mutation template when no mutation tool is configured (always scaffolded optional).
+_MUTATION_TEMPLATES: dict[str, str] = {
+    "python": "mutmut run", "js_ts": "npx --no-install stryker run", "go": "gremlins unleash",
+    "rust": "cargo mutants --in-place",
+}
+
+
+def _mutation_hook(profile: Mapping[str, Any], files: set[str]) -> dict[str, Any]:
+    """An optional `mutation` hook for the first configured mutation tool of the matched stacks (else the first
+    stack's template): fresh init never runs an external mutator (decision d_4faa683498c2)."""
+    stacks = list(profile.get("stack_profiles") or [])
+    tools = [e for e in (profile.get("capabilities") or {}).get("mutation_tools") or [] if e.get("configured")]
+    tools = [e for s in stacks for e in tools if e.get("stack") == s]
+    meta = dict(MUTATION_DEFAULTS)
+    if tools:
+        command, ready = str(tools[0]["command"]), _ready(tools[0])
+        if tools[0]["name"] == "python-mutation-check" and MUTATION_MANIFEST in files:
+            meta["manifest_path"] = MUTATION_MANIFEST
+    else:
+        command = next((_MUTATION_TEMPLATES[s] for s in stacks if s in _MUTATION_TEMPLATES), _placeholder("mutation"))
+        ready = False
+    return _native("mutation", "mutation", command, ready,
+                   "Differential mutation testing of changed code (kill-rate floor vs FACTONIO_BASE_REF).") | meta
+
+
 def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[str, str],
                   template: Optional[str]) -> tuple[list[dict[str, Any]], dict[str, str]]:
     planned: dict[str, str] = {}
@@ -495,7 +533,8 @@ def scaffold_hooks_for_profile(
     """``(schema-v2 hooks, planned .factonio/ files)`` for a fresh repository's detected stacks.
 
     Only the Python `architecture` hook is required (the repo's own invariants test, or the stdlib checker
-    ratcheted against a generated baseline); every external native hook and template is ``optional``, so
+    ratcheted against a generated baseline); every external native hook and template (the `mutation` hook
+    included) is ``optional``, so
     ``init`` never runs a repo tool and ``init --prove`` never fails on a missing tool or legacy debt."""
     file_set = set(files)
     stacks = list(profile.get("stack_profiles") or ["generic"])
@@ -510,4 +549,4 @@ def scaffold_hooks_for_profile(
         hooks += _go_hooks(profile)
     if "rust" in stacks:
         hooks += _rust_hooks(profile)
-    return (hooks or _generic_hooks()) + [_code_health_hook()], planned
+    return (hooks or _generic_hooks()) + [_code_health_hook(), _mutation_hook(profile, file_set)], planned

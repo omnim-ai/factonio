@@ -703,12 +703,16 @@ FORMAL_SPEC_META_KEYS: tuple[str, ...] = ("covers", "sync_commit", "bounds", "mu
 VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
 # `code_health` hooks may declare CRAP / clone thresholds and their changed-file scope (exported as FACTONIO_*).
 CODE_HEALTH_META_KEYS: tuple[str, ...] = ("max_crap", "max_clone_percent", "changed_only")
-HOOK_META_KEYS: tuple[str, ...] = (*FORMAL_SPEC_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS)
-_META_OWNER: dict[str, str] = {
-    **{k: "formal_spec" for k in FORMAL_SPEC_META_KEYS}, **{k: "visual_diff" for k in VISUAL_META_KEYS},
-    **{k: "code_health" for k in CODE_HEALTH_META_KEYS},
+# `mutation` hooks may declare a mutant manifest, a kill-rate floor, a mutant budget and the changed-file scope.
+MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mutants", "changed_only")
+HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
+    (*FORMAL_SPEC_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS)))
+_META_OWNERS: dict[str, tuple[str, ...]] = {
+    **{k: ("formal_spec",) for k in FORMAL_SPEC_META_KEYS}, **{k: ("visual_diff",) for k in VISUAL_META_KEYS},
+    **{k: ("code_health",) for k in CODE_HEALTH_META_KEYS}, **{k: ("mutation",) for k in MUTATION_META_KEYS},
+    "changed_only": ("code_health", "mutation"),
 }
-_EXPLICIT_NULL_META = frozenset({"max_diff", *CODE_HEALTH_META_KEYS})
+_EXPLICIT_NULL_META = frozenset({"max_diff", *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS})
 MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 
@@ -752,22 +756,75 @@ def _finite_number(value: Any) -> bool:
     return not (isinstance(value, float) and not math.isfinite(value))
 
 
+def _valid_percent(value: Any) -> bool:
+    """A real finite int/float percentage in ``[0, 100]`` (shared by validation and gate-loosening)."""
+    return _finite_number(value) and 0 <= value <= 100
+
+
+def _positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _valid_positive_number(value: Any) -> bool:
+    return _finite_number(value) and value > 0
+
+
+def _validate_bool_meta(present: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    if key not in present:
+        return {}
+    if not isinstance(present[key], bool):
+        raise ValueError(f"{label}.{key} must be a boolean; got {present[key]!r}")
+    return {key: present[key]}
+
+
 def _validate_code_health_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     if "max_crap" in present:
-        if not _finite_number(present["max_crap"]) or present["max_crap"] <= 0:
+        if not _valid_positive_number(present["max_crap"]):
             raise ValueError(f"{label}.max_crap must be a finite positive number; got {present['max_crap']!r}")
         meta["max_crap"] = present["max_crap"]
     if "max_clone_percent" in present:
         value = present["max_clone_percent"]
-        if not _finite_number(value) or not 0 <= value <= 100:
+        if not _valid_percent(value):
             raise ValueError(f"{label}.max_clone_percent must be a finite number in [0, 100]; got {value!r}")
         meta["max_clone_percent"] = value
-    if "changed_only" in present:
-        if not isinstance(present["changed_only"], bool):
-            raise ValueError(f"{label}.changed_only must be a boolean; got {present['changed_only']!r}")
-        meta["changed_only"] = present["changed_only"]
-    return meta
+    return {**meta, **_validate_bool_meta(present, "changed_only", label)}
+
+
+_PATH_FORBIDDEN_CHARS = frozenset("\\*?[]`\x00\n\r")
+
+
+def _validate_repo_file_path(value: Any, label: str) -> str:
+    """A normalized repo-relative POSIX file path (never a glob): no leading/trailing `/`, backslash, empty, `.`
+    or `..` segment, glob metacharacter, newline, NUL, backtick, or whitespace other than inner single spaces."""
+    if not isinstance(value, str) or not value or value.startswith("/") or value.endswith("/"):
+        raise ValueError(f"{label} must be a non-empty repo-relative file path; got {value!r}")
+    segments = value.split("/")
+    bad_char = any(ch in _PATH_FORBIDDEN_CHARS or (ch.isspace() and ch != " ") for ch in value)
+    bad_segment = any(seg in ("", ".", "..") or seg != seg.strip() or "  " in seg for seg in segments)
+    if bad_char or bad_segment:
+        raise ValueError(
+            f"{label} must be a normalized repo-relative POSIX path without backslashes, glob characters, "
+            f"empty, '.' or '..' segments, newlines, NUL, backticks or stray whitespace; got {value!r}"
+        )
+    return value
+
+
+def _validate_mutation_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if "manifest_path" in present:
+        meta["manifest_path"] = _validate_repo_file_path(present["manifest_path"], f"{label}.manifest_path")
+    if "min_kill_rate" in present:
+        value = present["min_kill_rate"]
+        if not _valid_percent(value):
+            raise ValueError(f"{label}.min_kill_rate must be a finite number in [0, 100]; got {value!r}")
+        meta["min_kill_rate"] = value
+    if "max_mutants" in present:
+        value = present["max_mutants"]
+        if not _positive_int(value):
+            raise ValueError(f"{label}.max_mutants must be a positive integer; got {value!r}")
+        meta["max_mutants"] = value
+    return {**meta, **_validate_bool_meta(present, "changed_only", label)}
 
 
 def _validate_bounds(value: Any, label: str) -> str:
@@ -860,12 +917,15 @@ def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[
     """Normalize the kind-specific metadata of one hook; ``ValueError`` on misuse."""
     present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None or (k in _EXPLICIT_NULL_META and k in raw)}
     for key in present:
-        if kind != _META_OWNER[key]:
-            raise ValueError(f"{label}.{key} is only allowed on `{_META_OWNER[key]}` hooks; got kind {kind!r}")
+        if kind not in _META_OWNERS[key]:
+            owners = " / ".join(f"`{k}`" for k in _META_OWNERS[key])
+            raise ValueError(f"{label}.{key} is only allowed on {owners} hooks; got kind {kind!r}")
     if kind == "formal_spec":
         return _validate_formal_spec_meta(present, label)
     if kind == "code_health":
         return _validate_code_health_meta(present, label)
+    if kind == "mutation":
+        return _validate_mutation_meta(present, label)
     return _validate_visual_meta(present, label)
 
 
@@ -888,14 +948,14 @@ def _hook_metadata_md(hook: dict[str, Any]) -> str:
 
 _HOOK_META_RE = re.compile(
     r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff|max_crap|max_clone_percent"
-    r"|changed_only):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"|changed_only|manifest_path|min_kill_rate|max_mutants):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
 
 _MD_LIST_KEYS = frozenset({"covers", "baseline_paths"})
 _MD_BOOL_KEYS = frozenset({"frozen_baseline", "changed_only"})
-_MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent"})
+_MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent", "min_kill_rate", "max_mutants"})
 
 
 def _md_number(text: str) -> Any:
@@ -1085,8 +1145,8 @@ def _atomic_write(path: Path, content: str | bytes) -> None:
 
 
 def _unproven() -> dict[str, Any]:
-    return {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None, "evidence_survived": None,
-            "errors": []}
+    return {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None,
+            "sensitivity_proofs": None, "evidence_survived": None, "errors": []}
 
 
 def _prove_evidence_survives() -> dict[str, Any]:
@@ -1118,7 +1178,8 @@ def _prove_evidence_survives() -> dict[str, Any]:
 
 
 def _run_harness_proof(repo_path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
-    """Run Doctor, every required hook, and the evidence-survival probe; ``ok`` only when all pass."""
+    """Run Doctor, every required hook, every `formal_spec` mutation_proof, every `sensitivity_probes` entry and
+    the evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then)."""
     errors: list[str] = []
     doctor = _run_doctor(repo_path, list(manifest["phases"].get("doctor") or []))
     for r in doctor["results"]:
@@ -1129,17 +1190,22 @@ def _run_harness_proof(repo_path: Path, manifest: dict[str, Any]) -> dict[str, A
         errors.append(f"Required hook {name!r} failed")
     mutation = _run_mutation_proofs(repo_path, manifest["hooks"])
     errors.extend(m["error"] for m in mutation if m["error"])
+    probes = list(manifest.get("sensitivity_probes") or [])
+    sensitivity = _run_sensitivity_probes(repo_path, probes)
+    errors.extend(e for s in sensitivity for e in s["errors"])
     evidence = _prove_evidence_survives()
     if not evidence["ok"]:
         errors.append(evidence["error"] or "Evidence artifact did not survive workdir cleanup")
     if not errors:
         _record_mutation_receipts(repo_path, manifest["hooks"], mutation)
+        _record_sensitivity_receipts(repo_path, probes, sensitivity)
     return {
         "ran": True,
         "ok": not errors,
         "doctor": doctor,
         "hooks": hooks,
         "mutation_proofs": mutation,
+        "sensitivity_proofs": sensitivity,
         "evidence_survived": bool(evidence["ok"]),
         "errors": errors,
     }
@@ -1387,8 +1453,8 @@ def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], exi
 
 
 def _bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[str, Any],
-                        hook_list: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+                        hook_list: list[dict[str, Any]], probes: list[dict[str, Any]]) -> dict[str, Any]:
+    manifest = {
         "schema_version": HARNESS_SCHEMA_VERSION,
         "repo": target["repo"],
         "generated_at": _now_iso(),
@@ -1403,6 +1469,19 @@ def _bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[s
             "entrypoints": profile["entrypoints"],
         },
     }
+    return {**manifest, "sensitivity_probes": probes} if probes else manifest
+
+
+def _prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[dict[str, Any]]:
+    """The committed harness's `sensitivity_probes` (kept on ``--force``); an invalid list fails closed, since
+    dropping it would silently remove every probe it declares."""
+    if not existing or not harness_json.is_file():
+        return []
+    try:
+        return validate_sensitivity_probes(_load_json(harness_json).get("sensitivity_probes"))
+    except ValueError as exc:
+        raise ValueError(f"Refusing to regenerate over invalid sensitivity_probes: {exc}; pass explicit "
+                         "sensitivity_probes") from exc
 
 
 def _dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
@@ -1426,7 +1505,8 @@ def _bootstrap_dry_run(result: dict[str, Any], repo_path: Path, manifest: dict[s
         return dry
     with tempfile.TemporaryDirectory(prefix="factonio-harness-dry-run-") as scratch:
         proof = _run_harness_proof(repo_path, _dry_run_proof_manifest(manifest, planned, repo_path, Path(scratch)))
-    # The proof copy shares every non-substituted hook object, so `mutation_proof` receipts land in ``manifest``.
+    # The proof copy shares every non-substituted hook object and the `sensitivity_probes` list, so the
+    # `mutation_proof` and sensitivity receipts land in ``manifest``.
     dry["proof"] = proof
     if not proof["ok"]:
         dry.update(ok=False, error="Harness proof failed: " + "; ".join(proof["errors"]))
@@ -1444,8 +1524,8 @@ def _write_harness(paths: tuple[Path, Path], repo_path: Path, manifest: dict[str
     _atomic_write(harness_json, json.dumps(manifest, indent=2) + "\n")
     _atomic_write(verify_md, render_verify_md(manifest))
     proof = _run_harness_proof(repo_path, manifest) if prove else None
-    if proof is not None and proof["ok"] and proof["mutation_proofs"]:
-        # Persist the `mutation_proof` receipts recorded by the proof.
+    if proof is not None and proof["ok"] and (proof["mutation_proofs"] or proof["sensitivity_proofs"]):
+        # Persist the `mutation_proof` / `sensitivity_probes` receipts recorded by the proof.
         _atomic_write(harness_json, json.dumps(manifest, indent=2) + "\n")
         _atomic_write(verify_md, render_verify_md(manifest))
     return proof
@@ -1489,6 +1569,7 @@ def _proof_failed_result(result: dict[str, Any], target: dict[str, Any], manifes
                 "doctor_ok": proof["doctor"]["ok"],
                 "failed_required_hooks": proof["hooks"]["failed_required"],
                 "failed_mutation_proofs": [m["name"] for m in proof["mutation_proofs"] if not m["ok"]],
+                "failed_sensitivity_probes": [s["name"] for s in proof["sensitivity_proofs"] if not s["ok"]],
                 "evidence_survived": proof["evidence_survived"],
             },
             "base_commit": manifest["base_commit"],
@@ -1526,7 +1607,8 @@ def _written_result(result: dict[str, Any], target: dict[str, Any], manifest: di
     }
     if proof is not None:
         evidence["proof"] = {"ok": True, "doctor": proof["doctor"]["ran"], "hooks": proof["hooks"]["ran"],
-                             "mutation_proofs": len(proof["mutation_proofs"]), "evidence_survived": True}
+                             "mutation_proofs": len(proof["mutation_proofs"]),
+                             "sensitivity_proofs": len(proof["sensitivity_proofs"]), "evidence_survived": True}
     row = record_transition(
         "bootstrap_verify",
         tenant=trail["tenant"] or "",
@@ -1551,6 +1633,7 @@ def bootstrap_verify_harness(
     tenant: Optional[str] = None,
     card_id: Optional[str] = None,
     prove: bool = False,
+    sensitivity_probes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Generate `.factonio/verify.md` + `.factonio/harness.json` (refuses overwrite unless ``force``).
 
@@ -1561,12 +1644,14 @@ def bootstrap_verify_harness(
     (optional hooks are not run); otherwise it fails closed and restores the prior `.factonio/` state. External
     native hooks (`npm test`, `depcruise`, `go vet`, `cargo check`, ...) are always scaffolded ``optional``, so
     a fresh init never runs them. ``dry_run`` writes nothing to the repo: with ``prove`` the planned files are
-    staged in a temporary directory and the proof runs read-only against the checkout.
+    staged in a temporary directory and the proof runs read-only against the checkout. Explicit
+    ``sensitivity_probes`` (else the prior harness's) are proven too and get receipts on success.
     """
     target = _resolve_repo(repo_spec)
     repo_path: Path = target["path"]
     hdir, verify_md, harness_json = _harness_paths(repo_path)
     validate_hooks(hooks)
+    validate_sensitivity_probes(sensitivity_probes)
     _require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=dry_run)
     existing = [str(p) for p in (verify_md, harness_json) if p.exists()]
     base = {
@@ -1588,7 +1673,9 @@ def bootstrap_verify_harness(
     clobbered = [str(p) for p in planned_paths if os.path.lexists(p)]
     if clobbered and not force and not dry_run:
         return _refused(base, clobbered)
-    manifest = _bootstrap_manifest(target, repo_path, profile, hook_list)
+    probes = (validate_sensitivity_probes(sensitivity_probes) if sensitivity_probes is not None
+              else _prior_sensitivity_probes(harness_json, existing))
+    manifest = _bootstrap_manifest(target, repo_path, profile, hook_list, probes)
     if hooks is None and not preserved_hooks:
         manifest["phases"] = _runnable_doctor(manifest["phases"], runs)
     result = {
@@ -1712,7 +1799,16 @@ def discover_harness(repo_path: str | Path) -> dict[str, Any]:
         "manifest_error": manifest_error,
         "phases": phases,
         "hooks": hooks,
+        "sensitivity_probes": _discovered_probes(manifest),
     }
+
+
+def _discovered_probes(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The manifest's valid `sensitivity_probes` (``[]`` when absent or invalid: `check` reports the error)."""
+    try:
+        return validate_sensitivity_probes((manifest or {}).get("sensitivity_probes"))
+    except ValueError:
+        return []
 
 
 def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any]:
@@ -1865,6 +1961,13 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
     }
 
 
+_HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
+    "code_health": (("max_crap", "FACTONIO_MAX_CRAP"), ("max_clone_percent", "FACTONIO_MAX_CLONE_PERCENT")),
+    "mutation": (("manifest_path", "FACTONIO_MUTATION_MANIFEST"), ("min_kill_rate", "FACTONIO_MIN_KILL_RATE"),
+                 ("max_mutants", "FACTONIO_MAX_MUTANTS")),
+}
+
+
 def _hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> Optional[dict[str, str]]:
     """The hook's environment: declared thresholds reach the committed command as `FACTONIO_*` variables."""
     extra: dict[str, str] = {}
@@ -1872,10 +1975,10 @@ def _hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> Optional[dict[st
         extra["FACTONIO_MAX_DIFF"] = repr(hook["max_diff"])
     if base_ref is not None:
         extra["FACTONIO_BASE_REF"] = base_ref
-    if hook["kind"] == "code_health":
-        for key, var in (("max_crap", "FACTONIO_MAX_CRAP"), ("max_clone_percent", "FACTONIO_MAX_CLONE_PERCENT")):
+    if hook["kind"] in _HOOK_ENV_VARS:
+        for key, var in _HOOK_ENV_VARS[hook["kind"]]:
             if key in hook:
-                extra[var] = repr(hook[key])
+                extra[var] = hook[key] if isinstance(hook[key], str) else repr(hook[key])
         extra["FACTONIO_CHANGED_ONLY"] = "1" if hook.get("changed_only", True) else "0"
     return {**os.environ, **extra} if extra else None
 
@@ -2231,6 +2334,147 @@ def prove_red_before_green(
 
 
 # ---------------------------------------------------------------------------
+# Probe / acceptance sensitivity
+# ---------------------------------------------------------------------------
+
+SENSITIVITY_PROBE_KEYS: tuple[str, ...] = (
+    "name", "command", "negative_command", "timeout", "description", "verified_commit", "verified_at", "exit_code",
+)
+
+
+def _validate_probe_receipt(raw: dict[str, Any], label: str) -> dict[str, Any]:
+    """The optional `verified_commit` / `verified_at` / `exit_code` receipt of a passed sensitivity proof."""
+    out: dict[str, Any] = {}
+    if "verified_commit" in raw:
+        out["verified_commit"] = validate_full_sha(raw["verified_commit"], f"{label}.verified_commit")
+    if "verified_at" in raw:
+        stamp = raw["verified_at"]
+        if not isinstance(stamp, str) or not stamp.strip():
+            raise ValueError(f"{label}.verified_at must be a non-empty string; got {stamp!r}")
+        out["verified_at"] = stamp.strip()
+    if "exit_code" in raw:
+        code = raw["exit_code"]
+        if type(code) is not int or code == 0 or code in _ENV_EXIT_CODES:
+            raise ValueError(f"{label}.exit_code must be the negative control's real nonzero exit code; got {code!r}")
+        out["exit_code"] = code
+    return out
+
+
+def _validate_sensitivity_probe(raw: Any, idx: int) -> dict[str, Any]:
+    label = f"sensitivity_probes[{idx}]"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be an object")
+    unknown = sorted(str(k) for k in raw if k not in SENSITIVITY_PROBE_KEYS)
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {unknown!r}; allowed: {', '.join(SENSITIVITY_PROBE_KEYS)}")
+    name = raw.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"{label}.name must be a non-empty string")
+    probe: dict[str, Any] = {
+        "name": name.strip(),
+        "command": _validate_command(raw.get("command"), f"{label}.command"),
+        "negative_command": _validate_command(raw.get("negative_command"), f"{label}.negative_command"),
+    }
+    if "timeout" in raw:
+        probe["timeout"] = _validate_timeout(raw["timeout"])
+    if "description" in raw:
+        if not isinstance(raw["description"], str):
+            raise ValueError(f"{label}.description must be a string")
+        probe["description"] = raw["description"]
+    return {**probe, **_validate_probe_receipt(raw, label)}
+
+
+def validate_sensitivity_probes(probes: Any) -> list[dict[str, Any]]:
+    """Validate the optional top-level `sensitivity_probes` list (``None`` = none declared); ``ValueError`` on misuse.
+
+    Each probe pairs a positive control ``command`` (must exit 0) with a faulted ``negative_command`` that must
+    fail for real, proving the check can detect the fault it targets."""
+    if probes is None:
+        return []
+    if not isinstance(probes, list):
+        raise ValueError("sensitivity_probes must be a list of {name, command, negative_command} objects")
+    out = [_validate_sensitivity_probe(raw, idx) for idx, raw in enumerate(probes)]
+    names = [p["name"] for p in out]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise ValueError(f"duplicate sensitivity probe name(s) {dupes!r}")
+    return out
+
+
+def _sensitivity_verdict(positive: dict[str, Any], negative: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """``{ok, vacuous, unrunnable, errors}`` for one positive / negative control pair."""
+    if not positive["ok"]:
+        why = "timed out" if positive["timed_out"] else f"exit {positive['exit_code']}"
+        return {"ok": False, "vacuous": False, "unrunnable": False,
+                "errors": [f"the positive control does not pass ({why}); fix it before proving sensitivity"]}
+    assert negative is not None
+    code = negative["exit_code"]
+    if negative["timed_out"] or code is None or code in _ENV_EXIT_CODES:
+        why = "timed out" if negative["timed_out"] else f"exit {code}"
+        return {"ok": False, "vacuous": False, "unrunnable": True,
+                "errors": [f"the negative control could not run ({why}): it proves nothing (unrunnable probe)"]}
+    if code == 0:
+        return {"ok": False, "vacuous": True, "unrunnable": False,
+                "errors": ["the negative control exited 0: the check does not detect the injected fault (vacuous probe)"]}
+    return {"ok": True, "vacuous": False, "unrunnable": False, "errors": []}
+
+
+def _prove_sensitivity_pair(root: Path, command: Any, negative_command: Any, timeout: int) -> dict[str, Any]:
+    positive = _run_command(command, root, timeout)
+    negative = _run_command(negative_command, root, timeout) if positive["ok"] else None
+    return {**_sensitivity_verdict(positive, negative), "positive_result": positive, "negative_result": negative}
+
+
+def prove_probe_sensitivity(
+    repo_spec: str,
+    *,
+    command: str | list[str],
+    negative_command: str | list[str],
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+) -> dict[str, Any]:
+    """Prove a verification probe is sensitive: ``command`` (positive control) must exit 0 on the checkout and
+    ``negative_command`` (the same check with a fault injected) must exit with a real nonzero code. Exit 0 is
+    flagged ``vacuous``; 126 / 127 / a timeout ``unrunnable``. Both run in place: the repo is never copied and
+    nothing here writes to it."""
+    target = _resolve_repo(repo_spec)
+    root: Path = target["path"]
+    cmd = _validate_command(command, "command")
+    negative = _validate_command(negative_command, "negative_command")
+    timeout = _validate_timeout(timeout)
+    proof = _prove_sensitivity_pair(root, cmd, negative, timeout)
+    return {"repo": target["repo"], "repo_path": str(root), "command": cmd, "negative_command": negative,
+            "timeout": timeout, **proof, "sensitive": proof["ok"]}
+
+
+def _run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prove every declared `sensitivity_probes` entry (`harness init --prove`)."""
+    out: list[dict[str, Any]] = []
+    for probe in probes:
+        timeout = int(probe.get("timeout") or DEFAULT_HOOK_TIMEOUT)
+        proof = _prove_sensitivity_pair(repo_path, probe["command"], probe["negative_command"], timeout)
+        errors = [f"sensitivity probe {probe['name']!r}: {e}" for e in proof["errors"]]
+        negative_exit = (proof["negative_result"] or {}).get("exit_code")
+        out.append({**proof, "name": probe["name"], "exit_code": negative_exit, "errors": errors,
+                    "error": "; ".join(errors) or None})
+    return out
+
+
+def _record_sensitivity_receipts(repo_path: Path, probes: list[dict[str, Any]],
+                                 results: list[dict[str, Any]]) -> None:
+    """Stamp each proven probe (in place) with `verified_commit` / `verified_at` / the negative `exit_code`."""
+    by_name = {r["name"]: r for r in results if r["ok"]}
+    head = _head_commit(repo_path) if _is_git_repo(repo_path) else None
+    for probe in probes:
+        res = by_name.get(probe["name"])
+        if res is None:
+            continue
+        probe.pop("verified_commit", None)
+        probe.update(verified_at=_now_iso(), exit_code=res["negative_result"]["exit_code"])
+        if head:
+            probe["verified_commit"] = head
+
+
+# ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
 
@@ -2318,14 +2562,21 @@ def _validate_manifest(manifest: dict[str, Any]) -> list[str]:
         errors.append(f"harness.json `feature_map` must be a list; got {type(fmap).__name__}")
     else:
         errors.extend(_feature_map_errors(fmap))
-    surfaces = manifest.get("discovered_surfaces")
-    if surfaces is not None:
-        if not isinstance(surfaces, dict):
-            errors.append("harness.json `discovered_surfaces` must be an object")
-        else:
-            for key in ("routes", "cli_commands", "entrypoints"):
-                if key in surfaces and not _is_str_list(surfaces[key]):
-                    errors.append(f"harness.json `discovered_surfaces.{key}` must be a list of strings")
+    return errors + _manifest_metadata_errors(manifest)
+
+
+def _surfaces_errors(surfaces: Any) -> list[str]:
+    if surfaces is None:
+        return []
+    if not isinstance(surfaces, dict):
+        return ["harness.json `discovered_surfaces` must be an object"]
+    return [f"harness.json `discovered_surfaces.{key}` must be a list of strings"
+            for key in ("routes", "cli_commands", "entrypoints") if key in surfaces and not _is_str_list(surfaces[key])]
+
+
+def _manifest_metadata_errors(manifest: dict[str, Any]) -> list[str]:
+    """Schema errors of the optional manifest fields: surfaces, base_commit, stack, hooks, sensitivity_probes."""
+    errors = _surfaces_errors(manifest.get("discovered_surfaces"))
     base_commit = manifest.get("base_commit")
     if base_commit is not None and not isinstance(base_commit, str):
         errors.append("harness.json `base_commit` must be a string or null")
@@ -2335,6 +2586,10 @@ def _validate_manifest(manifest: dict[str, Any]) -> list[str]:
         validate_hooks(manifest.get("hooks", []))
     except ValueError as exc:
         errors.append(f"harness.json hooks invalid: {exc}")
+    try:
+        validate_sensitivity_probes(manifest.get("sensitivity_probes"))
+    except ValueError as exc:
+        errors.append(f"harness.json sensitivity_probes invalid: {exc}")
     return errors
 
 
@@ -2506,8 +2761,7 @@ def _merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
     if not later.get("checked"):
         return gate
     merged = dict(gate) if gate.get("checked") else dict(later)
-    for key in ("removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
-                "loosened_formal_hooks", "loosened_code_health_hooks", "findings"):
+    for key in (*_GATE_LIST_KEYS, "findings"):
         merged[key] = list(dict.fromkeys([*(gate.get(key) or []), *(later.get(key) or [])]))
     merged["visual_baseline_changes"] = _merge_baseline_changes(
         list(gate.get("visual_baseline_changes") or []), list(later.get("visual_baseline_changes") or [])
@@ -3069,6 +3323,7 @@ def _baseline_gates(root: Path, sha: str) -> Optional[dict[str, Any]]:
         "source": HARNESS_JSON_NAME if manifest is not None else VERIFY_MD_NAME,
         "hooks": hooks,
         "doctor": list(phases.get("doctor") or []),
+        "sensitivity_probes": (manifest or {}).get("sensitivity_probes"),
     }
 
 
@@ -3143,54 +3398,99 @@ def _code_health_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any])
     if live_hook.get("kind") != "code_health":
         return [f"changes its kind from `code_health` to {live_hook.get('kind')!r}"]
     reasons: list[str] = []
-    for key in ("max_crap", "max_clone_percent"):
+    for key, valid in (("max_crap", _valid_positive_number), ("max_clone_percent", _valid_percent)):
         base_v, live_v = base_hook.get(key), live_hook.get(key)
         if key not in base_hook:
             continue
         if key not in live_hook:
             reasons.append(f"removes its committed `{key}` ({base_v!r})")
-        elif not _finite_number(live_v) or (_finite_number(base_v) and live_v > base_v):
+        elif not valid(live_v) or (valid(base_v) and live_v > base_v):
             reasons.append(f"raises `{key}` from {base_v!r} to {live_v!r}")
     return reasons
 
 
-def _gate_code_health_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
-                                    live_by_name: dict[str, Any], short: str) -> None:
+def _gate_kind_hook_findings(result: dict[str, Any], baseline_hooks: list[Any], live_by_name: dict[str, Any],
+                             short: str, kind: str, loosening: Callable[[dict[str, Any], dict[str, Any]], list[str]]
+                             ) -> None:
+    """Record every committed ``kind`` hook that its live counterpart weakens (``loosening`` reasons)."""
+    key = f"loosened_{kind}_hooks"
     for hook in baseline_hooks:
         name = str(hook.get("name") or "").strip()
         current = live_by_name.get(name)
-        if not name or hook.get("kind") != "code_health" or current is None:
+        if not name or hook.get("kind") != kind or current is None:
             continue
-        reasons = _code_health_loosening(hook, current)
-        if reasons and name not in result["loosened_code_health_hooks"]:
-            result["loosened_code_health_hooks"].append(name)
-            result["findings"].extend(f"Gate loosening: code_health hook {name!r} {why} (vs {short})" for why in reasons)
+        reasons = loosening(hook, current)
+        if reasons and name not in result[key]:
+            result[key].append(name)
+            result["findings"].extend(f"Gate loosening: {kind} hook {name!r} {why} (vs {short})" for why in reasons)
+
+
+def _gate_code_health_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                                    live_by_name: dict[str, Any], short: str) -> None:
+    _gate_kind_hook_findings(result, baseline_hooks, live_by_name, short, "code_health", _code_health_loosening)
+
+
+def _threshold_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any], key: str,
+                         valid: Callable[[Any], bool]) -> list[str]:
+    """A committed floor ``key`` that the live hook removes, invalidates or lowers (equal or higher is tightening)."""
+    if key not in base_hook:
+        return []
+    base_v, live_v = base_hook.get(key), live_hook.get(key)
+    if key not in live_hook:
+        return [f"removes its committed `{key}` ({base_v!r})"]
+    if not valid(live_v) or (valid(base_v) and live_v < base_v):
+        return [f"lowers `{key}` from {base_v!r} to {live_v!r}"]
+    return []
+
+
+def _mutation_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
+    """Ways ``live_hook`` weakens the committed `mutation` ``base_hook``: a kind change, a lowered / removed /
+    invalidated `min_kill_rate` or `max_mutants`, a changed or removed `manifest_path`, or a committed
+    `changed_only: false` narrowed to `true` / omitted (the default scope is changed-only)."""
+    if live_hook.get("kind") != "mutation":
+        return [f"changes its kind from `mutation` to {live_hook.get('kind')!r}"]
+    reasons = _threshold_loosening(base_hook, live_hook, "min_kill_rate", _valid_percent)
+    reasons += _threshold_loosening(base_hook, live_hook, "max_mutants", _positive_int)
+    if "manifest_path" in base_hook and live_hook.get("manifest_path") != base_hook["manifest_path"]:
+        reasons.append(f"changes its committed `manifest_path` from {base_hook['manifest_path']!r} to "
+                       f"{live_hook.get('manifest_path')!r}")
+    if base_hook.get("changed_only") is False and live_hook.get("changed_only") is not False:
+        reasons.append("narrows `changed_only` from false to changed files only")
+    return reasons
+
+
+def _gate_mutation_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                                 live_by_name: dict[str, Any], short: str) -> None:
+    _gate_kind_hook_findings(result, baseline_hooks, live_by_name, short, "mutation", _mutation_loosening)
+
+
+def _probe_names(probes: Any) -> list[str]:
+    items = probes if isinstance(probes, list) else []
+    names = (str(p.get("name") or "").strip() for p in items if isinstance(p, dict))
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def _gate_sensitivity_probe_findings(result: dict[str, Any], baseline_probes: Any, live_probes: Any,
+                                     short: str) -> None:
+    live = set(_probe_names(live_probes))
+    for name in _probe_names(baseline_probes):
+        if name not in live:
+            result["removed_sensitivity_probes"].append(name)
+            result["findings"].append(f"Gate loosening: sensitivity probe {name!r} (committed at {short}) was removed")
 
 
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
     """Strictly read-only: flag required hooks removed or downgraded to optional, dropped Doctor commands,
     committed `visual_diff` hooks whose command is edited, `max_diff` raised/removed/invalidated, or baseline
     unfrozen, committed `formal_spec` hooks whose kind changes or `covers` shrink, committed `code_health` hooks whose
-    kind changes or whose `max_crap` / `max_clone_percent` is raised or removed, and frozen
+    kind changes or whose `max_crap` / `max_clone_percent` is raised or removed, committed `mutation` hooks whose
+    kind, `manifest_path` or `changed_only: false` scope changes or whose `min_kill_rate` / `max_mutants` is lowered
+    or removed, removed committed `sensitivity_probes`, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
     `.factonio/` with the harness committed at ``base_ref``. A committed schema v1 base (`invariant` hooks) is
     read as-is, so migrating it to v2 kinds is no loosening while dropped or downgraded gates still are."""
     root = Path(repo_path).expanduser()
-    result: dict[str, Any] = {
-        "checked": False,
-        "loosened": False,
-        "base_ref": base_ref,
-        "base_commit": None,
-        "baseline_source": None,
-        "removed_required_hooks": [],
-        "downgraded_hooks": [],
-        "removed_doctor_commands": [],
-        "loosened_visual_hooks": [],
-        "loosened_formal_hooks": [],
-        "loosened_code_health_hooks": [],
-        "visual_baseline_changes": [],
-        "findings": [],
-    }
+    result = _unchecked_gate(base_ref)
     ref = _validate_ref(base_ref) if base_ref is not None else None
     if not _is_git_repo(root):
         if ref is not None:
@@ -3214,7 +3514,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
         if not any(_frozen_baseline_globs(h) for h in live_hooks
                    if isinstance(h, dict) and str(h.get("name") or "").strip()):
             return result
-        baseline = {"source": "live", "hooks": [], "doctor": []}
+        baseline = {"source": "live", "hooks": [], "doctor": [], "sensitivity_probes": None}
     result["checked"] = True
     result["baseline_source"] = baseline["source"]
 
@@ -3226,6 +3526,9 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     _gate_visual_hook_findings(result, baseline["hooks"], live_by_name, short)
     _gate_formal_hook_findings(result, baseline["hooks"], live_by_name, short)
     _gate_code_health_hook_findings(result, baseline["hooks"], live_by_name, short)
+    _gate_mutation_hook_findings(result, baseline["hooks"], live_by_name, short)
+    _gate_sensitivity_probe_findings(result, baseline["sensitivity_probes"],
+                                     (live["manifest"] or {}).get("sensitivity_probes"), short)
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = _collect_frozen_globs(baseline["hooks"], live_hooks)
     result["visual_baseline_changes"] = _frozen_baseline_changes(root, frozen, sha)
@@ -3263,12 +3566,7 @@ def _frozen_contract_gate(root: Path, sha: str, frozen: dict[str, list[str]],
                           base_ref: Optional[str]) -> dict[str, Any]:
     """Re-check the pre-execution frozen contract after Doctor/hooks ran, whatever they did to `.factonio/`: a
     frozen hook removed or unfrozen meanwhile is flagged, and its baselines are still compared with ``sha``."""
-    result: dict[str, Any] = {
-        "checked": True, "loosened": False, "base_ref": base_ref, "base_commit": sha,
-        "baseline_source": "pre-execution", "removed_required_hooks": [], "downgraded_hooks": [],
-        "removed_doctor_commands": [], "loosened_visual_hooks": [], "loosened_formal_hooks": [],
-        "loosened_code_health_hooks": [], "visual_baseline_changes": [], "findings": [],
-    }
+    result = {**_unchecked_gate(base_ref), "checked": True, "base_commit": sha, "baseline_source": "pre-execution"}
     now = _collect_frozen_globs([], discover_harness(root)["hooks"])
     for name, globs in frozen.items():
         dropped = [g for g in globs if g not in now.get(name, [])]
@@ -3766,12 +4064,17 @@ def _frozen_baseline_base(root: Path, base_ref: Optional[str], base_sha: Optiona
     return sha if proc.returncode == 0 and sha else base_sha
 
 
+# Every name list a gate-loosening result carries (`visual_baseline_changes` and `findings` merge separately).
+_GATE_LIST_KEYS: tuple[str, ...] = (
+    "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
+    "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
+)
+
+
 def _unchecked_gate(base_ref: Optional[str]) -> dict[str, Any]:
     return {
         "checked": False, "loosened": False, "base_ref": base_ref, "base_commit": None, "baseline_source": None,
-        "removed_required_hooks": [], "downgraded_hooks": [], "removed_doctor_commands": [],
-        "loosened_visual_hooks": [], "loosened_formal_hooks": [], "loosened_code_health_hooks": [],
-        "visual_baseline_changes": [], "findings": [],
+        **{key: [] for key in _GATE_LIST_KEYS}, "visual_baseline_changes": [], "findings": [],
     }
 
 

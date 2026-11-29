@@ -51,6 +51,7 @@ Before committing, reread your own diff (`git diff origin/<default_branch>...HEA
 - **No unjustified suppressions:** remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests, and widened `except`/`catch` blocks unless each carries a one-line justification tied to a real constraint.
 - **Behavioral tests:** tests assert observable behavior (return values, state transitions, CLI exit codes, API responses), not that an internal helper was merely called.
 - **Small verifiable commits:** each commit builds and passes tests on its own and does one thing; separate mechanical moves/renames from behavior changes.
+- **Mutation-hardening tests:** when the repo enables a `mutation` hook, put tests written to kill surviving mutants in a dedicated test file/module (e.g. `tests/test_mutation_hardening.py`), separate from core behavioral/acceptance tests, so either suite can change without silently weakening the other.
 
 ### 2c. Stacked Units
 
