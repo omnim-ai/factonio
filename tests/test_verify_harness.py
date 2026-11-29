@@ -1111,7 +1111,8 @@ class TestImplementationVerificationContract(unittest.TestCase):
         assert task is not None
         return task
 
-    def _formal_repo(self, home: Path) -> Path:
+    @staticmethod
+    def _formal_repo(home: Path) -> Path:
         from factonio.harness import bootstrap_verify_harness
         from factonio.repos import add_repo
 
@@ -1374,6 +1375,214 @@ class TestImplementationVerificationContract(unittest.TestCase):
             self.assertIn("- Formal spec `abs-trace` covers `e.py`\n", contract)
             for needle in ("passwd", "shadow", "x.qnt", "a\\b"):
                 self.assertNotIn(needle, contract)
+
+
+_BB_VALID_HOOKS: list[dict[str, Any]] = [
+    {"name": "unit", "kind": "static_check", "command": "true"},
+    {"name": "pixels", "kind": "visual_diff", "command": "true", "optional": True},
+    {"name": "no-kind", "command": "true"},
+    {"name": "none-kind", "kind": None, "command": "true"},
+    {"name": "holdout-runner", "kind": "custom", "command": "true"},
+]
+_BB_DECLARED_LINE = (
+    "- Declared hooks: `unit` (static_check, required), `pixels` (visual_diff, optional), "
+    "`no-kind` (custom, required), `none-kind` (custom, required), `holdout-runner` (custom, required)\n"
+)
+_BAD_TOKENS: list[Any] = [
+    "sur\ud800rogate", "lo\udfffw", "bidi\u2066evil\u2069", "rtl\u202eevil", "zw\u200bsp", "\ufeffbom",
+    "new\nline", "nul\x00byte", "nel\x85c1", "ls\u2028sep", "ps\u2029sep", "bt`inject", "", "   ",
+    "o" * 1025, 123, 0, False, True, [], {}, ["x"], {"a": 1},
+]
+
+
+def _bad_hooks() -> list[dict[str, Any]]:
+    hooks = [{"name": bad, "kind": "static_check", "command": "true"} for bad in _BAD_TOKENS]
+    hooks += [{"name": f"badkind{i}", "kind": bad, "command": "true"} for i, bad in enumerate(_BAD_TOKENS)]
+    return hooks
+
+
+def _set_manifest_hooks(repo: Path, hooks: list[dict[str, Any]]) -> None:
+    """Replace the manifest hooks; `ensure_ascii` writes lone surrogates as JSON ``\\ud800`` escapes."""
+    path = repo / ".factonio" / "harness.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["hooks"] = hooks
+    path.write_text(json.dumps(manifest, ensure_ascii=True), encoding="utf-8")
+
+
+def _task_body(task_id: str) -> str:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        task = kb.get_task(conn, task_id)
+    assert task is not None
+    return task.body or ""
+
+
+def _assert_inline_clean(case: unittest.TestCase, text: str) -> None:
+    case.assertFalse(any(0xD800 <= ord(ch) <= 0xDFFF for ch in text))
+    for needle in ("rogate", "evil", "zw\u200b", "\ufeff", "bom", "new\nline", "\x00", "\x85", "\u2028", "\u2029",
+                   "inject", "o" * 1025, "`123`", "`0`", "`False`", "`True`", "`[]`", "`{}`", "badkind"):
+        case.assertNotIn(needle, text)
+
+
+class TestBlackboxHarnessHookSanitization(unittest.TestCase):
+    """Black-Box `## Repo Verification Harness` hook metadata is inline-safe and fail-closed in every mode."""
+
+    TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
+
+    def _repo(self, home: Path, hooks: list[dict[str, Any]]) -> tuple[Path, str]:
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.repos import add_repo
+
+        repo = _make_repo(home)
+        add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+        bootstrap_verify_harness("acme/svc", hooks=[{"name": "unit", "kind": "static_check", "command": "true"}])
+        _set_manifest_hooks(repo, hooks)
+        _git(repo, "checkout", "-q", "-b", "feat/x")
+        return repo, _commit_all(repo, "harness")
+
+    def _spawn_all_modes(self, sha: str) -> list[tuple[str, dict[str, Any]]]:
+        from factonio.orchestrator import spawn_verification_pair
+
+        local = {"branch": "feat/x", "base_branch": "main", "head_sha": sha}
+        high = {"rigor": "high", "panel_models": self.TWO_VENDORS}
+        return [
+            ("standard-pr", spawn_verification_pair("acme/svc", "acme-svc-bb1", 1, session_id="s")),
+            ("standard-local", spawn_verification_pair("acme/svc", "acme-svc-bb2", session_id="s", **local)),
+            ("high-pr", spawn_verification_pair("acme/svc", "acme-svc-bb3", 2, session_id="s", **high)),
+            ("high-local", spawn_verification_pair("acme/svc", "acme-svc-bb4", session_id="s", **local, **high)),
+        ]
+
+    @staticmethod
+    def _lanes(res: dict[str, Any]) -> list[tuple[str, str]]:
+        lanes = (res.get("panel") or {}).get("lanes") or [res]
+        return [(lane["verify_diff_task_id"], lane["verify_blackbox_task_id"]) for lane in lanes]
+
+    def test_malformed_hooks_drop_and_valid_siblings_keep_exact_format_in_all_modes(self):
+        from factonio.orchestrator import _format_harness_section
+
+        with isolated_hermes_home() as home:
+            repo, sha = self._repo(home, [*_BB_VALID_HOOKS[:2], *_bad_hooks(), *_BB_VALID_HOOKS[2:]])
+            section = _format_harness_section(repo)
+            self.assertIn(_BB_DECLARED_LINE, section)
+            _assert_inline_clean(self, section)
+            for mode, res in self._spawn_all_modes(sha):
+                lanes = self._lanes(res)
+                self.assertEqual(len(lanes), 2 if mode.startswith("high") else 1, mode)
+                for diff_id, bb_id in lanes:
+                    with self.subTest(mode=mode, card=bb_id):
+                        bb_body, diff_body = _task_body(bb_id), _task_body(diff_id)
+                        self.assertIn("## Repo Verification Harness", bb_body)
+                        self.assertIn(_BB_DECLARED_LINE, bb_body)
+                        self.assertEqual(bb_body.count("- Declared hooks:"), 1)
+                        _assert_inline_clean(self, bb_body)
+                        self.assertNotIn("Repo Verification Harness", diff_body)
+                        self.assertNotIn(".factonio", diff_body)
+
+    def test_all_malformed_hooks_keep_section_but_omit_declared_hooks_in_all_modes(self):
+        from factonio.orchestrator import _format_harness_section
+
+        with isolated_hermes_home() as home:
+            repo, sha = self._repo(home, _bad_hooks())
+            section = _format_harness_section(repo)
+            self.assertIn("## Repo Verification Harness", section)
+            self.assertNotIn("- Declared hooks:", section)
+            for mode, res in self._spawn_all_modes(sha):
+                self.assertTrue(res["harness_present"], mode)
+                for _diff_id, bb_id in self._lanes(res):
+                    with self.subTest(mode=mode, card=bb_id):
+                        bb_body = _task_body(bb_id)
+                        self.assertIn("## Repo Verification Harness", bb_body)
+                        self.assertIn(str(repo / ".factonio" / "verify.md"), bb_body)
+                        self.assertNotIn("- Declared hooks:", bb_body)
+                        _assert_inline_clean(self, bb_body)
+
+    def test_harness_section_validates_paths_and_skips_non_dict_hooks(self):
+        from factonio.orchestrator import _format_harness_section
+
+        info = {"present": True, "verify_md": "/r/holdout/.factonio/verify.md", "harness_json": "/r/.factonio/h.json",
+                "hooks": ["not-a-hook", 7, None, ["x"], {"name": "ok", "kind": "custom"}]}
+        with mock.patch("factonio.orchestrator.discover_harness", return_value=info):
+            section = _format_harness_section("/r")
+            self.assertIn("- Playbook: `/r/holdout/.factonio/verify.md` (`.factonio/verify.md`)\n", section)
+            self.assertIn("- Manifest: `/r/.factonio/h.json` (`.factonio/harness.json`)\n", section)
+            self.assertIn("- Declared hooks: `ok` (custom, required)\n", section)
+        for bad in ("/r/a`b/h.json", "/r/\ud800/h.json", "/r/\u202e/h.json", 5, ""):
+            with self.subTest(manifest=ascii(bad)), mock.patch(
+                "factonio.orchestrator.discover_harness", return_value={**info, "harness_json": bad}
+            ):
+                section = _format_harness_section("/r")
+                self.assertIn("## Repo Verification Harness", section)
+                self.assertNotIn("- Manifest:", section)
+            with self.subTest(playbook=ascii(bad)), mock.patch(
+                "factonio.orchestrator.discover_harness", return_value={**info, "verify_md": bad}
+            ):
+                self.assertEqual(_format_harness_section("/r"), "")
+
+    def test_hooks_line_token_classes_and_holdout_policy(self):
+        from factonio.orchestrator import _contract_hooks_line, _safe_inline_token
+
+        for bad in _BAD_TOKENS:
+            with self.subTest(value=ascii(bad)):
+                self.assertIsNone(_safe_inline_token(bad))
+        self.assertEqual(_safe_inline_token("o" * 1024), "o" * 1024)
+        self.assertEqual(_safe_inline_token("holdout/x"), "holdout/x")
+        hooks: list[Any] = ["str", 1, None, {"name": "holdout-a"}, {"name": "b", "kind": None}]
+        self.assertEqual(_contract_hooks_line(hooks), "- Declared hooks: `b` (custom, required)")
+        self.assertEqual(_contract_hooks_line(hooks, forbid_holdout=False),
+                         "- Declared hooks: `holdout-a` (custom, required), `b` (custom, required)")
+        self.assertIsNone(_contract_hooks_line(_bad_hooks(), forbid_holdout=False))
+        self.assertIsNone(_contract_hooks_line([]))
+
+
+class TestNonStringFormalSpecNames(unittest.TestCase):
+    """A schema-invalid non-string `formal_spec` name is never coerced into a rendered name."""
+
+    _NAMES: list[Any] = [123, True, ["x"], {"a": 1}, None]
+
+    def _repo(self, home: Path) -> Path:
+        repo = TestImplementationVerificationContract._formal_repo(home)
+        _write(repo, ".factonio/formal/trace2.json", json.dumps({"spec_path": ".factonio/formal/extra.tla"}))
+        return repo
+
+    def _hooks(self) -> list[dict[str, Any]]:
+        return [{"name": n, "kind": "formal_spec", "command": "true", "covers": ["src/*.py"],
+                 "trace_config": ".factonio/formal/trace2.json"} for n in self._NAMES]
+
+    def test_discovery_rejects_non_string_names_without_masking_models(self):
+        from factonio.orchestrator import _discover_formal_contract_paths
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            entries, extra = _discover_formal_contract_paths(repo, self._hooks())
+            self.assertEqual([e[0] for e in entries], [""] * len(self._NAMES))
+            self.assertEqual({e[3] for e in entries}, {".factonio/formal/extra.tla"})
+            self.assertEqual(extra, [".factonio/formal/extra.tla", ".factonio/formal/model.qnt"])
+            named = [{"name": "real", "kind": "formal_spec", "covers": ["a.py"],
+                      "trace_config": ".factonio/formal/trace2.json"}, *self._hooks()]
+            self.assertEqual(_discover_formal_contract_paths(repo, named)[1], [".factonio/formal/model.qnt"])
+
+    def test_impl_and_quick_cards_never_render_coerced_formal_names(self):
+        from factonio.orchestrator import spawn_implementation_card, start_workstream
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["hooks"].extend(self._hooks())
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            impl = spawn_implementation_card("acme/svc", "acme-svc-fn1", "Unit", "Do it.", session_id="s")
+            quick = start_workstream("acme/svc", "Fix typo", kind="quick", session_id="s")
+            direct = start_workstream("acme/svc", "Fix the CLI", skip_define=True, session_id="s")
+            for task_id in (impl["task_id"], quick["task_id"], direct["task_id"]):
+                body = _task_body(task_id)
+                contract = body[body.index("## Repo Verification Contract"):body.index("trace replay all pass.")]
+                self.assertIn("- Formal spec `consensus-formal` covers `svc/*.py`, `api/server.py`", contract)
+                self.assertIn("- Formal models: `.factonio/formal/extra.tla`\n", contract)
+                self.assertEqual(contract.count("- Formal spec "), 1)
+                for needle in ("`123`", "`True`", "['x']", "{'a': 1}", "`None`", "src/*.py"):
+                    self.assertNotIn(needle, contract)
 
 
 _UNRAN_PROOF = {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None,
