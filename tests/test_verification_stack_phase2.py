@@ -750,6 +750,18 @@ def _func(src: str) -> Any:
 
 DISPATCH = "def f(k):\n" + "".join(
     f"    {'if' if i == 0 else 'elif'} k == {i}:\n        return {i}\n" for i in range(12)) + "    else:\n        return -1\n"
+# CC 13 `match` dispatch; `{guard}` is spliced onto `case 5` (empty: genuinely flat).
+MATCH_DISPATCH = "def f(k, y):\n    match k:\n" + "".join(
+    f"        case {i}{{guard}}:\n            return {i}\n" if i == 5 else f"        case {i}:\n            return {i}\n"
+    for i in range(11)) + "        case _:\n            return -1\n"
+
+
+def _run_health_file(src: str) -> tuple[int, dict[str, Any]]:
+    """Exit code and report of the public CLI on one module holding ``src`` (``--files``, max_crap 10)."""
+    with isolated_hermes_home() as home:
+        path = home / "m.py"
+        path.write_text(src, encoding="utf-8")
+        return _run_tool("--files", str(path), "--max-crap", "10")
 
 
 class TestCodeHealthCheckAnalysis(unittest.TestCase):
@@ -773,6 +785,26 @@ class TestCodeHealthCheckAnalysis(unittest.TestCase):
         for src in (looped, nested, mixed.replace("    else:\n        return -1\n", "") + "    return 0\n", boolean):
             report = code_health.analyze_source("m.py", src, max_crap=10)
             self.assertEqual([v["function"] for v in report["violations"]], ["f"], src)
+
+    def test_guarded_match_and_complex_if_tests_are_never_flat(self):
+        flat_match = MATCH_DISPATCH.format(guard="")
+        report = code_health.analyze_source("m.py", flat_match, max_crap=10)
+        self.assertEqual(([e["function"] for e in report["exempt"]], report["violations"]), (["f"], []))
+        self.assertEqual(report["checked"][0]["complexity"], 13)
+        guards = (" if any(j for j in range(k))", " if k and y", " if (1 if y else 0)", " if y")
+        for guard in guards:
+            src = MATCH_DISPATCH.format(guard=guard)
+            report = code_health.analyze_source("m.py", src, max_crap=10)
+            self.assertEqual(([v["function"] for v in report["violations"]], report["exempt"]), (["f"], []), src)
+            self.assertEqual(_run_health_file(src)[0], 1, src)
+        for test in ("any(j for j in range(k))", "k in [j for j in range(3)]", "k == {j: j for j in y}",
+                     "k == {j for j in y}", "(1 if y else 0)", "(lambda: k if y else 0)()"):
+            src = DISPATCH.replace("k == 5:", f"{test}:")
+            report = code_health.analyze_source("m.py", src, max_crap=10)
+            self.assertEqual(([v["function"] for v in report["violations"]], report["exempt"]), (["f"], []), src)
+            self.assertEqual(_run_health_file(src)[0], 1, src)
+        self.assertEqual(_run_health_file(DISPATCH)[0], 0)
+        self.assertEqual(_run_health_file(flat_match)[0], 0)
 
     def test_crap_uses_function_coverage_when_measured(self):
         src = "def f(a, b, c):\n    if a:\n        return 1\n    if b:\n        return 2\n    if c:\n        return 3\n    return 4\n"

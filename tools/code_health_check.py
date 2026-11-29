@@ -4,7 +4,7 @@
 CRAP = CC^2 * (1 - coverage)^3 + CC, with per-function line coverage from a coverage.py JSON report
 (`--coverage-json` / `FACTONIO_COVERAGE_JSON`); without a report (or for a file it does not measure) CRAP is the
 static floor `CC`. A function over `max_crap` fails unless it is a single flat dispatch: at most one top-level
-`if/elif/else` chain or `match`, with no loops, comprehensions, `try`, nested branches or boolean operators.
+`if/elif/else` chain or unguarded `match`, with no loops, comprehensions, `try`, nested branches or boolean operators.
 
 Only production Python files are checked (no `tests/` or hidden directories). With `changed_only` (default) the
 scope is the functions touched since the merge-base of `FACTONIO_BASE_REF` (default `HEAD`: working-tree edits)
@@ -75,11 +75,11 @@ def _chain_bodies(stmt: ast.stmt) -> Optional[list[list[ast.stmt]]]:
 
 
 def is_flat_dispatch(func: ast.AST) -> bool:
-    """At most one top-level `if/elif/else` chain or `match` whose branches (and the rest of the body) hold no
-    other branch, loop, comprehension, `try` or boolean operator."""
+    """At most one top-level `if/elif/else` chain or unguarded `match` whose branches, tests (and the rest of the
+    body) hold no other branch, loop, comprehension, `try` or boolean operator."""
     body = getattr(func, "body", [])
     chains = [s for s in body if isinstance(s, (ast.If, ast.Match))]
-    if len(chains) > 1:
+    if len(chains) > 1 or any(case.guard is not None for c in chains if isinstance(c, ast.Match) for case in c.cases):
         return False
     rest = [s for s in body if s not in chains]
     if chains:
