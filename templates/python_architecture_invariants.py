@@ -7,6 +7,8 @@ Materialized by `hermes factonio harness init` as `.factonio/architecture_check.
 - ADP: no NEW import cycle (top-level and function-local imports combined; Tarjan SCCs). A current cycle
   passes only when it is contained in a baselined cycle.
 - Pure Core: modules listed in ``pure_core_modules`` gain no NEW I/O import (subprocess, socket, sqlite3, ...).
+  With ``auto_discover_pure_core`` (the default when no module was pinned) every module named like a pure core
+  (``domain``, ``core``, ``validators``, ...) is checked too, including ones added after the baseline.
 - SDP (only when ``enforce_sdp`` is true): no NEW edge onto a less stable module (``I = Ce / (Ca + Ce)``).
 
 Usage:
@@ -137,8 +139,12 @@ def sdp_violations(graph: Mapping[str, set[str]]) -> list[list[str]]:
     return out
 
 
-def analyze(sources: Mapping[str, str], pure_core_modules: Iterable[str] = (), enforce_sdp: bool = False) -> dict[str, Any]:
-    """Current architecture state in the baseline JSON shape."""
+def analyze(sources: Mapping[str, str], pure_core_modules: Iterable[str] = (), enforce_sdp: bool = False,
+            auto_discover_pure_core: Optional[bool] = None) -> dict[str, Any]:
+    """Current architecture state in the baseline JSON shape; ``auto_discover_pure_core`` defaults to
+    "no module pinned"."""
+    pinned = set(pure_core_modules)
+    auto = not pinned if auto_discover_pure_core is None else bool(auto_discover_pure_core)
     names = {path: module_of(path) for path in sorted(sources)}
     modules = {mod for mod, _ in names.values()}
     graph: dict[str, set[str]] = {mod: set() for mod in modules}
@@ -151,11 +157,11 @@ def analyze(sources: Mapping[str, str], pure_core_modules: Iterable[str] = (), e
         edges, ext = scan(tree, mod, is_pkg, modules)
         graph[mod] |= edges
         external[mod] |= ext
-    pure = sorted(set(pure_core_modules) & modules) if pure_core_modules else sorted(
-        m for m in modules if set(m.split(".")) & PURE_CORE_NAMES)
+    discovered = {m for m in modules if set(m.split(".")) & PURE_CORE_NAMES} if auto else set()
+    pure = sorted((pinned & modules) | discovered)
     pure_io = {m: sorted(external[m] & IO_IMPORTS) for m in pure if external[m] & IO_IMPORTS}
-    return {"schema_version": 1, "cycles": cycles(graph), "pure_core_modules": pure, "pure_core_io": pure_io,
-            "enforce_sdp": bool(enforce_sdp), "sdp_violations": sdp_violations(graph)}
+    return {"schema_version": 1, "cycles": cycles(graph), "auto_discover_pure_core": auto, "pure_core_modules": pure,
+            "pure_core_io": pure_io, "enforce_sdp": bool(enforce_sdp), "sdp_violations": sdp_violations(graph)}
 
 
 def new_violations(current: Mapping[str, Any], baseline: Mapping[str, Any]) -> list[str]:
@@ -195,7 +201,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not isinstance(baseline, dict):
         print(f"architecture_check: baseline {baseline_path} must be a JSON object", file=sys.stderr)
         return 2
-    current = analyze(load_sources(root), baseline.get("pure_core_modules") or (), bool(baseline.get("enforce_sdp")))
+    auto = baseline.get("auto_discover_pure_core")
+    current = analyze(load_sources(root), baseline.get("pure_core_modules") or (), bool(baseline.get("enforce_sdp")),
+                      auto if isinstance(auto, bool) else None)
     if args.write_baseline:
         baseline_path.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return 0

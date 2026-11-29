@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import shlex
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -52,7 +53,9 @@ STACK_PROFILES: tuple[StackProfile, ...] = (
 
 @dataclass(frozen=True)
 class CapabilitySpec:
-    """One detectable tool: configured when a path pattern, a declared dependency or ``probe`` matches."""
+    """One detectable tool: configured when a path pattern, a declared dependency or ``probe`` matches;
+    installed when ``binary`` is on ``PATH`` or a repo-local ``installs`` path (``node_modules/...``) exists.
+    A package runner such as ``npx`` never counts as the tool itself."""
 
     category: str
     name: str
@@ -62,6 +65,11 @@ class CapabilitySpec:
     patterns: tuple[str, ...] = ()
     deps: tuple[str, ...] = ()
     probe: Optional[Callable[[Mapping[str, Any]], bool]] = None
+    installs: tuple[str, ...] = ()
+
+
+def _node_installs(package: str, binary: Optional[str] = None) -> tuple[str, ...]:
+    return ((f"node_modules/.bin/{binary}",) if binary else ()) + (f"node_modules/{package}/package.json",)
 
 
 def _dig(manifest: Any, *keys: str) -> Any:
@@ -83,15 +91,15 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    _has_key("pyproject", "tool", "mypy")),
     CapabilitySpec("typecheckers", "pyright", "python", "pyright", "npx --yes pyright", ("pyrightconfig.json",),
                    ("pyright",), _has_key("pyproject", "tool", "pyright")),
-    CapabilitySpec("typecheckers", "tsc", "js_ts", "npx", "npx --no-install tsc --noEmit", ("tsconfig.json",),
-                   ("typescript",)),
+    CapabilitySpec("typecheckers", "tsc", "js_ts", "tsc", "npx --no-install tsc --noEmit", ("tsconfig.json",),
+                   ("typescript",), installs=_node_installs("typescript", "tsc")),
     CapabilitySpec("typecheckers", "go-vet", "go", "go", "go vet ./...", ("go.mod",)),
     CapabilitySpec("typecheckers", "cargo-clippy", "rust", "cargo", "cargo clippy --all-targets -- -D warnings",
                    ("clippy.toml", ".clippy.toml"), probe=_has_key("cargo_toml", "lints", "clippy")),
     CapabilitySpec("typecheckers", "cargo-check", "rust", "cargo", "cargo check --all-targets", ("Cargo.toml",)),
     CapabilitySpec("db_schemas", "sql-migrations", "any", patterns=("migrations/*.sql", "db/migrations/", "sql/")),
-    CapabilitySpec("db_schemas", "prisma", "any", "npx", "npx --no-install prisma validate",
-                   ("prisma/schema.prisma",), ("prisma", "@prisma/client")),
+    CapabilitySpec("db_schemas", "prisma", "any", "prisma", "npx --no-install prisma validate",
+                   ("prisma/schema.prisma",), ("prisma", "@prisma/client"), installs=_node_installs("prisma", "prisma")),
     CapabilitySpec("db_schemas", "alembic", "python", "alembic", "alembic check", ("alembic.ini", "alembic/"),
                    ("alembic",)),
     CapabilitySpec("db_schemas", "supabase", "any", "supabase", "supabase db lint", ("supabase/migrations/",)),
@@ -99,25 +107,29 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    (ARCHITECTURE_TEST, ARCHITECTURE_CHECK)),
     CapabilitySpec("architecture_linters", "import-linter", "python", "lint-imports", "lint-imports",
                    (".importlinter",), ("import-linter",), _has_key("pyproject", "tool", "importlinter")),
-    CapabilitySpec("architecture_linters", "dependency-cruiser", "js_ts", "npx", None,
+    CapabilitySpec("architecture_linters", "dependency-cruiser", "js_ts", "depcruise", None,
                    (".dependency-cruiser.js", ".dependency-cruiser.cjs", ".dependency-cruiser.mjs",
-                    ".dependency-cruiser.json"), ("dependency-cruiser",)),
+                    ".dependency-cruiser.json"), ("dependency-cruiser",),
+                   installs=_node_installs("dependency-cruiser", "depcruise")),
     CapabilitySpec("architecture_linters", "depguard", "go", "golangci-lint", "golangci-lint run --new-from-rev=HEAD",
                    probe=_has_text("golangci", "depguard")),
     CapabilitySpec("architecture_linters", "rust-workspace", "rust", "cargo", "cargo check --workspace",
                    probe=_has_key("cargo_toml", "workspace")),
     CapabilitySpec("property_frameworks", "hypothesis", "python", "uv", None, deps=("hypothesis",)),
-    CapabilitySpec("property_frameworks", "fast-check", "js_ts", "npm", "npm test", deps=("fast-check",)),
+    CapabilitySpec("property_frameworks", "fast-check", "js_ts", None, "npm test", deps=("fast-check",),
+                   installs=_node_installs("fast-check")),
     CapabilitySpec("property_frameworks", "proptest", "rust", "cargo", "cargo test", deps=("proptest",)),
     CapabilitySpec("property_frameworks", "go-fuzz", "go", "go", "go test -run '^Fuzz' ./...",
                    probe=lambda m: bool(m.get("go_fuzz"))),
     CapabilitySpec("property_frameworks", "rapid", "go", "go", "go test ./...", probe=_has_text("go_mod", "pgregory.net/rapid")),
-    CapabilitySpec("code_health_tools", "jscpd", "any", "npx", f"{JSCPD} --silent .", (".jscpd.json",), ("jscpd",)),
+    CapabilitySpec("code_health_tools", "jscpd", "any", "jscpd", f"{JSCPD} --silent .", (".jscpd.json",), ("jscpd",),
+                   installs=_node_installs("jscpd", "jscpd")),
     CapabilitySpec("code_health_tools", "python-code-health", "python", "python3", "python3 tools/code_health_check.py",
                    ("tools/code_health_check.py",)),
     CapabilitySpec("formal_verifiers", "quint", "any", "quint", "quint verify", ("*.qnt",)),
     CapabilitySpec("formal_verifiers", "tlc", "any", "tlc", "tlc", ("*.tla",)),
 )
+LOCAL_INSTALL_PATHS: tuple[str, ...] = tuple(sorted({p for spec in CAPABILITY_SPECS for p in spec.installs}))
 
 
 def _path_matches(rel: str, pattern: str) -> bool:
@@ -169,10 +181,10 @@ def detect_stack_profiles(stack: Iterable[str], file_set: set[str]) -> list[str]
 
 
 def _capability(spec: CapabilitySpec, file_set: set[str], manifests: Mapping[str, Any], deps: set[str],
-                which: Callable[[str], Optional[str]]) -> Optional[dict[str, Any]]:
+                which: Callable[[str], Optional[str]], local: set[str]) -> Optional[dict[str, Any]]:
     paths = sorted(f for f in file_set if any(_path_matches(f, p) for p in spec.patterns))[:20]
     configured = bool(paths) or bool(deps & set(spec.deps)) or bool(spec.probe and spec.probe(manifests))
-    installed = bool(spec.binary) and which(spec.binary or "") is not None
+    installed = bool(local & set(spec.installs)) or (bool(spec.binary) and which(spec.binary or "") is not None)
     if not configured and not installed:
         return None
     return {"name": spec.name, "stack": spec.stack, "configured": configured, "installed": installed,
@@ -185,18 +197,21 @@ def detect_capabilities(
     manifests: Mapping[str, Any],
     stack_profiles: list[str],
     which: Callable[[str], Optional[str]],
+    local_installs: Iterable[str] = (),
 ) -> dict[str, list[dict[str, Any]]]:
     """Verification capabilities for the matched stacks (``stack: any`` always applies), sorted by name.
 
     Only an entry that is configured in the repository or installed on ``PATH`` is listed. ``manifests`` holds
     pre-loaded ``pyproject`` / ``package_json`` / ``cargo_toml`` dicts and ``go_mod`` / ``golangci`` /
-    ``requirements`` texts plus ``go_fuzz`` (Go test files declaring ``func Fuzz``)."""
+    ``requirements`` texts plus ``go_fuzz`` (Go test files declaring ``func Fuzz``); ``local_installs`` lists
+    the `LOCAL_INSTALL_PATHS` present in the repository."""
     deps = _dependency_names(manifests)
+    local = set(local_installs)
     out: dict[str, list[dict[str, Any]]] = {c: [] for c in CAPABILITY_CATEGORIES}
     for spec in CAPABILITY_SPECS:
         if spec.stack != "any" and spec.stack not in stack_profiles:
             continue
-        entry = _capability(spec, file_set, manifests, deps, which)
+        entry = _capability(spec, file_set, manifests, deps, which, local)
         if entry is not None:
             out[spec.category].append(entry)
     return {c: sorted(entries, key=lambda e: e["name"]) for c, entries in out.items()}
@@ -307,12 +322,17 @@ def _is_pure_core(mod: str) -> bool:
 
 def compute_python_architecture_baseline(
     sources: Mapping[str, str], *, pure_core_modules: Iterable[str] = (), enforce_sdp: bool = False,
+    auto_discover_pure_core: Optional[bool] = None,
 ) -> dict[str, Any]:
     """The ratchet baseline of ``sources`` (repo-relative ``.py`` path -> text, tests excluded by the caller).
 
-    Records every pre-existing import cycle, I/O import of a pure-core module (auto-detected by name when
-    ``pure_core_modules`` is empty) and SDP violation, so legacy debt passes while new debt fails. A file that
-    does not parse is skipped. Mirrors `templates/python_architecture_invariants.py`."""
+    Records every pre-existing import cycle, I/O import of a pure-core module and SDP violation, so legacy debt
+    passes while new debt fails. Pure-core modules are the pinned ``pure_core_modules`` plus, when
+    ``auto_discover_pure_core`` (default: no modules pinned), every module named like a pure core, so a core
+    module added later is checked too. A file that does not parse is skipped. Mirrors
+    `templates/python_architecture_invariants.py`."""
+    pinned = set(pure_core_modules)
+    auto = not pinned if auto_discover_pure_core is None else bool(auto_discover_pure_core)
     names = {path: _module_of(path) for path in sorted(sources) if path.endswith(".py")}
     modules = {mod for mod, _ in names.values()}
     graph: dict[str, set[str]] = {mod: set() for mod in modules}
@@ -325,11 +345,12 @@ def compute_python_architecture_baseline(
         edges, ext = _imports(tree, mod, is_pkg, modules)
         graph[mod] |= edges
         external[mod] |= ext
-    pure = sorted(set(pure_core_modules) & modules) if pure_core_modules else sorted(filter(_is_pure_core, modules))
+    pure = sorted((pinned & modules) | (set(filter(_is_pure_core, modules)) if auto else set()))
     pure_io = {m: sorted(external[m] & DEFAULT_IO_IMPORTS) for m in pure if external[m] & DEFAULT_IO_IMPORTS}
     return {
         "schema_version": 1,
         "cycles": _cycles(graph),
+        "auto_discover_pure_core": auto,
         "pure_core_modules": pure,
         "pure_core_io": pure_io,
         "enforce_sdp": bool(enforce_sdp),
@@ -413,8 +434,10 @@ def _js_hooks(profile: Mapping[str, Any], files: set[str]) -> list[dict[str, Any
     config = (cruiser.get("paths") or [".dependency-cruiser.js"])[0]
     known = " --ignore-known" if ".dependency-cruiser-known-violations.json" in files else ""
     target = "src" if any(f.startswith("src/") for f in files) else "."
+    # Declaring the dependency is not enough: the rules file must exist for depcruise to have anything to check.
+    has_rules = bool(cruiser.get("paths"))
     arch = _hook("architecture-js", "architecture", f"npx --no-install depcruise --config {config}{known} {target}",
-                 _ready(cruiser), "dependency-cruiser rules (ratcheted by the known-violations baseline).")
+                 _ready(cruiser) and has_rules, "dependency-cruiser rules (ratcheted by the known-violations baseline).")
     fast_check = _caps(profile, "property_frameworks", "fast-check")
     has_test_script = "npm test" in (profile.get("commands") or {}).get("test", [])
     prop = _hook("property-tests-js", "property_test", "npm test", _ready(fast_check) and has_test_script,
@@ -452,6 +475,42 @@ def _generic_hooks() -> list[dict[str, Any]]:
         _hook("architecture", "architecture", _placeholder("architecture"), False, "Template: no architecture check."),
         _hook("property-tests", "property_test", _placeholder("property_test"), False, "Template: no property tests."),
     ]
+
+
+_UNPROBED_HEADS = frozenset({"python3", "uv", "sh"})
+
+
+def toolchain_probe(command: str) -> Optional[list[str]]:
+    """Read-only argv proving a scaffolded hook's native toolchain runs (``None`` for Python / shell hooks).
+
+    A proxy such as a rustup ``cargo`` shim without a default toolchain is on ``PATH`` but exits nonzero here."""
+    words = shlex.split(command)
+    if not words or words[0] in _UNPROBED_HEADS:
+        return None
+    if words[0] == "go":
+        return ["go", "version"]
+    if words[0] == "npx":
+        tool = next((w for w in words[1:] if not w.startswith("-")), None)
+        return ["npx", "--no-install", tool, "--version"] if tool else None
+    return [words[0], "--version"]
+
+
+def demote_unrunnable_hooks(hooks: Iterable[Mapping[str, Any]],
+                            runnable: Callable[[list[str]], bool]) -> list[dict[str, Any]]:
+    """``hooks`` with every required hook whose `toolchain_probe` fails made ``optional`` (probed once each)."""
+    verdicts: dict[tuple[str, ...], bool] = {}
+    out = []
+    for hook in hooks:
+        probe = None if hook.get("optional") else toolchain_probe(str(hook["command"]))
+        if probe is not None:
+            key = tuple(probe)
+            if key not in verdicts:
+                verdicts[key] = runnable(probe)
+            if not verdicts[key]:
+                hook = {**hook, "optional": True,
+                        "description": f"{hook['description']} (optional: `{' '.join(probe)}` does not run here)"}
+        out.append(dict(hook))
+    return out
 
 
 def scaffold_hooks_for_profile(

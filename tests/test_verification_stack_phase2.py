@@ -280,11 +280,14 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 self.assertEqual(res["scaffolded_files"], [])
 
     def test_configured_and_installed_native_checks_are_required(self):
+        from factonio import harness
         from factonio.harness import bootstrap_verify_harness
 
-        with isolated_hermes_home() as home, _which(True):
+        runnable = mock.patch.object(harness, "_toolchain_prober", return_value=(lambda argv: True, []))
+        with isolated_hermes_home() as home, _which(True), runnable:
             go = _hooks(bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="go")), dry_run=True))
-            js = _hooks(bootstrap_verify_harness(str(_new_repo(home, JS_FILES, name="js")), dry_run=True))
+            js_files = {**JS_FILES, "node_modules/fast-check/package.json": "{}"}
+            js = _hooks(bootstrap_verify_harness(str(_new_repo(home, js_files, name="js")), dry_run=True))
             rust = _hooks(bootstrap_verify_harness(str(_new_repo(home, RUST_FILES, name="rs")), dry_run=True))
         self.assertEqual([go[n]["optional"] for n in ("go-vet", "architecture-go", "property-tests-go")],
                          [False, False, False])
@@ -294,6 +297,170 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         self.assertFalse(js["architecture-js"]["optional"] or js["property-tests-js"]["optional"])
         self.assertFalse(rust["architecture-rust"]["optional"] or rust["property-tests-rust"]["optional"])
         self.assertTrue(go["code-health"]["optional"])
+
+
+JS_UNINSTALLED = {
+    "package.json": json.dumps({"name": "web", "devDependencies": {"dependency-cruiser": "^16", "fast-check": "^3",
+                                                                   "typescript": "^5", "jscpd": "^4"}}),
+    "tsconfig.json": "{}", "src/index.ts": "export const x = 1;\n",
+}
+RUST_WORKSPACE = {"Cargo.toml": "[workspace]\nmembers = [\"core\"]\n", "core/src/lib.rs": "pub fn f() {}\n"}
+
+
+@contextlib.contextmanager
+def _fake_cargo(home: Path, exit_code: int) -> Iterator[None]:
+    """A ``cargo`` first on ``PATH`` that exits ``exit_code`` for every command (1: a rustup proxy without a
+    default toolchain)."""
+    bindir = home / f"fake-cargo-{exit_code}"
+    bindir.mkdir()
+    script = bindir / "cargo"
+    script.write_text("#!/bin/sh\n" + ("echo 'error: rustup could not choose a version of cargo to run' >&2\n"
+                                       if exit_code else "") + f"exit {exit_code}\n", encoding="utf-8")
+    script.chmod(0o755)
+    with mock.patch.dict(os.environ, {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+        yield
+
+
+def _arch_check(repo: Path) -> tuple[int, str]:
+    import subprocess
+
+    proc = subprocess.run([sys.executable, ".factonio/architecture_check.py"], cwd=repo, capture_output=True,
+                          text=True, timeout=60)
+    return proc.returncode, proc.stdout
+
+
+class TestScaffoldingRunnability(unittest.TestCase):
+    """Fix round 1: only an installed, configured and runnable native check becomes a required hook."""
+
+    @unittest.skipIf(shutil.which("depcruise"), "a global depcruise legitimately counts as installed")
+    def test_declared_but_uninstalled_js_tools_stay_optional_and_init_proves(self):
+        from factonio.harness import bootstrap_verify_harness, detect_repo_profile
+
+        with isolated_hermes_home() as home:  # real shutil.which: `npx` alone never installs a tool
+            for name, extra in (("bare", {}), ("rules", {".dependency-cruiser.js": "module.exports = {};\n"})):
+                repo = _new_repo(home, {**JS_UNINSTALLED, **extra}, name=name)
+                profile = detect_repo_profile(repo)
+                for category, tool, binary in (("architecture_linters", "dependency-cruiser", "depcruise"),
+                                               ("typecheckers", "tsc", "tsc"), ("property_frameworks", "fast-check", None),
+                                               ("code_health_tools", "jscpd", "jscpd")):
+                    cap = _cap(profile, category, tool)
+                    on_path = bool(binary and shutil.which(binary))
+                    self.assertEqual((cap["configured"], cap["installed"]), (True, on_path), (name, tool))
+                for kw in ({"dry_run": True, "prove": True}, {"prove": True}):
+                    res = bootstrap_verify_harness(str(repo), **kw)
+                    self.assertTrue(res["ok"], (name, kw, res.get("error")))
+                    self.assertTrue(_hooks(res)["architecture-js"]["optional"], (name, kw))
+                self.assertTrue((repo / ".factonio" / "harness.json").is_file())
+
+    def test_repo_local_node_modules_count_as_installed_only_with_a_rules_file(self):
+        from factonio import harness
+
+        runnable = mock.patch.object(harness, "_toolchain_prober", return_value=(lambda argv: True, []))
+        with isolated_hermes_home() as home, _which(False), runnable:
+            local = {"node_modules/.bin/depcruise": "#!/bin/sh\n", "node_modules/fast-check/package.json": "{}"}
+            bare = _new_repo(home, {**JS_UNINSTALLED, **local}, name="bare")
+            rules = _new_repo(home, {**JS_UNINSTALLED, **local, ".dependency-cruiser.js": "module.exports = {};\n"},
+                              name="rules")
+            profile = harness.detect_repo_profile(bare)
+            self.assertTrue(_cap(profile, "architecture_linters", "dependency-cruiser")["installed"])
+            self.assertTrue(_cap(profile, "property_frameworks", "fast-check")["installed"])
+            self.assertFalse(_cap(profile, "typecheckers", "tsc")["installed"])
+            self.assertTrue(_hooks(harness.bootstrap_verify_harness(str(bare), dry_run=True))["architecture-js"]
+                            ["optional"])
+            self.assertFalse(_hooks(harness.bootstrap_verify_harness(str(rules), dry_run=True))["architecture-js"]
+                             ["optional"])
+
+    def test_cargo_proxy_without_a_toolchain_keeps_rust_hooks_optional_and_init_proves(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home, _fake_cargo(home, 1):
+            repo = _new_repo(home, RUST_WORKSPACE)
+            for kw in ({"dry_run": True, "prove": True}, {"prove": True}):
+                res = bootstrap_verify_harness(str(repo), **kw)
+                self.assertTrue(res["ok"], (kw, res.get("error")))
+                self.assertTrue(_cap(res["profile"], "architecture_linters", "rust-workspace")["installed"])
+                self.assertTrue(_hooks(res)["architecture-rust"]["optional"], kw)
+                self.assertEqual(res["unrunnable_toolchains"], ["cargo --version"])
+                self.assertNotIn("cargo --version", res["manifest"]["phases"]["doctor"])
+
+    def test_runnable_cargo_makes_the_workspace_check_required(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home, _fake_cargo(home, 0):
+            res = bootstrap_verify_harness(str(_new_repo(home, RUST_FILES)), prove=True)
+            self.assertTrue(res["ok"], res.get("error"))
+            hooks = _hooks(res)
+            self.assertFalse(hooks["architecture-rust"]["optional"] or hooks["property-tests-rust"]["optional"])
+            self.assertIn("cargo --version", res["manifest"]["phases"]["doctor"])
+            self.assertEqual(res["unrunnable_toolchains"], [])
+            no_workspace = bootstrap_verify_harness(str(_new_repo(home, {"Cargo.toml": "[package]\nname = \"c\"\n"},
+                                                                  name="pkg")), dry_run=True)
+            self.assertTrue(_hooks(no_workspace)["architecture-rust"]["optional"])
+
+    def test_toolchain_probe_and_demotion_are_pure(self):
+        from factonio.harness_profiles import demote_unrunnable_hooks, toolchain_probe
+
+        self.assertEqual(toolchain_probe("cargo check --workspace"), ["cargo", "--version"])
+        self.assertEqual(toolchain_probe("go test -run '^Fuzz' ./..."), ["go", "version"])
+        self.assertEqual(toolchain_probe("npx --no-install depcruise --config x src"),
+                         ["npx", "--no-install", "depcruise", "--version"])
+        self.assertIsNone(toolchain_probe("python3 .factonio/architecture_check.py"))
+        self.assertIsNone(toolchain_probe("uv run --with hypothesis python3 -m unittest"))
+        calls: list[list[str]] = []
+
+        def runs(argv: list[str]) -> bool:
+            calls.append(argv)
+            return False
+
+        hooks = [{"name": n, "kind": "architecture", "command": c, "optional": o, "description": "d"}
+                 for n, c, o in (("a", "cargo check --workspace", False), ("b", "cargo test", False),
+                                 ("c", "go vet ./...", True), ("d", "python3 x.py", False))]
+        out = demote_unrunnable_hooks(hooks, runs)
+        self.assertEqual([h["optional"] for h in out], [True, True, True, False])
+        self.assertEqual(calls, [["cargo", "--version"]])
+        self.assertFalse(hooks[0]["optional"])
+
+
+class TestPureCoreAutoDiscovery(unittest.TestCase):
+    def test_core_module_added_after_init_is_checked(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        files = {"pyproject.toml": "[project]\nname = \"p\"\n", "app/__init__.py": "", "app/validators.py": "X = 1\n"}
+        with isolated_hermes_home() as home:
+            repo = _new_repo(home, files)
+            res = bootstrap_verify_harness(str(repo), prove=True)
+            self.assertTrue(res["ok"], res.get("error"))
+            path = repo / ".factonio" / "architecture_baseline.json"
+            baseline = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((baseline["auto_discover_pure_core"], baseline["pure_core_modules"]),
+                             (True, ["app.validators"]))
+            _write(repo, "app/domain.py", "import socket\n")
+            code, out = _arch_check(repo)
+            self.assertEqual(code, 1, out)
+            self.assertIn("new I/O import in pure-core module app.domain: socket", out)
+            (repo / "app" / "domain.py").unlink()
+            _write(repo, "app/models.py", "from dataclasses import dataclass\n")
+            self.assertEqual(_arch_check(repo)[0], 0)
+
+            path.write_text(json.dumps({**baseline, "auto_discover_pure_core": False}), encoding="utf-8")
+            _write(repo, "app/domain.py", "import socket\n")
+            self.assertEqual(_arch_check(repo)[0], 0)  # pinned: only app.validators is pure core
+            _write(repo, "app/validators.py", "import subprocess\n")
+            code, out = _arch_check(repo)
+            self.assertEqual(code, 1, out)
+            self.assertIn("new I/O import in pure-core module app.validators: subprocess", out)
+
+    def test_baseline_flag_defaults(self):
+        from factonio.harness_profiles import compute_python_architecture_baseline
+
+        sources = {"core.py": "import socket\n", "util.py": "import socket\n"}
+        auto = compute_python_architecture_baseline(sources)
+        self.assertEqual((auto["auto_discover_pure_core"], auto["pure_core_io"]), (True, {"core": ["socket"]}))
+        pinned = compute_python_architecture_baseline(sources, pure_core_modules=["util"])
+        self.assertEqual((pinned["auto_discover_pure_core"], pinned["pure_core_modules"]), (False, ["util"]))
+        both = compute_python_architecture_baseline(sources, pure_core_modules=["util"], auto_discover_pure_core=True)
+        self.assertEqual(both["pure_core_modules"], ["core", "util"])
+        self.assertEqual(arch_template.analyze(sources, ["util"], False, True), both)
 
 
 def _health(**meta: Any) -> dict[str, Any]:

@@ -18,6 +18,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import stat
@@ -38,6 +39,8 @@ from .harness_profiles import (
     ARCHITECTURE_BASELINE,
     ARCHITECTURE_CHECK,
     ARCHITECTURE_TEST,
+    LOCAL_INSTALL_PATHS,
+    demote_unrunnable_hooks,
     detect_capabilities,
     detect_stack_profiles,
     python_source_paths,
@@ -598,7 +601,8 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
     _profile_entrypoint_files(files, entrypoints)
     stack_profiles = detect_stack_profiles(stack, file_set)
     capabilities = detect_capabilities(file_set, manifests=_capability_manifests(root, file_set, pyproject),
-                                       stack_profiles=stack_profiles, which=shutil.which)
+                                       stack_profiles=stack_profiles, which=shutil.which,
+                                       local_installs=[p for p in LOCAL_INSTALL_PATHS if (root / p).is_file()])
 
     return {
         "repo_path": str(root),
@@ -970,11 +974,14 @@ def _build_feature_map(profile: dict[str, Any]) -> list[dict[str, Any]]:
     return features
 
 
+_DOCTOR_TOOL_CHECKS = {"python": "python3 --version", "node": "node --version", "rust": "cargo --version",
+                       "go": "go version"}
+
+
 def _phases_for(profile: dict[str, Any]) -> dict[str, list[str]]:
     cmds = profile["commands"]
     doctor = ["git --version"]
-    tool_checks = {"python": "python3 --version", "node": "node --version", "rust": "cargo --version", "go": "go version"}
-    doctor += [cmd for lang, cmd in tool_checks.items() if lang in profile["stack"]]
+    doctor += [cmd for lang, cmd in _DOCTOR_TOOL_CHECKS.items() if lang in profile["stack"]]
     drive = [*cmds["test"], *cmds["lint"]]
     drive += [
         c for c in profile["ci_commands"] if c not in drive and _is_ci_verification_command(c)
@@ -1324,7 +1331,8 @@ def _prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
 _ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
 
 
-def _scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+def _scaffold_hooks(repo_path: Path, profile: dict[str, Any],
+                    runs: Callable[[list[str]], bool]) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Ratcheted hooks + planned `.factonio/` files for a fresh repository (`harness_profiles`)."""
     files = _list_repo_files(repo_path)[0]
     sources: dict[str, str] = {}
@@ -1335,11 +1343,40 @@ def _scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict
         sources = {rel: (repo_path / rel).read_text(encoding="utf-8", errors="replace") for rel in walked}
         template = _ARCHITECTURE_TEMPLATE.read_text(encoding="utf-8")
     hooks, planned = scaffold_hooks_for_profile(profile, files=files, python_sources=sources, template_text=template)
-    return validate_hooks(hooks), planned
+    return validate_hooks(demote_unrunnable_hooks(hooks, runs)), planned
+
+
+_TOOLCHAIN_PROBE_TIMEOUT = 20
+
+
+def _toolchain_prober(repo_path: Path) -> tuple[Callable[[list[str]], bool], list[str]]:
+    """``(runs, failed)``: ``runs(argv)`` runs a read-only `toolchain_probe` (``cargo --version``) once per argv
+    and reports exit 0; ``failed`` collects every probe that did not."""
+    verdicts: dict[tuple[str, ...], bool] = {}
+    failed: list[str] = []
+
+    def runs(argv: list[str]) -> bool:
+        key = tuple(argv)
+        if key not in verdicts:
+            verdicts[key] = bool(_run_command(argv, repo_path, _TOOLCHAIN_PROBE_TIMEOUT)["ok"])
+            if not verdicts[key]:
+                failed.append(" ".join(argv))
+        return verdicts[key]
+
+    return runs, failed
+
+
+def _runnable_doctor(phases: dict[str, Any], runs: Callable[[list[str]], bool]) -> dict[str, Any]:
+    """A fresh scaffold's phases without stack toolchain checks (`_DOCTOR_TOOL_CHECKS`) that cannot run here (a
+    rustup ``cargo`` shim with no default toolchain), so ``init --prove`` never fails on a missing external tool."""
+    tool_checks = set(_DOCTOR_TOOL_CHECKS.values())
+    doctor = [c for c in phases["doctor"] if c not in tool_checks or runs(shlex.split(c))]
+    return {**phases, "doctor": doctor}
 
 
 def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], existing: list[str],
-                     harness_json: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
+                     harness_json: Path, profile: dict[str, Any],
+                     runs: Callable[[list[str]], bool]) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
     """``(hooks, preserved_hooks, planned files)``: explicit hooks win, then the prior harness's hooks, and only a
     fresh repository (no hooks either way) is scaffolded."""
     if hooks is not None:
@@ -1347,7 +1384,7 @@ def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], exi
     prior = _prior_hooks(repo_path, harness_json) if existing else []
     if prior:
         return prior, True, {}
-    scaffolded, planned = _scaffold_hooks(repo_path, profile)
+    scaffolded, planned = _scaffold_hooks(repo_path, profile, runs)
     return scaffolded, False, planned
 
 
@@ -1545,13 +1582,16 @@ def bootstrap_verify_harness(
         return _refused(base, existing)
 
     profile = detect_repo_profile(repo_path)
-    hook_list, preserved_hooks, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile)
+    runs, unrunnable = _toolchain_prober(repo_path)
+    hook_list, preserved_hooks, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile, runs)
     planned_paths = tuple(repo_path / rel for rel in sorted(planned))
     _require_real_harness_paths(hdir, (harness_json, verify_md, *planned_paths), dry_run=dry_run)
     clobbered = [str(p) for p in planned_paths if os.path.lexists(p)]
     if clobbered and not force and not dry_run:
         return _refused(base, clobbered)
     manifest = _bootstrap_manifest(target, repo_path, profile, hook_list)
+    if hooks is None and not preserved_hooks:
+        manifest["phases"] = _runnable_doctor(manifest["phases"], runs)
     result = {
         **base,
         "ok": True,
@@ -1561,6 +1601,7 @@ def bootstrap_verify_harness(
         "overwritten": bool(existing) and not dry_run,
         "preserved_hooks": preserved_hooks,
         "scaffolded_files": sorted(planned),
+        "unrunnable_toolchains": sorted(unrunnable),
         "manifest": manifest,
         "profile": {k: v for k, v in profile.items() if k != "source_files"},
         "proof": _unproven(),

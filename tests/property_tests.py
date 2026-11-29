@@ -238,6 +238,9 @@ MODULE_GRAPH = st.dictionaries(st.sampled_from([f"m{i}" for i in range(7)]),
                                st.sets(st.sampled_from([f"m{i}" for i in range(7)]), max_size=3), max_size=7)
 
 
+CORE_MODULES = ["domain", "models", "util", "app.core", "app.io", "rules"]
+
+
 def _sources(graph: dict[str, set[str]]) -> dict[str, str]:
     mods = set(graph) | {d for deps in graph.values() for d in deps}
     return {f"{m}.py": "".join(f"import {d}\n" for d in sorted(graph.get(m, ()))) for m in sorted(mods)}
@@ -261,6 +264,26 @@ class TestArchitectureBaselineProperties(unittest.TestCase):
         grown = {**sources, "zz_a.py": "import zz_b\n", "zz_b.py": "import zz_a\n"}
         found = template.new_violations(template.analyze(grown), baseline)
         self.assertIn("new import cycle: zz_a -> zz_b", found)
+
+    @BOUNDED
+    @given(graph=st.dictionaries(st.sampled_from(CORE_MODULES), st.sets(st.sampled_from(CORE_MODULES), max_size=3),
+                                 max_size=6),
+           io=st.dictionaries(st.sampled_from(CORE_MODULES), st.sampled_from(["socket", "subprocess", "json"]),
+                              max_size=4),
+           pinned=st.sets(st.sampled_from(CORE_MODULES), max_size=3), auto=st.sampled_from([None, True, False]))
+    def test_auto_discover_pure_core_parity_with_the_template(self, graph: dict[str, set[str]], io: dict[str, str],
+                                                              pinned: set[str], auto: Any) -> None:
+        sources = _sources(graph)
+        sources.update({f"{m}.py": sources.get(f"{m}.py", "") + f"import {name}\n" for m, name in io.items()})
+        kwargs = {"pure_core_modules": sorted(pinned), "auto_discover_pure_core": auto}
+        baseline = harness_profiles.compute_python_architecture_baseline(sources, **kwargs)
+        self.assertEqual(baseline, template.analyze(sources, sorted(pinned), False, auto))
+        self.assertEqual(baseline["auto_discover_pure_core"], not pinned if auto is None else auto)
+        # A pure-core module added after the baseline is checked exactly when discovery is on.
+        grown = {**sources, "domain_new/domain.py": "import socket\n"}
+        current = template.analyze(grown, baseline["pure_core_modules"], False, baseline["auto_discover_pure_core"])
+        found = "new I/O import in pure-core module domain_new.domain: socket" in template.new_violations(current, baseline)
+        self.assertEqual(found, baseline["auto_discover_pure_core"])
 
     @BOUNDED
     @given(stack=st.lists(st.sampled_from(["python", "node", "go", "rust", "ruby", "make"]), max_size=4))
