@@ -385,16 +385,25 @@ const sectionsOf = tree => findAll(tree, n => n.type === 'section').map(h => ({
 }))
 const tilesOf = tree => Object.fromEntries(findAll(tree, n => n.props.className === 'fc-sb-stat').map(h => [h.node.props['data-value'], { n: text(find(h.node, x => x.props.className === 'fc-sb-stat-n').node).trim(), pressed: h.node.props['aria-pressed'], hot: h.node.props['data-hot'] || null }]))
 const segOf = (tree, label) => Object.fromEntries(find(tree, n => n.props.role === 'group' && n.props['aria-label'] === label).node.props.children.filter(Boolean).map(b => [b.props['data-value'], b.props['aria-pressed']]))
+const phaseSelOf = tree => find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase')
+// The Phase <select>, read as { value: 'true' | 'false' } like the old segmented control.
+const phaseOf = tree => { const s = phaseSelOf(tree).node; return Object.fromEntries(s.props.children.map(o => [o.props.value, String(o.props.value === s.props.value)])) }
+const selectPhase = (tree, v) => phaseSelOf(tree).node.props.onChange({ target: { value: v } })
 function headerOf(tree) {
   const head = find(tree, n => n.props.className === 'fc-sb-head')
   if (!head) return null
+  const sel = phaseSelOf(head.node)
   return {
     title: text(find(head.node, n => n.type === 'h2').node).trim(),
-    count: text(find(head.node, n => n.props.className === 'fc-sb-count').node).trim(),
+    count: find(head.node, n => n.props.className === 'fc-sb-count') ? 'present' : null,
+    rows: head.node.props.children.filter(Boolean).map(r => r.props.className),
+    row2: find(head.node, n => n.props.className === 'fc-sb-row2 fc-sb-filters').node.props.children.filter(Boolean).map(c => c.props['data-filter'] || c.props['aria-label']),
+    phaseOptions: sel.node.props.children.map(o => text(o).trim()),
     dashboard: !!find(head.node, byAttr('data-action', 'dashboard')),
     scope: segOf(head.node, 'Scope'),
-    phase: segOf(head.node, 'Filter by phase'),
-    tiles: tilesOf(head.node)
+    phase: phaseOf(head.node),
+    tiles: tilesOf(head.node),
+    tileLabels: findAll(head.node, n => n.props.className === 'fc-sb-stat').map(h => [h.node.props['data-value'], text(find(h.node, x => x.props.className === 'fc-sb-stat-l').node).trim(), h.node.props.title])
   }
 }
 const emptyOf = tree => {
@@ -537,12 +546,16 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   pop.prLink.cardOpenAfter = art('t_a1b2c3e0').node.props['data-open']
   pop.prLink.windowOpens = windowOpens.length
 
-  // Copy card ID: ctx.os.writeClipboard + host.notify, no toggle.
+  // Copy card ID lives in the expanded drawer only: ctx.os.writeClipboard + host.notify, no toggle.
   notifications.length = 0
+  pop.collapsedIds = findAll(tree, n => n.type === 'article' && n.props['data-open'] === 'false').map(h => ({ id: h.node.props['data-id'], copy: !!find(h.node, byAttr('data-action', 'copy-id')), faceHasId: text(h.node).includes(h.node.props['data-id']) }))
+  fire(find(art('t_a1b2c3e0').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
   const cp = fire(find(art('t_a1b2c3e0').node, byAttr('data-action', 'copy-id')))
   await Promise.all(cp.results); await tick()
   tree = m.render()
-  pop.copy = { stopped: cp.stopped, clipboard: [...os.clipboard], notifications: [...notifications], cardOpenAfter: art('t_a1b2c3e0').node.props['data-open'], label: find(art('t_a1b2c3e0').node, byAttr('data-action', 'copy-id')).node.props['aria-label'] }
+  const idRow = find(art('t_a1b2c3e0').node, n => n.type === 'dd' && n.props['data-field'] === 'card-id')
+  pop.copy = { stopped: cp.stopped, clipboard: [...os.clipboard], notifications: [...notifications], cardOpenAfter: art('t_a1b2c3e0').node.props['data-open'], label: find(art('t_a1b2c3e0').node, byAttr('data-action', 'copy-id')).node.props['aria-label'], row: text(idRow.node).replace(/\s+/g, ' ').trim() }
+  fire(find(art('t_a1b2c3e0').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
 
   // Status filter: Done auto-expands the completed disclosure; clicking the pressed tile resets to All.
   const filters = {}
@@ -559,11 +572,11 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   tree = m.render()
   filters.active = sectionsOf(tree).map(s => ({ tenant: s.tenant, cards: s.cards }))
   fire(find(tree, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === 'all'))
-  fire(find(find(tree, n => n.props['aria-label'] === 'Filter by phase').node, byText('button', 'Verify')))
+  selectPhase(tree, 'verify')
   tree = m.render()
   filters.verify = { phase: headerOf(tree).phase, sections: sectionsOf(tree).map(s => ({ tenant: s.tenant, cards: s.cards, doneToggle: s.doneToggle })) }
   // Filter mismatch: Attention · Design
-  fire(find(find(tree, n => n.props['aria-label'] === 'Filter by phase').node, byText('button', 'Design')))
+  selectPhase(tree, 'design')
   tree = m.render()
   fire(find(tree, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === 'attention'))
   tree = m.render()
@@ -603,12 +616,13 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   tree = m.render()
   const fbArt = id => find(tree, n => n.type === 'article' && n.props['data-id'] === id)
   fire(find(fbArt('t_a1b2c3e0').node, n => n.type === 'a'))
+  fire(find(fbArt('t_a1b2c3e0').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
   const fcp = fire(find(fbArt('t_a1b2c3e0').node, byAttr('data-action', 'copy-id')))
   await Promise.all(fcp.results); await tick()
   fb.windowOpens = windowOpens.map(a => a)
   fb.navClipboard = [...navClipboard]
   fb.notifications = [...notifications]
-  fire(find(find(tree, n => n.props['aria-label'] === 'Filter by phase').node, byText('button', 'Define')))
+  selectPhase(tree, 'define')
   tree = m.render()
   fb.noStoragePhase = headerOf(tree).phase
   // Copy failure -> error toast
@@ -619,6 +633,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   windowOpens.length = 0
   m = mountPane({ os: failOs, focused: null })
   tree = m.render()
+  fire(find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_a1b2c3e0').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
   const fart = find(tree, n => n.type === 'article' && n.props['data-id'] === 't_a1b2c3e0')
   const ff = fire(find(fart.node, byAttr('data-action', 'copy-id')))
   await Promise.all(ff.results)
@@ -1735,9 +1750,9 @@ async function runTrailScenarios(report) {
   tree = openCard(m, tree, 't_a1b2c3e1')
   sb.drawerNone = drawerDecisions(tree, 't_a1b2c3e1')
   // Card filters narrow cards, never the workstream ledger; a mismatch hides every strip.
-  fire(find(find(tree, n => n.props['aria-label'] === 'Filter by phase').node, byText('button', 'Verify'))); tree = m.render()
+  selectPhase(tree, 'verify'); tree = m.render()
   sb.phaseFiltered = stripOf(tree, META)
-  fire(find(find(tree, n => n.props['aria-label'] === 'Filter by phase').node, byText('button', 'Design'))); tree = m.render()
+  selectPhase(tree, 'design'); tree = m.render()
   fire(find(tree, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === 'attention')); tree = m.render()
   sb.noMatch = { empty: emptyOf(tree), strips: findAll(tree, n => n.props.className === 'fc-sb-trail').length }
 
@@ -2345,19 +2360,25 @@ async function runPolishScenarios(report) {
   ]
   const MISS_LANES = ['t_m0', 't_m1', 't_m2', 't_m3'].map(task_id => ({ task_id, status: 'done', verdict: 'pass' }))
   const PANEL_TRAIL = { decisions: [consensusRow(WS_REC, 'vp_3f71b0', 'pass'), consensusRow(WS_MISS, 'vp_5e0d12', 'pass', { lanes: MISS_LANES })], summary: { total: 2 }, filters: {} }
+  const isPanelStrip = n => { const c = String(n.props?.className || '').split(/\s+/); return c.includes('fc-sb-panel') && !c.includes('fc-sb-arena') }
+  const stripInit = {}
   const readStrip = (t, tenant) => {
     const sec = find(t, n => n.type === 'section' && n.props['data-tenant'] === tenant)
-    const st = sec && find(sec.node, cls('fc-sb-panel'))
+    const st = sec && find(sec.node, isPanelStrip)
     if (!st) return null
-    const tag = find(st.node, n => n.props.className === 'fc-sb-tag')
+    const bar = find(st.node, cls('fc-sb-strip-bar'))
+    const tag = find(bar.node, n => n.props.className === 'fc-sb-tag')
     const callout = find(st.node, cls('fc-sb-callout'))
     const body = sec.node.props.children[1].props.children.filter(Boolean).map(ch => ch.props.className || ch.type)
+    const wsCards = find(sec.node, cls('fc-sb-ws-cards')).node.props.children.flat(Infinity).filter(Boolean)
     return {
       label: st.node.props['aria-label'], role: st.node.props.role,
       consensus: st.node.props['data-consensus'], disagree: st.node.props['data-disagree'],
+      init: stripInit[tenant] || null, tone: st.node.props['data-tone'] ?? null,
       tag: { tone: tag.node.props['data-tone'], text: norm(tag.node) },
+      summary: norm(find(bar.node, cls('fc-sb-strip-sum')).node),
       id: norm(find(st.node, cls('fc-sb-panel-id fc-sb-mono')).node),
-      lanes: norm(find(st.node, cls('fc-sb-panel-lanes')).node),
+      cardsOrder: wsCards.map(ch => String(ch.props?.className || ch.type).split(' ')[0]),
       vendors: findAll(st.node, cls('fc-sb-vendor')).map(h => [h.node.props['data-verdict'], norm(h.node), h.node.props.title]),
       callout: callout ? { tone: callout.node.props['data-tone'], kind: callout.node.props['data-kind'], role: callout.node.props.role, text: norm(callout.node), title: find(callout.node, cls('fc-sb-callout-body')).node.props.title, quote: !!find(callout.node, n => n.type === 'q') } : null,
       bodyOrder: body
@@ -2383,6 +2404,14 @@ async function runPolishScenarios(report) {
   for (const sec of sectionsOf(tree)) {
     const tg = find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === sec.tenant).node, cls('fc-sb-done-toggle'))
     if (tg && tg.node.props['aria-expanded'] === 'false') { fire(tg); tree = m.render() }
+  }
+  // Record each panel strip's default fold state, then expand folded (clean-pass) strips to read their body.
+  for (const sec of sectionsOf(tree)) {
+    const st = find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === sec.tenant).node, isPanelStrip)
+    if (!st) continue
+    const bar = find(st.node, cls('fc-sb-strip-bar')).node
+    stripInit[sec.tenant] = { compact: st.node.props['data-compact'], open: st.node.props['data-open'], expanded: bar.props['aria-expanded'], bar: norm(bar), body: !!find(st.node, cls('fc-sb-strip-body')) }
+    if (st.node.props['data-open'] === 'false') { fire(find(st.node, byAttr('data-action', 'toggle-strip'))); tree = m.render() }
   }
   S.sections = sectionsOf(tree).map(x => ({ tenant: x.tenant, state: x.state, stages: x.stages }))
   S.header = headerOf(tree).tiles
@@ -2565,19 +2594,23 @@ async function runWave5Scenarios(report) {
   W5_ARENAS[0].candidates[0].task_id = 't_p_c1'
   W5_ARENAS[0].candidates[1].task_id = 't_p_c2'
 
+  // Strip state as first rendered (before renderPane expands folded strips), keyed by arena / panel id.
+  const STRIP_INIT = {}
   const readArena = s => {
     if (!s) return null
-    const top = find(s.node, hasCls('fc-sb-panel-top')).node
+    const top = find(s.node, hasCls('fc-sb-strip-bar')).node
+    const acts = find(s.node, hasCls('fc-sb-strip-acts'))
     const co = find(s.node, hasCls('fc-sb-callout'))
     return {
       label: s.node.props['aria-label'],
       role: s.node.props.role,
       status: s.node.props['data-status'],
+      init: STRIP_INIT[s.node.props['data-arena']] || null,
       lead: { title: find(top, hasCls('fc-sb-arena-k')).node.props.title, word: norm(find(top, hasCls('fc-sb-arena-word')).node), icon: iconOf(find(top, hasCls('fc-sb-arena-k')).node) },
-      target: (() => { const t = find(top, hasCls('fc-sb-arena-target')); return t ? norm(t.node) : null })(),
+      summary: norm(find(top, hasCls('fc-sb-strip-sum')).node),
       tag: (() => { const t = find(top, hasCls('fc-sb-tag')).node; return { text: norm(t), tone: t.props['data-tone'] ?? null, title: t.props.title } })(),
-      id: norm(find(top, hasCls('fc-sb-panel-id')).node),
-      count: (() => { const c = find(top, hasCls('fc-sb-panel-lanes')).node; return { text: norm(c), title: c.props.title } })(),
+      id: acts ? norm(find(acts.node, hasCls('fc-sb-panel-id')).node) : null,
+      actsOrder: acts ? acts.node.props.children.filter(Boolean).map(n => classOf(n)) : null,
       topOrder: top.props.children.filter(Boolean).map(n => classOf(n)),
       chips: findAll(find(s.node, hasCls('fc-sb-vendors')).node, hasCls('fc-sb-vendor')).map(h => ({ text: norm(h.node), run: h.node.props['data-run'] ?? null, role: h.node.props['data-role'] ?? null, cross: h.node.props['data-cross'] ?? null, icon: iconOf(h.node), title: h.node.props.title })),
       callout: co ? { kind: co.node.props['data-kind'], tone: co.node.props['data-tone'] ?? null, role: co.node.props.role, text: norm(co.node), title: find(co.node, hasCls('fc-sb-callout-body')).node.props.title } : null
@@ -2597,6 +2630,7 @@ async function runWave5Scenarios(report) {
       report: rep ? { ready: rep.node.props['data-ready'], text: norm(rep.node), title: rep.node.props.title, icon: iconOf(rep.node) } : null,
       meta: norm(find(sec, hasCls('fc-sb-ws-meta')).node),
       bodyOrder: body ? body.node.props.children.filter(Boolean).map(n => classOf(n).split(' ').filter(c => c !== 'fc-sb-panel').join(' ') || classOf(n)) : null,
+      cardsOrder: (() => { const w = find(sec, hasCls('fc-sb-ws-cards')); return w ? w.node.props.children.flat(Infinity).filter(Boolean).map(n => (hasCls('fc-sb-arena')(n) ? 'fc-sb-arena' : classOf(n).split(' ')[0])) : null })(),
       arena: readArena(find(sec, hasCls('fc-sb-arena'))),
       cards: Object.fromEntries(findAll(sec, n => n.type === 'article').map(a => {
         const tag = find(a.node, hasCls('fc-sb-arena-tag'))
@@ -2634,6 +2668,14 @@ async function runWave5Scenarios(report) {
       const ws = d.anc.find(a => a.type === 'section')
       fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === ws.props['data-tenant']).node, n => n.props.className === 'fc-sb-done-toggle'))
       tree = m.render()
+    }
+    const stripKey = n => n.props['data-arena'] || n.props['data-panel']
+    for (const h of findAll(tree, hasCls('fc-sb-strip'))) {
+      STRIP_INIT[stripKey(h.node)] = { compact: h.node.props['data-compact'], open: h.node.props['data-open'], bar: norm(find(h.node, hasCls('fc-sb-strip-bar')).node), body: !!find(h.node, hasCls('fc-sb-strip-body')) }
+    }
+    for (const key of Object.keys(STRIP_INIT)) {
+      const h = find(tree, n => hasCls('fc-sb-strip')(n) && stripKey(n) === key && n.props['data-open'] === 'false')
+      if (h) { fire(find(h.node, byAttr('data-action', 'toggle-strip'))); tree = m.render() }
     }
     for (const id of openIds) {
       const art = find(tree, n => n.type === 'article' && n.props['data-id'] === id)
@@ -3008,6 +3050,23 @@ async function runControlPlaneScenarios(report) {
   trailState = { data: { decisions: [consensusRow(PUBT, 'vp_9a1', 'pass')], summary: {} }, isLoading: false, isError: false }
   let m = mountCp(restFor)
   let tree = m.render()
+  // completed && humanTurn: only the actionable card stays spotlighted, above the (folded clean-pass)
+  // panel strip; every other completed card collapses into the DoneGroup.
+  S.humanTurn = (() => {
+    const sec = secOf(tree, PUBT).node
+    const cardsCol = find(sec, n => n.props.className === 'fc-sb-ws-cards').node
+    const dt = find(sec, n => n.props.className === 'fc-sb-done-toggle')
+    const strip = find(sec, hasCls('fc-sb-panel'))
+    return {
+      state: sec.props['data-state'], human: sec.props['data-human'] ?? null,
+      expanded: find(sec, byAttr('data-action', 'toggle-ws')).node.props['aria-expanded'],
+      badge: (() => { const b = find(sec, hasCls('fc-sb-badge')); return b ? [b.node.props['data-tone'], norm(b.node)] : null })(),
+      order: cardsCol.props.children.flat(Infinity).filter(Boolean).map(n => (n.type === 'article' ? `card:${n.props['data-id']}` : classOf(n).split(' ')[0])),
+      cardHuman: artOf(tree, 't_pimpl').node.props['data-human'] ?? null,
+      doneToggle: dt ? { expanded: dt.node.props['aria-expanded'], text: norm(dt.node) } : null,
+      strip: strip ? { compact: strip.node.props['data-compact'], open: strip.node.props['data-open'], bar: norm(find(strip.node, hasCls('fc-sb-strip-bar')).node) } : null
+    }
+  })()
   // Expand every collapsed workstream and done group so finished cards render.
   for (const w of findAll(tree, n => n.props['data-action'] === 'toggle-ws' && n.props['aria-expanded'] === 'false')) {
     const ws = w.anc.find(a => a.type === 'section')
@@ -3026,6 +3085,18 @@ async function runControlPlaneScenarios(report) {
   m.focusLog.length = 0
   const pf = fire(pubBtn(tree)); tree = m.render()
   S.publishOpen = { stopped: pf.stopped, modal: readModal(tree), focus: [...m.focusLog] }
+  // Copy the full verified SHA beside the 12-char chip; the button confirms with `Copied`.
+  const copySha = t => find(modalOf(t).node, byAttr('data-action', 'copy-sha'))
+  const shaBefore = { text: norm(copySha(tree).node), label: copySha(tree).node.props['aria-label'], cls: classOf(copySha(tree).node), tone: copySha(tree).node.props['data-tone'] ?? null }
+  m.ctx.os.clipboard.length = 0
+  await Promise.all(fire(copySha(tree)).results); tree = m.render()
+  S.copySha = { before: shaBefore, after: { text: norm(copySha(tree).node), tone: copySha(tree).node.props['data-tone'] ?? null }, clipboard: [...m.ctx.os.clipboard], modalOpen: !!modalOf(tree) }
+  // The primary CTA follows the draft checkbox.
+  const draftBox = t => find(modalOf(t).node, n => n.props['data-field'] === 'draft' && n.type === 'input')
+  draftBox(tree).node.props.onChange({ target: { checked: true } }); tree = m.render()
+  S.draftCta = { draft: readModal(tree).go }
+  draftBox(tree).node.props.onChange({ target: { checked: false } }); tree = m.render()
+  S.draftCta.plain = readModal(tree).go
   // Edit title, then a 409 drift refusal keeps the edits.
   find(modalOf(tree).node, n => n.props.id === 'fc-pp-title').node.props.onChange({ target: { value: 'feat(desktop): control plane' } })
   find(modalOf(tree).node, n => n.props.id === 'fc-pp-body').node.props.onChange({ target: { value: 'Verified locally.\n\nEdited body.' } })
@@ -3125,7 +3196,9 @@ async function runControlPlaneScenarios(report) {
   // Re-evaluate: arena ok -> "Updated just now"; panel 404 -> inline error with Retry.
   const arenaStrip = t => find(secOf(t, DEST).node, hasCls('fc-sb-arena'))
   const reBtn = h => find(h.node, byAttr('data-action', 're-evaluate'))
-  S.arenaReeval = { label: reBtn(arenaStrip(tree)).node.props['aria-label'], text: norm(reBtn(arenaStrip(tree)).node), inTop: !!find(find(arenaStrip(tree).node, hasCls('fc-sb-panel-top')).node, byAttr('data-action', 're-evaluate')) }
+  S.arenaCompact = arenaStrip(tree).node.props['data-compact']
+  if (arenaStrip(tree).node.props['data-open'] !== 'true') { fire(find(arenaStrip(tree).node, byAttr('data-action', 'toggle-strip'))); tree = m.render() }
+  S.arenaReeval = { label: reBtn(arenaStrip(tree)).node.props['aria-label'], text: norm(reBtn(arenaStrip(tree)).node), inTop: !!find(find(arenaStrip(tree).node, hasCls('fc-sb-strip-acts')).node, byAttr('data-action', 're-evaluate')) }
   m.rests.length = 0
   const ra = fire(reBtn(arenaStrip(tree)))
   tree = m.render()
@@ -3133,6 +3206,9 @@ async function runControlPlaneScenarios(report) {
   await Promise.all(ra.results); tree = m.render()
   S.arenaDone = { msg: norm(find(arenaStrip(tree).node, hasCls('fc-sb-strip-msg')).node), rests: m.rests.map(x => ({ path: x.path, body: x.opts?.body })) }
   const panelStrip = t => find(secOf(t, PUBT).node, n => hasCls('fc-sb-panel')(n) && !hasCls('fc-sb-arena')(n))
+  S.panelCompact = panelStrip(tree).node.props['data-compact']
+  if (panelStrip(tree).node.props['data-open'] !== 'true') { fire(find(panelStrip(tree).node, byAttr('data-action', 'toggle-strip'))); tree = m.render() }
+  S.panelReeval = { label: reBtn(panelStrip(tree)).node.props['aria-label'], text: norm(reBtn(panelStrip(tree)).node), title: reBtn(panelStrip(tree)).node.props.title }
   m.rests.length = 0
   await Promise.all(fire(reBtn(panelStrip(tree))).results); tree = m.render()
   const pmsg = find(panelStrip(tree).node, hasCls('fc-sb-strip-msg'))
@@ -3550,6 +3626,85 @@ async function runAuditScopeAndChainCountScenarios(report) {
   }
 }
 
+// --- Unit 2: sidebar triage (disjoint tiles, compact strips, Reply in chat) ----------
+async function runSidebarTriageScenarios(report) {
+  const U = report.triage = {}
+  const ws = 'acme-web-triage'
+  const c = (id, status, extra = {}) => ({ id, tenant: ws, phase: 'implement', status, title: `[implement] ${id}`, created_at: 100, ...extra })
+  const cards = [
+    c('t_run', 'running'), c('t_ready', 'ready'), c('t_todo', 'todo'), c('t_rev', 'review'), c('t_sched', 'scheduled'), c('t_odd', 'archived'),
+    c('t_ask', 'blocked', { block_kind: 'needs_input', block_reason: 'Pick a palette' }), c('t_blk', 'blocked', { block_kind: 'dependency' }), c('t_tri', 'triage'),
+    c('t_ok', 'done'),
+    c('t_rej', 'done', { phase: 'verify-diff', verdict: 'reject', created_at: 200 }),
+    c('t_inc', 'done', { phase: 'verify-blackbox', verdict: 'inconclusive', created_at: 200 }),
+    c('t_rej_old', 'done', { tenant: 'acme-web-fixed', phase: 'verify-diff', verdict: 'reject', created_at: 100 }),
+    c('t_rej_fix', 'done', { tenant: 'acme-web-fixed', phase: 'verify-diff', verdict: 'pass', created_at: 300 })
+  ]
+  const byTenant = new Map()
+  for (const x of cards) { if (!byTenant.has(x.tenant)) byTenant.set(x.tenant, []); byTenant.get(x.tenant).push(x) }
+  U.counts = mod.statusCounts(cards, byTenant)
+  U.buckets = Object.fromEntries(cards.map(x => [x.id, mod.statusBucket(x, byTenant.get(x.tenant))]))
+  U.filtered = Object.fromEntries(['all', 'active', 'attention', 'done'].map(f => [f, mod.filterCards(cards, byTenant, f, 'all').map(x => x.id)]))
+  U.matchUnknown = mod.matchStatus(cards[0], 'bogus', byTenant.get(ws))
+  // Compact-strip predicates (1-line summaries only for clean outcomes).
+  const arena = o => ({ arena_id: 'ar_1', status: 'synthesized', legacy: false, advisories: [], judge: { cross_vendor: true }, candidates: [], ...o })
+  U.compactArena = {
+    clean: mod.isCompactArena(arena()), advisory: mod.isCompactArena(arena({ advisories: ['x'] })), sameVendor: mod.isCompactArena(arena({ judge: { cross_vendor: false } })),
+    unknownJudge: mod.isCompactArena(arena({ judge: { cross_vendor: null } })), legacy: mod.isCompactArena(arena({ legacy: true })),
+    degraded: mod.isCompactArena(arena({ status: 'degraded' })), blocked: mod.isCompactArena(arena({ status: 'blocked' })), judging: mod.isCompactArena(arena({ status: 'judging' })), none: mod.isCompactArena(null)
+  }
+  const panel = o => ({ id: 'vp_1', consensus: 'pass', hasDisagreement: false, missingLaneIds: [], reason: null, lanes: [], ...o })
+  U.compactPanel = {
+    clean: mod.isCompactPanel(panel()), disagree: mod.isCompactPanel(panel({ hasDisagreement: true })), missing: mod.isCompactPanel(panel({ missingLaneIds: ['t_2'] })),
+    reason: mod.isCompactPanel(panel({ reason: '1 expected lane(s) missing' })), reject: mod.isCompactPanel(panel({ consensus: 'reject' })),
+    inconclusive: mod.isCompactPanel(panel({ consensus: 'inconclusive' })), pending: mod.isCompactPanel(panel({ consensus: 'pending' })), none: mod.isCompactPanel(null)
+  }
+  // Reply prompt: barrier-scrubbed and never containing a bogus id.
+  U.prompt = {
+    plain: mod.formatReplyPrompt({ id: 't_ask', phase: 'define', status: 'blocked', block_kind: 'needs_input', title: '[define] Confirm the Phase filter', block_reason: 'Keep the pipeline bar,\n or drop it?' }),
+    holdout: mod.formatReplyPrompt({ id: 't_ask', phase: 'verify-blackbox', title: '[verify] see holdout/scenario-1.md', block_reason: 'Compare with HOLDOUT scenario 3' }),
+    badId: mod.formatReplyPrompt({ id: 't_x; rm -rf /', phase: 'implement', title: 'x' }),
+    empty: mod.formatReplyPrompt(null)
+  }
+  // replyInChat: prefill + focus only; never submit; clipboard fallback with a clear notice.
+  const savedComposer = host.composer
+  const ask = cards.find(x => x.id === 't_ask')
+  const run = async (composer, os) => {
+    const log = []
+    host.composer = composer ? Object.fromEntries(Object.entries(composer).map(([k, fn]) => [k, (...a) => { log.push([k, ...a]); return fn(...a) }])) : undefined
+    notifications.length = 0
+    const result = await mod.replyInChat(os ? { os } : {}, ask)
+    return { result, log: log.map(([k, ...a]) => [k, ...a.map(v => (typeof v === 'string' && v.length > 40 ? 'TEXT' : v))]), notes: [...notifications], clip: os ? [...os.clipboard] : [] }
+  }
+  const okOs = () => makeOs()
+  U.reply = {
+    insert: await run({ insertText: async () => true, setDraft: async () => true, focus: () => {}, submit: () => true }, okOs()),
+    setDraft: await run({ insertText: async () => false, setDraft: async () => true, focus: () => {}, submit: () => true }, okOs()),
+    unmounted: await run({ insertText: async () => false, setDraft: async () => false, focus: () => {}, submit: () => true }, okOs()),
+    olderHost: await run({ submit: () => true }, okOs()),
+    noComposer: await run(null, okOs()),
+    throws: await run({ insertText: async () => { throw new Error('boom') }, submit: () => true }, okOs()),
+    copyFails: await (async () => {
+      const savedNav = globalThis.navigator
+      globalThis.navigator = {}
+      try { return await run(null, { clipboard: [], writeClipboard: async () => false }) } finally { globalThis.navigator = savedNav }
+    })()
+  }
+  // Rendered: the needs_input card offers Reply in chat (amber), other cards do not.
+  host.composer = { insertText: async () => true, focus: () => {}, submit: () => { throw new Error('Reply in chat must never submit') } }
+  cardsState = { data: { cards: CARDS }, isLoading: false, isError: false }
+  const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), os: makeOs(), focused: 'sess_9c41e2' })
+  let tree = m.render()
+  U.replyButtons = findAll(tree, byAttr('data-action', 'reply-in-chat')).map(h => ({ card: h.anc.find(a => a.type === 'article').props['data-id'], cls: h.node.props.className, text: norm(h.node) }))
+  const inserted = []
+  host.composer.insertText = async (sid, text, opts) => { inserted.push([sid, text.slice(0, 40), opts]); return true }
+  const ev = fire(findAll(tree, byAttr('data-action', 'reply-in-chat'))[0])
+  await Promise.all(ev.results); tree = m.render()
+  U.replyClick = { stopped: ev.stopped, inserted, results: await Promise.all(ev.results), cardOpen: find(tree, n => n.type === 'article' && n.props['data-id'] === U.replyButtons[0].card).node.props['data-open'] }
+  host.composer = savedComposer
+}
+
+await runSidebarTriageScenarios(report)
 await runPolishScenarios(report)
 await runWave5Scenarios(report)
 await runControlPlaneScenarios(report)
@@ -3906,7 +4061,7 @@ class TestDesktopPlugin(unittest.TestCase):
             reg["data"],
             {
                 "placement": "right",
-                "width": "280px",
+                "width": "320px",
                 "collapsible": True,
                 "hideOnly": True,
                 "dock": {"pane": "files", "pos": "center", "enforce": True},
@@ -3956,9 +4111,18 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_status_counts_and_header(self):
         h = self.report["sidebar"]["populated"]["header"]
         self.assertEqual(h["title"], "Factonio")
-        self.assertEqual(h["count"], "16")
+        # 3 header rows: title + Dashboard, Scope + Phase select, status tiles. No duplicate count badge.
+        self.assertIsNone(h["count"])
+        self.assertEqual(h["rows"], ["fc-sb-titlebar", "fc-sb-row2 fc-sb-filters", "fc-sb-stats"])
+        self.assertEqual(h["row2"], ["Scope", "phase"])
+        self.assertEqual(h["phaseOptions"], ["All phases", "Define", "Design", "Implement", "Verify"])
         self.assertTrue(h["dashboard"])
-        self.assertEqual({k: v["n"] for k, v in h["tiles"].items()}, {"all": "16", "active": "3", "attention": "2", "done": "12"})
+        # Disjoint buckets: Active + Needs action + Done == All (3 + 2 + 11 == 16); the unresolved
+        # rejected black-box card counts once, under Needs action.
+        tiles = {k: int(v["n"]) for k, v in h["tiles"].items()}
+        self.assertEqual(tiles, {"all": 16, "active": 3, "attention": 2, "done": 11})
+        self.assertEqual(tiles["active"] + tiles["attention"] + tiles["done"], tiles["all"])
+        self.assertEqual(h["tileLabels"], [["all", "All", "All cards in scope"], ["active", "Active", "Running, queued and in review"], ["attention", "Needs action", "Active blockers and human actions"], ["done", "Done", "Cleanly completed"]])
         self.assertEqual(h["tiles"]["attention"]["hot"], "true")
         self.assertEqual(list(h["phase"]), ["all", "define", "design", "implement", "verify"])
         self.assertEqual(self.report["sidebar"]["populated"]["dashboardNav"], ["/factonio"])
@@ -4044,7 +4208,7 @@ class TestDesktopPlugin(unittest.TestCase):
         f = self.report["sidebar"]["filters"]
         self.assertEqual(f["mismatch"]["empty"]["title"], "No cards match these filters")
         self.assertEqual(f["mismatch"]["empty"]["cta"], "Clear filters")
-        self.assertIn("Attention · Design hides all 16 cards", f["mismatch"]["empty"]["text"])
+        self.assertIn("Needs action · Design hides all 16 cards", f["mismatch"]["empty"]["text"])
         self.assertEqual(f["mismatch"]["sections"], 0)
         self.assertEqual(f["cleared"]["sections"], 3)
 
@@ -4053,7 +4217,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(st["loading"]["progress"])
         self.assertEqual(st["loading"]["busy"], "true")
         self.assertEqual(st["loading"]["skeletons"], 3)
-        self.assertEqual(st["loading"]["header"]["count"], "…")
+        self.assertIsNone(st["loading"]["header"]["count"])
         self.assertEqual(st["loading"]["header"]["tiles"]["all"]["n"], "–")
         self.assertEqual(st["errorStale"]["banner"]["role"], "status")
         self.assertIn("Couldn’t refresh cards", st["errorStale"]["banner"]["text"])
@@ -4075,7 +4239,8 @@ class TestDesktopPlugin(unittest.TestCase):
         )
         self.assertEqual(secs[0]["stages"], ["Define: done", "Design: done", "Implement: blocked", "Verify: diff done, black-box rejected"])
         self.assertEqual(secs[1]["stages"], ["Define: done", "Design: skipped", "Implement: queued", "Verify: diff running, black-box queued"])
-        self.assertIn("factonio · 5/6 done", secs[0]["text"])
+        # done/total counts only cleanly completed cards (the unresolved black-box reject is not done).
+        self.assertIn("factonio · 4/6 done", secs[0]["text"])
         self.assertIn("2 attn", secs[0]["text"])
         self.assertEqual(secs[0]["prShortcut"], "https://github.com/tozes/factonio/pull/44")
         # attention first, then running, then queued within a workstream
@@ -4150,7 +4315,9 @@ class TestDesktopPlugin(unittest.TestCase):
         pop = self.report["sidebar"]["populated"]
         tops = pop["cardTops"]
         self.assertEqual(tops["t_4ab36a11"]["dot"], "reject")
-        self.assertEqual(tops["t_4ab36a11"]["attn"], "true")
+        self.assertEqual(tops["t_4ab36a11"]["attn"], "bad")
+        # blocked + needs_input: amber dot and tint, never the red reject/blocked treatment.
+        self.assertEqual((tops["t_4ab36a14"]["dot"], tops["t_4ab36a14"]["attn"]), ("needs_input", "warn"))
         self.assertEqual(tops["t_4ab36a11"]["title"], "Keyboard and theme acceptance run")
         self.assertEqual(tops["t_4ab36a11"]["fullTitle"], "[verify-blackbox] Keyboard and theme acceptance run")
         self.assertIn("black-box", tops["t_4ab36a11"]["top"])
@@ -4206,13 +4373,134 @@ class TestDesktopPlugin(unittest.TestCase):
         # javascript: and http: PR URLs never render a link
         self.assertEqual(self.report["sidebar"]["recovery"]["ungroupedAnchors"], [])
 
+    # --- Unit 2: sidebar triage --------------------------------------------------
+    def test_status_counts_are_a_strict_partition(self):
+        u = self.report["triage"]
+        n = u["counts"]
+        self.assertEqual(n, {"all": 14, "active": 6, "attention": 5, "done": 3})
+        self.assertEqual(n["active"] + n["attention"] + n["done"], n["all"])
+        b = u["buckets"]
+        for cid in ("t_run", "t_ready", "t_todo", "t_rev", "t_sched", "t_odd"):
+            self.assertEqual(b[cid], "active", cid)
+        for cid in ("t_ask", "t_blk", "t_tri", "t_rej", "t_inc"):
+            self.assertEqual(b[cid], "attention", cid)
+        # A reject resolved by a later pass of the same phase is cleanly done.
+        self.assertEqual((b["t_ok"], b["t_rej_old"], b["t_rej_fix"]), ("done", "done", "done"))
+        f = u["filtered"]
+        for bucket in ("active", "attention", "done"):
+            self.assertEqual(len(f[bucket]), n[bucket], f"tile {bucket} shows exactly its count")
+        self.assertEqual(sorted(f["active"] + f["attention"] + f["done"]), sorted(f["all"]))
+        self.assertNotIn("t_rej", f["done"], "Done never shows an unresolved rejected verify card")
+        self.assertNotIn("t_inc", f["done"])
+        self.assertTrue(u["matchUnknown"])
+
+    def test_compact_strip_predicates(self):
+        u = self.report["triage"]
+        self.assertEqual(u["compactArena"], {"clean": True, "advisory": False, "sameVendor": False, "unknownJudge": False, "legacy": False,
+                                             "degraded": False, "blocked": False, "judging": False, "none": False})
+        self.assertEqual(u["compactPanel"], {"clean": True, "disagree": False, "missing": False, "reason": False, "reject": False,
+                                             "inconclusive": False, "pending": False, "none": False})
+
+    def test_completed_human_turn_workstream_spotlights_only_the_actionable_card(self):
+        h = self.report["cp"]["sidebar"]["humanTurn"]
+        self.assertEqual((h["state"], h["human"], h["expanded"]), ("completed", "true", "true"))
+        self.assertEqual(h["badge"], ["ok", "ready to publish"])
+        self.assertEqual(h["cardHuman"], "true")
+        # Actionable card first, then the folded clean-pass panel strip, then the DoneGroup.
+        self.assertEqual(h["order"], ["card:t_pimpl", "fc-sb-panel", "fc-sb-done-toggle", "fc-sb-trail"])
+        self.assertEqual(h["doneToggle"], {"expanded": "false", "text": "2 completed diff · black-box"})
+        self.assertEqual((h["strip"]["compact"], h["strip"]["open"]), ("true", "false"))
+        self.assertNotIn("vp_", h["strip"]["bar"])
+
+    def test_reply_in_chat_prompt_is_barrier_scrubbed(self):
+        p = self.report["triage"]["prompt"]
+        self.assertEqual(p["plain"], "Re: Factonio define card t_ask (Confirm the Phase filter)\n> Keep the pipeline bar, or drop it?\n\nMy answer: ")
+        self.assertNotRegex(p["holdout"], "(?i)holdout")
+        self.assertEqual(p["holdout"], "Re: Factonio black-box card t_ask\n\nMy answer: ")
+        self.assertEqual(p["badId"], "Re: Factonio implement card (x)\n\nMy answer: ")
+        self.assertEqual(p["empty"], "Re: Factonio card\n\nMy answer: ")
+
+    def test_reply_in_chat_prefills_focuses_and_never_submits(self):
+        r = self.report["triage"]["reply"]
+        for name, case in r.items():
+            self.assertNotIn("submit", [call[0] for call in case["log"]], name)
+        self.assertEqual(r["insert"]["result"], "composer")
+        self.assertEqual(r["insert"]["log"], [["insertText", None, "TEXT", {"mode": "block"}], ["focus", None]])
+        self.assertEqual((r["insert"]["notes"], r["insert"]["clip"]), ([], []))
+        self.assertEqual(r["setDraft"]["result"], "composer")
+        self.assertEqual([c[0] for c in r["setDraft"]["log"]], ["insertText", "setDraft", "focus"])
+        # No composer mounted / older host without the draft API / a throwing host: clipboard + clear notice.
+        for name in ("unmounted", "olderHost", "noComposer", "throws"):
+            case = r[name]
+            self.assertEqual(case["result"], "clipboard", name)
+            self.assertEqual(len(case["clip"]), 1, name)
+            self.assertTrue(case["clip"][0].startswith("Re: Factonio implement card t_ask"), name)
+            self.assertEqual(case["notes"], [{"kind": "info", "message": "No chat composer is open; copied the reply prompt. Paste it into the thread."}], name)
+        self.assertEqual(r["copyFails"]["result"], "failed")
+        self.assertEqual(r["copyFails"]["notes"][0]["kind"], "error")
+
+    def test_reply_in_chat_button_only_on_needs_input_cards(self):
+        u = self.report["triage"]
+        self.assertEqual(u["replyButtons"], [{"card": "t_4ab36a14", "cls": "fc-sb-btn fc-sb-btn--warn", "text": "Reply in chat"}])
+        click = u["replyClick"]
+        self.assertTrue(click["stopped"])
+        self.assertEqual(click["results"], ["composer"])
+        self.assertEqual(click["inserted"][0][0], None)
+        self.assertEqual(click["inserted"][0][2], {"mode": "block"})
+        self.assertEqual(click["cardOpen"], "false", "replying never toggles the card")
+
+    def test_reevaluate_labelled_identically_on_both_strips(self):
+        s = self.report["cp"]["sidebar"]
+        self.assertEqual(s["arenaReeval"]["text"], "Re-evaluate")
+        self.assertEqual(s["panelReeval"], {"label": "Re-evaluate verification panel", "text": "Re-evaluate", "title": "Re-evaluate verification panel"})
+        self.assertEqual((s["arenaCompact"], s["panelCompact"]), ("false", "true"))
+        source = PLUGIN_JS.read_text(encoding="utf-8")
+        start = source.index("const STYLES = `")
+        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        rules = [ln for ln in styles.splitlines() if "fc-sb-reeval-l" in ln]
+        self.assertEqual(rules, ["@container (max-width: 240px) { .fc-sb-reeval-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }"])
+        self.assertNotIn("max-width: 340px", styles)
+
+    def test_publish_modal_copy_sha_and_draft_cta(self):
+        s = self.report["cp"]["sidebar"]
+        c = s["copySha"]
+        self.assertEqual(c["before"], {"text": "Copy", "label": "Copy verified head SHA " + "a" * 40, "cls": "fc-chip fc-copy-sha", "tone": None})
+        self.assertEqual(c["after"], {"text": "Copied", "tone": "ok"})
+        self.assertEqual(c["clipboard"], ["a" * 40])
+        self.assertTrue(c["modalOpen"])
+        self.assertEqual(s["draftCta"]["draft"], {"text": "Publish Draft PR", "disabled": False, "action": "publish-go"})
+        self.assertEqual(s["draftCta"]["plain"]["text"], "Publish to GitHub")
+
+    def test_sidebar_triage_styles(self):
+        source = PLUGIN_JS.read_text(encoding="utf-8")
+        start = source.index("const STYLES = `")
+        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        for needed in (
+            ".fc-sb-stats { display: grid; grid-template-columns: minmax(0, 0.78fr) minmax(0, 0.92fr) minmax(0, 1.52fr) minmax(0, 0.78fr); gap: 3px; }",
+            ".fc-sb-ws { min-width: 0; border-bottom: 1px solid var(--ui-stroke-tertiary); }",
+            '.fc-sb-dot[data-status="needs_input"] { background: var(--fc-sb-warn);',
+            '.fc-sb-card[data-attn="warn"] { background: color-mix(in srgb, var(--fc-warn) 9%, transparent); }',
+            '.fc-sb-card[data-attn="bad"] { background: color-mix(in srgb, var(--dt-destructive) 8%, transparent); }',
+            '.fc-sb-stat[data-hot="true"] .fc-sb-stat-n { color: var(--fc-sb-warn-text); }',
+            ".fc-sb-btn--warn {",
+        ):
+            self.assertIn(needed, styles)
+        self.assertNotIn(".fc-sb-count", styles)
+        self.assertNotRegex(styles, r"\.fc-sb-ws \{[^}]*border: 1px")
+
     def test_copy_card_id(self):
         cp = self.report["sidebar"]["populated"]["copy"]
         self.assertTrue(cp["stopped"])
         self.assertEqual(cp["clipboard"], ["t_a1b2c3e0"])
         self.assertEqual(cp["notifications"], [{"kind": "info", "message": "Copied card ID"}])
-        self.assertEqual(cp["cardOpenAfter"], "false")
+        self.assertEqual(cp["cardOpenAfter"], "true")  # copying from the drawer never collapses the card
         self.assertEqual(cp["label"], "Copy card ID t_a1b2c3e0")
+        self.assertEqual(cp["row"], "t_a1b2c3e0 Copy")
+        # Collapsed card faces carry neither the raw t_* id nor a Copy-ID button.
+        pop = self.report["sidebar"]["populated"]
+        self.assertTrue(pop["collapsedIds"])
+        for c in pop["collapsedIds"]:
+            self.assertEqual((c["copy"], c["faceHasId"]), (False, False), c["id"])
         fb = self.report["sidebar"]["fallbacks"]
         self.assertEqual(fb["navClipboard"], ["t_a1b2c3e0"])
         self.assertEqual(fb["notifications"], [{"kind": "info", "message": "Copied card ID"}])
@@ -5583,12 +5871,18 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_sidebar_panel_strip_badges_and_disagreement_callout(self):
         sb = self.report["polish"]["sidebar"]
         dis = sb["dis"]
-        self.assertEqual(dis["bodyOrder"], ["fc-sb-pipe", "fc-sb-panel", "fc-sb-ws-cards"])
+        # Pipeline, then one card column: actionable cards above the diagnostic strip, completed cards last.
+        self.assertEqual(dis["bodyOrder"], ["fc-sb-pipe", "fc-sb-ws-cards"])
+        self.assertEqual(dis["cardsOrder"], ["fc-sb-card", "fc-sb-card", "fc-sb-panel", "fc-sb-done-toggle", "fc-sb-done-list"])
         self.assertEqual(dis["role"], "group")
-        self.assertEqual(dis["label"], "Verification panel vp_9a4c1e: reject, 3 of 3 lanes, lanes disagree")
-        self.assertEqual((dis["consensus"], dis["disagree"]), ("reject", "true"))
+        self.assertEqual(dis["label"], "Verification panel: reject, 3 of 3 lanes, lanes disagree")
+        self.assertEqual((dis["consensus"], dis["disagree"], dis["tone"]), ("reject", "true", "reject"))
         self.assertEqual(dis["tag"], {"tone": "reject", "text": "reject"})
-        self.assertEqual((dis["id"], dis["lanes"]), ("vp_9a4c1e", "3/3 lanes"))
+        # Non-clean outcomes start expanded; the raw vp_* id lives in the expanded body, never on the bar.
+        self.assertEqual((dis["init"]["compact"], dis["init"]["open"], dis["init"]["expanded"], dis["init"]["body"]), ("false", "true", "true", True))
+        self.assertEqual(dis["summary"], "Disagreement · 1 reject, 1 inconclusive, 1 pass")
+        self.assertNotIn("vp_", dis["init"]["bar"])
+        self.assertEqual(dis["id"], "vp_9a4c1e")
         self.assertEqual([v[:2] for v in dis["vendors"]], [["reject", "google"], ["pass", "openai"], ["inconclusive", "anthropic"]])
         self.assertEqual(dis["vendors"][0][2], "diff · google/gemini-3-pro: reject")
         co = dis["callout"]
@@ -5599,11 +5893,15 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(co["title"], "google reject vs openai pass, anthropic inconclusive: “migration drops idx_cards_tenant without a backfill; rollback leaves orphaned rows”")
         pend = sb["pend"]
         self.assertEqual(pend["tag"], {"tone": "info", "text": "pending"})
-        self.assertEqual(pend["lanes"], "1/2 lanes")
+        self.assertEqual(pend["summary"], "Pending · 1 of 2 lanes")
+        self.assertEqual((pend["init"]["compact"], pend["init"]["open"]), ("false", "true"))
         self.assertEqual([v[0] for v in pend["vendors"]], ["pass", "pending"])
         self.assertIsNone(pend["callout"])
         rec = sb["rec"]
         self.assertEqual(rec["tag"], {"tone": "pass", "text": "pass"})
+        # A clean pass folds to a 1-line summary strip (no body, no id) until expanded.
+        self.assertEqual((rec["init"]["compact"], rec["init"]["open"], rec["init"]["expanded"], rec["init"]["body"]), ("true", "false", "false", False))
+        self.assertEqual(rec["init"]["bar"], "Panel Pass · 4 of 4 lanes agree pass")
         # Mixed diff + black-box lanes name the phase on each chip.
         self.assertEqual([v[1] for v in rec["vendors"]], ["openai · diff", "google · diff", "openai · black-box", "google · black-box"])
         # While /trail is still loading a pass is never claimed from /cards alone.
@@ -5618,7 +5916,7 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_sidebar_card_vendor_badges_and_inconclusive_tone(self):
         c = self.report["polish"]["sidebar"]["cards"]
         self.assertEqual(c["t_8f2a"]["vendor"], {"text": "google", "title": "Panel lane vendor"})
-        self.assertEqual((c["t_8f2a"]["attn"], c["t_8f2a"]["dot"], c["t_8f2a"]["verdictTone"]), ("true", "reject", "reject"))
+        self.assertEqual((c["t_8f2a"]["attn"], c["t_8f2a"]["dot"], c["t_8f2a"]["verdictTone"]), ("bad", "reject", "reject"))
         self.assertEqual((c["t_8f2b"]["attn"], c["t_8f2b"]["verdictTone"]), ("false", "pass"))
         inc = c["t_8f2c"]
         self.assertEqual((inc["attn"], inc["dot"], inc["dotLabel"], inc["verdictTone"]), ("warn", "inconclusive", "Status: inconclusive", "warn"))
@@ -5687,8 +5985,10 @@ class TestDesktopPlugin(unittest.TestCase):
         miss = sb["miss"]
         self.assertEqual(miss["consensus"], "inconclusive")
         self.assertEqual(miss["tag"], {"tone": "warn", "text": "inconclusive"})
-        self.assertEqual(miss["lanes"], "2/4 lanes")
-        self.assertEqual(miss["label"], "Verification panel vp_5e0d12: inconclusive, 2 of 4 lanes, 2 expected lane(s) missing: t_m2, t_m3")
+        self.assertEqual(miss["summary"], "Missing lanes · 2 of 4 lanes decided")
+        self.assertEqual(miss["label"], "Verification panel: inconclusive, 2 of 4 lanes, expected lanes missing")
+        self.assertEqual((miss["init"]["compact"], miss["init"]["open"]), ("false", "true"))
+        self.assertNotIn("t_m2", miss["init"]["bar"])
         co = miss["callout"]
         self.assertEqual((co["tone"], co["kind"], co["role"]), ("warn", "missing", "note"))
         self.assertEqual(co["text"], "missing 2 expected lane(s) missing: t_m2, t_m3")
@@ -5696,7 +5996,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(sb["missDrawer"]["panel"], "vp_5e0d12 inconclusive")
         self.assertEqual(sb["missDrawer"]["missing"], "2 expected lane(s) missing: t_m2, t_m3")
         self.assertIsNone(sb["rec"]["callout"])
-        self.assertEqual(sb["rec"]["lanes"], "4/4 lanes")
+        self.assertEqual(sb["rec"]["summary"], "Pass · 4 of 4 lanes agree")
 
     def test_polish_styles_use_theme_tokens_only(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
@@ -5835,14 +6135,21 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_sidebar_arena_strip_anatomy_and_placement(self):
         perf = self.report["wave5"]["sidebar"]["sections"]["omnim-ai-factonio-wave-5-desktop-ui"]
-        self.assertEqual(perf["bodyOrder"], ["fc-sb-pipe", "fc-sb-arena", "fc-sb-panel", "fc-sb-ws-cards"])
+        self.assertEqual(perf["bodyOrder"], ["fc-sb-pipe", "fc-sb-ws-cards"])
+        # Human-turn / active cards first, then the arena and panel strips, then completed cards.
+        co = perf["cardsOrder"]
+        self.assertLess(max(i for i, c in enumerate(co) if c == "fc-sb-card"), co.index("fc-sb-arena"))
+        self.assertLess(co.index("fc-sb-arena"), co.index("fc-sb-panel"))
         a = perf["arena"]
         self.assertEqual(a["role"], "group")
-        self.assertEqual(a["label"], "Arena ar_7f2c9a10 on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.")
-        self.assertEqual(a["topOrder"], ["fc-sb-arena-k", "fc-sb-arena-target", "fc-sb-tag", "fc-sb-panel-id fc-sb-mono", "fc-sb-panel-lanes", "fc-sb-btn fc-sb-reeval"])
-        self.assertEqual(a["lead"], {"title": "Arena · Sidebar layout", "word": "arena", "icon": "arena"})
-        self.assertEqual((a["target"], a["tag"]["text"], a["tag"]["tone"], a["id"]), ("design", "judging", "info", "ar_7f2c9a10"))
-        self.assertEqual(a["count"], {"text": "1/2 ready", "title": "1 of 2 candidate artifacts ready"})
+        self.assertEqual(a["label"], "Arena on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.")
+        self.assertEqual(a["topOrder"], ["fc-sb-ico fc-sb-chev", "fc-sb-strip-k fc-sb-arena-k", "fc-sb-strip-sum", "fc-sb-tag"])
+        self.assertEqual(a["actsOrder"], ["fc-sb-panel-id fc-sb-mono", "fc-sb-btn fc-sb-reeval"])
+        self.assertEqual(a["lead"], {"title": "Arena · Sidebar layout", "word": "Arena", "icon": "arena"})
+        self.assertEqual((a["summary"], a["tag"]["text"], a["tag"]["tone"], a["id"]), ("design · 2 candidates · 1/2 ready · judge google", "judging", "info", "ar_7f2c9a10"))
+        # A still-judging arena starts expanded; its bar never shows the raw ar_* id.
+        self.assertEqual((a["init"]["compact"], a["init"]["open"], a["init"]["body"]), ("false", "true", True))
+        self.assertNotIn("ar_", a["init"]["bar"])
         self.assertEqual([(c["text"], c["run"], c["icon"]) for c in a["chips"]], [("anthropic", "ready", "check"), ("openai", "no-artifact", "attention"), ("judge · google", "running", "spin")])
         self.assertEqual((a["chips"][2]["role"], a["chips"][2]["cross"]), ("judge", "true"))
         self.assertEqual(a["chips"][0]["title"], "c1-anthropic · anthropic/m: done, artifact ready")
@@ -5881,8 +6188,9 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_sidebar_arena_card_tags_and_drawer_rows(self):
         sb = self.report["wave5"]["sidebar"]
         cards = sb["sections"]["omnim-ai-factonio-wave-5-desktop-ui"]["cards"]
-        self.assertEqual(cards["t_p_c1"]["arenaTag"], {"text": "arena:anthropic", "title": "Arena candidate c1-anthropic · ar_7f2c9a10", "role": "candidate"})
-        self.assertEqual(cards["t_p_j"]["arenaTag"], {"text": "arena:judge", "title": "Arena judge · ar_7f2c9a10", "role": "judge"})
+        # The arena id lives in the drawer, never in the collapsed card's tag tooltip.
+        self.assertEqual(cards["t_p_c1"]["arenaTag"], {"text": "arena:anthropic", "title": "Arena candidate c1-anthropic", "role": "candidate"})
+        self.assertEqual(cards["t_p_j"]["arenaTag"], {"text": "arena:judge", "title": "Arena judge", "role": "judge"})
         self.assertEqual(cards["t_p_c1"]["topOrder"], ["fc-sb-dot", "fc-sb-tag", "fc-sb-arena-tag", "fc-sb-dur"])
         # The arena tag wins over a panel chip on the same card; plain panel lanes keep theirs.
         self.assertEqual((cards["t_p_c2"]["arenaTag"]["text"], cards["t_p_c2"]["panelChip"]), ("arena:openai", False))
@@ -5919,11 +6227,13 @@ class TestDesktopPlugin(unittest.TestCase):
         leg = sb["legacy"]
         arena_ws = leg["omnim-ai-factonio-legacy-arena"]
         self.assertEqual(arena_ws["mode"]["kind"], "refactor")  # from card workstream_kind
-        self.assertEqual(arena_ws["bodyOrder"], ["fc-sb-pipe", "fc-sb-arena", "fc-sb-ws-cards"])
+        self.assertEqual(arena_ws["bodyOrder"], ["fc-sb-pipe", "fc-sb-ws-cards"])
+        self.assertIn("fc-sb-arena", arena_ws["cardsOrder"])
         a = arena_ws["arena"]
         self.assertEqual((a["status"], a["tag"]["text"], a["tag"]["tone"]), ("legacy", "from cards", None))
         self.assertEqual(a["tag"]["title"], "Older backend: rebuilt from card tags; arena status and artifact readiness unknown")
-        self.assertEqual(a["count"]["text"], "1/2 done")
+        self.assertEqual(a["summary"], "define · 2 candidates · 1/2 done")
+        self.assertEqual(a["init"]["compact"], "false")  # legacy arenas never fold
         self.assertIsNone(a["callout"])
         trail_ws = leg["omnim-ai-factonio-legacy-trail"]
         self.assertEqual((trail_ws["mode"]["kind"], trail_ws["report"]["ready"]), ("investigate", "false"))  # from start_workstream
@@ -5937,7 +6247,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(sb["barrierStrings"], [])
         bar = sb["barrierSection"]
         self.assertEqual((bar["report"]["ready"], bar["arena"]["callout"]), ("true", None))
-        self.assertEqual(bar["cards"]["t_h1"]["arenaTag"], {"text": "arena:unknown", "title": "Arena candidate · ar_bar01", "role": "candidate"})
+        self.assertEqual(bar["cards"]["t_h1"]["arenaTag"], {"text": "arena:unknown", "title": "Arena candidate", "role": "candidate"})
         self.assertEqual(sb["stripChips"], [{"ev": "kind", "text": "mode investigate", "tone": "info"}, {"ev": "read_only", "text": "read-only", "tone": "warn"}])
 
     def test_dashboard_repo_harness_badge_in_actions_cell(self):
@@ -5999,9 +6309,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn(".pv-", block)  # preview scaffolding is never ported
         for needed in (
             "@container (max-width: 230px) { .fc-sb-mode-ro { display: none; } }",
-            "@container (max-width: 270px) { .fc-sb-arena-word { display: none; } }",
             "@container (max-width: 640px) {",
-            ".fc-sb-arena .fc-sb-panel-top { flex-wrap: nowrap; }",
             '.fc-sb-vendor[data-role="judge"][data-cross="false"]',
             '.fc-sb-arena .fc-sb-callout[data-kind="blocked"] { color: color-mix(in srgb, var(--dt-destructive) 48%, var(--ui-text-primary)); }',
             '.fc-sb-drawer dd[data-field="arena"] { flex-wrap: wrap;',
@@ -6131,7 +6439,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(o["stopped"])
         m = o["modal"]
         self.assertEqual((m["id"], m["role"], m["modal"], m["title"]), ("fc-publish", "dialog", "true", "Publish PR to GitHub"))
-        self.assertEqual(m["facts"], ["omnim-ai/factonio", "feat/x → main", "aaaaaaaaaaaa", "Panel PASS · 2 vendors"])
+        self.assertEqual(m["facts"], ["omnim-ai/factonio", "feat/x → main", "aaaaaaaaaaaa Copy", "Panel PASS · 2 vendors"])
         self.assertEqual((m["title_input"], m["body_input"], m["draft"]), ("feat(desktop): control-plane actions", "Verified locally.", False))
         # The same 12-character SHA everywhere it is shown.
         self.assertEqual(m["shield"], "The server re-checks that aaaaaaaaaaaa is still the verified head. If the branch moved, nothing is pushed.")
@@ -6148,7 +6456,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(dr["detail"], {"text": f"HEAD drifted from {'a' * 40} to {'b' * 40}; re-verify before publishing.", "title": None})
         self.assertEqual(dr["modal"]["banners"], [{"tone": "bad", "role": "alert", "text": f"409 · Head drifted The branch is now at {'b' * 12} , not the verified {'a' * 12} . Re-verify before publishing. Your title and body are kept. HEAD drifted from {'a' * 40} to {'b' * 40}; re-verify before publishing."}])
         self.assertEqual((dr["modal"]["title_input"], dr["modal"]["body_input"], dr["modal"]["draft"]), ("feat(desktop): control plane", "Verified locally.\n\nEdited body.", True))
-        self.assertEqual(dr["modal"]["facts"][2], "a" * 12, "the verified-head fact is unchanged")
+        self.assertEqual(dr["modal"]["facts"][2].split(" ")[0], "a" * 12, "the verified-head fact is unchanged")
         self.assertEqual(dr["modal"]["go"]["text"], "Retry publish")
         sc = s["publishDriftScrubbed"]
         self.assertEqual((sc["observed"]["text"], sc["verified"]["text"], sc["detail"]), ("b" * 12, "a" * 12, None))
@@ -6261,7 +6569,7 @@ class TestDesktopPlugin(unittest.TestCase):
             ".fc-dh-fold { display: grid; grid-template-columns: 52px 78px minmax(0, 1fr) auto;",
             ".fc-dh-foldrows {",
             ".fc-repos tr[data-audit=\"true\"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }",
-            "@container (max-width: 270px) { .fc-sb-reeval-l { display: none; } }",
+            "@container (max-width: 240px) { .fc-sb-reeval-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }",
             ".fc-sb-report-btn {",
             ".fc-btn--primary:disabled { opacity: 1;",
             "@container (max-width: 760px) {",
@@ -6357,6 +6665,12 @@ class TestCaptureStaticTargets(unittest.TestCase):
         calls = self._run(["settings"], qa_dir=True)
         self.assertEqual([c[1] for c in calls], ["settings.png", "architecture.png"])
         self.assertEqual(calls[1][0], "http://h/docs/images/architecture.svg")
+
+    def test_qa_dir_adds_the_narrow_280px_sidebar_variant_only_when_requested(self):
+        self.assertEqual([c[1] for c in self._run(["sidebar"])], ["sidebar.png"])
+        calls = self._run(["sidebar"], qa_dir=True)
+        self.assertEqual([c[1] for c in calls], ["sidebar.png", "sidebar-280.png", "architecture.png"])
+        self.assertEqual(calls[1], ("http://h/__harness/sidebar.html?pane=280", "sidebar-280.png", 1060, 1560, 2))
 
 
 class TestCaptureHarnessReactShim(unittest.TestCase):
