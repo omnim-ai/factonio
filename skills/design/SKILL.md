@@ -85,7 +85,7 @@ When the card is an `/arena` Design judge (`role=judge`, `target=design`):
 ### 3b. Frozen Visual Baselines and Formal Invariants
 
 - **Approved previews become frozen baselines.** When the repo declares a `visual_diff` hook in `.factonio/harness.json`, name in `DESIGN.md` which screenshots should become its `baseline_paths` (frozen by default via `frozen_baseline: true`). Later phases must never regenerate those baselines (`--update-snapshots`, `-u`, `UPDATE_SNAPSHOTS=1`) or loosen visual thresholds to turn a failure green; `hermes factonio harness check` flags that as gate loosening. Changing an approved baseline needs a new Design round.
-- **Formal invariants:** when a design fixes a state machine or UI contract that a repo-defined `invariant` hook models, record the hook's `covers` globs (the files the model describes) in `DESIGN.md`. `sync_commit` is set by whoever re-proves the model, so `harness audit` can report `stale_invariants` when covered files drift.
+- **Formal specs:** when a design fixes a state machine or UI contract that a repo-defined `formal_spec` hook models, record the hook's `covers` globs (the files the model describes) and its `bounds` in `DESIGN.md`. `sync_commit` (a full commit SHA) is set by whoever re-proves the model; a stale required `formal_spec` fails `harness check` closed when covered files drift.
 
 ### 4. Complete the Card
 

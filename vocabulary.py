@@ -23,7 +23,11 @@ PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 WORKSTREAM_KINDS: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
-HOOK_KINDS: tuple[str, ...] = ("visual_diff", "invariant", "custom")
+HOOK_KINDS: tuple[str, ...] = (
+    "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff", "custom",
+)
+# Schema v1 hook kinds that schema v2 refuses on live manifests (decision d_878d99b03add).
+DEPRECATED_HOOK_KINDS: frozenset[str] = frozenset({"invariant"})
 
 # Every `trail.db` decision phase a human (or tool) may record.
 TRAIL_PHASES: tuple[str, ...] = (

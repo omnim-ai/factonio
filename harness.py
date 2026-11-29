@@ -3,10 +3,11 @@
 Pure stdlib + the `git` CLI. Detects a repository's stack and black-box surfaces
 (HTTP routes, CLI commands), bootstraps a versioned Launch / Doctor / Drive /
 Evidence / Cleanup playbook, validates and shows it, runs optional repo-defined
-hooks, proves a freshly generated harness (`prove`), detects loosened gates (including regenerated or
-tampered frozen `visual_diff` baselines), tracks formal-invariant drift (`covers` / `sync_commit`), classifies
-drift (`doc_drift` / `harness_gap` / `product_regression`), and audits drift read-only (every git probe uses
-`--no-optional-locks`).
+hooks, proves a freshly generated harness (`prove`, including `formal_spec` mutation proofs), detects loosened
+gates (including regenerated or tampered frozen `visual_diff` baselines), fails closed on stale `formal_spec`
+hooks (`covers` / `sync_commit`), verifies `read_only` feature commands (CQS), proves red-before-green against a
+base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`), and audits drift read-only
+(every git probe uses `--no-optional-locks`).
 """
 
 from __future__ import annotations
@@ -25,20 +26,29 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 try:
     import tomllib
 except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
     tomllib = None  # type: ignore[assignment]
 
-from .git_cli import is_git_repo, run_git_ro
+from .git_cli import is_git_repo, run_git, run_git_ro
+from .validators import validate_full_sha
+from .vocabulary import DEPRECATED_HOOK_KINDS
 from .vocabulary import HOOK_KINDS as HOOK_KINDS  # public re-export
 
 HARNESS_DIR_NAME = ".factonio"
 VERIFY_MD_NAME = "verify.md"
 HARNESS_JSON_NAME = "harness.json"
-HARNESS_SCHEMA_VERSION = 1
+HARNESS_SCHEMA_VERSION = 2
+# Live schema v1 manifests and `invariant` hooks fail closed (decision d_878d99b03add); only committed base
+# manifests read by gate-loosening comparison may still be v1.
+SCHEMA_MIGRATION_HINT = (
+    "migrate .factonio/harness.json to schema_version: 2 and replace every `invariant` hook with an explicit "
+    "kind (`formal_spec` with covers/sync_commit/bounds/mutation_proof when it models covered files, otherwise "
+    "`static_check`)"
+)
 REQUIRED_SECTIONS: tuple[str, ...] = ("Launch", "Doctor", "Drive", "Evidence", "Cleanup")
 EXTRA_SECTIONS: tuple[str, ...] = ("Feature Map", "Hooks")
 PHASE_KEYS: tuple[str, ...] = tuple(s.lower() for s in REQUIRED_SECTIONS)
@@ -583,14 +593,33 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _validate_hook_command(command: Any, idx: int) -> Any:
+def _validate_command(command: Any, label: str) -> Any:
     if isinstance(command, str):
         if not command.strip():
-            raise ValueError(f"hooks[{idx}].command must be non-empty")
+            raise ValueError(f"{label} must be non-empty")
         return command.strip()
     if isinstance(command, list) and command and all(isinstance(c, str) and c for c in command):
         return list(command)
-    raise ValueError(f"hooks[{idx}].command must be a non-empty string or argv list")
+    raise ValueError(f"{label} must be a non-empty string or argv list")
+
+
+def _validate_hook_command(command: Any, idx: int) -> Any:
+    return _validate_command(command, f"hooks[{idx}].command")
+
+
+def _deprecated_kind_error(label: str, kind: str) -> str:
+    return f"{label}.kind {kind!r} is deprecated in schema v2: {SCHEMA_MIGRATION_HINT}"
+
+
+def _validate_hook_kind(raw: dict[str, Any], idx: int) -> str:
+    raw_kind = str(raw.get("kind") or "custom")
+    kind = raw_kind.strip()
+    if kind in DEPRECATED_HOOK_KINDS:
+        raise ValueError(_deprecated_kind_error(f"hooks[{idx}]", kind))
+    # Gate selectors compare the raw kind, so a padded kind would validate yet silently skip its gate.
+    if kind not in HOOK_KINDS or raw_kind != kind:
+        raise ValueError(f"hooks[{idx}].kind must be one of {', '.join(HOOK_KINDS)}; got {kind!r}")
+    return kind
 
 
 def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
@@ -614,9 +643,7 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
             raise ValueError(f"hooks[{idx}].name is required")
         if name in seen:
             raise ValueError(f"duplicate hook name {name!r}")
-        kind = str(raw.get("kind") or "custom").strip()
-        if kind not in HOOK_KINDS:
-            raise ValueError(f"hooks[{idx}].kind must be one of {', '.join(HOOK_KINDS)}; got {kind!r}")
+        kind = _validate_hook_kind(raw, idx)
         command = _validate_hook_command(raw.get("command"), idx)
         optional = raw.get("optional", False)
         if not isinstance(optional, bool):
@@ -635,10 +662,12 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
     return out
 
 
-# Optional per-kind hook metadata: formal invariants (`covers` / `sync_commit`) and frozen visual baselines.
-INVARIANT_META_KEYS: tuple[str, ...] = ("covers", "sync_commit")
+# Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
+# declare frozen baselines and a declarative threshold. Each key is rejected on every other kind.
+FORMAL_SPEC_META_KEYS: tuple[str, ...] = ("covers", "sync_commit", "bounds", "mutation_proof")
 VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
-HOOK_META_KEYS: tuple[str, ...] = (*INVARIANT_META_KEYS, *VISUAL_META_KEYS)
+HOOK_META_KEYS: tuple[str, ...] = (*FORMAL_SPEC_META_KEYS, *VISUAL_META_KEYS)
+MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 
 def _glob_list(value: Any, label: str) -> list[str]:
@@ -647,14 +676,25 @@ def _glob_list(value: Any, label: str) -> list[str]:
     return [v.strip() for v in value]
 
 
-def _unnormalized_baseline_glob(glob: str) -> bool:
-    """Whether a `baseline_paths` glob is not a normalized repo-relative POSIX path: a leading `/`, a
-    backslash, or an empty, `.` or `..` component (`alias/../snapshots/home.png` names no committed blob, so
-    protecting it would silently protect nothing). A single trailing `/` (directory glob) is allowed."""
+def _unnormalized_repo_glob(glob: str) -> bool:
+    """Whether a `baseline_paths` / `covers` / `watch_paths` glob is not a normalized repo-relative POSIX path: a
+    leading `/`, a backslash, or an empty, `.` or `..` component (`alias/../snapshots/home.png` names no committed
+    blob, so protecting it would silently protect nothing). A single trailing `/` (directory glob) is allowed."""
     pat = glob.strip()
     if not pat or pat.startswith("/") or "\\" in pat:
         return True
     return any(part in ("", ".", "..") for part in (pat[:-1] if pat.endswith("/") else pat).split("/"))
+
+
+def _repo_glob_list(value: Any, label: str) -> list[str]:
+    globs = _glob_list(value, label)
+    bad = [g for g in globs if _unnormalized_repo_glob(g)]
+    if bad:
+        raise ValueError(
+            f"{label} must be normalized repo-relative paths/globs without a leading '/', "
+            f"backslashes, empty, '.' or '..' segments; got {bad!r}"
+        )
+    return globs
 
 
 def _valid_max_diff(value: Any) -> bool:
@@ -667,37 +707,79 @@ def _valid_max_diff(value: Any) -> bool:
     return value >= 0
 
 
-def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[str, Any]:
-    """Normalize the optional kind-specific metadata of one hook; ``ValueError`` on misuse."""
-    present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None or (k == "max_diff" and k in raw)}
-    for key in present:
-        owner = "invariant" if key in INVARIANT_META_KEYS else "visual_diff"
-        if kind != owner:
-            raise ValueError(f"{label}.{key} is only allowed on `{owner}` hooks; got kind {kind!r}")
+def _validate_bounds(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or any(ch in value for ch in "\n\r\x00`"):
+        raise ValueError(
+            f"{label} must be a non-empty single-line string without newlines, NUL or backticks; got {value!r}"
+        )
+    return value.strip()
+
+
+def _md_json_argv(text: str) -> Optional[list[Any]]:
+    """The JSON array a `verify.md` ``mutation_proof`` code span spells, else None (a shell string)."""
+    if not text.strip().startswith("["):
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def _validate_mutation_command(command: Any, label: str) -> Any:
+    """A `mutation_proof.command` must round-trip losslessly through `verify.md`: argv lists render as a JSON
+    array, strings verbatim, so neither may hold a newline, NUL or backtick, and a string may not be a JSON array."""
+    cmd = _validate_command(command, label)
+    words = cmd if isinstance(cmd, list) else [cmd]
+    if any(ch in w for w in words for ch in "\n\r\x00`"):
+        raise ValueError(f"{label} must not contain newlines, NUL or backticks (verify.md code span); got {cmd!r}")
+    if isinstance(cmd, str) and _md_json_argv(cmd) is not None:
+        raise ValueError(f"{label} string is a JSON array, which verify.md reads as an argv list; got {cmd!r}")
+    return cmd
+
+
+def _validate_mutation_proof(value: Any, label: str) -> dict[str, Any]:
+    """`{command, verified_commit?, verified_at?, exit_code?}`: the command must fail when the model is mutated."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be an object with a `command`; got {value!r}")
+    unknown = sorted(str(k) for k in value if k not in MUTATION_PROOF_KEYS)
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {unknown!r}; allowed: {', '.join(MUTATION_PROOF_KEYS)}")
+    if "command" not in value:
+        raise ValueError(f"{label}.command is required")
+    proof: dict[str, Any] = {"command": _validate_mutation_command(value["command"], f"{label}.command")}
+    if "verified_commit" in value:
+        proof["verified_commit"] = validate_full_sha(value["verified_commit"], f"{label}.verified_commit")
+    if "verified_at" in value:
+        stamp = value["verified_at"]
+        if not isinstance(stamp, str) or not stamp.strip():
+            raise ValueError(f"{label}.verified_at must be a non-empty string; got {stamp!r}")
+        proof["verified_at"] = stamp.strip()
+    if "exit_code" in value:
+        code = value["exit_code"]
+        if isinstance(code, bool) or not isinstance(code, int) or code == 0:
+            raise ValueError(f"{label}.exit_code must be a nonzero integer (the mutated model must fail); got {code!r}")
+        proof["exit_code"] = code
+    return proof
+
+
+def _validate_formal_spec_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    missing = [k for k in FORMAL_SPEC_META_KEYS if k not in present]
+    if missing:
+        raise ValueError(f"{label}: `formal_spec` hooks require {', '.join(FORMAL_SPEC_META_KEYS)}; missing "
+                         f"{', '.join(missing)}")
+    return {
+        "covers": _repo_glob_list(present["covers"], f"{label}.covers"),
+        "sync_commit": validate_full_sha(present["sync_commit"], f"{label}.sync_commit"),
+        "bounds": _validate_bounds(present["bounds"], f"{label}.bounds"),
+        "mutation_proof": _validate_mutation_proof(present["mutation_proof"], f"{label}.mutation_proof"),
+    }
+
+
+def _validate_visual_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
     meta: dict[str, Any] = {}
-    if "covers" in present:
-        meta["covers"] = _glob_list(present["covers"], f"{label}.covers")
-    if "sync_commit" in present:
-        if "covers" not in meta:
-            raise ValueError(f"{label}.sync_commit requires a non-empty `covers` glob list")
-        value = present["sync_commit"]
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"{label}.sync_commit must be a non-empty git commit SHA or ref; got {value!r}")
-        ref = value.strip()
-        if ref.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref):
-            raise ValueError(
-                f"{label}.sync_commit must not start with '-' or contain whitespace/control characters; got {value!r}"
-            )
-        meta["sync_commit"] = ref
     if "baseline_paths" in present:
-        globs = _glob_list(present["baseline_paths"], f"{label}.baseline_paths")
-        bad = [g for g in globs if _unnormalized_baseline_glob(g)]
-        if bad:
-            raise ValueError(
-                f"{label}.baseline_paths must be normalized repo-relative paths/globs without a leading '/', "
-                f"backslashes, empty, '.' or '..' segments; got {bad!r}"
-            )
-        meta["baseline_paths"] = globs
+        meta["baseline_paths"] = _repo_glob_list(present["baseline_paths"], f"{label}.baseline_paths")
     if "frozen_baseline" in present:
         if not isinstance(present["frozen_baseline"], bool):
             raise ValueError(f"{label}.frozen_baseline must be a boolean")
@@ -711,6 +793,18 @@ def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[
     return meta
 
 
+def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[str, Any]:
+    """Normalize the kind-specific metadata of one hook; ``ValueError`` on misuse."""
+    present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None or (k == "max_diff" and k in raw)}
+    for key in present:
+        owner = "formal_spec" if key in FORMAL_SPEC_META_KEYS else "visual_diff"
+        if kind != owner:
+            raise ValueError(f"{label}.{key} is only allowed on `{owner}` hooks; got kind {kind!r}")
+    if kind == "formal_spec":
+        return _validate_formal_spec_meta(present, label)
+    return _validate_visual_meta(present, label)
+
+
 def _hook_metadata_md(hook: dict[str, Any]) -> str:
     """Trailing ` [covers: `a/**`; sync_commit: `abc`]` rendered after a hook's backticked command."""
     parts: list[str] = []
@@ -718,7 +812,10 @@ def _hook_metadata_md(hook: dict[str, Any]) -> str:
         value = hook.get(key)
         if value is None:
             continue
-        if isinstance(value, list):
+        if key == "mutation_proof":
+            command = _as_dict(value).get("command")
+            parts.append(f"{key}: `{json.dumps(command) if isinstance(command, list) else command}`")
+        elif isinstance(value, list):
             parts.append(f"{key}: " + ", ".join(f"`{v}`" for v in value))
         else:
             parts.append(f"{key}: `{str(value).lower() if isinstance(value, bool) else value}`")
@@ -726,7 +823,7 @@ def _hook_metadata_md(hook: dict[str, Any]) -> str:
 
 
 _HOOK_META_RE = re.compile(
-    r"\b(covers|sync_commit|baseline_paths|frozen_baseline|max_diff):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
@@ -746,6 +843,8 @@ def _parse_hook_metadata_md(rest: str) -> dict[str, Any]:
                     meta[key] = json.loads(values[0])
                 except ValueError:  # e.g. an int past Python's int-string digit limit
                     pass
+        elif key == "mutation_proof":
+            meta[key] = {"command": _md_json_argv(values[0]) or values[0]} if values else None
         elif values:
             meta[key] = values[0]
     return meta
@@ -869,8 +968,11 @@ def render_verify_md(manifest: dict[str, Any]) -> str:
     for feat in manifest.get("feature_map") or []:
         paths = ", ".join(f"`{p}`" for p in feat.get("paths") or [])
         verify = "; ".join([*(f"`{c}`" for c in feat.get("commands") or []), *(feat.get("scenarios") or [])][:4]) or "-"
-        lines.append(f"| `{feat.get('id')}` | {feat.get('surface') or '-'} | {paths} | {verify} |")
-    lines += ["", "## Hooks", "", "Repo-defined checks (`visual_diff`, `invariant`, `custom`). Required hook failures reject; optional ones are disclosed limits.", ""]
+        surface = f"{feat.get('surface') or '-'}{' (read-only)' if feat.get('read_only') is True else ''}"
+        lines.append(f"| `{feat.get('id')}` | {surface} | {paths} | {verify} |")
+    kinds = ", ".join(f"`{k}`" for k in HOOK_KINDS)
+    lines += ["", "## Hooks", "", f"Repo-defined checks ({kinds}). Required hook failures reject; optional ones are "
+              "disclosed limits; a stale required `formal_spec` fails closed.", ""]
     hooks = manifest.get("hooks") or []
     for hook in hooks:
         req = "optional" if hook.get("optional") else "required"
@@ -902,7 +1004,8 @@ def _atomic_write(path: Path, content: str | bytes) -> None:
 
 
 def _unproven() -> dict[str, Any]:
-    return {"ran": False, "ok": None, "doctor": None, "hooks": None, "evidence_survived": None, "errors": []}
+    return {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None, "evidence_survived": None,
+            "errors": []}
 
 
 def _prove_evidence_survives() -> dict[str, Any]:
@@ -943,33 +1046,178 @@ def _run_harness_proof(repo_path: Path, manifest: dict[str, Any]) -> dict[str, A
     hooks = run_harness_hooks(repo_path, hooks=manifest["hooks"])
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
+    mutation = _run_mutation_proofs(repo_path, manifest["hooks"])
+    errors.extend(m["error"] for m in mutation if m["error"])
     evidence = _prove_evidence_survives()
     if not evidence["ok"]:
         errors.append(evidence["error"] or "Evidence artifact did not survive workdir cleanup")
+    if not errors:
+        _record_mutation_receipts(repo_path, manifest["hooks"], mutation)
     return {
         "ran": True,
         "ok": not errors,
         "doctor": doctor,
         "hooks": hooks,
+        "mutation_proofs": mutation,
         "evidence_survived": bool(evidence["ok"]),
         "errors": errors,
     }
 
 
-def _restore_harness_files(hdir: Path, snapshot: dict[Path, Optional[bytes]], dir_existed: bool) -> None:
-    for path, prior in snapshot.items():
-        if prior is None:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            _atomic_write(path, prior)
-    if not dir_existed:
+def _mutation_proof_error(name: str, res: dict[str, Any]) -> Optional[str]:
+    """Why a `mutation_proof` run proves nothing: it passed (vacuous) or could not run (timeout, 126, 127)."""
+    code = res["exit_code"]
+    if res["timed_out"] or code is None or code in _ENV_EXIT_CODES:
+        why = "timed out" if res["timed_out"] else f"exit {code}"
+        return f"formal_spec {name!r} mutation_proof could not run ({why})"
+    if code == 0:
+        return f"formal_spec {name!r} mutation_proof exited 0: the mutated model was not rejected (vacuous proof)"
+    return None
+
+
+def _run_mutation_proofs(repo_path: Path, hooks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Run every `formal_spec` hook's `mutation_proof.command`; each must exit with a real nonzero code."""
+    out: list[dict[str, Any]] = []
+    for hook in hooks:
+        if hook.get("kind") != "formal_spec":
+            continue
+        command = _as_dict(hook.get("mutation_proof")).get("command")
+        res = _run_command(command, repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT))
+        error = _mutation_proof_error(hook["name"], res)
+        out.append({**res, "name": hook["name"], "ok": error is None, "error": error})
+    return out
+
+
+def _record_mutation_receipts(repo_path: Path, hooks: list[dict[str, Any]], results: list[dict[str, Any]]) -> None:
+    by_name = {r["name"]: r for r in results}
+    head = _head_commit(repo_path) if _is_git_repo(repo_path) else None
+    for hook in hooks:
+        res = by_name.get(hook.get("name"))
+        if res is None:
+            continue
+        receipt: dict[str, Any] = {"command": hook["mutation_proof"]["command"], "verified_at": _now_iso(),
+                                   "exit_code": res["exit_code"]}
+        if head:
+            receipt["verified_commit"] = head
+        hook["mutation_proof"] = receipt
+
+
+_TreeSnapshot = Optional[dict[str, tuple[Any, ...]]]
+
+
+def _lstat_entry(path: Path, strict: bool) -> tuple[Any, ...]:
+    """One path's exact `lstat` state (never following a symlink). ``strict`` raises on an unreadable file or
+    a special file (FIFO, socket, device); otherwise those become ``("error",)`` / ``("other", ...)``."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return ("link", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if stat.S_ISREG(st.st_mode):
         try:
-            hdir.rmdir()
+            return ("file", path.read_bytes(), stat.S_IMODE(st.st_mode))
         except OSError:
-            pass  # not empty: something other than our two files lives there now
+            if strict:
+                raise
+            return ("error",)
+    if strict:
+        raise OSError(f"cannot snapshot special file {path}")
+    return ("other", stat.S_IFMT(st.st_mode))
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _snapshot_tree(top: Path, *, strict: bool = True) -> _TreeSnapshot:
+    """Exact `lstat` state of ``top`` itself (key ``""``) and everything under it (dirs + mode, regular-file
+    bytes + mode, symlink targets; never following a symlink), or None when ``top`` does not exist.
+
+    ``strict`` (the pre-proof snapshot) raises ``OSError`` on any unreadable directory, file, or special file:
+    an incomplete snapshot would make `_restore_tree` delete the entries it could not see."""
+    if not os.path.lexists(top):
+        return None
+    if strict and (top.is_symlink() or not top.is_dir()):
+        raise OSError(f"{top} is a symlink or non-directory")
+    snap: dict[str, tuple[Any, ...]] = {"": _lstat_entry(top, strict)}
+    if snap[""][0] != "dir":
+        return snap
+    onerror = _raise_walk_error if strict else None
+    for dirpath, dirnames, filenames in os.walk(top, onerror=onerror, followlinks=False):
+        for name in [*dirnames, *filenames]:
+            path = Path(dirpath) / name
+            snap[path.relative_to(top).as_posix()] = _lstat_entry(path, strict)
+    return snap
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _make_tree_writable(top: Path) -> None:
+    """``chmod u+rwx`` ``top`` and every real directory below it (symlinks are never followed or chmodded)."""
+    os.chmod(top, stat.S_IMODE(os.lstat(top).st_mode) | 0o700)
+    for dirpath, dirnames, _ in os.walk(top, followlinks=False):
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(path, stat.S_IMODE(mode) | 0o700)
+
+
+def _restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any, ...]]) -> None:
+    if want[0] == "dir":
+        path.mkdir(exist_ok=True)
+    elif want[0] == "link" and not os.path.lexists(path):
+        os.symlink(want[1], path)
+    elif want[0] == "file":
+        if current != want:
+            _atomic_write(path, want[1])
+        os.chmod(path, want[2])
+
+
+def _restore_tree(top: Path, snap: _TreeSnapshot) -> None:
+    """Restore ``top`` byte-for-byte to `_snapshot_tree` state ``snap`` (removing it when ``snap`` is None). A
+    ``top`` replaced by a symlink or file is unlinked, never followed."""
+    if os.path.lexists(top) and (top.is_symlink() or not top.is_dir()):
+        os.unlink(top)
+    elif os.path.lexists(top):
+        _make_tree_writable(top)
+    if snap is None or snap[""][0] != "dir":
+        if os.path.lexists(top):
+            shutil.rmtree(top)
+        if snap is not None:
+            _restore_entry(top, snap[""], None)
+        return
+    current = _snapshot_tree(top, strict=False) or {}
+    for rel in sorted(current, key=lambda r: r.count("/"), reverse=True):
+        cur, want = current[rel], snap.get(rel)
+        if rel and (want is None or cur[0] != want[0] or (cur[0] == "link" and cur != want)):
+            if os.path.lexists(top / rel):
+                _remove_path(top / rel)
+    top.mkdir(exist_ok=True)
+    for rel in sorted((r for r in snap if r), key=lambda r: r.count("/")):
+        _restore_entry(top / rel, snap[rel], current.get(rel))
+    for rel, want in sorted(snap.items(), key=lambda kv: kv[0].count("/") + bool(kv[0]), reverse=True):
+        if want[0] == "dir":
+            os.chmod(top / rel, want[1])
+
+
+def _require_real_harness_paths(hdir: Path, files: tuple[Path, ...], *, dry_run: bool) -> None:
+    """Refuse (unless ``dry_run``) a symlinked or non-directory `.factonio/` and symlinked or non-regular harness
+    files: writes would go through the link to a target that the rollback snapshot never records."""
+    if dry_run:
+        return
+    if os.path.lexists(hdir) and (hdir.is_symlink() or not hdir.is_dir()):
+        raise ValueError(f"Refusing to initialize harness: {HARNESS_DIR_NAME} must be a real directory, "
+                         "not a symlink or non-directory.")
+    for path in files:
+        if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+            raise ValueError(f"Refusing to initialize harness: {path.name} must be a regular file, "
+                             "not a symlink or directory.")
 
 
 def bootstrap_verify_harness(
@@ -991,6 +1239,7 @@ def bootstrap_verify_harness(
     repo_path: Path = target["path"]
     hdir, verify_md, harness_json = _harness_paths(repo_path)
     hook_list = validate_hooks(hooks)
+    _require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=dry_run)
 
     existing = [str(p) for p in (verify_md, harness_json) if p.exists()]
     base = {
@@ -1015,6 +1264,11 @@ def bootstrap_verify_harness(
     preserved_hooks = False
     if hooks is None and existing:
         prior = _load_json(harness_json)
+        # discover_harness also sees deprecated kinds in the effective verify.md hooks (md-only / hybrid harness).
+        deprecated = _schema_deprecation_error(prior) or discover_harness(repo_path)["schema_error"]
+        if deprecated:
+            # Silently dropping v1 hooks on regeneration would remove every gate they declare.
+            raise ValueError(f"Refusing to regenerate over a deprecated harness: {deprecated}; pass explicit hooks")
         try:
             hook_list = validate_hooks(prior.get("hooks"))
             preserved_hooks = bool(hook_list)
@@ -1058,24 +1312,35 @@ def bootstrap_verify_harness(
             dry["proof"] = proof
             if not proof["ok"]:
                 dry.update(ok=False, error="Harness proof failed: " + "; ".join(proof["errors"]))
+            else:
+                dry.update(verify_md_content=render_verify_md(manifest),
+                           harness_json_content=json.dumps(manifest, indent=2) + "\n")
         return dry
 
-    snapshot = {p: (p.read_bytes() if p.is_file() else None) for p in (harness_json, verify_md)} if prove else {}
-    dir_existed = hdir.is_dir()
+    # A `mutation_proof` may touch any file under `.factonio/`, so a failed proof restores the whole tree;
+    # refuse before any write or proof when that tree cannot be snapshotted completely.
+    try:
+        snapshot = _snapshot_tree(hdir) if prove else None
+    except OSError as exc:
+        raise ValueError(f"Refusing to prove: cannot snapshot {hdir} for rollback ({exc})") from exc
     from .trail import record_transition
 
     try:
         _atomic_write(harness_json, json_text)
         _atomic_write(verify_md, md_text)
         proof = _run_harness_proof(repo_path, manifest) if prove else None
+        if proof is not None and proof["ok"] and proof["mutation_proofs"]:
+            # Persist the `mutation_proof` receipts recorded by the proof.
+            _atomic_write(harness_json, json.dumps(manifest, indent=2) + "\n")
+            _atomic_write(verify_md, render_verify_md(manifest))
     except BaseException:
         if prove:
-            _restore_harness_files(hdir, snapshot, dir_existed)
+            _restore_tree(hdir, snapshot)
         raise
     if proof is not None:
         result["proof"] = proof
     if proof is not None and not proof["ok"]:
-        _restore_harness_files(hdir, snapshot, dir_existed)
+        _restore_tree(hdir, snapshot)
         row = record_transition(
             "bootstrap_verify",
             tenant=tenant or "",
@@ -1089,6 +1354,7 @@ def bootstrap_verify_harness(
                     "errors": proof["errors"],
                     "doctor_ok": proof["doctor"]["ok"],
                     "failed_required_hooks": proof["hooks"]["failed_required"],
+                    "failed_mutation_proofs": [m["name"] for m in proof["mutation_proofs"] if not m["ok"]],
                     "evidence_survived": proof["evidence_survived"],
                 },
                 "base_commit": manifest["base_commit"],
@@ -1118,7 +1384,8 @@ def bootstrap_verify_harness(
         "force": bool(force),
     }
     if proof is not None:
-        evidence["proof"] = {"ok": True, "doctor": proof["doctor"]["ran"], "hooks": proof["hooks"]["ran"], "evidence_survived": True}
+        evidence["proof"] = {"ok": True, "doctor": proof["doctor"]["ran"], "hooks": proof["hooks"]["ran"],
+                             "mutation_proofs": len(proof["mutation_proofs"]), "evidence_survived": True}
     row = record_transition(
         "bootstrap_verify",
         tenant=tenant or "",
@@ -1218,6 +1485,7 @@ def discover_harness(repo_path: str | Path) -> dict[str, Any]:
     hooks, phases = effective_hooks_and_phases(manifest, sections_map if has_md else None)
     return {
         "present": has_md,
+        "schema_error": _schema_deprecation_error(manifest, hooks),
         "mode": "full" if (has_md and has_json) else ("verify_md_only" if has_md else ("json_only" if has_json else "absent")),
         "harness_dir": str(hdir),
         "verify_md": str(verify_md) if has_md else None,
@@ -1235,8 +1503,8 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
     """Dashboard-safe `.factonio/` summary from direct file reads only.
 
     Runs no subprocess, git command, Doctor check or hook. A missing or non-directory path reads as
-    absent; malformed `harness.json` (invalid JSON, non-object, unsupported schema_version, non-list
-    or non-object hooks) sets ``has_manifest_error`` instead of raising.
+    absent; malformed `harness.json` (invalid JSON, non-object, a schema_version other than 2, non-list
+    or non-object hooks) or a deprecated/unknown hook kind sets ``has_manifest_error`` instead of raising.
     """
     summary: dict[str, Any] = {
         "present": False,
@@ -1244,6 +1512,7 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
         "required_hooks": 0,
         "optional_hooks": 0,
         "invariant_hooks": 0,
+        "formal_spec_hooks": 0,
         "visual_diff_hooks": 0,
         "frozen_visual_hooks": 0,
         "has_manifest_error": False,
@@ -1270,13 +1539,17 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
         )
     )
     hooks = [h for h in info.get("hooks") or [] if isinstance(h, dict)]
+    error = error or any("kind" in h and h["kind"] not in HOOK_KINDS for h in hooks)
+    formal = sum(1 for h in hooks if h.get("kind") == "formal_spec")
     visual = [h for h in hooks if h.get("kind") == "visual_diff"]
     summary.update({
         "present": bool(info.get("present")),
         "mode": str(info.get("mode") or "absent"),
         "required_hooks": sum(1 for h in hooks if h.get("optional") is not True),
         "optional_hooks": sum(1 for h in hooks if h.get("optional") is True),
-        "invariant_hooks": sum(1 for h in hooks if h.get("kind") == "invariant"),
+        # `invariant_hooks` is the Desktop UI's field for formal-model hooks: in schema v2 it counts `formal_spec`.
+        "invariant_hooks": formal,
+        "formal_spec_hooks": formal,
         "visual_diff_hooks": len(visual),
         "frozen_visual_hooks": sum(
             1 for h in visual if _is_str_list(h.get("baseline_paths"), non_empty_items=True) and h["baseline_paths"] and h.get("frozen_baseline") is not False
@@ -1334,14 +1607,15 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
         else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
     )
     code: Optional[int] = None
-    out, err, timed_out = "", "", False
+    # Raw bytes: CQS digests must see CRLF vs LF and invalid UTF-8; only the tails are decoded.
+    out, err, timed_out = b"", b"", False
     try:
         proc = subprocess.Popen(
             command, cwd=str(cwd), shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, errors="replace", env=env, **isolation,
+            stderr=subprocess.PIPE, env=env, **isolation,
         )
     except OSError as exc:
-        code, err = 127, str(exc)
+        code, err = 127, str(exc).encode("utf-8", "replace")
     else:
         try:
             try:
@@ -1353,8 +1627,8 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
                 try:
                     out, err = proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:  # a descendant escaped the group and holds the pipes
-                    out, err = "", ""
-                err = ((err or "") + f"\nTimed out after {timeout}s").strip()
+                    out, err = b"", b""
+                err = ((err or b"") + f"\nTimed out after {timeout}s".encode()).strip()
         finally:
             if proc.poll() is None:
                 _kill_process_tree(proc)
@@ -1368,8 +1642,10 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
         "ok": code == 0 and not timed_out,
         "timed_out": timed_out,
         "duration_s": round(time.monotonic() - started, 3),
-        "stdout": _tail(out),
-        "stderr": _tail(err),
+        "stdout": _tail((out or b"").decode("utf-8", errors="replace")),
+        "stderr": _tail((err or b"").decode("utf-8", errors="replace")),
+        "stdout_sha256": hashlib.sha256(out or b"").hexdigest(),
+        "stderr_sha256": hashlib.sha256(err or b"").hexdigest(),
     }
 
 
@@ -1386,7 +1662,12 @@ def run_harness_hooks(
         bad = [k for k in kinds if k not in HOOK_KINDS]
         if bad:
             raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
-    hook_list = validate_hooks(hooks if hooks is not None else discover_harness(root)["hooks"])
+    if hooks is None:
+        info = discover_harness(root)
+        if info["schema_error"]:
+            raise ValueError(info["schema_error"])
+        hooks = info["hooks"]
+    hook_list = validate_hooks(hooks)
     if kinds is not None:
         hook_list = [h for h in hook_list if h["kind"] in kinds]
     results: list[dict[str, Any]] = []
@@ -1420,6 +1701,300 @@ def _run_doctor(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIM
 
 
 # ---------------------------------------------------------------------------
+# Built-in CQS (Command-Query Separation) verifier for `read_only: true` features
+# ---------------------------------------------------------------------------
+
+
+def _str_feature_map(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
+    fmap = (manifest or {}).get("feature_map")
+    return [f for f in fmap if isinstance(f, dict)] if isinstance(fmap, list) else []
+
+
+def _path_fingerprint(path: Path) -> tuple[Any, ...]:
+    """`lstat`-based identity of one path (never following a symlink): regular files and directories include their
+    permission bits (a `chmod` is a mutation); regular files also include a SHA-256."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return ("missing",)
+    except OSError as exc:
+        return ("error", exc.errno)
+    if stat.S_ISLNK(st.st_mode):
+        return ("link", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if not stat.S_ISREG(st.st_mode):
+        return ("other", stat.S_IFMT(st.st_mode))
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        return ("error", exc.errno)
+    return ("reg", stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, digest.hexdigest())
+
+
+def _watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
+    """Live paths matching ``watch_paths`` (one `os.walk(followlinks=False)` pruned to reachable directories);
+    the flag is True past `_MAX_LIVE_SCAN` entries or when any reachable directory cannot be listed (fail closed)."""
+    found: set[str] = set()
+    if not globs:
+        return found, False
+    seen = 0
+    walk_errors: list[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append, followlinks=False):
+        sub = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        prefix = "" if sub == "." else f"{sub}/"
+        seen += len(dirnames) + len(filenames)
+        if seen > _MAX_LIVE_SCAN:
+            return found, True
+        found.update(prefix + n for n in [*dirnames, *filenames] if _any_match(globs, prefix + n))
+        dirnames[:] = [d for d in dirnames if d != ".git" and not os.path.islink(os.path.join(dirpath, d))
+                       and _could_prefix_match(globs, prefix + d)]
+    return found, bool(walk_errors)
+
+
+def _cqs_repo_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
+    """Every tracked + untracked non-ignored path (no `SKIP_DIRS` pruning, dangling symlinks kept); the flag is
+    True when the inventory is unreadable or exceeds `MAX_SCAN_FILES` (fail closed)."""
+    if is_git:
+        proc = _git_ro(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
+        if proc.returncode != 0:
+            return [], True
+        files = sorted({rel for rel in proc.stdout.split("\0") if rel})
+        return files[:MAX_SCAN_FILES], len(files) > MAX_SCAN_FILES
+    found: list[str] = []
+    walk_errors: list[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        sub = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        prefix = "" if sub == "." else f"{sub}/"
+        found.extend(prefix + n for n in [*dirnames, *filenames])
+        if len(found) > MAX_SCAN_FILES:
+            return sorted(found)[:MAX_SCAN_FILES], True
+    return sorted(found), bool(walk_errors)
+
+
+def _snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
+    """Read-only snapshot: git status, the resolved git index file, and every tracked/untracked + watched file."""
+    state: dict[str, Any] = {"git_status": None, "git_index": None, "files": {}, "truncated": False,
+                             "inventory_truncated": False}
+    if is_git:
+        proc = _git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
+        state["git_status"] = (proc.returncode, proc.stdout)
+        index = _git_ro(root, ["rev-parse", "--git-path", "index"]).stdout.strip()
+        state["git_index"] = _path_fingerprint(root / index) if index else ("unresolved",)
+    watched, state["truncated"] = _watched_files(root, watch_paths)
+    # A capped repository inventory would leave files past the cap unhashed, so CQS fails closed on it too.
+    inventory, state["inventory_truncated"] = _cqs_repo_files(root, is_git)
+    for rel in sorted({*inventory, *watched}):
+        state["files"][rel] = _path_fingerprint(root / rel)
+    state["unreadable"] = sorted(rel for rel, fp in state["files"].items() if fp[0] == "error")
+    return state
+
+
+def _cqs_state_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    changes = [label for key, label in (("git_status", "git status"), ("git_index", "git index"))
+               if before[key] != after[key]]
+    a, b = before["files"], after["files"]
+    changes += sorted(rel for rel in {*a, *b} if a.get(rel) != b.get(rel))
+    return changes
+
+
+def _cqs_digest(res: dict[str, Any]) -> tuple[Any, ...]:
+    return res["exit_code"], res["stdout_sha256"], res["stderr_sha256"]
+
+
+def _cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int) -> dict[str, Any]:
+    """Run ``command`` twice between snapshots; a query must succeed, change nothing and answer identically."""
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    s0 = _snapshot_cqs_state(root, watch, is_git)
+    r1 = _run_command(command, root, timeout, env)
+    s1 = _snapshot_cqs_state(root, watch, is_git)
+    r2 = _run_command(command, root, timeout, env)
+    s2 = _snapshot_cqs_state(root, watch, is_git)
+    reasons = [f"{label} {'timed out' if r['timed_out'] else 'exited ' + str(r['exit_code'])}"
+               for label, r in (("run 1", r1), ("run 2", r2)) if not r["ok"]]
+    changes = {"run_1": _cqs_state_changes(s0, s1), "run_2": _cqs_state_changes(s0, s2)}
+    for label, changed in changes.items():
+        if changed:
+            reasons.append(f"{label.replace('_', ' ')} changed {', '.join(changed[:5])}")
+    if any(s["truncated"] for s in (s0, s1, s2)):
+        reasons.append(f"watch_paths scan exceeded {_MAX_LIVE_SCAN} entries or hit an unreadable directory; "
+                       "unlisted watched paths are unverifiable")
+    unreadable = sorted({rel for s in (s0, s1, s2) for rel in s["unreadable"]})
+    if unreadable:
+        reasons.append(f"could not read {', '.join(unreadable[:5])}; unreadable paths are unverifiable")
+    if any(s["inventory_truncated"] for s in (s0, s1, s2)):
+        reasons.append(f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; "
+                       "unlisted files are unverifiable")
+    diverged = _cqs_digest(r1) != _cqs_digest(r2)
+    if diverged:
+        reasons.append("the two runs returned different exit codes or output")
+    return {"command": command, "ok": not reasons, "reasons": reasons, "state_changes": changes,
+            "output_diverged": diverged, "runs": [r1, r2]}
+
+
+def run_cqs_checks(
+    repo_path: str | Path, *, feature_map: Optional[list[Any]] = None, timeout: int = DEFAULT_HOOK_TIMEOUT,
+) -> dict[str, Any]:
+    """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
+    leave git status, the git index and every tracked/untracked/`watch_paths` file untouched, and return the same
+    `(exit_code, stdout_sha256, stderr_sha256)`. ``ok`` is False on any violation."""
+    root = Path(repo_path).expanduser()
+    fmap = feature_map if feature_map is not None else _str_feature_map(discover_harness(root)["manifest"])
+    is_git = _is_git_repo(root)
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for feat in fmap:
+        if not isinstance(feat, dict) or feat.get("read_only") is not True:
+            continue
+        watch = _str_list(feat.get("watch_paths"))
+        for command in _str_list(feat.get("commands")):
+            res = {"feature": str(feat.get("id")), **_cqs_probe(root, command, watch, is_git, timeout)}
+            results.append(res)
+            if not res["ok"]:
+                errors.append(f"CQS read-only feature {res['feature']!r} command `{command}` is not a pure query: "
+                              + "; ".join(res["reasons"]))
+    return {"ok": not errors, "ran": len(results), "passed": sum(1 for r in results if r["ok"]),
+            "results": results, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Red-before-green proof (`harness prove-red`)
+# ---------------------------------------------------------------------------
+
+
+def _is_real_file_under(base: Path, rel: str, leaf: Callable[[int], bool] = stat.S_ISREG) -> bool:
+    """Whether every ancestor of ``rel`` below ``base`` is a real directory and the leaf a real regular file (or
+    whatever ``leaf`` accepts, e.g. `stat.S_ISLNK`)."""
+    cur = base
+    parts = rel.split("/")
+    try:
+        for n, comp in enumerate(parts):
+            cur = cur / comp
+            mode = os.lstat(cur).st_mode
+            if not (leaf(mode) if n == len(parts) - 1 else stat.S_ISDIR(mode)):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _validate_test_files(root: Path, test_files: Any) -> list[str]:
+    if test_files is None:
+        return []
+    if not _is_str_list(test_files, non_empty_items=True):
+        raise ValueError(f"test_files must be a list of repo-relative file paths; got {test_files!r}")
+    out: list[str] = []
+    for raw in test_files:
+        rel = raw.strip()
+        if _unnormalized_repo_glob(rel) or rel.endswith("/") or any(ch in rel for ch in "*?["):
+            raise ValueError(f"test file {raw!r} must be a normalized repo-relative path (no globs, '.', '..')")
+        if rel == ".git" or rel.startswith(".git/"):
+            raise ValueError(f"test file {rel!r} must not be git metadata (.git)")
+        if not _is_real_file_under(root, rel):
+            raise ValueError(f"test file {rel!r} must be a regular file in the checkout (no symlinks)")
+        if rel not in out:
+            out.append(rel)
+    return out
+
+
+def _overlay_test_files(root: Path, worktree: Path, rels: list[str]) -> None:
+    """Copy each validated test file from the checkout into the throwaway worktree, never through a symlink."""
+    for rel in rels:
+        dst = worktree
+        for comp in rel.split("/")[:-1]:
+            dst = dst / comp
+            if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+                raise ValueError(f"cannot overlay {rel!r}: {dst.relative_to(worktree)} is not a real directory at base")
+            dst.mkdir(exist_ok=True)
+        dst = dst / rel.rsplit("/", 1)[-1]
+        if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+            raise ValueError(f"cannot overlay {rel!r}: the base has a non-regular file there")
+        shutil.copyfile(root / rel, dst)
+        shutil.copymode(root / rel, dst)
+
+
+def _red_failure_error(res: dict[str, Any]) -> Optional[str]:
+    """Why a base-ref run is no red proof (it passed, timed out or could not run), else None."""
+    code = res["exit_code"]
+    if res["timed_out"]:
+        return "the command timed out at the base (no real failure observed)"
+    if code is None or code in _ENV_EXIT_CODES:
+        return f"the command could not run at the base (exit {code})"
+    if code == 0:
+        return "the command already passes at the base: the test does not prove the change"
+    return None
+
+
+def _validate_timeout(timeout: Any) -> int:
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise ValueError(f"timeout must be a positive integer (seconds); got {timeout!r}")
+    return timeout
+
+
+def prove_red_before_green(
+    repo_spec: str,
+    *,
+    base_ref: str,
+    command: str | list[str],
+    test_files: Optional[list[str]] = None,
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+) -> dict[str, Any]:
+    """Prove ``command`` passes on the current checkout and genuinely fails (nonzero, not 126/127, no timeout)
+    in a detached throwaway worktree at ``base_ref`` (with ``test_files`` overlaid from the checkout). The
+    worktree is always removed and pruned."""
+    target = _resolve_repo(repo_spec)
+    root: Path = target["path"]
+    if not _is_git_repo(root):
+        raise ValueError(f"{root} is not a git repository")
+    ref = _validate_ref(base_ref)
+    base_sha = _resolve_commit(root, ref)
+    if not base_sha:
+        raise ValueError(f"base_ref {ref!r} does not resolve to a commit in {root}")
+    cmd = _validate_command(command, "command")
+    timeout = _validate_timeout(timeout)
+    rels = _validate_test_files(root, test_files)
+    result: dict[str, Any] = {
+        "ok": False, "red_proven": False, "repo": target["repo"], "repo_path": str(root), "base_ref": ref,
+        "base_commit": base_sha, "head_commit": _head_commit(root), "command": cmd, "test_files": rels,
+        "head_result": None, "base_result": None, "worktree_removed": None, "errors": [],
+    }
+    head_res = _run_command(cmd, root, timeout)
+    result["head_result"] = head_res
+    if not head_res["ok"]:
+        why = "timed out" if head_res["timed_out"] else f"exit {head_res['exit_code']}"
+        result["errors"].append(f"the command does not pass on the current checkout ({why}); fix it before proving red")
+        return result
+    tmp_dir = Path(tempfile.mkdtemp(prefix="factonio-prove-red-"))
+    wt = tmp_dir / "wt"
+    try:
+        add = run_git(["worktree", "add", "--detach", str(wt), base_sha], cwd=root, timeout=120, capture_errors=True)
+        if add.returncode != 0:
+            result["errors"].append(f"git worktree add failed: {(add.stderr or '').strip()[:500]}")
+        else:
+            _overlay_test_files(root, wt, rels)
+            base_res = _run_command(cmd, wt, timeout)
+            result["base_result"] = base_res
+            error = _red_failure_error(base_res)
+            if error:
+                result["errors"].append(error)
+    except (OSError, ValueError) as exc:
+        result["errors"].append(f"prove-red setup failed: {exc}")
+    finally:
+        run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120, capture_errors=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Prune after rmtree so a failed `worktree remove` still drops `.git/worktrees/<wt>`.
+        run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True)
+        result["worktree_removed"] = not tmp_dir.exists()
+    result["red_proven"] = result["ok"] = not result["errors"]
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
 
@@ -1442,14 +2017,59 @@ def _feature_map_errors(fmap: list[Any]) -> list[str]:
                 errors.append(f"feature_map[{idx}] ({fid}) `{key}` must be a list of strings")
         if "surface" in feat and not isinstance(feat["surface"], str):
             errors.append(f"feature_map[{idx}] ({fid}) `surface` must be a string")
+        errors.extend(_feature_cqs_errors(f"feature_map[{idx}] ({fid})", feat))
     return errors
 
 
-def _validate_manifest(manifest: dict[str, Any]) -> list[str]:
+def _feature_cqs_errors(label: str, feat: dict[str, Any]) -> list[str]:
+    """`read_only: true` declares every command a pure query (CQS): it needs commands; `watch_paths` needs it."""
+    read_only = feat.get("read_only", False)
+    if not isinstance(read_only, bool):
+        return [f"{label} `read_only` must be a boolean; got {read_only!r}"]
     errors: list[str] = []
-    version = manifest.get("schema_version")
-    if version != HARNESS_SCHEMA_VERSION:
-        errors.append(f"harness.json schema_version must be {HARNESS_SCHEMA_VERSION}; got {version!r}")
+    if read_only and not (_is_str_list(feat.get("commands"), non_empty_items=True) and feat.get("commands")):
+        errors.append(f"{label} `read_only: true` requires a non-empty `commands` list of non-empty strings")
+    if "watch_paths" in feat:
+        if not read_only:
+            errors.append(f"{label} `watch_paths` is only allowed with `read_only: true`")
+        else:
+            try:
+                _repo_glob_list(feat["watch_paths"], f"{label} `watch_paths`")
+            except ValueError as exc:
+                errors.append(str(exc))
+    return errors
+
+
+def _deprecated_kinds(hooks: Any) -> list[str]:
+    items = hooks if isinstance(hooks, list) else []
+    return sorted({h["kind"].strip() for h in items if isinstance(h, dict) and isinstance(h.get("kind"), str)
+                   and h["kind"].strip() in DEPRECATED_HOOK_KINDS})
+
+
+def _schema_deprecation_error(manifest: Any, hooks: Any = None) -> Optional[str]:
+    """Migration error for a live schema v1 manifest or deprecated hook kinds (``hooks`` defaults to the
+    manifest's own), else None."""
+    if isinstance(manifest, dict):
+        version = manifest.get("schema_version")
+        if type(version) is int and version == 1:
+            return f"harness.json schema_version 1 is deprecated: {SCHEMA_MIGRATION_HINT}"
+    kinds = _deprecated_kinds(hooks if hooks is not None else _as_dict(manifest).get("hooks"))
+    if kinds:
+        return f"deprecated hook kind(s) {', '.join(kinds)}: {SCHEMA_MIGRATION_HINT}"
+    return None
+
+
+def _schema_version_errors(version: Any) -> list[str]:
+    if type(version) is int and version == 1:
+        return [f"harness.json schema_version 1 is deprecated (schema_version must be {HARNESS_SCHEMA_VERSION}): "
+                f"{SCHEMA_MIGRATION_HINT}"]
+    if type(version) is not int or version != HARNESS_SCHEMA_VERSION:
+        return [f"harness.json schema_version must be {HARNESS_SCHEMA_VERSION}; got {version!r}"]
+    return []
+
+
+def _validate_manifest(manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = _schema_version_errors(manifest.get("schema_version"))
     phases = manifest.get("phases")
     if not isinstance(phases, dict):
         errors.append("harness.json `phases` must be an object with launch/doctor/drive/evidence/cleanup")
@@ -1531,20 +2151,11 @@ def _check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str]
     return hooks_res
 
 
-def check_harness(
-    repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None
-) -> dict[str, Any]:
-    """Validate presence, required sections, manifest schema, live globs, and gate loosening vs ``base_ref``
-    (default ``HEAD``); optionally run Doctor/hooks."""
-    target = _resolve_repo(repo_spec)
-    root: Path = target["path"]
-    gate = detect_harness_gate_loosening(root, base_ref)
-    info = discover_harness(root)
-    errors: list[str] = []
-    warnings: list[str] = []
-    dead: list[dict[str, str]] = []
-    _check_sections(info, errors, warnings)
+def _check_manifest(root: Path, info: dict[str, Any], errors: list[str],
+                    warnings: list[str]) -> tuple[list[str], list[dict[str, str]]]:
+    """Manifest schema errors and dead feature_map globs of the discovered harness."""
     manifest_errors: list[str] = []
+    dead: list[dict[str, str]] = []
     if info["manifest_error"]:
         errors.append(info["manifest_error"])
     elif info["manifest"] is not None:
@@ -1556,26 +2167,55 @@ def check_harness(
             errors.append(f"feature_map `{d['feature']}` glob `{d['glob']}` matches no files")
     elif info["present"]:
         warnings.append(f"No {HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}; using hand-authored verify.md only")
+    return manifest_errors, dead
+
+
+def _check_run_cqs(root: Path, info: dict[str, Any], errors: list[str]) -> dict[str, Any]:
+    cqs = run_cqs_checks(root, feature_map=_str_feature_map(info["manifest"]))
+    errors.extend(cqs["errors"])
+    return cqs
+
+
+def check_harness(
+    repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
+    run_cqs: bool = False,
+) -> dict[str, Any]:
+    """Validate presence, required sections, manifest schema (v2 only), live globs, `formal_spec` staleness and
+    gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks and the CQS read-only checks."""
+    target = _resolve_repo(repo_spec)
+    root: Path = target["path"]
+    gate = detect_harness_gate_loosening(root, base_ref)
+    info = discover_harness(root)
+    errors: list[str] = []
+    warnings: list[str] = []
+    _check_sections(info, errors, warnings)
+    manifest_errors, dead = _check_manifest(root, info, errors, warnings)
     md_hook_errors = _verify_md_hook_errors(info)
     errors.extend(md_hook_errors)
-    formal = _check_formal_invariants(root, info)
+    formal_base = _formal_base(root, info)
+    formal = _check_formal_invariants(root, info, formal_base)
     errors.extend(formal["errors"])
+    warnings.extend(formal["warnings"])
 
     doctor = None
     hooks_res = None
-    if manifest_errors and (run_doctor or run_hooks):
-        warnings.append("Skipped Doctor commands and hooks: harness.json is malformed")
-        run_doctor = run_hooks = False
+    cqs = None
+    if manifest_errors and (run_doctor or run_hooks or run_cqs):
+        warnings.append("Skipped Doctor commands, hooks and CQS checks: harness.json is malformed")
+        run_doctor = run_hooks = run_cqs = False
     # Unresolved sync_commits and malformed verify.md hooks are harness gaps too, but they must not mask a real
     # hook failure.
     manifest_errors = manifest_errors + md_hook_errors + formal["manifest_errors"]
-    pre_sha, pre_frozen = (_pre_execution_frozen_contract(root, gate, info["hooks"]) if run_doctor or run_hooks
-                           else (None, {}))
+    executes = run_doctor or run_hooks or run_cqs
+    pre_sha, pre_frozen = _pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
     if run_doctor:
         doctor = _check_run_doctor(root, info, errors, warnings)
     if run_hooks:
         hooks_res = _check_run_hooks(root, info, md_hook_errors, errors, warnings)
-    if run_doctor or run_hooks:
+    if run_cqs:
+        cqs = _check_run_cqs(root, info, errors)
+    if executes:
+        formal = _recheck_formal_invariants(root, info, formal_base, formal, errors, warnings)
         # A Doctor command or hook may regenerate a frozen baseline while it runs: re-check after execution,
         # both against the live harness and against the contract fixed before anything ran (execution may also
         # unfreeze, remove or rewrite the hook, or move HEAD).
@@ -1605,6 +2245,7 @@ def check_harness(
         "warnings": warnings,
         "doctor": doctor,
         "hook_results": hooks_res,
+        "cqs_results": cqs,
         "gate_loosening": gate,
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
@@ -1630,7 +2271,7 @@ def _merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
         return gate
     merged = dict(gate) if gate.get("checked") else dict(later)
     for key in ("removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
-                "findings"):
+                "loosened_formal_hooks", "findings"):
         merged[key] = list(dict.fromkeys([*(gate.get(key) or []), *(later.get(key) or [])]))
     merged["visual_baseline_changes"] = _merge_baseline_changes(
         list(gate.get("visual_baseline_changes") or []), list(later.get("visual_baseline_changes") or [])
@@ -1639,16 +2280,62 @@ def _merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _check_formal_invariants(root: Path, info: dict[str, Any]) -> dict[str, Any]:
-    """`_audit_formal_invariants` for `check_harness`: stale invariants since the harness base (warnings-free)."""
-    if not info["present"] or not _formal_invariant_hooks(info["hooks"]):
-        return _audit_formal_invariants(root, [], files=[], harness_base=None, harness_base_source=None, is_git=False)
+def _formal_base(root: Path, info: dict[str, Any]) -> Optional[tuple[bool, Optional[str], Optional[str]]]:
+    """``(is_git, harness_base, base_source)`` for auditing ``info``'s `formal_spec` hooks, None when it has none."""
+    if not info["present"] or not _formal_spec_hooks(info["hooks"]):
+        return None
     is_git = _is_git_repo(root)
     base_sha, base_source = _audit_base(root, None, info["manifest"]) if is_git else (None, None)
+    return is_git, base_sha, base_source
+
+
+def _check_formal_invariants(root: Path, info: dict[str, Any],
+                             base: Optional[tuple[bool, Optional[str], Optional[str]]]) -> dict[str, Any]:
+    """`_audit_formal_invariants` for `check_harness`: dead covers, unresolved and stale `formal_spec` hooks of
+    ``info`` against the harness ``base`` from `_formal_base`."""
+    if base is None:
+        return _audit_formal_invariants(root, [], files=[], harness_base=None, harness_base_source=None, is_git=False)
+    is_git, base_sha, base_source = base
     return _audit_formal_invariants(
         root, info["hooks"], files=_invariant_files(root), harness_base=base_sha, harness_base_source=base_source,
         is_git=is_git,
     )
+
+
+_FORMAL_STATUS_RANK = {"unchecked": 0, "in_sync": 1, "stale": 2, "unresolved": 3}
+
+
+def _merge_formal(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]:
+    """Union of the pre- and post-execution `formal_spec` audits; each spec keeps its worst status."""
+    if not post["checked"]:
+        return pre
+    merged = dict(post) if not pre["checked"] else dict(pre)
+    for key in ("errors", "warnings", "manifest_errors"):
+        merged[key] = list(dict.fromkeys([*pre[key], *post[key]]))
+    for key in ("dead_cover_globs", "unresolved_sync_commits", "stale_formal_specs"):
+        seen: dict[str, Any] = {}
+        for item in [*pre[key], *post[key]]:
+            seen.setdefault(json.dumps(item, sort_keys=True), item)
+        merged[key] = list(seen.values())
+    merged["stale_invariants"] = merged["stale_formal_specs"]
+    worst: dict[str, dict[str, Any]] = {}
+    for entry in [*pre["invariants"], *post["invariants"]]:
+        cur = worst.get(entry["name"])
+        if cur is None or _FORMAL_STATUS_RANK.get(entry["status"], 0) > _FORMAL_STATUS_RANK.get(cur["status"], 0):
+            worst[entry["name"]] = entry
+    merged["invariants"] = list(worst.values())
+    merged["checked"] = True
+    return merged
+
+
+def _recheck_formal_invariants(root: Path, info: dict[str, Any],
+                               base: Optional[tuple[bool, Optional[str], Optional[str]]], formal: dict[str, Any],
+                               errors: list[str], warnings: list[str]) -> dict[str, Any]:
+    """Re-audit the pre-execution `formal_spec` contract after Doctor/hooks/CQS ran (they may edit covered files)."""
+    post = _check_formal_invariants(root, info, base)
+    errors.extend(e for e in post["errors"] if e not in errors)
+    warnings.extend(w for w in post["warnings"] if w not in warnings)
+    return _merge_formal(formal, post)
 
 
 # ---------------------------------------------------------------------------
@@ -1663,11 +2350,11 @@ def _safe_ref(value: Any) -> Optional[str]:
         return None
 
 
-def _formal_invariant_hooks(hooks: Iterable[Any]) -> list[dict[str, Any]]:
-    """Well-typed `invariant` hooks declaring a non-empty `covers` glob list (malformed ones are schema errors)."""
+def _formal_spec_hooks(hooks: Iterable[Any]) -> list[dict[str, Any]]:
+    """Well-typed `formal_spec` hooks declaring a non-empty `covers` glob list (malformed ones are schema errors)."""
     return [
         h for h in hooks
-        if isinstance(h, dict) and h.get("kind") == "invariant"
+        if isinstance(h, dict) and h.get("kind") == "formal_spec"
         and _is_str_list(h.get("covers"), non_empty_items=True) and h.get("covers")
     ]
 
@@ -1681,22 +2368,29 @@ def _audit_formal_invariants(
     harness_base_source: Optional[str],
     is_git: bool,
 ) -> dict[str, Any]:
-    """Read-only formal-invariant drift: dead `covers` globs, unresolved `sync_commit`s, and invariants whose
-    covered files changed since `sync_commit` (or the harness base when omitted). Every git probe is `_git_ro`."""
+    """Read-only `formal_spec` drift: dead `covers` globs, unresolved `sync_commit`s, and specs whose covered files
+    changed since `sync_commit` (or the harness base when omitted). Dead covers, unresolved `sync_commit`s and stale
+    required specs are blocking ``errors``; a stale optional spec is a ``warnings`` entry. Every git probe is
+    `_git_ro`. ``stale_invariants`` mirrors ``stale_formal_specs`` for wire compatibility."""
+    stale: list[dict[str, Any]] = []
     result: dict[str, Any] = {
         "checked": False,
         "invariants": [],
         "dead_cover_globs": [],
         "unresolved_sync_commits": [],
-        "stale_invariants": [],
+        "stale_invariants": stale,
+        "stale_formal_specs": stale,
         "errors": [],
+        "warnings": [],
         "manifest_errors": [],
     }
-    invariants = _formal_invariant_hooks(hooks)
+    invariants = _formal_spec_hooks(hooks)
     if not invariants:
         return result
     result["checked"] = True
     changed_cache: dict[str, list[str]] = {}
+    hidden_probe: dict[str, Optional[list[str]]] = {}
+    cover_globs = [c.strip() for h in invariants for c in h["covers"]]
     for hook in invariants:
         name = str(hook.get("name") or "").strip()
         covers = [c.strip() for c in hook["covers"]]
@@ -1710,14 +2404,14 @@ def _audit_formal_invariants(
         for glob in covers:
             if not any(glob_matches(glob, f) for f in files):
                 result["dead_cover_globs"].append({"hook": name, "glob": glob})
-                result["errors"].append(f"Formal invariant {name!r} covers glob `{glob}` matches no files")
+                result["errors"].append(f"formal_spec {name!r} covers glob `{glob}` matches no files")
         if declared is not None:
             ref = _safe_ref(declared)
             sha = _resolve_commit(root, ref) if is_git and ref else None
             if not sha:
                 entry["status"] = "unresolved"
                 result["unresolved_sync_commits"].append({"name": name, "sync_commit": declared})
-                msg = f"Formal invariant {name!r} sync_commit `{declared}` does not resolve to a commit"
+                msg = f"formal_spec {name!r} sync_commit `{declared}` does not resolve to a commit"
                 result["errors"].append(msg)
                 result["manifest_errors"].append(msg)
                 continue
@@ -1728,15 +2422,91 @@ def _audit_formal_invariants(
         else:
             continue
         if sha not in changed_cache:
-            changed_cache[sha] = _changed_files(root, sha, include_harness_dir=True)
+            changed_cache[sha] = _covered_worktree_changes(root, sha, cover_globs, files, hidden_probe, result)
         hits = [p for p in changed_cache[sha] if _any_match(covers, p)]
         entry["changed_files"] = hits
         entry["status"] = "stale" if hits else "in_sync"
         if hits:
-            result["stale_invariants"].append(
-                {k: entry[k] for k in ("name", "sync_commit", "sync_source", "covers", "changed_files", "optional")}
-            )
+            stale.append({k: entry[k] for k in ("name", "sync_commit", "sync_source", "covers", "changed_files",
+                                                "optional")})
+            _stale_formal_spec_message(result, entry)
     return result
+
+
+def _covered_worktree_changes(
+    root: Path, sha: str, covers: list[str], files: list[str], probe: dict[str, Optional[list[str]]],
+    result: dict[str, Any],
+) -> list[str]:
+    """Files changed since ``sha`` plus covered hidden-flag paths whose working tree differs. Exec-bit edits count
+    even under `core.filemode=false`. When the `diff`, `status` or `ls-files -v` probe fails, every inventoried
+    file counts as changed so required specs fail closed."""
+    failed: list[str] = []
+    changed = _changed_files(root, sha, include_harness_dir=True, trust_filemode=True, failed=failed)
+    if failed:
+        result["warnings"].append(f"{' and '.join(failed)} failed; every covered file is treated as changed")
+        changed = [*changed, *files]
+    if "hidden" not in probe:
+        probe["hidden"] = _hidden_worktree_paths(root)
+        if probe["hidden"] is None:
+            result["warnings"].append("git ls-files -v failed; every covered file is treated as changed "
+                                      "(assume-unchanged / skip-worktree edits are unverifiable)")
+    hidden = probe["hidden"]
+    extra = files if hidden is None else _hidden_changes(root, sha, hidden, covers)
+    return sorted({*changed, *extra})
+
+
+def _hidden_worktree_paths(root: Path) -> Optional[list[str]]:
+    """Tracked paths whose working-tree edits `git status` hides: any `ls-files -v` tag other than `H` (lowercase
+    = `assume-unchanged`, `S` = `skip-worktree`); None when the probe fails."""
+    proc = _git_ro(root, ["ls-files", "-v", "-z"], timeout=60)
+    if proc.returncode != 0:
+        return None
+    return [rec[2:] for rec in proc.stdout.split("\0") if len(rec) > 2 and rec[0] != "H"]
+
+
+def _worktree_differs(root: Path, sha: str, rel: str) -> bool:
+    """True unless ``rel``'s working-tree state (missing / symlink / bytes / exec bit) provably equals its blob at ``sha``;
+    any unreadable path or symlinked ancestor fails closed as changed."""
+    path = root / rel
+    proc = _git_ro(root, ["ls-tree", "-z", sha, "--", rel])
+    if proc.returncode != 0:
+        return True
+    entry = next((r for r in proc.stdout.split("\0") if r.partition("\t")[2] == rel), None)
+    if entry is None:
+        return os.path.lexists(path)
+    mode, _, oid = entry.partition("\t")[0].split(" ")
+    blob = run_git_ro(["cat-file", "blob", oid], cwd=root, text=False, timeout=60, capture_errors=True)
+    if blob.returncode != 0:
+        return True
+    try:
+        if mode == "120000":
+            return not _is_real_file_under(root, rel, leaf=stat.S_ISLNK) \
+                or os.fsencode(os.readlink(path)) != blob.stdout
+        if mode in ("100644", "100755"):
+            return not _is_real_file_under(root, rel) or path.read_bytes() != blob.stdout \
+                or bool(os.lstat(path).st_mode & stat.S_IXUSR) != (mode == "100755")
+    except OSError:
+        return True
+    return True
+
+
+def _hidden_changes(root: Path, sha: str, hidden: list[str], covers: list[str]) -> list[str]:
+    """Covered `assume-unchanged` / `skip-worktree` paths whose working tree differs from ``sha`` (fail closed)."""
+    return [rel for rel in hidden if _any_match(covers, rel) and _worktree_differs(root, sha, rel)]
+
+
+def _stale_formal_spec_message(result: dict[str, Any], entry: dict[str, Any]) -> None:
+    files = ", ".join(entry["changed_files"][:5])
+    since = str(entry["sync_commit"] or "")[:12]
+    if entry["optional"]:
+        result["warnings"].append(
+            f"Stale optional formal_spec {entry['name']!r}: covered file(s) changed since sync_commit {since}: {files}"
+        )
+    else:
+        result["errors"].append(
+            f"Stale required formal_spec {entry['name']!r}: covered file(s) changed since sync_commit {since}: "
+            f"{files}; re-prove it and bump sync_commit"
+        )
 
 
 def _frozen_baseline_globs(hook: dict[str, Any]) -> list[str]:
@@ -1916,7 +2686,7 @@ def _live_symlinks(root: Path, globs: list[str]) -> Optional[set[str]]:
 def _committed_blob_mismatches(root: Path, ref: str, globs: list[str]) -> set[str]:
     """Frozen baselines at ``ref`` that are no longer exactly the committed regular files. Frozen baselines
     must be regular tracked files, never symlinks or reached through one, so this is a fail-closed contract:
-    - a glob that is not a normalized repo-relative path (`_unnormalized_baseline_glob`) is reported itself;
+    - a glob that is not a normalized repo-relative path (`_unnormalized_repo_glob`) is reported itself;
     - every committed regular file (`100644`/`100755`) matching ``globs`` must keep its mode and oid in the
       live index (`ls-files --stage`, read-only; unmerged fails closed) and, when ``HEAD`` moved past ``ref``,
       in the ``HEAD`` tree, and must be a real regular file under real directories on disk whose bytes hash
@@ -1924,7 +2694,7 @@ def _committed_blob_mismatches(root: Path, ref: str, globs: list[str]) -> set[st
     - every symlink at ``ref``, at ``HEAD``, in the live index or on disk (`_live_symlinks`) is checked by the
       same rule (`_symlink_breaks_contract`), so a link added by the PR, staged, or created by a hook counts
       exactly like a committed one, including for a frozen hook new since ``ref``."""
-    bad: set[str] = {g for g in globs if _unnormalized_baseline_glob(g)}
+    bad: set[str] = {g for g in globs if _unnormalized_repo_glob(g)}
     globs = [g for g in globs if g not in bad]
     tree = _committed_tree(root, ref) if globs else None
     if tree is None:
@@ -2043,7 +2813,8 @@ def _baseline_gates(root: Path, sha: str) -> Optional[dict[str, Any]]:
     """The effective hooks + Doctor commands committed at ``sha``, or None when no harness is committed there.
 
     Uses discovery's per-field fallback, so a committed harness.json without `hooks` (or `phases`) still
-    inherits the required gates declared in the committed verify.md."""
+    inherits the required gates declared in the committed verify.md. The committed manifest is read raw (never
+    schema-validated), so a v1 base (`schema_version: 1`, `invariant` hooks) is compared like any other."""
     json_proc = _git_ro(root, ["show", f"{sha}:{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}"])
     manifest: Optional[dict[str, Any]] = None
     if json_proc.returncode == 0:
@@ -2108,12 +2879,35 @@ def _gate_visual_hook_findings(result: dict[str, Any], baseline_hooks: list[Any]
             )
 
 
+def _gate_formal_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                               live_by_name: dict[str, Any], short: str) -> None:
+    """A committed `formal_spec` hook may not change kind or drop a `covers` glob (removal is a required-hook
+    finding). Base hooks of other kinds, including v1 `invariant` hooks migrating to v2, are not compared."""
+    for hook in baseline_hooks:
+        name = str(hook.get("name") or "").strip()
+        current = live_by_name.get(name)
+        if not name or hook.get("kind") != "formal_spec" or current is None:
+            continue
+        reasons: list[str] = []
+        if current.get("kind") != "formal_spec":
+            reasons.append(f"changes its kind from `formal_spec` to {current.get('kind')!r}")
+        else:
+            live_covers = {c.strip() for c in _str_list(current.get("covers"))}
+            dropped = [g for g in _str_list(hook.get("covers")) if g.strip() not in live_covers]
+            if dropped:
+                reasons.append("drops covers glob(s) " + ", ".join(f"`{g}`" for g in dropped))
+        if reasons and name not in result["loosened_formal_hooks"]:
+            result["loosened_formal_hooks"].append(name)
+            result["findings"].extend(f"Gate loosening: formal_spec hook {name!r} {why} (vs {short})" for why in reasons)
+
+
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
     """Strictly read-only: flag required hooks removed or downgraded to optional, dropped Doctor commands,
     committed `visual_diff` hooks whose command is edited, `max_diff` raised/removed/invalidated, or baseline
-    unfrozen, and frozen
+    unfrozen, committed `formal_spec` hooks whose kind changes or `covers` shrink, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
-    `.factonio/` with the harness committed at ``base_ref``."""
+    `.factonio/` with the harness committed at ``base_ref``. A committed schema v1 base (`invariant` hooks) is
+    read as-is, so migrating it to v2 kinds is no loosening while dropped or downgraded gates still are."""
     root = Path(repo_path).expanduser()
     result: dict[str, Any] = {
         "checked": False,
@@ -2125,6 +2919,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
         "downgraded_hooks": [],
         "removed_doctor_commands": [],
         "loosened_visual_hooks": [],
+        "loosened_formal_hooks": [],
         "visual_baseline_changes": [],
         "findings": [],
     }
@@ -2161,6 +2956,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     _gate_doctor_findings(result, baseline["doctor"], live_doctor, short)
     frozen: dict[str, list[str]] = {}
     _gate_visual_hook_findings(result, baseline["hooks"], live_by_name, short)
+    _gate_formal_hook_findings(result, baseline["hooks"], live_by_name, short)
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = _collect_frozen_globs(baseline["hooks"], live_hooks)
     result["visual_baseline_changes"] = _frozen_baseline_changes(root, frozen, sha)
@@ -2201,7 +2997,8 @@ def _frozen_contract_gate(root: Path, sha: str, frozen: dict[str, list[str]],
     result: dict[str, Any] = {
         "checked": True, "loosened": False, "base_ref": base_ref, "base_commit": sha,
         "baseline_source": "pre-execution", "removed_required_hooks": [], "downgraded_hooks": [],
-        "removed_doctor_commands": [], "loosened_visual_hooks": [], "visual_baseline_changes": [], "findings": [],
+        "removed_doctor_commands": [], "loosened_visual_hooks": [], "loosened_formal_hooks": [],
+        "visual_baseline_changes": [], "findings": [],
     }
     now = _collect_frozen_globs([], discover_harness(root)["hooks"])
     for name, globs in frozen.items():
@@ -2221,6 +3018,84 @@ def _frozen_contract_gate(root: Path, sha: str, frozen: dict[str, list[str]],
         )
     result["loosened"] = bool(result["findings"])
     return result
+
+
+# ---------------------------------------------------------------------------
+# Commit-targeted `formal_spec` gate (read-only, used by the PR merge gate)
+# ---------------------------------------------------------------------------
+
+
+def _formal_spec_findings_at(root: Path, head: str, hook: dict[str, Any],
+                             tree: Optional[dict[str, tuple[str, str]]], out: dict[str, Any]) -> None:
+    name = str(hook.get("name") or "").strip()
+    label = f"formal_spec {name!r}"
+    present = {k: hook[k] for k in FORMAL_SPEC_META_KEYS if hook.get(k) is not None}
+    try:
+        meta = _validate_formal_spec_meta(present, label)
+    except ValueError as exc:
+        out["findings"].append(f"{label} at {head[:12]} has invalid metadata: {exc}")
+        return
+    covers, sync = meta["covers"], meta["sync_commit"]
+    if tree is None:
+        out["findings"].append(f"{label}: cannot read the tree at {head[:12]}")
+        return
+    for glob in covers:
+        if not any(glob_matches(glob, rel) for rel in tree):
+            out["dead_cover_globs"].append({"hook": name, "glob": glob})
+            out["findings"].append(f"{label} covers glob `{glob}` matches no file at {head[:12]}")
+    sync_sha = _resolve_commit(root, sync)
+    if not sync_sha:
+        out["unresolved_sync_commits"].append({"name": name, "sync_commit": sync})
+        out["findings"].append(f"{label} sync_commit `{sync}` does not resolve to a commit")
+        return
+    proc = _git_ro(root, ["diff", "--name-only", "-z", "--no-renames", sync_sha, head], timeout=60)
+    if proc.returncode != 0:
+        out["findings"].append(f"{label}: cannot diff {sync_sha[:12]}..{head[:12]}")
+        return
+    hits = sorted(p for p in proc.stdout.split("\0") if p and _any_match(covers, p))
+    if hits:
+        out["stale_formal_specs"].append({"name": name, "sync_commit": sync_sha, "covers": covers,
+                                          "changed_files": hits})
+        out["findings"].append(f"Stale required {label}: covered file(s) changed since sync_commit "
+                               f"{sync_sha[:12]}: {', '.join(hits[:5])}")
+
+
+def _noncanonical_kind_findings(hooks: list[Any], head: str) -> list[str]:
+    """Committed hooks whose `kind` is padded (e.g. ``" formal_spec "``): the exact-match gate selectors would
+    silently skip them, so they block instead. Padded deprecated kinds are left to the schema deprecation path."""
+    out: list[str] = []
+    for hook in hooks:
+        kind = hook.get("kind") if isinstance(hook, dict) else None
+        if isinstance(kind, str) and kind != kind.strip() and kind.strip() not in DEPRECATED_HOOK_KINDS:
+            out.append(f"hook {str(hook.get('name') or '')!r} at {head[:12]} has non-canonical kind {kind!r}")
+    return out
+
+
+def check_formal_specs_at_commit(repo_path: str | Path, commit_ref: str) -> dict[str, Any]:
+    """Strictly read-only: whether the required `formal_spec` hooks committed at ``commit_ref`` are in sync with
+    that commit (live `covers`, resolvable `sync_commit`, no covered file changed in `sync_commit..commit`).
+    Reads only git objects (`_git_ro`), never the working tree or index; ``ValueError`` when the commit is unknown."""
+    root = Path(repo_path).expanduser()
+    ref = _validate_ref(commit_ref)
+    if not _is_git_repo(root):
+        raise ValueError(f"{root} is not a git repository")
+    head = _resolve_commit(root, ref)
+    if not head:
+        raise ValueError(f"commit {ref!r} does not resolve to a commit in {root}")
+    out: dict[str, Any] = {"checked": True, "ok": True, "blocking": False, "head_sha": head, "formal_specs": [],
+                           "stale_formal_specs": [], "dead_cover_globs": [], "unresolved_sync_commits": [],
+                           "findings": []}
+    committed = _baseline_gates(root, head) or {"hooks": []}
+    out["findings"].extend(_noncanonical_kind_findings(committed["hooks"], head))
+    required = [h for h in committed["hooks"]
+                if isinstance(h, dict) and h.get("kind") == "formal_spec" and h.get("optional") is not True]
+    out["formal_specs"] = [str(h.get("name") or "") for h in required]
+    tree = _committed_tree(root, head) if required else None
+    for hook in required:
+        _formal_spec_findings_at(root, head, hook, tree, out)
+    out["blocking"] = bool(out["findings"])
+    out["ok"] = not out["blocking"]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2247,17 +3122,30 @@ def _audit_base(root: Path, base_ref: Optional[str], manifest: Optional[dict[str
     return None, "none"
 
 
-def _changed_files(root: Path, base_sha: Optional[str], *, include_harness_dir: bool = False) -> list[str]:
+def _changed_files(
+    root: Path, base_sha: Optional[str], *, include_harness_dir: bool = False, trust_filemode: bool = False,
+    failed: Optional[list[str]] = None,
+) -> list[str]:
+    """Paths changed in ``base_sha..HEAD`` plus the working tree; ``trust_filemode`` forces `core.filemode=true` so
+    an exec-bit flip is never hidden by a repository's `core.filemode=false`. Each failing git probe is appended
+    to ``failed`` when given."""
+    failures = failed if failed is not None else []
     changed: set[str] = set()
+    filemode = ["-c", "core.filemode=true"] if trust_filemode else []
     if base_sha:
         proc = _git_ro(root, ["diff", "--name-only", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
         if proc.returncode == 0:
             changed.update(p for p in proc.stdout.split("\0") if p)
-    proc = _git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
+        else:
+            failures.append("git diff")
+    proc = _git_ro(root, [*filemode, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+                   timeout=60)
     if proc.returncode == 0:
         for rec in proc.stdout.split("\0"):
             if len(rec) > 3:
                 changed.add(rec[3:])
+    else:
+        failures.append("git status")
     if include_harness_dir:
         return sorted(changed)
     return sorted(p for p in changed if not (p == HARNESS_DIR_NAME or p.startswith(HARNESS_DIR_NAME + "/")))
@@ -2341,6 +3229,7 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
         "new_cli_commands": [],
         "removed_cli_commands": [],
         "stale_invariants": [],
+        "stale_formal_specs": [],
         "dead_cover_globs": [],
         "unresolved_sync_commits": [],
         "visual_baseline_changes": [],
@@ -2380,7 +3269,7 @@ def _audit_harness(repo_spec: str, *, base_ref: Optional[str] = None) -> dict[st
         is_git=is_git,
     )
     result["formal_invariants"] = formal
-    for key in ("stale_invariants", "dead_cover_globs", "unresolved_sync_commits"):
+    for key in ("stale_invariants", "stale_formal_specs", "dead_cover_globs", "unresolved_sync_commits"):
         result[key] = formal[key]
     if formal["manifest_errors"]:
         result["manifest_errors"].extend(formal["manifest_errors"])
@@ -2524,13 +3413,13 @@ def _audit_doc_recommendations(result: dict[str, Any], recs: list[str]) -> None:
         )
     if result["stale_invariants"]:
         recs.append(
-            "Re-prove formal invariant(s) "
+            "Re-prove formal_spec hook(s) "
             + ", ".join(i["name"] for i in result["stale_invariants"])
             + " against their changed covered files, then bump `sync_commit` to the re-proven commit."
         )
     if result["dead_cover_globs"]:
         recs.append(
-            "Fix or remove dead formal-invariant `covers` globs: "
+            "Fix or remove dead formal_spec `covers` globs: "
             + ", ".join(f"{d['hook']}:{d['glob']}" for d in result["dead_cover_globs"])
         )
     if result["unresolved_sync_commits"]:
@@ -2612,7 +3501,7 @@ def _unchecked_gate(base_ref: Optional[str]) -> dict[str, Any]:
     return {
         "checked": False, "loosened": False, "base_ref": base_ref, "base_commit": None, "baseline_source": None,
         "removed_required_hooks": [], "downgraded_hooks": [], "removed_doctor_commands": [],
-        "loosened_visual_hooks": [], "visual_baseline_changes": [], "findings": [],
+        "loosened_visual_hooks": [], "loosened_formal_hooks": [], "visual_baseline_changes": [], "findings": [],
     }
 
 
@@ -2630,8 +3519,8 @@ def _classify_audit_doc_drift(audit: dict[str, Any], reasons: dict[str, list[str
         if items:
             reasons["doc_drift"].append(f"{len(items)} {label}: " + ", ".join(items[:5]))
     for key, label in (
-        ("stale_invariants", "formal invariants whose covered files changed since their sync_commit"),
-        ("dead_cover_globs", "formal-invariant covers globs matching no files"),
+        ("stale_invariants", "formal_spec hooks whose covered files changed since their sync_commit"),
+        ("dead_cover_globs", "formal_spec covers globs matching no files"),
         ("visual_baseline_changes", "frozen visual_diff baselines modified"),
     ):
         items = [i for i in audit.get(key) or [] if isinstance(i, dict)]

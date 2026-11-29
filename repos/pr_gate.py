@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..config import get_repo
+from ..harness import check_formal_specs_at_commit
 from ..validators import normalize_repo, validate_default_branch, validate_pr_number
 from ..vocabulary import scrub_loosening_hints
 from .git_ops import (
@@ -517,6 +518,55 @@ def _record_pr_gate(
     )
 
 
+def _local_formal_spec_gate(cwd: Optional[Path], *, head_sha: Optional[str]) -> Optional[dict[str, Any]]:
+    """Read-only `formal_spec` gate at the PR head when the local checkout resolves it, else ``None``."""
+    if cwd is None or not head_sha:
+        return None
+    try:
+        head = validate_git_ref(str(head_sha), "head_sha")
+        if not verify_commit(cwd, head):
+            return None
+        return check_formal_specs_at_commit(cwd, head)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def _local_gates(
+    cwd: Optional[Path],
+    *,
+    state_u: str,
+    head_sha: Optional[str],
+    head_branch: Optional[str],
+    verified_head_sha: Optional[str],
+    check_trunk_drift: bool,
+    fetch: bool,
+    true_base: str,
+    default_branch: str,
+    pr_number: int,
+    remote: str,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """``(trunk_drift, patch_continuity, formal_spec_gate)`` computed from the registered local checkout."""
+    is_open = state_u == "OPEN"
+    want_drift = check_trunk_drift and is_open
+    if fetch and (is_open or verified_head_sha):
+        _fetch_gate_refs(
+            cwd, head_sha=head_sha, head_branch=head_branch, base_branch=true_base, pr_number=pr_number,
+            remote=remote,
+        )
+    trunk_drift: Optional[dict[str, Any]] = None
+    if want_drift:
+        trunk_drift = _local_trunk_drift(
+            cwd, head_sha=head_sha, base_branch=true_base, default_branch=default_branch, remote=remote,
+        )
+    patch_continuity: Optional[dict[str, Any]] = None
+    if verified_head_sha:
+        patch_continuity = _gate_patch_continuity(
+            cwd, str(verified_head_sha), head_sha, base_branch=true_base, remote=remote,
+        )
+    formal_spec_gate = _local_formal_spec_gate(cwd, head_sha=head_sha) if is_open else None
+    return trunk_drift, patch_continuity, formal_spec_gate
+
+
 def inspect_pr_gate(
     repo_spec: str,
     pr_number: int,
@@ -589,7 +639,10 @@ def _gate_tier3(
     *,
     merge_blocked_by_rollup: bool,
     head_rollup_state: Optional[str],
+    formal_spec_gate: Optional[dict[str, Any]] = None,
 ) -> None:
+    if formal_spec_gate and formal_spec_gate.get("blocking"):
+        tiers[3].extend(f"formal_spec gate: {f}" for f in formal_spec_gate.get("findings") or [])
     if failed:
         tiers[3].append("Failed checks: " + ", ".join(failed))
     if pending:
@@ -638,7 +691,9 @@ def _inspect_pr_gate(
     ``trunk_drift`` is computed only when a registered local checkout resolves both
     ``<remote>/<base_branch>`` and the live head (``fetch=True`` fetches them first);
     otherwise it is ``None``. ``patch_continuity`` is computed when ``verified_head_sha``
-    is supplied.
+    is supplied. ``formal_spec_gate`` is the read-only `check_formal_specs_at_commit` result at
+    the head of an open PR whose checkout resolves it (else ``None``); blocking findings
+    (stale, dead-cover or unresolved required `formal_spec` hooks) are Tier 3 blockers.
     """
     remote = validate_remote(remote)
     repo_entry = get_repo(repo_spec)
@@ -676,26 +731,11 @@ def _inspect_pr_gate(
     true_base = str(base_branch or default_branch)
 
     _, cwd = registered_checkout(repo_spec) if repo_entry else (None, None)
-    want_drift = check_trunk_drift and state_u == "OPEN"
-    if fetch and (want_drift or verified_head_sha):
-        _fetch_gate_refs(
-            cwd,
-            head_sha=head_sha,
-            head_branch=data.get("headRefName"),
-            base_branch=true_base,
-            pr_number=int(pr_number),
-            remote=remote,
-        )
-    trunk_drift: Optional[dict[str, Any]] = None
-    if want_drift:
-        trunk_drift = _local_trunk_drift(
-            cwd, head_sha=head_sha, base_branch=true_base, default_branch=default_branch, remote=remote,
-        )
-    patch_continuity: Optional[dict[str, Any]] = None
-    if verified_head_sha:
-        patch_continuity = _gate_patch_continuity(
-            cwd, str(verified_head_sha), head_sha, base_branch=true_base, remote=remote,
-        )
+    trunk_drift, patch_continuity, formal_spec_gate = _local_gates(
+        cwd, state_u=state_u, head_sha=head_sha, head_branch=data.get("headRefName"),
+        verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift, fetch=fetch, true_base=true_base,
+        default_branch=default_branch, pr_number=int(pr_number), remote=remote,
+    )
 
     # A BLOCKED/failing rollup is the approval gate's doing when every actual CI check is clean.
     rollup_from_approval = bool(approval_gates) and not failed and not pending and not contexts_truncated
@@ -712,6 +752,7 @@ def _inspect_pr_gate(
             merge_state_u == "BLOCKED" and head_rollup_state in _ROLLUP_FAIL and not rollup_from_approval
         ),
         head_rollup_state=head_rollup_state,
+        formal_spec_gate=formal_spec_gate,
     )
     _gate_tier4(tiers, state, state_u, is_draft, review_decision_u, approval_gates)
 
@@ -752,6 +793,7 @@ def _inspect_pr_gate(
         "had_previous_passing_ci": _had_previous_passing_ci(data),
         "trunk_drift": trunk_drift,
         "patch_continuity": patch_continuity,
+        "formal_spec_gate": formal_spec_gate,
         "blocker_tiers": {str(tier): list(tiers[tier]) for tier in (1, 2, 3, 4)},
     }
 

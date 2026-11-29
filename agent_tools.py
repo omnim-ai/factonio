@@ -16,10 +16,12 @@ from .config import (
     resolve_design_provider,
 )
 from .harness import (
+    DEFAULT_HOOK_TIMEOUT,
     HOOK_KINDS,
     audit_harness,
     bootstrap_verify_harness,
     check_harness,
+    prove_red_before_green,
     show_harness,
 )
 from .issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
@@ -765,6 +767,19 @@ def _harness_check(repo: str, args: dict[str, Any]) -> dict[str, Any]:
         run_doctor=bool(args.get("run_doctor", False)),
         run_hooks=bool(args.get("run_hooks", False)),
         base_ref=args.get("base_ref") or None,
+        run_cqs=bool(args.get("run_cqs", False)),
+    )
+
+
+def _harness_prove_red(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if not args.get("base_ref") or not args.get("cmd"):
+        raise ValueError("action=prove-red requires base_ref and cmd")
+    return prove_red_before_green(
+        repo,
+        base_ref=str(args["base_ref"]),
+        command=args["cmd"],
+        test_files=args.get("test_files"),
+        timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT),
     )
 
 
@@ -781,6 +796,7 @@ _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "check": _harness_check,
     "show": _harness_show,
     "audit": _harness_audit,
+    "prove-red": _harness_prove_red,
 }
 
 
@@ -789,7 +805,7 @@ def _tool_bootstrap_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
     repo = str(args["repo"])
     run = _HARNESS_ACTIONS.get(action)
     if run is None:
-        raise ValueError(f"action must be one of init, check, show, audit; got {action!r}")
+        raise ValueError(f"action must be one of {', '.join(_HARNESS_ACTIONS)}; got {action!r}")
     return {"action": action, **run(repo, args)}
 
 
@@ -797,21 +813,23 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
     name="factonio_bootstrap_verify",
     description=(
         "Manage a repository's git-tracked verification harness under `.factonio/` (`verify.md` "
-        "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v1). "
-        "action=init auto-detects stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run "
-        "previews; prove runs Doctor, required hooks and an evidence-survival probe and fails closed with "
-        "rollback); check validates it (optionally running Doctor commands and hooks) and fails when required "
-        "hooks or Doctor commands were removed/downgraded vs base_ref (default HEAD); show returns it; audit "
-        "reports read-only drift (uncovered changed files, stale features, new/removed routes and CLI "
-        "commands, orphaned globs, gate_loosening, stale_invariants for formal `invariant` hooks whose `covers` "
-        "changed since `sync_commit`, visual_baseline_changes for tampered frozen `visual_diff` baselines) with "
-        "a drift_classification (clean, doc_drift, harness_gap, product_regression). Black-Box Verification "
-        "cards receive the harness automatically."
+        "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2; live "
+        "schema v1 / `invariant` hooks fail closed with a migration error). action=init auto-detects "
+        "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
+        "required hooks, every formal_spec mutation_proof and an evidence-survival probe and fails closed with "
+        "rollback); check validates it (optionally running Doctor commands, hooks and run_cqs read-only feature "
+        "checks) and fails on removed/downgraded gates vs base_ref (default HEAD) and on stale, dead-cover or "
+        "unresolved required `formal_spec` hooks; show returns it; audit reports read-only drift (uncovered "
+        "changed files, stale features, new/removed routes and CLI commands, orphaned globs, gate_loosening, "
+        "stale_formal_specs, visual_baseline_changes for tampered frozen `visual_diff` baselines) with a "
+        "drift_classification (clean, doc_drift, harness_gap, product_regression); prove-red runs cmd on the "
+        "checkout (must pass) and in a throwaway worktree at base_ref (must genuinely fail). Black-Box "
+        "Verification cards receive the harness automatically."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["init", "check", "show", "audit"], "default": "init"},
+            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red"], "default": "init"},
             "repo": {"type": "string", "description": "Registered repo slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
             "dry_run": {"type": "boolean", "default": False, "description": "init: return generated content without writing."},
@@ -835,12 +853,25 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                         "covers": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "invariant only: globs of the files this formal invariant/model covers.",
+                            "description": "formal_spec (required): normalized repo-relative globs of the files "
+                            "this formal spec/model covers.",
                         },
                         "sync_commit": {
                             "type": "string",
-                            "description": "invariant only (needs covers): commit the invariant was last proven "
-                            "against; covered files changed after it are reported as stale_invariants.",
+                            "description": "formal_spec (required): full 40/64-hex commit SHA the spec was last "
+                            "proven against; a covered file changed after it makes a required spec fail closed.",
+                        },
+                        "bounds": {
+                            "type": "string",
+                            "description": "formal_spec (required): single-line summary of the model's scope "
+                            "and assumptions (no newlines or backticks).",
+                        },
+                        "mutation_proof": {
+                            "type": "object",
+                            "description": "formal_spec (required): {command} that must exit nonzero against a "
+                            "mutated model; `init --prove` runs it and records verified_commit/verified_at/exit_code.",
+                            "properties": {"command": {"type": "string"}},
+                            "required": ["command"],
                         },
                         "baseline_paths": {
                             "type": "array",
@@ -860,10 +891,23 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                 "type": "string",
                 "description": "audit: compare against this git ref instead of harness.json base_commit; "
                 "check: fail when required hooks/Doctor commands committed at this ref (default HEAD) were "
-                "removed or downgraded.",
+                "removed or downgraded; prove-red: required base ref at which cmd must fail.",
             },
             "run_doctor": {"type": "boolean", "default": False, "description": "check: also run the Doctor commands."},
             "run_hooks": {"type": "boolean", "default": False, "description": "check: also run declared hooks."},
+            "run_cqs": {
+                "type": "boolean",
+                "default": False,
+                "description": "check: run every read_only feature command twice; fail on any repo/index "
+                "mutation, failure or output divergence.",
+            },
+            "cmd": {"type": "string", "description": "prove-red: command that must pass now and fail at base_ref."},
+            "test_files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "prove-red: repo-relative test files overlaid onto the base worktree.",
+            },
+            "timeout": {"type": "integer", "minimum": 1, "description": "prove-red: per-run timeout in seconds."},
             "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
             "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
         },
