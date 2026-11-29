@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, TypeGuard
 
 from ..validators import validate_full_sha
 from ..vocabulary import DEPRECATED_HOOK_KINDS, HOOK_KINDS as HOOK_KINDS
@@ -159,8 +159,8 @@ def validate_hook_kind(raw: dict[str, Any], idx: int) -> str:
     return kind
 
 
-def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
-    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry."""
+def _parse_hooks_input(hooks: Any) -> list[Any]:
+    """``hooks`` as a list: ``None`` is empty and a string is parsed as a JSON list."""
     if hooks is None:
         return []
     if isinstance(hooks, str):
@@ -170,31 +170,42 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
             raise ValueError(f"hooks must be a JSON list of objects: {exc}") from exc
     if not isinstance(hooks, list):
         raise ValueError("hooks must be a list of {name, kind, command, optional} objects")
+    return hooks
+
+
+def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
+    """One normalized hook entry; ``seen`` holds the names of the entries validated before it."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"hooks[{idx}] must be an object")
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        raise ValueError(f"hooks[{idx}].name is required")
+    if name in seen:
+        raise ValueError(f"duplicate hook name {name!r}")
+    kind = validate_hook_kind(raw, idx)
+    command = validate_hook_command(raw.get("command"), idx)
+    optional = raw.get("optional", False)
+    if not isinstance(optional, bool):
+        raise ValueError(f"hooks[{idx}].optional must be a boolean")
+    hook: dict[str, Any] = {"name": name, "kind": kind, "command": command, "optional": optional}
+    if raw.get("timeout") is not None:
+        timeout = raw["timeout"]
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise ValueError(f"hooks[{idx}].timeout must be a positive integer (seconds)")
+        hook["timeout"] = timeout
+    if raw.get("description"):
+        hook["description"] = str(raw["description"])
+    hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
+    return hook
+
+
+def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
+    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for idx, raw in enumerate(hooks):
-        if not isinstance(raw, dict):
-            raise ValueError(f"hooks[{idx}] must be an object")
-        name = str(raw.get("name") or "").strip()
-        if not name:
-            raise ValueError(f"hooks[{idx}].name is required")
-        if name in seen:
-            raise ValueError(f"duplicate hook name {name!r}")
-        kind = validate_hook_kind(raw, idx)
-        command = validate_hook_command(raw.get("command"), idx)
-        optional = raw.get("optional", False)
-        if not isinstance(optional, bool):
-            raise ValueError(f"hooks[{idx}].optional must be a boolean")
-        hook: dict[str, Any] = {"name": name, "kind": kind, "command": command, "optional": optional}
-        if raw.get("timeout") is not None:
-            timeout = raw["timeout"]
-            if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
-                raise ValueError(f"hooks[{idx}].timeout must be a positive integer (seconds)")
-            hook["timeout"] = timeout
-        if raw.get("description"):
-            hook["description"] = str(raw["description"])
-        hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
-        seen.add(name)
+    for idx, raw in enumerate(_parse_hooks_input(hooks)):
+        hook = _validate_single_hook(raw, idx, seen)
+        seen.add(hook["name"])
         out.append(hook)
     return out
 
@@ -250,7 +261,7 @@ def repo_glob_list(value: Any, label: str) -> list[str]:
     return globs
 
 
-def valid_max_diff(value: Any) -> bool:
+def valid_max_diff(value: Any) -> TypeGuard[int | float]:
     """Whether ``value`` is a real finite non-negative int/float (never a bool, string or None)."""
     return finite_number(value) and value >= 0
 
@@ -263,16 +274,16 @@ def finite_number(value: Any) -> bool:
     return not (isinstance(value, float) and not math.isfinite(value))
 
 
-def valid_percent(value: Any) -> bool:
+def valid_percent(value: Any) -> TypeGuard[int | float]:
     """A real finite int/float percentage in ``[0, 100]`` (shared by validation and gate-loosening)."""
     return finite_number(value) and 0 <= value <= 100
 
 
-def positive_int(value: Any) -> bool:
+def positive_int(value: Any) -> TypeGuard[int]:
     return type(value) is int and value > 0
 
 
-def valid_positive_number(value: Any) -> bool:
+def valid_positive_number(value: Any) -> TypeGuard[int | float]:
     return finite_number(value) and value > 0
 
 

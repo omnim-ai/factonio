@@ -7,7 +7,7 @@ import json
 import os
 import stat
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, TypeGuard
 
 from ..git_cli import run_git_ro
 from ..vocabulary import DEPRECATED_HOOK_KINDS
@@ -93,45 +93,64 @@ def audit_formal_invariants(
     hidden_probe: dict[str, Optional[list[str]]] = {}
     cover_globs = [c.strip() for h in invariants for c in h["covers"]]
     for hook in invariants:
-        name = str(hook.get("name") or "").strip()
-        covers = [c.strip() for c in hook["covers"]]
-        raw_sync = hook.get("sync_commit")
-        declared = raw_sync.strip() if isinstance(raw_sync, str) and raw_sync.strip() else None
-        entry: dict[str, Any] = {
-            "name": name, "covers": covers, "sync_commit": declared, "sync_source": None, "base_commit": None,
-            "changed_files": [], "optional": bool(hook.get("optional", False)), "status": "unchecked",
-        }
-        result["invariants"].append(entry)
-        for glob in covers:
-            if not any(glob_matches(glob, f) for f in files):
-                result["dead_cover_globs"].append({"hook": name, "glob": glob})
-                result["errors"].append(f"formal_spec {name!r} covers glob `{glob}` matches no files")
-        if declared is not None:
-            ref = safe_ref(declared)
-            sha = resolve_commit(root, ref) if is_git and ref else None
-            if not sha:
-                entry["status"] = "unresolved"
-                result["unresolved_sync_commits"].append({"name": name, "sync_commit": declared})
-                msg = f"formal_spec {name!r} sync_commit `{declared}` does not resolve to a commit"
-                result["errors"].append(msg)
-                result["manifest_errors"].append(msg)
-                continue
-            entry.update(sync_source="sync_commit", base_commit=sha)
-        elif is_git and harness_base:
-            sha = harness_base
-            entry.update(sync_commit=harness_base, sync_source=harness_base_source, base_commit=harness_base)
-        else:
-            continue
-        if sha not in changed_cache:
-            changed_cache[sha] = covered_worktree_changes(root, sha, cover_globs, files, hidden_probe, result)
-        hits = [p for p in changed_cache[sha] if any_match(covers, p)]
-        entry["changed_files"] = hits
-        entry["status"] = "stale" if hits else "in_sync"
-        if hits:
-            stale.append({k: entry[k] for k in ("name", "sync_commit", "sync_source", "covers", "changed_files",
-                                                "optional")})
-            stale_formal_spec_message(result, entry)
+        _audit_one_formal_hook(root, hook, cover_globs, files, harness_base, harness_base_source, is_git,
+                               changed_cache, hidden_probe, result)
     return result
+
+
+def _audit_one_formal_hook(root: Path, hook: dict[str, Any], cover_globs: list[str], files: list[str],
+                           harness_base: Optional[str], harness_base_source: Optional[str], is_git: bool,
+                           changed_cache: dict[str, list[str]], hidden_probe: dict[str, Optional[list[str]]],
+                           result: dict[str, Any]) -> None:
+    """Record one `formal_spec` hook's entry, dead `covers` globs and freshness in ``result``."""
+    name = str(hook.get("name") or "").strip()
+    covers = [c.strip() for c in hook["covers"]]
+    raw_sync = hook.get("sync_commit")
+    declared = raw_sync.strip() if isinstance(raw_sync, str) and raw_sync.strip() else None
+    entry: dict[str, Any] = {
+        "name": name, "covers": covers, "sync_commit": declared, "sync_source": None, "base_commit": None,
+        "changed_files": [], "optional": bool(hook.get("optional", False)), "status": "unchecked",
+    }
+    result["invariants"].append(entry)
+    for glob in covers:
+        if not any(glob_matches(glob, f) for f in files):
+            result["dead_cover_globs"].append({"hook": name, "glob": glob})
+            result["errors"].append(f"formal_spec {name!r} covers glob `{glob}` matches no files")
+    sha = _formal_entry_base(root, entry, harness_base, harness_base_source, is_git, result)
+    if sha is None:
+        return
+    if sha not in changed_cache:
+        changed_cache[sha] = covered_worktree_changes(root, sha, cover_globs, files, hidden_probe, result)
+    hits = [p for p in changed_cache[sha] if any_match(covers, p)]
+    entry["changed_files"] = hits
+    entry["status"] = "stale" if hits else "in_sync"
+    if hits:
+        result["stale_formal_specs"].append({k: entry[k] for k in ("name", "sync_commit", "sync_source", "covers",
+                                                                   "changed_files", "optional")})
+        stale_formal_spec_message(result, entry)
+
+
+def _formal_entry_base(root: Path, entry: dict[str, Any], harness_base: Optional[str],
+                       harness_base_source: Optional[str], is_git: bool, result: dict[str, Any]) -> Optional[str]:
+    """The commit ``entry`` is compared against: its resolved `sync_commit`, else the harness base; None when it
+    cannot be checked (an unresolved `sync_commit` is recorded as a blocking error)."""
+    declared = entry["sync_commit"]
+    if declared is not None:
+        ref = safe_ref(declared)
+        sha = resolve_commit(root, ref) if is_git and ref else None
+        if not sha:
+            entry["status"] = "unresolved"
+            result["unresolved_sync_commits"].append({"name": entry["name"], "sync_commit": declared})
+            msg = f"formal_spec {entry['name']!r} sync_commit `{declared}` does not resolve to a commit"
+            result["errors"].append(msg)
+            result["manifest_errors"].append(msg)
+            return None
+        entry.update(sync_source="sync_commit", base_commit=sha)
+        return sha
+    if is_git and harness_base:
+        entry.update(sync_commit=harness_base, sync_source=harness_base_source, base_commit=harness_base)
+        return harness_base
+    return None
 
 
 def covered_worktree_changes(
@@ -212,25 +231,44 @@ def stale_formal_spec_message(result: dict[str, Any], entry: dict[str, Any]) -> 
 
 def changed_status(root: Path, base_sha: Optional[str]) -> dict[str, str]:
     """path -> `A`/`M`/`D`/`T` for commits ``base_sha..HEAD`` plus the working tree (read-only probes)."""
+    committed = _committed_status(root, base_sha)
+    return _merge_status(committed, _worktree_status(root))
+
+
+def _committed_status(root: Path, base_sha: Optional[str]) -> dict[str, str]:
+    """path -> status letter for commits ``base_sha..HEAD`` (empty without a base or when the diff fails)."""
     out: dict[str, str] = {}
-    if base_sha:
-        proc = facade()._git_ro(root, ["diff", "--name-status", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
-        if proc.returncode == 0:
-            parts = proc.stdout.split("\0")
-            for status, path in zip(parts[0::2], parts[1::2], strict=False):
-                if path:
-                    out[path] = status[:1]
+    if not base_sha:
+        return out
+    proc = facade()._git_ro(root, ["diff", "--name-status", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
+    if proc.returncode == 0:
+        parts = proc.stdout.split("\0")
+        for status, path in zip(parts[0::2], parts[1::2], strict=False):
+            if path:
+                out[path] = status[:1]
+    return out
+
+
+def _worktree_status(root: Path) -> dict[str, str]:
+    """path -> `A`/`D`/`M` for staged, unstaged and untracked working-tree changes."""
     proc = facade()._git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
     worktree: dict[str, str] = {}
-    if proc.returncode == 0:
-        for rec in proc.stdout.split("\0"):
-            if len(rec) <= 3:
-                continue
-            xy, path = rec[:2], rec[3:]
-            status = "A" if xy == "??" or "A" in xy else ("D" if "D" in xy else "M")
-            prior = worktree.get(path)
-            # A staged deletion plus an untracked/re-added file at the same path replaces an existing file.
-            worktree[path] = status if prior is None or prior == status else "M"
+    if proc.returncode != 0:
+        return worktree
+    for rec in proc.stdout.split("\0"):
+        if len(rec) <= 3:
+            continue
+        xy, path = rec[:2], rec[3:]
+        status = "A" if xy == "??" or "A" in xy else ("D" if "D" in xy else "M")
+        prior = worktree.get(path)
+        # A staged deletion plus an untracked/re-added file at the same path replaces an existing file.
+        worktree[path] = status if prior is None or prior == status else "M"
+    return worktree
+
+
+def _merge_status(committed: dict[str, str], worktree: dict[str, str]) -> dict[str, str]:
+    """Fold working-tree statuses into the committed ones (``committed`` is updated in place and returned)."""
+    out = committed
     for path, status in worktree.items():
         prior = out.get(path)
         if prior == "A" and status == "D":
@@ -428,6 +466,39 @@ def merge_baseline_changes(*groups: list[dict[str, Any]]) -> list[dict[str, Any]
 # the hook's numeric `max_diff` field, which may only stay equal or go down.
 
 
+def _max_diff_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any], live_visual: bool) -> Optional[str]:
+    """The way ``live_hook``'s `max_diff` weakens the committed ``base_hook`` one (None when it does not)."""
+    base_max, live_max = base_hook.get("max_diff"), live_hook.get("max_diff") if live_visual else None
+    has_base, has_live = "max_diff" in base_hook, live_visual and "max_diff" in live_hook
+    if has_live and not valid_max_diff(live_max):
+        return f"sets `max_diff` to {live_max!r} (must be a finite non-negative number)"
+    if has_base and not has_live:
+        return f"removes its committed `max_diff` ({base_max!r})"
+    if has_live and not has_base:
+        # The value reaches the committed command as FACTONIO_MAX_DIFF and may override a stricter default.
+        return (f"adds `max_diff` ({live_max!r}) to a committed hook that had none "
+                "(cannot prove it tightens the committed bar)")
+    if not has_base:
+        return None
+    if not valid_max_diff(base_max):
+        return f"replaces a committed non-numeric `max_diff` ({base_max!r}) with {live_max!r}"
+    if valid_max_diff(live_max) and live_max > base_max:
+        return f"raises `max_diff` from {base_max!r} to {live_max!r}"
+    return None
+
+
+def _frozen_baseline_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any], live_visual: bool) -> Optional[str]:
+    """The way ``live_hook`` unfreezes the committed ``base_hook`` baseline globs (None when it does not)."""
+    base_frozen = frozen_baseline_globs(base_hook)
+    if not base_frozen:
+        return None
+    live_frozen = frozen_baseline_globs(live_hook) if live_visual else []
+    if not live_frozen:
+        return "no longer freezes its baseline (`frozen_baseline`/`baseline_paths` removed)"
+    dropped = [g for g in base_frozen if g not in live_frozen]
+    return "drops frozen baseline glob(s) " + ", ".join(f"`{g}`" for g in dropped) if dropped else None
+
+
 def visual_hook_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
     """Ways ``live_hook`` weakens the committed `visual_diff` ``base_hook`` (empty when it does not)."""
     reasons: list[str] = []
@@ -435,29 +506,10 @@ def visual_hook_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) 
         reasons.append("edits its committed command (the command and any threshold inside it must stay "
                        "byte-identical; tighten through the numeric `max_diff` field instead)")
     live_visual = live_hook.get("kind") == "visual_diff"
-    base_max, live_max = base_hook.get("max_diff"), live_hook.get("max_diff") if live_visual else None
-    has_base, has_live = "max_diff" in base_hook, live_visual and "max_diff" in live_hook
-    if has_live and not valid_max_diff(live_max):
-        reasons.append(f"sets `max_diff` to {live_max!r} (must be a finite non-negative number)")
-    elif has_base and not has_live:
-        reasons.append(f"removes its committed `max_diff` ({base_max!r})")
-    elif has_live and not has_base:
-        # The value reaches the committed command as FACTONIO_MAX_DIFF and may override a stricter default.
-        reasons.append(f"adds `max_diff` ({live_max!r}) to a committed hook that had none "
-                       "(cannot prove it tightens the committed bar)")
-    elif has_base and valid_max_diff(base_max) and live_max > base_max:
-        reasons.append(f"raises `max_diff` from {base_max!r} to {live_max!r}")
-    elif has_base and not valid_max_diff(base_max):
-        reasons.append(f"replaces a committed non-numeric `max_diff` ({base_max!r}) with {live_max!r}")
-    base_frozen = frozen_baseline_globs(base_hook)
-    if base_frozen:
-        live_frozen = frozen_baseline_globs(live_hook) if live_visual else []
-        if not live_frozen:
-            reasons.append("no longer freezes its baseline (`frozen_baseline`/`baseline_paths` removed)")
-        else:
-            dropped = [g for g in base_frozen if g not in live_frozen]
-            if dropped:
-                reasons.append("drops frozen baseline glob(s) " + ", ".join(f"`{g}`" for g in dropped))
+    for reason in (_max_diff_loosening(base_hook, live_hook, live_visual),
+                   _frozen_baseline_loosening(base_hook, live_hook, live_visual)):
+        if reason:
+            reasons.append(reason)
     return reasons
 
 
@@ -595,7 +647,7 @@ def gate_code_health_hook_findings(result: dict[str, Any], baseline_hooks: list[
 
 
 def threshold_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any], key: str,
-                         valid: Callable[[Any], bool]) -> list[str]:
+                         valid: Callable[[Any], TypeGuard[int | float]]) -> list[str]:
     """A committed floor ``key`` that the live hook removes, invalidates or lowers (equal or higher is tightening)."""
     if key not in base_hook:
         return []

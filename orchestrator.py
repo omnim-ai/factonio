@@ -797,8 +797,9 @@ def _discover_formal_contract_paths(
         if not isinstance(hook, dict) or hook.get("kind") != "formal_spec":
             continue
         covers = [c for c in hook.get("covers") or [] if isinstance(c, str)] if isinstance(hook.get("covers"), list) else []
-        trace_config = hook.get("trace_config") if isinstance(hook.get("trace_config"), str) else None
-        name = hook.get("name") if isinstance(hook.get("name"), str) else ""
+        raw_tc, raw_name = hook.get("trace_config"), hook.get("name")
+        trace_config = raw_tc if isinstance(raw_tc, str) else None
+        name = raw_name if isinstance(raw_name, str) else ""
         entries.append((name, covers, trace_config, _trace_config_spec_path(root, trace_config)))
     named = {p for e in entries if e[0] for p in (e[2], e[3]) if p}
     return entries, [p for p in _formal_dir_specs(root) if p not in named]
@@ -1335,7 +1336,7 @@ def _mode_result(mode: Optional[dict[str, Any]]) -> dict[str, Any]:
 def _scrub_layer_a_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
     """The fast-path `layer_a_result` as a public-safe receipt, or ``None`` unless it is clean and passing."""
     raw = fast_path.get("layer_a_result") if isinstance(fast_path, Mapping) else None
-    if not valid_layer_a_receipt(raw):
+    if not isinstance(raw, Mapping) or not valid_layer_a_receipt(raw):
         return None
     receipt = scrub_public(dict(raw))
     return receipt if valid_layer_a_receipt(receipt) else None

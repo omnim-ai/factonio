@@ -134,11 +134,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         return audit_missing_harness(result, root, base_ref, target["repo"])
 
     manifest = info["manifest"] if not info["manifest_error"] else None
-    if info["manifest_error"]:
-        result["manifest_errors"] = [info["manifest_error"]]
-    elif manifest is not None:
-        result["manifest_errors"] = validate_manifest(manifest)
-    result["manifest_errors"].extend(verify_md_hook_errors(info))
+    result["manifest_errors"] = _collect_manifest_errors(info, manifest)
     result["warnings"].extend(result["manifest_errors"])
     is_git = is_git_repo_path(root)
     base_sha, base_source = audit_resolve_base(result, root, base_ref, manifest, is_git)
@@ -182,6 +178,25 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
             f"Refresh with `hermes factonio harness init {target['repo']} --force` (hooks are preserved) "
             "or edit .factonio/ by hand, then commit it so the audit baseline moves forward."
         )
+    return _finalize_audit_result(result, root, info, target["repo"], base_ref, base_sha, is_git, doc_drifted)
+
+
+def _collect_manifest_errors(info: dict[str, Any], manifest: Optional[dict[str, Any]]) -> list[str]:
+    """Schema errors of the discovered ``harness.json`` (or its load error) plus malformed `verify.md` hooks."""
+    errors: list[str] = []
+    if info["manifest_error"]:
+        errors = [info["manifest_error"]]
+    elif manifest is not None:
+        errors = validate_manifest(manifest)
+    errors.extend(verify_md_hook_errors(info))
+    return errors
+
+
+def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, Any], target_repo: str,
+                           base_ref: Optional[str], base_sha: Optional[str], is_git: bool,
+                           doc_drifted: bool) -> dict[str, Any]:
+    """Add the gate-loosening, frozen-baseline and manifest verdicts, then the severity and drift classification."""
+    recs: list[str] = result["recommendations"]
     gate = audit_gate(root, base_ref, base_sha, is_git, result["head_commit"])
     result["gate_loosening"] = gate
     if gate["loosened"]:
@@ -198,7 +213,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
     if result["manifest_errors"]:
         recs.append(
             f"Repair the malformed {HARNESS_DIR_NAME}/ manifest or hooks ({len(result['manifest_errors'])} "
-            f"error(s)); `hermes factonio harness check {target['repo']}` lists them."
+            f"error(s)); `hermes factonio harness check {target_repo}` lists them."
         )
     drifted = (
         doc_drifted or gate["loosened"] or bool(result["manifest_errors"]) or bool(result["visual_baseline_changes"])
@@ -395,10 +410,10 @@ def classify_audit_doc_drift(audit: dict[str, Any], reasons: dict[str, list[str]
         ("dead_cover_globs", "formal_spec covers globs matching no files"),
         ("visual_baseline_changes", "frozen visual_diff baselines modified"),
     ):
-        items = [i for i in audit.get(key) or [] if isinstance(i, dict)]
-        if items:
-            names = sorted({str(i.get("name") or i.get("hook")) for i in items})
-            reasons["doc_drift"].append(f"{len(items)} {label}: " + ", ".join(names[:5]))
+        entries = [i for i in audit.get(key) or [] if isinstance(i, dict)]
+        if entries:
+            names = sorted({str(i.get("name") or i.get("hook")) for i in entries})
+            reasons["doc_drift"].append(f"{len(entries)} {label}: " + ", ".join(names[:5]))
 
 
 def classify_runtime_results(check: dict[str, Any], reasons: dict[str, list[str]]) -> None:

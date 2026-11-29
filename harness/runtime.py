@@ -297,10 +297,7 @@ def restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any
 def restore_tree(top: Path, snap: TreeSnapshot) -> None:
     """Restore ``top`` byte-for-byte to `snapshot_tree` state ``snap`` (removing it when ``snap`` is None). A
     ``top`` replaced by a symlink or file is unlinked, never followed."""
-    if os.path.lexists(top) and (top.is_symlink() or not top.is_dir()):
-        os.unlink(top)
-    elif os.path.lexists(top):
-        make_tree_writable(top)
+    _prepare_restore_root(top)
     if snap is None or snap[""][0] != "dir":
         if os.path.lexists(top):
             facade().shutil.rmtree(top)
@@ -308,14 +305,32 @@ def restore_tree(top: Path, snap: TreeSnapshot) -> None:
             restore_entry(top, snap[""], None)
         return
     current = snapshot_tree(top, strict=False) or {}
+    _prune_unexpected_entries(top, current, snap)
+    top.mkdir(exist_ok=True)
+    for rel in sorted((r for r in snap if r), key=lambda r: r.count("/")):
+        restore_entry(top / rel, snap[rel], current.get(rel))
+    _restore_dir_modes(top, snap)
+
+
+def _prepare_restore_root(top: Path) -> None:
+    """Unlink a ``top`` replaced by a symlink or file (never followed); make a real directory writable."""
+    if os.path.lexists(top) and (top.is_symlink() or not top.is_dir()):
+        os.unlink(top)
+    elif os.path.lexists(top):
+        make_tree_writable(top)
+
+
+def _prune_unexpected_entries(top: Path, current: dict[str, tuple[Any, ...]], snap: dict[str, tuple[Any, ...]]) -> None:
+    """Remove (deepest first) every entry that is absent from ``snap`` or changed its type or symlink target."""
     for rel in sorted(current, key=lambda r: r.count("/"), reverse=True):
         cur, want = current[rel], snap.get(rel)
         if rel and (want is None or cur[0] != want[0] or (cur[0] == "link" and cur != want)):
             if os.path.lexists(top / rel):
                 remove_path(top / rel)
-    top.mkdir(exist_ok=True)
-    for rel in sorted((r for r in snap if r), key=lambda r: r.count("/")):
-        restore_entry(top / rel, snap[rel], current.get(rel))
+
+
+def _restore_dir_modes(top: Path, snap: dict[str, tuple[Any, ...]]) -> None:
+    """Restore directory modes last and deepest first, so a read-only directory never blocks its children."""
     for rel, want in sorted(snap.items(), key=lambda kv: kv[0].count("/") + bool(kv[0]), reverse=True):
         if want[0] == "dir":
             os.chmod(top / rel, want[1])

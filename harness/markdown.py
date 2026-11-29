@@ -103,17 +103,39 @@ def render_verify_md(manifest: dict[str, Any]) -> str:
         f"- Generated at: {manifest.get('generated_at') or '-'} from `{manifest.get('base_commit') or 'working tree'}`",
         "",
     ]
-    descriptions = {
-        "Launch": "Install, build, and start the artifact or CLI in a clean checkout.",
-        "Doctor": "Prove the environment is ready before driving it (each command must exit 0).",
-        "Drive": "Exercise the black-box surfaces: commands, HTTP probes, CLI or UI interactions.",
-        "Evidence": "Capture what proves each behavior.",
-        "Cleanup": "Tear down everything Launch and Drive started.",
-    }
+    lines += _render_phases_md(phases)
+    lines += _render_surfaces_and_features_md(manifest)
+    kinds = ", ".join(f"`{k}`" for k in HOOK_KINDS)
+    lines += ["", "## Hooks", "", f"Repo-defined checks ({kinds}). Required hook failures reject; optional ones are "
+              "disclosed limits; a stale required `formal_spec` fails closed.", ""]
+    hooks = manifest.get("hooks") or []
+    for hook in hooks:
+        req = "optional" if hook.get("optional") else "required"
+        lines.append(
+            f"- **{hook['name']}** (`{hook['kind']}`, {req}): `{fmt_cmd(hook['command'])}`{hook_metadata_md(hook)}"
+        )
+    if not hooks:
+        lines.append("_No hooks declared._")
+    lines.append("")
+    return "\n".join(lines)
+
+
+_PHASE_DESCRIPTIONS = {
+    "Launch": "Install, build, and start the artifact or CLI in a clean checkout.",
+    "Doctor": "Prove the environment is ready before driving it (each command must exit 0).",
+    "Drive": "Exercise the black-box surfaces: commands, HTTP probes, CLI or UI interactions.",
+    "Evidence": "Capture what proves each behavior.",
+    "Cleanup": "Tear down everything Launch and Drive started.",
+}
+
+
+def _render_phases_md(phases: dict[str, Any]) -> list[str]:
+    """The five required stage sections, in order."""
+    lines: list[str] = []
     for section in REQUIRED_SECTIONS:
         key = section.lower()
         items = [str(x) for x in phases.get(key) or []]
-        lines += [f"## {section}", "", descriptions[section], ""]
+        lines += [f"## {section}", "", _PHASE_DESCRIPTIONS[section], ""]
         if key in {"evidence", "cleanup"}:
             lines += [f"- {item}" for item in items] or ["- (none declared)"]
         elif items:
@@ -121,6 +143,12 @@ def render_verify_md(manifest: dict[str, Any]) -> str:
         else:
             lines += ["_No commands detected; document them here._"]
         lines.append("")
+    return lines
+
+
+def _render_surfaces_and_features_md(manifest: dict[str, Any]) -> list[str]:
+    """The optional discovered-surfaces list and the Feature Map table."""
+    lines: list[str] = []
     surfaces = manifest.get("discovered_surfaces") or {}
     if surfaces.get("routes") or surfaces.get("cli_commands"):
         lines += ["### Discovered surfaces", ""]
@@ -135,19 +163,7 @@ def render_verify_md(manifest: dict[str, Any]) -> str:
         verify = "; ".join([*(f"`{c}`" for c in feat.get("commands") or []), *(feat.get("scenarios") or [])][:4]) or "-"
         surface = f"{feat.get('surface') or '-'}{' (read-only)' if feat.get('read_only') is True else ''}"
         lines.append(f"| `{feat.get('id')}` | {surface} | {paths} | {verify} |")
-    kinds = ", ".join(f"`{k}`" for k in HOOK_KINDS)
-    lines += ["", "## Hooks", "", f"Repo-defined checks ({kinds}). Required hook failures reject; optional ones are "
-              "disclosed limits; a stale required `formal_spec` fails closed.", ""]
-    hooks = manifest.get("hooks") or []
-    for hook in hooks:
-        req = "optional" if hook.get("optional") else "required"
-        lines.append(
-            f"- **{hook['name']}** (`{hook['kind']}`, {req}): `{fmt_cmd(hook['command'])}`{hook_metadata_md(hook)}"
-        )
-    if not hooks:
-        lines.append("_No hooks declared._")
-    lines.append("")
-    return "\n".join(lines)
+    return lines
 
 
 def split_sections(md_text: str) -> dict[str, str]:

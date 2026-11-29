@@ -62,24 +62,24 @@ def is_ci_verification_command(cmd: str) -> bool:
 
 
 def routes_in(text: str, ext: str) -> list[str]:
-    routes: list[str] = []
     if ext == ".py":
-        for verb, path in PY_ROUTE_RE.findall(text):
-            routes.append(f"{verb.upper()} {path}")
-        for path, rest in PY_FLASK_RE.findall(text):
-            m = METHODS_RE.search(rest)
-            methods = re.findall(r"[\"']([A-Za-z]+)[\"']", m.group(1)) if m else ["GET"]
-            routes.extend(f"{meth.upper()} {path}" for meth in methods)
-    elif ext in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}:
-        for verb, path in JS_ROUTE_RE.findall(text):
-            if path.startswith("/"):
-                routes.append(f"{verb.upper()} {path}")
-    elif ext == ".go":
-        for pattern in GO_ROUTE_RE.findall(text):
-            routes.append(pattern if " " in pattern else f"ANY {pattern}")
-    elif ext == ".rb":
-        for verb, path in RUBY_ROUTE_RE.findall(text):
-            routes.append(f"{verb.upper()} {path}")
+        return _py_routes_in(text)
+    if ext in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}:
+        return [f"{verb.upper()} {path}" for verb, path in JS_ROUTE_RE.findall(text) if path.startswith("/")]
+    if ext == ".go":
+        return [pattern if " " in pattern else f"ANY {pattern}" for pattern in GO_ROUTE_RE.findall(text)]
+    if ext == ".rb":
+        return [f"{verb.upper()} {path}" for verb, path in RUBY_ROUTE_RE.findall(text)]
+    return []
+
+
+def _py_routes_in(text: str) -> list[str]:
+    """FastAPI-style ``@app.<verb>(path)`` and Flask ``@app.route(path, methods=[...])`` routes."""
+    routes = [f"{verb.upper()} {path}" for verb, path in PY_ROUTE_RE.findall(text)]
+    for path, rest in PY_FLASK_RE.findall(text):
+        m = METHODS_RE.search(rest)
+        methods = re.findall(r"[\"']([A-Za-z]+)[\"']", m.group(1)) if m else ["GET"]
+        routes.extend(f"{meth.upper()} {path}" for meth in methods)
     return routes
 
 

@@ -613,7 +613,7 @@ def _print_issue_triage(res: dict[str, Any]) -> None:
 
 
 # --- Per-command parser builders and handlers -----------------------------------------------------------
-# Each builder calls the subparser factory with a literal command name: `harness.py` discovers CLI surfaces by
+# Each builder calls the subparser factory with a literal command name: `harness/detect.py` discovers CLI surfaces by
 # scanning this file for those literals, and multi-action commands keep a positional `action` (no nested subparsers).
 
 _POLICY_HELP = "PR publish policy: 'ask' keeps work on verified local branches until publish-pr."
