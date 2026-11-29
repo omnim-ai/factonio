@@ -5579,9 +5579,12 @@ function computePipelineStages(wsCards) {
   const vs = mergeStates(diff.state, bb.state)
   return { define, design, implement, verify: { state: vs, word: vs }, diff, bb }
 }
+// Derived from statusBucket so any card the Active tile counts keeps its workstream active
+// (and open by default); only an all-`done` workstream is completed.
 function wsState(wsCards) {
-  if (wsCards.some(c => isAttention(c, wsCards))) return 'attention'
-  if (wsCards.some(c => ACTIVE.has(c.status))) return 'active'
+  const buckets = wsCards.map(c => statusBucket(c, wsCards))
+  if (buckets.includes('attention')) return 'attention'
+  if (buckets.includes('active')) return 'active'
   return 'completed'
 }
 // Strict partition of every card into exactly one status tile: Needs action (`attention`)

@@ -3702,6 +3702,20 @@ async function runSidebarTriageScenarios(report) {
   await Promise.all(ev.results); tree = m.render()
   U.replyClick = { stopped: ev.stopped, inserted, results: await Promise.all(ev.results), cardOpen: find(tree, n => n.type === 'article' && n.props['data-id'] === U.replyButtons[0].card).node.props['data-open'] }
   host.composer = savedComposer
+  // Rendered: a workstream whose only card is counted by the Active tile (scheduled or an
+  // unknown status) stays active and open under the Active filter, showing that card.
+  U.activeOnly = {}
+  for (const [label, status] of [['scheduled', 'scheduled'], ['unknown', 'mystery-status']]) {
+    const tenant = `acme-web-${label}-only`
+    const id = `t_${label}_only`
+    cardsState = { data: { cards: [{ id, tenant, phase: 'implement', status, title: `[implement] ${label} only`, created_at: 100 }] }, isLoading: false, isError: false }
+    const am = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+    let at = am.render()
+    fire(find(at, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === 'active')); at = am.render()
+    const sec = sectionsOf(at).find(x => x.tenant === tenant) || null
+    const art = find(at, n => n.type === 'article' && n.props['data-id'] === id)
+    U.activeOnly[label] = { tiles: tilesOf(at), section: sec ? { state: sec.state, expanded: sec.expanded, cards: sec.cards } : null, cardText: art ? norm(art.node) : null }
+  }
 }
 
 await runSidebarTriageScenarios(report)
@@ -4393,6 +4407,21 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("t_rej", f["done"], "Done never shows an unresolved rejected verify card")
         self.assertNotIn("t_inc", f["done"])
         self.assertTrue(u["matchUnknown"])
+
+    def _assert_active_only_workstream_open(self, label, card_id, title):
+        a = self.report["triage"]["activeOnly"][label]
+        self.assertEqual(a["tiles"]["active"]["n"], "1")
+        self.assertEqual(a["tiles"]["active"]["pressed"], "true")
+        self.assertEqual(a["section"]["state"], "active", "a card counted by Active keeps its workstream active")
+        self.assertEqual(a["section"]["expanded"], "true", "an Active workstream is open by default")
+        self.assertEqual(a["section"]["cards"], [card_id])
+        self.assertIn(title, a["cardText"])
+
+    def test_scheduled_only_workstream_stays_active_and_open_under_active_tile(self):
+        self._assert_active_only_workstream_open("scheduled", "t_scheduled_only", "scheduled only")
+
+    def test_unknown_status_workstream_stays_active_and_open_under_active_tile(self):
+        self._assert_active_only_workstream_open("unknown", "t_unknown_only", "unknown only")
 
     def test_compact_strip_predicates(self):
         u = self.report["triage"]
