@@ -684,5 +684,154 @@ class TestFixRound2Regressions(unittest.TestCase):
                 self.assertEqual(chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"], ["api/link"])
 
 
+class TestFixRound3Regressions(unittest.TestCase):
+    """Panel vp_5415ffc78b: dedicated CQS inventory, root/permission-safe `.factonio/` rollback, and fail-closed
+    hidden covered-file probes."""
+
+    def test_cqs_catches_mutations_to_skip_dir_hidden_and_dangling_tracked_paths(self):
+        from factonio.harness import run_cqs_checks
+
+        cases = (
+            ("dirty build file", "build/config.txt", "printf q > build/config.txt"),
+            ("dirty env file", "env/config.py", "printf q > env/config.py"),
+            ("assume-unchanged vendor file", "vendor/pkg.py", "printf x >> vendor/pkg.py"),
+            ("dirty dangling symlink", "api/dangling", "ln -sfn missing-3 api/dangling"),
+        )
+        for label, rel, command in cases:
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                repo = TestCqsChecks()._repo(home, [command])
+                if rel == "api/dangling":
+                    os.symlink("missing-1", repo / rel)
+                else:
+                    _write(repo, rel, "orig\n")
+                _git(repo, "add", "-f", rel)
+                _git(repo, "commit", "-q", "-m", "tracked")
+                if label.startswith("assume-unchanged"):
+                    _git(repo, "update-index", "--assume-unchanged", rel)
+                elif rel == "api/dangling":
+                    (repo / rel).unlink()
+                    os.symlink("missing-2", repo / rel)
+                else:
+                    (repo / rel).write_text("dirty\n", encoding="utf-8")
+                res = run_cqs_checks(repo)
+                self.assertFalse(res["ok"], res["results"])
+                self.assertIn(rel, res["results"][0]["state_changes"]["run_1"])
+
+    def test_cqs_non_git_inventory_keeps_skip_dirs_and_dangling_symlinks(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            root = home / "plain"
+            (root / "vendor").mkdir(parents=True)
+            (root / "vendor" / "pkg.py").write_text("x\n", encoding="utf-8")
+            os.symlink("missing", root / "dangling")
+            files, truncated = harness._cqs_repo_files(root, False)
+            self.assertEqual((files, truncated), (["dangling", "vendor", "vendor/pkg.py"], False))
+
+    def _proof_repo(self, home: Path) -> tuple[Path, dict[str, Any]]:
+        from factonio.harness import bootstrap_verify_harness
+
+        repo = _make_repo(home)
+        hook = _formal("model", ["api/**"], _git(repo, "rev-parse", "HEAD"))
+        self.assertTrue(bootstrap_verify_harness(str(repo), hooks=[hook], prove=True)["ok"])
+        hdir = repo / ".factonio"
+        (hdir / "specs").mkdir()
+        (hdir / "specs" / "a.tla").write_text("---- MODULE a ----\n", encoding="utf-8")
+        os.chmod(hdir, 0o755)
+        os.chmod(hdir / "specs", 0o755)
+        return repo, hook
+
+    def test_failed_prove_rollback_handles_replaced_or_chmodded_factonio_root(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        cases = (
+            ("root symlinked outside", "rm -rf .factonio && ln -s {outside} .factonio && exit 0"),
+            ("root replaced by file", "rm -rf .factonio && printf poison > .factonio && exit 0"),
+            ("root chmod 700", "chmod 700 .factonio && exit 0"),
+            ("subdir read-only", "printf x > .factonio/specs/a.tla && chmod 500 .factonio/specs && exit 0"),
+        )
+        for label, command in cases:
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                repo, hook = self._proof_repo(home)
+                outside = home / "outside"
+                outside.mkdir()
+                hdir = repo / ".factonio"
+                before = TestFixRound2Regressions()._tree(hdir)
+                modes = {p: os.lstat(hdir / p).st_mode for p in ("", "specs", "specs/a.tla")}
+                bad = {**hook, "mutation_proof": {"command": command.format(outside=outside)}}
+                res = bootstrap_verify_harness(str(repo), hooks=[bad], force=True, prove=True)
+                self.assertEqual((res["ok"], res["rolled_back"]), (False, True), res.get("error"))
+                self.assertFalse(hdir.is_symlink())
+                self.assertTrue(hdir.is_dir())
+                self.assertEqual(TestFixRound2Regressions()._tree(hdir), before)
+                self.assertEqual({p: os.lstat(hdir / p).st_mode for p in modes}, modes)
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def _hidden_repo(self, home: Path) -> Path:
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        repo = _make_repo(home)
+        sync = _git(repo, "rev-parse", "HEAD")
+        bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], sync)])
+        _commit_all(repo, "harness")
+        _git(repo, "update-index", "--assume-unchanged", "api/server.py")
+        self.assertTrue(check_harness(str(repo), run_hooks=True)["valid"])
+        return repo
+
+    def _assert_stale(self, repo: Path) -> dict[str, Any]:
+        from factonio.harness import check_harness
+
+        chk = check_harness(str(repo), run_hooks=True)
+        self.assertEqual((chk["valid"], chk["ok"]), (False, False), chk["errors"])
+        self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "stale")
+        self.assertTrue(any("Stale required formal_spec 'model'" in e for e in chk["errors"]))
+        return chk
+
+    def test_unreadable_hidden_covered_file_fails_closed_as_stale(self):
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._hidden_repo(home)
+            server = repo / "api" / "server.py"
+            os.chmod(server, 0)
+            try:
+                if os.access(server, os.R_OK):
+                    self.skipTest("running as a user that bypasses file permissions")
+                chk = self._assert_stale(repo)
+                self.assertIn("api/server.py", chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"])
+                self.assertTrue(audit_harness(str(repo))["drifted"])
+            finally:
+                os.chmod(server, 0o644)
+
+    def test_hidden_covered_file_behind_symlinked_parent_fails_closed_as_stale(self):
+        import shutil
+
+        with isolated_hermes_home() as home:
+            repo = self._hidden_repo(home)
+            outside = home / "outside-api"
+            shutil.copytree(repo / "api", outside)
+            shutil.rmtree(repo / "api")
+            os.symlink(outside, repo / "api")
+            self.assertEqual((repo / "api" / "server.py").read_bytes(), (outside / "server.py").read_bytes())
+            chk = self._assert_stale(repo)
+            self.assertIn("api/server.py", chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"])
+
+    def test_failed_hidden_path_probe_fails_closed(self):
+        from factonio import harness
+
+        real = harness._git_ro
+
+        def broken(root: Path, args: list[str], **kw: Any) -> Any:
+            if args[:2] == ["ls-files", "-v"]:
+                return real(root, ["ls-files", "--definitely-not-an-option"], **kw)
+            return real(root, args, **kw)
+
+        with isolated_hermes_home() as home:
+            repo = self._hidden_repo(home)
+            with mock.patch.object(harness, "_git_ro", side_effect=broken):
+                chk = self._assert_stale(repo)
+            self.assertTrue(any("git ls-files -v failed" in w for w in chk["warnings"]), chk["warnings"])
+
+
 if __name__ == "__main__":
     unittest.main()

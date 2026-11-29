@@ -26,7 +26,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 try:
     import tomllib
@@ -1079,25 +1079,33 @@ def _record_mutation_receipts(repo_path: Path, hooks: list[dict[str, Any]], resu
 _TreeSnapshot = Optional[dict[str, tuple[Any, ...]]]
 
 
+def _lstat_entry(path: Path) -> tuple[Any, ...]:
+    """One path's exact `lstat` state (never following a symlink); unreadable files become ``("error",)``."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return ("link", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if stat.S_ISREG(st.st_mode):
+        try:
+            return ("file", path.read_bytes(), stat.S_IMODE(st.st_mode))
+        except OSError:
+            return ("error",)
+    return ("other", stat.S_IFMT(st.st_mode))
+
+
 def _snapshot_tree(top: Path) -> _TreeSnapshot:
-    """Exact `lstat` state under ``top`` (dirs + mode, regular-file bytes + mode, symlink targets; never following
-    a symlink), or None when ``top`` does not exist."""
+    """Exact `lstat` state of ``top`` itself (key ``""``) and everything under it (dirs + mode, regular-file
+    bytes + mode, symlink targets; never following a symlink), or None when ``top`` does not exist."""
     if not os.path.lexists(top):
         return None
-    snap: dict[str, tuple[Any, ...]] = {}
+    snap: dict[str, tuple[Any, ...]] = {"": _lstat_entry(top)}
+    if snap[""][0] != "dir":
+        return snap
     for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
         for name in [*dirnames, *filenames]:
             path = Path(dirpath) / name
-            st = os.lstat(path)
-            rel = path.relative_to(top).as_posix()
-            if stat.S_ISLNK(st.st_mode):
-                snap[rel] = ("link", os.readlink(path))
-            elif stat.S_ISDIR(st.st_mode):
-                snap[rel] = ("dir", stat.S_IMODE(st.st_mode))
-            elif stat.S_ISREG(st.st_mode):
-                snap[rel] = ("file", path.read_bytes(), stat.S_IMODE(st.st_mode))
-            else:
-                snap[rel] = ("other", stat.S_IFMT(st.st_mode))
+            snap[path.relative_to(top).as_posix()] = _lstat_entry(path)
     return snap
 
 
@@ -1108,30 +1116,51 @@ def _remove_path(path: Path) -> None:
         path.unlink()
 
 
+def _make_tree_writable(top: Path) -> None:
+    """``chmod u+rwx`` ``top`` and every real directory below it (symlinks are never followed or chmodded)."""
+    os.chmod(top, stat.S_IMODE(os.lstat(top).st_mode) | 0o700)
+    for dirpath, dirnames, _ in os.walk(top, followlinks=False):
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(path, stat.S_IMODE(mode) | 0o700)
+
+
+def _restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any, ...]]) -> None:
+    if want[0] == "dir":
+        path.mkdir(exist_ok=True)
+    elif want[0] == "link" and not os.path.lexists(path):
+        os.symlink(want[1], path)
+    elif want[0] == "file":
+        if current != want:
+            _atomic_write(path, want[1])
+        os.chmod(path, want[2])
+
+
 def _restore_tree(top: Path, snap: _TreeSnapshot) -> None:
-    """Restore ``top`` byte-for-byte to `_snapshot_tree` state ``snap`` (removing it when ``snap`` is None)."""
-    if snap is None:
+    """Restore ``top`` byte-for-byte to `_snapshot_tree` state ``snap`` (removing it when ``snap`` is None). A
+    ``top`` replaced by a symlink or file is unlinked, never followed."""
+    if os.path.lexists(top) and (top.is_symlink() or not top.is_dir()):
+        os.unlink(top)
+    elif os.path.lexists(top):
+        _make_tree_writable(top)
+    if snap is None or snap[""][0] != "dir":
         if os.path.lexists(top):
-            _remove_path(top)
+            shutil.rmtree(top)
+        if snap is not None:
+            _restore_entry(top, snap[""], None)
         return
     current = _snapshot_tree(top) or {}
     for rel in sorted(current, key=lambda r: r.count("/"), reverse=True):
         cur, want = current[rel], snap.get(rel)
-        if want is None or cur[0] != want[0] or (cur[0] == "link" and cur != want):
+        if rel and (want is None or cur[0] != want[0] or (cur[0] == "link" and cur != want)):
             if os.path.lexists(top / rel):
                 _remove_path(top / rel)
-    top.mkdir(parents=True, exist_ok=True)
-    for rel in sorted(snap, key=lambda r: r.count("/")):
-        want, path = snap[rel], top / rel
-        if want[0] == "dir":
-            path.mkdir(exist_ok=True)
-        elif want[0] == "link" and not os.path.lexists(path):
-            os.symlink(want[1], path)
-        elif want[0] == "file":
-            if current.get(rel) != want:
-                _atomic_write(path, want[1])
-            os.chmod(path, want[2])
-    for rel, want in sorted(snap.items(), key=lambda kv: kv[0].count("/"), reverse=True):
+    top.mkdir(exist_ok=True)
+    for rel in sorted((r for r in snap if r), key=lambda r: r.count("/")):
+        _restore_entry(top / rel, snap[rel], current.get(rel))
+    for rel, want in sorted(snap.items(), key=lambda kv: kv[0].count("/") + bool(kv[0]), reverse=True):
         if want[0] == "dir":
             os.chmod(top / rel, want[1])
 
@@ -1662,6 +1691,26 @@ def _watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
     return found, False
 
 
+def _cqs_repo_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
+    """Every tracked + untracked non-ignored path (no `SKIP_DIRS` pruning, dangling symlinks kept); the flag is
+    True when the inventory is unreadable or exceeds `MAX_SCAN_FILES` (fail closed)."""
+    if is_git:
+        proc = _git_ro(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
+        if proc.returncode != 0:
+            return [], True
+        files = sorted({rel for rel in proc.stdout.split("\0") if rel})
+        return files[:MAX_SCAN_FILES], len(files) > MAX_SCAN_FILES
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        sub = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        prefix = "" if sub == "." else f"{sub}/"
+        found.extend(prefix + n for n in [*dirnames, *filenames])
+        if len(found) > MAX_SCAN_FILES:
+            return sorted(found)[:MAX_SCAN_FILES], True
+    return sorted(found), False
+
+
 def _snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
     """Read-only snapshot: git status, the resolved git index file, and every tracked/untracked + watched file."""
     state: dict[str, Any] = {"git_status": None, "git_index": None, "files": {}, "truncated": False,
@@ -1673,7 +1722,7 @@ def _snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dic
         state["git_index"] = _path_fingerprint(root / index) if index else ("unresolved",)
     watched, state["truncated"] = _watched_files(root, watch_paths)
     # A capped repository inventory would leave files past the cap unhashed, so CQS fails closed on it too.
-    inventory, state["inventory_truncated"] = _list_repo_files(root, _INVARIANT_SKIP_DIRS)
+    inventory, state["inventory_truncated"] = _cqs_repo_files(root, is_git)
     for rel in sorted({*inventory, *watched}):
         state["files"][rel] = _path_fingerprint(root / rel)
     return state
@@ -1709,7 +1758,8 @@ def _cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout
     if any(s["truncated"] for s in (s0, s1, s2)):
         reasons.append(f"watch_paths scan exceeded {_MAX_LIVE_SCAN} entries")
     if any(s["inventory_truncated"] for s in (s0, s1, s2)):
-        reasons.append(f"repository inventory exceeded {MAX_SCAN_FILES} files; files past the cap are unverifiable")
+        reasons.append(f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; "
+                       "unlisted files are unverifiable")
     diverged = _cqs_digest(r1) != _cqs_digest(r2)
     if diverged:
         reasons.append("the two runs returned different exit codes or output")
@@ -1747,15 +1797,16 @@ def run_cqs_checks(
 # ---------------------------------------------------------------------------
 
 
-def _is_real_file_under(base: Path, rel: str) -> bool:
-    """Whether every ancestor of ``rel`` below ``base`` is a real directory and the leaf a real regular file."""
+def _is_real_file_under(base: Path, rel: str, leaf: Callable[[int], bool] = stat.S_ISREG) -> bool:
+    """Whether every ancestor of ``rel`` below ``base`` is a real directory and the leaf a real regular file (or
+    whatever ``leaf`` accepts, e.g. `stat.S_ISLNK`)."""
     cur = base
     parts = rel.split("/")
     try:
         for n, comp in enumerate(parts):
             cur = cur / comp
             mode = os.lstat(cur).st_mode
-            if not (stat.S_ISREG(mode) if n == len(parts) - 1 else stat.S_ISDIR(mode)):
+            if not (leaf(mode) if n == len(parts) - 1 else stat.S_ISDIR(mode)):
                 return False
     except OSError:
         return False
@@ -2267,7 +2318,7 @@ def _audit_formal_invariants(
         return result
     result["checked"] = True
     changed_cache: dict[str, list[str]] = {}
-    hidden: Optional[list[str]] = None
+    hidden_probe: dict[str, Optional[list[str]]] = {}
     cover_globs = [c.strip() for h in invariants for c in h["covers"]]
     for hook in invariants:
         name = str(hook.get("name") or "").strip()
@@ -2300,10 +2351,7 @@ def _audit_formal_invariants(
         else:
             continue
         if sha not in changed_cache:
-            changed_cache[sha] = _changed_files(root, sha, include_harness_dir=True)
-            if hidden is None:
-                hidden = _hidden_worktree_paths(root)
-            changed_cache[sha] = sorted({*changed_cache[sha], *_hidden_changes(root, sha, hidden, cover_globs)})
+            changed_cache[sha] = _covered_worktree_changes(root, sha, cover_globs, files, hidden_probe, result)
         hits = [p for p in changed_cache[sha] if _any_match(covers, p)]
         entry["changed_files"] = hits
         entry["status"] = "stale" if hits else "in_sync"
@@ -2314,17 +2362,35 @@ def _audit_formal_invariants(
     return result
 
 
-def _hidden_worktree_paths(root: Path) -> list[str]:
+def _covered_worktree_changes(
+    root: Path, sha: str, covers: list[str], files: list[str], probe: dict[str, Optional[list[str]]],
+    result: dict[str, Any],
+) -> list[str]:
+    """Files changed since ``sha`` plus covered hidden-flag paths whose working tree differs. When the
+    `ls-files -v` probe fails, every inventoried file counts as changed so required specs fail closed."""
+    changed = _changed_files(root, sha, include_harness_dir=True)
+    if "hidden" not in probe:
+        probe["hidden"] = _hidden_worktree_paths(root)
+        if probe["hidden"] is None:
+            result["warnings"].append("git ls-files -v failed; every covered file is treated as changed "
+                                      "(assume-unchanged / skip-worktree edits are unverifiable)")
+    hidden = probe["hidden"]
+    extra = files if hidden is None else _hidden_changes(root, sha, hidden, covers)
+    return sorted({*changed, *extra})
+
+
+def _hidden_worktree_paths(root: Path) -> Optional[list[str]]:
     """Tracked paths whose working-tree edits `git status` hides: any `ls-files -v` tag other than `H` (lowercase
-    = `assume-unchanged`, `S` = `skip-worktree`)."""
+    = `assume-unchanged`, `S` = `skip-worktree`); None when the probe fails."""
     proc = _git_ro(root, ["ls-files", "-v", "-z"], timeout=60)
     if proc.returncode != 0:
-        return []
+        return None
     return [rec[2:] for rec in proc.stdout.split("\0") if len(rec) > 2 and rec[0] != "H"]
 
 
 def _worktree_differs(root: Path, sha: str, rel: str) -> bool:
-    """True unless ``rel``'s working-tree state (missing / symlink / bytes) provably equals its blob at ``sha``."""
+    """True unless ``rel``'s working-tree state (missing / symlink / bytes) provably equals its blob at ``sha``;
+    any unreadable path or symlinked ancestor fails closed as changed."""
     path = root / rel
     proc = _git_ro(root, ["ls-tree", "-z", sha, "--", rel])
     if proc.returncode != 0:
@@ -2336,10 +2402,14 @@ def _worktree_differs(root: Path, sha: str, rel: str) -> bool:
     blob = run_git_ro(["cat-file", "blob", oid], cwd=root, text=False, timeout=60, capture_errors=True)
     if blob.returncode != 0:
         return True
-    if mode == "120000":
-        return not path.is_symlink() or os.fsencode(os.readlink(path)) != blob.stdout
-    if mode in ("100644", "100755"):
-        return path.is_symlink() or not path.is_file() or path.read_bytes() != blob.stdout
+    try:
+        if mode == "120000":
+            return not _is_real_file_under(root, rel, leaf=stat.S_ISLNK) \
+                or os.fsencode(os.readlink(path)) != blob.stdout
+        if mode in ("100644", "100755"):
+            return not _is_real_file_under(root, rel) or path.read_bytes() != blob.stdout
+    except OSError:
+        return True
     return True
 
 
