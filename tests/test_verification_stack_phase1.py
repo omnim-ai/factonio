@@ -833,5 +833,86 @@ class TestFixRound3Regressions(unittest.TestCase):
             self.assertTrue(any("git ls-files -v failed" in w for w in chk["warnings"]), chk["warnings"])
 
 
+class TestFixRound4Regressions(unittest.TestCase):
+    """Panel vp_c166a3177a: mutation-proof `ok` status and trail evidence, hidden executable-mode changes, and
+    mode-preserving prove-red overlays."""
+
+    def test_mutation_proof_ok_status_and_persisted_failed_proofs(self):
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.trail.decisions import get_decision
+
+        cases = (("vacuous zero", "exit 0", None), ("environment failure", "exit 127", None),
+                 ("timeout", "sleep 5", 1))
+        for label, command, timeout in cases:
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                sync = _git(repo, "rev-parse", "HEAD")
+                bad = _formal("bad", ["api/**"], sync, mutation_proof={"command": command})
+                if timeout:
+                    bad["timeout"] = timeout
+                res = bootstrap_verify_harness(str(repo), hooks=[_formal("good", ["api/**"], sync), bad], prove=True)
+                self.assertEqual((res["ok"], res["rolled_back"]), (False, True))
+                status = {m["name"]: m["ok"] for m in res["proof"]["mutation_proofs"]}
+                self.assertIs(status["good"], True)
+                self.assertIs(status["bad"], False)
+                evidence = get_decision(res["trail_decision_id"])["evidence"]
+                self.assertEqual(evidence["proof"]["failed_mutation_proofs"], ["bad"])
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            res = bootstrap_verify_harness(str(repo), hooks=[_formal("good", ["api/**"], _git(repo, "rev-parse", "HEAD"))],
+                                           prove=True)
+            self.assertTrue(res["ok"], res.get("error"))
+            self.assertEqual([(m["exit_code"], m["ok"]) for m in res["proof"]["mutation_proofs"]], [(3, True)])
+
+    def test_hidden_executable_mode_change_makes_required_formal_spec_stale(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                script = repo / "api" / "run.sh"
+                _write(repo, "api/run.sh", "#!/bin/sh\n")
+                os.chmod(script, 0o755)
+                server = repo / "api" / "server.py"
+                os.chmod(server, 0o644)
+                sync = _commit_all(repo, "script")
+                self.assertIn("100755", _git(repo, "ls-files", "-s", "api/run.sh"))
+                bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], sync)])
+                _commit_all(repo, "harness")
+                _git(repo, "update-index", flag, "api/run.sh", "api/server.py")
+                self.assertTrue(check_harness(str(repo), run_hooks=True)["valid"])
+
+                for rel, path, mode, original in (("api/run.sh", script, 0o644, 0o755),
+                                                  ("api/server.py", server, 0o755, 0o644)):
+                    with self.subTest(path=rel, mode=oct(mode)):
+                        os.chmod(path, mode)
+                        self.assertEqual(_git(repo, "status", "--porcelain"), "")
+                        chk = TestFixRound3Regressions()._assert_stale(repo)
+                        self.assertEqual(chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"], [rel])
+                        os.chmod(path, original)
+                        self.assertTrue(check_harness(str(repo), run_hooks=True)["valid"])
+
+                no_flag = flag.replace("--", "--no-", 1)
+                _git(repo, "update-index", no_flag, "api/run.sh", "api/server.py")
+                os.chmod(script, 0o644)
+                self.assertNotEqual(_git(repo, "status", "--porcelain"), "")
+                chk = TestFixRound3Regressions()._assert_stale(repo)
+                self.assertIn("api/run.sh", chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"])
+
+    def test_prove_red_overlay_preserves_executable_mode(self):
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo, base = TestProveRedBeforeGreen()._repo(home)
+            _write(repo, "check_exec.sh", "#!/bin/sh\ngrep -q new feature.txt\n")
+            os.chmod(repo / "check_exec.sh", 0o755)
+            _commit_all(repo, "executable regression test")
+            res = prove_red_before_green(str(repo), base_ref=base, command="./check_exec.sh",
+                                         test_files=["check_exec.sh"])
+            self.assertTrue(res["red_proven"], res["errors"])
+            self.assertEqual(res["base_result"]["exit_code"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

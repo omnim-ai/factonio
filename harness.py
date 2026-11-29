@@ -1058,7 +1058,7 @@ def _run_mutation_proofs(repo_path: Path, hooks: list[dict[str, Any]]) -> list[d
         command = _as_dict(hook.get("mutation_proof")).get("command")
         res = _run_command(command, repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT))
         error = _mutation_proof_error(hook["name"], res)
-        out.append({"name": hook["name"], "ok": error is None, "error": error, **res})
+        out.append({**res, "name": hook["name"], "ok": error is None, "error": error})
     return out
 
 
@@ -1845,6 +1845,7 @@ def _overlay_test_files(root: Path, worktree: Path, rels: list[str]) -> None:
         if dst.is_symlink() or (dst.exists() and not dst.is_file()):
             raise ValueError(f"cannot overlay {rel!r}: the base has a non-regular file there")
         shutil.copyfile(root / rel, dst)
+        shutil.copymode(root / rel, dst)
 
 
 def _red_failure_error(res: dict[str, Any]) -> Optional[str]:
@@ -2389,7 +2390,7 @@ def _hidden_worktree_paths(root: Path) -> Optional[list[str]]:
 
 
 def _worktree_differs(root: Path, sha: str, rel: str) -> bool:
-    """True unless ``rel``'s working-tree state (missing / symlink / bytes) provably equals its blob at ``sha``;
+    """True unless ``rel``'s working-tree state (missing / symlink / bytes / exec bit) provably equals its blob at ``sha``;
     any unreadable path or symlinked ancestor fails closed as changed."""
     path = root / rel
     proc = _git_ro(root, ["ls-tree", "-z", sha, "--", rel])
@@ -2407,7 +2408,8 @@ def _worktree_differs(root: Path, sha: str, rel: str) -> bool:
             return not _is_real_file_under(root, rel, leaf=stat.S_ISLNK) \
                 or os.fsencode(os.readlink(path)) != blob.stdout
         if mode in ("100644", "100755"):
-            return not _is_real_file_under(root, rel) or path.read_bytes() != blob.stdout
+            return not _is_real_file_under(root, rel) or path.read_bytes() != blob.stdout \
+                or bool(os.lstat(path).st_mode & 0o111) != (mode == "100755")
     except OSError:
         return True
     return True
