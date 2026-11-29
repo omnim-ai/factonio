@@ -14,7 +14,7 @@ import math
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from .vocabulary import HOOK_KINDS, QUINT_BACKEND, QUINT_PACKAGE, RIGOR_LEVELS
+from .vocabulary import HOOK_KINDS, QUINT_BACKEND, QUINT_PACKAGE, RIGOR_LEVELS, layer_a_failed_flags
 
 # ---------------------------------------------------------------------------
 # Polyglot JSONL boundary trace contract
@@ -604,7 +604,8 @@ def _layer_a_reasons(layer_a_result: Optional[Mapping[str, Any]]) -> list[str]:
         return ["Black-Box Layer A has not run"]
     if layer_a_result.get("ran") is not True or layer_a_result.get("ok") is not True:
         return ["Black-Box Layer A did not run cleanly"]
-    failing = sorted(str(k) for k, v in layer_a_result.items() if v is not True and (isinstance(v, bool) or v is None))
+    failing = sorted({*layer_a_failed_flags(layer_a_result),
+                      *(str(k) for k, v in layer_a_result.items() if v is False or v is None)})
     return [f"Black-Box Layer A sub-check(s) failed: {', '.join(failing)}"] if failing else []
 
 

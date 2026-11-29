@@ -51,6 +51,11 @@ INCONCLUSIVE_VERDICTS: frozenset[str] = frozenset({"inconclusive"})
 # `spawn_verify` Black-Box modes: an LLM Black-Box card (Layer A + B), or the zero-LLM Layer A receipt alone.
 BLACKBOX_MODE_LAYER_A_AND_B = "layer_a_and_b"
 BLACKBOX_MODE_LAYER_A_DETERMINISTIC = "layer_a_deterministic"
+# Boolean sub-flags of a Black-Box Layer A receipt (`harness.run_blackbox_layer_a`); any other `*_ok` key is one too.
+LAYER_A_BOOL_FLAGS: frozenset[str] = frozenset({
+    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok",
+    "repo_clean", "executable_holdouts_ok",
+})
 
 # Pinned Quint (TypeScript backend: no Java, no binary download), shared by the trace shell and the scaffold.
 QUINT_PACKAGE = "@informalsystems/quint@0.35.0"
@@ -269,6 +274,17 @@ def redact_holdout_text(text: str) -> str:
 def contains_holdout_reference(text: Any) -> bool:
     """True when ``text`` mentions a holdout path or name (after the same folding the redactor uses)."""
     return has_holdout_reference(str(text or ""))
+
+
+def layer_a_failed_flags(receipt: Mapping[Any, Any]) -> list[str]:
+    """Sorted Layer A boolean sub-flags (`LAYER_A_BOOL_FLAGS` or any ``*_ok`` key) whose value is not exactly ``True``.
+
+    Fail closed: ``0``, ``1``, ``"yes"``, ``"true"``, ``[]``, ``{}``, ``False`` and ``None`` all count as failed."""
+    return sorted(str(k) for k, v in receipt.items() if _is_layer_a_flag(k) and v is not True)
+
+
+def _is_layer_a_flag(key: Any) -> bool:
+    return isinstance(key, str) and (key in LAYER_A_BOOL_FLAGS or key.endswith("_ok"))
 
 
 def scrub_public(value: Any) -> Any:

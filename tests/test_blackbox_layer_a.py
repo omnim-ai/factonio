@@ -700,6 +700,78 @@ def _supersede(tenant: str, *, new_tenant: str = "", drop: tuple[str, ...] = (),
                  supersedes_id=prior["id"], why="re-recorded target")
 
 
+MALFORMED_FLAG_VALUES: tuple[Any, ...] = (0, 1, "yes", "true", [], {}, False, None)
+STRICT_LAYER_A_FLAGS: tuple[str, ...] = ("cqs_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok",
+                                         "repo_clean", "ran", "ok", "harness_valid", "executable_holdouts_ok",
+                                         "custom_ok")
+
+
+def _malformed_receipts() -> list[tuple[str, Any, dict[str, Any]]]:
+    return [(flag, value, {**PASSING_RECEIPT, flag: value})
+            for flag in STRICT_LAYER_A_FLAGS for value in MALFORMED_FLAG_VALUES]
+
+
+class TestStrictLayerABooleanFlags(unittest.TestCase):
+    """Every Layer A boolean sub-flag must be exactly ``True``: truthy or falsy non-bools never earn the fast path."""
+
+    def test_fast_path_and_receipt_validation_fail_closed(self):
+        from factonio.formal_verification import evaluate_verification_fast_path
+        from factonio.verification import valid_layer_a_receipt
+
+        self.assertEqual(evaluate_verification_fast_path(**_eligible_fast_path())["diff_mode"], "fast_path")
+        self.assertTrue(valid_layer_a_receipt(PASSING_RECEIPT))
+        for flag, value, receipt in _malformed_receipts():
+            with self.subTest(flag=flag, value=value):
+                mode = evaluate_verification_fast_path(**_eligible_fast_path(layer_a_result=receipt))
+                self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
+                self.assertTrue(any("Layer A" in r for r in mode["diff_escalation_reasons"]), mode)
+                self.assertFalse(valid_layer_a_receipt(receipt))
+
+    def test_spawn_keeps_both_cards(self):
+        from factonio.agent_tools import _tool_spawn_verify
+        from factonio.orchestrator import spawn_verification_pair
+        from tests.test_local_publish_gate import _register
+        from tests.test_verify_panel import _task_count
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            for pr, (flag, value, receipt) in enumerate(_malformed_receipts(), start=10):
+                with self.subTest(flag=flag, value=value):
+                    before = _task_count()
+                    fast_path = _eligible_fast_path(layer_a_result=receipt)
+                    res = (_tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": pr, "head_sha": SHA,
+                                               "fast_path": fast_path})
+                           if pr % 2 else spawn_verification_pair("acme/svc", "t-la", pr, head_sha=SHA,
+                                                                  fast_path=fast_path))
+                    self.assertEqual(_task_count() - before, 2)
+                    self.assertEqual(res["blackbox_mode"], "layer_a_and_b")
+                    self.assertIsNotNone(res["verify_blackbox_task_id"])
+                    self.assertNotIn("layer_a_receipt", res)
+                    ev = _spawn_rows()[0]["evidence"]
+                    self.assertEqual((ev["pr_number"], ev["blackbox_mode"]), (pr, "layer_a_and_b"))
+                    self.assertNotIn("layer_a_receipt", ev)
+
+    def test_local_status_and_metrics_count_malformed_receipts_inconclusive(self):
+        from factonio.metrics import compute_metrics
+        from factonio.verification import local_branch_verification_status
+
+        with isolated_hermes_home() as home:
+            res = _spawn_local(home, verdict="pass")
+            self.assertEqual(res["blackbox_mode"], "layer_a_deterministic")
+            db = Path(os.environ["HERMES_KANBAN_DB"])
+            for i, (flag, value, receipt) in enumerate(_malformed_receipts()):
+                with self.subTest(flag=flag, value=value):
+                    _supersede_with_receipt(res, receipt)
+                    status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
+                    self.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
+                    bb = compute_metrics(db)["verification"]["blackbox"]
+                    self.assertEqual((bb["pass"], bb.get("deterministic_layer_a", 0), bb["inconclusive"]), (0, 0, 1))
+                    if i % len(STRICT_LAYER_A_FLAGS) == 0:
+                        cli = _metrics_json()["verification"]["blackbox"]
+                        self.assertEqual((cli["pass"], cli.get("deterministic_layer_a", 0), cli["inconclusive"]),
+                                         (0, 0, 1))
+
+
 class TestQuintScaffoldCommand(unittest.TestCase):
     def test_capability_uses_the_pinned_typescript_backend(self):
         from factonio import formal_verification as fv

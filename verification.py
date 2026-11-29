@@ -28,6 +28,7 @@ from .vocabulary import (
     WORKER_PROFILE,
     WORKSTREAM_KINDS,
     contains_holdout_reference,
+    layer_a_failed_flags,
 )
 
 _PR_REF_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
@@ -676,11 +677,11 @@ def _apply_panel_status(
 def valid_layer_a_receipt(receipt: Any) -> bool:
     """A clean, passing deterministic Black-Box Layer A receipt (`harness.run_blackbox_layer_a` `layer_a_result`).
 
-    Fail closed: a mapping with ``ran is True`` and ``ok is True``, no ``False`` / ``None`` sub-flag, and no
-    holdout reference in any key or value."""
+    Fail closed: a mapping with ``ran is True`` and ``ok is True``, every boolean sub-flag (`layer_a_failed_flags`)
+    exactly ``True``, no ``False`` / ``None`` value, and no holdout reference in any key or value."""
     if not isinstance(receipt, Mapping) or receipt.get("ran") is not True or receipt.get("ok") is not True:
         return False
-    if any(v is False or v is None for v in receipt.values()):
+    if layer_a_failed_flags(receipt) or any(v is False or v is None for v in receipt.values()):
         return False
     return not contains_holdout_reference(json.dumps(receipt, sort_keys=True, default=str))
 

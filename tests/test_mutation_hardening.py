@@ -669,6 +669,49 @@ class TestLayerAReceiptHardening(unittest.TestCase):
             self.assertFalse(valid_layer_a_receipt(bad), bad)
 
 
+class TestStrictLayerAFlagHardening(unittest.TestCase):
+    MALFORMED = (0, 1, "yes", "true", [], {}, False, None)
+
+    def test_layer_a_failed_flags(self):
+        from factonio.vocabulary import LAYER_A_BOOL_FLAGS, layer_a_failed_flags
+
+        self.assertEqual(LAYER_A_BOOL_FLAGS, frozenset({
+            "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok",
+            "repo_clean", "executable_holdouts_ok"}))
+        self.assertEqual(layer_a_failed_flags({flag: True for flag in LAYER_A_BOOL_FLAGS}), [])
+        self.assertEqual(layer_a_failed_flags({}), [])
+        for value in self.MALFORMED:
+            for flag in sorted(LAYER_A_BOOL_FLAGS) + ["custom_ok"]:
+                self.assertEqual(layer_a_failed_flags({"ran": True, flag: value}), [flag], (flag, value))
+        self.assertEqual(layer_a_failed_flags({"z_ok": 0, "repo_clean": "yes", "a_ok": [], "ran": True}),
+                         ["a_ok", "repo_clean", "z_ok"])
+        non_flags = {"scripts_run": 0, "scripts_passed": 1, "note": "", "okay": 0, "ok_count": 0, "_ok_": 0, 7: 0,
+                     ("x_ok",): 0}
+        self.assertEqual(layer_a_failed_flags(non_flags), [])
+
+    def test_valid_layer_a_receipt_requires_exact_true_flags(self):
+        from factonio.verification import valid_layer_a_receipt
+
+        self.assertTrue(valid_layer_a_receipt({**GOOD_RECEIPT, "scripts_passed": 0, "custom_ok": True}))
+        for value in self.MALFORMED:
+            for flag in ("cqs_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
+                         "harness_valid", "executable_holdouts_ok", "custom_ok", "ran", "ok"):
+                self.assertFalse(valid_layer_a_receipt({**GOOD_RECEIPT, flag: value}), (flag, value))
+        self.assertFalse(valid_layer_a_receipt({**GOOD_RECEIPT, "note": None}))
+        self.assertFalse(valid_layer_a_receipt({**GOOD_RECEIPT, "count": False}))
+
+    def test_fast_path_layer_a_reasons_name_every_failed_flag(self):
+        from factonio.formal_verification import _layer_a_reasons
+
+        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "scripts_passed": 0}), [])
+        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
+                         ["Black-Box Layer A sub-check(s) failed: cqs_ok, note, repo_clean"])
+        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "scripts_ok": False, "count": False}),
+                         ["Black-Box Layer A sub-check(s) failed: count, scripts_ok"])
+        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "ok": 1}), ["Black-Box Layer A did not run cleanly"])
+        self.assertEqual(_layer_a_reasons([True]), ["Black-Box Layer A has not run"])
+
+
 class TestDeterministicLayerAStatusHardening(unittest.TestCase):
     def _board(self, home: Path, cards: list[tuple[str, list[str], str, Optional[str]]]) -> Path:
         db = home / "kanban.db"
