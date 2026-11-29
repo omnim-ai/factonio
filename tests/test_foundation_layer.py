@@ -323,8 +323,18 @@ class TestVerificationExtract(unittest.TestCase):
             self.assertIs(getattr(metrics, name), getattr(verification, name), name)
         self.assertIs(orchestrator.aggregate_panel_verdicts, verification.aggregate_panel_verdicts)
         self.assertIs(metrics._card_targets, verification.card_targets)
-        for name in ("run_data_dir", "spec_file_path", "holdout_dir_path", "design_dir_path", "investigation_report_path"):
+        for name in ("run_data_dir", "spec_file_path", "acceptance_file_path", "holdout_dir_path", "design_dir_path",
+                     "investigation_report_path"):
             self.assertIs(getattr(orchestrator, name), getattr(__import__("factonio.config", fromlist=[name]), name))
+
+    def test_acceptance_file_path_sits_beside_spec_md(self):
+        from factonio.config import acceptance_file_path, run_data_dir, spec_file_path
+
+        with isolated_hermes_home():
+            path = acceptance_file_path("acme-svc-i7")
+            self.assertEqual(path, run_data_dir("acme-svc-i7") / "acceptance.md")
+            self.assertEqual(path.parent, spec_file_path("acme-svc-i7").parent)
+            self.assertFalse(path.exists())
 
     def test_tags_targets_and_verdicts(self):
         from factonio.verification import (

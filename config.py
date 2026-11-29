@@ -174,6 +174,11 @@ def spec_file_path(tenant: str) -> Path:
     return run_data_dir(tenant) / "spec.md"
 
 
+def acceptance_file_path(tenant: str) -> Path:
+    """Public acceptance contract for Black-Box cards (Goals, Acceptance Criteria, Non-goals, Verification)."""
+    return run_data_dir(tenant) / "acceptance.md"
+
+
 def holdout_dir_path(tenant: str) -> Path:
     path = run_data_dir(tenant) / "holdout"
     path.mkdir(parents=True, exist_ok=True)

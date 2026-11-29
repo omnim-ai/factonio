@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import stat
 import shlex
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -23,6 +27,7 @@ from .config import (
     resolve_verify_panel,
 )
 from .config import (  # public re-exports: run-dir helpers live in `config`
+    acceptance_file_path as acceptance_file_path,
     design_dir_path as design_dir_path,
     holdout_dir_path as holdout_dir_path,
     investigation_report_path as investigation_report_path,
@@ -213,6 +218,113 @@ def _definition_recall(repo_ids: list[str], request: str, tenant: str) -> tuple[
         return "", 0
 
 
+def _build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple[str, str]:
+    """``(title, body)`` of a direct (``skip_define`` / ``quick``) Implementation card."""
+    repo = ctx["repo"]
+    body = (
+        f"## Factonio Implementation Card\n"
+        f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
+        f"- Workstream tenant: `{ctx['tenant']}`\n"
+        f"- Merge policy: `{repo.get('merge_policy', 'auto')}`\n"
+        f"- Publish policy: `{publish_policy}`\n"
+        f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n"
+        f"{ctx['issue_line']}{ctx['escape_line']}\n"
+        f"## Task\n{ctx['request'].strip()}\n\n"
+        f"## Instructions\n"
+    )
+    if publish_policy == "ask":
+        body += (
+            "Follow the preloaded `factonio:implement` skill, except that publication is replaced by the "
+            "Local-Only Delivery rules below.\n\n"
+            + local_only_delivery_section(str(repo.get("default_branch") or "main"))
+        )
+    else:
+        body += (
+            f"Follow the preloaded `factonio:implement` skill. Implement the scoped change in this worktree, "
+            f"run repository tests, push the branch, open a PR against `{repo.get('default_branch', 'main')}`, "
+            f"and record `pr_number`, `published_pr`, `head_sha`, and `repo` in completion metadata.\n"
+        )
+    if ctx["mode_section"]:
+        body += "\n" + ctx["mode_section"]
+    contract_section = _format_impl_verification_contract(ctx["repo_path"])
+    if contract_section:
+        body += "\n" + contract_section
+    return f"{ctx['escape_prefix']}[implement] {ctx['short_title']}", body
+
+
+def _build_investigate_card(ctx: dict[str, Any], *, kind: str, report_path: Optional[Path]) -> tuple[str, str]:
+    body = (
+        f"## Factonio Definition Card (read-only investigation)\n"
+        f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
+        f"- Workstream tenant: `{ctx['tenant']}`\n"
+        f"- Mode: `{kind}`\n"
+        f"- Investigation report path: `{report_path}`\n"
+        f"{ctx['issue_line']}{ctx['escape_line']}\n"
+        f"## Request\n{ctx['request'].strip()}\n\n"
+        f"## Instructions\n"
+        f"Follow the preloaded `factonio:define` skill (§1c investigate contract). Inspect the repository at "
+        f"`{ctx['repo_path']}` read-only, reproduce and root-cause the problem, and write the report to "
+        f"`{report_path}`. Complete the card with `report_path` and `root_cause` in metadata.\n\n"
+        + ctx["mode_section"]
+    )
+    if ctx["escaped_from"]:
+        body += (
+            "\n" + verification_gap_section(str(ctx["escaped_from"]))
+            + f"In investigate mode, write this analysis into `{report_path}` instead of `spec.md`.\n"
+        )
+    return f"{ctx['escape_prefix']}[define] [investigate] {ctx['short_title']}", body
+
+
+_DEFINE_MODE_LABELS = {
+    "bug": "bug diagnosis",
+    "refactor": "behavior-preserving refactor",
+    "perf": "performance optimization",
+}
+
+
+def _acceptance_instructions(acceptance_path: Path) -> str:
+    return (
+        f"Also write `{acceptance_path}`: the public acceptance contract Black-Box Verification reads instead of "
+        f"`spec.md`. It contains ONLY the Goals & Acceptance Criteria, the Non-goals, and the public Verification "
+        f"commands / runnable contracts (zero Technical approach, zero `holdout/` references).\n"
+    )
+
+
+def _build_define_card(
+    ctx: dict[str, Any],
+    *,
+    kind: str,
+    spec_path: Path,
+    holdout_dir: Path,
+    report_path: Optional[Path],
+    acceptance_path: Optional[Path],
+) -> tuple[str, str]:
+    """``(title, body)`` of a Definition card (read-only ``investigate`` or spec-writing)."""
+    if acceptance_path is None:
+        return _build_investigate_card(ctx, kind=kind, report_path=report_path)
+    body = (
+        f"## Factonio Definition Card ({_DEFINE_MODE_LABELS.get(kind, 'feature definition')})\n"
+        f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
+        f"- Workstream tenant: `{ctx['tenant']}`\n"
+        f"- Mode: `{kind}`\n"
+        f"- Spec output path: `{spec_path}`\n"
+        f"- Acceptance spec output path: `{acceptance_path}`\n"
+        f"- Hidden holdout directory: `{holdout_dir}`\n"
+        f"{ctx['issue_line']}{ctx['escape_line']}\n"
+        f"## Request\n{ctx['request'].strip()}\n\n"
+        f"## Instructions\n"
+        f"Follow the preloaded `factonio:define` skill. Inspect the repository at `{ctx['repo_path']}`, "
+        f"write `{spec_path}` (goals, acceptance criteria, technical approach, and parallel task DAG), "
+        f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
+        + _acceptance_instructions(acceptance_path)
+    )
+    if ctx["mode_section"]:
+        body += "\n" + ctx["mode_section"]
+    if ctx["escaped_from"]:
+        body += "\n" + verification_gap_section(str(ctx["escaped_from"]))
+    return f"{ctx['escape_prefix']}[define] {ctx['short_title']}", body
+
+
 def start_workstream(
     repo_spec: str,
     request: str,
@@ -262,98 +374,39 @@ def start_workstream(
     recall_count = 0
     phase = "implement" if go_direct else "define"
     model_info = _phase_model_kwargs(phase, slug)
-
-    escape_prefix = "[escape] " if escaped_from else ""
-    escape_line = f"\nEscaped from: {escaped_from}\n" if escaped_from else ""
-    issue_line = f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else ""
+    acceptance_path = acceptance_file_path(tenant) if not (go_direct or read_only) else None
+    ctx = {
+        "repo": repo,
+        "full_repo": full_repo,
+        "repo_path": repo_path,
+        "tenant": tenant,
+        "short_title": short_title,
+        "request": request,
+        "mode_section": mode_section,
+        "escape_prefix": "[escape] " if escaped_from else "",
+        "escape_line": f"\nEscaped from: {escaped_from}\n" if escaped_from else "",
+        "issue_line": f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else "",
+        "escaped_from": escaped_from,
+    }
 
     if go_direct:
-        card_title = f"{escape_prefix}[implement] {short_title}"
-        card_body = (
-            f"## Factonio Implementation Card\n"
-            f"- Repository: `{full_repo}` (`{repo_path}`)\n"
-            f"- Workstream tenant: `{tenant}`\n"
-            f"- Merge policy: `{repo.get('merge_policy', 'auto')}`\n"
-            f"- Publish policy: `{publish_policy}`\n"
-            f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n"
-            f"{issue_line}{escape_line}\n"
-            f"## Task\n{request.strip()}\n\n"
-            f"## Instructions\n"
-        )
-        if publish_policy == "ask":
-            card_body += (
-                "Follow the preloaded `factonio:implement` skill, except that publication is replaced by the "
-                "Local-Only Delivery rules below.\n\n"
-                + local_only_delivery_section(str(repo.get("default_branch") or "main"))
-            )
-        else:
-            card_body += (
-                f"Follow the preloaded `factonio:implement` skill. Implement the scoped change in this worktree, "
-                f"run repository tests, push the branch, open a PR against `{repo.get('default_branch', 'main')}`, "
-                f"and record `pr_number`, `published_pr`, `head_sha`, and `repo` in completion metadata.\n"
-            )
-        if mode_section:
-            card_body += "\n" + mode_section
+        card_title, card_body = _build_direct_impl_card(ctx, publish_policy=publish_policy)
         skill_name = "factonio:implement"
         goal_mode = False
-        workspace_kind = "worktree"
-        workspace_path = repo_path
         contract = _completion_contract_for_repo(repo)
     else:
-        if read_only:
-            card_title = f"{escape_prefix}[define] [investigate] {short_title}"
-            card_body = (
-                f"## Factonio Definition Card (read-only investigation)\n"
-                f"- Repository: `{full_repo}` (`{repo_path}`)\n"
-                f"- Workstream tenant: `{tenant}`\n"
-                f"- Mode: `{canon_kind}`\n"
-                f"- Investigation report path: `{report_path}`\n"
-                f"{issue_line}{escape_line}\n"
-                f"## Request\n{request.strip()}\n\n"
-                f"## Instructions\n"
-                f"Follow the preloaded `factonio:define` skill (§1c investigate contract). Inspect the repository at "
-                f"`{repo_path}` read-only, reproduce and root-cause the problem, and write the report to "
-                f"`{report_path}`. Complete the card with `report_path` and `root_cause` in metadata.\n\n"
-                + mode_section
-            )
-            if escaped_from:
-                card_body += (
-                    "\n" + verification_gap_section(str(escaped_from))
-                    + f"In investigate mode, write this analysis into `{report_path}` instead of `spec.md`.\n"
-                )
-        else:
-            mode_label = {
-                "bug": "bug diagnosis",
-                "refactor": "behavior-preserving refactor",
-                "perf": "performance optimization",
-            }.get(canon_kind, "feature definition")
-            card_title = f"{escape_prefix}[define] {short_title}"
-            card_body = (
-                f"## Factonio Definition Card ({mode_label})\n"
-                f"- Repository: `{full_repo}` (`{repo_path}`)\n"
-                f"- Workstream tenant: `{tenant}`\n"
-                f"- Mode: `{canon_kind}`\n"
-                f"- Spec output path: `{spec_path}`\n"
-                f"- Hidden holdout directory: `{holdout_dir}`\n"
-                f"{issue_line}{escape_line}\n"
-                f"## Request\n{request.strip()}\n\n"
-                f"## Instructions\n"
-                f"Follow the preloaded `factonio:define` skill. Inspect the repository at `{repo_path}`, "
-                f"write `{spec_path}` (goals, acceptance criteria, technical approach, and parallel task DAG), "
-                f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
-            )
-            if mode_section:
-                card_body += "\n" + mode_section
-            if escaped_from:
-                card_body += "\n" + verification_gap_section(str(escaped_from))
+        card_title, card_body = _build_define_card(
+            ctx, kind=canon_kind, spec_path=spec_path, holdout_dir=holdout_dir,
+            report_path=report_path, acceptance_path=acceptance_path,
+        )
         recall_section, recall_count = _definition_recall([full_repo, slug], request, tenant)
         if recall_section:
             card_body += "\n" + recall_section
         skill_name = "factonio:define"
         goal_mode = True
-        workspace_kind = "dir"
-        workspace_path = repo_path
         contract = "local-only"
+    workspace_kind = "worktree" if go_direct else "dir"
+    workspace_path = repo_path
 
     effective_session_id = resolve_calling_session_id(session_id)
     with connect_closing(board=board) as conn:
@@ -425,6 +478,7 @@ def start_workstream(
         "kind": canon_kind,
         "read_only": read_only,
         "report_path": str(report_path) if report_path is not None else None,
+        "acceptance_path": str(acceptance_path) if acceptance_path is not None else None,
         "recall_count": recall_count,
     }
 
@@ -556,6 +610,213 @@ def spawn_design_card(
     }
 
 
+IMPL_PREFLIGHT_COMMANDS: tuple[str, ...] = (
+    "hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json",
+    "hermes factonio harness audit . --json",
+)
+_FORMAL_SPEC_SUFFIXES = (".qnt", ".tla")
+_FORMAL_DIR_MAX_ENTRIES = 64
+_TRACE_CONFIG_MAX_BYTES = 65536
+_CONTRACT_TOKEN_MAX_CHARS = 1024
+
+FormalContractEntry = tuple[str, list[str], Optional[str], Optional[str]]
+
+
+def _contract_token(value: Any) -> Optional[str]:
+    """A value safe to render inside backticks on one card line; ``None`` (drop it) otherwise.
+
+    Fail closed: non-strings, empty or oversized values, backticks, any Unicode ``C*`` character (control,
+    format / bidi, surrogate, private-use, unassigned), line / paragraph separators and any holdout reference
+    are dropped, so a malformed `.factonio/` field never reaches an Implementation card.
+    """
+    if not isinstance(value, str) or not value.strip() or len(value) > _CONTRACT_TOKEN_MAX_CHARS:
+        return None
+    if any(_unsafe_contract_char(ch) for ch in value) or contains_holdout_reference(value):
+        return None
+    return value
+
+
+def _unsafe_contract_char(ch: str) -> bool:
+    category = unicodedata.category(ch)
+    return ch == "`" or category.startswith("C") or category in ("Zl", "Zp")
+
+
+def _contract_relpath(value: Any) -> Optional[str]:
+    """A `_contract_token` that is also a clean repo-relative POSIX path (no ``..``, ``.``, empty or leading ``/``)."""
+    token = _contract_token(value)
+    if token is None or "\\" in token:
+        return None
+    return token if all(part not in ("", ".", "..") for part in token.split("/")) else None
+
+
+def _contract_hooks_line(hooks: list[dict[str, Any]]) -> Optional[str]:
+    rendered = []
+    for hook in hooks:
+        name, kind = _contract_token(hook.get("name")), _contract_token(hook.get("kind") or "custom")
+        if name and kind:
+            rendered.append(f"`{name}` ({kind}, {'optional' if hook.get('optional') else 'required'})")
+    return f"- Declared hooks: {', '.join(rendered)}" if rendered else None
+
+
+def _contract_formal_line(entry: FormalContractEntry) -> Optional[str]:
+    name, covers, trace_config, spec_path = entry
+    clean_name = _contract_token(name)
+    globs = [g for g in (_contract_token(c) for c in covers) if g]
+    if not clean_name or not globs:
+        return None
+    line = f"- Formal spec `{clean_name}` covers {', '.join(f'`{g}`' for g in globs)}"
+    spec, trace = _contract_relpath(spec_path), _contract_relpath(trace_config)
+    if spec:
+        line += f"; model `{spec}`"
+    if trace:
+        line += f"; trace config `{trace}`"
+    return line
+
+
+def _render_impl_verification_contract(
+    info: Mapping[str, Any],
+    formal_entries: list[FormalContractEntry],
+    extra_formal_specs: list[str],
+) -> str:
+    """Pure: the holdout-free `## Repo Verification Contract` section of an Implementation card.
+
+    ``""`` unless the harness is present. Every dynamic value passes `_contract_token`, and the rendered
+    block is re-checked with `contains_holdout_reference`; any surviving reference drops the whole section.
+    """
+    verify_md = _contract_token(info.get("verify_md")) if info.get("present") else None
+    if not verify_md:
+        return ""
+    lines = ["## Repo Verification Contract", f"- Playbook: `{verify_md}` (`.factonio/verify.md`)"]
+    manifest = _contract_token(info.get("harness_json"))
+    if manifest:
+        lines.append(f"- Manifest: `{manifest}` (`.factonio/harness.json`)")
+    hooks = [h for h in info.get("hooks") or [] if isinstance(h, dict)]
+    optional_lines = [_contract_hooks_line(hooks), *(_contract_formal_line(e) for e in formal_entries)]
+    lines += [line for line in optional_lines if line]
+    specs = [s for s in (_contract_relpath(p) for p in extra_formal_specs) if s]
+    if specs:
+        lines.append(f"- Formal models: {', '.join(f'`{s}`' for s in specs)}")
+    lines += [
+        "",
+        "Before opening or updating the PR (and after every fix round), run both pre-flight commands from the "
+        "worktree root in an isolated `HERMES_HOME` and fix every failure:",
+        _shell_block("\n".join(IMPL_PREFLIGHT_COMMANDS)).rstrip("\n"),
+        "A failing required hook or a non-clean audit (gate loosening, uncovered changes, stale formal specs) "
+        "blocks the PR. Never loosen a hook, threshold, baseline or `sync_commit` to pass. When you edit a file "
+        "matched by a formal spec's `covers` globs, re-check that model and advance its `sync_commit` only after "
+        "the model check, broken-variant proof and trace replay all pass.",
+    ]
+    rendered = "\n".join(lines) + "\n"
+    return "" if contains_holdout_reference(rendered) else rendered
+
+
+def _inside_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve(strict=True).relative_to(root.resolve(strict=True))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def _regular_file_in_root(path: Path, root: Path) -> bool:
+    """True for a regular, non-symlink file that resolves strictly inside ``root`` (no I/O beyond ``lstat``)."""
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):  # ValueError: embedded NUL or an unencodable (surrogate) path
+        return False
+    return stat.S_ISREG(st.st_mode) and _inside_root(path, root)
+
+
+def _trace_config_spec_path(root: Path, trace_config: Optional[str]) -> Optional[str]:
+    """Clean repo-relative ``spec_path`` from a contained, bounded trace config JSON (``None`` when absent or unsafe)."""
+    relpath = _contract_relpath(trace_config)
+    if relpath is None:
+        return None
+    path = root / relpath
+    if not _regular_file_in_root(path, root):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(_TRACE_CONFIG_MAX_BYTES + 1)
+        loaded = json.loads(raw.decode("utf-8")) if len(raw) <= _TRACE_CONFIG_MAX_BYTES else None
+    except (OSError, ValueError):
+        return None
+    return _contract_relpath(loaded.get("spec_path")) if isinstance(loaded, dict) else None
+
+
+def _formal_dir_specs(root: Path) -> list[str]:
+    """Direct regular `.qnt` / `.tla` files of a real (non-symlink) `<root>/.factonio/formal/`, bounded."""
+    hdir = root / HARNESS_DIR_NAME
+    fdir = hdir / "formal"
+    if hdir.is_symlink() or fdir.is_symlink() or not fdir.is_dir():
+        return []
+    try:
+        names = sorted(p.name for p in fdir.iterdir())[:_FORMAL_DIR_MAX_ENTRIES]
+    except OSError:
+        return []
+    return [
+        f"{HARNESS_DIR_NAME}/formal/{name}"
+        for name in names
+        if name.endswith(_FORMAL_SPEC_SUFFIXES) and _regular_file_in_root(fdir / name, root)
+    ]
+
+
+def _discover_formal_contract_paths(
+    root: Path, hooks: list[dict[str, Any]]
+) -> tuple[list[FormalContractEntry], list[str]]:
+    """Read-only: ``(formal_spec entries, extra formal model paths)`` for the Implementation contract.
+
+    Each entry is ``(name, covers, trace_config, spec_path)`` of a `formal_spec` hook; ``spec_path`` is read
+    from its `trace_config` JSON only when that is a contained regular file. Extra paths list the direct
+    `.qnt` / `.tla` files in `.factonio/formal/` not already named by an entry.
+    """
+    entries: list[FormalContractEntry] = []
+    for hook in hooks:
+        if not isinstance(hook, dict) or hook.get("kind") != "formal_spec":
+            continue
+        covers = [c for c in hook.get("covers") or [] if isinstance(c, str)] if isinstance(hook.get("covers"), list) else []
+        trace_config = hook.get("trace_config") if isinstance(hook.get("trace_config"), str) else None
+        entries.append((str(hook.get("name") or ""), covers, trace_config, _trace_config_spec_path(root, trace_config)))
+    named = {e[3] for e in entries} | {e[2] for e in entries}
+    return entries, [p for p in _formal_dir_specs(root) if p not in named]
+
+
+def _format_impl_verification_contract(repo_path: str | Path) -> str:
+    """Thin shell: discover `.factonio/` read-only and render the Implementation contract (``""`` if absent)."""
+    try:
+        info = discover_harness(repo_path)
+        if not info.get("present"):
+            return ""
+        entries, extra = _discover_formal_contract_paths(Path(repo_path).expanduser(), list(info.get("hooks") or []))
+        return _render_impl_verification_contract(info, entries, extra)
+    except Exception as exc:  # disclosure is advisory: a broken harness must never block spawning a card
+        logger.warning("factonio verification contract skipped for %s: %s", repo_path, exc)
+        return ""
+
+
+def _stack_sections(
+    *, full_repo: str, target_base: str, default_branch: str, stack_parent_pr: Optional[int], publish_policy: str
+) -> tuple[str, str]:
+    """``(header lines, ## Stacked PR section)`` of a stacked Implementation card."""
+    stack_lines = f"- Target base branch: `{target_base}`\n"
+    if stack_parent_pr is not None:
+        stack_lines += f"- Stack parent PR: `{full_repo}#{stack_parent_pr}`\n"
+    if publish_policy == "ask":
+        return stack_lines, (
+            f"\n## Stacked PR\n"
+            f"This unit stacks on `{target_base}`, not `{default_branch}`. Rebase onto and diff against "
+            f"`{target_base}` locally and report `base_branch: {target_base}`; the orchestrator opens the PR "
+            f"against `{target_base}` with `factonio_publish_pr` after approval.\n"
+        )
+    return stack_lines, (
+        f"\n## Stacked PR\n"
+        f"This unit stacks on `{target_base}`, not `{default_branch}`. Run `git fetch origin {target_base}`, "
+        f"rebase onto and diff against `origin/{target_base}...HEAD`, and open the PR with "
+        f"`gh pr create --base {target_base}`. After the parent lands, the orchestrator restacks this PR "
+        f"with `factonio_restack_pr`.\n"
+    )
+
+
 def spawn_implementation_card(
     repo_spec: str,
     tenant: str,
@@ -604,28 +865,15 @@ def spawn_implementation_card(
     target_base = base_branch or default_branch
     is_stacked = bool(stack_parent_pr is not None or target_base != default_branch)
 
-    stack_lines = ""
-    stack_section = ""
+    stack_lines, stack_section = ("", "")
     if is_stacked:
-        stack_lines = f"- Target base branch: `{target_base}`\n"
-        if stack_parent_pr is not None:
-            stack_lines += f"- Stack parent PR: `{full_repo}#{stack_parent_pr}`\n"
-        if publish_policy == "ask":
-            stack_section = (
-                f"\n## Stacked PR\n"
-                f"This unit stacks on `{target_base}`, not `{default_branch}`. Rebase onto and diff against "
-                f"`{target_base}` locally and report `base_branch: {target_base}`; the orchestrator opens the PR "
-                f"against `{target_base}` with `factonio_publish_pr` after approval.\n"
-            )
-        else:
-            stack_section = (
-                f"\n## Stacked PR\n"
-                f"This unit stacks on `{target_base}`, not `{default_branch}`. Run `git fetch origin {target_base}`, "
-                f"rebase onto and diff against `origin/{target_base}...HEAD`, and open the PR with "
-                f"`gh pr create --base {target_base}`. After the parent lands, the orchestrator restacks this PR "
-                f"with `factonio_restack_pr`.\n"
-            )
+        stack_lines, stack_section = _stack_sections(
+            full_repo=full_repo, target_base=target_base, default_branch=default_branch,
+            stack_parent_pr=stack_parent_pr, publish_policy=publish_policy,
+        )
     local_section = "\n" + local_only_delivery_section(target_base) if publish_policy == "ask" else ""
+    contract_section = _format_impl_verification_contract(repo_path)
+    contract_block = f"{contract_section}\n" if contract_section else ""
 
     body = (
         f"## Factonio Implementation Card\n"
@@ -639,9 +887,11 @@ def spawn_implementation_card(
         f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n\n"
         f"## Work Unit\n{unit_body.strip()}\n"
         f"{stack_section}{local_section}\n"
+        f"{contract_block}"
         f"## Information Barrier\n"
         f"Read only the repository, `{spec_path}`{design_barrier_note}. Do not search for or read any `holdout/` files.\n"
     )
+    harness_path = str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if contract_section else None
 
     seed: Optional[dict[str, Any]] = None
     branch_kwargs: dict[str, Any] = {}
@@ -695,6 +945,7 @@ def spawn_implementation_card(
             "branch_seeded": branch_seeded,
             "branch_name": branch_kwargs.get("branch_name"),
             "seed_reason": (seed or {}).get("reason"),
+            "harness_present": bool(contract_section),
         },
         result="spawned",
     )
@@ -714,6 +965,8 @@ def spawn_implementation_card(
         "stack_parent_pr": stack_parent_pr,
         "branch_seeded": branch_seeded,
         "branch_name": branch_kwargs.get("branch_name"),
+        "harness_present": bool(contract_section),
+        "harness_path": harness_path,
     }
 
 
@@ -811,6 +1064,52 @@ def _diff_card_body(
     )
 
 
+def _bb_acceptance_line(spec_path: Path, acceptance_path: Optional[Path]) -> str:
+    if acceptance_path is not None:
+        return (
+            f"- Acceptance spec: `{acceptance_path}` "
+            f"(public Goals, Acceptance Criteria, Non-goals & Verification commands only)\n"
+        )
+    return f"- Acceptance spec: `{spec_path}` (read ONLY the Goals & Acceptance Criteria sections)\n"
+
+
+_ACCEPTANCE_MAX_BYTES = 1 << 20
+
+
+def _has_acceptance_file(tenant: str) -> Optional[Path]:
+    """The run's `acceptance.md` when it is a regular non-symlink file with non-blank UTF-8 text, else ``None``.
+
+    Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink (or symlinked run dir), directory, FIFO,
+    unreadable, malformed-path, empty, whitespace-only, oversized or non-UTF-8 file falls back to `spec.md`
+    (fail closed to legacy behavior).
+    """
+    path = acceptance_file_path(tenant)
+    try:
+        if path.parent.is_symlink():
+            return None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            raw = fh.read(_ACCEPTANCE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _ACCEPTANCE_MAX_BYTES:
+        return None
+    try:
+        return path if raw.decode("utf-8").strip() else None
+    except UnicodeDecodeError:
+        return None
+
+
+def _acceptance_result(acceptance_path: Optional[Path]) -> dict[str, Any]:
+    """Additive ``acceptance_path`` result key; ``{}`` keeps legacy result keys unchanged."""
+    return {} if acceptance_path is None else {"acceptance_path": str(acceptance_path)}
+
+
 def _blackbox_card_body(
     *,
     full_repo: str,
@@ -825,9 +1124,11 @@ def _blackbox_card_body(
     hint_section: str,
     panel_line: str = "",
     local: Optional[dict[str, str]] = None,
+    acceptance_path: Optional[Path] = None,
 ) -> str:
     # Black-Box Check: sees acceptance criteria + approved design previews (if any) + holdout + built app;
-    # FORBIDDEN from reading git diff or source files.
+    # FORBIDDEN from reading git diff or source files. A linked acceptance.md replaces spec.md entirely.
+    acceptance_line = _bb_acceptance_line(spec_path, acceptance_path)
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
     design_note = f", comparing rendered UI fidelity against `{design_dir}`" if design_dir else ""
     if local is not None:
@@ -840,7 +1141,7 @@ def _blackbox_card_body(
             f"{sha_line}"
             f"- Workstream tenant: `{tenant}`\n"
             f"{panel_line}"
-            f"- Acceptance spec: `{spec_path}` (read ONLY the Goals & Acceptance Criteria sections)\n"
+            f"{acceptance_line}"
             f"{design_line}"
             f"- Hidden holdout directory: `{holdout_dir}`\n"
             f"{hint_section}\n"
@@ -863,7 +1164,7 @@ def _blackbox_card_body(
         f"{sha_line}"
         f"- Workstream tenant: `{tenant}`\n"
         f"{panel_line}"
-        f"- Acceptance spec: `{spec_path}` (read ONLY the Goals & Acceptance Criteria sections)\n"
+        f"{acceptance_line}"
         f"{design_line}"
         f"- Hidden holdout directory: `{holdout_dir}`\n"
         f"{hint_section}\n"
@@ -1011,6 +1312,20 @@ def _mode_result(mode: Optional[dict[str, Any]]) -> dict[str, Any]:
     return {} if mode is None else {"verification_mode": mode}
 
 
+def _blackbox_hint_and_harness(
+    repo_path: str, run_hint: Optional[str], local: Optional[dict[str, str]]
+) -> tuple[str, Optional[str]]:
+    """``(hint + harness section, verify.md path or None)`` for Black-Box cards."""
+    hint_section = f"\n## Run / Target Hint\n{run_hint.strip()}\n" if run_hint else ""
+    if local:
+        harness_section = _format_harness_section(repo_path, checkout=f"`{local['head_sha']}`", fallback="that commit")
+    else:
+        harness_section = _format_harness_section(repo_path)
+    if not harness_section:
+        return hint_section, None
+    return hint_section + f"\n{harness_section}", str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME)
+
+
 def spawn_verification_pair(
     repo_spec: str,
     tenant: str,
@@ -1097,16 +1412,9 @@ def spawn_verification_pair(
         else f"PR #{pr} opened" + (f" at {head_sha[:12]}" if head_sha else "")
     )
 
-    hint_section = f"\n## Run / Target Hint\n{run_hint.strip()}\n" if run_hint else ""
-    if local:
-        harness_section = _format_harness_section(
-            repo_path, checkout=f"`{local['head_sha']}`", fallback="that commit"
-        )
-    else:
-        harness_section = _format_harness_section(repo_path)
-    harness_path = str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None
-    if harness_section:
-        hint_section += f"\n{harness_section}"
+    hint_section, harness_path = _blackbox_hint_and_harness(repo_path, run_hint, local)
+    acceptance_path = _has_acceptance_file(tenant)
+    bb_common = {**common, "holdout_dir": holdout_dir, "hint_section": hint_section, "acceptance_path": acceptance_path}
 
     effective_session_id = resolve_calling_session_id(session_id)
 
@@ -1134,7 +1442,7 @@ def spawn_verification_pair(
         diff_model = _phase_model_kwargs("verify", slug, subphase="verify_diff")
         bb_model = _phase_model_kwargs("verify", slug, subphase="verify_blackbox")
         diff_body = _diff_card_body(**common) + diff_suffix
-        bb_body = _blackbox_card_body(**common, holdout_dir=holdout_dir, hint_section=hint_section) + bb_suffix
+        bb_body = _blackbox_card_body(**bb_common) + bb_suffix
         with connect_closing(board=board) as conn:
             diff_id = _create(
                 conn, title=f"[verify:diff] {pr_ref}", body=diff_body, skill="factonio:verify-diff", model=diff_model
@@ -1161,8 +1469,9 @@ def spawn_verification_pair(
                 **target_info,
                 "verify_diff_task_id": diff_id,
                 "verify_blackbox_task_id": bb_id,
-                "harness_present": bool(harness_section),
+                "harness_present": bool(harness_path),
                 "rigor": "standard",
+                **_acceptance_result(acceptance_path),
             },
             result="spawned",
         )
@@ -1178,11 +1487,12 @@ def spawn_verification_pair(
             "diff_model": diff_model["resolved"],
             "blackbox_model": bb_model["resolved"],
             "subscribed": bool(diff_sub and bb_sub),
-            "harness_present": bool(harness_section),
+            "harness_present": bool(harness_path),
             "harness_path": harness_path,
             "rigor": "standard",
             "panel": None,
             **_mode_result(mode),
+            **_acceptance_result(acceptance_path),
         }
 
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
@@ -1204,7 +1514,7 @@ def spawn_verification_pair(
             panel_line = _panel_card_line(panel_id, entry)
             diff_body = _diff_card_body(**common, panel_line=panel_line) + _PANEL_LANE_NOTE + diff_suffix
             bb_body = (
-                _blackbox_card_body(**common, holdout_dir=holdout_dir, hint_section=hint_section, panel_line=panel_line)
+                _blackbox_card_body(**bb_common, panel_line=panel_line)
                 + _PANEL_LANE_NOTE
                 + bb_suffix
             )
@@ -1246,8 +1556,9 @@ def spawn_verification_pair(
             **target_info,
             "verify_diff_task_id": lanes[0]["verify_diff_task_id"],
             "verify_blackbox_task_id": lanes[0]["verify_blackbox_task_id"],
-            "harness_present": bool(harness_section),
+            "harness_present": bool(harness_path),
             "rigor": "high",
+            **_acceptance_result(acceptance_path),
             "panel_id": panel_id,
             "vendors": list(panel["vendors"]),
             "panel_source": panel["source"],
@@ -1270,7 +1581,7 @@ def spawn_verification_pair(
         "diff_model": lanes[0]["model_resolved"],
         "blackbox_model": lanes[0]["model_resolved"],
         "subscribed": bool(all_subscribed),
-        "harness_present": bool(harness_section),
+        "harness_present": bool(harness_path),
         "harness_path": harness_path,
         "rigor": "high",
         "panel": {
@@ -1281,6 +1592,7 @@ def spawn_verification_pair(
             "lanes": lanes,
         },
         **_mode_result(mode),
+        **_acceptance_result(acceptance_path),
     }
 
 

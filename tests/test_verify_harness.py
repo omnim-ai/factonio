@@ -1057,7 +1057,7 @@ class TestCommittedHarnessCliCommands(unittest.TestCase):
 
 
 class TestVerificationHarnessInjection(unittest.TestCase):
-    def test_harness_only_reaches_blackbox_card(self):
+    def test_harness_playbook_only_reaches_blackbox_card(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -1097,6 +1097,283 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             self.assertIn("NEVER run `git diff`", bb_body)
             self.assertNotIn(".factonio", diff_task.body or "")
             self.assertNotIn("Repo Verification Harness", diff_task.body or "")
+
+
+class TestImplementationVerificationContract(unittest.TestCase):
+    """Implementation cards get the holdout-free `## Repo Verification Contract`; Diff Check gets neither section."""
+
+    def _task(self, task_id: str):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            task = kb.get_task(conn, task_id)
+        assert task is not None
+        return task
+
+    def _formal_repo(self, home: Path) -> Path:
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.repos import add_repo
+
+        repo = _make_repo(home)
+        add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+        _write(repo, ".factonio/formal/model.qnt", "module model {}\n")
+        _write(repo, ".factonio/formal/extra.tla", "---- MODULE extra ----\n====\n")
+        _write(repo, ".factonio/formal/notes.txt", "not a model\n")
+        _write(repo, ".factonio/formal/trace.json", json.dumps({"spec_path": ".factonio/formal/model.qnt"}))
+        bootstrap_verify_harness("acme/svc", hooks=[
+            {"name": "unit", "kind": "static_check", "command": "true", "optional": False},
+            {"name": "pixels", "kind": "visual_diff", "command": "true", "optional": True},
+            {"name": "consensus-formal", "kind": "formal_spec", "command": "true", "optional": False,
+             "covers": ["svc/*.py", "api/server.py"], "sync_commit": "a" * 40, "bounds": "<= 3 lanes",
+             "mutation_proof": {"command": "false", "verified_commit": "a" * 40,
+                                "verified_at": "2026-11-29T00:00:00Z", "exit_code": 1},
+             "trace_config": ".factonio/formal/trace.json"},
+        ])
+        return repo
+
+    def test_contract_reaches_implementation_cards_only_when_harness_present(self):
+        from factonio.orchestrator import spawn_implementation_card, spawn_verification_pair, start_workstream
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            bare = home / "bare"
+            bare.mkdir()
+            (bare / ".git").mkdir()
+            add_repo("acme/bare", local_path=str(bare), clone=False, inspect_remote=False)
+            plain = spawn_implementation_card("acme/bare", "acme-bare-c1", "Unit", "Do it.", session_id="s")
+            self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
+            self.assertNotIn("Repo Verification Contract", self._task(plain["task_id"]).body or "")
+            quick = start_workstream("acme/bare", "Fix typo", kind="quick", session_id="s")
+            self.assertNotIn("Repo Verification Contract", self._task(quick["task_id"]).body or "")
+
+            repo = self._formal_repo(home)
+            impl = spawn_implementation_card("acme/svc", "acme-svc-c1", "Unit", "Do it.", session_id="s")
+            self.assertTrue(impl["harness_present"])
+            self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
+            body = self._task(impl["task_id"]).body or ""
+            contract = body[body.index("## Repo Verification Contract"):body.index("## Information Barrier")]
+            for needle in (
+                str(repo / ".factonio" / "verify.md"), str(repo / ".factonio" / "harness.json"),
+                "`unit` (static_check, required)", "`pixels` (visual_diff, optional)",
+                "`consensus-formal` (formal_spec, required)",
+                "- Formal spec `consensus-formal` covers `svc/*.py`, `api/server.py`; model "
+                "`.factonio/formal/model.qnt`; trace config `.factonio/formal/trace.json`",
+                "- Formal models: `.factonio/formal/extra.tla`",
+                "hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json",
+                "hermes factonio harness audit . --json",
+            ):
+                self.assertIn(needle, contract)
+            self.assertNotIn("notes.txt", contract)
+            self.assertNotIn("holdout", contract.lower())
+            self.assertNotIn("Repo Verification Harness", body)
+
+            direct = start_workstream("acme/svc", "Fix the CLI", skip_define=True, session_id="s")
+            direct_body = self._task(direct["task_id"]).body or ""
+            self.assertIn("## Repo Verification Contract", direct_body)
+            self.assertIsNone(direct["acceptance_path"])
+            defined = start_workstream("acme/svc", "Add a feature", kind="feature", session_id="s")
+            self.assertNotIn("Repo Verification Contract", self._task(defined["task_id"]).body or "")
+
+            ver = spawn_verification_pair("acme/svc", "acme-svc-c1", pr_number=4, session_id="s")
+            diff_body = self._task(ver["verify_diff_task_id"]).body or ""
+            self.assertNotIn("Repo Verification Contract", diff_body)
+            self.assertNotIn("Repo Verification Harness", diff_body)
+            self.assertNotIn("Repo Verification Contract", self._task(ver["verify_blackbox_task_id"]).body or "")
+
+    def test_contract_trail_evidence_records_harness_presence(self):
+        from factonio.orchestrator import spawn_implementation_card
+        from factonio.trail import query_decisions
+
+        with isolated_hermes_home() as home:
+            self._formal_repo(home)
+            impl = spawn_implementation_card("acme/svc", "acme-svc-c2", "Unit", "Do it.", session_id="s")
+            rows = [r for r in query_decisions(tenant="acme-svc-c2") if r["decision"] == "spawn_implement"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["card_id"], impl["task_id"])
+            self.assertIs(rows[0]["evidence"]["harness_present"], True)
+
+    def test_render_drops_holdout_and_malformed_values_fail_closed(self):
+        from factonio.orchestrator import _render_impl_verification_contract
+
+        info = {
+            "present": True,
+            "verify_md": "/r/.factonio/verify.md",
+            "harness_json": "/r/.factonio/harness.json",
+            "hooks": [
+                {"name": "ok", "kind": "static_check"},
+                {"name": "holdout-runner", "kind": "custom"},
+                {"name": "x`y", "kind": "custom"},
+                {"name": "multi\nline", "kind": "custom"},
+                {"name": 7, "kind": "custom"},
+                {"name": "zw\u200bholdout", "kind": "custom"},
+                "not-a-hook",
+            ],
+        }
+        entries = [
+            ("f1", ["holdout/**", "src/*.py"], "../holdout/trace.json", "holdout/spec.qnt"),
+            ("holdout-formal", ["a.py"], None, None),
+            ("f2", ["runs/t/hold out/x"], None, None),
+        ]
+        out = _render_impl_verification_contract(info, entries, [".factonio/formal/holdout.qnt", ".factonio/formal/m.qnt"])
+        self.assertIn("## Repo Verification Contract", out)
+        self.assertIn("`ok` (static_check, required)", out)
+        self.assertIn("- Formal spec `f1` covers `src/*.py`\n", out)
+        self.assertIn("- Formal models: `.factonio/formal/m.qnt`", out)
+        self.assertNotIn("holdout", out.lower())
+        self.assertNotIn("x`y", out)
+        self.assertNotIn("multi", out)
+        self.assertNotIn("f2", out)
+        self.assertEqual(_render_impl_verification_contract({**info, "present": False}, [], []), "")
+        self.assertEqual(_render_impl_verification_contract({**info, "verify_md": "/runs/t/holdout/verify.md"}, [], []), "")
+
+    def test_formal_discovery_is_contained_and_read_only(self):
+        from factonio.orchestrator import _discover_formal_contract_paths, _format_impl_verification_contract
+
+        with isolated_hermes_home() as home:
+            root = home / "repo"
+            outside = home / "outside"
+            outside.mkdir()
+            (outside / "trace.json").write_text(json.dumps({"spec_path": "leak.qnt"}), encoding="utf-8")
+            (outside / "secret.qnt").write_text("module s {}\n", encoding="utf-8")
+            fdir = root / ".factonio" / "formal"
+            fdir.mkdir(parents=True)
+            (fdir / "real.qnt").write_text("module r {}\n", encoding="utf-8")
+            (fdir / "link.qnt").symlink_to(outside / "secret.qnt")
+            (fdir / "trace_link.json").symlink_to(outside / "trace.json")
+            (fdir / "big.json").write_text(json.dumps({"spec_path": "x" * 70000}), encoding="utf-8")
+            (fdir / "bad.json").write_text("{not json", encoding="utf-8")
+            hooks = [
+                {"name": "a", "kind": "formal_spec", "covers": ["x.py"], "trace_config": ".factonio/formal/trace_link.json"},
+                {"name": "b", "kind": "formal_spec", "covers": "x.py", "trace_config": "../outside/trace.json"},
+                {"name": "c", "kind": "formal_spec", "covers": ["y.py"], "trace_config": ".factonio/formal/big.json"},
+                {"name": "d", "kind": "formal_spec", "covers": ["z.py"], "trace_config": ".factonio/formal/bad.json"},
+                {"name": "e", "kind": "static_check", "covers": ["w.py"]},
+            ]
+            before = sorted(p.name for p in fdir.iterdir())
+            entries, extra = _discover_formal_contract_paths(root, hooks)
+            self.assertEqual(entries, [
+                ("a", ["x.py"], ".factonio/formal/trace_link.json", None),
+                ("b", [], "../outside/trace.json", None),
+                ("c", ["y.py"], ".factonio/formal/big.json", None),
+                ("d", ["z.py"], ".factonio/formal/bad.json", None),
+            ])
+            self.assertEqual(extra, [".factonio/formal/real.qnt"])
+            self.assertEqual(sorted(p.name for p in fdir.iterdir()), before)
+
+            linked = home / "linked"
+            (linked / ".factonio").mkdir(parents=True)
+            (linked / ".factonio" / "formal").symlink_to(fdir)
+            self.assertEqual(_discover_formal_contract_paths(linked, [])[1], [])
+            self.assertEqual(_format_impl_verification_contract(home / "missing"), "")
+            with mock.patch("factonio.orchestrator.discover_harness", side_effect=OSError("boom")):
+                self.assertEqual(_format_impl_verification_contract(root), "")
+
+    def _add_hooks(self, repo: Path, *hooks: dict[str, Any]) -> None:
+        """Append raw hooks to the manifest; `ensure_ascii` writes lone surrogates as JSON ``\\ud800`` escapes."""
+        path = repo / ".factonio" / "harness.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["hooks"].extend(hooks)
+        path.write_text(json.dumps(manifest, ensure_ascii=True), encoding="utf-8")
+
+    def _contract(self, task_id: str) -> str:
+        body = self._task(task_id).body or ""
+        start = body.index("## Repo Verification Contract")
+        end = body.index("trace replay all pass.", start)
+        return body[start:end]
+
+    def test_contract_token_rejects_every_unicode_control_format_and_separator_class(self):
+        from factonio.orchestrator import _contract_relpath, _contract_token
+
+        for bad in ("a\ud800", "a\udfff", "a\u2066b\u2069", "a\u202eb", "a\u00adb", "a\ue000", "a\U000e0001",
+                    "a\u0378", "a\u2028b", "a\u2029b", "a\x00b", "a\x85", "a`b", "\ufeffa", " ", ""):
+            with self.subTest(value=ascii(bad)):
+                self.assertIsNone(_contract_token(bad))
+        for good in ("unit", "svc/*.py", "héllo wörld", "模型", "a-b_c.d"):
+            self.assertEqual(_contract_token(good), good)
+        for bad in ("../../etc/passwd", "/etc/shadow", "a/../b", "./a", "a//b", "a/", "a\\b", "..", "C:\\x"):
+            with self.subTest(path=bad):
+                self.assertIsNone(_contract_relpath(bad))
+        self.assertEqual(_contract_relpath(".factonio/formal/model.qnt"), ".factonio/formal/model.qnt")
+
+    def test_surrogate_and_bidi_hook_names_drop_cleanly_on_impl_and_quick_cards(self):
+        from factonio.orchestrator import spawn_implementation_card, start_workstream
+
+        with isolated_hermes_home() as home:
+            repo = self._formal_repo(home)
+            self._add_hooks(
+                repo,
+                {"name": "sur\ud800rogate", "kind": "static_check", "command": "true"},
+                {"name": "bidi\u2066evil\u2069", "kind": "static_check", "command": "true"},
+                {"name": "kind-bad", "kind": "custom\udfff", "command": "true"},
+                {"name": "f-sur", "kind": "formal_spec", "command": "true", "covers": ["s\ud800.py", "ok.py"],
+                 "trace_config": ".factonio/formal/\ud800.json"},
+                {"name": "f-bidi", "kind": "formal_spec", "command": "true", "covers": ["b.py"],
+                 "trace_config": ".factonio/formal/\u202etrace.json"},
+            )
+            impl = spawn_implementation_card("acme/svc", "acme-svc-u1", "Unit", "Do it.", session_id="s")
+            self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
+            quick = start_workstream("acme/svc", "Fix typo", kind="quick", session_id="s")
+            for task_id in (impl["task_id"], quick["task_id"]):
+                contract = self._contract(task_id)
+                self.assertIn("`unit` (static_check, required)", contract)
+                self.assertIn("- Formal spec `f-sur` covers `ok.py`\n", contract)
+                self.assertIn("- Formal spec `f-bidi` covers `b.py`\n", contract)
+                self.assertIn("; trace config `.factonio/formal/trace.json`", contract)
+                for needle in ("rogate", "bidi\u2066", "evil", "kind-bad", "\u2066", "\u202e"):
+                    self.assertNotIn(needle, contract)
+                self.assertFalse(any(0xD800 <= ord(ch) <= 0xDFFF for ch in contract))
+
+    def test_nul_and_surrogate_trace_config_drop_only_that_trace(self):
+        from factonio.orchestrator import _discover_formal_contract_paths, spawn_implementation_card
+
+        with isolated_hermes_home() as home:
+            repo = self._formal_repo(home)
+            nul = {"name": "f-nul", "kind": "formal_spec", "command": "true", "covers": ["n.py"],
+                   "trace_config": ".factonio/formal/trace.json\x00x"}
+            sur = {"name": "f-sur", "kind": "formal_spec", "command": "true", "covers": ["s.py"],
+                   "trace_config": ".factonio/formal/\ud800.json"}
+            entries, _ = _discover_formal_contract_paths(repo, [nul, sur])
+            self.assertEqual([e[3] for e in entries], [None, None])
+            self._add_hooks(repo, nul, sur)
+            impl = spawn_implementation_card("acme/svc", "acme-svc-u2", "Unit", "Do it.", session_id="s")
+            self.assertEqual((impl["harness_present"], impl["harness_path"]),
+                             (True, str(repo / ".factonio" / "verify.md")))
+            contract = self._contract(impl["task_id"])
+            for needle in (
+                str(repo / ".factonio" / "verify.md"), str(repo / ".factonio" / "harness.json"),
+                "`unit` (static_check, required)", "`f-nul` (formal_spec, required)",
+                "- Formal spec `consensus-formal` covers `svc/*.py`, `api/server.py`; model "
+                "`.factonio/formal/model.qnt`; trace config `.factonio/formal/trace.json`",
+                "- Formal spec `f-nul` covers `n.py`\n", "- Formal spec `f-sur` covers `s.py`\n",
+            ):
+                self.assertIn(needle, contract)
+            self.assertNotIn("\x00", contract)
+
+    def test_escaping_or_absolute_trace_spec_path_is_omitted(self):
+        from factonio.orchestrator import _discover_formal_contract_paths, spawn_implementation_card
+
+        with isolated_hermes_home() as home:
+            repo = self._formal_repo(home)
+            hooks = []
+            for i, spec in enumerate(("../../etc/passwd", "/etc/shadow", ".factonio/../../x.qnt", "a\\b.qnt")):
+                _write(repo, f".factonio/formal/evil{i}.json", json.dumps({"spec_path": spec}))
+                hooks.append({"name": f"evil{i}", "kind": "formal_spec", "command": "true", "covers": ["e.py"],
+                              "trace_config": f".factonio/formal/evil{i}.json"})
+            hooks.append({"name": "abs-trace", "kind": "formal_spec", "command": "true", "covers": ["e.py"],
+                          "trace_config": str(repo / ".factonio" / "formal" / "trace.json")})
+            entries, _ = _discover_formal_contract_paths(repo, hooks)
+            self.assertEqual([e[3] for e in entries], [None] * 5)
+            self._add_hooks(repo, *hooks)
+            contract = self._contract(
+                spawn_implementation_card("acme/svc", "acme-svc-u3", "Unit", "Do it.", session_id="s")["task_id"]
+            )
+            for i in range(4):
+                self.assertIn(f"- Formal spec `evil{i}` covers `e.py`; trace config `.factonio/formal/evil{i}.json`\n",
+                              contract)
+            self.assertIn("- Formal spec `abs-trace` covers `e.py`\n", contract)
+            for needle in ("passwd", "shadow", "x.qnt", "a\\b"):
+                self.assertNotIn(needle, contract)
 
 
 _UNRAN_PROOF = {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None,

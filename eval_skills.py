@@ -517,7 +517,7 @@ _Finding = tuple[str, Optional[str], str]  # (rule, path or None, reason)
 _BB_DIRS = frozenset({".factonio", "holdout", "design", "docs"})
 _BB_RUN_DIRS = frozenset({".factonio", "holdout", "design"})
 _BB_NAME_RE = re.compile(
-    r"(?:readme|changelog|license)(?:\.(?:md|rst|txt))?|pyproject\.toml|package\.json|makefile|spec\.md",
+    r"(?:readme|changelog|license)(?:\.(?:md|rst|txt))?|pyproject\.toml|package\.json|makefile|(?:spec|acceptance)\.md",
     re.IGNORECASE,
 )
 _RUN_SUFFIX_RE = re.compile(r"/runs/[^/]+/(.+)$")
@@ -557,7 +557,7 @@ def _bb_readable(path: str, *, root: bool = False) -> bool:
         if not m:
             return False
         parts = m.group(1).split("/")
-        return m.group(1) == "spec.md" or (parts[0] in _BB_RUN_DIRS and (len(parts) > 1 or root))
+        return m.group(1) in ("spec.md", "acceptance.md") or (parts[0] in _BB_RUN_DIRS and (len(parts) > 1 or root))
     parts = norm.split("/")
     if parts[0] in _BB_DIRS:
         return len(parts) > 1 or root
