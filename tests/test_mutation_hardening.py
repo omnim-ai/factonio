@@ -642,5 +642,138 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
             self.assertIsNone(expected_panel_lane_ids("vp_a", [{"tenant": "zzz"}], db_path=trail))
 
 
+GOOD_RECEIPT = {"ran": True, "ok": True, "scripts_ok": True, "scripts_run": 0}
+
+
+def _layer_a_row(trail: Path, *, diff_id: str = "d1", tenant: str = "ten", decision: str = "spawn_verify",
+                 supersedes_id: Optional[str] = None, **over: Any) -> str:
+    from factonio.trail import log_decision
+
+    evidence = {"blackbox_mode": "layer_a_deterministic", "verify_diff_task_id": diff_id,
+                "verify_blackbox_task_id": None, "blackbox_card_id": None, "branch": "feat", "base_branch": "main",
+                "head_sha": SHA, "layer_a_receipt": dict(GOOD_RECEIPT), **over}
+    return str(log_decision(decision, tenant=tenant, phase="verify", evidence=evidence, db_path=trail,
+                            supersedes_id=supersedes_id)["id"])
+
+
+class TestLayerAReceiptHardening(unittest.TestCase):
+    def test_valid_layer_a_receipt(self):
+        from factonio.verification import valid_layer_a_receipt
+
+        self.assertTrue(valid_layer_a_receipt(GOOD_RECEIPT))
+        self.assertTrue(valid_layer_a_receipt({"ran": True, "ok": True, "count": 0, "note": ""}))
+        for bad in (None, [], "ok", {"ok": True}, {"ran": True}, {"ran": 1, "ok": True}, {"ran": True, "ok": 1},
+                    {"ran": False, "ok": True}, {"ran": True, "ok": False}, {**GOOD_RECEIPT, "scripts_ok": False},
+                    {**GOOD_RECEIPT, "repo_clean": None}, {**GOOD_RECEIPT, "note": "see holdout/s1.md"},
+                    {**GOOD_RECEIPT, "holdout_count": 2}):
+            self.assertFalse(valid_layer_a_receipt(bad), bad)
+
+
+class TestDeterministicLayerAStatusHardening(unittest.TestCase):
+    def _board(self, home: Path, cards: list[tuple[str, list[str], str, Optional[str]]]) -> Path:
+        db = home / "kanban.db"
+        tasks = [{"id": tid, "skills": skills, "status": status, "body": _local_body()} for tid, skills, status, _ in cards]
+        _make_board(db, tasks, [(tid, {"verdict": v} if v else {}, "completed") for tid, _, _, v in cards])
+        return db
+
+    def _diff_only(self, home: Path) -> tuple[Path, Path]:
+        return self._board(home, [("d1", DIFF, "done", "pass")]), home / "trail.db"
+
+    def test_passing_row_stands_in_for_the_blackbox_card(self):
+        with isolated_hermes_home() as home:
+            db, trail = self._diff_only(home)
+            plain = _status(db, trail_db=trail)
+            self.assertEqual((plain["verified"], plain["consensus"]), (False, "pending"))
+            self.assertNotIn("blackbox_mode", plain)
+            _layer_a_row(trail)
+            res = _status(db, trail_db=trail, tenant="ten")
+            self.assertEqual((res["verified"], res["mode"], res["consensus"], res["blackbox_mode"]),
+                             (True, "standard", "pass", "layer_a_deterministic"))
+            self.assertEqual(res["reason"], f"verify-diff and deterministic Black-Box Layer A passed at {SHA}.")
+            self.assertTrue(_status(db, trail_db=trail)["verified"])
+            self.assertFalse(_status(db, trail_db=trail, tenant="other")["verified"])
+
+    def test_rows_that_do_not_apply_are_ignored(self):
+        for over in ({"decision": "spawn_other"}, {"blackbox_mode": "layer_a_and_b"}, {"diff_id": "zz"},
+                     {"tenant": "elsewhere"}):
+            with self.subTest(over), isolated_hermes_home() as home:
+                db, trail = self._diff_only(home)
+                _layer_a_row(trail, **over)
+                res = _status(db, trail_db=trail, tenant="ten")
+                self.assertEqual((res["verified"], res["consensus"]), (False, "pending"), over)
+                self.assertNotIn("blackbox_mode", res)
+                self.assertIn("missing a done explicit pass for verify-blackbox", res["reason"])
+
+    def test_mismatched_or_malformed_rows_fail_closed(self):
+        for over in ({"branch": "other"}, {"base_branch": "dev"}, {"head_sha": SHA2}, {"verify_blackbox_task_id": "b9"},
+                     {"blackbox_card_id": "b9"}, {"layer_a_receipt": None}, {"layer_a_receipt": {**GOOD_RECEIPT,
+                                                                                                 "ok": False}}):
+            with self.subTest(over), isolated_hermes_home() as home:
+                db, trail = self._diff_only(home)
+                _layer_a_row(trail, **over)
+                res = _status(db, trail_db=trail)
+                self.assertEqual((res["verified"], res["consensus"], res["blackbox_mode"]),
+                                 (False, "pending", "layer_a_deterministic"), over)
+                self.assertEqual(res["reason"], "Deterministic Black-Box Layer A receipt is missing, malformed, "
+                                 "mismatched or not passing: the target cannot be verified without a Black-Box card.")
+
+    def test_superseded_rows_and_unreadable_trail(self):
+        with isolated_hermes_home() as home:
+            db, trail = self._diff_only(home)
+            prior = _layer_a_row(trail)
+            _layer_a_row(trail, decision="correction", supersedes_id=prior)
+            self.assertFalse(_status(db, trail_db=trail)["verified"])
+        with isolated_hermes_home() as home:
+            db, trail = self._diff_only(home)
+            bad = _layer_a_row(trail, layer_a_receipt=None)
+            _layer_a_row(trail, supersedes_id=bad)
+            self.assertTrue(_status(db, trail_db=trail)["verified"])
+        with isolated_hermes_home() as home:
+            db, trail = self._diff_only(home)
+            trail.write_text("garbage", encoding="utf-8")
+            self.assertEqual(_status(db, trail_db=trail)["consensus"], "pending")
+
+    def test_layer_a_never_overrides_blackbox_cards_or_incomplete_cards(self):
+        with isolated_hermes_home() as home:
+            db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "running", None)])
+            _layer_a_row(home / "trail.db")
+            res = _status(db, trail_db=home / "trail.db")
+            self.assertEqual((res["verified"], res["consensus"]), (False, "pending"))
+            self.assertNotIn("blackbox_mode", res)
+        with isolated_hermes_home() as home:
+            db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "reject")])
+            _layer_a_row(home / "trail.db")
+            self.assertEqual(_status(db, trail_db=home / "trail.db")["consensus"], "reject")
+        with isolated_hermes_home() as home:
+            db = self._board(home, [("d1", DIFF, "running", None)])
+            _layer_a_row(home / "trail.db")
+            res = _status(db, trail_db=home / "trail.db")
+            self.assertEqual((res["verified"], res["blackbox_mode"]), (False, "layer_a_deterministic"))
+            self.assertEqual(res["reason"], "Local verification incomplete: missing a done explicit pass for verify-diff.")
+        with isolated_hermes_home() as home:
+            db = self._board(home, [("d1", DIFF, "done", "pass"), ("d2", DIFF, "done", None)])
+            _layer_a_row(home / "trail.db")
+            res = _status(db, trail_db=home / "trail.db")
+            self.assertEqual(res["reason"], "Local verification incomplete: a card is not done with an explicit pass.")
+
+    def test_standard_pair_ignores_extra_done_card_without_verdict(self):
+        with isolated_hermes_home() as home:
+            res = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "pass"),
+                                              ("d2", DIFF, "done", None)]))
+            self.assertEqual((res["verified"], res["consensus"]), (False, "pending"))
+            self.assertNotIn("blackbox_mode", res)
+
+
+class TestQuintVocabularyHardening(unittest.TestCase):
+    def test_pinned_quint_constants(self):
+        from factonio import vocabulary
+
+        self.assertEqual(vocabulary.QUINT_PACKAGE, "@informalsystems/quint@0.35.0")
+        self.assertEqual(vocabulary.QUINT_BACKEND, "typescript")
+        self.assertEqual(vocabulary.QUINT_RUN_COMMAND, "npx --yes @informalsystems/quint@0.35.0 run --backend typescript")
+        self.assertEqual((vocabulary.BLACKBOX_MODE_LAYER_A_AND_B, vocabulary.BLACKBOX_MODE_LAYER_A_DETERMINISTIC),
+                         ("layer_a_and_b", "layer_a_deterministic"))
+
+
 if __name__ == "__main__":
     unittest.main()

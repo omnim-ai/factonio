@@ -48,6 +48,14 @@ PASS_VERDICTS: frozenset[str] = frozenset({"pass"})
 REJECT_VERDICTS: frozenset[str] = frozenset({"reject", "fail", "block", "changes_requested"})
 # Tri-state verification: `inconclusive` is never a pass and always needs attention.
 INCONCLUSIVE_VERDICTS: frozenset[str] = frozenset({"inconclusive"})
+# `spawn_verify` Black-Box modes: an LLM Black-Box card (Layer A + B), or the zero-LLM Layer A receipt alone.
+BLACKBOX_MODE_LAYER_A_AND_B = "layer_a_and_b"
+BLACKBOX_MODE_LAYER_A_DETERMINISTIC = "layer_a_deterministic"
+
+# Pinned Quint (TypeScript backend: no Java, no binary download), shared by the trace shell and the scaffold.
+QUINT_PACKAGE = "@informalsystems/quint@0.35.0"
+QUINT_BACKEND = "typescript"
+QUINT_RUN_COMMAND = f"npx --yes {QUINT_PACKAGE} run --backend {QUINT_BACKEND}"
 
 GATE_LOOSENING_TOKENS: tuple[str, ...] = (
     "gate_loosening", "skip_test", "disable_ci", "continue-on-error", "downgrade_hook",

@@ -14,7 +14,7 @@ import math
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from .vocabulary import HOOK_KINDS, RIGOR_LEVELS
+from .vocabulary import HOOK_KINDS, QUINT_BACKEND, QUINT_PACKAGE, RIGOR_LEVELS
 
 # ---------------------------------------------------------------------------
 # Polyglot JSONL boundary trace contract
@@ -27,8 +27,6 @@ TRACE_MAX_RECORDS = 2000
 TRACE_MAX_LINE_BYTES = 65536
 DEFAULT_TRACE_ID = "default"
 
-QUINT_PACKAGE = "@informalsystems/quint@0.35.0"
-QUINT_BACKEND = "typescript"
 QUINT_NPX_ARGV: tuple[str, ...] = ("npx", "--yes", QUINT_PACKAGE)
 DEFAULT_MAX_SAMPLES = 500
 DEFAULT_MAX_STEPS = 8
@@ -623,6 +621,27 @@ def _gate_reasons(enabled: Any, rigor: Any, has_ui: Any, formal_specs_in_sync: A
     if formal_specs_in_sync is not True:
         reasons.append("formal_spec hooks are stale or unchecked")
     return reasons
+
+
+HOLDOUT_SCRIPT_RUNNERS: dict[str, str] = {".py": "python", ".js": "node", ".mjs": "node", ".cjs": "node"}
+_SCRIPT_FORBIDDEN_CHARS = frozenset("\\*?[]{}()<>;&|$`'\"!#@")
+
+
+def classify_holdout_script(rel_path: Any) -> Optional[str]:
+    """``"python"`` (``.py``) or ``"node"`` (``.js`` / ``.mjs`` / ``.cjs``) for an executable Black-Box boundary
+    script, else ``None`` (prose such as ``.md`` and every other file).
+
+    Only a canonical POSIX relative path qualifies: no leading ``/`` / ``~`` / ``@``, no empty, ``.`` or ``..``
+    segment, no backslash, wildcard, shell metacharacter, quote, whitespace or control character."""
+    if not isinstance(rel_path, str) or not rel_path or rel_path[0] in "/~@":
+        return None
+    if any(ch in _SCRIPT_FORBIDDEN_CHARS or ch.isspace() for ch in rel_path) or _has_control_chars(rel_path):
+        return None
+    if any(seg in ("", ".", "..") for seg in rel_path.split("/")):
+        return None
+    name = rel_path.rsplit("/", 1)[-1]
+    dot = name.rfind(".")
+    return HOLDOUT_SCRIPT_RUNNERS.get(name[dot:]) if dot > 0 else None
 
 
 def _blackbox_reasons(holdout_scenarios: Optional[Sequence[Mapping[str, Any]]]) -> list[str]:

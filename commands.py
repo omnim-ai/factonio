@@ -29,6 +29,7 @@ from .harness import (
     check_harness,
     prove_probe_sensitivity,
     prove_red_before_green,
+    run_blackbox_layer_a,
     show_harness,
     verify_formal_trace,
 )
@@ -260,6 +261,18 @@ def _print_harness_verify_trace(res: dict[str, Any]) -> None:
         print(f"  Error: {err}")
 
 
+def _print_harness_run_layer_a(res: dict[str, Any]) -> None:
+    la = res.get("layer_a_result") or {}
+    scenarios = res.get("holdout_scenarios") or []
+    print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Black-Box Layer A "
+          f"({la.get('scripts_passed', 0)}/{la.get('scripts_run', 0)} script(s) passed, "
+          f"{sum(1 for s in scenarios if s.get('executable'))}/{len(scenarios)} scenario(s) executable)")
+    for key in ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean"):
+        print(f"  {key}: {la.get(key)}")
+    for err in res.get("errors") or []:
+        print(f"  Error: {err}")
+
+
 _AUDIT_LIST_KEYS = (
     "uncovered_changed_files", "stale_features", "orphaned_globs",
     "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
@@ -298,6 +311,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "prove-red": _print_harness_prove_red,
     "prove-sensitivity": _print_harness_prove_sensitivity,
     "verify-trace": _print_harness_verify_trace,
+    "run-layer-a": _print_harness_run_layer_a,
 }
 
 
@@ -349,7 +363,9 @@ def _print_metrics(m: dict[str, Any]) -> None:
     )
     for label, key in (("Diff Check", "diff"), ("Black-Box Check", "blackbox")):
         b = v[key]
-        print(f"  {label}: pass={b['pass']} reject={b['reject']} inconclusive={b['inconclusive']} pass_rate={_rate(b['pass_rate'])}")
+        layer_a = f" deterministic_layer_a={b['deterministic_layer_a']}" if b.get("deterministic_layer_a") else ""
+        print(f"  {label}: pass={b['pass']} reject={b['reject']} inconclusive={b['inconclusive']} "
+              f"pass_rate={_rate(b['pass_rate'])}{layer_a}")
     print(
         f"  Rework: cards_with_rework={rw['cards_with_rework']} avg_runs={rw['avg_runs_per_implement_card'] or '-'}"
         f" first_pass_rate={_rate(rw.get('first_pass_rate'))}"
@@ -1272,11 +1288,11 @@ def _parser_metrics(sub: Any) -> Any:
 def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
-        help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, or replay a "
-        "formal JSONL trace against a repo's .factonio/ harness.",
+        help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
+        "formal JSONL trace, or run the deterministic Black-Box Layer A against a repo's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                      "verify-trace"],
+                                      "verify-trace", "run-layer-a"],
                    help="Harness action.")
     p.add_argument("repo", help="Repo slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
@@ -1286,7 +1302,7 @@ def _parser_harness(sub: Any) -> Any:
         dest="base_ref",
         default=None,
         help="audit: git ref to compare against (default: harness base_commit); "
-        "check: git ref whose committed harness gates must not be loosened (default: HEAD); "
+        "check / run-layer-a: git ref whose committed harness gates must not be loosened (default: HEAD); "
         "prove-red: required base ref at which --cmd must fail.",
     )
     p.add_argument(
@@ -1310,8 +1326,11 @@ def _parser_harness(sub: Any) -> Any:
                    help="verify-trace: schema-v1 JSONL boundary trace (relative paths resolve against the repo).")
     p.add_argument("--spec", dest="spec_path", default=None,
                    help="verify-trace: override the config's repo-relative `.qnt` spec_path.")
+    p.add_argument("--holdout-dir", dest="holdout_dir", default=None,
+                   help="run-layer-a: hidden scenario directory; executable .py/.js/.mjs/.cjs scripts run, prose "
+                   "scenarios are classified only.")
     p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
-                   help="prove-red / prove-sensitivity / verify-trace: per-run timeout in seconds.")
+                   help="prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout in seconds.")
     return p
 
 
@@ -1339,10 +1358,18 @@ def _run_harness_verify_trace(args: Any) -> dict[str, Any]:
                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
 
 
+def _run_harness_run_layer_a(args: Any) -> dict[str, Any]:
+    if not getattr(args, "holdout_dir", None):
+        raise ValueError("harness run-layer-a requires --holdout-dir <dir>")
+    return run_blackbox_layer_a(args.repo, holdout_dir=args.holdout_dir, base_ref=args.base_ref,
+                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
     "verify-trace": _run_harness_verify_trace,
+    "run-layer-a": _run_harness_run_layer_a,
 }
 
 

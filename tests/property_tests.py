@@ -431,6 +431,18 @@ class TestFormalVerificationProperties(unittest.TestCase):
         self.assertEqual(only_prose["blackbox_layer_b_required"], prose)
 
     @BOUNDED
+    @given(path=REL_PATH, ext=st.sampled_from([".py", ".js", ".mjs", ".cjs", ".md", ".txt", ""]),
+           bad=st.sampled_from(list("\\*?[]{}()<>;&|$`'\"!#@ \t\n\x00\x1b") + ["..", "~"]))
+    def test_holdout_script_classification_is_canonical_and_fail_closed(self, path: str, ext: str, bad: str) -> None:
+        runner = formal.classify_holdout_script(path + ext)
+        self.assertEqual(runner, formal.HOLDOUT_SCRIPT_RUNNERS.get(ext))
+        unsafe = [f"{bad}/{path}{ext}", f"/{path}{ext}", f"{path}/../x{ext}", f"./{path}{ext}", f"{path}//x{ext}"]
+        if len(bad) == 1 and bad != "~":
+            unsafe.append(f"{path}{bad}{ext}")
+        for candidate in unsafe:
+            self.assertIsNone(formal.classify_holdout_script(candidate), candidate)
+
+    @BOUNDED
     @given(values=st.lists(st.text(alphabet="abcdef", max_size=4), max_size=6))
     def test_set_literals_are_order_and_duplicate_invariant(self, values: list[str]) -> None:
         lit = formal.quint_literal(values, as_set=True)

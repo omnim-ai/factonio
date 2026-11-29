@@ -19,6 +19,8 @@ from .trail import query_decisions
 from .validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE
 from .vocabulary import (
     ARENA_TARGETS,
+    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
+    BLACKBOX_MODE_LAYER_A_AND_B as BLACKBOX_MODE_LAYER_A_AND_B,  # public re-export (orchestrator, metrics)
     INCONCLUSIVE_VERDICTS,
     PASS_VERDICTS,
     REJECT_VERDICTS,
@@ -671,6 +673,102 @@ def _apply_panel_status(
         out.update(verified=True, reason=f"Panel {pid} passed with every expected lane at {sha}.")
 
 
+def valid_layer_a_receipt(receipt: Any) -> bool:
+    """A clean, passing deterministic Black-Box Layer A receipt (`harness.run_blackbox_layer_a` `layer_a_result`).
+
+    Fail closed: a mapping with ``ran is True`` and ``ok is True``, no ``False`` / ``None`` sub-flag, and no
+    holdout reference in any key or value."""
+    if not isinstance(receipt, Mapping) or receipt.get("ran") is not True or receipt.get("ok") is not True:
+        return False
+    if any(v is False or v is None for v in receipt.values()):
+        return False
+    return not contains_holdout_reference(json.dumps(receipt, sort_keys=True, default=str))
+
+
+def _layer_a_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
+    return (ev.get("verify_blackbox_task_id") is None and ev.get("blackbox_card_id") is None
+            and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))
+
+
+def _deterministic_layer_a_status(
+    standard: list[dict[str, Any]],
+    *,
+    branch: str,
+    base_branch: str,
+    sha: str,
+    tenant: Optional[str],
+    trail_db: Optional[Path],
+) -> str:
+    """``pass`` / ``failed`` / ``none`` for the zero-LLM Black-Box Layer A recorded on `spawn_verify` (read-only).
+
+    Only the newest non-superseded ``layer_a_deterministic`` row naming one of ``standard``'s ``verify-diff`` cards
+    counts. It passes only with no Black-Box card ids, the exact ``(branch, base_branch, head_sha)`` target and a
+    `valid_layer_a_receipt`; any mismatch or malformed receipt is ``failed`` (fail closed)."""
+    diff_ids = {str(c["task_id"]) for c in standard if c["phase"] == "verify-diff"}
+    try:
+        rows = query_decisions(tenant=tenant or None, phase="verify", limit=500, db_path=trail_db,
+                               include_superseded=False)
+    except (sqlite3.Error, OSError, ValueError):
+        return "none"
+    for row in rows:
+        ev = row.get("evidence") or {}
+        if row.get("decision") != "spawn_verify" or ev.get("blackbox_mode") != BLACKBOX_MODE_LAYER_A_DETERMINISTIC:
+            continue
+        if str(ev.get("verify_diff_task_id")) not in diff_ids:
+            continue
+        target_ok = _layer_a_row_matches(ev, branch=branch, base_branch=base_branch, sha=sha)
+        return "pass" if target_ok and valid_layer_a_receipt(ev.get("layer_a_receipt")) else "failed"
+    return "none"
+
+
+def _phase_passed(cards: list[dict[str, Any]], phase: str) -> bool:
+    return any(c["phase"] == phase and c["status"] == "done" and c["verdict"] == "pass" for c in cards)
+
+
+def _apply_standard_status(
+    out: dict[str, Any],
+    standard: list[dict[str, Any]],
+    *,
+    blockers: list[dict[str, Any]],
+    blocker_note: str,
+    sha: str,
+    layer_a: str,
+) -> None:
+    """Standard-pair decision: blockers refuse; a passing deterministic Layer A (``layer_a``) stands in for the
+    missing Black-Box card, a failed one refuses; otherwise every card must be a done explicit pass."""
+    out["mode"] = "standard"
+    if blockers:
+        rejected = any(verdict_bucket(b["verdict"]) == "reject" for b in blockers)
+        out.update(consensus="reject" if rejected else "inconclusive", reason=blocker_note)
+        return
+    if layer_a != "none":
+        out["blackbox_mode"] = BLACKBOX_MODE_LAYER_A_DETERMINISTIC
+    if layer_a == "failed":
+        out.update(consensus="pending", reason="Deterministic Black-Box Layer A receipt is missing, malformed, "
+                   "mismatched or not passing: the target cannot be verified without a Black-Box card.")
+        return
+    diff_ok = _phase_passed(standard, "verify-diff")
+    bb_ok = layer_a == "pass" or _phase_passed(standard, "verify-blackbox")
+    all_ok = all(c["status"] == "done" and c["verdict"] == "pass" for c in standard)
+    if diff_ok and bb_ok and all_ok:
+        bb_label = "deterministic Black-Box Layer A" if layer_a == "pass" else "verify-blackbox"
+        out.update(verified=True, consensus="pass", reason=f"verify-diff and {bb_label} passed at {sha}.")
+        return
+    missing = [p for p, ok in (("verify-diff", diff_ok), ("verify-blackbox", bb_ok)) if not ok]
+    detail = f"missing a done explicit pass for {', '.join(missing)}" if missing else "a card is not done with an explicit pass"
+    out.update(consensus="pending", reason=f"Local verification incomplete: {detail}.")
+
+
+def _group_panels(
+    matched: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]],
+) -> dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]]:
+    panels: dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]] = {}
+    for task, runs, lane in matched:
+        if lane["panel_id"]:
+            panels.setdefault(lane["panel_id"], []).append((task, runs))
+    return panels
+
+
 def local_branch_verification_status(
     db_path: Path,
     *,
@@ -687,9 +785,12 @@ def local_branch_verification_status(
     its newest round decides: ``summarize_panel`` with the lane roster from ``spawn_verify`` must reach
     ``consensus: pass`` with ``merge_allowed`` and no missing lane (an unknown roster fails closed).
     Otherwise the standard pair needs a ``done`` ``verify-diff`` and a ``done`` ``verify-blackbox``
-    card, every matching card ``done`` with an explicit ``pass`` verdict. Any rejecting or inconclusive
-    standard card at that SHA refuses in both modes. Returns ``{verified, mode, consensus, reason,
-    panel_id, base_branch, lanes}``; `kanban.db` is opened ``mode=ro`` and never created.
+    card, every matching card ``done`` with an explicit ``pass`` verdict. Without any ``verify-blackbox`` card,
+    a ``spawn_verify`` row recording a passing deterministic Black-Box Layer A receipt for that exact target and
+    ``verify-diff`` card stands in for it (``blackbox_mode: layer_a_deterministic``); a missing, malformed,
+    mismatched or failing receipt refuses. Any rejecting or inconclusive standard card at that SHA refuses in
+    both modes. Returns ``{verified, mode, consensus, reason, panel_id, base_branch, lanes}`` (plus
+    ``blackbox_mode`` for a deterministic Layer A); `kanban.db` is opened ``mode=ro`` and never created.
     """
     sha = head_sha.strip().lower() if isinstance(head_sha, str) else ""
     repo_key = repo.strip().lower() if isinstance(repo, str) else ""
@@ -720,27 +821,14 @@ def local_branch_verification_status(
         + ", ".join(str(b["task_id"]) for b in blockers)
     ) if blockers else ""
 
-    panels: dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]] = {}
-    for task, runs, lane in matched:
-        if lane["panel_id"]:
-            panels.setdefault(lane["panel_id"], []).append((task, runs))
+    panels = _group_panels(matched)
     if panels:
         _apply_panel_status(out, panels, blockers=blockers, blocker_note=blocker_note, sha=sha, trail_db=trail_db)
         return out
-
-    diff_ok = any(c["phase"] == "verify-diff" and c["status"] == "done" and c["verdict"] == "pass" for c in standard)
-    bb_ok = any(c["phase"] == "verify-blackbox" and c["status"] == "done" and c["verdict"] == "pass" for c in standard)
-    all_ok = all(c["status"] == "done" and c["verdict"] == "pass" for c in standard)
-    out["mode"] = "standard"
-    if blockers:
-        rejected = any(verdict_bucket(b["verdict"]) == "reject" for b in blockers)
-        out.update(consensus="reject" if rejected else "inconclusive", reason=blocker_note)
-    elif diff_ok and bb_ok and all_ok:
-        out.update(verified=True, consensus="pass", reason=f"verify-diff and verify-blackbox passed at {sha}.")
-    else:
-        missing = [p for p, ok in (("verify-diff", diff_ok), ("verify-blackbox", bb_ok)) if not ok]
-        detail = f"missing a done explicit pass for {', '.join(missing)}" if missing else "a card is not done with an explicit pass"
-        out.update(consensus="pending", reason=f"Local verification incomplete: {detail}.")
+    has_bb_card = any(c["phase"] == "verify-blackbox" for c in standard)
+    layer_a = "none" if has_bb_card else _deterministic_layer_a_status(
+        standard, branch=branch, base_branch=bases[0], sha=sha, tenant=tenant, trail_db=trail_db)
+    _apply_standard_status(out, standard, blockers=blockers, blocker_note=blocker_note, sha=sha, layer_a=layer_a)
     return out
 
 
