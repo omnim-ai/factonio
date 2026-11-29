@@ -1651,7 +1651,8 @@ def _str_feature_map(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _path_fingerprint(path: Path) -> tuple[Any, ...]:
-    """`lstat`-based identity of one path (never following a symlink): regular files include a SHA-256."""
+    """`lstat`-based identity of one path (never following a symlink): regular files and directories include their
+    permission bits (a `chmod` is a mutation); regular files also include a SHA-256."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -1660,6 +1661,8 @@ def _path_fingerprint(path: Path) -> tuple[Any, ...]:
         return ("error", exc.errno)
     if stat.S_ISLNK(st.st_mode):
         return ("link", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", stat.S_IMODE(st.st_mode))
     if not stat.S_ISREG(st.st_mode):
         return ("other", stat.S_IFMT(st.st_mode))
     digest = hashlib.sha256()
@@ -1669,7 +1672,7 @@ def _path_fingerprint(path: Path) -> tuple[Any, ...]:
                 digest.update(chunk)
     except OSError as exc:
         return ("error", exc.errno)
-    return ("reg", st.st_size, st.st_mtime_ns, digest.hexdigest())
+    return ("reg", stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, digest.hexdigest())
 
 
 def _watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
@@ -2367,9 +2370,9 @@ def _covered_worktree_changes(
     root: Path, sha: str, covers: list[str], files: list[str], probe: dict[str, Optional[list[str]]],
     result: dict[str, Any],
 ) -> list[str]:
-    """Files changed since ``sha`` plus covered hidden-flag paths whose working tree differs. When the
-    `ls-files -v` probe fails, every inventoried file counts as changed so required specs fail closed."""
-    changed = _changed_files(root, sha, include_harness_dir=True)
+    """Files changed since ``sha`` plus covered hidden-flag paths whose working tree differs. Exec-bit edits count
+    even under `core.filemode=false`. When the `ls-files -v` probe fails, every inventoried file counts as changed so required specs fail closed."""
+    changed = _changed_files(root, sha, include_harness_dir=True, trust_filemode=True)
     if "hidden" not in probe:
         probe["hidden"] = _hidden_worktree_paths(root)
         if probe["hidden"] is None:
@@ -3035,13 +3038,19 @@ def _audit_base(root: Path, base_ref: Optional[str], manifest: Optional[dict[str
     return None, "none"
 
 
-def _changed_files(root: Path, base_sha: Optional[str], *, include_harness_dir: bool = False) -> list[str]:
+def _changed_files(
+    root: Path, base_sha: Optional[str], *, include_harness_dir: bool = False, trust_filemode: bool = False,
+) -> list[str]:
+    """Paths changed in ``base_sha..HEAD`` plus the working tree; ``trust_filemode`` forces `core.filemode=true` so
+    an exec-bit flip is never hidden by a repository's `core.filemode=false`."""
     changed: set[str] = set()
+    filemode = ["-c", "core.filemode=true"] if trust_filemode else []
     if base_sha:
         proc = _git_ro(root, ["diff", "--name-only", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
         if proc.returncode == 0:
             changed.update(p for p in proc.stdout.split("\0") if p)
-    proc = _git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
+    proc = _git_ro(root, [*filemode, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+                   timeout=60)
     if proc.returncode == 0:
         for rec in proc.stdout.split("\0"):
             if len(rec) > 3:

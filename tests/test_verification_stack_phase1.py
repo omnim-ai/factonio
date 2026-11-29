@@ -914,5 +914,70 @@ class TestFixRound4Regressions(unittest.TestCase):
             self.assertEqual(res["base_result"]["exit_code"], 1)
 
 
+class TestFixRound5Regressions(unittest.TestCase):
+    """Panel vp_e05a56bd8b: CQS fingerprints include permission bits, and required `formal_spec` freshness sees
+    exec-bit flips even under `core.filemode=false`."""
+
+    def test_cqs_chmod_of_hidden_or_ignored_executable_fails_closed(self):
+        from factonio.harness import run_cqs_checks
+
+        for label in ("ignored watched", "assume-unchanged tracked"):
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                extra = {"watch_paths": ["watched.sh"]} if label.startswith("ignored") else {}
+                repo = TestCqsChecks()._repo(home, ["chmod 644 watched.sh"], **extra)
+                _write(repo, "watched.sh", "#!/bin/sh\n")
+                os.chmod(repo / "watched.sh", 0o755)
+                if label.startswith("ignored"):
+                    _write(repo, ".gitignore", "build/\nwatched.sh\n")
+                    _commit_all(repo, "ignore watched.sh")
+                else:
+                    _commit_all(repo, "tracked executable")
+                    _git(repo, "update-index", "--assume-unchanged", "watched.sh")
+                self.assertEqual(_git(repo, "status", "--porcelain"), "")
+                res = run_cqs_checks(repo)
+                self.assertFalse(res["ok"], res["results"])
+                self.assertIn("watched.sh", res["results"][0]["state_changes"]["run_1"])
+                self.assertEqual(os.lstat(repo / "watched.sh").st_mode & 0o777, 0o644)
+
+    def test_cqs_chmod_of_watched_directory_fails_closed(self):
+        from factonio.harness import run_cqs_checks
+
+        with isolated_hermes_home() as home:
+            repo = TestCqsChecks()._repo(home, ["chmod 700 build"], watch_paths=["build"])
+            (repo / "build").mkdir()
+            os.chmod(repo / "build", 0o755)
+            res = run_cqs_checks(repo)
+            self.assertFalse(res["ok"], res["results"])
+            self.assertIn("build", res["results"][0]["state_changes"]["run_1"])
+
+    def test_exec_bit_flip_under_core_filemode_false_makes_required_formal_spec_stale(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            script = repo / "api" / "check.sh"
+            _write(repo, "api/check.sh", "#!/bin/sh\n")
+            os.chmod(script, 0o755)
+            sync = _commit_all(repo, "script")
+            self.assertIn("100755", _git(repo, "ls-files", "-s", "api/check.sh"))
+            bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], sync)])
+            _commit_all(repo, "harness")
+            _git(repo, "config", "core.filemode", "false")
+            self.assertTrue(_git(repo, "ls-files", "-v", "api/check.sh").startswith("H "))
+            chk = check_harness(str(repo), run_hooks=True)
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "in_sync")
+
+            os.chmod(script, 0o644)
+            self.assertEqual(_git(repo, "status", "--porcelain"), "")
+            chk = TestFixRound3Regressions()._assert_stale(repo)
+            self.assertEqual(chk["formal_invariants"]["stale_formal_specs"][0]["changed_files"], ["api/check.sh"])
+
+            os.chmod(script, 0o755)
+            chk = check_harness(str(repo), run_hooks=True)
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertEqual(chk["formal_invariants"]["invariants"][0]["status"], "in_sync")
+
+
 if __name__ == "__main__":
     unittest.main()
