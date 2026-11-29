@@ -6151,6 +6151,45 @@ process.stdout.write(JSON.stringify(out))
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required for desktop plugin checks")
+class TestCaptureStaticTargets(unittest.TestCase):
+    """`_capture_static` maps each README target to its harness page, viewport and output file."""
+
+    def _run(self, targets, qa_dir=None):
+        import contextlib
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location("capture_readme_media_static", PLUGIN_ROOT / "tools" / "capture_readme_media.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        calls = []
+
+        def fake_capture(chrome, url, dest, width, height, scale=1):
+            dest.write_bytes(b"png")
+            calls.append((url, dest.name, width, height, scale))
+
+        mod.capture_url = fake_capture
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(tmp)
+            mod._capture_static("chrome", "http://h", out, targets, qa_dir and out)
+            return calls
+
+    def test_static_targets_capture_their_own_page_and_viewport(self):
+        calls = self._run(["dashboard", "settings", "sidebar"])
+        self.assertEqual(calls, [
+            ("http://h/__harness/dashboard.html", "dashboard.png", 1240, 1080, 2),
+            ("http://h/__harness/sidebar.html", "sidebar.png", 1100, 1560, 2),
+            ("http://h/__harness/settings.html", "settings.png", 980, 680, 2),
+        ])
+
+    def test_unrequested_targets_are_skipped_and_qa_dir_adds_architecture_preview(self):
+        self.assertEqual(self._run(["repo-editor"]), [])
+        calls = self._run(["settings"], qa_dir=True)
+        self.assertEqual([c[1] for c in calls], ["settings.png", "architecture.png"])
+        self.assertEqual(calls[1][0], "http://h/docs/images/architecture.svg")
+
+
 class TestCaptureHarnessReactShim(unittest.TestCase):
     """The README capture harness must serve every React export desktop/plugin.js imports."""
 

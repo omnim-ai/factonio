@@ -1887,20 +1887,21 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
     _verify_image(dest, b"\x89PNG")
 
 
+# target -> (harness page, viewport width, viewport height) for the static PNG captures.
+STATIC_CAPTURES = {
+    "dashboard": ("dashboard.html", 1240, 1080),
+    "sidebar": ("sidebar.html", 1100, 1560),
+    "settings": ("settings.html", 980, 680),
+}
+
+
 def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
     """Static PNG screenshots plus the architecture QA preview."""
-    if "dashboard" in targets:
-        dest = out_dir / "dashboard.png"
-        capture_url(chrome, f"{base}/__harness/dashboard.html", dest, 1240, 1080, scale=2)
-        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-    if "sidebar" in targets:
-        dest = out_dir / "sidebar.png"
-        capture_url(chrome, f"{base}/__harness/sidebar.html", dest, 1100, 1560, scale=2)
-        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-    if "settings" in targets:
-        dest = out_dir / "settings.png"
-        capture_url(chrome, f"{base}/__harness/settings.html", dest, 980, 680, scale=2)
-        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    for target, (page, width, height) in STATIC_CAPTURES.items():
+        if target in targets:
+            dest = out_dir / f"{target}.png"
+            capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
+            print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
     if "architecture" in targets or qa_dir is not None:
         arch_dest = (qa_dir or out_dir) / "architecture.png"
         if "architecture" in targets or (REPO_ROOT / "docs" / "images" / "architecture.svg").is_file():
