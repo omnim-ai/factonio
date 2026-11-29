@@ -163,20 +163,41 @@ jobs:
           py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
           "$py" -m coverage run --data-file="$COV_DIR/.coverage" --source=. -m unittest discover -s tests -v
           "$py" -m coverage json --data-file="$COV_DIR/.coverage" -o "$COV_DIR/coverage.json"
-      - name: Verify .factonio/ harness (schema v2, hooks, CQS, property tests, code health, mutation)
+      - name: Formal model negative controls (broken Quint variant, forged JSONL trace)
+        working-directory: factonio
+        run: |
+          cfg=.factonio/formal/panel_consensus_trace.json
+          # Both must fail with exit 1 (a model / trace violation), never 0 (vacuous) or 2 (unrunnable).
+          set +e
+          python3 tools/formal_trace_check.py --config "$cfg" --spec .factonio/formal/panel_consensus_broken.qnt \
+            --module panel_consensus_broken --json > /dev/null
+          broken=$?
+          python3 tools/formal_trace_check.py --config "$cfg" --skip-model-check \
+            --trace .factonio/formal/panel_consensus_invalid_trace.jsonl --json > /dev/null
+          forged=$?
+          set -e
+          echo "broken variant exit=$broken, forged trace exit=$forged"
+          test "$broken" -eq 1 && test "$forged" -eq 1
+      - name: Verify .factonio/ harness (schema v2, hooks, CQS, property tests, code health, mutation, formal)
         working-directory: factonio
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           COV_DIR: ${{ runner.temp }}/factonio-coverage
+          FORMAL_DIR: ${{ runner.temp }}/factonio-formal
         run: |
           export PATH="${{ github.workspace }}/hermes-agent/.venv/bin:$PATH"
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
           mkdir -p "$d/plugins" && ln -s "$PWD" "$d/plugins/factonio"
           printf 'plugins:\n  enabled: [factonio]\n' > "$d/config.yaml"
+          # Live JSONL boundary trace from real `verification.aggregate_panel_verdicts` calls, written outside
+          # the checkout ($RUNNER_TEMP/factonio-formal); the required `panel-consensus-formal` hook replays it.
+          mkdir -p "$FORMAL_DIR"
+          python3 tools/formal_trace_check.py --emit-panel-trace "$FORMAL_DIR/panel_trace.jsonl" --json
           # The required `code-health` hook reads per-function coverage for its CRAP scores; the required
           # `mutation-core` hook mutates the pure-core functions changed since $BASE (FACTONIO_BASE_REF).
-          FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
+          FACTONIO_FORMAL_TRACE_JSONL="$FORMAL_DIR/panel_trace.jsonl" \
+            FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
             hermes factonio harness check . ${BASE:+--base "$BASE"} --run-doctor --run-hooks --run-cqs --json
 
   result:

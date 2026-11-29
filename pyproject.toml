@@ -26,6 +26,7 @@ files = [
     "store_kanban.py",
     "config.py",
     "verification.py",
+    "formal_verification.py",
     "harness_profiles.py",
     "watchdog.py",
     "profile_setup.py",

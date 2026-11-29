@@ -555,7 +555,8 @@ class TestSurfaces(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
-            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "prove-red", "prove-sensitivity"])
+            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
+                                                       "verify-trace"])
             for key in ("repo", "force", "dry_run", "hooks", "base_ref", "run_doctor", "run_hooks"):
                 self.assertIn(key, props)
             handler = tool["handler"]
@@ -800,21 +801,32 @@ class TestTestDirsExcludedFromSurfaces(unittest.TestCase):
 
 
 def _copy_tracked_checkout(src: Path, dest: Path) -> Path:
-    """Snapshot the checkout's tracked + untracked (non-ignored) files into a fresh single-commit repo."""
+    """Snapshot the checkout's tracked + untracked (non-ignored) files as a single root commit of a
+    `git clone --no-hardlinks` copy, so the source history (e.g. a `formal_spec` `sync_commit`) still resolves."""
     listed = subprocess.run(
         ["git", "--no-optional-locks", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=str(src), capture_output=True, text=True, check=False,
     )
     if listed.returncode != 0:
         raise unittest.SkipTest(f"{src} is not a git checkout: {listed.stderr.strip()}")
-    dest.mkdir(parents=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _git(dest.parent, "clone", "-q", "--no-hardlinks", str(src), dest.name)
+    # The history stays reachable from the clone's refs; the snapshot branch starts fresh from the working tree.
+    _git(dest, "checkout", "-q", "--orphan", "factonio-snapshot")
+    _git(dest, "rm", "-rqf", "--cached", ".")
+    for child in dest.iterdir():
+        if child.name == ".git":
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
     for rel in filter(None, listed.stdout.split("\0")):
         path = src / rel
         if not path.is_file():
             continue  # deleted-but-unstaged entries
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, dest / rel)
-    _git(dest, "init", "-q")
     _commit_all(dest, "snapshot")
     return dest
 
@@ -922,8 +934,12 @@ class TestRepoDogfoodHarness(unittest.TestCase):
                         "new_cli_commands", "removed_cli_commands", "stale_invariants", "dead_cover_globs",
                         "unresolved_sync_commits", "visual_baseline_changes"):
                 self.assertEqual(audit[key], [], key)
-            self.assertFalse(chk["formal_invariants"]["checked"])
+            # The required `panel-consensus-formal` hook ran Quint and its `covers: [verification.py]` is in sync.
+            self.assertTrue(ran.get("panel-consensus-formal"), chk["hook_results"])
+            self.assertTrue(chk["formal_invariants"]["checked"])
             self.assertEqual(chk["formal_invariants"]["dead_cover_globs"], [])
+            self.assertEqual(chk["formal_invariants"]["unresolved_sync_commits"], [])
+            self.assertEqual(chk["formal_invariants"]["stale_formal_specs"], [])
 
 
 def _fenced_block_after(text: str, marker: str) -> str:

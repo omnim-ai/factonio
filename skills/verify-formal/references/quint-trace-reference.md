@@ -1,0 +1,74 @@
+# Quint Trace Reference (`factonio:verify-formal`)
+
+## JSONL boundary trace (schema v1)
+
+One JSON object per non-blank UTF-8 line, emitted by any language at the code boundary:
+
+```json
+{"seq": 1, "trace_id": "two_vendor_pass", "event": "init", "state": {"lane_count": 0, "consensus": "inconclusive"}}
+{"seq": 2, "trace_id": "two_vendor_pass", "event": "add_lane", "args": {"vendor": "openai", "status": "done", "bucket": "pass"}, "state": {"lane_count": 1}}
+```
+
+| Key | Rule |
+| --- | --- |
+| `seq` | Required integer `>= 1` (never a bool), exactly `1, 2, 3, ...` per `trace_id`. |
+| `event` | Required Quint identifier; must be a key of the config's `event_actions`. The first event of every trace is `init`. |
+| `state` | Required object; keys must be config `state_vars`. Only the keys present are asserted. |
+| `args` | Optional object; its keys must equal `event_actions[event]` exactly. |
+| `trace_id` | Optional (default `default`); `[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}`. Traces may interleave. |
+| `ts` | Optional string (<= 64 chars), ignored by the replay. |
+
+Fail closed (`formal_verification.parse_and_validate_trace` raises `ValueError`) on: empty input, invalid JSON, a non-object line, unknown or missing keys, bad or out-of-order `seq`, unsafe identifiers, `NaN` / `Infinity` / overflowing numbers, control characters, a line over `TRACE_MAX_LINE_BYTES` (65,536), more than `TRACE_MAX_RECORDS` (2,000) records, unknown events, mismatched `args`, or unknown `state` keys. Values replayed into Quint must be bools, ints, quote-free strings, or homogeneous lists of them (`set_vars` render as `Set(...)`).
+
+## Trace config
+
+```json
+{
+  "schema_version": 1,
+  "spec_path": ".factonio/formal/panel_consensus.qnt",
+  "module": "panel_consensus",
+  "invariants": ["safety_inv"],
+  "stutter_action": "stutter",
+  "state_vars": ["lane_count", "known_vendors", "consensus", "merge_allowed"],
+  "set_vars": ["known_vendors"],
+  "event_actions": {"init": [], "add_lane": ["vendor", "status", "bucket"], "resolve_pending_lane": ["bucket"]},
+  "max_samples": 500, "max_steps": 8, "seed": 42
+}
+```
+
+`spec_path` is a canonical repo-relative `.qnt` path (no leading/trailing `/`, `./`, `//`, `\`, `..`, globs or whitespace); every name is a Quint identifier; `set_vars` is a subset of `state_vars`; `init` takes no args; bounds are positive integers (`seed >= 0`). Each event name is the Quint action it replays, with args passed positionally in the declared order.
+
+## Generated replay
+
+`formal_verification.generate_quint_trace_replay` writes one test per trace; every recorded state and every invariant is asserted after `init` and after each transition. A forbidden state fails with `QNT508 Assertion failed`; a transition the model does not allow fails with `QNT513 Cannot continue in 'then'`.
+
+```quint
+module _factonio_trace_replay {
+  import panel_consensus.* from "./panel_consensus"
+
+  // trace_id: two_vendor_pass
+  run trace_1_Test = init
+      .then(all { assert(lane_count == 0), assert(safety_inv), stutter })
+      .then(add_lane("openai", "done", "pass"))
+      .then(all { assert(lane_count == 1), assert(safety_inv), stutter })
+}
+```
+
+## Commands
+
+```bash
+# Model check + replay 5 real traces emitted from verification.aggregate_panel_verdicts (exit 0)
+python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json
+# Negative controls (exit 1): broken model variant, forbidden trace
+python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json
+python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --skip-model-check --trace .factonio/formal/panel_consensus_invalid_trace.jsonl --json
+# Emit the real traces for CI, then replay them through the harness
+python3 tools/formal_trace_check.py --emit-panel-trace "$RUNNER_TEMP/factonio-formal/panel_trace.jsonl"
+hermes factonio harness verify-trace . --config .factonio/formal/panel_consensus_trace.json --trace "$RUNNER_TEMP/factonio-formal/panel_trace.jsonl" --json
+```
+
+`tools/formal_trace_check.py` runs `parse -> typecheck -> run -> test` in a `factonio-quint-*` temp dir (removed afterwards; the checkout is never written). Trace source precedence: `--trace`, then `$FACTONIO_FORMAL_TRACE_JSONL`, then `--self-trace-panel`. The `formal_spec` hook receives its `trace_config` as `$FACTONIO_FORMAL_TRACE_CONFIG` (also the tool's default `--config`). Exit `0` pass, `1` model / trace violation or invalid JSONL, `2` invalid arguments / config or an unrunnable verifier (`126` / `127` / timeout). The same replay is `factonio_bootstrap_verify(action="verify-trace", config_path=..., trace_path=...)`.
+
+## Drift classifier
+
+`formal_verification.classify_formal_drift(changes, model_updated_from_code=..., model_check_passed=..., reproved_mutation_ok=..., trace_validation_passed=...)` takes `[{file, classification, summary, evidence?, replayed_against_code?}]` and returns `counts`, `model_drift_items`, `bug_candidate_items` (each with `confirmed_product_bug`), `unreplayed_bug_candidates`, `model_update_required`, `can_advance_sync_commit` and `blocking_reasons`.

@@ -47,6 +47,7 @@ skills/
   implement/SKILL.md         Phase 2: scoped worktree coding, tests, PR creation, fix rounds
   verify-diff/SKILL.md       Phase 3a: diff & spec review (blind to holdout/)
   verify-blackbox/SKILL.md   Phase 3b: live artifact & holdout/ execution (blind to git diff)
+  verify-formal/SKILL.md     Formal Quint/TLA+ models, real-trace replay & drift upkeep (blind to holdout/)
 tests/                       29 `test_*.py` modules (992 tests), all inside `isolated_hermes_home()`
   _env.py                    Clean-room `isolated_hermes_home()` context manager
   test_architecture_invariants.py  AST-checked 5-layer acyclic import DAG, no cross-module private imports, single kanban.db opener / SHA regex / git seam, `pyproject.toml` quality floor, stdlib-only `-S` eval closure

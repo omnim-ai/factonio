@@ -46,7 +46,7 @@ class TestPluginRegistration(unittest.TestCase):
                 f"Missing aux tasks: {aux_keys}",
             )
 
-            # 2. All 6 bundled skills resolvable as `factonio:<name>`
+            # 2. All 7 bundled skills resolvable as `factonio:<name>`
             expected_skills = {
                 "factonio:orchestrator",
                 "factonio:define",
@@ -54,6 +54,7 @@ class TestPluginRegistration(unittest.TestCase):
                 "factonio:implement",
                 "factonio:verify-diff",
                 "factonio:verify-blackbox",
+                "factonio:verify-formal",
             }
             self.assertTrue(expected_skills <= set(mgr._plugin_skills.keys()))
             for qname in expected_skills:
@@ -257,6 +258,58 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         rubric = prompt.split("3-way drift rubric", 1)[1]
         order = [rubric.index(f"   - `{k}`") for k in ("doc_drift", "harness_gap", "product_regression")]
         self.assertEqual(order, sorted(order))
+
+    def test_harness_audit_blueprint_formal_drift_upkeep_loop(self):
+        import factonio
+
+        prompt = factonio.HARNESS_AUDIT_BLUEPRINT_PROMPT
+        self._assert_all_in(prompt, (
+            "`factonio:verify-formal`", "4-way formal drift maintenance loop", "`no_effect`", "`model_drifted`",
+            "`intentional_promise_change` (with evidence)", "`bug_candidate`", "update the model from code before "
+            "rerunning", "re-prove the broken variant", "report model drift separately from product bugs",
+            "advance `sync_commit` only after the proof passes",
+        ), "harness-audit blueprint formal upkeep")
+        # The 3-way rubric stays first and intact; the formal loop follows it.
+        self.assertLess(prompt.index("`product_regression` (a required hook ran and failed)"),
+                        prompt.index("4-way formal drift maintenance loop"))
+        self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
+        self.assertNotIn("verify-formal", factonio.ORCHESTRATOR_PROMPT_SECTION)
+
+    def test_verify_formal_skill_contract_and_budget(self):
+        from factonio import SKILL_NAMES
+        from factonio.eval_skills import measure_skill_bloat
+
+        self.assertIn("verify-formal", SKILL_NAMES)
+        text = self._read("skills/verify-formal/SKILL.md")
+        self._assert_all_in(text, (
+            "name: verify-formal", "## Information Barrier", "Never search for, open, or read any `holdout/` directory",
+            "npx --yes @informalsystems/quint@0.35.0", "--backend typescript", "`mutation_proof`", "TLA+",
+            '"kind": "formal_spec"', "## 2. Counterexample UX", "Plain-English steps", "stateDiagram-v2",
+            "**Mandatory live replay:**", "## 3. Formal Drift Maintenance Loop", "`no_effect`", "`model_drifted`",
+            "`intentional_promise_change`", "`bug_candidate`", "**Update the model from code before rerunning**",
+            "**Re-prove:**", "**Report model drift and product bugs separately:**",
+            "**Advance `sync_commit` only after the proof passes**", "references/quint-trace-reference.md",
+        ), "verify-formal skill")
+        ref = self._read("skills/verify-formal/references/quint-trace-reference.md")
+        self._assert_all_in(ref, (
+            "TRACE_MAX_LINE_BYTES", "TRACE_MAX_RECORDS", "--self-trace-panel", "harness verify-trace",
+            "FACTONIO_FORMAL_TRACE_JSONL", "FACTONIO_FORMAL_TRACE_CONFIG", "QNT508", "QNT513",
+        ), "quint trace reference")
+        self.assertNotIn("holdout", ref)
+        res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "verify-formal" / "SKILL.md")
+        self.assertLess(res["estimated_tokens"], 3000)
+        for skill in SKILL_NAMES:
+            self.assertLessEqual(measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")["estimated_tokens"],
+                                 4500, skill)
+
+    def test_verify_diff_and_blackbox_fast_path_layer_sections(self):
+        diff = self._read("skills/verify-diff/SKILL.md")
+        self._assert_all_in(diff, ("## Earned Fast Path (`## Verification Mode`)", "**Gate-Integrity + Intent**",
+                                   "escalates to the full checklist"), "verify-diff fast path")
+        bb = self._read("skills/verify-blackbox/SKILL.md")
+        self._assert_all_in(bb, ("**Layer A / Layer B split (`## Black-Box Execution Layers`):**",
+                                 "Layer A (executable holdout scripts", "always runs", "`disclosed_limits`"),
+                            "verify-blackbox layers")
 
     def test_orchestrator_merge_gate_rigor(self):
         text = self._read("skills/orchestrator/SKILL.md")
@@ -523,7 +576,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 5 and cells[0] not in ("Rule", "---"):
                 rows[cells[0]] = cells[1:]
-        self.assertEqual(len(rows), 20, rows)
+        self.assertEqual(len(rows), 21, rows)
 
         def row(prefix: str) -> list[str]:
             return next(v for k, v in rows.items() if k.startswith(prefix))
@@ -554,6 +607,10 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("`mutation-core`", row("Differential mutation kill rate")[0])
         self.assertEqual(row("Differential mutation kill rate")[1], "Harness")
         self.assertIn("`prove_probe_sensitivity`", row("Non-vacuous verification probes")[0])
+        # Verification Stack Phase 4 formal model + real-trace conformance.
+        self.assertIn("`panel-consensus-formal`", row("Formal model + real-trace conformance")[0])
+        self.assertIn("`tools/formal_trace_check.py`", row("Formal model + real-trace conformance")[0])
+        self.assertEqual(row("Formal model + real-trace conformance")[1], "Harness + Test")
         self.assertIn("tests/test_architecture_invariants.py", row("Acyclic 5-layer import DAG")[0])
         self.assertIn("tests/test_unified_trail_recording.py", row("Unified domain trail recording")[0])
         self.assertIn("tests/test_dashboard_identity_and_settings.py", row("Atomic, locked `config.save_settings`")[0])

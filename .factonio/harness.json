@@ -34,6 +34,7 @@
       "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
       "python3 tools/code_health_check.py --json",
       "python3 tools/mutation_check.py --all --json",
+      "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --run-cqs --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness audit \"$PWD\" --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio --json models",
@@ -112,7 +113,8 @@
         "`store_kanban.open_kanban_ro` is the only `kanban.db` opener: `Path.resolve().as_uri() + \"?mode=ro\"` keeps paths containing `?` or `#` intact, and `chunked_in_query` splits `IN (...)` lists into <= 500-id chunks",
         "`validators.FULL_SHA_RE` is the single full-SHA regex (40 or 64 hex); `validate_full_sha` lowercases and refuses abbreviations",
         "`verification` owns phase classification, panel / arena / mode stamp parsing, card targets and verdicts, panel consensus and local-branch verification status, re-exported unchanged by `metrics` and `orchestrator`",
-        "`watchdog.scan_stuck_cards` reads comments, latest runs and events in batched chunked queries instead of per-card queries"
+        "`watchdog.scan_stuck_cards` reads comments, latest runs and events in batched chunked queries instead of per-card queries",
+        "`verification.py` stays byte-identical since the `panel-consensus-formal` `sync_commit`, so the required Quint model of `aggregate_panel_verdicts` is in sync; editing it without re-proving the model fails `harness check --base` and `harness audit` closed"
       ]
     },
     {
@@ -287,7 +289,29 @@
         "`mutation_tools` capabilities (`python-mutation-check`, `mutmut`, `stryker` via a local `node_modules` install only, `gremlins`, `cargo-mutants`) scaffold an always-optional `mutation` hook that fresh `init --prove` never runs",
         "`harness prove-sensitivity <repo> --cmd <positive> --negative-cmd <faulted> [--timeout N] [--json]` (and `action=\"prove-sensitivity\"`) exits 0 only when the positive control exits 0 and the negative control fails for real (`vacuous` on exit 0, `unrunnable` on 126 / 127 / timeout), without writing to the repo",
         "`sensitivity_probes` are validated, kept on `init --force`, proven by `init --prove` / `--dry-run --prove` with `verified_commit` / `verified_at` / `exit_code` receipts; a vacuous or unrunnable probe rolls `.factonio/` back byte-for-byte with `failed_sensitivity_probes`, and removing a committed probe is `removed_sensitivity_probes`",
-        "`detect_harness_gate_loosening` shares the validation predicates: a live `mutation` `min_kill_rate` of `101`, `-5`, `\"80\"`, `true`, `null` or infinity (vs committed `80`) is `loosened_mutation_hooks`, and a live `code_health` `max_clone_percent` outside `[0, 100]` or non-numeric, or a non-positive / boolean `max_crap`, is `loosened_code_health_hooks`, while equal or tighter in-range values (`80`, `90`, `100`) stay clean"
+        "`detect_harness_gate_loosening` shares the validation predicates: a live `mutation` `min_kill_rate` of `101`, `-5`, `\"80\"`, `true`, `null` or infinity (vs committed `80`) is `loosened_mutation_hooks`, and a live `code_health` `max_clone_percent` outside `[0, 100]` or non-numeric, or a non-positive / boolean `max_crap`, is `loosened_code_health_hooks`, while equal or tighter in-range values (`80`, `90`, `100`) stay clean",
+        "`formal_spec` hooks may declare an optional canonical repo-relative `trace_config` (explicit null refused, rejected on other kinds) that round-trips through verify.md, reaches the hook as `FACTONIO_FORMAL_TRACE_CONFIG`, and whose change or removal is `gate_loosening.loosened_formal_hooks`"
+      ]
+    },
+    {
+      "id": "formal-verification",
+      "surface": "Formal model checking, JSONL boundary traces & earned fast paths",
+      "paths": [
+        "formal_verification.py",
+        "tools/formal_trace_check.py"
+      ],
+      "commands": [
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_verification_stack_phase4 -v'",
+        "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json"
+      ],
+      "scenarios": [
+        "The committed Quint artifacts under `.factonio/formal/` (`panel_consensus.qnt`, the deliberately broken `panel_consensus_broken.qnt`, the `panel_consensus_trace.json` trace config and the forged `panel_consensus_invalid_trace.jsonl`) are exercised by the required `panel-consensus-formal` hook, its `mutation_proof` and the `panel-consensus-trace-sensitivity` probe (harness globs never inventory `.factonio/` itself)",
+        "`python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json` exits 0: Quint 0.35.0 `--backend typescript` (no Java, no binary download) parses, typechecks and model-checks `safety_inv`, then replays 5 real `verification.aggregate_panel_verdicts` traces (19 records) in a `factonio-quint-*` temp dir; the checkout is never written (even a cold checkout with `PYTHONDONTWRITEBYTECODE` unset gains no `__pycache__` / `*.pyc`)",
+        "The broken variant (`--spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken`) and the forged trace (`--skip-model-check --trace .factonio/formal/panel_consensus_invalid_trace.jsonl`) exit 1; invalid arguments, a bad config or an unrunnable verifier (126 / 127 / timeout) exit 2",
+        "`parse_and_validate_trace` fails closed on empty input, invalid JSON, non-object lines, unknown / missing keys, non-int / bool / out-of-order `seq` per `trace_id`, unsafe identifiers, NaN / Infinity, control characters, > 65,536-byte lines, > 2,000 records, unknown events, mismatched args and unknown state keys",
+        "`classify_formal_drift` reports model drift (`model_drifted`, `intentional_promise_change` with evidence) separately from `bug_candidate` items (confirmed only after live replay) and sets `can_advance_sync_commit` only when every proof passed",
+        "`evaluate_verification_fast_path` keeps Black-Box Layer A always required and grants `diff_mode: fast_path` / skips Layer B only for standard-rigor, non-UI, pure-core changes with no high-risk paths, green required architecture + property / mutation / formal hooks, in-sync formal specs and a clean Layer A; malformed, nameless, duplicate or contradictory `required_hooks` / `hook_results` entries (a passing result never outvotes an `ok: false` one), non-bool holdout `executable` flags and malformed Layer A results escalate to `diff_mode: full` with Layer B required, on the pure core and on real `spawn_verification_pair` cards",
+        "`hermes factonio harness verify-trace <repo> --config <trace_config> --trace <trace.jsonl> --json` exits 0 on a conforming trace and 1 on a forbidden one; `factonio_bootstrap_verify(action=\"verify-trace\")` returns the same receipt"
       ]
     },
     {
@@ -597,7 +621,7 @@
       "kind": "property_test",
       "command": "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
       "optional": false,
-      "description": "Deterministic Hypothesis properties over the pure core (validators, vocabulary, trail.render, harness, harness_profiles, verification); no .hypothesis/ files."
+      "description": "Deterministic Hypothesis properties over the pure core (validators, vocabulary, trail.render, harness, harness_profiles, verification, formal_verification); no .hypothesis/ files."
     },
     {
       "name": "code-health",
@@ -619,6 +643,26 @@
       "min_kill_rate": 80,
       "max_mutants": 60,
       "changed_only": true
+    },
+    {
+      "name": "panel-consensus-formal",
+      "kind": "formal_spec",
+      "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
+      "optional": false,
+      "timeout": 600,
+      "description": "Quint model of verification.aggregate_panel_verdicts (pinned @informalsystems/quint@0.35.0, --backend typescript, no Java) model-checked for safety_inv, then real JSONL traces replayed: $FACTONIO_FORMAL_TRACE_JSONL when set (CI), else 5 traces emitted from the real code.",
+      "covers": [
+        "verification.py"
+      ],
+      "sync_commit": "3c31eebe3836fe1486b741f3bed0d09665366c28",
+      "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
+      "mutation_proof": {
+        "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
+        "verified_commit": "4652050bc39925af582d0958df41ada77621c745",
+        "verified_at": "2026-11-29T12:36:52Z",
+        "exit_code": 1
+      },
+      "trace_config": ".factonio/formal/panel_consensus_trace.json"
     },
     {
       "name": "desktop-syntax",
@@ -651,6 +695,16 @@
       "description": "The skill-bloat gate passes on the bundled skills and rejects an over-budget SKILL.md written to a temp dir (read-only, stdlib only).",
       "verified_commit": "a4d41c84488aa540fec779e4b01efe50d85ca668",
       "verified_at": "2026-11-29T10:31:10Z",
+      "exit_code": 1
+    },
+    {
+      "name": "panel-consensus-trace-sensitivity",
+      "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
+      "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --skip-model-check --trace .factonio/formal/panel_consensus_invalid_trace.jsonl --json",
+      "timeout": 300,
+      "description": "The Quint trace replay passes on 5 real verification.aggregate_panel_verdicts traces and rejects a forged single-vendor pass trace (read-only, temp dir only).",
+      "verified_commit": "4652050bc39925af582d0958df41ada77621c745",
+      "verified_at": "2026-11-29T12:36:52Z",
       "exit_code": 1
     }
   ],

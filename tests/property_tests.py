@@ -57,6 +57,7 @@ render = _load("trail.render")
 harness = _load("harness")
 harness_profiles = _load("harness_profiles")
 verification = _load("verification")
+formal = _load("formal_verification")
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
@@ -342,6 +343,131 @@ class TestArchitectureBaselineProperties(unittest.TestCase):
         self.assertTrue(profiles)
         self.assertEqual(profiles, sorted(profiles, key=order.index))
         self.assertEqual(profiles == ["generic"], not set(stack) & {"python", "node", "go", "rust"})
+
+
+IDENT = st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=8).filter(
+    lambda s: s not in formal._QUINT_RESERVED)
+TRACE_VALUE = st.one_of(st.booleans(), st.integers(-1000, 1000), st.text(alphabet="abcxyz -_.", max_size=8),
+                        st.lists(st.integers(0, 9), max_size=4))
+TRACE_STEP = st.tuples(st.sampled_from(["t1", "t2", "t3"]), st.sampled_from(["init", "add", "drop"]),
+                       st.dictionaries(IDENT, TRACE_VALUE, max_size=4))
+DRIFT_ITEM = st.fixed_dictionaries({
+    "file": st.sampled_from(["verification.py", "vocabulary.py", "a/b.py"]),
+    "classification": st.sampled_from(list(formal.FORMAL_DRIFT_CLASSES)),
+    "summary": st.just("changed"),
+    "evidence": st.just("spec.md line 4"),
+    "replayed_against_code": st.booleans(),
+})
+FLAG = st.sampled_from([True, False, None])
+HIGH_RISK_FILE = st.sampled_from([".factonio/harness.json", ".github/workflows/ci.yml", "pyproject.toml",
+                                  "store_kanban.py", "eval_skills.py", "commands.py", "dashboard/x.py",
+                                  "desktop/plugin.js", "lib/auth.py", "db/schema.sql"])
+PANEL_LANE = st.one_of(
+    st.tuples(st.sampled_from(["openai", "anthropic", "google", "unknown"]), st.just("done"),
+              st.sampled_from(["pass", "reject", "inconclusive"])),
+    st.tuples(st.sampled_from(["openai", "anthropic", "google", "unknown"]), st.just("running"), st.just("pending")),
+)
+
+
+def _eligible_fast_path(**over: Any) -> dict[str, Any]:
+    return {"enabled": True, "rigor": "standard", "changed_files": ["validators.py"],
+            "pure_core_globs": ["*.py", "**"], "required_hooks": [{"name": "a", "kind": "architecture"},
+                                                                  {"name": "p", "kind": "property_test"}],
+            "hook_results": [{"name": "a", "ok": True}, {"name": "p", "ok": True}],
+            "layer_a_result": {"ran": True, "ok": True}, "holdout_scenarios": [{"executable": True}],
+            "has_ui": False, "formal_specs_in_sync": True, **over}
+
+
+class TestFormalVerificationProperties(unittest.TestCase):
+    @BOUNDED
+    @given(steps=st.lists(TRACE_STEP, min_size=1, max_size=12))
+    def test_valid_traces_round_trip_and_reordering_fails_closed(self, steps: list[Any]) -> None:
+        seqs: dict[str, int] = {}
+        records = []
+        for trace_id, event, state in steps:
+            seqs[trace_id] = seqs.get(trace_id, 0) + 1
+            records.append({"seq": seqs[trace_id], "trace_id": trace_id, "event": event, "state": state})
+        raw = "".join(json.dumps(r) + "\n" for r in records)
+        parsed = formal.parse_and_validate_trace(raw)
+        self.assertEqual((parsed["record_count"], parsed["trace_count"]), (len(records), len(seqs)))
+        flat = [(r["trace_id"], r["seq"], r["event"], r["state"]) for recs in parsed["traces"].values() for r in recs]
+        self.assertEqual(sorted(flat, key=repr), sorted(((r["trace_id"], r["seq"], r["event"], r["state"])
+                                                         for r in records), key=repr))
+        broken = [dict(r) for r in records]
+        broken[-1]["seq"] += 1
+        with self.assertRaises(ValueError):
+            formal.parse_and_validate_trace("".join(json.dumps(r) + "\n" for r in broken))
+
+    @BOUNDED
+    @given(items=st.lists(DRIFT_ITEM, max_size=6), updated=FLAG, checked=FLAG, reproved=FLAG, traced=FLAG)
+    def test_drift_gate_never_advances_past_a_bug_or_a_missing_proof(self, items: list[dict[str, Any]], updated: Any,
+                                                                     checked: Any, reproved: Any, traced: Any) -> None:
+        res = formal.classify_formal_drift(items, model_updated_from_code=updated, model_check_passed=checked,
+                                           reproved_mutation_ok=reproved, trace_validation_passed=traced)
+        self.assertEqual(sum(res["counts"].values()), len(items))
+        self.assertEqual(len(res["model_drift_items"]) + len(res["bug_candidate_items"]) + res["counts"]["no_effect"],
+                         len(items))
+        if res["can_advance_sync_commit"]:
+            self.assertEqual(res["bug_candidate_items"], [])
+            self.assertTrue(checked is True and reproved is True and traced is True)
+            self.assertTrue(updated is True or not res["model_drift_items"])
+        self.assertEqual(res["can_advance_sync_commit"], not res["blocking_reasons"])
+
+    @BOUNDED
+    @given(extra=st.lists(HIGH_RISK_FILE, min_size=1, max_size=3), rigor=st.sampled_from(["standard", "high"]),
+           prose=st.booleans())
+    def test_escalation_is_monotonic_and_layer_a_always_runs(self, extra: list[str], rigor: str, prose: bool) -> None:
+        base = formal.evaluate_verification_fast_path(**_eligible_fast_path())
+        self.assertEqual((base["diff_mode"], base["blackbox_layer_b_required"]), ("fast_path", False))
+        scenarios = [{"executable": True}, {"executable": not prose}]
+        res = formal.evaluate_verification_fast_path(**_eligible_fast_path(
+            changed_files=["validators.py", *extra], rigor=rigor, holdout_scenarios=scenarios))
+        self.assertEqual(res["diff_mode"], "full")
+        self.assertTrue(res["blackbox_layer_a_required"])
+        self.assertTrue(res["blackbox_layer_b_required"])
+        self.assertTrue({h["file"] for h in res["high_risk_files"]} >= set(extra))
+        only_prose = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=scenarios))
+        self.assertEqual(only_prose["diff_mode"], "fast_path")
+        self.assertEqual(only_prose["blackbox_layer_b_required"], prose)
+
+    @BOUNDED
+    @given(values=st.lists(st.text(alphabet="abcdef", max_size=4), max_size=6))
+    def test_set_literals_are_order_and_duplicate_invariant(self, values: list[str]) -> None:
+        lit = formal.quint_literal(values, as_set=True)
+        self.assertEqual(lit, formal.quint_literal(sorted(set(values), reverse=True), as_set=True))
+        self.assertTrue(lit.startswith("Set(") and lit.endswith(")"))
+
+    @BOUNDED
+    @given(lanes=st.lists(PANEL_LANE, max_size=4))
+    def test_aggregate_panel_verdicts_satisfies_the_formal_model_invariants(self, lanes: list[Any]) -> None:
+        tool = _load_formal_tool()
+        result = verification.aggregate_panel_verdicts(
+            [{"vendor": v, "status": s, "verdict": b if s == "done" else None} for v, s, b in lanes])
+        st_ = tool._panel_state(result)
+        self.assertEqual(st_["merge_allowed"], st_["consensus"] == "pass")
+        if st_["consensus"] == "pass":
+            self.assertTrue(st_["lane_count"] >= 2 and st_["distinct_vendor_count"] >= 2)
+            self.assertEqual(st_["completed_count"], st_["lane_count"])
+        if st_["reject_count"]:
+            self.assertEqual(st_["consensus"], "reject")
+        if st_["inconclusive_count"] or st_["pending_count"]:
+            self.assertFalse(st_["merge_allowed"])
+        self.assertEqual(st_["lane_count"], st_["pass_count"] + st_["reject_count"] + st_["inconclusive_count"]
+                         + st_["pending_count"])
+        self.assertEqual(st_["distinct_vendor_count"], len(st_["known_vendors"]))
+        if st_["has_disagreement"]:
+            self.assertNotEqual(st_["consensus"], "pass")
+
+
+def _load_formal_tool() -> types.ModuleType:
+    if "_formal_trace_check_props" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("_formal_trace_check_props", ROOT / "tools" /
+                                                      "formal_trace_check.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["_formal_trace_check_props"] = module
+        spec.loader.exec_module(module)
+    return sys.modules["_formal_trace_check_props"]
 
 
 if __name__ == "__main__":
