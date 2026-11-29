@@ -622,18 +622,22 @@ _CONTRACT_TOKEN_MAX_CHARS = 1024
 FormalContractEntry = tuple[str, list[str], Optional[str], Optional[str]]
 
 
-def _contract_token(value: Any) -> Optional[str]:
+def _safe_inline_token(value: Any) -> Optional[str]:
     """A value safe to render inside backticks on one card line; ``None`` (drop it) otherwise.
 
     Fail closed: non-strings, empty or oversized values, backticks, any Unicode ``C*`` character (control,
-    format / bidi, surrogate, private-use, unassigned), line / paragraph separators and any holdout reference
-    are dropped, so a malformed `.factonio/` field never reaches an Implementation card.
+    format / bidi, surrogate, private-use, unassigned) and line / paragraph separators are dropped, so a
+    malformed `.factonio/` field never reaches a card body.
     """
     if not isinstance(value, str) or not value.strip() or len(value) > _CONTRACT_TOKEN_MAX_CHARS:
         return None
-    if any(_unsafe_contract_char(ch) for ch in value) or contains_holdout_reference(value):
-        return None
-    return value
+    return None if any(_unsafe_contract_char(ch) for ch in value) else value
+
+
+def _contract_token(value: Any) -> Optional[str]:
+    """A `_safe_inline_token` that also carries no holdout reference (Implementation cards are holdout-blind)."""
+    token = _safe_inline_token(value)
+    return None if token is None or contains_holdout_reference(token) else token
 
 
 def _unsafe_contract_char(ch: str) -> bool:
@@ -649,10 +653,20 @@ def _contract_relpath(value: Any) -> Optional[str]:
     return token if all(part not in ("", ".", "..") for part in token.split("/")) else None
 
 
-def _contract_hooks_line(hooks: list[dict[str, Any]]) -> Optional[str]:
+def _contract_hooks_line(hooks: list[dict[str, Any]], *, forbid_holdout: bool = True) -> Optional[str]:
+    """``- Declared hooks:`` line for valid hooks (``None`` when none survive).
+
+    Non-dict entries and hooks whose ``name`` / ``kind`` fail the token check are dropped; only an omitted
+    or ``None`` ``kind`` defaults to ``custom``. ``forbid_holdout=False`` (Black-Box cards) skips the holdout
+    reference check but keeps every inline-safety rule.
+    """
+    token = _contract_token if forbid_holdout else _safe_inline_token
     rendered = []
     for hook in hooks:
-        name, kind = _contract_token(hook.get("name")), _contract_token(hook.get("kind") or "custom")
+        if not isinstance(hook, dict):
+            continue
+        raw_kind = hook.get("kind")
+        name, kind = token(hook.get("name")), token("custom" if raw_kind is None else raw_kind)
         if name and kind:
             rendered.append(f"`{name}` ({kind}, {'optional' if hook.get('optional') else 'required'})")
     return f"- Declared hooks: {', '.join(rendered)}" if rendered else None
@@ -776,8 +790,9 @@ def _discover_formal_contract_paths(
             continue
         covers = [c for c in hook.get("covers") or [] if isinstance(c, str)] if isinstance(hook.get("covers"), list) else []
         trace_config = hook.get("trace_config") if isinstance(hook.get("trace_config"), str) else None
-        entries.append((str(hook.get("name") or ""), covers, trace_config, _trace_config_spec_path(root, trace_config)))
-    named = {e[3] for e in entries} | {e[2] for e in entries}
+        name = hook.get("name") if isinstance(hook.get("name"), str) else ""
+        entries.append((name, covers, trace_config, _trace_config_spec_path(root, trace_config)))
+    named = {p for e in entries if e[0] for p in (e[2], e[3]) if p}
     return entries, [p for p in _formal_dir_specs(root) if p not in named]
 
 
@@ -978,20 +993,17 @@ def _format_harness_section(repo_path: str | Path, *, checkout: str = "the PR he
         return ""
     if not info.get("present"):
         return ""
+    verify_md = _safe_inline_token(info.get("verify_md"))
+    if not verify_md:
+        return ""
     stages = " -> ".join(REQUIRED_SECTIONS)
-    lines = [
-        "## Repo Verification Harness",
-        f"- Playbook: `{info['verify_md']}` (`.factonio/verify.md`)",
-    ]
-    if info.get("harness_json"):
-        lines.append(f"- Manifest: `{info['harness_json']}` (`.factonio/harness.json`)")
-    hooks = [h for h in info.get("hooks") or [] if isinstance(h, dict) and h.get("name")]
-    if hooks:
-        rendered = ", ".join(
-            f"`{h['name']}` ({h.get('kind', 'custom')}, {'optional' if h.get('optional') else 'required'})"
-            for h in hooks
-        )
-        lines.append(f"- Declared hooks: {rendered}")
+    lines = ["## Repo Verification Harness", f"- Playbook: `{verify_md}` (`.factonio/verify.md`)"]
+    manifest = _safe_inline_token(info.get("harness_json"))
+    if manifest:
+        lines.append(f"- Manifest: `{manifest}` (`.factonio/harness.json`)")
+    hooks_line = _contract_hooks_line(info.get("hooks") or [], forbid_holdout=False)
+    if hooks_line:
+        lines.append(hooks_line)
     lines += [
         "",
         f"Read `.factonio/verify.md` (and `.factonio/harness.json` when present) from your fresh checkout of {checkout} "
