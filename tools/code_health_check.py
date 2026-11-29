@@ -146,11 +146,14 @@ def analyze_source(path: str, source: str, *, max_crap: float, changed: Optional
 
 
 def hunk_lines(diff: str) -> set[int]:
-    """Added / modified new-side line numbers of one file's ``git diff -U0`` (its ``@@`` hunk headers only)."""
+    """Added / modified new-side line numbers of one file's ``git diff -U0`` (its ``@@`` hunk headers only).
+
+    A deletion-only hunk (``+N,0``: removed after new line ``N``) contributes both surviving neighbours ``N`` and
+    ``N + 1``, so the function a statement was deleted from stays in the changed-function scope."""
     lines: set[int] = set()
     for start, count in _HUNK_RE.findall(diff):
         first, n = int(start), 1 if count == "" else int(count)
-        lines.update(range(first, first + n))
+        lines.update(range(first, first + n) if n else (max(1, first), first + 1))
     return lines
 
 

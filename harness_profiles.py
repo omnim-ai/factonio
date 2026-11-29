@@ -11,7 +11,6 @@ from __future__ import annotations
 import ast
 import json
 import re
-import shlex
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -391,6 +390,13 @@ def _hook(name: str, kind: str, command: str, ready: bool, description: str, **m
             **meta}
 
 
+def _native(name: str, kind: str, command: str, configured: bool, description: str) -> dict[str, Any]:
+    """An external native hook: always scaffolded ``optional`` (init never runs repo tools such as `npm test`);
+    the repo owner promotes it to required once it passes (or is baselined) on this repository."""
+    note = " Configured and installed here: make it required once it passes on this repository." if configured else ""
+    return _hook(name, kind, command, False, description + note)
+
+
 def _placeholder(kind: str) -> str:
     return f"sh -c 'echo \"factonio: declare a real {kind} check for this repository\" >&2; exit 1'"
 
@@ -420,9 +426,9 @@ def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[
     prop_files = sorted(f for f in files if f == "tests/property_tests.py"
                         or (f.startswith("tests/test_") and "propert" in f and f.endswith(".py")))
     if prop_files and _ready(hypothesis):
-        prop = _hook("property-tests", "property_test",
-                     f"uv run --with hypothesis python3 -m unittest {' '.join(prop_files)} -v", True,
-                     "Hypothesis property tests.")
+        prop = _native("property-tests", "property_test",
+                       f"uv run --with hypothesis python3 -m unittest {' '.join(prop_files)} -v", True,
+                       "Hypothesis property tests.")
     else:
         prop = _hook("property-tests", "property_test",
                      "uv run --with hypothesis python3 -m unittest discover -s tests -p 'test_*propert*.py'", False,
@@ -438,12 +444,12 @@ def _js_hooks(profile: Mapping[str, Any], files: set[str]) -> list[dict[str, Any
     target = "src" if any(f.startswith("src/") for f in files) else "."
     # Declaring the dependency is not enough: the rules file must exist for depcruise to have anything to check.
     has_rules = bool(cruiser.get("paths"))
-    arch = _hook("architecture-js", "architecture", f"npx --no-install depcruise --config {config}{known} {target}",
-                 _ready(cruiser) and has_rules, "dependency-cruiser rules (ratcheted by the known-violations baseline).")
+    arch = _native("architecture-js", "architecture", f"npx --no-install depcruise --config {config}{known} {target}",
+                   _ready(cruiser) and has_rules, "dependency-cruiser rules (ratcheted by the known-violations baseline).")
     fast_check = _caps(profile, "property_frameworks", "fast-check")
     has_test_script = "npm test" in (profile.get("commands") or {}).get("test", [])
-    prop = _hook("property-tests-js", "property_test", "npm test", _ready(fast_check) and has_test_script,
-                 "fast-check properties run by the package test script.")
+    prop = _native("property-tests-js", "property_test", "npm test", _ready(fast_check) and has_test_script,
+                   "fast-check properties run by the package test script.")
     return [arch, prop]
 
 
@@ -454,11 +460,11 @@ def _go_hooks(profile: Mapping[str, Any]) -> list[dict[str, Any]]:
     rapid = _caps(profile, "property_frameworks", "rapid")
     go_ready = _ready(fuzz) or _ready(rapid)
     return [
-        _hook("go-vet", "static_check", "go vet ./...", _ready(vet), "go vet over every package."),
-        _hook("architecture-go", "architecture", "golangci-lint run --enable depguard --new-from-rev=HEAD",
-              _ready(depguard), "depguard import rules, new issues only (ratcheted against HEAD)."),
-        _hook("property-tests-go", "property_test", "go test -run '^Fuzz' ./..." if _ready(fuzz) else "go test ./...",
-              go_ready, "Go fuzz seed corpora / rapid properties."),
+        _native("go-vet", "static_check", "go vet ./...", _ready(vet), "go vet over every package."),
+        _native("architecture-go", "architecture", "golangci-lint run --enable depguard --new-from-rev=HEAD",
+                _ready(depguard), "depguard import rules, new issues only (ratcheted against HEAD)."),
+        _native("property-tests-go", "property_test", "go test -run '^Fuzz' ./..." if _ready(fuzz) else "go test ./...",
+                go_ready, "Go fuzz seed corpora / rapid properties."),
     ]
 
 
@@ -466,9 +472,9 @@ def _rust_hooks(profile: Mapping[str, Any]) -> list[dict[str, Any]]:
     workspace = _caps(profile, "architecture_linters", "rust-workspace")
     proptest = _caps(profile, "property_frameworks", "proptest")
     return [
-        _hook("architecture-rust", "architecture", "cargo check --workspace", _ready(workspace),
-              "Cargo workspace crate boundaries compile."),
-        _hook("property-tests-rust", "property_test", "cargo test", _ready(proptest), "proptest properties."),
+        _native("architecture-rust", "architecture", "cargo check --workspace", _ready(workspace),
+                "Cargo workspace crate boundaries compile."),
+        _native("property-tests-rust", "property_test", "cargo test", _ready(proptest), "proptest properties."),
     ]
 
 
@@ -477,58 +483,6 @@ def _generic_hooks() -> list[dict[str, Any]]:
         _hook("architecture", "architecture", _placeholder("architecture"), False, "Template: no architecture check."),
         _hook("property-tests", "property_test", _placeholder("property_test"), False, "Template: no property tests."),
     ]
-
-
-_UNPROBED_HEADS = frozenset({"python3", "uv", "sh"})
-
-
-def toolchain_probe(command: str) -> Optional[list[str]]:
-    """Read-only argv proving a scaffolded hook's native toolchain runs (``None`` for Python / shell hooks).
-
-    A proxy such as a rustup ``cargo`` shim without a default toolchain is on ``PATH`` but exits nonzero here."""
-    words = shlex.split(command)
-    if not words or words[0] in _UNPROBED_HEADS:
-        return None
-    if words[0] == "go":
-        return ["go", "version"]
-    if words[0] == "npx":
-        tool = next((w for w in words[1:] if not w.startswith("-")), None)
-        return ["npx", "--no-install", tool, "--version"] if tool else None
-    return [words[0], "--version"]
-
-
-def demote_unrunnable_hooks(hooks: Iterable[Mapping[str, Any]],
-                            runnable: Callable[[list[str]], bool]) -> list[dict[str, Any]]:
-    """``hooks`` with every required hook whose `toolchain_probe` fails made ``optional`` (probed once each)."""
-    verdicts: dict[tuple[str, ...], bool] = {}
-    out = []
-    for hook in hooks:
-        probe = None if hook.get("optional") else toolchain_probe(str(hook["command"]))
-        if probe is not None:
-            key = tuple(probe)
-            if key not in verdicts:
-                verdicts[key] = runnable(probe)
-            if not verdicts[key]:
-                hook = {**hook, "optional": True,
-                        "description": f"{hook['description']} (optional: `{' '.join(probe)}` does not run here)"}
-        out.append(dict(hook))
-    return out
-
-
-def defer_legacy_debt_hooks(hooks: Iterable[Mapping[str, Any]],
-                            passes: Callable[[dict[str, Any]], bool]) -> tuple[list[dict[str, Any]], list[str]]:
-    """``(hooks, deferred names)``: every required native hook (one with a `toolchain_probe`) whose own command
-    fails on the unchanged repository is made ``optional``, so pre-existing legacy debt never fails a fresh
-    ``init --prove``. Python / shell hooks are skipped: they are ratcheted against a generated baseline."""
-    out: list[dict[str, Any]] = []
-    deferred: list[str] = []
-    for hook in hooks:
-        if not hook.get("optional") and toolchain_probe(str(hook["command"])) is not None and not passes(dict(hook)):
-            hook = {**hook, "optional": True, "description": f"{hook['description']} (optional: fails on "
-                    "pre-existing legacy debt here; fix or baseline it, then make it required)"}
-            deferred.append(str(hook["name"]))
-        out.append(dict(hook))
-    return out, deferred
 
 
 def scaffold_hooks_for_profile(
@@ -540,9 +494,9 @@ def scaffold_hooks_for_profile(
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """``(schema-v2 hooks, planned .factonio/ files)`` for a fresh repository's detected stacks.
 
-    A hook is required only when its native check is configured, installed and immediately runnable (or is
-    ratcheted against a generated baseline); every other hook is an ``optional`` template, so
-    ``init --prove`` never fails on a missing tool or legacy debt."""
+    Only the Python `architecture` hook is required (the repo's own invariants test, or the stdlib checker
+    ratcheted against a generated baseline); every external native hook and template is ``optional``, so
+    ``init`` never runs a repo tool and ``init --prove`` never fails on a missing tool or legacy debt."""
     file_set = set(files)
     stacks = list(profile.get("stack_profiles") or ["generic"])
     hooks: list[dict[str, Any]] = []

@@ -279,24 +279,24 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 self.assertTrue(all(h["optional"] for h in hooks.values()), stack)
                 self.assertEqual(res["scaffolded_files"], [])
 
-    def test_configured_and_installed_native_checks_are_required(self):
+    def test_configured_native_checks_stay_optional_with_a_promotion_note(self):
         from factonio import harness
         from factonio.harness import bootstrap_verify_harness
 
         runnable = mock.patch.object(harness, "_toolchain_prober", return_value=(lambda argv: True, []))
-        debt_free = mock.patch.object(harness, "_legacy_preflight", return_value=(lambda hook: True, []))
-        with isolated_hermes_home() as home, _which(True), runnable, debt_free:
+        with isolated_hermes_home() as home, _which(True), runnable:
             go = _hooks(bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="go")), dry_run=True))
             js_files = {**JS_FILES, "node_modules/fast-check/package.json": "{}"}
             js = _hooks(bootstrap_verify_harness(str(_new_repo(home, js_files, name="js")), dry_run=True))
             rust = _hooks(bootstrap_verify_harness(str(_new_repo(home, RUST_FILES, name="rs")), dry_run=True))
-        self.assertEqual([go[n]["optional"] for n in ("go-vet", "architecture-go", "property-tests-go")],
-                         [False, False, False])
+        native = [go["go-vet"], go["architecture-go"], go["property-tests-go"], js["architecture-js"],
+                  js["property-tests-js"], rust["architecture-rust"], rust["property-tests-rust"]]
+        self.assertTrue(all(h["optional"] for h in native))
+        for hook in native:
+            self.assertIn("make it required once it passes", hook["description"], hook["name"])
         self.assertEqual(go["property-tests-go"]["command"], "go test -run '^Fuzz' ./...")
         self.assertEqual(js["architecture-js"]["command"],
                          "npx --no-install depcruise --config .dependency-cruiser.js src")
-        self.assertFalse(js["architecture-js"]["optional"] or js["property-tests-js"]["optional"])
-        self.assertFalse(rust["architecture-rust"]["optional"] or rust["property-tests-rust"]["optional"])
         self.assertTrue(go["code-health"]["optional"])
 
 
@@ -357,8 +357,7 @@ class TestScaffoldingRunnability(unittest.TestCase):
         from factonio import harness
 
         runnable = mock.patch.object(harness, "_toolchain_prober", return_value=(lambda argv: True, []))
-        debt_free = mock.patch.object(harness, "_legacy_preflight", return_value=(lambda hook: True, []))
-        with isolated_hermes_home() as home, _which(False), runnable, debt_free:
+        with isolated_hermes_home() as home, _which(False), runnable:
             local = {"node_modules/.bin/depcruise": "#!/bin/sh\n", "node_modules/fast-check/package.json": "{}"}
             bare = _new_repo(home, {**JS_UNINSTALLED, **local}, name="bare")
             rules = _new_repo(home, {**JS_UNINSTALLED, **local, ".dependency-cruiser.js": "module.exports = {};\n"},
@@ -367,10 +366,11 @@ class TestScaffoldingRunnability(unittest.TestCase):
             self.assertTrue(_cap(profile, "architecture_linters", "dependency-cruiser")["installed"])
             self.assertTrue(_cap(profile, "property_frameworks", "fast-check")["installed"])
             self.assertFalse(_cap(profile, "typecheckers", "tsc")["installed"])
-            self.assertTrue(_hooks(harness.bootstrap_verify_harness(str(bare), dry_run=True))["architecture-js"]
-                            ["optional"])
-            self.assertFalse(_hooks(harness.bootstrap_verify_harness(str(rules), dry_run=True))["architecture-js"]
-                             ["optional"])
+            bare_hook = _hooks(harness.bootstrap_verify_harness(str(bare), dry_run=True))["architecture-js"]
+            rules_hook = _hooks(harness.bootstrap_verify_harness(str(rules), dry_run=True))["architecture-js"]
+            self.assertTrue(bare_hook["optional"] and rules_hook["optional"])
+            self.assertNotIn("make it required", bare_hook["description"])
+            self.assertIn("make it required", rules_hook["description"])
 
     def test_cargo_proxy_without_a_toolchain_keeps_rust_hooks_optional_and_init_proves(self):
         from factonio.harness import bootstrap_verify_harness
@@ -385,167 +385,101 @@ class TestScaffoldingRunnability(unittest.TestCase):
                 self.assertEqual(res["unrunnable_toolchains"], ["cargo --version"])
                 self.assertNotIn("cargo --version", res["manifest"]["phases"]["doctor"])
 
-    def test_runnable_cargo_makes_the_workspace_check_required(self):
+    def test_runnable_cargo_keeps_doctor_check_and_native_hooks_optional(self):
         from factonio.harness import bootstrap_verify_harness
 
         with isolated_hermes_home() as home, _fake_cargo(home, 0):
             res = bootstrap_verify_harness(str(_new_repo(home, RUST_FILES)), prove=True)
             self.assertTrue(res["ok"], res.get("error"))
             hooks = _hooks(res)
-            self.assertFalse(hooks["architecture-rust"]["optional"] or hooks["property-tests-rust"]["optional"])
+            self.assertTrue(hooks["architecture-rust"]["optional"] and hooks["property-tests-rust"]["optional"])
             self.assertIn("cargo --version", res["manifest"]["phases"]["doctor"])
             self.assertEqual(res["unrunnable_toolchains"], [])
-            no_workspace = bootstrap_verify_harness(str(_new_repo(home, {"Cargo.toml": "[package]\nname = \"c\"\n"},
-                                                                  name="pkg")), dry_run=True)
-            self.assertTrue(_hooks(no_workspace)["architecture-rust"]["optional"])
-
-    def test_toolchain_probe_and_demotion_are_pure(self):
-        from factonio.harness_profiles import demote_unrunnable_hooks, toolchain_probe
-
-        self.assertEqual(toolchain_probe("cargo check --workspace"), ["cargo", "--version"])
-        self.assertEqual(toolchain_probe("go test -run '^Fuzz' ./..."), ["go", "version"])
-        self.assertEqual(toolchain_probe("npx --no-install depcruise --config x src"),
-                         ["npx", "--no-install", "depcruise", "--version"])
-        self.assertIsNone(toolchain_probe("python3 .factonio/architecture_check.py"))
-        self.assertIsNone(toolchain_probe("uv run --with hypothesis python3 -m unittest"))
-        calls: list[list[str]] = []
-
-        def runs(argv: list[str]) -> bool:
-            calls.append(argv)
-            return False
-
-        hooks = [{"name": n, "kind": "architecture", "command": c, "optional": o, "description": "d"}
-                 for n, c, o in (("a", "cargo check --workspace", False), ("b", "cargo test", False),
-                                 ("c", "go vet ./...", True), ("d", "python3 x.py", False))]
-        out = demote_unrunnable_hooks(hooks, runs)
-        self.assertEqual([h["optional"] for h in out], [True, True, True, False])
-        self.assertEqual(calls, [["cargo", "--version"]])
-        self.assertFalse(hooks[0]["optional"])
+            self.assertEqual([r["name"] for r in res["proof"]["hooks"]["results"]], [])  # optional hooks never run
 
 
-# A stand-in `dependency-cruiser`: `src/a.js <-> src/b.js` is a legacy cycle that only `--ignore-known
-# <known-violations file>` baselines, while `src/new_cycle.js` is a new violation that always fails.
-FAKE_DEPCRUISE = """#!/bin/sh
-case " $* " in *" --version "*) echo 16.0.0; exit 0;; esac
-[ -f src/new_cycle.js ] && { echo 'error no-circular: src/new_cycle.js' >&2; exit 1; }
-case " $* " in *" --ignore-known .dependency-cruiser-known-violations.json src "*) exit 0;; esac
-[ -f src/a.js ] && { echo 'error no-circular: src/a.js -> src/b.js -> src/a.js' >&2; exit 1; }
-exit 0
-"""
-JS_CRUISER = {**JS_UNINSTALLED, ".dependency-cruiser.cjs": "module.exports = {forbidden: []};\n",
-              "node_modules/.bin/depcruise": FAKE_DEPCRUISE}
-JS_CYCLE = {"src/a.js": "require('./b');\n", "src/b.js": "require('./a');\n"}
 GO_MOD = {"go.mod": "module example.com/svc\n\ngo 1.22\n"}
-GO_CLEAN = "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Printf(\"%d\\n\", 1) }\n"
+# Every native command writes a marker file, so running any of them during init is observable.
+MARKER = "#!/bin/sh\necho ran > \"$(dirname \"$0\")/../../RAN-$(basename \"$0\")\"\nexit 1\n"
+NATIVE_REPOS = {
+    "js_ts": {"package.json": json.dumps({"name": "web", "scripts": {"test": "node test.cjs"},
+                                          "devDependencies": {"fast-check": "^3", "dependency-cruiser": "^16"}}),
+              ".dependency-cruiser.cjs": "module.exports = {};\n", "node_modules/fast-check/package.json": "{}",
+              "node_modules/.bin/depcruise": MARKER,
+              "test.cjs": "require('fs').writeFileSync('test-results.json', '{}');\n"},
+    "go": {**GO_MOD, ".golangci.yml": "linters:\n  enable:\n    - depguard\n", "main.go": "package main\n",
+           "main_test.go": "package main\n\nfunc FuzzX() {}\n"},
+    "rust": RUST_FILES,
+    "generic": {"README.md": "# r\n"},
+}
+NATIVE_COMMANDS = ("npm", "npx", "depcruise", "go", "golangci-lint", "cargo")
 
 
-class TestLegacyDebtPreflight(unittest.TestCase):
-    """Fix round 2: a fresh native hook failing on pre-existing debt is deferred (optional), never a failed init."""
+def _tree(repo: Path) -> dict[str, Any]:
+    from factonio import harness
 
-    def _js_repo(self, home: Path, name: str, extra: dict[str, str]) -> Path:
-        repo = _new_repo(home, {**JS_CRUISER, **extra}, name=name)
-        (repo / "node_modules" / ".bin" / "depcruise").chmod(0o755)
-        return repo
+    snap = harness._snapshot_tree(repo.resolve()) or {}
+    return {rel: v for rel, v in snap.items() if rel != ".git" and not rel.startswith(".git/")}
 
-    @unittest.skipUnless(shutil.which("npx"), "the scaffolded hook runs `npx --no-install depcruise`")
-    def test_dependency_cruiser_legacy_cycles_are_deferred_unless_baselined(self):
-        from factonio.harness import bootstrap_verify_harness, run_harness_hooks
 
-        known = {".dependency-cruiser-known-violations.json": "[]\n"}
-        cases = {"legacy": (JS_CYCLE, True), "clean": ({}, False), "baselined": ({**JS_CYCLE, **known}, False)}
-        with isolated_hermes_home() as home:
-            for name, (extra, deferred) in cases.items():
-                repo = self._js_repo(home, name, extra)
-                for kw in ({"dry_run": True, "prove": True}, {"prove": True}):
-                    res = bootstrap_verify_harness(str(repo), **kw)
-                    self.assertTrue(res["ok"], (name, kw, res.get("error")))
-                    self.assertEqual(_hooks(res)["architecture-js"]["optional"], deferred, (name, kw))
-                    self.assertEqual(res["deferred_legacy_hooks"], ["architecture-js"] if deferred else [], name)
-                if not deferred:
-                    _write(repo, "src/new_cycle.js", "require('./a');\n")
-                    self.assertEqual(run_harness_hooks(repo)["failed_required"], ["architecture-js"], name)
-                if name == "baselined":
-                    self.assertEqual(_hooks(res)["architecture-js"]["command"],
-                                     "npx --no-install depcruise --config .dependency-cruiser.cjs "
-                                     "--ignore-known .dependency-cruiser-known-violations.json src")
+class TestInitRunsNoRepoCommands(unittest.TestCase):
+    """Fix round 6: external native hooks are scaffolded optional, so init never runs repo tools or copies repos."""
 
-    @unittest.skipUnless(shutil.which("go"), "needs a `go` toolchain")
-    def test_go_vet_legacy_debt_is_deferred_and_explicit_hooks_still_fail_closed(self):
+    def _ran(self, run: mock.MagicMock) -> list[list[str]]:
+        """Native commands run, ignoring the read-only Doctor toolchain checks (`go version`, `cargo --version`)."""
+        argvs = [c.args[0] if isinstance(c.args[0], list) else c.args[0].split() for c in run.call_args_list]
+        return [a for a in argvs if os.path.basename(a[0]) in NATIVE_COMMANDS and a[-1] not in ("version", "--version")]
+
+    def test_fresh_native_stacks_init_with_optional_hooks_and_zero_repo_commands(self):
+        from factonio import harness
+
+        # `GOTOOLCHAIN=local`: the Doctor `go version` check must never download a toolchain into the test home.
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {"GOTOOLCHAIN": "local"}):
+            for stack, files in NATIVE_REPOS.items():
+                repo = _new_repo(home, files, name=stack)
+                if stack == "js_ts":
+                    (repo / "node_modules" / ".bin" / "depcruise").chmod(0o755)
+                before = _tree(repo)
+                for kw in ({"dry_run": True}, {"dry_run": True, "prove": True}, {"prove": True}):
+                    with mock.patch.object(harness, "_run_command", wraps=harness._run_command) as run:
+                        res = harness.bootstrap_verify_harness(str(repo), force=True, **kw)
+                    self.assertTrue(res["ok"], (stack, kw, res.get("error")))
+                    self.assertEqual(self._ran(run), [], (stack, kw))
+                    self.assertTrue(all(h["optional"] for h in _hooks(res).values()), (stack, kw))
+                    self.assertEqual(res["scaffolded_files"], [], (stack, kw))
+                    self.assertNotIn("deferred_legacy_hooks", res)
+                    after = {rel: v for rel, v in _tree(repo).items() if not rel.startswith(".factonio")}
+                    self.assertEqual(after, before, (stack, kw))
+                    self.assertEqual(os.path.lexists(repo / ".factonio"), not kw.get("dry_run"), (stack, kw))
+                self.assertFalse(any(p.name.startswith("RAN-") or p.name == "test-results.json"
+                                     for p in repo.rglob("*")), stack)
+
+    def test_python_architecture_hook_is_the_only_required_scaffold(self):
         from factonio.harness import bootstrap_verify_harness
 
-        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {"GOTOOLCHAIN": "local", "GOFLAGS": ""}):
-            legacy = _new_repo(home, {**GO_MOD, "main.go": GO_CLEAN.replace("1)", "\"x\")")}, name="legacy")
-            clean = _new_repo(home, {**GO_MOD, "main.go": GO_CLEAN}, name="clean")
-            for repo, deferred in ((legacy, True), (clean, False)):
-                res = bootstrap_verify_harness(str(repo), prove=True)
-                self.assertTrue(res["ok"], (repo.name, res.get("error")))
-                self.assertEqual(_hooks(res)["go-vet"]["optional"], deferred, repo.name)
-                self.assertEqual(res["deferred_legacy_hooks"], ["go-vet"] if deferred else [], repo.name)
-            dry = bootstrap_verify_harness(str(legacy), dry_run=True)
-            self.assertIn("pre-existing legacy debt", _hooks(dry)["go-vet"]["description"])
-            explicit = [{"name": "go-vet", "kind": "static_check", "command": "go vet ./...", "optional": False}]
-            res = bootstrap_verify_harness(str(legacy), hooks=explicit, force=True, prove=True)
-            self.assertEqual((res["ok"], res.get("rolled_back"), res["deferred_legacy_hooks"]), (False, True, []))
-            self.assertIn("Required hook 'go-vet' failed", res["error"])
+        files = {**LEGACY_PY, "pyproject.toml": "[project]\nname = \"legacy\"\ndependencies = [\"hypothesis\"]\n",
+                 "tests/property_tests.py": "import unittest\n"}
+        with isolated_hermes_home() as home, _which(True):
+            res = bootstrap_verify_harness(str(_new_repo(home, files)), prove=True)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual({n for n, h in _hooks(res).items() if not h["optional"]}, {"architecture"})
+        self.assertIn("make it required", _hooks(res)["property-tests"]["description"])
+        self.assertEqual([r["name"] for r in res["proof"]["hooks"]["results"]], ["architecture"])
 
-    def test_deferral_is_pure_and_skips_python_shell_and_optional_hooks(self):
-        from factonio.harness_profiles import defer_legacy_debt_hooks
-
-        hooks = [{"name": n, "kind": "architecture", "command": c, "optional": o, "description": "d"}
-                 for n, c, o in (("a", "go vet ./...", False), ("b", "cargo test", False), ("c", "npm test", True),
-                                 ("d", "python3 .factonio/architecture_check.py", False), ("e", "sh -c 'exit 1'", False))]
-        seen: list[str] = []
-
-        def passes(hook: dict[str, Any]) -> bool:
-            seen.append(hook["name"])
-            return hook["name"] == "b"
-
-        out, deferred = defer_legacy_debt_hooks(hooks, passes)
-        self.assertEqual(([h["optional"] for h in out], deferred, seen),
-                         ([True, False, True, False, False], ["a"], ["a", "b"]))
-        self.assertFalse(hooks[0]["optional"])
-
-
-    @unittest.skipUnless(shutil.which("npm") and shutil.which("node"), "the scaffolded hook runs `npm test`")
-    def test_dry_run_and_preflight_never_mutate_the_real_repository(self):
-        """Fix round 3: a plain dry-run runs no repo hook command; preflight and dry-run proof run in a copy."""
-        from factonio import harness
+    def test_explicit_failing_required_hook_still_fails_closed(self):
         from factonio.harness import bootstrap_verify_harness
 
-        files = {
-            "package.json": json.dumps({"name": "web", "scripts": {"test": "node test.cjs"},
-                                        "devDependencies": {"fast-check": "^3"}}),
-            "node_modules/fast-check/package.json": "{}",
-            "test.cjs": "require('fs').writeFileSync('test-results.json', '{}');\n",
-        }
-
-        def tree(repo: Path) -> dict[str, Any]:
-            snap = harness._snapshot_tree(repo) or {}
-            return {rel: v for rel, v in snap.items() if rel != ".git" and not rel.startswith(".git/")}
-
+        explicit = [{"name": "lint", "kind": "static_check", "command": "sh -c 'exit 1'", "optional": False}]
         with isolated_hermes_home() as home:
-            repo = _new_repo(home, files, name="js")
-            before = tree(repo)
-            for kw in ({"dry_run": True}, {"dry_run": True, "prove": True}):
-                res = bootstrap_verify_harness(str(repo), **kw)
-                self.assertEqual((res["ok"], res["written"]), (True, False), (kw, res.get("error")))
-                self.assertFalse(_hooks(res)["property-tests-js"]["optional"], kw)
-                self.assertEqual(res["proof"]["ok"], True if kw.get("prove") else None, kw)
-                self.assertFalse((repo / "test-results.json").exists(), kw)
-                self.assertEqual(tree(repo), before, kw)
-                self.assertEqual(_git(repo, "status", "--porcelain").strip(), "", kw)
-            with mock.patch.object(harness, "_run_command", wraps=harness._run_command) as run:
-                bootstrap_verify_harness(str(repo), dry_run=True)
-            self.assertNotIn("npm test", [c.args[0] for c in run.call_args_list])
-            res = bootstrap_verify_harness(str(repo))
-            self.assertTrue(res["ok"] and res["written"], res.get("error"))
-            self.assertEqual(res["deferred_legacy_hooks"], [])
-            self.assertFalse((repo / "test-results.json").exists())
-            self.assertEqual({rel for rel in tree(repo) if rel not in before},
-                             {".factonio", ".factonio/harness.json", ".factonio/verify.md"})
+            repo = _new_repo(home, GO_MOD)
+            dry = bootstrap_verify_harness(str(repo), hooks=explicit, dry_run=True, prove=True)
+            self.assertEqual((dry["ok"], dry["written"]), (False, False))
+            res = bootstrap_verify_harness(str(repo), hooks=explicit, prove=True)
+            self.assertEqual((res["ok"], res.get("rolled_back")), (False, True))
+            self.assertIn("Required hook 'lint' failed", res["error"])
+            self.assertFalse((repo / ".factonio").exists())
 
-    def test_sandbox_never_writes_through_a_symlinked_harness_dir_or_worktree_git_file(self):
-        from factonio import harness
+    def test_dry_run_prove_never_writes_through_a_symlinked_harness_dir(self):
         from factonio.harness import bootstrap_verify_harness
 
         with isolated_hermes_home() as home:
@@ -556,179 +490,83 @@ class TestLegacyDebtPreflight(unittest.TestCase):
             res = bootstrap_verify_harness(str(repo), dry_run=True, prove=True)
             self.assertTrue(res["ok"] and res["proof"]["ok"], res.get("error"))
             self.assertEqual(list(outside.iterdir()), [])
-            (repo / ".factonio").unlink()
-            worktree = home / "wt"
-            _git(repo, "worktree", "add", "-q", str(worktree))
-            with contextlib.ExitStack() as stack:
-                copy = harness._disposable_copy(worktree, stack)
-                self.assertTrue((copy / ".git").is_dir())
-                self.assertFalse(os.path.lexists(copy / ".git" / "commondir"))
-                self.assertEqual((copy / "pkg").is_dir(), (worktree / "pkg").is_dir())
-            self.assertFalse(copy.exists())
-            with contextlib.ExitStack() as stack:
-                self.assertTrue((harness._disposable_copy(repo, stack) / ".git").is_dir())
-
-    @unittest.skipUnless(shutil.which("npm") and shutil.which("node"), "the scaffolded hook runs `npm test`")
-    def test_sandbox_symlinks_never_write_into_the_checkout_or_outside_it(self):
-        """Fix round 4: an absolute in-repo link and a relative escaping link are both contained in the copy."""
-        from factonio import harness
-        from factonio.harness import bootstrap_verify_harness
-
-        test_js = ("const fs = require('fs');\n"
-                   "for (const p of ['results/report.json', 'external/report.json', 'ext.txt']) {\n"
-                   "  try { fs.writeFileSync(p, 'mutated'); } catch (e) {}\n}\n")
-        files = {
-            "package.json": json.dumps({"name": "web", "scripts": {"test": "node test.cjs"},
-                                        "devDependencies": {"fast-check": "^3"}}),
-            "node_modules/fast-check/package.json": "{}", "artifacts/.keep": "", "test.cjs": test_js,
-        }
-        with isolated_hermes_home() as home:
-            outside = home / "outside"
-            outside.mkdir()
-            (outside / "ext.txt").write_text("original", encoding="utf-8")
-            repo = home / "js"
-            repo.mkdir()
-            _git(repo, "init", "-q")
-            for rel, text in files.items():
-                _write(repo, rel, text)
-            (repo / "results").symlink_to(repo / "artifacts", target_is_directory=True)
-            (repo / "external").symlink_to(Path("..") / "outside", target_is_directory=True)
-            (repo / "ext.txt").symlink_to(Path("..") / "outside" / "ext.txt")
-            _commit_all(repo, "initial")
-
-            def snapshot() -> dict[str, Any]:
-                tree = {rel: v for rel, v in (harness._snapshot_tree(repo) or {}).items()
-                        if not rel.startswith((".git/", ".factonio")) and rel != ".git"}
-                return {**tree, "outside": sorted(p.name for p in outside.iterdir()),
-                        "ext": (outside / "ext.txt").read_text(encoding="utf-8")}
-
-            before = snapshot()
-            with contextlib.ExitStack() as stack:
-                copy = harness._disposable_copy(repo, stack)
-                for link in (p for p in copy.rglob("*") if p.is_symlink() and ".git" not in p.parts):
-                    self.assertTrue(link.resolve().is_relative_to(copy.resolve()), link)
-                self.assertTrue((copy / "results").is_symlink())
-                self.assertFalse(os.path.lexists(copy / "external"))
-                self.assertEqual((copy / "ext.txt").read_text(encoding="utf-8"), "original")
-            for kw in ({"dry_run": True, "prove": True}, {"dry_run": False, "prove": False}):
-                res = bootstrap_verify_harness(str(repo), **kw)
-                self.assertTrue(res["ok"], (kw, res.get("error")))
-                self.assertEqual(res["written"], not kw["dry_run"], kw)
-                self.assertEqual(res["deferred_legacy_hooks"], [], kw)
-                self.assertFalse((repo / "artifacts" / "report.json").exists(), kw)
-                self.assertEqual(snapshot(), before, kw)
-                self.assertEqual(_git(repo, "status", "--porcelain", "--", ".", ":!.factonio").strip(), "", kw)
-
-    def test_linked_worktree_sandbox_has_independent_git_metadata(self):
-        """Fix round 4: Git-dependent hooks see the worktree's commit; the real git dirs stay untouched."""
-        from factonio.harness import bootstrap_verify_harness
-
-        with isolated_hermes_home() as home:
-            repo = _new_repo(home, LEGACY_PY, name="main")
-            worktree = home / "wt"
-            _git(repo, "worktree", "add", "-q", "-b", "feature", str(worktree))
-            _write(worktree, "pkg/c.py", "X = 1\n")
-            _commit_all(worktree, "feature commit")
-            head = _git(worktree, "rev-parse", "HEAD")
-            git_dirs = [Path(_git(worktree, "rev-parse", "--path-format=absolute", f)) for f in
-                        ("--git-dir", "--git-common-dir")]
-
-            def state() -> Any:
-                status = [_git(r, "--no-optional-locks", "status", "--porcelain") for r in (worktree, repo)]
-                return {str(p): p.read_bytes() for d in git_dirs for p in sorted(d.rglob("*")) if p.is_file()}, status
-
-            before = state()
-            hooks = [{"name": n, "kind": "static_check", "command": c, "optional": False}
-                     for n, c in (("inside", "git rev-parse --is-inside-work-tree"), ("head", "git rev-parse HEAD"),
-                                  ("commit", "git add -A && git -c user.name=t -c user.email=t@e "
-                                             "commit -qm sandbox && git gc -q"))]
-            res = bootstrap_verify_harness(str(worktree), dry_run=True, prove=True, hooks=hooks)
-            self.assertEqual((res["ok"], res["written"]), (True, False), res.get("error"))
-            out = {r["name"]: r for r in res["proof"]["hooks"]["results"]}
-            self.assertEqual({n: r["exit_code"] for n, r in out.items()}, {"inside": 0, "head": 0, "commit": 0})
-            self.assertEqual(out["inside"]["stdout"].strip(), "true")
-            self.assertEqual(out["head"]["stdout"].strip(), head)
-            self.assertEqual(state(), before)
-            self.assertEqual(_git(worktree, "rev-parse", "HEAD"), head)
 
 
 LOCAL_WORK = "LOCAL UNCOMMITTED WORK\n"
-PROBE_HOOKS = [{"name": n, "kind": "static_check", "command": c, "optional": False}
-               for n, c in (("checkout", "git checkout -- tracked.txt"),
-                            ("update-ref", "git update-ref refs/heads/sandbox-probe HEAD"),
-                            ("toplevel", "git rev-parse --show-toplevel"))]
+READ_ONLY_GIT_HOOKS = [{"name": n, "kind": "static_check", "command": c, "optional": False}
+                       for n, c in (("inside", "git rev-parse --is-inside-work-tree"), ("head", "git rev-parse HEAD"),
+                                    ("toplevel", "git rev-parse --show-toplevel"),
+                                    ("status", "git --no-optional-locks status --porcelain"))]
 
 
-class TestSandboxGitLayouts(unittest.TestCase):
-    """Fix round 5: one fail-closed `.git` reconstruction for every Git layout, verified before any command runs."""
+class TestDryRunProveGitLayouts(unittest.TestCase):
+    """Fix round 6: `dry_run=True, prove=True` runs against the checkout itself (no copy, no cloned `.git`)."""
 
     def _layouts(self, home: Path) -> dict[str, Path]:
         files = {"tracked.txt": "committed\n", "pkg/__init__.py": ""}
         plain = _new_repo(home, files, name="plain")
         _git(plain, "config", "core.worktree", str(plain))
         main = _new_repo(home, files, name="main")
-        worktree = home / "wt"
-        _git(main, "worktree", "add", "-q", "-b", "feature", str(worktree))
-        _git(main, "config", "extensions.worktreeConfig", "true")
-        _git(worktree, "config", "--worktree", "core.worktree", str(worktree))
-        linked = _new_repo(home, files, name="symlinked")
-        (linked / ".git").rename(home / "external.git")
-        (linked / ".git").symlink_to(home / "external.git", target_is_directory=True)
-        layouts = {"core.worktree": plain, "config.worktree": worktree, "symlinked .git": linked}
+        linked = home / "wt"
+        _git(main, "worktree", "add", "-q", "-b", "feature", str(linked))
+        main2 = _new_repo(home, files, name="main2")
+        configured = home / "wt2"
+        _git(main2, "worktree", "add", "-q", "-b", "feature", str(configured))
+        _git(main2, "config", "extensions.worktreeConfig", "true")
+        _git(configured, "config", "--worktree", "core.worktree", str(configured))
+        symlinked = _new_repo(home, files, name="symlinked")
+        (symlinked / ".git").rename(home / "external.git")
+        (symlinked / ".git").symlink_to(home / "external.git", target_is_directory=True)
+        real = _new_repo(home, files, name="real")
+        alias = home / "alias"
+        alias.symlink_to(real, target_is_directory=True)
+        layouts = {"linked worktree": linked, "core.worktree": plain, "config.worktree": configured,
+                   "symlinked .git": symlinked, "repo symlink": alias}
         for repo in layouts.values():
             _write(repo, "tracked.txt", LOCAL_WORK)
         return layouts
 
     @staticmethod
     def _git_state(repo: Path) -> Any:
-        return (_git(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+        git_dirs = {Path(_git(repo, "rev-parse", "--path-format=absolute", f)) for f in ("--git-dir", "--git-common-dir")}
+        files = {str(p): p.read_bytes() for d in git_dirs for p in sorted(d.rglob("*"))
+                 if p.is_file() and p.name != "index"}
+        return (files, _git(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
                 _git(repo, "--no-optional-locks", "status", "--porcelain"),
-                (repo / "tracked.txt").read_text(encoding="utf-8"))
+                (repo / "tracked.txt").read_text(encoding="utf-8"), _tree(repo))
 
-    def test_sandbox_git_never_writes_to_the_original_checkout_in_any_layout(self):
+    def test_read_only_git_hooks_see_the_real_checkout_in_every_layout(self):
         from factonio.harness import bootstrap_verify_harness
 
         with isolated_hermes_home() as home:
             for layout, repo in self._layouts(home).items():
                 before = self._git_state(repo)
-                res = bootstrap_verify_harness(str(repo), dry_run=True, prove=True, hooks=PROBE_HOOKS)
+                head = _git(repo, "rev-parse", "HEAD")
+                res = bootstrap_verify_harness(str(repo), dry_run=True, prove=True, hooks=READ_ONLY_GIT_HOOKS)
                 self.assertEqual((res["ok"], res["written"]), (True, False), (layout, res.get("error")))
                 out = {r["name"]: r for r in res["proof"]["hooks"]["results"]}
                 self.assertEqual({n: r["exit_code"] for n, r in out.items()},
-                                 {"checkout": 0, "update-ref": 0, "toplevel": 0}, layout)
-                self.assertNotEqual(Path(out["toplevel"]["stdout"].strip()).resolve(), repo.resolve(), layout)
-                self.assertEqual((repo / "tracked.txt").read_text(encoding="utf-8"), LOCAL_WORK, layout)
-                self.assertEqual(_git(repo, "for-each-ref", "refs/heads/sandbox-probe"), "", layout)
+                                 {"inside": 0, "head": 0, "toplevel": 0, "status": 0}, layout)
+                self.assertEqual(out["inside"]["stdout"].strip(), "true", layout)
+                self.assertEqual(out["head"]["stdout"].strip(), head, layout)
+                self.assertEqual(Path(out["toplevel"]["stdout"].strip()).resolve(), repo.resolve(), layout)
+                self.assertIn("tracked.txt", out["status"]["stdout"], layout)
                 self.assertEqual(self._git_state(repo), before, layout)
+                self.assertFalse(os.path.lexists(repo / ".factonio"), layout)
 
-    def test_disposable_copy_builds_a_standalone_git_dir_and_fails_closed_when_uncontained(self):
-        from factonio import harness
+    def test_fresh_init_never_mutates_any_layout(self):
+        from factonio.harness import bootstrap_verify_harness
 
         with isolated_hermes_home() as home:
-            layouts = self._layouts(home)
-            _git(layouts["core.worktree"], "config", "include.path", str(home / "extra.gitconfig"))
-            (home / "extra.gitconfig").write_text(f"[core]\n\tworktree = {layouts['core.worktree']}\n",
-                                                  encoding="utf-8")
-            for layout, repo in layouts.items():
-                with contextlib.ExitStack() as stack:
-                    copy = harness._disposable_copy(repo, stack)
-                    git_dir = copy / ".git"
-                    self.assertTrue(git_dir.is_dir() and not git_dir.is_symlink(), layout)
-                    for name in ("config.worktree", "commondir", "gitdir", "worktrees"):
-                        self.assertFalse(os.path.lexists(git_dir / name), (layout, name))
-                    keys = set(_git(copy, "config", "--local", "--includes", "--name-only", "--list").splitlines())
-                    self.assertFalse(keys & {"core.worktree", "extensions.worktreeconfig", "include.path"}, layout)
-                    self.assertIn("core.bare", keys, layout)
-                    self.assertEqual(_git(copy, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD"), layout)
-            with contextlib.ExitStack() as stack, \
-                    mock.patch.object(harness, "_standalone_git_config", lambda config: None), \
-                    self.assertRaisesRegex(RuntimeError, "uncontained sandbox"):
-                harness._disposable_copy(layouts["core.worktree"], stack)
-            broken = home / "broken"
-            broken.mkdir()
-            (broken / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
-            with contextlib.ExitStack() as stack, self.assertRaisesRegex(RuntimeError, "cannot be resolved"):
-                harness._disposable_copy(broken, stack)
+            for layout, repo in self._layouts(home).items():
+                refs = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+                for kw in ({"dry_run": True}, {"dry_run": True, "prove": True}, {"prove": True}):
+                    res = bootstrap_verify_harness(str(repo), force=True, **kw)
+                    self.assertTrue(res["ok"], (layout, kw, res.get("error")))
+                    self.assertEqual((repo / "tracked.txt").read_text(encoding="utf-8"), LOCAL_WORK, (layout, kw))
+                    self.assertEqual(_git(repo, "for-each-ref", "--format=%(refname) %(objectname)"), refs,
+                                     (layout, kw))
+                    self.assertEqual(os.path.lexists(repo / ".factonio"), not kw.get("dry_run"), (layout, kw))
 
 
 class TestPureCoreAutoDiscovery(unittest.TestCase):
@@ -960,8 +798,10 @@ class TestCodeHealthCheckAnalysis(unittest.TestCase):
             self.assertEqual(sorted(loaded), ["a.py", "b/c.py"])
         diff = ("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1,0 +2,3 @@\n+a\n@@ -9 +12 @@\n-x\n+y\n"
                 "diff --git a/gone.py b/gone.py\n--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n")
-        self.assertEqual(code_health.hunk_lines(diff), {2, 3, 4, 12})
-        self.assertEqual(code_health.hunk_lines("@@ -1 +0,0 @@\n-z\n"), set())
+        self.assertEqual(code_health.hunk_lines(diff), {1, 2, 3, 4, 12})
+        # A deletion-only hunk keeps both surviving neighbours of the removed lines in scope.
+        self.assertEqual(code_health.hunk_lines("@@ -12 +11,0 @@\n-z\n"), {11, 12})
+        self.assertEqual(code_health.hunk_lines("@@ -1 +0,0 @@\n-z\n"), {1})
         self.assertEqual(code_health.jscpd_command(["-x.py"], 5)[-2:], ["--", "-x.py"])
         self.assertEqual(code_health.jscpd_command(["a.py"], 5)[:3], ["npx", "--yes", "jscpd@4.0.5"])
         self.assertIn("--threshold", code_health.jscpd_command(["a.py"], 5))
@@ -977,6 +817,13 @@ def _run_tool(*argv: str) -> tuple[int, dict[str, Any]]:
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         code = code_health.main([*argv, "--json", "--no-dry"])
     return code, json.loads(out.getvalue()) if out.getvalue().strip() else {}
+
+
+# CC 12 (eleven `if`s) with three plain statements to delete: first, middle and last.
+CC12_LINES = (["def busy(a):", "    x = 0"] + [f"    if a > {i}:\n        a += {i}" for i in range(6)] + ["    y = 1"]
+              + [f"    if a < {i}:\n        a -= {i}" for i in range(5)] + ["    return a"])
+CC12 = "\n".join(CC12_LINES) + "\n"
+CLEAN_G = "def g(a):\n    return a * 2\n\n\n"
 
 
 class TestCodeHealthCheckCli(unittest.TestCase):
@@ -1006,6 +853,26 @@ class TestCodeHealthCheckCli(unittest.TestCase):
             with mock.patch.dict(os.environ, {"FACTONIO_BASE_REF": "--output=x"}):
                 self.assertEqual(_run_tool("--root", str(repo))[0], 2)
             self.assertEqual(_run_tool("--root", str(home / "not-a-repo"))[0], 2)
+
+    def test_deletion_only_edits_keep_the_enclosing_function_in_scope(self):
+        """Fix round 6: a `+N,0` hunk (statement deleted) no longer drops the edited function from `--base`."""
+        with isolated_hermes_home() as home:
+            repo = _new_repo(home, {"pkg/mod.py": CLEAN_G + CC12})
+            original = CLEAN_G + CC12
+            deleted = {"first": "    x = 0\n", "middle": "    y = 1\n", "last": "    return a\n"}
+            cases = {name: original.replace(line, "", 1) for name, line in deleted.items()}
+            cases["mixed"] = original.replace("    return a * 2\n", "    a += 1\n    return a * 2\n").replace(
+                "    y = 1\n", "", 1)
+            for name, src in cases.items():
+                self.assertNotEqual(src, original, name)
+                _write(repo, "pkg/mod.py", src)
+                code, report = _run_tool("--root", str(repo), "--base", "HEAD")
+                self.assertEqual(code, 1, (name, report))
+                self.assertEqual([v["function"] for v in report["violations"]], ["busy"], name)
+                checked = sorted(e["function"] for e in report["checked"])
+                self.assertEqual(checked, ["busy", "g"] if name == "mixed" else ["busy"], name)
+                self.assertEqual(_run_tool("--root", str(repo), "--all")[0], 1, name)
+                _git(repo, "checkout", "--", "pkg/mod.py")
 
     def test_unicode_quoted_and_tab_filenames_stay_in_the_changed_scope(self):
         """Git quotes such paths in ``+++ b/...`` headers; NUL-delimited names keep them in the CRAP / DRY scope."""

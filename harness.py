@@ -12,7 +12,6 @@ base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`),
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import math
@@ -37,10 +36,10 @@ except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
 
 from .git_cli import is_git_repo, run_git, run_git_ro
 from .harness_profiles import (
+    ARCHITECTURE_BASELINE,
+    ARCHITECTURE_CHECK,
     ARCHITECTURE_TEST,
     LOCAL_INSTALL_PATHS,
-    defer_legacy_debt_hooks,
-    demote_unrunnable_hooks,
     detect_capabilities,
     detect_stack_profiles,
     python_source_paths,
@@ -1119,13 +1118,13 @@ def _prove_evidence_survives() -> dict[str, Any]:
 
 
 def _run_harness_proof(repo_path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
-    """Run Doctor, every declared hook, and the evidence-survival probe; ``ok`` only when all pass."""
+    """Run Doctor, every required hook, and the evidence-survival probe; ``ok`` only when all pass."""
     errors: list[str] = []
     doctor = _run_doctor(repo_path, list(manifest["phases"].get("doctor") or []))
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{_fmt_cmd(r['command'])}` (exit {r['exit_code']})")
-    hooks = run_harness_hooks(repo_path, hooks=manifest["hooks"])
+    hooks = run_harness_hooks(repo_path, hooks=[h for h in manifest["hooks"] if not h.get("optional")])
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
     mutation = _run_mutation_proofs(repo_path, manifest["hooks"])
@@ -1331,10 +1330,9 @@ def _prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
 _ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
 
 
-def _scaffold_hooks(repo_path: Path, profile: dict[str, Any], runs: Callable[[list[str]], bool],
-                    passes: Callable[[dict[str, Any]], bool]) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Ratcheted hooks + planned `.factonio/` files for a fresh repository (`harness_profiles`): a native hook
-    stays required only when its toolchain ``runs`` and its own command ``passes`` on the unchanged repo."""
+def _scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Ratcheted hooks + planned `.factonio/` files for a fresh repository (`harness_profiles`). No repo command
+    runs here: external native hooks are scaffolded ``optional`` for the repo owner to promote."""
     files = _list_repo_files(repo_path)[0]
     sources: dict[str, str] = {}
     template: Optional[str] = None
@@ -1344,136 +1342,15 @@ def _scaffold_hooks(repo_path: Path, profile: dict[str, Any], runs: Callable[[li
         sources = {rel: (repo_path / rel).read_text(encoding="utf-8", errors="replace") for rel in walked}
         template = _ARCHITECTURE_TEMPLATE.read_text(encoding="utf-8")
     hooks, planned = scaffold_hooks_for_profile(profile, files=files, python_sources=sources, template_text=template)
-    runnable = validate_hooks(demote_unrunnable_hooks(hooks, runs))
-    return validate_hooks(defer_legacy_debt_hooks(runnable, passes)[0]), planned
+    return validate_hooks(hooks), planned
 
 
 _TOOLCHAIN_PROBE_TIMEOUT = 20
 
 
-def _disposable_copy(repo_path: Path, stack: contextlib.ExitStack) -> Path:
-    """A throwaway copy of ``repo_path`` (removed when ``stack`` closes) for running repo commands without
-    touching the checkout. Every symlink is contained in the copy (`_contain_symlinks`). No `.git` entry is
-    ever copied raw (directory, worktree/submodule file or symlink alike): when the checkout has one, the copy
-    gets a freshly built independent `.git/` (`_independent_git_dir`) and git in the copy is verified to stay
-    inside it (`_verify_git_containment`) before any command runs, so git can never write to the real repo."""
-    root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="factonio-harness-sandbox-",
-                                                                ignore_cleanup_errors=True)))
-    copy = root / "repo"
-    shutil.copytree(repo_path, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
-    _contain_symlinks(repo_path.resolve(), copy)
-    if os.path.lexists(repo_path / ".git"):
-        _independent_git_dir(repo_path, copy / ".git")
-        _verify_git_containment(copy)
-    return copy
-
-
-def _contain_symlinks(orig_root: Path, copy: Path) -> None:
-    """Rewire every symlink in ``copy`` (outside its `.git/`) so none resolves outside ``copy``: a link whose
-    target, resolved in the original checkout, lies inside ``orig_root`` points at the same path in ``copy``;
-    an external file is replaced by a private copy and any other external link (directory, dangling) is
-    removed, since commands could write through it."""
-    for dirpath, dirnames, filenames in os.walk(copy):
-        here = Path(dirpath)
-        if here == copy and ".git" in dirnames:
-            dirnames.remove(".git")
-        for name in [*dirnames, *filenames]:
-            link = here / name
-            if not link.is_symlink():
-                continue
-            target = Path(os.path.realpath(orig_root / link.relative_to(copy)))
-            link.unlink()
-            if target.is_relative_to(orig_root):
-                link.symlink_to(os.path.relpath(copy / target.relative_to(orig_root), here))
-            elif target.is_file():
-                shutil.copy2(target, link)
-
-
-# Never `config.worktree`, `commondir`, `gitdir` or `worktrees/`: each could point git back at the real repo.
-_SANDBOX_GIT_COMMON = ("config", "packed-refs", "shallow", "refs", "info")
-_SANDBOX_GIT_LOCAL = ("HEAD", "index", "refs", "info")
-_SANDBOX_GIT_UNSET = ("core.worktree", "extensions.worktreeConfig")
-
-
-def _independent_git_dir(repo_path: Path, dest: Path) -> None:
-    """Build a self-contained `.git/` at ``dest`` for any checkout layout: refs, `HEAD`, index and a standalone
-    config are copied, and objects are borrowed read-only via `objects/info/alternates` (git never writes to an
-    alternate store). Raises `RuntimeError` when the checkout's git dirs cannot be resolved (fail closed)."""
-    dirs = [_git_ro(repo_path, ["rev-parse", "--path-format=absolute", flag]).stdout.strip()
-            for flag in ("--git-common-dir", "--git-dir")]
-    if not all(dirs):
-        raise RuntimeError(f"Refusing to sandbox {repo_path}: its .git metadata cannot be resolved")
-    common, local = (Path(d) for d in dirs)
-    (dest / "objects" / "info").mkdir(parents=True)
-    (dest / "objects" / "info" / "alternates").write_text(f"{common.resolve() / 'objects'}\n", encoding="utf-8")
-    for src_dir, names in ((common, _SANDBOX_GIT_COMMON), (local, _SANDBOX_GIT_LOCAL)):
-        for name in names:
-            src = src_dir / name
-            if src.is_dir():
-                shutil.copytree(src, dest / name, symlinks=True, dirs_exist_ok=True)
-            elif src.is_file():
-                shutil.copy2(src, dest / name)
-    _standalone_git_config(dest / "config")
-
-
-def _standalone_git_config(config: Path) -> None:
-    """Make the copied ``config`` standalone: not bare, no `core.worktree`, no per-worktree config and no
-    `include`/`includeIf` section that could pull an external config back in."""
-    def git_config(*args: str) -> subprocess.CompletedProcess[str]:
-        return run_git(["config", "--file", str(config), *args], cwd=config.parent, capture_errors=True)
-
-    git_config("core.bare", "false")
-    for key in _SANDBOX_GIT_UNSET:
-        git_config("--unset-all", key)
-    names = git_config("--name-only", "--list").stdout.splitlines()
-    for section in {n.rsplit(".", 1)[0] for n in names if n.lower().startswith(("include.", "includeif."))}:
-        git_config("--remove-section", section)
-
-
-def _verify_git_containment(copy: Path) -> None:
-    """Fail closed unless git run in ``copy`` resolves its work tree to ``copy`` and its git dir to its `.git/`."""
-    proc = _git_ro(copy, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir"])
-    lines = proc.stdout.splitlines() if proc.returncode == 0 else []
-    expected = [copy.resolve(), (copy / ".git").resolve()]
-    if len(lines) != 2 or [Path(line).resolve() for line in lines] != expected:
-        raise RuntimeError(f"Refusing to run commands in an uncontained sandbox {copy}: git resolves {lines}")
-
-
-def _legacy_preflight(repo_path: Path,
-                      stack: contextlib.ExitStack) -> tuple[Callable[[dict[str, Any]], bool], list[str]]:
-    """``(passes, deferred)``: ``passes(hook)`` runs a freshly scaffolded native hook's own command once in a
-    `_disposable_copy` of the unchanged repository (made on first use, never the checkout itself) and reports
-    exit 0; ``deferred`` collects the name of every hook that did not."""
-    deferred: list[str] = []
-    sandbox: list[Path] = []
-
-    def passes(hook: dict[str, Any]) -> bool:
-        if not sandbox:
-            sandbox.append(_disposable_copy(repo_path, stack))
-        res = _run_command(hook["command"], sandbox[0], int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT),
-                           _hook_env(hook, None))
-        if not res["ok"]:
-            deferred.append(str(hook["name"]))
-        return bool(res["ok"])
-
-    return passes, deferred
-
-
-def _preflighted_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], existing: list[str],
-                       harness_json: Path, profile: dict[str, Any], runs: Callable[[list[str]], bool],
-                       preflight: bool) -> tuple[list[dict[str, Any]], bool, dict[str, str], list[str]]:
-    """`_bootstrap_hooks` plus the deferred hook names. Without ``preflight`` (a plain dry-run preview) no repo
-    hook command runs at all and every scaffolded native hook keeps its ratcheted required/optional state."""
-    with contextlib.ExitStack() as sandboxes:
-        passes, deferred = _legacy_preflight(repo_path, sandboxes) if preflight else (lambda hook: True, [])
-        hook_list, preserved, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile, runs,
-                                                         passes)
-    return hook_list, preserved, planned, deferred
-
-
 def _toolchain_prober(repo_path: Path) -> tuple[Callable[[list[str]], bool], list[str]]:
-    """``(runs, failed)``: ``runs(argv)`` runs a read-only `toolchain_probe` (``cargo --version``) once per argv
-    and reports exit 0; ``failed`` collects every probe that did not."""
+    """``(runs, failed)``: ``runs(argv)`` runs a read-only toolchain version check (``cargo --version``) once per
+    argv and reports exit 0; ``failed`` collects every check that did not."""
     verdicts: dict[tuple[str, ...], bool] = {}
     failed: list[str] = []
 
@@ -1497,8 +1374,7 @@ def _runnable_doctor(phases: dict[str, Any], runs: Callable[[list[str]], bool]) 
 
 
 def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], existing: list[str],
-                     harness_json: Path, profile: dict[str, Any], runs: Callable[[list[str]], bool],
-                     passes: Callable[[dict[str, Any]], bool]) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
+                     harness_json: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
     """``(hooks, preserved_hooks, planned files)``: explicit hooks win, then the prior harness's hooks, and only a
     fresh repository (no hooks either way) is scaffolded."""
     if hooks is not None:
@@ -1506,7 +1382,7 @@ def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], exi
     prior = _prior_hooks(repo_path, harness_json) if existing else []
     if prior:
         return prior, True, {}
-    scaffolded, planned = _scaffold_hooks(repo_path, profile, runs, passes)
+    scaffolded, planned = _scaffold_hooks(repo_path, profile)
     return scaffolded, False, planned
 
 
@@ -1529,23 +1405,32 @@ def _bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[s
     }
 
 
+def _dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
+                            scratch: Path) -> dict[str, Any]:
+    """``manifest`` with the planned files materialized under ``scratch`` (never the repo): the scaffolded
+    architecture hook runs the planned checker against ``repo_path`` with the planned baseline."""
+    for rel, content in planned.items():
+        _atomic_write(scratch / rel, content)
+    planned_cmd = f"python3 {ARCHITECTURE_CHECK}"
+    proof_cmd = ["python3", str(scratch / ARCHITECTURE_CHECK), "--root", str(repo_path),
+                 "--baseline", str(scratch / ARCHITECTURE_BASELINE)]
+    hooks = [{**h, "command": proof_cmd} if planned and h["command"] == planned_cmd else h for h in manifest["hooks"]]
+    return {**manifest, "hooks": hooks}
+
+
 def _bootstrap_dry_run(result: dict[str, Any], repo_path: Path, manifest: dict[str, Any],
                        planned: dict[str, str], prove: bool) -> dict[str, Any]:
     dry = {**result, "written": False, "verify_md_content": render_verify_md(manifest),
            "harness_json_content": json.dumps(manifest, indent=2) + "\n"}
     if not prove:
         return dry
-    with contextlib.ExitStack() as sandboxes:
-        # The whole harness (planned files included) is written and proved in a disposable repo copy.
-        sandbox = _disposable_copy(repo_path, sandboxes)
-        hdir, verify_md, harness_json = _harness_paths(sandbox)
-        if os.path.lexists(hdir) and (hdir.is_symlink() or not hdir.is_dir()):
-            _remove_path(hdir)  # a copied symlink would redirect the sandbox writes outside it
-        proof = _write_harness((harness_json, verify_md), sandbox, manifest, planned, True) or _unproven()
+    with tempfile.TemporaryDirectory(prefix="factonio-harness-dry-run-") as scratch:
+        proof = _run_harness_proof(repo_path, _dry_run_proof_manifest(manifest, planned, repo_path, Path(scratch)))
+    # The proof copy shares every non-substituted hook object, so `mutation_proof` receipts land in ``manifest``.
     dry["proof"] = proof
     if not proof["ok"]:
         dry.update(ok=False, error="Harness proof failed: " + "; ".join(proof["errors"]))
-    else:  # `mutation_proof` receipts were recorded into ``manifest``.
+    else:
         dry.update(verify_md_content=render_verify_md(manifest), harness_json_content=json.dumps(manifest, indent=2) + "\n")
     return dry
 
@@ -1672,12 +1557,11 @@ def bootstrap_verify_harness(
     Explicit ``hooks`` and the prior harness's hooks are kept; a fresh repository (no hooks either way) gets
     ratcheted schema-v2 hooks from `harness_profiles` plus any planned `.factonio/` files (a Python repo without
     `tests/test_architecture_invariants.py` gets `architecture_check.py` + `architecture_baseline.json`). With
-    ``prove`` the generated harness must pass Doctor, every required hook, and an evidence-survival probe (a
-    scaffolded native hook failing on pre-existing debt is kept ``optional`` and listed in
-    ``deferred_legacy_hooks``);
-    otherwise it fails closed and restores the prior `.factonio/` state. ``dry_run`` writes nothing to the repo
-    and, without ``prove``, runs no repo hook command (no legacy-debt preflight). The preflight and the
-    ``dry_run`` proof run only in a disposable copy of the repository, never in the checkout itself.
+    ``prove`` the generated harness must pass Doctor, every required hook, and an evidence-survival probe
+    (optional hooks are not run); otherwise it fails closed and restores the prior `.factonio/` state. External
+    native hooks (`npm test`, `depcruise`, `go vet`, `cargo check`, ...) are always scaffolded ``optional``, so
+    a fresh init never runs them. ``dry_run`` writes nothing to the repo: with ``prove`` the planned files are
+    staged in a temporary directory and the proof runs read-only against the checkout.
     """
     target = _resolve_repo(repo_spec)
     repo_path: Path = target["path"]
@@ -1698,8 +1582,7 @@ def bootstrap_verify_harness(
 
     profile = detect_repo_profile(repo_path)
     runs, unrunnable = _toolchain_prober(repo_path)
-    hook_list, preserved_hooks, planned, deferred = _preflighted_hooks(repo_path, hooks, existing, harness_json,
-                                                                       profile, runs, prove or not dry_run)
+    hook_list, preserved_hooks, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile)
     planned_paths = tuple(repo_path / rel for rel in sorted(planned))
     _require_real_harness_paths(hdir, (harness_json, verify_md, *planned_paths), dry_run=dry_run)
     clobbered = [str(p) for p in planned_paths if os.path.lexists(p)]
@@ -1718,7 +1601,6 @@ def bootstrap_verify_harness(
         "preserved_hooks": preserved_hooks,
         "scaffolded_files": sorted(planned),
         "unrunnable_toolchains": sorted(unrunnable),
-        "deferred_legacy_hooks": sorted(deferred),
         "manifest": manifest,
         "profile": {k: v for k, v in profile.items() if k != "source_files"},
         "proof": _unproven(),

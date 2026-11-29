@@ -1131,7 +1131,9 @@ class TestHarnessProof(unittest.TestCase):
                              (True, True, True, []))
             self.assertTrue(proof["doctor"]["ok"])
             self.assertGreaterEqual(proof["doctor"]["ran"], 1)
-            self.assertEqual((proof["hooks"]["ran"], proof["hooks"]["failed_required"]), (2, []))
+            # The proof runs required hooks only: the optional (failing) `soft` hook never runs.
+            self.assertEqual((proof["hooks"]["ran"], proof["hooks"]["failed_required"]), (1, []))
+            self.assertEqual([r["name"] for r in proof["hooks"]["results"]], ["inv"])
             self.assertTrue((repo / ".factonio" / "harness.json").is_file())
             self.assertEqual(list(scratch.iterdir()), [])
             rows = query_decisions(phase="harness")
