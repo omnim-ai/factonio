@@ -24,6 +24,10 @@ Independently audit a pull request's code diff against the written specification
 
 Mechanical properties are already enforced by the repository's `.factonio/` hooks (`static_check` lint/types, `architecture` import cycles and layers, `code_health` complexity/CRAP/clones, `property_test` properties). Read their result in CI or `hermes factonio harness check <repo> --run-hooks --json` instead of re-reviewing them by eye; a failing required hook is a `reject` on its own. Spend the review on what those rungs cannot see: spec fidelity, semantics, blast radius, data invariants, policy placement and gate integrity (items 12-14 below).
 
+## Earned Fast Path (`## Verification Mode`)
+
+When the card says `Diff mode: \`fast_path\``, every prerequisite was evaluated fail-closed (`formal_verification.evaluate_verification_fast_path`: standard rigor, no UI, only pure-core files, no high-risk paths, required `architecture` + property/mutation/formal hooks green, formal specs in sync, Black-Box Layer A clean). Run only the **Gate-Integrity + Intent** pass: confirm the diff touches only the listed pure-core files and no `.factonio/`, CI, dependency, schema, auth or public-API path, that no hook, threshold or test was weakened (checklist items 12-14), and that the change matches the spec intent. Any doubt, or a mismatch with the card's claims, escalates to the full checklist. `Diff mode: \`full\`` (or no section) means the full review below.
+
 ## Local Unpublished Branch Mode (`publish_policy: ask`)
 
 A card titled `[verify:diff] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number: the change has not been pushed or opened as a PR yet.

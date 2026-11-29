@@ -802,7 +802,8 @@ class TestPhase3Dogfood(unittest.TestCase):
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
         self.assertTrue(all(t["tests"] == ["tests.test_mutation_hardening"] for t in mutants["targets"]))
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
-        self.assertEqual([p["name"] for p in probes], ["eval-skills-bloat-sensitivity"])
+        self.assertEqual([p["name"] for p in probes],
+                         ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity"])
         self.assertIn("mutation-core", (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))
 
     def test_committed_sensitivity_probe_is_sensitive_and_read_only(self):

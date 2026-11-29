@@ -34,6 +34,7 @@ try:
 except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
     tomllib = None  # type: ignore[assignment]
 
+from . import formal_verification
 from .git_cli import is_git_repo, run_git, run_git_ro
 from .harness_profiles import (
     ARCHITECTURE_BASELINE,
@@ -700,19 +701,24 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
 # declare frozen baselines and a declarative threshold. Each key is rejected on every other kind.
 FORMAL_SPEC_META_KEYS: tuple[str, ...] = ("covers", "sync_commit", "bounds", "mutation_proof")
+# Optional `formal_spec` metadata: the repo-relative trace config replayed by `harness verify-trace`.
+FORMAL_SPEC_OPTIONAL_META_KEYS: tuple[str, ...] = ("trace_config",)
 VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
 # `code_health` hooks may declare CRAP / clone thresholds and their changed-file scope (exported as FACTONIO_*).
 CODE_HEALTH_META_KEYS: tuple[str, ...] = ("max_crap", "max_clone_percent", "changed_only")
 # `mutation` hooks may declare a mutant manifest, a kill-rate floor, a mutant budget and the changed-file scope.
 MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mutants", "changed_only")
 HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
-    (*FORMAL_SPEC_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS)))
+    (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS,
+     *MUTATION_META_KEYS)))
 _META_OWNERS: dict[str, tuple[str, ...]] = {
-    **{k: ("formal_spec",) for k in FORMAL_SPEC_META_KEYS}, **{k: ("visual_diff",) for k in VISUAL_META_KEYS},
+    **{k: ("formal_spec",) for k in (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS)},
+    **{k: ("visual_diff",) for k in VISUAL_META_KEYS},
     **{k: ("code_health",) for k in CODE_HEALTH_META_KEYS}, **{k: ("mutation",) for k in MUTATION_META_KEYS},
     "changed_only": ("code_health", "mutation"),
 }
-_EXPLICIT_NULL_META = frozenset({"max_diff", *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS})
+_EXPLICIT_NULL_META = frozenset({"max_diff", *FORMAL_SPEC_OPTIONAL_META_KEYS, *CODE_HEALTH_META_KEYS,
+                                 *MUTATION_META_KEYS})
 MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 
@@ -888,12 +894,15 @@ def _validate_formal_spec_meta(present: dict[str, Any], label: str) -> dict[str,
     if missing:
         raise ValueError(f"{label}: `formal_spec` hooks require {', '.join(FORMAL_SPEC_META_KEYS)}; missing "
                          f"{', '.join(missing)}")
-    return {
+    meta = {
         "covers": _repo_glob_list(present["covers"], f"{label}.covers"),
         "sync_commit": validate_full_sha(present["sync_commit"], f"{label}.sync_commit"),
         "bounds": _validate_bounds(present["bounds"], f"{label}.bounds"),
         "mutation_proof": _validate_mutation_proof(present["mutation_proof"], f"{label}.mutation_proof"),
     }
+    if "trace_config" in present:
+        meta["trace_config"] = _validate_repo_file_path(present["trace_config"], f"{label}.trace_config")
+    return meta
 
 
 def _validate_visual_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
@@ -948,7 +957,7 @@ def _hook_metadata_md(hook: dict[str, Any]) -> str:
 
 _HOOK_META_RE = re.compile(
     r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff|max_crap|max_clone_percent"
-    r"|changed_only|manifest_path|min_kill_rate|max_mutants):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"|changed_only|manifest_path|min_kill_rate|max_mutants|trace_config):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
@@ -1962,6 +1971,7 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
 
 
 _HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
+    "formal_spec": (("trace_config", "FACTONIO_FORMAL_TRACE_CONFIG"),),
     "code_health": (("max_crap", "FACTONIO_MAX_CRAP"), ("max_clone_percent", "FACTONIO_MAX_CLONE_PERCENT")),
     "mutation": (("manifest_path", "FACTONIO_MUTATION_MANIFEST"), ("min_kill_rate", "FACTONIO_MIN_KILL_RATE"),
                  ("max_mutants", "FACTONIO_MAX_MUTANTS")),
@@ -1975,10 +1985,10 @@ def _hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> Optional[dict[st
         extra["FACTONIO_MAX_DIFF"] = repr(hook["max_diff"])
     if base_ref is not None:
         extra["FACTONIO_BASE_REF"] = base_ref
-    if hook["kind"] in _HOOK_ENV_VARS:
-        for key, var in _HOOK_ENV_VARS[hook["kind"]]:
-            if key in hook:
-                extra[var] = hook[key] if isinstance(hook[key], str) else repr(hook[key])
+    for key, var in _HOOK_ENV_VARS.get(hook["kind"], ()):
+        if key in hook:
+            extra[var] = hook[key] if isinstance(hook[key], str) else repr(hook[key])
+    if hook["kind"] in ("code_health", "mutation"):
         extra["FACTONIO_CHANGED_ONLY"] = "1" if hook.get("changed_only", True) else "0"
     return {**os.environ, **extra} if extra else None
 
@@ -2444,6 +2454,82 @@ def prove_probe_sensitivity(
     proof = _prove_sensitivity_pair(root, cmd, negative, timeout)
     return {"repo": target["repo"], "repo_path": str(root), "command": cmd, "negative_command": negative,
             "timeout": timeout, **proof, "sensitive": proof["ok"]}
+
+
+def _load_trace_config(root: Path, config_path: Any, spec_path: Optional[str]) -> dict[str, Any]:
+    rel = _validate_repo_file_path(config_path, "config_path")
+    try:
+        raw = json.loads((root / rel).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"trace config {rel} is unreadable: {exc}") from exc
+    if isinstance(raw, dict) and spec_path is not None:
+        raw = {**raw, "spec_path": spec_path}
+    return formal_verification.validate_trace_config(raw)
+
+
+def _formal_replay_source(root: Path, config: dict[str, Any], trace_file: Path) -> tuple[dict[str, Any], str]:
+    """``(parsed trace, replay module)``; ``ValueError`` on an unreadable or invalid trace."""
+    try:
+        text = trace_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"trace {trace_file} is unreadable: {exc}") from exc
+    parsed = formal_verification.parse_and_validate_trace(
+        text, allowed_events=config["event_actions"], state_vars=config["state_vars"])
+    if not (root / config["spec_path"]).is_file():
+        raise ValueError(f"spec {config['spec_path']} does not exist")
+    return parsed, formal_verification.generate_quint_trace_replay(parsed, config)
+
+
+def _run_quint_replay(root: Path, config: dict[str, Any], replay: str, timeout: int) -> dict[str, Any]:
+    """`quint test --backend typescript` on ``replay`` in a throwaway temp dir (the checkout is never written)."""
+    tmp = Path(tempfile.mkdtemp(prefix="factonio-quint-"))
+    try:
+        for qnt in (root / config["spec_path"]).parent.glob("*.qnt"):
+            shutil.copyfile(qnt, tmp / qnt.name)
+        (tmp / "_factonio_trace_replay.qnt").write_text(replay, encoding="utf-8")
+        return _run_command(formal_verification.quint_argv("test", "_factonio_trace_replay.qnt"), tmp, timeout)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def verify_formal_trace(
+    repo_spec: str,
+    *,
+    config_path: str,
+    trace_path: str,
+    spec_path: Optional[str] = None,
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+) -> dict[str, Any]:
+    """Replay a schema-v1 JSONL boundary trace against the repo's Quint spec (`harness verify-trace`).
+
+    ``config_path`` is the repo-relative trace config (``spec_path`` overrides its spec); a relative
+    ``trace_path`` resolves against the repo. The trace is validated fail-closed by `formal_verification`, then
+    `quint test --backend typescript` (pinned `npx --yes @informalsystems/quint@0.35.0`) replays it in a temp
+    dir. ``ValueError`` on an invalid repo / config / timeout; an invalid trace or failed replay is ``ok: False``.
+    """
+    target = _resolve_repo(repo_spec)
+    root: Path = target["path"]
+    timeout = _validate_timeout(timeout)
+    config = _load_trace_config(root, config_path, spec_path)
+    trace_file = root / Path(str(trace_path)).expanduser()
+    out: dict[str, Any] = {"ok": False, "repo": target["repo"], "spec": config["spec_path"], "module": config["module"],
+                           "backend": formal_verification.QUINT_BACKEND, "trace_path": str(trace_file),
+                           "trace_count": 0, "record_count": 0, "exit_code": None, "timed_out": False,
+                           "unrunnable": False, "stdout": "", "stderr": "", "errors": []}
+    try:
+        parsed, replay = _formal_replay_source(root, config, trace_file)
+    except ValueError as exc:
+        out["errors"].append(f"invalid trace: {exc}")
+        return out
+    out.update({"trace_count": parsed["trace_count"], "record_count": parsed["record_count"]})
+    res = _run_quint_replay(root, config, replay, timeout)
+    unrunnable = bool(res["timed_out"]) or res["exit_code"] in (126, 127)
+    out.update({"ok": bool(res["ok"]), "exit_code": res["exit_code"], "timed_out": res["timed_out"],
+                "unrunnable": unrunnable, "stdout": res["stdout"], "stderr": res["stderr"]})
+    if not res["ok"]:
+        why = "could not run" if unrunnable else "rejected the trace"
+        out["errors"].append(f"quint test {why} (exit {res['exit_code']})")
+    return out
 
 
 def _run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3370,26 +3456,28 @@ def _gate_visual_hook_findings(result: dict[str, Any], baseline_hooks: list[Any]
             )
 
 
+def _formal_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
+    """Ways ``live_hook`` weakens the committed `formal_spec` ``base_hook``: a kind change, a dropped `covers`
+    glob, or a committed `trace_config` that is changed or removed."""
+    if live_hook.get("kind") != "formal_spec":
+        return [f"changes its kind from `formal_spec` to {live_hook.get('kind')!r}"]
+    live_covers = {c.strip() for c in _str_list(live_hook.get("covers"))}
+    dropped = [g for g in _str_list(base_hook.get("covers")) if g.strip() not in live_covers]
+    reasons = ["drops covers glob(s) " + ", ".join(f"`{g}`" for g in dropped)] if dropped else []
+    if "trace_config" in base_hook and live_hook.get("trace_config") != base_hook["trace_config"]:
+        how = "removes" if "trace_config" not in live_hook else "changes"
+        reasons.append(f"{how} its committed `trace_config` ({base_hook['trace_config']!r} -> "
+                       f"{live_hook.get('trace_config')!r})")
+    return reasons
+
+
 def _gate_formal_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
                                live_by_name: dict[str, Any], short: str) -> None:
-    """A committed `formal_spec` hook may not change kind or drop a `covers` glob (removal is a required-hook
-    finding). Base hooks of other kinds, including v1 `invariant` hooks migrating to v2, are not compared."""
-    for hook in baseline_hooks:
-        name = str(hook.get("name") or "").strip()
-        current = live_by_name.get(name)
-        if not name or hook.get("kind") != "formal_spec" or current is None:
-            continue
-        reasons: list[str] = []
-        if current.get("kind") != "formal_spec":
-            reasons.append(f"changes its kind from `formal_spec` to {current.get('kind')!r}")
-        else:
-            live_covers = {c.strip() for c in _str_list(current.get("covers"))}
-            dropped = [g for g in _str_list(hook.get("covers")) if g.strip() not in live_covers]
-            if dropped:
-                reasons.append("drops covers glob(s) " + ", ".join(f"`{g}`" for g in dropped))
-        if reasons and name not in result["loosened_formal_hooks"]:
-            result["loosened_formal_hooks"].append(name)
-            result["findings"].extend(f"Gate loosening: formal_spec hook {name!r} {why} (vs {short})" for why in reasons)
+    """A committed `formal_spec` hook may not change kind, drop a `covers` glob or change / remove its
+    `trace_config` (removal is a required-hook finding). Base hooks of other kinds, including v1 `invariant`
+    hooks migrating to v2, are not compared."""
+    _gate_kind_hook_findings(result, baseline_hooks, live_by_name, short, "formal_spec", _formal_loosening,
+                             key="loosened_formal_hooks")
 
 
 def _code_health_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
@@ -3410,10 +3498,10 @@ def _code_health_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any])
 
 
 def _gate_kind_hook_findings(result: dict[str, Any], baseline_hooks: list[Any], live_by_name: dict[str, Any],
-                             short: str, kind: str, loosening: Callable[[dict[str, Any], dict[str, Any]], list[str]]
-                             ) -> None:
+                             short: str, kind: str, loosening: Callable[[dict[str, Any], dict[str, Any]], list[str]],
+                             key: Optional[str] = None) -> None:
     """Record every committed ``kind`` hook that its live counterpart weakens (``loosening`` reasons)."""
-    key = f"loosened_{kind}_hooks"
+    key = key or f"loosened_{kind}_hooks"
     for hook in baseline_hooks:
         name = str(hook.get("name") or "").strip()
         current = live_by_name.get(name)

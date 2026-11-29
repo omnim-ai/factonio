@@ -230,6 +230,8 @@ class TestImportGraph(unittest.TestCase):
             "config": {"trail", "metrics", "verification", "arena", "harness", "repos", "orchestrator", "issues"},
             "trail": {"repos", "metrics", "verification", "arena", "harness", "orchestrator", "issues", "watchdog"},
             "verification": {"metrics", "arena", "harness", "repos", "orchestrator", "issues", "watchdog"},
+            "formal_verification": {"verification", "metrics", "arena", "harness", "repos", "orchestrator", "issues",
+                                    "watchdog", "config", "trail", "git_cli", "store_kanban", "validators"},
             "arena": {"orchestrator", "metrics", "repos", "issues"},
             "metrics": {"orchestrator", "repos", "issues", "watchdog"},
             "harness": {"orchestrator", "metrics", "repos", "issues", "arena"},
@@ -276,7 +278,7 @@ class TestSingleSources(unittest.TestCase):
 LAYERS: dict[str, int] = {
     "vocabulary": 0, "validators": 0, "git_cli": 0, "store_kanban": 0,
     "config": 1, "trail": 1,
-    "verification": 2, "harness": 2, "harness_profiles": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
+    "verification": 2, "formal_verification": 2, "harness": 2, "harness_profiles": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
     "repos": 3, "watchdog": 3, "issues": 3, "orchestrator": 3,
     "commands": 4, "agent_tools": 4, "dashboard": 4, "": 4,
 }
@@ -320,6 +322,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "trail.render": frozenset(),
     "harness_profiles": frozenset(),
     "verification": frozenset({"sqlite3"}),
+    "formal_verification": frozenset(),
 }
 
 

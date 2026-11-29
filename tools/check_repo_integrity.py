@@ -28,6 +28,7 @@ EXPECTED_SKILLS = (
     "implement",
     "verify-diff",
     "verify-blackbox",
+    "verify-formal",
 )
 
 EXPECTED_CONTRIBUTOR_SKILLS = (
@@ -162,7 +163,7 @@ def main() -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print("OK: plugin manifest, dashboard manifest, 6 skills, templates, and all local documentation links verified.")
+    print("OK: plugin manifest, dashboard manifest, 7 skills, templates, and all local documentation links verified.")
     return 0
 
 

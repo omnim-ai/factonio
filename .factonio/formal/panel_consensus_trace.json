@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "spec_path": ".factonio/formal/panel_consensus.qnt",
+  "module": "panel_consensus",
+  "invariants": [
+    "safety_inv"
+  ],
+  "stutter_action": "stutter",
+  "state_vars": [
+    "lane_count",
+    "completed_count",
+    "pass_count",
+    "reject_count",
+    "inconclusive_count",
+    "pending_count",
+    "known_vendors",
+    "distinct_vendor_count",
+    "consensus",
+    "merge_allowed",
+    "has_disagreement"
+  ],
+  "set_vars": [
+    "known_vendors"
+  ],
+  "event_actions": {
+    "init": [],
+    "add_lane": [
+      "vendor",
+      "status",
+      "bucket"
+    ],
+    "resolve_pending_lane": [
+      "bucket"
+    ]
+  },
+  "max_samples": 500,
+  "max_steps": 8,
+  "seed": 42
+}

@@ -166,7 +166,7 @@ class TestToolSpecRegistry(unittest.TestCase):
         ctx = _FakeCtx()
         register_tools(ctx)
         res = json.loads(ctx.tools["factonio_bootstrap_verify"]["handler"]({"repo": "x", "action": "bogus"}))
-        self.assertEqual(res, {"ok": False, "error": "action must be one of init, check, show, audit, prove-red, prove-sensitivity; got 'bogus'"})
+        self.assertEqual(res, {"ok": False, "error": "action must be one of init, check, show, audit, prove-red, prove-sensitivity, verify-trace; got 'bogus'"})
         res = json.loads(ctx.tools["factonio_add_repo"]["handler"]({}))
         self.assertFalse(res["ok"])
 

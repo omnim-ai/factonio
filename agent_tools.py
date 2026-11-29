@@ -24,6 +24,7 @@ from .harness import (
     prove_probe_sensitivity,
     prove_red_before_green,
     show_harness,
+    verify_formal_trace,
 )
 from .issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
 from .metrics import capture_metrics_snapshot
@@ -792,6 +793,14 @@ def _harness_prove_sensitivity(repo: str, args: dict[str, Any]) -> dict[str, Any
                                    timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
 
 
+def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if not args.get("config_path") or not args.get("trace_path"):
+        raise ValueError("action=verify-trace requires config_path and trace_path")
+    return verify_formal_trace(repo, config_path=str(args["config_path"]), trace_path=str(args["trace_path"]),
+                               spec_path=args.get("spec_path") or None,
+                               timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
+
+
 def _harness_show(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     return show_harness(repo)
 
@@ -807,6 +816,7 @@ _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "audit": _harness_audit,
     "prove-red": _harness_prove_red,
     "prove-sensitivity": _harness_prove_sensitivity,
+    "verify-trace": _harness_verify_trace,
 }
 
 
@@ -835,13 +845,16 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "drift_classification (clean, doc_drift, harness_gap, product_regression); prove-red runs cmd on the "
         "checkout (must pass) and in a throwaway worktree at base_ref (must genuinely fail); prove-sensitivity "
         "runs cmd (positive control, must exit 0) and negative_cmd (faulted, must exit a real nonzero code; exit 0 "
-        "is vacuous, 126/127/timeout unrunnable) in place without writing to the repo. Black-Box Verification "
-        "cards receive the harness automatically."
+        "is vacuous, 126/127/timeout unrunnable) in place without writing to the repo; verify-trace validates a "
+        "schema-v1 JSONL boundary trace (trace_path) against a formal trace config (config_path) and replays it "
+        "with pinned Quint `--backend typescript` in a temp dir. Black-Box Verification cards receive the harness "
+        "automatically."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red", "prove-sensitivity"],
+            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
+                                                  "verify-trace"],
                        "default": "init"},
             "repo": {"type": "string", "description": "Registered repo slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
@@ -885,6 +898,11 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                             "mutated model; `init --prove` runs it and records verified_commit/verified_at/exit_code.",
                             "properties": {"command": {"type": "string"}},
                             "required": ["command"],
+                        },
+                        "trace_config": {
+                            "type": "string",
+                            "description": "formal_spec (optional): repo-relative formal trace config JSON replayed "
+                            "by verify-trace; exported to the hook as FACTONIO_FORMAL_TRACE_CONFIG.",
                         },
                         "baseline_paths": {
                             "type": "array",
@@ -935,8 +953,14 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                 "items": {"type": "string"},
                 "description": "prove-red: repo-relative test files overlaid onto the base worktree.",
             },
+            "config_path": {"type": "string",
+                            "description": "verify-trace: repo-relative formal trace config JSON."},
+            "trace_path": {"type": "string", "description": "verify-trace: schema-v1 JSONL boundary trace "
+                           "(relative paths resolve against the repo)."},
+            "spec_path": {"type": "string",
+                          "description": "verify-trace: override the config's repo-relative `.qnt` spec_path."},
             "timeout": {"type": "integer", "minimum": 1,
-                        "description": "prove-red / prove-sensitivity: per-run timeout in seconds."},
+                        "description": "prove-red / prove-sensitivity / verify-trace: per-run timeout in seconds."},
             "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
             "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
         },

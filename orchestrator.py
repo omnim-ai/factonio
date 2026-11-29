@@ -7,7 +7,7 @@ import re
 import shlex
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from .config import (
     PLUGIN_ID,
@@ -29,6 +29,7 @@ from .config import (  # public re-exports: run-dir helpers live in `config`
     run_data_dir as run_data_dir,
     spec_file_path as spec_file_path,
 )
+from .formal_verification import evaluate_verification_fast_path
 from .git_cli import run_git
 from .harness import HARNESS_DIR_NAME, HOOK_KINDS, REQUIRED_SECTIONS, VERIFY_MD_NAME, discover_harness
 from .metrics import capture_metrics_snapshot, thread_cards
@@ -963,6 +964,53 @@ def _panel_card_line(panel_id: str, entry: dict[str, Any]) -> str:
     return f"- Verification panel: `{panel_id}` (rigor=`high`, vendor=`{vendor}`, model=`{model}`)\n"
 
 
+_FAST_PATH_KEYS = frozenset({
+    "enabled", "changed_files", "pure_core_globs", "required_hooks", "hook_results", "layer_a_result",
+    "holdout_scenarios", "has_ui", "formal_specs_in_sync",
+})
+
+
+def _verification_mode(fast_path: Optional[Mapping[str, Any]], rigor: str) -> Optional[dict[str, Any]]:
+    """`evaluate_verification_fast_path` over the caller's evidence (``None`` keeps full verification)."""
+    if fast_path is None:
+        return None
+    if not isinstance(fast_path, Mapping):
+        raise ValueError("fast_path must be an object of fast-path evidence")
+    unknown = sorted(str(k) for k in fast_path if k not in _FAST_PATH_KEYS and k != "rigor")
+    if unknown:
+        raise ValueError(f"fast_path has unknown key(s) {unknown!r}; allowed: {', '.join(sorted(_FAST_PATH_KEYS))}")
+    evidence = {k: v for k, v in fast_path.items() if k != "rigor"}
+    return evaluate_verification_fast_path(**evidence, rigor=rigor)
+
+
+def _bullets(items: list[str]) -> str:
+    return "".join(f"- {item}\n" for item in items)
+
+
+def _mode_sections(mode: Optional[dict[str, Any]]) -> tuple[str, str]:
+    """``(diff_suffix, blackbox_suffix)`` card sections. The Diff section carries only the diff mode and the
+    Diff escalation reasons: never holdout data or `blackbox_escalation_reasons`."""
+    if mode is None:
+        return "", ""
+    fast = mode["diff_mode"] == "fast_path"
+    diff = ("\n## Verification Mode\n"
+            f"- Diff mode: `{mode['diff_mode']}`"
+            + (" (earned fast path: run the Gate-Integrity + Intent pass from `factonio:verify-diff`)\n" if fast
+               else " (run the full Diff Check)\n")
+            + _bullets([f"Escalation: {r}" for r in mode["diff_escalation_reasons"]]))
+    layer_b = "required" if mode["blackbox_layer_b_required"] else "skipped (every prerequisite holds)"
+    reasons = mode["diff_escalation_reasons"] + mode["blackbox_escalation_reasons"]
+    bb = ("\n## Black-Box Execution Layers\n"
+          "- Layer A (executable holdout checks + harness Drive): required\n"
+          f"- Layer B (prose / exploratory scenarios): {layer_b}\n"
+          + _bullets([f"Escalation: {r}" for r in reasons]))
+    return diff, bb
+
+
+def _mode_result(mode: Optional[dict[str, Any]]) -> dict[str, Any]:
+    return {} if mode is None else {"verification_mode": mode}
+
+
 def spawn_verification_pair(
     repo_spec: str,
     tenant: str,
@@ -977,6 +1025,7 @@ def spawn_verification_pair(
     panel_models: Optional[list[Any]] = None,
     session_id: Optional[str] = None,
     board: Optional[str] = None,
+    fast_path: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Spawn isolated parallel Verification cards (Diff Check and Black-Box Check).
 
@@ -991,6 +1040,11 @@ def spawn_verification_pair(
     ``branch == base`` raises ``ValueError`` before any card is created. Local cards verify the exact
     local commit (Diff: ``git diff <base_ref>...<head_sha>``; Black-Box: a ``--no-hardlinks`` clone
     detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
+
+    ``fast_path`` (default ``None``: full verification, cards unchanged) is the evidence for
+    `formal_verification.evaluate_verification_fast_path` (evaluated at the effective rigor): Diff cards get a
+    `## Verification Mode` section, Black-Box cards a `## Black-Box Execution Layers` section (Layer A always
+    required), and the result is returned as ``verification_mode``.
     """
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
@@ -1004,6 +1058,8 @@ def spawn_verification_pair(
         head_sha = local["head_sha"]
     slug = str(repo["slug"])
     effective_rigor = resolve_rigor(repo_slug=slug, override=rigor)
+    mode = _verification_mode(fast_path, effective_rigor)
+    diff_suffix, bb_suffix = _mode_sections(mode)
     panel: Optional[dict[str, Any]] = None
     if effective_rigor == "high":
         panel = resolve_verify_panel(repo_slug=slug, override=panel_models)
@@ -1077,8 +1133,8 @@ def spawn_verification_pair(
     if panel is None:
         diff_model = _phase_model_kwargs("verify", slug, subphase="verify_diff")
         bb_model = _phase_model_kwargs("verify", slug, subphase="verify_blackbox")
-        diff_body = _diff_card_body(**common)
-        bb_body = _blackbox_card_body(**common, holdout_dir=holdout_dir, hint_section=hint_section)
+        diff_body = _diff_card_body(**common) + diff_suffix
+        bb_body = _blackbox_card_body(**common, holdout_dir=holdout_dir, hint_section=hint_section) + bb_suffix
         with connect_closing(board=board) as conn:
             diff_id = _create(
                 conn, title=f"[verify:diff] {pr_ref}", body=diff_body, skill="factonio:verify-diff", model=diff_model
@@ -1126,6 +1182,7 @@ def spawn_verification_pair(
             "harness_path": harness_path,
             "rigor": "standard",
             "panel": None,
+            **_mode_result(mode),
         }
 
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
@@ -1145,10 +1202,11 @@ def spawn_verification_pair(
                 },
             }
             panel_line = _panel_card_line(panel_id, entry)
-            diff_body = _diff_card_body(**common, panel_line=panel_line) + _PANEL_LANE_NOTE
+            diff_body = _diff_card_body(**common, panel_line=panel_line) + _PANEL_LANE_NOTE + diff_suffix
             bb_body = (
                 _blackbox_card_body(**common, holdout_dir=holdout_dir, hint_section=hint_section, panel_line=panel_line)
                 + _PANEL_LANE_NOTE
+                + bb_suffix
             )
             diff_id = _create(
                 conn,
@@ -1222,6 +1280,7 @@ def spawn_verification_pair(
             "advisories": list(panel.get("advisories") or []),
             "lanes": lanes,
         },
+        **_mode_result(mode),
     }
 
 

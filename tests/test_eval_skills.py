@@ -810,7 +810,7 @@ class TestFixRound1Cli(unittest.TestCase):
 
     def test_bloat_accepts_skill_directories(self):
         expected = sorted(str(p) for p in (PLUGIN_ROOT / "skills").rglob("SKILL.md"))
-        self.assertEqual(len(expected), 6)
+        self.assertEqual(len(expected), 7)
         with isolated_hermes_home() as home:
             run = TestEvalCli()._cli()
             code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills"), "--json")
@@ -838,7 +838,7 @@ class TestFixRound1Cli(unittest.TestCase):
             st = self._standalone("bloat", "skills", "--json", home=home)
             sres = json.loads(st.stdout)
             self.assertTrue(sres["ok"], st.stdout + st.stderr)
-            self.assertEqual(len(sres["results"]), 6)
+            self.assertEqual(len(sres["results"]), 7)
             self.assertEqual(st.returncode, 0, st.stderr)
 
     def test_standalone_strict_vendor_and_metadata_labels(self):
@@ -911,7 +911,7 @@ class TestFixRound3BloatExitCodes(unittest.TestCase):
             code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills"), "--json")
             res = json.loads(out)
             self.assertEqual(code, 0, out)
-            self.assertEqual(len(res["results"]), 6)
+            self.assertEqual(len(res["results"]), 7)
             self.assertTrue(all((r["soft_tokens"], r["hard_tokens"]) == (3000, 4500) for r in res["results"]))
             for r in res["results"]:
                 expected = "over_budget" if r["estimated_tokens"] > 4500 else "warn" if r["estimated_tokens"] > 3000 else "ok"
@@ -938,7 +938,7 @@ class TestFixRound3BloatExitCodes(unittest.TestCase):
                 st = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "bloat", "skills", *extra, "--json"],
                                     capture_output=True, text=True, cwd=str(PLUGIN_ROOT), env=env, timeout=60)
                 self.assertEqual(st.returncode, expect, st.stdout + st.stderr)
-                self.assertEqual(len(json.loads(st.stdout)["results"]), 6)
+                self.assertEqual(len(json.loads(st.stdout)["results"]), 7)
 
 
 class TestFixRound4DefaultLabelRedaction(unittest.TestCase):
@@ -1056,7 +1056,7 @@ class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
 
 # --- Allowlist-first fail-closed barrier contract (decisions d_708be9862999 / d_7bb5a9480480) ---
 
-HOLDOUT_PHASES = ("implement", "design", "verify-diff")
+HOLDOUT_PHASES = ("implement", "design", "verify-diff", "verify-formal")
 
 
 def _rules(transcript: Any, phase: str) -> list[str]:
@@ -1845,3 +1845,24 @@ class TestFixRound4PR57MinimalExecuteCode(TestFixRoundPR57AllowlistTightening):
     """PR #57 fix round 4 (d_620b2f058fc4): node/npm option positionals and the AST statement whitelist."""
 
     CASES = staticmethod(_fix_round4_cases)
+
+
+class TestVerifyFormalPhase(unittest.TestCase):
+    """`verify-formal` is a registered, holdout-blind eval phase with its own rubric."""
+
+    def test_phase_aliases_rubric_and_holdout_barrier(self):
+        from factonio import eval_skills as ev
+
+        self.assertIn("verify-formal", ev.PHASES)
+        for alias in ("verify-formal", "verify_formal", "verify:formal", "formal", " Verify-Formal "):
+            self.assertEqual(ev.normalize_phase(alias), "verify-formal", alias)
+        ids = [c["id"] for c in ev.rubric_checks("verify-formal")]
+        self.assertEqual(ids, ["model_checked", "mutation_proof", "trace_replay", "drift_classified", "sync_commit",
+                               "no_barrier_leak"])
+        leak = ev.audit_barrier_leaks([{"tool": "read_file", "args": {"path": "runs/t/holdout/s1.md"}}],
+                                      phase="verify-formal")
+        self.assertEqual(leak["rules"], ["holdout_access"])
+        self.assertFalse(leak["clean"], leak)
+        clean = ev.audit_barrier_leaks([{"tool": "read_file", "args": {"path": ".factonio/formal/model.qnt"}}],
+                                       phase="verify-formal")
+        self.assertTrue(clean["clean"], clean)

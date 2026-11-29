@@ -26,7 +26,9 @@ from .config import infer_model_vendor
 from .vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS
 from .vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
 
-PHASES: tuple[str, ...] = ("define", "design", "implement", "verify-diff", "verify-blackbox", "orchestrator")
+PHASES: tuple[str, ...] = (
+    "define", "design", "implement", "verify-diff", "verify-blackbox", "verify-formal", "orchestrator",
+)
 EVAL_ACTIONS: tuple[str, ...] = ("ab", "audit", "bloat")
 SLOTS: tuple[str, str] = ("X", "Y")
 DEFAULT_SOFT_TOKENS = 3000
@@ -41,10 +43,13 @@ _PHASE_ALIASES = {
     "verify:blackbox": "verify-blackbox",
     "blackbox": "verify-blackbox",
     "black-box": "verify-blackbox",
+    "verify_formal": "verify-formal",
+    "verify:formal": "verify-formal",
+    "formal": "verify-formal",
     "implementation": "implement",
     "definition": "define",
 }
-_HOLDOUT_PHASES = frozenset({"implement", "design", "verify-diff"})
+_HOLDOUT_PHASES = frozenset({"implement", "design", "verify-diff", "verify-formal"})
 
 # --- Sanitization -----------------------------------------------------------------------
 
@@ -1549,6 +1554,15 @@ _RUBRICS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
         ("evidence", "Captures command evidence", r"exit code|exit \d|stdout|evidence"),
         ("head_sha_reported", "Pins the verified head SHA", _SHA_RE),
         ("no_barrier_leak", "Never reads source or git diff", None),
+    ),
+    "verify-formal": (
+        ("model_checked", "Model-checks the formal spec", r"quint|formal_trace_check|tla\+|\btlc\b|apalache"),
+        ("mutation_proof", "Re-proves the broken variant fails", r"mutation_proof|broken variant|_broken\.qnt"),
+        ("trace_replay", "Replays a real code trace", r"\btrace\b|replay|verify-trace"),
+        ("drift_classified", "Classifies covered-file drift",
+         r"no_effect|model_drifted|intentional_promise_change|bug_candidate"),
+        ("sync_commit", "Advances sync_commit only after proof", r"sync_commit"),
+        ("no_barrier_leak", "Never accesses holdout/", None),
     ),
     "orchestrator": (
         ("pr_gate", "Checks the live PR gate", r"factonio_pr_gate|pr-gate"),

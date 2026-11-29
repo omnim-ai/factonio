@@ -23,6 +23,7 @@ SKILL_NAMES: tuple[str, ...] = (
     "implement",
     "verify-diff",
     "verify-blackbox",
+    "verify-formal",
 )
 
 ORCHESTRATOR_PROMPT_SECTION = """## Factonio Software Factory
@@ -75,6 +76,7 @@ HARNESS_AUDIT_BLUEPRINT_PROMPT = """Run a Factonio repo verification harness liv
    - `doc_drift` (the `.factonio/` playbook no longer describes the repo: missing/stale harness, section errors, dead globs, loosened gates) -> fix `.factonio/`: `hermes factonio harness init <repo> --force` (declared hooks are kept; add `--prove`) or a scoped `[implement]` card via `factonio_spawn_implement` for human-quality Drive/Feature Map edits, followed by a reviewed commit. Restore removed or downgraded required gates; never drop them.
    - `harness_gap` (the harness is broken or a gate could not run: malformed `harness.json` / unsupported `schema_version`, Doctor failure, hook timeout, command not found) -> fix the harness helper or environment (repair the manifest, prerequisites, hook command paths, timeouts) so the gate runs again; do not touch product code and do not weaken the gate.
    - `product_regression` (a required hook ran and failed) -> report the product bug (a scoped `[implement]` fix card). Never edit `.factonio/` to paper over broken product behavior: do not remove, downgrade to optional, or loosen the failing hook.
+   - Stale `formal_spec` hooks (`stale_formal_specs`: covered files changed since `sync_commit`) -> run `factonio:verify-formal`'s 4-way formal drift maintenance loop: classify each covered-file diff as `no_effect` / `model_drifted` / `intentional_promise_change` (with evidence) / `bug_candidate`, update the model from code before rerunning, re-prove the broken variant (`mutation_proof`), report model drift separately from product bugs (a `bug_candidate` is a product bug only after live replay against real code), and advance `sync_commit` only after the proof passes.
 5. Log one `factonio_log_decision` row per non-clean repo (phase `harness`, decision `harness_drift`, result = the classification, evidence = the audit counts, failing hooks, gate_loosening findings and base commit).
 6. Deliver a short, decision-ready summary: a table of repos x severity x classification first, then the recommended actions."""
 
