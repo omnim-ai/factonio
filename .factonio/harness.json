@@ -33,6 +33,7 @@
       "uv run --with pyyaml python tools/check_repo_integrity.py",
       "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
       "python3 tools/code_health_check.py --json",
+      "python3 tools/mutation_check.py --all --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --run-cqs --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness audit \"$PWD\" --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio --json models",
@@ -281,7 +282,11 @@
         "`harness init` keeps explicit hooks and prior hooks on `--force`; a fresh repo gets ratcheted schema-v2 hooks where only the Python `architecture` hook is required (every external native hook and template is `optional`), and a Python repo without `tests/test_architecture_invariants.py` gets `.factonio/architecture_check.py` (from `templates/python_architecture_invariants.py`) + `.factonio/architecture_baseline.json` so legacy cycles / pure-core I/O imports pass `init --prove` while a NEW cycle or I/O import fails `check --run-hooks`; `--dry-run` writes nothing and reports `scaffolded_files`, `--dry-run --prove` stages the planned checker in a temp dir and proves read-only against the checkout, and a failed `--prove` rolls the whole `.factonio/` tree back",
         "`code_health` hooks alone may declare `max_crap` (finite > 0), `max_clone_percent` (finite, 0-100) and `changed_only` (bool), rendered and parsed in verify.md and exported as `FACTONIO_MAX_CRAP` / `FACTONIO_MAX_CLONE_PERCENT` / `FACTONIO_CHANGED_ONLY` (plus `FACTONIO_BASE_REF` from `check --base`); raising or removing a committed threshold or changing the hook's kind is `loosened_code_health_hooks` gate loosening while equal or lower values stay clean",
         "Verification Stack Phase 2 fix round 1: `npx` / `npm` never make `dependency-cruiser`, `tsc`, `jscpd`, `prisma` or `fast-check` installed (only a PATH binary or `node_modules/.bin/<tool>` / `node_modules/<package>/package.json`), `architecture-js` is marked configured only with a `.dependency-cruiser.*` rules file, the fresh Doctor drops a toolchain check that cannot run (`unrunnable_toolchains`), so `init --prove` / `init --dry-run --prove` pass with a rustup `cargo` shim, and an `auto_discover_pure_core` baseline checks pure-core modules added after `init` (`domain.py` importing `socket` fails) while a pinned baseline stays scoped",
-        "Verification Stack Phase 2 fix round 6: fresh `init --dry-run`, `init --dry-run --prove` and `init --prove` on JS/TS, Go, Rust and generic repos run no `npm`, `npx`, `depcruise`, `go`, `golangci-lint` or `cargo` command beyond read-only Doctor version checks, scaffold every native hook `optional` (no `deferred_legacy_hooks` key) and leave every non-`.factonio/` file unchanged; an explicit failing required hook still fails closed; `--dry-run --prove` with read-only Git hooks in a linked worktree, a `core.worktree` repo, a `config.worktree` worktree, a symlinked `.git` and a symlinked repo path sees the real toplevel, `HEAD` and uncommitted status and leaves refs, git dirs and files unchanged"
+        "Verification Stack Phase 2 fix round 6: fresh `init --dry-run`, `init --dry-run --prove` and `init --prove` on JS/TS, Go, Rust and generic repos run no `npm`, `npx`, `depcruise`, `go`, `golangci-lint` or `cargo` command beyond read-only Doctor version checks, scaffold every native hook `optional` (no `deferred_legacy_hooks` key) and leave every non-`.factonio/` file unchanged; an explicit failing required hook still fails closed; `--dry-run --prove` with read-only Git hooks in a linked worktree, a `core.worktree` repo, a `config.worktree` worktree, a symlinked `.git` and a symlinked repo path sees the real toplevel, `HEAD` and uncommitted status and leaves refs, git dirs and files unchanged",
+        "`mutation` hooks accept only a normalized repo-relative `manifest_path`, a finite `min_kill_rate` in [0, 100], a positive-int `max_mutants` and a bool `changed_only` (explicit nulls and other kinds refused), round-trip through verify.md, reach the hook as `FACTONIO_MUTATION_MANIFEST` / `FACTONIO_MIN_KILL_RATE` / `FACTONIO_MAX_MUTANTS` / `FACTONIO_CHANGED_ONLY`, and lowering / removing a committed threshold, changing `manifest_path` or narrowing `changed_only: false` is `loosened_mutation_hooks`",
+        "`mutation_tools` capabilities (`python-mutation-check`, `mutmut`, `stryker` via a local `node_modules` install only, `gremlins`, `cargo-mutants`) scaffold an always-optional `mutation` hook that fresh `init --prove` never runs",
+        "`harness prove-sensitivity <repo> --cmd <positive> --negative-cmd <faulted> [--timeout N] [--json]` (and `action=\"prove-sensitivity\"`) exits 0 only when the positive control exits 0 and the negative control fails for real (`vacuous` on exit 0, `unrunnable` on 126 / 127 / timeout), without writing to the repo",
+        "`sensitivity_probes` are validated, kept on `init --force`, proven by `init --prove` / `--dry-run --prove` with `verified_commit` / `verified_at` / `exit_code` receipts; a vacuous or unrunnable probe rolls `.factonio/` back byte-for-byte with `failed_sensitivity_probes`, and removing a committed probe is `removed_sensitivity_probes`"
       ]
     },
     {
@@ -508,7 +513,7 @@
         "CHANGELOG Unreleased and docs/architecture.md document ANSI escape-sequence stripping in recall redaction",
         "README.md, SECURITY.md, docs/architecture.md and CHANGELOG Unreleased document publish_policy / default_publish_policy, the exact-SHA fail-closed publish_pr gate, `hermes factonio publish-pr`, and `publish` / `published` in trail --audit",
         "README.md keeps the `## Setting this up for your team` consulting section (mailto:tony@omnim.ai and LinkedIn links, no omnim.ai site link) immediately before `## Affiliation and trademarks`",
-        "AGENTS.md carries the 18-row `## Rule-to-Enforcer Ledger` (`| Rule | Enforcer | Rung | Occurrences | Last seen |`) read by the retro blueprint; CHANGELOG Unreleased and docs/architecture.md document the skill-bloat hook, design arena preview switcher and trail year padding",
+        "AGENTS.md carries the 20-row `## Rule-to-Enforcer Ledger` (`| Rule | Enforcer | Rung | Occurrences | Last seen |`) read by the retro blueprint; CHANGELOG Unreleased and docs/architecture.md document the skill-bloat hook, design arena preview switcher and trail year padding",
         "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 1 (deep Show decision jumps, base-poll audit/signal refresh, 409 drift heads)",
         "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 2 (ConfirmModal focus trap across disabled and busy controls)",
         "CHANGELOG Unreleased and docs/architecture.md document the Unit 2 canonical (fully resolved) `settings_lock` target",
@@ -518,7 +523,8 @@
         "`tools/code_health_check.py` reads changed paths NUL-delimited and per-file literal-pathspec `git diff -U0` hunks, so committed `caf\u00e9.py`, `my \"file\".py` and `tab<TAB>mod.py` with a CC > 10 function fail `--base HEAD~1` exactly like `--all`, and jscpd receives the exact paths after `--`",
         "`tools/code_health_check.py --files <a.py> [<b.py> ...]` checks every function of the named files (relative to `--root` or absolute; a missing or non-`.py` path exits 2), `--skip-dry` is an alias of `--no-dry`, a flat dispatch passes and a nested zero-coverage CRAP > 10 function exits 1, and `--root` / `--all` / `--base` / `--no-dry` behave unchanged",
         "`tools/code_health_check.py` keeps a deletion-only `git diff -U0` hunk (`+N,0`) in scope via surviving lines `N` and `N + 1`, so deleting the first, a middle or the last statement of a CC 12 function (alone, or alongside an added line in a clean function) fails `--base HEAD` with exit 1 exactly like `--all`",
-        "`tools/code_health_check.py` never exempts a `match` with any guarded `case` (`if any(j for j in range(k))`, `if k and y`, `if (1 if y else 0)`, `if y`) or an `if`/`elif` chain whose test holds a comprehension, generator, ternary or lambda: a CC 13 function exits 1 at `max_crap` 10 via `--files`, while a genuinely flat unguarded `match` or `if`/`elif` dispatch stays exempt (exit 0)"
+        "`tools/code_health_check.py` never exempts a `match` with any guarded `case` (`if any(j for j in range(k))`, `if k and y`, `if (1 if y else 0)`, `if y`) or an `if`/`elif` chain whose test holds a comprehension, generator, ternary or lambda: a CC 13 function exits 1 at `max_crap` 10 via `--files`, while a genuinely flat unguarded `match` or `if`/`elif` dispatch stays exempt (exit 0)",
+        "`tools/mutation_check.py` (required `mutation-core` hook, `.factonio/mutation_manifest.json`) mutates only the manifest targets' functions changed since `FACTONIO_BASE_REF` through a temporary `sitecustomize.py` overlay, exits 0 on an empty scope, 1 when the baseline fails or the kill rate is under `min_kill_rate` (126/127 are errors, timeouts never kills) and 2 on an invalid manifest, argument or git scope, and leaves no file in the checkout"
       ]
     },
     {
@@ -549,7 +555,8 @@
         "tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording pin package identity, `_kanban_db()`, atomic `save_settings` and domain/CLI/tool/Dashboard trail-row parity with zero duplicates and a gate-loosening-free `trail --audit`",
         "Unit 2 fix round 1 regressions (subprocess-with-timeout nested `settings_lock` + `save_settings` across relative/absolute, lexical-alias and symlinked-parent spellings, cross-process `flock` exclusion on an aliased lock, and `restack_pr` recording no `pr_gate` row) are covered in tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording",
         "tests.test_architecture_invariants pins the quality floor (pyproject.toml Ruff E9/F/B/C901 with max-complexity <= 15, every `[tool.mypy] files` entry exists, CI runs `uvx ruff check .` and `uvx mypy`), the 5-layer import DAG and the stdlib-only `python3 -S tools/eval_skills.py` import closure",
-        "Verification Stack Phase 2: `tests/property_tests.py` (required `property-tests` hook; not `test_*.py`, so plain discovery stays dependency-free) and `tests/test_verification_stack_phase2.py` cover multi-stack fixture repos, ratcheted architecture scaffolding, `code_health` metadata / env / gate loosening, the verify-blackbox script allowlist and `tools/code_health_check.py`; tests.test_architecture_invariants adds `TestPureCore` and `TestStableDependencies` ratchets"
+        "Verification Stack Phase 2: `tests/property_tests.py` (required `property-tests` hook; not `test_*.py`, so plain discovery stays dependency-free) and `tests/test_verification_stack_phase2.py` cover multi-stack fixture repos, ratcheted architecture scaffolding, `code_health` metadata / env / gate loosening, the verify-blackbox script allowlist and `tools/code_health_check.py`; tests.test_architecture_invariants adds `TestPureCore` and `TestStableDependencies` ratchets",
+        "Verification Stack Phase 3: `tests/test_mutation_hardening.py` (dedicated, separate from the behavioral suites) kills well above 80% of `python3 tools/mutation_check.py --all --json` mutants across validators, vocabulary and verification, and `tests/test_verification_stack_phase3.py` covers the mutation hook contract, `mutation_tools` scaffolding, probe sensitivity and the mutator CLI"
       ]
     }
   ],
@@ -599,6 +606,17 @@
       "changed_only": true
     },
     {
+      "name": "mutation-core",
+      "kind": "mutation",
+      "command": "python3 tools/mutation_check.py",
+      "optional": false,
+      "description": "Differential AST mutation of changed pure-core functions (validators, vocabulary, verification) vs FACTONIO_BASE_REF; the targeted tests/test_mutation_hardening.py must kill >= min_kill_rate percent.",
+      "manifest_path": ".factonio/mutation_manifest.json",
+      "min_kill_rate": 80,
+      "max_mutants": 60,
+      "changed_only": true
+    },
+    {
       "name": "desktop-syntax",
       "kind": "static_check",
       "command": "node --check desktop/plugin.js",
@@ -618,6 +636,18 @@
       "command": "python3 tools/eval_skills.py bloat skills --fail-on-over-budget",
       "optional": false,
       "description": "Every bundled skill stays within the 4,500-token hard bloat budget."
+    }
+  ],
+  "sensitivity_probes": [
+    {
+      "name": "eval-skills-bloat-sensitivity",
+      "command": "python3 tools/eval_skills.py bloat skills --fail-on-over-budget --json",
+      "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; printf \"%020000d\\n\" 0 > \"$d/SKILL.md\"; python3 tools/eval_skills.py bloat \"$d/SKILL.md\" --fail-on-over-budget --json'",
+      "timeout": 60,
+      "description": "The skill-bloat gate passes on the bundled skills and rejects an over-budget SKILL.md written to a temp dir (read-only, stdlib only).",
+      "verified_commit": "a4d41c84488aa540fec779e4b01efe50d85ca668",
+      "verified_at": "2026-11-29T10:31:10Z",
+      "exit_code": 1
     }
   ],
   "discovered_surfaces": {
