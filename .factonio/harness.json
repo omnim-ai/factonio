@@ -92,7 +92,7 @@
         "`save_settings` runs its config.yaml read-modify-write under `settings_lock()` (re-entrant lock + `flock` on the sibling `config.yaml.lock` of the resolved target) and replaces the file atomically via a fsynced `.config.*.tmp`, so concurrent writers lose no keys and a failed write leaves the old file and no temp file",
         "`settings_lock` / `save_settings` canonicalize every target with `Path.expanduser().resolve()`, so relative, `./`, `sub/..` and symlinked-parent spellings of one config.yaml share one re-entrant lock (nesting never deadlocks) while another process still waits on the `flock`",
         "`config.acceptance_file_path(tenant)` is `<run_dir>/acceptance.md` beside `spec.md`, re-exported unchanged by `orchestrator`",
-        "`config.read_plugin_settings_strict` / `resolve_default_max_fix_rounds` read the root config.yaml strictly read-only (never created): absent file or omitted key -> `{}` / default 3; present but invalid YAML, non-UTF-8, non-mapping or unreadable (`chmod 000`) -> `None`, and an explicit invalid `default_max_fix_rounds` (null, bool, non-int, <= 0) -> `None`; `load_settings` keeps its permissive `{}` fallback"
+        "`config.read_plugin_settings_strict` / `resolve_default_max_fix_rounds` read the root config.yaml strictly read-only (never created): absent file or omitted key -> `{}` / default 3; present but invalid YAML, a YAML constructor failure (`ValueError` / `RecursionError`, e.g. `date: 2026-99-99`), non-UTF-8, non-mapping or unreadable (`chmod 000`) -> `None`, and an explicit invalid `default_max_fix_rounds` (null, bool, non-int, <= 0) -> `None`; `load_settings` and `GET /models` keep their permissive defaults fallback (never raising) for the same file"
       ]
     },
     {
