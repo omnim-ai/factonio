@@ -1353,17 +1353,70 @@ _TOOLCHAIN_PROBE_TIMEOUT = 20
 
 def _disposable_copy(repo_path: Path, stack: contextlib.ExitStack) -> Path:
     """A throwaway copy of ``repo_path`` (removed when ``stack`` closes) for running repo commands without
-    touching the checkout. A `.git` *file* (linked worktree, submodule) is left out: git in the copy would
-    write through it to the real repository's index."""
+    touching the checkout. Every symlink is contained in the copy (`_contain_symlinks`), and a `.git` *file*
+    (linked worktree, submodule) becomes an independent `.git/` directory (`_independent_git_dir`): git in
+    the copy must never write through to the real repository."""
     root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="factonio-harness-sandbox-",
                                                                 ignore_cleanup_errors=True)))
     copy = root / "repo"
+    linked = (repo_path / ".git").is_file()
 
     def ignore(directory: str, names: list[str]) -> set[str]:
-        return {".git"} if Path(directory) == repo_path and (repo_path / ".git").is_file() else set()
+        return {".git"} if linked and Path(directory) == repo_path else set()
 
-    shutil.copytree(repo_path, copy, symlinks=True, ignore_dangling_symlinks=True, ignore=ignore)
+    shutil.copytree(repo_path, copy, symlinks=True, ignore=ignore)
+    _contain_symlinks(repo_path.resolve(), copy)
+    if linked:
+        _independent_git_dir(repo_path, copy / ".git")
     return copy
+
+
+def _contain_symlinks(orig_root: Path, copy: Path) -> None:
+    """Rewire every symlink in ``copy`` (outside its `.git/`) so none resolves outside ``copy``: a link whose
+    target, resolved in the original checkout, lies inside ``orig_root`` points at the same path in ``copy``;
+    an external file is replaced by a private copy and any other external link (directory, dangling) is
+    removed, since commands could write through it."""
+    for dirpath, dirnames, filenames in os.walk(copy):
+        here = Path(dirpath)
+        if here == copy and ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in [*dirnames, *filenames]:
+            link = here / name
+            if not link.is_symlink():
+                continue
+            target = Path(os.path.realpath(orig_root / link.relative_to(copy)))
+            link.unlink()
+            if target.is_relative_to(orig_root):
+                link.symlink_to(os.path.relpath(copy / target.relative_to(orig_root), here))
+            elif target.is_file():
+                shutil.copy2(target, link)
+
+
+_SANDBOX_GIT_COMMON = ("config", "packed-refs", "shallow", "refs", "info")
+_SANDBOX_GIT_LOCAL = ("HEAD", "index", "config.worktree", "refs", "info")
+
+
+def _independent_git_dir(repo_path: Path, dest: Path) -> None:
+    """Build a self-contained `.git/` at ``dest`` for a linked worktree / submodule checkout: refs, `HEAD`,
+    index and config are copied, and objects are borrowed read-only via `objects/info/alternates` (git never
+    writes to an alternate store). No `commondir`/`gitdir` pointer is copied, so nothing links back."""
+    dirs = [_git_ro(repo_path, ["rev-parse", "--path-format=absolute", flag]).stdout.strip()
+            for flag in ("--git-common-dir", "--git-dir")]
+    if not all(dirs):
+        return
+    common, local = (Path(d) for d in dirs)
+    (dest / "objects" / "info").mkdir(parents=True)
+    (dest / "objects" / "info" / "alternates").write_text(f"{common / 'objects'}\n", encoding="utf-8")
+    for src_dir, names in ((common, _SANDBOX_GIT_COMMON), (local, _SANDBOX_GIT_LOCAL)):
+        for name in names:
+            src = src_dir / name
+            if src.is_dir():
+                shutil.copytree(src, dest / name, symlinks=True, dirs_exist_ok=True)
+            elif src.is_file():
+                shutil.copy2(src, dest / name)
+    config = str(dest / "config")
+    run_git(["config", "--file", config, "core.bare", "false"], cwd=dest, capture_errors=True)
+    run_git(["config", "--file", config, "--unset-all", "core.worktree"], cwd=dest, capture_errors=True)
 
 
 def _legacy_preflight(repo_path: Path,

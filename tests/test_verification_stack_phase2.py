@@ -561,11 +561,95 @@ class TestLegacyDebtPreflight(unittest.TestCase):
             _git(repo, "worktree", "add", "-q", str(worktree))
             with contextlib.ExitStack() as stack:
                 copy = harness._disposable_copy(worktree, stack)
-                self.assertFalse(os.path.lexists(copy / ".git"))
+                self.assertTrue((copy / ".git").is_dir())
+                self.assertFalse(os.path.lexists(copy / ".git" / "commondir"))
                 self.assertEqual((copy / "pkg").is_dir(), (worktree / "pkg").is_dir())
             self.assertFalse(copy.exists())
             with contextlib.ExitStack() as stack:
                 self.assertTrue((harness._disposable_copy(repo, stack) / ".git").is_dir())
+
+    @unittest.skipUnless(shutil.which("npm") and shutil.which("node"), "the scaffolded hook runs `npm test`")
+    def test_sandbox_symlinks_never_write_into_the_checkout_or_outside_it(self):
+        """Fix round 4: an absolute in-repo link and a relative escaping link are both contained in the copy."""
+        from factonio import harness
+        from factonio.harness import bootstrap_verify_harness
+
+        test_js = ("const fs = require('fs');\n"
+                   "for (const p of ['results/report.json', 'external/report.json', 'ext.txt']) {\n"
+                   "  try { fs.writeFileSync(p, 'mutated'); } catch (e) {}\n}\n")
+        files = {
+            "package.json": json.dumps({"name": "web", "scripts": {"test": "node test.cjs"},
+                                        "devDependencies": {"fast-check": "^3"}}),
+            "node_modules/fast-check/package.json": "{}", "artifacts/.keep": "", "test.cjs": test_js,
+        }
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            outside.mkdir()
+            (outside / "ext.txt").write_text("original", encoding="utf-8")
+            repo = home / "js"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            for rel, text in files.items():
+                _write(repo, rel, text)
+            (repo / "results").symlink_to(repo / "artifacts", target_is_directory=True)
+            (repo / "external").symlink_to(Path("..") / "outside", target_is_directory=True)
+            (repo / "ext.txt").symlink_to(Path("..") / "outside" / "ext.txt")
+            _commit_all(repo, "initial")
+
+            def snapshot() -> dict[str, Any]:
+                tree = {rel: v for rel, v in (harness._snapshot_tree(repo) or {}).items()
+                        if not rel.startswith((".git/", ".factonio")) and rel != ".git"}
+                return {**tree, "outside": sorted(p.name for p in outside.iterdir()),
+                        "ext": (outside / "ext.txt").read_text(encoding="utf-8")}
+
+            before = snapshot()
+            with contextlib.ExitStack() as stack:
+                copy = harness._disposable_copy(repo, stack)
+                for link in (p for p in copy.rglob("*") if p.is_symlink() and ".git" not in p.parts):
+                    self.assertTrue(link.resolve().is_relative_to(copy.resolve()), link)
+                self.assertTrue((copy / "results").is_symlink())
+                self.assertFalse(os.path.lexists(copy / "external"))
+                self.assertEqual((copy / "ext.txt").read_text(encoding="utf-8"), "original")
+            for kw in ({"dry_run": True, "prove": True}, {"dry_run": False, "prove": False}):
+                res = bootstrap_verify_harness(str(repo), **kw)
+                self.assertTrue(res["ok"], (kw, res.get("error")))
+                self.assertEqual(res["written"], not kw["dry_run"], kw)
+                self.assertEqual(res["deferred_legacy_hooks"], [], kw)
+                self.assertFalse((repo / "artifacts" / "report.json").exists(), kw)
+                self.assertEqual(snapshot(), before, kw)
+                self.assertEqual(_git(repo, "status", "--porcelain", "--", ".", ":!.factonio").strip(), "", kw)
+
+    def test_linked_worktree_sandbox_has_independent_git_metadata(self):
+        """Fix round 4: Git-dependent hooks see the worktree's commit; the real git dirs stay untouched."""
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _new_repo(home, LEGACY_PY, name="main")
+            worktree = home / "wt"
+            _git(repo, "worktree", "add", "-q", "-b", "feature", str(worktree))
+            _write(worktree, "pkg/c.py", "X = 1\n")
+            _commit_all(worktree, "feature commit")
+            head = _git(worktree, "rev-parse", "HEAD")
+            git_dirs = [Path(_git(worktree, "rev-parse", "--path-format=absolute", f)) for f in
+                        ("--git-dir", "--git-common-dir")]
+
+            def state() -> Any:
+                status = [_git(r, "--no-optional-locks", "status", "--porcelain") for r in (worktree, repo)]
+                return {str(p): p.read_bytes() for d in git_dirs for p in sorted(d.rglob("*")) if p.is_file()}, status
+
+            before = state()
+            hooks = [{"name": n, "kind": "static_check", "command": c, "optional": False}
+                     for n, c in (("inside", "git rev-parse --is-inside-work-tree"), ("head", "git rev-parse HEAD"),
+                                  ("commit", "git add -A && git -c user.name=t -c user.email=t@e "
+                                             "commit -qm sandbox && git gc -q"))]
+            res = bootstrap_verify_harness(str(worktree), dry_run=True, prove=True, hooks=hooks)
+            self.assertEqual((res["ok"], res["written"]), (True, False), res.get("error"))
+            out = {r["name"]: r for r in res["proof"]["hooks"]["results"]}
+            self.assertEqual({n: r["exit_code"] for n, r in out.items()}, {"inside": 0, "head": 0, "commit": 0})
+            self.assertEqual(out["inside"]["stdout"].strip(), "true")
+            self.assertEqual(out["head"]["stdout"].strip(), head)
+            self.assertEqual(state(), before)
+            self.assertEqual(_git(worktree, "rev-parse", "HEAD"), head)
 
 
 class TestPureCoreAutoDiscovery(unittest.TestCase):
