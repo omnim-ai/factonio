@@ -6,10 +6,12 @@ Validates:
 - dashboard/manifest.json structure
 - All bundled skills/*/SKILL.md YAML frontmatter
 - Local Markdown links and image paths in README.md, CONTRIBUTING.md, SECURITY.md, AGENTS.md, and docs/*.md
+- Standalone reference templates (templates/*.py) exist and parse
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import sys
@@ -132,18 +134,35 @@ def check_markdown_links(errors: list[str]) -> None:
             _check_target(md_file, match.group(1), errors)
 
 
+EXPECTED_TEMPLATES = ("python_architecture_invariants.py",)
+
+
+def check_templates(errors: list[str]) -> None:
+    """`harness init` copies each template verbatim into other repositories, so it must exist and parse."""
+    for name in EXPECTED_TEMPLATES:
+        path = REPO_ROOT / "templates" / name
+        if not path.is_file():
+            errors.append(f"Missing template: templates/{name}")
+            continue
+        try:
+            ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError as exc:
+            errors.append(f"templates/{name} does not parse: {exc}")
+
+
 def main() -> int:
     errors: list[str] = []
     check_plugin_manifest(errors)
     check_dashboard_manifest(errors)
     check_skills(errors)
     check_markdown_links(errors)
+    check_templates(errors)
 
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print("OK: plugin manifest, dashboard manifest, 6 skills, and all local documentation links verified.")
+    print("OK: plugin manifest, dashboard manifest, 6 skills, templates, and all local documentation links verified.")
     return 0
 
 

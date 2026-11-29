@@ -64,8 +64,9 @@ This barrier is the entire reason Black-Box Verification runs in an isolated car
    - **Real entrypoints only:** use the documented CLI, HTTP API, or UI a user would touch, with the documented flags; do not import internals or call private helpers to "reach" a behavior.
    - **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI yourself. A command that prints nothing is not a pass until you check its exit code and side effects.
    - **Common gotchas:** inherited env vars (`HERMES_HOME`, `HERMES_KANBAN_DB`, proxies), stale `PATH` entries, missing `--json`, relative paths resolved from the wrong directory, timezones/clocks, and pagination or truncation hiding later rows.
-5. Execute every holdout scenario and acceptance check, capturing exact commands, exit codes, stdout/stderr, HTTP responses, or browser observations. When an Approved Design directory is linked, render the built UI in a browser and compare visual hierarchy, states, and layout fidelity against the approved design previews.
-6. Shut down any temporary server processes you started before finishing.
+5. **Executable hidden scripts:** a scenario may ship an executable property/fuzz script (`.py`, `.js`, `.mjs`, `.cjs`) in the card's `holdout/` directory. Run it exactly as the scenario says, from the checkout, with only these runners: `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` (other `--with <pkg>` specifiers as stated) or `node <script>.mjs`; no `-c` / `-m` / `-e` / `--eval` / `--require` / `--import` flags, wildcards, `..` or `@argfile` operands. Exit `0` is a pass; any nonzero exit (or a crash/timeout of the product it drives) is `verdict: "reject"`. In the finding, summarize only the observable behavioral failure (input, observed vs expected behavior) from the script output; never paste the script source, its path or filename, or its full output.
+6. Execute every holdout scenario and acceptance check, capturing exact commands, exit codes, stdout/stderr, HTTP responses, or browser observations. When an Approved Design directory is linked, render the built UI in a browser and compare visual hierarchy, states, and layout fidelity against the approved design previews.
+7. Shut down any temporary server processes you started before finishing.
 
 ### 3. Record Verdict
 

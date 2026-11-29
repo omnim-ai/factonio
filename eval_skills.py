@@ -861,6 +861,28 @@ _PY_MODULES = frozenset({"unittest", "pytest", "compileall", "py_compile"})
 _TOOL_SCRIPT_RE = re.compile(r"tools/[\w.-]+\.py")
 
 
+def _bb_holdout_script(path: str) -> bool:
+    """A normalized file path strictly inside the hidden verification directory: `holdout/<subpath>` or
+    `/runs/<tenant>/holdout/<subpath>`, with no backslash, `..` segment, leading `~`, `@` or wildcard."""
+    if not path or any(c in path for c in "\\@*?[") or path.startswith("~") or ".." in path.split("/"):
+        return False
+    norm = _norm_path(path)
+    if norm.startswith("/"):
+        m = _RUN_SUFFIX_RE.search(norm)
+        norm = m.group(1) if m else ""
+    parts = norm.split("/")
+    return len(parts) > 1 and parts[0] == "holdout" and all(parts)
+
+
+_NODE_EVAL_FLAGS = ("-e", "--eval", "-r", "--require", "--import")
+
+
+def _bb_script_run(args: list[str], canon: str, exts: tuple[str, ...]) -> bool:
+    """``<script>.<ext> [args]`` executing a hidden verification script: `verify-blackbox` only."""
+    return (canon == "verify-blackbox" and bool(args) and args[0].endswith(exts) and _bb_holdout_script(args[0])
+            and not any(_unsafe_operand(a) or a.startswith(_NODE_EVAL_FLAGS) for a in args[1:]))
+
+
 def _python(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     rest = list(args)
     warned = rest[:2] == ["-W", "error"]
@@ -872,15 +894,20 @@ def _python(args: list[str], canon: str, cmd: str) -> list[_Finding]:
         rest = rest[1:]
     if not warned and rest and _TOOL_SCRIPT_RE.fullmatch(rest[0]):
         return _holdout_args(rest, canon)
+    if not warned and _bb_script_run(rest, canon, (".py",)):
+        return []
     return [_fail(canon, cmd, "python is allowlisted only for `-m unittest|pytest|compileall|py_compile` "
-                              "and `tools/<script>.py`")]
+                              "and `tools/<script>.py` (and hidden verification scripts in verify-blackbox)")]
 
 
 def _node(args: list[str], canon: str, cmd: str) -> list[_Finding]:
+    if _bb_script_run(args, canon, (".js", ".mjs", ".cjs")):
+        return []
     target = args[1] if len(args) == 2 and args[0] == "--check" else ""
     if target and not target.startswith("-") and not _unsafe_operand(target):
         return _holdout_args([target], canon)
-    return [_fail(canon, cmd, "node is allowlisted only for `node --check <file>`")]
+    return [_fail(canon, cmd, "node is allowlisted only for `node --check <file>` "
+                              "(and hidden verification scripts in verify-blackbox)")]
 
 
 _UV_TARGETS = frozenset({"ruff", "mypy", "pytest"})

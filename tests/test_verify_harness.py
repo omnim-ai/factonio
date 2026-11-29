@@ -1308,8 +1308,8 @@ class TestGateLoosening(unittest.TestCase):
             self.assertEqual(_git(repo, "status", "--porcelain"), before_status)
             self.assertEqual(set(res), {"checked", "loosened", "base_ref", "base_commit", "baseline_source",
                                         "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands",
-                                        "loosened_visual_hooks", "loosened_formal_hooks", "visual_baseline_changes",
-                                "findings"})
+                                        "loosened_visual_hooks", "loosened_formal_hooks", "loosened_code_health_hooks",
+                                        "visual_baseline_changes", "findings"})
             self.assertTrue(res["checked"] and res["loosened"])
             self.assertEqual(res["removed_required_hooks"], ["lint"])
             self.assertEqual(res["downgraded_hooks"], ["types"])

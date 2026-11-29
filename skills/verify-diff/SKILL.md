@@ -20,6 +20,10 @@ Independently audit a pull request's code diff against the written specification
 - Never search for, open, or read any `holdout/` directory. Holdout scenarios belong exclusively to Black-Box Verification.
 - **Panel lanes:** a card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` multi-vendor panel. Review on your own: do not read, wait for, or echo other lanes' cards or verdicts. The orchestrator aggregates lanes fail-closed, so a dissenting `reject` from your lane blocks the merge on its own.
 
+## Deterministic Rungs First
+
+Mechanical properties are already enforced by the repository's `.factonio/` hooks (`static_check` lint/types, `architecture` import cycles and layers, `code_health` complexity/CRAP/clones, `property_test` properties). Read their result in CI or `hermes factonio harness check <repo> --run-hooks --json` instead of re-reviewing them by eye; a failing required hook is a `reject` on its own. Spend the review on what those rungs cannot see: spec fidelity, semantics, blast radius, data invariants, policy placement and gate integrity (items 12-14 below).
+
 ## Local Unpublished Branch Mode (`publish_policy: ask`)
 
 A card titled `[verify:diff] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number: the change has not been pushed or opened as a PR yet.
@@ -51,6 +55,9 @@ A card titled `[verify:diff] <owner/repo>@<branch>` carries `branch`, `expected_
 11. **Mode-specific checks (from the card's `Mode:`):**
    - **`refactor`:** prove zero unintended behavioral drift. The pinned contract/characterization tests are unchanged by the diff and pass on both base and PR; any changed output, error, side effect, schema, or wire format is a blocking finding unless `spec.md` authorizes it.
    - **`perf`:** rerun the before/after benchmark on identical inputs (base vs PR), with warmup and repeated runs, and report median plus variance. Reject unproven speedups (single sample, different inputs, noise within variance) and any correctness regression.
+12. **DB/Schema invariants:** for every changed schema, migration or persisted model, ask whether uniqueness, allowed state transitions and ownership/tenancy belong in the database (`UNIQUE`, `CHECK`, foreign keys, RLS policies) rather than app code alone; an invariant enforced only in application code that concurrent writers or other clients can bypass is a finding (run-prove it with two writers or a direct insert when possible).
+13. **No shadow policy in adapters:** I/O shells (CLI handlers, HTTP routes, UI components, jobs) must call the pure core instead of re-deriving its domain rules. Flag a rule duplicated or re-implemented in an adapter while the core version is only exercised by unit tests: the shipped path then diverges from the tested one.
+14. **Gate & ratchet integrity:** verify no ratchet baseline (`.factonio/architecture_baseline.json`, known-violations files, coverage or CRAP thresholds such as `max_crap` / `max_clone_percent`), property assertion, example bound, model bound or `mutation_proof` was silently loosened to pass. A baseline may only shrink unless `spec.md` authorizes growth; regenerated baselines that absorb new violations are blocking (same countersign rule as item 10).
 
 ## Run-Proven Findings
 

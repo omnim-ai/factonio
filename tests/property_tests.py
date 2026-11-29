@@ -1,0 +1,276 @@
+"""Hypothesis property tests over Factonio's pure-core invariants (the required `property-tests` hook).
+
+Run with ``uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v``. The file is not
+named ``test_*.py``, so plain ``python3 -m unittest discover -s tests`` stays free of third-party dependencies.
+Every test uses bounded, derandomized settings with ``database=None`` and Hypothesis' storage directory (its
+constants cache) lives in a temporary directory: reruns are identical and no ``.hypothesis/`` directory is written
+to the working tree.
+"""
+
+from __future__ import annotations
+
+import atexit
+import importlib
+import importlib.util
+import json
+import math
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+
+from hypothesis import configuration, given, settings
+from hypothesis import strategies as st
+
+_HYPOTHESIS_HOME = tempfile.mkdtemp(prefix="factonio-hypothesis-")
+atexit.register(shutil.rmtree, _HYPOTHESIS_HOME, True)
+configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
+
+ROOT = Path(__file__).resolve().parent.parent
+_PKG = "_factonio_properties"
+
+
+def _load(name: str) -> types.ModuleType:
+    """Import a plugin module through a synthetic package (relative imports resolve, `__init__` never runs)."""
+    if _PKG not in sys.modules:
+        pkg = types.ModuleType(_PKG)
+        pkg.__path__ = [str(ROOT)]
+        sys.modules[_PKG] = pkg
+    return importlib.import_module(f"{_PKG}.{name}")
+
+
+def _load_template() -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location("_architecture_template", ROOT / "templates" /
+                                                  "python_architecture_invariants.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+validators = _load("validators")
+vocabulary = _load("vocabulary")
+render = _load("trail.render")
+harness = _load("harness")
+harness_profiles = _load("harness_profiles")
+verification = _load("verification")
+template = _load_template()
+
+BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
+NAME = st.text(alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", min_size=1, max_size=20)
+SEGMENT = st.text(alphabet="abcdefghij", min_size=1, max_size=5)
+REL_PATH = st.lists(SEGMENT, min_size=1, max_size=4).map("/".join)
+# Printable text: terminal control sequences are a separate barrier concern (`vocabulary.fold_text`).
+SAFE_TEXT = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc", "Cf"), blacklist_characters="\\`|"),
+                    max_size=40)
+LINE_BREAKING_TEXT = st.lists(st.sampled_from(["a", " ", "\r", "\n", "\r\n", "|"]), max_size=12).map("".join)
+HOLDOUT_SPELLINGS = st.sampled_from(["holdout/s1.md", "HOLDOUT", "ho\x1b[31mldout/x", "h\u200bo\u200bldout", "ｈｏｌｄｏｕｔ"])
+
+
+class TestValidatorsProperties(unittest.TestCase):
+    @BOUNDED
+    @given(owner=NAME, name=NAME)
+    def test_normalize_repo_is_idempotent_and_slug_is_safe(self, owner: str, name: str) -> None:
+        full, slug = validators.normalize_repo(f"{owner}/{name}")
+        self.assertEqual(full, f"{owner}/{name}")
+        self.assertEqual(validators.normalize_repo(full), (full, slug))
+        self.assertEqual(validators.normalize_repo(f"https://github.com/{full}"), (full, slug))
+        self.assertLessEqual(len(slug), 64)
+        self.assertRegex(slug, r"\A[a-z0-9-]*\Z")
+
+    @BOUNDED
+    @given(sha=st.text(alphabet="0123456789abcdefABCDEF", min_size=40, max_size=40), cut=st.integers(1, 39))
+    def test_full_sha_lowercases_and_refuses_abbreviations(self, sha: str, cut: int) -> None:
+        self.assertEqual(validators.validate_full_sha(sha), sha.lower())
+        with self.assertRaises(ValueError):
+            validators.validate_full_sha(sha[:cut])
+
+    @BOUNDED
+    @given(text=st.text(max_size=60))
+    def test_single_line_and_tenant_dirname_are_idempotent(self, text: str) -> None:
+        line = validators.single_line(text)
+        self.assertNotIn("\n", line)
+        self.assertEqual(validators.single_line(line), line)
+        tenant = validators.safe_tenant_dirname(text)
+        self.assertRegex(tenant, r"\A[a-z0-9-]+\Z")
+        self.assertEqual(validators.safe_tenant_dirname(tenant), tenant)
+
+
+JSON_LEAVES = st.one_of(st.none(), st.booleans(), st.integers(), st.floats(), SAFE_TEXT, HOLDOUT_SPELLINGS)
+JSON_VALUES = st.recursive(JSON_LEAVES, lambda kids: st.lists(kids, max_size=4)
+                           | st.dictionaries(st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS), kids, max_size=4), max_leaves=12)
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (*_strings(k), *_strings(v))]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+class TestVocabularyProperties(unittest.TestCase):
+    @BOUNDED
+    @given(prefix=SAFE_TEXT, marker=HOLDOUT_SPELLINGS, suffix=SAFE_TEXT)
+    def test_redaction_withholds_the_whole_field(self, prefix: str, marker: str, suffix: str) -> None:
+        self.assertEqual(vocabulary.redact_holdout_text(prefix + marker + suffix), vocabulary.HOLDOUT_REDACTED)
+
+    @BOUNDED
+    @given(value=JSON_VALUES)
+    def test_scrub_public_leaves_no_holdout_reference_or_non_finite_float(self, value: Any) -> None:
+        scrubbed = vocabulary.scrub_public(value)
+        self.assertFalse(any(vocabulary.contains_holdout_reference(s) for s in _strings(scrubbed)))
+        json.dumps(scrubbed, allow_nan=False)
+        self.assertEqual(vocabulary.scrub_public(scrubbed), scrubbed)
+
+    @BOUNDED
+    @given(text=SAFE_TEXT)
+    def test_text_without_holdout_passes_scrub_public_unchanged(self, text: str) -> None:
+        if not vocabulary.contains_holdout_reference(text):
+            self.assertEqual(vocabulary.scrub_public({"k": [text]}), {"k": [text]})
+
+
+RECALL_ITEM = st.fixed_dictionaries({
+    "category": st.sampled_from(["escapes", "superseded", "rejects_and_blocks", "keyword"]),
+    "id": SAFE_TEXT, "decision": st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS), "why": st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS),
+    "tenant": SAFE_TEXT, "phase": SAFE_TEXT,
+})
+TRAIL_ROW = st.fixed_dictionaries({
+    "ts": SAFE_TEXT, "tenant": SAFE_TEXT, "phase": SAFE_TEXT, "card_id": SAFE_TEXT, "actor": SAFE_TEXT,
+    "decision": LINE_BREAKING_TEXT, "why": LINE_BREAKING_TEXT, "result": SAFE_TEXT,
+})
+
+
+class TestTrailRenderProperties(unittest.TestCase):
+    @BOUNDED
+    @given(items=st.lists(RECALL_ITEM, max_size=8), max_chars=st.integers(0, 3000))
+    def test_recall_markdown_is_bounded_and_holdout_free(self, items: list[dict[str, Any]], max_chars: int) -> None:
+        out = render.render_recall_markdown({"ok": True, "items": items}, max_chars=max_chars)
+        self.assertLessEqual(len(out), max_chars)
+        self.assertFalse(vocabulary.contains_holdout_reference(out))
+
+    @BOUNDED
+    @given(rows=st.lists(TRAIL_ROW, min_size=1, max_size=6))
+    def test_trail_markdown_has_one_ten_column_row_per_decision(self, rows: list[dict[str, Any]]) -> None:
+        out = render.render_trail_markdown(rows)
+        self.assertNotIn("\r", out)
+        lines = out.split("\n")
+        table = [line for line in lines if line.startswith("| ") and not line.startswith("| Time")]
+        self.assertEqual(len(table), len(rows))
+        for line in table:
+            unescaped = sum(1 for i, ch in enumerate(line) if ch == "|" and (i == 0 or line[i - 1] != "\\"))
+            self.assertEqual(unescaped, 11, line)
+
+
+FINITE_POSITIVE = st.one_of(st.integers(1, 10**6), st.floats(min_value=0.001, max_value=1e6, allow_nan=False))
+PERCENT = st.one_of(st.integers(0, 100), st.floats(min_value=0, max_value=100, allow_nan=False))
+CODE_HEALTH_HOOK = st.fixed_dictionaries(
+    {"name": st.text(alphabet="abcdefgh-", min_size=1, max_size=12).filter(lambda s: s.strip("-")),
+     "kind": st.just("code_health"), "command": st.just("python3 tools/code_health_check.py"),
+     "optional": st.booleans()},
+    optional={"max_crap": FINITE_POSITIVE, "max_clone_percent": PERCENT, "changed_only": st.booleans()},
+)
+BAD_CRAP = st.one_of(st.booleans(), st.integers(max_value=0), st.just(math.nan), st.just(math.inf),
+                     st.just(-math.inf), st.floats(max_value=0), st.text(max_size=3))
+BAD_PERCENT = st.one_of(st.booleans(), st.integers(101, 10**6), st.integers(max_value=-1), st.just(math.nan),
+                        st.just(math.inf), st.floats(min_value=100.001, allow_infinity=False), st.text(max_size=3))
+
+
+class TestHarnessProperties(unittest.TestCase):
+    @BOUNDED
+    @given(path=REL_PATH, top=SEGMENT)
+    def test_glob_star_never_crosses_a_slash_and_double_star_does(self, path: str, top: str) -> None:
+        self.assertTrue(harness.glob_matches(path, path))
+        self.assertTrue(harness.glob_matches("**", path))
+        self.assertTrue(harness.glob_matches(f"{top}/**", f"{top}/{path}"))
+        self.assertEqual(harness.glob_matches("*", path), "/" not in path)
+
+    @BOUNDED
+    @given(hook=CODE_HEALTH_HOOK)
+    def test_code_health_hooks_round_trip_through_verify_md(self, hook: dict[str, Any]) -> None:
+        valid = harness.validate_hooks([hook])
+        self.assertEqual(harness.validate_hooks(valid), valid)
+        md = harness.render_verify_md({"hooks": valid})
+        parsed, _ = harness.effective_hooks_and_phases(None, harness.split_sections(md))
+        self.assertEqual(harness.validate_hooks(parsed), [{k: v for k, v in valid[0].items() if k != "description"}])
+
+    @BOUNDED
+    @given(bad=BAD_CRAP, key=st.sampled_from(["max_crap", "max_clone_percent"]), percent=BAD_PERCENT)
+    def test_invalid_code_health_thresholds_fail_closed(self, bad: Any, key: str, percent: Any) -> None:
+        base = {"name": "h", "kind": "code_health", "command": "true"}
+        with self.assertRaises(ValueError):
+            harness.validate_hooks([{**base, key: bad if key == "max_crap" else percent}])
+        with self.assertRaises(ValueError):
+            harness.validate_hooks([{**base, "kind": "static_check", key: 5}])
+
+
+VENDORS = st.sampled_from(["anthropic", "openai", "google", "mistral", "unknown-lab", None])
+LANE = st.fixed_dictionaries({
+    "status": st.sampled_from(["done", "running", "todo", "blocked"]),
+    "verdict": st.sampled_from(["pass", "reject", "fail", "inconclusive", "weird", None, ""]),
+    "vendor": VENDORS,
+})
+
+
+class TestPanelVerdictProperties(unittest.TestCase):
+    @BOUNDED
+    @given(lanes=st.lists(LANE, max_size=5), seed=st.randoms(use_true_random=False))
+    def test_consensus_is_fail_closed_and_order_independent(self, lanes: list[dict[str, Any]], seed: Any) -> None:
+        out = verification.aggregate_panel_verdicts(lanes)
+        self.assertEqual(out["merge_allowed"], out["consensus"] == "pass")
+        if any(lane["verdict"] in ("reject", "fail") for lane in lanes):
+            self.assertEqual(out["consensus"], "reject")
+        if out["consensus"] == "pass":
+            self.assertGreaterEqual(len(lanes), 2)
+            self.assertTrue(all(lane["status"] == "done" and lane["verdict"] == "pass" for lane in lanes))
+            self.assertGreaterEqual(out["distinct_vendor_count"], 2)
+        shuffled = list(lanes)
+        seed.shuffle(shuffled)
+        self.assertEqual(verification.aggregate_panel_verdicts(shuffled)["consensus"], out["consensus"])
+
+
+MODULE_GRAPH = st.dictionaries(st.sampled_from([f"m{i}" for i in range(7)]),
+                               st.sets(st.sampled_from([f"m{i}" for i in range(7)]), max_size=3), max_size=7)
+
+
+def _sources(graph: dict[str, set[str]]) -> dict[str, str]:
+    mods = set(graph) | {d for deps in graph.values() for d in deps}
+    return {f"{m}.py": "".join(f"import {d}\n" for d in sorted(graph.get(m, ()))) for m in sorted(mods)}
+
+
+class TestArchitectureBaselineProperties(unittest.TestCase):
+    @BOUNDED
+    @given(graph=MODULE_GRAPH)
+    def test_pure_core_baseline_matches_the_standalone_template(self, graph: dict[str, set[str]]) -> None:
+        sources = _sources(graph)
+        baseline = harness_profiles.compute_python_architecture_baseline(sources)
+        self.assertEqual(baseline, template.analyze(sources))
+        self.assertEqual(template.new_violations(template.analyze(sources), baseline), [])
+        self.assertEqual(json.loads(json.dumps(baseline, sort_keys=True)), baseline)
+
+    @BOUNDED
+    @given(graph=MODULE_GRAPH)
+    def test_a_new_cycle_is_always_rejected_by_the_ratchet(self, graph: dict[str, set[str]]) -> None:
+        sources = _sources(graph)
+        baseline = harness_profiles.compute_python_architecture_baseline(sources)
+        grown = {**sources, "zz_a.py": "import zz_b\n", "zz_b.py": "import zz_a\n"}
+        found = template.new_violations(template.analyze(grown), baseline)
+        self.assertIn("new import cycle: zz_a -> zz_b", found)
+
+    @BOUNDED
+    @given(stack=st.lists(st.sampled_from(["python", "node", "go", "rust", "ruby", "make"]), max_size=4))
+    def test_stack_profiles_are_ordered_and_never_empty(self, stack: list[str]) -> None:
+        profiles = harness_profiles.detect_stack_profiles(stack, set())
+        order = [p.id for p in harness_profiles.STACK_PROFILES]
+        self.assertTrue(profiles)
+        self.assertEqual(profiles, sorted(profiles, key=order.index))
+        self.assertEqual(profiles == ["generic"], not set(stack) & {"python", "node", "go", "rust"})
+
+
+if __name__ == "__main__":
+    unittest.main()

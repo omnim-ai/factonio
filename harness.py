@@ -34,6 +34,15 @@ except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
     tomllib = None  # type: ignore[assignment]
 
 from .git_cli import is_git_repo, run_git, run_git_ro
+from .harness_profiles import (
+    ARCHITECTURE_BASELINE,
+    ARCHITECTURE_CHECK,
+    ARCHITECTURE_TEST,
+    detect_capabilities,
+    detect_stack_profiles,
+    python_source_paths,
+    scaffold_hooks_for_profile,
+)
 from .validators import validate_full_sha
 from .vocabulary import DEPRECATED_HOOK_KINDS
 from .vocabulary import HOOK_KINDS as HOOK_KINDS  # public re-export
@@ -526,8 +535,32 @@ def _profile_entrypoint_files(files: list[str], entrypoints: list[str]) -> None:
                     entrypoints.append(rel)
 
 
+def _profile_python_defaults(files: list[str], pyproject: dict[str, Any], add_cmd: Any) -> None:
+    if any(f.startswith("tests/") for f in files):
+        uses_pytest = "pytest" in json.dumps(pyproject) or any(f.endswith(("pytest.ini", "conftest.py")) for f in files)
+        add_cmd("test", "python3 -m pytest -q" if uses_pytest else "python3 -m unittest discover -s tests -q")
+    add_cmd("build", "python3 -W error -m compileall -q .")
+
+
+def _capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, Any]) -> dict[str, Any]:
+    """Pre-read manifests for `harness_profiles.detect_capabilities` (missing or malformed files read empty)."""
+    golangci = next((n for n in (".golangci.yml", ".golangci.yaml", ".golangci.toml") if n in file_set), None)
+    return {
+        "pyproject": pyproject,
+        "package_json": _load_json(root / "package.json"),
+        "cargo_toml": _load_toml(root / "Cargo.toml"),
+        "tsconfig": _load_json(root / "tsconfig.json"),
+        "go_mod": _read_text(root / "go.mod") if "go.mod" in file_set else "",
+        "golangci": _read_text(root / golangci) if golangci else "",
+        "requirements": _read_text(root / "requirements.txt") if "requirements.txt" in file_set else "",
+        "go_fuzz": sorted(f for f in file_set if f.endswith("_test.go") and "func Fuzz" in _read_text(root / f)),
+    }
+
+
 def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
-    """Detect stack, manifests, entrypoints, CI commands, HTTP routes and CLI commands (stdlib only)."""
+    """Detect stack, manifests, entrypoints, CI commands, HTTP routes and CLI commands (stdlib only), plus the
+    matched `stack_profiles` and verification `capabilities` (`harness_profiles`; `shutil.which`, no
+    subprocess)."""
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Repository path {root} is not a directory")
@@ -560,15 +593,12 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         add_stack("github-actions")
 
     source_files = _profile_scan_sources(root, files, routes, cli_commands, add_stack)
-
     if "python" in stack and not commands["test"]:
-        if any(f.startswith("tests/") for f in files):
-            uses_pytest = "pytest" in json.dumps(pyproject) or any(
-                f.endswith(("pytest.ini", "conftest.py")) for f in files
-            )
-            add_cmd("test", "python3 -m pytest -q" if uses_pytest else "python3 -m unittest discover -s tests -q")
-        add_cmd("build", "python3 -W error -m compileall -q .")
+        _profile_python_defaults(files, pyproject, add_cmd)
     _profile_entrypoint_files(files, entrypoints)
+    stack_profiles = detect_stack_profiles(stack, file_set)
+    capabilities = detect_capabilities(file_set, manifests=_capability_manifests(root, file_set, pyproject),
+                                       stack_profiles=stack_profiles, which=shutil.which)
 
     return {
         "repo_path": str(root),
@@ -585,6 +615,8 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         "source_files": source_files,
         "files_scanned": len(files),
         "truncated": truncated,
+        "stack_profiles": stack_profiles,
+        "capabilities": capabilities,
     }
 
 
@@ -666,7 +698,14 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 # declare frozen baselines and a declarative threshold. Each key is rejected on every other kind.
 FORMAL_SPEC_META_KEYS: tuple[str, ...] = ("covers", "sync_commit", "bounds", "mutation_proof")
 VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
-HOOK_META_KEYS: tuple[str, ...] = (*FORMAL_SPEC_META_KEYS, *VISUAL_META_KEYS)
+# `code_health` hooks may declare CRAP / clone thresholds and their changed-file scope (exported as FACTONIO_*).
+CODE_HEALTH_META_KEYS: tuple[str, ...] = ("max_crap", "max_clone_percent", "changed_only")
+HOOK_META_KEYS: tuple[str, ...] = (*FORMAL_SPEC_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS)
+_META_OWNER: dict[str, str] = {
+    **{k: "formal_spec" for k in FORMAL_SPEC_META_KEYS}, **{k: "visual_diff" for k in VISUAL_META_KEYS},
+    **{k: "code_health" for k in CODE_HEALTH_META_KEYS},
+}
+_EXPLICIT_NULL_META = frozenset({"max_diff", *CODE_HEALTH_META_KEYS})
 MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 
@@ -699,12 +738,33 @@ def _repo_glob_list(value: Any, label: str) -> list[str]:
 
 def _valid_max_diff(value: Any) -> bool:
     """Whether ``value`` is a real finite non-negative int/float (never a bool, string or None)."""
+    return _finite_number(value) and value >= 0
+
+
+def _finite_number(value: Any) -> bool:
+    """A real finite int/float (never a bool, string or None)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     # Only floats can be non-finite; `math.isfinite` on a huge JSON int raises OverflowError.
-    if isinstance(value, float) and not math.isfinite(value):
-        return False
-    return value >= 0
+    return not (isinstance(value, float) and not math.isfinite(value))
+
+
+def _validate_code_health_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if "max_crap" in present:
+        if not _finite_number(present["max_crap"]) or present["max_crap"] <= 0:
+            raise ValueError(f"{label}.max_crap must be a finite positive number; got {present['max_crap']!r}")
+        meta["max_crap"] = present["max_crap"]
+    if "max_clone_percent" in present:
+        value = present["max_clone_percent"]
+        if not _finite_number(value) or not 0 <= value <= 100:
+            raise ValueError(f"{label}.max_clone_percent must be a finite number in [0, 100]; got {value!r}")
+        meta["max_clone_percent"] = value
+    if "changed_only" in present:
+        if not isinstance(present["changed_only"], bool):
+            raise ValueError(f"{label}.changed_only must be a boolean; got {present['changed_only']!r}")
+        meta["changed_only"] = present["changed_only"]
+    return meta
 
 
 def _validate_bounds(value: Any, label: str) -> str:
@@ -795,13 +855,14 @@ def _validate_visual_meta(present: dict[str, Any], label: str) -> dict[str, Any]
 
 def _validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[str, Any]:
     """Normalize the kind-specific metadata of one hook; ``ValueError`` on misuse."""
-    present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None or (k == "max_diff" and k in raw)}
+    present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None or (k in _EXPLICIT_NULL_META and k in raw)}
     for key in present:
-        owner = "formal_spec" if key in FORMAL_SPEC_META_KEYS else "visual_diff"
-        if kind != owner:
-            raise ValueError(f"{label}.{key} is only allowed on `{owner}` hooks; got kind {kind!r}")
+        if kind != _META_OWNER[key]:
+            raise ValueError(f"{label}.{key} is only allowed on `{_META_OWNER[key]}` hooks; got kind {kind!r}")
     if kind == "formal_spec":
         return _validate_formal_spec_meta(present, label)
+    if kind == "code_health":
+        return _validate_code_health_meta(present, label)
     return _validate_visual_meta(present, label)
 
 
@@ -823,30 +884,44 @@ def _hook_metadata_md(hook: dict[str, Any]) -> str:
 
 
 _HOOK_META_RE = re.compile(
-    r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff|max_crap|max_clone_percent"
+    r"|changed_only):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
+
+
+_MD_LIST_KEYS = frozenset({"covers", "baseline_paths"})
+_MD_BOOL_KEYS = frozenset({"frozen_baseline", "changed_only"})
+_MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent"})
+
+
+def _md_number(text: str) -> Any:
+    """A JSON number spelled in a `verify.md` code span; any other text stays a string so validation rejects it."""
+    if not _JSON_NUMBER_RE.fullmatch(text):
+        return text
+    try:
+        return json.loads(text)
+    except ValueError:  # e.g. an int past Python's int-string digit limit
+        return text
 
 
 def _parse_hook_metadata_md(rest: str) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     for key, raw in _HOOK_META_RE.findall(rest):
         values = re.findall(r"`([^`\n]*)`", raw)
-        if key in ("covers", "baseline_paths"):
+        first = values[0] if values else None
+        if key in _MD_LIST_KEYS:
             meta[key] = values
-        elif key == "frozen_baseline":
-            meta[key] = {"true": True, "false": False}.get(values[0].strip().lower(), values[0]) if values else None
-        elif key == "max_diff":  # a non-number stays a string so validation rejects it
-            meta[key] = values[0] if values else None
-            if values and _JSON_NUMBER_RE.fullmatch(values[0]):
-                try:
-                    meta[key] = json.loads(values[0])
-                except ValueError:  # e.g. an int past Python's int-string digit limit
-                    pass
+        elif first is None:
+            meta[key] = None
+        elif key in _MD_BOOL_KEYS:
+            meta[key] = {"true": True, "false": False}.get(first.strip().lower(), first)
+        elif key in _MD_NUMBER_KEYS:
+            meta[key] = _md_number(first)
         elif key == "mutation_proof":
-            meta[key] = {"command": _md_json_argv(values[0]) or values[0]} if values else None
-        elif values:
-            meta[key] = values[0]
+            meta[key] = {"command": _md_json_argv(first) or first}
+        else:
+            meta[key] = first
     return meta
 
 
@@ -1220,63 +1295,65 @@ def _require_real_harness_paths(hdir: Path, files: tuple[Path, ...], *, dry_run:
                              "not a symlink or directory.")
 
 
-def bootstrap_verify_harness(
-    repo_spec: str,
-    *,
-    force: bool = False,
-    hooks: Optional[list[dict[str, Any]]] = None,
-    dry_run: bool = False,
-    tenant: Optional[str] = None,
-    card_id: Optional[str] = None,
-    prove: bool = False,
-) -> dict[str, Any]:
-    """Generate `.factonio/verify.md` + `.factonio/harness.json` (refuses overwrite unless ``force``).
-
-    With ``prove`` the generated harness must pass Doctor, every required hook, and an
-    evidence-survival probe; otherwise it fails closed and restores the prior `.factonio/` state.
-    """
-    target = _resolve_repo(repo_spec)
-    repo_path: Path = target["path"]
-    hdir, verify_md, harness_json = _harness_paths(repo_path)
-    hook_list = validate_hooks(hooks)
-    _require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=dry_run)
-
-    existing = [str(p) for p in (verify_md, harness_json) if p.exists()]
-    base = {
-        "repo": target["repo"],
-        "repo_path": str(repo_path),
-        "harness_dir": str(hdir),
-        "verify_md": str(verify_md),
-        "harness_json": str(harness_json),
-        "dry_run": bool(dry_run),
+def _refused(base: dict[str, Any], existing: list[str]) -> dict[str, Any]:
+    return {
+        **base,
+        "ok": False,
+        "written": False,
+        "refused": True,
+        "existing": existing,
+        "proof": _unproven(),
+        "error": f"Harness already exists ({', '.join(existing)}); pass force=True (--force) to overwrite.",
     }
-    if existing and not force and not dry_run:
-        return {
-            **base,
-            "ok": False,
-            "written": False,
-            "refused": True,
-            "existing": existing,
-            "proof": _unproven(),
-            "error": f"Harness already exists ({', '.join(existing)}); pass force=True (--force) to overwrite.",
-        }
 
-    preserved_hooks = False
-    if hooks is None and existing:
-        prior = _load_json(harness_json)
-        # discover_harness also sees deprecated kinds in the effective verify.md hooks (md-only / hybrid harness).
-        deprecated = _schema_deprecation_error(prior) or discover_harness(repo_path)["schema_error"]
-        if deprecated:
-            # Silently dropping v1 hooks on regeneration would remove every gate they declare.
-            raise ValueError(f"Refusing to regenerate over a deprecated harness: {deprecated}; pass explicit hooks")
-        try:
-            hook_list = validate_hooks(prior.get("hooks"))
-            preserved_hooks = bool(hook_list)
-        except ValueError:
-            hook_list = []
 
-    profile = detect_repo_profile(repo_path)
-    manifest: dict[str, Any] = {
+def _prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
+    """The committed harness's valid hooks (``[]`` when malformed), refusing a deprecated schema v1 harness."""
+    prior = _load_json(harness_json)
+    # discover_harness also sees deprecated kinds in the effective verify.md hooks (md-only / hybrid harness).
+    deprecated = _schema_deprecation_error(prior) or discover_harness(repo_path)["schema_error"]
+    if deprecated:
+        # Silently dropping v1 hooks on regeneration would remove every gate they declare.
+        raise ValueError(f"Refusing to regenerate over a deprecated harness: {deprecated}; pass explicit hooks")
+    try:
+        return validate_hooks(prior.get("hooks"))
+    except ValueError:
+        return []
+
+
+_ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
+
+
+def _scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Ratcheted hooks + planned `.factonio/` files for a fresh repository (`harness_profiles`)."""
+    files = _list_repo_files(repo_path)[0]
+    sources: dict[str, str] = {}
+    template: Optional[str] = None
+    if "python" in profile["stack_profiles"] and ARCHITECTURE_TEST not in files:
+        # The template's own filesystem walk defines the scanned sources, so the baseline uses the same walk.
+        walked = python_source_paths(_walk_files(repo_path)[0])
+        sources = {rel: (repo_path / rel).read_text(encoding="utf-8", errors="replace") for rel in walked}
+        template = _ARCHITECTURE_TEMPLATE.read_text(encoding="utf-8")
+    hooks, planned = scaffold_hooks_for_profile(profile, files=files, python_sources=sources, template_text=template)
+    return validate_hooks(hooks), planned
+
+
+def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], existing: list[str],
+                     harness_json: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
+    """``(hooks, preserved_hooks, planned files)``: explicit hooks win, then the prior harness's hooks, and only a
+    fresh repository (no hooks either way) is scaffolded."""
+    if hooks is not None:
+        return validate_hooks(hooks), False, {}
+    prior = _prior_hooks(repo_path, harness_json) if existing else []
+    if prior:
+        return prior, True, {}
+    scaffolded, planned = _scaffold_hooks(repo_path, profile)
+    return scaffolded, False, planned
+
+
+def _bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[str, Any],
+                        hook_list: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
         "schema_version": HARNESS_SCHEMA_VERSION,
         "repo": target["repo"],
         "generated_at": _now_iso(),
@@ -1291,8 +1368,190 @@ def bootstrap_verify_harness(
             "entrypoints": profile["entrypoints"],
         },
     }
-    md_text = render_verify_md(manifest)
-    json_text = json.dumps(manifest, indent=2) + "\n"
+
+
+def _dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
+                            scratch: Path) -> dict[str, Any]:
+    """``manifest`` with the planned files materialized under ``scratch`` (never the repo): the scaffolded
+    architecture hook runs the planned checker against ``repo_path`` with the planned baseline."""
+    for rel, content in planned.items():
+        _atomic_write(scratch / rel, content)
+    planned_cmd = f"python3 {ARCHITECTURE_CHECK}"
+    proof_cmd = ["python3", str(scratch / ARCHITECTURE_CHECK), "--root", str(repo_path),
+                 "--baseline", str(scratch / ARCHITECTURE_BASELINE)]
+    hooks = [{**h, "command": proof_cmd} if planned and h["command"] == planned_cmd else h for h in manifest["hooks"]]
+    return {**manifest, "hooks": hooks}
+
+
+def _bootstrap_dry_run(result: dict[str, Any], repo_path: Path, manifest: dict[str, Any],
+                       planned: dict[str, str], prove: bool) -> dict[str, Any]:
+    dry = {**result, "written": False, "verify_md_content": render_verify_md(manifest),
+           "harness_json_content": json.dumps(manifest, indent=2) + "\n"}
+    if not prove:
+        return dry
+    with tempfile.TemporaryDirectory(prefix="factonio-harness-dry-run-") as scratch:
+        proof_manifest = _dry_run_proof_manifest(manifest, planned, repo_path, Path(scratch))
+        proof = _run_harness_proof(repo_path, proof_manifest)
+    # The proof copy shares every non-substituted hook object, so `mutation_proof` receipts land in ``manifest``.
+    dry["proof"] = proof
+    if not proof["ok"]:
+        dry.update(ok=False, error="Harness proof failed: " + "; ".join(proof["errors"]))
+    else:
+        dry.update(verify_md_content=render_verify_md(manifest), harness_json_content=json.dumps(manifest, indent=2) + "\n")
+    return dry
+
+
+def _write_harness(paths: tuple[Path, Path], repo_path: Path, manifest: dict[str, Any], planned: dict[str, str],
+                   prove: bool) -> Optional[dict[str, Any]]:
+    """Write `harness.json`, `verify.md` and the planned files, then run the proof when ``prove``."""
+    harness_json, verify_md = paths
+    for rel, content in planned.items():
+        _atomic_write(repo_path / rel, content)
+    _atomic_write(harness_json, json.dumps(manifest, indent=2) + "\n")
+    _atomic_write(verify_md, render_verify_md(manifest))
+    proof = _run_harness_proof(repo_path, manifest) if prove else None
+    if proof is not None and proof["ok"] and proof["mutation_proofs"]:
+        # Persist the `mutation_proof` receipts recorded by the proof.
+        _atomic_write(harness_json, json.dumps(manifest, indent=2) + "\n")
+        _atomic_write(verify_md, render_verify_md(manifest))
+    return proof
+
+
+def _write_harness_with_rollback(hdir: Path, paths: tuple[Path, Path], repo_path: Path, manifest: dict[str, Any],
+                                 planned: dict[str, str], prove: bool) -> Optional[dict[str, Any]]:
+    """`_write_harness`, restoring the whole `.factonio/` tree (planned files included) when the proof fails or
+    anything raises. A `mutation_proof` may touch any file under `.factonio/`, so refuse before any write or
+    proof when that tree cannot be snapshotted completely."""
+    try:
+        snapshot = _snapshot_tree(hdir) if prove else None
+    except OSError as exc:
+        raise ValueError(f"Refusing to prove: cannot snapshot {hdir} for rollback ({exc})") from exc
+    try:
+        proof = _write_harness(paths, repo_path, manifest, planned, prove)
+    except BaseException:
+        if prove:
+            _restore_tree(hdir, snapshot)
+        raise
+    if proof is not None and not proof["ok"]:
+        _restore_tree(hdir, snapshot)
+    return proof
+
+
+def _proof_failed_result(result: dict[str, Any], target: dict[str, Any], manifest: dict[str, Any],
+                         proof: dict[str, Any], trail: dict[str, Any]) -> dict[str, Any]:
+    from .trail import record_transition
+
+    row = record_transition(
+        "bootstrap_verify",
+        tenant=trail["tenant"] or "",
+        repo_slug=target["slug"] or target["repo"],
+        phase="harness",
+        card_id=trail["card_id"] or "",
+        why=f"Harness proof failed; restored prior {HARNESS_DIR_NAME}/ state",
+        evidence={
+            "repo_path": str(target["path"]),
+            "proof": {
+                "errors": proof["errors"],
+                "doctor_ok": proof["doctor"]["ok"],
+                "failed_required_hooks": proof["hooks"]["failed_required"],
+                "failed_mutation_proofs": [m["name"] for m in proof["mutation_proofs"] if not m["ok"]],
+                "evidence_survived": proof["evidence_survived"],
+            },
+            "base_commit": manifest["base_commit"],
+            "force": trail["force"],
+        },
+        result="proof_failed",
+    )
+    return {
+        **result,
+        "ok": False,
+        "written": False,
+        "overwritten": False,
+        "rolled_back": True,
+        "error": "Harness proof failed: " + "; ".join(proof["errors"]),
+        "trail_decision_id": (row or {}).get("id"),
+    }
+
+
+def _written_result(result: dict[str, Any], target: dict[str, Any], manifest: dict[str, Any],
+                    proof: Optional[dict[str, Any]], trail: dict[str, Any]) -> dict[str, Any]:
+    from .trail import record_transition
+
+    existing = result["existing"]
+    evidence: dict[str, Any] = {
+        "repo_path": str(target["path"]),
+        "files": [result["verify_md"], result["harness_json"]],
+        "scaffolded_files": result["scaffolded_files"],
+        "base_commit": manifest["base_commit"],
+        "stack": manifest["stack"],
+        "features": len(manifest["feature_map"]),
+        "hooks": [h["name"] for h in manifest["hooks"]],
+        "routes": len(result["profile"]["routes"]),
+        "cli_commands": len(result["profile"]["cli_commands"]),
+        "force": trail["force"],
+    }
+    if proof is not None:
+        evidence["proof"] = {"ok": True, "doctor": proof["doctor"]["ran"], "hooks": proof["hooks"]["ran"],
+                             "mutation_proofs": len(proof["mutation_proofs"]), "evidence_survived": True}
+    row = record_transition(
+        "bootstrap_verify",
+        tenant=trail["tenant"] or "",
+        repo_slug=target["slug"] or target["repo"],
+        phase="harness",
+        card_id=trail["card_id"] or "",
+        why=f"Bootstrapped {HARNESS_DIR_NAME}/ verification harness"
+        + (" (forced overwrite)" if existing else "")
+        + (" and proved it" if proof is not None else ""),
+        evidence=evidence,
+        result="overwritten" if existing else "written",
+    )
+    return {**result, "written": True, "trail_decision_id": (row or {}).get("id")}
+
+
+def bootstrap_verify_harness(
+    repo_spec: str,
+    *,
+    force: bool = False,
+    hooks: Optional[list[dict[str, Any]]] = None,
+    dry_run: bool = False,
+    tenant: Optional[str] = None,
+    card_id: Optional[str] = None,
+    prove: bool = False,
+) -> dict[str, Any]:
+    """Generate `.factonio/verify.md` + `.factonio/harness.json` (refuses overwrite unless ``force``).
+
+    Explicit ``hooks`` and the prior harness's hooks are kept; a fresh repository (no hooks either way) gets
+    ratcheted schema-v2 hooks from `harness_profiles` plus any planned `.factonio/` files (a Python repo without
+    `tests/test_architecture_invariants.py` gets `architecture_check.py` + `architecture_baseline.json`). With
+    ``prove`` the generated harness must pass Doctor, every required hook, and an evidence-survival probe;
+    otherwise it fails closed and restores the prior `.factonio/` state. ``dry_run`` writes nothing to the repo
+    (with ``prove`` the planned files live only in a temporary directory).
+    """
+    target = _resolve_repo(repo_spec)
+    repo_path: Path = target["path"]
+    hdir, verify_md, harness_json = _harness_paths(repo_path)
+    validate_hooks(hooks)
+    _require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=dry_run)
+    existing = [str(p) for p in (verify_md, harness_json) if p.exists()]
+    base = {
+        "repo": target["repo"],
+        "repo_path": str(repo_path),
+        "harness_dir": str(hdir),
+        "verify_md": str(verify_md),
+        "harness_json": str(harness_json),
+        "dry_run": bool(dry_run),
+    }
+    if existing and not force and not dry_run:
+        return _refused(base, existing)
+
+    profile = detect_repo_profile(repo_path)
+    hook_list, preserved_hooks, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile)
+    planned_paths = tuple(repo_path / rel for rel in sorted(planned))
+    _require_real_harness_paths(hdir, (harness_json, verify_md, *planned_paths), dry_run=dry_run)
+    clobbered = [str(p) for p in planned_paths if os.path.lexists(p)]
+    if clobbered and not force and not dry_run:
+        return _refused(base, clobbered)
+    manifest = _bootstrap_manifest(target, repo_path, profile, hook_list)
     result = {
         **base,
         "ok": True,
@@ -1301,104 +1560,21 @@ def bootstrap_verify_harness(
         "would_overwrite": bool(existing),
         "overwritten": bool(existing) and not dry_run,
         "preserved_hooks": preserved_hooks,
+        "scaffolded_files": sorted(planned),
         "manifest": manifest,
         "profile": {k: v for k, v in profile.items() if k != "source_files"},
         "proof": _unproven(),
     }
     if dry_run:
-        dry = {**result, "written": False, "verify_md_content": md_text, "harness_json_content": json_text}
-        if prove:
-            proof = _run_harness_proof(repo_path, manifest)
-            dry["proof"] = proof
-            if not proof["ok"]:
-                dry.update(ok=False, error="Harness proof failed: " + "; ".join(proof["errors"]))
-            else:
-                dry.update(verify_md_content=render_verify_md(manifest),
-                           harness_json_content=json.dumps(manifest, indent=2) + "\n")
-        return dry
+        return _bootstrap_dry_run(result, repo_path, manifest, planned, prove)
 
-    # A `mutation_proof` may touch any file under `.factonio/`, so a failed proof restores the whole tree;
-    # refuse before any write or proof when that tree cannot be snapshotted completely.
-    try:
-        snapshot = _snapshot_tree(hdir) if prove else None
-    except OSError as exc:
-        raise ValueError(f"Refusing to prove: cannot snapshot {hdir} for rollback ({exc})") from exc
-    from .trail import record_transition
-
-    try:
-        _atomic_write(harness_json, json_text)
-        _atomic_write(verify_md, md_text)
-        proof = _run_harness_proof(repo_path, manifest) if prove else None
-        if proof is not None and proof["ok"] and proof["mutation_proofs"]:
-            # Persist the `mutation_proof` receipts recorded by the proof.
-            _atomic_write(harness_json, json.dumps(manifest, indent=2) + "\n")
-            _atomic_write(verify_md, render_verify_md(manifest))
-    except BaseException:
-        if prove:
-            _restore_tree(hdir, snapshot)
-        raise
+    proof = _write_harness_with_rollback(hdir, (harness_json, verify_md), repo_path, manifest, planned, prove)
+    trail = {"tenant": tenant, "card_id": card_id, "force": bool(force)}
     if proof is not None:
         result["proof"] = proof
     if proof is not None and not proof["ok"]:
-        _restore_tree(hdir, snapshot)
-        row = record_transition(
-            "bootstrap_verify",
-            tenant=tenant or "",
-            repo_slug=target["slug"] or target["repo"],
-            phase="harness",
-            card_id=card_id or "",
-            why=f"Harness proof failed; restored prior {HARNESS_DIR_NAME}/ state",
-            evidence={
-                "repo_path": str(repo_path),
-                "proof": {
-                    "errors": proof["errors"],
-                    "doctor_ok": proof["doctor"]["ok"],
-                    "failed_required_hooks": proof["hooks"]["failed_required"],
-                    "failed_mutation_proofs": [m["name"] for m in proof["mutation_proofs"] if not m["ok"]],
-                    "evidence_survived": proof["evidence_survived"],
-                },
-                "base_commit": manifest["base_commit"],
-                "force": bool(force),
-            },
-            result="proof_failed",
-        )
-        return {
-            **result,
-            "ok": False,
-            "written": False,
-            "overwritten": False,
-            "rolled_back": True,
-            "error": "Harness proof failed: " + "; ".join(proof["errors"]),
-            "trail_decision_id": (row or {}).get("id"),
-        }
-
-    evidence: dict[str, Any] = {
-        "repo_path": str(repo_path),
-        "files": [str(verify_md), str(harness_json)],
-        "base_commit": manifest["base_commit"],
-        "stack": manifest["stack"],
-        "features": len(manifest["feature_map"]),
-        "hooks": [h["name"] for h in hook_list],
-        "routes": len(profile["routes"]),
-        "cli_commands": len(profile["cli_commands"]),
-        "force": bool(force),
-    }
-    if proof is not None:
-        evidence["proof"] = {"ok": True, "doctor": proof["doctor"]["ran"], "hooks": proof["hooks"]["ran"],
-                             "mutation_proofs": len(proof["mutation_proofs"]), "evidence_survived": True}
-    row = record_transition(
-        "bootstrap_verify",
-        tenant=tenant or "",
-        repo_slug=target["slug"] or target["repo"],
-        phase="harness",
-        card_id=card_id or "",
-        why=f"Bootstrapped {HARNESS_DIR_NAME}/ verification harness"
-        + (" (forced overwrite)" if existing else "")
-        + (" and proved it" if proof is not None else ""),
-        evidence=evidence,
-        result="overwritten" if existing else "written",
-    )
-    return {**result, "written": True, "trail_decision_id": (row or {}).get("id")}
+        return _proof_failed_result(result, target, manifest, proof, trail)
+    return _written_result(result, target, manifest, proof, trail)
 
 
 # ---------------------------------------------------------------------------
@@ -1649,34 +1825,54 @@ def _run_command(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, 
     }
 
 
-def run_harness_hooks(
-    repo_path: str | Path,
-    *,
-    hooks: Optional[list[dict[str, Any]]] = None,
-    kinds: Optional[list[str]] = None,
-    timeout: int = DEFAULT_HOOK_TIMEOUT,
-) -> dict[str, Any]:
-    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails."""
-    root = Path(repo_path).expanduser()
-    if kinds is not None:
-        bad = [k for k in kinds if k not in HOOK_KINDS]
-        if bad:
-            raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
+def _hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> Optional[dict[str, str]]:
+    """The hook's environment: declared thresholds reach the committed command as `FACTONIO_*` variables."""
+    extra: dict[str, str] = {}
+    if "max_diff" in hook:
+        extra["FACTONIO_MAX_DIFF"] = repr(hook["max_diff"])
+    if base_ref is not None:
+        extra["FACTONIO_BASE_REF"] = base_ref
+    if hook["kind"] == "code_health":
+        for key, var in (("max_crap", "FACTONIO_MAX_CRAP"), ("max_clone_percent", "FACTONIO_MAX_CLONE_PERCENT")):
+            if key in hook:
+                extra[var] = repr(hook[key])
+        extra["FACTONIO_CHANGED_ONLY"] = "1" if hook.get("changed_only", True) else "0"
+    return {**os.environ, **extra} if extra else None
+
+
+def _selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
+                    kinds: Optional[list[str]]) -> list[dict[str, Any]]:
+    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``."""
+    bad = [k for k in kinds or [] if k not in HOOK_KINDS]
+    if bad:
+        raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
     if hooks is None:
         info = discover_harness(root)
         if info["schema_error"]:
             raise ValueError(info["schema_error"])
         hooks = info["hooks"]
     hook_list = validate_hooks(hooks)
-    if kinds is not None:
-        hook_list = [h for h in hook_list if h["kind"] in kinds]
+    return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]
+
+
+def run_harness_hooks(
+    repo_path: str | Path,
+    *,
+    hooks: Optional[list[dict[str, Any]]] = None,
+    kinds: Optional[list[str]] = None,
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+    base_ref: Optional[str] = None,
+) -> dict[str, Any]:
+    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. ``base_ref``
+    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base."""
+    root = Path(repo_path).expanduser()
+    base_ref = _validate_ref(base_ref) if base_ref is not None else None
+    hook_list = _selected_hooks(root, hooks, kinds)
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
     failed_required: list[str] = []
     for hook in hook_list:
-        # A declared `max_diff` reaches the hook as `FACTONIO_MAX_DIFF`, so the committed command can read it.
-        env = {**os.environ, "FACTONIO_MAX_DIFF": repr(hook["max_diff"])} if "max_diff" in hook else None
-        res = _run_command(hook["command"], root, int(hook.get("timeout") or timeout), env)
+        res = _run_command(hook["command"], root, int(hook.get("timeout") or timeout), _hook_env(hook, base_ref))
         entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res}
         results.append(entry)
         if not res["ok"]:
@@ -2138,10 +2334,10 @@ def _check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warni
 
 
 def _check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
-                     warnings: list[str]) -> Optional[dict[str, Any]]:
+                     warnings: list[str], base_ref: Optional[str] = None) -> Optional[dict[str, Any]]:
     hooks_res = None
     try:
-        hooks_res = run_harness_hooks(root, hooks=info["hooks"])
+        hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref)
         warnings.extend(hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
@@ -2211,7 +2407,7 @@ def check_harness(
     if run_doctor:
         doctor = _check_run_doctor(root, info, errors, warnings)
     if run_hooks:
-        hooks_res = _check_run_hooks(root, info, md_hook_errors, errors, warnings)
+        hooks_res = _check_run_hooks(root, info, md_hook_errors, errors, warnings, base_ref)
     if run_cqs:
         cqs = _check_run_cqs(root, info, errors)
     if executes:
@@ -2271,7 +2467,7 @@ def _merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
         return gate
     merged = dict(gate) if gate.get("checked") else dict(later)
     for key in ("removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
-                "loosened_formal_hooks", "findings"):
+                "loosened_formal_hooks", "loosened_code_health_hooks", "findings"):
         merged[key] = list(dict.fromkeys([*(gate.get(key) or []), *(later.get(key) or [])]))
     merged["visual_baseline_changes"] = _merge_baseline_changes(
         list(gate.get("visual_baseline_changes") or []), list(later.get("visual_baseline_changes") or [])
@@ -2901,10 +3097,41 @@ def _gate_formal_hook_findings(result: dict[str, Any], baseline_hooks: list[Any]
             result["findings"].extend(f"Gate loosening: formal_spec hook {name!r} {why} (vs {short})" for why in reasons)
 
 
+def _code_health_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
+    """Ways ``live_hook`` weakens the committed `code_health` ``base_hook``: a kind change, or a committed
+    `max_crap` / `max_clone_percent` that is removed, invalidated or raised (equal or lower is tightening)."""
+    if live_hook.get("kind") != "code_health":
+        return [f"changes its kind from `code_health` to {live_hook.get('kind')!r}"]
+    reasons: list[str] = []
+    for key in ("max_crap", "max_clone_percent"):
+        base_v, live_v = base_hook.get(key), live_hook.get(key)
+        if key not in base_hook:
+            continue
+        if key not in live_hook:
+            reasons.append(f"removes its committed `{key}` ({base_v!r})")
+        elif not _finite_number(live_v) or (_finite_number(base_v) and live_v > base_v):
+            reasons.append(f"raises `{key}` from {base_v!r} to {live_v!r}")
+    return reasons
+
+
+def _gate_code_health_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                                    live_by_name: dict[str, Any], short: str) -> None:
+    for hook in baseline_hooks:
+        name = str(hook.get("name") or "").strip()
+        current = live_by_name.get(name)
+        if not name or hook.get("kind") != "code_health" or current is None:
+            continue
+        reasons = _code_health_loosening(hook, current)
+        if reasons and name not in result["loosened_code_health_hooks"]:
+            result["loosened_code_health_hooks"].append(name)
+            result["findings"].extend(f"Gate loosening: code_health hook {name!r} {why} (vs {short})" for why in reasons)
+
+
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
     """Strictly read-only: flag required hooks removed or downgraded to optional, dropped Doctor commands,
     committed `visual_diff` hooks whose command is edited, `max_diff` raised/removed/invalidated, or baseline
-    unfrozen, committed `formal_spec` hooks whose kind changes or `covers` shrink, and frozen
+    unfrozen, committed `formal_spec` hooks whose kind changes or `covers` shrink, committed `code_health` hooks whose
+    kind changes or whose `max_crap` / `max_clone_percent` is raised or removed, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
     `.factonio/` with the harness committed at ``base_ref``. A committed schema v1 base (`invariant` hooks) is
     read as-is, so migrating it to v2 kinds is no loosening while dropped or downgraded gates still are."""
@@ -2920,6 +3147,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
         "removed_doctor_commands": [],
         "loosened_visual_hooks": [],
         "loosened_formal_hooks": [],
+        "loosened_code_health_hooks": [],
         "visual_baseline_changes": [],
         "findings": [],
     }
@@ -2957,6 +3185,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     frozen: dict[str, list[str]] = {}
     _gate_visual_hook_findings(result, baseline["hooks"], live_by_name, short)
     _gate_formal_hook_findings(result, baseline["hooks"], live_by_name, short)
+    _gate_code_health_hook_findings(result, baseline["hooks"], live_by_name, short)
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = _collect_frozen_globs(baseline["hooks"], live_hooks)
     result["visual_baseline_changes"] = _frozen_baseline_changes(root, frozen, sha)
@@ -2998,7 +3227,7 @@ def _frozen_contract_gate(root: Path, sha: str, frozen: dict[str, list[str]],
         "checked": True, "loosened": False, "base_ref": base_ref, "base_commit": sha,
         "baseline_source": "pre-execution", "removed_required_hooks": [], "downgraded_hooks": [],
         "removed_doctor_commands": [], "loosened_visual_hooks": [], "loosened_formal_hooks": [],
-        "visual_baseline_changes": [], "findings": [],
+        "loosened_code_health_hooks": [], "visual_baseline_changes": [], "findings": [],
     }
     now = _collect_frozen_globs([], discover_harness(root)["hooks"])
     for name, globs in frozen.items():
@@ -3501,7 +3730,8 @@ def _unchecked_gate(base_ref: Optional[str]) -> dict[str, Any]:
     return {
         "checked": False, "loosened": False, "base_ref": base_ref, "base_commit": None, "baseline_source": None,
         "removed_required_hooks": [], "downgraded_hooks": [], "removed_doctor_commands": [],
-        "loosened_visual_hooks": [], "loosened_formal_hooks": [], "visual_baseline_changes": [], "findings": [],
+        "loosened_visual_hooks": [], "loosened_formal_hooks": [], "loosened_code_health_hooks": [],
+        "visual_baseline_changes": [], "findings": [],
     }
 
 
