@@ -1,0 +1,708 @@
+"""Pure-core harness schema: constants, glob matching and hook / probe / manifest validation (no I/O)."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+from typing import Any, Iterable, Optional
+
+from ..validators import validate_full_sha
+from ..vocabulary import DEPRECATED_HOOK_KINDS, HOOK_KINDS as HOOK_KINDS
+
+
+HARNESS_DIR_NAME = ".factonio"
+VERIFY_MD_NAME = "verify.md"
+HARNESS_JSON_NAME = "harness.json"
+HARNESS_SCHEMA_VERSION = 2
+# Live schema v1 manifests and `invariant` hooks fail closed (decision d_878d99b03add); only committed base
+# manifests read by gate-loosening comparison may still be v1.
+SCHEMA_MIGRATION_HINT = (
+    "migrate .factonio/harness.json to schema_version: 2 and replace every `invariant` hook with an explicit "
+    "kind (`formal_spec` with covers/sync_commit/bounds/mutation_proof when it models covered files, otherwise "
+    "`static_check`)"
+)
+REQUIRED_SECTIONS: tuple[str, ...] = ("Launch", "Doctor", "Drive", "Evidence", "Cleanup")
+EXTRA_SECTIONS: tuple[str, ...] = ("Feature Map", "Hooks")
+PHASE_KEYS: tuple[str, ...] = tuple(s.lower() for s in REQUIRED_SECTIONS)
+
+MAX_FILE_BYTES = 256 * 1024
+MAX_SCAN_FILES = 4000
+MAX_DEPTH = 8
+MAX_OUTPUT_CHARS = 4000
+DEFAULT_HOOK_TIMEOUT = 120
+
+SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", HARNESS_DIR_NAME, ".worktrees", "node_modules", ".venv", "venv", "env",
+    "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".tox", ".nox", "dist", "build",
+    "target", "vendor", ".next", ".nuxt", "coverage", ".cache", "site-packages",
+})
+# Top-level test directories: their files feed the `tests` feature but never route/CLI discovery.
+TEST_DIRS = frozenset({"tests", "test", "spec", "__tests__"})
+SCAN_EXTS = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb"})
+SOURCE_EXTS = SCAN_EXTS | frozenset({
+    ".java", ".kt", ".kts", ".swift", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".sh",
+    ".vue", ".svelte", ".scala", ".ex", ".exs", ".lua", ".dart",
+})
+LANG_BY_EXT = {
+    ".py": "python", ".js": "node", ".mjs": "node", ".cjs": "node", ".ts": "node", ".tsx": "node",
+    ".jsx": "node", ".go": "go", ".rs": "rust", ".rb": "ruby",
+}
+ID_RE = re.compile(r"[^a-z0-9]+")
+
+
+def validate_ref(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"base_ref must be a non-empty git revision; got {value!r}")
+    ref = value.strip()
+    if ref.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref):
+        raise ValueError(f"base_ref must not start with '-' or contain whitespace/control characters; got {value!r}")
+    return ref
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def slug_id(value: str) -> str:
+    return ID_RE.sub("-", value.lower()).strip("-") or "root"
+
+
+def unique_id(base: str, taken: set[str]) -> str:
+    fid, n = base, 2
+    while fid in taken:
+        fid, n = f"{base}-{n}", n + 1
+    taken.add(fid)
+    return fid
+
+
+def is_str_list(value: Any, *, non_empty_items: bool = False) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(v, str) and (v.strip() or not non_empty_items) for v in value
+    )
+
+
+def str_list(value: Any) -> list[str]:
+    """The string items of ``value`` when it is a list; ``[]`` for any other type."""
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    pat = pattern.strip()
+    if pat.startswith("./"):
+        pat = pat[2:]
+    out: list[str] = []
+    i = 0
+    while i < len(pat):
+        ch = pat[i]
+        if pat.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    if pat.endswith("/"):
+        out.append(".*")
+    return re.compile(r"\A" + "".join(out) + r"\Z")
+
+
+def glob_matches(pattern: str, rel_path: str) -> bool:
+    """True when a POSIX-relative path matches a feature-map glob (`*`, `?`, `**`)."""
+    return bool(glob_to_regex(pattern).fullmatch(rel_path.replace(os.sep, "/")))
+
+
+def any_match(patterns: Iterable[str], rel_path: str) -> bool:
+    return any(glob_matches(p, rel_path) for p in patterns)
+
+
+# Formal invariants may cover the harness's own files (e.g. `.factonio/model.cfg`), so their inventory keeps
+# `.factonio/` while every other skipped directory (`.git/`, venvs, build output) stays excluded.
+INVARIANT_SKIP_DIRS = SKIP_DIRS - {HARNESS_DIR_NAME}
+
+
+def validate_command(command: Any, label: str) -> Any:
+    if isinstance(command, str):
+        if not command.strip():
+            raise ValueError(f"{label} must be non-empty")
+        return command.strip()
+    if isinstance(command, list) and command and all(isinstance(c, str) and c for c in command):
+        return list(command)
+    raise ValueError(f"{label} must be a non-empty string or argv list")
+
+
+def validate_hook_command(command: Any, idx: int) -> Any:
+    return validate_command(command, f"hooks[{idx}].command")
+
+
+def deprecated_kind_error(label: str, kind: str) -> str:
+    return f"{label}.kind {kind!r} is deprecated in schema v2: {SCHEMA_MIGRATION_HINT}"
+
+
+def validate_hook_kind(raw: dict[str, Any], idx: int) -> str:
+    raw_kind = str(raw.get("kind") or "custom")
+    kind = raw_kind.strip()
+    if kind in DEPRECATED_HOOK_KINDS:
+        raise ValueError(deprecated_kind_error(f"hooks[{idx}]", kind))
+    # Gate selectors compare the raw kind, so a padded kind would validate yet silently skip its gate.
+    if kind not in HOOK_KINDS or raw_kind != kind:
+        raise ValueError(f"hooks[{idx}].kind must be one of {', '.join(HOOK_KINDS)}; got {kind!r}")
+    return kind
+
+
+def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
+    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry."""
+    if hooks is None:
+        return []
+    if isinstance(hooks, str):
+        try:
+            hooks = json.loads(hooks)
+        except ValueError as exc:
+            raise ValueError(f"hooks must be a JSON list of objects: {exc}") from exc
+    if not isinstance(hooks, list):
+        raise ValueError("hooks must be a list of {name, kind, command, optional} objects")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, raw in enumerate(hooks):
+        if not isinstance(raw, dict):
+            raise ValueError(f"hooks[{idx}] must be an object")
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"hooks[{idx}].name is required")
+        if name in seen:
+            raise ValueError(f"duplicate hook name {name!r}")
+        kind = validate_hook_kind(raw, idx)
+        command = validate_hook_command(raw.get("command"), idx)
+        optional = raw.get("optional", False)
+        if not isinstance(optional, bool):
+            raise ValueError(f"hooks[{idx}].optional must be a boolean")
+        hook: dict[str, Any] = {"name": name, "kind": kind, "command": command, "optional": optional}
+        if raw.get("timeout") is not None:
+            timeout = raw["timeout"]
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+                raise ValueError(f"hooks[{idx}].timeout must be a positive integer (seconds)")
+            hook["timeout"] = timeout
+        if raw.get("description"):
+            hook["description"] = str(raw["description"])
+        hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
+        seen.add(name)
+        out.append(hook)
+    return out
+
+
+# Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
+# declare frozen baselines and a declarative threshold. Each key is rejected on every other kind.
+FORMAL_SPEC_META_KEYS: tuple[str, ...] = ("covers", "sync_commit", "bounds", "mutation_proof")
+# Optional `formal_spec` metadata: the repo-relative trace config replayed by `harness verify-trace`.
+FORMAL_SPEC_OPTIONAL_META_KEYS: tuple[str, ...] = ("trace_config",)
+VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
+# `code_health` hooks may declare CRAP / clone thresholds and their changed-file scope (exported as FACTONIO_*).
+CODE_HEALTH_META_KEYS: tuple[str, ...] = ("max_crap", "max_clone_percent", "changed_only")
+# `mutation` hooks may declare a mutant manifest, a kill-rate floor, a mutant budget and the changed-file scope.
+MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mutants", "changed_only")
+HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
+    (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS,
+     *MUTATION_META_KEYS)))
+META_OWNERS: dict[str, tuple[str, ...]] = {
+    **{k: ("formal_spec",) for k in (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS)},
+    **{k: ("visual_diff",) for k in VISUAL_META_KEYS},
+    **{k: ("code_health",) for k in CODE_HEALTH_META_KEYS}, **{k: ("mutation",) for k in MUTATION_META_KEYS},
+    "changed_only": ("code_health", "mutation"),
+}
+EXPLICIT_NULL_META = frozenset({"max_diff", *FORMAL_SPEC_OPTIONAL_META_KEYS, *CODE_HEALTH_META_KEYS,
+                                 *MUTATION_META_KEYS})
+MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
+
+
+def glob_list(value: Any, label: str) -> list[str]:
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ValueError(f"{label} must be a non-empty list of non-empty glob strings; got {value!r}")
+    return [v.strip() for v in value]
+
+
+def unnormalized_repo_glob(glob: str) -> bool:
+    """Whether a `baseline_paths` / `covers` / `watch_paths` glob is not a normalized repo-relative POSIX path: a
+    leading `/`, a backslash, or an empty, `.` or `..` component (`alias/../snapshots/home.png` names no committed
+    blob, so protecting it would silently protect nothing). A single trailing `/` (directory glob) is allowed."""
+    pat = glob.strip()
+    if not pat or pat.startswith("/") or "\\" in pat:
+        return True
+    return any(part in ("", ".", "..") for part in (pat[:-1] if pat.endswith("/") else pat).split("/"))
+
+
+def repo_glob_list(value: Any, label: str) -> list[str]:
+    globs = glob_list(value, label)
+    bad = [g for g in globs if unnormalized_repo_glob(g)]
+    if bad:
+        raise ValueError(
+            f"{label} must be normalized repo-relative paths/globs without a leading '/', "
+            f"backslashes, empty, '.' or '..' segments; got {bad!r}"
+        )
+    return globs
+
+
+def valid_max_diff(value: Any) -> bool:
+    """Whether ``value`` is a real finite non-negative int/float (never a bool, string or None)."""
+    return finite_number(value) and value >= 0
+
+
+def finite_number(value: Any) -> bool:
+    """A real finite int/float (never a bool, string or None)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # Only floats can be non-finite; `math.isfinite` on a huge JSON int raises OverflowError.
+    return not (isinstance(value, float) and not math.isfinite(value))
+
+
+def valid_percent(value: Any) -> bool:
+    """A real finite int/float percentage in ``[0, 100]`` (shared by validation and gate-loosening)."""
+    return finite_number(value) and 0 <= value <= 100
+
+
+def positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def valid_positive_number(value: Any) -> bool:
+    return finite_number(value) and value > 0
+
+
+def validate_bool_meta(present: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    if key not in present:
+        return {}
+    if not isinstance(present[key], bool):
+        raise ValueError(f"{label}.{key} must be a boolean; got {present[key]!r}")
+    return {key: present[key]}
+
+
+def validate_code_health_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if "max_crap" in present:
+        if not valid_positive_number(present["max_crap"]):
+            raise ValueError(f"{label}.max_crap must be a finite positive number; got {present['max_crap']!r}")
+        meta["max_crap"] = present["max_crap"]
+    if "max_clone_percent" in present:
+        value = present["max_clone_percent"]
+        if not valid_percent(value):
+            raise ValueError(f"{label}.max_clone_percent must be a finite number in [0, 100]; got {value!r}")
+        meta["max_clone_percent"] = value
+    return {**meta, **validate_bool_meta(present, "changed_only", label)}
+
+
+PATH_FORBIDDEN_CHARS = frozenset("\\*?[]`\x00\n\r")
+
+
+def validate_repo_file_path(value: Any, label: str) -> str:
+    """A normalized repo-relative POSIX file path (never a glob): no leading/trailing `/`, backslash, empty, `.`
+    or `..` segment, glob metacharacter, newline, NUL, backtick, or whitespace other than inner single spaces."""
+    if not isinstance(value, str) or not value or value.startswith("/") or value.endswith("/"):
+        raise ValueError(f"{label} must be a non-empty repo-relative file path; got {value!r}")
+    segments = value.split("/")
+    bad_char = any(ch in PATH_FORBIDDEN_CHARS or (ch.isspace() and ch != " ") for ch in value)
+    bad_segment = any(seg in ("", ".", "..") or seg != seg.strip() or "  " in seg for seg in segments)
+    if bad_char or bad_segment:
+        raise ValueError(
+            f"{label} must be a normalized repo-relative POSIX path without backslashes, glob characters, "
+            f"empty, '.' or '..' segments, newlines, NUL, backticks or stray whitespace; got {value!r}"
+        )
+    return value
+
+
+def validate_mutation_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if "manifest_path" in present:
+        meta["manifest_path"] = validate_repo_file_path(present["manifest_path"], f"{label}.manifest_path")
+    if "min_kill_rate" in present:
+        value = present["min_kill_rate"]
+        if not valid_percent(value):
+            raise ValueError(f"{label}.min_kill_rate must be a finite number in [0, 100]; got {value!r}")
+        meta["min_kill_rate"] = value
+    if "max_mutants" in present:
+        value = present["max_mutants"]
+        if not positive_int(value):
+            raise ValueError(f"{label}.max_mutants must be a positive integer; got {value!r}")
+        meta["max_mutants"] = value
+    return {**meta, **validate_bool_meta(present, "changed_only", label)}
+
+
+def validate_bounds(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or any(ch in value for ch in "\n\r\x00`"):
+        raise ValueError(
+            f"{label} must be a non-empty single-line string without newlines, NUL or backticks; got {value!r}"
+        )
+    return value.strip()
+
+
+def md_json_argv(text: str) -> Optional[list[Any]]:
+    """The JSON array a `verify.md` ``mutation_proof`` code span spells, else None (a shell string)."""
+    if not text.strip().startswith("["):
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def validate_mutation_command(command: Any, label: str) -> Any:
+    """A `mutation_proof.command` must round-trip losslessly through `verify.md`: argv lists render as a JSON
+    array, strings verbatim, so neither may hold a newline, NUL or backtick, and a string may not be a JSON array."""
+    cmd = validate_command(command, label)
+    words = cmd if isinstance(cmd, list) else [cmd]
+    if any(ch in w for w in words for ch in "\n\r\x00`"):
+        raise ValueError(f"{label} must not contain newlines, NUL or backticks (verify.md code span); got {cmd!r}")
+    if isinstance(cmd, str) and md_json_argv(cmd) is not None:
+        raise ValueError(f"{label} string is a JSON array, which verify.md reads as an argv list; got {cmd!r}")
+    return cmd
+
+
+def validate_mutation_proof(value: Any, label: str) -> dict[str, Any]:
+    """`{command, verified_commit?, verified_at?, exit_code?}`: the command must fail when the model is mutated."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be an object with a `command`; got {value!r}")
+    unknown = sorted(str(k) for k in value if k not in MUTATION_PROOF_KEYS)
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {unknown!r}; allowed: {', '.join(MUTATION_PROOF_KEYS)}")
+    if "command" not in value:
+        raise ValueError(f"{label}.command is required")
+    proof: dict[str, Any] = {"command": validate_mutation_command(value["command"], f"{label}.command")}
+    if "verified_commit" in value:
+        proof["verified_commit"] = validate_full_sha(value["verified_commit"], f"{label}.verified_commit")
+    if "verified_at" in value:
+        stamp = value["verified_at"]
+        if not isinstance(stamp, str) or not stamp.strip():
+            raise ValueError(f"{label}.verified_at must be a non-empty string; got {stamp!r}")
+        proof["verified_at"] = stamp.strip()
+    if "exit_code" in value:
+        code = value["exit_code"]
+        if isinstance(code, bool) or not isinstance(code, int) or code == 0:
+            raise ValueError(f"{label}.exit_code must be a nonzero integer (the mutated model must fail); got {code!r}")
+        proof["exit_code"] = code
+    return proof
+
+
+def validate_formal_spec_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    missing = [k for k in FORMAL_SPEC_META_KEYS if k not in present]
+    if missing:
+        raise ValueError(f"{label}: `formal_spec` hooks require {', '.join(FORMAL_SPEC_META_KEYS)}; missing "
+                         f"{', '.join(missing)}")
+    meta = {
+        "covers": repo_glob_list(present["covers"], f"{label}.covers"),
+        "sync_commit": validate_full_sha(present["sync_commit"], f"{label}.sync_commit"),
+        "bounds": validate_bounds(present["bounds"], f"{label}.bounds"),
+        "mutation_proof": validate_mutation_proof(present["mutation_proof"], f"{label}.mutation_proof"),
+    }
+    if "trace_config" in present:
+        meta["trace_config"] = validate_repo_file_path(present["trace_config"], f"{label}.trace_config")
+    return meta
+
+
+def validate_visual_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if "baseline_paths" in present:
+        meta["baseline_paths"] = repo_glob_list(present["baseline_paths"], f"{label}.baseline_paths")
+    if "frozen_baseline" in present:
+        if not isinstance(present["frozen_baseline"], bool):
+            raise ValueError(f"{label}.frozen_baseline must be a boolean")
+        meta["frozen_baseline"] = present["frozen_baseline"]
+    elif "baseline_paths" in meta:
+        meta["frozen_baseline"] = True
+    if "max_diff" in present:
+        if not valid_max_diff(present["max_diff"]):
+            raise ValueError(f"{label}.max_diff must be a finite non-negative number; got {present['max_diff']!r}")
+        meta["max_diff"] = present["max_diff"]
+    return meta
+
+
+def validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[str, Any]:
+    """Normalize the kind-specific metadata of one hook; ``ValueError`` on misuse."""
+    present = {k: raw[k] for k in HOOK_META_KEYS if raw.get(k) is not None or (k in EXPLICIT_NULL_META and k in raw)}
+    for key in present:
+        if kind not in META_OWNERS[key]:
+            owners = " / ".join(f"`{k}`" for k in META_OWNERS[key])
+            raise ValueError(f"{label}.{key} is only allowed on {owners} hooks; got kind {kind!r}")
+    if kind == "formal_spec":
+        return validate_formal_spec_meta(present, label)
+    if kind == "code_health":
+        return validate_code_health_meta(present, label)
+    if kind == "mutation":
+        return validate_mutation_meta(present, label)
+    return validate_visual_meta(present, label)
+
+
+def fmt_cmd(command: Any) -> str:
+    return " ".join(command) if isinstance(command, list) else str(command)
+
+
+def str_feature_map(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
+    fmap = (manifest or {}).get("feature_map")
+    return [f for f in fmap if isinstance(f, dict)] if isinstance(fmap, list) else []
+
+
+def validate_timeout(timeout: Any) -> int:
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise ValueError(f"timeout must be a positive integer (seconds); got {timeout!r}")
+    return timeout
+
+
+SENSITIVITY_PROBE_KEYS: tuple[str, ...] = (
+    "name", "command", "negative_command", "timeout", "description", "verified_commit", "verified_at", "exit_code",
+)
+
+
+def validate_probe_receipt(raw: dict[str, Any], label: str) -> dict[str, Any]:
+    """The optional `verified_commit` / `verified_at` / `exit_code` receipt of a passed sensitivity proof."""
+    out: dict[str, Any] = {}
+    if "verified_commit" in raw:
+        out["verified_commit"] = validate_full_sha(raw["verified_commit"], f"{label}.verified_commit")
+    if "verified_at" in raw:
+        stamp = raw["verified_at"]
+        if not isinstance(stamp, str) or not stamp.strip():
+            raise ValueError(f"{label}.verified_at must be a non-empty string; got {stamp!r}")
+        out["verified_at"] = stamp.strip()
+    if "exit_code" in raw:
+        code = raw["exit_code"]
+        if type(code) is not int or code == 0 or code in ENV_EXIT_CODES:
+            raise ValueError(f"{label}.exit_code must be the negative control's real nonzero exit code; got {code!r}")
+        out["exit_code"] = code
+    return out
+
+
+def validate_sensitivity_probe(raw: Any, idx: int) -> dict[str, Any]:
+    label = f"sensitivity_probes[{idx}]"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be an object")
+    unknown = sorted(str(k) for k in raw if k not in SENSITIVITY_PROBE_KEYS)
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {unknown!r}; allowed: {', '.join(SENSITIVITY_PROBE_KEYS)}")
+    name = raw.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"{label}.name must be a non-empty string")
+    probe: dict[str, Any] = {
+        "name": name.strip(),
+        "command": validate_command(raw.get("command"), f"{label}.command"),
+        "negative_command": validate_command(raw.get("negative_command"), f"{label}.negative_command"),
+    }
+    if "timeout" in raw:
+        probe["timeout"] = validate_timeout(raw["timeout"])
+    if "description" in raw:
+        if not isinstance(raw["description"], str):
+            raise ValueError(f"{label}.description must be a string")
+        probe["description"] = raw["description"]
+    return {**probe, **validate_probe_receipt(raw, label)}
+
+
+def validate_sensitivity_probes(probes: Any) -> list[dict[str, Any]]:
+    """Validate the optional top-level `sensitivity_probes` list (``None`` = none declared); ``ValueError`` on misuse.
+
+    Each probe pairs a positive control ``command`` (must exit 0) with a faulted ``negative_command`` that must
+    fail for real, proving the check can detect the fault it targets."""
+    if probes is None:
+        return []
+    if not isinstance(probes, list):
+        raise ValueError("sensitivity_probes must be a list of {name, command, negative_command} objects")
+    out = [validate_sensitivity_probe(raw, idx) for idx, raw in enumerate(probes)]
+    names = [p["name"] for p in out]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise ValueError(f"duplicate sensitivity probe name(s) {dupes!r}")
+    return out
+
+
+def feature_map_errors(fmap: list[Any]) -> list[str]:
+    errors: list[str] = []
+    ids: set[str] = set()
+    for idx, feat in enumerate(fmap):
+        fid = feat.get("id") if isinstance(feat, dict) else None
+        if not isinstance(fid, str) or not fid.strip():
+            errors.append(f"feature_map[{idx}] must be an object with a non-empty string `id`; got {fid!r}")
+            continue
+        if fid in ids:
+            errors.append(f"feature_map has duplicate id {fid!r}")
+        ids.add(fid)
+        if not is_str_list(feat.get("paths"), non_empty_items=True) or not feat.get("paths"):
+            errors.append(f"feature_map[{idx}] ({fid}) `paths` must be a non-empty list of glob strings")
+        for key in ("commands", "scenarios"):
+            if key in feat and not is_str_list(feat[key]):
+                errors.append(f"feature_map[{idx}] ({fid}) `{key}` must be a list of strings")
+        if "surface" in feat and not isinstance(feat["surface"], str):
+            errors.append(f"feature_map[{idx}] ({fid}) `surface` must be a string")
+        errors.extend(feature_cqs_errors(f"feature_map[{idx}] ({fid})", feat))
+    return errors
+
+
+def feature_cqs_errors(label: str, feat: dict[str, Any]) -> list[str]:
+    """`read_only: true` declares every command a pure query (CQS): it needs commands; `watch_paths` needs it."""
+    read_only = feat.get("read_only", False)
+    if not isinstance(read_only, bool):
+        return [f"{label} `read_only` must be a boolean; got {read_only!r}"]
+    errors: list[str] = []
+    if read_only and not (is_str_list(feat.get("commands"), non_empty_items=True) and feat.get("commands")):
+        errors.append(f"{label} `read_only: true` requires a non-empty `commands` list of non-empty strings")
+    if "watch_paths" in feat:
+        if not read_only:
+            errors.append(f"{label} `watch_paths` is only allowed with `read_only: true`")
+        else:
+            try:
+                repo_glob_list(feat["watch_paths"], f"{label} `watch_paths`")
+            except ValueError as exc:
+                errors.append(str(exc))
+    return errors
+
+
+def deprecated_kinds(hooks: Any) -> list[str]:
+    items = hooks if isinstance(hooks, list) else []
+    return sorted({h["kind"].strip() for h in items if isinstance(h, dict) and isinstance(h.get("kind"), str)
+                   and h["kind"].strip() in DEPRECATED_HOOK_KINDS})
+
+
+def schema_deprecation_error(manifest: Any, hooks: Any = None) -> Optional[str]:
+    """Migration error for a live schema v1 manifest or deprecated hook kinds (``hooks`` defaults to the
+    manifest's own), else None."""
+    if isinstance(manifest, dict):
+        version = manifest.get("schema_version")
+        if type(version) is int and version == 1:
+            return f"harness.json schema_version 1 is deprecated: {SCHEMA_MIGRATION_HINT}"
+    kinds = deprecated_kinds(hooks if hooks is not None else as_dict(manifest).get("hooks"))
+    if kinds:
+        return f"deprecated hook kind(s) {', '.join(kinds)}: {SCHEMA_MIGRATION_HINT}"
+    return None
+
+
+def schema_version_errors(version: Any) -> list[str]:
+    if type(version) is int and version == 1:
+        return [f"harness.json schema_version 1 is deprecated (schema_version must be {HARNESS_SCHEMA_VERSION}): "
+                f"{SCHEMA_MIGRATION_HINT}"]
+    if type(version) is not int or version != HARNESS_SCHEMA_VERSION:
+        return [f"harness.json schema_version must be {HARNESS_SCHEMA_VERSION}; got {version!r}"]
+    return []
+
+
+def validate_manifest(manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = schema_version_errors(manifest.get("schema_version"))
+    phases = manifest.get("phases")
+    if not isinstance(phases, dict):
+        errors.append("harness.json `phases` must be an object with launch/doctor/drive/evidence/cleanup")
+    else:
+        for key in PHASE_KEYS:
+            if not is_str_list(phases.get(key)):
+                errors.append(f"harness.json `phases.{key}` must be a list of strings; got {phases.get(key)!r}")
+    fmap = manifest.get("feature_map")
+    if not isinstance(fmap, list):
+        errors.append(f"harness.json `feature_map` must be a list; got {type(fmap).__name__}")
+    else:
+        errors.extend(feature_map_errors(fmap))
+    return errors + manifest_metadata_errors(manifest)
+
+
+def surfaces_errors(surfaces: Any) -> list[str]:
+    if surfaces is None:
+        return []
+    if not isinstance(surfaces, dict):
+        return ["harness.json `discovered_surfaces` must be an object"]
+    return [f"harness.json `discovered_surfaces.{key}` must be a list of strings"
+            for key in ("routes", "cli_commands", "entrypoints") if key in surfaces and not is_str_list(surfaces[key])]
+
+
+def manifest_metadata_errors(manifest: dict[str, Any]) -> list[str]:
+    """Schema errors of the optional manifest fields: surfaces, base_commit, stack, hooks, sensitivity_probes."""
+    errors = surfaces_errors(manifest.get("discovered_surfaces"))
+    base_commit = manifest.get("base_commit")
+    if base_commit is not None and not isinstance(base_commit, str):
+        errors.append("harness.json `base_commit` must be a string or null")
+    if "stack" in manifest and not is_str_list(manifest["stack"]):
+        errors.append("harness.json `stack` must be a list of strings")
+    try:
+        validate_hooks(manifest.get("hooks", []))
+    except ValueError as exc:
+        errors.append(f"harness.json hooks invalid: {exc}")
+    try:
+        validate_sensitivity_probes(manifest.get("sensitivity_probes"))
+    except ValueError as exc:
+        errors.append(f"harness.json sensitivity_probes invalid: {exc}")
+    return errors
+
+
+FORMAL_STATUS_RANK = {"unchecked": 0, "in_sync": 1, "stale": 2, "unresolved": 3}
+
+
+def safe_ref(value: Any) -> Optional[str]:
+    try:
+        return validate_ref(value)
+    except ValueError:
+        return None
+
+
+def formal_spec_hooks(hooks: Iterable[Any]) -> list[dict[str, Any]]:
+    """Well-typed `formal_spec` hooks declaring a non-empty `covers` glob list (malformed ones are schema errors)."""
+    return [
+        h for h in hooks
+        if isinstance(h, dict) and h.get("kind") == "formal_spec"
+        and is_str_list(h.get("covers"), non_empty_items=True) and h.get("covers")
+    ]
+
+
+def frozen_baseline_globs(hook: dict[str, Any]) -> list[str]:
+    """`baseline_paths` of a `visual_diff` hook whose baseline is frozen (the default once paths are set)."""
+    if not isinstance(hook, dict) or hook.get("kind") != "visual_diff" or hook.get("frozen_baseline") is False:
+        return []
+    paths = hook.get("baseline_paths")
+    return [p.strip() for p in paths] if is_str_list(paths, non_empty_items=True) and paths else []
+
+
+def could_prefix_match(globs: Iterable[str], rel: str) -> bool:
+    """Whether some path strictly below the directory ``rel`` could match one of ``globs`` (component-wise; a
+    `**` component at or before the depth of ``rel`` may match anything below it)."""
+    parts = rel.split("/")
+    for glob in globs:
+        pat = glob.strip()
+        gparts = [*pat.split("/")[:-1], "**"] if pat.endswith("/") else pat.split("/")
+        for n, gp in enumerate(gparts):
+            if "**" in gp:
+                return True
+            if n == len(parts):
+                return True  # every component of ``rel`` matched and the glob continues below it
+            if not glob_matches(gp, parts[n]):
+                break
+    return False
+
+
+def concrete_prefix_match(globs: Iterable[str], rel: str) -> bool:
+    """Whether ``rel`` names a directory the glob spells out before any `**` component (`snapshots` for
+    `snapshots/**` or `snapshots/*.png`, never an arbitrary `docs/tool_link` under a leading `**/*.png`)."""
+    parts = rel.split("/")
+    for glob in globs:
+        pat = glob.strip()
+        gparts = [*pat.split("/")[:-1], "**"] if pat.endswith("/") else pat.split("/")
+        if len(gparts) > len(parts) and all("**" not in gp and glob_matches(gp, part)
+                                            for gp, part in zip(gparts, parts, strict=False)):
+            return True
+    return False
+
+
+MAX_LIVE_SCAN = 20000
+# Exit codes that mean "the gate could not run" (shell: not executable / command not found), not "the gate failed".
+ENV_EXIT_CODES = frozenset({126, 127})
+
+
+# Every name list a gate-loosening result carries (`visual_baseline_changes` and `findings` merge separately).
+GATE_LIST_KEYS: tuple[str, ...] = (
+    "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
+    "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
+)
+
+
+def unchecked_gate(base_ref: Optional[str]) -> dict[str, Any]:
+    return {
+        "checked": False, "loosened": False, "base_ref": base_ref, "base_commit": None, "baseline_source": None,
+        **{key: [] for key in GATE_LIST_KEYS}, "visual_baseline_changes": [], "findings": [],
+    }

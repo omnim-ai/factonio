@@ -1,0 +1,231 @@
+"""`harness check`: validate the playbook and manifest, optionally running Doctor, hooks and CQS probes."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Optional
+
+from .cqs import run_cqs_checks
+from .loosening import (
+    audit_formal_invariants,
+    detect_harness_gate_loosening,
+    frozen_contract_gate,
+    merge_gate,
+    pre_execution_frozen_contract,
+)
+from .runtime import (
+    audit_base,
+    dead_globs,
+    discover_harness,
+    facade,
+    invariant_files,
+    is_git_repo_path,
+    list_repo_files,
+    resolve_repo,
+    run_harness_hooks,
+    verify_md_hook_errors,
+)
+from .schema import (
+    EXTRA_SECTIONS,
+    FORMAL_STATUS_RANK,
+    HARNESS_DIR_NAME,
+    HARNESS_JSON_NAME,
+    VERIFY_MD_NAME,
+    fmt_cmd,
+    formal_spec_hooks,
+    str_feature_map,
+    validate_manifest,
+)
+
+
+def check_sections(info: dict[str, Any], errors: list[str], warnings: list[str]) -> None:
+    if not info["present"]:
+        errors.append(f"Missing {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}; run `hermes factonio harness init <repo>`.")
+        return
+    for section in info["missing_sections"]:
+        errors.append(f"verify.md is missing required `## {section}` section")
+    for section in EXTRA_SECTIONS:
+        if section not in info["sections"]:
+            warnings.append(f"verify.md has no `## {section}` section")
+
+
+def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnings: list[str]) -> dict[str, Any]:
+    cmds = info["phases"].get("doctor") or []
+    doctor = facade()._run_doctor(root, cmds)
+    if not cmds:
+        warnings.append("Doctor section declares no commands")
+    for r in doctor["results"]:
+        if not r["ok"]:
+            errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
+    return doctor
+
+
+def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
+                     warnings: list[str], base_ref: Optional[str] = None) -> Optional[dict[str, Any]]:
+    hooks_res = None
+    try:
+        hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref)
+        warnings.extend(hooks_res["warnings"])
+        for name in hooks_res["failed_required"]:
+            errors.append(f"Required hook {name!r} failed")
+    except ValueError as exc:
+        if not md_hook_errors:
+            errors.append(str(exc))
+    return hooks_res
+
+
+def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
+                    warnings: list[str]) -> tuple[list[str], list[dict[str, str]]]:
+    """Manifest schema errors and dead feature_map globs of the discovered harness."""
+    manifest_errors: list[str] = []
+    dead: list[dict[str, str]] = []
+    if info["manifest_error"]:
+        errors.append(info["manifest_error"])
+    elif info["manifest"] is not None:
+        manifest_errors = validate_manifest(info["manifest"])
+        errors.extend(manifest_errors)
+        files, _ = list_repo_files(root)
+        dead = dead_globs(info["manifest"], files)
+        for d in dead:
+            errors.append(f"feature_map `{d['feature']}` glob `{d['glob']}` matches no files")
+    elif info["present"]:
+        warnings.append(f"No {HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}; using hand-authored verify.md only")
+    return manifest_errors, dead
+
+
+def check_run_cqs(root: Path, info: dict[str, Any], errors: list[str]) -> dict[str, Any]:
+    cqs = run_cqs_checks(root, feature_map=str_feature_map(info["manifest"]))
+    errors.extend(cqs["errors"])
+    return cqs
+
+
+def check_harness(
+    repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
+    run_cqs: bool = False,
+) -> dict[str, Any]:
+    """Validate presence, required sections, manifest schema (v2 only), live globs, `formal_spec` staleness and
+    gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks and the CQS read-only checks."""
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    gate = detect_harness_gate_loosening(root, base_ref)
+    info = discover_harness(root)
+    errors: list[str] = []
+    warnings: list[str] = []
+    check_sections(info, errors, warnings)
+    manifest_errors, dead = check_manifest(root, info, errors, warnings)
+    md_hook_errors = verify_md_hook_errors(info)
+    errors.extend(md_hook_errors)
+    harness_base = formal_base(root, info)
+    formal = check_formal_invariants(root, info, harness_base)
+    errors.extend(formal["errors"])
+    warnings.extend(formal["warnings"])
+
+    doctor = None
+    hooks_res = None
+    cqs = None
+    if manifest_errors and (run_doctor or run_hooks or run_cqs):
+        warnings.append("Skipped Doctor commands, hooks and CQS checks: harness.json is malformed")
+        run_doctor = run_hooks = run_cqs = False
+    # Unresolved sync_commits and malformed verify.md hooks are harness gaps too, but they must not mask a real
+    # hook failure.
+    manifest_errors = manifest_errors + md_hook_errors + formal["manifest_errors"]
+    executes = run_doctor or run_hooks or run_cqs
+    pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
+    if run_doctor:
+        doctor = check_run_doctor(root, info, errors, warnings)
+    if run_hooks:
+        hooks_res = check_run_hooks(root, info, md_hook_errors, errors, warnings, base_ref)
+    if run_cqs:
+        cqs = check_run_cqs(root, info, errors)
+    if executes:
+        formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)
+        # A Doctor command or hook may regenerate a frozen baseline while it runs: re-check after execution,
+        # both against the live harness and against the contract fixed before anything ran (execution may also
+        # unfreeze, remove or rewrite the hook, or move HEAD).
+        gate = merge_gate(gate, detect_harness_gate_loosening(root, base_ref))
+        if pre_frozen and pre_sha:
+            gate = merge_gate(gate, frozen_contract_gate(root, pre_sha, pre_frozen, base_ref))
+    if gate["loosened"]:
+        errors.extend(gate["findings"])
+
+    valid = bool(info["present"]) and not errors
+    return {
+        "ok": valid,
+        "valid": valid,
+        "repo": target["repo"],
+        "repo_path": str(root),
+        "present": info["present"],
+        "mode": info["mode"],
+        "verify_md": info["verify_md"],
+        "harness_json": info["harness_json"],
+        "schema_version": (info["manifest"] or {}).get("schema_version"),
+        "sections": info["sections"],
+        "missing_sections": info["missing_sections"],
+        "dead_globs": dead,
+        "manifest_errors": ([info["manifest_error"]] if info["manifest_error"] else []) + manifest_errors,
+        "hooks": info["hooks"],
+        "errors": errors,
+        "warnings": warnings,
+        "doctor": doctor,
+        "hook_results": hooks_res,
+        "cqs_results": cqs,
+        "gate_loosening": gate,
+        "formal_invariants": formal,
+        "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
+    }
+
+
+def formal_base(root: Path, info: dict[str, Any]) -> Optional[tuple[bool, Optional[str], Optional[str]]]:
+    """``(is_git, harness_base, base_source)`` for auditing ``info``'s `formal_spec` hooks, None when it has none."""
+    if not info["present"] or not formal_spec_hooks(info["hooks"]):
+        return None
+    is_git = is_git_repo_path(root)
+    base_sha, base_source = audit_base(root, None, info["manifest"]) if is_git else (None, None)
+    return is_git, base_sha, base_source
+
+
+def check_formal_invariants(root: Path, info: dict[str, Any],
+                             base: Optional[tuple[bool, Optional[str], Optional[str]]]) -> dict[str, Any]:
+    """`audit_formal_invariants` for `check_harness`: dead covers, unresolved and stale `formal_spec` hooks of
+    ``info`` against the harness ``base`` from `formal_base`."""
+    if base is None:
+        return audit_formal_invariants(root, [], files=[], harness_base=None, harness_base_source=None, is_git=False)
+    is_git, base_sha, base_source = base
+    return audit_formal_invariants(
+        root, info["hooks"], files=invariant_files(root), harness_base=base_sha, harness_base_source=base_source,
+        is_git=is_git,
+    )
+
+
+def merge_formal(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]:
+    """Union of the pre- and post-execution `formal_spec` audits; each spec keeps its worst status."""
+    if not post["checked"]:
+        return pre
+    merged = dict(post) if not pre["checked"] else dict(pre)
+    for key in ("errors", "warnings", "manifest_errors"):
+        merged[key] = list(dict.fromkeys([*pre[key], *post[key]]))
+    for key in ("dead_cover_globs", "unresolved_sync_commits", "stale_formal_specs"):
+        seen: dict[str, Any] = {}
+        for item in [*pre[key], *post[key]]:
+            seen.setdefault(json.dumps(item, sort_keys=True), item)
+        merged[key] = list(seen.values())
+    merged["stale_invariants"] = merged["stale_formal_specs"]
+    worst: dict[str, dict[str, Any]] = {}
+    for entry in [*pre["invariants"], *post["invariants"]]:
+        cur = worst.get(entry["name"])
+        if cur is None or FORMAL_STATUS_RANK.get(entry["status"], 0) > FORMAL_STATUS_RANK.get(cur["status"], 0):
+            worst[entry["name"]] = entry
+    merged["invariants"] = list(worst.values())
+    merged["checked"] = True
+    return merged
+
+
+def recheck_formal_invariants(root: Path, info: dict[str, Any],
+                               base: Optional[tuple[bool, Optional[str], Optional[str]]], formal: dict[str, Any],
+                               errors: list[str], warnings: list[str]) -> dict[str, Any]:
+    """Re-audit the pre-execution `formal_spec` contract after Doctor/hooks/CQS ran (they may edit covered files)."""
+    post = check_formal_invariants(root, info, base)
+    errors.extend(e for e in post["errors"] if e not in errors)
+    warnings.extend(w for w in post["warnings"] if w not in warnings)
+    return merge_formal(formal, post)

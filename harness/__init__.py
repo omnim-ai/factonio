@@ -1,0 +1,193 @@
+"""Repo-local verification harness: `<repo>/.factonio/verify.md` + `.factonio/harness.json`.
+
+Pure stdlib + the `git` CLI. Detects a repository's stack and black-box surfaces
+(HTTP routes, CLI commands), bootstraps a versioned Launch / Doctor / Drive /
+Evidence / Cleanup playbook, validates and shows it, runs optional repo-defined
+hooks, proves a freshly generated harness (`prove`, including `formal_spec` mutation proofs), detects loosened
+gates (including regenerated or tampered frozen `visual_diff` baselines), fails closed on stale `formal_spec`
+hooks (`covers` / `sync_commit`), verifies `read_only` feature commands (CQS), proves red-before-green against a
+base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`), and audits drift read-only
+(every git probe uses `--no-optional-locks`).
+
+This package is the public facade over `schema` and `markdown` (pure core: constants, validation, glob
+matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `cqs`,
+`loosening`, `check`, `layer_a`, `prove` and `audit`. It is also the single home of every patchable seam: the
+submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
+`_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `_MAX_LAYER_A_SCAN`, `run_git`, `shutil` and `subprocess` up here at
+call time (`runtime.facade()`), so `mock.patch("factonio.harness.<name>")` reaches them.
+"""
+
+from __future__ import annotations
+
+# Names the monolithic `harness.py` had at module scope and tests patch (`harness.shutil.rmtree`, ...).
+import shutil as shutil
+import subprocess as subprocess
+
+from .schema import (
+    CODE_HEALTH_META_KEYS as CODE_HEALTH_META_KEYS,
+    DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT,
+    EXTRA_SECTIONS as EXTRA_SECTIONS,
+    FORMAL_SPEC_META_KEYS as FORMAL_SPEC_META_KEYS,
+    FORMAL_SPEC_OPTIONAL_META_KEYS as FORMAL_SPEC_OPTIONAL_META_KEYS,
+    HARNESS_DIR_NAME as HARNESS_DIR_NAME,
+    HARNESS_JSON_NAME as HARNESS_JSON_NAME,
+    HARNESS_SCHEMA_VERSION as HARNESS_SCHEMA_VERSION,
+    HOOK_KINDS as HOOK_KINDS,
+    HOOK_META_KEYS as HOOK_META_KEYS,
+    MAX_DEPTH as MAX_DEPTH,
+    MAX_FILE_BYTES as MAX_FILE_BYTES,
+    MAX_OUTPUT_CHARS as MAX_OUTPUT_CHARS,
+    MAX_SCAN_FILES as MAX_SCAN_FILES,
+    MUTATION_META_KEYS as MUTATION_META_KEYS,
+    MUTATION_PROOF_KEYS as MUTATION_PROOF_KEYS,
+    PHASE_KEYS as PHASE_KEYS,
+    REQUIRED_SECTIONS as REQUIRED_SECTIONS,
+    SCAN_EXTS as SCAN_EXTS,
+    SCHEMA_MIGRATION_HINT as SCHEMA_MIGRATION_HINT,
+    SENSITIVITY_PROBE_KEYS as SENSITIVITY_PROBE_KEYS,
+    SKIP_DIRS as SKIP_DIRS,
+    SOURCE_EXTS as SOURCE_EXTS,
+    VERIFY_MD_NAME as VERIFY_MD_NAME,
+    VISUAL_META_KEYS as VISUAL_META_KEYS,
+    glob_matches as glob_matches,
+    validate_hooks as validate_hooks,
+    validate_sensitivity_probes as validate_sensitivity_probes,
+)
+from .markdown import (
+    effective_hooks_and_phases as effective_hooks_and_phases,
+    render_verify_md as render_verify_md,
+    split_sections as split_sections,
+)
+from .runtime import (
+    discover_harness as discover_harness,
+    run_harness_hooks as run_harness_hooks,
+    show_harness as show_harness,
+    summarize_harness_readonly as summarize_harness_readonly,
+)
+from .detect import (
+    detect_repo_profile as detect_repo_profile,
+)
+from .cqs import (
+    run_cqs_checks as run_cqs_checks,
+)
+from .loosening import (
+    check_formal_specs_at_commit as check_formal_specs_at_commit,
+    detect_harness_gate_loosening as detect_harness_gate_loosening,
+)
+from .check import (
+    check_harness as check_harness,
+)
+from .layer_a import (
+    LAYER_A_MAX_ENTRIES as LAYER_A_MAX_ENTRIES,
+    run_blackbox_layer_a as run_blackbox_layer_a,
+)
+from .prove import (
+    bootstrap_verify_harness as bootstrap_verify_harness,
+    prove_probe_sensitivity as prove_probe_sensitivity,
+    prove_red_before_green as prove_red_before_green,
+    verify_formal_trace as verify_formal_trace,
+)
+from .audit import (
+    audit_harness as audit_harness,
+    classify_harness_drift as classify_harness_drift,
+)
+from .runtime import (
+    run_git as run_git,
+)
+
+from . import (
+    schema as _schema,
+    markdown as _markdown,
+    runtime as _runtime,
+    detect as _detect,
+    cqs as _cqs,
+    loosening as _loosening,
+    layer_a as _layer_a,
+    prove as _prove,
+)
+
+# Patchable seams and legacy private names (tests and older callers reach them through `harness`).
+_ARCHITECTURE_TEMPLATE = _prove.ARCHITECTURE_TEMPLATE
+_GATE_LIST_KEYS = _schema.GATE_LIST_KEYS
+_HOOK_LINE_RE = _markdown.HOOK_LINE_RE
+_MAX_LAYER_A_SCAN = _layer_a.MAX_LAYER_A_SCAN
+_MAX_LIVE_SCAN = _schema.MAX_LIVE_SCAN
+_TEST_DIRS = _schema.TEST_DIRS
+_any_match = _schema.any_match
+_changed_files = _runtime.changed_files
+_committed_blob_mismatches = _loosening.committed_blob_mismatches
+_concrete_prefix_match = _schema.concrete_prefix_match
+_could_prefix_match = _schema.could_prefix_match
+_cqs_repo_files = _cqs.cqs_repo_files
+_feature_map_errors = _schema.feature_map_errors
+_frozen_baseline_changes = _loosening.frozen_baseline_changes
+_git_blob_oid = _loosening.git_blob_oid
+_git_ro = _runtime.git_ro_default
+_is_ci_verification_command = _detect.is_ci_verification_command
+_list_repo_files = _runtime.list_repo_files
+_live_symlinks = _loosening.live_symlinks
+_live_walk_exposes = _loosening.live_walk_exposes
+_merge_gate = _loosening.merge_gate
+_mutation_loosening = _loosening.mutation_loosening
+_parse_md_hooks = _markdown.parse_md_hooks
+_phases_for = _detect.phases_for
+_remove_temp_dir = _layer_a.remove_temp_dir
+_run_command = _runtime.run_command_default
+_run_doctor = _runtime.run_doctor_default
+_snapshot_cqs_state = _cqs.snapshot_cqs_state
+_snapshot_tree = _runtime.snapshot_tree
+_toolchain_prober = _prove.toolchain_prober
+_unchecked_gate = _schema.unchecked_gate
+_visual_hook_loosening = _loosening.visual_hook_loosening
+_walk_files = _runtime.walk_files
+
+__all__ = [
+    "CODE_HEALTH_META_KEYS",
+    "DEFAULT_HOOK_TIMEOUT",
+    "EXTRA_SECTIONS",
+    "FORMAL_SPEC_META_KEYS",
+    "FORMAL_SPEC_OPTIONAL_META_KEYS",
+    "HARNESS_DIR_NAME",
+    "HARNESS_JSON_NAME",
+    "HARNESS_SCHEMA_VERSION",
+    "HOOK_KINDS",
+    "HOOK_META_KEYS",
+    "LAYER_A_MAX_ENTRIES",
+    "MAX_DEPTH",
+    "MAX_FILE_BYTES",
+    "MAX_OUTPUT_CHARS",
+    "MAX_SCAN_FILES",
+    "MUTATION_META_KEYS",
+    "MUTATION_PROOF_KEYS",
+    "PHASE_KEYS",
+    "REQUIRED_SECTIONS",
+    "SCAN_EXTS",
+    "SCHEMA_MIGRATION_HINT",
+    "SENSITIVITY_PROBE_KEYS",
+    "SKIP_DIRS",
+    "SOURCE_EXTS",
+    "VERIFY_MD_NAME",
+    "VISUAL_META_KEYS",
+    "audit_harness",
+    "bootstrap_verify_harness",
+    "check_formal_specs_at_commit",
+    "check_harness",
+    "classify_harness_drift",
+    "detect_harness_gate_loosening",
+    "detect_repo_profile",
+    "discover_harness",
+    "effective_hooks_and_phases",
+    "glob_matches",
+    "prove_probe_sensitivity",
+    "prove_red_before_green",
+    "render_verify_md",
+    "run_blackbox_layer_a",
+    "run_cqs_checks",
+    "run_harness_hooks",
+    "show_harness",
+    "split_sections",
+    "summarize_harness_readonly",
+    "validate_hooks",
+    "validate_sensitivity_probes",
+    "verify_formal_trace",
+]
