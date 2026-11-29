@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .arena import list_arena_summaries
-from .config import PLUGIN_ID, WORKER_PROFILE, get_root_hermes_home_path, list_repos, load_settings
+from .config import (
+    PLUGIN_ID,
+    WORKER_PROFILE,
+    get_root_hermes_home_path,
+    list_repos,
+    resolve_default_max_fix_rounds,
+)
 from .store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
 from .trail import (
     BEST_EFFORT_BUDGET_S,
@@ -177,7 +183,8 @@ def _resolve_repo_max_fix_rounds(
 ) -> Optional[int]:
     """Fix-round budget of the tenant's registered repo (newest card target, trail slug, tenant prefix).
 
-    ``None`` when no registered repo resolves or the configured budget is not a positive ``int``.
+    ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
+    (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
     """
     card_repo = next((r for r in map(_card_repo, cards_for_tenant) if r), None)
     info = (
@@ -187,8 +194,8 @@ def _resolve_repo_max_fix_rounds(
     )
     if info is None:
         return None
-    value = info.get("max_fix_rounds")
-    return _positive_int(default_max if value is None else value)
+    # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
+    return _positive_int(info["max_fix_rounds"] if "max_fix_rounds" in info else default_max)
 
 
 def _collect_card_prs_by_tenant(cards: Iterable[Mapping[str, Any]]) -> dict[str, set[tuple[str, int]]]:
@@ -219,7 +226,7 @@ def _registry_snapshot() -> tuple[dict[str, Any], Any]:
     """``(repos, default_max_fix_rounds)`` read-only from the root profile; fail-closed ``({}, None)``."""
     try:
         repos = list_repos()
-        default_max = load_settings(use_root=True).get("default_max_fix_rounds")
+        default_max = resolve_default_max_fix_rounds()
     except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
         logger.debug("factonio metrics: repo registry unavailable: %s", exc)
         return {}, None

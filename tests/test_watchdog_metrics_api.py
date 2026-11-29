@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -1134,6 +1135,92 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self.assertEqual(cards()["acme-api-i1"]["max_fix_rounds"], 5)
             with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")):
                 self.assertEqual(cards()["acme-api-i1"]["max_fix_rounds"], None)
+
+
+class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
+    """PR #69 fix round 1: oversized URL PR numbers, corrupt / unreadable config.yaml, explicit null budgets."""
+
+    _CARDS: list[tuple[str, str, dict | None]] = [("t_api", "acme-api-i1", {"repo": "acme/api", "pr_number": 7})]
+
+    def _both(self, home: Path, module: str) -> tuple[dict, dict]:
+        """``workstreams["acme-api-i1"]`` via ``thread_cards()`` and via HTTP ``GET /cards``."""
+        from factonio import metrics
+
+        direct = metrics.thread_cards(home / "kanban.db", tenant="acme-api-i1")["workstreams"]["acme-api-i1"]
+        r = _client(_load_plugin_api(module)).get("/api/plugins/factonio/cards?tenant=acme-api-i1")
+        self.assertEqual(r.status_code, 200, r.text)
+        return direct, r.json()["workstreams"]["acme-api-i1"]
+
+    def test_oversized_url_pr_number_on_unrelated_tenant_never_crashes_cards(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+            _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
+            trail.log_decision("merge_pr", tenant="other-unrelated-workstream", repo_slug="", phase="merge",
+                               result="merged",
+                               evidence={"pr_number": 7, "url": "https://github.com/acme/api/pull/" + "7" * 4400})
+            trail.log_decision("merge_pr", tenant="acme-api-i1", repo_slug="acme/api", phase="merge",
+                               result="merged", evidence={"pr_number": 7})
+            trail.log_decision("merge_pr", tenant="ws-other", repo_slug="", phase="merge", result="merged",
+                               evidence={"pr_number": 9, "url": "https://github.com/acme/web/pull/9"})
+            for direct in self._both(home, "factonio_test_plugin_api_bigurl"):
+                self.assertEqual(direct["merged_prs"], [{"repo": "acme/api", "number": 7}])
+            out = trail.merged_prs_from_trail(["other-unrelated-workstream", "ws-other"])
+            self.assertEqual(out, {"other-unrelated-workstream": [{"repo": None, "number": 7}],
+                                   "ws-other": [{"repo": "acme/web", "number": 9}]})
+
+    def test_corrupt_or_unreadable_config_yaml_fails_closed(self):
+        from factonio import trail
+
+        cases = [("invalid yaml", b": : bad yaml ["), ("invalid utf-8", b"\xff\xfe"),
+                 ("non-mapping root", b"- a\n- b\n"), ("non-mapping settings", b"plugins: [1]\n"),
+                 ("explicit null default", b"plugins: {entries: {factonio: {settings: {default_max_fix_rounds: null}}}}\n"),
+                 ("unreadable", None)]
+        for i, (label, raw) in enumerate(cases):
+            with self.subTest(label=label), isolated_hermes_home() as home:
+                _write_registry(home, {"acme-api": {"repo": "acme/api"}}, {"default_max_fix_rounds": 5})
+                _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
+                trail.log_decision("start_workstream", tenant="acme-api-i1", repo_slug="acme-api")
+                cfg = home / "config.yaml"
+                if raw is not None:
+                    cfg.write_bytes(raw)
+                before = cfg.read_bytes()
+                if raw is None:
+                    if os.geteuid() == 0:
+                        self.skipTest("root bypasses chmod 000")
+                    cfg.chmod(0)
+                try:
+                    for entry in self._both(home, f"factonio_test_plugin_api_badcfg_{i}"):
+                        self.assertIsNone(entry["max_fix_rounds"])
+                        self.assertEqual(entry["merged_prs"], [])
+                finally:
+                    cfg.chmod(0o600)
+                self.assertEqual(cfg.read_bytes(), before)
+
+    def test_absent_config_yaml_uses_default_and_is_never_created(self):
+        with isolated_hermes_home() as home:
+            _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+            _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
+            cfg = home / "config.yaml"
+            cfg.unlink(missing_ok=True)
+            for entry in self._both(home, "factonio_test_plugin_api_nocfg"):
+                self.assertEqual(entry["max_fix_rounds"], 3)
+            self.assertFalse(cfg.exists())
+            _write_registry(home, None, {"other": 1})       # valid mapping, key omitted -> default
+            for entry in self._both(home, "factonio_test_plugin_api_nokey"):
+                self.assertEqual(entry["max_fix_rounds"], 3)
+
+    def test_explicit_null_repo_override_fails_closed(self):
+        with isolated_hermes_home() as home:
+            _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "max_fix_rounds": None}},
+                            {"default_max_fix_rounds": 4})
+            for entry in self._both(home, "factonio_test_plugin_api_nullrepo"):
+                self.assertIsNone(entry["max_fix_rounds"])
+            _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+            for entry in self._both(home, "factonio_test_plugin_api_omitrepo"):
+                self.assertEqual(entry["max_fix_rounds"], 4)
 
 
 def _write_harness(repo: Path, manifest: object, *, raw: str | None = None) -> None:

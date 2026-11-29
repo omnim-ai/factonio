@@ -364,7 +364,8 @@ def workstream_modes_from_trail(tenants: Iterable[str], *, db_path: Optional[Pat
     return modes
 
 
-_PR_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)(?![0-9])")
+# PR numbers are bounded to 18 digits so ``int()`` never hits the 4300-digit conversion limit.
+_PR_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]{1,18})(?![0-9])")
 _MERGED_PRS_SQL = (
     "SELECT d.tenant, d.repo_slug, d.evidence_json FROM decisions d "
     "WHERE d.decision = 'merge_pr' AND d.result = 'merged' "
