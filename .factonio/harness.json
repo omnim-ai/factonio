@@ -257,7 +257,7 @@
       "id": "harness",
       "surface": "Repo-local verification harness",
       "paths": [
-        "harness.py",
+        "harness/**",
         "harness_profiles.py",
         "templates/**"
       ],
@@ -333,7 +333,7 @@
       "surface": "Read-only CLI queries",
       "paths": [
         "commands.py",
-        "harness.py",
+        "harness/**",
         "trail/**"
       ],
       "read_only": true,
