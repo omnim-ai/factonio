@@ -22,8 +22,8 @@ Pick the smallest `--only` target set that covers the UI you changed (or `--only
 
 | UI surface changed | `--only` target(s) | Output file(s) in `docs/images/` |
 |---|---|---|
-| `/factonio` KPI cards, Phase Durations, Phase Models, or Repositories table layout | `dashboard` | `dashboard.png` |
-| Registered Repositories inline editor (`PATCH /repos/:slug`, form fields, validation, badges, toast) | `repo-editor` | `demo-repo-editor.gif` |
+| `/factonio` header tabs, governance alerts, Overview KPI cards, model routing strip, Trends or Phase Durations | `dashboard` | `dashboard.png` |
+| Repositories tab table layout or inline editor (`PATCH /repos/:slug`, form fields, validation, badges, toast) | `repo-editor` | `demo-repo-editor.gif` |
 | Docked right-sidebar Factonio tab (filters, workstream pipeline, cards, detail drawer, status pill) | `sidebar,workflow` | `sidebar.png`, `demo-workflow.gif` |
 | `Settings -> Plugins -> Factonio` landing page | `settings` | `settings.png` |
 | Shared styles, fonts, theme tokens, or multiple surfaces | `all` | All 5 rendered PNGs and GIFs |
