@@ -470,14 +470,15 @@ MANIFEST = {"schema_version": 1, "min_kill_rate": 80, "max_mutants": 50, "worker
             "targets": [{"path": "pkg/calc.py", "tests": ["tests.test_calc"]}]}
 
 
-def _fixture(home: Path, tests: str = STRONG, manifest: dict[str, Any] = MANIFEST) -> Path:
-    files = {"pkg/__init__.py": "", "pkg/calc.py": "def is_adult(age):\n    return age > 0\n", "tests/__init__.py": "",
+def _fixture(home: Path, tests: str = STRONG, manifest: dict[str, Any] = MANIFEST, *, head: str = CALC,
+             base: str = "def is_adult(age):\n    return age > 0\n") -> Path:
+    files = {"pkg/__init__.py": "", "pkg/calc.py": base, "tests/__init__.py": "",
              "tests/test_calc.py": tests, ".factonio/mutation_manifest.json": json.dumps(manifest),
              ".gitignore": "__pycache__/\n"}
     repo = _new_repo(home, files, "calc")
     _git(repo, "branch", "-M", "main")
     _git(repo, "checkout", "-q", "-b", "feature")
-    _write(repo, "pkg/calc.py", CALC)
+    _write(repo, "pkg/calc.py", head)
     _commit_all(repo, "calc")
     return repo
 
@@ -658,6 +659,99 @@ class TestMutationCheckCli(unittest.TestCase):
             _write(repo, "tests/test_calc.py", STRONG)
             res = run_harness_hooks(repo, hooks=[hook], base_ref="main")
             self.assertTrue(res["ok"], res["results"][0]["stderr"])
+
+
+def _adult_tests(call: str = "is_adult({})", *, strong: bool, imports: str = "") -> str:
+    body = (f"        self.assertTrue({call.format(18)})\n        self.assertFalse({call.format(17)})\n" if strong
+            else f"        {call.format(30)}\n")
+    return f"import unittest\n{imports}\nfrom pkg.calc import is_adult\n\n\nclass T(unittest.TestCase):\n" \
+           f"    def test_adult(self):\n{body}"
+
+
+ADULT = "def is_adult(age):\n        return age >= 18\n"
+GUARDED = {
+    "name-ne-main": 'if __name__ != "__main__":\n    ' + ADULT + "else:\n    print(1 == 2)\n",
+    "main-else": 'if "__main__" == __name__:\n    print(1 == 2)\nelse:\n    ' + ADULT,
+    "type-checking-else": "import typing\n\nif typing.TYPE_CHECKING:\n    X = 1 == 2\nelse:\n    " + ADULT,
+    "not-type-checking": "from typing import TYPE_CHECKING\n\nif not TYPE_CHECKING:\n    " + ADULT
+                         + "else:\n    X = 1 == 2\n",
+}
+SYNC_DECORATED = "import functools\n\n\n@functools.lru_cache(maxsize={})\ndef is_adult(age):\n    return age >= 18\n"
+ASYNC_DECORATED = ("def deco(*args):\n    return lambda fn: fn\n\n\n@deco(\n    {},\n    'multiline',\n)\n"
+                   "async def is_adult(age):\n    return age >= 18\n")
+METHOD_DECORATED = ("import functools\n\n\nclass C:\n    @staticmethod\n    @functools.lru_cache(maxsize={})\n"
+                    "    def is_adult(age):\n        return age >= 18\n\n\nis_adult = C.is_adult\n")
+
+
+class TestMutationCheckFixRound1(unittest.TestCase):
+    """Fail-closed scope: canonical manifest paths, exact guard branches and decorator-inclusive functions."""
+
+    def _weak_then_strong(self, repo: Path, argv: tuple[str, ...], strong_tests: str) -> None:
+        code, report = _tool("--root", str(repo), *argv)
+        self.assertEqual((code, [(m["op"], m["status"]) for m in report["mutants"]]), (1, [("GtE->Gt", "survived")]),
+                         report)
+        _write(repo, "tests/test_calc.py", strong_tests)
+        code, report = _tool("--root", str(repo), *argv)
+        self.assertEqual((code, report["summary"]["killed"], report["summary"]["total"]), (0, 1, 1), report)
+
+    def test_guard_sites_keep_runtime_branches(self):
+        import ast
+
+        lines = {name: [(s.line, s.op) for s in mutation_check.collect_sites(ast.parse(src))]
+                 for name, src in GUARDED.items()}
+        self.assertEqual(lines, {"name-ne-main": [(3, "GtE->Gt")], "main-else": [(5, "GtE->Gt")],
+                                 "type-checking-else": [(7, "GtE->Gt")], "not-type-checking": [(5, "GtE->Gt")]})
+        other = mutation_check.collect_sites(ast.parse('if __name__ == "pkg.mod":\n    X = 1 == 2\n'))
+        self.assertEqual([s.op for s in other], ["Eq->NotEq", "Eq->NotEq"])
+        main = mutation_check.collect_sites(ast.parse('if __name__ == "__main__":\n    X = 1 == 2\nelse:\n    Y = 3 < 4\n'))
+        self.assertEqual([(s.line, s.op) for s in main], [(4, "Lt->LtE")])
+
+    def test_runtime_guard_branches_are_mutated_in_differential_and_all_modes(self):
+        for name, head in GUARDED.items():
+            for argv in (("--base", "main"), ("--all",)):
+                with self.subTest(guard=name, mode=argv[0]), isolated_hermes_home() as home:
+                    repo = _fixture(home, tests=_adult_tests(strong=False), head=head)
+                    self._weak_then_strong(repo, argv, _adult_tests(strong=True))
+
+    def test_decorator_only_edits_select_the_decorated_function(self):
+        cases = {"sync": (SYNC_DECORATED, "is_adult({})", ""),
+                 "async-multiline": (ASYNC_DECORATED, "asyncio.run(is_adult({}))", "import asyncio\n"),
+                 "method": (METHOD_DECORATED, "is_adult({})", "")}
+        tree = __import__("ast").parse(ASYNC_DECORATED.format(1))
+        self.assertEqual([(r.start, r.stop) for r in mutation_check.function_ranges(tree)], [(1, 3), (5, 11)])
+        for name, (template, call, imports) in cases.items():
+            with self.subTest(case=name), isolated_hermes_home() as home:
+                repo = _fixture(home, tests=_adult_tests(call, strong=False, imports=imports),
+                                base=template.format(1), head=template.format(2))
+                diff = _git(repo, "diff", "-U0", "main", "--", "pkg/calc.py")
+                self.assertNotIn("+    return", diff)  # decorator-only edit
+                self._weak_then_strong(repo, ("--base", "main"),
+                                       _adult_tests(call, strong=True, imports=imports))
+
+    def test_noncanonical_manifest_targets_exit_2(self):
+        with isolated_hermes_home() as home:
+            repo = _fixture(home, tests=WEAK)
+            for path in ("./pkg/calc.py", "pkg//calc.py", "pkg/./calc.py", str(repo / "pkg" / "calc.py"),
+                         "../escape.py", "pkg\\calc.py", "pkg/calc.py/", "pkg/*.py", " pkg/calc.py",
+                         "pkg/calc.py\n", "pkg/calc.txt"):
+                manifest = {**MANIFEST, "targets": [{"path": path, "tests": ["tests.test_calc"]}]}
+                _write(repo, "bad.json", json.dumps(manifest))
+                for argv in (("--base", "main"), ("--all",)):
+                    self.assertEqual(_tool("--root", str(repo), "--manifest", "bad.json", *argv)[0], 2, (path, argv))
+
+    def test_files_arguments_normalize_to_canonical_targets(self):
+        with isolated_hermes_home() as home:
+            repo = _fixture(home, tests=WEAK)
+            reports = [_tool("--root", str(repo), *argv) for argv in
+                       (("--base", "main"), ("--all",), ("--files", "pkg/calc.py"), ("--files", "./pkg/calc.py"),
+                        ("--files", "pkg//calc.py"), ("--files", str(repo / "pkg" / "calc.py")))]
+            self.assertEqual({(code, json.dumps(r["summary"], sort_keys=True), tuple(r["files"])) for code, r in reports},
+                             {(1, json.dumps(reports[0][1]["summary"], sort_keys=True), ("pkg/calc.py",))})
+            self.assertEqual(reports[0][1]["summary"]["survived"], 3)
+            outside = home / "outside.py"
+            outside.write_text("X = 1\n", encoding="utf-8")
+            for bad in ("../outside.py", str(outside), "pkg", ".", "pkg/*.py", "pkg/__init__.py"):
+                self.assertEqual(_tool("--root", str(repo), "--files", bad)[0], 2, bad)
 
 
 class TestPhase3Dogfood(unittest.TestCase):

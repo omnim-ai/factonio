@@ -2,9 +2,9 @@
 """Differential mutation gate: mutate the changed code of manifest-covered Python files and require the
 targeted tests to kill at least `min_kill_rate` percent of the mutants.
 
-Pure stdlib (Python 3.12+). Operators (never inside annotations, `if TYPE_CHECKING:` or `if __name__ ==
-"__main__":` blocks): comparisons (`==`/`!=`, `<`/`<=`, `>`/`>=`, `in`/`not in`, `is`/`is not`), `and`/`or`,
-removing `not`, `True`/`False`, and `+`/`-`.
+Pure stdlib (Python 3.12+). Operators (never inside annotations, nor the test and never-imported branch of an
+`if TYPE_CHECKING:` / `if __name__ == "__main__":` guard of either polarity): comparisons (`==`/`!=`, `<`/`<=`,
+`>`/`>=`, `in`/`not in`, `is`/`is not`), `and`/`or`, removing `not`, `True`/`False`, and `+`/`-`.
 
 The manifest (`--manifest`, `FACTONIO_MUTATION_MANIFEST`, default `.factonio/mutation_manifest.json`) lists
 `targets` (`{"path": "pkg/mod.py", "tests": ["tests.test_mod"]}`) plus defaults for `min_kill_rate`,
@@ -53,6 +53,7 @@ _COMPARE_SWAPS: dict[type, type] = {
 _BOOL_SWAPS: dict[type, type] = {ast.And: ast.Or, ast.Or: ast.And}
 _BIN_SWAPS: dict[type, type] = {ast.Add: ast.Sub, ast.Sub: ast.Add}
 _HUNK_HEADER = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+_PATH_FORBIDDEN_CHARS = frozenset("\\*?[]`\x00\n\r")
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _SITECUSTOMIZE = '''\
 import importlib.abc
@@ -111,21 +112,40 @@ class Site:
 # ---------------------------------------------------------------------------
 
 
-def _is_guard(node: ast.AST) -> bool:
-    """`if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` / `if __name__ == "__main__":`."""
-    test = getattr(node, "test", None) if isinstance(node, ast.If) else None
-    if isinstance(test, (ast.Name, ast.Attribute)):
-        return getattr(test, "id", getattr(test, "attr", None)) == "TYPE_CHECKING"
-    return isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__"
+def _guard_polarity(test: ast.expr) -> Optional[bool]:
+    """True for `TYPE_CHECKING` / `x.TYPE_CHECKING` / `__name__ == "__main__"` (either operand order), False for
+    `__name__ != "__main__"`, flipped by a leading `not`; None for every other test (ordinary runtime code)."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _guard_polarity(test.operand)
+        return None if inner is None else not inner
+    if isinstance(test, ast.Name) or (isinstance(test, ast.Attribute) and isinstance(test.value, ast.Name)):
+        return True if getattr(test, "id", getattr(test, "attr", None)) == "TYPE_CHECKING" else None
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.Eq, ast.NotEq))):
+        return None
+    operands = [test.left, test.comparators[0]]
+    is_name = [isinstance(o, ast.Name) and o.id == "__name__" for o in operands]
+    is_main = [isinstance(o, ast.Constant) and o.value == "__main__" for o in operands]
+    if (is_name[0] and is_main[1]) or (is_main[0] and is_name[1]):
+        return isinstance(test.ops[0], ast.Eq)
+    return None
+
+
+def _guard_skips(node: ast.AST) -> list[ast.AST]:
+    """The test and the never-executed-at-import branch of a `TYPE_CHECKING` / `__main__` guard (else nothing)."""
+    if not isinstance(node, ast.If):
+        return []
+    polarity = _guard_polarity(node.test)
+    if polarity is None:
+        return []
+    return [node.test, *(node.body if polarity else node.orelse)]
 
 
 def _skipped_ids(tree: ast.AST) -> set[int]:
-    """``id()`` of every node inside an annotation or a skipped guard block (never mutated)."""
+    """``id()`` of every node inside an annotation or a guard's never-executed branch (never mutated)."""
     roots: list[ast.AST] = []
     for node in ast.walk(tree):
-        if _is_guard(node):
-            roots.append(node)
-        elif isinstance(node, ast.arg) and node.annotation is not None:
+        roots += _guard_skips(node)
+        if isinstance(node, ast.arg) and node.annotation is not None:
             roots.append(node.annotation)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
             roots.append(node.returns)
@@ -194,13 +214,15 @@ def apply_mutation(source: str, site: Site) -> str:
 
 
 def function_ranges(tree: ast.AST) -> list[range]:
-    """Line ranges of the outermost functions and methods (nested functions belong to their parent)."""
+    """Line ranges of the outermost functions and methods, decorators included (nested functions belong to their
+    parent)."""
     out: list[range] = []
     stack: list[ast.AST] = [tree]
     while stack:
         for child in ast.iter_child_nodes(stack.pop()):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out.append(range(child.lineno, (child.end_lineno or child.lineno) + 1))
+                start = min([child.lineno, *(d.lineno for d in child.decorator_list)])
+                out.append(range(start, (child.end_lineno or child.lineno) + 1))
             else:
                 stack.append(child)
     return sorted(out, key=lambda r: r.start)
@@ -278,10 +300,23 @@ def _kill_rate(value: Any, label: str) -> float:
     return float(value)
 
 
+def _repo_path(value: Any, label: str) -> str:
+    """A canonical repo-relative POSIX `.py` path, exactly as `git diff --name-only` prints it: no leading/trailing
+    `/`, backslash, empty, `.` or `..` segment, glob metacharacter, backtick, NUL or whitespace other than inner
+    single spaces (mirrors `harness._validate_repo_file_path`)."""
+    if not isinstance(value, str) or not value.endswith(".py") or value.startswith("/") or value.endswith("/"):
+        raise ConfigError(f"{label} must be a repo-relative .py path; got {value!r}")
+    bad_char = any(ch in _PATH_FORBIDDEN_CHARS or (ch.isspace() and ch != " ") for ch in value)
+    bad_segment = any(seg in ("", ".", "..") or seg != seg.strip() or "  " in seg for seg in value.split("/"))
+    if bad_char or bad_segment:
+        raise ConfigError(f"{label} must be a canonical repo-relative POSIX path (no '.', '..' or empty segments, "
+                          f"backslashes, glob characters or stray whitespace); got {value!r}")
+    return value
+
+
 def _target(raw: Any, idx: int, root: Path) -> dict[str, Any]:
     path, tests = (raw.get("path"), raw.get("tests")) if isinstance(raw, dict) else (None, None)
-    if not isinstance(path, str) or not path.endswith(".py") or ".." in path.split("/") or path.startswith("/"):
-        raise ConfigError(f"targets[{idx}].path must be a repo-relative .py path; got {path!r}")
+    path = _repo_path(path, f"targets[{idx}].path")
     if not (root / path).is_file():
         raise ConfigError(f"targets[{idx}].path {path!r} is not a file under {root}")
     if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and _MODULE_NAME.fullmatch(t)
@@ -452,7 +487,8 @@ def evaluate_mutant(root: Path, tmp: Path, ident: int, item: dict[str, Any], tim
 
 def _scope(args: argparse.Namespace, root: Path, paths: list[str]) -> Optional[dict[str, Optional[set[int]]]]:
     if args.files:
-        wanted = {Path(os.path.relpath((root / f).resolve(), root)).as_posix() for f in args.files}
+        wanted = {_repo_path(Path(os.path.relpath((root / f).resolve(), root)).as_posix(), f"--files {f!r}")
+                  for f in args.files}
         unknown = sorted(wanted - set(paths))
         if unknown:
             raise ConfigError(f"--files {unknown!r} are not mutation manifest targets")
