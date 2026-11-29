@@ -357,6 +357,42 @@ def _eligible(**over: Any) -> dict[str, Any]:
     }
 
 
+def _ok_results(*names: str) -> list[dict[str, Any]]:
+    return [{"name": n, "ok": True} for n in names]
+
+
+_ARCH = {"name": "arch", "kind": "architecture", "optional": False}
+_PROPS = {"name": "props", "kind": "property_test", "optional": False}
+# Each entry reproduces a fast-path bypass: (a) conflicting, (b) missing name, (c) duplicate, (d) malformed.
+_BAD_HOOK_EVIDENCE: dict[str, dict[str, Any]] = {
+    "conflicting results": {"hook_results": [*_ok_results("arch", "props", "lint"), {"name": "lint", "ok": False}]},
+    "failing unlisted result": {"hook_results": [*_ok_results("arch", "props", "lint"),
+                                                 {"name": "extra", "ok": False}]},
+    "result name missing": {"hook_results": [*_ok_results("arch", "props", "lint"), {"ok": True}]},
+    "result name None": {"hook_results": [*_ok_results("arch", "props", "lint"), {"name": None, "ok": True}]},
+    "result name empty": {"hook_results": [*_ok_results("arch", "props", "lint"), {"name": " ", "ok": True}]},
+    "result name padded": {"hook_results": [*_ok_results("arch", "props"), {"name": "lint ", "ok": True}]},
+    "hook name missing": {"required_hooks": [_ARCH, _PROPS, {"kind": "static_check"}]},
+    "hook name None": {"required_hooks": [_ARCH, _PROPS, {"name": None, "kind": "static_check"}]},
+    "hook name empty": {"required_hooks": [_ARCH, _PROPS, {"name": "", "kind": "static_check"}]},
+    "duplicate results": {"hook_results": [*_ok_results("arch", "props", "lint"), {"name": "arch", "ok": True}]},
+    "duplicate hooks": {"required_hooks": [_ARCH, _PROPS, {"name": "arch", "kind": "static_check"}]},
+    "non-mapping hook": {"required_hooks": [_ARCH, _PROPS, "lint"]},
+    "bad kind": {"required_hooks": [_ARCH, _PROPS, {"name": "lint", "kind": "lint"}]},
+    "missing kind": {"required_hooks": [_ARCH, _PROPS, {"name": "lint"}]},
+    "int optional": {"required_hooks": [_ARCH, _PROPS, {"name": "lint", "kind": "static_check", "optional": 1}]},
+    "None optional": {"required_hooks": [_ARCH, _PROPS, {"name": "lint", "kind": "static_check",
+                                                         "optional": None}]},
+    "str optional": {"required_hooks": [_ARCH, _PROPS, {"name": "lint", "kind": "static_check",
+                                                        "optional": "true"}]},
+    "non-mapping result": {"hook_results": [*_ok_results("arch", "props", "lint"), "lint"]},
+    "missing ok": {"hook_results": [*_ok_results("arch", "props", "lint"), {"name": "other"}]},
+    "None ok": {"hook_results": [*_ok_results("arch", "props"), {"name": "lint", "ok": None}]},
+    "hooks not a list": {"required_hooks": {"arch": _ARCH}},
+    "results not a list": {"hook_results": None},
+}
+
+
 class TestEarnedFastPath(unittest.TestCase):
     def test_covered_pure_core_change_earns_the_fast_path(self):
         res = fv.evaluate_verification_fast_path(**_eligible())
@@ -425,6 +461,28 @@ class TestEarnedFastPath(unittest.TestCase):
         self.assertFalse(fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=[]))[
             "blackbox_layer_b_required"])
 
+    def test_malformed_duplicate_or_conflicting_hook_evidence_escalates(self):
+        for label, over in _BAD_HOOK_EVIDENCE.items():
+            res = fv.evaluate_verification_fast_path(**_eligible(**over))
+            self.assertEqual(res["diff_mode"], "full", label)
+            self.assertIs(res["blackbox_layer_b_required"], True, label)
+            self.assertTrue(res["diff_escalation_reasons"], label)
+            self.assertEqual(res["active_rungs"], [], label)
+        res = fv.evaluate_verification_fast_path(**_eligible(**_BAD_HOOK_EVIDENCE["conflicting results"]))
+        self.assertIn("1 hook result(s) failed: lint", res["diff_escalation_reasons"])
+        self.assertIn("duplicate hook result name(s): lint", res["diff_escalation_reasons"])
+
+    def test_malformed_holdout_scenario_or_layer_a_escalates(self):
+        for scenarios in ([{"executable": 1}], [{"executable": None}], [["executable"]], [{}]):
+            res = fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=scenarios))
+            self.assertEqual(res["blackbox_escalation_reasons"],
+                             ["malformed holdout scenario entry (needs a bool `executable`)"], scenarios)
+            self.assertIs(res["blackbox_layer_b_required"], True, scenarios)
+        for layer_a in ({"ran": 1, "ok": True}, {"ran": True, "ok": "yes"}, {"ran": True, "ok": True, "x": None},
+                        [("ran", True)]):
+            res = fv.evaluate_verification_fast_path(**_eligible(layer_a_result=layer_a))
+            self.assertEqual((res["diff_mode"], res["blackbox_layer_b_required"]), ("full", True), layer_a)
+
     def test_defaults_run_full_verification(self):
         res = fv.evaluate_verification_fast_path()
         self.assertEqual((res["diff_mode"], res["blackbox_layer_a_required"], res["blackbox_layer_b_required"],
@@ -481,6 +539,27 @@ class TestFormalTraceCheckTool(unittest.TestCase):
         self.assertEqual(self._status(), before)
         self.assertEqual([n for n in os.listdir(self._tmp) if n.startswith("factonio-quint-")], [],
                          "the factonio-quint-* temp dir is removed")
+
+    def test_cold_checkout_run_writes_no_bytecode(self):
+        clone = _copy_tracked_checkout(PLUGIN_ROOT, Path(self._tmp) / "cold" / "factonio")
+
+        def tree() -> set[str]:
+            return {str(p.relative_to(clone)) for p in clone.rglob("*") if ".git" not in p.relative_to(clone).parts}
+
+        before = tree()
+        self.assertEqual([p for p in before if p.endswith(".pyc") or "__pycache__" in p], [])
+        status = ["git", "--no-optional-locks", "status", "--porcelain", "--ignored"]
+        self.assertEqual(subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout, "")
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+        env.update({"FACTONIO_FORMAL_TRACE_JSONL": "", "TMPDIR": self._tmp})
+        proc = subprocess.run([sys.executable, "tools/formal_trace_check.py", "--config", CONFIG_REL,
+                               "--self-trace-panel", "--json"], cwd=clone, env=env, capture_output=True, text=True,
+                              check=False, timeout=600)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+        self.assertEqual(subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout, "")
+        self.assertEqual(tree() - before, set())
+        self.assertEqual(list(clone.rglob("*.pyc")) + list(clone.rglob("__pycache__")), [])
 
     def test_negative_controls_exit_one(self):
         code, res = _run_tool("--config", CONFIG_REL, "--spec", ".factonio/formal/panel_consensus_broken.qnt",
@@ -742,6 +821,19 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             for bad in ({"unknown": 1}, ["enabled"]):
                 with self.assertRaises(ValueError):
                     spawn_verification_pair("acme/svc", "t-bad", 5, head_sha=SHA, fast_path=bad)
+
+
+    def test_malformed_or_conflicting_hook_evidence_never_stamps_the_fast_path(self):
+        for label, over in _BAD_HOOK_EVIDENCE.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                res, diff, bb = self._spawn(home, fast_path=_eligible(**over))
+                mode = res["verification_mode"]
+                self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
+                self.assertTrue(mode["diff_escalation_reasons"])
+                self.assertIn("- Diff mode: `full` (run the full Diff Check)", diff.body)
+                self.assertNotIn("`fast_path`", diff.body)
+                self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
+                self.assertNotIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
 
 
 class TestPanelConsensusDogfood(unittest.TestCase):

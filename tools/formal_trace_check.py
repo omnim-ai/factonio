@@ -30,6 +30,9 @@ import types
 from pathlib import Path
 from typing import Any, Optional
 
+# The checkout is never written: `_load`'s repo-local imports must not leave `__pycache__/*.pyc` behind.
+sys.dont_write_bytecode = True
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _PKG = "_factonio_formal_standalone"
 EXIT_PASS, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
@@ -185,7 +188,7 @@ def _trace_source(args: argparse.Namespace) -> Optional[str]:
 def _run(argv: list[str], cwd: str, timeout: int) -> dict[str, Any]:
     try:
         proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=timeout, check=False)
+                              timeout=timeout, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     except subprocess.TimeoutExpired:
         return {"exit_code": None, "timed_out": True, "unrunnable": True, "output": f"timed out after {timeout}s"}
     except OSError as exc:

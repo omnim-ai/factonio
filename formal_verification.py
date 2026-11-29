@@ -14,7 +14,7 @@ import math
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from .vocabulary import RIGOR_LEVELS
+from .vocabulary import HOOK_KINDS, RIGOR_LEVELS
 
 # ---------------------------------------------------------------------------
 # Polyglot JSONL boundary trace contract
@@ -543,13 +543,55 @@ def _file_reasons(changed_files: Sequence[str], pure_core_globs: Sequence[str]) 
     return reasons, {"covered": covered, "uncovered": uncovered, "high_risk": risky}
 
 
+def _canonical_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
+def _valid_required_hook(hook: Any) -> bool:
+    return (isinstance(hook, Mapping) and _canonical_name(hook.get("name")) and hook.get("kind") in HOOK_KINDS
+            and isinstance(hook.get("optional", False), bool))
+
+
+def _valid_hook_result(result: Any) -> bool:
+    return isinstance(result, Mapping) and _canonical_name(result.get("name")) and isinstance(result.get("ok"), bool)
+
+
+def _duplicate_names(entries: Sequence[Mapping[str, Any]]) -> list[str]:
+    names = [e["name"] for e in entries]
+    return sorted({n for n in names if names.count(n) > 1})
+
+
+def _hook_evidence_reasons(required_hooks: Any, hook_results: Any) -> list[str]:
+    """Fail closed on malformed, duplicate or contradictory hook evidence: a failing result is never outvoted."""
+    if not isinstance(required_hooks, (list, tuple)) or not isinstance(hook_results, (list, tuple)):
+        return ["required_hooks and hook_results must be lists"]
+    reasons = []
+    if not all(_valid_required_hook(h) for h in required_hooks):
+        reasons.append("malformed required hook entry (needs a canonical `name`, a known `kind` and a bool "
+                       "`optional`)")
+    if not all(_valid_hook_result(r) for r in hook_results):
+        reasons.append("malformed hook result entry (needs a canonical `name` and a bool `ok`)")
+    if reasons:
+        return reasons
+    for label, entries in (("required hook", required_hooks), ("hook result", hook_results)):
+        dups = _duplicate_names(entries)
+        if dups:
+            reasons.append(f"duplicate {label} name(s): {', '.join(dups)}")
+    failed = sorted({r["name"] for r in hook_results if r["ok"] is False})
+    if failed:
+        reasons.append(f"{len(failed)} hook result(s) failed: {', '.join(failed)}")
+    return reasons
+
+
 def _hook_reasons(required_hooks: Sequence[Mapping[str, Any]],
                   hook_results: Sequence[Mapping[str, Any]]) -> tuple[list[str], list[str]]:
-    passed = {str(r.get("name")) for r in hook_results or () if isinstance(r, Mapping) and r.get("ok") is True}
-    required = [h for h in required_hooks or () if isinstance(h, Mapping) and h.get("optional") is not True]
-    failing = sorted(str(h.get("name")) for h in required if str(h.get("name")) not in passed)
-    rungs = sorted({str(h.get("kind")) for h in required if str(h.get("name")) in passed})
-    reasons = []
+    reasons = _hook_evidence_reasons(required_hooks, hook_results)
+    if reasons:
+        return reasons, []
+    passed = {r["name"] for r in hook_results if r["ok"] is True}
+    required = [h for h in required_hooks if h.get("optional", False) is False]
+    failing = sorted(h["name"] for h in required if h["name"] not in passed)
+    rungs = sorted({h["kind"] for h in required if h["name"] in passed})
     if failing:
         reasons.append(f"{len(failing)} required hook(s) without a passing result: {', '.join(failing)}")
     if "architecture" not in rungs:
@@ -586,7 +628,9 @@ def _gate_reasons(enabled: Any, rigor: Any, has_ui: Any, formal_specs_in_sync: A
 def _blackbox_reasons(holdout_scenarios: Optional[Sequence[Mapping[str, Any]]]) -> list[str]:
     if holdout_scenarios is None or not isinstance(holdout_scenarios, (list, tuple)):
         return ["holdout scenarios were not classified as executable"]
-    prose = sum(1 for s in holdout_scenarios if not isinstance(s, Mapping) or s.get("executable") is not True)
+    if not all(isinstance(s, Mapping) and isinstance(s.get("executable"), bool) for s in holdout_scenarios):
+        return ["malformed holdout scenario entry (needs a bool `executable`)"]
+    prose = sum(1 for s in holdout_scenarios if s["executable"] is not True)
     return [f"{prose} holdout scenario(s) are not executable and need Layer B"] if prose else []
 
 
