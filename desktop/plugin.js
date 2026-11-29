@@ -258,29 +258,12 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-meta > .fc-sb-ws-repo { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-ws-meta .fc-sb-mono { font-size: 10.5px; }
 .fc-sb-attn-text { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-sb-ws-cards { display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px 10px; }
 .fc-sb-tone-done { color: var(--fc-sb-success-text); }
 .fc-sb-tone-running { color: var(--ui-accent); }
 .fc-sb-tone-queued { color: var(--fc-sb-warn-text); }
 .fc-sb-tone-attention { color: var(--fc-sb-danger-text); }
 .fc-sb-tone-pending, .fc-sb-tone-skipped { color: var(--ui-text-secondary); }
 
-/* phase pipeline */
-.fc-sb-pipe { list-style: none; margin: 0; padding: 2px 8px 8px 10px; display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.02fr) minmax(0, 1.08fr) minmax(0, 1.24fr); gap: 4px; }
-.fc-sb-stage { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.fc-sb-bar { display: flex; gap: 2px; height: 3px; }
-.fc-sb-bar span { flex: 1; border-radius: 2px; background: var(--ui-stroke-secondary); }
-.fc-sb-bar span[data-state="done"] { background: var(--ui-success); }
-.fc-sb-bar span[data-state="running"] { background: var(--ui-accent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
-.fc-sb-bar span[data-state="queued"] { background: color-mix(in srgb, var(--fc-sb-warn) 75%, transparent); }
-.fc-sb-bar span[data-state="attention"] { background: var(--dt-destructive); }
-.fc-sb-bar span[data-state="skipped"] { background: repeating-linear-gradient(90deg, var(--ui-text-tertiary) 0 3px, transparent 3px 6px); opacity: 0.7; }
-.fc-sb-stage-name { display: flex; align-items: center; gap: 3px; font-size: 10.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-stage[data-state="skipped"] .fc-sb-stage-name, .fc-sb-stage[data-state="pending"] .fc-sb-stage-name { color: var(--ui-text-secondary); opacity: 0.78; font-weight: 400; }
-.fc-sb-stage-word { display: flex; align-items: center; gap: 2px; min-width: 0; font-size: 9.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; }
-.fc-sb-stage-word b { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-mini { display: inline-flex; gap: 2px; width: 34px; height: 3px; }
-.fc-sb-mini span { flex: 1; border-radius: 2px; background: var(--ui-success); }
 @keyframes fc-sb-pulse { 50% { opacity: 0.4; } }
 
 /* card */
@@ -324,12 +307,6 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-summary { padding: 6px 7px; border-radius: 5px; background: var(--ui-row-hover-background); color: var(--ui-text-primary); line-height: 1.4; }
 .fc-sb-chip { font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-secondary); }
 
-/* completed disclosure */
-.fc-sb-done-toggle { width: 100%; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; cursor: pointer; text-align: left; }
-.fc-sb-done-toggle:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
-.fc-sb-done-toggle .fc-sb-done-phases { flex: 1; min-width: 0; color: var(--ui-text-secondary); opacity: 0.82; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--dt-font-mono); font-size: 10px; }
-.fc-sb-done-list { display: flex; flex-direction: column; gap: 5px; }
-
 /* empty + skeleton */
 .fc-sb-empty { margin: 28px 10px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; color: var(--ui-text-secondary); font-size: 11.5px; }
 .fc-sb-empty-ico { width: 32px; height: 32px; border-radius: 999px; display: grid; place-items: center; background: var(--ui-row-active-background); color: var(--ui-text-secondary); margin-bottom: 2px; }
@@ -341,8 +318,6 @@ select.fc-input { padding: 0 22px 0 8px; }
 @media (prefers-reduced-motion: reduce) {
   .fc-sb *, .fc-sb *::after { animation: none !important; transition: none !important; }
 }
-.fc-sb-sub { display: inline-flex; align-items: center; gap: 2px; }
-.fc-sb-sub-l { color: var(--ui-text-secondary); }
 /* Decision Trail — dashboard (.fc-trail*): host theme tokens, transparent, currentColor and color-mix only. */
 .fc-trail {
   --fc-trail-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
@@ -897,6 +872,159 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-alert-body { flex: 1; min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   .fc-disc-chev { transition: none !important; }
+}
+/* Sidebar IA v2 (DESIGN.md: .fc-sb-prs/-prchip, .fc-sb-frame*, .fc-sb-unit*, .fc-sb-flow*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
+.fc-sb { --fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
+.fc-sb-i { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.fc-sb-i--ok { color: var(--ui-success); }
+.fc-sb-i--bad { color: var(--dt-destructive); }
+.fc-sb-i--sup { width: 9px; height: 9px; stroke-width: 1.5; color: var(--ui-text-tertiary); }
+.fc-sb-spin { flex: none; display: inline-block; width: 9px; height: 9px; border: 1.5px solid var(--ui-accent); border-right-color: transparent; border-radius: 999px; animation: fc-sb-rot 0.8s linear infinite; }
+.fc-sb-adot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--fc-sb-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fc-sb-warn) 22%, transparent); }
+.fc-sb-idot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 22%, transparent); }
+@keyframes fc-sb-rot { to { transform: rotate(360deg); } }
+@keyframes fc-sb-flow { to { stroke-dashoffset: -16; } }
+.fc-sb-sep { flex: none; color: var(--ui-text-tertiary); }
+.fc-sb-ws[data-state="attention"] { background: color-mix(in srgb, var(--dt-destructive) 3%, transparent); box-shadow: inset 2px 0 0 color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
+.fc-sb-ws[data-human="true"] { box-shadow: inset 2px 0 0 var(--ui-accent); }
+.fc-sb-ws-head { padding: 4px 8px 2px 4px; }
+.fc-sb-ws-meta { text-overflow: ellipsis; }
+.fc-sb-ws-head > .fc-sb-report-btn { flex: none; }
+.fc-sb-prs { display: flex; flex-wrap: wrap; gap: 3px; padding: 0 10px 6px 23px; min-width: 0; }
+.fc-sb-prchip { display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 5px; border-radius: 9px; border: 1px solid var(--ui-stroke-secondary); font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-primary); text-decoration: none; white-space: nowrap; }
+.fc-sb-prchip:hover { background: var(--ui-row-hover-background); border-color: var(--ui-accent); }
+.fc-sb-prchip[data-state="merged"] { border-color: color-mix(in srgb, var(--ui-success) 45%, transparent); color: var(--fc-sb-success-text); }
+.fc-sb-prchip[data-state="running"] { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 9%, transparent); }
+.fc-sb-prchip[data-state="reject"] { border-color: color-mix(in srgb, var(--dt-destructive) 50%, transparent); background: color-mix(in srgb, var(--dt-destructive) 9%, transparent); color: var(--fc-sb-danger-text); }
+.fc-sb-prchip .fc-sb-spin { width: 8px; height: 8px; }
+.fc-sb-prchip .fc-sb-i { width: 9px; height: 9px; }
+.fc-sb-ws-body { display: flex; flex-direction: column; gap: 6px; padding: 0 8px 10px 10px; min-width: 0; }
+
+/* shared framing strip */
+.fc-sb-frame { min-width: 0; border-radius: 6px; background: var(--ui-row-hover-background); }
+.fc-sb-frame-toggle { width: 100%; display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 7px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; min-width: 0; }
+.fc-sb-frame-toggle:hover { background: var(--ui-row-active-background); }
+.fc-sb-frame-k { flex: none; font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ui-text-tertiary); }
+.fc-sb-frame-steps { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; white-space: nowrap; overflow: hidden; }
+.fc-sb-step { display: inline-flex; align-items: center; gap: 3px; min-width: 0; font-size: 11px; font-weight: 500; }
+.fc-sb-step[data-state="done"] { color: var(--ui-text-primary); }
+.fc-sb-step[data-state="done"] .fc-sb-i { color: var(--ui-success); }
+.fc-sb-step[data-state="skipped"], .fc-sb-step[data-state="queued"] { color: var(--ui-text-secondary); font-weight: 400; }
+.fc-sb-step[data-state="skipped"] em { font-style: normal; font-size: 10px; color: var(--ui-text-tertiary); }
+.fc-sb-step[data-state="awaiting"] { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-sb-step[data-state="running"] { color: var(--fc-sb-accent-text); }
+.fc-sb-step[data-state="attention"] { color: var(--fc-sb-danger-text); font-weight: 600; }
+.fc-sb-linkwrap { flex: 0 1 22px; min-width: 10px; display: flex; }
+.fc-sb-link { width: 100%; height: 8px; display: block; }
+.fc-sb-link path { fill: none; stroke: var(--ui-text-tertiary); stroke-width: 1.2; }
+.fc-sb-link .h { fill: var(--ui-text-tertiary); stroke: none; }
+.fc-sb-frame-acts { padding: 0 7px 7px; }
+.fc-sb-frame-acts .fc-sb-appr { margin: 0; }
+.fc-sb-frame-cards { display: flex; flex-direction: column; gap: 2px; padding: 0 3px 4px; }
+.fc-sb-units-h { display: flex; align-items: center; gap: 6px; margin: 4px 0 -1px; font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ui-text-tertiary); white-space: nowrap; }
+.fc-sb-units-h::after { content: ""; flex: 1; height: 1px; background: var(--ui-stroke-tertiary); }
+
+/* delivery unit lane */
+.fc-sb-unit { min-width: 0; border: 1px solid var(--ui-stroke-tertiary); border-radius: 8px; background: transparent; }
+.fc-sb-unit[data-state="attention"] { border-color: color-mix(in srgb, var(--dt-destructive) 40%, transparent); background: color-mix(in srgb, var(--dt-destructive) 5%, transparent); }
+.fc-sb-unit[data-state="needs_input"] { border-color: color-mix(in srgb, var(--fc-sb-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 5%, transparent); }
+.fc-sb-unit[data-state="human"] { border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); background: color-mix(in srgb, var(--ui-accent) 5%, transparent); }
+.fc-sb-unit[data-state="merged"], .fc-sb-unit[data-state="done"] { border-color: transparent; }
+.fc-sb-unit[data-state="merged"][data-open="true"], .fc-sb-unit[data-state="done"][data-open="true"] { border-color: var(--ui-stroke-tertiary); }
+.fc-sb-unit-head { width: 100%; display: flex; align-items: center; gap: 5px; min-height: 28px; padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; text-align: left; cursor: pointer; min-width: 0; }
+.fc-sb-unit-head:hover { background: var(--ui-row-hover-background); }
+.fc-sb-unit-ico { flex: none; display: inline-flex; align-items: center; }
+.fc-sb-unit-ico:empty { display: none; }
+.fc-sb-unit-refwrap { flex: 0 1 auto; min-width: 0; max-width: 38%; display: flex; }
+.fc-sb-unit-ref { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; font-weight: 600; }
+.fc-sb-branch { flex: 0 1 auto; min-width: 0; max-width: 38%; font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-unit-title { flex: 1 1 0; min-width: 0; font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-unit[data-open="false"] .fc-sb-unit-title { color: var(--ui-text-secondary); font-weight: 400; }
+.fc-sb-round, .fc-sb-prround { display: inline-flex; align-items: center; gap: 2px; }
+.fc-sb-round .fc-sb-i, .fc-sb-prround .fc-sb-i { width: 9px; height: 9px; stroke-width: 1.5; }
+.fc-sb-round { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 4px; border-radius: 4px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-sb-round[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
+.fc-sb-prround { color: var(--fc-sb-warn-text); }
+.fc-sb-unit-body { display: flex; flex-direction: column; gap: 6px; padding: 0 6px 6px; min-width: 0; }
+
+/* UnitFlowSvg */
+.fc-sb-flow { display: block; width: 100%; max-width: 300px; height: auto; overflow: visible; font-family: var(--dt-font-sans); }
+.fc-sb-flow-edge { fill: none; stroke: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); stroke-width: 1.25; }
+.fc-sb-flow-head { fill: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); }
+.fc-sb-flow-node rect { fill: transparent; stroke: var(--ui-stroke-secondary); stroke-width: 1; }
+.fc-sb-flow-node text { font-size: 10.5px; font-weight: 600; fill: var(--ui-text-primary); }
+.fc-sb-flow-node .ico { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.fc-sb-flow-node .dot { fill: currentColor; }
+.fc-sb-flow-node .ring { fill: none; stroke: currentColor; stroke-width: 1.3; }
+.fc-sb-flow-node[data-state="done"] { color: var(--ui-success); }
+.fc-sb-flow-node[data-state="done"] rect { fill: color-mix(in srgb, var(--ui-success) 10%, transparent); stroke: color-mix(in srgb, var(--ui-success) 50%, transparent); }
+.fc-sb-flow-node[data-state="running"] { color: var(--ui-accent); }
+.fc-sb-flow-node[data-state="running"] rect { fill: color-mix(in srgb, var(--ui-accent) 13%, transparent); stroke: var(--ui-accent); stroke-width: 1.3; }
+.fc-sb-flow-node[data-state="attention"] { color: var(--dt-destructive); }
+.fc-sb-flow-node[data-state="attention"] rect { fill: color-mix(in srgb, var(--dt-destructive) 14%, transparent); stroke: var(--dt-destructive); stroke-width: 1.3; }
+.fc-sb-flow-node[data-state="needs_input"] { color: var(--fc-sb-warn); }
+.fc-sb-flow-node[data-state="needs_input"] rect { fill: color-mix(in srgb, var(--fc-sb-warn) 13%, transparent); stroke: var(--fc-sb-warn); stroke-width: 1.3; }
+.fc-sb-flow-node[data-state="queued"], .fc-sb-flow-node[data-state="pending"] { color: var(--ui-text-secondary); }
+.fc-sb-flow-node[data-state="pending"] rect { stroke: color-mix(in srgb, var(--ui-text-secondary) 45%, var(--ui-stroke-secondary)); stroke-dasharray: 3 2.5; }
+.fc-sb-flow-node[data-state="pending"] text, .fc-sb-flow-node[data-state="queued"] text { fill: var(--ui-text-secondary); font-weight: 500; }
+.fc-sb-flow-node[data-state="ready"] { color: var(--ui-accent); }
+.fc-sb-flow-node[data-state="ready"] rect { fill: color-mix(in srgb, var(--ui-accent) 16%, transparent); stroke: var(--ui-accent); stroke-width: 1.5; }
+.fc-sb-flow-node[data-state="merged"] { color: var(--ui-success); }
+.fc-sb-flow-node[data-state="merged"] rect { fill: color-mix(in srgb, var(--ui-success) 16%, transparent); stroke: var(--ui-success); stroke-width: 1.3; }
+.fc-sb-flow-spin { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-dasharray: 15 8; transform-box: fill-box; transform-origin: center; animation: fc-sb-rot 0.9s linear infinite; }
+.fc-sb-flow-barrier line { stroke: color-mix(in srgb, var(--ui-text-secondary) 80%, var(--ui-text-primary)); stroke-width: 1; stroke-dasharray: 2.5 2; }
+.fc-sb-flow-barrier rect { fill: var(--ui-bg-sidebar, transparent); stroke: color-mix(in srgb, var(--ui-text-secondary) 62%, var(--ui-stroke-secondary)); stroke-width: 0.75; }
+.fc-sb-flow-barrier text { text-anchor: middle; font-family: var(--dt-font-mono); font-size: 7px; font-weight: 600; letter-spacing: 0.5px; fill: color-mix(in srgb, var(--ui-text-secondary) 70%, var(--ui-text-primary)); }
+.fc-sb-flow-loop .arc { fill: none; stroke-width: 1.3; stroke-dasharray: 4 4; }
+.fc-sb-flow-loop .pill { stroke-width: 1; }
+.fc-sb-flow-loop .lico { fill: none; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; }
+.fc-sb-flow-loop text { font-family: var(--dt-font-mono); font-size: 8.6px; font-weight: 600; }
+.fc-sb-flow-loop[data-state="active"] .arc { stroke: var(--fc-sb-warn); animation: fc-sb-flow 1.2s linear infinite; }
+.fc-sb-flow-loop[data-state="active"] .head { fill: var(--fc-sb-warn); }
+.fc-sb-flow-loop[data-state="active"] .pill { fill: color-mix(in srgb, var(--fc-sb-warn) 18%, var(--ui-bg-sidebar, transparent)); stroke: var(--fc-sb-warn); }
+.fc-sb-flow-loop[data-state="active"] .lico { stroke: var(--fc-sb-warn-text); }
+.fc-sb-flow-loop[data-state="active"] text { fill: var(--fc-sb-warn-text); }
+.fc-sb-flow-loop[data-state="muted"] .arc { stroke: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-sb-flow-loop[data-state="muted"] .head { fill: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-sb-flow-loop[data-state="muted"] .pill { fill: var(--ui-bg-sidebar, transparent); stroke: var(--ui-stroke-secondary); }
+.fc-sb-flow-loop[data-state="muted"] .lico { stroke: var(--ui-text-secondary); }
+.fc-sb-flow-loop[data-state="muted"] text { fill: var(--ui-text-secondary); }
+.fc-sb-unit[data-state="merged"] .fc-sb-flow, .fc-sb-unit[data-state="done"] .fc-sb-flow { opacity: 0.82; }
+
+/* spotlight cards, publish CTA, fix-round pill */
+.fc-sb-spot { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fc-sb-dot[data-status="running"] { background: transparent; box-shadow: none; border: 1.5px solid var(--ui-accent); border-right-color: transparent; animation: fc-sb-rot 0.8s linear infinite; }
+.fc-sb-dot[data-status="superseded"] { background: transparent; box-shadow: inset 0 0 0 1.3px var(--ui-text-tertiary); }
+.fc-sb-tag[data-tone="run"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--fc-sb-accent-text); }
+.fc-sb .fc-sb-pub { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-bg-elevated, var(--ui-bg-sidebar)); font-weight: 600; }
+.fc-sb .fc-sb-pub:hover { background: color-mix(in srgb, var(--ui-accent) 86%, var(--ui-text-primary)); }
+.fc-sb-pub-note { flex: 0 1 auto; min-width: 0; margin-left: auto; font-family: var(--dt-font-mono); font-size: 10px; color: color-mix(in srgb, var(--ui-text-secondary) 72%, var(--ui-text-primary)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* round history */
+.fc-sb-hist { min-width: 0; }
+.fc-sb-hist-toggle { width: 100%; display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 6px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; cursor: pointer; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-hist-toggle:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
+.fc-sb-hist-list { display: flex; flex-direction: column; gap: 4px; padding: 2px 0 2px 8px; margin-left: 9px; border-left: 1px solid var(--ui-stroke-tertiary); min-width: 0; }
+.fc-sb-rgroup { min-width: 0; }
+.fc-sb-rgroup h4 { margin: 0 0 1px; font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ui-text-tertiary); }
+.fc-sb-rgroup ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.fc-sb-hrow { min-width: 0; }
+.fc-sb-hrow-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; height: 20px; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
+.fc-sb-hrow-btn:hover { background: var(--ui-row-hover-background); }
+.fc-sb-hrow .fc-sb-k { flex: 0 0 30px; font-family: var(--dt-font-mono); font-size: 9.5px; color: var(--ui-text-secondary); }
+.fc-sb-hrow .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text-secondary); }
+.fc-sb-hrow[data-superseded="true"] .t { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ui-text-tertiary) 70%, transparent); color: var(--ui-text-tertiary); }
+.fc-sb-hrow[data-superseded="true"] .fc-sb-tag { opacity: 0.7; }
+.fc-sb-hrow .fc-sb-dur { font-size: 10px; }
+.fc-sb-hcard { min-width: 0; }
+
+/* reduced motion: static fallbacks for every sidebar animation */
+@media (prefers-reduced-motion: reduce) {
+  .fc-sb .fc-sb-spin { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
+  .fc-sb .fc-sb-flow-spin { animation: none; stroke-dasharray: 2 2.4; }
+  .fc-sb .fc-sb-flow-loop .arc { animation: none; }
+  .fc-sb .fc-sb-dot[data-status="running"] { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
+  .fc-sb .fc-sb-chev { transition: none; }
 }
 `
 
@@ -5489,7 +5617,6 @@ const REJECT_VERDICTS = new Set(['reject', 'fail', 'block', 'changes_requested']
 const SCOPES = ['thread', 'all']
 const STATUS_FILTERS = ['all', 'active', 'attention', 'done']
 const PHASE_FILTERS = ['all', 'define', 'design', 'implement', 'verify']
-const STATE_ICON = { done: 'check', running: 'running', queued: 'queued', attention: 'attention', pending: 'pending', skipped: 'skipped' }
 
 function fmtTime(ts) {
   if (!ts) return '—'
@@ -5508,12 +5635,11 @@ function verdictTone(v) {
   return null
 }
 
-// A reject / inconclusive is resolved once a later card of the same verify phase in the same
-// tenant passed. Peer lanes of the same verification panel never resolve each other.
+// A reject / inconclusive is unresolved until it is superseded inside its own delivery unit
+// (isSupersededVerdict): a pass or fix round on another PR never clears it.
 function isUnresolvedVerdict(c, wsCards, tone) {
-  if (verdictTone(c.verdict) !== tone) return false
-  return !wsCards.some(o => o.phase === c.phase && verdictTone(o.verdict) === 'pass' &&
-    (o.created_at || 0) > (c.created_at || 0) && !(c.panel_id && o.panel_id === c.panel_id))
+  if (verdictTone(c?.verdict) !== tone) return false
+  return !isSupersededVerdict(c, unitCardsOf(c, wsCards))
 }
 const isUnresolvedReject = (c, wsCards) => isUnresolvedVerdict(c, wsCards, 'reject')
 const isUnresolvedInconclusive = (c, wsCards) => isUnresolvedVerdict(c, wsCards, 'warn')
@@ -5526,25 +5652,6 @@ function cardRank(c, wsCards) {
   if (QUEUED.has(c.status)) return 2
   return 3
 }
-function stageState(cs, wsCards) {
-  if (!cs.length) return 'pending'
-  if (cs.some(c => isAttention(c, wsCards))) return 'attention'
-  if (cs.some(c => c.status === 'running')) return 'running'
-  if (cs.some(c => ACTIVE.has(c.status))) return 'queued'
-  return 'done'
-}
-function stageWord(state, cs, wsCards = cs) {
-  if (state !== 'attention') return state
-  if (cs.some(c => c.status === 'blocked')) return 'blocked'
-  if (cs.some(c => c.status === 'triage')) return 'triage'
-  if (cs.some(c => isUnresolvedReject(c, wsCards))) return 'rejected'
-  return 'inconclusive'
-}
-function mergeStates(a, b) {
-  for (const s of ['attention', 'running', 'queued']) if (a === s || b === s) return s
-  if (a === b) return a // both done or both pending
-  return 'queued' // one done, one not started
-}
 // Newest card of a phase: highest created_at, ties broken deterministically by id.
 function latestCard(cs) {
   let best = null
@@ -5555,29 +5662,275 @@ function latestCard(cs) {
   }
   return best
 }
-// Each stage resolves from its latest card only (spec §3): a newer fix-round card
-// supersedes older blocked/rejected attempts of the same phase. Unresolved historical
-// rejections still drive workstream/card attention via isAttention().
-function computePipelineStages(wsCards) {
-  const node = ph => {
-    const phaseCards = wsCards.filter(c => c.phase === ph)
-    const last = latestCard(phaseCards)
-    // A verification panel's lanes run side by side: the stage reflects every lane of the newest panel.
-    const cs = !last ? [] : last.panel_id ? phaseCards.filter(c => c.panel_id === last.panel_id) : [last]
-    const state = stageState(cs, wsCards)
-    return { state, word: stageWord(state, cs, wsCards) }
+
+// --- Sidebar IA v2: Initiative → Delivery Units (pure core) ------------------
+// Structural partition only: PR number, local branch, parent links and card order.
+// No title parsing anywhere (spec non-goal).
+const UNIT_PHASES = new Set(['implement', 'verify-diff', 'verify-blackbox'])
+const posInt = n => Number.isInteger(n) && n > 0
+const byChrono = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? '').localeCompare(String(b.id ?? ''))
+function cardIndex(cards) {
+  const m = new Map()
+  for (const c of Array.isArray(cards) ? cards : []) if (c && typeof c === 'object' && c.id != null) m.set(String(c.id), c)
+  return m
+}
+function prUnitKey(pr) {
+  if (!pr || typeof pr !== 'object' || !posInt(pr.number)) return null
+  return `pr:${low(barrierStr(pr.repo) || '')}#${pr.number}`
+}
+
+// `pr:<repo_lower>#<n>` → `local:<branch>` → (a targetless card inherits its parent unit card's
+// key) → `card:<id>` for a pre-PR implement card → `unlinked`. Non-unit phases return null.
+function deliveryUnitKey(card, cardsById, seen = new Set()) {
+  if (!card || typeof card !== 'object' || !UNIT_PHASES.has(card.phase)) return null
+  const pr = prUnitKey(card.pr)
+  if (pr) return pr
+  const lt = card.local_target
+  const branch = lt && typeof lt === 'object' ? barrierStr(lt.branch) : null
+  if (branch) return `local:${branch}`
+  seen.add(String(card.id))
+  const byId = cardsById instanceof Map ? cardsById : cardIndex(Object.values(cardsById || {}))
+  for (const p of Array.isArray(card.parents) ? card.parents : []) {
+    const parent = byId.get(String(p))
+    if (!parent || seen.has(String(parent.id))) continue
+    const k = deliveryUnitKey(parent, byId, seen)
+    if (k && k !== 'unlinked') return k
   }
-  const define = node('define')
-  const design = node('design')
-  const implement = node('implement')
-  const diff = node('verify-diff')
-  const bb = node('verify-blackbox')
-  if (design.state === 'pending' && [implement, diff, bb].some(n => n.state !== 'pending')) {
-    design.state = 'skipped'
-    design.word = 'skipped'
+  return card.phase === 'implement' ? `card:${card.id}` : 'unlinked'
+}
+
+// Per-render cache: wsCards arrays are rebuilt from every poll, so identity keys are safe.
+const UNIT_KEYS = new WeakMap()
+function unitKeysOf(wsCards) {
+  if (!Array.isArray(wsCards)) return new Map()
+  let keys = UNIT_KEYS.get(wsCards)
+  if (!keys) {
+    const byId = cardIndex(wsCards)
+    keys = new Map(wsCards.filter(c => c && typeof c === 'object').map(c => [c, deliveryUnitKey(c, byId)]))
+    UNIT_KEYS.set(wsCards, keys)
   }
-  const vs = mergeStates(diff.state, bb.state)
-  return { define, design, implement, verify: { state: vs, word: vs }, diff, bb }
+  return keys
+}
+function unitCardsOf(c, wsCards) {
+  const list = Array.isArray(wsCards) ? wsCards : []
+  const keys = unitKeysOf(list)
+  const k = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list))
+  return list.filter(o => keys.get(o) === k)
+}
+
+// A reject / inconclusive verify card is superseded by a strictly newer implement card (fix
+// round) or a newer card of the same phase in the same unit. Panel peers never supersede.
+function isSupersededVerdict(card, unitCards) {
+  const tone = verdictTone(card?.verdict)
+  if (tone !== 'reject' && tone !== 'warn') return false
+  return (Array.isArray(unitCards) ? unitCards : []).some(o => o && typeof o === 'object' && o !== card && o.id !== card.id &&
+    (o.phase === 'implement' || o.phase === card.phase) && byChrono(o, card) > 0 &&
+    !(card.panel_id && o.panel_id === card.panel_id))
+}
+
+// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded `merge_pr` /trail row.
+function isUnitMerged(unit, wsMeta, wsTrail) {
+  const n = unit?.number
+  if (!posInt(n)) return false
+  const repo = low(unit.repo)
+  const sameRepo = r => !repo || typeof r !== 'string' || !r || low(r) === repo
+  const merged = wsMeta && typeof wsMeta === 'object' && Array.isArray(wsMeta.merged_prs) ? wsMeta.merged_prs : []
+  if (merged.some(e => e === n || (e && typeof e === 'object' && e.number === n && sameRepo(e.repo)))) return true
+  return (Array.isArray(wsTrail) ? wsTrail : []).some(d => {
+    const ev = d?.evidence
+    if (!ev || typeof ev !== 'object' || d.decision !== 'merge_pr' || d.result !== 'merged' || d.is_superseded) return false
+    return (ev.pr_number === n || ev.pr_number === String(n)) && sameRepo(GH_SLUG.test(String(ev.repo ?? '')) ? ev.repo : null)
+  })
+}
+
+// Rounds in order: `Round 1`, `Fix 1`, `Fix 2`… Each verify card joins the implement card it
+// links to via `parents`, else the newest implement card created before it.
+function computeUnitRounds(unitCards) {
+  const cards = (Array.isArray(unitCards) ? unitCards : []).filter(c => c && typeof c === 'object').sort(byChrono)
+  const impls = cards.filter(c => c.phase === 'implement')
+  if (!impls.length) return cards.length ? [{ index: 0, label: 'Round 1', implCard: null, verifyCards: cards, cards }] : []
+  const rounds = impls.map((implCard, index) => ({ index, label: index === 0 ? 'Round 1' : `Fix ${index}`, implCard, verifyCards: [], cards: [implCard] }))
+  const roundOf = new Map(impls.map((c, i) => [String(c.id), i]))
+  for (const c of cards) {
+    if (c.phase === 'implement') continue
+    const linked = (Array.isArray(c.parents) ? c.parents : []).map(p => roundOf.get(String(p))).filter(i => i != null)
+    let i = linked.length ? Math.max(...linked) : 0
+    if (!linked.length) impls.forEach((impl, j) => { if ((impl.created_at || 0) <= (c.created_at || 0)) i = j })
+    rounds[i].verifyCards.push(c)
+    rounds[i].cards.push(c)
+  }
+  return rounds
+}
+
+const PANEL_NODE = { reject: 'attention', inconclusive: 'needs_input', pass: 'done' }
+// One flow node from the cards of one phase in one round (panel lanes resolve together).
+function flowNodeState(cs, unitCards, panels) {
+  if (!cs.length) return 'pending'
+  const last = latestCard(cs)
+  const lanes = last.panel_id ? cs.filter(c => c.panel_id === last.panel_id) : [last]
+  const open = tone => lanes.some(c => verdictTone(c.verdict) === tone && !isSupersededVerdict(c, unitCards))
+  if (lanes.some(needsInput)) return 'needs_input'
+  if (lanes.some(c => c.status === 'blocked' || c.status === 'triage') || open('reject')) return 'attention'
+  if (open('warn')) return 'needs_input'
+  if (lanes.some(c => c.status === 'running')) return 'running'
+  if (lanes.some(c => c.status !== 'done')) return 'queued'
+  const panel = last.panel_id ? (Array.isArray(panels) ? panels : []).find(p => p && p.id === String(last.panel_id)) : null
+  return (panel && PANEL_NODE[panel.consensus]) || 'done'
+}
+
+// { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state } }. Diff and BB
+// reflect the current (newest) round only, so a fresh fix round reads `pending`, never stale.
+function computeUnitFlow(unit, panels, isMerged, maxFixRounds) {
+  const cards = Array.isArray(unit?.cards) ? unit.cards : []
+  const rounds = Array.isArray(unit?.rounds) ? unit.rounds : computeUnitRounds(cards)
+  const cur = rounds[rounds.length - 1] || { verifyCards: [] }
+  const impls = cards.filter(c => c && c.phase === 'implement')
+  const latestImpl = latestCard(impls)
+  const node = ph => flowNodeState(cur.verifyCards.filter(c => c.phase === ph), cards, panels)
+  let gate
+  if (unit?.kind === 'local') gate = { label: 'Publish', state: unit.publishReady ? 'ready' : 'pending' }
+  else gate = isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Gate', state: 'pending' }
+  const count = Math.max(0, impls.length - 1)
+  const complete = !!isMerged || !!unit?.isComplete
+  return {
+    impl: latestImpl ? flowNodeState([latestImpl], cards, panels) : 'pending',
+    diff: node('verify-diff'),
+    bb: node('verify-blackbox'),
+    gate,
+    fixLoop: { count, max: posInt(maxFixRounds) ? maxFixRounds : null, state: count === 0 ? 'hidden' : complete ? 'muted' : 'active' }
+  }
+}
+
+function unitStatus(cards, wsCards, f) {
+  if (f.human) return { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish' }
+  if (cards.some(needsInput)) return { state: 'needs_input', tone: 'warn', badge: 'Needs reply', word: 'needs your reply' }
+  if (cards.some(c => isAttention(c, wsCards))) {
+    const rej = cards.some(c => isUnresolvedReject(c, wsCards))
+    return { state: 'attention', tone: 'bad', badge: rej ? 'Rejected' : 'Blocked', word: rej ? 'rejected' : 'blocked' }
+  }
+  if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
+  const running = latestCard(cards.filter(c => c.status === 'running'))
+  if (running) {
+    const impl = running.phase === 'implement'
+    return { state: 'running', tone: 'info', badge: impl ? 'Implementing' : 'Verifying', word: impl ? 'implementing' : 'verifying' }
+  }
+  if (f.allDone) return { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed' }
+  return { state: 'queued', tone: undefined, badge: 'Queued', word: 'queued' }
+}
+
+function buildUnit(key, cards, wsCards, o) {
+  const kind = key.includes(':') ? key.slice(0, key.indexOf(':')) : key
+  const prCards = cards.filter(c => prUnitKey(c.pr) === key)
+  const number = prCards.length ? prCards[0].pr.number : null
+  const repo = prCards.length ? barrierStr(prCards[0].pr.repo) || '' : ''
+  const impls = cards.filter(c => c.phase === 'implement')
+  const titleCard = impls[0] || cards[0]
+  const rounds = computeUnitRounds(cards)
+  const merged = kind === 'pr' && isUnitMerged({ number, repo }, o.wsMeta, o.trailRows)
+  const publishIds = kind === 'local' ? cards.filter(c => publishEligibility(c, wsCards, o.panels).eligible).map(c => c.id) : []
+  const human = publishIds.length > 0
+  const allDone = cards.every(c => statusBucket(c, wsCards) === 'done')
+  const status = unitStatus(cards, wsCards, { human, merged, allDone })
+  const unit = {
+    key,
+    kind,
+    number,
+    repo,
+    url: prCards.map(c => safePrUrl(c.pr)).find(Boolean) || null,
+    branch: kind === 'local' ? key.slice('local:'.length) : null,
+    title: barrierStr(stripTag(titleCard.title)) || '',
+    cards,
+    visible: cards.filter(c => o.visibleSet.has(c)),
+    rounds,
+    fixRounds: Math.max(0, impls.length - 1),
+    maxFixRounds: o.maxFixRounds,
+    merged,
+    publishReady: human,
+    publishIds,
+    ...status,
+    isComplete: !human && status.state !== 'needs_input' && (merged || allDone),
+    firstAt: cards[0]
+  }
+  unit.flow = computeUnitFlow(unit, o.panels, merged, o.maxFixRounds)
+  return unit
+}
+
+const STEP_WORD = { done: 'done', running: 'running', queued: 'queued', attention: 'needs action', awaiting: 'awaiting', skipped: 'skipped' }
+function sharedStep(cs, wsCards) {
+  if (!cs.length) return null
+  const last = latestCard(cs)
+  if (isAttention(last, wsCards)) return 'attention'
+  if (last.status === 'running') return 'running'
+  return last.status === 'done' ? 'done' : 'queued'
+}
+function framingSteps(shared, wsCards, trailRows, hasUnits) {
+  const designCards = shared.filter(c => c.phase === 'design')
+  let design = sharedStep(designCards, wsCards)
+  if (trailRows && designCards.some(c => designApprovalState(c, wsCards, trailRows) === 'awaiting')) design = 'awaiting'
+  const define = sharedStep(shared.filter(c => c.phase === 'define'), wsCards)
+  if (!designCards.length) design = hasUnits && define ? 'skipped' : null
+  const busy = shared.some(c => statusBucket(c, wsCards) !== 'done')
+  return { define, design, defaultOpen: !hasUnits || busy || design === 'awaiting' }
+}
+function unitSummary(units, framing) {
+  if (!units.length) {
+    if (framing.design === 'awaiting') return [{ text: 'Design awaiting', tone: 'warn' }]
+    if (!framing.define) return []
+    return [{ text: `Define ${STEP_WORD[framing.define]}`, tone: framing.define === 'done' ? 'done' : framing.define === 'attention' ? 'attention' : undefined }]
+  }
+  const count = pred => units.filter(pred).length
+  const prs = count(u => u.kind === 'pr')
+  const merged = count(u => u.merged)
+  const local = count(u => u.kind === 'local')
+  const pre = count(u => u.kind === 'card' || u.kind === 'unlinked')
+  const active = count(u => u.state === 'running' || u.state === 'queued')
+  const need = count(u => u.state === 'attention' || u.state === 'needs_input')
+  const ready = count(u => u.state === 'human')
+  const out = []
+  if (prs) out.push({ text: plural(prs, 'PR', 'PRs') })
+  if (merged) out.push({ text: `${merged} merged`, tone: 'done' })
+  if (local) out.push({ text: local === 1 && units.length === 1 ? '1 local branch' : `${local} local` })
+  if (pre) out.push({ text: `${pre} pre-PR` })
+  if (active) out.push({ text: `${active} active` })
+  if (need) out.push({ text: `${need} need action`, tone: 'attention' })
+  if (ready) out.push({ text: ready === units.length ? 'verified' : `${ready} ready` })
+  return out
+}
+const PR_CHIP_WORDS = { merged: 'merged', running: 'running', reject: 'rejected', open: 'open' }
+function prChip(u) {
+  let state = 'open'
+  if (u.merged) state = 'merged'
+  else if (u.cards.some(c => c.status === 'running')) state = 'running'
+  else if (u.state === 'attention' && u.badge === 'Rejected') state = 'reject'
+  const fix = u.fixRounds ? ` · fix round ${u.fixRounds}` : ''
+  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${PR_CHIP_WORDS[state]}${fix}` }
+}
+
+// { sharedCards, sharedVisible, framing, units, prs, summary, summaryText, maxFixRounds } for
+// one workstream. Units sort by their earliest card so lanes never jump between polls.
+function partitionWorkstreamUnits(wsCards, visibleCards, wsMeta, wsTrail, panels) {
+  const all = (Array.isArray(wsCards) ? wsCards : []).filter(c => c && typeof c === 'object')
+  const keys = unitKeysOf(Array.isArray(wsCards) ? wsCards : all)
+  const visibleSet = new Set(Array.isArray(visibleCards) ? visibleCards : all)
+  const sharedCards = all.filter(c => keys.get(c) == null)
+  const trailRows = Array.isArray(wsTrail) ? wsTrail : null
+  const maxFixRounds = wsMeta && typeof wsMeta === 'object' && posInt(wsMeta.max_fix_rounds) ? wsMeta.max_fix_rounds : null
+  const o = { wsMeta, trailRows, panels, maxFixRounds, visibleSet }
+  const groups = groupBy(all.filter(c => keys.get(c) != null).sort(byChrono), c => keys.get(c))
+  const units = [...groups].map(([key, cards]) => buildUnit(key, cards, wsCards, o))
+  const prs = units.filter(u => u.kind === 'pr').sort((a, b) => a.number - b.number || a.repo.localeCompare(b.repo)).map(prChip)
+  const framing = framingSteps(sharedCards, wsCards, trailRows, units.length > 0)
+  const summary = unitSummary(units, framing)
+  return {
+    sharedCards,
+    sharedVisible: sharedCards.filter(c => visibleSet.has(c)),
+    framing,
+    units,
+    prs,
+    summary,
+    summaryText: summary.map(s => s.text).join(' · '),
+    maxFixRounds
+  }
 }
 // Derived from statusBucket so any card the Active tile counts keeps its workstream active
 // (and open by default); only an all-`done` workstream is completed.
@@ -5833,7 +6186,8 @@ const isCompactArena = a => !!a && !a.legacy && a.status === 'synthesized' && !(
 
 function panelSummary(p, total) {
   const n = b => p.lanes.filter(l => (l.bucket || 'pending') === b).length
-  if (p.hasDisagreement) return `Disagreement · ${['reject', 'inconclusive', 'pass'].filter(n).map(b => `${n(b)} ${b}`).join(', ')}`
+  // Short enough for a 280px pane; the vendor lanes below carry the per-verdict detail.
+  if (p.hasDisagreement) return 'Vendors disagree'
   if (p.reason) return `Missing lanes · ${p.decided} of ${total} lanes decided`
   if (p.consensus === 'pass') return `Pass · ${p.decided} of ${total} lanes agree`
   return `${p.consensus[0].toUpperCase()}${p.consensus.slice(1)} · ${p.decided} of ${total} lanes`
@@ -6486,10 +6840,11 @@ function SidebarSkeleton() {
   return [one(62, 0), one(48, 1), one(55, 2), jsx('span', { key: 'sr', className: 'fc-sb-sr', children: 'Loading cards' })]
 }
 
-function PrLink({ ctx, pr, className, title, children }) {
+function PrLink({ ctx, pr, className, title, data, children }) {
   const url = safePrUrl(pr)
   if (!url) return null
   return jsx('a', {
+    ...data,
     className,
     href: url,
     target: '_blank',
@@ -6502,58 +6857,6 @@ function PrLink({ ctx, pr, className, title, children }) {
       openExternalUrl(ctx, url)
     },
     children
-  })
-}
-
-function Pipeline({ pipe }) {
-  const stage = (k, label) => {
-    const s = pipe[k]
-    if (k !== 'verify') {
-      return jsxs('li', {
-        key: k,
-        className: 'fc-sb-stage',
-        'data-stage': k,
-        'data-state': s.state,
-        'aria-label': `${label}: ${s.word}`,
-        children: [
-          jsx('span', { className: 'fc-sb-bar', children: jsx('span', { 'data-state': s.state }) }),
-          jsx('span', { className: 'fc-sb-stage-name', children: label }),
-          jsxs('span', {
-            className: `fc-sb-stage-word fc-sb-tone-${s.state}`,
-            children: [jsx(Icon, { name: STATE_ICON[s.state], size: 10 }), jsx('b', { children: s.word })]
-          })
-        ]
-      })
-    }
-    const sub = (node, l) => jsxs('span', {
-      key: l,
-      className: `fc-sb-sub fc-sb-tone-${node.state}`,
-      title: `${l === 'BB' ? 'Black-box' : 'Diff'}: ${node.word}`,
-      children: [
-        jsx('span', { className: 'fc-sb-sub-l', children: l }),
-        jsx(Icon, { name: node.state === 'attention' && node.word === 'rejected' ? 'x' : STATE_ICON[node.state], size: 10 })
-      ]
-    })
-    return jsxs('li', {
-      key: k,
-      className: 'fc-sb-stage',
-      'data-stage': k,
-      'data-state': s.state,
-      'aria-label': `Verify: diff ${pipe.diff.word}, black-box ${pipe.bb.word}`,
-      children: [
-        jsxs('span', {
-          className: 'fc-sb-bar',
-          children: [jsx('span', { 'data-state': pipe.diff.state }), jsx('span', { 'data-state': pipe.bb.state })]
-        }),
-        jsx('span', { className: 'fc-sb-stage-name', children: label }),
-        jsxs('span', { className: 'fc-sb-stage-word', children: [sub(pipe.diff, 'Diff'), sub(pipe.bb, 'BB')] })
-      ]
-    })
-  }
-  return jsxs('ol', {
-    className: 'fc-sb-pipe',
-    'aria-label': 'Phase progress',
-    children: [stage('define', 'Define'), stage('design', 'Design'), stage('implement', 'Implement'), stage('verify', 'Verify')]
   })
 }
 
@@ -6720,7 +7023,7 @@ function cardAttn(c, attn, rej) {
   return 'warn'
 }
 
-function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, onPublish, onReport }) {
+function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, onPublish, onReport }) {
   const rej = isUnresolvedReject(c, wsCards)
   const inc = !rej && isUnresolvedInconclusive(c, wsCards)
   const attn = isAttention(c, wsCards)
@@ -6740,6 +7043,14 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
     'data-open': String(open),
     'data-attn': cardAttn(c, attn, rej),
     'data-human': human ? 'true' : undefined,
+    'data-round': round ? String(round) : undefined,
+    // Escape inside an open card closes its drawer.
+    onKeyDown: e => {
+      if (e?.key === 'Escape' && open) {
+        e.stopPropagation?.()
+        onToggle()
+      }
+    },
     // Mouse convenience: click anywhere outside the drawer/footer toggles; the
     // footer chevron button is the keyboard-accessible toggle.
     onClick: () => {
@@ -6757,6 +7068,7 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
             ? jsx('span', { className: 'fc-sb-vendor fc-sb-arena-tag', 'data-arena-role': c.arena_role, title: arenaTag.title, children: arenaTag.text })
             : c.panel_vendor ? jsx('span', { className: 'fc-sb-vendor', 'data-panel-vendor': String(c.panel_vendor), title: 'Panel lane vendor', children: String(c.panel_vendor) }) : null,
           c.verdict ? jsx('span', { className: 'fc-sb-tag', 'data-tone': tone || undefined, 'data-verdict': c.verdict, children: String(c.verdict) }) : null,
+          round > 0 ? jsx('span', { className: 'fc-sb-tag fc-sb-fixtag', 'data-tone': 'warn', title: `Fix round ${round}`, children: `Fix ${round}` }) : null,
           rework && !open ? jsx('span', { className: 'fc-sb-tag', 'data-tone': 'warn', title: `${c.runs} runs`, children: 'rework' }) : null,
           jsx('span', { className: 'fc-sb-dur', title: `Active ${fmtDur(c.active_duration_seconds)} · Wall ${fmtDur(c.elapsed_seconds)}`, children: fmtDur(dur) })
         ]
@@ -6792,6 +7104,9 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
                 },
                 children: [jsx(Icon, { key: 'i', name: 'up', size: 11 }), 'Publish PR']
               })
+            : null,
+          publish?.eligible && onPublish
+            ? jsx('span', { key: 'pubnote', className: 'fc-sb-pub-note', children: publish.verification?.mode === 'panel' ? 'panel passed' : 'both checks passed' })
             : null,
           jsx(PrLink, {
             ctx,
@@ -6833,200 +7148,501 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
   })
 }
 
-function DoneGroup({ ctx, wsKey, cards, wsCards, open, onToggle, cardOpen, toggleCard, trail, panelOf, mode, arenaOf, extraOf }) {
-  const listId = `fc-sb-done-${domSafe(wsKey)}`
-  return [
-    jsxs('button', {
-      key: 'done-toggle',
+// --- Sidebar IA v2 shell: Initiative header, framing strip, delivery units ----------------
+// Thin renderers over partitionWorkstreamUnits / computeUnitFlow. All paint comes from
+// `.fc-sb-*` classes (host tokens only); icons are inline stroke SVG, never glyphs.
+const SB_ICON = {
+  check: 'M2.5 6.2 5 8.5 9.5 3.5',
+  x: 'M3 3l6 6M9 3l-6 6',
+  loop: 'M9.7 6.6A3.8 3.8 0 1 1 8.6 3.3M9.2 1.4v2.3H6.9'
+}
+function SbIcon({ name, className = '', label }) {
+  return jsx('svg', {
+    className: `fc-sb-i ${className}`.trim(),
+    viewBox: '0 0 12 12',
+    'aria-hidden': label ? undefined : 'true',
+    'aria-label': label || undefined,
+    role: label ? 'img' : undefined,
+    focusable: 'false',
+    children: jsx('path', { d: SB_ICON[name] })
+  })
+}
+const LoopIcon = () => jsx(SbIcon, { name: 'loop' })
+const Spinner = () => jsx('span', { className: 'fc-sb-spin', 'aria-hidden': 'true' })
+const sep = k => jsx('span', { className: 'fc-sb-sep', 'aria-hidden': 'true', children: '·' }, k)
+
+function PrChip({ ctx, pr }) {
+  const children = [
+    pr.state === 'running' ? jsx(Spinner, {}, 's') : null,
+    jsx('span', { children: `#${pr.number}` }, 'n'),
+    pr.state === 'merged' ? jsx(SbIcon, { name: 'check', label: 'merged' }, 'ok') : null,
+    pr.state === 'reject' ? jsx(SbIcon, { name: 'x', label: 'rejected' }, 'x') : null,
+    pr.fixRounds > 0 && pr.state !== 'merged'
+      ? jsxs('span', { className: 'fc-sb-prround', title: `${pr.fixRounds} fix ${pr.fixRounds === 1 ? 'round' : 'rounds'}`, children: [jsx(LoopIcon, {}, 'i'), String(pr.fixRounds)] }, 'r')
+      : null
+  ]
+  const data = { 'data-state': pr.state, 'data-pr': String(pr.number) }
+  const title = `PR #${pr.number} · ${pr.words}`
+  if (pr.url) return jsx(PrLink, { ctx, pr: { url: pr.url }, className: 'fc-sb-prchip', title, data, children })
+  return jsx('span', { className: 'fc-sb-prchip', title, ...data, children })
+}
+
+// Architecture-diagram grammar: Impl → [Diff | BB] (barrier between) → Gate/Merged/Publish,
+// with a dashed fix-round return arc. Geometry is binding (DESIGN.md §6).
+const FLOW_NODES = [
+  ['impl', 'Impl', 2, 22, 52, 24, 9, 12, 17, 15.8],
+  ['diff', 'Diff', 78, 2, 72, 22, 10, 11, 18, 14.8],
+  ['bb', 'BB', 78, 44, 72, 22, 10, 11, 18, 14.8],
+  ['gate', null, 180, 22, 78, 24, 10, 12, 19, 15.8]
+]
+const FLOW_WORD = { done: 'done', merged: 'merged', running: 'running', attention: 'rejected', needs_input: 'waiting for your reply', queued: 'queued', pending: 'pending', ready: 'ready to publish' }
+function flowIcon(state, cx, cy) {
+  if (state === 'done' || state === 'merged') return jsx('path', { className: 'ico', d: `M${cx - 4} ${cy + 0.2} ${cx - 1.5} ${cy + 2.6} ${cx + 3} ${cy - 2.4}` })
+  if (state === 'attention') return jsx('path', { className: 'ico', d: `M${cx - 2.5} ${cy - 2.5} ${cx + 2.5} ${cy + 2.5}M${cx + 2.5} ${cy - 2.5} ${cx - 2.5} ${cy + 2.5}` })
+  if (state === 'running') return jsx('circle', { className: 'fc-sb-flow-spin', cx, cy, r: 3.8 })
+  if (state === 'needs_input' || state === 'ready') return jsx('circle', { className: 'dot', cx, cy, r: 3 })
+  return jsx('circle', { className: 'ring', cx, cy, r: 3 })
+}
+function flowAria(flow) {
+  const l = flow.fixLoop
+  const head = l.count ? `Fix round ${l.count}${l.max ? ` of ${l.max}` : ''}` : 'First pass'
+  const check = s => (s === 'done' ? 'passed' : s === 'needs_input' ? 'inconclusive' : FLOW_WORD[s])
+  const gate = flow.gate.state === 'merged' ? 'merged' : flow.gate.state === 'ready' ? 'ready to publish' : `${flow.gate.label.toLowerCase()} ${FLOW_WORD[flow.gate.state]}`
+  return `${head}: Implement ${flow.impl === 'attention' ? 'blocked' : FLOW_WORD[flow.impl]}, Diff check ${check(flow.diff)}, Black-box check ${check(flow.bb)}, ${gate}`
+}
+function FlowLoop({ loop }) {
+  const text = `Fix ${loop.count}${loop.max ? `/${loop.max}` : ''}`
+  const x = loop.max ? 44 : 47
+  const w = loop.max ? 54 : 48
+  return jsxs('g', {
+    className: 'fc-sb-flow-loop',
+    'data-state': loop.state,
+    children: [
+      jsx('path', { className: 'arc', d: 'M114 66C114 92 28 92 28 50' }, 'a'),
+      jsx('path', { className: 'head', d: 'M24.5 53 28 46.5 31.5 53Z' }, 'h'),
+      jsx('rect', { className: 'pill', x, y: 77, width: w, height: 14, rx: 7 }, 'p'),
+      jsx('path', { className: 'lico', d: 'M7 4.3A3 3 0 1 1 6.1 1.8M6.7 0.2 6.3 2 4.5 1.7', transform: `translate(${x + 4} 80)` }, 'i'),
+      jsx('text', { x: x + 15, y: 86.8, children: text }, 't')
+    ]
+  })
+}
+function UnitFlowSvg({ flow }) {
+  const loop = flow.fixLoop.state !== 'hidden'
+  const nodes = FLOW_NODES.map(([k, label, tx, ty, w, h, cx, cy, lx, ly]) => {
+    const state = k === 'gate' ? flow.gate.state : flow[k]
+    return jsxs('g', {
+      className: 'fc-sb-flow-node',
+      'data-node': k,
+      'data-state': state,
+      transform: `translate(${tx} ${ty})`,
+      children: [jsx('rect', { width: w, height: h, rx: 6 }, 'r'), jsx('g', { children: flowIcon(state, cx, cy) }, 'i'), jsx('text', { x: lx, y: ly, children: label || flow.gate.label }, 't')]
+    }, k)
+  })
+  return jsxs('svg', {
+    className: 'fc-sb-flow',
+    viewBox: loop ? '0 0 260 96' : '0 0 260 68',
+    role: 'img',
+    'aria-label': flowAria(flow),
+    children: [
+      jsx('path', { className: 'fc-sb-flow-edge', d: 'M54 34H64M64 13V55M64 13H74M64 55H74M150 13H162M150 55H162M162 13V55M162 34H176' }, 'e'),
+      jsx('path', { className: 'fc-sb-flow-head', d: 'M74 10 78 13 74 16ZM74 52 78 55 74 58ZM176 31 180 34 176 37Z' }, 'h'),
+      jsxs('g', {
+        className: 'fc-sb-flow-barrier',
+        children: [
+          jsx('title', { children: 'Information barrier: Diff Check and Black-Box Check run mutually isolated' }, 't'),
+          jsx('line', { x1: 78, y1: 34, x2: 150, y2: 34 }, 'l'),
+          jsx('rect', { x: 87, y: 29.5, width: 54, height: 9, rx: 2 }, 'r'),
+          jsx('text', { x: 114, y: 36.3, children: 'BARRIER' }, 'x')
+        ]
+      }, 'b'),
+      ...nodes,
+      loop ? jsx(FlowLoop, { loop: flow.fixLoop }, 'loop') : null
+    ]
+  })
+}
+
+const FRAME_LINK = jsxs('svg', { className: 'fc-sb-link', viewBox: '0 0 22 8', preserveAspectRatio: 'none', 'aria-hidden': 'true', children: [jsx('path', { d: 'M0 4H18' }, 'l'), jsx('path', { className: 'h', d: 'M17 1 22 4 17 7Z' }, 'h')] })
+function FrameStep({ label, state }) {
+  let lead = null
+  if (state === 'done') lead = jsx(SbIcon, { name: 'check' })
+  else if (state === 'running') lead = jsx(Spinner, {})
+  else if (state === 'awaiting') lead = jsx('span', { className: 'fc-sb-adot', 'aria-hidden': 'true' })
+  else if (state === 'attention') lead = jsx(SbIcon, { name: 'x' })
+  const word = state === 'awaiting' ? ' awaiting' : ''
+  return jsxs('span', {
+    className: 'fc-sb-step',
+    'data-state': state,
+    title: `${label}: ${STEP_WORD[state] || state}`,
+    children: [lead, label + word, state === 'skipped' ? jsx('em', { children: ' skipped' }, 'e') : null]
+  })
+}
+
+const HIST_KIND = { implement: 'IMPL', 'verify-diff': 'DIFF', 'verify-blackbox': 'BB' }
+const HIST_NAME = { implement: 'Implement', 'verify-diff': 'Diff check', 'verify-blackbox': 'Black-box check' }
+function HistRow({ card: c, unitCards, onOpen }) {
+  const sup = isSupersededVerdict(c, unitCards)
+  const tone = verdictTone(c.verdict)
+  // A title the barrier withholds falls back to the phase name, never to an empty row.
+  const title = barrierStr(stripTag(c.title)) || HIST_NAME[c.phase] || 'Card'
+  return jsx('li', {
+    className: 'fc-sb-hrow',
+    'data-id': c.id,
+    'data-superseded': sup ? 'true' : undefined,
+    children: jsxs('button', {
       type: 'button',
-      className: 'fc-sb-done-toggle',
-      'aria-expanded': String(open),
-      'aria-controls': listId,
-      onClick: onToggle,
+      className: 'fc-sb-hrow-btn',
+      'data-action': 'open-history-card',
+      'aria-expanded': 'false',
+      'aria-label': `${HIST_KIND[c.phase] || c.phase} · ${title}${c.verdict ? ` · ${c.verdict}` : ''}${sup ? ' · superseded' : ''}. Show details`,
+      title,
+      onClick: e => { e?.stopPropagation?.(); onOpen() },
       children: [
-        jsx(Icon, { name: 'chev', className: 'fc-sb-chev' }),
-        jsx('span', { className: 'fc-sb-tone-done', children: jsx(Icon, { name: 'check' }) }),
-        jsxs('span', { children: [jsx('span', { className: 'fc-sb-mono', children: String(cards.length) }), ' completed'] }),
-        jsx('span', { className: 'fc-sb-done-phases', children: cards.map(c => PHASE_LABEL[c.phase] || c.phase).join(' · ') })
+        sup ? jsx(SbIcon, { name: 'x', className: 'fc-sb-i--sup' }, 'i') : jsx('span', { className: 'fc-sb-dot', 'data-status': c.status }, 'i'),
+        jsx('span', { className: 'fc-sb-k', children: HIST_KIND[c.phase] || 'CARD' }, 'k'),
+        c.verdict ? jsx('span', { className: 'fc-sb-tag', 'data-tone': tone === 'warn' ? 'warn' : tone || undefined, children: String(c.verdict) }, 'v') : null,
+        jsx('span', { className: 't', children: title }, 't'),
+        jsx('span', { className: 'fc-sb-dur', children: fmtDur(c.active_duration_seconds ?? c.elapsed_seconds) }, 'd')
       ]
-    }),
-    open
-      ? jsx('div', {
-          key: 'done-list',
-          className: 'fc-sb-done-list',
-          id: listId,
-          children: cards.map(c => jsx(CardRow, { key: c.id, ctx, card: c, wsCards, open: !!cardOpen[c.id], onToggle: () => toggleCard(c.id), trail, panel: panelOf(c), mode, arena: arenaOf(c), ...extraOf(c) }))
-        })
+    })
+  })
+}
+
+function RoundHistoryGroup({ unit, cards, open, onToggle, renderCard, cardOpen }) {
+  const listId = `fc-sb-hist-${domSafe(unit.key)}`
+  const ids = new Set(cards.map(c => c.id))
+  const last = unit.rounds.length - 1
+  const groups = unit.rounds.map(r => ({ r, cs: r.cards.filter(c => ids.has(c.id)) })).filter(g => g.cs.length)
+  const what = unit.fixRounds ? plural(unit.fixRounds, 'fix round', 'fix rounds') : 'first pass'
+  return jsxs('div', {
+    className: 'fc-sb-hist',
+    'data-open': String(open),
+    children: [
+      jsxs('button', {
+        type: 'button',
+        className: 'fc-sb-hist-toggle',
+        'data-action': 'toggle-history',
+        'aria-expanded': String(open),
+        'aria-controls': listId,
+        onClick: e => { e?.stopPropagation?.(); onToggle() },
+        children: [jsx(Icon, { name: 'chev', className: 'fc-sb-chev' }, 'c'), `Round history · ${what}`]
+      }, 't'),
+      open
+        ? jsx('div', {
+            className: 'fc-sb-hist-list',
+            id: listId,
+            children: groups.map(({ r, cs }) => jsxs('div', {
+              className: 'fc-sb-rgroup',
+              'data-round': String(r.index),
+              children: [
+                jsx('h4', { children: r.index === last && unit.fixRounds ? `${r.label} · current` : r.label }, 'h'),
+                jsx('ol', { children: cs.map(c => (cardOpen[c.id] ? jsx('li', { className: 'fc-sb-hcard', children: renderCard(c, r.index) }, c.id) : jsx(HistRow, { card: c, unitCards: unit.cards, onOpen: () => renderCard.toggle(c.id) }, c.id))) }, 'o')
+              ]
+            }, `r${r.index}`))
+          }, 'l')
+        : null
+    ]
+  })
+}
+
+function unitStatusIcon(unit) {
+  if (unit.state === 'running') return jsx(Spinner, {})
+  if (unit.state === 'merged' || unit.state === 'done') return jsx(SbIcon, { name: 'check', className: 'fc-sb-i--ok' })
+  if (unit.state === 'attention') return jsx(SbIcon, { name: 'x', className: 'fc-sb-i--bad' })
+  if (unit.state === 'needs_input') return jsx('span', { className: 'fc-sb-adot', 'aria-hidden': 'true' })
+  if (unit.state === 'human') return jsx('span', { className: 'fc-sb-idot', 'aria-hidden': 'true' })
+  return null
+}
+function unitRef(unit) {
+  if (unit.kind === 'pr') return jsx('span', { className: 'fc-sb-unit-ref', children: `#${unit.number}` })
+  const text = unit.kind === 'local' ? unit.branch : unit.kind === 'card' ? 'pre-PR' : 'unlinked'
+  return jsx('span', { className: 'fc-sb-branch', title: text, children: text })
+}
+function unitAria(unit) {
+  const ref = unit.kind === 'pr' ? `PR #${unit.number}` : unit.kind === 'local' ? `Local branch ${unit.branch}` : unit.kind === 'card' ? 'Pre-PR unit' : 'Unlinked verification'
+  const loop = unit.fixRounds ? `, fix round ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ''}` : ''
+  return `${ref}, ${unit.title || 'untitled'}, ${unit.word}${loop}`
+}
+
+function DeliveryUnit({ unit, ui, open, onToggle, histOpen, onHist, renderCard, isHuman, panel, arena }) {
+  const bodyId = `fc-sb-unit-${domSafe(unit.key)}`
+  const vis = new Set(unit.visible)
+  const curIdx = unit.rounds.length - 1
+  const roundOf = new Map(unit.rounds.flatMap(r => r.cards.map(c => [c.id, r.index])))
+  const spot = unit.cards.filter(c => vis.has(c) && (statusBucket(c, ui.wsCards) !== 'done' || isHuman(c)))
+  const spotIds = new Set(spot.map(c => c.id))
+  const hist = unit.cards.filter(c => vis.has(c) && !spotIds.has(c.id))
+  const showPanel = panel && panel.lanes.some(l => unit.rounds[curIdx]?.cards.some(c => c.id === l.cardId))
+  const loopWarn = unit.flow.fixLoop.state === 'active'
+  const head = jsxs('button', {
+    type: 'button',
+    className: 'fc-sb-unit-head',
+    'data-action': 'toggle-unit',
+    'aria-expanded': String(open),
+    'aria-controls': bodyId,
+    'aria-label': unitAria(unit),
+    title: unitAria(unit),
+    onClick: onToggle,
+    children: [
+      jsx(Icon, { name: 'chev', className: 'fc-sb-chev' }, 'c'),
+      jsx('span', { className: 'fc-sb-unit-ico', children: unitStatusIcon(unit) }, 'i'),
+      jsx('span', { className: 'fc-sb-unit-refwrap', children: unitRef(unit) }, 'r'),
+      !open ? sep('s') : null,
+      jsx('span', { className: 'fc-sb-unit-title', children: unit.title }, 't'),
+      unit.fixRounds > 0
+        ? jsxs('span', {
+            className: 'fc-sb-round',
+            'data-tone': loopWarn ? 'warn' : undefined,
+            title: `Fix round ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ''}`,
+            children: [jsx(LoopIcon, {}, 'i'), unit.maxFixRounds ? `${unit.fixRounds}/${unit.maxFixRounds}` : String(unit.fixRounds)]
+          }, 'f')
+        : null,
+      jsx('span', { className: 'fc-sb-badge', 'data-tone': unit.tone, children: unit.badge }, 'b')
+    ]
+  })
+  return jsxs('div', {
+    className: 'fc-sb-unit',
+    'data-unit': unit.key,
+    'data-kind': unit.kind,
+    'data-state': unit.state,
+    'data-open': String(open),
+    children: [
+      head,
+      open
+        ? jsxs('div', {
+            className: 'fc-sb-unit-body',
+            id: bodyId,
+            children: [
+              jsx(UnitFlowSvg, { flow: unit.flow }, 'flow'),
+              spot.length || showPanel || arena
+                ? jsxs('div', {
+                    className: 'fc-sb-spot',
+                    children: [
+                      ...spot.map(c => renderCard(c, roundOf.get(c.id) ?? 0)),
+                      arena ? jsx(ArenaStrip, { ctx: ui.ctx, arena }, `arena:${arena.arena_id}`) : null,
+                      showPanel ? jsx(PanelStrip, { ctx: ui.ctx, panel, tenant: ui.tenant }, `panel:${panel.id}`) : null
+                    ]
+                  }, 'spot')
+                : null,
+              hist.length ? jsx(RoundHistoryGroup, { unit, cards: hist, open: histOpen, onToggle: onHist, renderCard, cardOpen: ui.cardOpen }, 'hist') : null
+            ]
+          }, 'body')
+        : null
+    ]
+  })
+}
+
+function InitiativeFramingStrip({ ws, part, mode, open, onToggle, cards, arena, ctx, designCard, designState }) {
+  const bodyId = `fc-sb-frame-${domSafe(ws.tenant || '__ungrouped')}`
+  const f = part.framing
+  const steps = []
+  if (f.define) steps.push(jsx(FrameStep, { label: mode.kind === 'investigate' ? 'Investigate' : 'Define', state: f.define }, 'define'))
+  if (f.design) {
+    if (steps.length) steps.push(jsx('span', { className: 'fc-sb-linkwrap', children: FRAME_LINK }, 'link'))
+    steps.push(jsx(FrameStep, { label: 'Design', state: f.design }, 'design'))
+  }
+  return jsxs('div', {
+    className: 'fc-sb-frame',
+    'data-open': String(open),
+    children: [
+      jsxs('button', {
+        type: 'button',
+        className: 'fc-sb-frame-toggle',
+        'data-action': 'toggle-frame',
+        'aria-expanded': String(open),
+        'aria-controls': bodyId,
+        onClick: onToggle,
+        children: [
+          jsx(Icon, { name: 'chev', className: 'fc-sb-chev' }, 'c'),
+          jsx('span', { className: 'fc-sb-frame-k', children: 'Shared' }, 'k'),
+          jsx('span', { className: 'fc-sb-frame-steps', children: steps.length ? steps : jsx('span', { className: 'fc-sb-step', 'data-state': 'skipped', children: plural(part.sharedCards.length, 'card', 'cards') }) }, 's')
+        ]
+      }, 't'),
+      designCard ? jsx('div', { className: 'fc-sb-frame-acts', 'data-card': designCard.id, children: jsx(DesignApproval, { ctx, card: designCard, state: designState }) }, 'acts') : null,
+      open && (cards.length || arena)
+        ? jsx('div', { className: 'fc-sb-frame-cards', id: bodyId, children: [...cards, arena ? jsx(ArenaStrip, { ctx, arena }, `arena:${arena.arena_id}`) : null] }, 'cards')
+        : null
+    ]
+  })
+}
+
+const WS_GLYPH = { attention: 'attention', active: 'running', completed: 'check' }
+const WS_TONE = { attention: 'attention', active: 'running', completed: 'done' }
+function wsBadge(ws, canPublish, awaitsDesign) {
+  if (ws.wsCards.some(needsInput)) return { tone: 'warn', text: 'needs reply' }
+  if (ws.wsCards.some(canPublish)) return { tone: 'info', text: 'ready to publish' }
+  if (ws.wsCards.some(awaitsDesign)) return { tone: 'info', text: 'approve design' }
+  return null
+}
+
+function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, onReport }) {
+  const badged = BADGED_MODES.has(mode.kind)
+  const meta = [
+    ws.name.repo ? jsx('span', { className: 'fc-sb-ws-repo', children: ws.name.repo }, 'repo') : null,
+    ...part.summary.flatMap((s, i) => [
+      i || ws.name.repo ? sep(`s${i}`) : null,
+      jsx('span', { className: s.tone ? `fc-sb-tone-${s.tone}` : undefined, children: s.text }, `p${i}`)
+    ])
+  ]
+  return [
+    jsxs('div', {
+      className: 'fc-sb-ws-head',
+      children: [
+        jsxs('button', {
+          type: 'button',
+          className: 'fc-sb-ws-toggle',
+          'data-action': 'toggle-ws',
+          'aria-expanded': String(open),
+          'aria-controls': bodyId,
+          title: ws.tenant || 'Ungrouped',
+          onClick: onToggle,
+          children: [
+            jsx(Icon, { name: 'chev', className: 'fc-sb-chev' }, 'c'),
+            jsx('span', { className: `fc-sb-tone-${WS_TONE[ws.state]}`, children: jsx(Icon, { name: WS_GLYPH[ws.state] }) }, 'g'),
+            jsxs('span', {
+              className: 'fc-sb-ws-text',
+              children: [
+                jsxs('span', {
+                  className: 'fc-sb-ws-labelrow',
+                  children: [
+                    jsx('span', { className: 'fc-sb-ws-label', children: ws.name.slug }, 'l'),
+                    badged ? jsx(ModePill, { mode, suffix: true }, 'm') : null,
+                    badge ? jsx('span', { className: 'fc-sb-badge', 'data-tone': badge.tone, children: badge.text }, 'b') : null
+                  ]
+                }, 'lr'),
+                jsx('span', { className: 'fc-sb-ws-meta', children: meta }, 'meta')
+              ]
+            }, 't')
+          ]
+        }, 'tg'),
+        mode.kind === 'investigate' ? jsx(ReportIndicator, { mode, onOpen: onReport }, 'report') : null
+      ]
+    }, 'head'),
+    part.prs.length
+      ? jsx('div', { className: 'fc-sb-prs', role: 'group', 'aria-label': 'Pull requests', children: part.prs.map(pr => jsx(PrChip, { ctx, pr }, pr.key)) }, 'prs')
       : null
   ]
 }
+
+// Unit-scoped strips: a panel / arena belongs to the unit holding one of its lane cards.
+const panelOfUnit = (panels, ids) => panels.find(p => p.lanes.some(l => ids.has(l.cardId))) || null
+const arenaOfCards = (arenas, ids) => arenas.find(a => [...a.candidates.map(c => c.task_id), a.judge?.task_id].some(id => id && ids.has(id))) || null
 
 function Workstream({ ctx, ws, ui }) {
   const [modal, setModal] = useState(null)
   const key = ws.tenant || '__ungrouped'
   const bodyId = `fc-sb-ws-${domSafe(key)}`
   const wsTrail = ui.trail?.status === 'ready' ? ui.trail.byTenant.get(ws.tenant || '') || [] : []
-  const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
   const trailRows = ui.trail?.status === 'ready' ? wsTrail : null
-  // Cards waiting on a human (publish or design approval) keep their workstream open and stay out
-  // of the collapsed done group.
+  const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
+  const wsMeta = ui.workstreams && typeof ui.workstreams === 'object' && !Array.isArray(ui.workstreams) ? ui.workstreams[ws.tenant || ''] : null
+  const part = partitionWorkstreamUnits(ws.wsCards, ws.visible, wsMeta, trailRows || wsTrail, panels)
+  // Cards waiting on a human (publish or design approval) keep their workstream open.
   const canPublish = c => (c.local_target ? !!publishEligibility(c, ws.wsCards, panels).eligible : false)
-  const awaitsDesign = c => (trailRows ? designApprovalState(c, ws.wsCards, trailRows) === 'awaiting' : false)
+  const designOf = c => (trailRows ? designApprovalState(c, ws.wsCards, trailRows) : null)
+  const awaitsDesign = c => designOf(c) === 'awaiting'
   const needsHuman = c => canPublish(c) || awaitsDesign(c)
   const humanTurn = ws.wsCards.some(needsHuman)
-  // Under the Done filter every workstream opens so each card the Done tile counts is rendered.
-  const open = ui.wsOpen[key] ?? (ws.state !== 'completed' || humanTurn || ui.status === 'done')
-  const doneN = ws.wsCards.filter(c => isCollapsibleDone(c, ws.wsCards)).length
-  const badge = ws.wsCards.some(needsInput)
-    ? { tone: 'warn', text: 'needs reply' }
-    : ws.wsCards.some(canPublish) ? { tone: 'ok', text: 'ready to publish' } : ws.wsCards.some(awaitsDesign) ? { tone: 'info', text: 'approve design' } : null
-  const attnN = ws.wsCards.filter(c => isAttention(c, ws.wsCards)).length
-  const prCard = [...ws.wsCards]
-    .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
-    .find(c => safePrUrl(c.pr))
-  const glyph = { attention: 'attention', active: 'running', completed: 'check' }[ws.state]
-  const tone = { attention: 'attention', active: 'running', completed: 'done' }[ws.state]
+  const done = ui.status === 'done'
+  const filtering = ui.status !== 'all' || ui.phase !== 'all'
+  const open = ui.wsOpen[key] ?? (ws.state !== 'completed' || humanTurn || done)
   const mode = workstreamMode(ws.tenant, ui.workstreams, ws.wsCards, wsTrail)
-  const badged = BADGED_MODES.has(mode.kind)
   const investigate = mode.kind === 'investigate'
-  const meta = [
-    ws.name.repo ? jsx('span', { key: 'repo', className: 'fc-sb-ws-repo', children: ws.name.repo }) : null,
-    ws.name.repo ? jsx('span', { key: 'd1', 'aria-hidden': 'true', children: '·' }) : null,
-    jsx('span', { key: 'n', className: 'fc-sb-mono', children: `${doneN}/${ws.wsCards.length}` }),
-    jsx('span', { key: 'done', children: 'done' }),
-    attnN ? jsx('span', { key: 'd2', 'aria-hidden': 'true', children: '·' }) : null,
-    attnN ? jsx('span', { key: 'attn', className: 'fc-sb-attn-text', children: `${attnN} attn` }) : null,
-    !open && ws.state === 'completed' ? jsx('span', { key: 'd3', 'aria-hidden': 'true', children: '·' }) : null,
-    !open && ws.state === 'completed'
-      ? jsxs('span', {
-          key: 'mini',
-          className: 'fc-sb-mini',
-          role: 'img',
-          'aria-label': 'Define, Design, Implement and Verify all done',
-          children: [jsx('span', {}), jsx('span', {}), jsx('span', {}), jsx('span', {})]
-        })
-      : null,
-    !open && ws.state === 'completed' ? jsx(Icon, { key: 'ok', name: 'check', size: 10, className: 'fc-sb-tone-done' }) : null,
-    investigate ? jsx('span', { key: 'd4', 'aria-hidden': 'true', children: '·' }) : null,
-    investigate ? jsx(ReportIndicator, { key: 'report', mode, onOpen: ws.tenant ? () => setModal({ kind: 'report' }) : null }) : null
-  ]
-  const head = jsxs('div', {
-    key: 'head',
-    className: 'fc-sb-ws-head',
-    children: [
-      jsxs('button', {
-        type: 'button',
-        className: 'fc-sb-ws-toggle',
-        'data-action': 'toggle-ws',
-        'aria-expanded': String(open),
-        'aria-controls': bodyId,
-        title: ws.tenant || 'Ungrouped',
-        onClick: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }),
-        children: [
-          jsx(Icon, { name: 'chev', className: 'fc-sb-chev' }),
-          jsx('span', { className: `fc-sb-tone-${tone}`, children: jsx(Icon, { name: glyph }) }),
-          jsxs('span', {
-            className: 'fc-sb-ws-text',
-            children: [
-              jsxs('span', {
-                className: 'fc-sb-ws-labelrow',
-                children: [
-                  jsx('span', { key: 'l', className: 'fc-sb-ws-label', children: ws.name.slug }),
-                  badged ? jsx(ModePill, { key: 'm', mode, suffix: true }) : null,
-                  badge ? jsx('span', { key: 'b', className: 'fc-sb-badge', 'data-tone': badge.tone, children: badge.text }) : null
-                ]
-              }),
-              jsx('span', { className: 'fc-sb-ws-meta', children: meta })
-            ]
-          })
-        ]
-      }),
-      prCard
-        ? jsx(PrLink, { ctx, pr: prCard.pr, className: 'fc-sb-pr', title: `${prCard.pr.repo}#${prCard.pr.number}`, children: `#${prCard.pr.number}` })
-        : null
-    ]
-  })
+  const onReport = investigate && ws.tenant ? () => setModal({ kind: 'report' }) : null
+  const badged = BADGED_MODES.has(mode.kind)
+  const head = InitiativeHeader({ ctx, ws, part, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, onReport, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   const sectionProps = {
     className: 'fc-sb-ws',
     'data-state': ws.state,
     'data-human': humanTurn ? 'true' : undefined,
     'data-tenant': ws.tenant || '',
+    'data-open': String(open),
     'aria-label': `${ws.name.slug} workstream, ${ws.state}${badged ? `, ${mode.kind} mode` : ''}${investigate ? `, read-only, report ${mode.reportExists ? 'ready' : 'pending'}` : ''}`,
     'data-mode': badged ? mode.kind : undefined
   }
   const modalEl = !modal
     ? null
     : modal.kind === 'report'
-      ? jsx(ReportModal, { key: 'modal', ctx, tenant: ws.tenant, label: ws.name.slug, onClose: () => setModal(null) })
-      : jsx(PublishModal, { key: 'modal', ctx, card: modal.card, target: modal.publish.target, verification: modal.publish.verification, onClose: () => setModal(null) })
-  if (!open) return jsx('section', { ...sectionProps, children: [head, modalEl] })
+      ? jsx(ReportModal, { ctx, tenant: ws.tenant, label: ws.name.slug, onClose: () => setModal(null) }, 'modal')
+      : jsx(PublishModal, { ctx, card: modal.card, target: modal.publish.target, verification: modal.publish.verification, onClose: () => setModal(null) }, 'modal')
+  if (!open) return jsx('section', { ...sectionProps, children: [...head, modalEl] })
 
-  const extraOf = c => ({
-    publish: c.local_target ? publishEligibility(c, ws.wsCards, panels) : null,
-    design: trailRows ? designApprovalState(c, ws.wsCards, trailRows) : null,
-    human: needsHuman(c),
-    onPublish: (card, publish) => setModal({ kind: 'publish', card, publish }),
-    onReport: investigate && ws.tenant ? () => setModal({ kind: 'report' }) : null
-  })
-  const sorted = sortCards(ws.visible, ws.wsCards)
-  let main = sorted
-  let doneCards = []
-  // A completed workstream still waiting on a human keeps only the actionable card(s) in view.
-  if (ws.state !== 'completed' || humanTurn) {
-    main = sorted.filter(c => !isCollapsibleDone(c, ws.wsCards) || needsHuman(c))
-    doneCards = sorted.filter(c => isCollapsibleDone(c, ws.wsCards) && !needsHuman(c))
-  }
-  const doneOpen = ui.doneOpen[key] ?? (ui.status === 'done')
-  const toggleCard = id => ui.setCardOpen({ ...ui.cardOpen, [id]: !ui.cardOpen[id] })
-  const panelOf = c => (c.panel_id ? panels.find(p => p.id === String(c.panel_id)) || null : null)
   const arenas = computeWorkstreamArenas(ws.tenant, ws.wsCards, ui.arenas)
-  const arenaOf = c => (c.arena_id && c.arena_role ? arenas.find(a => a.arena_id === String(c.arena_id)) || null : null)
+  const toggleCard = id => ui.setCardOpen({ ...ui.cardOpen, [id]: !ui.cardOpen[id] })
+  // Done and any phase filter open every disclosure by default so each matching card renders.
+  const reveal = done || ui.phase !== 'all'
+  const disc = (k, dflt) => {
+    const isOpen = ui.discOpen[k] ?? (reveal || dflt)
+    return { open: isOpen, toggle: () => ui.setDiscOpen({ ...ui.discOpen, [k]: !isOpen }) }
+  }
+  const designAwaiting = trailRows ? part.sharedCards.filter(c => designOf(c) === 'awaiting').sort(newestFirst)[0] || null : null
+  const renderCard = (c, round) => jsx(CardRow, {
+    ctx,
+    card: c,
+    wsCards: ws.wsCards,
+    open: !!ui.cardOpen[c.id],
+    onToggle: () => toggleCard(c.id),
+    trail: ui.trail,
+    panel: c.panel_id ? panels.find(p => p.id === String(c.panel_id)) || null : null,
+    mode,
+    arena: c.arena_id && c.arena_role ? arenas.find(a => a.arena_id === String(c.arena_id)) || null : null,
+    publish: c.local_target ? publishEligibility(c, ws.wsCards, panels) : null,
+    design: c === designAwaiting ? null : designOf(c),
+    human: needsHuman(c),
+    round,
+    onPublish: (card, publish) => setModal({ kind: 'publish', card, publish }),
+    onReport
+  }, c.id)
+  renderCard.toggle = toggleCard
+
+  const unitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards }
+  const units = part.units.filter(u => !filtering || u.visible.length).map(u => {
+    const ids = new Set(u.cards.map(c => c.id))
+    const uo = disc(`unit:${key}:${u.key}`, !u.isComplete)
+    const ho = disc(`hist:${key}:${u.key}`, false)
+    return jsx(DeliveryUnit, {
+      unit: u,
+      ui: unitUi,
+      open: uo.open,
+      onToggle: uo.toggle,
+      histOpen: ho.open,
+      onHist: ho.toggle,
+      renderCard,
+      isHuman: needsHuman,
+      panel: panelOfUnit(panels, ids),
+      arena: arenaOfCards(arenas, ids)
+    }, `unit:${u.key}`)
+  })
+  const sharedIds = new Set(part.sharedCards.map(c => c.id))
+  const sharedArena = arenaOfCards(arenas, sharedIds) || (part.units.length ? null : arenas[0] || null)
+  const fo = disc(`frame:${key}`, part.framing.defaultOpen)
+  const showFrame = part.sharedCards.length && (!filtering || part.sharedVisible.length)
   return jsxs('section', {
     ...sectionProps,
     children: [
-      head,
+      ...head,
       jsxs('div', {
-        key: 'body',
+        className: 'fc-sb-ws-body',
         id: bodyId,
         children: [
-          jsx(Pipeline, { key: 'pipe', pipe: computePipelineStages(ws.wsCards) }),
-          // Binding order: actionable/active cards, then diagnostic strips, then completed cards.
-          jsxs('div', {
-            key: 'cards',
-            className: 'fc-sb-ws-cards',
-            children: [
-              ...main.map(c => jsx(CardRow, { key: c.id, ctx, card: c, wsCards: ws.wsCards, open: !!ui.cardOpen[c.id], onToggle: () => toggleCard(c.id), trail: ui.trail, panel: panelOf(c), mode, arena: arenaOf(c), ...extraOf(c) })),
-              arenas.length ? jsx(ArenaStrip, { key: `arena:${arenas[0].arena_id}`, ctx, arena: arenas[0] }) : null,
-              panels.length ? jsx(PanelStrip, { key: `panel:${panels[0].id}`, ctx, panel: panels[0], tenant: ws.tenant }) : null,
-              doneCards.length
-                ? jsx(DoneGroup, {
-                    key: 'done',
-                    ctx,
-                    wsKey: key,
-                    cards: doneCards,
-                    wsCards: ws.wsCards,
-                    open: doneOpen,
-                    onToggle: () => ui.setDoneOpen({ ...ui.doneOpen, [key]: !doneOpen }),
-                    cardOpen: ui.cardOpen,
-                    toggleCard,
-                    trail: ui.trail,
-                    panelOf,
-                    mode,
-                    arenaOf,
-                    extraOf
-                  })
-                : null,
-              jsx(TrailStrip, {
-                key: 'trail',
-                tenant: ws.tenant || '',
-                trail: ui.trail,
-                open: !!ui.trailOpen[key],
-                onToggle: () => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })
-              })
-            ]
-          })
+          showFrame
+            ? jsx(InitiativeFramingStrip, {
+                ws,
+                part,
+                mode,
+                ctx,
+                open: fo.open,
+                onToggle: fo.toggle,
+                cards: sortCards(part.sharedVisible, ws.wsCards).map(c => renderCard(c, 0)),
+                arena: sharedArena,
+                designCard: designAwaiting && (!filtering || part.sharedVisible.includes(designAwaiting)) ? designAwaiting : null,
+                designState: 'awaiting'
+              }, 'frame')
+            : null,
+          units.length ? jsx('div', { className: 'fc-sb-units-h', children: `Delivery units · ${units.length}` }, 'uh') : null,
+          ...units,
+          filtering ? null : jsx(TrailStrip, { tenant: ws.tenant || '', trail: ui.trail, open: !!ui.trailOpen[key], onToggle: () => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] }) }, 'trail')
         ]
-      }),
+      }, 'body'),
       modalEl
     ]
   })
@@ -7059,21 +7675,21 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const [status, setStatusChoice] = usePersistedChoice(ctx, 'sidebar.status', STATUS_FILTERS, 'all')
   const [phase, setPhase] = usePersistedChoice(ctx, 'sidebar.phase', PHASE_FILTERS, 'all')
   const [wsOpenByMode, setWsOpenByMode] = useState({ other: {}, done: {} })
-  const [doneOpenByMode, setDoneOpenByMode] = useState({ other: {}, done: {} })
+  const [discOpenByMode, setDiscOpenByMode] = useState({ other: {}, done: {} })
   const [cardOpen, setCardOpen] = useState({})
-  // Workstream and "N completed" overrides are partitioned by filter mode (Done vs everything
-  // else), and the Done partition is reset on entry, so entering Done always auto-expands
-  // completed workstreams and cards while returning to All/Active/Attention restores the
-  // user's earlier choices there.
+  // Workstream, framing-strip, delivery-unit and round-history overrides are partitioned by
+  // filter mode (Done vs everything else), and the Done partition is reset on entry, so
+  // entering Done always opens every disclosure while returning to All/Active/Attention
+  // restores the user's earlier choices there.
   const doneMode = status === 'done' ? 'done' : 'other'
   const wsOpen = wsOpenByMode[doneMode] || {}
   const setWsOpen = next => setWsOpenByMode({ ...wsOpenByMode, [doneMode]: next })
-  const doneOpen = doneOpenByMode[doneMode] || {}
-  const setDoneOpen = next => setDoneOpenByMode({ ...doneOpenByMode, [doneMode]: next })
+  const discOpen = discOpenByMode[doneMode] || {}
+  const setDiscOpen = next => setDiscOpenByMode({ ...discOpenByMode, [doneMode]: next })
   const setStatus = next => {
     if (next === 'done' && status !== 'done') {
       setWsOpenByMode({ ...wsOpenByMode, done: {} })
-      setDoneOpenByMode({ ...doneOpenByMode, done: {} })
+      setDiscOpenByMode({ ...discOpenByMode, done: {} })
     }
     setStatusChoice(next)
   }
@@ -7142,7 +7758,7 @@ function ThreadCardsPane({ ctx, visible = true }) {
       })
     } else {
       const repos = [...new Set(scoped.filter(c => c.pr?.repo).map(c => c.pr.repo))]
-      const ui = { status, wsOpen, setWsOpen, doneOpen, setDoneOpen, cardOpen, setCardOpen, trail, trailOpen, setTrailOpen, workstreams: data?.workstreams, arenas: data?.arenas }
+      const ui = { status, phase, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, trail, trailOpen, setTrailOpen, workstreams: data?.workstreams, arenas: data?.arenas }
       body = groupWorkstreams(byTenant, visibleCards, repos).map(ws =>
         jsx(Workstream, { key: ws.tenant || '__ungrouped', ctx, ws, ui })
       )
@@ -7268,7 +7884,9 @@ export {
   safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView, localVerification, publishEligibility,
   publishRequestBody, formatHarnessAudit, designApprovalState,
   resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta,
-  statusBucket, statusCounts, matchStatus, filterCards, isCompactArena, isCompactPanel, formatReplyPrompt, replyInChat
+  statusBucket, statusCounts, matchStatus, filterCards, isCompactArena, isCompactPanel, formatReplyPrompt, replyInChat,
+  wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow,
+  partitionWorkstreamUnits
 }
 
 export default {

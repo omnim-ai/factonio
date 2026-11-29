@@ -371,18 +371,68 @@ function mountPane({ storage, os, focused = null } = {}) {
   const render = () => { globalThis.__fcHooks = hooks; cardsQueries.length = 0; return expand(pane.render()) }
   return { ctx, rests, render, hooks }
 }
+// Sidebar IA v2: a rendered card is a full card (`article`) or a compact round-history row.
+const isCardNode = n => n.type === 'article' || n.props.className === 'fc-sb-hrow'
+const normText = n => text(n).replace(/\s+/g, ' ').trim()
+const unitsOf = node => findAll(node, n => n.props.className === 'fc-sb-unit').map(u => {
+  const hist = find(u.node, n => n.props['data-action'] === 'toggle-history')
+  const flow = find(u.node, n => n.props.className === 'fc-sb-flow')
+  return {
+    key: u.node.props['data-unit'],
+    state: u.node.props['data-state'],
+    open: u.node.props['data-open'],
+    head: normText(find(u.node, n => n.props.className === 'fc-sb-unit-head').node),
+    flow: flow ? flow.node.props['aria-label'] : null,
+    hist: hist ? { expanded: hist.node.props['aria-expanded'], text: normText(hist.node) } : null,
+    cards: findAll(u.node, isCardNode).map(a => a.node.props['data-id'])
+  }
+})
 const sectionsOf = tree => findAll(tree, n => n.type === 'section').map(h => ({
   label: h.node.props['aria-label'],
   state: h.node.props['data-state'],
   tenant: h.node.props['data-tenant'],
   expanded: find(h.node, n => n.props['data-action'] === 'toggle-ws')?.node.props['aria-expanded'],
-  stages: findAll(h.node, n => n.type === 'li').map(s => s.node.props['aria-label']),
-  cards: findAll(h.node, n => n.type === 'article').map(a => a.node.props['data-id']),
-  mini: !!find(h.node, n => n.props.className === 'fc-sb-mini'),
-  prShortcut: find(find(h.node, n => n.props.className === 'fc-sb-ws-head').node, n => n.type === 'a')?.node.props.href || null,
-  doneToggle: (() => { const d = find(h.node, n => n.props.className === 'fc-sb-done-toggle'); return d ? { expanded: d.node.props['aria-expanded'], text: text(d.node).replace(/\s+/g, ' ').trim() } : null })(),
+  frame: (() => { const f = find(h.node, n => n.props.className === 'fc-sb-frame'); return f ? { open: f.node.props['data-open'], steps: findAll(f.node, n => n.props.className === 'fc-sb-step').map(s => s.node.props.title) } : null })(),
+  units: unitsOf(h.node),
+  cards: findAll(h.node, isCardNode).map(a => a.node.props['data-id']),
+  prChips: findAll(h.node, n => n.props.className === 'fc-sb-prchip').map(c => ({ text: normText(c.node), state: c.node.props['data-state'], href: c.node.props.href || null })),
+  meta: (() => { const mt = find(h.node, n => n.props.className === 'fc-sb-ws-meta'); return mt ? normText(mt.node) : null })(),
   text: text(h.node).replace(/\s+/g, ' ')
 }))
+// Opens every collapsed workstream, framing strip, delivery unit and round history; with
+// `cards`, also expands each compact history row into its full card (drawer open).
+const DISCLOSURES = ['toggle-ws', 'toggle-frame', 'toggle-unit', 'toggle-history']
+function expandDisclosures(m, tree, { cards = false } = {}) {
+  for (let i = 0; i < 200; i++) {
+    const hit = find(tree, n => (DISCLOSURES.includes(n.props['data-action']) && n.props['aria-expanded'] === 'false') || (cards && n.props['data-action'] === 'open-history-card'))
+    if (!hit) return tree
+    fire(hit); tree = m.render()
+  }
+  throw new Error('expandDisclosures did not settle')
+}
+// Body reading order: cards, strips, history disclosures and the trail strip (DOM order).
+const BODY_ITEMS = ['fc-sb-panel', 'fc-sb-hist', 'fc-sb-trail', 'fc-sb-frame', 'fc-sb-unit']
+function bodyItemsOf(node) {
+  return findAll(node, n => n.type === 'article' || BODY_ITEMS.includes(String(n.props.className || '').split(' ')[0]))
+    .map(h => {
+      const c = String(h.node.props.className || '').split(' ')
+      if (h.node.type === 'article') return `card:${h.node.props['data-id']}`
+      return c.includes('fc-sb-arena') ? 'fc-sb-arena' : c[0]
+    })
+}
+// Opens a card's drawer (revealing a history row first); a no-op when the drawer is open.
+function openDrawer(m, tree, id) {
+  tree = revealCard(m, tree, id)
+  const art = find(tree, n => n.type === 'article' && n.props['data-id'] === id)
+  if (art && art.node.props['data-open'] !== 'true') { fire(find(art.node, n => n.props['data-action'] === 'toggle-card')); tree = m.render() }
+  return tree
+}
+function revealCard(m, tree, id) {
+  tree = expandDisclosures(m, tree)
+  const row = find(tree, n => n.props.className === 'fc-sb-hrow' && n.props['data-id'] === id)
+  if (row) { fire(find(row.node, n => n.props['data-action'] === 'open-history-card')); tree = m.render() }
+  return tree
+}
 const tilesOf = tree => Object.fromEntries(findAll(tree, n => n.props.className === 'fc-sb-stat').map(h => [h.node.props['data-value'], { n: text(find(h.node, x => x.props.className === 'fc-sb-stat-n').node).trim(), pressed: h.node.props['aria-pressed'], hot: h.node.props['data-hot'] || null }]))
 const segOf = (tree, label) => Object.fromEntries(find(tree, n => n.props.role === 'group' && n.props['aria-label'] === label).node.props.children.filter(Boolean).map(b => [b.props['data-value'], b.props['aria-pressed']]))
 const phaseSelOf = tree => find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase')
@@ -498,12 +548,23 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   fire(find(tree, byAttr('data-action', 'dashboard')))
   pop.dashboardNav = [...navigations]
 
-  // "N completed" disclosure expands on click
+  // The unit's "Round history" disclosure expands on click, as compact rows grouped by round.
   const sidebarSec = () => find(tree, n => n.type === 'section' && n.props['data-tenant'] === SIDEBAR)
-  fire(find(sidebarSec().node, n => n.props.className === 'fc-sb-done-toggle'))
+  fire(find(sidebarSec().node, byAttr('data-action', 'toggle-history')))
   tree = m.render()
   pop.afterDisclosure = sectionsOf(tree).find(s => s.tenant === SIDEBAR)
-  // Completed workstream expands on click, showing pipeline + every card, no disclosure
+  pop.historyRows = findAll(sidebarSec().node, n => n.props.className === 'fc-sb-rgroup').map(g => ({
+    round: normText(find(g.node, n => n.type === 'h4').node),
+    rows: findAll(g.node, n => n.props.className === 'fc-sb-hrow').map(r => ({ id: r.node.props['data-id'], superseded: r.node.props['data-superseded'] || null, text: normText(r.node), icon: find(r.node, n => n.type === 'svg' || n.props.className === 'fc-sb-dot').node.props.className }))
+  }))
+  // A history row expands into its full card (drawer open); the card's toggle folds it back.
+  fire(find(find(sidebarSec().node, n => n.props.className === 'fc-sb-hrow' && n.props['data-id'] === 't_4ab36a11').node, byAttr('data-action', 'open-history-card')))
+  tree = m.render()
+  const histArt = find(sidebarSec().node, n => n.type === 'article' && n.props['data-id'] === 't_4ab36a11')
+  pop.historyCard = { open: histArt?.node.props['data-open'] || null, drawer: !!(histArt && find(histArt.node, n => n.type === 'dl')) }
+  fire(find(histArt.node, byAttr('data-action', 'toggle-card'))); tree = m.render()
+  pop.historyCardFolded = !!find(sidebarSec().node, n => n.props.className === 'fc-sb-hrow' && n.props['data-id'] === 't_4ab36a11')
+  // Completed workstream expands on click: framing strip + collapsed merged/complete unit.
   fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === PILL).node, byAttr('data-action', 'toggle-ws')))
   tree = m.render()
   pop.completedExpanded = sectionsOf(tree).find(s => s.tenant === PILL)
@@ -561,7 +622,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   const filters = {}
   fire(find(tree, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === 'done'))
   tree = m.render()
-  filters.done = { tiles: headerOf(tree).tiles, sections: sectionsOf(tree).map(s => ({ tenant: s.tenant, cards: s.cards, doneToggle: s.doneToggle })) }
+  filters.done = { tiles: headerOf(tree).tiles, sections: sectionsOf(tree).map(s => ({ tenant: s.tenant, cards: s.cards, units: s.units.map(u => ({ open: u.open, hist: u.hist })), frame: s.frame })) }
   fire(find(tree, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === 'done'))
   tree = m.render()
   filters.doneToggledOff = headerOf(tree).tiles.all.pressed
@@ -574,7 +635,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   fire(find(tree, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === 'all'))
   selectPhase(tree, 'verify')
   tree = m.render()
-  filters.verify = { phase: headerOf(tree).phase, sections: sectionsOf(tree).map(s => ({ tenant: s.tenant, cards: s.cards, doneToggle: s.doneToggle })) }
+  filters.verify = { phase: headerOf(tree).phase, sections: sectionsOf(tree).map(s => ({ tenant: s.tenant, cards: s.cards, hist: s.units.map(u => u.hist), frame: s.frame })) }
   // Filter mismatch: Attention · Design
   selectPhase(tree, 'design')
   tree = m.render()
@@ -595,16 +656,17 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), os, focused: 'sess_9c41e2' })
   tree = m.render()
   const secOf = tenant => sectionsOf(tree).find(s => s.tenant === tenant)
-  const toggleDone = tenant => { fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant).node, n => n.props.className === 'fc-sb-done-toggle')); tree = m.render() }
+  const toggleDone = tenant => { fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant).node, byAttr('data-action', 'toggle-history'))); tree = m.render() }
   const statusTile = v => { fire(find(tree, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === v)); tree = m.render() }
-  toggleDone(SIDEBAR); reentry.allExpanded = secOf(SIDEBAR).doneToggle
-  toggleDone(SIDEBAR); reentry.allCollapsed = { doneToggle: secOf(SIDEBAR).doneToggle, cards: secOf(SIDEBAR).cards }
-  statusTile('done'); reentry.done = { doneToggle: secOf(SIDEBAR).doneToggle, cards: secOf(SIDEBAR).cards }
-  toggleDone(SIDEBAR); reentry.doneCollapsed = { doneToggle: secOf(SIDEBAR).doneToggle, cards: secOf(SIDEBAR).cards }
-  toggleDone(SIDEBAR); reentry.doneReexpanded = secOf(SIDEBAR).doneToggle
+  const histOf = tenant => secOf(tenant).units[0].hist
+  toggleDone(SIDEBAR); reentry.allExpanded = histOf(SIDEBAR)
+  toggleDone(SIDEBAR); reentry.allCollapsed = { doneToggle: histOf(SIDEBAR), cards: secOf(SIDEBAR).cards }
+  statusTile('done'); reentry.done = { doneToggle: histOf(SIDEBAR), cards: secOf(SIDEBAR).cards }
+  toggleDone(SIDEBAR); reentry.doneCollapsed = { doneToggle: histOf(SIDEBAR), cards: secOf(SIDEBAR).cards }
+  toggleDone(SIDEBAR); reentry.doneReexpanded = histOf(SIDEBAR)
   toggleDone(SIDEBAR)
-  statusTile('all'); reentry.backToAll = { doneToggle: secOf(SIDEBAR).doneToggle, cards: secOf(SIDEBAR).cards }
-  statusTile('done'); reentry.doneAgain = secOf(SIDEBAR).doneToggle
+  statusTile('all'); reentry.backToAll = { doneToggle: histOf(SIDEBAR), cards: secOf(SIDEBAR).cards }
+  statusTile('done'); reentry.doneAgain = histOf(SIDEBAR)
   filters.reentry = reentry
   sb.populated = pop
   sb.filters = filters
@@ -704,14 +766,8 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   // Superseded phase cards: expand every workstream and read its pipeline stages.
   cardsState = { data: { cards: SUPERSEDED }, isLoading: false, isError: false }
   m = mountPane({ focused: null })
-  tree = m.render()
-  for (const s of sectionsOf(tree)) {
-    if (s.expanded === 'false') {
-      fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === s.tenant).node, byAttr('data-action', 'toggle-ws')))
-      tree = m.render()
-    }
-  }
-  sb.superseded = Object.fromEntries(sectionsOf(tree).map(s => [s.tenant.slice(SUP.length), { state: s.state, stages: s.stages }]))
+  tree = expandDisclosures(m, m.render())
+  sb.superseded = Object.fromEntries(sectionsOf(tree).map(s => [s.tenant.slice(SUP.length), { state: s.state, units: s.units.map(u => ({ state: u.state, flow: u.flow })) }]))
 
   // Duration rendering on card rows.
   cardsState = { data: { cards: DURATION }, isLoading: false, isError: false }
@@ -1674,7 +1730,7 @@ async function runTrailScenarios(report) {
     if (!st) return null
     const btn = find(st.node, n => n.props.className === 'fc-sb-trail-toggle').node
     const list = find(st.node, n => n.props.className === 'fc-sb-trail-list')
-    const cards = find(sec.node, n => n.props.className === 'fc-sb-ws-cards').node.props.children.filter(Boolean)
+    const cards = find(sec.node, n => n.props.className === 'fc-sb-ws-body').node.props.children.filter(Boolean)
     const last = cards[cards.length - 1]
     return {
       isLastChild: !!last && (last === st.node || (last.props && last.props.className === 'fc-sb-trail')),
@@ -1736,7 +1792,7 @@ async function runTrailScenarios(report) {
   navigations.length = 0
   m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
   tree = m.render()
-  sb.collapsed = { meta: stripOf(tree, META), sidebar: stripOf(tree, SIDEBAR), pillWsCollapsed: secNode(tree, PILL) ? stripOf(tree, PILL) : 'absent', stages: sectionsOf(tree).find(x => x.tenant === META).stages }
+  sb.collapsed = { meta: stripOf(tree, META), sidebar: stripOf(tree, SIDEBAR), pillWsCollapsed: secNode(tree, PILL) ? stripOf(tree, PILL) : 'absent', units: sectionsOf(tree).find(x => x.tenant === META).units.length }
   fire(find(secNode(tree, META).node, byAttr('data-action', 'toggle-trail'))); tree = m.render()
   sb.expanded = stripOf(tree, META)
   fire(find(secNode(tree, META).node, byAttr('data-action', 'open-trail')))
@@ -2369,8 +2425,9 @@ async function runPolishScenarios(report) {
     const bar = find(st.node, cls('fc-sb-strip-bar'))
     const tag = find(bar.node, n => n.props.className === 'fc-sb-tag')
     const callout = find(st.node, cls('fc-sb-callout'))
-    const body = sec.node.props.children[1].props.children.filter(Boolean).map(ch => ch.props.className || ch.type)
-    const wsCards = find(sec.node, cls('fc-sb-ws-cards')).node.props.children.flat(Infinity).filter(Boolean)
+    const body = find(sec.node, cls('fc-sb-ws-body')).node.props.children.filter(Boolean).map(ch => ch.props.className || ch.type)
+    const host = st.anc[st.anc.length - 1]
+    const wsCards = host.props.children.flat(Infinity).filter(Boolean)
     return {
       label: st.node.props['aria-label'], role: st.node.props.role,
       consensus: st.node.props['data-consensus'], disagree: st.node.props['data-disagree'],
@@ -2398,13 +2455,7 @@ async function runPolishScenarios(report) {
   trailState = { data: PANEL_TRAIL, isLoading: false, isError: false }
   m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
   tree = m.render()
-  for (const sec of sectionsOf(tree)) {
-    if (sec.expanded === 'false') { fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === sec.tenant).node, byAttr('data-action', 'toggle-ws'))); tree = m.render() }
-  }
-  for (const sec of sectionsOf(tree)) {
-    const tg = find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === sec.tenant).node, cls('fc-sb-done-toggle'))
-    if (tg && tg.node.props['aria-expanded'] === 'false') { fire(tg); tree = m.render() }
-  }
+  tree = expandDisclosures(m, tree, { cards: true })
   // Record each panel strip's default fold state, then expand folded (clean-pass) strips to read their body.
   for (const sec of sectionsOf(tree)) {
     const st = find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === sec.tenant).node, isPanelStrip)
@@ -2413,17 +2464,17 @@ async function runPolishScenarios(report) {
     stripInit[sec.tenant] = { compact: st.node.props['data-compact'], open: st.node.props['data-open'], expanded: bar.props['aria-expanded'], bar: norm(bar), body: !!find(st.node, cls('fc-sb-strip-body')) }
     if (st.node.props['data-open'] === 'false') { fire(find(st.node, byAttr('data-action', 'toggle-strip'))); tree = m.render() }
   }
-  S.sections = sectionsOf(tree).map(x => ({ tenant: x.tenant, state: x.state, stages: x.stages }))
+  S.sections = sectionsOf(tree).map(x => ({ tenant: x.tenant, state: x.state, units: x.units.map(u => ({ state: u.state, flow: u.flow })) }))
   S.header = headerOf(tree).tiles
   S.dis = readStrip(tree, WS_DIS)
   S.pend = readStrip(tree, WS_PEND)
   S.rec = readStrip(tree, WS_REC)
   S.miss = readStrip(tree, WS_MISS)
-  fire(find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_m0').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
+  tree = openDrawer(m, tree, 't_m0')
   const mdl = find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_m0').node, n => n.type === 'dl').node
   S.missDrawer = Object.fromEntries(findAll(mdl, n => n.type === 'dd').map(h => [h.node.props['data-field'], norm(h.node)]))
   S.cards = Object.fromEntries(['t_8f2a', 't_8f2b', 't_8f2c', 't_w3', 't_imp'].map(id => [id, cardTop(tree, id)]))
-  fire(find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_8f2a').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
+  tree = openDrawer(m, tree, 't_8f2a')
   const dl = find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_8f2a').node, n => n.type === 'dl').node
   S.drawer = {
     order: findAll(dl, n => n.type === 'dd').map(h => h.node.props['data-field']),
@@ -2432,13 +2483,13 @@ async function runPolishScenarios(report) {
     panelTone: find(findAll(dl, n => n.type === 'dd' && n.props['data-field'] === 'panel')[0].node, cls('fc-sb-tag')).node.props['data-tone'],
     peers: findAll(findAll(dl, n => n.type === 'dd' && n.props['data-field'] === 'peers')[0].node, cls('fc-sb-vendor')).map(h => h.node.props['data-verdict'])
   }
-  fire(find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_imp').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
+  tree = openDrawer(m, tree, 't_imp')
   S.nonPanelDrawer = findAll(find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_imp').node, n => n.type === 'dl').node, n => n.type === 'dd').map(h => h.node.props['data-field'])
   // trail still loading: panel strip renders from /cards alone (no extra requests)
   trailState = { data: undefined, isLoading: true, isError: false }
   m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
   tree = m.render()
-  fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === WS_REC).node, byAttr('data-action', 'toggle-ws'))); tree = m.render()
+  tree = expandDisclosures(m, tree)
   S.trailLoading = { rec: readStrip(tree, WS_REC) }
   otherQueries.length = 0
   trailQueries.length = 0
@@ -2630,7 +2681,7 @@ async function runWave5Scenarios(report) {
       report: rep ? { ready: rep.node.props['data-ready'], text: norm(rep.node), title: rep.node.props.title, icon: iconOf(rep.node) } : null,
       meta: norm(find(sec, hasCls('fc-sb-ws-meta')).node),
       bodyOrder: body ? body.node.props.children.filter(Boolean).map(n => classOf(n).split(' ').filter(c => c !== 'fc-sb-panel').join(' ') || classOf(n)) : null,
-      cardsOrder: (() => { const w = find(sec, hasCls('fc-sb-ws-cards')); return w ? w.node.props.children.flat(Infinity).filter(Boolean).map(n => (hasCls('fc-sb-arena')(n) ? 'fc-sb-arena' : classOf(n).split(' ')[0])) : null })(),
+      cardsOrder: body ? bodyItemsOf(body.node) : null,
       arena: readArena(find(sec, hasCls('fc-sb-arena'))),
       cards: Object.fromEntries(findAll(sec, n => n.type === 'article').map(a => {
         const tag = find(a.node, hasCls('fc-sb-arena-tag'))
@@ -2663,12 +2714,7 @@ async function runWave5Scenarios(report) {
     trailState = trail
     const m = mountPane({ focused: null })
     m5Render = m.render
-    let tree = m.render()
-    for (const d of findAll(tree, n => n.props.className === 'fc-sb-done-toggle' && n.props['aria-expanded'] === 'false')) {
-      const ws = d.anc.find(a => a.type === 'section')
-      fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === ws.props['data-tenant']).node, n => n.props.className === 'fc-sb-done-toggle'))
-      tree = m.render()
-    }
+    let tree = expandDisclosures(m, m.render(), { cards: true })
     const stripKey = n => n.props['data-arena'] || n.props['data-panel']
     for (const h of findAll(tree, hasCls('fc-sb-strip'))) {
       STRIP_INIT[stripKey(h.node)] = { compact: h.node.props['data-compact'], open: h.node.props['data-open'], bar: norm(find(h.node, hasCls('fc-sb-strip-bar')).node), body: !!find(h.node, hasCls('fc-sb-strip-body')) }
@@ -2679,7 +2725,7 @@ async function runWave5Scenarios(report) {
     }
     for (const id of openIds) {
       const art = find(tree, n => n.type === 'article' && n.props['data-id'] === id)
-      if (!art) continue
+      if (!art || art.node.props['data-open'] === 'true') continue
       fire(find(art.node, byAttr('data-action', 'toggle-card')))
       tree = m.render()
     }
@@ -3054,28 +3100,21 @@ async function runControlPlaneScenarios(report) {
   // panel strip; every other completed card collapses into the DoneGroup.
   S.humanTurn = (() => {
     const sec = secOf(tree, PUBT).node
-    const cardsCol = find(sec, n => n.props.className === 'fc-sb-ws-cards').node
-    const dt = find(sec, n => n.props.className === 'fc-sb-done-toggle')
+    const cardsCol = find(sec, n => n.props.className === 'fc-sb-ws-body').node
+    const dt = find(sec, byAttr('data-action', 'toggle-history'))
     const strip = find(sec, hasCls('fc-sb-panel'))
     return {
       state: sec.props['data-state'], human: sec.props['data-human'] ?? null,
       expanded: find(sec, byAttr('data-action', 'toggle-ws')).node.props['aria-expanded'],
       badge: (() => { const b = find(sec, hasCls('fc-sb-badge')); return b ? [b.node.props['data-tone'], norm(b.node)] : null })(),
-      order: cardsCol.props.children.flat(Infinity).filter(Boolean).map(n => (n.type === 'article' ? `card:${n.props['data-id']}` : classOf(n).split(' ')[0])),
+      order: bodyItemsOf(cardsCol),
       cardHuman: artOf(tree, 't_pimpl').node.props['data-human'] ?? null,
       doneToggle: dt ? { expanded: dt.node.props['aria-expanded'], text: norm(dt.node) } : null,
       strip: strip ? { compact: strip.node.props['data-compact'], open: strip.node.props['data-open'], bar: norm(find(strip.node, hasCls('fc-sb-strip-bar')).node) } : null
     }
   })()
-  // Expand every collapsed workstream and done group so finished cards render.
-  for (const w of findAll(tree, n => n.props['data-action'] === 'toggle-ws' && n.props['aria-expanded'] === 'false')) {
-    const ws = w.anc.find(a => a.type === 'section')
-    fire(find(secOf(tree, ws.props['data-tenant']).node, byAttr('data-action', 'toggle-ws'))); tree = m.render()
-  }
-  for (const d of findAll(tree, n => n.props.className === 'fc-sb-done-toggle' && n.props['aria-expanded'] === 'false')) {
-    const ws = d.anc.find(a => a.type === 'section')
-    fire(find(secOf(tree, ws.props['data-tenant']).node, n => n.props.className === 'fc-sb-done-toggle')); tree = m.render()
-  }
+  // Expand every collapsed disclosure so finished cards render (history rows as full cards).
+  tree = expandDisclosures(m, tree, { cards: true })
   const pubBtn = t => find(artOf(t, 't_pimpl').node, byAttr('data-action', 'publish-pr'))
   S.publishButtons = findAll(tree, byAttr('data-action', 'publish-pr')).map(h => h.anc.find(a => a.type === 'article').props['data-id'])
   S.mainCards = findAll(secOf(tree, PUBT).node, n => n.type === 'article' && !n.props.className?.includes?.('done')).map(h => h.node.props['data-id'])
@@ -3180,9 +3219,11 @@ async function runControlPlaneScenarios(report) {
   globalThis.__fcUseQuery = prevUseQuery
 
   // Design approval strip: Approve -> confirm group -> POST /trail/decisions (no actor).
-  const strip = t => find(artOf(t, 't_dsg').node, hasCls('fc-sb-appr'))
+  // Sidebar IA v2: the approval controls sit in the framing strip's action row, outside its toggle.
+  const strip = t => find(find(t, n => hasCls('fc-sb-frame-acts')(n) && n.props['data-card'] === 't_dsg').node, hasCls('fc-sb-appr'))
   S.designStrip = { state: strip(tree).node.props['data-state'], text: norm(strip(tree).node) }
-  S.designOnlyDesign = findAll(tree, hasCls('fc-sb-appr')).map(h => h.anc.find(a => a.type === 'article').props['data-id'])
+  S.designOnlyDesign = findAll(tree, hasCls('fc-sb-appr')).map(h => h.anc.find(a => hasCls('fc-sb-frame-acts')(a) || a.type === 'article').props['data-card'] ?? 'nested-in-card')
+  S.designActsOutsideToggle = findAll(tree, hasCls('fc-sb-appr')).every(h => !h.anc.some(a => a.type === 'button'))
   fire(find(strip(tree).node, byAttr('data-action', 'design-revise'))); tree = m.render()
   S.reviseOpen = { text: norm(strip(tree).node), confirmDisabled: !!find(strip(tree).node, byAttr('data-action', 'design-confirm')).node.props.disabled }
   fire(find(strip(tree).node, byAttr('data-action', 'design-cancel'))); tree = m.render()
@@ -3506,17 +3547,7 @@ await runTrailMemoScenarios(report)
   cardsState = { data: { cards: TRI_CARDS, counts: TRI_COUNTS }, isLoading: false, isError: false }
   try {
     const m = mountPane({ focused: null })
-    let tree = m.render()
-    for (const sec of sectionsOf(tree)) {
-      if (sec.expanded === 'false') {
-        fire(find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === sec.tenant).node, byAttr('data-action', 'toggle-ws')))
-        tree = m.render()
-      }
-    }
-    for (const sec of sectionsOf(tree)) {
-      const toggle = find(find(tree, n => n.type === 'section' && n.props['data-tenant'] === sec.tenant).node, n => n.props.className === 'fc-sb-done-toggle')
-      if (toggle && toggle.node.props['aria-expanded'] === 'false') { fire(toggle); tree = m.render() }
-    }
+    const tree = expandDisclosures(m, m.render(), { cards: true })
     tri.sections = sectionsOf(tree).map(x => ({ tenant: x.tenant, state: x.state, cards: x.cards }))
     tri.verdictTags = findAll(tree, n => n.props && n.props['data-verdict']).map(h => ({ verdict: h.node.props['data-verdict'], tone: h.node.props['data-tone'] ?? null, text: text(h.node).trim() }))
   } catch (e) { tri.sidebarError = String(e && e.stack || e) }
@@ -3728,7 +3759,7 @@ async function runSidebarTriageScenarios(report) {
   ] }, isLoading: false, isError: false }
   const dm = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
   let dt = dm.render()
-  const snap = () => ({ tiles: tilesOf(dt), shipped: sectionsOf(dt).find(x => x.tenant === shipped) || null, articles: findAll(dt, n => n.type === 'article').map(h => h.node.props['data-id']).sort() })
+  const snap = () => ({ tiles: tilesOf(dt), shipped: sectionsOf(dt).find(x => x.tenant === shipped) || null, articles: findAll(dt, isCardNode).map(h => h.node.props['data-id']).sort() })
   const tile = v => { fire(find(dt, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === v)); dt = dm.render() }
   const toggleShipped = () => { fire(find(find(dt, n => n.type === 'section' && n.props['data-tenant'] === shipped).node, byAttr('data-action', 'toggle-ws'))); dt = dm.render() }
   U.doneExpands = { all: snap() }
@@ -4151,10 +4182,11 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(h["row2"], ["Scope", "phase"])
         self.assertEqual(h["phaseOptions"], ["All phases", "Define", "Design", "Implement", "Verify"])
         self.assertTrue(h["dashboard"])
-        # Disjoint buckets: Active + Needs action + Done == All (3 + 2 + 11 == 16); the unresolved
-        # rejected black-box card counts once, under Needs action.
+        # Disjoint buckets: Active + Needs action + Done == All (3 + 1 + 12 == 16). PR #44's fix
+        # round supersedes its round-1 black-box reject inside the same delivery unit, so the
+        # reject counts under Done and only the needs-input fix card needs action.
         tiles = {k: int(v["n"]) for k, v in h["tiles"].items()}
-        self.assertEqual(tiles, {"all": 16, "active": 3, "attention": 2, "done": 11})
+        self.assertEqual(tiles, {"all": 16, "active": 3, "attention": 1, "done": 12})
         self.assertEqual(tiles["active"] + tiles["attention"] + tiles["done"], tiles["all"])
         self.assertEqual(h["tileLabels"], [["all", "All", "All cards in scope"], ["active", "Active", "Running, queued and in review"], ["attention", "Needs action", "Active blockers and human actions"], ["done", "Done", "Cleanly completed"]])
         self.assertEqual(h["tiles"]["attention"]["hot"], "true")
@@ -4163,21 +4195,25 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_status_and_phase_filters(self):
         f = self.report["sidebar"]["filters"]
-        self.assertEqual(f["attention"], [{"tenant": "tozes-factonio-improve-factonio-sidebar", "cards": ["t_4ab36a14", "t_4ab36a11"]}])
-        self.assertEqual(f["active"], [{"tenant": "tozes-factonio-enrich-cards-metadata", "cards": ["t_a1b2c3e0", "t_a1b2c3d4", "t_a1b2c3e1"]}])
+        self.assertEqual(f["attention"], [{"tenant": "tozes-factonio-improve-factonio-sidebar", "cards": ["t_4ab36a14"]}])
+        self.assertEqual(f["active"], [{"tenant": "tozes-factonio-enrich-cards-metadata", "cards": ["t_a1b2c3d4", "t_a1b2c3e0", "t_a1b2c3e1"]}])
         self.assertEqual(f["doneToggledOff"], "true")  # clicking the pressed tile returns to All
         verify_cards = [c for sec in f["verify"]["sections"] for c in sec["cards"]]
         self.assertEqual(sorted(verify_cards), sorted(["t_4ab36a11", "t_4ab36a10", "t_a1b2c3e0", "t_a1b2c3e1", "t_39c1aa04", "t_39c1aa05"]))
         self.assertEqual(f["verify"]["phase"]["verify"], "true")
-        # Done filter auto-expands the "N completed" disclosure
+        # A phase filter opens round histories holding matching cards; the framing strip and trail hide.
+        self.assertEqual([s["frame"] for s in f["verify"]["sections"]], [None, None, None])
+        # Done opens every framing strip, unit and round history, so every Done card is mounted.
         done = {s["tenant"]: s for s in f["done"]["sections"]}
-        self.assertEqual(done["tozes-factonio-improve-factonio-sidebar"]["doneToggle"]["expanded"], "true")
-        self.assertEqual(done["tozes-factonio-enrich-cards-metadata"]["doneToggle"]["expanded"], "true")
+        for sec in done.values():
+            self.assertEqual(sec["frame"]["open"], "true")
+            self.assertEqual([(u["open"], u["hist"]["expanded"]) for u in sec["units"]], [("true", "true")])
+        self.assertEqual(sum(len(s["cards"]) for s in f["done"]["sections"]), int(f["done"]["tiles"]["done"]["n"]))
         self.assertEqual(f["done"]["tiles"]["done"]["pressed"], "true")
 
     def test_done_filter_expands_after_disclosure_collapsed_under_all(self):
         r = self.report["sidebar"]["filters"]["reentry"]
-        completed = ["t_4ab36a09", "t_4ab36a0b", "t_4ab36a0d", "t_4ab36a10"]
+        completed = ["t_4ab36a0d", "t_4ab36a10", "t_4ab36a11"]
         self.assertEqual(r["allExpanded"]["expanded"], "true")
         self.assertEqual(r["allCollapsed"]["doneToggle"]["expanded"], "false")
         self.assertTrue(set(completed).isdisjoint(r["allCollapsed"]["cards"]))
@@ -4261,7 +4297,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(st["errorNoData"]["empty"]["title"], "No Factonio cards yet")
 
     # --- workstreams, pipeline & cards ---------------------------------------
-    def test_workstream_grouping_ordering_and_pipeline(self):
+    def test_workstream_grouping_ordering_and_delivery_units(self):
         secs = self.report["sidebar"]["populated"]["sections"]
         self.assertEqual(
             [s["label"] for s in secs],
@@ -4271,71 +4307,102 @@ class TestDesktopPlugin(unittest.TestCase):
                 "statusbar-pill-counts workstream, completed",
             ],
         )
-        self.assertEqual(secs[0]["stages"], ["Define: done", "Design: done", "Implement: blocked", "Verify: diff done, black-box rejected"])
-        self.assertEqual(secs[1]["stages"], ["Define: done", "Design: skipped", "Implement: queued", "Verify: diff running, black-box queued"])
-        # done/total counts only cleanly completed cards (the unresolved black-box reject is not done).
-        self.assertIn("factonio · 4/6 done", secs[0]["text"])
-        self.assertIn("2 attn", secs[0]["text"])
-        self.assertEqual(secs[0]["prShortcut"], "https://github.com/tozes/factonio/pull/44")
-        # attention first, then running, then queued within a workstream
-        self.assertEqual(secs[0]["cards"], ["t_4ab36a14", "t_4ab36a11"])
-        self.assertEqual(secs[1]["cards"], ["t_a1b2c3e0", "t_a1b2c3d4", "t_a1b2c3e1"])
+        # Shared Define -> Design framing strip (folded when done), then one lane per delivery unit.
+        self.assertEqual(secs[0]["frame"], {"open": "false", "steps": ["Define: done", "Design: done"]})
+        self.assertEqual(secs[1]["frame"], {"open": "false", "steps": ["Define: done", "Design: skipped"]})
+        u44 = secs[0]["units"][0]
+        self.assertEqual((u44["key"], u44["state"], u44["open"]), ("pr:tozes/factonio#44", "needs_input", "true"))
+        self.assertEqual(u44["head"], "#44 Tabbed sidebar pane with scope, status and phase filters 1 Needs reply")
+        # The fix-round implement card (no `pr`) joins PR #44 through its parent link, and its
+        # Diff/BB nodes reset to pending instead of showing the stale round-1 reject.
+        self.assertEqual(u44["flow"], "Fix round 1: Implement waiting for your reply, Diff check pending, Black-box check pending, gate pending")
+        u42 = secs[1]["units"][0]
+        self.assertEqual((u42["key"], u42["state"]), ("pr:tozes/factonio#42", "running"))
+        self.assertEqual(u42["flow"], "Fix round 1: Implement queued, Diff check running, Black-box check queued, gate pending")
+        # A unit-level summary replaces raw done/total card counts.
+        self.assertEqual(secs[0]["meta"], "factonio · 1 PR · 1 need action")
+        self.assertEqual(secs[1]["meta"], "factonio · 1 PR · 1 active")
+        self.assertNotIn("/6 done", secs[0]["text"])
+        # Every PR is a status chip; the fix-round loop suffix rides on unmerged chips.
+        self.assertEqual(secs[0]["prChips"], [{"text": "#44 1", "state": "open", "href": "https://github.com/tozes/factonio/pull/44"}])
+        self.assertEqual(secs[1]["prChips"], [{"text": "#42 1", "state": "running", "href": "https://github.com/tozes/factonio/pull/42"}])
+        # Spotlight shows only active/actionable cards (chronological); history is folded.
+        self.assertEqual(secs[0]["cards"], ["t_4ab36a14"])
+        self.assertEqual(secs[1]["cards"], ["t_a1b2c3d4", "t_a1b2c3e0", "t_a1b2c3e1"])
 
     def test_completed_workstream_collapsed_by_default(self):
         pop = self.report["sidebar"]["populated"]
         done_ws = pop["sections"][2]
         self.assertEqual(done_ws["expanded"], "false")
-        self.assertTrue(done_ws["mini"])
         self.assertEqual(done_ws["cards"], [])
-        self.assertEqual(done_ws["stages"], [])
-        self.assertEqual(done_ws["prShortcut"], "https://github.com/tozes/factonio/pull/39")
+        self.assertEqual(done_ws["units"], [])
+        self.assertEqual(done_ws["meta"], "factonio · 1 PR")
+        self.assertEqual(done_ws["prChips"], [{"text": "#39", "state": "open", "href": "https://github.com/tozes/factonio/pull/39"}])
         exp = pop["completedExpanded"]
         self.assertEqual(exp["expanded"], "true")
-        self.assertEqual(len(exp["cards"]), 5)
-        self.assertIsNone(exp["doneToggle"])
-        self.assertEqual(exp["stages"], ["Define: done", "Design: done", "Implement: done", "Verify: diff done, black-box done"])
+        self.assertEqual(exp["frame"], {"open": "false", "steps": ["Define: done", "Design: done"]})
+        # A cleanly completed unit auto-collapses to a one-line summary row.
+        self.assertEqual(exp["units"], [{"key": "pr:tozes/factonio#39", "state": "done", "open": "false", "head": "#39 · Running/blocked counts in the status bar Passed", "flow": None, "hist": None, "cards": []}])
+        self.assertEqual(exp["cards"], [])
 
-    def test_completed_cards_disclosure(self):
+    def test_round_history_disclosure(self):
         pop = self.report["sidebar"]["populated"]
-        ws = pop["sections"][0]
-        self.assertEqual(ws["doneToggle"], {"expanded": "false", "text": "4 completed define · design · implement · diff"})
-        self.assertEqual(pop["sections"][1]["doneToggle"]["text"], "2 completed define · implement")
+        self.assertEqual(pop["sections"][0]["units"][0]["hist"], {"expanded": "false", "text": "Round history · 1 fix round"})
+        self.assertEqual(pop["sections"][1]["units"][0]["hist"], {"expanded": "false", "text": "Round history · 1 fix round"})
         after = pop["afterDisclosure"]
-        self.assertEqual(after["doneToggle"]["expanded"], "true")
-        self.assertEqual(after["cards"], ["t_4ab36a14", "t_4ab36a11", "t_4ab36a09", "t_4ab36a0b", "t_4ab36a0d", "t_4ab36a10"])
+        self.assertEqual(after["units"][0]["hist"]["expanded"], "true")
+        self.assertEqual(after["cards"], ["t_4ab36a14", "t_4ab36a0d", "t_4ab36a10", "t_4ab36a11"])
+        rows = pop["historyRows"]
+        self.assertEqual([g["round"] for g in rows], ["Round 1"])
+        self.assertEqual([r["id"] for r in rows[0]["rows"]], ["t_4ab36a0d", "t_4ab36a10", "t_4ab36a11"])
+        sup = rows[0]["rows"][2]
+        # Superseded reject: struck row with a muted X stroke icon, never the pending ring.
+        self.assertEqual((sup["superseded"], sup["icon"]), ("true", "fc-sb-i fc-sb-i--sup"))
+        self.assertEqual(sup["text"], "BB reject Keyboard and theme acceptance run 16m 0s")
+        self.assertEqual([r["icon"] for r in rows[0]["rows"][:2]], ["fc-sb-dot", "fc-sb-dot"])
+        # A history row expands into its full card with the drawer open; the card toggle folds it back.
+        self.assertEqual(pop["historyCard"], {"open": "true", "drawer": True})
+        self.assertTrue(pop["historyCardFolded"])
 
     def test_multi_round_verify_recovery_and_ungrouped(self):
         rec = self.report["sidebar"]["recovery"]
         labels = [s["label"] for s in rec["sections"]]
         self.assertEqual(labels, ["Ungrouped workstream, attention", "recover workstream, completed"])
-        self.assertEqual(
-            rec["recoverExpanded"]["stages"],
-            ["Define: done", "Design: skipped", "Implement: done", "Verify: diff done, black-box done"],
-        )
+        # Targetless legacy cards partition structurally: PR #42, the unlinked verify lanes, and a
+        # pre-PR fix-round implement card. The round-1 reject is superseded by the newer BB pass.
+        exp = rec["recoverExpanded"]
+        self.assertEqual([(u["key"], u["state"], u["open"]) for u in exp["units"]], [
+            ("pr:tozes/factonio#42", "done", "false"), ("unlinked", "done", "false"), ("card:t_r5", "done", "false"),
+        ])
+        self.assertEqual(exp["meta"], "factonio · 1 PR · 2 pre-PR")
         self.assertEqual(rec["header"]["tiles"]["attention"]["n"], "1")  # resolved reject is not attention
         self.assertEqual(rec["ungroupedCallouts"], ["triage Waiting for triage"])
+        self.assertEqual(rec["ungroupedAnchors"], [], "non-https PR URLs never become links")
+        self.assertEqual(rec["sections"][0]["prChips"], [{"text": "#2", "state": "running", "href": None}])
 
-    def test_pipeline_resolves_latest_card_per_phase(self):
+    def test_unit_flow_resolves_current_round_per_phase(self):
         sup = self.report["sidebar"]["superseded"]
-        verify = {k: sup[k]["stages"][3] for k in ("rq", "rr", "rp", "rj")}
-        self.assertEqual(verify["rq"], "Verify: diff done, black-box queued")
-        self.assertEqual(verify["rr"], "Verify: diff done, black-box running")
-        self.assertEqual(verify["rp"], "Verify: diff done, black-box done")
-        self.assertEqual(verify["rj"], "Verify: diff done, black-box rejected")
-        for k in ("rq", "rr", "rp", "rj"):
-            self.assertEqual(sup[k]["stages"][:3], ["Define: done", "Design: skipped", "Implement: done"])
-        # Historical rejection stays workstream attention until a newer verification passes.
-        self.assertEqual(sup["rq"]["state"], "attention")
-        self.assertEqual(sup["rr"]["state"], "attention")
+        # Targetless legacy verify cards share the `unlinked` lane; BB reflects the newest card.
+        verify = {k: sup[k]["units"][1]["flow"] for k in ("rq", "rr", "rp", "rj")}
+        self.assertEqual(verify["rq"], "First pass: Implement pending, Diff check passed, Black-box check queued, gate pending")
+        self.assertEqual(verify["rr"], "First pass: Implement pending, Diff check passed, Black-box check running, gate pending")
+        self.assertEqual(verify["rp"], "First pass: Implement pending, Diff check passed, Black-box check passed, gate pending")
+        self.assertEqual(verify["rj"], "First pass: Implement pending, Diff check passed, Black-box check rejected, gate pending")
+        # A newer same-phase verify card supersedes the old reject inside its unit, so only an
+        # unresolved latest reject keeps the workstream in attention.
+        self.assertEqual(sup["rq"]["state"], "active")
+        self.assertEqual(sup["rr"]["state"], "active")
         self.assertEqual(sup["rp"]["state"], "completed")
         self.assertEqual(sup["rj"]["state"], "attention")
-        self.assertIn("diff running", sup["tie"]["stages"][-1])
+        self.assertIn("Diff check running", sup["tie"]["units"][0]["flow"])
 
-    def test_pipeline_superseded_non_verify_cards(self):
+    def test_unit_flow_superseded_non_verify_cards(self):
         sup = self.report["sidebar"]["superseded"]
-        self.assertIn("Implement: running", sup["ibr"]["stages"])
-        self.assertIn("Implement: done", sup["ibd"]["stages"])
-        self.assertIn("Implement: blocked", sup["irb"]["stages"])
+        # Unlinked pre-PR implement cards are separate lanes; each lane shows its own state.
+        self.assertEqual([u["state"] for u in sup["ibr"]["units"]], ["needs_input", "running"])
+        self.assertIn("Implement running", sup["ibr"]["units"][1]["flow"])
+        self.assertIn("Implement done", sup["ibd"]["units"][1]["flow"])
+        self.assertIn("Implement blocked", sup["irb"]["units"][1]["flow"])
 
     def test_zero_active_duration_is_not_replaced_by_wall_time(self):
         d = self.report["sidebar"]["durations"]
@@ -4348,22 +4415,21 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_card_rows_and_callouts(self):
         pop = self.report["sidebar"]["populated"]
         tops = pop["cardTops"]
-        self.assertEqual(tops["t_4ab36a11"]["dot"], "reject")
-        self.assertEqual(tops["t_4ab36a11"]["attn"], "bad")
+        # The round-1 black-box reject is superseded by PR #44's fix round, so it folds into the
+        # round history instead of the spotlight (unresolved rejects: test_sidebar_ia_v2_*).
+        self.assertNotIn("t_4ab36a11", tops)
         # blocked + needs_input: amber dot and tint, never the red reject/blocked treatment.
         self.assertEqual((tops["t_4ab36a14"]["dot"], tops["t_4ab36a14"]["attn"]), ("needs_input", "warn"))
-        self.assertEqual(tops["t_4ab36a11"]["title"], "Keyboard and theme acceptance run")
-        self.assertEqual(tops["t_4ab36a11"]["fullTitle"], "[verify-blackbox] Keyboard and theme acceptance run")
-        self.assertIn("black-box", tops["t_4ab36a11"]["top"])
-        self.assertIn("reject", tops["t_4ab36a11"]["top"])
+        self.assertEqual(tops["t_4ab36a14"]["title"], "Fix round 1: focus order and callout contrast")
+        self.assertEqual(tops["t_4ab36a14"]["fullTitle"], "[implement] Fix round 1: focus order and callout contrast")
+        self.assertEqual(tops["t_4ab36a14"]["top"], "implement Fix 1 3m 32s")
         self.assertIn("rework", tops["t_a1b2c3d4"]["top"])
+        self.assertIn("Fix 1", tops["t_a1b2c3d4"]["top"])
         co = pop["calloutsByCard"]
         self.assertEqual(co["t_4ab36a14"][0]["tone"], "warn")
         self.assertEqual(co["t_4ab36a14"][0]["kind"], "needs input")
         self.assertEqual(co["t_4ab36a14"][0]["role"], "note")
         self.assertIn("persist across app restarts", co["t_4ab36a14"][0]["text"])
-        self.assertEqual(co["t_4ab36a11"][0]["kind"], "rejected")
-        self.assertEqual(co["t_4ab36a11"][0]["tone"], "danger")
         self.assertEqual(co["t_a1b2c3e0"][0]["kind"], "error")
         self.assertEqual(co["t_a1b2c3d4"], [])
         self.assertEqual(pop["noMutation"], [])
@@ -4470,11 +4536,12 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_completed_human_turn_workstream_spotlights_only_the_actionable_card(self):
         h = self.report["cp"]["sidebar"]["humanTurn"]
         self.assertEqual((h["state"], h["human"], h["expanded"]), ("completed", "true", "true"))
-        self.assertEqual(h["badge"], ["ok", "ready to publish"])
+        self.assertEqual(h["badge"], ["info", "ready to publish"])
         self.assertEqual(h["cardHuman"], "true")
-        # Actionable card first, then the folded clean-pass panel strip, then the DoneGroup.
-        self.assertEqual(h["order"], ["card:t_pimpl", "fc-sb-panel", "fc-sb-done-toggle", "fc-sb-trail"])
-        self.assertEqual(h["doneToggle"], {"expanded": "false", "text": "2 completed diff · black-box"})
+        # Inside the local unit: the actionable card is spotlighted, then the folded clean-pass
+        # unit panel strip, then the collapsed round history; the trail strip closes the body.
+        self.assertEqual(h["order"], ["fc-sb-unit", "card:t_pimpl", "fc-sb-panel", "fc-sb-hist", "fc-sb-trail"])
+        self.assertEqual(h["doneToggle"], {"expanded": "false", "text": "Round history · first pass"})
         self.assertEqual((h["strip"]["compact"], h["strip"]["open"]), ("true", "false"))
         self.assertNotIn("vp_", h["strip"]["bar"])
 
@@ -5023,7 +5090,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertIsNone(c["meta"]["list"])
         self.assertEqual(c["sidebar"]["text"], "1 decision verify")
         self.assertIsNone(c["pillWsCollapsed"])  # collapsed workstream shows no strip
-        self.assertEqual(len(c["stages"]), 4)  # strip adds no pipeline stages
+        self.assertEqual(c["units"], 1)  # the strip sits after the delivery units, outside them
         e = sb["expanded"]
         self.assertEqual(e["expanded"], "true")
         self.assertEqual(e["controls"], e["list"]["id"])
@@ -5064,8 +5131,8 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_trail_sidebar_filtered_empty_and_error_states(self):
         sb = self.report["trail"]["sidebar"]
-        # Card filters narrow cards but never the workstream ledger count.
-        self.assertEqual(sb["phaseFiltered"]["text"], "7 decisions verify · gate · implement · +2 1")
+        # Sidebar IA v2 (DESIGN.md §8): the workstream trail strip hides while a card filter is set.
+        self.assertIsNone(sb["phaseFiltered"])
         self.assertEqual(sb["noMatch"]["empty"]["title"], "No cards match these filters")
         self.assertEqual(sb["noMatch"]["strips"], 0)
         self.assertEqual(sb["emptyStrips"], 0)
@@ -5937,16 +6004,17 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_sidebar_panel_strip_badges_and_disagreement_callout(self):
         sb = self.report["polish"]["sidebar"]
         dis = sb["dis"]
-        # Pipeline, then one card column: actionable cards above the diagnostic strip, completed cards last.
-        self.assertEqual(dis["bodyOrder"], ["fc-sb-pipe", "fc-sb-ws-cards"])
-        self.assertEqual(dis["cardsOrder"], ["fc-sb-card", "fc-sb-card", "fc-sb-panel", "fc-sb-done-toggle", "fc-sb-done-list"])
+        # Delivery-unit lanes; inside the unit spotlight, actionable cards sit above the unit-scoped strip.
+        self.assertEqual(dis["bodyOrder"], ["fc-sb-units-h", "fc-sb-unit"])
+        self.assertEqual(dis["cardsOrder"], ["fc-sb-card", "fc-sb-card", "fc-sb-panel"])
         self.assertEqual(dis["role"], "group")
         self.assertEqual(dis["label"], "Verification panel: reject, 3 of 3 lanes, lanes disagree")
         self.assertEqual((dis["consensus"], dis["disagree"], dis["tone"]), ("reject", "true", "reject"))
         self.assertEqual(dis["tag"], {"tone": "reject", "text": "reject"})
         # Non-clean outcomes start expanded; the raw vp_* id lives in the expanded body, never on the bar.
         self.assertEqual((dis["init"]["compact"], dis["init"]["open"], dis["init"]["expanded"], dis["init"]["body"]), ("false", "true", "true", True))
-        self.assertEqual(dis["summary"], "Disagreement · 1 reject, 1 inconclusive, 1 pass")
+        # Polish tweak 3: no redundant phase prefix, so the bar never truncates at 280px.
+        self.assertEqual(dis["summary"], "Vendors disagree")
         self.assertNotIn("vp_", dis["init"]["bar"])
         self.assertEqual(dis["id"], "vp_9a4c1e")
         self.assertEqual([v[:2] for v in dis["vendors"]], [["reject", "google"], ["pass", "openai"], ["inconclusive", "anthropic"]])
@@ -5972,8 +6040,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual([v[1] for v in rec["vendors"]], ["openai · diff", "google · diff", "openai · black-box", "google · black-box"])
         # While /trail is still loading a pass is never claimed from /cards alone.
         self.assertEqual(sb["trailLoading"]["rec"]["consensus"], "pending")
-        stages = {s["tenant"]: s["stages"][3] for s in sb["sections"]}
-        self.assertEqual(stages["omnim-ai-factonio-tenant-card-index"], "Verify: diff rejected, black-box pending")
+        flows = {s["tenant"]: s["units"][0]["flow"] for s in sb["sections"]}
+        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "First pass: Implement done, Diff check rejected, Black-box check pending, gate pending")
+        # A panel short of expected lanes reads inconclusive (amber), never a silent pass.
+        self.assertIn("Diff check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
         # No new polling endpoints: the pane only queries /cards and /trail.
         self.assertEqual(sb["paneQueries"]["cards"], ["factonio/cards/all"])
         self.assertEqual(sb["paneQueries"]["trail"], ["factonio/trail/200"])
@@ -6184,7 +6254,8 @@ class TestDesktopPlugin(unittest.TestCase):
         inv = s["omnim-ai-factonio-cache-miss-spike"]
         self.assertEqual((inv["mode"]["text"], inv["mode"]["icon"], inv["mode"]["ro"]), ("investigate · read-only", "eye", True))
         self.assertEqual(inv["report"], {"ready": "false", "text": "report pending", "title": "investigation.md not written yet", "icon": "queued"})
-        self.assertTrue(inv["meta"].endswith("· report pending"))
+        # The report indicator sits beside (never inside) the workstream toggle; meta keeps phase status.
+        self.assertEqual(inv["meta"], "factonio · Define running")
         self.assertEqual(inv["label"], "cache-miss-spike workstream, active, investigate mode, read-only, report pending")
         ready = sb["reportReady"]
         # A ready report is a button opening the inline viewer (doc icon + chevron).
@@ -6201,11 +6272,10 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_sidebar_arena_strip_anatomy_and_placement(self):
         perf = self.report["wave5"]["sidebar"]["sections"]["omnim-ai-factonio-wave-5-desktop-ui"]
-        self.assertEqual(perf["bodyOrder"], ["fc-sb-pipe", "fc-sb-ws-cards"])
-        # Human-turn / active cards first, then the arena and panel strips, then completed cards.
-        co = perf["cardsOrder"]
-        self.assertLess(max(i for i, c in enumerate(co) if c == "fc-sb-card"), co.index("fc-sb-arena"))
-        self.assertLess(co.index("fc-sb-arena"), co.index("fc-sb-panel"))
+        self.assertEqual(perf["bodyOrder"], ["fc-sb-frame", "fc-sb-units-h", "fc-sb-unit"])
+        # The design arena lives in the shared framing strip after its cards; the verify panel
+        # strip is unit-scoped, after that unit's spotlight cards.
+        self.assertEqual(perf["cardsOrder"], ["fc-sb-frame", "card:t_p_j", "card:t_p_def", "card:t_p_c1", "card:t_p_c2", "fc-sb-arena", "fc-sb-unit", "card:t_p_v1", "fc-sb-panel"])
         a = perf["arena"]
         self.assertEqual(a["role"], "group")
         self.assertEqual(a["label"], "Arena on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.")
@@ -6293,8 +6363,8 @@ class TestDesktopPlugin(unittest.TestCase):
         leg = sb["legacy"]
         arena_ws = leg["omnim-ai-factonio-legacy-arena"]
         self.assertEqual(arena_ws["mode"]["kind"], "refactor")  # from card workstream_kind
-        self.assertEqual(arena_ws["bodyOrder"], ["fc-sb-pipe", "fc-sb-ws-cards"])
-        self.assertIn("fc-sb-arena", arena_ws["cardsOrder"])
+        self.assertEqual(arena_ws["bodyOrder"], ["fc-sb-frame"])
+        self.assertEqual(arena_ws["cardsOrder"][-1], "fc-sb-arena")
         a = arena_ws["arena"]
         self.assertEqual((a["status"], a["tag"]["text"], a["tag"]["tone"]), ("legacy", "from cards", None))
         self.assertEqual(a["tag"]["title"], "Older backend: rebuilt from card tags; arena status and artifact readiness unknown")
