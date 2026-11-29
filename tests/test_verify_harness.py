@@ -555,7 +555,7 @@ class TestSurfaces(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
-            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "prove-red"])
+            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "prove-red", "prove-sensitivity"])
             for key in ("repo", "force", "dry_run", "hooks", "base_ref", "run_doctor", "run_hooks"):
                 self.assertIn(key, props)
             handler = tool["handler"]
@@ -1083,8 +1083,8 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             self.assertNotIn("Repo Verification Harness", diff_task.body or "")
 
 
-_UNRAN_PROOF = {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None, "evidence_survived": None,
-                "errors": []}
+_UNRAN_PROOF = {"ran": False, "ok": None, "doctor": None, "hooks": None, "mutation_proofs": None,
+                "sensitivity_proofs": None, "evidence_survived": None, "errors": []}
 
 
 @contextlib.contextmanager
@@ -1311,6 +1311,7 @@ class TestGateLoosening(unittest.TestCase):
             self.assertEqual(set(res), {"checked", "loosened", "base_ref", "base_commit", "baseline_source",
                                         "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands",
                                         "loosened_visual_hooks", "loosened_formal_hooks", "loosened_code_health_hooks",
+                                        "loosened_mutation_hooks", "removed_sensitivity_probes",
                                         "visual_baseline_changes", "findings"})
             self.assertTrue(res["checked"] and res["loosened"])
             self.assertEqual(res["removed_required_hooks"], ["lint"])

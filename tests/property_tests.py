@@ -179,6 +179,25 @@ BAD_CRAP = st.one_of(st.booleans(), st.integers(max_value=0), st.just(math.nan),
                      st.just(-math.inf), st.floats(max_value=0), st.text(max_size=3))
 BAD_PERCENT = st.one_of(st.booleans(), st.integers(101, 10**6), st.integers(max_value=-1), st.just(math.nan),
                         st.just(math.inf), st.floats(min_value=100.001, allow_infinity=False), st.text(max_size=3))
+MANIFEST_PATH = st.lists(st.text(alphabet="abcxyz_-.0189", min_size=1, max_size=8).filter(lambda s: s not in (".", "..")),
+                         min_size=1, max_size=4).map("/".join)
+MUTATION_HOOK = st.fixed_dictionaries(
+    {"name": st.text(alphabet="abcdefgh-", min_size=1, max_size=12).filter(lambda s: s.strip("-")),
+     "kind": st.just("mutation"), "command": st.just("python3 tools/mutation_check.py"), "optional": st.booleans()},
+    optional={"manifest_path": MANIFEST_PATH, "min_kill_rate": PERCENT, "max_mutants": st.integers(1, 10**6),
+              "changed_only": st.booleans()},
+)
+BAD_MUTANTS = st.one_of(st.booleans(), st.integers(max_value=0), st.floats(allow_nan=True), st.text(max_size=3))
+BAD_PATH = st.one_of(st.sampled_from(["", "/a", "a/", "a//b", "./a", "a/../b", "a\\b", "a*", "a?", "[a]", "a`b", " a",
+                                      "a ", "a\tb", "a\nb", "a\x00b"]),
+                     MANIFEST_PATH.map(lambda p: p + "/"), MANIFEST_PATH.map(lambda p: "/" + p))
+PROBE = st.fixed_dictionaries(
+    {"name": st.text(alphabet="abcdef-", min_size=1, max_size=10).filter(lambda s: s.strip()),
+     "command": st.sampled_from(["true", "python3 -V"]), "negative_command": st.sampled_from(["false", "exit 3"])},
+    optional={"timeout": st.integers(1, 600), "description": st.text(max_size=20),
+              "exit_code": st.integers(1, 125), "verified_commit": st.text(alphabet="0123456789abcdef", min_size=40,
+                                                                           max_size=40)},
+)
 
 
 class TestHarnessProperties(unittest.TestCase):
@@ -207,6 +226,36 @@ class TestHarnessProperties(unittest.TestCase):
             harness.validate_hooks([{**base, key: bad if key == "max_crap" else percent}])
         with self.assertRaises(ValueError):
             harness.validate_hooks([{**base, "kind": "static_check", key: 5}])
+
+    @BOUNDED
+    @given(hook=MUTATION_HOOK)
+    def test_mutation_hooks_round_trip_through_verify_md(self, hook: dict[str, Any]) -> None:
+        valid = harness.validate_hooks([hook])
+        self.assertEqual(harness.validate_hooks(valid), valid)
+        md = harness.render_verify_md({"hooks": valid})
+        parsed, _ = harness.effective_hooks_and_phases(None, harness.split_sections(md))
+        self.assertEqual(harness.validate_hooks(parsed), valid)
+        self.assertEqual(harness._mutation_loosening(valid[0], valid[0]), [])
+
+    @BOUNDED
+    @given(rate=BAD_PERCENT, mutants=BAD_MUTANTS, path=BAD_PATH)
+    def test_invalid_mutation_metadata_fails_closed(self, rate: Any, mutants: Any, path: str) -> None:
+        base = {"name": "m", "kind": "mutation", "command": "true"}
+        for key, bad in (("min_kill_rate", rate), ("max_mutants", mutants), ("manifest_path", path)):
+            with self.assertRaises(ValueError, msg=(key, bad)):
+                harness.validate_hooks([{**base, key: bad}])
+            with self.assertRaises(ValueError):
+                harness.validate_hooks([{**base, "kind": "code_health", key: 5}])
+
+    @BOUNDED
+    @given(probes=st.lists(PROBE, max_size=4, unique_by=lambda p: p["name"].strip()))
+    def test_sensitivity_probes_validate_idempotently(self, probes: list[dict[str, Any]]) -> None:
+        valid = harness.validate_sensitivity_probes(probes)
+        self.assertEqual(harness.validate_sensitivity_probes(valid), valid)
+        self.assertEqual([p["name"] for p in valid], [p["name"].strip() for p in probes])
+        if valid:
+            with self.assertRaises(ValueError):
+                harness.validate_sensitivity_probes([*valid, valid[0]])
 
 
 VENDORS = st.sampled_from(["anthropic", "openai", "google", "mistral", "unknown-lab", None])

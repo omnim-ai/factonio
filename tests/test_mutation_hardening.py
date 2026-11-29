@@ -1,0 +1,646 @@
+"""Mutation-hardening tests for the pure-core modules (`validators`, `vocabulary`, `verification`).
+
+Kept apart from the behavioral suites (`tests/test_foundation_layer.py`, `tests/test_verify_panel.py`): these
+pin exact boundaries, defaults and fallbacks so the required `mutation-core` hook
+(`python3 tools/mutation_check.py`, `.factonio/mutation_manifest.json`) kills the mutants it injects. They
+must stay fast and hermetic: every mutant reruns this module.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Optional
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+SHA = "a" * 40
+SHA2 = "b" * 40
+
+
+class TestValidatorsHardening(unittest.TestCase):
+    def test_normalize_repo(self):
+        from factonio.validators import normalize_repo
+
+        self.assertEqual(normalize_repo("Acme/Svc"), ("Acme/Svc", "acme-svc"))
+        self.assertEqual(normalize_repo("  https://github.com/a/b.git  "), ("a/b", "a-b"))
+        self.assertEqual(normalize_repo("git@github.com:o/r"), ("o/r", "o-r"))
+        for bad in (None, "", "nope", "a/b/c"):
+            with self.assertRaises(ValueError):
+                normalize_repo(bad)  # type: ignore[arg-type]
+
+    def test_tenants_and_dirnames(self):
+        from factonio.validators import make_tenant, safe_tenant_dirname
+
+        self.assertEqual(make_tenant("Acme-Svc", issue_number=7), "acme-svc-i7")
+        self.assertEqual(make_tenant("acme", label="Fix Bug!"), "acme-fix-bug")
+        self.assertRegex(make_tenant("acme", label="!!!"), r"^acme-\d+$")
+        self.assertEqual(safe_tenant_dirname(None), "default")
+        self.assertEqual(safe_tenant_dirname(""), "default")
+        self.assertEqual(safe_tenant_dirname("---"), "default")
+        self.assertEqual(safe_tenant_dirname("My Tenant"), "my-tenant")
+
+    def test_single_line_and_stamp_token(self):
+        from factonio.validators import single_line, stamp_token
+
+        self.assertEqual(single_line("a\nb\t c\x00d"), "a b c d")
+        self.assertEqual(single_line(None), "")
+        self.assertEqual(stamp_token("x`y", "dflt"), "x'y")
+        self.assertEqual(stamp_token("", "dflt"), "dflt")
+        self.assertEqual(stamp_token(None, "dflt"), "dflt")
+        self.assertEqual(stamp_token("  ", "dflt"), "dflt")
+
+    def test_require_clean_str(self):
+        from factonio.validators import require_clean_str
+
+        self.assertIsNone(require_clean_str(None, "f", optional=True))
+        self.assertIsNone(require_clean_str("ok", "f", non_empty=True))
+        self.assertIsNone(require_clean_str("", "f"))
+        with self.assertRaisesRegex(ValueError, "f must be a string; got NoneType"):
+            require_clean_str(None, "f")
+        with self.assertRaisesRegex(ValueError, "must be a string; got int"):
+            require_clean_str(1, "f", optional=True)
+        with self.assertRaisesRegex(ValueError, "not valid UTF-8"):
+            require_clean_str("\ud800", "f")
+        with self.assertRaisesRegex(ValueError, "NUL"):
+            require_clean_str("a\x00", "f")
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            require_clean_str("  ", "f", non_empty=True)
+
+    def test_shas(self):
+        from factonio.validators import is_full_sha, validate_full_sha
+
+        self.assertTrue(is_full_sha("A" * 40))
+        self.assertTrue(is_full_sha("b" * 64))
+        for bad in ("a" * 39, "a" * 41, " " + "a" * 40, "g" * 40, None, 40):
+            self.assertFalse(is_full_sha(bad), bad)
+        self.assertEqual(validate_full_sha(" " + "A" * 40 + "\n"), "a" * 40)
+        with self.assertRaisesRegex(ValueError, "^sha must be a full"):
+            validate_full_sha("abc", "sha")
+        with self.assertRaises(ValueError):
+            validate_full_sha(None)
+
+    def test_pr_number_boundaries(self):
+        from factonio.validators import validate_pr_number
+
+        self.assertEqual(validate_pr_number(1), 1)
+        self.assertEqual(validate_pr_number("12"), 12)
+        self.assertEqual(validate_pr_number(3.0), 3)
+        for bad in (0, -1, True, False, 2.5, "x", None, "0"):
+            with self.assertRaises(ValueError, msg=bad):
+                validate_pr_number(bad)
+        with self.assertRaisesRegex(ValueError, "^num must be"):
+            validate_pr_number(0, "num")
+
+    def test_default_branch(self):
+        from factonio.validators import validate_branch_field, validate_default_branch
+
+        self.assertEqual(validate_default_branch(" main "), "main")
+        self.assertEqual(validate_default_branch("feature/x.y"), "feature/x.y")
+        for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "non-empty"), ("-x", "start with"),
+                         ("a..b", "'..'"), ("a b", "whitespace"), ("a\x01b", "control"), ("a\x7fb", "control"),
+                         ("a\x1bb", "control")):
+            with self.assertRaisesRegex(ValueError, why, msg=repr(bad)):
+                validate_default_branch(bad)
+        self.assertEqual(validate_default_branch("a\x20b".replace(" ", "~")), "a~b")
+        with self.assertRaisesRegex(ValueError, "^base_branch must not start"):
+            validate_branch_field("-x", "base_branch")
+        self.assertEqual(validate_branch_field("dev", "base_branch"), "dev")
+
+    def test_git_ref_name(self):
+        from factonio.validators import validate_git_ref_name
+
+        class Proc:
+            def __init__(self, code: int):
+                self.returncode = code
+
+        calls: list[list[str]] = []
+
+        def ok(args: list[str], *, cwd: Path) -> Proc:
+            calls.append(args)
+            return Proc(0)
+
+        self.assertIsNone(validate_git_ref_name(Path("."), "main", "b", run_git=ok))
+        self.assertEqual(calls, [["check-ref-format", "refs/heads/main"], ["check-ref-format", "--branch", "main"]])
+        for name in ("@", "HEAD"):
+            with self.assertRaisesRegex(ValueError, f"b '{name}' is not a valid branch name"):
+                validate_git_ref_name(Path("."), name, "b", run_git=ok)
+        with self.assertRaises(ValueError):
+            validate_git_ref_name(Path("."), "x", "b", run_git=lambda args, cwd: Proc(1))
+
+    def test_tenant_slug(self):
+        from factonio.validators import validate_tenant_slug
+
+        self.assertEqual(validate_tenant_slug("acme.svc_1-x"), "acme.svc_1-x")
+        for bad in (None, "", "-x", "a/b", "a..b", "x" * 129, "my-holdout-run", 5):
+            with self.assertRaises(ValueError, msg=bad):
+                validate_tenant_slug(bad)
+        self.assertEqual(validate_tenant_slug("a" * 128), "a" * 128)
+
+
+class TestVocabularyHardening(unittest.TestCase):
+    def test_fold_and_holdout_detection(self):
+        from factonio.vocabulary import contains_holdout_reference, fold_text, fold_text_plain, has_holdout_reference
+
+        self.assertEqual(fold_text("a\tb\nc\rd"), "a b c d")
+        self.assertEqual(fold_text("a\u2028b\u2029c"), "a b c")
+        self.assertEqual(fold_text("h\x00o\u200bld\ufe0fout"), "holdout")
+        self.assertEqual(fold_text("ho\x1b[31mldout"), "holdout")
+        self.assertEqual(fold_text_plain("a\tb"), "a b")
+        self.assertEqual(fold_text("ＡＢ"), "AB")
+        for text in ("holdout/x", "Hold-Out", "hol\tdout/x", "ho\x1b[31mldout", "x/holdouts"):
+            self.assertTrue(contains_holdout_reference(text), text)
+        for text in ("hold out for review", "", None, "household"):
+            self.assertFalse(contains_holdout_reference(text), text)
+        self.assertTrue(has_holdout_reference("x", folded="holdout"))
+        self.assertFalse(has_holdout_reference("plain", folded=None))
+
+    def test_redact_and_scrub_public(self):
+        from factonio.vocabulary import HOLDOUT_REDACTED, redact_holdout_text, scrub_public
+
+        self.assertEqual(redact_holdout_text("see holdout/a b"), HOLDOUT_REDACTED)
+        self.assertEqual(redact_holdout_text("fine\ttext"), "fine text")
+        self.assertEqual(scrub_public("holdout/x"), HOLDOUT_REDACTED)
+        self.assertEqual(scrub_public("ok"), "ok")
+        self.assertIsNone(scrub_public(float("nan")))
+        self.assertIsNone(scrub_public(float("inf")))
+        self.assertEqual(scrub_public(1.5), 1.5)
+        self.assertEqual(scrub_public({"holdout": 1, "k": ["holdout/y", 2, (3,)]}),
+                         {"k": [HOLDOUT_REDACTED, 2, [3]]})
+        self.assertEqual(scrub_public(7), 7)
+        self.assertIsNone(scrub_public(None))
+
+    def test_loosening_hint_scrub(self):
+        from factonio.vocabulary import norm_token_text, scrub_loosening_hints
+
+        self.assertEqual(norm_token_text("Skip-Test now"), "skip_test_now")
+        self.assertEqual(scrub_loosening_hints("refused; pass allow_stacked_merge to override", "fb"), "refused")
+        self.assertEqual(scrub_loosening_hints("blocked, or skip test", "fb"), "blocked")
+        self.assertEqual(scrub_loosening_hints("bypass gate", "fb"), "fb")
+        self.assertEqual(scrub_loosening_hints("a; b", "fb"), "a; b")
+
+
+def _panel_body(pid: str, vendor: str, *, rigor: str = "high", model: str = "m") -> str:
+    return f"- Verification panel: `{pid}` (rigor=`{rigor}`, vendor=`{vendor}`, model=`{model}`)\n"
+
+
+def _local_body(branch: str = "feat", sha: str = SHA, repo: str = "acme/svc", base: str = "main") -> str:
+    return f"- Repository: `{repo}`\n- Local branch target: `{branch}` (base=`{base}`, head=`{sha}`)\n"
+
+
+class TestVerificationParsingHardening(unittest.TestCase):
+    def test_text_or_none_and_json_parsers(self):
+        from factonio.verification import parse_json_dict, parse_json_list, text_or_none
+
+        self.assertIsNone(text_or_none(None))
+        self.assertIsNone(text_or_none("  "))
+        self.assertEqual(text_or_none(" x "), "x")
+        self.assertEqual(text_or_none(0), "0")
+        self.assertEqual(parse_json_list([1, "a"]), ["1", "a"])
+        self.assertEqual(parse_json_list('["x"]'), ["x"])
+        for raw in ("", " ", "{}", "nope", None, 5):
+            self.assertEqual(parse_json_list(raw), [], raw)
+        self.assertEqual(parse_json_dict({"a": 1}), {"a": 1})
+        self.assertEqual(parse_json_dict('{"a": 2}'), {"a": 2})
+        for raw in ("", "[]", "nope", None):
+            self.assertEqual(parse_json_dict(raw), {}, raw)
+
+    def test_verdict_resolution(self):
+        from factonio.verification import card_verdict, explicit_verify_verdict
+
+        meta = lambda **m: {"metadata": json.dumps(m)}  # noqa: E731 - tiny local fixture
+        self.assertIsNone(explicit_verify_verdict([]))
+        self.assertEqual(explicit_verify_verdict([meta(verdict=" PASS ")]), "pass")
+        self.assertEqual(explicit_verify_verdict([meta(verdict="Inconclusive")]), "inconclusive")
+        self.assertEqual(explicit_verify_verdict([{"outcome": "changes_requested"}]), "reject")
+        self.assertEqual(explicit_verify_verdict([{"outcome": " INCONCLUSIVE "}]), "inconclusive")
+        self.assertIsNone(explicit_verify_verdict([{"outcome": "completed"}]))
+        self.assertEqual(explicit_verify_verdict([meta(verdict="reject"), {"outcome": "changes_requested",
+                                                                           "metadata": None}]), "reject")
+        self.assertEqual(card_verdict("verify-diff", "done", []), "pass")
+        self.assertIsNone(card_verdict("verify-diff", "running", []))
+        self.assertEqual(card_verdict("verify-blackbox", "done", [meta(verdict="reject")]), "reject")
+        self.assertIsNone(card_verdict("implement", "done", []))
+        self.assertEqual(card_verdict("implement", "done", [meta(verdict="pass")]), "pass")
+
+    def test_panel_and_arena_tags(self):
+        from factonio.verification import parse_arena_tag, parse_panel_tag
+
+        self.assertEqual(parse_panel_tag(_panel_body("vp_1", "openai", model="gpt")),
+                         {"panel_id": "vp_1", "rigor": "high", "vendor": "openai", "model": "gpt"})
+        self.assertEqual(parse_panel_tag("- Verification panel: `vp_2` (rigor=`high`, vendor=`x`")["model"], None)
+        self.assertIsNone(parse_panel_tag(None))
+        self.assertIsNone(parse_panel_tag("nothing"))
+        arena = "- Arena: `ar_abcdef` (role=`judge`, target=`design`, slot=`a`, vendor=`openai`, model=`m`)"
+        self.assertEqual(parse_arena_tag(arena), {"arena_id": "ar_abcdef", "role": "judge", "target": "design",
+                                                  "slot": "a", "vendor": "openai", "model": "m"})
+        odd = "- Arena: `ar_abcdef` (role=`boss`, target=`build`, vendor=`v`"
+        self.assertEqual(parse_arena_tag(odd), {"arena_id": "ar_abcdef", "role": None, "target": None,
+                                                "slot": None, "vendor": "v", "model": None})
+        self.assertIsNone(parse_arena_tag(None))
+        self.assertIsNone(parse_arena_tag("- Arena: none"))
+
+    def test_workstream_mode(self):
+        from factonio.verification import parse_workstream_mode
+
+        self.assertEqual(parse_workstream_mode({"body": "- Mode: `perf`"}), {"kind": "perf", "report_path": None})
+        self.assertIsNone(parse_workstream_mode({"body": "- Mode: `bogus`"}))
+        self.assertIsNone(parse_workstream_mode({}))
+        self.assertEqual(parse_workstream_mode({"title": "[Define] [Investigate] x"})["kind"], "investigate")
+        self.assertEqual(parse_workstream_mode({"body": "## Refactor Contract (behavior preservation)  \nx"}),
+                         {"kind": "refactor", "report_path": None})
+        body = "- Mode: `investigate`\n- Investigation report path: ` r.md `\n"
+        self.assertEqual(parse_workstream_mode({"body": body})["report_path"], "r.md")
+        runs = [{"metadata": json.dumps({"report_path": " out.md "})}]
+        self.assertEqual(parse_workstream_mode({"body": "- Mode: `investigate`"}, runs)["report_path"], "out.md")
+        blank = [{"metadata": json.dumps({"report_path": "  "})}]
+        self.assertIsNone(parse_workstream_mode({"body": "- Mode: `investigate`"}, blank)["report_path"])
+        self.assertIsNone(parse_workstream_mode({"body": "- Mode: `investigate`"}, [{"metadata": "{}"}])["report_path"])
+        self.assertIsNone(parse_workstream_mode({"body": "- Mode: `perf`"}, runs)["report_path"])
+
+    def test_verdict_bucket(self):
+        from factonio.verification import verdict_bucket
+
+        self.assertIsNone(verdict_bucket(None))
+        self.assertIsNone(verdict_bucket("  "))
+        self.assertEqual(verdict_bucket(" Reject "), "reject")
+        self.assertEqual(verdict_bucket("changes_requested"), "reject")
+        self.assertEqual(verdict_bucket("PASS"), "pass")
+        self.assertEqual(verdict_bucket("maybe"), "inconclusive")
+
+    def test_classify_phase(self):
+        from factonio.verification import classify_phase
+
+        for skill, phase in (("factonio:verify-diff", "verify-diff"), ("factonio:verify-blackbox", "verify-blackbox"),
+                             ("factonio:define", "define"), ("factonio:design", "design"),
+                             ("factonio:implement", "implement")):
+            self.assertEqual(classify_phase({"skills": json.dumps([skill.upper()])}), phase)
+        for title, phase in (("[define] x", "define"), ("Definition: x", "define"), ("[design] y", "design"),
+                             ("UI design: z", "design"), ("[verify:diff] p", "verify-diff"),
+                             ("Diff check of", "verify-diff"), ("[verify:blackbox] q", "verify-blackbox"),
+                             ("Black-box run", "verify-blackbox"), ("[implement] w", "implement"),
+                             ("misc", "other"), ("", "other")):
+            self.assertEqual(classify_phase({"title": title}), phase, title)
+        self.assertEqual(classify_phase({}), "other")
+
+    def test_pr_refs(self):
+        from factonio.verification import extract_pr_ref, pr_ref_from_text
+
+        url = "https://github.com/a/b/pull/7"
+        self.assertEqual(pr_ref_from_text({"result": f"see {url}"}), {"repo": "a/b", "number": 7, "url": url})
+        self.assertEqual(pr_ref_from_text({"title": "x", "body": "fix c/d#12"}),
+                         {"repo": "c/d", "number": 12, "url": "https://github.com/c/d/pull/12"})
+        self.assertIsNone(pr_ref_from_text({}))
+        runs = [{"metadata": json.dumps({"pr_number": 3, "repo": "e/f"})}, {"metadata": json.dumps({"pr_url": url})}]
+        self.assertEqual(extract_pr_ref({}, runs)["number"], 7)
+        self.assertEqual(extract_pr_ref({}, runs[:1]), {"repo": "e/f", "number": 3, "url": "https://github.com/e/f/pull/3"})
+        self.assertEqual(extract_pr_ref({"body": "g/h#9"}, [{"metadata": json.dumps({"pr_number": 3})}])["repo"], "g/h")
+
+
+class TestVerificationTargetsHardening(unittest.TestCase):
+    def test_local_target_from_metadata(self):
+        from factonio.verification import local_target_from_metadata
+
+        meta = {"branch": " feat ", "head_sha": " " + "A" * 40, "base_branch": " main ", "repo": "acme/svc",
+                "pr_title": "T", "pr_body": "holdout/x"}
+        self.assertEqual(local_target_from_metadata(meta), {"repo": "acme/svc", "branch": "feat", "base_branch": "main",
+                                                            "head_sha": SHA, "source": "metadata", "pr_title": "T"})
+        self.assertIsNone(local_target_from_metadata({**meta, "pr_number": 1}))
+        self.assertIsNone(local_target_from_metadata({**meta, "published_pr": "u"}))
+        self.assertIsNone(local_target_from_metadata({**meta, "pr_url": "u"}))
+        for bad in ({"branch": "  "}, {"branch": 5}, {"head_sha": 5}, {"head_sha": "abc"}, {"branch": "a b"},
+                    {"branch": "a`b"}):
+            self.assertIsNone(local_target_from_metadata({**meta, **bad}), bad)
+        sparse = local_target_from_metadata({"branch": "x", "head_sha": SHA, "repo": " ", "base_branch": " ",
+                                             "pr_title": " "})
+        self.assertEqual((sparse["repo"], sparse["base_branch"]), (None, None))
+        self.assertNotIn("pr_title", sparse)
+
+    def test_local_target_from_body_and_extract(self):
+        from factonio.verification import card_targets, extract_local_target, local_target_from_body
+
+        self.assertEqual(local_target_from_body(_local_body()), {"repo": "acme/svc", "branch": "feat",
+                                                                 "base_branch": "main", "head_sha": SHA,
+                                                                 "source": "card"})
+        self.assertIsNone(local_target_from_body(None))
+        self.assertIsNone(local_target_from_body("- Repository: `a/b`"))
+        no_repo = local_target_from_body("- Local branch target: `f` (base=`m`, head=`" + SHA + "`)")
+        self.assertIsNone(no_repo["repo"])
+        good = {"metadata": json.dumps({"branch": "x", "head_sha": SHA})}
+        pr = {"metadata": json.dumps({"pr_number": 2, "repo": "a/b"})}
+        self.assertEqual(extract_local_target({"body": _local_body()}, [good])["source"], "card")
+        self.assertEqual(extract_local_target({}, [good])["branch"], "x")
+        self.assertIsNone(extract_local_target({}, [good, pr]))
+        self.assertEqual(extract_local_target({}, [pr, good])["branch"], "x")
+        self.assertIsNone(extract_local_target({}, [{"metadata": "{}"}]))
+        self.assertEqual(card_targets({"body": _local_body()}, [pr]), (None, local_target_from_body(_local_body())))
+        verify = {"skills": json.dumps(["factonio:verify-diff"])}
+        self.assertEqual(card_targets(verify, [good, pr])[0]["number"], 2)
+        self.assertEqual(card_targets(verify, [good]), (None, None))
+        self.assertEqual(card_targets({}, [pr, good])[1]["branch"], "x")
+        self.assertEqual(card_targets({}, [good, pr])[0]["number"], 2)
+        self.assertEqual(card_targets({"body": "a/b#5"}, [{"metadata": "{}"}]), (pr_ref := {
+            "repo": "a/b", "number": 5, "url": "https://github.com/a/b/pull/5"}, None))
+        self.assertEqual(pr_ref["number"], 5)
+
+
+def _lane(status: str, verdict: Optional[str], vendor: Optional[str], **extra: Any) -> dict[str, Any]:
+    return {"status": status, "verdict": verdict, "vendor": vendor, "phase": "verify-diff", **extra}
+
+
+class TestPanelAggregationHardening(unittest.TestCase):
+    def test_consensus_rules(self):
+        from factonio.verification import aggregate_panel_verdicts as agg
+
+        two = [_lane("done", "pass", "openai", task_id="t1"), _lane("done", " PASS ", "anthropic", task_id="t2")]
+        res = agg(two)
+        self.assertEqual((res["consensus"], res["merge_allowed"], res["vendors"]), ("pass", True,
+                                                                                   ["anthropic", "openai"]))
+        self.assertEqual(res["reason"], "all 2 lanes passed across 2 vendor families")
+        self.assertEqual((res["lane_count"], res["completed_count"], res["distinct_vendor_count"]), (2, 2, 2))
+        self.assertEqual(res["verdicts"]["pass"], ["verify-diff/openai (t1)", "verify-diff/anthropic (t2)"])
+        self.assertFalse(res["has_disagreement"])
+        self.assertIsNone(res["disagreement_summary"])
+        one_vendor = agg([_lane("done", "pass", "openai"), _lane("done", "pass", "OpenAI")])
+        self.assertEqual(one_vendor["consensus"], "inconclusive")
+        self.assertIn("across 1 known vendor family;", one_vendor["reason"])
+        single = agg([_lane("done", "pass", "openai")])
+        self.assertEqual(single["consensus"], "inconclusive")
+        self.assertIn("degenerate panel: 1 lane(s) across 1 known vendor family", single["reason"])
+        unknown = agg([_lane("done", "pass", "unknown"), _lane("done", "pass", None)])
+        self.assertIn("across 0 known vendor families", unknown["reason"])
+        self.assertEqual(agg([])["consensus"], "inconclusive")
+        pending = agg([_lane("running", "pass", "openai"), _lane("done", "pass", "google")])
+        self.assertEqual((pending["consensus"], pending["verdicts"]["pending"]), ("pending", ["verify-diff/openai"]))
+        self.assertEqual(pending["reason"], "1 lane(s) still pending")
+        blank = agg([_lane("done", "  ", "openai"), _lane("done", "pass", "google")])
+        self.assertEqual((blank["consensus"], blank["lanes"][0]["verdict"]), ("pending", None))
+        early_reject = agg([_lane("running", "reject", "openai"), _lane("done", "pass", "google")])
+        self.assertEqual((early_reject["consensus"], early_reject["reason"]), ("reject", "1 lane(s) rejected"))
+        inc = agg([_lane("done", "huh", "openai"), _lane("done", "pass", "google")])
+        self.assertEqual((inc["consensus"], inc["reason"]), ("inconclusive", "1 lane(s) inconclusive"))
+        self.assertEqual(agg([None, _lane("done", "pass", "google")])["lane_count"], 2)  # type: ignore[list-item]
+
+    def test_disagreement_and_evidence(self):
+        from factonio.verification import aggregate_panel_verdicts as agg
+
+        long = "x " * 200
+        lanes = [_lane("done", "pass", "openai", task_id="t1"),
+                 _lane("done", "reject", "google", task_id="t2",
+                       findings=[{"issue": "bad thing"}, "plain", {"other": 1}, long, {}],
+                       disclosed_limits="limit one"),
+                 _lane("running", None, "xai", task_id="t3")]
+        res = agg(lanes)
+        self.assertTrue(res["has_disagreement"])
+        summary = res["disagreement_summary"]
+        self.assertTrue(summary.startswith("Panel lanes disagree -- pass: verify-diff/openai (t1); reject: "
+                                           "verify-diff/google (t2). Dissenting evidence: "), summary)
+        self.assertIn("[verify-diff/google (t2)] finding: bad thing; [verify-diff/google (t2)] finding: plain; "
+                      "[verify-diff/google (t2)] finding: {\"other\": 1}; ", summary)
+        self.assertIn(" (+1 more) (1 lane(s) still pending).", summary)
+        self.assertTrue(summary.endswith("."))
+        excerpt = summary.split("finding: ")[4].split(" (+")[0]
+        self.assertEqual(len(excerpt), 160)
+        self.assertTrue(excerpt.endswith("x..."))
+        self.assertEqual(len(res["findings"]), 5)
+        self.assertEqual(res["disclosed_limits"], [{"lane": "verify-diff/google (t2)", "vendor": "google",
+                                                    "phase": "verify-diff", "item": "limit one"}])
+        exact = agg([_lane("done", "pass", "a"), _lane("done", "reject", "b", findings=["y" * 160])])
+        self.assertIn("finding: " + "y" * 160 + ".", exact["disagreement_summary"])
+        four = agg([_lane("done", "pass", "a"), _lane("done", "reject", "b", findings=["1", "2", "3", "4"])])
+        self.assertNotIn("more)", four["disagreement_summary"])
+        five = agg([_lane("done", "pass", "a"), _lane("done", "reject", "b", findings=["1", "2", "3", "4", "5"])])
+        self.assertIn("finding: 4 (+1 more).", five["disagreement_summary"])
+        quiet = agg([_lane("done", "pass", "a"), _lane("done", "reject", "b")])
+        self.assertEqual(quiet["disagreement_summary"], "Panel lanes disagree -- pass: verify-diff/a; reject: "
+                                                        "verify-diff/b.")
+
+    def test_summarize_panel_expected_lanes(self):
+        from factonio.verification import summarize_panel
+
+        lanes = [_lane("done", "pass", "openai", task_id="t1", tenant="ten", seq=3, created_at=5.0,
+                       pr={"number": 1}), _lane("done", "pass", "google", task_id="t2", seq=4, created_at=2.0)]
+        ok = summarize_panel("vp_1", lanes, expected_lane_ids=["t1", "t2"])
+        self.assertEqual((ok["consensus"], ok["missing_lane_ids"], ok["expected_lane_count"]), ("pass", [], 2))
+        self.assertEqual((ok["tenant"], ok["pr"], ok["seq"], ok["created_at"]), ("ten", {"number": 1}, 4, 2.0))
+        short = summarize_panel("vp_1", lanes, expected_lane_ids=["t1", "t2", "t3", "t3"])
+        self.assertEqual((short["consensus"], short["merge_allowed"], short["missing_lane_ids"]),
+                         ("inconclusive", False, ["t3"]))
+        self.assertEqual(short["reason"], "1 of 3 spawned panel lane(s) missing or unparseable: t3; the panel "
+                                          "cannot pass without every lane")
+        self.assertEqual(short["disagreement_summary"], short["reason"] + ".")
+        self.assertEqual(short["disclosed_limits"][-1]["item"], "Expected panel lane t3 missing or unparseable")
+        rejected = summarize_panel("vp_1", [_lane("done", "reject", "a", task_id="t1"),
+                                            _lane("done", "pass", "b", task_id="t2")], expected_lane_ids=["t1", "t9"])
+        self.assertEqual(rejected["consensus"], "reject")
+        self.assertTrue(rejected["disagreement_summary"].endswith("the panel cannot pass without every lane."))
+        self.assertIn(". 1 of 2 spawned", rejected["disagreement_summary"])
+        bare = summarize_panel("vp_2", [])
+        self.assertEqual((bare["tenant"], bare["created_at"], bare["seq"], bare["expected_lane_count"]),
+                         (None, None, 0, None))
+
+
+def _make_board(path: Path, tasks: list[dict[str, Any]], runs: list[tuple[str, dict[str, Any], str]],
+                *, run_extras: bool = True) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, assignee TEXT, status TEXT, tenant TEXT, skills TEXT, "
+                 "created_at REAL, result TEXT, body TEXT)")
+    extra = ", summary TEXT, error TEXT" if run_extras else ""
+    conn.execute(f"CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, started_at REAL, ended_at REAL, "
+                 f"outcome TEXT, metadata TEXT{extra})")
+    for i, t in enumerate(tasks):
+        conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (t["id"], t.get("title", ""), t.get("assignee", "factonio"), t.get("status", "done"),
+                      t.get("tenant", "ten"), json.dumps(t.get("skills", [])), t.get("created_at", float(i)),
+                      None, t.get("body", "")))
+    for task_id, meta, outcome in runs:
+        conn.execute("INSERT INTO task_runs (task_id, started_at, ended_at, outcome, metadata) VALUES (?, 0, 1, ?, ?)",
+                     (task_id, outcome, json.dumps(meta)))
+    conn.commit()
+    conn.close()
+
+
+DIFF = ["factonio:verify-diff"]
+BB = ["factonio:verify-blackbox"]
+
+
+class TestVerificationBoardHardening(unittest.TestCase):
+    def test_load_runs_by_task_selects_optional_columns(self):
+        from factonio.store_kanban import open_kanban_ro
+        from factonio.verification import load_runs_by_task
+
+        with isolated_hermes_home() as home:
+            for extras in (True, False):
+                db = home / f"b{extras}.db"
+                _make_board(db, [{"id": "t1"}], [("t1", {"a": 1}, "completed"), ("t1", {}, "x")], run_extras=extras)
+                conn = open_kanban_ro(db)
+                assert conn is not None
+                runs = load_runs_by_task(conn, ["t1", "t2"])
+                conn.close()
+                self.assertEqual([r["outcome"] for r in runs["t1"]], ["completed", "x"])
+                self.assertEqual("summary" in runs["t1"][0], extras)
+                self.assertNotIn("t2", runs)
+
+    def test_load_panel_lanes_filters(self):
+        from factonio.verification import load_panel_lanes
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            self.assertEqual(load_panel_lanes(db), {})
+            pr_meta = {"pr_number": 4, "repo": "a/b", "verdict": "pass", "findings": ["f"], "disclosed_limits": "x"}
+            _make_board(db, [
+                {"id": "p1", "skills": DIFF, "body": _panel_body("vp_a", "openai"), "tenant": "ten"},
+                {"id": "p2", "skills": BB, "body": _panel_body("vp_a", "google"), "tenant": "other"},
+                {"id": "p3", "skills": DIFF, "body": _panel_body("vp_b", "xai") + _local_body(), "tenant": "ten"},
+                {"id": "p4", "skills": DIFF, "body": _panel_body("vp_c", "x"), "assignee": "someone"},
+                {"id": "p5", "skills": DIFF, "body": "no panel"},
+            ], [("p1", pr_meta, "completed"), ("p2", {**pr_meta, "pr_number": 5}, "completed")])
+            grouped = load_panel_lanes(db)
+            self.assertEqual(sorted(grouped), ["vp_a", "vp_b"])
+            lane = grouped["vp_a"][0]
+            self.assertEqual((lane["task_id"], lane["verdict"], lane["vendor"], lane["findings"],
+                              lane["disclosed_limits"]), ("p1", "pass", "openai", ["f"], []))
+            self.assertEqual(sorted(load_panel_lanes(db, tenant="ten")), ["vp_a", "vp_b"])
+            self.assertEqual(len(load_panel_lanes(db, tenant="ten")["vp_a"]), 1)
+            self.assertEqual(sorted(load_panel_lanes(db, panel_ids=["vp_b"])), ["vp_b"])
+            self.assertEqual([x["task_id"] for x in load_panel_lanes(db, pr_number=5)["vp_a"]], ["p2"])
+            self.assertNotIn("vp_b", load_panel_lanes(db, pr_number=4))
+            self.assertEqual(sorted(load_panel_lanes(db, branch="feat")), ["vp_b"])
+            self.assertEqual(load_panel_lanes(db, branch="other"), {})
+            self.assertEqual(load_panel_lanes(db, panel_ids=["vp_zzz"]), {})
+            self.assertEqual(sorted(load_panel_lanes(db, assignee="someone")), ["vp_c"])
+            (home / "bad.db").write_text("not sqlite", encoding="utf-8")
+            self.assertEqual(load_panel_lanes(home / "bad.db"), {})
+
+
+def _status(db: Path, **kw: Any) -> dict[str, Any]:
+    from factonio.verification import local_branch_verification_status
+
+    args = {"repo": "acme/svc", "branch": "feat", "head_sha": SHA, **kw}
+    return local_branch_verification_status(db, **args)
+
+
+class TestLocalBranchStatusHardening(unittest.TestCase):
+    def _board(self, home: Path, cards: list[tuple[str, list[str], str, Optional[str]]], *,
+               body: Optional[str] = None) -> Path:
+        db = home / "kanban.db"
+        tasks = [{"id": tid, "skills": skills, "status": status, "body": body or _local_body()}
+                 for tid, skills, status, _ in cards]
+        runs = [(tid, {"verdict": verdict} if verdict else {}, "completed") for tid, _, _, verdict in cards]
+        _make_board(db, tasks, runs)
+        return db
+
+    def test_invalid_targets_and_missing_board(self):
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            for kw in ({"repo": " "}, {"branch": " "}, {"head_sha": "abc"}, {"repo": None}, {"head_sha": None},
+                       {"branch": None}):
+                self.assertTrue(_status(db, **kw)["reason"].startswith("Invalid verification target"), kw)
+            res = _status(db)
+            self.assertEqual((res["verified"], res["mode"], res["consensus"]), (False, "none", "none"))
+            self.assertEqual(res["reason"], "kanban.db not found: no local verification recorded.")
+            (home / "kanban.db").write_text("garbage", encoding="utf-8")
+            self.assertEqual(_status(db)["reason"], "kanban.db unreadable: local verification cannot be confirmed.")
+
+    def test_standard_pair(self):
+        with isolated_hermes_home() as home:
+            db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "pass")])
+            res = _status(db, head_sha="A" * 40, repo=" ACME/svc ")
+            self.assertEqual((res["verified"], res["mode"], res["consensus"], res["base_branch"]),
+                             (True, "standard", "pass", "main"))
+            self.assertEqual(res["reason"], f"verify-diff and verify-blackbox passed at {SHA}.")
+            self.assertEqual([lane["task_id"] for lane in res["lanes"]], ["d1", "b1"])
+            self.assertNotIn("_base", res["lanes"][0])
+            self.assertEqual(_status(db, branch="other")["reason"], f"No local verification cards found for other at {SHA}.")
+            self.assertFalse(_status(db, head_sha=SHA2)["verified"])
+            self.assertFalse(_status(db, repo="x/y")["verified"])
+            self.assertTrue(_status(db, tenant="ten")["verified"])
+            self.assertFalse(_status(db, tenant="nope")["verified"])
+
+    def test_standard_pair_incomplete_or_blocked(self):
+        with isolated_hermes_home() as home:
+            only_diff = _status(self._board(home, [("d1", DIFF, "done", "pass")]))
+            self.assertEqual((only_diff["consensus"], only_diff["reason"]),
+                             ("pending", "Local verification incomplete: missing a done explicit pass for "
+                                         "verify-blackbox."))
+        with isolated_hermes_home() as home:
+            only_bb = _status(self._board(home, [("b1", BB, "done", "pass")]))
+            self.assertIn("for verify-diff.", only_bb["reason"])
+        with isolated_hermes_home() as home:
+            extra = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "pass"),
+                                               ("d2", DIFF, "running", None)]))
+            self.assertEqual(extra["reason"], "Local verification incomplete: a card is not done with an explicit pass.")
+        with isolated_hermes_home() as home:
+            undone = _status(self._board(home, [("d1", DIFF, "running", "pass"), ("b1", BB, "done", "pass")]))
+            self.assertFalse(undone["verified"])
+        with isolated_hermes_home() as home:
+            rejected = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "reject"),
+                                                  ("b2", BB, "done", "maybe")]))
+            self.assertEqual((rejected["consensus"], rejected["reason"]),
+                             ("reject", "2 standard verification card(s) rejected or were inconclusive at this SHA: "
+                                        "b1, b2"))
+        with isolated_hermes_home() as home:
+            inconclusive = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "maybe")]))
+            self.assertEqual(inconclusive["consensus"], "inconclusive")
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _make_board(db, [{"id": "d1", "skills": DIFF, "body": _local_body()},
+                             {"id": "b1", "skills": BB, "body": _local_body(base="dev")}],
+                        [("d1", {"verdict": "pass"}, "c"), ("b1", {"verdict": "pass"}, "c")])
+            self.assertEqual(_status(db)["reason"], "Conflicting verified base branches: dev, main.")
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _make_board(db, [{"id": "i1", "skills": ["factonio:implement"], "body": _local_body()}], [])
+            self.assertTrue(_status(db)["reason"].startswith("No local verification cards"))
+
+    def test_panel_mode(self):
+        from factonio.trail import log_decision
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            trail = home / "trail.db"
+            body = _local_body()
+            _make_board(db, [{"id": "d1", "skills": DIFF, "body": _panel_body("vp_a", "openai") + body},
+                             {"id": "b1", "skills": BB, "body": _panel_body("vp_a", "google") + body}],
+                        [("d1", {"verdict": "pass"}, "c"), ("b1", {"verdict": "pass"}, "c")])
+            res = _status(db, trail_db=trail)
+            self.assertEqual((res["mode"], res["verified"], res["panel_id"]), ("panel", False, "vp_a"))
+            self.assertEqual(res["reason"], "Panel vp_a has no recorded lane roster (spawn_verify); it cannot be "
+                                            "confirmed complete.")
+            log_decision("other", tenant="ten", phase="verify", evidence={"panel_id": "vp_a"}, db_path=trail)
+            log_decision("spawn_verify", tenant="ten", phase="verify", evidence={"panel_id": "vp_zz"}, db_path=trail)
+            log_decision("spawn_verify", tenant="ten", phase="verify", db_path=trail, evidence={
+                "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"},
+                                                    "junk", {"verify_diff_task_id": None}]})
+            res = _status(db, trail_db=trail)
+            self.assertEqual((res["verified"], res["consensus"]), (True, "pass"))
+            self.assertEqual(res["reason"], f"Panel vp_a passed with every expected lane at {SHA}.")
+
+    def test_expected_panel_lane_ids(self):
+        from factonio.trail import log_decision
+        from factonio.verification import expected_panel_lane_ids
+
+        with isolated_hermes_home() as home:
+            trail = home / "trail.db"
+            lanes = [{"tenant": None}, {"tenant": "ten"}]
+            self.assertIsNone(expected_panel_lane_ids("vp_a", lanes, db_path=trail))
+            log_decision("spawn_verify", tenant="ten", phase="verify", evidence={"panel_id": "vp_a", "panel_lanes": []},
+                         db_path=trail)
+            self.assertIsNone(expected_panel_lane_ids("vp_a", lanes, db_path=trail))
+            log_decision("spawn_verify", tenant="ten", phase="verify", db_path=trail, evidence={
+                "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"}]})
+            self.assertEqual(expected_panel_lane_ids("vp_a", lanes, db_path=trail), ["d1", "b1"])
+            log_decision("not_spawn", tenant="ten", phase="verify", db_path=trail, evidence={
+                "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "zz"}]})
+            self.assertEqual(expected_panel_lane_ids("vp_a", lanes, db_path=trail), ["d1", "b1"])
+            self.assertIsNone(expected_panel_lane_ids("vp_a", [{"tenant": "zzz"}], db_path=trail))
+
+
+if __name__ == "__main__":
+    unittest.main()

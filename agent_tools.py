@@ -21,6 +21,7 @@ from .harness import (
     audit_harness,
     bootstrap_verify_harness,
     check_harness,
+    prove_probe_sensitivity,
     prove_red_before_green,
     show_harness,
 )
@@ -758,6 +759,7 @@ def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
         tenant=ctx_args["tenant"] or None,
         card_id=ctx_args["card_id"] or None,
         prove=bool(args.get("prove", False)),
+        sensitivity_probes=args.get("sensitivity_probes"),
     )
 
 
@@ -783,6 +785,13 @@ def _harness_prove_red(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _harness_prove_sensitivity(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if not args.get("cmd") or not args.get("negative_cmd"):
+        raise ValueError("action=prove-sensitivity requires cmd and negative_cmd")
+    return prove_probe_sensitivity(repo, command=args["cmd"], negative_command=args["negative_cmd"],
+                                   timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
+
+
 def _harness_show(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     return show_harness(repo)
 
@@ -797,6 +806,7 @@ _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "show": _harness_show,
     "audit": _harness_audit,
     "prove-red": _harness_prove_red,
+    "prove-sensitivity": _harness_prove_sensitivity,
 }
 
 
@@ -823,13 +833,16 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "changed files, stale features, new/removed routes and CLI commands, orphaned globs, gate_loosening, "
         "stale_formal_specs, visual_baseline_changes for tampered frozen `visual_diff` baselines) with a "
         "drift_classification (clean, doc_drift, harness_gap, product_regression); prove-red runs cmd on the "
-        "checkout (must pass) and in a throwaway worktree at base_ref (must genuinely fail). Black-Box "
-        "Verification cards receive the harness automatically."
+        "checkout (must pass) and in a throwaway worktree at base_ref (must genuinely fail); prove-sensitivity "
+        "runs cmd (positive control, must exit 0) and negative_cmd (faulted, must exit a real nonzero code; exit 0 "
+        "is vacuous, 126/127/timeout unrunnable) in place without writing to the repo. Black-Box Verification "
+        "cards receive the harness automatically."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red"], "default": "init"},
+            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red", "prove-sensitivity"],
+                       "default": "init"},
             "repo": {"type": "string", "description": "Registered repo slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
             "dry_run": {"type": "boolean", "default": False, "description": "init: return generated content without writing."},
@@ -901,13 +914,29 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                 "description": "check: run every read_only feature command twice; fail on any repo/index "
                 "mutation, failure or output divergence.",
             },
-            "cmd": {"type": "string", "description": "prove-red: command that must pass now and fail at base_ref."},
+            "cmd": {"type": "string", "description": "prove-red: command that must pass now and fail at base_ref; "
+                    "prove-sensitivity: positive control that must exit 0."},
+            "negative_cmd": {"type": "string", "description": "prove-sensitivity: the same check with a fault "
+                             "injected; must exit with a real nonzero code (not 126/127, no timeout)."},
+            "sensitivity_probes": {
+                "type": "array",
+                "description": "init: top-level sensitivity probes ({name, command, negative_command, timeout?, "
+                "description?}) proven by prove and kept from an existing harness when omitted.",
+                "items": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "command": {"type": "string"},
+                                   "negative_command": {"type": "string"}, "timeout": {"type": "integer", "minimum": 1},
+                                   "description": {"type": "string"}},
+                    "required": ["name", "command", "negative_command"],
+                },
+            },
             "test_files": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "prove-red: repo-relative test files overlaid onto the base worktree.",
             },
-            "timeout": {"type": "integer", "minimum": 1, "description": "prove-red: per-run timeout in seconds."},
+            "timeout": {"type": "integer", "minimum": 1,
+                        "description": "prove-red / prove-sensitivity: per-run timeout in seconds."},
             "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
             "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
         },

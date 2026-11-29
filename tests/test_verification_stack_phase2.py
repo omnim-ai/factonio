@@ -23,7 +23,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 CATEGORIES = {"typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
-              "formal_verifiers"}
+              "formal_verifiers", "mutation_tools"}
 LEGACY_PROFILE_KEYS = {"repo_path", "stack", "manifests", "entrypoints", "workflows", "ci_commands", "commands",
                        "routes", "route_sources", "cli_commands", "cli_sources", "source_files", "files_scanned",
                        "truncated"}
@@ -264,10 +264,10 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         # Doctor probes real toolchains (`cargo --version`, `go version`); only the scaffolded hooks matter here.
         no_doctor = mock.patch.object(harness, "_run_doctor", return_value={"ok": True, "ran": 0, "results": []})
 
-        cases = {"js_ts": (JS_FILES, {"architecture-js", "property-tests-js", "code-health"}),
-                 "go": (GO_FILES, {"go-vet", "architecture-go", "property-tests-go", "code-health"}),
-                 "rust": (RUST_FILES, {"architecture-rust", "property-tests-rust", "code-health"}),
-                 "generic": ({"README.md": "# r\n"}, {"architecture", "property-tests", "code-health"})}
+        cases = {"js_ts": (JS_FILES, {"architecture-js", "property-tests-js", "code-health", "mutation"}),
+                 "go": (GO_FILES, {"go-vet", "architecture-go", "property-tests-go", "code-health", "mutation"}),
+                 "rust": (RUST_FILES, {"architecture-rust", "property-tests-rust", "code-health", "mutation"}),
+                 "generic": ({"README.md": "# r\n"}, {"architecture", "property-tests", "code-health", "mutation"})}
         with isolated_hermes_home() as home:
             for stack, (files, names) in cases.items():
                 repo = _new_repo(home, files, name=stack)
