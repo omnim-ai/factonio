@@ -11,13 +11,14 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 ## Arena (§1b)
 
 - CLI spawn: `hermes factonio arena spawn <repo> --request "..." --candidate <provider/model> ...`. Candidates default to the configured `verify_panel`.
-- Candidate outputs: `spec.md` + `holdout/` for `define`, `design/` for `design`, under `runs/<tenant>/arena/<arena_id>/candidates/<slot>/`.
+- Candidate outputs: `spec.md` + `holdout/` for `define`, `design/` for `design`, under `runs/<tenant>/arena/<arena_id>/candidates/<slot>/`. Candidates never read siblings.
+- The judge depends on every candidate and hand-grafts the canonical artifact, citing each candidate's strengths and risks.
 - Status: `hermes factonio arena status --arena-id <id>` (read-only Kanban).
 - Design judges write canonical `DESIGN.md` plus one self-contained zero-build `preview.html` variant switcher (Candidate A / Candidate B / ... / Synthesis, plus side-by-side comparison) in the canonical design directory.
 
 ## Design approval (§2)
 
-- `artifact_url` is set when `claude-design` ran. Present `claude.ai/artifact/...` links, inline static HTML previews (`::preview{file="..."}`), and screenshots (`MEDIA:...`).
+- With `approval_policy: auto`, proceed without waiting. `artifact_url` is set when `claude-design` ran. Present `claude.ai/artifact/...` links, inline static HTML previews (`::preview{file="..."}`), and screenshots (`MEDIA:...`).
 
 ## Verification (§4)
 
@@ -25,11 +26,40 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 - Panel resolution order: override `panel_models` -> `repos.<slug>.models.verify_panel` -> `auxiliary.factonio_verify_panel` -> `settings.verify_panel`. Router ids such as `openrouter/anthropic/...` count as their real vendor.
 - Every Black-Box lane keeps `holdout/` and the harness; every Diff lane keeps the barrier.
 
+### Verification-contract disclosure boundary (§3 / §4.3)
+
+| Card | Receives | Never receives |
+| --- | --- | --- |
+| `[implement]` | `spec.md`, approved `design/`, `## Repo Verification Contract` (verify.md / harness.json paths, hook names + kinds + required/optional, `formal_spec` `covers` + spec / `trace_config` paths, the two pre-flight commands) | hidden scenarios |
+| `[verify:diff]` | `spec.md`, approved `design/`, the diff | the harness playbook, hidden scenarios |
+| `[verify:blackbox]` | `acceptance.md` when Definition wrote one (else `spec.md` acceptance criteria), `## Repo Verification Harness`, the hidden scenario directory | source, diffs, `spec.md` Technical approach |
+
+Implementers run `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json` and `hermes factonio harness audit . --json` before opening a PR (`factonio:implement` §2a), so harness failures surface before verification instead of as fix rounds.
+
+### Earned fast path (§4.3)
+
+- `formal_verification.evaluate_verification_fast_path(enabled, rigor, changed_files, pure_core_globs, required_hooks, hook_results, layer_a_result, holdout_scenarios, has_ui, formal_specs_in_sync)` returns `diff_mode` (`fast_path` / `full`) with escalation reasons; pass the result as `fast_path` to `factonio_spawn_verify` (`spawn_verification_pair(fast_path=...)` stamps `## Verification Mode` on Diff cards and `## Black-Box Execution Layers` on Black-Box cards; default `None` keeps cards byte-identical).
+- Eligible only with `enabled is True`, `rigor: standard`, no UI, in-sync formal specs, a non-empty change set entirely inside `pure_core_globs` touching no high-risk path (harness, dependencies / workflows, DB schema, auth / security, public API, UI / visual), every required hook passing (including `architecture` plus one of `property_test` / `mutation` / `formal_spec`), and a clean Black-Box Layer A.
+- Malformed or contradictory hook evidence escalates; Layer B is skipped only when nothing escalates and every hidden scenario is classified `executable: true`. Never fast-path `rigor: high` PRs.
+
+### Formal upkeep (`stale_formal_specs`, §4.3)
+
+When `factonio_bootstrap_verify(action="audit")` or `harness audit` reports `stale_formal_specs`, spawn a `factonio:verify-formal` upkeep card before treating that spec as a gate:
+
+1. Classify each covered-file diff since `sync_commit` as `no_effect`, `model_drifted`, `intentional_promise_change` (with evidence), or `bug_candidate`.
+2. Update the model from code before rerunning; re-prove the broken variant (`mutation_proof`).
+3. Report model drift separately from product bugs; a `bug_candidate` is a product bug only after live replay against real code (route it to an Implementation fix round).
+4. Advance `sync_commit` only after the model check, re-proof, and trace validation pass.
+
+### Fix-round spiral breaker (§4.8)
+
+Trigger Attack the Premise on round 3 when the same gate failed rounds 1 and 2 **or** 2 consecutive rejections landed in the same module/subsystem. The round-3 card asks the implementer to (a) state and probe the shared assumption and (b) fix the whole defect class across sibling inputs and code paths. If the probe points outside the unit (base defect, wrong spec), escalate with the evidence instead of spawning round 4.
+
 ## Local-first publish (§4b)
 
-- Diff Check first confirms `refs/heads/<branch>` still equals the expected SHA.
+- Diff Check first confirms `refs/heads/<branch>` still equals the expected SHA, then audits `git diff <base_ref>...<head_sha>`; Black-Box runs from a scratch clone at `<head_sha>`.
 - Panel CLI: `hermes factonio panel --branch <branch>`.
-- Publish CLI: `hermes factonio publish-pr <repo> <branch> --expected-head-sha <sha> --title ... --body-file ...`. It pushes exactly `<sha>:refs/heads/<branch>`, opens the PR, and reads it back. Publishing never bypasses branch protection or required checks.
+- Publish CLI: `hermes factonio publish-pr <repo> <branch> --expected-head-sha <sha> --title ... --body-file ...`. `factonio_publish_pr` fails closed on HEAD drift and pushes exactly `<sha>:refs/heads/<branch>`, opens the PR, and reads it back. Publishing never bypasses branch protection or required checks.
 
 ## Merge gate details (§5)
 

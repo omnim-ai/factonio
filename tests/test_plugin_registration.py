@@ -147,6 +147,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(text, (
             "### 3c. Attack the Premise (Fix-Round Circuit Breaker)",
             "**2 failed fix rounds against the same gate**",
+            "**2 consecutive rejections in the same module/subsystem**",
             "shared assumption",
             "### 3b. Triage PR Review Threads Skeptically",
             "**`fix`:**",
@@ -168,6 +169,87 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         positions = [template.index(h) for h in headings]
         self.assertEqual(positions, sorted(positions), "PR briefing headings out of order")
         self.assertIn("Never search for, open, or reference any `holdout/` directory", text)
+
+    def test_implement_skill_pre_pr_verification_contract_and_spiral_breaker(self):
+        text = self._read("skills/implement/SKILL.md")
+        heading = "### 2a. Pre-PR Verification Contract"
+        self.assertLess(text.index("### 2. Implement and Verify Locally"), text.index(heading))
+        self.assertLess(text.index(heading), text.index("### 2b. Pre-PR Code and Comment Hygiene"))
+        contract = text.split(heading, 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(contract, (
+            "**Pure Core vs Thin Shell:**", "No shadow policy in adapters", "**DB/Schema invariants:**",
+            "**Gate & ratchet integrity:**", "**`MUST KILL` surprise comments:**",
+            "hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json",
+            "hermes factonio harness audit . --json", "**Formal-spec awareness:**", "`covers`",
+            "**5-point fail-closed self-audit**", "NUL", "`-z`", "filemode", "symlink", "roll back",
+            "CQS", "`sync_commit`",
+        ), "implement 2a")
+        self.assertEqual(len(re.findall(r"^[1-5]\. \*\*", contract, re.M)), 5, "self-audit must have 5 points")
+        self.assertNotIn("holdout", contract)
+        premise = text.split("### 3c. Attack the Premise (Fix-Round Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(premise, (
+            "After **2 failed fix rounds against the same gate** or **2 consecutive rejections in the same "
+            "module/subsystem**",
+            "**Fix the defect class, not the reproducer:**", "sibling inputs and code paths",
+        ), "implement 3c")
+
+    def test_define_skill_acceptance_md_and_holdout_guardrails(self):
+        text = self._read("skills/define/SKILL.md")
+        inputs = text.split("## Inputs", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("`acceptance.md`", inputs)
+        heading = "### 2b. Write `acceptance.md`"
+        self.assertLess(text.index("**Throughput Checkpoint**"), text.index(heading))
+        self.assertLess(text.index(heading), text.index("### 3. Author Hidden Holdout Checks"))
+        section = text.split(heading, 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(section, ("ONLY", "## Goals and acceptance criteria", "## Non-goals",
+                                      "## Verification commands", "Zero Technical approach"), "define 2b")
+        holdout = text.split("### 3. Author Hidden Holdout Checks", 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(holdout, ("**Strictly black-box executable:**", "AST inspection",
+                                      "**Per-unit scoping for multi-PR DAGs:**", "`inconclusive`"), "define 3")
+        complete = text.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
+        self.assertIn('"acceptance_path"', complete)
+
+    def test_verify_blackbox_prefers_acceptance_md_and_scopes_units(self):
+        text = self._read("skills/verify-blackbox/SKILL.md")
+        barrier = text.split("## Strict Information Barrier", 1)[1].split("\n## ", 1)[0]
+        self._assert_all_in(barrier, ("`acceptance.md` when linked",
+                                      "never open `spec.md` when `acceptance.md` is linked",
+                                      "Goals & Acceptance Criteria of `spec.md`"), "verify-blackbox barrier")
+        run = text.split("### 2. Run Acceptance and Holdout Scenarios", 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(run, ("`acceptance.md`", "do not open `spec.md` at all",
+                                  "stop before Technical approach", "**Per-unit scoping:**",
+                                  "never make this PR `reject` or `inconclusive`"), "verify-blackbox 2")
+        self.assertLess(run.index("`acceptance.md`"), run.index("Goals and Acceptance Criteria section of `spec.md`"))
+
+    def test_orchestrator_wires_verification_stack_phases_outside_merge_gate(self):
+        text = self._read("skills/orchestrator/SKILL.md")
+        section3 = text.split("### 3. Fan-Out Implementation", 1)[1].split("### 4. Isolated Parallel Verification", 1)[0]
+        self._assert_all_in(section3, ("**Verification-contract disclosure boundary:**",
+                                       "`## Repo Verification Contract`", "`## Repo Verification Harness`",
+                                       "`acceptance.md`", "Diff Check gets `spec.md` only"), "orchestrator 3")
+        section4 = text.split("### 4. Isolated Parallel Verification", 1)[1].split("### 4b.", 1)[0]
+        self._assert_all_in(section4, (
+            "**Formal upkeep:**", "`stale_formal_specs`", "`factonio:verify-formal`", "**Earned fast path:**",
+            "`fast_path`", "`evaluate_verification_fast_path`", "Layer A always runs",
+            "2 consecutive rejections in the same module/subsystem", "sweep the whole defect class",
+        ), "orchestrator 4")
+        merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
+        for needle in ("fast_path", "verify-formal", "Repo Verification Contract", "acceptance.md"):
+            self.assertNotIn(needle, merge_gate)
+        ref = self._read("skills/orchestrator/references/workflow-reference.md")
+        self._assert_all_in(ref, ("### Verification-contract disclosure boundary", "### Earned fast path",
+                                  "### Formal upkeep (`stale_formal_specs`", "### Fix-round spiral breaker",
+                                  "`sync_commit`", "`pure_core_globs`"), "orchestrator reference")
+
+    def test_all_bundled_skills_strictly_under_hard_token_budget(self):
+        from factonio import SKILL_NAMES
+        from factonio.eval_skills import measure_skill_bloat
+
+        for skill in SKILL_NAMES:
+            res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
+            self.assertLess(res["estimated_tokens"], 4500, skill)
+        self.assertLessEqual(measure_skill_bloat(PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md")
+                             ["estimated_tokens"], 4200)
 
     def test_implement_skill_bot_triage_and_safe_replies(self):
         text = self._read("skills/implement/SKILL.md")

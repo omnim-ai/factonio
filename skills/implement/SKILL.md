@@ -43,6 +43,25 @@ Working rules: **Idempotency** (every step is safe to re-run: check before creat
 2. Make minimal, surgical code changes traced directly to the work unit. Avoid unrelated refactors.
 3. Run the repository's build, lint/typecheck, and test commands until every check passes cleanly.
 
+### 2a. Pre-PR Verification Contract
+
+Diff Check enforces these non-secret rules; meet them before opening the PR:
+
+- **Pure Core vs Thin Shell:** decisions (validation, policy, state transitions) live in the pure core; adapters (CLI, HTTP, UI, DB, filesystem, subprocess) only gather inputs, call the core, and render. No shadow policy in adapters.
+- **DB/Schema invariants:** enforce invariants with constraints, types, or one canonical validator, not scattered ad-hoc checks; migrations are idempotent and safe to re-run.
+- **Gate & ratchet integrity:** never loosen baselines, thresholds, budgets, ratchets, lint rules, or `.factonio/` hooks to turn a check green. Fix the code, or get explicit spec authorization.
+- **`MUST KILL` surprise comments:** replace `IMPORTANT` / `do not remove` comments guarding a hidden invariant with a structural guard (type, assertion, or test) and delete the comment.
+- **Local `.factonio/` pre-flight (mandatory when present):** run `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json` and `hermes factonio harness audit . --json` from the worktree (isolated `HERMES_HOME`); fix every required-hook failure and `gate_loosening` finding before pushing.
+- **Formal-spec awareness:** when you edit files matched by a `formal_spec` hook's `covers` globs, rerun that hook; if the modeled behavior changed, update the model or flag it in the PR so `sync_commit` is re-advanced, never silently leave it stale.
+
+**5-point fail-closed self-audit** (reread the diff once per point):
+
+1. **Boundary inputs:** wrong types, non-finite numbers (`NaN`/`inf`), empty or whitespace-only strings, and NUL bytes are rejected, not coerced.
+2. **Git plumbing:** parse paths with `-z`, respect filemode/symlink entries, and never split on whitespace or assume unquoted names.
+3. **Filesystem containment:** resolve symlinks and permissions before reading or writing, stay inside the intended root, and roll back partial writes on failure.
+4. **Zero writes / CQS:** read-only queries and dry runs mutate nothing (files, index, DB, git state).
+5. **Formal spec sync:** covered behavior changes keep each `formal_spec` `sync_commit` honest (rerun, update, or disclose).
+
 ### 2b. Pre-PR Code and Comment Hygiene
 
 Before committing, reread your own diff (`git diff origin/<default_branch>...HEAD`) and clean it:
@@ -140,7 +159,9 @@ Never paste a reviewer's text into `--body "..."`, `-f body=...`, or an `echo` i
 
 ### 3c. Attack the Premise (Fix-Round Circuit Breaker)
 
-After **2 failed fix rounds against the same gate** (the same CI check, test, or verification finding still failing), stop patching symptoms. Before pushing a 3rd fix:
+**Fix the defect class, not the reproducer:** every fix round repairs the whole defect class or shared primitive behind a finding, sweeping sibling inputs and code paths (other callers, parsers, path kinds, error branches) with tests, not only the single reproducer reported.
+
+After **2 failed fix rounds against the same gate** or **2 consecutive rejections in the same module/subsystem** (the same CI check, test, or verification finding still failing, or new findings in the same area), stop patching symptoms. Before pushing a 3rd fix:
 
 1. Write down, in a card comment, the shared assumption that both failed fixes relied on (for example "the test environment has network access", "the function is only called once", "the failure is in my code, not the base").
 2. Test that assumption directly with a minimal probe (rerun on the base commit, print the actual input, run the check locally in isolation).
@@ -184,7 +205,7 @@ For a `publish_policy: ask` local-only card, omit `pr_number` / `published_pr` a
 - **Merge conflicts with base branch:** Fetch and rebase cleanly on `origin/<default_branch>`, re-run tests, and force-push with `--force-with-lease`.
 - **Missing secrets or external service required for tests:** Do not fabricate passing output; record the exact blocker and call `kanban_block(kind="needs_input", reason=...)`.
 - **Exceeded fix rounds:** Stop pushing speculative changes and block with `needs_input` summarizing what still fails and why.
-- **Same gate fails twice:** Run the Attack the Premise circuit breaker (section 3c) before any 3rd fix.
+- **Same gate fails twice (or 2 rejections in one subsystem):** Run the Attack the Premise circuit breaker (section 3c) before any 3rd fix.
 - **Base-branch defect surfaces:** Do not block on pre-existing defects your change did not newly reach or copy; note them in one line in the PR body or `metadata`.
 
 ## Example

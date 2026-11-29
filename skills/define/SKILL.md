@@ -21,6 +21,7 @@ Read from the Kanban card body:
 - Target repository path and `owner/repo`
 - Mode (`feature`, `bug`, `refactor`, `perf`, or `investigate`)
 - Output path for `spec.md`
+- Output path for `acceptance.md` (when the card lists one)
 - Output path for the hidden `holdout/` directory
 
 ## Core Principles
@@ -112,6 +113,16 @@ Keep independent units parallel (`depends on: none`). Never mention or leak `hol
 
 **Verification rigor:** when a unit touches security, authentication, data migrations, money movement, or a public API contract, say so in its DAG line (for example `rigor: high recommended`) so the orchestrator can opt that PR into the multi-vendor `rigor: high` verification panel. Leave all other units on the default `standard` rigor.
 
+### 2b. Write `acceptance.md`
+
+When the card lists an `acceptance.md` output path, also write it next to `spec.md`. Black-Box Check reads `acceptance.md` instead of `spec.md`, so it must contain ONLY:
+
+- `## Goals and acceptance criteria` (copied from `spec.md`, observable outcomes only)
+- `## Non-goals`
+- `## Verification commands` (public build/run/test commands and runnable contracts: CLI flags, HTTP routes, exit codes)
+
+Zero Technical approach, file/function names beyond public entrypoints, Task DAG, or `holdout/` content. Keep it consistent with `spec.md`; when it diverges, `spec.md` wins and you fix `acceptance.md`.
+
 ### 3. Author Hidden Holdout Checks
 
 Write 2 to 5 concrete black-box verification scenarios under the `holdout/` directory (for example `holdout/01-happy-path.md`, `holdout/02-edge-case.md`). Each file must contain:
@@ -121,6 +132,11 @@ Write 2 to 5 concrete black-box verification scenarios under the `holdout/` dire
 - **Failure signal:** what indicates a regression or broken contract.
 
 Focus holdout scenarios on edge cases, failure modes, and integration seams that unit tests often miss.
+
+Two guardrails keep Black-Box verdicts decisive:
+
+- **Strictly black-box executable:** every scenario must be runnable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping implementation code; Black-Box Check cannot do that and would return `inconclusive`.
+- **Per-unit scoping for multi-PR DAGs:** tag each scenario with the DAG unit(s) it verifies (for example a first line `Unit: <unit-slug>`). Black-Box Check of an early PR runs only its unit's scenarios plus untagged shared ones, so unimplemented future units never fail or go `inconclusive` there.
 
 **Executable boundary scripts (optional):** a scenario may ship a self-contained property/fuzz script under `holdout/` (`holdout/04-props.py` or `.mjs`) that Black-Box Check runs with `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` or `node <script>.mjs` (exit nonzero on any violated property). Anchor it strictly to public CLI / HTTP / use-case boundaries (subprocess the CLI, call the HTTP API, import only the documented public entrypoint), never private helpers or file layout, so `refactor` mode keeps it green. Keep runs bounded and deterministic (fixed seed, `database=None`), and write temp files outside the checkout.
 
@@ -144,6 +160,7 @@ Call `kanban_complete` with a 2-sentence `summary` and structured `metadata`:
 {
   "phase": "define",
   "spec_path": "<absolute path to spec.md>",
+  "acceptance_path": "<absolute path to acceptance.md, when written>",
   "has_ui": false,
   "holdout_count": 3,
   "units": [
