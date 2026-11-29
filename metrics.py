@@ -220,7 +220,7 @@ def _layer_a_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> dict[str, 
         return {}
     try:
         with closing(conn):
-            found = chunked_in_query(conn, "SELECT id, title, tenant, skills, body, result FROM tasks "
+            found = chunked_in_query(conn, "SELECT id, title, assignee, tenant, skills, body, result FROM tasks "
                                            "WHERE id IN ({placeholders})", ids)
     except sqlite3.Error:
         return {}
@@ -283,6 +283,13 @@ def _layer_a_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[s
     return (mode == "local" and _local_target_matches(ev, local)) or (mode == "pr" and _pr_target_matches(ev, pr, card))
 
 
+def _in_assignee_scope(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]], assignee: str) -> bool:
+    """A Layer A row belongs to ``assignee`` unless its named Diff card exists under another assignee; a missing
+    card stays in scope so a tampered receipt still counts as ``inconclusive`` (fail closed)."""
+    card = diff_cards.get(str(ev.get("verify_diff_task_id")))
+    return card is None or card.get("assignee") == assignee
+
+
 def _apply_layer_a_metrics(result: dict[str, Any], rows: list[dict[str, Any]],
                            diff_cards: Mapping[str, dict[str, Any]]) -> None:
     """Count each deterministic Layer A as a Black-Box pass only when `_layer_a_row_verified`, else `inconclusive`;
@@ -317,7 +324,9 @@ def compute_metrics(
     cutoff = (now_ts - window) if window is not None else None
     result["trail"] = _trail_metrics(tenant=tenant, cutoff=cutoff, trail_db=trail_db)
     rows = _layer_a_rows(tenant=tenant, since=_since_iso(cutoff), trail_db=trail_db)
-    _apply_layer_a_metrics(result, rows, _layer_a_diff_cards(db_path, rows))
+    diff_cards = _layer_a_diff_cards(db_path, rows)
+    rows = [ev for ev in rows if _in_assignee_scope(ev, diff_cards, assignee)]
+    _apply_layer_a_metrics(result, rows, diff_cards)
     result["history"] = _history_metrics(tenant=tenant, trail_db=trail_db)
     return result
 

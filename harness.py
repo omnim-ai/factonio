@@ -3047,6 +3047,20 @@ def _snapshot_layer_a_state(root: Path, is_git: bool) -> dict[str, Any]:
     return {"entries": entries, "truncated": not complete or unreadable}
 
 
+def _remove_temp_dir(tmp_dir: Path) -> bool:
+    """Remove a scenario ``TMPDIR`` after restoring owner ``rwx`` on it and every real directory below it (a
+    symlink or file put in its place is unlinked, never followed); True only when nothing is left."""
+    try:
+        if tmp_dir.is_symlink() or not tmp_dir.is_dir():
+            os.unlink(tmp_dir)
+        else:
+            _make_tree_writable(tmp_dir)
+            shutil.rmtree(tmp_dir)
+    except OSError:
+        pass
+    return not os.path.lexists(tmp_dir)
+
+
 def _run_scenario_scripts(root: Path, top: Path, scripts: list[dict[str, Any]], timeout: int) -> dict[str, Any]:
     """Run every executable scenario between two full-tree snapshots in an isolated, always-removed ``TMPDIR``."""
     is_git = _is_git_repo(root)
@@ -3057,12 +3071,15 @@ def _run_scenario_scripts(root: Path, top: Path, scripts: list[dict[str, Any]], 
                "PYTHONDONTWRITEBYTECODE": "1"}
         errors = [err for err in (_run_scenario_script(s, top, root, timeout, env) for s in scripts) if err]
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        cleaned = _remove_temp_dir(tmp_dir)
     after = _snapshot_layer_a_state(root, is_git)
-    repo_clean = not before["truncated"] and not after["truncated"] and before["entries"] == after["entries"]
+    tree_same = not before["truncated"] and not after["truncated"] and before["entries"] == after["entries"]
     passed = len(scripts) - len(errors)
-    if not repo_clean:
+    if not cleaned:
+        errors.append("Temporary directory cleanup failed.")
+    if not tree_same:
         errors.append("the repository changed while scenario scripts ran, or its state could not be verified")
+    repo_clean = cleaned and tree_same
     return {"run": len(scripts), "passed": passed, "repo_clean": repo_clean, "errors": errors}
 
 

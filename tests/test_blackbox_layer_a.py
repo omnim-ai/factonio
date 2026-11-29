@@ -685,6 +685,137 @@ class TestLayerAMetricsTargetMatching(unittest.TestCase):
             self.assertEqual((bb["pass"], bb["inconclusive"]), (0, 1))
 
 
+class TestLayerAMetricsAssigneeScope(unittest.TestCase):
+    """`compute_metrics(assignee=...)` scopes deterministic Layer A rows by the named Diff card's assignee."""
+
+    def _counts(self, **kwargs: Any) -> tuple[int, int, int, int, int, int]:
+        from factonio.metrics import compute_metrics
+
+        out = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), **kwargs)
+        bb, diff = out["verification"]["blackbox"], out["verification"]["diff"]
+        return (out["totals"]["cards"], diff["pass"], bb["pass"], bb["inconclusive"],
+                bb.get("deterministic_layer_a", 0), out["escapes"]["verified_total"])
+
+    def test_matching_assignee_counts_the_pass(self):
+        with isolated_hermes_home() as home:
+            _spawn_local(home, verdict="pass")
+            self.assertEqual(self._counts(), (1, 1, 1, 0, 1, 1))
+            self.assertEqual(self._counts(assignee="factonio"), (1, 1, 1, 0, 1, 1))
+
+    def test_other_assignee_excludes_the_row_entirely(self):
+        with isolated_hermes_home() as home:
+            _spawn_local(home, verdict="pass")
+            self.assertEqual(self._counts(assignee="does-not-exist"), (0, 0, 0, 0, 0, 0))
+
+    def test_diff_card_reassigned_elsewhere_is_out_of_scope(self):
+        import sqlite3
+        from contextlib import closing
+
+        with isolated_hermes_home() as home:
+            res = _spawn_local(home, verdict="pass")
+            with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+                conn.execute("UPDATE tasks SET assignee = 'someone-else' WHERE id = ?", (res["verify_diff_task_id"],))
+            self.assertEqual(self._counts(), (0, 0, 0, 0, 0, 0))
+            self.assertEqual(self._counts(assignee="someone-else"), (1, 1, 1, 0, 1, 1))
+
+    def test_missing_diff_card_on_matching_assignee_stays_inconclusive(self):
+        with isolated_hermes_home() as home:
+            _spawn_local(home, verdict="pass")
+            _supersede("t-loc", verify_diff_task_id="t_missing")
+            self.assertEqual(self._counts()[2:5], (0, 1, 0))
+
+
+class TestLayerATempDirCleanup(unittest.TestCase):
+    """The isolated scenario ``TMPDIR`` is always removed, and a failed removal fails the receipt closed."""
+
+    @staticmethod
+    def _leftovers(before: set[str]) -> set[str]:
+        import tempfile
+
+        return {p.name for p in Path(tempfile.gettempdir()).glob("factonio-layer-a-*")} - before
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_read_only_tmpdir_is_removed(self):
+        import tempfile
+
+        from factonio.harness import run_blackbox_layer_a
+
+        source = ("import os\n"
+                  "tmp = os.environ['TMPDIR']\n"
+                  "open(os.path.join(tmp, 'secret.txt'), 'w').write('x')\n"
+                  "sub = os.path.join(tmp, 'sub')\n"
+                  "os.mkdir(sub)\n"
+                  "open(os.path.join(sub, 'nested.txt'), 'w').write('y')\n"
+                  "os.chmod(sub, 0o500)\n"
+                  "os.chmod(tmp, 0o500)\n"
+                  "open(os.path.join(os.environ['HOME'], 'tmp-seen.txt'), 'w').write(tmp)\n")
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            top = _scenarios(home, {"check_perm.py": source})
+            before = {p.name for p in Path(tempfile.gettempdir()).glob("factonio-layer-a-*")}
+            res = run_blackbox_layer_a(str(repo), holdout_dir=top)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertTrue(res["layer_a_result"]["repo_clean"])
+            seen = Path((Path(os.environ["HOME"]) / "tmp-seen.txt").read_text())
+            self.assertFalse(os.path.lexists(seen))
+            self.assertEqual(self._leftovers(before), set())
+
+    def test_failed_removal_fails_closed_without_naming_the_directory(self):
+        import tempfile
+        from unittest import mock
+
+        from factonio import harness
+        from factonio.harness import run_blackbox_layer_a
+
+        real = shutil.rmtree
+        seen: list[str] = []
+
+        def flaky(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path).name.startswith("factonio-layer-a-"):
+                seen.append(str(path))
+                raise OSError("simulated teardown failure")
+            real(path, *args, **kwargs)
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            top = _scenarios(home, {"check_ok.py": "print(1)\n"})
+            before = {p.name for p in Path(tempfile.gettempdir()).glob("factonio-layer-a-*")}
+            try:
+                with mock.patch.object(harness.shutil, "rmtree", side_effect=flaky):
+                    res = run_blackbox_layer_a(str(repo), holdout_dir=top)
+            finally:
+                for path in seen:
+                    real(path, ignore_errors=True)
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["executable_holdouts_ok"])
+            self.assertFalse(res["layer_a_result"]["ok"])
+            self.assertFalse(res["layer_a_result"]["repo_clean"])
+            self.assertFalse(res["layer_a_result"]["scripts_ok"])
+            self.assertEqual(res["errors"], ["Temporary directory cleanup failed."])
+            self.assertNotIn(seen[0], json.dumps(res))
+            self.assertNotIn("factonio-layer-a-", json.dumps(res))
+            self.assertEqual(self._leftovers(before), set())
+
+    def test_tmpdir_replaced_by_a_symlink_is_unlinked_not_followed(self):
+        from factonio.harness import _remove_temp_dir
+
+        with isolated_hermes_home() as home:
+            target = home / "outside"
+            target.mkdir()
+            (target / "keep.txt").write_text("k")
+            os.chmod(target, 0o500)
+            link = home / "factonio-layer-a-link"
+            os.symlink(target, link)
+            try:
+                self.assertTrue(_remove_temp_dir(link))
+                self.assertFalse(os.path.lexists(link))
+                self.assertEqual((target / "keep.txt").read_text(), "k")
+                self.assertEqual(os.stat(target).st_mode & 0o777, 0o500)
+            finally:
+                os.chmod(target, 0o700)
+
+
 def _metrics_json() -> dict[str, Any]:
     code, out, err = _run_cli("metrics", "--json")
     assert code == 0, err
