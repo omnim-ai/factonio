@@ -253,7 +253,7 @@ def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[
         return None
     try:
         node: Any = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, RecursionError):  # safe constructors raise ValueError (e.g. bad dates)
         return None
     if node is None:
         return {}

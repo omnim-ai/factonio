@@ -1198,6 +1198,40 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
                     cfg.chmod(0o600)
                 self.assertEqual(cfg.read_bytes(), before)
 
+    # Fix round 2: safe YAML constructors raise ValueError / RecursionError, not only YAMLError.
+    _CONSTRUCTOR_FAILURES = [("invalid date", "date: 2026-99-99\n"), ("invalid time", "t: 2026-01-01 25:00:00\n"),
+                             ("invalid int", "a: !!int 0x\n"), ("invalid float", "a: !!float abc\n"),
+                             ("deep nesting", "[" * 5000 + "]" * 5000 + "\n")]
+
+    def test_yaml_constructor_failures_fail_closed_for_cards(self):
+        from factonio import config
+
+        for i, (label, raw) in enumerate(self._CONSTRUCTOR_FAILURES):
+            with self.subTest(label=label), isolated_hermes_home() as home:
+                _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+                _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
+                cfg = home / "config.yaml"
+                cfg.write_text(raw, encoding="utf-8")
+                self.assertIsNone(config.read_plugin_settings_strict(cfg))
+                self.assertIsNone(config.read_plugin_settings_strict())
+                self.assertIsNone(config.resolve_default_max_fix_rounds())
+                for entry in self._both(home, f"factonio_test_plugin_api_ctor_{i}"):
+                    self.assertIsNone(entry["max_fix_rounds"])
+                self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
+
+    def test_yaml_constructor_failures_keep_permissive_settings_consumers(self):
+        from factonio import config
+
+        for i, (label, raw) in enumerate(self._CONSTRUCTOR_FAILURES):
+            with self.subTest(label=label), isolated_hermes_home() as home:
+                cfg = home / "config.yaml"
+                cfg.write_text(raw, encoding="utf-8")
+                self.assertEqual(config.load_settings(use_root=True), config.DEFAULT_SETTINGS)
+                r = _client(_load_plugin_api(f"factonio_test_plugin_api_ctor_models_{i}")).get(
+                    "/api/plugins/factonio/models")
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
+
     def test_absent_config_yaml_uses_default_and_is_never_created(self):
         with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
