@@ -6874,7 +6874,8 @@ function Workstream({ ctx, ws, ui }) {
   const awaitsDesign = c => (trailRows ? designApprovalState(c, ws.wsCards, trailRows) === 'awaiting' : false)
   const needsHuman = c => canPublish(c) || awaitsDesign(c)
   const humanTurn = ws.wsCards.some(needsHuman)
-  const open = ui.wsOpen[key] ?? (ws.state !== 'completed' || humanTurn)
+  // Under the Done filter every workstream opens so each card the Done tile counts is rendered.
+  const open = ui.wsOpen[key] ?? (ws.state !== 'completed' || humanTurn || ui.status === 'done')
   const doneN = ws.wsCards.filter(c => isCollapsibleDone(c, ws.wsCards)).length
   const badge = ws.wsCards.some(needsInput)
     ? { tone: 'warn', text: 'needs reply' }
@@ -7057,17 +7058,23 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const [scopeChoice, setScope] = usePersistedChoice(ctx, 'sidebar.scope', SCOPES, null)
   const [status, setStatusChoice] = usePersistedChoice(ctx, 'sidebar.status', STATUS_FILTERS, 'all')
   const [phase, setPhase] = usePersistedChoice(ctx, 'sidebar.phase', PHASE_FILTERS, 'all')
-  const [wsOpen, setWsOpen] = useState({})
+  const [wsOpenByMode, setWsOpenByMode] = useState({ other: {}, done: {} })
   const [doneOpenByMode, setDoneOpenByMode] = useState({ other: {}, done: {} })
   const [cardOpen, setCardOpen] = useState({})
-  // "N completed" overrides are partitioned by filter mode (Done vs everything else), and the
-  // Done partition is reset on entry, so entering Done always auto-expands completed cards
-  // while returning to All/Active/Attention restores the user's earlier choices there.
+  // Workstream and "N completed" overrides are partitioned by filter mode (Done vs everything
+  // else), and the Done partition is reset on entry, so entering Done always auto-expands
+  // completed workstreams and cards while returning to All/Active/Attention restores the
+  // user's earlier choices there.
   const doneMode = status === 'done' ? 'done' : 'other'
+  const wsOpen = wsOpenByMode[doneMode] || {}
+  const setWsOpen = next => setWsOpenByMode({ ...wsOpenByMode, [doneMode]: next })
   const doneOpen = doneOpenByMode[doneMode] || {}
   const setDoneOpen = next => setDoneOpenByMode({ ...doneOpenByMode, [doneMode]: next })
   const setStatus = next => {
-    if (next === 'done' && status !== 'done') setDoneOpenByMode({ ...doneOpenByMode, done: {} })
+    if (next === 'done' && status !== 'done') {
+      setWsOpenByMode({ ...wsOpenByMode, done: {} })
+      setDoneOpenByMode({ ...doneOpenByMode, done: {} })
+    }
     setStatusChoice(next)
   }
 

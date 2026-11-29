@@ -3716,6 +3716,26 @@ async function runSidebarTriageScenarios(report) {
     const art = find(at, n => n.type === 'article' && n.props['data-id'] === id)
     U.activeOnly[label] = { tiles: tilesOf(at), section: sec ? { state: sec.state, expanded: sec.expanded, cards: sec.cards } : null, cardText: art ? norm(art.node) : null }
   }
+  // Rendered: selecting Done mounts every card the Done tile counts, expanding ordinary
+  // completed workstreams; All keeps them collapsed by default.
+  const live = 'acme-web-live', shipped = 'acme-web-shipped'
+  cardsState = { data: { cards: [
+    { id: 't_live_run', tenant: live, phase: 'implement', status: 'running', title: '[implement] live', created_at: 300 },
+    { id: 't_live_def', tenant: live, phase: 'define', status: 'done', title: '[define] live', created_at: 200 },
+    { id: 't_ship_def', tenant: shipped, phase: 'define', status: 'done', title: '[define] shipped', created_at: 100 },
+    { id: 't_ship_imp', tenant: shipped, phase: 'implement', status: 'done', title: '[implement] shipped', created_at: 110 },
+    { id: 't_ship_vd', tenant: shipped, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify] shipped', created_at: 120 }
+  ] }, isLoading: false, isError: false }
+  const dm = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  let dt = dm.render()
+  const snap = () => ({ tiles: tilesOf(dt), shipped: sectionsOf(dt).find(x => x.tenant === shipped) || null, articles: findAll(dt, n => n.type === 'article').map(h => h.node.props['data-id']).sort() })
+  const tile = v => { fire(find(dt, n => n.props.className === 'fc-sb-stat' && n.props['data-value'] === v)); dt = dm.render() }
+  const toggleShipped = () => { fire(find(find(dt, n => n.type === 'section' && n.props['data-tenant'] === shipped).node, byAttr('data-action', 'toggle-ws'))); dt = dm.render() }
+  U.doneExpands = { all: snap() }
+  tile('done'); U.doneExpands.done = snap()
+  toggleShipped(); U.doneExpands.doneCollapsed = snap()
+  tile('all'); U.doneExpands.backToAll = snap()
+  tile('done'); U.doneExpands.doneAgain = snap()
 }
 
 await runSidebarTriageScenarios(report)
@@ -4422,6 +4442,23 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_unknown_status_workstream_stays_active_and_open_under_active_tile(self):
         self._assert_active_only_workstream_open("unknown", "t_unknown_only", "unknown only")
+
+    def test_done_filter_expands_ordinary_completed_workstreams(self):
+        d = self.report["triage"]["doneExpands"]
+        done_ids = ["t_live_def", "t_ship_def", "t_ship_imp", "t_ship_vd"]
+        self.assertEqual(d["all"]["shipped"]["state"], "completed")
+        self.assertEqual(d["all"]["shipped"]["expanded"], "false", "All keeps an ordinary completed workstream collapsed")
+        self.assertEqual(d["done"]["tiles"]["done"]["pressed"], "true")
+        self.assertEqual(int(d["done"]["tiles"]["done"]["n"]), len(d["done"]["articles"]), "Done renders exactly the cards its tile counts")
+        self.assertEqual(d["done"]["articles"], done_ids)
+        self.assertEqual(d["done"]["shipped"]["expanded"], "true")
+        # a manual collapse while in Done is respected
+        self.assertEqual(d["doneCollapsed"]["shipped"]["expanded"], "false")
+        self.assertEqual(d["doneCollapsed"]["articles"], ["t_live_def"])
+        # All returns to its collapsed default; re-entering Done expands again
+        self.assertEqual(d["backToAll"]["shipped"]["expanded"], "false")
+        self.assertEqual(d["doneAgain"]["shipped"]["expanded"], "true")
+        self.assertEqual(d["doneAgain"]["articles"], done_ids)
 
     def test_compact_strip_predicates(self):
         u = self.report["triage"]
