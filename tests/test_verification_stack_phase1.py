@@ -1113,5 +1113,115 @@ class TestFixRound6Regressions(unittest.TestCase):
                 self.assertEqual({p.name: p.read_bytes() for p in (repo / ".factonio").iterdir()}, before)
 
 
+class TestFixRound7Regressions(unittest.TestCase):
+    """verify-diff t_ee27b2c7: an incomplete pre-proof snapshot refuses before any write or proof, and padded
+    non-deprecated hook kinds fail closed on every live and committed path instead of skipping their gate."""
+
+    def test_unreadable_harness_subtree_refuses_prove_before_writing_or_running(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses permissions")
+        for locked_rel in ("locked", "secret.dat"):
+            with self.subTest(locked=locked_rel), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+                hdir = repo / ".factonio"
+                (hdir / "locked").mkdir()
+                (hdir / "locked" / "irreplaceable.dat").write_bytes(b"precious\n")
+                (hdir / "secret.dat").write_bytes(b"secret\n")
+                before = {p.relative_to(hdir).as_posix(): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                          for p in hdir.rglob("*")}
+                marker = home / "proof-ran"
+                locked = hdir / locked_rel
+                os.chmod(locked, 0)
+                try:
+                    with self.assertRaisesRegex(ValueError, "cannot snapshot"):
+                        bootstrap_verify_harness(str(repo), force=True, prove=True, hooks=[
+                            {"name": "sentinel", "kind": "static_check", "command": f"touch {marker}; false"}])
+                    self.assertEqual(stat_mode(locked), 0)
+                finally:
+                    os.chmod(locked, 0o700 if locked.is_dir() else 0o600)
+                os.chmod(locked, before[locked_rel][0] & 0o7777)
+                self.assertFalse(marker.exists())
+                after = {p.relative_to(hdir).as_posix(): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                         for p in hdir.rglob("*")}
+                self.assertEqual(after, before)
+
+    def test_special_file_under_harness_dir_refuses_prove(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+            os.mkfifo(repo / ".factonio" / "pipe")
+            before = (repo / ".factonio" / "harness.json").read_bytes()
+            with self.assertRaisesRegex(ValueError, "cannot snapshot"):
+                bootstrap_verify_harness(str(repo), force=True, prove=True)
+            self.assertEqual((repo / ".factonio" / "harness.json").read_bytes(), before)
+
+    def test_padded_kind_rejected_by_validate_hooks(self):
+        from factonio.harness import validate_hooks
+
+        for kind in (" formal_spec ", "static_check\n", "\tcustom"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "kind must be one of"):
+                validate_hooks([{"name": "x", "kind": kind, "command": "true"}])
+        with self.assertRaisesRegex(ValueError, "deprecated in schema v2"):
+            validate_hooks([{"name": "x", "kind": " invariant ", "command": "true"}])
+
+    def test_padded_formal_spec_fails_closed_live_and_at_commit(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            sync = _git(repo, "rev-parse", "HEAD")
+            harness.bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], sync)])
+            base = _commit_all(repo, "harness")
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            manifest["hooks"][0]["kind"] = " formal_spec "
+            _rewrite_manifest(repo, **manifest)
+            _write(repo, "api/server.py", "# drift\n")
+            head = _commit_all(repo, "padded kind + drift")
+
+            self.assertEqual(harness.discover_harness(repo)["hooks"][0]["kind"], " formal_spec ")  # raw discovery
+            with self.assertRaisesRegex(ValueError, "kind must be one of"):
+                harness.run_harness_hooks(repo)
+            chk = harness.check_harness(str(repo), run_hooks=True)
+            self.assertEqual((chk["valid"], chk["ok"]), (False, False))
+            self.assertTrue(any("kind must be one of" in e for e in chk["errors"]), chk["errors"])
+            self.assertFalse(harness.check_harness(str(repo), base_ref=base)["valid"])
+            self.assertTrue(harness.audit_harness(str(repo))["drifted"])
+            self.assertTrue(harness.summarize_harness_readonly(repo)["has_manifest_error"])
+            self.assertTrue(harness.detect_harness_gate_loosening(repo, base)["loosened"])
+            at = harness.check_formal_specs_at_commit(repo, head)
+            self.assertEqual((at["ok"], at["blocking"]), (False, True), at)
+            self.assertTrue(any("non-canonical kind" in f for f in at["findings"]), at["findings"])
+            with self.assertRaisesRegex(ValueError, "kind must be one of"):
+                harness.bootstrap_verify_harness(str(repo), force=True, hooks=manifest["hooks"])
+            code, out, _ = _cli("harness", "check", str(repo), "--json")
+            self.assertEqual(code, 1, out)
+
+    def test_padded_deprecated_kind_still_raises_deprecation(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            harness.bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            manifest["hooks"][0]["kind"] = " invariant "
+            _rewrite_manifest(repo, **manifest)
+            with self.assertRaisesRegex(ValueError, "deprecated"):
+                harness.bootstrap_verify_harness(str(repo), force=True)
+            chk = harness.check_harness(str(repo))
+            self.assertFalse(chk["valid"])
+            self.assertTrue(any("deprecated in schema v2" in e for e in chk["errors"]), chk["errors"])
+            head = _commit_all(repo, "padded deprecated")
+            self.assertFalse(any("non-canonical" in f for f in harness.check_formal_specs_at_commit(repo, head)["findings"]))
+
+
+def stat_mode(path: Path) -> int:
+    return os.lstat(path).st_mode & 0o7777
+
+
 if __name__ == "__main__":
     unittest.main()

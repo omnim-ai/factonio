@@ -612,10 +612,12 @@ def _deprecated_kind_error(label: str, kind: str) -> str:
 
 
 def _validate_hook_kind(raw: dict[str, Any], idx: int) -> str:
-    kind = str(raw.get("kind") or "custom").strip()
+    raw_kind = str(raw.get("kind") or "custom")
+    kind = raw_kind.strip()
     if kind in DEPRECATED_HOOK_KINDS:
         raise ValueError(_deprecated_kind_error(f"hooks[{idx}]", kind))
-    if kind not in HOOK_KINDS:
+    # Gate selectors compare the raw kind, so a padded kind would validate yet silently skip its gate.
+    if kind not in HOOK_KINDS or raw_kind != kind:
         raise ValueError(f"hooks[{idx}].kind must be one of {', '.join(HOOK_KINDS)}; got {kind!r}")
     return kind
 
@@ -1079,8 +1081,9 @@ def _record_mutation_receipts(repo_path: Path, hooks: list[dict[str, Any]], resu
 _TreeSnapshot = Optional[dict[str, tuple[Any, ...]]]
 
 
-def _lstat_entry(path: Path) -> tuple[Any, ...]:
-    """One path's exact `lstat` state (never following a symlink); unreadable files become ``("error",)``."""
+def _lstat_entry(path: Path, strict: bool) -> tuple[Any, ...]:
+    """One path's exact `lstat` state (never following a symlink). ``strict`` raises on an unreadable file or
+    a special file (FIFO, socket, device); otherwise those become ``("error",)`` / ``("other", ...)``."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode):
         return ("link", os.readlink(path))
@@ -1090,22 +1093,34 @@ def _lstat_entry(path: Path) -> tuple[Any, ...]:
         try:
             return ("file", path.read_bytes(), stat.S_IMODE(st.st_mode))
         except OSError:
+            if strict:
+                raise
             return ("error",)
+    if strict:
+        raise OSError(f"cannot snapshot special file {path}")
     return ("other", stat.S_IFMT(st.st_mode))
 
 
-def _snapshot_tree(top: Path) -> _TreeSnapshot:
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _snapshot_tree(top: Path, *, strict: bool = True) -> _TreeSnapshot:
     """Exact `lstat` state of ``top`` itself (key ``""``) and everything under it (dirs + mode, regular-file
-    bytes + mode, symlink targets; never following a symlink), or None when ``top`` does not exist."""
+    bytes + mode, symlink targets; never following a symlink), or None when ``top`` does not exist.
+
+    ``strict`` (the pre-proof snapshot) raises ``OSError`` on any unreadable directory, file, or special file:
+    an incomplete snapshot would make `_restore_tree` delete the entries it could not see."""
     if not os.path.lexists(top):
         return None
-    snap: dict[str, tuple[Any, ...]] = {"": _lstat_entry(top)}
+    snap: dict[str, tuple[Any, ...]] = {"": _lstat_entry(top, strict)}
     if snap[""][0] != "dir":
         return snap
-    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+    onerror = _raise_walk_error if strict else None
+    for dirpath, dirnames, filenames in os.walk(top, onerror=onerror, followlinks=False):
         for name in [*dirnames, *filenames]:
             path = Path(dirpath) / name
-            snap[path.relative_to(top).as_posix()] = _lstat_entry(path)
+            snap[path.relative_to(top).as_posix()] = _lstat_entry(path, strict)
     return snap
 
 
@@ -1151,7 +1166,7 @@ def _restore_tree(top: Path, snap: _TreeSnapshot) -> None:
         if snap is not None:
             _restore_entry(top, snap[""], None)
         return
-    current = _snapshot_tree(top) or {}
+    current = _snapshot_tree(top, strict=False) or {}
     for rel in sorted(current, key=lambda r: r.count("/"), reverse=True):
         cur, want = current[rel], snap.get(rel)
         if rel and (want is None or cur[0] != want[0] or (cur[0] == "link" and cur != want)):
@@ -1261,8 +1276,12 @@ def bootstrap_verify_harness(
                            harness_json_content=json.dumps(manifest, indent=2) + "\n")
         return dry
 
-    # A `mutation_proof` may touch any file under `.factonio/`, so a failed proof restores the whole tree.
-    snapshot = _snapshot_tree(hdir) if prove else None
+    # A `mutation_proof` may touch any file under `.factonio/`, so a failed proof restores the whole tree;
+    # refuse before any write or proof when that tree cannot be snapshotted completely.
+    try:
+        snapshot = _snapshot_tree(hdir) if prove else None
+    except OSError as exc:
+        raise ValueError(f"Refusing to prove: cannot snapshot {hdir} for rollback ({exc})") from exc
     from .trail import record_transition
 
     try:
@@ -3000,6 +3019,17 @@ def _formal_spec_findings_at(root: Path, head: str, hook: dict[str, Any],
                                f"{sync_sha[:12]}: {', '.join(hits[:5])}")
 
 
+def _noncanonical_kind_findings(hooks: list[Any], head: str) -> list[str]:
+    """Committed hooks whose `kind` is padded (e.g. ``" formal_spec "``): the exact-match gate selectors would
+    silently skip them, so they block instead. Padded deprecated kinds are left to the schema deprecation path."""
+    out: list[str] = []
+    for hook in hooks:
+        kind = hook.get("kind") if isinstance(hook, dict) else None
+        if isinstance(kind, str) and kind != kind.strip() and kind.strip() not in DEPRECATED_HOOK_KINDS:
+            out.append(f"hook {str(hook.get('name') or '')!r} at {head[:12]} has non-canonical kind {kind!r}")
+    return out
+
+
 def check_formal_specs_at_commit(repo_path: str | Path, commit_ref: str) -> dict[str, Any]:
     """Strictly read-only: whether the required `formal_spec` hooks committed at ``commit_ref`` are in sync with
     that commit (live `covers`, resolvable `sync_commit`, no covered file changed in `sync_commit..commit`).
@@ -3015,6 +3045,7 @@ def check_formal_specs_at_commit(repo_path: str | Path, commit_ref: str) -> dict
                            "stale_formal_specs": [], "dead_cover_globs": [], "unresolved_sync_commits": [],
                            "findings": []}
     committed = _baseline_gates(root, head) or {"hooks": []}
+    out["findings"].extend(_noncanonical_kind_findings(committed["hooks"], head))
     required = [h for h in committed["hooks"]
                 if isinstance(h, dict) and h.get("kind") == "formal_spec" and h.get("optional") is not True]
     out["formal_specs"] = [str(h.get("name") or "") for h in required]
