@@ -31,6 +31,8 @@
       "uvx mypy",
       "node --check desktop/plugin.js",
       "uv run --with pyyaml python tools/check_repo_integrity.py",
+      "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
+      "python3 tools/code_health_check.py --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --run-cqs --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness audit \"$PWD\" --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio --json models",
@@ -242,7 +244,9 @@
       "id": "harness",
       "surface": "Repo-local verification harness",
       "paths": [
-        "harness.py"
+        "harness.py",
+        "harness_profiles.py",
+        "templates/**"
       ],
       "commands": [
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_verify_harness tests.test_unified_trail_recording -v'"
@@ -272,7 +276,12 @@
         "Fix round 6 (panel vp_4ae44850db): CQS fails closed when a pre- or post-run `watch_paths` or non-git inventory walk hits an unreadable directory or a snapshotted path cannot be read; hidden `formal_spec` exec-bit freshness compares Git's owner-execute bit, so `chmod u-x` on a `100755` covered script is stale; a failing `git diff` or `git status` freshness probe treats every covered file as changed; a padded `\" invariant \"` hook kind refuses `init --force` / `--dry-run` regeneration",
         "Fix round 7 (verify-diff t_ee27b2c7): `init --prove` refuses before writing .factonio/ or running any proof when the rollback snapshot hits an unreadable directory or file or a special file; padded hook kinds (`\" formal_spec \"`) are rejected as non-canonical by validation and block `check_formal_specs_at_commit`, while padded deprecated kinds still raise the schema v2 deprecation error",
         "Fix round 8 (verify-diff t_c4f263d8): `init` (with or without `--prove`, except `--dry-run`) refuses before any write or proof when .factonio is a symlink or non-directory or `harness.json` / `verify.md` is a symlink or non-regular file, so a failed proof never overwrites an external link target; the strict rollback snapshot rejects a symlinked or non-directory root",
-        "Fix round 9 (verify-diff t_7368ad3a): an argv-list `mutation_proof.command` renders in verify.md as a JSON array and parses back to the same argv, so a vacuous `[\"python3\", \"-c\", \"import sys; sys.exit(0)\"]` proof parsed from verify.md stays rejected (exit 0) and a genuine one records its real exit code instead of a shell syntax error exit 2; a `mutation_proof.command` with a newline, carriage return, NUL or backtick, or a string command that is a JSON array, is rejected"
+        "Fix round 9 (verify-diff t_7368ad3a): an argv-list `mutation_proof.command` renders in verify.md as a JSON array and parses back to the same argv, so a vacuous `[\"python3\", \"-c\", \"import sys; sys.exit(0)\"]` proof parsed from verify.md stays rejected (exit 0) and a genuine one records its real exit code instead of a shell syntax error exit 2; a `mutation_proof.command` with a newline, carriage return, NUL or backtick, or a string command that is a JSON array, is rejected",
+        "Verification Stack Phase 2: `detect_repo_profile` adds `stack_profiles` (`python`, `js_ts`, `go`, `rust`, else `generic`) and `capabilities` (`typecheckers`, `db_schemas`, `architecture_linters`, `property_frameworks`, `code_health_tools`, `formal_verifiers`; each `{name, stack, configured, installed, command, paths}`) from the pure Layer 2 `harness_profiles` module with `shutil.which` injected and no subprocess",
+        "`harness init` keeps explicit hooks and prior hooks on `--force`; a fresh repo gets ratcheted schema-v2 hooks where only the Python `architecture` hook is required (every external native hook and template is `optional`), and a Python repo without `tests/test_architecture_invariants.py` gets `.factonio/architecture_check.py` (from `templates/python_architecture_invariants.py`) + `.factonio/architecture_baseline.json` so legacy cycles / pure-core I/O imports pass `init --prove` while a NEW cycle or I/O import fails `check --run-hooks`; `--dry-run` writes nothing and reports `scaffolded_files`, `--dry-run --prove` stages the planned checker in a temp dir and proves read-only against the checkout, and a failed `--prove` rolls the whole `.factonio/` tree back",
+        "`code_health` hooks alone may declare `max_crap` (finite > 0), `max_clone_percent` (finite, 0-100) and `changed_only` (bool), rendered and parsed in verify.md and exported as `FACTONIO_MAX_CRAP` / `FACTONIO_MAX_CLONE_PERCENT` / `FACTONIO_CHANGED_ONLY` (plus `FACTONIO_BASE_REF` from `check --base`); raising or removing a committed threshold or changing the hook's kind is `loosened_code_health_hooks` gate loosening while equal or lower values stay clean",
+        "Verification Stack Phase 2 fix round 1: `npx` / `npm` never make `dependency-cruiser`, `tsc`, `jscpd`, `prisma` or `fast-check` installed (only a PATH binary or `node_modules/.bin/<tool>` / `node_modules/<package>/package.json`), `architecture-js` is marked configured only with a `.dependency-cruiser.*` rules file, the fresh Doctor drops a toolchain check that cannot run (`unrunnable_toolchains`), so `init --prove` / `init --dry-run --prove` pass with a rustup `cargo` shim, and an `auto_discover_pure_core` baseline checks pure-core modules added after `init` (`domain.py` importing `socket` fails) while a pinned baseline stays scoped",
+        "Verification Stack Phase 2 fix round 6: fresh `init --dry-run`, `init --dry-run --prove` and `init --prove` on JS/TS, Go, Rust and generic repos run no `npm`, `npx`, `depcruise`, `go`, `golangci-lint` or `cargo` command beyond read-only Doctor version checks, scaffold every native hook `optional` (no `deferred_legacy_hooks` key) and leave every non-`.factonio/` file unchanged; an explicit failing required hook still fails closed; `--dry-run --prove` with read-only Git hooks in a linked worktree, a `core.worktree` repo, a `config.worktree` worktree, a symlinked `.git` and a symlinked repo path sees the real toplevel, `HEAD` and uncommitted status and leaves refs, git dirs and files unchanged"
       ]
     },
     {
@@ -342,7 +351,8 @@
         "Allowlist fix round 2 (PR #57): viewer option arity is per command, so `cat -n 1 README.md` / `cat -b a README.md` are source_read in verify-blackbox while `head -n 1 README.md` / `nl -b a README.md` stay clean; decodable non-object JSON arguments (`\"null\"`, `\"123\"`, `\"true\"`, `\"[]\"`) on every file tool, null or omitted `args`, `tool_call` / `multi_tool_use.parallel` with a missing, null, non-list, empty or `[null]` call list, `search_files` `target=123` and a non-string bare `command` fail closed in all four restricted phases, and a bare `{\"command\": \"cat s1.md\", \"workdir\": \"holdout\"}` is holdout_access; program paths outside `/bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin` (`/runs/t/holdout/pytest`, `/tmp/pytest`) fail closed while `/usr/bin/git status` stays clean; pytest accepts only its safe option allowlist (`-o addopts=...`, `--override-ini`, `-c evil.ini`, `--rootdir` fail closed via pytest, `python3 -m pytest`, `uv run` and `uvx`; `pytest -q -k test_ok tests/` stays clean) and `ruff --config` only inline `key=value`; `execute_code` stdlib imports and module attribute chains (`from typing import operator`, `fractions.operator`, `enum.bltns`, `functools.itemgetter`, `m = typing`, `json.dumps`, `math.sqrt`) fail closed (since d_620b2f058fc4); `{holdout,docs}/*` / `{holdout}/*.md` globs and `uv run --with pyyaml,holdout` are holdout_access",
         "Allowlist fix round 3 (PR #57): execute_code resolves names flow-sensitively, so `subprocess.run([\"cat\", \"src/private_probe.py\"])`, `os.listdir(\".\")`, `p.read_text()`, `type(1)`, `compile(\"1\", \"<x>\", \"eval\")`, `if False: p = 1` then `p.read_text()`, `import unittest`, `import urllib.parse`, duplicate or re-bound import aliases (`import math as m` + `import json as m`, dead-branch `import re as urllib`) and `ForwardRef.evaluate` fail closed in all four restricted phases, as do (since d_620b2f058fc4) `import re; re.compile(r'foo')`, `from re import compile` and `from urllib.parse import quote`; `@<argfile>` operands (`mypy @holdout/s1.md`, `uvx ruff check @holdout/s1.md`, `pytest @holdout/s1.md`, `mypy @src/app.py`) fail closed; `mypy --python-executable` / `--config-file`, `go test -exec`, `go vet -vettool`, `cargo test --config`, `npm test --script-shell` and `ruff check --config extend=...` fail closed while `mypy --strict .`, `uvx ruff check --select E9,F .`, `go test -v ./...`, `cargo test --quiet`, `npm test` and `python3 -m unittest discover -s tests -v` stay clean; `read_file` with a smuggled `command` / `code` key is still path-audited; `terminal` with `workdir: null` and `cwd: \"holdout\"` (tool call or bare command) is holdout_access; `command=pwd ; cat holdout/s1.md` / `path=holdout/s1.md path=README.md` key=value arguments and `tool_call` wrappers nested 5 deep fail closed",
         "Allowlist fix round 4 (PR #57, d_620b2f058fc4): `node --check \"--import=data:text/javascript,...\"` and `node --check --require=...` fail closed while `node --check desktop/plugin.js` stays clean; `npm run --script-shell /tmp/shell.sh test`, `--userconfig`, `--prefix`, `-C` and `--workspace` before the script name fail closed while `npm test`, `npm run test` and `npm run lint --silent` stay clean; `git -C -x status` and `gh -R o/r pr checks` fail closed; conditional walrus (`False and (p := 1)` then `p.read_text()`), `with S(): ...; subprocess = 1`, class-scope rebinding and `string.Formatter` subclass escapes fail closed in all four restricted phases (API, A/B, standalone -S and plugin audit CLIs)",
-        "`python3 tools/eval_skills.py bloat skills --fail-on-over-budget --json` exits 0 with `over_budget: false` (enforced by the required `skill-bloat` hook)"
+        "`python3 tools/eval_skills.py bloat skills --fail-on-over-budget --json` exits 0 with `over_budget: false` (enforced by the required `skill-bloat` hook)",
+        "Verification Stack Phase 2: in `verify-blackbox` only, `python3 holdout/<x>.py`, `uv run [--with <pkg>] python3 holdout/<x>.py` and `node holdout/<x>.(js|mjs|cjs)` (or `<...>/runs/<tenant>/holdout/...`) are clean, while `..`, `~`, `@argfile`, wildcards, backslashes, `node -e/--eval/-r/--require/--import`, `python3 -c/-m`, `python3 src/app.py` and every hidden-script run in `implement` / `design` / `verify-diff` fail closed; `_TRUSTED_BIN_DIRS` is unchanged"
       ]
     },
     {
@@ -498,12 +508,17 @@
         "CHANGELOG Unreleased and docs/architecture.md document ANSI escape-sequence stripping in recall redaction",
         "README.md, SECURITY.md, docs/architecture.md and CHANGELOG Unreleased document publish_policy / default_publish_policy, the exact-SHA fail-closed publish_pr gate, `hermes factonio publish-pr`, and `publish` / `published` in trail --audit",
         "README.md keeps the `## Setting this up for your team` consulting section (mailto:tony@omnim.ai and LinkedIn links, no omnim.ai site link) immediately before `## Affiliation and trademarks`",
-        "AGENTS.md carries the 14-row `## Rule-to-Enforcer Ledger` (`| Rule | Enforcer | Rung | Occurrences | Last seen |`) read by the retro blueprint; CHANGELOG Unreleased and docs/architecture.md document the skill-bloat hook, design arena preview switcher and trail year padding",
+        "AGENTS.md carries the 18-row `## Rule-to-Enforcer Ledger` (`| Rule | Enforcer | Rung | Occurrences | Last seen |`) read by the retro blueprint; CHANGELOG Unreleased and docs/architecture.md document the skill-bloat hook, design arena preview switcher and trail year padding",
         "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 1 (deep Show decision jumps, base-poll audit/signal refresh, 409 drift heads)",
         "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 2 (ConfirmModal focus trap across disabled and busy controls)",
         "CHANGELOG Unreleased and docs/architecture.md document the Unit 2 canonical (fully resolved) `settings_lock` target",
         "pyproject.toml is the single lint/type floor: `uvx ruff check .` selects E9, F, B and C901 (max-complexity 15, only FastAPI B008 ignored in dashboard/plugin_api.py) and `uvx mypy` checks the typed core modules listed in `[tool.mypy] files`; CI's `Lint & manifest` job and the required `ruff-static` / `mypy-core` hooks run both with no extra arguments",
-        "CHANGELOG Unreleased, docs/development.md, docs/architecture.md and the AGENTS.md Rule-to-Enforcer Ledger document the Unit 9 quality floor (pyproject.toml Ruff + incremental mypy, CI and harness hooks, architecture invariants)"
+        "CHANGELOG Unreleased, docs/development.md, docs/architecture.md and the AGENTS.md Rule-to-Enforcer Ledger document the Unit 9 quality floor (pyproject.toml Ruff + incremental mypy, CI and harness hooks, architecture invariants)",
+        "`tools/code_health_check.py` (required `code-health` hook: `max_crap: 10`, `max_clone_percent: 5`, `changed_only: true`) computes Ruff-identical McCabe complexity and CRAP for the production Python functions changed since `FACTONIO_BASE_REF` (coverage from `FACTONIO_COVERAGE_JSON`, else the static CC floor; one flat dispatch chain is exempt) plus a pinned `npx --yes jscpd@4.0.5` DRY check, read-only and exit 0 on an empty diff; CI's `tests` job writes coverage JSON (coverage==7.8.0) to a temp dir outside the checkout and passes `FACTONIO_COVERAGE_JSON` to `harness check --run-hooks`",
+        "`tools/code_health_check.py` reads changed paths NUL-delimited and per-file literal-pathspec `git diff -U0` hunks, so committed `caf\u00e9.py`, `my \"file\".py` and `tab<TAB>mod.py` with a CC > 10 function fail `--base HEAD~1` exactly like `--all`, and jscpd receives the exact paths after `--`",
+        "`tools/code_health_check.py --files <a.py> [<b.py> ...]` checks every function of the named files (relative to `--root` or absolute; a missing or non-`.py` path exits 2), `--skip-dry` is an alias of `--no-dry`, a flat dispatch passes and a nested zero-coverage CRAP > 10 function exits 1, and `--root` / `--all` / `--base` / `--no-dry` behave unchanged",
+        "`tools/code_health_check.py` keeps a deletion-only `git diff -U0` hunk (`+N,0`) in scope via surviving lines `N` and `N + 1`, so deleting the first, a middle or the last statement of a CC 12 function (alone, or alongside an added line in a clean function) fails `--base HEAD` with exit 1 exactly like `--all`",
+        "`tools/code_health_check.py` never exempts a `match` with any guarded `case` (`if any(j for j in range(k))`, `if k and y`, `if (1 if y else 0)`, `if y`) or an `if`/`elif` chain whose test holds a comprehension, generator, ternary or lambda: a CC 13 function exits 1 at `max_crap` 10 via `--files`, while a genuinely flat unguarded `match` or `if`/`elif` dispatch stays exempt (exit 0)"
       ]
     },
     {
@@ -533,7 +548,8 @@
         "The Decision History CSS coverage gate in tests.test_desktop_plugin keeps `assertGreater(len(trail_rules), 60)` (Unit 2 fix round 3 restores the base threshold)",
         "tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording pin package identity, `_kanban_db()`, atomic `save_settings` and domain/CLI/tool/Dashboard trail-row parity with zero duplicates and a gate-loosening-free `trail --audit`",
         "Unit 2 fix round 1 regressions (subprocess-with-timeout nested `settings_lock` + `save_settings` across relative/absolute, lexical-alias and symlinked-parent spellings, cross-process `flock` exclusion on an aliased lock, and `restack_pr` recording no `pr_gate` row) are covered in tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording",
-        "tests.test_architecture_invariants pins the quality floor (pyproject.toml Ruff E9/F/B/C901 with max-complexity <= 15, every `[tool.mypy] files` entry exists, CI runs `uvx ruff check .` and `uvx mypy`), the 5-layer import DAG and the stdlib-only `python3 -S tools/eval_skills.py` import closure"
+        "tests.test_architecture_invariants pins the quality floor (pyproject.toml Ruff E9/F/B/C901 with max-complexity <= 15, every `[tool.mypy] files` entry exists, CI runs `uvx ruff check .` and `uvx mypy`), the 5-layer import DAG and the stdlib-only `python3 -S tools/eval_skills.py` import closure",
+        "Verification Stack Phase 2: `tests/property_tests.py` (required `property-tests` hook; not `test_*.py`, so plain discovery stays dependency-free) and `tests/test_verification_stack_phase2.py` cover multi-stack fixture repos, ratcheted architecture scaffolding, `code_health` metadata / env / gate loosening, the verify-blackbox script allowlist and `tools/code_health_check.py`; tests.test_architecture_invariants adds `TestPureCore` and `TestStableDependencies` ratchets"
       ]
     }
   ],
@@ -564,6 +580,23 @@
       "kind": "architecture",
       "command": "python3 -m unittest tests/test_architecture_invariants.py -v",
       "optional": false
+    },
+    {
+      "name": "property-tests",
+      "kind": "property_test",
+      "command": "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
+      "optional": false,
+      "description": "Deterministic Hypothesis properties over the pure core (validators, vocabulary, trail.render, harness, harness_profiles, verification); no .hypothesis/ files."
+    },
+    {
+      "name": "code-health",
+      "kind": "code_health",
+      "command": "python3 tools/code_health_check.py",
+      "optional": false,
+      "description": "Changed-function CRAP (CC^2*(1-cov)^3+CC, static CC floor without coverage JSON) and pinned jscpd DRY check vs FACTONIO_BASE_REF.",
+      "max_crap": 10,
+      "max_clone_percent": 5,
+      "changed_only": true
     },
     {
       "name": "desktop-syntax",

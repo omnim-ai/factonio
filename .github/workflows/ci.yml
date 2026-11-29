@@ -150,23 +150,32 @@ jobs:
       - name: Sync Hermes Agent runtime
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
-      - name: Run Factonio test suite (isolated HERMES_HOME)
+      - name: Install coverage into the Hermes runtime
+        run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.8.0
+      - name: Run Factonio test suite under coverage (isolated HERMES_HOME)
         working-directory: factonio
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
+          # Coverage data stays outside the checkout so the harness's read-only (CQS) checks see a clean tree.
+          COV_DIR: ${{ runner.temp }}/factonio-coverage
         run: |
-          "${{ github.workspace }}/hermes-agent/.venv/bin/python" -m unittest discover -s tests -v
-      - name: Verify .factonio/ harness (schema v2, hooks, CQS)
+          mkdir -p "$COV_DIR"
+          py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
+          "$py" -m coverage run --data-file="$COV_DIR/.coverage" --source=. -m unittest discover -s tests -v
+          "$py" -m coverage json --data-file="$COV_DIR/.coverage" -o "$COV_DIR/coverage.json"
+      - name: Verify .factonio/ harness (schema v2, hooks, CQS, property tests, code health)
         working-directory: factonio
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          COV_DIR: ${{ runner.temp }}/factonio-coverage
         run: |
           export PATH="${{ github.workspace }}/hermes-agent/.venv/bin:$PATH"
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
           mkdir -p "$d/plugins" && ln -s "$PWD" "$d/plugins/factonio"
           printf 'plugins:\n  enabled: [factonio]\n' > "$d/config.yaml"
-          HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
+          # The required `code-health` hook reads per-function coverage for its CRAP scores.
+          FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
             hermes factonio harness check . ${BASE:+--base "$BASE"} --run-doctor --run-hooks --run-cqs --json
 
   result:

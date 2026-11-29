@@ -3,7 +3,9 @@
 Pins the layered module graph from the SOLID refactor: no internal import cycles (top-level, and
 top-level plus function-local lazy imports combined), no cross-module ``_private`` imports or
 ``module._private`` attribute reads, the 5-layer DAG, one read-only `kanban.db` opener, one
-full-SHA regex, and the `pyproject.toml` Ruff + mypy quality floor enforced by CI and the harness.
+full-SHA regex, ratcheted Pure Core (no new I/O imports in pure-core modules) and Stable Dependencies
+(no new edge onto a less stable module), and the `pyproject.toml` Ruff + mypy quality floor enforced by CI and
+the harness (including the required `property-tests` and `code-health` hooks).
 """
 
 from __future__ import annotations
@@ -19,7 +21,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
-_NON_PRODUCTION = {"tests", "tools", "docs", "skills", "desktop", "__pycache__"}
+# `templates/` holds standalone reference files materialized into other repositories, never imported here.
+_NON_PRODUCTION = {"tests", "tools", "docs", "skills", "desktop", "templates", "__pycache__"}
 
 
 def _production_files() -> dict[str, Path]:
@@ -273,7 +276,7 @@ class TestSingleSources(unittest.TestCase):
 LAYERS: dict[str, int] = {
     "vocabulary": 0, "validators": 0, "git_cli": 0, "store_kanban": 0,
     "config": 1, "trail": 1,
-    "verification": 2, "harness": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
+    "verification": 2, "harness": 2, "harness_profiles": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
     "repos": 3, "watchdog": 3, "issues": 3, "orchestrator": 3,
     "commands": 4, "agent_tools": 4, "dashboard": 4, "": 4,
 }
@@ -304,6 +307,92 @@ class TestLayeredDag(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIsInstance(json.loads(proc.stdout), dict)
+
+
+IO_IMPORTS = frozenset({
+    "subprocess", "socket", "urllib", "http", "sqlite3", "ftplib", "smtplib", "ssl", "shutil", "tempfile",
+    "fcntl", "multiprocessing", "asyncio", "webbrowser",
+})
+# Pure-core modules and their ratcheted legacy I/O imports: a new import fails, and so does a stale entry.
+PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
+    "vocabulary": frozenset(),
+    "validators": frozenset(),
+    "trail.render": frozenset(),
+    "harness_profiles": frozenset(),
+    "verification": frozenset({"sqlite3"}),
+}
+
+
+def _io_imports(source: str) -> set[str]:
+    """Top-level names of stdlib I/O modules imported anywhere in ``source`` (lazy imports included)."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            found.add(node.module.split(".")[0])
+    return found & IO_IMPORTS
+
+
+class TestPureCore(unittest.TestCase):
+    def test_pure_core_modules_gain_no_io_imports(self):
+        for mod, allowed in PURE_CORE_RATCHET.items():
+            found = _io_imports(_source(mod))
+            self.assertEqual(found - allowed, set(), f"{mod}: new I/O import")
+            self.assertEqual(allowed - found, set(), f"{mod}: stale ratchet entry, tighten PURE_CORE_RATCHET")
+
+    def test_io_scanner_sees_lazy_and_dotted_imports(self):
+        src = "import os\nfrom urllib import parse\n\ndef f():\n    import subprocess.x\n    from .sqlite3 import y\n"
+        self.assertEqual(_io_imports(src), {"urllib", "subprocess"})
+
+
+def _instability(graph: dict[str, set[str]]) -> dict[str, tuple[int, int]]:
+    """``{module: (Ce, Ca + Ce)}`` so ``I = Ce / (Ca + Ce)`` compares without float rounding."""
+    afferent = {m: 0 for m in graph}
+    for deps in graph.values():
+        for dep in deps:
+            afferent[dep] = afferent.get(dep, 0) + 1
+    return {m: (len(graph.get(m, ())), len(graph.get(m, ())) + afferent.get(m, 0)) for m in afferent}
+
+
+def _sdp_violations(graph: dict[str, set[str]], sources: set[str] | None = None) -> set[tuple[str, str]]:
+    """Edges ``a -> b`` (``a`` in ``sources``) onto a less stable module: ``I(b) > I(a)``."""
+    inst = _instability(graph)
+    return {
+        (a, b) for a, deps in graph.items() if sources is None or a in sources for b in deps
+        if inst[b][0] * inst[a][1] > inst[a][0] * inst[b][1]
+    }
+
+
+# Per-module legacy SDP violations: `metrics` aggregates the more volatile arena / verification projections.
+SDP_RATCHET = frozenset({("metrics", "arena"), ("metrics", "verification")})
+
+
+class TestStableDependencies(unittest.TestCase):
+    def setUp(self):
+        self.graph = {m: set(s.top) | set(s.lazy) for m, s in SCANS.items()}
+
+    def test_component_graph_has_zero_sdp_violations(self):
+        components: dict[str, set[str]] = {}
+        for mod, deps in self.graph.items():
+            comp = mod.split(".")[0]
+            components.setdefault(comp, set()).update(d.split(".")[0] for d in deps if d.split(".")[0] != comp)
+        self.assertEqual(set(components), set(LAYERS))
+        self.assertEqual(_sdp_violations(components), set())
+
+    def test_module_graph_sdp_is_ratcheted(self):
+        # Package facades (`__init__` re-export modules) depend on their own volatile submodules by design.
+        non_facade = {m for m in self.graph if MODULES[m].name != "__init__.py"}
+        found = _sdp_violations(self.graph, non_facade)
+        self.assertEqual(found - SDP_RATCHET, set(), "new instability-inverting edge")
+        self.assertEqual(SDP_RATCHET - found, set(), "stale SDP ratchet entry, tighten SDP_RATCHET")
+
+    def test_sdp_detector_flags_a_dependency_on_a_less_stable_module(self):
+        # `stable` (I = 1/3, two dependents) must not depend on `volatile` (I = 2/3): only that edge is reported.
+        graph = {"x": {"stable"}, "y": {"stable"}, "stable": {"volatile"}, "volatile": {"p", "q"}, "p": set(),
+                 "q": set()}
+        self.assertEqual(_sdp_violations(graph), {("stable", "volatile")})
+        self.assertEqual(_sdp_violations(graph, {"x", "y"}), set())
 
 
 class TestQualityFloor(unittest.TestCase):
@@ -340,6 +429,23 @@ class TestQualityFloor(unittest.TestCase):
             self.assertEqual(hooks[name]["kind"], "static_check")
             self.assertFalse(hooks[name]["optional"])
             self.assertIn(cmd, manifest["phases"]["drive"])
+
+    def test_property_and_code_health_hooks_are_required_and_wired_into_ci(self):
+        manifest = json.loads((ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        hooks = {h["name"]: h for h in manifest["hooks"]}
+        prop = hooks["property-tests"]
+        self.assertEqual((prop["kind"], prop["optional"]), ("property_test", False))
+        self.assertEqual(prop["command"], "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v")
+        # Not `test_*.py`: plain `unittest discover -s tests` stays free of third-party dependencies.
+        self.assertTrue((ROOT / "tests" / "property_tests.py").is_file())
+        health = hooks["code-health"]
+        self.assertEqual((health["kind"], health["optional"], health["command"]),
+                         ("code_health", False, "python3 tools/code_health_check.py"))
+        self.assertEqual((health["max_crap"], health["max_clone_percent"], health["changed_only"]), (10, 5, True))
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for needle in ("coverage==7.8.0", 'FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json"', "--run-hooks"):
+            self.assertIn(needle, ci)
+        self.assertIn("harness_profiles.py", self.pyproject["tool"]["mypy"]["files"])
 
 
 if __name__ == "__main__":

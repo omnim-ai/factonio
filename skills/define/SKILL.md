@@ -60,6 +60,13 @@ The card body carries the full contract for these modes; follow it on top of the
 - **`perf` (benchmark-checklist):** answer all 7 pre-optimization questions in `spec.md` (metric and target, reproducible benchmark, profiler-proven hot path, bottleneck location, achievable bound, correctness contracts, acceptable cost and stop condition) and put the exact before/after benchmark command under Verification commands. Every unit follows the 7 measurement mantras: identical inputs, warmup, repeated runs with variance, one change at a time, and no correctness regression.
 - **`investigate` (read-only):** a forensic / root-cause mode. Write only the investigation report at the path in the card (`investigation.md`); do not write `spec.md`, a Task DAG, or holdout scenarios. Never edit, commit, or push source files, create branches, or open pull requests; run probes in a scratch directory. Speculative fixes are forbidden: recommend a follow-up `bug`, `feature`, `refactor`, or `perf` workstream instead, and complete with `report_path` and `root_cause` in metadata.
 
+### 1d. Core vs. Shell and Verification Rung (non-trivial units)
+
+Every non-trivial unit gets both sections in `spec.md` (template below):
+
+- **Core vs. Shell (Humble Object):** name the pure decision core (domain rules, validation, state transitions: no I/O, deterministic, unit- and property-testable) and the thin I/O shell (CLI, HTTP, UI, DB, filesystem, subprocess) that only gathers inputs, calls the core and renders results. Shells hold no business rules. **Deep-module guardrail:** reject ceremonial single-implementation interfaces/ABCs, pass-through wrappers and micro-function splitting; prefer a few cohesive functions with simple signatures hiding real work.
+- **Verification Rung:** assign each invariant to the highest rung that can enforce it: `DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> Formal Spec`. Say which existing hook or new test enforces it; prose review is the fallback, not the plan.
+
 ### 2. Write `spec.md`
 
 Write a concise, concrete Markdown file at the exact `spec.md` path named in the card body using this structure:
@@ -76,6 +83,12 @@ Write a concise, concrete Markdown file at the exact `spec.md` path named in the
 
 ## Technical approach
 <Key files, interfaces, data flow, and constraints grounded in verified repo paths>
+
+### Core vs. Shell (Humble Object)
+- Pure core: <modules/functions, zero I/O>  |  Thin shells: <adapters that only call the core>
+
+### Verification Rung
+- <invariant>: <rung> via <hook/test/constraint>
 
 ## Verification commands
 - Build / typecheck: `<command>`
@@ -108,6 +121,8 @@ Write 2 to 5 concrete black-box verification scenarios under the `holdout/` dire
 - **Failure signal:** what indicates a regression or broken contract.
 
 Focus holdout scenarios on edge cases, failure modes, and integration seams that unit tests often miss.
+
+**Executable boundary scripts (optional):** a scenario may ship a self-contained property/fuzz script under `holdout/` (`holdout/04-props.py` or `.mjs`) that Black-Box Check runs with `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` or `node <script>.mjs` (exit nonzero on any violated property). Anchor it strictly to public CLI / HTTP / use-case boundaries (subprocess the CLI, call the HTTP API, import only the documented public entrypoint), never private helpers or file layout, so `refactor` mode keeps it green. Keep runs bounded and deterministic (fixed seed, `database=None`), and write temp files outside the checkout.
 
 ### 3b. Verification Gap Analysis (Escaped Regressions)
 

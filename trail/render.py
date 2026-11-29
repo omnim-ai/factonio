@@ -49,7 +49,9 @@ def render_trail_text(rows: list[Mapping[str, Any]]) -> str:
 
 
 def _md_cell(value: Any) -> str:
-    return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ").strip()
+    # `\r` also ends a Markdown line, so a bare carriage return would split the table row.
+    text = str(value if value is not None else "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|").strip()
 
 
 def render_trail_markdown(rows: list[Mapping[str, Any]]) -> str:

@@ -1131,7 +1131,9 @@ class TestHarnessProof(unittest.TestCase):
                              (True, True, True, []))
             self.assertTrue(proof["doctor"]["ok"])
             self.assertGreaterEqual(proof["doctor"]["ran"], 1)
-            self.assertEqual((proof["hooks"]["ran"], proof["hooks"]["failed_required"]), (2, []))
+            # The proof runs required hooks only: the optional (failing) `soft` hook never runs.
+            self.assertEqual((proof["hooks"]["ran"], proof["hooks"]["failed_required"]), (1, []))
+            self.assertEqual([r["name"] for r in proof["hooks"]["results"]], ["inv"])
             self.assertTrue((repo / ".factonio" / "harness.json").is_file())
             self.assertEqual(list(scratch.iterdir()), [])
             rows = query_decisions(phase="harness")
@@ -1308,8 +1310,8 @@ class TestGateLoosening(unittest.TestCase):
             self.assertEqual(_git(repo, "status", "--porcelain"), before_status)
             self.assertEqual(set(res), {"checked", "loosened", "base_ref", "base_commit", "baseline_source",
                                         "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands",
-                                        "loosened_visual_hooks", "loosened_formal_hooks", "visual_baseline_changes",
-                                "findings"})
+                                        "loosened_visual_hooks", "loosened_formal_hooks", "loosened_code_health_hooks",
+                                        "visual_baseline_changes", "findings"})
             self.assertTrue(res["checked"] and res["loosened"])
             self.assertEqual(res["removed_required_hooks"], ["lint"])
             self.assertEqual(res["downgraded_hooks"], ["types"])

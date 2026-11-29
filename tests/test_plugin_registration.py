@@ -523,7 +523,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 5 and cells[0] not in ("Rule", "---"):
                 rows[cells[0]] = cells[1:]
-        self.assertEqual(len(rows), 14, rows)
+        self.assertEqual(len(rows), 18, rows)
 
         def row(prefix: str) -> list[str]:
             return next(v for k, v in rows.items() if k.startswith(prefix))
@@ -543,6 +543,13 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("uvx mypy", row("Incremental `mypy`")[0])
         self.assertIn("`mypy-core`", row("Incremental `mypy`")[0])
         self.assertEqual(row("Incremental `mypy`")[1], "Types")
+        # Verification Stack Phase 2 ratchets and hooks each name their enforcer.
+        self.assertIn("`TestPureCore`", row("Pure Core")[0])
+        self.assertEqual(row("Pure Core")[1], "Architecture + Test")
+        self.assertIn("`property-tests`", row("Deterministic pure-core property suite")[0])
+        self.assertIn("`code-health`", row("Changed-function CRAP")[0])
+        self.assertEqual(row("Changed-function CRAP")[1], "Harness")
+        self.assertIn("`TestBlackboxScriptAllowlist`", row("Hidden verification scripts")[0])
         self.assertIn("tests/test_architecture_invariants.py", row("Acyclic 5-layer import DAG")[0])
         self.assertIn("tests/test_unified_trail_recording.py", row("Unified domain trail recording")[0])
         self.assertIn("tests/test_dashboard_identity_and_settings.py", row("Atomic, locked `config.save_settings`")[0])
