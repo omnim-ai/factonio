@@ -40,6 +40,7 @@ from .harness_profiles import (
     ARCHITECTURE_CHECK,
     ARCHITECTURE_TEST,
     LOCAL_INSTALL_PATHS,
+    defer_legacy_debt_hooks,
     demote_unrunnable_hooks,
     detect_capabilities,
     detect_stack_profiles,
@@ -1331,9 +1332,10 @@ def _prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
 _ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
 
 
-def _scaffold_hooks(repo_path: Path, profile: dict[str, Any],
-                    runs: Callable[[list[str]], bool]) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Ratcheted hooks + planned `.factonio/` files for a fresh repository (`harness_profiles`)."""
+def _scaffold_hooks(repo_path: Path, profile: dict[str, Any], runs: Callable[[list[str]], bool],
+                    passes: Callable[[dict[str, Any]], bool]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Ratcheted hooks + planned `.factonio/` files for a fresh repository (`harness_profiles`): a native hook
+    stays required only when its toolchain ``runs`` and its own command ``passes`` on the unchanged repo."""
     files = _list_repo_files(repo_path)[0]
     sources: dict[str, str] = {}
     template: Optional[str] = None
@@ -1343,10 +1345,26 @@ def _scaffold_hooks(repo_path: Path, profile: dict[str, Any],
         sources = {rel: (repo_path / rel).read_text(encoding="utf-8", errors="replace") for rel in walked}
         template = _ARCHITECTURE_TEMPLATE.read_text(encoding="utf-8")
     hooks, planned = scaffold_hooks_for_profile(profile, files=files, python_sources=sources, template_text=template)
-    return validate_hooks(demote_unrunnable_hooks(hooks, runs)), planned
+    runnable = validate_hooks(demote_unrunnable_hooks(hooks, runs))
+    return validate_hooks(defer_legacy_debt_hooks(runnable, passes)[0]), planned
 
 
 _TOOLCHAIN_PROBE_TIMEOUT = 20
+
+
+def _legacy_preflight(repo_path: Path) -> tuple[Callable[[dict[str, Any]], bool], list[str]]:
+    """``(passes, deferred)``: ``passes(hook)`` runs a freshly scaffolded native hook's own command once on the
+    unchanged repository and reports exit 0; ``deferred`` collects the name of every hook that did not."""
+    deferred: list[str] = []
+
+    def passes(hook: dict[str, Any]) -> bool:
+        res = _run_command(hook["command"], repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT),
+                           _hook_env(hook, None))
+        if not res["ok"]:
+            deferred.append(str(hook["name"]))
+        return bool(res["ok"])
+
+    return passes, deferred
 
 
 def _toolchain_prober(repo_path: Path) -> tuple[Callable[[list[str]], bool], list[str]]:
@@ -1375,8 +1393,8 @@ def _runnable_doctor(phases: dict[str, Any], runs: Callable[[list[str]], bool]) 
 
 
 def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], existing: list[str],
-                     harness_json: Path, profile: dict[str, Any],
-                     runs: Callable[[list[str]], bool]) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
+                     harness_json: Path, profile: dict[str, Any], runs: Callable[[list[str]], bool],
+                     passes: Callable[[dict[str, Any]], bool]) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
     """``(hooks, preserved_hooks, planned files)``: explicit hooks win, then the prior harness's hooks, and only a
     fresh repository (no hooks either way) is scaffolded."""
     if hooks is not None:
@@ -1384,7 +1402,7 @@ def _bootstrap_hooks(repo_path: Path, hooks: Optional[list[dict[str, Any]]], exi
     prior = _prior_hooks(repo_path, harness_json) if existing else []
     if prior:
         return prior, True, {}
-    scaffolded, planned = _scaffold_hooks(repo_path, profile, runs)
+    scaffolded, planned = _scaffold_hooks(repo_path, profile, runs, passes)
     return scaffolded, False, planned
 
 
@@ -1560,7 +1578,9 @@ def bootstrap_verify_harness(
     Explicit ``hooks`` and the prior harness's hooks are kept; a fresh repository (no hooks either way) gets
     ratcheted schema-v2 hooks from `harness_profiles` plus any planned `.factonio/` files (a Python repo without
     `tests/test_architecture_invariants.py` gets `architecture_check.py` + `architecture_baseline.json`). With
-    ``prove`` the generated harness must pass Doctor, every required hook, and an evidence-survival probe;
+    ``prove`` the generated harness must pass Doctor, every required hook, and an evidence-survival probe (a
+    scaffolded native hook failing on pre-existing debt is kept ``optional`` and listed in
+    ``deferred_legacy_hooks``);
     otherwise it fails closed and restores the prior `.factonio/` state. ``dry_run`` writes nothing to the repo
     (with ``prove`` the planned files live only in a temporary directory).
     """
@@ -1583,7 +1603,9 @@ def bootstrap_verify_harness(
 
     profile = detect_repo_profile(repo_path)
     runs, unrunnable = _toolchain_prober(repo_path)
-    hook_list, preserved_hooks, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile, runs)
+    passes, deferred = _legacy_preflight(repo_path)
+    hook_list, preserved_hooks, planned = _bootstrap_hooks(repo_path, hooks, existing, harness_json, profile, runs,
+                                                           passes)
     planned_paths = tuple(repo_path / rel for rel in sorted(planned))
     _require_real_harness_paths(hdir, (harness_json, verify_md, *planned_paths), dry_run=dry_run)
     clobbered = [str(p) for p in planned_paths if os.path.lexists(p)]
@@ -1602,6 +1624,7 @@ def bootstrap_verify_harness(
         "preserved_hooks": preserved_hooks,
         "scaffolded_files": sorted(planned),
         "unrunnable_toolchains": sorted(unrunnable),
+        "deferred_legacy_hooks": sorted(deferred),
         "manifest": manifest,
         "profile": {k: v for k, v in profile.items() if k != "source_files"},
         "proof": _unproven(),

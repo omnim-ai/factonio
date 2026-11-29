@@ -8,8 +8,9 @@ static floor `CC`. A function over `max_crap` fails unless it is a single flat d
 
 Only production Python files are checked (no `tests/` or hidden directories). With `changed_only` (default) the
 scope is the functions touched since the merge-base of `FACTONIO_BASE_REF` (default `HEAD`: working-tree edits)
-plus untracked files, so an empty diff exits 0. The DRY check runs `npx --yes jscpd@4.0.5` over the changed
-files against `max_clone_percent`. Strictly read-only (every git probe uses `--no-optional-locks`).
+plus untracked files (paths read NUL-delimited, so Git-quoted names are never dropped), so an empty diff exits 0.
+The DRY check runs `npx --yes jscpd@4.0.5` over the changed files against `max_clone_percent`. Strictly read-only
+(every git probe uses `--no-optional-locks`).
 
 Exit 0 when healthy, 1 on a violation, 2 when the scope cannot be computed (fail closed).
 """
@@ -141,18 +142,13 @@ def analyze_source(path: str, source: str, *, max_crap: float, changed: Optional
     return report
 
 
-def parse_diff(diff: str) -> dict[str, set[int]]:
-    """Added / modified line numbers per file of a ``git diff -U0`` (new-side paths)."""
-    changed: dict[str, set[int]] = {}
-    for block in re.split(r"^diff --git ", diff, flags=re.MULTILINE)[1:]:
-        m = re.search(r"^\+\+\+ b/(.+)$", block, re.MULTILINE)
-        if not m:
-            continue
-        lines = changed.setdefault(m.group(1), set())
-        for start, count in _HUNK_RE.findall(block):
-            first, n = int(start), 1 if count == "" else int(count)
-            lines.update(range(first, first + n))
-    return {path: lines for path, lines in changed.items() if lines}
+def hunk_lines(diff: str) -> set[int]:
+    """Added / modified new-side line numbers of one file's ``git diff -U0`` (its ``@@`` hunk headers only)."""
+    lines: set[int] = set()
+    for start, count in _HUNK_RE.findall(diff):
+        first, n = int(start), 1 if count == "" else int(count)
+        lines.update(range(first, first + n))
+    return lines
 
 
 def _git(root: Path, *args: str) -> str:
@@ -164,11 +160,20 @@ def _git(root: Path, *args: str) -> str:
 
 
 def changed_lines(root: Path, base: str) -> dict[str, Optional[set[int]]]:
-    """Lines changed in the working tree since ``merge-base(base, HEAD)``; an untracked file maps to None (whole)."""
+    """Lines changed in the working tree since ``merge-base(base, HEAD)``; an untracked file maps to None (whole).
+
+    Paths come NUL-delimited (``-z``), so Git's quoting of Unicode / tab / quote characters never hides a file;
+    line numbers come from each changed production file's own literal-pathspec ``git diff -U0``."""
     if base.startswith("-"):
         raise ScopeError(f"base ref must not start with '-': {base!r}")
     merge_base = _git(root, "merge-base", base, "HEAD").strip()
-    changed: dict[str, Optional[set[int]]] = dict(parse_diff(_git(root, "diff", "-U0", "--no-color", "--no-ext-diff", merge_base, "--")))
+    names = _git(root, "diff", "--name-only", "-z", "--diff-filter=ACMR", merge_base, "--").split("\0")
+    changed: dict[str, Optional[set[int]]] = {}
+    for rel in production_python(names, root):
+        lines = hunk_lines(_git(root, "--literal-pathspecs", "diff", "-U0", "--no-renames", "--no-color",
+                                "--no-ext-diff", merge_base, "--", rel))
+        if lines:
+            changed[rel] = lines
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
     return {**changed, **{rel: None for rel in untracked if rel}}
 
@@ -202,7 +207,7 @@ def load_coverage(path: Optional[str], root: Path) -> dict[str, dict[str, Any]]:
 
 def jscpd_command(files: list[str], max_clone_percent: float) -> list[str]:
     return [*JSCPD, "--min-lines", "10", "--min-tokens", "70", "--threshold", f"{max_clone_percent:g}", "--silent",
-            "--reporters", "console", *files]
+            "--reporters", "console", "--", *files]
 
 
 def dry_check(root: Path, files: list[str], max_clone_percent: float) -> dict[str, Any]:

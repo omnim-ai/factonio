@@ -30,6 +30,7 @@ ARCHITECTURE_TEST = "tests/test_architecture_invariants.py"
 ARCHITECTURE_CHECK = ".factonio/architecture_check.py"
 ARCHITECTURE_BASELINE = ".factonio/architecture_baseline.json"
 JSCPD = "npx --yes jscpd@4.0.5"
+KNOWN_VIOLATIONS = ".dependency-cruiser-known-violations.json"
 CODE_HEALTH_DEFAULTS: dict[str, Any] = {"max_crap": 10, "max_clone_percent": 5, "changed_only": True}
 _TEST_DIRS = frozenset({"tests", "test", "spec", "__tests__"})
 
@@ -432,7 +433,8 @@ def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[
 def _js_hooks(profile: Mapping[str, Any], files: set[str]) -> list[dict[str, Any]]:
     cruiser = _caps(profile, "architecture_linters", "dependency-cruiser")
     config = (cruiser.get("paths") or [".dependency-cruiser.js"])[0]
-    known = " --ignore-known" if ".dependency-cruiser-known-violations.json" in files else ""
+    # `--ignore-known` takes an optional file operand: name it so the target directory is never consumed as one.
+    known = f" --ignore-known {KNOWN_VIOLATIONS}" if KNOWN_VIOLATIONS in files else ""
     target = "src" if any(f.startswith("src/") for f in files) else "."
     # Declaring the dependency is not enough: the rules file must exist for depcruise to have anything to check.
     has_rules = bool(cruiser.get("paths"))
@@ -511,6 +513,22 @@ def demote_unrunnable_hooks(hooks: Iterable[Mapping[str, Any]],
                         "description": f"{hook['description']} (optional: `{' '.join(probe)}` does not run here)"}
         out.append(dict(hook))
     return out
+
+
+def defer_legacy_debt_hooks(hooks: Iterable[Mapping[str, Any]],
+                            passes: Callable[[dict[str, Any]], bool]) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(hooks, deferred names)``: every required native hook (one with a `toolchain_probe`) whose own command
+    fails on the unchanged repository is made ``optional``, so pre-existing legacy debt never fails a fresh
+    ``init --prove``. Python / shell hooks are skipped: they are ratcheted against a generated baseline."""
+    out: list[dict[str, Any]] = []
+    deferred: list[str] = []
+    for hook in hooks:
+        if not hook.get("optional") and toolchain_probe(str(hook["command"])) is not None and not passes(dict(hook)):
+            hook = {**hook, "optional": True, "description": f"{hook['description']} (optional: fails on "
+                    "pre-existing legacy debt here; fix or baseline it, then make it required)"}
+            deferred.append(str(hook["name"]))
+        out.append(dict(hook))
+    return out, deferred
 
 
 def scaffold_hooks_for_profile(

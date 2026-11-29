@@ -284,7 +284,8 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         from factonio.harness import bootstrap_verify_harness
 
         runnable = mock.patch.object(harness, "_toolchain_prober", return_value=(lambda argv: True, []))
-        with isolated_hermes_home() as home, _which(True), runnable:
+        debt_free = mock.patch.object(harness, "_legacy_preflight", return_value=(lambda hook: True, []))
+        with isolated_hermes_home() as home, _which(True), runnable, debt_free:
             go = _hooks(bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="go")), dry_run=True))
             js_files = {**JS_FILES, "node_modules/fast-check/package.json": "{}"}
             js = _hooks(bootstrap_verify_harness(str(_new_repo(home, js_files, name="js")), dry_run=True))
@@ -356,7 +357,8 @@ class TestScaffoldingRunnability(unittest.TestCase):
         from factonio import harness
 
         runnable = mock.patch.object(harness, "_toolchain_prober", return_value=(lambda argv: True, []))
-        with isolated_hermes_home() as home, _which(False), runnable:
+        debt_free = mock.patch.object(harness, "_legacy_preflight", return_value=(lambda hook: True, []))
+        with isolated_hermes_home() as home, _which(False), runnable, debt_free:
             local = {"node_modules/.bin/depcruise": "#!/bin/sh\n", "node_modules/fast-check/package.json": "{}"}
             bare = _new_repo(home, {**JS_UNINSTALLED, **local}, name="bare")
             rules = _new_repo(home, {**JS_UNINSTALLED, **local, ".dependency-cruiser.js": "module.exports = {};\n"},
@@ -418,6 +420,89 @@ class TestScaffoldingRunnability(unittest.TestCase):
         out = demote_unrunnable_hooks(hooks, runs)
         self.assertEqual([h["optional"] for h in out], [True, True, True, False])
         self.assertEqual(calls, [["cargo", "--version"]])
+        self.assertFalse(hooks[0]["optional"])
+
+
+# A stand-in `dependency-cruiser`: `src/a.js <-> src/b.js` is a legacy cycle that only `--ignore-known
+# <known-violations file>` baselines, while `src/new_cycle.js` is a new violation that always fails.
+FAKE_DEPCRUISE = """#!/bin/sh
+case " $* " in *" --version "*) echo 16.0.0; exit 0;; esac
+[ -f src/new_cycle.js ] && { echo 'error no-circular: src/new_cycle.js' >&2; exit 1; }
+case " $* " in *" --ignore-known .dependency-cruiser-known-violations.json src "*) exit 0;; esac
+[ -f src/a.js ] && { echo 'error no-circular: src/a.js -> src/b.js -> src/a.js' >&2; exit 1; }
+exit 0
+"""
+JS_CRUISER = {**JS_UNINSTALLED, ".dependency-cruiser.cjs": "module.exports = {forbidden: []};\n",
+              "node_modules/.bin/depcruise": FAKE_DEPCRUISE}
+JS_CYCLE = {"src/a.js": "require('./b');\n", "src/b.js": "require('./a');\n"}
+GO_MOD = {"go.mod": "module example.com/svc\n\ngo 1.22\n"}
+GO_CLEAN = "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Printf(\"%d\\n\", 1) }\n"
+
+
+class TestLegacyDebtPreflight(unittest.TestCase):
+    """Fix round 2: a fresh native hook failing on pre-existing debt is deferred (optional), never a failed init."""
+
+    def _js_repo(self, home: Path, name: str, extra: dict[str, str]) -> Path:
+        repo = _new_repo(home, {**JS_CRUISER, **extra}, name=name)
+        (repo / "node_modules" / ".bin" / "depcruise").chmod(0o755)
+        return repo
+
+    @unittest.skipUnless(shutil.which("npx"), "the scaffolded hook runs `npx --no-install depcruise`")
+    def test_dependency_cruiser_legacy_cycles_are_deferred_unless_baselined(self):
+        from factonio.harness import bootstrap_verify_harness, run_harness_hooks
+
+        known = {".dependency-cruiser-known-violations.json": "[]\n"}
+        cases = {"legacy": (JS_CYCLE, True), "clean": ({}, False), "baselined": ({**JS_CYCLE, **known}, False)}
+        with isolated_hermes_home() as home:
+            for name, (extra, deferred) in cases.items():
+                repo = self._js_repo(home, name, extra)
+                for kw in ({"dry_run": True, "prove": True}, {"prove": True}):
+                    res = bootstrap_verify_harness(str(repo), **kw)
+                    self.assertTrue(res["ok"], (name, kw, res.get("error")))
+                    self.assertEqual(_hooks(res)["architecture-js"]["optional"], deferred, (name, kw))
+                    self.assertEqual(res["deferred_legacy_hooks"], ["architecture-js"] if deferred else [], name)
+                if not deferred:
+                    _write(repo, "src/new_cycle.js", "require('./a');\n")
+                    self.assertEqual(run_harness_hooks(repo)["failed_required"], ["architecture-js"], name)
+                if name == "baselined":
+                    self.assertEqual(_hooks(res)["architecture-js"]["command"],
+                                     "npx --no-install depcruise --config .dependency-cruiser.cjs "
+                                     "--ignore-known .dependency-cruiser-known-violations.json src")
+
+    @unittest.skipUnless(shutil.which("go"), "needs a `go` toolchain")
+    def test_go_vet_legacy_debt_is_deferred_and_explicit_hooks_still_fail_closed(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {"GOTOOLCHAIN": "local", "GOFLAGS": ""}):
+            legacy = _new_repo(home, {**GO_MOD, "main.go": GO_CLEAN.replace("1)", "\"x\")")}, name="legacy")
+            clean = _new_repo(home, {**GO_MOD, "main.go": GO_CLEAN}, name="clean")
+            for repo, deferred in ((legacy, True), (clean, False)):
+                res = bootstrap_verify_harness(str(repo), prove=True)
+                self.assertTrue(res["ok"], (repo.name, res.get("error")))
+                self.assertEqual(_hooks(res)["go-vet"]["optional"], deferred, repo.name)
+                self.assertEqual(res["deferred_legacy_hooks"], ["go-vet"] if deferred else [], repo.name)
+            dry = bootstrap_verify_harness(str(legacy), dry_run=True)
+            self.assertIn("pre-existing legacy debt", _hooks(dry)["go-vet"]["description"])
+            explicit = [{"name": "go-vet", "kind": "static_check", "command": "go vet ./...", "optional": False}]
+            res = bootstrap_verify_harness(str(legacy), hooks=explicit, force=True, prove=True)
+            self.assertEqual((res["ok"], res.get("rolled_back"), res["deferred_legacy_hooks"]), (False, True, []))
+            self.assertIn("Required hook 'go-vet' failed", res["error"])
+
+    def test_deferral_is_pure_and_skips_python_shell_and_optional_hooks(self):
+        from factonio.harness_profiles import defer_legacy_debt_hooks
+
+        hooks = [{"name": n, "kind": "architecture", "command": c, "optional": o, "description": "d"}
+                 for n, c, o in (("a", "go vet ./...", False), ("b", "cargo test", False), ("c", "npm test", True),
+                                 ("d", "python3 .factonio/architecture_check.py", False), ("e", "sh -c 'exit 1'", False))]
+        seen: list[str] = []
+
+        def passes(hook: dict[str, Any]) -> bool:
+            seen.append(hook["name"])
+            return hook["name"] == "b"
+
+        out, deferred = defer_legacy_debt_hooks(hooks, passes)
+        self.assertEqual(([h["optional"] for h in out], deferred, seen),
+                         ([True, False, True, False, False], ["a"], ["a", "b"]))
         self.assertFalse(hooks[0]["optional"])
 
 
@@ -650,7 +735,9 @@ class TestCodeHealthCheckAnalysis(unittest.TestCase):
             self.assertEqual(sorted(loaded), ["a.py", "b/c.py"])
         diff = ("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1,0 +2,3 @@\n+a\n@@ -9 +12 @@\n-x\n+y\n"
                 "diff --git a/gone.py b/gone.py\n--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n")
-        self.assertEqual(code_health.parse_diff(diff), {"x.py": {2, 3, 4, 12}})
+        self.assertEqual(code_health.hunk_lines(diff), {2, 3, 4, 12})
+        self.assertEqual(code_health.hunk_lines("@@ -1 +0,0 @@\n-z\n"), set())
+        self.assertEqual(code_health.jscpd_command(["-x.py"], 5)[-2:], ["--", "-x.py"])
         self.assertEqual(code_health.jscpd_command(["a.py"], 5)[:3], ["npx", "--yes", "jscpd@4.0.5"])
         self.assertIn("--threshold", code_health.jscpd_command(["a.py"], 5))
 
@@ -694,6 +781,22 @@ class TestCodeHealthCheckCli(unittest.TestCase):
             with mock.patch.dict(os.environ, {"FACTONIO_BASE_REF": "--output=x"}):
                 self.assertEqual(_run_tool("--root", str(repo))[0], 2)
             self.assertEqual(_run_tool("--root", str(home / "not-a-repo"))[0], 2)
+
+    def test_unicode_quoted_and_tab_filenames_stay_in_the_changed_scope(self):
+        """Git quotes such paths in ``+++ b/...`` headers; NUL-delimited names keep them in the CRAP / DRY scope."""
+        for name in ("café.py", 'my "file".py', "tab\tmod.py"):
+            for initial in ({}, {f"pkg/{name}": "x = 1\n"}):  # added, then modified
+                with self.subTest(name=name, modified=bool(initial)), isolated_hermes_home() as home:
+                    repo = _new_repo(home, {"README.md": "x\n", **initial})
+                    _write(repo, f"pkg/{name}", COMPLEX)
+                    _commit_all(repo, "complex")
+                    changed = _run_tool("--root", str(repo), "--base", "HEAD~1")
+                    whole = _run_tool("--root", str(repo), "--all")
+                    for code, report in (changed, whole):
+                        self.assertEqual(code, 1, report)
+                        self.assertEqual([(v["path"], v["function"]) for v in report["violations"]],
+                                         [(f"pkg/{name}", "busy")])
+                    self.assertEqual(changed[1]["files"], [f"pkg/{name}"])
 
     def test_environment_configures_the_hook(self):
         with isolated_hermes_home() as home:
