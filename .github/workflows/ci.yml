@@ -28,6 +28,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          # Full history so the differential Desktop mutation gate can diff against the PR base.
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
@@ -52,12 +55,24 @@ jobs:
         run: bun run build:desktop -- --check
       - name: Desktop TypeScript type check (tsrs --noEmit)
         run: bun run desktop:typecheck
+      - name: Desktop lint (oxlint, complexity <= 10, React hooks, no explicit any)
+        run: bun run desktop:lint
+      - name: Desktop architecture (dependency-cruiser DAG, isolated pure core, SDK runtime imports only in api/)
+        run: bun run desktop:arch
+      - name: Desktop pure-core property tests (fast-check + bun test)
+        run: bun run desktop:test
+      - name: Desktop code health (jscpd clones <= 5%)
+        run: bun run desktop:health
+      - name: Desktop differential mutation (Stryker >= 80% on changed desktop-src/pure/)
+        env:
+          FACTONIO_BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: bun run desktop:mutation
       - name: Manifest, skills, and documentation link integrity
         run: uv run --with pyyaml python tools/check_repo_integrity.py
 
   media:
     name: README media freshness
-    # Enforces that PRs modifying Desktop UI (`desktop/plugin.js`) or the capture harness also
+    # Enforces that PRs modifying Desktop UI (`desktop/plugin.js`, `desktop-src/`) or the capture harness also
     # refresh `docs/images/` (using `.agents/skills/update-readme-media/SKILL.md`), unless the
     # PR carries the `no-visual-change` label for non-visual refactors.
     if: >-
@@ -80,7 +95,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           changed=$(git diff --name-only "$BASE...HEAD")
-          if ! printf '%s\n' "$changed" | grep -qE '^(desktop/plugin\.js|tools/capture_readme_media\.py)$'; then
+          if ! printf '%s\n' "$changed" | grep -qE '^(desktop/plugin\.js|desktop-src/.*|tools/capture_readme_media\.py)$'; then
             echo "No Desktop UI or media harness changes: skipped"
             exit 0
           fi

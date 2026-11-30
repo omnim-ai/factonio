@@ -810,7 +810,13 @@ class TestPhase3Dogfood(unittest.TestCase):
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],
                          ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity",
-                          "fast-path-trace-sensitivity"])
+                          "fast-path-trace-sensitivity", "desktop-arch-purity-sensitivity",
+                          "desktop-arch-sdk-sensitivity"])
+        for desktop in probes[-2:]:
+            self.assertEqual(desktop["command"], "bun run desktop:arch")
+            self.assertIn('bun "$d/scripts/desktop-gate.ts" arch', desktop["negative_command"])
+        self.assertIn('@hermes/plugin-sdk', probes[-1]["negative_command"])
+        self.assertIn('desktop-src/components/', probes[-1]["negative_command"])
         self.assertIn("mutation-core", (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))
 
     def test_committed_sensitivity_probe_is_sensitive_and_read_only(self):

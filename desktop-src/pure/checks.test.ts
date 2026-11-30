@@ -1,0 +1,307 @@
+import { describe, expect, test } from 'bun:test'
+import fc from 'fast-check'
+import type { UnitCheckTarget, UnitChecks } from '../types/domain'
+import { CHECK_STATUSES, hasCiPreGate, isCheckStatus, isCiPreGate, resolveGateVerifyOnCi, resolveUnitPhase3a, statusOf } from './checks'
+
+// Deterministic: every property runs with a fixed seed.
+const FC = { seed: 1102, numRuns: 100 } as const
+
+type G = Record<string, unknown>
+const PR: UnitCheckTarget = { kind: 'pr', number: 7 }
+const LOCAL: UnitCheckTarget = { kind: 'local', branch: 'feat/x' }
+const gate = (extra: G = {}): G => ({ target_mode: 'pr', pr_number: 7, status: 'pass', harness_present: true, local_layer_a: 'pass', gate_loosening: false, ...extra })
+const lgate = (extra: G = {}): G => gate({ target_mode: 'local', pr_number: undefined, branch: 'feat/x', ...extra })
+const run = (extra: G = {}, unit: UnitCheckTarget = PR) => resolveUnitPhase3a(unit, [gate(extra)])
+const ok = (r: UnitChecks | null): UnitChecks => {
+  if (!r) throw new Error('expected a UnitChecks view')
+  return r
+}
+const R = (extra: G = {}) => ok(run(extra))
+
+const BASE = {
+  status: 'pass',
+  fastPath: false,
+  blocked: false,
+  harness: { state: 'pass', n: null },
+  formal: { state: 'skipped' },
+  ci: { state: 'pending', n: null, policy: null },
+  lead: null,
+  reason: null,
+  decisionId: null
+}
+
+describe('status predicates', () => {
+  test('CHECK_STATUSES / isCheckStatus', () => {
+    expect([...CHECK_STATUSES]).toEqual(['pass', 'fail', 'pending', 'skipped'])
+    for (const s of ['pass', 'fail', 'pending', 'skipped']) expect(isCheckStatus(s)).toBe(true)
+    for (const s of ['', 'PASS', ' pass', 'fast', null, undefined, 1, {}, ['pass']]) expect(isCheckStatus(s)).toBe(false)
+  })
+  test('statusOf reads strings and object .status only', () => {
+    expect(statusOf('x')).toBe('x')
+    expect(statusOf('')).toBe('')
+    expect(statusOf({ status: 'fail' })).toBe('fail')
+    expect(statusOf(['a'])).toBeUndefined()
+    expect(statusOf({})).toBeUndefined()
+    for (const v of [null, undefined, 0, 1, true, false, Number.NaN]) expect(statusOf(v)).toBeUndefined()
+  })
+  test('isCiPreGate', () => {
+    for (const s of ['auto', 'always', 'never']) expect(isCiPreGate(s)).toBe(true)
+    for (const s of ['', 'Auto', 'off', null, undefined, 0, ['auto']]) expect(isCiPreGate(s)).toBe(false)
+  })
+  test('property: isCheckStatus agrees with set membership', () => {
+    fc.assert(fc.property(fc.oneof(fc.constantFrom('pass', 'fail', 'pending', 'skipped'), fc.anything()), v => isCheckStatus(v) === (typeof v === 'string' && ['pass', 'fail', 'pending', 'skipped'].includes(v))), FC)
+  })
+})
+
+describe('resolveUnitPhase3a matching', () => {
+  test('clean pass PR receipt', () => {
+    expect(run()).toEqual(BASE)
+  })
+  test('no unit / no gates / non-matching → null', () => {
+    expect(resolveUnitPhase3a(null, [gate()])).toBeNull()
+    expect(resolveUnitPhase3a(undefined, [gate()])).toBeNull()
+    expect(resolveUnitPhase3a(PR, null)).toBeNull()
+    expect(resolveUnitPhase3a(PR, 'x')).toBeNull()
+    expect(resolveUnitPhase3a(PR, [null, 1, 'g', [gate()]])).toBeNull()
+    expect(resolveUnitPhase3a({ kind: 'pr', number: 8 }, [gate()])).toBeNull()
+    expect(resolveUnitPhase3a({ kind: 'pr', number: '7' }, [gate({ pr_number: '7' })])).toBeNull()
+    expect(resolveUnitPhase3a({ kind: 'pr', number: 0 }, [gate({ pr_number: 0 })])).toBeNull()
+    expect(resolveUnitPhase3a(PR, [gate({ target_mode: 'local' })])).toBeNull()
+    expect(resolveUnitPhase3a({ kind: 'other', number: 7 }, [gate()])).toBeNull()
+  })
+  test('local branch matching', () => {
+    expect(resolveUnitPhase3a(LOCAL, [lgate()])).toEqual({ ...BASE, lead: 'Local branch', reason: 'GitHub CI skipped' })
+    expect(resolveUnitPhase3a(LOCAL, [lgate({ branch: 'feat/y' })])).toBeNull()
+    expect(resolveUnitPhase3a(LOCAL, [lgate({ target_mode: 'pr' })])).toBeNull()
+    expect(resolveUnitPhase3a({ kind: 'pr', branch: 'feat/x' }, [lgate()])).toBeNull()
+    expect(resolveUnitPhase3a({ branch: 'feat/x' }, [lgate()])).toBeNull()
+    expect(resolveUnitPhase3a({ kind: 'local' }, [lgate({ branch: undefined })])).toBeNull()
+    expect(resolveUnitPhase3a({ kind: 'local', branch: 5 }, [lgate({ branch: 5 })])).toBeNull()
+  })
+  test('first matching gate wins; decision_id only when a string', () => {
+    const r = resolveUnitPhase3a(PR, [gate({ pr_number: 9 }), gate({ status: 'fail', decision_id: 'd1' }), gate({ decision_id: 'd2' })])
+    expect(r?.status).toBe('fail')
+    expect(r?.decisionId).toBe('d1')
+    expect(R({ decision_id: 5 }).decisionId).toBeNull()
+  })
+  test('repo scoping uses canonical slug', () => {
+    const u = { ...PR, repo: ' Acme/API ' }
+    expect(resolveUnitPhase3a(u, [gate({ repo_slug: 'acme-api' })])).toEqual(BASE)
+    expect(resolveUnitPhase3a(u, [gate({ repo: 'acme//api' })])).toEqual(BASE)
+    expect(resolveUnitPhase3a(u, [gate({ repo_slug: '--acme-api--' })])).toEqual(BASE)
+    expect(resolveUnitPhase3a(u, [gate({ repo_slug: '', repo: 'acme/api' })])).toEqual(BASE)
+    expect(resolveUnitPhase3a(u, [gate()])).toBeNull()
+    expect(resolveUnitPhase3a(u, [gate({ repo_slug: 'acme-api2' })])).toBeNull()
+    expect(resolveUnitPhase3a(u, [gate({ repo_slug: 'acmeapi' })])).toBeNull()
+    expect(resolveUnitPhase3a(u, [gate({ repo_slug: 'other-api', repo: 'acme/api' })])).toBeNull()
+    // repo-less unit takes any receipt
+    expect(resolveUnitPhase3a(PR, [gate({ repo_slug: 'zzz' })])).toEqual(BASE)
+    // only the leading 64 chars count
+    const long = 'a'.repeat(64)
+    expect(resolveUnitPhase3a({ ...PR, repo: `${long}x` }, [gate({ repo_slug: `${long}y` })])).toEqual(BASE)
+    expect(resolveUnitPhase3a({ ...PR, repo: '---' }, [gate({ repo_slug: 'q' })])).toEqual(BASE)
+  })
+})
+
+describe('resolveUnitPhase3a status & pillars', () => {
+  test('unknown statuses fail closed to pending', () => {
+    expect(run({ status: 'weird', local_layer_a: 'odd' })).toEqual({
+      ...BASE, status: 'pending', blocked: true, harness: { state: 'pending', n: null },
+      lead: 'Waiting on GitHub CI', reason: '0 checks pending'
+    })
+  })
+  test('harness counts from hook_results or counts', () => {
+    expect(R({ hook_results: [{ ok: true }, { ok: 'true' }, null, [], { ok: true }] }).harness).toEqual({ state: 'pass', n: '2/5' })
+    expect(R({ hook_results: [], counts: { harness_passed: 3, harness_total: 4 } }).harness).toEqual({ state: 'pass', n: null })
+    expect(R({ counts: { harness_passed: 3, harness_total: 4 } }).harness).toEqual({ state: 'pass', n: '3/4' })
+    expect(R({ counts: { harness_passed: 1, harness_total: 1 } }).harness).toEqual({ state: 'pass', n: '1/1' })
+    expect(R({ counts: { harness_passed: 3, harness_total: -1 } }).harness).toEqual({ state: 'pass', n: null })
+    expect(R({ counts: { harness_passed: 1.5, harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2' })
+    expect(R({ counts: { harness_passed: '1', harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2' })
+    expect(R({ counts: { harness_passed: 0, harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2' })
+    expect(R({ counts: [3], hook_results: 'x' }).harness).toEqual({ state: 'pass', n: null })
+    expect(R({ local_layer_a: { status: 'fail' } }).harness).toEqual({ state: 'fail', n: null })
+  })
+  test('fast path', () => {
+    expect(run({ blackbox_mode: 'layer_a_deterministic', counts: { harness_passed: 2, harness_total: 2 } })).toEqual({
+      ...BASE, fastPath: true, harness: { state: 'fast', n: '2/2' }, lead: 'Behavior Check covered by Harness', reason: null
+    })
+    expect(ok(resolveUnitPhase3a(LOCAL, [lgate({ blackbox_mode: 'layer_a_deterministic' })])).lead).toBe('Behavior Check covered by Harness')
+    expect(R({ blackbox_mode: 'other' }).fastPath).toBe(false)
+    const f = run({ blackbox_mode: 'layer_a_deterministic', status: 'fail' })
+    expect(f?.fastPath).toBe(false)
+    expect(f?.harness.state).toBe('pass')
+    // fast path with harness pillar not pass keeps its state
+    expect(R({ blackbox_mode: 'layer_a_deterministic', local_layer_a: 'pending' }).harness).toEqual({ state: 'pending', n: null })
+  })
+  test('no harness: overall skipped unless CI holds', () => {
+    const sk = { ...BASE, status: 'skipped', harness: { state: 'skipped', n: null }, lead: 'No Harness in this repository', reason: 'AI checks run directly' }
+    expect(run({ harness_present: false, ci_gate: { status: 'pass' }, counts: { harness_passed: 1, harness_total: 1 } })).toEqual({ ...sk, ci: { state: 'pass', n: null, policy: null } })
+    expect(run({ harness_present: false, status: 'skipped', ci_gate: { status: 'skipped', checks_passed: 3 } })).toEqual({ ...sk, ci: { state: 'skipped', n: null, policy: null } })
+    expect(run({ harness_present: false, ci_gate: { status: 'fail', checks_passed: 1, checks_failed: 1 } })).toEqual({
+      ...sk, status: 'fail', blocked: true, ci: { state: 'fail', n: '1/2', policy: null }, lead: 'AI checks held', reason: 'GitHub CI failed (1/2 checks passed)'
+    })
+    expect(run({ harness_present: false })).toEqual({ ...sk, status: 'pending', blocked: true, lead: 'Waiting on GitHub CI', reason: '0 checks pending' })
+    expect(R({ harness_present: false, status: 'fail', ci_gate: { status: 'pass' } }).status).toBe('fail')
+    expect(R({ harness_present: false, status: 'bogus', ci_gate: { status: 'pass' } }).status).toBe('pending')
+    expect(R({ harness_present: false, status: 'skipped', ci_gate: { status: 'fail' } }).status).toBe('fail')
+    expect(R({ harness_present: false, status: 'skipped', ci_gate: { status: 'pending' } }).status).toBe('pending')
+    expect(R({ harness_present: 0 }).status).toBe('pass')
+  })
+  test('ci pillar', () => {
+    expect(R({ ci_gate: { status: 'pass', policy: 'always', checks_passed: 2, checks_failed: 1, checks_pending: 1 } }).ci).toEqual({ state: 'pass', n: '2/4', policy: 'always' })
+    expect(R({ ci_gate: { status: 'pass', policy: 'bogus', checks_passed: 2 }, counts: { ci_passed: 5, ci_failed: 0, ci_pending: 1 } }).ci).toEqual({ state: 'pass', n: '5/6', policy: null })
+    expect(R({ ci_gate: { status: 'pass', checks_failed: 3 } }).ci).toEqual({ state: 'pass', n: '0/3', policy: null })
+    expect(R({ ci_gate: { status: 'pass', checks_pending: 1 } }).ci).toEqual({ state: 'pass', n: '0/1', policy: null })
+    expect(R({ ci_gate: { status: 'skipped', checks_passed: 2 } }).ci).toEqual({ state: 'skipped', n: null, policy: null })
+    expect(R({ ci_gate: ['pass'] }).ci).toEqual({ state: 'pending', n: null, policy: null })
+    expect(R({ ci_gate: { status: 'pass' }, counts: { ci_passed: null } }).ci.n).toBeNull()
+  })
+  test('pending reason counts pending checks', () => {
+    expect(R({ status: 'pending', ci_gate: { status: 'pending', checks_pending: 1 } }).reason).toBe('1 check pending')
+    expect(R({ status: 'pending', ci_gate: { status: 'pending', checks_pending: 3 } }).reason).toBe('3 checks pending')
+  })
+  test('formal pillar', () => {
+    expect(R({ formal_spec: 'pass' }).formal).toEqual({ state: 'pass' })
+    expect(R({ formal_spec: { status: 'fail' } }).formal).toEqual({ state: 'fail' })
+    expect(R({ formal_spec: 'nope' }).formal).toEqual({ state: 'skipped' })
+  })
+})
+
+describe('resolveUnitPhase3a fail reasons', () => {
+  const fail = (extra: G) => ok(run({ status: 'fail', ...extra }))
+  test('loosening verdicts', () => {
+    const r = fail({ gate_loosening: true, counts: { harness_passed: 1, harness_total: 2 } })
+    expect(r).toEqual({ ...BASE, status: 'fail', blocked: true, harness: { state: 'fail', n: null }, lead: 'AI checks held', reason: 'Gate Loosening detected (1 finding)' })
+    expect(fail({ gate_loosening: undefined }).reason).toBe('Gate Loosening detected (1 finding)')
+    expect(fail({ gate_loosening: {} }).reason).toBe('Gate Loosening detected (1 finding)')
+    expect(fail({ gate_loosening: { loosened: 0 } }).reason).toBe('Gate Loosening detected (1 finding)')
+    expect(fail({ gate_loosening: 'no' }).reason).toBe('Gate Loosening detected (1 finding)')
+    expect(fail({ gate_loosening: { loosened: true, findings: [1, 2] } }).reason).toBe('Gate Loosening detected (2 findings)')
+    expect(fail({ gate_loosening: { loosened: true, findings: 'abc' } }).reason).toBe('Gate Loosening detected (1 finding)')
+    expect(fail({ gate_loosening: { loosened: true, findings: [1] }, counts: { gate_loosening_findings: 4 } }).reason).toBe('Gate Loosening detected (4 findings)')
+    expect(fail({ gate_loosening: { loosened: false, findings: [1] } }).reason).toBe('Automated Checks failed')
+    expect(fail({ gate_loosening: [] }).reason).toBe('Gate Loosening detected (1 finding)')
+    // loosened makes harness fail even on a passing receipt status
+    expect(R({ gate_loosening: true }).harness).toEqual({ state: 'fail', n: null })
+  })
+  test('harness / formal / CI fail texts in precedence order', () => {
+    expect(fail({ local_layer_a: 'fail', counts: { harness_passed: 1, harness_total: 3 }, formal_spec: 'fail' }).reason).toBe('Harness failed (1/3 checks passed)')
+    expect(fail({ local_layer_a: 'fail' }).reason).toBe('Harness failed')
+    expect(fail({ formal_spec: 'fail', formal_in_sync: true, ci_gate: { status: 'fail' } }).reason).toBe('Formal Check failed')
+    expect(fail({ formal_spec: { status: 'fail', in_sync: true } }).reason).toBe('Formal Check failed')
+    expect(fail({ formal_spec: { status: 'fail', in_sync: 'yes' } }).reason).toBe('Formal Check out of sync (1 of 1 stale)')
+    expect(fail({ formal_spec: { status: 'fail', in_sync: true }, formal_in_sync: false }).reason).toBe('Formal Check out of sync (1 of 1 stale)')
+    expect(fail({ formal_spec: { status: 'fail', stale_count: 2, hook_count: 5 } }).reason).toBe('Formal Check out of sync (2 of 5 stale)')
+    expect(fail({ formal_spec: { status: 'fail', stale_count: 2, hook_count: 5 }, counts: { formal_stale: 3, formal_hooks: 4 } }).reason).toBe('Formal Check out of sync (3 of 4 stale)')
+    expect(fail({ formal_spec: 'fail', formal_in_sync: 'true' }).reason).toBe('Formal Check out of sync (1 of 1 stale)')
+    expect(fail({ ci_gate: { status: 'fail', checks_passed: 2, checks_failed: 1 } }).reason).toBe('GitHub CI failed (2/3 checks passed)')
+    expect(fail({ ci_gate: { status: 'fail' } }).reason).toBe('GitHub CI failed')
+    expect(fail({}).reason).toBe('Automated Checks failed')
+  })
+})
+
+describe('resolveUnitPhase3a trail fallback', () => {
+  const row = (id: string, ts: string, ev: G, extra: G = {}): G => ({ id, ts, decision: 'deterministic_verify', evidence: ev, ...extra })
+  test('newest active matching receipt wins; blackbox_mode ignored', () => {
+    const rows = [
+      row('old', '2026-01-01T00:00:00Z', gate({ status: 'fail' })),
+      row('new', '2026-01-02T00:00:00.123456Z', gate({ blackbox_mode: 'layer_a_deterministic' })),
+      row('mid', '2026-01-01T12:00:00Z', gate({ status: 'fail' })),
+      row('sup', '2026-02-01T00:00:00Z', gate({ status: 'fail' }), { is_superseded: true }),
+      row('dec', '2026-02-01T00:00:00Z', gate({ status: 'fail' }), { decision: 'other' }),
+      row('noev', '2026-02-01T00:00:00Z', gate(), { evidence: null }),
+      row('strev', '2026-02-01T00:00:00Z', gate(), { evidence: 'x' }),
+      row('other', '2026-02-01T00:00:00Z', gate({ pr_number: 8, status: 'fail' })),
+      null
+    ]
+    expect(resolveUnitPhase3a(PR, null, rows)).toEqual({ ...BASE, decisionId: 'new' })
+    expect(ok(resolveUnitPhase3a(PR, [], [...rows].reverse())).decisionId).toBe('new')
+    expect(resolveUnitPhase3a(PR, [], 'x')).toBeNull()
+    expect(resolveUnitPhase3a(PR, [])).toBeNull()
+  })
+  test('gates take precedence over trail rows', () => {
+    expect(ok(resolveUnitPhase3a(PR, [gate({ decision_id: 'g' })], [row('t', '2026-01-01T00:00:00Z', gate())])).decisionId).toBe('g')
+  })
+  test('invalid ts sorts as 0 and non-string id → null', () => {
+    const rows = [row('bad', 'garbage', gate({ status: 'fail' })), row('good', '1970-01-01T00:00:01Z', gate())]
+    expect(ok(resolveUnitPhase3a(PR, [], rows)).decisionId).toBe('good')
+    expect(ok(resolveUnitPhase3a(PR, [], [...rows].reverse())).decisionId).toBe('good')
+    expect(ok(resolveUnitPhase3a(PR, [], [{ ...row('x', '2026-01-01T00:00:00Z', gate()), id: 3 }])).decisionId).toBeNull()
+  })
+  test('trail repo matching uses row repo_slug then evidence repo', () => {
+    const u = { ...PR, repo: 'acme/api' }
+    expect(ok(resolveUnitPhase3a(u, [], [row('a', '2026-01-01T00:00:00Z', gate(), { repo_slug: 'acme-api' })])).decisionId).toBe('a')
+    expect(ok(resolveUnitPhase3a(u, [], [row('b', '2026-01-01T00:00:00Z', gate({ repo: 'acme/api' }))])).decisionId).toBe('b')
+    expect(resolveUnitPhase3a(u, [], [row('c', '2026-01-01T00:00:00Z', gate({ repo_slug: 'acme-api' }))])).toBeNull()
+  })
+})
+
+describe('resolveUnitPhase3a Retry detection', () => {
+  const ts = '2026-01-01T00:00:10Z'
+  const at = Date.parse(ts) / 1000
+  const withCards = (cards: unknown) => resolveUnitPhase3a({ ...PR, cards }, [gate({ ts })])
+  test('a Build newer than the receipt hides it', () => {
+    expect(withCards([{ id: 'a', phase: 'implement', created_at: at + 1 }])).toBeNull()
+    expect(withCards([{ id: 'a', phase: 'implement', created_at: at }])).toEqual(BASE)
+    expect(withCards([{ id: 'a', phase: 'implement', created_at: at - 1 }])).toEqual(BASE)
+    expect(withCards([{ id: 'a', phase: 'verify', created_at: at + 100 }])).toEqual(BASE)
+    expect(withCards([null, 'x', { id: 'a', phase: 'implement', created_at: at - 5 }, { id: 'b', phase: 'implement', created_at: at + 5 }])).toBeNull()
+    expect(withCards('nope')).toEqual(BASE)
+    expect(resolveUnitPhase3a({ ...PR, cards: [{ id: 'a', phase: 'implement', created_at: 1e12 }] }, [gate({ ts: 'garbage' })])).toEqual(BASE)
+    expect(resolveUnitPhase3a({ ...PR, cards: [{ id: 'a', phase: 'implement', created_at: 1e12 }] }, [gate()])).toEqual(BASE)
+  })
+})
+
+describe('resolveUnitPhase3a properties', () => {
+  test('property: never throws, blocked iff fail/pending, status is a check status', () => {
+    const val = fc.oneof(fc.constantFrom('pass', 'fail', 'pending', 'skipped', 'x'), fc.constant(undefined), fc.boolean())
+    const arb = fc.record({ status: val, local_layer_a: val, harness_present: val, gate_loosening: val, formal_spec: val, ci: val })
+    fc.assert(fc.property(arb, g => {
+      const r = run({ ...g, ci_gate: { status: g.ci } })
+      expect(r).not.toBeNull()
+      if (!r) return
+      expect(isCheckStatus(r.status)).toBe(true)
+      expect(r.blocked).toBe(r.status === 'fail' || r.status === 'pending')
+      expect(r.fastPath).toBe(false)
+    }), FC)
+  })
+})
+
+describe('resolveGateVerifyOnCi', () => {
+  test('own value wins', () => {
+    expect(resolveGateVerifyOnCi({ gate_verify_on_ci: 'never', effective_gate_verify_on_ci: 'always' }, { gate_verify_on_ci: 'auto' })).toEqual({ value: 'never', inherited: false, effective: 'never' })
+  })
+  test('effective key present beats defaults, even if invalid', () => {
+    expect(resolveGateVerifyOnCi({ gate_verify_on_ci: 'bad', effective_gate_verify_on_ci: 'always' }, { gate_verify_on_ci: 'auto' })).toEqual({ value: null, inherited: true, effective: 'always' })
+    expect(resolveGateVerifyOnCi({ effective_gate_verify_on_ci: null }, { gate_verify_on_ci: 'auto' })).toEqual({ value: null, inherited: true, effective: null })
+  })
+  test('falls back to defaults', () => {
+    expect(resolveGateVerifyOnCi({}, { gate_verify_on_ci: 'auto' })).toEqual({ value: null, inherited: true, effective: 'auto' })
+    expect(resolveGateVerifyOnCi(null, { gate_verify_on_ci: 'always' })).toEqual({ value: null, inherited: true, effective: 'always' })
+    expect(resolveGateVerifyOnCi(['x'], null)).toEqual({ value: null, inherited: true, effective: null })
+    expect(resolveGateVerifyOnCi({}, { gate_verify_on_ci: 'x' })).toEqual({ value: null, inherited: true, effective: null })
+  })
+  test('property: inherited iff value null; value implies effective === value', () => {
+    const v = fc.oneof(fc.constantFrom('auto', 'always', 'never', 'x'), fc.constant(undefined))
+    fc.assert(fc.property(v, v, v, (a, b, c) => {
+      const r = resolveGateVerifyOnCi({ gate_verify_on_ci: a, ...(b === undefined ? {} : { effective_gate_verify_on_ci: b }) }, { gate_verify_on_ci: c })
+      expect(r.inherited).toBe(r.value === null)
+      if (r.value) expect(r.effective).toBe(r.value)
+    }), FC)
+  })
+})
+
+describe('hasCiPreGate', () => {
+  test('any of the keys on plain records', () => {
+    expect(hasCiPreGate({ gate_verify_on_ci: undefined }, null)).toBe(true)
+    expect(hasCiPreGate({ effective_gate_verify_on_ci: null }, null)).toBe(true)
+    expect(hasCiPreGate({}, { gate_verify_on_ci: 'auto' })).toBe(true)
+    expect(hasCiPreGate({}, { effective_gate_verify_on_ci: 'auto' })).toBe(false)
+    expect(hasCiPreGate({ other: 1 }, {})).toBe(false)
+    expect(hasCiPreGate(null, undefined)).toBe(false)
+    expect(hasCiPreGate(Object.create({ gate_verify_on_ci: 'auto' }), null)).toBe(false)
+    const arr = Object.assign([], { gate_verify_on_ci: 'auto' })
+    expect(hasCiPreGate(arr, arr)).toBe(false)
+  })
+})
