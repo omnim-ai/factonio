@@ -52,8 +52,123 @@ _CLEAN_OUTCOMES = frozenset({"completed", "review_requested", "changes_requested
 
 def _empty_counts() -> dict[str, int]:
     counts = {k: 0 for k in _COUNT_KEYS}
-    counts.update({"rejected": 0, "inconclusive": 0, "attention": 0, "total": 0})
+    counts.update({"rejected": 0, "inconclusive": 0, "attention": 0, "unresolved_attention": 0, "total": 0})
     return counts
+
+
+# --- Unit-scoped attention (pure core; mirrors desktop `deliveryUnitKey` / `isSupersededVerdict` / `isAttention`)
+_UNIT_PHASES = frozenset({"implement", "verify-diff", "verify-blackbox"})
+_ATTENTION_STATUSES = frozenset({"blocked", "triage"})
+_OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
+
+
+def _barrier_str(value: Any) -> Optional[str]:
+    """``value`` when it is a non-blank string that does not mention holdout (desktop `barrierStr`)."""
+    if isinstance(value, str) and value.strip() and not contains_holdout_reference(value):
+        return value
+    return None
+
+
+def _target_unit_key(card: Mapping[str, Any]) -> Optional[str]:
+    """``pr:<repo_lower>#<n>``, else ``local:<branch>``, else ``None``."""
+    pr = card.get("pr")
+    if isinstance(pr, Mapping) and _positive_int(pr.get("number")) is not None:
+        return f"pr:{(_barrier_str(pr.get('repo')) or '').strip().lower()}#{pr['number']}"
+    local = card.get("local_target")
+    branch = _barrier_str(local.get("branch")) if isinstance(local, Mapping) else None
+    return f"local:{branch}" if branch else None
+
+
+def _next_unit_parent(
+    parents: Iterable[Any], cards_by_id: Mapping[str, Mapping[str, Any]], seen: set[str]
+) -> Optional[Mapping[str, Any]]:
+    """The next unvisited delivery-unit parent card, consuming ``parents`` lazily."""
+    for pid in parents:
+        parent = cards_by_id.get(str(pid))
+        if parent is not None and parent.get("phase") in _UNIT_PHASES and str(parent.get("id")) not in seen:
+            return parent
+    return None
+
+
+def _card_unit_key(card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[str, Any]]) -> str:
+    """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (implement) -> ``unlinked``.
+
+    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit); the
+    first card with a target, or the first exhausted implement card, names the unit. Non-unit phases
+    get ``other:<phase>`` so they never share a unit with delivery cards.
+    """
+    if card.get("phase") not in _UNIT_PHASES:
+        return f"other:{card.get('phase')}"
+    seen: set[str] = set()
+    stack: list[tuple[Mapping[str, Any], Optional[Iterable[Any]]]] = [(card, None)]
+    while stack:
+        node, parents = stack[-1]
+        if parents is None:
+            key = _target_unit_key(node)
+            if key:
+                return key
+            seen.add(str(node.get("id")))
+            raw = node.get("parents")
+            parents = iter(raw if isinstance(raw, list) else ())
+            stack[-1] = (node, parents)
+        parent = _next_unit_parent(parents, cards_by_id, seen)
+        if parent is not None:
+            stack.append((parent, None))
+            continue
+        stack.pop()
+        if node.get("phase") == "implement":
+            return f"card:{node.get('id')}"
+    return "unlinked"
+
+
+def _chrono_key(card: Mapping[str, Any]) -> tuple[float, str]:
+    created = card.get("created_at")
+    if isinstance(created, bool) or not isinstance(created, (int, float)) or created != created:
+        return (0.0, str(card.get("id")))
+    return (float(created), str(card.get("id")))
+
+
+def _is_superseded_verdict(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
+    """A reject / inconclusive is superseded by a strictly newer implement or same-phase card of its unit.
+
+    Panel peers (same ``panel_id``) never supersede each other.
+    """
+    if card.get("verdict") not in _OPEN_VERDICTS:
+        return False
+    panel_id = card.get("panel_id")
+    mine = _chrono_key(card)
+    return any(
+        other.get("id") != card.get("id")
+        and other.get("phase") in ("implement", card.get("phase"))
+        and _chrono_key(other) > mine
+        and not (panel_id and other.get("panel_id") == panel_id)
+        for other in unit_cards
+    )
+
+
+def _tenant_unresolved_attention(tenant_cards: Sequence[Mapping[str, Any]]) -> int:
+    by_id = {str(c.get("id")): c for c in tenant_cards}
+    keyed = [(c, _card_unit_key(c, by_id)) for c in tenant_cards]
+    units: dict[str, list[Mapping[str, Any]]] = {}
+    for card, key in keyed:
+        units.setdefault(key, []).append(card)
+    return sum(
+        1
+        for card, key in keyed
+        if card.get("status") in _ATTENTION_STATUSES
+        or (card.get("verdict") in _OPEN_VERDICTS and not _is_superseded_verdict(card, units[key]))
+    )
+
+
+def _unresolved_attention_count(cards: Iterable[Mapping[str, Any]]) -> int:
+    """Cards that are blocked, in triage, or carry an unresolved reject / inconclusive (each counted once).
+
+    Cards are grouped by ``tenant or ""``; ``cards`` are already non-archived (filtered in SQL).
+    """
+    by_tenant: dict[str, list[Mapping[str, Any]]] = {}
+    for card in cards:
+        by_tenant.setdefault(str(card.get("tenant") or ""), []).append(card)
+    return sum(_tenant_unresolved_attention(group) for group in by_tenant.values())
 
 
 def _active_duration_seconds(runs: list[dict[str, Any]], now_ts: float) -> Optional[int]:
@@ -451,6 +566,7 @@ def _build_thread_cards(
     counts["attention"] = (
         counts["blocked"] + counts["triage"] + counts["rejected"] + counts["inconclusive"]
     )
+    counts["unresolved_attention"] = _unresolved_attention_count(cards)
     counts["total"] = len(cards)
     return {"cards": cards, "counts": counts}
 

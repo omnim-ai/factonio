@@ -521,7 +521,8 @@ class TestCardsEnrichment(unittest.TestCase):
     def _assert_all_counts(self, counts: dict) -> None:
         self.assertEqual(counts, {
             "running": 1, "blocked": 1, "triage": 1, "ready": 1, "done": 3,
-            "todo": 1, "review": 1, "rejected": 2, "inconclusive": 0, "attention": 4, "total": 9,
+            "todo": 1, "review": 1, "rejected": 2, "inconclusive": 0, "attention": 4,
+            "unresolved_attention": 4, "total": 9,
         })
 
     def test_thread_cards_enriched_fields_and_counts(self):
@@ -2347,6 +2348,251 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
             r = client.post(f"{_CP}/workstreams/ws-a/archive", json={"confirmed": True})
             self.assertEqual(r.status_code, 409, r.text)
             self.assertNotIn("holdout", r.text.lower())
+
+
+def _ua_card(cid, phase, *, status="done", verdict=None, created: object = 0, tenant: object = "ws", pr=None,
+             branch=None, parents=(), panel_id=None):
+    return {
+        "id": cid, "phase": phase, "status": status, "verdict": verdict, "created_at": created, "tenant": tenant,
+        "pr": {"repo": pr[0], "number": pr[1]} if pr else None,
+        "local_target": {"branch": branch} if branch else None,
+        "parents": list(parents), "panel_id": panel_id,
+    }
+
+
+class TestUnresolvedAttentionCore(unittest.TestCase):
+    """Pure unit-scoped `counts.unresolved_attention` helpers in `metrics/cards.py`."""
+
+    def _count(self, cards):
+        from factonio.metrics.cards import _unresolved_attention_count
+
+        return _unresolved_attention_count(cards)
+
+    def _key(self, card, cards):
+        from factonio.metrics.cards import _card_unit_key
+
+        return _card_unit_key(card, {c["id"]: c for c in cards})
+
+    def test_unit_key_precedence_and_other_phases(self):
+        impl = _ua_card("t_i", "implement", pr=("Acme/API", 7), branch="feat")
+        local = _ua_card("t_l", "verify-diff", branch="feat")
+        child = _ua_card("t_c", "verify-blackbox", parents=["t_def", "t_i"])
+        define = _ua_card("t_def", "define")
+        pre_pr = _ua_card("t_p", "implement")
+        orphan = _ua_card("t_o", "verify-diff", parents=["t_missing"])
+        cards = [impl, local, child, define, pre_pr, orphan]
+        self.assertEqual(self._key(impl, cards), "pr:acme/api#7")
+        self.assertEqual(self._key(local, cards), "local:feat")
+        self.assertEqual(self._key(child, cards), "pr:acme/api#7")  # non-unit parent skipped
+        self.assertEqual(self._key(define, cards), "other:define")
+        self.assertEqual(self._key(pre_pr, cards), "card:t_p")
+        self.assertEqual(self._key(orphan, cards), "unlinked")
+        bad_pr = _ua_card("t_b", "verify-diff", branch="b")
+        for number in (0, -1, True, "7", 1.0, None):
+            bad_pr["pr"] = {"repo": "a/b", "number": number}
+            self.assertEqual(self._key(bad_pr, [bad_pr]), "local:b", number)
+        blank = _ua_card("t_w", "verify-diff", branch="   ")
+        self.assertEqual(self._key(blank, [blank]), "unlinked")
+
+    def test_unit_key_cycle_safe_parent_resolution(self):
+        a = _ua_card("t_a", "verify-diff", parents=["t_b"])
+        b = _ua_card("t_b", "verify-blackbox", parents=["t_a"])
+        self.assertEqual(self._key(a, [a, b]), "unlinked")
+        selfloop = _ua_card("t_s", "implement", parents=["t_s"])
+        self.assertEqual(self._key(selfloop, [selfloop]), "card:t_s")
+        # A targetless verify card inherits the nearest implement ancestor's pre-PR unit through a cycle.
+        impl = _ua_card("t_i", "implement", parents=["t_v"])
+        verify = _ua_card("t_v", "verify-diff", parents=["t_i"])
+        self.assertEqual(self._key(verify, [impl, verify]), "card:t_i")
+        # A failed branch does not block a later parent that has a target.
+        later = _ua_card("t_x", "verify-diff", parents=["t_a", "t_pr"])
+        pr_impl = _ua_card("t_pr", "implement", pr=("a/b", 3))
+        self.assertEqual(self._key(later, [a, b, later, pr_impl]), "pr:a/b#3")
+        # Deep chains do not hit the recursion limit.
+        chain = [_ua_card(f"t_{i}", "verify-diff", parents=[f"t_{i + 1}"]) for i in range(3000)]
+        chain.append(_ua_card("t_3000", "implement", branch="deep"))
+        self.assertEqual(self._key(chain[0], chain), "local:deep")
+
+    def test_blocked_triage_and_unresolved_verdicts_count(self):
+        cards = [
+            _ua_card("t_b", "implement", status="blocked", pr=("a/b", 1)),
+            _ua_card("t_t", "define", status="triage"),
+            _ua_card("t_r", "verify-diff", verdict="reject", pr=("a/b", 2), created=10),
+            _ua_card("t_n", "verify-blackbox", verdict="inconclusive", pr=("a/b", 2), created=11),
+            _ua_card("t_ok", "verify-diff", verdict="pass", pr=("a/b", 3)),
+            _ua_card("t_run", "implement", status="running", pr=("a/b", 3)),
+        ]
+        self.assertEqual(self._count(cards), 4)
+        self.assertEqual(self._count([]), 0)
+
+    def test_blocked_and_rejected_card_counts_once(self):
+        card = _ua_card("t_x", "verify-diff", status="blocked", verdict="reject", pr=("a/b", 1))
+        self.assertEqual(self._count([card]), 1)
+        # Blocked still counts even when a newer fix round supersedes its verdict.
+        fix = _ua_card("t_f", "implement", pr=("a/b", 1), created=5)
+        self.assertEqual(self._count([card, fix]), 1)
+
+    def test_newer_implement_or_same_phase_supersedes_within_unit(self):
+        rej = _ua_card("t_r", "verify-diff", verdict="reject", pr=("a/b", 1), created=10)
+        inc = _ua_card("t_n", "verify-blackbox", verdict="inconclusive", pr=("a/b", 1), created=10)
+        fix = _ua_card("t_fix", "implement", status="running", pr=("A/B", 1), created=20)
+        self.assertEqual(self._count([rej, inc, fix]), 0)
+        newer_diff = _ua_card("t_d2", "verify-diff", verdict="pass", pr=("a/b", 1), created=20)
+        self.assertEqual(self._count([rej, inc, newer_diff]), 1)  # only the inconclusive black-box stays open
+        older_impl = _ua_card("t_old", "implement", pr=("a/b", 1), created=5)
+        self.assertEqual(self._count([rej, older_impl]), 1)
+        # Equal created_at: the id tiebreak decides which card is newer.
+        tie = _ua_card("t_s", "verify-diff", verdict="pass", pr=("a/b", 1), created=10)
+        self.assertEqual(self._count([rej, tie]), 0)
+        tie_lower = _ua_card("t_a", "verify-diff", verdict="pass", pr=("a/b", 1), created=10)
+        self.assertEqual(self._count([rej, tie_lower]), 1)
+        # Missing / non-numeric / NaN created_at falls back to 0 instead of raising.
+        weird = _ua_card("t_z", "implement", pr=("a/b", 1), created="soon")
+        missing = _ua_card("t_q", "verify-diff", verdict="reject", pr=("a/b", 1), created=None)
+        self.assertEqual(self._count([missing, weird]), 0)
+        nan = _ua_card("t_y", "implement", pr=("a/b", 1), created=float("nan"))
+        self.assertEqual(self._count([rej, nan]), 1)
+
+    def test_cross_unit_and_cross_tenant_never_supersede(self):
+        rej = _ua_card("t_r", "verify-diff", verdict="reject", pr=("a/b", 1), created=10)
+        other_pr = _ua_card("t_fix", "implement", pr=("a/b", 2), created=20)
+        other_repo = _ua_card("t_fix2", "implement", pr=("c/d", 1), created=20)
+        other_tenant = _ua_card("t_fix3", "implement", pr=("a/b", 1), created=20, tenant="ws-2")
+        define = _ua_card("t_def", "define", created=20)
+        self.assertEqual(self._count([rej, other_pr, other_repo, other_tenant, define]), 1)
+        local_rej = _ua_card("t_lr", "verify-diff", verdict="reject", branch="feat", created=10)
+        other_branch = _ua_card("t_lf", "implement", branch="feat-2", created=20)
+        self.assertEqual(self._count([local_rej, other_branch]), 1)
+        none_tenant = _ua_card("t_nt", "verify-diff", verdict="reject", pr=("a/b", 1), created=10, tenant=None)
+        empty_tenant = _ua_card("t_et", "implement", pr=("a/b", 1), created=20, tenant="")
+        self.assertEqual(self._count([none_tenant, empty_tenant]), 0)  # `tenant or ""` groups them
+
+    def test_panel_peers_never_supersede_each_other(self):
+        a = _ua_card("t_pa", "verify-diff", verdict="reject", pr=("a/b", 1), created=10, panel_id="vp_1")
+        b = _ua_card("t_pb", "verify-diff", verdict="inconclusive", pr=("a/b", 1), created=11, panel_id="vp_1")
+        self.assertEqual(self._count([a, b]), 2)
+        c = _ua_card("t_pc", "verify-diff", verdict="pass", pr=("a/b", 1), created=12, panel_id="vp_2")
+        self.assertEqual(self._count([a, b, c]), 0)
+
+    def test_parent_linked_cards_share_the_unit(self):
+        impl = _ua_card("t_i", "implement", created=1)
+        rej = _ua_card("t_r", "verify-diff", verdict="reject", parents=["t_i"], created=2)
+        self.assertEqual(self._count([impl, rej]), 1)
+        fix = _ua_card("t_f", "implement", parents=["t_r"], created=3)
+        self.assertEqual(self._count([impl, rej, fix]), 0)
+        unrelated = _ua_card("t_u", "implement", created=3)
+        self.assertEqual(self._count([impl, rej, unrelated]), 1)
+
+    def test_superseded_helper_ignores_non_open_verdicts(self):
+        from factonio.metrics.cards import _is_superseded_verdict
+
+        newer = _ua_card("t_n", "implement", pr=("a/b", 1), created=99)
+        for verdict in ("pass", None, "weird"):
+            card = _ua_card("t_c", "verify-diff", verdict=verdict, pr=("a/b", 1))
+            self.assertFalse(_is_superseded_verdict(card, [card, newer]))
+        for verdict in ("reject", "fail", "block", "changes_requested", "inconclusive"):
+            card = _ua_card("t_c", "verify-diff", verdict=verdict, pr=("a/b", 1))
+            self.assertTrue(_is_superseded_verdict(card, [card, newer]), verdict)
+            self.assertFalse(_is_superseded_verdict(card, [card]), verdict)
+
+
+def _seed_unresolved_attention_db(db_path: Path, now_ts: float) -> None:
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    rows = [
+        # (id, title, status, skill, created offset, run metadata)
+        ("t_i1", "[implement] Unit A", "done", "factonio:implement", 0, {"repo": "acme/api", "pr_number": 7}),
+        ("t_d1", "[verify:diff] acme/api#7", "done", "factonio:verify-diff", 10, {"verdict": "reject"}),
+        ("t_b1", "[verify:blackbox] acme/api#7", "done", "factonio:verify-blackbox", 11, {"verdict": "inconclusive"}),
+        ("t_i2", "[implement] Unit A fix", "running", "factonio:implement", 20, {"repo": "acme/api", "pr_number": 7}),
+        ("t_d2", "[verify:diff] acme/api#8", "done", "factonio:verify-diff", 30, {"verdict": "reject"}),
+        ("t_blk", "[implement] Unit C", "blocked", "factonio:implement", 40, None),
+        ("t_both", "[verify:diff] acme/api#9", "blocked", "factonio:verify-diff", 50, {"verdict": "reject"}),
+        ("t_arch", "[verify:diff] acme/api#10", "archived", "factonio:verify-diff", 60, {"verdict": "reject"}),
+        ("t_arch_blk", "[implement] Archived", "archived", "factonio:implement", 61, None),
+    ]
+    with connect_closing(db_path=db_path) as conn:
+        for tid, title, status, skill, offset, meta in rows:
+            created = now_ts - 1000 + offset
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at)"
+                " VALUES (?, ?, 'factonio', ?, 'ws-ua', 'sess_ua', ?, ?, ?)",
+                (tid, title, status, json.dumps([skill]), created, created),
+            )
+            if meta is not None:
+                conn.execute(
+                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                    " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                    (tid, created, created + 5, json.dumps(meta)),
+                )
+        conn.commit()
+
+
+class TestUnresolvedAttentionApi(unittest.TestCase):
+    """`counts.unresolved_attention` on `thread_cards`, `GET /cards` and `GET /status`."""
+
+    LEGACY_KEYS = ("running", "blocked", "triage", "ready", "done", "todo", "review",
+                   "rejected", "inconclusive", "attention", "total")
+
+    def _assert_counts(self, counts: dict) -> None:
+        for key in self.LEGACY_KEYS:
+            self.assertIn(key, counts)
+        # t_d1 / t_b1 are superseded by the newer fix implement t_i2 on acme/api#7; t_d2 (PR #8) stays
+        # open; t_blk is blocked; t_both is blocked AND rejected (counted once); archived cards excluded.
+        self.assertEqual(counts["unresolved_attention"], 3)
+        self.assertIs(type(counts["unresolved_attention"]), int)
+        self.assertEqual(counts["total"], 7)
+        self.assertEqual(counts["attention"], 2 + 3 + 1)  # legacy sum unchanged: blocked + rejected + inconclusive
+
+    def test_thread_cards_and_empty_db(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            self.assertEqual(metrics.thread_cards(home / "missing.db")["counts"]["unresolved_attention"], 0)
+            _seed_unresolved_attention_db(home / "kanban.db", time.time())
+            self._assert_counts(metrics.thread_cards(home / "kanban.db")["counts"])
+
+    def test_status_and_cards_endpoints_expose_unresolved_attention(self):
+        with isolated_hermes_home() as home:
+            _seed_unresolved_attention_db(home / "kanban.db", time.time())
+            client = _client(_load_plugin_api("factonio_test_plugin_api_unresolved_attention"))
+            r_status = client.get("/api/plugins/factonio/status")
+            self.assertEqual(r_status.status_code, 200, r_status.text)
+            self._assert_counts(r_status.json()["counts"])
+            r_cards = client.get("/api/plugins/factonio/cards?tenant=ws-ua")
+            self.assertEqual(r_cards.status_code, 200, r_cards.text)
+            self._assert_counts(r_cards.json()["counts"])
+            self.assertNotIn("t_arch", {c["id"] for c in r_cards.json()["cards"]})
+
+    def test_unresolved_attention_adds_no_sql_queries(self):
+        from unittest import mock
+
+        from factonio import metrics
+        from factonio.metrics import cards as cards_mod
+
+        real_open = metrics._open_ro
+
+        def traced_run(db_path):
+            statements: list[str] = []
+
+            def open_traced(path):
+                conn = real_open(path)
+                if conn is not None:
+                    conn.set_trace_callback(statements.append)
+                return conn
+
+            with mock.patch("factonio.metrics._open_ro", side_effect=open_traced):
+                result = metrics.thread_cards(db_path)
+            return statements, result["counts"]["unresolved_attention"]
+
+        with isolated_hermes_home() as home:
+            _seed_unresolved_attention_db(home / "kanban.db", time.time())
+            with_count, value = traced_run(home / "kanban.db")
+            with mock.patch.object(cards_mod, "_unresolved_attention_count", return_value=0):
+                without_count, stub = traced_run(home / "kanban.db")
+            self.assertEqual((value, stub), (3, 0))
+            self.assertTrue(with_count)
+            self.assertEqual(with_count, without_count)
 
 
 if __name__ == "__main__":
