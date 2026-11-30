@@ -2036,6 +2036,11 @@ def _capture_gifs(chrome: str, base: str, out_dir: Path, targets: list[str], qa_
             )
 
 
+def capture_all(out_dir: Path) -> None:
+    """Backwards-compatible helper capturing all README PNGs and GIFs."""
+    capture_selected(out_dir, list(DEFAULT_CAPTURE_TARGETS))
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Factonio README media harness and GIF encoder.")
     parser.add_argument("--check-deps", action="store_true", help="Check Chrome/Chromium and ffmpeg availability.")
