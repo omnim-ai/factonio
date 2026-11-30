@@ -736,6 +736,41 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "design" / "SKILL.md")
         self.assertLess(res["estimated_tokens"], 3000)
 
+    _SKILL_VIEW_REF = re.compile(r'skill_view\(name="([^"]*)", file_path="([^"]*)"\)')
+    _MARKDOWN_REF = re.compile(r"\]\((references/[^)]*)\)")
+    _FENCED_BLOCK = re.compile(r"^```.*?^```[^\n]*$", re.M | re.S)
+
+    def _assert_reference_file(self, skill: str, rel: str) -> None:
+        skill_dir = PLUGIN_ROOT / "skills" / skill
+        self.assertRegex(rel, r"^references/[A-Za-z0-9_-]+\.md$", f"{skill}: non-canonical reference {rel!r}")
+        path = skill_dir / rel
+        self.assertFalse(path.parent.is_symlink() or path.is_symlink(), f"{skill}: {rel} is a symlink")
+        self.assertTrue(path.is_file(), f"{skill}: {rel} does not exist")
+        self.assertEqual(path.resolve(), skill_dir.resolve() / rel, f"{skill}: {rel} escapes the skill")
+        self.assertGreater(path.stat().st_size, 0, f"{skill}: {rel} is empty")
+
+    def test_all_bundled_skills_within_soft_budget_and_references_resolve(self):
+        from factonio import SKILL_NAMES
+        from factonio.eval_skills import measure_skill_bloat
+
+        disclosed = {"define", "implement", "orchestrator", "verify-blackbox", "verify-diff"}
+        self.assertLessEqual(disclosed, set(SKILL_NAMES))
+        for skill in SKILL_NAMES:
+            with self.subTest(skill=skill):
+                res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
+                self.assertEqual(res["status"], "ok", res)
+                self.assertLessEqual(res["estimated_tokens"], 3000)
+                self.assertFalse(res.get("over_budget"))
+                prose = self._FENCED_BLOCK.sub("", self._read(f"skills/{skill}/SKILL.md"))
+                views = self._SKILL_VIEW_REF.findall(prose)
+                self.assertEqual([n for n, _ in views if n != f"factonio:{skill}"], [], f"{skill}: foreign skill_view")
+                viewed = {rel for _, rel in views}
+                linked = set(self._MARKDOWN_REF.findall(prose))
+                for rel in sorted(viewed | linked):
+                    self._assert_reference_file(skill, rel)
+                if skill in disclosed:
+                    self.assertTrue(viewed & linked, f"{skill} must link a reference via skill_view and markdown")
+
 
 if __name__ == "__main__":
     unittest.main()
