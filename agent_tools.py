@@ -368,7 +368,7 @@ _SPAWN_IMPLEMENT_TOOL = ToolSpec(
             },
             "repro_test_path": {
                 "type": "string",
-                "description": "Optional `bug` regression test from define (metadata.repro_test_path); "
+                "description": "Optional absolute path of the `bug` regression test from define (metadata.repro_test_path); "
                 "the run's repro/ directory is linked automatically when it holds files.",
             },
         },

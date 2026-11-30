@@ -397,6 +397,77 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
             self.assertEqual(_task_count(), 2)
 
 
+class _Chdir:
+    def __init__(self, path: Path) -> None:
+        self.path, self.prev = path, os.getcwd()
+
+    def __enter__(self) -> Path:
+        os.chdir(self.path)
+        return self.path
+
+    def __exit__(self, *_: Any) -> None:
+        os.chdir(self.prev)
+
+
+class TestExplicitReproPathCrossCwd(unittest.TestCase):
+    """A relative `repro_test_path` resolves against the caller's cwd, not the worker's worktree: refuse it."""
+
+    ARGS = TestExplicitReproFileFailsClosed.ARGS
+    RELATIVE = ("regression.py", "./regression.py")
+
+    @staticmethod
+    def _author(root: Path) -> Path:
+        (root / "define").mkdir()
+        (root / "worker").mkdir()
+        regression = root / "define" / "regression.py"
+        regression.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        return regression
+
+    def test_api_refuses_relative_paths_from_author_cwd(self):
+        with isolated_hermes_home() as home:
+            _register(home)
+            regression = self._author(home.resolve())
+            with _Chdir(regression.parent):
+                for value in self.RELATIVE:
+                    self.assertTrue(Path(value).is_file())
+                    with self.subTest(value=value), self.assertRaises(ValueError) as ctx:
+                        _spawn(repro_test_path=value)
+                    self.assertIn("absolute", str(ctx.exception))
+            self.assertEqual(_task_count(), 0)
+
+    def test_tool_refuses_relative_paths_from_author_cwd(self):
+        tool = _spawn_tool()
+        with isolated_hermes_home() as home:
+            _register(home)
+            regression = self._author(home.resolve())
+            with _Chdir(regression.parent):
+                for value in self.RELATIVE:
+                    with self.subTest(value=value):
+                        res = json.loads(tool["handler"]({**self.ARGS, "repro_test_path": value}))
+                        self.assertFalse(res["ok"])
+                        self.assertIn("absolute", res["error"])
+            self.assertEqual(_task_count(), 0)
+
+    def test_absolute_path_readable_from_other_worker_cwd(self):
+        tool = _spawn_tool()
+        with isolated_hermes_home() as home:
+            _register(home)
+            regression = self._author(home.resolve())
+            with _Chdir(regression.parent):
+                api = _spawn(repro_test_path=str(regression))
+                via_tool = json.loads(tool["handler"]({**self.ARGS, "repro_test_path": str(regression)}))
+            with _Chdir(home.resolve() / "worker"):
+                for res in (api, via_tool):
+                    self.assertTrue(res["repro_linked"])
+                    body = _task(res["task_id"]).body
+                    linked = body.split("- Primary regression test: `", 1)[1].split("`", 1)[0]
+                    readable_from_worker = Path(linked).is_file() and Path(linked).read_text(encoding="utf-8") == (
+                        "raise SystemExit(1)\n")
+                    self.assertTrue(readable_from_worker)
+                    self.assertEqual(Path(linked).resolve(), regression)
+                    self.assertFalse(Path("regression.py").exists())
+
+
 class TestSkillContracts(unittest.TestCase):
     @staticmethod
     def _read(rel: str) -> str:

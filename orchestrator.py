@@ -874,9 +874,12 @@ def _validate_repro_test_path(repro_test_path: Any) -> Optional[str]:
 
 
 def _validate_explicit_repro_file(raw_path: str) -> str:
-    """Read-only: ``raw_path`` when it names an existing regular file with no ``..`` part and no symlink
-    on itself or any ancestor (and whose resolved path is holdout-free); anything else raises ``ValueError``."""
+    """Read-only: ``raw_path`` when it is an absolute path naming an existing regular file with no ``..``
+    part and no symlink on itself or any ancestor (and whose resolved path is holdout-free); anything else
+    raises ``ValueError``. Relative paths are refused: the Implementation worker runs in another worktree."""
     p = Path(raw_path)
+    if not p.is_absolute():
+        raise ValueError("repro_test_path must be an absolute path")
     try:
         if ".." in p.parts or any(q.is_symlink() for q in (p, *p.parents)):
             raise ValueError("repro_test_path must not traverse `..` or any symlink")
