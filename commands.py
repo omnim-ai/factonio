@@ -40,7 +40,9 @@ from .profile_setup import init_factonio_profile, run_doctor
 from .repos import (
     RepoNotFoundError,
     add_repo,
+    archive_workstream,
     audit_worktrees,
+    close_pr,
     inspect_pr_gate,
     inspect_stack_gate,
     prune_safe_worktrees,
@@ -64,6 +66,7 @@ from .trail import (
     render_trail_text,
     trail_payload,
 )
+from .vocabulary import CLOSE_PR_REASONS
 
 
 def _cli_trail_context() -> dict[str, Any]:
@@ -1154,6 +1157,87 @@ def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _exit_unless(res.get("published"))
 
 
+def _parser_close_pr(sub: Any) -> Any:
+    p = sub.add_parser(
+        "close-pr",
+        help="Close (abandon) or supersede a Factonio PR and archive its Kanban cards (fail-closed).",
+    )
+    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("pr_number", type=int, help="PR number to close.")
+    p.add_argument("--reason", choices=CLOSE_PR_REASONS, default="abandoned", help="Why the PR closes (default: abandoned).")
+    p.add_argument("--superseded-by", dest="superseded_by", type=int, default=None,
+                   help="Replacement PR number (only with --reason superseded).")
+    p.add_argument("--delete-branch", action="store_true", help="Delete the PR head branch when closing it.")
+    p.add_argument("--archive-workstream", action="store_true",
+                   help="Archive every card of the PR's workstream, not only the cards targeting this PR.")
+    p.add_argument("--tenant", default=None, help="Workstream tenant (default: inferred from kanban.db).")
+    p.add_argument("--card-id", default=None, help="Kanban card id for the decision trail.")
+    p.add_argument("--why", default=None, help="Rationale recorded in the decision trail.")
+    return p
+
+
+def _print_close_pr(res: dict[str, Any]) -> None:
+    if res.get("ok"):
+        how = "already closed" if res.get("pr_already_closed") else "closed"
+        print(f"PR {res['repo']}#{res['pr_number']} {how} ({res['reason']}); archived {res['archived_count']} card(s)")
+        return
+    label = "Refused" if res.get("refused") else "Error"
+    print(f"{label}: {res.get('error')}", file=sys.stderr)
+    if res.get("running_card_ids"):
+        print(f"  running: {', '.join(res['running_card_ids'])}", file=sys.stderr)
+
+
+def _handle_close_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = close_pr(
+        args.repo,
+        args.pr_number,
+        reason=args.reason,
+        superseded_by_pr=args.superseded_by,
+        delete_branch=bool(args.delete_branch),
+        archive_workstream=bool(args.archive_workstream),
+        tenant=args.tenant,
+        card_id=args.card_id,
+        why=args.why,
+        actor="cli",
+    )
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_close_pr(res)
+    _exit_unless(res.get("ok"))
+
+
+def _parser_archive(sub: Any) -> Any:
+    p = sub.add_parser(
+        "archive",
+        help="Archive every Factonio Kanban card of a workstream (refuses while any card is running).",
+    )
+    p.add_argument("tenant", help="Workstream tenant to archive.")
+    p.add_argument("--repo", default=None, help="Repo slug or 'owner/repo' for the decision trail.")
+    p.add_argument("--why", default=None, help="Rationale recorded in the decision trail.")
+    return p
+
+
+def _print_archive(res: dict[str, Any]) -> None:
+    if res.get("ok"):
+        if res.get("already_archived"):
+            print(f"Workstream {res['tenant']} is already archived.")
+        else:
+            print(f"Archived {res['archived_count']} card(s) in workstream {res['tenant']}.")
+        return
+    label = "Refused" if res.get("refused") else "Error"
+    print(f"{label}: {res.get('error')}", file=sys.stderr)
+
+
+def _handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = archive_workstream(args.tenant, why=args.why, repo_spec=args.repo, actor="cli")
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_archive(res)
+    _exit_unless(res.get("ok"))
+
+
 def _parser_worktrees(sub: Any) -> Any:
     p = sub.add_parser(
         "worktrees",
@@ -1547,6 +1631,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("pr-gate", _parser_pr_gate, _handle_pr_gate),
     CommandSpec("restack", _parser_restack, _handle_restack),
     CommandSpec("publish-pr", _parser_publish_pr, _handle_publish_pr),
+    CommandSpec("close-pr", _parser_close_pr, _handle_close_pr),
+    CommandSpec("archive", _parser_archive, _handle_archive),
     CommandSpec("worktrees", _parser_worktrees, _handle_worktrees),
     CommandSpec("trail", _parser_trail, _handle_trail, json_help="Output the {decisions, summary, filters} JSON contract."),
     CommandSpec("metrics", _parser_metrics, _handle_metrics),
@@ -1562,7 +1648,8 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 }
 
 _USAGE = (
-    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|panel|pr-gate|publish-pr|restack|worktrees"
+    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|panel|pr-gate|publish-pr|close-pr|archive"
+    "|restack|worktrees"
     "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
 )
 
@@ -1592,7 +1679,8 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, panel, publish-pr, restack, worktrees, harness, eval, issues, "
+            "(init, add, update, models, start, status, panel, publish-pr, close-pr, archive, restack, worktrees, harness, "
+            "eval, issues, "
             "trail, metrics, arena, doctor)."
         ),
         setup_fn=setup_parser,

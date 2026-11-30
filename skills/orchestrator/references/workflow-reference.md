@@ -79,9 +79,18 @@ Trigger Attack the Premise on round 3 when the same gate failed rounds 1 and 2 *
 - Stack-wide tier order: Tier 1 conflicts/drift -> Tier 2 threads -> Tier 3 CI failures -> Tier 4 human gates -> `lowest_pending_frontier`, plus `ceiling`.
 - Local sync after merge (`local_synced` / `local_sync_note`): the registered checkout's default branch fast-forwards only when safe (clean tree on that branch, or a strict fast-forward ref update when another branch is checked out).
 
+## Closing, superseding, and archiving (Error Handling)
+
+Never close a Factonio PR with raw `gh pr close`: its Kanban cards stay live and keep showing as Needs action. Use:
+
+- `hermes factonio close-pr <repo> <pr_number> [--reason superseded|abandoned] [--superseded-by <N>] [--delete-branch] [--archive-workstream] [--tenant <t>] [--card-id <id>] [--why "<text>"] [--json]` (default reason `abandoned`; `--superseded-by` only with `superseded`). It refuses with zero `gh` calls when `kanban.db` is unreadable, any scoped card is `running`, or `--archive-workstream` has no resolvable tenant; refuses a `MERGED` PR; treats an already `CLOSED` PR as done; then archives the cards targeting that PR (the whole workstream with `--archive-workstream`) and logs `close_pr` (phase `merge`).
+- `hermes factonio archive <tenant> [--repo <repo>] [--why "<text>"] [--json]` archives every Factonio card of a finished or abandoned workstream in one transaction, refusing while any card is `running`, and logs `archive_workstream` (phase `gate`). It never cancels workers or prunes worktrees (`hermes factonio worktrees --prune-safe` does that).
+- Both exit `0` only on success; archived cards leave `factonio_status`, `GET /cards`, and the Desktop sidebar immediately.
+
 ## Decision trail rows
 
 - `spawn_verify` rows carry `rigor` / `panel_id`; `publish_pr` rows use phase `publish` with result `published` / `refused` / `error`.
+- `close_pr` rows use phase `merge` with result `superseded` / `abandoned` / `refused` / `error`; `archive_workstream` rows use phase `gate` with `archived` / `refused`. `superseded`, `abandoned`, and `archived` resolve earlier PR- or tenant-scoped escalations in `trail --audit`.
 - Recall covers escapes, superseded dead ends, rejects/blocks, and keyword-relevant decisions from other workstreams on the repo.
 
 ## Example

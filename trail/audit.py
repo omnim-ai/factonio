@@ -24,7 +24,9 @@ _ARTIFACT_KEYS = (
 _ESCALATION_RESULTS = frozenset(
     {"blocked", "escalated", "needs_input", "reject", "inconclusive", "conflict", "proof_failed"}
 )
-_RESOLVING_RESULTS = frozenset({"pass", "merged", "resolved", "adopted", "continuous", "ready", "published"})
+_RESOLVING_RESULTS = frozenset({
+    "pass", "merged", "resolved", "adopted", "continuous", "ready", "published", "superseded", "abandoned", "archived",
+})
 # Dispatch rows only *describe* work (a card title may be "fix the gate_loosening detector"), and
 # rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
 # not scanned. They are flagged only when evidence carries a truthy override key.

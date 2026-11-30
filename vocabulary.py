@@ -42,6 +42,8 @@ TRIAGE_ACTIONS: tuple[str, ...] = ("triage", "verify_existing_fix")
 FIX_VERDICTS: tuple[str, ...] = ("verified_fix", "fix_incomplete", "not_reproduced", "flaky")
 WORKTREE_BUCKETS: tuple[str, ...] = ("hold-wip", "hold-active-card", "hold-open-pr", "safe", "review")
 INACTIVE_CARD_STATUSES: tuple[str, ...] = ("done", "archived", "cancelled")
+# `close_pr` reasons; each is also the success `result` of its `close_pr` trail row.
+CLOSE_PR_REASONS: tuple[str, ...] = ("superseded", "abandoned")
 
 VERIFY_PHASES: frozenset[str] = frozenset({"verify-diff", "verify-blackbox"})
 PASS_VERDICTS: frozenset[str] = frozenset({"pass"})

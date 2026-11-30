@@ -1,0 +1,607 @@
+"""Atomic, fail-closed `close_pr` / `archive_workstream` (`repos/close_archive.py`), their CLI commands,
+the archived-card read projection and the `trail --audit` resolving results."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+REPO = "acme/sample"
+WS = "acme-sample-ws"
+OTHER_WS = "acme-sample-other"
+SHA = "c" * 40
+
+
+@contextlib.contextmanager
+def _no_worker_env() -> Iterator[None]:
+    saved = {k: os.environ.pop(k, None) for k in ("HERMES_TENANT", "HERMES_KANBAN_TASK")}
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+def _board() -> Path:
+    return Path(os.environ["HERMES_KANBAN_DB"])
+
+
+def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, assignee: str = "factonio") -> None:
+    """Seed Hermes's real schema with ``(id, title, tenant, status, run_metadata)`` cards."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=_board()) as conn:
+        for i, (card_id, title, tenant, status, meta) in enumerate(cards):
+            skill = "factonio:implement" if title.startswith("[implement]") else "factonio:verify-diff"
+            claim = ("lock-1", 9_999_999_999, 4242) if status == "running" else (None, None, None)
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at, claim_lock, claim_expires, "
+                "worker_pid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (card_id, title, assignee, status, tenant, json.dumps([skill]), 100 + i, *claim),
+            )
+            if meta is not None:
+                conn.execute(
+                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                    "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                    (card_id, 100 + i, 101 + i, json.dumps(meta)),
+                )
+
+
+def _statuses() -> dict[str, str]:
+    with contextlib.closing(sqlite3.connect(_board())) as conn:
+        return {r[0]: r[1] for r in conn.execute("SELECT id, status FROM tasks")}
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _rows(decision: str) -> list[dict[str, Any]]:
+    from factonio import trail
+
+    return list(reversed([r for r in trail.query_decisions(limit=500) if r["decision"] == decision]))
+
+
+def _pr(number: int) -> dict[str, Any]:
+    return {"repo": REPO, "pr_number": number}
+
+
+class FakeGh:
+    """`factonio.repos._run_gh` stand-in with a tiny live PR state machine."""
+
+    def __init__(self, states: Optional[dict[int, str]] = None, *, close_rc: int = 0, stuck_open: bool = False) -> None:
+        self.states = dict(states or {21: "OPEN"})
+        self.close_rc = close_rc
+        self.stuck_open = stuck_open
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        self.calls.append(list(args))
+        number = int(args[2])
+        if args[:2] == ["pr", "view"]:
+            out = {"state": self.states[number], "url": f"https://github.com/{REPO}/pull/{number}",
+                   "headRefName": "feat/a", "headRefOid": SHA, "baseRefName": "main"}
+            return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(out), "")
+        if args[:2] == ["pr", "close"]:
+            if self.close_rc == 0 and not self.stuck_open:
+                self.states[number] = "CLOSED"
+            return subprocess.CompletedProcess(["gh", *args], self.close_rc, "", "boom" if self.close_rc else "")
+        raise AssertionError(f"unexpected gh call {args}")
+
+    def mutations(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:2] == ["pr", "close"]]
+
+
+class _Base(unittest.TestCase):
+    def setUp(self) -> None:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(isolated_hermes_home())
+        stack.enter_context(_no_worker_env())
+
+    def _close(self, gh: Optional[FakeGh] = None, **kw: Any) -> tuple[dict[str, Any], FakeGh]:
+        from factonio.repos import close_pr
+
+        gh = gh or FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh):
+            res = close_pr(kw.pop("repo", REPO), kw.pop("pr_number", 21), **kw)
+        return res, gh
+
+
+# --- pure core ---------------------------------------------------------------------------------------------
+
+
+def _task(card_id: str, status: str, tenant: str = WS, assignee: str = "factonio") -> dict[str, Any]:
+    return {"id": card_id, "status": status, "tenant": tenant, "assignee": assignee}
+
+
+class TestPlanWorkstreamArchive(unittest.TestCase):
+    def test_partitions_running_archivable_and_ignores_foreign_rows(self):
+        from factonio.repos.close_archive import plan_workstream_archive as plan
+
+        tasks = [_task("t_a", "done"), _task("t_b", "blocked"), _task("t_c", "archived"),
+                 _task("t_x", "running", tenant=OTHER_WS), _task("t_y", "running", assignee="other")]
+        got = plan(WS, tasks)
+        self.assertEqual(got["archivable_card_ids"], ["t_a", "t_b"])
+        self.assertEqual((got["running_card_ids"], got["refused"], got["not_found"], got["already_archived"]),
+                         ([], False, False, False))
+        self.assertEqual(got["total_cards"], 3)
+
+    def test_running_refuses_archived_is_idempotent_and_empty_is_not_found(self):
+        from factonio.repos.close_archive import plan_workstream_archive as plan
+
+        running = plan(WS, [_task("t_a", "done"), _task("t_r", "running")])
+        self.assertEqual((running["refused"], running["running_card_ids"]), (True, ["t_r"]))
+        self.assertFalse(running["already_archived"])
+        done = plan(WS, [_task("t_a", "archived"), _task("t_b", "archived")])
+        self.assertEqual((done["already_archived"], done["refused"], done["not_found"]), (True, False, False))
+        empty = plan(WS, [_task("t_a", "done", tenant=OTHER_WS)])
+        self.assertEqual((empty["not_found"], empty["already_archived"], empty["total_cards"]), (True, False, 0))
+
+
+def _card(card_id: str, status: str, *, number: Optional[int] = 21, tenant: Any = WS, repo: str = REPO,
+          title: str = "[implement] x", assignee: str = "factonio") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    task = {"id": card_id, "title": title, "status": status, "tenant": tenant, "assignee": assignee,
+            "skills": json.dumps(["factonio:implement"]), "body": "", "result": "", "created_at": 1}
+    runs = [{"metadata": json.dumps({"repo": repo, "pr_number": number})}] if number else []
+    return task, runs
+
+
+class TestPlanPrCloseScope(unittest.TestCase):
+    def test_scopes_to_the_pr_and_leaves_sibling_prs_alone(self):
+        from factonio.repos.close_archive import plan_pr_close_scope as plan
+
+        cards = [_card("t_a", "done"), _card("t_v", "blocked"), _card("t_s", "done", number=22),
+                 _card("t_old", "archived"), _card("t_o", "done", assignee="someone")]
+        got = plan("ACME/Sample", 21, cards, tenant=None, archive_workstream=False)
+        self.assertEqual(got["archivable_card_ids"], ["t_a", "t_v"])
+        self.assertEqual((got["tenant"], got["refused"], got["error"]), (WS, False, ""))
+        self.assertIn(got["card_id"], ("t_a", "t_v"))
+        wide = plan(REPO, 21, cards, tenant=None, archive_workstream=True)
+        self.assertEqual(wide["archivable_card_ids"], ["t_a", "t_s", "t_v"])
+
+    def test_running_in_scope_refuses_but_sibling_running_does_not(self):
+        from factonio.repos.close_archive import plan_pr_close_scope as plan
+
+        cards = [_card("t_a", "done"), _card("t_r", "running", number=22)]
+        self.assertFalse(plan(REPO, 21, cards, tenant=None, archive_workstream=False)["refused"])
+        wide = plan(REPO, 21, cards, tenant=None, archive_workstream=True)
+        self.assertEqual((wide["refused"], wide["running_card_ids"]), (True, ["t_r"]))
+        self.assertIn("t_r", wide["error"])
+
+    def test_tenant_resolution_fails_closed(self):
+        from factonio.repos.close_archive import plan_pr_close_scope as plan
+
+        ambiguous = [_card("t_a", "done"), _card("t_b", "done", tenant=OTHER_WS)]
+        got = plan(REPO, 21, ambiguous, tenant=None, archive_workstream=False)
+        self.assertTrue(got["refused"])
+        self.assertIn("pass tenant explicitly", got["error"])
+        self.assertEqual(plan(REPO, 21, ambiguous, tenant=OTHER_WS, archive_workstream=False)["archivable_card_ids"],
+                         ["t_b"])
+        none = plan(REPO, 21, [_card("t_z", "done", number=99)], tenant=None, archive_workstream=True)
+        self.assertTrue(none["refused"])
+        self.assertIn("archive_workstream needs a tenant", none["error"])
+        untracked = plan(REPO, 21, [], tenant=None, archive_workstream=False)
+        self.assertEqual((untracked["refused"], untracked["archivable_card_ids"], untracked["tenant"]), (False, [], None))
+        explicit = plan(REPO, 21, [_card("t_q", "done", number=7)], tenant=WS, archive_workstream=True, card_id="t_me")
+        self.assertEqual((explicit["archivable_card_ids"], explicit["card_id"]), (["t_q"], "t_me"))
+
+
+class TestValidateCloseInputs(unittest.TestCase):
+    def _ok(self, **over: Any) -> dict[str, Any]:
+        from factonio.repos.close_archive import _validate_close_pr_inputs
+
+        kw: dict[str, Any] = dict(reason="abandoned", superseded_by_pr=None, delete_branch=False,
+                                  archive_workstream=False, tenant=None, card_id=None, why=None, actor="cli")
+        kw.update(over)
+        return _validate_close_pr_inputs(REPO, 21, **kw)
+
+    def test_accepts_clean_inputs(self):
+        got = self._ok(reason="superseded", superseded_by_pr=22, tenant=WS, why=" moved ")
+        self.assertEqual((got["pr_number"], got["superseded_by_pr"], got["tenant"], got["why"]), (21, 22, WS, "moved"))
+
+    def test_rejects_every_bad_boundary_value(self):
+        from factonio.repos.close_archive import _validate_close_pr_inputs
+
+        base: dict[str, Any] = dict(reason="abandoned", superseded_by_pr=None, delete_branch=False,
+                                    archive_workstream=False, tenant=None, card_id=None, why=None, actor="cli")
+        bad_numbers = (0, -1, True, 21.0, float("nan"), float("inf"), "21", None)
+        for number in bad_numbers:
+            with self.subTest(pr=number), self.assertRaises(ValueError):
+                _validate_close_pr_inputs(REPO, number, **base)
+        cases = [
+            {"reason": "merged"}, {"reason": None}, {"reason": "Abandoned"},
+            {"superseded_by_pr": 22},  # abandoned forbids superseded_by_pr
+            {"reason": "superseded", "superseded_by_pr": 21}, {"reason": "superseded", "superseded_by_pr": 0},
+            {"reason": "superseded", "superseded_by_pr": True}, {"reason": "superseded", "superseded_by_pr": 2.5},
+            {"delete_branch": "yes"}, {"delete_branch": 1}, {"archive_workstream": None},
+            {"tenant": ""}, {"tenant": "a/b"}, {"tenant": "../x"}, {"tenant": "ws holdout"},
+            {"card_id": ""}, {"card_id": "  "}, {"card_id": "t\x00"}, {"why": "\x00"}, {"why": 7}, {"actor": ""},
+        ]
+        for case in cases:
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                _validate_close_pr_inputs(REPO, 21, **{**base, **case})
+        for repo in ("", "   ", None, 7, "a\x00b"):
+            with self.subTest(repo=repo), self.assertRaises(ValueError):
+                _validate_close_pr_inputs(repo, 21, **base)
+
+
+# --- archive_workstream -----------------------------------------------------------------------------------
+
+
+class TestArchiveWorkstream(_Base):
+    def _seed_ws(self) -> None:
+        _seed([
+            ("t_def", "[define] spec", WS, "done", None),
+            ("t_imp", "[implement] a", WS, "blocked", _pr(21)),
+            ("t_vd", "[verify:diff] acme/sample#21", WS, "done", {"verdict": "reject"}),
+            ("t_rdy", "[implement] b", WS, "ready", _pr(22)),
+            ("t_old", "[implement] c", WS, "archived", None),
+            ("t_sib", "[implement] other", OTHER_WS, "running", _pr(30)),
+        ])
+
+    def test_archives_every_live_card_atomically_and_leaves_live_views(self):
+        from factonio.metrics import thread_cards
+        from factonio.repos import archive_workstream
+
+        self._seed_ws()
+        self.assertEqual(len(thread_cards(_board(), tenant=WS)["cards"]), 4)
+        res = archive_workstream(WS, why="superseded by a new plan", actor="cli")
+        self.assertTrue(res["ok"] and res["archived"])
+        self.assertEqual(res["archived_card_ids"], ["t_def", "t_imp", "t_rdy", "t_vd"])
+        self.assertEqual((res["archived_count"], res["already_archived"], res["pr_numbers"]), (4, False, [21, 22]))
+        self.assertEqual(res["repo"], REPO)
+        st = _statuses()
+        self.assertTrue(all(st[c] == "archived" for c in ("t_def", "t_imp", "t_rdy", "t_vd", "t_old")))
+        self.assertEqual(st["t_sib"], "running", "another workstream is untouched")
+        self.assertEqual(thread_cards(_board(), tenant=WS)["cards"], [])
+        self.assertEqual([c["id"] for c in thread_cards(_board())["cards"]], ["t_sib"])
+        with contextlib.closing(sqlite3.connect(_board())) as conn:
+            events = conn.execute("SELECT task_id, payload FROM task_events WHERE kind = 'archived' ORDER BY task_id").fetchall()
+        self.assertEqual([e[0] for e in events], ["t_def", "t_imp", "t_rdy", "t_vd"])
+        self.assertEqual(json.loads(events[0][1]), {"reason": "archive_workstream", "actor": "cli"})
+        rows = _rows("archive_workstream")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["phase"], row["result"], row["tenant"], row["actor"]), ("gate", "archived", WS, "cli"))
+        self.assertEqual(row["evidence"]["gate"], {"check": "no_running_cards", "archived_count": 4, "running_count": 0})
+        self.assertEqual(row["evidence"]["archived_card_ids"], res["archived_card_ids"])
+        self.assertIn("superseded by a new plan", row["why"])
+
+        again = archive_workstream(WS)
+        self.assertEqual((again["ok"], again["archived"], again["already_archived"], again["archived_count"]),
+                         (True, True, True, 0))
+        self.assertEqual(len(_rows("archive_workstream")), 1, "idempotent: no duplicate trail row")
+
+    def test_historical_metrics_keep_counting_archived_cards(self):
+        from factonio.metrics import compute_metrics
+        from factonio.repos import archive_workstream
+
+        self._seed_ws()
+        before = compute_metrics(_board(), range_key="all", tenant=WS)
+        self.assertTrue(archive_workstream(WS)["ok"])
+        after = compute_metrics(_board(), range_key="all", tenant=WS)
+        self.assertEqual(after["totals"]["cards"], before["totals"]["cards"])
+        self.assertEqual({k: v["count"] for k, v in after["phases"].items()},
+                         {k: v["count"] for k, v in before["phases"].items()})
+        self.assertEqual(after["totals"]["workstreams"], before["totals"]["workstreams"])
+
+    def test_running_card_refuses_with_zero_writes(self):
+        from factonio.repos import archive_workstream
+
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_r", "[implement] r", WS, "running", _pr(22))])
+        before = _digest(_board())
+        res = archive_workstream(WS)
+        self.assertEqual((res["ok"], res["archived"], res["refused"], res["running_card_ids"]), (False, False, True, ["t_r"]))
+        self.assertEqual(_digest(_board()), before)
+        row = _rows("archive_workstream")[-1]
+        self.assertEqual((row["result"], row["evidence"]["running_card_ids"]), ("refused", ["t_r"]))
+
+    def test_card_turning_running_mid_flight_refuses_inside_the_write_transaction(self):
+        from factonio.repos import archive_workstream, close_archive
+
+        _seed([("t_a", "[implement] a", WS, "ready", _pr(21)), ("t_b", "[implement] b", WS, "done", _pr(22))])
+        stale = close_archive._read_worker_cards(_board(), tenant=WS)
+        with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'running' WHERE id = 't_a'")
+        with mock.patch.object(close_archive, "_read_worker_cards", return_value=stale):
+            res = archive_workstream(WS)
+        self.assertEqual((res["refused"], res["running_card_ids"], res["archived_count"]), (True, ["t_a"], 0))
+        self.assertEqual(_statuses(), {"t_a": "running", "t_b": "done"})
+
+    def test_absent_corrupt_unknown_and_invalid_fail_closed(self):
+        from factonio.repos import archive_workstream
+
+        board = _board()
+        self.assertFalse(board.exists())
+        res = archive_workstream(WS)
+        self.assertEqual((res["ok"], res["not_found"], res["db_error"]), (False, True, False))
+        self.assertFalse(board.exists(), "never creates kanban.db")
+        _seed([("t_a", "[implement] a", OTHER_WS, "done", None)])
+        self.assertTrue(archive_workstream(WS)["not_found"])
+        _seed([("t_z", "[implement] z", WS, "done", None)], assignee="someone-else")
+        self.assertTrue(archive_workstream(WS)["not_found"], "non-Factonio cards do not count")
+        for bad in ("", "a/b", "..", "x" * 200, None, 7, "ws\x00"):
+            got = archive_workstream(bad)
+            self.assertFalse(got["ok"], repr(bad))
+            self.assertTrue(got["error"])
+        board.write_bytes(b"definitely not sqlite" * 64)
+        before = _digest(board)
+        bad = archive_workstream(WS)
+        self.assertEqual((bad["ok"], bad["db_error"], bad["not_found"]), (False, True, False))
+        self.assertEqual(_digest(board), before)
+        self.assertEqual(_rows("archive_workstream"), [])
+
+    def test_atomic_helper_never_creates_db_and_clears_claim_columns(self):
+        from factonio.repos.close_archive import _archive_cards_atomic
+
+        board = _board()
+        out = _archive_cards_atomic(board, tenant=WS, card_ids=None, reason="r", actor="a")
+        self.assertEqual((out["archived_card_ids"], out["refused"]), ([], False))
+        self.assertFalse(board.exists())
+        _seed([("t_a", "[implement] a", WS, "blocked", None)])
+        with contextlib.closing(sqlite3.connect(board)) as conn, conn:
+            conn.execute("UPDATE tasks SET claim_lock = 'x', claim_expires = 5, worker_pid = 9 WHERE id = 't_a'")
+        out = _archive_cards_atomic(board, tenant=None, card_ids=["t_a", "t_missing"], reason="r", actor="a")
+        self.assertEqual(out["archived_card_ids"], ["t_a"])
+        with contextlib.closing(sqlite3.connect(board)) as conn:
+            row = conn.execute("SELECT status, claim_lock, claim_expires, worker_pid FROM tasks WHERE id = 't_a'").fetchone()
+        self.assertEqual(row, ("archived", None, None, None))
+
+    def test_archiving_a_parent_promotes_its_todo_child(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.repos import archive_workstream
+
+        _seed([("t_p", "[implement] p", WS, "blocked", None), ("t_c", "[implement] c", OTHER_WS, "todo", None)])
+        with connect_closing(db_path=_board()) as conn:
+            conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_p', 't_c')")
+        self.assertTrue(archive_workstream(WS)["ok"])
+        self.assertEqual(_statuses()["t_c"], "ready")
+
+
+# --- close_pr --------------------------------------------------------------------------------------------
+
+
+class TestClosePr(_Base):
+    def _seed_two_prs(self, *, sibling_status: str = "done") -> None:
+        _seed([
+            ("t_imp21", "[implement] a", WS, "done", _pr(21)),
+            ("t_vd21", "[verify:diff] acme/sample#21", WS, "done", {"verdict": "reject"}),
+            ("t_imp22", "[implement] b", WS, sibling_status, _pr(22)),
+            ("t_def", "[define] spec", WS, "done", None),
+        ])
+
+    def test_closes_open_pr_archives_only_its_cards_and_records_one_row(self):
+        from factonio.metrics import thread_cards
+
+        self._seed_two_prs(sibling_status="running")
+        res, gh = self._close(reason="superseded", superseded_by_pr=22, delete_branch=True, why="replaced")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["pr_closed"], res["pr_already_closed"], res["state"]), (True, False, "CLOSED"))
+        self.assertEqual(res["archived_card_ids"], ["t_imp21", "t_vd21"])
+        self.assertEqual((res["tenant"], res["card_id"], res["head_sha"]), (WS, "t_imp21", SHA))
+        self.assertEqual(gh.mutations(), [["pr", "close", "21", "--repo", REPO, "--delete-branch"]])
+        st = _statuses()
+        self.assertEqual((st["t_imp21"], st["t_vd21"], st["t_imp22"], st["t_def"]), ("archived", "archived", "running", "done"))
+        self.assertEqual(sorted(c["id"] for c in thread_cards(_board(), tenant=WS)["cards"]), ["t_def", "t_imp22"])
+        rows = _rows("close_pr")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["phase"], row["result"], row["tenant"], row["card_id"]), ("merge", "superseded", WS, "t_imp21"))
+        ev = row["evidence"]
+        self.assertEqual((ev["pr_number"], ev["superseded_by_pr"], ev["reason"], ev["delete_branch"]), (21, 22, "superseded", True))
+        self.assertEqual((ev["pr_closed"], ev["archived_count"], ev["url"]), (True, 2, f"https://github.com/{REPO}/pull/21"))
+        self.assertIn("replaced", row["why"])
+
+    def test_abandoned_without_delete_branch_omits_superseded_by(self):
+        self._seed_two_prs()
+        res, gh = self._close()
+        self.assertTrue(res["ok"])
+        self.assertEqual(gh.mutations(), [["pr", "close", "21", "--repo", REPO]])
+        ev = _rows("close_pr")[-1]["evidence"]
+        self.assertNotIn("superseded_by_pr", ev)
+        self.assertEqual(_rows("close_pr")[-1]["result"], "abandoned")
+
+    def test_merged_pr_refuses_with_zero_mutations(self):
+        self._seed_two_prs()
+        before = _digest(_board())
+        res, gh = self._close(gh=FakeGh({21: "MERGED"}))
+        self.assertEqual((res["ok"], res["refused"], res["pr_closed"]), (False, True, False))
+        self.assertEqual(gh.mutations(), [])
+        self.assertEqual(_digest(_board()), before)
+        self.assertEqual(_rows("close_pr")[-1]["result"], "refused")
+
+    def test_already_closed_pr_is_idempotent_and_still_archives(self):
+        self._seed_two_prs()
+        res, gh = self._close(gh=FakeGh({21: "CLOSED"}))
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["pr_closed"], res["pr_already_closed"], res["archived_count"]), (True, True, 2))
+        self.assertEqual(gh.mutations(), [])
+        again, gh2 = self._close(gh=FakeGh({21: "CLOSED"}))
+        self.assertTrue(again["ok"])
+        self.assertEqual((again["archived_count"], gh2.mutations()), (0, []))
+
+    def test_precheck_refusals_make_zero_gh_calls_and_zero_writes(self):
+        _seed([("t_imp21", "[implement] a", WS, "running", _pr(21)), ("t_x", "[implement] x", WS, "done", _pr(22))])
+        before = _digest(_board())
+        res, gh = self._close()
+        self.assertEqual((res["refused"], res["running_card_ids"], gh.calls), (True, ["t_imp21"], []))
+        self.assertEqual(_digest(_board()), before)
+        row = _rows("close_pr")[-1]
+        self.assertEqual((row["result"], row["evidence"]["gate"]["check"]), ("refused", "no_running_cards"))
+
+        res, gh = self._close(pr_number=99, archive_workstream=True)
+        self.assertEqual((res["refused"], gh.calls), (True, []))
+        self.assertIn("needs a tenant", res["error"])
+        self.assertEqual(_digest(_board()), before)
+
+    def test_corrupt_board_refuses_before_gh(self):
+        board = _board()
+        board.write_bytes(b"\x00garbage" * 200)
+        before = _digest(board)
+        res, gh = self._close()
+        self.assertEqual((res["ok"], res["refused"], res["db_error"], gh.calls), (False, True, True, []))
+        self.assertEqual(_digest(board), before)
+
+    def test_invalid_inputs_refuse_before_gh(self):
+        for kw in ({"reason": "merged"}, {"pr_number": 0}, {"pr_number": True}, {"superseded_by_pr": 22},
+                   {"reason": "superseded", "superseded_by_pr": 21}, {"delete_branch": "yes"}, {"repo": "not a repo"},
+                   {"tenant": "../etc"}):
+            with self.subTest(kw=kw):
+                res, gh = self._close(**kw)
+                self.assertEqual((res["ok"], res["refused"], gh.calls), (False, True, []))
+
+    def test_archive_workstream_archives_siblings_and_refuses_on_running_sibling(self):
+        self._seed_two_prs(sibling_status="running")
+        res, gh = self._close(archive_workstream=True)
+        self.assertEqual((res["refused"], res["running_card_ids"], gh.calls), (True, ["t_imp22"], []))
+        with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_imp22'")
+        res, _gh = self._close(archive_workstream=True)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["archived_card_ids"], ["t_def", "t_imp21", "t_imp22", "t_vd21"])
+        self.assertTrue(all(s == "archived" for s in _statuses().values()))
+
+    def test_gh_failures_are_errors_and_archive_nothing(self):
+        self._seed_two_prs()
+        before = _statuses()
+        res, _gh = self._close(gh=FakeGh(close_rc=1))
+        self.assertEqual((res["ok"], res["refused"], res["pr_closed"]), (False, False, False))
+        self.assertIn("boom", res["error"])
+        res, _gh = self._close(gh=FakeGh(stuck_open=True))
+        self.assertFalse(res["ok"])
+        self.assertIn("not CLOSED", res["error"])
+        res, _gh = self._close(gh=FakeGh({21: "DRAFTISH"}))
+        self.assertFalse(res["ok"])
+        self.assertEqual(_statuses(), before)
+        self.assertEqual([r["result"] for r in _rows("close_pr")], ["error", "error", "error"])
+
+    def test_absent_board_still_closes_and_never_creates_kanban_db(self):
+        res, gh = self._close()
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["archived_count"], res["tenant"]), (0, None))
+        self.assertEqual(len(gh.mutations()), 1)
+        self.assertFalse(_board().exists())
+
+    def test_close_resolves_prior_pr_scoped_escalation_in_trail_audit(self):
+        from factonio import trail
+
+        self._seed_two_prs()
+        trail.log_decision("verify_diff", tenant=WS, repo_slug=REPO, phase="verify", card_id="t_vd21",
+                           why="Diff check rejected", evidence={"pr_number": 21, "verdict": "reject"}, result="reject")
+        self.assertEqual(trail.audit_trail_evidence(tenant=WS)["counts"]["unclosed_escalation"], 1)
+        res, _gh = self._close(reason="superseded", superseded_by_pr=22)
+        self.assertTrue(res["ok"])
+        audit = trail.audit_trail_evidence(tenant=WS)
+        self.assertTrue(audit["clean"], audit["findings"])
+
+
+class TestResolvingResults(unittest.TestCase):
+    def test_close_and_archive_results_resolve_escalations(self):
+        from factonio.trail.audit import _RESOLVING_RESULTS
+        from factonio.vocabulary import CLOSE_PR_REASONS
+
+        self.assertEqual(CLOSE_PR_REASONS, ("superseded", "abandoned"))
+        self.assertTrue({"superseded", "abandoned", "archived"} <= _RESOLVING_RESULTS)
+
+
+# --- CLI ------------------------------------------------------------------------------------------------
+
+
+class _Ctx:
+    def __init__(self) -> None:
+        self.cli: dict[str, Any] = {}
+
+    def register_cli_command(self, name: str, *, help: str, setup_fn: Any, handler_fn: Any) -> None:
+        self.cli[name] = {"setup_fn": setup_fn, "handler_fn": handler_fn}
+
+
+def _cli(*argv: str) -> tuple[int, str, str]:
+    from factonio.commands import register_cli
+
+    ctx = _Ctx()
+    register_cli(ctx, PLUGIN_ROOT)
+    parser = argparse.ArgumentParser(prog="hermes factonio")
+    ctx.cli["factonio"]["setup_fn"](parser)
+    out, err, code = io.StringIO(), io.StringIO(), 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            ctx.cli["factonio"]["handler_fn"](parser.parse_args(list(argv)))
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+    return code, out.getvalue(), err.getvalue()
+
+
+class TestCli(_Base):
+    def test_close_pr_cli_json_before_and_after_and_exit_codes(self):
+        _seed([("t_imp21", "[implement] a", WS, "done", _pr(21))])
+        gh = FakeGh({21: "OPEN"})
+        with mock.patch("factonio.repos._run_gh", gh):
+            code, out, _ = _cli("close-pr", REPO, "21", "--reason", "superseded", "--superseded-by", "22",
+                                "--delete-branch", "--why", "replaced", "--json")
+            self.assertEqual(code, 0, out)
+            res = json.loads(out)
+            self.assertEqual((res["ok"], res["archived_card_ids"], res["superseded_by_pr"]), (True, ["t_imp21"], 22))
+            self.assertEqual(_rows("close_pr")[-1]["actor"], "cli")
+            code, out, _ = _cli("--json", "close-pr", REPO, "21")
+            self.assertEqual((code, json.loads(out)["pr_already_closed"]), (0, True))
+            code, out, err = _cli("close-pr", REPO, "21", "--superseded-by", "5")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("Refused", err)
+        gh2 = FakeGh({21: "MERGED"})
+        with mock.patch("factonio.repos._run_gh", gh2):
+            code, out, _ = _cli("close-pr", REPO, "21", "--json")
+        self.assertEqual((code, json.loads(out)["refused"]), (1, True))
+
+    def test_archive_cli_text_json_and_refusal(self):
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_r", "[implement] r", OTHER_WS, "running", None)])
+        code, out, _ = _cli("archive", WS)
+        self.assertEqual((code, out.strip()), (0, f"Archived 1 card(s) in workstream {WS}."))
+        code, out, _ = _cli("--json", "archive", WS)
+        self.assertEqual((code, json.loads(out)["already_archived"]), (0, True))
+        code, out, _ = _cli("archive", OTHER_WS, "--json")
+        self.assertEqual((code, json.loads(out)["running_card_ids"]), (1, ["t_r"]))
+        code, _out, err = _cli("archive", "no-such-ws")
+        self.assertEqual(code, 1)
+        self.assertIn("No Factonio cards", err)
+        self.assertEqual(_rows("archive_workstream")[0]["actor"], "cli")
+
+
+class TestOrchestratorGuardrail(unittest.TestCase):
+    def test_skill_forbids_raw_gh_pr_close_and_reference_has_full_syntax(self):
+        skill = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        ref = (PLUGIN_ROOT / "skills" / "orchestrator" / "references" / "workflow-reference.md").read_text(encoding="utf-8")
+        for needle in ("never raw `gh pr close`", "hermes factonio close-pr", "hermes factonio archive <tenant>"):
+            self.assertIn(needle, skill)
+        for needle in ("--reason superseded|abandoned", "--superseded-by <N>", "--delete-branch", "--archive-workstream",
+                       "hermes factonio archive <tenant> [--repo <repo>] [--why"):
+            self.assertIn(needle, ref)
+
+    def test_no_new_llm_tool(self):
+        plugin_yaml = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        tools = (PLUGIN_ROOT / "agent_tools.py").read_text(encoding="utf-8")
+        for name in ("factonio_close_pr", "factonio_archive"):
+            self.assertNotIn(name, plugin_yaml)
+            self.assertNotIn(name, tools)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2231,5 +2231,90 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
             self.assertEqual(client.post(url, json={"arena_id": good}).status_code, 200)
             self.assertEqual(client.post(url, json={"tenant": "ws-c"}).status_code, 404, "newest manifest is corrupt")
 
+
+def _seed_archive_cards(db_path: Path, cards: list[tuple[str, str, str]]) -> None:
+    """``(id, tenant, status)`` Factonio implement cards."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=db_path) as conn:
+        for i, (card_id, tenant, status) in enumerate(cards):
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) "
+                "VALUES (?, ?, 'factonio', ?, ?, ?, ?)",
+                (card_id, f"[implement] {card_id}", status, tenant, json.dumps(["factonio:implement"]), 100 + i),
+            )
+
+
+class TestWorkstreamArchiveApi(unittest.TestCase):
+    """`POST /workstreams/{tenant}/archive`: fail-closed validation and status mapping."""
+
+    def test_validation_rejects_before_touching_kanban(self):
+        with isolated_hermes_home() as home:
+            client = _cp_client("factonio_test_archive_validation")
+            url = f"{_CP}/workstreams/ws-a/archive"
+            for body in (None, [], "x", 1, {}, {"confirmed": False}, {"confirmed": "true"}, {"confirmed": 1},
+                         {"confirmed": True, "actor": "orchestrator"}, {"confirmed": True, "extra": 1},
+                         {"confirmed": True, "why": ""}, {"confirmed": True, "why": 5},
+                         {"confirmed": True, "why": "x" * 501}, {"confirmed": True, "repo": "a\x00b"}):
+                with self.subTest(body=body):
+                    r = client.post(url, json=body) if body is not None else client.post(url)
+                    self.assertEqual(r.status_code, 422, r.text)
+            for tenant in ("a..b", "-x", "x" * 200, "ws%20a", "holdout-ws"):
+                with self.subTest(tenant=tenant):
+                    r = client.post(f"{_CP}/workstreams/{tenant}/archive", json={"confirmed": True})
+                    self.assertEqual(r.status_code, 422, r.text)
+            self.assertFalse((home / "kanban.db").exists())
+
+    def test_status_mapping_and_cards_disappear(self):
+        with isolated_hermes_home() as home:
+            client = _cp_client("factonio_test_archive_flow")
+            board = home / "kanban.db"
+            url = f"{_CP}/workstreams/ws-a/archive"
+            r = client.post(url, json={"confirmed": True})
+            self.assertEqual(r.status_code, 404, r.text)
+            self.assertFalse(board.exists(), "an absent kanban.db is never created")
+
+            _seed_archive_cards(board, [("t_a1", "ws-a", "done"), ("t_a2", "ws-a", "blocked"),
+                                        ("t_b1", "ws-b", "running"), ("t_b2", "ws-b", "done")])
+            self.assertEqual(client.post(f"{_CP}/workstreams/ws-none/archive", json={"confirmed": True}).status_code, 404)
+            r = client.post(f"{_CP}/workstreams/ws-b/archive", json={"confirmed": True})
+            self.assertEqual(r.status_code, 409, r.text)
+            detail = r.json()["detail"]
+            self.assertEqual({k: detail[k] for k in ("ok", "archived", "refused", "running_card_ids")},
+                             {"ok": False, "archived": False, "refused": True, "running_card_ids": ["t_b1"]})
+            self.assertIn("running", detail["error"])
+
+            r = client.post(url, json={"confirmed": True, "why": "abandoned plan"})
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+            self.assertEqual((body["ok"], body["archived"], body["archived_count"]), (True, True, 2))
+            cards = client.get(f"{_CP}/cards").json()["cards"]
+            self.assertEqual(sorted(c["id"] for c in cards), ["t_b1", "t_b2"])
+            self.assertEqual(client.get(f"{_CP}/cards", params={"tenant": "ws-a"}).json()["cards"], [])
+            again = client.post(url, json={"confirmed": True})
+            self.assertEqual(again.status_code, 200, again.text)
+            self.assertEqual((again.json()["already_archived"], again.json()["archived_count"]), (True, 0))
+            rows = _trail_rows("archive_workstream")
+            self.assertEqual([(r["result"], r["actor"]) for r in rows], [("archived", "human"), ("refused", "human")])
+
+    def test_corrupt_kanban_is_503_and_unchanged(self):
+        with isolated_hermes_home() as home:
+            client = _cp_client("factonio_test_archive_corrupt")
+            board = home / "kanban.db"
+            board.write_bytes(b"not sqlite" * 100)
+            before = board.read_bytes()
+            r = client.post(f"{_CP}/workstreams/ws-a/archive", json={"confirmed": True})
+            self.assertEqual(r.status_code, 503, r.text)
+            self.assertEqual(board.read_bytes(), before)
+
+    def test_holdout_text_is_scrubbed_from_responses(self):
+        with isolated_hermes_home() as home:
+            client = _cp_client("factonio_test_archive_scrub")
+            _seed_archive_cards(home / "kanban.db", [("t_holdout_x", "ws-a", "running")])
+            r = client.post(f"{_CP}/workstreams/ws-a/archive", json={"confirmed": True})
+            self.assertEqual(r.status_code, 409, r.text)
+            self.assertNotIn("holdout", r.text.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
