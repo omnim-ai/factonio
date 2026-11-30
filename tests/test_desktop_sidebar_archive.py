@@ -215,6 +215,34 @@ R.conflict = await failCase(new Error('409: ' + JSON.stringify({ detail: { ok: f
 R.invalid = await failCase(new Error('422: {"detail":"see holdout/s2.md for the reason"}'))
 R.server = await failCase(new Error('503: {"detail":"kanban.db is unreadable"}'))
 R.network = await failCase(new TypeError('Failed to fetch'))
+
+// HTTP 409, then the invalidated /cards refetch returns the newly running card.
+{
+  const m = mountArchive(async () => { throw new Error('409: ' + JSON.stringify({ detail: { refused: true, running_card_ids: ['t_a3'] } })) })
+  let tree = m.render()
+  fire(archBtn(tree, DONE_T)); tree = m.render()
+  const p = fire(find(strip(tree, DONE_T).node, byAttr('data-action', 'archive-ws-confirm')))
+  await Promise.all(p.results); await tick()
+  tree = m.render()
+  cardsState = { data: { cards: [...CARDS.map(c => (c.id === 't_a3' ? { ...c, status: 'running' } : c)), ...CLEAN] }, isLoading: false, isError: false }
+  tree = m.render(); tree = m.render()
+  const after = readStrip(tree, DONE_T)
+  const trigger = !!archBtn(tree, DONE_T)
+  if (after) fire(find(strip(tree, DONE_T).node, byAttr('data-action', 'archive-ws-confirm')))
+  await tick(); tree = m.render()
+  const retryPosts = m.posts().length
+  if (strip(tree, DONE_T)) fire(find(strip(tree, DONE_T).node, byAttr('data-action', 'archive-ws-cancel')))
+  tree = m.render()
+  const dismissed = { strip: !!strip(tree, DONE_T), visible: !!sec(tree, DONE_T), trigger: !!archBtn(tree, DONE_T) }
+  // An untried confirmation simply closes when a card starts running.
+  cardsState = { data: { cards: [...CARDS, ...CLEAN] }, isLoading: false, isError: false }
+  tree = m.render()
+  fire(archBtn(tree, DONE_T)); tree = m.render()
+  const reopened = !!strip(tree, DONE_T)
+  cardsState = { data: { cards: [...CARDS.map(c => (c.id === 't_a3' ? { ...c, status: 'running' } : c)), ...CLEAN] }, isLoading: false, isError: false }
+  tree = m.render(); tree = m.render()
+  R.conflictRefetch = { after, trigger, retryPosts, dismissed, untried: { reopened, strip: !!strip(tree, DONE_T) }, posts: m.posts().length }
+}
 console.log(JSON.stringify(R))
 }
 """
@@ -360,6 +388,21 @@ class TestArchiveRendered(unittest.TestCase):
         self.assertEqual(st["banners"][0]["role"], "alert")
         self.assertIn("started running", st["banners"][0]["text"])
         self.assertEqual(c["notify"], 0)
+
+    def test_conflict_error_survives_running_refetch_until_dismissed(self):
+        c = self.r["conflictRefetch"]
+        st = c["after"]
+        self.assertIsNotNone(st, "409 refusal strip must survive the running-card refetch")
+        self.assertEqual(len(st["banners"]), 1)
+        self.assertEqual(st["banners"][0]["role"], "alert")
+        self.assertIn("started running", st["banners"][0]["text"])
+        self.assertFalse(c["trigger"], "header Archive trigger hidden while running")
+        self.assertTrue(st["confirm"]["disabled"])
+        self.assertFalse(st["cancel"]["disabled"])
+        self.assertEqual(c["retryPosts"], 1, "Confirm cannot POST again while running")
+        self.assertEqual(c["dismissed"], {"strip": False, "visible": True, "trigger": False})
+        self.assertEqual(c["untried"], {"reopened": True, "strip": False})
+        self.assertEqual(c["posts"], 1)
 
     def test_other_failures_show_inline_error_without_invalidating(self):
         for name, needle in (("invalid", "422:"), ("server", "503: kanban.db is unreadable"), ("network", "Network error")):

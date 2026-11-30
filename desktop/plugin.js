@@ -7635,7 +7635,7 @@ function archiveErrorText(err) {
 }
 const ARCHIVE_INVALIDATE = [['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'status']]
 
-function ArchiveWorkstreamConfirm({ ctx, tenant, count, id, triggerRef, onClose, onArchived }) {
+function ArchiveWorkstreamConfirm({ ctx, tenant, count, id, triggerRef, canConfirm, onAttempt, onClose, onArchived }) {
   const queryClient = useQueryClient()
   const [action, run] = useAction()
   const inflight = useRef(false)
@@ -7652,8 +7652,9 @@ function ArchiveWorkstreamConfirm({ ctx, tenant, count, id, triggerRef, onClose,
   }
   const confirm = async e => {
     e?.stopPropagation?.()
-    if (inflight.current) return
+    if (inflight.current || !canConfirm) return
     inflight.current = true
+    onAttempt()
     const res = await run(() => ctx.rest(archiveWorkstreamPath(tenant), { method: 'POST', body: { confirmed: true } }))
     inflight.current = false
     if (res.ok) {
@@ -7688,7 +7689,7 @@ function ArchiveWorkstreamConfirm({ ctx, tenant, count, id, triggerRef, onClose,
         key: 'a',
         className: 'fc-sb-confirm-a',
         children: [
-          jsxs('button', { type: 'button', className: 'fc-sb-btn fc-sb-btn--warn', 'data-action': 'archive-ws-confirm', disabled: busy, onClick: confirm, children: [busy ? jsx('span', { key: 's', className: 'fc-spin', 'aria-hidden': 'true' }) : null, busy ? 'Archiving…' : 'Archive'] }),
+          jsxs('button', { type: 'button', className: 'fc-sb-btn fc-sb-btn--warn', 'data-action': 'archive-ws-confirm', disabled: busy || !canConfirm, onClick: confirm, children: [busy ? jsx('span', { key: 's', className: 'fc-spin', 'aria-hidden': 'true' }) : null, busy ? 'Archiving…' : 'Archive'] }),
           jsx('button', { type: 'button', className: 'fc-sb-btn', 'data-action': 'archive-ws-cancel', ref: cancelRef, disabled: busy, onClick: e => { e?.stopPropagation?.(); cancel() }, children: 'Cancel' })
         ]
       })
@@ -7780,6 +7781,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   let ws = wsIn
   const [modal, setModal] = useState(null)
   const [archiveOpen, setArchiveOpen] = useState(false)
+  const [archivePinned, setArchivePinned] = useState(false)
   const [archivedIds, setArchivedIds] = useState(null)
   const archiveRef = useRef(null)
   const key = ws.tenant || '__ungrouped'
@@ -7807,20 +7809,28 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const badged = BADGED_MODES.has(mode.kind)
   const canArchive = canArchiveWorkstream(ws)
   const archiveId = `${bodyId}-archive`
-  const archive = canArchive ? { open: archiveOpen, id: archiveId, ref: archiveRef, onToggle: () => setArchiveOpen(!archiveOpen) } : null
+  const closeArchive = () => {
+    setArchiveOpen(false)
+    setArchivePinned(false)
+  }
+  const archive = canArchive ? { open: archiveOpen, id: archiveId, ref: archiveRef, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) } : null
   const head = InitiativeHeader({ ctx, ws, part, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, onReport, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
-  // A card that starts running closes a pending confirmation instead of resurfacing it later.
-  if (!canArchive && archiveOpen) setArchiveOpen(false)
-  if (canArchive && archiveOpen) {
+  // A card that starts running closes an untried confirmation; once Archive was attempted the
+  // strip stays (Confirm disabled) so a 409 refusal survives the refetch until dismissed.
+  const showArchive = archiveOpen && (canArchive || archivePinned)
+  if (archiveOpen && !showArchive) setArchiveOpen(false)
+  if (showArchive) {
     head.splice(1, 0, jsx(ArchiveWorkstreamConfirm, {
       ctx,
       tenant: ws.tenant,
       count: ws.wsCards.length,
       id: archiveId,
       triggerRef: archiveRef,
-      onClose: () => setArchiveOpen(false),
+      canConfirm: canArchive,
+      onAttempt: () => setArchivePinned(true),
+      onClose: closeArchive,
       onArchived: () => {
-        setArchiveOpen(false)
+        closeArchive()
         setArchivedIds(new Set(ws.wsCards.map(c => c.id)))
       }
     }, 'archive-confirm'))
