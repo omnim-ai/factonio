@@ -945,7 +945,10 @@
       "command": "bun run desktop:arch",
       "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; cp -R desktop-src scripts package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { useState } from \\\"react\\\"\\nexport const leak = useState\\n\" >> \"$d/desktop-src/pure/cards.ts\" && bun \"$d/scripts/desktop-gate.ts\" arch'",
       "timeout": 600,
-      "description": "The desktop-arch gate passes on desktop-src/ and rejects a temp copy whose pure core imports React (pure-core-isolation and react-runtime-only-in-api violations); the copy runs the real scripts/desktop-gate.ts out of tree (read-only)."
+      "description": "The desktop-arch gate passes on desktop-src/ and rejects a temp copy whose pure core imports React (pure-core-isolation and react-runtime-only-in-api violations); the copy runs the real scripts/desktop-gate.ts out of tree (read-only).",
+      "verified_commit": "1e974545c2a039abdc18d206d6d14b7d77e491ab",
+      "verified_at": "2026-11-30T22:28:46Z",
+      "exit_code": 2
     }
   ],
   "discovered_surfaces": {
