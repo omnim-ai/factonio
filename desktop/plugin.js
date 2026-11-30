@@ -7635,35 +7635,19 @@ function archiveErrorText(err) {
 }
 const ARCHIVE_INVALIDATE = [['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'status']]
 
-function ArchiveWorkstreamConfirm({ ctx, tenant, count, id, triggerRef, canConfirm, onAttempt, onClose, onArchived }) {
-  const queryClient = useQueryClient()
-  const [action, run] = useAction()
-  const inflight = useRef(false)
+// Presentational strip: the request, its single-flight guard and its error live in Workstream,
+// so dismissing or re-toggling the strip can never orphan or duplicate a pending POST.
+function ArchiveWorkstreamConfirm({ id, count, busy, err, canConfirm, onConfirm, onCancel }) {
   const cancelRef = useRef(null)
-  const busy = action.status === 'busy'
-  const err = action.status === 'error' ? action.error : null
   useEffect(() => {
     try { cancelRef.current?.focus?.() } catch { /* focus is best-effort */ }
   }, [])
   const cancel = () => {
-    if (inflight.current) return
-    onClose()
-    try { triggerRef?.current?.focus?.() } catch { /* trigger may be gone */ }
+    if (!busy) onCancel()
   }
-  const confirm = async e => {
+  const confirm = e => {
     e?.stopPropagation?.()
-    if (inflight.current || !canConfirm) return
-    inflight.current = true
-    onAttempt()
-    const res = await run(() => ctx.rest(archiveWorkstreamPath(tenant), { method: 'POST', body: { confirmed: true } }))
-    inflight.current = false
-    if (res.ok) {
-      host.notify?.({ kind: 'info', message: 'Workstream archived' })
-      onArchived()
-      invalidateKeys(queryClient, ARCHIVE_INVALIDATE)
-    } else if (res.error?.status === 409) {
-      invalidateKeys(queryClient, ARCHIVE_INVALIDATE)
-    }
+    if (!busy && canConfirm) onConfirm()
   }
   const onKeyDown = e => {
     if (e?.key !== 'Escape') return
@@ -7748,9 +7732,10 @@ function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, 
               'aria-expanded': String(archive.open),
               'aria-controls': archive.open ? archive.id : undefined,
               ref: archive.ref,
+              disabled: archive.busy,
               onClick: e => {
                 e?.stopPropagation?.()
-                archive.onToggle()
+                if (!archive.busy) archive.onToggle()
               },
               children: jsx(Icon, { name: 'archive' })
             }, 'archive')
@@ -7784,6 +7769,9 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const [archivePinned, setArchivePinned] = useState(false)
   const [archivedIds, setArchivedIds] = useState(null)
   const archiveRef = useRef(null)
+  const [archiveAction, runArchive, setArchiveAction] = useAction()
+  const archiveInflight = useRef(false)
+  const queryClient = useQueryClient()
   const key = ws.tenant || '__ungrouped'
   const bodyId = `fc-sb-ws-${domToken(key)}`
   // Hidden as soon as the archive succeeds; a card created afterwards brings the workstream back.
@@ -7809,11 +7797,37 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const badged = BADGED_MODES.has(mode.kind)
   const canArchive = canArchiveWorkstream(ws)
   const archiveId = `${bodyId}-archive`
+  const archiveBusy = archiveAction.status === 'busy'
+  // Every dismissal / toggle path is a no-op while the POST is pending.
   const closeArchive = () => {
+    if (archiveInflight.current) return
     setArchiveOpen(false)
     setArchivePinned(false)
+    setArchiveAction({ status: 'idle' })
   }
-  const archive = canArchive ? { open: archiveOpen, id: archiveId, ref: archiveRef, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) } : null
+  const dismissArchive = () => {
+    if (archiveInflight.current) return
+    closeArchive()
+    try { archiveRef.current?.focus?.() } catch { /* trigger may be gone */ }
+  }
+  const confirmArchive = async () => {
+    if (archiveInflight.current || !canArchive) return
+    archiveInflight.current = true
+    setArchivePinned(true)
+    const res = await runArchive(() => ctx.rest(archiveWorkstreamPath(ws.tenant), { method: 'POST', body: { confirmed: true } }))
+    archiveInflight.current = false
+    if (res.ok) {
+      host.notify?.({ kind: 'info', message: 'Workstream archived' })
+      closeArchive()
+      setArchivedIds(new Set(ws.wsCards.map(c => c.id)))
+      invalidateKeys(queryClient, ARCHIVE_INVALIDATE)
+    } else if (res.error?.status === 409) {
+      invalidateKeys(queryClient, ARCHIVE_INVALIDATE)
+    }
+  }
+  const archive = canArchive
+    ? { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) }
+    : null
   const head = InitiativeHeader({ ctx, ws, part, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, onReport, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   // A card that starts running closes an untried confirmation; once Archive was attempted the
   // strip stays (Confirm disabled) so a 409 refusal survives the refetch until dismissed.
@@ -7821,18 +7835,13 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   if (archiveOpen && !showArchive) setArchiveOpen(false)
   if (showArchive) {
     head.splice(1, 0, jsx(ArchiveWorkstreamConfirm, {
-      ctx,
-      tenant: ws.tenant,
-      count: ws.wsCards.length,
       id: archiveId,
-      triggerRef: archiveRef,
+      count: ws.wsCards.length,
+      busy: archiveBusy,
+      err: archiveAction.status === 'error' ? archiveAction.error : null,
       canConfirm: canArchive,
-      onAttempt: () => setArchivePinned(true),
-      onClose: closeArchive,
-      onArchived: () => {
-        closeArchive()
-        setArchivedIds(new Set(ws.wsCards.map(c => c.id)))
-      }
+      onConfirm: confirmArchive,
+      onCancel: dismissArchive
     }, 'archive-confirm'))
   }
   const sectionProps = {

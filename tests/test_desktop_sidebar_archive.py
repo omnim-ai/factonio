@@ -243,6 +243,34 @@ R.network = await failCase(new TypeError('Failed to fetch'))
   tree = m.render(); tree = m.render()
   R.conflictRefetch = { after, trigger, retryPosts, dismissed, untried: { reopened, strip: !!strip(tree, DONE_T) }, posts: m.posts().length }
 }
+
+// While the POST is pending, no dismissal / re-toggle path unmounts the strip or allows a 2nd POST.
+{
+  const d = deferred()
+  const m = mountArchive(() => d.promise)
+  let tree = m.render()
+  fire(archBtn(tree, DONE_T)); tree = m.render()
+  const p = fire(find(strip(tree, DONE_T).node, byAttr('data-action', 'archive-ws-confirm')))
+  tree = m.render()
+  const trig = archBtn(tree, DONE_T)
+  const trigger = trig ? { disabled: !!trig.node.props.disabled, expanded: trig.node.props['aria-expanded'] } : null
+  const steps = []
+  const snap = label => { tree = m.render(); const s = readStrip(tree, DONE_T); steps.push({ label, mounted: !!s, busy: s ? s.busy : null, posts: m.posts().length }) }
+  const inStrip = a => { const st = strip(tree, DONE_T); return st ? find(st.node, byAttr('data-action', a)) : null }
+  const extra = []
+  const tryFire = hit => { if (hit) extra.push(...fire(hit).results) }
+  tryFire(archBtn(tree, DONE_T)); snap('header')
+  tryFire(archBtn(tree, DONE_T)); snap('header-again')
+  if (strip(tree, DONE_T)) keydown(tree, DONE_T, 'Escape'); snap('escape')
+  tryFire(inStrip('archive-ws-cancel')); snap('cancel')
+  tryFire(inStrip('archive-ws-confirm')); snap('confirm-again')
+  d.reject(new Error('409: ' + JSON.stringify({ detail: { refused: true, running_card_ids: ['t_a3'] } })))
+  await Promise.all([...p.results, ...extra].map(x => Promise.resolve(x).catch(() => null))); await tick()
+  tree = m.render()
+  const settled = readStrip(tree, DONE_T)
+  const after = archBtn(tree, DONE_T)
+  R.pendingGuard = { trigger, steps, settled, triggerAfter: after ? { disabled: !!after.node.props.disabled } : null, posts: m.posts().length, notify: notifications.length }
+}
 console.log(JSON.stringify(R))
 }
 """
@@ -403,6 +431,23 @@ class TestArchiveRendered(unittest.TestCase):
         self.assertEqual(c["dismissed"], {"strip": False, "visible": True, "trigger": False})
         self.assertEqual(c["untried"], {"reopened": True, "strip": False})
         self.assertEqual(c["posts"], 1)
+
+    def test_pending_archive_cannot_be_dismissed_retoggled_or_reposted(self):
+        g = self.r["pendingGuard"]
+        self.assertEqual(g["trigger"], {"disabled": True, "expanded": "true"}, "header trigger disabled while pending")
+        self.assertEqual([s["label"] for s in g["steps"]], ["header", "header-again", "escape", "cancel", "confirm-again"])
+        for s in g["steps"]:
+            self.assertEqual({k: s[k] for k in ("mounted", "busy", "posts")}, {"mounted": True, "busy": "true", "posts": 1}, s["label"])
+        st = g["settled"]
+        self.assertIsNotNone(st, "the rejected request's error lands in the still-mounted strip")
+        self.assertIsNone(st["busy"])
+        self.assertEqual(len(st["banners"]), 1)
+        self.assertEqual(st["banners"][0]["role"], "alert")
+        self.assertIn("started running", st["banners"][0]["text"])
+        self.assertFalse(st["cancel"]["disabled"])
+        self.assertEqual(g["triggerAfter"], {"disabled": False})
+        self.assertEqual(g["posts"], 1)
+        self.assertEqual(g["notify"], 0)
 
     def test_other_failures_show_inline_error_without_invalidating(self):
         for name, needle in (("invalid", "422:"), ("server", "503: kanban.db is unreadable"), ("network", "Network error")):
