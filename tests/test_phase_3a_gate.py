@@ -117,6 +117,26 @@ def _offline() -> Any:
     return mock.patch("factonio.repos.inspect_github_repo", side_effect=_offline_remote_info)
 
 
+class _GitFault:
+    """Wraps the harness `run_git` seam: git commands starting with any ``failing`` prefix exit 1 without running."""
+
+    def __init__(self, *failing: tuple[str, ...]) -> None:
+        from factonio.harness import run_git
+
+        self.real, self.failing, self.failed = run_git, failing, []
+
+    def __call__(self, args: list[str], **kw: Any) -> Any:
+        import subprocess
+
+        if any(tuple(args[:len(f)]) == f for f in self.failing):
+            self.failed.append(tuple(args[:2]))
+            return subprocess.CompletedProcess(["git", *args], 1, "", "injected failure")
+        return self.real(args, **kw)
+
+    def patch(self) -> Any:
+        return mock.patch("factonio.harness.run_git", side_effect=self)
+
+
 def _tools() -> dict[str, dict[str, Any]]:
     from factonio.agent_tools import register_tools
 
@@ -183,6 +203,49 @@ class TestRunPhase3aLocal(unittest.TestCase):
             self.assertEqual(unpinned["local_layer_a"]["status"], "fail")
             with self.assertRaises(ValueError):
                 run_phase_3a_local(str(repo), head_sha="abc123")
+
+    def test_unharnessed_git_repo_fails_closed_when_the_exact_commit_is_unavailable(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, _ = _feature_repo(home, harness=False)
+            missing = run_phase_3a_local(str(repo), head_sha="f" * 40, base_ref="refs/heads/main")
+            self.assertEqual((missing["local_layer_a"]["status"], missing["local_layer_a"]["ok"]), ("fail", False))
+            self.assertFalse(missing["harness_present"])
+            self.assertIn("not available", missing["public_errors"][0])
+            unpinned = run_phase_3a_local(str(repo), head_sha=None)
+            self.assertEqual(unpinned["local_layer_a"]["status"], "fail")
+
+    def test_worktree_add_failure_fails_closed_with_or_without_a_harness(self):
+        from factonio.harness import run_phase_3a_local
+
+        for harness in (False, True):
+            with self.subTest(harness=harness), isolated_hermes_home() as home:
+                repo, _, head = _feature_repo(home, harness=harness)
+                fault = _GitFault(("worktree", "add"))
+                with fault.patch():
+                    res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+                self.assertEqual(fault.failed, [("worktree", "add")])
+                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
+                self.assertIn("could not check out", res["public_errors"][0])
+
+    def test_failed_worktree_teardown_fails_closed(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            fault = _GitFault(("worktree", "remove"), ("worktree", "prune"))
+            with fault.patch():
+                res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+            self.assertEqual(fault.failed, [("worktree", "remove"), ("worktree", "prune")])
+            self.assertIn("prunable", _git(repo, "worktree", "list", "--porcelain"), "registration was left behind")
+            layer_a = res["local_layer_a"]
+            self.assertEqual((layer_a["status"], layer_a["ok"], layer_a["repo_clean"]), ("fail", False, False))
+            self.assertEqual(res["scenario_symptom_errors"], ["Phase 3a worktree cleanup failed."])
+            _git(repo, "worktree", "prune")
+            clean = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+            self.assertEqual((clean["local_layer_a"]["status"], clean["local_layer_a"]["repo_clean"]), ("skipped", True))
+            self.assertNotIn("prunable", _git(repo, "worktree", "list", "--porcelain"))
 
     def test_non_git_directory_skips_only_when_nothing_to_check(self):
         from factonio.harness import run_phase_3a_local
@@ -252,6 +315,27 @@ class TestRunDeterministicVerify(unittest.TestCase):
             res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=base, run_layer_a_fn=spy)
             self.assertEqual((res["status"], spy.calls), ("fail", 0))
             self.assertIn("head_drift", res["public_errors"][0])
+
+    def test_local_branch_drift_after_a_cached_pass_fails_closed_with_zero_cards(self):
+        from factonio.orchestrator import run_deterministic_verify, spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            spy = _RunnerSpy()
+            first = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy)
+            self.assertEqual(first["status"], "pass")
+            _git(repo, "checkout", "-q", "feat")
+            _write(repo, "svc/core.py", "X = 3\n")
+            _commit_all(repo, "moved on")
+            _git(repo, "checkout", "-q", "main")
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy)
+            self.assertEqual((res["ok"], res["blocked_by"], res["phase_3a_status"]),
+                             (False, "deterministic_gate", "fail"))
+            self.assertFalse(res["reused"])
+            self.assertIn("head_drift", res["public_errors"][0])
+            self.assertEqual((res["spawned_cards"], _task_count(), spy.calls), ([], 0, 1))
+            self.assertEqual([r["result"] for r in _receipt_rows()], ["fail", "pass"])
 
     def test_ci_pre_gate_matrix(self):
         from factonio.orchestrator import run_deterministic_verify
@@ -499,6 +583,18 @@ class TestSpawnGate(unittest.TestCase):
             self.assertIn("Do NOT re-run the 1 executable scenario script(s)", bb)
             self.assertIn(f"`phase_3a_receipt: {res['phase_3a_decision_id']}`", bb)
 
+    def test_unavailable_commit_on_an_unharnessed_repo_spawns_zero_cards(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, _ = _feature_repo(home, harness=False)
+            _register(repo)
+            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha="f" * 40)
+            self.assertEqual((res["ok"], res["blocked_by"], res["phase_3a_status"]),
+                             (False, "deterministic_gate", "fail"))
+            self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
+            self.assertEqual([r["result"] for r in _receipt_rows()], ["fail"])
+
     def test_unpinned_mock_checkout_is_skipped_without_receipt(self):
         from factonio.orchestrator import spawn_verification_pair
 
@@ -578,6 +674,67 @@ class TestSurfaces(unittest.TestCase):
             self.assertIn("head_drift", out)
             code, _, err = run("update", "acme/svc", "--gate-verify-on-ci", "sometimes")
             self.assertNotEqual(code, 0)
+
+    def test_cli_list_resolves_the_effective_ci_pre_gate_fail_closed(self):
+        from factonio.config import save_settings
+
+        run = _cli()
+        with isolated_hermes_home() as home, _offline():
+            repo, _, _ = _feature_repo(home)
+            self.assertEqual(run("add", "acme/svc", "--path", str(repo), "--no-clone")[0], 0)
+            code, out, _ = run("list")
+            self.assertEqual(code, 0)
+            self.assertIn("ci_pre_gate=auto", out)
+            code, out, _ = run("list", "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["repos"]["acme-svc"]["effective_gate_verify_on_ci"], "auto")
+            save_settings({"default_gate_verify_on_ci": "never"})
+            self.assertIn("ci_pre_gate=never", run("list")[1])
+            for bad in (None, "", "strict"):
+                with self.subTest(default=bad):
+                    save_settings({"default_gate_verify_on_ci": bad})
+                    code, out, err = run("list")
+                    self.assertEqual(code, 1)
+                    self.assertIn("default_gate_verify_on_ci", err)
+                    self.assertNotIn("ci_pre_gate=", out)
+                    code, out, _ = run("list", "--json")
+                    payload = json.loads(out)
+                    self.assertEqual((code, payload["ok"]), (1, False))
+                    self.assertIsNone(payload["repos"]["acme-svc"]["effective_gate_verify_on_ci"])
+                    self.assertTrue(any("default_gate_verify_on_ci" in e for e in payload["errors"]))
+
+    def test_cli_verify_ui_flags_drive_the_earned_fast_path(self):
+        run = _cli()
+        with isolated_hermes_home() as home, _offline():
+            repo, _, head = _feature_repo(home, globs=["svc/*.py"])
+            _register(repo)
+            target = ("--branch", "feat", "--head-sha", head, "--json")
+            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, *target, "--deterministic-only")
+            self.assertEqual(code, 0, out)
+            receipt_id = json.loads(out)["decision_id"]
+            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, *target, "--no-ui")
+            self.assertEqual(code, 0, out)
+            fast = json.loads(out)
+            self.assertEqual((fast["phase_3a_decision_id"], fast["phase_3a"]["reused"]), (receipt_id, True))
+            self.assertEqual((fast["verification_mode"]["diff_mode"], fast["blackbox_mode"]),
+                             ("fast_path", "layer_a_deterministic"))
+            self.assertEqual((fast["spawned_cards"], _task_count()), ([fast["verify_diff_task_id"]], 1))
+            for flags in (("--has-ui",), ()):
+                with self.subTest(flags=flags):
+                    before = _task_count()
+                    code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, *target, *flags)
+                    full = json.loads(out)
+                    self.assertEqual((code, full["phase_3a_decision_id"]), (0, receipt_id))
+                    self.assertEqual((full["verification_mode"]["diff_mode"], full["blackbox_mode"]),
+                                     ("full", "layer_a_and_b"))
+                    self.assertEqual((len(full["spawned_cards"]), _task_count() - before), (2, 2))
+            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", head,
+                               "--no-ui")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Verification: diff_mode=fast_path blackbox_mode=layer_a_deterministic", out)
+            code, _, err = run("verify", "acme/svc", "--tenant", TENANT, *target, "--no-ui", "--has-ui")
+            self.assertEqual(code, 2)
+            self.assertIn("not allowed with", err)
 
     def test_no_new_top_level_tool(self):
         manifest = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")

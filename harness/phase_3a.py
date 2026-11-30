@@ -72,6 +72,16 @@ def _unpinned_result(root: Path, scenarios: list[dict[str, Any]], errors: list[s
     return result
 
 
+def _pin_failure(root: Path, scenarios: list[dict[str, Any]], errors: list[str], why: str) -> dict[str, Any]:
+    """A real git checkout whose exact commit could not be checked out: always ``fail``, harness or not."""
+    result = _base_result(harness_present=bool(discover_harness(root).get("present")), scenarios=scenarios)
+    result["local_layer_a"] = {**_SKIPPED_LAYER_A, "status": "fail", "ok": False}
+    result["public_errors"] = [why]
+    result["scenario_symptom_errors"] = list(errors)
+    result["formal_spec"] = {"status": "fail", "in_sync": False, "checked": False, "errors": []}
+    return result
+
+
 def _base_result(*, harness_present: bool, scenarios: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "ran": False,
@@ -98,13 +108,24 @@ def _add_worktree(root: Path, sha: str) -> tuple[Path, Optional[Path]]:
     return tmp, (wt if proc.returncode == 0 and wt.is_dir() else None)
 
 
-def _remove_worktree(root: Path, tmp: Path, wt: Path) -> bool:
-    """Remove the throwaway worktree and its temp dir; True only when nothing is left behind."""
-    proc = facade().run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120, capture_errors=True)
-    cleaned = remove_temp_dir(tmp)
+def _worktree_registered(root: Path, paths: set[str]) -> bool:
+    """True when ``git worktree list`` still names any of ``paths`` (or cannot be listed: fail closed)."""
+    proc = facade()._git_ro(root, ["worktree", "list", "--porcelain", "-z"])
     if proc.returncode != 0:
-        facade().run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True)
-    return cleaned
+        return True
+    listed = {f[len("worktree "):] for f in proc.stdout.split("\0") if f.startswith("worktree ")}
+    return bool(listed & paths)
+
+
+def _remove_worktree(root: Path, tmp: Path, wt: Path) -> bool:
+    """Remove the throwaway worktree, its git registration and its temp dir; True only when nothing is left."""
+    paths = {str(wt), str(wt.resolve())}
+    removed = facade().run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120,
+                               capture_errors=True).returncode == 0
+    cleaned = remove_temp_dir(tmp)
+    if not removed:
+        removed = facade().run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True).returncode == 0
+    return cleaned and removed and not _worktree_registered(root, paths)
 
 
 def _changed_files(root: Path, base_ref: Optional[str], sha: str) -> list[str]:
@@ -199,28 +220,32 @@ def run_phase_3a_local(
     loosening against ``base_ref`` (an unresolvable base ref fails closed). Every executable scenario in
     ``holdout_dir`` runs between full-tree snapshots. Returns `formal_verification.build_deterministic_verify_evidence`
     keyword fields; ``public_errors`` never name hidden scenarios and ``scenario_symptom_errors`` only use opaque
-    ``scenario-NN`` labels. Without ``head_sha``, or when the checkout is not a git repository, nothing can be
-    pinned: the result is ``skipped`` when there is nothing to check, else ``fail``.
+    ``scenario-NN`` labels. In a git checkout a missing ``head_sha``, an unavailable commit or a failed
+    ``git worktree add`` always fails closed. Only a non-git checkout cannot be pinned: ``skipped`` when there is
+    nothing to check, else ``fail``.
     """
     timeout = validate_timeout(timeout)
     root: Path = resolve_repo(repo_spec)["path"]
     scenario_info = _scenarios(holdout_dir)
     _top, scenarios, errors, _hidden = scenario_info
+    is_git = _git_toplevel(root)
     if head_sha is None:
-        return _unpinned_result(root, scenarios, errors, "head_sha is required to pin Phase 3a to an exact commit")
+        why = "head_sha is required to pin Phase 3a to an exact commit"
+        return (_pin_failure if is_git else _unpinned_result)(root, scenarios, errors, why)
     sha = validate_full_sha(head_sha, "head_sha")
-    if not _git_toplevel(root):
+    if not is_git:
         return _unpinned_result(root, scenarios, errors, "the registered checkout is not a git repository")
     if not _commit_available(root, sha):
-        return _unpinned_result(root, scenarios, errors, f"commit {sha[:12]} is not available in the checkout")
+        return _pin_failure(root, scenarios, errors, f"commit {sha[:12]} is not available in the checkout")
     resolved_base = base_ref if _ref_resolves(root, base_ref) else None
     tmp, wt = _add_worktree(root, sha)
+    if wt is None:
+        remove_temp_dir(tmp)
+        return _pin_failure(root, scenarios, errors, f"could not check out {sha[:12]} in a detached worktree")
     try:
-        if wt is None:
-            return _unpinned_result(root, scenarios, errors, f"could not check out {sha[:12]} in a detached worktree")
         result = _run_in_worktree(root, wt, sha, resolved_base, scenario_info, timeout)
     finally:
-        cleaned = _remove_worktree(root, tmp, wt) if wt is not None else remove_temp_dir(tmp)
+        cleaned = _remove_worktree(root, tmp, wt)
     if not cleaned:
         result["scenario_symptom_errors"].append("Phase 3a worktree cleanup failed.")
         result["local_layer_a"].update(status="fail", ok=False, repo_clean=False)

@@ -17,7 +17,9 @@ from .config import (
     check_cross_model_warning,
     list_repos,
     resolve_all_phase_models,
+    resolve_default_gate_verify_on_ci,
     resolve_default_publish_policy,
+    resolve_gate_verify_on_ci,
     resolve_publish_policy,
     resolve_rigor,
     resolve_verify_panel,
@@ -110,6 +112,24 @@ def _publish_policy_errors(repos: dict[str, Any]) -> list[str]:
                 errors.append(str(exc))
     return errors
 
+
+def _effective_ci_pre_gates(repos: dict[str, Any]) -> tuple[dict[str, Optional[str]], list[str]]:
+    """``({slug: effective gate_verify_on_ci or None}, errors)`` via the strict resolver, inherited default included."""
+    effective: dict[str, Optional[str]] = {}
+    errors: list[str] = []
+    try:
+        resolve_default_gate_verify_on_ci()
+    except ValueError as exc:
+        errors.append(str(exc))
+    for slug, r in sorted(repos.items()):
+        try:
+            effective[slug] = resolve_gate_verify_on_ci(repo={**r, "slug": r.get("slug") or slug}
+                                                        if isinstance(r, dict) else None)
+        except ValueError as exc:
+            effective[slug] = None
+            if str(exc) not in errors:
+                errors.append(str(exc))
+    return effective, errors
 
 
 # --- Shared CLI output / error / exit helpers -------------------------------------------------------------
@@ -839,10 +859,11 @@ def _repo_tags(r: dict[str, Any]) -> list[str]:
         ("design_approval", "design_approval"),
         ("default_rigor", "rigor"),
         ("overlap_rebase_policy", "overlap_rebase"),
-        ("gate_verify_on_ci", "ci_pre_gate"),
     ):
         if r.get(key):
             tags.append(f"{label}={r[key]}")
+    if r.get("effective_gate_verify_on_ci"):
+        tags.append(f"ci_pre_gate={r['effective_gate_verify_on_ci']}")
     return tags
 
 
@@ -857,7 +878,10 @@ def _print_repo_list(repos: dict[str, Any]) -> None:
 
 def _handle_list(args: Any, as_json: bool, plugin_dir: Path) -> None:
     repos = list_repos()
-    policy_errors = _publish_policy_errors(repos)
+    ci_gates, ci_errors = _effective_ci_pre_gates(repos)
+    repos = {slug: {**r, "effective_gate_verify_on_ci": ci_gates[slug]} if isinstance(r, dict) else r
+             for slug, r in repos.items()}
+    policy_errors = _publish_policy_errors(repos) + ci_errors
     if as_json:
         payload: dict[str, Any] = {"repos": repos}
         if policy_errors:
@@ -1028,6 +1052,11 @@ def _parser_verify(sub: Any) -> Any:
     p.add_argument("--deterministic-only", action="store_true", help="Run Phase 3a only; spawn no cards.")
     p.add_argument("--rigor", choices=["standard", "high"], default=None, help="Verification rigor override.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=_GATE_CI_HELP)
+    ui = p.add_mutually_exclusive_group()
+    ui.add_argument("--has-ui", dest="has_ui", action="store_const", const=True, default=None,
+                    help="The change touches UI: always full verification (Diff + Black-Box).")
+    ui.add_argument("--no-ui", dest="has_ui", action="store_const", const=False,
+                    help="The change touches no UI: a passing pure-core Phase 3a receipt may earn the fast path.")
     p.add_argument("--impl-card-id", default=None, help="Parent Implementation card id.")
     p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Black-Box card.")
     return p
@@ -1042,6 +1071,9 @@ def _print_verify(res: dict[str, Any]) -> None:
         print(f"  - {reason}")
     for err in [*(res.get("public_errors") or []), *(res.get("scenario_symptom_errors") or [])]:
         print(f"  ! {err}")
+    mode = res.get("verification_mode")
+    if isinstance(mode, dict) and not res.get("blocked_by"):
+        print(f"Verification: diff_mode={mode.get('diff_mode')} blackbox_mode={res.get('blackbox_mode')}")
     if res.get("blocked_by"):
         print("Blocked: no verification cards were spawned.")
     elif res.get("spawned_cards"):
@@ -1054,6 +1086,7 @@ def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
             args.repo, args.tenant, args.pr_number, branch=args.branch, base_branch=args.base_branch,
             head_sha=args.head_sha, impl_card_id=args.impl_card_id, run_hint=args.run_hint, rigor=args.rigor,
             gate_verify_on_ci=args.gate_verify_on_ci, deterministic_only=bool(args.deterministic_only),
+            has_ui=args.has_ui,
         )
     except ValueError as exc:
         _emit_error_and_exit(exc, as_json)

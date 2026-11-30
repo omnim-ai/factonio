@@ -2020,7 +2020,8 @@ def run_deterministic_verify(
     if t["head_sha"] is None:
         fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, pr_gate=gate, head_drift=None)
         return _p3a_unpinned(t, ci, fields)
-    may_reuse = not force_rerun and (not t["ci_required"] or ci["status"] == "pass")
+    drift = _p3a_head_drift(t)  # before any receipt reuse: a moved local branch never reuses an old pass
+    may_reuse = not force_rerun and drift is None and (not t["ci_required"] or ci["status"] == "pass")
     reused = _p3a_reuse(t, ci if t["ci_required"] else None) if may_reuse else None
     if reused is not None and not reused[2]:
         decision_id, receipt, _ = reused
@@ -2031,8 +2032,7 @@ def run_deterministic_verify(
     elif ci["status"] in ("fail", "pending"):
         receipt = _p3a_receipt(t, ci, {"local_layer_a": _P3A_SKIPPED_LOCAL, "has_ui": has_ui})
     else:
-        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, pr_gate=gate,
-                            head_drift=_p3a_head_drift(t))
+        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, pr_gate=gate, head_drift=drift)
         receipt = _p3a_receipt(t, ci, {**fields, "has_ui": has_ui,
                                        **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})})
     decision_id = _p3a_log(t, receipt, impl_card_id=impl_card_id, actor=actor)
