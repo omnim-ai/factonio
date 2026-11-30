@@ -1,6 +1,6 @@
 # Repository Work Guide (AGENTS.md)
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. It defines the core invariants, documentation expectations, verification commands, and changelog requirements for every PR.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. It defines the core invariants, documentation expectations, and verification commands for every PR.
 
 ## Where to look first
 
@@ -16,7 +16,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. It defi
 1. Keep changes scoped to the requested task and preserve unrelated local work.
 2. Prefer small, fail-closed contracts over custom mini-parsers, regex dialects, or graph engines when the spec does not require complex edge-case parsing. If a guard loops across fix rounds on adversarial corner cases, simplify and narrow the contract instead of layering exceptions.
 3. Never touch the user's real `~/.hermes` in tests — always wrap tests in `tests._env.isolated_hermes_home()`.
-4. Update affected docs and add a bullet under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md) (unless the PR is internal/test-only and labeled `no-changelog`).
+4. Update affected docs if behavior, CLI flags, APIs, or workflows changed.
 5. Run all verification commands before reporting done:
    - `python3 -m unittest discover -s tests -v`
    - `python3 -W error -m compileall -q .`
