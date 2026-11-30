@@ -22,6 +22,7 @@ from ..validators import (
     validate_pr_number,
 )
 from ..vocabulary import (
+    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     DETERMINISTIC_VERIFY_DECISION,
     GATE_VERIFY_ON_CI_POLICIES,
     PHASE_3A_STATUSES,
@@ -623,6 +624,31 @@ def _list_len(value: Any) -> int:
     return len(value) if isinstance(value, list) else 0
 
 
+def _int_count(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
+    """Bare counts for the Desktop Automated Checks view: Harness hooks, Formal Check hooks, GitHub CI checks."""
+    hooks = ev.get("hook_results")
+    entries = hooks if isinstance(hooks, list) else []
+    formal, ci, gate = (_as_mapping(ev.get(k)) for k in ("formal_spec", "ci_gate", "gate_loosening"))
+    return {
+        "harness_passed": sum(1 for h in entries if isinstance(h, Mapping) and h.get("ok") is True),
+        "harness_total": len(entries),
+        "formal_hooks": _int_count(formal.get("hook_count")),
+        "formal_stale": _int_count(formal.get("stale_count")),
+        "ci_passed": _int_count(ci.get("checks_passed")),
+        "ci_failed": _int_count(ci.get("checks_failed")),
+        "ci_pending": _int_count(ci.get("checks_pending")),
+        "gate_loosening_findings": _list_len(gate.get("findings")),
+    }
+
+
 def _gate_target(ev: Mapping[str, Any]) -> Optional[tuple[str, Any]]:
     """``(target_mode, pr_number | branch)`` of a well-typed receipt, else ``None``."""
     mode, pr, branch = ev.get("target_mode"), ev.get("pr_number"), ev.get("branch")
@@ -659,6 +685,9 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
             "status": _status_of(ci),
         },
         "gate_loosening": not isinstance(gate, Mapping) or gate.get("loosened") is not False,
+        "formal_in_sync": _as_mapping(ev.get("formal_spec")).get("in_sync") is True,
+        "counts": _gate_counts(ev),
+        "blackbox_mode": None,
         "scenario_count": _list_len(ev.get("scenarios")),
         "public_error_count": _list_len(ev.get("public_errors")),
         "scenario_symptom_error_count": _list_len(ev.get("scenario_symptom_errors")),
@@ -689,13 +718,15 @@ def deterministic_verify_from_trail(
     wanted = [t for t in _wanted_tenants(tenants) if not contains_holdout_reference(t)]
     if not wanted:
         return {}
+    path = resolve_db_path(db_path)
     rows = _read_rows_ro(
-        resolve_db_path(db_path),
+        path,
         _ACTIVE_DV_SQL.format(where=f"AND d.tenant IN ({','.join('?' for _ in wanted)})"),
         [DETERMINISTIC_VERIFY_DECISION, *wanted],
     )
     if rows is None:
         return {}
+    spawns = _fast_path_spawns(path, wanted)
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     seen: set[tuple[str, tuple[str, Any]]] = set()
     for row in rows:
@@ -704,5 +735,40 @@ def deterministic_verify_from_trail(
         if gate is None or tenant not in out or (tenant, gate[0]) in seen:
             continue
         seen.add((tenant, gate[0]))
+        if _earned_fast_path(gate[1], spawns.get((tenant, gate[0]))):
+            gate[1]["blackbox_mode"] = BLACKBOX_MODE_LAYER_A_DETERMINISTIC
         out[tenant].append(gate[1])
     return out
+
+
+def _fast_path_spawns(path: Path, tenants: list[str]) -> dict[tuple[str, tuple[str, Any]], dict[str, Any]]:
+    """``{(tenant, target): newest active spawn_verify}`` (``ts``, ``blackbox_mode``, ``head_sha``, receipt id)."""
+    rows = _read_rows_ro(
+        path,
+        _ACTIVE_DV_SQL.format(where=f"AND d.tenant IN ({','.join('?' for _ in tenants)})"),
+        ["spawn_verify", *tenants],
+    )
+    out: dict[tuple[str, tuple[str, Any]], dict[str, Any]] = {}
+    for row in rows or []:
+        ev = row_to_dict(row)["evidence"]
+        pr, branch = ev.get("pr_number"), ev.get("branch")
+        mode = "pr" if type(pr) is int and pr > 0 else "local" if isinstance(branch, str) and branch.strip() else None
+        target = _gate_target({**ev, "target_mode": mode})
+        key = (str(row["tenant"]), target) if target is not None else None
+        if key is None or key in out:
+            continue
+        out[key] = {"ts": str(row["ts"]), "blackbox_mode": ev.get("blackbox_mode"), "head_sha": ev.get("head_sha"),
+                    "phase_3a_decision_id": ev.get("phase_3a_decision_id")}
+    return out
+
+
+def _earned_fast_path(gate: Mapping[str, Any], spawn: Optional[Mapping[str, Any]]) -> bool:
+    """A passing receipt whose newest ``spawn_verify`` ran with Black-Box covered by Harness and is pinned to
+    it: by the receipt's decision id, or by the same full head SHA at or after the receipt. An unpinned
+    spawn (no id and a missing, empty or partial SHA) is never a fast path (fail closed)."""
+    if gate["status"] != "pass" or spawn is None or spawn["blackbox_mode"] != BLACKBOX_MODE_LAYER_A_DETERMINISTIC:
+        return False
+    if spawn["phase_3a_decision_id"] is not None:
+        return bool(spawn["phase_3a_decision_id"] == gate["decision_id"])
+    sha = spawn["head_sha"]
+    return is_full_sha(sha) and str(sha).lower() == gate["head_sha"] and spawn["ts"] >= gate["ts"]

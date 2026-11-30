@@ -395,7 +395,7 @@ const isCardNode = n => n.type === 'article' || n.props.className === 'fc-sb-hro
 const normText = n => text(n).replace(/\s+/g, ' ').trim()
 const unitsOf = node => findAll(node, n => n.props.className === 'fc-sb-unit').map(u => {
   const hist = find(u.node, n => n.props['data-action'] === 'toggle-history')
-  const flow = find(u.node, n => n.props.className === 'fc-sb-flow')
+  const flow = find(u.node, n => n.props.className === 'fc-vf')
   return {
     key: u.node.props['data-unit'],
     state: u.node.props['data-state'],
@@ -558,7 +558,8 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   tree = m.render()
   pop.header = headerOf(tree)
   pop.sections = sectionsOf(tree)
-  pop.noMutation = allButtonLabels(tree).filter(l => /unblock|retry|delete|cancel/i.test(l))
+  // `Round history · N retries` is a disclosure label (GLOSSARY Retry), not a mutating action.
+  pop.noMutation = allButtonLabels(tree).filter(l => /unblock|retry|delete|cancel/i.test(l) && !/^Round history · /.test(l))
   pop.calloutsByCard = Object.fromEntries(findAll(tree, n => n.type === 'article').map(h => [h.node.props['data-id'], findAll(h.node, n => n.props.className === 'fc-sb-callout').map(c => ({ tone: c.node.props['data-tone'], kind: c.node.props['data-kind'], role: c.node.props.role, text: text(c.node).replace(/\s+/g, ' ').trim() }))]))
   pop.cardTops = Object.fromEntries(findAll(tree, n => n.type === 'article').map(h => [h.node.props['data-id'], { attn: h.node.props['data-attn'], open: h.node.props['data-open'], top: text(find(h.node, n => n.props.className === 'fc-sb-card-top').node).replace(/\s+/g, ' ').trim(), title: text(find(h.node, n => n.type === 'h4').node).trim(), fullTitle: find(h.node, n => n.type === 'h4').node.props.title, dot: find(h.node, n => n.props.className === 'fc-sb-dot').node.props['data-status'] }]))
 
@@ -4395,10 +4396,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(u44["head"], "#44 Tabbed sidebar pane with scope, status and phase filters Needs reply")
         # The fix-round implement card (no `pr`) joins PR #44 through its parent link, and its
         # Diff/BB nodes reset to pending instead of showing the stale round-1 reject.
-        self.assertEqual(u44["flow"], "Fix round 1: Build waiting for your reply, Code check pending, Behavior check pending, gate pending")
+        self.assertEqual(u44["flow"], "Pipeline: Build waiting for your reply; Code Check queued; Behavior Check queued; Merge Gate waiting; Retry 1")
         u42 = secs[1]["units"][0]
         self.assertEqual((u42["key"], u42["state"]), ("pr:tozes/factonio#42", "running"))
-        self.assertEqual(u42["flow"], "Fix round 1: Build queued, Code check running, Behavior check queued, gate pending")
+        self.assertEqual(u42["flow"], "Pipeline: Build queued; Code Check running; Behavior Check queued; Merge Gate waiting; Retry 1")
         # A unit-level summary replaces raw done/total card counts.
         self.assertEqual(secs[0]["meta"], "factonio · 1 PR · 1 need action")
         self.assertEqual(secs[1]["meta"], "factonio · 1 PR · 1 active")
@@ -4427,8 +4428,8 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_round_history_disclosure(self):
         pop = self.report["sidebar"]["populated"]
-        self.assertEqual(pop["sections"][0]["units"][0]["hist"], {"expanded": "false", "text": "Round history · 1 fix round"})
-        self.assertEqual(pop["sections"][1]["units"][0]["hist"], {"expanded": "false", "text": "Round history · 1 fix round"})
+        self.assertEqual(pop["sections"][0]["units"][0]["hist"], {"expanded": "false", "text": "Round history · 1 retry"})
+        self.assertEqual(pop["sections"][1]["units"][0]["hist"], {"expanded": "false", "text": "Round history · 1 retry"})
         after = pop["afterDisclosure"]
         self.assertEqual(after["units"][0]["hist"]["expanded"], "true")
         self.assertEqual(after["cards"], ["t_4ab36a14", "t_4ab36a0d", "t_4ab36a10", "t_4ab36a11"])
@@ -4464,17 +4465,17 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = self.report["sidebar"]["superseded"]
         # Targetless legacy verify cards share the `unlinked` lane; BB reflects the newest card.
         verify = {k: sup[k]["units"][1]["flow"] for k in ("rq", "rr", "rp", "rj")}
-        self.assertEqual(verify["rq"], "First pass: Build pending, Code check passed, Behavior check queued, gate pending")
-        self.assertEqual(verify["rr"], "First pass: Build pending, Code check passed, Behavior check running, gate pending")
-        self.assertEqual(verify["rp"], "First pass: Build pending, Code check passed, Behavior check passed, gate pending")
-        self.assertEqual(verify["rj"], "First pass: Build pending, Code check passed, Behavior check rejected, gate pending")
+        self.assertEqual(verify["rq"], "Pipeline: Build queued; Code Check passed; Behavior Check queued; Merge Gate waiting")
+        self.assertEqual(verify["rr"], "Pipeline: Build queued; Code Check passed; Behavior Check running; Merge Gate waiting")
+        self.assertEqual(verify["rp"], "Pipeline: Build queued; Code Check passed; Behavior Check passed; Merge Gate waiting")
+        self.assertEqual(verify["rj"], "Pipeline: Build queued; Code Check passed; Behavior Check rejected; Merge Gate waiting")
         # A newer same-phase verify card supersedes the old reject inside its unit, so only an
         # unresolved latest reject keeps the workstream in attention.
         self.assertEqual(sup["rq"]["state"], "active")
         self.assertEqual(sup["rr"]["state"], "active")
         self.assertEqual(sup["rp"]["state"], "completed")
         self.assertEqual(sup["rj"]["state"], "attention")
-        self.assertIn("Code check running", sup["tie"]["units"][0]["flow"])
+        self.assertIn("Code Check running", sup["tie"]["units"][0]["flow"])
 
     def test_unit_flow_superseded_non_verify_cards(self):
         sup = self.report["sidebar"]["superseded"]
@@ -4503,9 +4504,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(tops["t_4ab36a14"]["title"], "Fix round 1: focus order and callout contrast")
         self.assertEqual(tops["t_4ab36a14"]["fullTitle"], "[implement] Fix round 1: focus order and callout contrast")
         # Spotlight rows drop the redundant phase pill; the status dot and Fix pill carry the state.
-        self.assertEqual(tops["t_4ab36a14"]["top"], "Fix 1 3m 32s")
+        self.assertEqual(tops["t_4ab36a14"]["top"], "Retry 1 3m 32s")
         self.assertIn("rework", tops["t_a1b2c3d4"]["top"])
-        self.assertIn("Fix 1", tops["t_a1b2c3d4"]["top"])
+        self.assertIn("Retry 1", tops["t_a1b2c3d4"]["top"])
         co = pop["calloutsByCard"]
         self.assertEqual(co["t_4ab36a14"][0]["tone"], "warn")
         self.assertEqual(co["t_4ab36a14"][0]["kind"], "needs input")
@@ -5378,14 +5379,14 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(r["sectionClass"], "fc-sec fc-repos-sec")
         self.assertEqual(r["title"], "Registered repositories")
         # One concise global-defaults line replaces the 3-line prose block.
-        self.assertEqual(r["sub"], "Global defaults: merge auto · publish ask · 3 fix rounds · design auto (ask) · rigor standard")
+        self.assertEqual(r["sub"], "Global defaults: merge auto · publish ask · 3 retries · design auto (ask) · rigor standard")
         self.assertEqual(r["subs"], [r["sub"]])
         self.assertTrue(r["wrapped"])  # .fc-repos-wrap scrolls the 720px table on narrow containers
         self.assertEqual(r["legend"], "override inherited")
         self.assertEqual(r["legendTags"], ["fc-tag fc-tag--set", "fc-tag fc-tag--inherit"])
         self.assertEqual(r["tableClass"], "fc-table fc-repos")
         self.assertEqual(r["cols"], ["fc-col-repo", "fc-col-branch", "fc-col-gates", "fc-col-design", "fc-col-rigor", "fc-col-act"])
-        self.assertEqual([h["text"] for h in r["headers"]], ["Repository", "Branch", "PR gates", "Design", "Rigor", "Harness & actions"])
+        self.assertEqual([h["text"] for h in r["headers"]], ["Repository", "Branch", "PR gates merge · publish · retries · CI", "Design", "Rigor", "Harness & actions"])
         self.assertEqual(r["headers"][5]["className"], "fc-act")
         self.assertEqual(r["order"], ["row:tozes-factonio", "row:acme-web-dashboard", "row:acme-cli-tools"])
         self.assertIsNone(r["editor"])
@@ -5395,7 +5396,7 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_repos_rows_show_all_parameters_and_inherited_vs_override(self):
         rows = {row["slug"]: row for row in self.report["repos"]["read"]["rows"]}
         a = rows["tozes-factonio"]
-        self.assertEqual((a["repo"], a["path"], a["branch"], a["merge"], a["rounds"]), ("tozes/factonio", "/home/tozes/dev/factonio", "main", "auto", "3 fix"))
+        self.assertEqual((a["repo"], a["path"], a["branch"], a["merge"], a["rounds"]), ("tozes/factonio", "/home/tozes/dev/factonio", "main", "auto", "3 retries"))
         self.assertEqual((a["gatesField"], a["designField"], a["roundsClass"]), ("gates", "design", "fc-pol fc-pol--n"))
         self.assertEqual(a["branchTitle"], "main")
         self.assertEqual(a["provider"], {"cls": "fc-tag fc-tag--inherit", "text": "auto (inherited)", "title": "Inherited from global default; resolves to claude-design"})
@@ -5406,7 +5407,7 @@ class TestDesktopPlugin(unittest.TestCase):
         b = rows["acme-web-dashboard"]
         self.assertEqual(b["mergeCell"], {"field": "merge_policy", "text": "ask", "pol": "ask", "title": "ask: waits for your approval to merge", "tag": False})
         self.assertEqual(b["publish"], {"field": "publish_policy", "text": "ask", "pol": "ask", "title": "ask: waits for your approval to publish", "tag": False})
-        self.assertEqual(b["rounds"], "5 fix")
+        self.assertEqual(b["rounds"], "5 retries")
         self.assertEqual(b["provider"], {"cls": "fc-tag fc-tag--set", "text": "hermes", "title": "Repository override"})
         self.assertEqual(b["approval"], {"cls": "fc-tag fc-tag--set", "text": "auto", "title": "Repository override"})
         # Design off collapses to one compact `off` tag (approval is moot).
@@ -5495,7 +5496,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(self._ed_vals(e["refreshed"])["max_fix_rounds"], "5")
         self.assertEqual(self._ed_vals(e["chosen"])["default_branch"], "main")
         self.assertEqual(self._ed_vals(e["chosen"])["max_fix_rounds"], "3")
-        self.assertEqual(e["chosen"]["msg"]["text"], "2 unsaved changes · default branch, max fix rounds")
+        self.assertEqual(e["chosen"]["msg"]["text"], "2 unsaved changes · default branch, max retries")
         self.assertFalse(e["chosen"]["save"]["disabled"])
         self.assertEqual(e["rests"], self._patch({"default_branch": "main", "max_fix_rounds": 3}))
 
@@ -5599,8 +5600,8 @@ class TestDesktopPlugin(unittest.TestCase):
         # Reverting to the original value clears the dirty state.
         self.assertEqual(L["providerInherit"]["msg"]["text"], "")
         self.assertTrue(L["providerInherit"]["save"]["disabled"])
-        self.assertEqual(L["dirtyInvalid"]["msg"]["text"], "2 unsaved changes · default branch, max fix rounds")
-        self.assertEqual(L["allFixed"]["msg"]["text"], "3 unsaved changes · default branch, max fix rounds, design provider")
+        self.assertEqual(L["dirtyInvalid"]["msg"]["text"], "2 unsaved changes · default branch, max retries")
+        self.assertEqual(L["allFixed"]["msg"]["text"], "3 unsaved changes · default branch, max retries, design provider")
 
     def test_repo_editor_validation_blocks_patch(self):
         L = self.report["repos"]["lifecycle"]
@@ -5737,9 +5738,9 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_repo_editor_explicit_null_publish_policy_is_unknown_never_auto(self):
         n = self.report["repos"]["publishNull"]
-        self.assertEqual(n["subs"], ["Global defaults: merge auto · publish unknown · 3 fix rounds · design auto (ask) · rigor standard"])
+        self.assertEqual(n["subs"], ["Global defaults: merge auto · publish unknown · 3 retries · design auto (ask) · rigor standard"])
         self.assertEqual(n["bogusDefaultSubs"], n["subs"])
-        self.assertEqual(n["omittedDefaultSubs"], ["Global defaults: merge auto · publish auto · 3 fix rounds · design auto (ask) · rigor standard"])
+        self.assertEqual(n["omittedDefaultSubs"], ["Global defaults: merge auto · publish auto · 3 retries · design auto (ask) · rigor standard"])
         null_cell, ask_cell, bogus_cell = n["cells"]
         for cell in (null_cell, bogus_cell):
             self.assertEqual((cell["text"], cell["pol"], cell["title"]), ("—", None, "publish policy: unknown"))
@@ -5804,7 +5805,8 @@ class TestDesktopPlugin(unittest.TestCase):
         for needed in (
             ".fc-repos-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--ui-stroke-secondary);",
             ".fc-repos { table-layout: fixed; min-width: 720px; }",
-            ".fc-col-act { width: 25%; }",  # harness pill + Edit/Close share one line without clipping
+            ".fc-col-act { width: 23%; }",  # harness pill + Edit/Close share one line without clipping
+            ".fc-col-gates { width: 21%; }",  # merge · publish · retries · CI pre-gate pills
             "position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box;",
             ".fc-ed-row--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }",
             ".fc-ed-row--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }",
@@ -5819,12 +5821,13 @@ class TestDesktopPlugin(unittest.TestCase):
         widths = dict(re.findall(r"\.fc-col-([a-z]+) \{ width: (\d+)%; \}", styles))
         self.assertEqual(
             widths,
-            {"repo": "23", "branch": "9", "gates": "18", "design": "15", "rigor": "10", "act": "25"},
+            {"repo": "22", "branch": "9", "gates": "21", "design": "15", "rigor": "10", "act": "23"},
         )
         q = r"['\"]"
         tone_head = r"\s*,\s*".join(rf"{k}:\s*{q}ok{q}" for k in ("merged", "pass", "approved", "ready", "published"))
         self.assertRegex(source, rf"(?:const|var) TRAIL_TONE = \{{\s*{tone_head},")
-        fields = ("default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor")
+        fields = ("default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor",
+                  "gate_verify_on_ci")
         field_list = r",\s*".join(rf"{q}{f}{q}" for f in fields)
         self.assertRegex(source, rf"(?:const|var) REPO_FIELD_ORDER = \[{field_list}\]")
 
@@ -5857,7 +5860,7 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_repo_editor_default_rigor_field_dirty_tracking_and_hints(self):
         r = self.report["polish"]["rigor"]
         f = r["opened"]
-        self.assertEqual(f["label"], "Default rigor")
+        self.assertEqual(f["label"], "Rigor")
         self.assertEqual(f["tag"], "select")
         self.assertEqual(f["labelFor"], f["id"])
         self.assertEqual(f["describedBy"], f["hint"]["id"])
@@ -5867,7 +5870,7 @@ class TestDesktopPlugin(unittest.TestCase):
         h = r["high"]
         self.assertEqual(h["field"]["value"], "high")
         self.assertEqual(h["field"]["hint"]["text"], "Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.")
-        self.assertEqual(h["msg"], "1 unsaved change · default rigor")
+        self.assertEqual(h["msg"], "1 unsaved change · rigor")
         self.assertFalse(h["save"]["disabled"])
         # Choosing the live value again drops the edit.
         self.assertEqual(r["revert"]["msg"], "")
@@ -5875,7 +5878,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(r["standardHint"]["text"], "Single cross-model code check + behavior check.")
         self.assertEqual(r["openedHigh"]["value"], "high")
         self.assertEqual(r["inheritHint"]["text"], "Single cross-model code check + behavior check. (inherited)")
-        self.assertEqual(r["twoDirty"], "2 unsaved changes · merge policy, default rigor")
+        self.assertEqual(r["twoDirty"], "2 unsaved changes · merge policy, rigor")
 
     def test_repo_editor_default_rigor_patch_bodies(self):
         r = self.report["polish"]["rigor"]
@@ -6138,9 +6141,9 @@ class TestDesktopPlugin(unittest.TestCase):
         # While /trail is still loading a pass is never claimed from /cards alone.
         self.assertEqual(sb["trailLoading"]["rec"]["consensus"], "pending")
         flows = {s["tenant"]: s["units"][0]["flow"] for s in sb["sections"]}
-        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "First pass: Build done, Code check rejected, Behavior check pending, gate pending")
+        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "Pipeline: Build done; Code Check rejected; Behavior Check queued; Merge Gate waiting")
         # A panel short of expected lanes reads inconclusive (amber), never a silent pass.
-        self.assertIn("Code check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
+        self.assertIn("Code Check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
         # No new polling endpoints: the pane only queries /cards and /trail.
         self.assertEqual(sb["paneQueries"]["cards"], ["factonio/cards/all"])
         self.assertEqual(sb["paneQueries"]["trail"], ["factonio/trail/200"])

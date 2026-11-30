@@ -19,7 +19,8 @@ SEAMS = {
     "record_metric_snapshot", "compute_metrics", "default_kanban_db_path", "query_decisions", "summarize_trail",
     "summarize_metric_snapshots", "best_effort", "list_repos", "resolve_default_max_fix_rounds",
     "get_root_hermes_home_path", "list_arena_summaries", "workstream_modes_from_trail",
-    "workstream_repos_from_trail", "merged_prs_from_trail", "_open_ro", "_table_columns", "logger",
+    "workstream_repos_from_trail", "merged_prs_from_trail", "deterministic_verify_from_trail", "_open_ro",
+    "_table_columns", "logger",
 }
 OWNED = {
     "kpi": ("RANGE_SECONDS", "capture_metrics_snapshot", "card_expected_head", "compute_metrics",
@@ -32,7 +33,8 @@ LEGACY_REEXPORTS = {
     "config": ("PLUGIN_ID", "WORKER_PROFILE", "get_root_hermes_home_path", "list_repos",
                "resolve_default_max_fix_rounds"),
     "store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
-    "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "merged_prs_from_trail",
+    "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "deterministic_verify_from_trail",
+              "merged_prs_from_trail",
               "query_decisions", "record_metric_snapshot", "summarize_metric_snapshots", "summarize_trail",
               "workstream_modes_from_trail", "workstream_repos_from_trail"),
     "validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_tenant_dirname"),

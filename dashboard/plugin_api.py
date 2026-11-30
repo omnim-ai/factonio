@@ -226,9 +226,24 @@ def _safe_overlap_rebase_policy(info: Optional[dict[str, Any]] = None) -> Option
         return None
 
 
+def _safe_gate_verify_on_ci(info: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Effective CI pre-gate policy, or None when a stored value is invalid (fail closed, never ``auto``)."""
+    try:
+        if info is None:
+            return _config.resolve_default_gate_verify_on_ci()
+        return _config.resolve_gate_verify_on_ci(repo=info)
+    except ValueError:
+        return None
+
+
 def _explicit_overlap_rebase_policy(info: dict[str, Any]) -> Optional[str]:
     value = info.get("overlap_rebase_policy")
     return value if isinstance(value, str) and value else None
+
+
+def _explicit_gate_verify_on_ci(info: dict[str, Any]) -> Optional[str]:
+    value = info.get("gate_verify_on_ci")
+    return value if isinstance(value, str) and value in _vocabulary.GATE_VERIFY_ON_CI_POLICIES else None
 
 
 def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
@@ -240,6 +255,7 @@ def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
         "design_approval": settings.get("design_approval") or "ask",
         "default_rigor": settings.get("default_rigor") or "standard",
         "overlap_rebase_policy": _safe_overlap_rebase_policy(),
+        "gate_verify_on_ci": _safe_gate_verify_on_ci(),
     }
 
 
@@ -283,6 +299,8 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "effective_default_rigor": _safe_rigor(slug),
         "overlap_rebase_policy": _explicit_overlap_rebase_policy(info),
         "effective_overlap_rebase_policy": _safe_overlap_rebase_policy({**info, "slug": slug}),
+        "gate_verify_on_ci": _explicit_gate_verify_on_ci(info),
+        "effective_gate_verify_on_ci": _safe_gate_verify_on_ci(info),
         "has_required_checks": bool(info.get("has_required_checks")),
         "models": _config.resolve_all_phase_models(repo_slug=slug),
         "harness": _harness.summarize_harness_readonly(info.get("path")),
@@ -384,8 +402,15 @@ def cards(
     limit: int = Query(100, ge=1, le=200),
     profile: Optional[str] = Query(None),
 ):
-    """Kanban cards for the focused chat session or workstream tenant."""
-    return _metrics.thread_cards(_kanban_db(), session_id=session_id, tenant=tenant, limit=limit)
+    """Kanban cards for the focused chat session or workstream tenant.
+
+    ``workstreams[tenant].deterministic_gates`` (read-only Automated Checks summaries) are re-scrubbed here.
+    """
+    result = _metrics.thread_cards(_kanban_db(), session_id=session_id, tenant=tenant, limit=limit)
+    for entry in (result.get("workstreams") or {}).values():
+        if isinstance(entry, dict) and "deterministic_gates" in entry:
+            entry["deterministic_gates"] = _scrub_public(entry["deterministic_gates"])
+    return result
 
 
 def _scrub_public(value: Any) -> Any:

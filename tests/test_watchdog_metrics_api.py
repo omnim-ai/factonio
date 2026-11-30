@@ -235,7 +235,8 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(
                     body["defaults"],
                     {"merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": 3, "design_provider": "auto",
-                     "design_approval": "ask", "default_rigor": "standard", "overlap_rebase_policy": "strict"},
+                     "design_approval": "ask", "default_rigor": "standard", "overlap_rebase_policy": "strict",
+                     "gate_verify_on_ci": "auto"},
                 )
                 item = body["repos"][0]
                 for key in ("slug", "repo", "url", "path", "default_branch", "merge_policy", "publish_policy", "max_fix_rounds",
@@ -771,7 +772,7 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 
 
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
-_UNENRICHED = {"max_fix_rounds": None, "merged_prs": []}
+_UNENRICHED = {"max_fix_rounds": None, "merged_prs": [], "deterministic_gates": []}
 _LEGACY_MODE = {"kind": None, "read_only": False, "report_path": None, "report_exists": False, **_UNENRICHED}
 
 
