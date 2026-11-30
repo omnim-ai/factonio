@@ -10,7 +10,7 @@ Usage:
 
 The harness loads the unmodified ES module `desktop/plugin.js` in Chromium using an
 import map pointing `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime` to small
-zero-dependency local shims, themed with authentic Hermes Desktop dark-mode tokens.
+zero-dependency local shims, themed with authentic Hermes Desktop GitHub Dark + green accent tokens.
 """
 
 from __future__ import annotations
@@ -376,29 +376,33 @@ export function useQueryClient() {
 """
 
 # ---------------------------------------------------------------------------
-# Shared Hermes Desktop Dark Theme CSS + Shell Chrome
+# Shared Hermes Desktop GitHub Dark + Green Accent Theme CSS + Shell Chrome
+# Mirrors apps/shared/src/theme-presets.ts (`github.darkColors`),
+# apps/desktop/src/themes/accents.ts (`green` = #2ea043), and
+# apps/desktop/src/styles.css token derivation.
 # ---------------------------------------------------------------------------
 
 DESKTOP_SHELL_CSS = r"""
 :root {
   color-scheme: dark;
-  --ui-chat-surface-background: #13151b;
-  --ui-bg-chrome: #13151b;
-  --ui-bg-sidebar: #0e1015;
-  --ui-bg-elevated: #1b1e28;
-  --ui-bg-card: #181b24;
-  --ui-text-primary: #eef1f7;
-  --ui-text-secondary: #a0abbe;
-  --ui-text-tertiary: #78849a;
-  --ui-stroke-primary: rgba(148, 163, 184, 0.30);
-  --ui-stroke-secondary: rgba(148, 163, 184, 0.20);
-  --ui-stroke-tertiary: rgba(148, 163, 184, 0.12);
-  --ui-accent: #7c8cf8;
-  --ui-success: #2cb67d;
+  --ui-base: #e6edf3;
+  --ui-accent: #2ea043;
+  --ui-bg-chrome: color-mix(in srgb, #0d1117 74%, #0d0d0e);
+  --ui-chat-surface-background: var(--ui-bg-chrome);
+  --ui-bg-sidebar: #010409;
+  --ui-bg-elevated: color-mix(in srgb, #161b22 46%, #161618);
+  --ui-bg-card: color-mix(in srgb, var(--ui-accent) 4%, color-mix(in srgb, var(--ui-base) 4%, transparent));
+  --ui-text-primary: color-mix(in srgb, var(--ui-base) 94%, transparent);
+  --ui-text-secondary: color-mix(in srgb, var(--ui-base) 74%, transparent);
+  --ui-text-tertiary: color-mix(in srgb, var(--ui-base) 54%, transparent);
+  --ui-stroke-primary: color-mix(in srgb, var(--ui-accent) 24%, color-mix(in srgb, var(--ui-base) 10%, transparent));
+  --ui-stroke-secondary: color-mix(in srgb, var(--ui-accent) 16%, color-mix(in srgb, var(--ui-base) 7%, transparent));
+  --ui-stroke-tertiary: color-mix(in srgb, var(--ui-accent) 10%, color-mix(in srgb, var(--ui-base) 5%, transparent));
+  --ui-success: #2cb879;
   --ui-yellow: #c08532;
-  --dt-destructive: #e5486d;
-  --ui-row-hover-background: rgba(124, 140, 248, 0.08);
-  --ui-row-active-background: rgba(124, 140, 248, 0.16);
+  --dt-destructive: #f85149;
+  --ui-row-hover-background: color-mix(in srgb, var(--ui-accent) 4%, color-mix(in srgb, var(--ui-base) 3%, transparent));
+  --ui-row-active-background: color-mix(in srgb, var(--ui-accent) 8%, color-mix(in srgb, var(--ui-base) 5%, transparent));
   --dt-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   --dt-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -406,7 +410,7 @@ DESKTOP_SHELL_CSS = r"""
 /* Dark themed subtle scrollbars across every pane */
 *::-webkit-scrollbar { width: 6px; height: 6px; }
 *::-webkit-scrollbar-track { background: transparent; }
-*::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 999px; }
+*::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--ui-base) 20%, transparent); border-radius: 999px; }
 
 /* Pause infinite CSS animations during deterministic frame capture */
 *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -414,7 +418,7 @@ DESKTOP_SHELL_CSS = r"""
 * { box-sizing: border-box; }
 html, body {
   margin: 0; padding: 0; width: 100%; height: 100%;
-  background: #0a0b0f;
+  background: #010409;
   color: var(--ui-text-primary);
   font-family: var(--dt-font-sans);
   -webkit-font-smoothing: antialiased;
@@ -448,9 +452,9 @@ html, body {
   margin-left: auto;
   font-family: var(--dt-font-mono); font-size: 10.5px;
   padding: 2px 8px; border-radius: 999px;
-  background: rgba(124, 140, 248, 0.14);
-  border: 1px solid rgba(124, 140, 248, 0.35);
-  color: #b7c2ff;
+  background: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 42%, transparent);
+  color: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary));
 }
 
 .hd-main {
@@ -531,8 +535,8 @@ html, body {
 .hd-msg { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
 .hd-msg-user {
   align-self: flex-end; max-width: 86%;
-  background: rgba(124, 140, 248, 0.14);
-  border: 1px solid rgba(124, 140, 248, 0.30);
+  background: color-mix(in srgb, var(--ui-accent) 14%, var(--ui-bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 34%, transparent);
   border-radius: 10px; padding: 9px 12px;
   font-size: 12.5px; line-height: 1.45; color: var(--ui-text-primary);
 }
@@ -541,7 +545,7 @@ html, body {
   text-transform: uppercase; letter-spacing: 0.05em;
 }
 .hd-msg-bot {
-  font-size: 12.5px; line-height: 1.5; color: #dbe2f0;
+  font-size: 12.5px; line-height: 1.5; color: color-mix(in srgb, var(--ui-base) 88%, transparent);
   display: flex; flex-direction: column; gap: 8px;
 }
 .hd-tool-chip {
@@ -549,23 +553,25 @@ html, body {
   padding: 4px 9px; border-radius: 6px; width: fit-content;
   background: var(--ui-bg-elevated);
   border: 1px solid var(--ui-stroke-secondary);
-  font-family: var(--dt-font-mono); font-size: 11px; color: #b7c2ff;
+  font-family: var(--dt-font-mono); font-size: 11px;
+  color: color-mix(in srgb, var(--ui-accent) 68%, var(--ui-text-primary));
 }
-.hd-tool-chip .dot { width: 6px; height: 6px; border-radius: 999px; background: #2cb67d; }
-.hd-tool-chip .dot.run { background: #7c8cf8; }
-.hd-tool-chip .dot.err { background: #e5486d; }
+.hd-tool-chip .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ui-success); }
+.hd-tool-chip .dot.run { background: var(--ui-accent); }
+.hd-tool-chip .dot.err { background: var(--dt-destructive); }
 .hd-step-banner {
   margin-top: auto;
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 9px 12px; border-radius: 8px;
-  background: linear-gradient(90deg, rgba(124, 140, 248, 0.16), rgba(44, 182, 125, 0.10));
-  border: 1px solid rgba(124, 140, 248, 0.36);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ui-accent) 16%, transparent), color-mix(in srgb, var(--ui-success) 9%, transparent));
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 38%, transparent);
   font-size: 12px; color: var(--ui-text-primary);
 }
 .hd-step-badge {
   font-family: var(--dt-font-mono); font-size: 10.5px; font-weight: 700;
   padding: 2px 7px; border-radius: 999px;
-  background: rgba(124, 140, 248, 0.25); color: #cdd6ff;
+  background: color-mix(in srgb, var(--ui-accent) 26%, transparent);
+  color: color-mix(in srgb, var(--ui-accent) 60%, var(--ui-text-primary));
   flex: none;
 }
 
@@ -574,9 +580,9 @@ html, body {
   position: fixed; bottom: 38px; right: 20px; z-index: 99;
   display: flex; align-items: center; gap: 8px;
   padding: 8px 13px; border-radius: 8px;
-  background: #1b2824;
-  border: 1px solid rgba(44, 182, 125, 0.55);
-  color: #a7f3d0; font-size: 12px; font-weight: 500;
+  background: color-mix(in srgb, var(--ui-success) 14%, var(--ui-bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--ui-success) 52%, transparent);
+  color: color-mix(in srgb, var(--ui-success) 55%, var(--ui-text-primary)); font-size: 12px; font-weight: 500;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
