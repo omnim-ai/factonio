@@ -5,7 +5,7 @@ Validates:
 - plugin.yaml manifest structure, required keys, and declared skills/tools
 - dashboard/manifest.json structure
 - All bundled skills/*/SKILL.md YAML frontmatter
-- Local Markdown links and image paths in README.md, CONTRIBUTING.md, SECURITY.md, AGENTS.md, and docs/*.md
+- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, AGENTS.md, and docs/*.md
 - Standalone reference templates (templates/*.py) exist and parse
 """
 
@@ -116,6 +116,7 @@ def _check_target(md_file: Path, raw_target: str, errors: list[str]) -> None:
 def check_markdown_links(errors: list[str]) -> None:
     md_files = [
         REPO_ROOT / "README.md",
+        REPO_ROOT / "GLOSSARY.md",
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "SECURITY.md",
         REPO_ROOT / "AGENTS.md",

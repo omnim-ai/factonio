@@ -22,6 +22,7 @@
   <a href="#how-it-works"><b>How It Works</b></a> ·
   <a href="#desktop-ui"><b>Desktop UI</b></a> ·
   <a href="#developing-and-contributing"><b>Develop &amp; Contribute</b></a> ·
+  <a href="GLOSSARY.md">Glossary</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
 
@@ -52,7 +53,7 @@ Factonio runs autonomous software delivery on a dedicated headless `factonio` wo
    - On rejection, Factonio runs bounded repair rounds (up to `max_fix_rounds`, reporting only observable symptoms). Once GitHub CI and both checks pass on the **exact live `head_sha`**, the PR squash-merges automatically (or waits for approval when `merge_policy: ask`).
    - **Local-first publishing (`publish_policy: ask`):** with the default `publish_policy: auto` (global `default_publish_policy`), Implementation pushes its branch and opens the PR itself. With `publish_policy: ask`, Implementation commits only on a local worktree branch (no `git push`, no `gh pr create`), both checks (and `rigor="high"` panels) verify the unpublished branch at its exact `head_sha`, and nothing reaches GitHub until you approve. The orchestrator then publishes that exact verified SHA with `factonio_publish_pr` (`hermes factonio publish-pr`), and the normal GitHub CI, PR gate, and `merge_policy` flow takes over.
 
-For a full technical breakdown of worktrees, storage locking, watchdog ticks, and API endpoints, see [docs/architecture.md](docs/architecture.md).
+For canonical domain terminology see [GLOSSARY.md](GLOSSARY.md). For a full technical breakdown of worktrees, storage locking, watchdog ticks, and API endpoints, see [docs/architecture.md](docs/architecture.md).
 
 ## Desktop UI
 

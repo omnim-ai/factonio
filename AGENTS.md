@@ -4,6 +4,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. It defi
 
 ## Where to look first
 
+- **Domain glossary:** [GLOSSARY.md](GLOSSARY.md) defines Factonio's ubiquitous domain language (`Session`, `Workstream`, `Unit`, `Build`, `Code Check`, `Behavior Check`, `Retry`, and related concepts) and rejected aliases.
 - **Architecture & invariants:** [docs/architecture.md](docs/architecture.md) covers the 4-phase workflow, the `holdout/` information barrier, phase model precedence, durable `repos.json` locking, watchdog ticks, and Dashboard API routes.
 - **Development & test suites:** [docs/development.md](docs/development.md) documents repo layout, running tests with a `hermes-agent` checkout, Node 22+ Desktop smoke tests, and CI workflows.
 - **Desktop UI (`desktop/plugin.js`):** Must remain zero-build ESM using only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`, styled exclusively with host CSS theme tokens. Verify with `tests/test_desktop_plugin.py` (which also runs Hermes's Desktop SDK surface lint).
