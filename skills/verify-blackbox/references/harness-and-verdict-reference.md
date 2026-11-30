@@ -1,0 +1,122 @@
+# Factonio Black-Box Harness and Verdict Reference
+
+Supporting detail for `skills/verify-blackbox/SKILL.md`. The skill is the operational contract; this file holds the long-form `.factonio/` harness rules, user-POV gotchas, hidden-script runner rules, the full metadata example, and extended error handling. Load it with `skill_view(name="factonio:verify-blackbox", file_path="references/harness-and-verdict-reference.md")`. The Strict Information Barrier in the skill applies unchanged to everything here.
+
+## Panel lanes
+
+A card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` multi-vendor panel. The barrier and harness instructions apply unchanged to every lane. Do not read, wait for, or echo other lanes' cards or verdicts; return your own `pass`/`reject`/`inconclusive`. Any lane's `reject` or `inconclusive` blocks the panel consensus.
+
+## Isolated checkout (long form)
+
+PR mode:
+
+```bash
+gh repo clone <owner/repo> app -- --depth 50
+cd app && gh pr checkout <pr_number>
+git rev-parse HEAD
+```
+
+Verify `git rev-parse HEAD` matches the PR's `head_sha`.
+
+Local unpublished branch mode (`publish_policy: ask`): a card titled `[verify:blackbox] <owner/repo>@<branch>` has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local repository (no network, never inside the implementer's worktree):
+
+```bash
+git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
+git rev-parse HEAD
+```
+
+A missing commit or a `head_sha` mismatch is `inconclusive` with the exact output, never `pass`. Run the `.factonio/` harness and acceptance criteria as usual. The barrier is unchanged: never run `git diff`, `git log -p`, or read implementation source files in the clone, and never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`) in metadata.
+
+Isolated Hermes home: commands such as `hermes factonio init`, `doctor`, `add`, or `harness` read and write `HERMES_HOME` and the Kanban DB, so run them from the scratch checkout only with a throwaway home (recipe in the skill) so real profiles, `kanban.db`, and `plugins/` symlinks are never mutated. Export `HERMES_HOME` in its own statement so later exports expand the new home. Never run `hermes factonio init --force-link` against a real profile from a scratch checkout; the persistent worker link guard refuses ephemeral targets for exactly this reason. Remove the temporary home during cleanup.
+
+## `.factonio/` harness stages
+
+When the card has a `## Repo Verification Harness` section (or the checkout contains `.factonio/verify.md`), run its stages in order: `Launch -> Doctor -> Drive -> Evidence -> Cleanup`.
+
+- **Doctor:** a failing Doctor command means the environment is not ready: fix it or report `inconclusive`, never `pass`.
+- **Hooks:** run every declared hook (schema v2 kinds: `static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`, `custom`) from the checkout, or `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json`. A failing required hook is a `reject`; a failing or unrunnable optional hook goes under `disclosed_limits`.
+- **Live harness pass classification** (`harness check ... --run-cqs --json` plus `harness audit . --json`):
+  - a required hook that runs and fails is a product failure (`reject`);
+  - a gate that cannot run (Doctor failure, hook timeout, command not found) is a harness gap: fix the environment or report `inconclusive`;
+  - `gate_loosening` findings (required hooks removed or downgraded to optional, Doctor commands dropped) mean the PR weakened its own gates: report them as findings and never treat the loosened harness as the bar to `pass`.
+
+### Frozen baselines (anti-shortcut)
+
+- Never regenerate a `visual_diff` baseline (`--update-snapshots`, `-u`, `UPDATE_SNAPSHOTS=1`) or raise a visual threshold to turn a failing visual check green. Run the hook exactly as committed; a pixel mismatch against a frozen baseline is a `reject`.
+- `gate_loosening.loosened_visual_hooks` or `visual_baseline_changes` means the PR regenerated, loosened, or tampered with a frozen baseline: report it as a finding and judge against the committed baseline.
+- Frozen `visual_diff` baselines must be regular tracked files, not symlinks. Committed or live symlinks matching `baseline_paths`, at a concrete prefix of `baseline_paths`, escaping the repository, or exposing matching baseline files fail closed, while unrelated non-baseline symlinks stay clean.
+
+### Formal specs (`formal_spec`, fail closed)
+
+Each `formal_spec` declares `covers`, a full-SHA `sync_commit`, `bounds` and a `mutation_proof`.
+
+| Condition | Verdict |
+| --- | --- |
+| stale required `formal_spec` (covered files changed after `sync_commit`) | `reject` |
+| dead `covers` glob | `reject` |
+| unresolved `sync_commit` | `inconclusive` |
+| `formal_spec` that cannot run | `inconclusive` |
+| live schema v1 manifest or `invariant` hook | harness gap, never `pass` |
+
+Never `pass` with these under `disclosed_limits`.
+
+### CQS (`read_only: true` features)
+
+`--run-cqs` runs each read-only command twice. A git status, index or file mutation, a failure, or diverging output means a query has side effects: `verdict: "reject"`.
+
+## Driving from the user's point of view (long form)
+
+Before each scenario, establish the preconditions a real user or caller would have, and avoid the gotchas that make a probe lie:
+
+- **Fresh state:** start from a clean checkout and an isolated `HERMES_HOME`, never from state left by a previous scenario, a cached build, or your own earlier probe.
+- **Real entrypoints only:** use the documented CLI, HTTP API, or UI a user would touch, with the documented flags; do not import internals or call private helpers to "reach" a behavior.
+- **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI yourself. A command that prints nothing is not a pass until you check its exit code and side effects.
+- **Common gotchas:** inherited env vars (`HERMES_HOME`, `HERMES_KANBAN_DB`, proxies), stale `PATH` entries, missing `--json`, relative paths resolved from the wrong directory, timezones/clocks, and pagination or truncation hiding later rows.
+
+## Executable hidden scripts (long form)
+
+- Allowed script types: `.py`, `.js`, `.mjs`, `.cjs`, shipped in the card's hidden scenario directory. Run each exactly as the scenario says, from the checkout.
+- Allowed runners only: `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` (other `--with <pkg>` specifiers as stated) or `node <script>.mjs`.
+- Forbidden: `-c` / `-m` / `-e` / `--eval` / `--require` / `--import` flags, wildcards, `..` or `@argfile` operands.
+- Exit `0` is a pass; any nonzero exit (or a crash/timeout of the product it drives) is `verdict: "reject"`.
+- Findings summarize only the observable behavioral failure (input, observed vs expected behavior) from the script output; never paste the script source, its path or filename, or its full output.
+- Probe sensitivity: for `rigor: high` lanes (and any acceptance script with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true` first. A `vacuous` probe (fault still exits `0`) or an `unrunnable` probe (`126`/`127`/timeout) proves nothing: never count it green or pad it with assertions; report it `inconclusive` and flag it for removal.
+
+## Layer A / Layer B
+
+- Layer A (executable hidden scripts, acceptance commands and the harness Drive/hooks) always runs.
+- `Layer B ... skipped`: every scenario was classified executable and no escalation boundary was touched, so prose/exploratory scenarios may be skipped; say so under `disclosed_limits`.
+- `Layer B ... required` (or no section): run every scenario.
+- A Layer A failure is a `reject` either way.
+
+## Verdict detail
+
+- `pass`: only when every acceptance criterion and hidden scenario was actually executed and succeeded. Optional environment checks you could not reach may still be listed under `disclosed_limits`, but a skipped **required** scenario means the verdict is not `pass`.
+- `reject`: any scenario fails, crashes, or disagrees with expected observable behavior. A failure outranks unrunnable scenarios. Describe failures purely in terms of inputs, observed behavior, and expected behavior; never quote hidden scenario filenames or full scripts if they would let an implementer hardcode answers; summarize the failing behavioral contract instead.
+- `inconclusive`: required scenarios could not run. Do not round it up to `pass`, do not omit it from `summary`, and list every skipped or unrunnable surface, scenario, or check under `disclosed_limits` with the exact reason and the command or step that failed to run.
+- Any verdict with a non-empty `disclosed_limits` must mention those limits in the card `summary`.
+- `verified-unreachable`: prove with a concrete command and its observed output that a required surface or scenario cannot be reached from the user's point of view in this environment (service down, credential absent, platform unsupported, no browser), and record it as `verified-unreachable: <scenario or surface> — <command> -> <observed output>`. A `verified-unreachable` required scenario makes the verdict `inconclusive`, never `pass`. It is outranked by `reject`: if any runnable scenario failed, the verdict is `reject` and the `verified-unreachable` entries stay listed under `disclosed_limits`. "I did not try" is not `verified-unreachable`; run the probe first.
+
+## Full metadata example
+
+```json
+{
+  "phase": "verify-blackbox",
+  "verdict": "inconclusive",
+  "repo": "owner/repo",
+  "pr_number": 42,
+  "head_sha": "<40-char commit sha>",
+  "scenarios_run": 3,
+  "scenarios_passed": 3,
+  "disclosed_limits": [
+    "verified-unreachable: payment webhook scenario — `curl -X POST .../webhook` -> 401 (STRIPE_TEST_KEY unavailable in worker environment)."
+  ],
+  "findings": []
+}
+```
+
+## Error handling (long form)
+
+- **Build or startup fails:** return `verdict: "reject"` with the exact failing build/startup command and stderr output.
+- **No hidden scenarios exist (e.g., quick task):** execute the acceptance criteria and repository smoke/integration tests against the checked-out PR commit, then record `scenarios_run` accurately.
+- **Missing external credentials or unreachable deployment:** list each affected scenario under `disclosed_limits` and return `verdict: "inconclusive"` (or `reject` if anything runnable failed); block with `needs_input` only if zero meaningful verification could run.
