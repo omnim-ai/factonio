@@ -25,7 +25,7 @@ jobs:
     name: Lint & manifest
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -57,7 +57,7 @@ jobs:
         run: bun run desktop:typecheck
       - name: Desktop lint (oxlint, complexity <= 10, React hooks, no explicit any)
         run: bun run desktop:lint
-      - name: Desktop architecture (dependency-cruiser DAG, isolated pure core)
+      - name: Desktop architecture (dependency-cruiser DAG, isolated pure core, SDK runtime imports only in api/)
         run: bun run desktop:arch
       - name: Desktop pure-core property tests (fast-check + bun test)
         run: bun run desktop:test
@@ -115,7 +115,7 @@ jobs:
     name: Test suite on Hermes (pinned)
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
