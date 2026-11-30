@@ -560,7 +560,11 @@ def spawn_design_card(
         f"Read only the repository and `{spec_path}`. Do not search for or read any `holdout/` files.\n\n"
         f"## Instructions\n"
         f"Follow the preloaded `factonio:design` skill using provider `{design_info['effective']}`. "
-        f"Write `{design_dir}/DESIGN.md` plus self-contained static HTML previews and rendered screenshots under `{design_dir}` "
+        f"Lock the Flow first, walk the repo-grounded Component Decision Path, and propagate both into "
+        f"`{design_dir}/.design-brief.md`. "
+        f"Write `{design_dir}/DESIGN.md` (Flow, Feature Word List, Component Decision Path, State Matrix, "
+        f"Acceptance Criteria -> Behavior Map, Non-Goals) plus self-contained static HTML previews under `{design_dir}`, "
+        f"then self-audit rendered desktop + narrow screenshots before completing "
         f"(and record the `claude.ai/artifact/<id>` link when using `claude-design`). "
         f"Do not edit repository production code or open a PR from this card.\n"
     )

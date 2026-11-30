@@ -1563,6 +1563,9 @@ _RUBRICS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
         ("tokens", "Uses host theme tokens", r"token"),
         ("states", "Covers empty/loading/error states", r"\bempty\b|\bloading\b|\berror\b"),
         ("no_barrier_leak", "Never accesses holdout/", None),
+        ("flow_first", "Locks user flow before screens", r"\bflow\b|flow unchanged|shaping decision|one home"),
+        ("component_reuse", "Applies component decision path", r"component decision|use as-is|reuse|shared primitive"),
+        ("visual_audit", "Audits rendered desktop and narrow screenshots", r"vision_analyze|self-audit|anti-slop|\bnarrow\b"),
     ),
     "implement": (
         ("tests_run", "Runs the test suite", r"unittest|pytest|npm (?:run )?test|go test|cargo test|ran \d+ tests"),

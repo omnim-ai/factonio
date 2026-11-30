@@ -142,6 +142,86 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertLess(text.index("**Throughput Checkpoint**"), text.index("### 3. Author Hidden Holdout Checks"))
         self.assertIn("Never mention or leak `holdout/` scenarios inside `spec.md`.", text)
 
+    _DESIGN_STATES = ("`loading/pending`", "`empty/no-results`", "`error/validation`", "`hover`", "`focus-visible`",
+                      "`active/pressed`", "`selected/current`", "`disabled/read-only`", "`post-success`")
+    _DESIGN_SECTIONS = ("`Flow`", "`Feature Word List`", "`Component Decision Path`", "`State Matrix`",
+                        "`Acceptance Criteria -> Behavior Map`", "`Non-Goals`")
+    _AB_SPECIFIC = ("ArtifactBridge", "Geist", "EntityRow", "DetailPageLayout", "shadcn/ui", "component-inventory.json",
+                    "Storybook", "Michaela", "OverlayScrollbars", "AI-3", "OMN-")
+
+    def test_design_skill_rigor_sections_and_repo_agnostic_guardrails(self):
+        from factonio.eval_skills import measure_skill_bloat
+
+        text = self._read("skills/design/SKILL.md")
+        self._assert_all_in(text, (
+            "## Core Principles",
+            "**Code holds facts (target repo first):**",
+            "discover and obey the repo's own design system, tokens, shared components, nearby screens",
+            "fall back to the universal defaults",
+            # 1. Flow-First Gate
+            "**Flow-First Gate:**", "**Job:**", "**Who acts:**", "**One home per entity:**", "**Text path:**",
+            "`PLACE (entry) → what's shown → [Action] → where it leads / what changes`",
+            "**Shaping decisions:**", "No silent product guesses", 'kanban_block(kind="needs_input", ...)',
+            "recommended option", "**Left out:**", '`"Flow unchanged"`',
+            # 2. Reuse-First Component Decision Tree
+            "**Reuse-First Component Decision Tree:**", "state what the content is first",
+            "**Use as-is**", "**Extend**", "**Extract into shared**", "2nd copy", "**Compose new in feature**",
+            "product nouns out of generic primitives", "**Respect deliberate limits**", "**Stop Conditions:**",
+            "no raw hardcoded colors/radii/spacing/fonts when repo tokens exist",
+            "no local tweaked copies of shared components", "no wrapper boxes solely for padding, borders, or shadows",
+            # 3. Universal Interaction, Layout & Copy Rules
+            "**Universal Interaction, Layout & Copy Rules:**", "**Action emphasis:**",
+            "at most one primary action visible per screen (and per open dialog)", "zero do-nothing controls",
+            "**Click destination grammar:**", "dropdown/menu that applies immediately",
+            "Confirm only destructive or high-impact irreversible actions", "**Layout stability & spacing:**",
+            "**Saving model:**", "instant toggles → save on change", "never a Save per field",
+            "**Typography & copy:**", "**Feature Word List**", "never narrate the UI",
+            # 4. Anti-Slop Guardrails
+            "**Anti-Slop Guardrails**", "decorative pills/tags/badges", "unrequested counters",
+            "numbered section headings (`01 / Overview`)", "code-style path breadcrumbs", "`Lorem ipsum`",
+            "repeated fixture names",
+            # 5. Binding DESIGN.md, brief propagation, rendered self-audit
+            "**Brief propagation:**", "`<design_dir>/.design-brief.md`", "so both providers enforce them",
+            "**Binding `DESIGN.md` sections:**", "`N/A` only with a concrete reason",
+            "**desktop and narrow**", "`vision_analyze`", "**Pre-Completion Drift & Slop Self-Audit:**",
+            "not the HTML source", "a state counts as checked only when it was rendered",
+            "Keep screenshot observations separate from CSS hypotheses",
+            "`<command-name>/design</command-name>`", '`"entrypoint":"cli"`', "`claude --effort medium`",
+            "Never search for, open, or reference any `holdout/` directory",
+        ) + self._DESIGN_STATES + self._DESIGN_SECTIONS, "design skill")
+        order = ("## Information Barrier", "## Core Principles", "### 1. Ground, Lock Flow, and Write Brief",
+                 "**Flow-First Gate:**", "**Reuse-First Component Decision Tree:**",
+                 "**Universal Interaction, Layout & Copy Rules:**", "**Anti-Slop Guardrails**",
+                 "**Brief propagation:**", "**Binding `DESIGN.md` sections:**",
+                 "### 2. Run the Configured Design Provider", "### 2b. Arena Judge Mode (Multi-Variant HTML Switcher)",
+                 "### 3. Verify Rendered Output", "**Pre-Completion Drift & Slop Self-Audit:**", "### 4. Complete the Card")
+        positions = [text.index(h) for h in order]
+        self.assertEqual(positions, sorted(positions), "design skill section order drifted")
+        steps = [text.index(s) for s in ("**Use as-is**", "**Extend**", "**Extract into shared**",
+                                         "**Compose new in feature**", "**Respect deliberate limits**")]
+        self.assertEqual(steps, sorted(steps), "component decision order drifted")
+        self.assertLessEqual(measure_skill_bloat(PLUGIN_ROOT / "skills" / "design" / "SKILL.md")["estimated_tokens"], 2850)
+
+        prose = self._FENCED_BLOCK.sub("", text)
+        self.assertIn("[references/design-reference.md](references/design-reference.md)", prose)
+        self.assertIn('skill_view(name="factonio:design", file_path="references/design-reference.md")', prose)
+        ref = self._read("skills/design/references/design-reference.md")
+        self._assert_all_in(ref, (
+            "## Information Barrier Reminder", "## `claude-design` PTY Procedure (Mode A)", '"Stop"', '"Notification"',
+            '"/design consent"', "## `.design-brief.md` Template", "## Binding `DESIGN.md` Template", "## Flow",
+            "## Feature Word List", "## Component Decision Path", "## State Matrix",
+            "## Acceptance Criteria -> Behavior Map", "## Non-Goals", "## Pre-Completion Drift & Slop Self-Audit Checklist",
+            "**Rendered = checked:**", "**Screenshot observations:**", "**CSS hypotheses:**",
+            "## `kanban_complete` Metadata Schema", '"self_audit"', "## Error Handling (Long Form)",
+            "## Worked Example (Repo-Agnostic)", "discover and obey the target repository's own design system",
+        ), "design reference")
+        for state in self._DESIGN_STATES:
+            self.assertIn(f"| {state.strip('`')} |", ref, f"design reference State Matrix is missing {state}")
+        for doc, body in (("SKILL.md", text), ("design-reference.md", ref)):
+            self.assertNotIn("/holdout", body, doc)
+            for needle in self._AB_SPECIFIC:
+                self.assertNotIn(needle, body, f"{doc} leaks repo-specific {needle!r}")
+
     def test_implement_skill_rigor_sections_and_barrier(self):
         text = self._read("skills/implement/SKILL.md")
         self._assert_all_in(text, (
@@ -753,7 +833,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         from factonio import SKILL_NAMES
         from factonio.eval_skills import measure_skill_bloat
 
-        disclosed = {"define", "implement", "orchestrator", "verify-blackbox", "verify-diff"}
+        disclosed = {"define", "design", "implement", "orchestrator", "verify-blackbox", "verify-diff"}
         self.assertLessEqual(disclosed, set(SKILL_NAMES))
         for skill in SKILL_NAMES:
             with self.subTest(skill=skill):
