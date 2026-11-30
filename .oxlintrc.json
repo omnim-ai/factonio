@@ -1,0 +1,43 @@
+{
+  // Desktop lint gate (`bun run desktop:lint`, oxlint --deny-warnings): any warning fails.
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["eslint", "typescript", "react", "oxc"],
+  "rules": {
+    "eslint/complexity": ["error", { "max": 10 }],
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "error",
+    "typescript/no-explicit-any": "error"
+  },
+  // Pinned per-file exceptions for code ported verbatim from the pre-TypeScript bundle. Fixing
+  // them changes VDOM keys or hook/ref semantics, which the refactor contract forbids; new files
+  // get every default rule.
+  "overrides": [
+    {
+      // ANSI escape stripping for the holdout barrier matches ESC on purpose.
+      "files": ["desktop-src/pure/barrier.ts"],
+      "rules": { "eslint/no-control-regex": "off" }
+    },
+    {
+      // Fixed-length child arrays rendered positionally; adding keys would change the VDOM.
+      "files": [
+        "desktop-src/views/dashboard/AuditDrawer.tsx",
+        "desktop-src/views/sidebar/CardRow.tsx",
+        "desktop-src/views/sidebar/PublishModal.tsx"
+      ],
+      "rules": { "react/jsx-key": "off" }
+    },
+    {
+      // Ref/sequence counters and in-flight guards mutated in handlers (React Compiler rules).
+      "files": [
+        "desktop-src/api/queries.ts",
+        "desktop-src/components/ConfirmModal.tsx",
+        "desktop-src/views/dashboard/ReposSection.tsx",
+        "desktop-src/views/dashboard/TrailLedger.tsx",
+        "desktop-src/views/dashboard/TrailSection.tsx",
+        "desktop-src/views/sidebar/Workstream.tsx"
+      ],
+      "rules": { "react/immutability": "off", "react/refs": "off", "react/purity": "off" }
+    }
+  ],
+  "ignorePatterns": ["node_modules/**", "desktop/**", ".stryker-tmp/**"]
+}
