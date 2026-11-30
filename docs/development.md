@@ -57,6 +57,7 @@ desktop-src/                 Strictly typed Desktop sources (layered: index.tsx 
 scripts/
   build-desktop.ts           Deterministic Bun.build of desktop-src/index.tsx -> desktop/plugin.js; `--check` is read-only
   desktop-gate.ts            Read-only, out-of-tree-capable runner for the `desktop:*` gates
+  desktop-sdk-imports.ts     `desktop:arch` AST check: `@hermes/plugin-sdk` runtime imports only in api/, none in pure/
 package.json, bun.lock       Dev-only TypeScript toolchain (`"private": true`, devDependencies only)
 tsconfig.json                Strict TypeScript config (`strict`, `noUncheckedIndexedAccess`, `jsx: react-jsx`)
 .oxlintrc.json               oxlint rules (complexity <= 10, React hooks rules, no explicit any)
@@ -166,8 +167,8 @@ On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bu
 | `desktop-bundle-freshness` | `bun run build:desktop -- --check` | `desktop/plugin.js` is byte-identical to a fresh build |
 | `desktop-typecheck` | `bun run desktop:typecheck` | `tsrs --noEmit` with the strict `tsconfig.json` |
 | `desktop-lint` | `bun run desktop:lint` | `oxlint --deny-warnings` with `.oxlintrc.json`: `eslint/complexity <= 10`, `react/rules-of-hooks`, `react/exhaustive-deps`, `typescript/no-explicit-any` |
-| `desktop-arch` | `bun run desktop:arch` | `dependency-cruiser` with `.dependency-cruiser.cjs`: no cycles, isolated `pure/`, downward layering |
-| `desktop-property-tests` | `bun run desktop:test` | `bun test desktop-src/pure`: seeded, deterministic `fast-check` properties and boundary tests |
+| `desktop-arch` | `bun run desktop:arch` | `dependency-cruiser` with `.dependency-cruiser.cjs`: no cycles, isolated `pure/`, downward layering; then `scripts/desktop-sdk-imports.ts` parses every `desktop-src/` `.ts` / `.tsx` file with the TypeScript compiler API: `pure/` production files reference `@hermes/plugin-sdk` in no form (type-only included), and outside `api/` only type-only SDK imports / re-exports are allowed (no value, mixed, namespace, default or side-effect import, `export *`, dynamic `import()` or `require()`) |
+| `desktop-property-tests` | `bun run desktop:test` | `bun test desktop-src/pure scripts`: seeded, deterministic `fast-check` properties and boundary tests, plus the gate scripts' own tests |
 | `desktop-code-health` | `bun run desktop:health` | `jscpd@4.0.5`: under 5% duplicated production code (tests excluded) |
 | `desktop-mutation` | `bun run desktop:mutation` (`-- --all`) | Stryker (`stryker.config.mjs`): `>= 80%` of mutants killed in the `desktop-src/pure/*.ts` files changed since `merge-base($FACTONIO_BASE_REF, HEAD)` (default `HEAD`: uncommitted changes); exits 0 with a `skipped` JSON summary when none changed. `--all` mutates the whole pure core |
 

@@ -16,10 +16,15 @@ const PURE_SOURCE_RE = /^desktop-src\/pure\/[^/]+\.ts$/;
 const TEST_RE = /\.test\.ts$/;
 export const MIN_KILL_RATE = 80;
 
-interface Gate {
+interface Command {
   /** Executable under node_modules/.bin, or `bun` for the running Bun itself. */
   readonly bin: string;
   readonly args: readonly string[];
+}
+
+interface Gate {
+  /** Run in order; every command runs and the gate fails if any of them fails. */
+  readonly commands: readonly Command[];
   /** Repo-relative files and directories the tool reads. */
   readonly inputs: readonly string[];
   /** Always run in a staging copy (the tool writes scratch files into its cwd). */
@@ -28,32 +33,34 @@ interface Gate {
 
 export const GATES: Readonly<Record<string, Gate>> = {
   typecheck: {
-    bin: "tsrs",
-    args: ["--noEmit", "-p", "tsconfig.json"],
+    commands: [{ bin: "tsrs", args: ["--noEmit", "-p", "tsconfig.json"] }],
     inputs: ["package.json", "tsconfig.json", "desktop-src", "scripts"],
   },
   lint: {
-    bin: "oxlint",
-    args: ["-c", ".oxlintrc.json", "--deny-warnings", "desktop-src", "scripts"],
+    commands: [{ bin: "oxlint", args: ["-c", ".oxlintrc.json", "--deny-warnings", "desktop-src", "scripts"] }],
     inputs: [".oxlintrc.json", "desktop-src", "scripts"],
   },
   arch: {
-    bin: "depcruise",
-    args: ["--config", ".dependency-cruiser.cjs", "desktop-src"],
-    inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "desktop-src"],
+    commands: [
+      { bin: "depcruise", args: ["--config", ".dependency-cruiser.cjs", "desktop-src"] },
+      // @hermes/plugin-sdk type-only vs runtime imports, which depcruise cannot resolve.
+      { bin: "bun", args: ["scripts/desktop-sdk-imports.ts"] },
+    ],
+    inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "desktop-src", "scripts/desktop-sdk-imports.ts"],
   },
   test: {
-    bin: "bun",
-    args: ["test", "desktop-src/pure"],
-    inputs: ["package.json", "tsconfig.json", "desktop-src"],
+    commands: [{ bin: "bun", args: ["test", "desktop-src/pure", "scripts"] }],
+    inputs: ["package.json", "tsconfig.json", "desktop-src", "scripts"],
   },
   health: {
-    bin: "jscpd",
-    args: [
-      "desktop-src", "--threshold", "5", "--format", "typescript,tsx", "--formats-exts", "typescript:ts;tsx:tsx",
-      "--ignore", "**/*.test.ts", "--max-lines", "100000", "--max-size", "10mb", "--reporters", "console",
-      "--output", "jscpd-report",
-    ],
+    commands: [{
+      bin: "jscpd",
+      args: [
+        "desktop-src", "--threshold", "5", "--format", "typescript,tsx", "--formats-exts", "typescript:ts;tsx:tsx",
+        "--ignore", "**/*.test.ts", "--max-lines", "100000", "--max-size", "10mb", "--reporters", "console",
+        "--output", "jscpd-report",
+      ],
+    }],
     inputs: ["desktop-src"],
     stage: true,
   },
@@ -116,11 +123,16 @@ function withStage<T>(inputs: readonly string[], modules: string, body: (stage: 
   }
 }
 
+function runAll(commands: readonly Command[], modules: string, cwd: string): number {
+  const codes = commands.map(c => run(binPath(modules, c.bin), c.args, cwd));
+  return codes.find(code => code !== 0) ?? 0;
+}
+
 function runGate(gate: Gate): number {
   const local = localNodeModules();
-  if (local !== undefined && gate.stage !== true) return run(binPath(local, gate.bin), gate.args, ROOT);
+  if (local !== undefined && gate.stage !== true) return runAll(gate.commands, local, ROOT);
   const modules = local ?? cachedNodeModules();
-  return withStage(gate.inputs, modules, stage => run(binPath(modules, gate.bin), gate.args, stage));
+  return withStage(gate.inputs, modules, stage => runAll(gate.commands, modules, stage));
 }
 
 // Differential mutation gate ------------------------------------------------------------------
