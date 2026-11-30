@@ -930,12 +930,18 @@ def _local_layer_a_reasons(local: Mapping[str, Any], harness_present: Any) -> li
     flags = _local_layer_a_flag_failures(local, harness_present)
     if flags:
         fail.append(f"local Layer A sub-check(s) failed: {', '.join(sorted(flags))}")
-    extra = local.get("failed_sub_checks")
+    return fail + _failed_sub_checks_reasons(local)
+
+
+def _failed_sub_checks_reasons(local: Mapping[str, Any]) -> list[str]:
+    """``failed_sub_checks`` is optional in schema v1 (the canonical flags above are still required), but when
+    present it must be an empty list."""
+    if "failed_sub_checks" not in local:
+        return []
+    extra = local["failed_sub_checks"]
     if not isinstance(extra, list):
-        fail.append("local Layer A failed_sub_checks must be a list")
-    elif extra:
-        fail.append(f"{len(extra)} other local Layer A sub-check(s) failed")
-    return fail
+        return ["local Layer A failed_sub_checks must be a list"]
+    return [f"{len(extra)} other local Layer A sub-check(s) failed"] if extra else []
 
 
 def _formal_reasons(formal: Mapping[str, Any]) -> tuple[list[str], list[str]]:

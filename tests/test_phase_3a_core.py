@@ -374,14 +374,36 @@ class TestLayerAFailClosed(unittest.TestCase):
         self.assertEqual((r["status"], r["local_layer_a"]["failed_sub_checks"]), ("pass", []))
         self.assertEqual(_validate(r), (True, []))
 
-    def test_failed_sub_checks_must_be_an_empty_list(self):
-        for value in ("missing", None, "", "x", {}, ["[redacted]"]):
+    def test_present_failed_sub_checks_must_be_an_empty_list(self):
+        for value in (None, "", "x", "bad", {}, 0, ["[redacted]"], ["custom_ok"]):
             with self.subTest(value=value):
                 r = copy.deepcopy(_receipt())
-                if value == "missing":
-                    r["local_layer_a"].pop("failed_sub_checks")
-                else:
-                    r["local_layer_a"]["failed_sub_checks"] = value
+                r["local_layer_a"]["failed_sub_checks"] = value
+                ok, errors = _validate(r)
+                self.assertFalse(ok)
+                self.assertTrue(any("sub-check" in e or "failed_sub_checks" in e for e in errors), errors)
+                self._assert_blocked(r)
+
+    def test_schema_v1_receipt_may_omit_failed_sub_checks(self):
+        r = _without("failed_sub_checks")
+        self.assertEqual(set(r["local_layer_a"]), {"status", *fv.LOCAL_LAYER_A_FLAGS, "scripts_run", "scripts_passed"})
+        self.assertEqual(_validate(r), (True, []))
+        mode = fv.derive_fast_path_from_receipt(r, rigor="standard")
+        self.assertTrue(mode["fast_path_enabled"])
+        self.assertEqual(mode["diff_mode"], "fast_path")
+
+    def test_omitted_failed_sub_checks_still_needs_canonical_flags_and_no_failing_extra(self):
+        for flag in fv.LOCAL_LAYER_A_FLAGS:
+            with self.subTest(missing=flag):
+                self._assert_blocked(_without("failed_sub_checks", flag))
+            with self.subTest(false=flag):
+                r = _without("failed_sub_checks")
+                r["local_layer_a"][flag] = False
+                self._assert_blocked(r)
+        for flag, value in EXTRA_FAILING_FLAGS:
+            with self.subTest(extra=flag, value=value):
+                r = _without("failed_sub_checks")
+                r["local_layer_a"][flag] = value
                 self._assert_blocked(r)
 
     def test_harnessed_receipt_requires_every_canonical_flag(self):
@@ -453,12 +475,19 @@ class TestLayerAFailClosedPersisted(unittest.TestCase):
     def test_incomplete_layer_a_is_not_reusable(self):
         cases = {f"missing {flag}": _without(flag) for flag in fv.LOCAL_LAYER_A_FLAGS}
         cases["missing all execution flags"] = _without(*EXECUTION_FLAGS)
-        cases["missing failed_sub_checks"] = _without("failed_sub_checks")
+        cases["missing failed_sub_checks and a flag"] = _without("failed_sub_checks", "hooks_ok")
+        cases["non-list failed_sub_checks"] = copy.deepcopy(_receipt())
+        cases["non-list failed_sub_checks"]["local_layer_a"]["failed_sub_checks"] = None
         for label, receipt in cases.items():
             with self.subTest(label):
                 ok, mode = self._reuse(receipt)
                 self.assertFalse(ok)
                 self.assertFalse(mode["fast_path_enabled"])
+
+    def test_receipt_omitting_failed_sub_checks_is_reusable(self):
+        ok, mode = self._reuse(_without("failed_sub_checks"))
+        self.assertTrue(ok)
+        self.assertEqual(mode["diff_mode"], "fast_path")
 
     def test_boolean_pr_number_is_not_reusable(self):
         forged = {**copy.deepcopy(_receipt(pr_number=1)), "pr_number": True}
@@ -777,6 +806,117 @@ class TestTrailAuditSemantics(unittest.TestCase):
             trail.log_decision("merge_pr", tenant="t1", phase="merge", why="merged", evidence={"pr_number": 5},
                                result="merged", db_path=db)
             self.assertEqual(self._kinds(trail.audit_trail_evidence(tenant="t1", db_path=db), row["id"]), [])
+
+
+class TestTrailAuditGateLooseningOverrides(unittest.TestCase):
+    """Only a receipt's structured, non-enacting `gate_loosening` check result is exempt (persisted trail.db)."""
+
+    def _audit_kinds(self, receipt: dict[str, Any], result: str) -> list[str]:
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            row = trail.log_decision("deterministic_verify", tenant="t1", repo_slug="acme-sample", phase="verify",
+                                     why="Phase 3a deterministic gate", evidence=receipt, result=result, db_path=db)
+            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+        return [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
+
+    def test_scalar_truthy_override_is_flagged_on_every_result(self):
+        for result in ("pass", "fail", "pending"):
+            for value in (True, 1, "yes"):
+                with self.subTest(result=result, value=value):
+                    minimal = {"pr_number": 7, "gate_loosening": value}
+                    self.assertIn("gate_loosening", self._audit_kinds(minimal, result))
+                    full = {**_receipt(), "status": result, "gate_loosening": value}
+                    self.assertIn("gate_loosening", self._audit_kinds(full, result))
+
+    def test_passing_receipt_reporting_loosening_is_flagged(self):
+        for check in ({"checked": True, "loosened": True, "findings": ["skip_test added"]},
+                      {"checked": True, "loosened": "yes", "findings": []}, {"checked": True, "findings": []}):
+            with self.subTest(check=check):
+                receipt = {**_receipt(), "gate_loosening": check}
+                self.assertIn("gate_loosening", self._audit_kinds(receipt, "pass"))
+
+    def test_structured_clean_or_blocking_check_is_exempt(self):
+        clean = {"checked": True, "loosened": False, "findings": []}
+        loosened = {"checked": True, "loosened": True, "findings": ["skip_test added"]}
+        self.assertEqual(self._audit_kinds(_receipt(gate_loosening=clean), "pass"), [])
+        for result in ("fail", "pending"):
+            for check in (clean, loosened):
+                with self.subTest(result=result, check=check):
+                    receipt = {**_receipt(), "status": result, "gate_loosening": check}
+                    self.assertNotIn("gate_loosening", self._audit_kinds(receipt, result))
+
+
+class TestTrailAuditFailTargetScope(unittest.TestCase):
+    """A `fail` escalation closes only on a later pass/merged/published row for the exact same target."""
+
+    def _unclosed(self, failing: dict[str, Any], resolving: dict[str, Any], **resolve_kw: Any) -> bool:
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            row = _log(trail, db, failing)
+            self.assertEqual(row["result"], "fail")
+            kw: dict[str, Any] = {"tenant": "t1", "repo_slug": "acme-sample", "phase": "verify", "why": "resolved"}
+            kw.update(resolve_kw)
+            trail.log_decision(kw.pop("decision", "deterministic_verify"), evidence=resolving,
+                               result=kw.pop("result", "pass"), db_path=db, **kw)
+            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+        return "unclosed_escalation" in [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
+
+    def _local(self, branch: str, base: str = "main", **over: Any) -> dict[str, Any]:
+        return _receipt(target_mode="local", pr_number=None, branch=branch, base_branch=base,
+                        ci_gate=_ci(mode="local"), **over)
+
+    def test_pr_targets(self):
+        failing = _receipt(public_errors=["lint failed"])
+        self.assertTrue(self._unclosed(failing, _receipt(pr_number=8)))
+        self.assertFalse(self._unclosed(failing, _receipt(pr_number=7)))
+        self.assertFalse(self._unclosed(failing, {"pr_number": 7}, decision="merge_pr", phase="merge",
+                                        result="merged"))
+        self.assertTrue(self._unclosed(failing, {**_receipt(), "pr_number": True}))
+        self.assertTrue(self._unclosed(failing, {**_receipt(), "pr_number": "7"}))
+        self.assertTrue(self._unclosed(failing, _receipt(), repo_slug="other-repo"))
+        self.assertTrue(self._unclosed(failing, {"pr_number": 7}, decision="note", result="resolved"))
+
+    def test_shared_card_does_not_close_a_different_target(self):
+        failing = _receipt(public_errors=["lint failed"])
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            row = _log(trail, db, failing, card_id="c1")
+            _log(trail, db, _receipt(pr_number=8), card_id="c1")
+            kinds = [f["kind"] for f in trail.audit_trail_evidence(tenant="t1", db_path=db)["findings"]
+                     if f["decision_id"] == row["id"]]
+        self.assertIn("unclosed_escalation", kinds)
+
+    def test_local_branch_targets(self):
+        failing = self._local("feat-a", public_errors=["lint failed"])
+        self.assertTrue(self._unclosed(failing, self._local("feat-b")))
+        self.assertFalse(self._unclosed(failing, self._local("feat-a")))
+        self.assertTrue(self._unclosed(failing, self._local("feat-a", base="dev")))
+        self.assertTrue(self._unclosed(failing, _receipt(pr_number=7, branch="feat-a")))
+
+    def test_targetless_fail_closes_only_on_same_card(self):
+        failing = {"verdict": "fail"}
+        self.assertTrue(self._unclosed(failing | {"status": "fail"}, {"pr_number": 8}))
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            row = trail.log_decision("verify_diff", tenant="t1", repo_slug="acme-sample", phase="verify", why="x",
+                                     evidence=failing, result="fail", card_id="c1", db_path=db)
+            trail.log_decision("verify_diff", tenant="t1", repo_slug="acme-sample", phase="verify", why="y",
+                               evidence={"verdict": "pass"}, result="pass", card_id="c2", db_path=db)
+            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            self.assertIn(row["id"], [f["decision_id"] for f in audit["findings"]])
+            trail.log_decision("verify_diff", tenant="t1", repo_slug="acme-sample", phase="verify", why="z",
+                               evidence={"verdict": "pass"}, result="pass", card_id="c1", db_path=db)
+            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            self.assertNotIn("unclosed_escalation",
+                             [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]])
 
 
 if __name__ == "__main__":
