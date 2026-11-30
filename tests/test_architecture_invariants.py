@@ -421,6 +421,20 @@ class TestQualityFloor(unittest.TestCase):
             self.assertIn(core, files)
         self.assertTrue(mypy["check_untyped_defs"])
         self.assertTrue(mypy["warn_unused_ignores"])
+        self.assertIs(mypy["explicit_package_bases"], True)
+        self.assertIs(mypy["warn_redundant_casts"], True)
+
+    def test_mypy_files_cover_every_production_module_and_verification_tool(self):
+        files = set(self.pyproject["tool"]["mypy"]["files"])
+        top_level = {p.relative_to(ROOT).as_posix() for p in MODULES.values() if p.parent == ROOT}
+        packages = {p.relative_to(ROOT).parts[0] for p in MODULES.values() if p.parent != ROOT}
+        self.assertIn("__init__.py", top_level)
+        self.assertTrue({"dashboard", "harness", "repos", "trail"} <= packages, packages)
+        self.assertEqual(sorted(top_level - files), [])
+        self.assertEqual(sorted(packages - files), [])
+        tools = {"tools/check_repo_integrity.py", "tools/code_health_check.py", "tools/eval_skills.py",
+                 "tools/formal_trace_check.py", "tools/mutation_check.py"}
+        self.assertEqual(sorted(tools - files), [])
 
     def test_ci_and_required_harness_hooks_run_the_floor_without_extra_arguments(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

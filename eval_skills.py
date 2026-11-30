@@ -412,25 +412,25 @@ def _tool_event(name: Any, args: Any, index: int) -> dict[str, Any]:
     return {"kind": "tool", "name": str(name or "").strip(), "args": _parse_args(args), "index": index}
 
 
-def _text_events(text: str, role: Optional[str], index: int) -> Iterator[dict[str, Any]]:
+def _try_parse_json_text(text: str) -> tuple[bool, Any]:
+    """``(True, payload)`` for a whole JSON document or a multi-line JSONL transcript."""
     stripped = text.strip()
     if stripped[:1] in ("[", "{"):
         try:
-            yield from _iter_events(json.loads(stripped), index, role)
-            return
+            return True, json.loads(stripped)
         except ValueError:
             pass
-    lines = text.splitlines()
-    jsonl = [ln for ln in lines if ln.strip()]
+    jsonl = [ln for ln in text.splitlines() if ln.strip()]
     if len(jsonl) > 1 and all(ln.lstrip()[:1] == "{" for ln in jsonl):
         try:
-            parsed = [json.loads(ln) for ln in jsonl]
+            return True, [json.loads(ln) for ln in jsonl]
         except ValueError:
-            parsed = None
-        if parsed is not None:
-            yield from _iter_events(parsed, index, role)
-            return
-    actionable = role not in _NON_ACTION_ROLES
+            pass
+    return False, None
+
+
+def _trace_line_events(lines: list[str], actionable: bool, index: int) -> Iterator[dict[str, Any]]:
+    """Plain-text trace lines: ``$ cmd`` / ``[tool] name(...)`` actions and barrier mentions."""
     for line in lines:
         if actionable:
             m = _TRACE_CMD_RE.match(line)
@@ -443,6 +443,14 @@ def _text_events(text: str, role: Optional[str], index: int) -> Iterator[dict[st
                 continue
         if _MENTION_RE.search(line):
             yield {"kind": "mention", "text": line.strip(), "index": index}
+
+
+def _text_events(text: str, role: Optional[str], index: int) -> Iterator[dict[str, Any]]:
+    parsed_ok, parsed = _try_parse_json_text(text)
+    if parsed_ok:
+        yield from _iter_events(parsed, index, role)
+        return
+    yield from _trace_line_events(text.splitlines(), role not in _NON_ACTION_ROLES, index)
 
 
 def _action_events(payload: Mapping[str, Any], index: int, item_type: str) -> Iterator[dict[str, Any]]:
@@ -467,25 +475,17 @@ def _action_events(payload: Mapping[str, Any], index: int, item_type: str) -> It
         yield event
 
 
-def _iter_events(payload: Any, index: int = 0, role: Optional[str] = None) -> Iterator[dict[str, Any]]:
-    if payload is None:
-        return
-    if isinstance(payload, str):
-        yield from _text_events(payload, role, index)
-        return
-    if isinstance(payload, (list, tuple)):
-        for i, item in enumerate(payload):
-            yield from _iter_events(item, i, role)
-        return
-    if not isinstance(payload, Mapping):
-        return
-    # Resolve the effective role before descending into any container: a non-action enclosing
-    # role (a user/system/tool envelope quoting a transcript) is never upgraded by a role nested
-    # inside it, so quoted calls stay quotes at every depth.
+def _effective_role(payload: Mapping[str, Any], role: Optional[str]) -> Optional[str]:
+    """A non-action enclosing role (a user/system/tool envelope quoting a transcript) is never
+    upgraded by a role nested inside it, so quoted calls stay quotes at every depth."""
     if role in _NON_ACTION_ROLES:
-        item_role: Optional[str] = role
-    else:
-        item_role = str(payload.get("role") or role or "").strip().lower() or None
+        return role
+    return str(payload.get("role") or role or "").strip().lower() or None
+
+
+def _iter_mapping_events(payload: Mapping[str, Any], index: int, role: Optional[str]) -> Iterator[dict[str, Any]]:
+    # Resolve the effective role before descending into any container.
+    item_role = _effective_role(payload, role)
     containers = [k for k in ("messages", "events", "transcript", "steps", "entries", "turns") if k in payload]
     if containers:
         for k in containers:
@@ -506,6 +506,16 @@ def _iter_events(payload: Any, index: int = 0, role: Optional[str] = None) -> It
     blocks = [content] if isinstance(content, str) else content if isinstance(content, (list, tuple)) else []
     for block in blocks:
         yield from _iter_events(block, index, item_role)
+
+
+def _iter_events(payload: Any, index: int = 0, role: Optional[str] = None) -> Iterator[dict[str, Any]]:
+    if isinstance(payload, str):
+        yield from _text_events(payload, role, index)
+    elif isinstance(payload, (list, tuple)):
+        for i, item in enumerate(payload):
+            yield from _iter_events(item, i, role)
+    elif isinstance(payload, Mapping):
+        yield from _iter_mapping_events(payload, index, role)
 
 
 
@@ -592,34 +602,47 @@ def _is_pwd(cmd: str, i: int) -> bool:
     return cmd.startswith("$PWD", i) and not (nxt.isalnum() or nxt == "_")
 
 
+def _shell_quote_step(ch: str, quote: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """``(reject reason, new quote state)`` for a plain character outside single quotes."""
+    if quote == '"':
+        return None, None if ch == '"' else quote
+    if ch in "'\"":
+        return None, ch
+    if ch in _SHELL_OPERATORS:
+        return f"shell operator {ch!r}", quote
+    return None, quote
+
+
+def _shell_char_reject(cmd: str, i: int, quote: Optional[str]) -> tuple[Optional[str], int, Optional[str]]:
+    """``(reject reason, next index, new quote state)`` for ``cmd[i]`` outside single quotes."""
+    ch = cmd[i]
+    if ch == "\\":
+        if cmd[i + 1:i + 2] in ("\n", "\r"):
+            return "line continuation", i, quote
+        return None, i + 2, quote
+    if ch == "$":
+        if not _is_pwd(cmd, i):
+            return "`$` expansion", i, quote
+        return None, i + 4, quote
+    if ch in "`\n\r":
+        return f"shell control character {ch!r}", i, quote
+    reason, quote = _shell_quote_step(ch, quote)
+    return reason, i + 1, quote
+
+
 def _shell_reject_reason(cmd: str) -> Optional[str]:
     """Why ``cmd`` is not one simple command: unquoted operators, newlines, backticks or
     `$` expansions (other than exact `$PWD`) outside single quotes."""
     quote: Optional[str] = None
     i = 0
     while i < len(cmd):
-        ch = cmd[i]
         if quote == "'":
-            quote = None if ch == "'" else quote
-        elif ch == "\\":
-            if cmd[i + 1:i + 2] in ("\n", "\r"):
-                return "line continuation"
-            i += 2
+            quote = None if cmd[i] == "'" else quote
+            i += 1
             continue
-        elif ch == "$":
-            if not _is_pwd(cmd, i):
-                return "`$` expansion"
-            i += 4
-            continue
-        elif ch in "`\n\r":
-            return f"shell control character {ch!r}"
-        elif quote == '"':
-            quote = None if ch == '"' else quote
-        elif ch in "'\"":
-            quote = ch
-        elif ch in _SHELL_OPERATORS:
-            return f"shell operator {ch!r}"
-        i += 1
+        reason, i, quote = _shell_char_reject(cmd, i, quote)
+        if reason:
+            return reason
     return None
 
 
@@ -801,6 +824,27 @@ def _option_value(tok: str, values: Mapping[str, str]) -> tuple[Optional[str], O
     return None, None
 
 
+def _bad_post_dash_token(prog: str, tok: str, tail: frozenset[str]) -> bool:
+    """A flag after ``--`` that the runner's tail allowlist does not permit."""
+    return tok not in tail and not (prog == "cargo" and re.fullmatch(r"--test-threads=\d+", tok))
+
+
+def _consume_runner_option(
+    tok: str, args: list[str], i: int, bools: frozenset[str], values: Mapping[str, str]
+) -> tuple[bool, int]:
+    """``(bad, next index)`` for option ``tok``; a value flag may consume ``args[i]``."""
+    if tok in bools:
+        return False, i
+    name, val = _option_value(tok, values)
+    if name is None:
+        return True, i
+    if val is None:
+        if i >= len(args):
+            return True, i
+        val, i = args[i], i + 1
+    return bool(not re.fullmatch(values[name], val) or _unsafe_operand(val)), i
+
+
 def _bad_runner_token(prog: str, args: list[str]) -> Optional[str]:
     """The first token of ``prog``'s arguments outside its strict allowlist, else None."""
     bools, values, tail = _RUNNER_SPECS[prog]
@@ -812,23 +856,12 @@ def _bad_runner_token(prog: str, args: list[str]) -> Optional[str]:
             opts = False
             continue
         if not tok.startswith("-") or tok == "-":
-            if tok == "-" or _unsafe_operand(tok):
-                return tok
-            continue
-        if not opts:
-            if tok not in tail and not (prog == "cargo" and re.fullmatch(r"--test-threads=\d+", tok)):
-                return tok
-            continue
-        if tok in bools:
-            continue
-        name, val = _option_value(tok, values)
-        if name is None:
-            return tok
-        if val is None:
-            if i >= len(args):
-                return tok
-            val, i = args[i], i + 1
-        if not re.fullmatch(values[name], val) or _unsafe_operand(val):
+            bad = tok == "-" or _unsafe_operand(tok)
+        elif not opts:
+            bad = _bad_post_dash_token(prog, tok, tail)
+        else:
+            bad, i = _consume_runner_option(tok, args, i, bools, values)
+        if bad:
             return tok
     return None
 
@@ -1240,9 +1273,10 @@ def _arg_strings(args: Mapping[str, Any], keys: tuple[str, ...]) -> Optional[lis
         if k == "file_glob" and v in (None, "None", "null"):
             continue
         vals = [v] if isinstance(v, str) else list(v) if isinstance(v, (list, tuple)) and v else [None]
-        if not all(isinstance(x, str) and x.strip() for x in vals):
+        strs = [x for x in vals if isinstance(x, str) and x.strip()]
+        if len(strs) != len(vals):
             return None
-        out.extend(vals)
+        out.extend(strs)
     return out
 
 
@@ -1631,6 +1665,39 @@ def _normalize_winner(value: Any) -> str:
     raise ValueError(f"judge_fn returned an invalid winner {raw!r}; expected 'X', 'Y' or 'tie'")
 
 
+def _enforce_strict_vendor(
+    judge_model: Any, judge_provider: Any, judge_vendor: Optional[str], judge_named: bool, judge_in_play: bool,
+    unresolved: int, conflict: bool,
+) -> None:
+    """``strict_vendor``: raise ``ValueError`` for any unprovable or conflicting vendor family."""
+    if unresolved:
+        raise ValueError(
+            f"strict_vendor: cannot infer the vendor family of {unresolved} candidate(s); "
+            "pass each candidate's model or provider"
+        )
+    if judge_in_play and not judge_vendor:
+        what = repr(_judge_label(judge_model, judge_provider)) if judge_named else "a judge_fn with no judge model/provider"
+        raise ValueError(f"strict_vendor: cannot infer the vendor family of {what}")
+    if conflict:
+        raise ValueError(
+            f"strict_vendor: judge vendor {judge_vendor!r} matches a candidate vendor; "
+            "use a judge from a different vendor family"
+        )
+
+
+def _collect_vendor_advisories(
+    judge_vendor: Optional[str], judge_named: bool, judge_in_play: bool, unresolved: int, conflict: bool
+) -> list[str]:
+    advisories: list[str] = []
+    if conflict:
+        advisories.append(f"Judge vendor {judge_vendor!r} matches a candidate vendor; the verdict is not independent.")
+    if judge_in_play and unresolved:
+        advisories.append(f"{unresolved} candidate vendor(s) unknown; cross-vendor independence is unverified.")
+    if judge_named and not judge_vendor:
+        advisories.append("Judge vendor family unknown; cross-vendor independence is unverified.")
+    return advisories
+
+
 def _vendor_policy(
     judge_model: Any, judge_provider: Any, judge_vendor: Optional[str], has_judge_fn: bool,
     known: list[str], unresolved: int, strict_vendor: bool,
@@ -1645,26 +1712,9 @@ def _vendor_policy(
         independent = bool(judge_vendor) and not conflict and not unresolved
     advisories: list[str] = []
     if strict_vendor:
-        if unresolved:
-            raise ValueError(
-                f"strict_vendor: cannot infer the vendor family of {unresolved} candidate(s); "
-                "pass each candidate's model or provider"
-            )
-        if judge_in_play and not judge_vendor:
-            what = repr(_judge_label(judge_model, judge_provider)) if judge_named else "a judge_fn with no judge model/provider"
-            raise ValueError(f"strict_vendor: cannot infer the vendor family of {what}")
-        if conflict:
-            raise ValueError(
-                f"strict_vendor: judge vendor {judge_vendor!r} matches a candidate vendor; "
-                "use a judge from a different vendor family"
-            )
+        _enforce_strict_vendor(judge_model, judge_provider, judge_vendor, judge_named, judge_in_play, unresolved, conflict)
     else:
-        if conflict:
-            advisories.append(f"Judge vendor {judge_vendor!r} matches a candidate vendor; the verdict is not independent.")
-        if judge_in_play and unresolved:
-            advisories.append(f"{unresolved} candidate vendor(s) unknown; cross-vendor independence is unverified.")
-        if judge_named and not judge_vendor:
-            advisories.append("Judge vendor family unknown; cross-vendor independence is unverified.")
+        advisories = _collect_vendor_advisories(judge_vendor, judge_named, judge_in_play, unresolved, conflict)
     if has_judge_fn and not judge_named:
         advisories.append("judge_fn supplied without judge_model; cross-vendor independence is unverified.")
     return independent, advisories
@@ -1900,36 +1950,37 @@ def discover_skill_files(path: Any) -> list[Path]:
     return found
 
 
-def _run(args: Any) -> tuple[dict[str, Any], int]:
-    action = args.action
-    if action != "bloat" and getattr(args, "fail_on_over_budget", False):
-        raise ValueError("--fail-on-over-budget/--strict applies only to bloat (use --strict-vendor for ab)")
-    if action == "ab":
-        if len(args.inputs) != 2:
-            raise ValueError("ab needs exactly two candidate files")
-        if not args.phase:
-            raise ValueError("ab needs --phase")
-        res = evaluate_blind_ab(
-            _cli_candidate(args.inputs[0], args.label_a, args.model_a, getattr(args, "provider_a", None)),
-            _cli_candidate(args.inputs[1], args.label_b, args.model_b, getattr(args, "provider_b", None)),
-            phase=args.phase,
-            seed=args.seed,
-            judge_model=args.judge_model,
-            judge_provider=getattr(args, "judge_provider", None),
-            strict_vendor=bool(args.strict_vendor),
-            record_trail=bool(args.record),
-            dry_run=bool(getattr(args, "dry_run", False)),
-        )
-        return res, 0
-    if action == "audit":
-        if not args.phase:
-            raise ValueError("audit needs --phase")
-        results = []
-        for p in args.inputs:
-            audit = audit_barrier_leaks(_load_input(p), phase=args.phase)
-            results.append({"input": p, **audit})
-        clean = all(r["clean"] for r in results)
-        return {"ok": True, "action": "audit", "clean": clean, "results": results}, 0 if clean else 1
+def _run_ab(args: Any) -> tuple[dict[str, Any], int]:
+    if len(args.inputs) != 2:
+        raise ValueError("ab needs exactly two candidate files")
+    if not args.phase:
+        raise ValueError("ab needs --phase")
+    res = evaluate_blind_ab(
+        _cli_candidate(args.inputs[0], args.label_a, args.model_a, getattr(args, "provider_a", None)),
+        _cli_candidate(args.inputs[1], args.label_b, args.model_b, getattr(args, "provider_b", None)),
+        phase=args.phase,
+        seed=args.seed,
+        judge_model=args.judge_model,
+        judge_provider=getattr(args, "judge_provider", None),
+        strict_vendor=bool(args.strict_vendor),
+        record_trail=bool(args.record),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    return res, 0
+
+
+def _run_audit(args: Any) -> tuple[dict[str, Any], int]:
+    if not args.phase:
+        raise ValueError("audit needs --phase")
+    results = []
+    for p in args.inputs:
+        audit = audit_barrier_leaks(_load_input(p), phase=args.phase)
+        results.append({"input": p, **audit})
+    clean = all(r["clean"] for r in results)
+    return {"ok": True, "action": "audit", "clean": clean, "results": results}, 0 if clean else 1
+
+
+def _run_bloat(args: Any) -> tuple[dict[str, Any], int]:
     results = []
     for p in args.inputs:
         if not Path(p).expanduser().exists():
@@ -1945,26 +1996,40 @@ def _run(args: Any) -> tuple[dict[str, Any], int]:
             1 if over and gate else 0)
 
 
-def _render(res: Mapping[str, Any]) -> str:
-    action = res.get("action")
+def _run(args: Any) -> tuple[dict[str, Any], int]:
+    action = args.action
+    if action != "bloat" and getattr(args, "fail_on_over_budget", False):
+        raise ValueError("--fail-on-over-budget/--strict applies only to bloat (use --strict-vendor for ab)")
+    if action == "ab":
+        return _run_ab(args)
     if action == "audit":
-        lines = []
-        for r in res["results"]:
-            lines.append(f"{'CLEAN' if r['clean'] else 'LEAK'}: {r['input']} ({r['phase']}, "
-                         f"{r['inspected_actions']} actions, {r['ignored_mentions']} quoted mentions ignored)")
-            for f in r["findings"]:
-                lines.append(f"  [{f['rule']}] {f['evidence']}")
-        return "\n".join(lines)
-    if action == "bloat":
-        lines = []
-        for r in res["results"]:
-            line = (f"{r['status'].upper()}: {r['source']} ~{r['estimated_tokens']} tokens "
-                    f"({r['chars']} chars, {r['lines']} lines, {r['words']} words, {r['headings']} headings; "
-                    f"soft {r['soft_tokens']} / hard {r['hard_tokens']})")
-            if r.get("delta"):
-                line += f" delta {r['delta']['estimated_tokens']:+d} tokens"
-            lines.append(line)
-        return "\n".join(lines)
+        return _run_audit(args)
+    return _run_bloat(args)
+
+
+def _render_audit(res: Mapping[str, Any]) -> str:
+    lines = []
+    for r in res["results"]:
+        lines.append(f"{'CLEAN' if r['clean'] else 'LEAK'}: {r['input']} ({r['phase']}, "
+                     f"{r['inspected_actions']} actions, {r['ignored_mentions']} quoted mentions ignored)")
+        for f in r["findings"]:
+            lines.append(f"  [{f['rule']}] {f['evidence']}")
+    return "\n".join(lines)
+
+
+def _render_bloat(res: Mapping[str, Any]) -> str:
+    lines = []
+    for r in res["results"]:
+        line = (f"{r['status'].upper()}: {r['source']} ~{r['estimated_tokens']} tokens "
+                f"({r['chars']} chars, {r['lines']} lines, {r['words']} words, {r['headings']} headings; "
+                f"soft {r['soft_tokens']} / hard {r['hard_tokens']})")
+        if r.get("delta"):
+            line += f" delta {r['delta']['estimated_tokens']:+d} tokens"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _render_ab(res: Mapping[str, Any]) -> str:
     lines = [
         f"Blind A/B {res['pair_id']} ({res['phase']}, {res['mode']}, seed={res['seed']}): "
         f"winner {res['winner']} -> {res['winner_label'] or '-'} ({res['decided_by']})",
@@ -1976,6 +2041,15 @@ def _render(res: Mapping[str, Any]) -> str:
     if res.get("dry_run"):
         lines.append("  Dry run: trail.db not written.")
     return "\n".join(lines)
+
+
+def _render(res: Mapping[str, Any]) -> str:
+    action = res.get("action")
+    if action == "audit":
+        return _render_audit(res)
+    if action == "bloat":
+        return _render_bloat(res)
+    return _render_ab(res)
 
 
 def run_eval_cli(args: Any) -> int:

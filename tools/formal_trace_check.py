@@ -110,7 +110,7 @@ def emit_panel_traces() -> str:
     lines: list[str] = []
     for trace_id, steps in PANEL_SCENARIOS:
         lanes: list[dict[str, Any]] = []
-        records = [("init", {}, _panel_state(aggregate([])))]
+        records: list[tuple[str, dict[str, Any], dict[str, Any]]] = [("init", {}, _panel_state(aggregate([])))]
         for event, args in steps:
             _apply_panel_step(lanes, event, args)
             records.append((event, dict(args), _panel_state(aggregate([dict(lane) for lane in lanes]))))

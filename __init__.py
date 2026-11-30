@@ -115,9 +115,45 @@ def _parse_frontmatter(skill_md: Path) -> tuple[str, dict[str, Any]]:
         return "", {}
 
 
-def register(ctx: Any) -> None:
-    """Register Factonio's auxiliary model slots, skills, tools, CLI, watchdog, and blueprint."""
-    # 1. Per-phase configurable model slots (Hermes native Auxiliary Models picker)
+_BLUEPRINT_SPECS: tuple[dict[str, Any], ...] = (
+    # Optional Automation Blueprint for outlier retrospectives
+    {
+        "key": "retro",
+        "log_label": "blueprint",
+        "title": "Factonio Phase Retro",
+        "description": "/correct retro: mine Kanban metrics and the trail.db decision trail for recurring mistakes and propose proven, highest-rung fixes.",
+        "schedule_template": "every 6h",
+        "prompt_template": RETRO_BLUEPRINT_PROMPT,
+        "tags": ["factonio", "retro", "engineering"],
+    },
+    # Automation Blueprint for read-only repo verification harness drift audits
+    {
+        "key": "harness-audit",
+        "log_label": "harness-audit blueprint",
+        "title": "Factonio Harness Drift Audit",
+        "description": "Read-only audit of every registered repo's .factonio/ verification harness for uncovered changes, stale features, and new/removed routes or CLI commands.",
+        "schedule_template": "every 24h",
+        "prompt_template": HARNESS_AUDIT_BLUEPRINT_PROMPT,
+        "tags": ["factonio", "harness", "verification", "engineering"],
+    },
+    # Automation Blueprint for Hermes-native GitHub Issues intake (no Slack or IDE glue)
+    {
+        "key": "issue-intake",
+        "log_label": "issue-intake blueprint",
+        "title": "Factonio Issue Intake",
+        "description": (
+            "Triage GitHub issues: stop-the-line escalation, ownership allowlist, dedup, .factonio/ translation, "
+            "2x reproduction and verify-existing-fix before starting a bug workstream."
+        ),
+        "schedule_template": "every 1h",
+        "prompt_template": ISSUE_INTAKE_BLUEPRINT_PROMPT,
+        "tags": ["factonio", "issues", "intake", "engineering"],
+    },
+)
+
+
+def _register_auxiliary_tasks(ctx: Any) -> None:
+    """Per-phase configurable model slots (Hermes native Auxiliary Models picker)."""
     for spec in AUX_TASK_SPECS:
         try:
             ctx.register_auxiliary_task(
@@ -129,7 +165,9 @@ def register(ctx: Any) -> None:
         except Exception as exc:
             logger.debug("factonio auxiliary task %s skipped: %s", spec["key"], exc)
 
-    # 2. Bundled phase skills (read-only, resolvable as `factonio:<name>`)
+
+def _register_skills(ctx: Any) -> None:
+    """Bundled phase skills (read-only, resolvable as `factonio:<name>`)."""
     skills_root = PLUGIN_DIR / "skills"
     for skill_name in SKILL_NAMES:
         skill_md = skills_root / skill_name / "SKILL.md"
@@ -137,7 +175,10 @@ def register(ctx: Any) -> None:
             desc, fm = _parse_frontmatter(skill_md)
             ctx.register_skill(skill_name, skill_md, desc, fm)
 
-    # 3. Slim orchestrator prompt section (only on interactive/non-worker sessions)
+
+def _register_prompt_section(ctx: Any) -> None:
+    """Slim orchestrator prompt section (only on interactive/non-worker sessions)."""
+
     def _prompt_section(session_info: Any) -> str:
         if os.environ.get("HERMES_KANBAN_TASK"):
             return ""
@@ -155,11 +196,10 @@ def register(ctx: Any) -> None:
         max_chars=3000,
     )
 
-    # 4. Agent tools & CLI subcommand
-    register_tools(ctx)
-    register_cli(ctx, PLUGIN_DIR)
 
-    # 5. In-process Kanban dispatch-tick watchdog
+def _register_watchdog(ctx: Any) -> None:
+    """In-process Kanban dispatch-tick watchdog."""
+
     def _on_tick(**kwargs: Any) -> None:
         run_watchdog_tick(
             ctx,
@@ -169,53 +209,32 @@ def register(ctx: Any) -> None:
 
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 
-    # 6. Optional Automation Blueprint for outlier retrospectives
-    try:
-        ctx.register_automation_blueprint(
-            "retro",
-            title="Factonio Phase Retro",
-            description="/correct retro: mine Kanban metrics and the trail.db decision trail for recurring mistakes and propose proven, highest-rung fixes.",
-            schedule_template="every 6h",
-            prompt_template=RETRO_BLUEPRINT_PROMPT,
-            category="engineering",
-            deliver_default="origin",
-            skills=[f"{PLUGIN_ID}:orchestrator"],
-            tags=["factonio", "retro", "engineering"],
-        )
-    except Exception as exc:
-        logger.debug("factonio blueprint registration skipped: %s", exc)
 
-    # 7. Automation Blueprint for read-only repo verification harness drift audits
-    try:
-        ctx.register_automation_blueprint(
-            "harness-audit",
-            title="Factonio Harness Drift Audit",
-            description="Read-only audit of every registered repo's .factonio/ verification harness for uncovered changes, stale features, and new/removed routes or CLI commands.",
-            schedule_template="every 24h",
-            prompt_template=HARNESS_AUDIT_BLUEPRINT_PROMPT,
-            category="engineering",
-            deliver_default="origin",
-            skills=[f"{PLUGIN_ID}:orchestrator"],
-            tags=["factonio", "harness", "verification", "engineering"],
-        )
-    except Exception as exc:
-        logger.debug("factonio harness-audit blueprint registration skipped: %s", exc)
+def _register_blueprints(ctx: Any) -> None:
+    """Automation Blueprints; a host without blueprint support skips them individually."""
+    for spec in _BLUEPRINT_SPECS:
+        try:
+            ctx.register_automation_blueprint(
+                spec["key"],
+                title=spec["title"],
+                description=spec["description"],
+                schedule_template=spec["schedule_template"],
+                prompt_template=spec["prompt_template"],
+                category="engineering",
+                deliver_default="origin",
+                skills=[f"{PLUGIN_ID}:orchestrator"],
+                tags=list(spec["tags"]),
+            )
+        except Exception as exc:
+            logger.debug("factonio %s registration skipped: %s", spec["log_label"], exc)
 
-    # 8. Automation Blueprint for Hermes-native GitHub Issues intake (no Slack or IDE glue)
-    try:
-        ctx.register_automation_blueprint(
-            "issue-intake",
-            title="Factonio Issue Intake",
-            description=(
-                "Triage GitHub issues: stop-the-line escalation, ownership allowlist, dedup, .factonio/ translation, "
-                "2x reproduction and verify-existing-fix before starting a bug workstream."
-            ),
-            schedule_template="every 1h",
-            prompt_template=ISSUE_INTAKE_BLUEPRINT_PROMPT,
-            category="engineering",
-            deliver_default="origin",
-            skills=[f"{PLUGIN_ID}:orchestrator"],
-            tags=["factonio", "issues", "intake", "engineering"],
-        )
-    except Exception as exc:
-        logger.debug("factonio issue-intake blueprint registration skipped: %s", exc)
+
+def register(ctx: Any) -> None:
+    """Register Factonio's auxiliary model slots, skills, tools, CLI, watchdog, and blueprint."""
+    _register_auxiliary_tasks(ctx)
+    _register_skills(ctx)
+    _register_prompt_section(ctx)
+    register_tools(ctx)
+    register_cli(ctx, PLUGIN_DIR)
+    _register_watchdog(ctx)
+    _register_blueprints(ctx)
