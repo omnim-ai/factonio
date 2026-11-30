@@ -196,3 +196,30 @@ export function wsName(tenant: string | null | undefined, repos: Iterable<unknow
   }
   return { repo: null, slug: tenant }
 }
+
+/** Status-bar counts as served by `GET /status`; any field may be missing on older backends. */
+export interface StatusPillCounts {
+  running?: unknown
+  blocked?: unknown
+  triage?: unknown
+  unresolved_attention?: unknown
+}
+
+export interface StatusPillSummary {
+  running: number
+  attention: number
+  dot: 'red' | 'green' | 'muted'
+  label: string
+}
+
+const countOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null)
+
+// Attention = `unresolved_attention` (blocked + triage + unresolved reject/inconclusive verdicts) when the
+// backend sends a valid count; older backends that omit it fall back to blocked + triage.
+export function statusPillSummary(counts: StatusPillCounts | null | undefined): StatusPillSummary {
+  const c: StatusPillCounts = counts && typeof counts === 'object' ? counts : {}
+  const running = countOrNull(c.running) ?? 0
+  const attention = countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0)
+  const dot = attention ? 'red' : (running ? 'green' : 'muted')
+  return { running, attention, dot, label: running || attention ? `Factonio ${running} run · ${attention} attn` : 'Factonio idle' }
+}

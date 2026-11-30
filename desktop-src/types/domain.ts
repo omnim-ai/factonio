@@ -615,6 +615,8 @@ export interface StatusCounts {
   running: number
   blocked: number
   triage: number
+  /** Additive (Unit 1): blocked + triage + unresolved reject/inconclusive verdicts; absent on older backends. */
+  unresolved_attention?: number | null
 }
 
 /** `GET /status`: the status pill's summary. */

@@ -86,6 +86,14 @@ function focusComposer(composer: MaybeComposer) {
   try { if (typeof composer?.focus === 'function') composer.focus(null) } catch { /* focus is best-effort */ }
 }
 
+async function prefillComposer(composer: MaybeComposer, text: string) {
+  if (!(await placeInComposer(composer, text))) return false
+  focusComposer(composer)
+  return true
+}
+
+const hasComposerPrefill = (composer: MaybeComposer) => typeof composer?.insertText === 'function' || typeof composer?.setDraft === 'function'
+
 // Clipboard fallback for the reply prompt: ctx.os first, then navigator; any throw means not copied.
 async function copyReplyPrompt(ctx: PluginContext, text: string) {
   try {
@@ -102,16 +110,33 @@ async function copyReplyPrompt(ctx: PluginContext, text: string) {
 // clear notice when this host has no composer draft API or no composer is mounted.
 export async function replyInChat(ctx: PluginContext, card: Card) {
   const text = formatReplyPrompt(card)
-  const composer: MaybeComposer = host.composer
-  if (await placeInComposer(composer, text)) {
-    focusComposer(composer)
-    return 'composer'
-  }
+  if (await prefillComposer(host.composer, text)) return 'composer'
   const copied = await copyReplyPrompt(ctx, text)
   host.notify(copied
     ? { kind: 'info', message: 'No chat composer is open; copied the reply prompt. Paste it into the thread.' }
     : { kind: 'error', message: 'No chat composer is open and the reply prompt could not be copied.' })
   return copied ? 'clipboard' : 'failed'
+}
+
+export type MarkStepDoneResult = 'composer' | 'clipboard' | 'submitted' | 'failed'
+
+// `::your-turn` Mark Done: on hosts with a draft API, prefill + focus the composer (never sends) like
+// replyInChat, copying to the clipboard when no composer is open; direct submit only on older hosts.
+export async function markStepDone(text: string, sessionId: string | null | undefined): Promise<MarkStepDoneResult> {
+  const composer: MaybeComposer = host.composer
+  if (hasComposerPrefill(composer)) {
+    if (await prefillComposer(composer, text)) return 'composer'
+    const copied = await writeNavigatorClipboard(text)
+    host.notify(copied
+      ? { kind: 'info', message: 'No chat composer is open; copied the reply. Paste it into the thread.' }
+      : { kind: 'error', message: 'No chat composer is open and the reply could not be copied.' })
+    return copied ? 'clipboard' : 'failed'
+  }
+  try {
+    if (typeof composer?.submit === 'function' && composer.submit(sessionId ?? null, text) !== false) return 'submitted'
+  } catch { /* fall through to the error notice */ }
+  host.notify({ kind: 'error', message: 'Could not send the reply to the chat.' })
+  return 'failed'
 }
 
 const isAllowedChoice = (v: unknown, allowed: readonly string[]): v is string => typeof v === 'string' && allowed.includes(v)

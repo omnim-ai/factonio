@@ -1,3 +1,5 @@
+import { markStepDone } from '../../api/host'
+import type { MarkStepDoneResult } from '../../api/host'
 import { host, useState } from '../../api/runtime'
 
 /** `::your-turn{do="…" where="…" cmd="…"}` directive attributes, as parsed by the transcript. */
@@ -17,8 +19,12 @@ function yourTurnFields(attrs: YourTurnAttrs | null | undefined) {
   }
 }
 
+type MarkState = 'pending' | Exclude<MarkStepDoneResult, 'failed'>
+
+const MARK_DONE_LABEL: Readonly<Record<MarkState, string>> = { pending: 'Mark Done', composer: 'Prefilled', clipboard: 'Copied', submitted: 'Done' }
+
 export function YourTurnCard({ attrs, sessionId }: YourTurnCardProps) {
-  const [done, setDone] = useState(false)
+  const [mark, setMark] = useState<MarkState | null>(null)
   const { step, where, cmd } = yourTurnFields(attrs)
 
   const copyCmd = () => {
@@ -29,11 +35,10 @@ export function YourTurnCard({ attrs, sessionId }: YourTurnCardProps) {
     )
   }
 
-  const markDone = () => {
-    setDone(true)
-    const msg = `Done: ${step}.`
-    if (sessionId !== undefined) host.composer.submit(sessionId, msg)
-    else host.composer.submit(null, msg)
+  const markDone = async () => {
+    setMark('pending')
+    const result = await markStepDone(`Done: ${step}.`, sessionId)
+    setMark(result === 'failed' ? null : result)
   }
 
   return <div className="fc-step">
@@ -44,7 +49,7 @@ export function YourTurnCard({ attrs, sessionId }: YourTurnCardProps) {
     {cmd ? <pre className="fc-step-cmd">{cmd}</pre> : null}
     <div className="fc-step-actions">
       {cmd ? <button type="button" className="fc-btn" onClick={copyCmd}>{'Copy'}</button> : null}
-      <button type="button" className="fc-btn" disabled={done} onClick={markDone}>{done ? 'Done' : 'Mark Done'}</button>
+      <button type="button" className="fc-btn" data-action="mark-done" data-state={mark || 'idle'} disabled={mark !== null} onClick={markDone}>{mark ? MARK_DONE_LABEL[mark] : 'Mark Done'}</button>
     </div>
   </div>
 }
