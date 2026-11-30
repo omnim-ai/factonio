@@ -54,6 +54,116 @@ INACTIVE_CARD_STATUSES: tuple[str, ...] = ("done", "archived", "cancelled")
 CLOSE_PR_REASONS: tuple[str, ...] = ("superseded", "abandoned")
 
 VERIFY_PHASES: frozenset[str] = frozenset({"verify-diff", "verify-blackbox"})
+
+# --- GLOSSARY.md read-compatibility ----------------------------------------------------------------
+# Canonical names (`build`, `verify-code`, `verify-behavior`) are accepted on read and mapped onto the
+# legacy internal keys that writers, skills and stored rows still use.
+PHASE_ALIASES: dict[str, str] = {"build": "implement"}
+# Card / eval phases: every internal key plus canonical, legacy and separator spellings.
+CARD_PHASES: tuple[str, ...] = ("define", "design", "implement", "verify-diff", "verify-blackbox", "verify-formal")
+CARD_PHASE_ALIASES: dict[str, str] = {
+    "build": "implement",
+    "implementation": "implement",
+    "verify-code": "verify-diff",
+    "verify_code": "verify-diff",
+    "verify:code": "verify-diff",
+    "code-check": "verify-diff",
+    "code_check": "verify-diff",
+    "verify-diff": "verify-diff",
+    "verify_diff": "verify-diff",
+    "verify:diff": "verify-diff",
+    "diff": "verify-diff",
+    "verify-behavior": "verify-blackbox",
+    "verify_behavior": "verify-blackbox",
+    "verify:behavior": "verify-blackbox",
+    "behavior-check": "verify-blackbox",
+    "behavior_check": "verify-blackbox",
+    "verify-blackbox": "verify-blackbox",
+    "verify_blackbox": "verify-blackbox",
+    "verify:blackbox": "verify-blackbox",
+    "blackbox": "verify-blackbox",
+    "black-box": "verify-blackbox",
+    "verify-formal": "verify-formal",
+    "verify_formal": "verify-formal",
+    "verify:formal": "verify-formal",
+    "formal": "verify-formal",
+    "definition": "define",
+}
+_CODE_SUBPHASE_KEYS: tuple[str, ...] = ("verify_code", "verify-code", "verify_diff", "verify-diff")
+_BEHAVIOR_SUBPHASE_KEYS: tuple[str, ...] = ("verify_behavior", "verify-behavior", "verify_blackbox", "verify-blackbox")
+# Per-repo `models.<key>` lookup order for a verification subphase: canonical keys before legacy ones.
+VERIFY_SUBPHASE_KEYS: dict[str, tuple[str, ...]] = {
+    **{key: _CODE_SUBPHASE_KEYS for key in _CODE_SUBPHASE_KEYS},
+    **{key: _BEHAVIOR_SUBPHASE_KEYS for key in _BEHAVIOR_SUBPHASE_KEYS},
+}
+TRAIL_PHASE_ALIASES: dict[str, str] = {"build": "implement"}
+# Legacy internal phase -> canonical GLOSSARY.md name.
+GLOSSARY_CANONICAL_PHASES: dict[str, str] = {
+    "implement": "build",
+    "verify-diff": "verify-code",
+    "verify-blackbox": "verify-behavior",
+}
+_TRAIL_FILTER_PAIRS: dict[str, tuple[str, ...]] = {
+    **{name: (legacy, canon) for legacy, canon in GLOSSARY_CANONICAL_PHASES.items() for name in (legacy, canon)},
+}
+
+
+def _phase_key(phase: Any, what: str) -> str:
+    if not isinstance(phase, str):
+        raise ValueError(f"{what} must be a string; got {type(phase).__name__}")
+    return phase.strip().lower()
+
+
+def normalize_phase(phase: Any) -> str:
+    """Model-slot phase (`PHASES`, or canonical ``build``) -> its internal key; ``ValueError`` otherwise."""
+    key = _phase_key(phase, "phase")
+    key = PHASE_ALIASES.get(key, key)
+    if key not in PHASES:
+        raise ValueError(f"Unknown Factonio phase {phase!r} (expected one of {', '.join(PHASES)}, build)")
+    return key
+
+
+def normalize_card_phase(phase: Any) -> str:
+    """Card / eval phase in any canonical, legacy or separator spelling -> one of `CARD_PHASES`."""
+    key = _phase_key(phase, "phase")
+    key = CARD_PHASE_ALIASES.get(key, key)
+    if key not in CARD_PHASES:
+        raise ValueError(f"unknown phase {phase!r}; expected one of {', '.join(CARD_PHASES)}")
+    return key
+
+
+def normalize_verify_subphase_keys(subphase: Any) -> tuple[str, ...]:
+    """Ordered per-repo ``models`` keys for a verification subphase; ``ValueError`` on an unknown one."""
+    keys = VERIFY_SUBPHASE_KEYS.get(_phase_key(subphase, "subphase"))
+    if keys is None:
+        raise ValueError(f"Unknown verification subphase {subphase!r} (expected one of {', '.join(VERIFY_SUBPHASE_KEYS)})")
+    return keys
+
+
+def normalize_trail_phase(phase: Any) -> str:
+    """`trail.db` decision phase (`TRAIL_PHASES`, or canonical ``build``) -> the stored key; ``ValueError`` otherwise."""
+    key = _phase_key(phase, "phase")
+    key = TRAIL_PHASE_ALIASES.get(key, key)
+    if key not in TRAIL_PHASES:
+        raise ValueError(f"Unknown trail phase {phase!r} (expected one of {', '.join(TRAIL_PHASES)}, build)")
+    return key
+
+
+def trail_phase_filter_values(phase: str) -> tuple[str, ...]:
+    """Stored phase spellings a ``phase`` read filter matches: legacy + canonical pairs, else the stripped value."""
+    if not isinstance(phase, str):
+        raise ValueError(f"phase must be a string; got {type(phase).__name__}")
+    stripped = phase.strip()
+    return _TRAIL_FILTER_PAIRS.get(stripped.lower(), (stripped,))
+
+
+def canonical_glossary_phase(phase: str) -> str:
+    """Legacy internal phase -> canonical GLOSSARY.md name (``implement`` -> ``build``); others unchanged."""
+    if not isinstance(phase, str):
+        raise ValueError(f"phase must be a string; got {type(phase).__name__}")
+    return GLOSSARY_CANONICAL_PHASES.get(phase.strip().lower(), phase)
+
+
 PASS_VERDICTS: frozenset[str] = frozenset({"pass"})
 REJECT_VERDICTS: frozenset[str] = frozenset({"reject", "fail", "block", "changes_requested"})
 # Tri-state verification: `inconclusive` is never a pass and always needs attention.

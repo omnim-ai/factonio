@@ -21,6 +21,7 @@ SLUG_RE = re.compile(r"[^a-z0-9-]+")
 SAFE_TENANT_RE = SLUG_RE
 TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 ARENA_ID_RE = re.compile(r"^ar_[0-9a-f]{6,32}$")
+UNIT_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
 
 _GITHUB_URL_RE = re.compile(
     r"^(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
@@ -159,3 +160,18 @@ def validate_tenant_slug(value: Any, field: str = "tenant") -> str:
     ):
         raise ValueError(f"{field} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ (no '..').")
     return value
+
+
+def validate_unit_slug(value: Any, field: str = "unit") -> str:
+    """A `Unit` slug: lowercase kebab-case `UNIT_SLUG_RE` after ``strip().lower()``; idempotent.
+
+    Non-strings, non-UTF-8, NUL / control / ANSI / line-separator characters and any holdout reference
+    are refused (``ValueError``) before normalization, so nothing is silently coerced into a valid slug.
+    """
+    require_clean_str(value, field)
+    if _CONTROL_CHARS_RE.search(value) or contains_holdout_reference(value):
+        raise ValueError(f"{field} must not contain control characters or Information Barrier references")
+    slug = value.strip().lower()
+    if not UNIT_SLUG_RE.fullmatch(slug) or contains_holdout_reference(slug):
+        raise ValueError(f"{field} must be a lowercase kebab-case slug matching {UNIT_SLUG_RE.pattern}; got {value!r}")
+    return slug

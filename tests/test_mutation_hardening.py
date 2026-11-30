@@ -852,5 +852,198 @@ class TestQuintVocabularyHardening(unittest.TestCase):
                          ("layer_a_and_b", "layer_a_deterministic"))
 
 
+class TestGlossaryAliasHardening(unittest.TestCase):
+    """Glossary read-compat aliases (`vocabulary`), `validate_unit_slug` and canonical evidence keys."""
+
+    def test_phase_normalizers_exact_outputs_and_rejections(self):
+        from factonio import vocabulary as v
+
+        self.assertEqual(v.normalize_phase("build"), "implement")
+        self.assertEqual(v.normalize_phase(" Verify "), "verify")
+        self.assertEqual(v.normalize_card_phase("code_check"), "verify-diff")
+        self.assertEqual(v.normalize_card_phase("Behavior-Check"), "verify-blackbox")
+        self.assertEqual(v.normalize_card_phase("design"), "design")
+        self.assertEqual(v.normalize_trail_phase("build"), "implement")
+        self.assertEqual(v.normalize_trail_phase("retro"), "retro")
+        self.assertEqual(v.normalize_verify_subphase_keys("verify-diff")[0], "verify_code")
+        self.assertEqual(v.normalize_verify_subphase_keys("verify_blackbox")[-1], "verify-blackbox")
+        for fn in (v.normalize_phase, v.normalize_card_phase, v.normalize_trail_phase, v.normalize_verify_subphase_keys,
+                   v.trail_phase_filter_values, v.canonical_glossary_phase):
+            with self.assertRaisesRegex(ValueError, "must be a string; got NoneType"):
+                fn(None)
+        for fn, bad in ((v.normalize_phase, "verify-code"), (v.normalize_card_phase, "verify"),
+                        (v.normalize_trail_phase, "verify-code"), (v.normalize_verify_subphase_keys, "verify")):
+            with self.assertRaises(ValueError):
+                fn(bad)
+
+    def test_filter_values_and_canonical_names(self):
+        from factonio import vocabulary as v
+
+        self.assertEqual(v.trail_phase_filter_values(" BUILD "), ("implement", "build"))
+        self.assertEqual(v.trail_phase_filter_values("verify-behavior"), ("verify-blackbox", "verify-behavior"))
+        self.assertEqual(v.trail_phase_filter_values(" Gate "), ("Gate",))
+        self.assertEqual(v.canonical_glossary_phase(" Implement "), "build")
+        self.assertEqual(v.canonical_glossary_phase("Define"), "Define")
+
+    def test_validate_unit_slug_boundaries(self):
+        from factonio.validators import validate_unit_slug
+
+        self.assertEqual(validate_unit_slug(" A1-b "), "a1-b")
+        self.assertEqual(validate_unit_slug("z" * 64), "z" * 64)
+        for bad in ("z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                validate_unit_slug(bad)
+        with self.assertRaisesRegex(ValueError, "^slug must not contain control"):
+            validate_unit_slug("a\nb", field="slug")
+        with self.assertRaisesRegex(ValueError, "^slug must be a lowercase kebab-case"):
+            validate_unit_slug("a b", field="slug")
+
+    def test_parse_unit_slug_and_lane_units(self):
+        from factonio.verification import panel_lane, parse_unit_slug, summarize_panel
+
+        self.assertEqual(parse_unit_slug("x\n- Unit: `u-1`\ny"), "u-1")
+        self.assertEqual(parse_unit_slug("- Unit: u-1"), "u-1")
+        self.assertEqual(parse_unit_slug("- Unit: `u-1`\n- Unit: u-1"), "u-1")
+        for body in (None, "", "- Unit: `u-1`\n- Unit: u-2", "- Unit: `bad slug`", "- Unit: `holdout`", "- Unit: x y"):
+            self.assertIsNone(parse_unit_slug(body), repr(body))
+        tag = {"vendor": "openai", "model": "m"}
+        lane = panel_lane({"id": "a", "title": "[verify:diff] x", "status": "done", "body": "- Unit: `u`"}, [], tag)
+        self.assertEqual(lane["unit"], "u")
+        self.assertEqual(summarize_panel("vp_x", [{**lane, "unit": None}, {**lane, "unit": "w"}])["unit"], "w")
+        self.assertIsNone(summarize_panel("vp_x", [{**lane, "unit": None}])["unit"])
+
+    def test_canonical_classification(self):
+        from factonio.verification import classify_phase
+
+        self.assertEqual(classify_phase({"skills": ["factonio:verify-code"]}), "verify-diff")
+        self.assertEqual(classify_phase({"skills": ["factonio:verify-behavior"]}), "verify-blackbox")
+        self.assertEqual(classify_phase({"skills": ["factonio:build"]}), "implement")
+        self.assertEqual(classify_phase({"title": "[verify:code] x"}), "verify-diff")
+        self.assertEqual(classify_phase({"title": "[verify:behavior] x"}), "verify-blackbox")
+        self.assertEqual(classify_phase({"title": "[build] x"}), "implement")
+
+    def test_canonical_evidence_keys(self):
+        from factonio import verification as ver
+
+        ok = {"branch": "b", "base_branch": "m", "head_sha": SHA}
+        self.assertTrue(ver._layer_a_row_matches(ok, branch="b", base_branch="m", sha=SHA))
+        self.assertTrue(ver._layer_a_row_matches({**ok, "behavior_card_id": None}, branch="b", base_branch="m", sha=SHA))
+        for key in ("verify_behavior_task_id", "behavior_card_id", "verify_blackbox_task_id", "blackbox_card_id"):
+            self.assertFalse(ver._layer_a_row_matches({**ok, key: ""}, branch="b", base_branch="m", sha=SHA), key)
+        self.assertFalse(ver._layer_a_row_matches(ok, branch="b", base_branch="m", sha=SHA2))
+        self.assertEqual(ver._evidence_id({"a": None, "b": 0}, ("a", "b")), 0)
+        self.assertEqual(ver._evidence_id({"a": "x", "b": "y"}, ("a", "b")), "x")
+        self.assertIsNone(ver._evidence_id({}, ("a",)))
+        rows = [{"decision": "spawn_verify", "evidence": {"panel_id": "vp_1", "panel_lanes": [
+            {"verify_code_task_id": "c", "verify_diff_task_id": "c", "verify_behavior_task_id": "b"}, "junk"]}}]
+        from unittest import mock
+
+        with mock.patch.object(ver, "query_decisions_safe", return_value=rows):
+            self.assertEqual(ver.expected_panel_lane_ids("vp_1", []), ["c", "b"])
+
+
+class TestUnitRetryClosureHardening(unittest.TestCase):
+    def _card(self, cid: str, *, unit: Optional[str] = None, status: str = "done", skill: str = "factonio:implement",
+              tenant: str = "t", pr: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        card: dict[str, Any] = {"id": cid, "status": status, "tenant": tenant, "skills": [skill],
+                                "body": f"- Unit: `{unit}`" if unit else ""}
+        if pr is not None:
+            card["pr"] = pr
+        return card
+
+    def test_summarize_unit_retries_exact_counts(self):
+        from factonio.verification import summarize_unit_retries
+
+        tasks = [self._card("a", unit="u"), self._card("b", unit="u"), self._card("c", unit="u", status="cancelled"),
+                 self._card("d", unit="u", status="Cancelled"), self._card("e", skill="factonio:verify-diff", unit="u")]
+        runs = {"a": [{}, {}, {}], "c": [{}], "e": [{}, {}]}
+        out = summarize_unit_retries(tasks, runs, max_retries=2)
+        u = out["by_unit"]["u"]
+        self.assertEqual(u["card_ids"], ["a", "b", "c"])
+        self.assertEqual((u["card_count"], u["run_count"], u["executions"], u["retries"]), (3, 4, 5, 4))
+        self.assertEqual((u["max_retries"], u["retries_remaining"], u["budget_exhausted"]), (2, 0, True))
+        self.assertEqual((u["tenant"], u["unit"]), ("t", "u"))
+        self.assertEqual(out["by_card"], {"a": 2, "b": 0, "c": 0, "e": 1})
+        self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"], out["total_executions"]),
+                         (1, 1, 4, 5))
+        one = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}]}, max_retries=1)["by_unit"]["u"]
+        self.assertEqual((one["executions"], one["retries"], one["retries_remaining"], one["budget_exhausted"]),
+                         (1, 0, 1, False))
+        self.assertEqual(summarize_unit_retries([self._card("a", unit="u")], {}, max_retries=1)["units_with_retries"], 0)
+        edge = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}, {}, {}]}, max_retries=2)["by_unit"]["u"]
+        self.assertEqual((edge["retries"], edge["retries_remaining"], edge["budget_exhausted"]), (2, 0, True))
+        multi = summarize_unit_retries([self._card("a", unit="u"), self._card("b", unit="u", tenant="t2")], {})
+        self.assertEqual(sorted(multi["by_unit"]), [("t", "u"), ("t2", "u")])
+        self.assertIsNone(summarize_unit_retries([], {}, max_retries=0)["max_retries"])
+        self.assertEqual(summarize_unit_retries([{"id": None}, "x", {"id": "z", "runs": 1}], {"z": ({},)})["by_card"],
+                         {"z": 0})
+
+    def test_check_unit_retry_budget_boundaries(self):
+        from factonio.verification import check_unit_retry_budget as check
+
+        self.assertEqual(check(None, 0), (True, ""))
+        self.assertEqual(check({"executions": 0}, 0), (True, ""))
+        self.assertEqual(check({"executions": 2}, 2), (True, ""))
+        self.assertEqual(check({"executions": 1}, 1), (True, ""))
+        self.assertFalse(check({"executions": 2}, 1)[0])
+        self.assertFalse(check({"executions": 1}, 0)[0])
+        self.assertFalse(check({"executions": -1}, 5)[0])
+        self.assertFalse(check({"executions": False}, 5)[0])
+        self.assertFalse(check("x", 5)[0])  # type: ignore[arg-type]
+        self.assertEqual(check({"executions": 3}, 2)[1],
+                         "Retry budget exhausted: 2 of 2 retries used; another Build would be retry 3.")
+
+    def test_classify_phase_from_card(self):
+        from factonio.verification import classify_phase_from_card as cls
+
+        self.assertEqual(cls({"phase": "build"}), "implement")
+        self.assertEqual(cls({"phase": "other", "title": "[define] x"}), "define")
+        self.assertEqual(cls({"phase": 3, "skills": ["factonio:build"]}), "implement")
+        self.assertEqual(cls({"title": "x"}), "other")
+
+    def test_workstream_closure_boundaries(self):
+        from factonio.verification import evaluate_workstream_closure as close
+
+        pr = {"repo": "A/B", "number": 1}
+        done = self._card("a", pr=pr)
+        self.assertEqual(close("feature", [done], [{"repo": "a/b", "number": 1}]),
+                         {"closed": True, "reason": "all_units_merged", "units_total": 1, "merged_units": 1,
+                          "active_cards": 0})
+        self.assertTrue(close("feature", [done], [{"repo": None, "number": 1}])["closed"])
+        self.assertTrue(close("feature", [done], [{"number": 1}])["closed"])
+        for bad in (False, 0, 123, {}, [], "", "   "):
+            with self.subTest(repo=bad):
+                res = close("feature", [done], [{"repo": bad, "number": 1}])
+                self.assertEqual((res["closed"], res["merged_units"]), (False, 0))
+        self.assertFalse(close("feature", [done], [{"repo": "a/b", "number": 2}])["closed"])
+        self.assertFalse(close("feature", [done], [{"repo": "a/c", "number": 1}])["closed"])
+        self.assertFalse(close("feature", [done, self._card("b", status="todo")], [pr])["closed"])
+        self.assertEqual(close("feature", [self._card("b", status="cancelled", pr=pr)], [pr])["units_total"], 0)
+        self.assertEqual(close("feature", [self._card("b", status="archived", pr=pr), done], [pr])["units_total"], 1)
+        two = [self._card("x", unit="u", pr=pr), self._card("y", unit="u"), self._card("z", pr={"repo": "a/b", "number": 1})]
+        res = close("feature", two, [pr])
+        self.assertEqual((res["units_total"], res["merged_units"], res["closed"]), (2, 2, True))
+        nopr = close("feature", [done, self._card("n"), self._card("m")], [pr])
+        self.assertEqual((nopr["units_total"], nopr["merged_units"], nopr["closed"]), (3, 1, False))
+        self.assertEqual(close("feature", [{**done, "pr": {"repo": "a/b", "number": 0}}], [pr])["merged_units"], 0)
+        self.assertEqual(close("feature", [{**done, "pr": {"number": 1}}], [{"repo": None, "number": 1}])["merged_units"], 1)
+        self.assertEqual(close("feature", [{**done, "unit": "Bad Slug", "pr": pr},
+                                           {"id": "q", "status": "done", "phase": "build", "unit": 5}],
+                               [pr])["units_total"], 2)
+        defines = [self._card("d", skill="factonio:define")]
+        self.assertFalse(close("investigate", defines, [])["closed"])
+        self.assertTrue(close("investigate", [*defines, self._card("e", skill="factonio:define", status="archived")], [],
+                              report_exists=True)["closed"])
+        self.assertEqual(close("investigate", defines, [], report_exists=True)["reason"], "investigation_complete")
+        self.assertFalse(close("investigate", defines, [], report_exists=False)["closed"])
+        self.assertFalse(close("investigate", [self._card("d", skill="factonio:define", status="blocked")], [],
+                               report_exists=True)["closed"])
+        self.assertFalse(close("investigate", [self._card("d", skill="factonio:define", status="cancelled")], [],
+                               report_exists=True)["closed"])
+        self.assertFalse(close("investigate", [*defines, self._card("i", status="running")], [],
+                               report_exists=True)["closed"])
+        self.assertEqual(close("investigate", [*defines, done], [], report_exists=True)["units_total"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

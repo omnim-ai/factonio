@@ -27,7 +27,7 @@ except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
     fcntl = None  # type: ignore[assignment]
 
 from ..config import PLUGIN_ID, get_root_hermes_home_path
-from ..vocabulary import contains_holdout_reference
+from ..vocabulary import contains_holdout_reference, trail_phase_filter_values
 
 SCHEMA_VERSION = "2"
 DEFAULT_LIMIT = 100
@@ -592,10 +592,14 @@ def _append_scalar_filters(
         slug = resolve_repo_slug(raw)
         where.append(f"{a}repo_slug IN (?, ?)")
         params.extend([slug, raw])
-    for column, value in (("phase", phase), ("card_id", card_id)):
-        if value:
-            where.append(f"{a}{column} = ?")
-            params.append(str(value).strip())
+    if phase:
+        # Canonical and legacy spellings (`build` / `implement`, ...) are one read filter.
+        values = trail_phase_filter_values(str(phase))
+        where.append(f"{a}phase = ?" if len(values) == 1 else f"{a}phase IN ({', '.join('?' for _ in values)})")
+        params.extend(values)
+    if card_id:
+        where.append(f"{a}card_id = ?")
+        params.append(str(card_id).strip())
     if since:
         where.append(f"{a}ts >= ?")
         params.append(since)
