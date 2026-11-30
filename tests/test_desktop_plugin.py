@@ -4312,7 +4312,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(secs[1]["frame"], {"open": "false", "steps": ["Define: done", "Design: skipped"]})
         u44 = secs[0]["units"][0]
         self.assertEqual((u44["key"], u44["state"], u44["open"]), ("pr:tozes/factonio#44", "needs_input", "true"))
-        self.assertEqual(u44["head"], "#44 Tabbed sidebar pane with scope, status and phase filters 1 Needs reply")
+        # Fix-round counts live only in the flow chart loop and round history, never in the header.
+        self.assertEqual(u44["head"], "#44 Tabbed sidebar pane with scope, status and phase filters Needs reply")
         # The fix-round implement card (no `pr`) joins PR #44 through its parent link, and its
         # Diff/BB nodes reset to pending instead of showing the stale round-1 reject.
         self.assertEqual(u44["flow"], "Fix round 1: Implement waiting for your reply, Diff check pending, Black-box check pending, gate pending")
@@ -4323,9 +4324,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(secs[0]["meta"], "factonio · 1 PR · 1 need action")
         self.assertEqual(secs[1]["meta"], "factonio · 1 PR · 1 active")
         self.assertNotIn("/6 done", secs[0]["text"])
-        # Every PR is a status chip; the fix-round loop suffix rides on unmerged chips.
-        self.assertEqual(secs[0]["prChips"], [{"text": "#44 1", "state": "open", "href": "https://github.com/tozes/factonio/pull/44"}])
-        self.assertEqual(secs[1]["prChips"], [{"text": "#42 1", "state": "running", "href": "https://github.com/tozes/factonio/pull/42"}])
+        # Every PR is a status chip; no fix-round counter rides on the chip.
+        self.assertEqual(secs[0]["prChips"], [{"text": "#44", "state": "open", "href": "https://github.com/tozes/factonio/pull/44"}])
+        self.assertEqual(secs[1]["prChips"], [{"text": "#42", "state": "running", "href": "https://github.com/tozes/factonio/pull/42"}])
         # Spotlight shows only active/actionable cards (chronological); history is folded.
         self.assertEqual(secs[0]["cards"], ["t_4ab36a14"])
         self.assertEqual(secs[1]["cards"], ["t_a1b2c3d4", "t_a1b2c3e0", "t_a1b2c3e1"])
@@ -6802,11 +6803,12 @@ class TestCaptureStaticTargets(unittest.TestCase):
         self.assertEqual([c[1] for c in calls], ["settings.png", "architecture.png"])
         self.assertEqual(calls[1][0], "http://h/docs/images/architecture.svg")
 
-    def test_qa_dir_adds_the_narrow_280px_sidebar_variant_only_when_requested(self):
+    def test_qa_dir_adds_the_narrow_280px_and_wide_560px_sidebar_variants_only_when_requested(self):
         self.assertEqual([c[1] for c in self._run(["sidebar"])], ["sidebar.png"])
         calls = self._run(["sidebar"], qa_dir=True)
-        self.assertEqual([c[1] for c in calls], ["sidebar.png", "sidebar-280.png", "architecture.png"])
+        self.assertEqual([c[1] for c in calls], ["sidebar.png", "sidebar-280.png", "sidebar-560.png", "architecture.png"])
         self.assertEqual(calls[1], ("http://h/__harness/sidebar.html?pane=280", "sidebar-280.png", 1060, 1560, 2))
+        self.assertEqual(calls[2], ("http://h/__harness/sidebar.html?pane=560", "sidebar-560.png", 1340, 1560, 2))
 
 
 class TestCaptureHarnessReactShim(unittest.TestCase):

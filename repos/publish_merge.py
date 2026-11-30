@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config import get_repo, single_line
 from ..git_cli import git_err
-from ..metrics import capture_metrics_snapshot
+from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
+from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..validators import (
     OWNER_REPO_RE,
     normalize_repo,
@@ -93,7 +96,10 @@ def merge_pr(
     """Merge a verified PR; with ``record_trail`` append one ``merge_pr`` row (merged/queued/refused).
 
     The internal gate inspection never records its own ``pr_gate`` row. See ``_merge_pr``.
+    A blank ``tenant`` is inferred read-only from ``kanban.db`` (see ``_resolve_merge_trail_context``)
+    for both the trail row and the merge metrics snapshot.
     """
+    tenant, card_id = _resolve_merge_trail_context(repo_spec, pr_number, tenant=tenant, card_id=card_id)
     res = _merge_pr(
         repo_spec, pr_number, expected_head_sha=expected_head_sha, method=method, delete_branch=delete_branch,
         tenant=tenant, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
@@ -106,6 +112,99 @@ def merge_pr(
             tenant=tenant, card_id=card_id, actor=actor,
         )
     return res
+
+
+TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]
+
+
+def _card_pr_matches(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo: str, number: int) -> bool:
+    pr, _local = card_targets(dict(task), [dict(r) for r in runs])
+    return bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
+
+
+def _created_at(task: Mapping[str, Any]) -> float:
+    ts = task.get("created_at")
+    return float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts == ts else 0.0
+
+
+def _newest_card_id(tasks: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    if not tasks:
+        return None
+    newest = max(tasks, key=lambda t: (_created_at(t), str(t.get("id") or "")))
+    return str(newest.get("id") or "") or None
+
+
+def infer_merge_trail_context(repo: str, pr_number: int, task_runs: TaskRuns) -> tuple[Optional[str], Optional[str]]:
+    """Pure: ``(tenant, card_id)`` of the Kanban cards targeting ``repo#pr_number``.
+
+    Fails closed to ``(None, None)`` unless exactly one distinct non-empty tenant matches. ``card_id``
+    is the newest matching ``implement`` card, else the newest matching card (``created_at``, then id).
+    """
+    if not isinstance(repo, str) or not repo.strip() or isinstance(pr_number, bool) or not isinstance(pr_number, int):
+        return None, None
+    if pr_number < 1:
+        return None, None
+    target = repo.strip().lower()
+    matches = [
+        t for t, runs in task_runs
+        if isinstance(t.get("tenant"), str) and t["tenant"].strip() and _card_pr_matches(t, runs, target, pr_number)
+    ]
+    tenants = {str(t["tenant"]).strip() for t in matches}
+    if len(tenants) != 1:
+        return None, None
+    impls = [t for t in matches if classify_phase(dict(t)) == "implement"]
+    return tenants.pop(), _newest_card_id(impls) or _newest_card_id(matches)
+
+
+_INFER_TASK_COLUMNS = ("id", "title", "tenant", "skills", "body", "result", "created_at")
+
+
+def _load_kanban_cards_for_pr_inference(db_path: Optional[Path] = None) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """Read-only ``(task, runs)`` pairs for tenant-tagged cards; ``[]`` when the board is absent or unreadable."""
+    try:
+        conn = open_kanban_ro(db_path if db_path is not None else resolve_kanban_db_path())
+        if conn is None:
+            return []
+        with closing(conn):
+            cols = select_list(_INFER_TASK_COLUMNS, table_columns(conn, "tasks"))
+            tasks = [dict(r) for r in conn.execute(
+                f"SELECT {cols} FROM tasks WHERE tenant IS NOT NULL AND TRIM(tenant) != ''"
+            ).fetchall()]
+            runs: dict[str, list[dict[str, Any]]] = {}
+            for r in chunked_in_query(
+                conn, "SELECT task_id, metadata FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id ASC",
+                [t["id"] for t in tasks],
+            ):
+                runs.setdefault(str(r["task_id"]), []).append(dict(r))
+    except (sqlite3.Error, OSError):
+        return []
+    return [(t, runs.get(str(t["id"]), [])) for t in tasks]
+
+
+def _canonical_repo(repo_spec: str) -> Optional[str]:
+    entry = get_repo(repo_spec)
+    if entry and isinstance(entry.get("repo"), str) and entry["repo"].strip():
+        return str(entry["repo"])
+    try:
+        return normalize_repo(repo_spec)[0]
+    except ValueError:
+        return None
+
+
+def _resolve_merge_trail_context(
+    repo_spec: str, pr_number: int, *, tenant: Optional[str], card_id: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Explicit ``tenant`` wins unchanged; a blank one is inferred read-only from ``kanban.db`` or left unset."""
+    if isinstance(tenant, str) and tenant.strip():
+        return tenant, card_id
+    repo = _canonical_repo(repo_spec)
+    if repo is None or isinstance(pr_number, bool) or not isinstance(pr_number, int):
+        return tenant, card_id
+    inferred_tenant, inferred_card = infer_merge_trail_context(repo, pr_number, _load_kanban_cards_for_pr_inference())
+    if inferred_tenant is None:
+        return tenant, card_id
+    keep = isinstance(card_id, str) and card_id.strip()
+    return inferred_tenant, card_id if keep else inferred_card
 
 
 def _merge_refusal(

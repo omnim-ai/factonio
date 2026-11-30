@@ -259,6 +259,31 @@ const out = {}
   const lanes = P.activeVerifyLanes(P.computeUnitRounds(vc)[0])
   out.successive.lanes = { diff: lanes['verify-diff'].map(c => c.id).sort(), bb: lanes['verify-blackbox'], bad: P.activeVerifyLanes(null) }
 }
+// --- merged unit: rebase-only final round falls back to the last verified round ---------
+{
+  const ri = (id, at, o = {}) => card(id, 'implement', { pr: pr(70), at, ...o })
+  const rv = (id, phase, parent, at, o = {}) => card(id, phase, { pr: pr(70), verdict: 'pass', parents: [parent], at, ...o })
+  const flow = (cards, merged, panels = []) => { const f = P.computeUnitFlow({ cards }, panels, merged, 3); return [f.diff, f.bb] }
+  const passed = [ri('i1', 1), rv('d1', 'verify-diff', 'i1', 2), rv('b1', 'verify-blackbox', 'i1', 3)]
+  const rebase = ri('i2', 10)
+  const panelCards = [ri('pi', 1), rv('pa', 'verify-diff', 'pi', 2, { panel_id: 'vp_m', panel_vendor: 'anthropic' }), rv('pb', 'verify-diff', 'pi', 3, { panel_id: 'vp_m', panel_vendor: 'openai' }), rv('pbb', 'verify-blackbox', 'pi', 4), ri('pi2', 10)]
+  out.mergedFallback = {
+    rebaseMerged: flow([...passed, rebase], true),
+    rebaseUnmerged: flow([...passed, rebase], false),
+    rejectMerged: flow([ri('i1', 1), rv('d1', 'verify-diff', 'i1', 2, { verdict: 'reject' }), rv('b1', 'verify-blackbox', 'i1', 3, { verdict: 'inconclusive' }), rebase], true),
+    unfinishedMerged: flow([ri('i1', 1), rv('d1', 'verify-diff', 'i1', 2, { status: 'running', verdict: null }), rv('b1', 'verify-blackbox', 'i1', 3, { verdict: null }), rebase], true),
+    blockedMerged: flow([ri('i1', 1), rv('d1', 'verify-diff', 'i1', 2, { status: 'blocked', verdict: null }), rv('b1', 'verify-blackbox', 'i1', 3, { verdict: 'pass' }), rebase], true),
+    sameRoundRetryMerged: flow([ri('i1', 1), rv('d0', 'verify-diff', 'i1', 2, { verdict: 'reject' }), rv('d1', 'verify-diff', 'i1', 3), rv('b1', 'verify-blackbox', 'i1', 4), rebase], true),
+    latestVerifiedRoundWins: flow([...passed, ri('i2', 5), rv('d2', 'verify-diff', 'i2', 6, { verdict: 'reject' }), ri('i3', 10)], true),
+    perPhaseWalkBack: flow([...passed, ri('i2', 5), rv('d2', 'verify-diff', 'i2', 6), ri('i3', 10)], true),
+    currentRoundGoverns: flow([...passed, ri('i2', 5), rv('d2', 'verify-diff', 'i2', 6, { verdict: 'reject' })], true),
+    onlyRound: flow([ri('i1', 1)], true),
+    panelPass: flow(panelCards, true, [{ id: 'vp_m', consensus: 'pass' }]),
+    panelPending: flow(panelCards, true, []),
+    panelReject: flow(panelCards, true, [{ id: 'vp_m', consensus: 'reject' }]),
+    direct: [P.mergedVerifyFallback(null, 'verify-diff', []), P.mergedVerifyFallback([{}], 'verify-diff', []), P.mergedVerifyFallback(P.computeUnitRounds([...passed, rebase]), 'verify-diff', null)],
+  }
+}
 console.log(JSON.stringify(out))
 }
 """
@@ -454,6 +479,27 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual({k: s["plainThenPanel"]["pending"][k] for k in ("state", "complete", "hold", "diff")},
                          {"state": "queued", "complete": False, "hold": "pending", "diff": "pending"})
         self.assertEqual(s["lanes"], {"diff": ["va", "vb"], "bb": [], "bad": {"verify-diff": [], "verify-blackbox": []}})
+
+    def test_merged_rebase_only_round_falls_back_to_last_verified_round(self):
+        m = self.r["mergedFallback"]
+        self.assertEqual(m["rebaseMerged"], ["done", "done"])
+        self.assertEqual(m["rebaseUnmerged"], ["pending", "pending"], "unmerged fix rounds still reset")
+        self.assertEqual(m["sameRoundRetryMerged"], ["done", "done"])
+        self.assertEqual(m["perPhaseWalkBack"], ["done", "done"])
+        self.assertEqual(m["panelPass"], ["done", "done"])
+
+    def test_merged_fallback_fails_closed_without_a_real_pass(self):
+        m = self.r["mergedFallback"]
+        # A later implement card would supersede these on whole-unit cards; round-local cards never do.
+        self.assertEqual(m["rejectMerged"], ["pending", "pending"])
+        self.assertEqual(m["unfinishedMerged"], ["pending", "pending"])
+        self.assertEqual(m["blockedMerged"], ["pending", "done"])
+        self.assertEqual(m["latestVerifiedRoundWins"], ["pending", "done"])
+        self.assertEqual(m["currentRoundGoverns"], ["attention", "done"])
+        self.assertEqual(m["onlyRound"], ["pending", "pending"])
+        self.assertEqual(m["panelPending"], ["pending", "done"])
+        self.assertEqual(m["panelReject"], ["pending", "done"])
+        self.assertEqual(m["direct"], ["pending", "pending", "done"])
 
     def test_older_backend_meta_fallbacks(self):
         self.assertEqual(self.r["legacy"], {"merged": True, "state": "merged", "max": None, "gate": {"label": "Merged", "state": "merged"}, "chip": "merged"})
@@ -716,6 +762,78 @@ const strings = (node, out = []) => {
   R.ids2.drawer = [...new Set(drawerText.match(ID) || [])].sort()
   R.ids2.openOutside = leaks(tree)
 }
+// --- single live spinner on an expanded running unit; header spinner when collapsed ---------
+{
+  const T = 'acme-api-spin'
+  const pr = { repo: 'acme/api', number: 81, url: 'https://github.com/acme/api/pull/81' }
+  const m = mount([
+    c({ id: 'si', tenant: T, phase: 'implement', status: 'done', title: '[implement] spin', pr, at: 1 }),
+    c({ id: 'sd', tenant: T, phase: 'verify-diff', status: 'running', title: '[verify-diff] sd', pr, parents: ['si'], at: 2 }),
+    c({ id: 'sb', tenant: T, phase: 'verify-blackbox', status: 'ready', title: '[verify-blackbox] sb', pr, parents: ['si'], at: 3 }),
+  ])
+  const live = node => {
+    const spins = findAll(node, n => String(n.props.className || '').split(' ').includes('fc-sb-spin')).length
+    const flowSpins = findAll(node, n => n.props.className === 'fc-sb-flow-spin').length
+    const liveDots = findAll(node, n => n.props.className === 'fc-sb-dot' && n.props['data-status'] === 'running' && n.props['data-calm'] !== 'true').length
+    return { spins, flowSpins, liveDots, total: spins + flowSpins + liveDots }
+  }
+  const unitView = tree => {
+    const u = find(tree, n => n.props.className === 'fc-sb-unit').node
+    const head = find(u, n => n.props.className === 'fc-sb-unit-head').node
+    const ico = find(head, n => n.props.className === 'fc-sb-unit-ico').node
+    return {
+      open: u.props['data-open'],
+      unit: live(u),
+      head: live(head),
+      calmHead: !!find(ico, n => n.props.className === 'fc-sb-rdot'),
+      spotDots: findAll(u, n => n.props.className === 'fc-sb-dot').map(h => [h.node.props['data-status'], h.node.props['data-calm'] ?? null, h.node.props['aria-label']]),
+    }
+  }
+  let tree = m.render()
+  R.spinner = { expanded: unitView(tree) }
+  fire(find(tree, n => n.props['data-action'] === 'toggle-unit')); tree = m.render()
+  R.spinner.collapsed = unitView(tree)
+}
+// --- merged / done iconography, no BARRIER, no fix-round pills, flow structure ------------------
+{
+  const T = 'acme-api-icons'
+  const pr = n => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
+  const unit = (n, at) => [
+    c({ id: `m${n}i`, tenant: T, phase: 'implement', status: 'done', title: `[implement] u${n}`, pr: pr(n), at }),
+    c({ id: `m${n}d`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] d', pr: pr(n), parents: [`m${n}i`], at: at + 1 }),
+    c({ id: `m${n}b`, tenant: T, phase: 'verify-blackbox', status: 'done', verdict: 'reject', title: '[verify-blackbox] b', pr: pr(n), parents: [`m${n}i`], at: at + 2 }),
+    c({ id: `m${n}f`, tenant: T, phase: 'implement', status: 'done', title: '[implement] fix', pr: pr(n), at: at + 3 }),
+    c({ id: `m${n}d2`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] d2', pr: pr(n), parents: [`m${n}f`], at: at + 4 }),
+    c({ id: `m${n}b2`, tenant: T, phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify-blackbox] b2', pr: pr(n), parents: [`m${n}f`], at: at + 5 }),
+  ]
+  // PR #90 merged after a rebase-only implement card; PR #91 passed but unmerged.
+  const cards = [...unit(90, 1), c({ id: 'm90r', tenant: T, phase: 'implement', status: 'done', title: '[implement] rebase', pr: pr(90), at: 9 }), ...unit(91, 20)]
+  const merged = [{ id: 'mm90', tenant: T, decision: 'merge_pr', phase: 'merge', result: 'merged', why: 'PR #90 merged', ts: '2026-11-30T00:00:00Z', evidence: { pr_number: 90, url: 'https://github.com/acme/api/pull/90' }, repo_slug: 'acme-api' }]
+  const m = mount(cards, merged)
+  const tree = expandDisclosures(m, m.render())
+  const icons = node => findAll(node, n => n.type === 'svg' && typeof n.props['data-icon'] === 'string').map(h => h.node.props['data-icon'])
+  const byUnit = n => find(tree, x => x.props.className === 'fc-sb-unit' && x.props['data-unit'] === `pr:acme/api#${n}`).node
+  const flowOf = u => {
+    const f = find(u, n => n.props.className === 'fc-sb-flow').node
+    return {
+      type: f.type, role: f.props.role, loop: f.props['data-loop'] ?? null,
+      nodes: findAll(f, n => typeof n.props['data-node'] === 'string').map(h => [h.node.props['data-node'], h.node.props['data-state'], icons(h.node)]),
+      pill: normText(find(f, n => n.props.className === 'fc-sb-flow-pill').node),
+      stretch: findAll(f, n => n.type === 'svg' && n.props.preserveAspectRatio === 'none').map(h => h.node.props.className),
+      fixed: findAll(f, n => n.type === 'svg' && n.props.preserveAspectRatio !== 'none').map(h => [h.node.props.className, h.node.props.viewBox]),
+    }
+  }
+  const headIcons = n => icons(find(byUnit(n), x => x.props.className === 'fc-sb-unit-head').node)
+  const chips = findAll(tree, n => n.props.className === 'fc-sb-prchip').map(h => [h.node.props['data-pr'], h.node.props['data-state'], normText(h.node), icons(h.node)])
+  const classes = findAll(tree, n => typeof n.props.className === 'string').flatMap(h => h.node.props.className.split(' '))
+  R.icons = {
+    chips, merged: { head: headIcons(90), flow: flowOf(byUnit(90)) }, passed: { head: headIcons(91), flow: flowOf(byUnit(91)) },
+    barrier: strings(tree).filter(s => /barrier/i.test(s)),
+    roundPills: classes.filter(k => k === 'fc-sb-round' || k === 'fc-sb-prround'),
+    heads: findAll(tree, n => n.props.className === 'fc-sb-unit-head').map(h => normText(h.node)),
+    hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').map(h => normText(h.node)),
+  }
+}
 console.log(JSON.stringify(R))
 }
 """
@@ -824,6 +942,48 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertEqual(self.r["successive"]["reject-reject"]["chip"], ["reject"])
         self.assertEqual(self.r["successive"]["reject-pending"]["chip"], ["open"])
 
+    def test_expanded_running_unit_has_exactly_one_live_spinner(self):
+        e = self.r["spinner"]["expanded"]
+        self.assertEqual(e["open"], "true")
+        self.assertEqual(e["unit"], {"spins": 0, "flowSpins": 1, "liveDots": 0, "total": 1}, "only the flow chart's active node spins")
+        self.assertTrue(e["calmHead"])
+        self.assertIn(["running", "true", "Status: running"], e["spotDots"], "calm spotlight dot keeps its status label")
+
+    def test_collapsed_running_unit_keeps_its_header_spinner(self):
+        c = self.r["spinner"]["collapsed"]
+        self.assertEqual(c["open"], "false")
+        self.assertEqual(c["head"]["spins"], 1)
+        self.assertFalse(c["calmHead"])
+        self.assertEqual(c["unit"]["total"], 1)
+
+    def test_merged_states_use_git_merge_icon_and_done_steps_keep_check(self):
+        ic = self.r["icons"]
+        self.assertIn(["90", "merged", "#90", ["merge"]], ic["chips"])
+        self.assertIn(["91", "open", "#91", []], ic["chips"])
+        self.assertEqual(ic["merged"]["head"], ["merge"])
+        self.assertEqual(ic["passed"]["head"], ["check"])
+        self.assertEqual(ic["merged"]["flow"]["nodes"], [
+            ["impl", "done", ["check"]], ["diff", "done", ["check"]], ["bb", "done", ["check"]], ["gate", "merged", ["merge"]],
+        ], "rebase-only merged unit keeps its verified checks")
+        self.assertEqual(ic["passed"]["flow"]["nodes"][3], ["gate", "pending", []])
+
+    def test_no_barrier_divider_and_no_fix_round_pills_outside_the_flow(self):
+        ic = self.r["icons"]
+        self.assertEqual(ic["barrier"], [])
+        self.assertEqual(ic["roundPills"], [])
+        for head in ic["heads"]:
+            self.assertNotRegex(head, r"\b\d+/\d+\b|\u21bb")
+        self.assertEqual(ic["merged"]["flow"]["pill"], "Fix 2")
+        self.assertIn("Round history · 2 fix rounds", ic["hist"])
+
+    def test_flow_chart_is_a_responsive_grid_with_fixed_size_icons(self):
+        f = self.r["icons"]["passed"]["flow"]
+        self.assertEqual((f["type"], f["role"], f["loop"]), ("div", "img", "true"))
+        self.assertEqual([n[0] for n in f["nodes"]], ["impl", "diff", "bb", "gate"])
+        self.assertEqual(f["stretch"], ["fc-sb-flow-edge", "fc-sb-flow-edge", "fc-sb-flow-lsvg", "fc-sb-flow-lsvg", "fc-sb-flow-lsvg"])
+        for cls, box in f["fixed"]:
+            self.assertIn(box, ("0 0 12 12", "0 0 5 7", "0 0 7 6"), cls)
+
     def test_no_raw_ids_outside_an_open_card_drawer(self):
         ids = self.r["ids2"]
         self.assertTrue(ids["strips"])
@@ -865,7 +1025,7 @@ def _ia_css() -> str:
 def _rule(css: str, selector: str) -> str:
     """All declarations of every rule whose selector list contains exactly ``selector``."""
     bodies = [
-        body for sels, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        body for sels, body in re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", css, flags=re.S))
         if selector in (s.strip() for s in sels.split(","))
     ]
     if not bodies:
@@ -903,7 +1063,7 @@ class TestSidebarIaV2Styles(unittest.TestCase):
             self.assertIn(cls, rm, f"{sel.strip()} animates without a reduced-motion fallback")
 
     def test_polish_fix_round_cues_are_amber(self):
-        self.assertIn("var(--fc-sb-warn-text)", _rule(self.css, ".fc-sb-prround"))
+        self.assertIn("var(--fc-sb-warn-text)", _rule(self.css, '.fc-sb-flow-loop[data-state="active"] .fc-sb-flow-pill'))
         self.assertIn("'fc-sb-tag fc-sb-fixtag', 'data-tone': 'warn'", self.src)
         self.assertIn("var(--fc-sb-warn)", _rule(self.css, '.fc-sb-flow-loop[data-state="active"] .arc'))
 
@@ -912,11 +1072,38 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertIn("background: var(--ui-accent)", pub)
         self.assertIn("var(--ui-text-primary)", _rule(self.css, ".fc-sb-pub-note"))
 
-    def test_polish_barrier_contrast_and_centered_label(self):
-        text = _rule(self.css, ".fc-sb-flow-barrier text")
-        self.assertIn("text-anchor: middle", text)
-        self.assertIn("var(--ui-text-primary)", text)
-        self.assertIn("var(--ui-text-primary)", _rule(self.css, ".fc-sb-flow-barrier line"))
+    def test_removed_barrier_and_round_pill_styles_stay_gone(self):
+        for sel in (".fc-sb-flow-barrier", ".fc-sb-round", ".fc-sb-prround"):
+            self.assertNotIn(sel, self.css)
+            self.assertNotIn(sel.lstrip("."), self.src)
+        self.assertNotIn("BARRIER", self.src)
+        self.assertNotIn("loopWarn", self.src)
+
+    def test_flow_fills_wide_panes_without_scaling_type_or_icons(self):
+        flow = _rule(self.css, ".fc-sb-flow")
+        self.assertNotIn("max-width", flow)
+        self.assertIn("display: grid", flow)
+        self.assertIn("width: 100%", flow)
+        self.assertRegex(flow, r"grid-template-columns: minmax\(48px, 1fr\) minmax\(18px, 0\.55fr\) minmax\(56px, 1\.15fr\) minmax\(18px, 0\.55fr\) minmax\(66px, 1\.3fr\)")
+        self.assertIn("grid-template-rows: 24px 24px", flow)
+        self.assertIn("font-size: 10.5px", _rule(self.css, ".fc-sb-flow-node"))
+        self.assertIn("width: 12px; height: 12px", _rule(self.css, ".fc-sb-flow-node .fc-sb-i"))
+        for sel in (".fc-sb-flow-edge path", ".fc-sb-flow-lseg .arc"):
+            self.assertIn("vector-effect: non-scaling-stroke", _rule(self.css, sel))
+        self.assertIn("width: 5px; height: 7px", _rule(self.css, ".fc-sb-flow-head"))
+        self.assertIn("width: 7px; height: 6px", _rule(self.css, ".fc-sb-flow-lseg .head"))
+
+    def test_calm_running_cues_never_animate(self):
+        calm = _rule(self.css, '.fc-sb-dot[data-status="running"][data-calm="true"]')
+        self.assertIn("animation: none", calm)
+        self.assertIn("background: var(--ui-accent)", calm)
+        self.assertIn("animation: none", _rule(self.css, '.fc-sb-unit[data-open="true"] .fc-sb-spot .fc-sb-dot[data-status="running"]'))
+        self.assertIn("animation: none", _rule(self.css, ".fc-sb-rdot"))
+
+    def test_git_merge_icon_is_a_12px_stroke_svg(self):
+        self.assertIn("merge: 'M3 10.5V4.5a4.5 4.5 0 0 0 4.5 4.5", self.src)
+        self.assertIn("'data-icon': name", self.src)
+        self.assertIn("width: 12px; height: 12px", _rule(self.css, 'svg.fc-sb-i[data-icon="merge"]'))
 
     def test_polish_narrow_pane_branch_cap_and_short_panel_summary(self):
         self.assertIn("max-width: 38%", _rule(self.css, ".fc-sb-branch"))

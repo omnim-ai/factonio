@@ -338,5 +338,130 @@ class TestHarnessAuditParity(_Base):
         self.assertEqual(_rows("harness_audit"), [])
 
 
+def _seed_board(db_path: Path, cards: list[tuple[str, str, str, int, dict[str, Any]]]) -> None:
+    """Seed Hermes's real kanban schema with ``(id, title, tenant, created_at, run_metadata)`` cards."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=db_path) as conn:
+        for card_id, title, tenant, created, meta in cards:
+            skill = "factonio:implement" if title.startswith("[implement]") else "factonio:verify-diff"
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) VALUES (?, ?, 'factonio', 'done', ?, ?, ?)",
+                (card_id, title, tenant, json.dumps([skill]), created),
+            )
+            conn.execute(
+                "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                (card_id, created, created + 1, json.dumps(meta)),
+            )
+
+
+class TestMergeTenantInference(_Base):
+    """`merge_pr(..., tenant=None)` recovers its workstream from kanban.db, read-only and fail-closed."""
+
+    WS = "acme-sample-workstream"
+    PR21 = {"repo": REPO, "pr_number": 21}
+
+    def _merge(self, **kw: Any) -> tuple[dict[str, Any], dict[str, Any], mock.MagicMock]:
+        from factonio.repos import merge_pr, publish_merge
+
+        snap = mock.MagicMock(wraps=publish_merge.capture_metrics_snapshot)
+        with mock.patch("factonio.repos._run_gh", FakeGh()), mock.patch.object(publish_merge, "capture_metrics_snapshot", snap):
+            res = merge_pr(REPO, 21, expected_head_sha=SHA_A, **kw)
+        return res, _rows("merge_pr")[-1], snap
+
+    def _board(self) -> Path:
+        return Path(os.environ["HERMES_KANBAN_DB"])
+
+    def test_blank_tenant_is_inferred_for_trail_row_and_metrics_snapshot(self):
+        from factonio import trail
+
+        _seed_board(self._board(), [
+            ("t_imp69", "[implement] sample feature", self.WS, 100, self.PR21),
+            ("t_vd69", "[verify:diff] acme/sample#21", self.WS, 200, {"verdict": "pass"}),
+            ("t_other", "[implement] other PR", "acme-sample-other", 300, {"repo": REPO, "pr_number": 99}),
+        ])
+        for blank in (None, "", "   "):
+            res, row, snap = self._merge(tenant=blank)
+            self.assertTrue(res["merged"])
+            self.assertEqual((row["tenant"], row["card_id"]), (self.WS, "t_imp69"), repr(blank))
+            self.assertEqual(snap.call_args.kwargs["tenant"], self.WS, "the merge metrics snapshot gets it too")
+        visible = [r for r in trail.query_decisions(limit=50, tenant=self.WS) if r["decision"] == "merge_pr"]
+        self.assertEqual(len(visible), 3, "rows are visible to /trail?tenant=<ws>")
+
+    def test_explicit_card_id_is_kept_when_tenant_is_inferred(self):
+        _seed_board(self._board(), [("t_imp69", "[implement] sample", self.WS, 100, self.PR21)])
+        _res, row, _snap = self._merge(tenant=None, card_id="t_mine")
+        self.assertEqual((row["tenant"], row["card_id"]), (self.WS, "t_mine"))
+
+    def test_explicit_tenant_is_never_overridden(self):
+        _seed_board(self._board(), [("t_imp69", "[implement] sample", self.WS, 100, self.PR21)])
+        _res, row, snap = self._merge(tenant="explicit-ws", card_id=None)
+        self.assertEqual((row["tenant"], row["card_id"]), ("explicit-ws", ""))
+        self.assertEqual(snap.call_args.kwargs["tenant"], "explicit-ws")
+
+    def test_ambiguous_zero_and_absent_board_fail_closed_without_creating_kanban_db(self):
+        board = self._board()
+        self.assertFalse(board.exists())
+        _res, row, snap = self._merge(tenant=None)
+        self.assertEqual((row["tenant"], row["card_id"]), ("", ""))
+        self.assertIsNone(snap.call_args.kwargs["tenant"])
+        self.assertFalse(board.exists(), "inference never creates kanban.db")
+
+        _seed_board(board, [("t_x", "[implement] other", self.WS, 100, {"repo": REPO, "pr_number": 99})])
+        _res, row, _snap = self._merge(tenant=None)
+        self.assertEqual((row["tenant"], row["card_id"]), ("", ""), "zero matches")
+
+        _seed_board(board, [
+            ("t_a", "[implement] a", self.WS, 100, self.PR21),
+            ("t_b", "[implement] b", "acme-sample-rival", 200, self.PR21),
+        ])
+        _res, row, _snap = self._merge(tenant=None)
+        self.assertEqual((row["tenant"], row["card_id"]), ("", ""), "ambiguous multi-tenant match")
+
+    def test_unreadable_board_fails_closed(self):
+        self._board().write_bytes(b"not a sqlite database at all" * 64)
+        _res, row, _snap = self._merge(tenant=None)
+        self.assertEqual((row["tenant"], row["card_id"]), ("", ""))
+
+
+class TestInferMergeTrailContext(unittest.TestCase):
+    """Pure core: deterministic tenant/card selection over (task, runs) pairs."""
+
+    @staticmethod
+    def _card(card_id: str, tenant: Any, created: Any, *, phase: str = "implement", number: int = 21,
+              repo: str = REPO) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        title = "[implement] x" if phase == "implement" else "[verify:diff] x"
+        task = {"id": card_id, "title": title, "tenant": tenant, "skills": json.dumps([f"factonio:{phase}"]),
+                "body": "", "result": "", "created_at": created}
+        return task, [{"metadata": json.dumps({"repo": repo, "pr_number": number})}]
+
+    def test_selects_newest_implement_else_newest_card(self):
+        from factonio.repos.publish_merge import infer_merge_trail_context as infer
+
+        cards = [self._card("t_i1", "ws", 10), self._card("t_i2", "ws", 20), self._card("t_v", "ws", 30, phase="verify-diff")]
+        self.assertEqual(infer(REPO, 21, cards), ("ws", "t_i2"))
+        self.assertEqual(infer("ACME/Sample", 21, cards), ("ws", "t_i2"), "repo match is case-insensitive")
+        tie = [self._card("t_a", "ws", 10), self._card("t_b", "ws", 10)]
+        self.assertEqual(infer(REPO, 21, tie), ("ws", "t_b"), "ties break by id")
+        only_verify = [self._card("t_v1", "ws", 5, phase="verify-diff"), self._card("t_v2", "ws", 9, phase="verify-diff")]
+        self.assertEqual(infer(REPO, 21, only_verify), ("ws", "t_v2"))
+        self.assertEqual(infer(REPO, 21, [self._card("t_n", "ws", float("nan"))]), ("ws", "t_n"))
+
+    def test_fails_closed_on_bad_inputs_blank_tenants_and_ambiguity(self):
+        from factonio.repos.publish_merge import infer_merge_trail_context as infer
+
+        cards = [self._card("t_i", "ws", 1)]
+        for repo, number in ((None, 21), ("", 21), ("  ", 21), (REPO, True), (REPO, 0), (REPO, -3), (REPO, "21"), (REPO, 21.0)):
+            self.assertEqual(infer(repo, number, cards), (None, None), (repo, number))
+        self.assertEqual(infer(REPO, 21, []), (None, None))
+        self.assertEqual(infer(REPO, 22, cards), (None, None), "other PR number")
+        self.assertEqual(infer("acme/other", 21, cards), (None, None), "other repo")
+        for blank in (None, "", "  ", 7):
+            self.assertEqual(infer(REPO, 21, [self._card("t_b", blank, 1)]), (None, None), repr(blank))
+        self.assertEqual(infer(REPO, 21, [self._card("t_a", "ws", 1), self._card("t_b", "ws2", 2)]), (None, None))
+        self.assertEqual(infer(REPO, 21, [self._card("t_a", "ws", 1), self._card("t_b", " ws ", 2)]), ("ws", "t_b"))
+
+
 if __name__ == "__main__":
     unittest.main()

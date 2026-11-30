@@ -879,6 +879,7 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-sb-i--bad { color: var(--dt-destructive); }
 .fc-sb-i--sup { width: 9px; height: 9px; stroke-width: 1.5; color: var(--ui-text-tertiary); }
 .fc-sb-spin { flex: none; display: inline-block; width: 9px; height: 9px; border: 1.5px solid var(--ui-accent); border-right-color: transparent; border-radius: 999px; animation: fc-sb-rot 0.8s linear infinite; }
+.fc-sb-rdot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 22%, transparent); animation: none; }
 .fc-sb-adot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--fc-sb-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fc-sb-warn) 22%, transparent); }
 .fc-sb-idot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 22%, transparent); }
 @keyframes fc-sb-rot { to { transform: rotate(360deg); } }
@@ -897,6 +898,7 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-sb-prchip[data-state="reject"] { border-color: color-mix(in srgb, var(--dt-destructive) 50%, transparent); background: color-mix(in srgb, var(--dt-destructive) 9%, transparent); color: var(--fc-sb-danger-text); }
 .fc-sb-prchip .fc-sb-spin { width: 8px; height: 8px; }
 .fc-sb-prchip .fc-sb-i { width: 9px; height: 9px; }
+svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-ws-body { display: flex; flex-direction: column; gap: 6px; padding: 0 8px 10px 10px; min-width: 0; }
 
 /* shared framing strip */
@@ -937,62 +939,67 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-sb-unit-refwrap { flex: 0 1 auto; min-width: 0; max-width: 38%; display: flex; }
 .fc-sb-unit-ref { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; font-weight: 600; }
 .fc-sb-branch { flex: 0 1 auto; min-width: 0; max-width: 38%; font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-unit-refwrap > .fc-sb-branch { max-width: 100%; }
 .fc-sb-unit-title { flex: 1 1 0; min-width: 0; font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-unit[data-open="false"] .fc-sb-unit-title { color: var(--ui-text-secondary); font-weight: 400; }
-.fc-sb-round, .fc-sb-prround { display: inline-flex; align-items: center; gap: 2px; }
-.fc-sb-round .fc-sb-i, .fc-sb-prround .fc-sb-i { width: 9px; height: 9px; stroke-width: 1.5; }
-.fc-sb-round { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 4px; border-radius: 4px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-sb-round[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
-.fc-sb-prround { color: var(--fc-sb-warn-text); }
 .fc-sb-unit-body { display: flex; flex-direction: column; gap: 6px; padding: 0 6px 6px; min-width: 0; }
 
-/* UnitFlowSvg */
-.fc-sb-flow { display: block; width: 100%; max-width: 300px; height: auto; overflow: visible; font-family: var(--dt-font-sans); }
-.fc-sb-flow-edge { fill: none; stroke: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); stroke-width: 1.25; }
-.fc-sb-flow-head { fill: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); }
-.fc-sb-flow-node rect { fill: transparent; stroke: var(--ui-stroke-secondary); stroke-width: 1; }
-.fc-sb-flow-node text { font-size: 10.5px; font-weight: 600; fill: var(--ui-text-primary); }
-.fc-sb-flow-node .ico { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.fc-sb-flow-node .dot { fill: currentColor; }
+/* UnitFlowSvg: 5-column grid (Impl | fork | Diff/BB | join | Gate) that fills the unit body at
+   any pane width; type and icons are fixed-size, only hairline connectors stretch. */
+.fc-sb-flow { display: grid; width: 100%; min-width: 0; grid-template-columns: minmax(48px, 1fr) minmax(18px, 0.55fr) minmax(56px, 1.15fr) minmax(18px, 0.55fr) minmax(66px, 1.3fr); grid-template-rows: 24px 24px; row-gap: 8px; font-family: var(--dt-font-sans); }
+.fc-sb-flow[data-loop="true"] { grid-template-rows: 24px 24px 18px; }
+.fc-sb-flow-node { display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; height: 24px; padding: 0 5px; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: transparent; overflow: hidden; white-space: nowrap; font-size: 10.5px; line-height: 1; font-weight: 600; color: var(--ui-text-primary); }
+.fc-sb-flow-node[data-node="impl"] { grid-column: 1; grid-row: 1 / 3; align-self: center; }
+.fc-sb-flow-node[data-node="diff"] { grid-column: 3; grid-row: 1; height: 22px; align-self: center; }
+.fc-sb-flow-node[data-node="bb"] { grid-column: 3; grid-row: 2; height: 22px; align-self: center; }
+.fc-sb-flow-node[data-node="gate"] { grid-column: 5; grid-row: 1 / 3; align-self: center; }
+.fc-sb-flow-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text-primary); }
+.fc-sb-flow-node .fc-sb-i { width: 12px; height: 12px; stroke-width: 1.6; }
+.fc-sb-flow-node[data-node="diff"] .fc-sb-i, .fc-sb-flow-node[data-node="bb"] .fc-sb-i { width: 10px; height: 10px; }
+.fc-sb-flow-node .dot { fill: currentColor; stroke: none; }
 .fc-sb-flow-node .ring { fill: none; stroke: currentColor; stroke-width: 1.3; }
-.fc-sb-flow-node[data-state="done"] { color: var(--ui-success); }
-.fc-sb-flow-node[data-state="done"] rect { fill: color-mix(in srgb, var(--ui-success) 10%, transparent); stroke: color-mix(in srgb, var(--ui-success) 50%, transparent); }
-.fc-sb-flow-node[data-state="running"] { color: var(--ui-accent); }
-.fc-sb-flow-node[data-state="running"] rect { fill: color-mix(in srgb, var(--ui-accent) 13%, transparent); stroke: var(--ui-accent); stroke-width: 1.3; }
-.fc-sb-flow-node[data-state="attention"] { color: var(--dt-destructive); }
-.fc-sb-flow-node[data-state="attention"] rect { fill: color-mix(in srgb, var(--dt-destructive) 14%, transparent); stroke: var(--dt-destructive); stroke-width: 1.3; }
-.fc-sb-flow-node[data-state="needs_input"] { color: var(--fc-sb-warn); }
-.fc-sb-flow-node[data-state="needs_input"] rect { fill: color-mix(in srgb, var(--fc-sb-warn) 13%, transparent); stroke: var(--fc-sb-warn); stroke-width: 1.3; }
+.fc-sb-flow-node[data-state="done"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 10%, transparent); border-color: color-mix(in srgb, var(--ui-success) 50%, transparent); }
+.fc-sb-flow-node[data-state="running"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 13%, transparent); border-color: var(--ui-accent); }
+.fc-sb-flow-node[data-state="attention"] { color: var(--dt-destructive); background: color-mix(in srgb, var(--dt-destructive) 14%, transparent); border-color: var(--dt-destructive); }
+.fc-sb-flow-node[data-state="needs_input"] { color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 13%, transparent); border-color: var(--fc-sb-warn); }
 .fc-sb-flow-node[data-state="queued"], .fc-sb-flow-node[data-state="pending"] { color: var(--ui-text-secondary); }
-.fc-sb-flow-node[data-state="pending"] rect { stroke: color-mix(in srgb, var(--ui-text-secondary) 45%, var(--ui-stroke-secondary)); stroke-dasharray: 3 2.5; }
-.fc-sb-flow-node[data-state="pending"] text, .fc-sb-flow-node[data-state="queued"] text { fill: var(--ui-text-secondary); font-weight: 500; }
-.fc-sb-flow-node[data-state="ready"] { color: var(--ui-accent); }
-.fc-sb-flow-node[data-state="ready"] rect { fill: color-mix(in srgb, var(--ui-accent) 16%, transparent); stroke: var(--ui-accent); stroke-width: 1.5; }
-.fc-sb-flow-node[data-state="merged"] { color: var(--ui-success); }
-.fc-sb-flow-node[data-state="merged"] rect { fill: color-mix(in srgb, var(--ui-success) 16%, transparent); stroke: var(--ui-success); stroke-width: 1.3; }
+.fc-sb-flow-node[data-state="pending"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 45%, var(--ui-stroke-secondary)); }
+.fc-sb-flow-node[data-state="pending"] .fc-sb-flow-label, .fc-sb-flow-node[data-state="queued"] .fc-sb-flow-label { color: var(--ui-text-secondary); font-weight: 500; }
+.fc-sb-flow-node[data-state="ready"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 16%, transparent); border-color: var(--ui-accent); border-width: 1.5px; }
+.fc-sb-flow-node[data-state="merged"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 16%, transparent); border-color: var(--ui-success); }
 .fc-sb-flow-spin { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-dasharray: 15 8; transform-box: fill-box; transform-origin: center; animation: fc-sb-rot 0.9s linear infinite; }
-.fc-sb-flow-barrier line { stroke: color-mix(in srgb, var(--ui-text-secondary) 80%, var(--ui-text-primary)); stroke-width: 1; stroke-dasharray: 2.5 2; }
-.fc-sb-flow-barrier rect { fill: var(--ui-bg-sidebar, transparent); stroke: color-mix(in srgb, var(--ui-text-secondary) 62%, var(--ui-stroke-secondary)); stroke-width: 0.75; }
-.fc-sb-flow-barrier text { text-anchor: middle; font-family: var(--dt-font-mono); font-size: 7px; font-weight: 600; letter-spacing: 0.5px; fill: color-mix(in srgb, var(--ui-text-secondary) 70%, var(--ui-text-primary)); }
-.fc-sb-flow-loop .arc { fill: none; stroke-width: 1.3; stroke-dasharray: 4 4; }
-.fc-sb-flow-loop .pill { stroke-width: 1; }
-.fc-sb-flow-loop .lico { fill: none; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; }
-.fc-sb-flow-loop text { font-family: var(--dt-font-mono); font-size: 8.6px; font-weight: 600; }
+.fc-sb-flow-link { position: relative; grid-row: 1 / 3; min-width: 0; height: 56px; }
+.fc-sb-flow-link[data-link="fork"] { grid-column: 2; }
+.fc-sb-flow-link[data-link="join"] { grid-column: 4; }
+.fc-sb-flow-link > .fc-sb-flow-edge { position: absolute; top: 0; left: 0; width: calc(100% - 5px); height: 56px; overflow: visible; }
+.fc-sb-flow-edge path { fill: none; stroke: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); stroke-width: 1.25; vector-effect: non-scaling-stroke; }
+.fc-sb-flow-head { position: absolute; right: 0; width: 5px; height: 7px; }
+.fc-sb-flow-head path { fill: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); }
+.fc-sb-flow-head[data-at="top"] { top: 8.5px; }
+.fc-sb-flow-head[data-at="bottom"] { top: 40.5px; }
+.fc-sb-flow-head[data-at="mid"] { top: 24.5px; }
+.fc-sb-flow-loop { display: contents; }
+.fc-sb-flow-lseg { position: relative; grid-row: 3; min-width: 0; align-self: end; }
+.fc-sb-flow-lseg[data-seg="impl"] { grid-column: 1; height: 42px; }
+.fc-sb-flow-lseg[data-seg="fork"] { grid-column: 2; height: 18px; }
+.fc-sb-flow-lseg[data-seg="checks"] { grid-column: 3; height: 27px; }
+.fc-sb-flow-lsvg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.fc-sb-flow-lseg .arc { fill: none; stroke-width: 1.3; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
+.fc-sb-flow-lseg .head { position: absolute; top: 0; left: calc(50% - 3.5px); width: 7px; height: 6px; }
+.fc-sb-flow-pill { grid-column: 1 / 4; grid-row: 3; justify-self: center; align-self: center; position: relative; display: inline-flex; align-items: center; gap: 3px; height: 14px; padding: 0 6px; box-sizing: border-box; border: 1px solid; border-radius: 7px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 8.6px; line-height: 1; font-weight: 600; white-space: nowrap; }
+.fc-sb-flow-pill .fc-sb-i { width: 8px; height: 8px; stroke-width: 1.4; }
 .fc-sb-flow-loop[data-state="active"] .arc { stroke: var(--fc-sb-warn); animation: fc-sb-flow 1.2s linear infinite; }
-.fc-sb-flow-loop[data-state="active"] .head { fill: var(--fc-sb-warn); }
-.fc-sb-flow-loop[data-state="active"] .pill { fill: color-mix(in srgb, var(--fc-sb-warn) 18%, var(--ui-bg-sidebar, transparent)); stroke: var(--fc-sb-warn); }
-.fc-sb-flow-loop[data-state="active"] .lico { stroke: var(--fc-sb-warn-text); }
-.fc-sb-flow-loop[data-state="active"] text { fill: var(--fc-sb-warn-text); }
+.fc-sb-flow-loop[data-state="active"] .head path { fill: var(--fc-sb-warn); }
+.fc-sb-flow-loop[data-state="active"] .fc-sb-flow-pill { background: color-mix(in srgb, var(--fc-sb-warn) 18%, var(--ui-bg-sidebar, transparent)); border-color: var(--fc-sb-warn); color: var(--fc-sb-warn-text); }
 .fc-sb-flow-loop[data-state="muted"] .arc { stroke: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-sb-flow-loop[data-state="muted"] .head { fill: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-sb-flow-loop[data-state="muted"] .pill { fill: var(--ui-bg-sidebar, transparent); stroke: var(--ui-stroke-secondary); }
-.fc-sb-flow-loop[data-state="muted"] .lico { stroke: var(--ui-text-secondary); }
-.fc-sb-flow-loop[data-state="muted"] text { fill: var(--ui-text-secondary); }
+.fc-sb-flow-loop[data-state="muted"] .head path { fill: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-sb-flow-loop[data-state="muted"] .fc-sb-flow-pill { background: var(--ui-bg-sidebar, transparent); border-color: var(--ui-stroke-secondary); color: var(--ui-text-secondary); }
 .fc-sb-unit[data-state="merged"] .fc-sb-flow, .fc-sb-unit[data-state="done"] .fc-sb-flow { opacity: 0.82; }
 
 /* spotlight cards, publish CTA, fix-round pill */
 .fc-sb-spot { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .fc-sb-dot[data-status="running"] { background: transparent; box-shadow: none; border: 1.5px solid var(--ui-accent); border-right-color: transparent; animation: fc-sb-rot 0.8s linear infinite; }
+.fc-sb-dot[data-status="running"][data-calm="true"], .fc-sb-unit[data-open="true"] .fc-sb-spot .fc-sb-dot[data-status="running"] { animation: none; border: 0; background: var(--ui-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 22%, transparent); }
 .fc-sb-dot[data-status="superseded"] { background: transparent; box-shadow: inset 0 0 0 1.3px var(--ui-text-tertiary); }
 .fc-sb-tag[data-tone="run"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--fc-sb-accent-text); }
 .fc-sb .fc-sb-pub { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-bg-elevated, var(--ui-bg-sidebar)); font-weight: 600; }
@@ -5818,16 +5825,34 @@ function flowNodeState(lanes, unitCards, panels) {
   return panel && Object.hasOwn(PANEL_NODE, panel.consensus) ? PANEL_NODE[panel.consensus] : 'pending'
 }
 
+// A merged unit whose newest round has no `phase` verify cards (e.g. a rebase-only fix round)
+// reads that phase from the latest earlier round that ran it: `done` only on a real pass judged
+// against that round's own cards (a later implement card never masks its reject), else `pending`.
+function mergedVerifyFallback(rounds, phase, panels) {
+  const rs = Array.isArray(rounds) ? rounds : []
+  for (let i = rs.length - 2; i >= 0; i--) {
+    const r = rs[i]
+    const lanes = activeVerifyLanes(r)[phase]
+    if (!lanes.length) continue
+    const state = flowNodeState(lanes, Array.isArray(r?.cards) ? r.cards : [], panels)
+    const passed = !!lanesPanelId(lanes) || lanes.every(c => verdictTone(c.verdict) === 'pass')
+    return state === 'done' && passed ? 'done' : 'pending'
+  }
+  return 'pending'
+}
+
 // { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state } }. Diff and BB
-// reflect the current (newest) round only, so a fresh fix round reads `pending`, never stale.
+// reflect the current (newest) round only, so a fresh fix round reads `pending`, never stale;
+// only a merged unit falls back to the earlier round that verified it (mergedVerifyFallback).
 function computeUnitFlow(unit, panels, isMerged, maxFixRounds) {
   const cards = Array.isArray(unit?.cards) ? unit.cards : []
   const rounds = Array.isArray(unit?.rounds) ? unit.rounds : computeUnitRounds(cards)
   const active = activeVerifyLanes(rounds[rounds.length - 1])
   const impls = cards.filter(c => c && c.phase === 'implement')
   const latestImpl = latestCard(impls)
-  const diff = flowNodeState(active['verify-diff'], cards, panels)
-  const bb = flowNodeState(active['verify-blackbox'], cards, panels)
+  const check = ph => (isMerged && !active[ph].length ? mergedVerifyFallback(rounds, ph, panels) : flowNodeState(active[ph], cards, panels))
+  const diff = check('verify-diff')
+  const bb = check('verify-blackbox')
   const panelHeld = [['verify-diff', diff], ['verify-blackbox', bb]].some(([ph, s]) => s !== 'done' && lanesPanelId(active[ph]))
   let gate
   if (unit?.kind === 'local') gate = { label: 'Publish', state: unit.publishReady && !panelHeld ? 'ready' : 'pending' }
@@ -7092,7 +7117,7 @@ function cardAttn(c, attn, rej) {
   return 'warn'
 }
 
-function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, onPublish, onReport }) {
+function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, onPublish, onReport }) {
   const rej = isUnresolvedReject(c, wsCards)
   const inc = !rej && isUnresolvedInconclusive(c, wsCards)
   const attn = isAttention(c, wsCards)
@@ -7134,7 +7159,7 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
       jsxs('div', {
         className: 'fc-sb-card-top',
         children: [
-          jsx('span', { className: 'fc-sb-dot', 'data-status': dotStatus, role: 'img', 'aria-label': `Status: ${ask ? 'needs input' : rej ? 'rejected' : inc ? 'inconclusive' : c.status}` }),
+          jsx('span', { className: 'fc-sb-dot', 'data-status': dotStatus, 'data-calm': calmRunning && dotStatus === 'running' ? 'true' : undefined, role: 'img', 'aria-label': `Status: ${ask ? 'needs input' : rej ? 'rejected' : inc ? 'inconclusive' : c.status}` }),
           jsx('span', { className: 'fc-sb-tag', 'data-phase': barrierStr(c.phase) || undefined, children: PHASE_LABEL[c.phase] || barrierStr(c.phase) || 'other' }),
           arenaTag
             ? jsx('span', { className: 'fc-sb-vendor fc-sb-arena-tag', 'data-arena-role': c.arena_role, title: arenaTag.title, children: arenaTag.text })
@@ -7226,12 +7251,15 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
 const SB_ICON = {
   check: 'M2.5 6.2 5 8.5 9.5 3.5',
   x: 'M3 3l6 6M9 3l-6 6',
-  loop: 'M9.7 6.6A3.8 3.8 0 1 1 8.6 3.3M9.2 1.4v2.3H6.9'
+  loop: 'M9.7 6.6A3.8 3.8 0 1 1 8.6 3.3M9.2 1.4v2.3H6.9',
+  // git-merge: two commits, the trunk and the merge curve.
+  merge: 'M3 10.5V4.5a4.5 4.5 0 0 0 4.5 4.5M4.5 3a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0M10.5 9a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0'
 }
 function SbIcon({ name, className = '', label }) {
   return jsx('svg', {
     className: `fc-sb-i ${className}`.trim(),
     viewBox: '0 0 12 12',
+    'data-icon': name,
     'aria-hidden': label ? undefined : 'true',
     'aria-label': label || undefined,
     role: label ? 'img' : undefined,
@@ -7243,15 +7271,13 @@ const LoopIcon = () => jsx(SbIcon, { name: 'loop' })
 const Spinner = () => jsx('span', { className: 'fc-sb-spin', 'aria-hidden': 'true' })
 const sep = k => jsx('span', { className: 'fc-sb-sep', 'aria-hidden': 'true', children: '·' }, k)
 
+// Fix-round counts live only in the flow chart's loop pill and the round history, never on chips.
 function PrChip({ ctx, pr }) {
   const children = [
     pr.state === 'running' ? jsx(Spinner, {}, 's') : null,
     jsx('span', { children: `#${pr.number}` }, 'n'),
-    pr.state === 'merged' ? jsx(SbIcon, { name: 'check', label: 'merged' }, 'ok') : null,
-    pr.state === 'reject' ? jsx(SbIcon, { name: 'x', label: 'rejected' }, 'x') : null,
-    pr.fixRounds > 0 && pr.state !== 'merged'
-      ? jsxs('span', { className: 'fc-sb-prround', title: `${pr.fixRounds} fix ${pr.fixRounds === 1 ? 'round' : 'rounds'}`, children: [jsx(LoopIcon, {}, 'i'), String(pr.fixRounds)] }, 'r')
-      : null
+    pr.state === 'merged' ? jsx(SbIcon, { name: 'merge', label: 'merged' }, 'ok') : null,
+    pr.state === 'reject' ? jsx(SbIcon, { name: 'x', label: 'rejected' }, 'x') : null
   ]
   const data = { 'data-state': pr.state, 'data-pr': String(pr.number) }
   const title = `PR #${pr.number} · ${pr.words}`
@@ -7259,21 +7285,21 @@ function PrChip({ ctx, pr }) {
   return jsx('span', { className: 'fc-sb-prchip', title, ...data, children })
 }
 
-// Architecture-diagram grammar: Impl → [Diff | BB] (barrier between) → Gate/Merged/Publish,
-// with a dashed fix-round return arc. Geometry is binding (DESIGN.md §6).
-const FLOW_NODES = [
-  ['impl', 'Impl', 2, 22, 52, 24, 9, 12, 17, 15.8],
-  ['diff', 'Diff', 78, 2, 72, 22, 10, 11, 18, 14.8],
-  ['bb', 'BB', 78, 44, 72, 22, 10, 11, 18, 14.8],
-  ['gate', null, 180, 22, 78, 24, 10, 12, 19, 15.8]
-]
+// Architecture-diagram grammar: Impl → [Diff | BB] → Gate/Merged/Publish, with a dashed
+// fix-round return arc underneath. A 5-column CSS grid fills any pane width: nodes are HTML
+// pills with fixed-size type and 1:1 icons; only the hairline connectors stretch
+// (preserveAspectRatio none + non-scaling strokes) and their arrowheads stay fixed-size.
 const FLOW_WORD = { done: 'done', merged: 'merged', running: 'running', attention: 'rejected', needs_input: 'waiting for your reply', queued: 'queued', pending: 'pending', ready: 'ready to publish' }
-function flowIcon(state, cx, cy) {
-  if (state === 'done' || state === 'merged') return jsx('path', { className: 'ico', d: `M${cx - 4} ${cy + 0.2} ${cx - 1.5} ${cy + 2.6} ${cx + 3} ${cy - 2.4}` })
-  if (state === 'attention') return jsx('path', { className: 'ico', d: `M${cx - 2.5} ${cy - 2.5} ${cx + 2.5} ${cy + 2.5}M${cx + 2.5} ${cy - 2.5} ${cx - 2.5} ${cy + 2.5}` })
-  if (state === 'running') return jsx('circle', { className: 'fc-sb-flow-spin', cx, cy, r: 3.8 })
-  if (state === 'needs_input' || state === 'ready') return jsx('circle', { className: 'dot', cx, cy, r: 3 })
-  return jsx('circle', { className: 'ring', cx, cy, r: 3 })
+const flowSvg = (className, viewBox, d, k, pathClass) => jsx('svg', { className, viewBox, preserveAspectRatio: 'none', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { className: pathClass, d }) }, k)
+const flowHead = (at, k) => jsx('svg', { className: 'fc-sb-flow-head', 'data-at': at, viewBox: '0 0 5 7', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { d: 'M0 0 5 3.5 0 7Z' }) }, k)
+function flowIcon(state) {
+  if (state === 'done') return jsx(SbIcon, { name: 'check' })
+  if (state === 'merged') return jsx(SbIcon, { name: 'merge' })
+  if (state === 'attention') return jsx(SbIcon, { name: 'x' })
+  const mark = state === 'running'
+    ? jsx('circle', { className: 'fc-sb-flow-spin', cx: 6, cy: 6, r: 3.8 })
+    : jsx('circle', { className: state === 'needs_input' || state === 'ready' ? 'dot' : 'ring', cx: 6, cy: 6, r: 3 })
+  return jsx('svg', { className: 'fc-sb-i', viewBox: '0 0 12 12', 'aria-hidden': 'true', focusable: 'false', children: mark })
 }
 function flowAria(flow) {
   const l = flow.fixLoop
@@ -7282,51 +7308,39 @@ function flowAria(flow) {
   const gate = flow.gate.state === 'merged' ? 'merged' : flow.gate.state === 'ready' ? 'ready to publish' : `${flow.gate.label.toLowerCase()} ${FLOW_WORD[flow.gate.state]}`
   return `${head}: Implement ${flow.impl === 'attention' ? 'blocked' : FLOW_WORD[flow.impl]}, Diff check ${check(flow.diff)}, Black-box check ${check(flow.bb)}, ${gate}`
 }
+// The return arc runs BB → Impl through grid row 3: one stretched dashed segment per column.
 function FlowLoop({ loop }) {
-  const text = `Fix ${loop.count}${loop.max ? `/${loop.max}` : ''}`
-  const x = loop.max ? 44 : 47
-  const w = loop.max ? 54 : 48
-  return jsxs('g', {
+  return jsxs('div', {
     className: 'fc-sb-flow-loop',
     'data-state': loop.state,
     children: [
-      jsx('path', { className: 'arc', d: 'M114 66C114 92 28 92 28 50' }, 'a'),
-      jsx('path', { className: 'head', d: 'M24.5 53 28 46.5 31.5 53Z' }, 'h'),
-      jsx('rect', { className: 'pill', x, y: 77, width: w, height: 14, rx: 7 }, 'p'),
-      jsx('path', { className: 'lico', d: 'M7 4.3A3 3 0 1 1 6.1 1.8M6.7 0.2 6.3 2 4.5 1.7', transform: `translate(${x + 4} 80)` }, 'i'),
-      jsx('text', { x: x + 15, y: 86.8, children: text }, 't')
+      jsxs('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'impl', children: [flowSvg('fc-sb-flow-lsvg', '0 0 100 42', 'M100 33H50V5', 'a', 'arc'), jsx('svg', { className: 'head', viewBox: '0 0 7 6', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { d: 'M0 6 3.5 0 7 6Z' }) }, 'h')] }, 'l'),
+      jsx('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'fork', children: flowSvg('fc-sb-flow-lsvg', '0 0 100 18', 'M100 9H0', undefined, 'arc') }, 'm'),
+      jsx('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'checks', children: flowSvg('fc-sb-flow-lsvg', '0 0 100 27', 'M50 0V18H0', undefined, 'arc') }, 'r'),
+      jsxs('span', { className: 'fc-sb-flow-pill', children: [jsx(LoopIcon, {}, 'i'), `Fix ${loop.count}${loop.max ? `/${loop.max}` : ''}`] }, 'p')
     ]
   })
 }
+const FLOW_NODES = [['impl', 'Impl'], ['diff', 'Diff'], ['bb', 'BB'], ['gate', null]]
 function UnitFlowSvg({ flow }) {
   const loop = flow.fixLoop.state !== 'hidden'
-  const nodes = FLOW_NODES.map(([k, label, tx, ty, w, h, cx, cy, lx, ly]) => {
+  const nodes = FLOW_NODES.map(([k, label]) => {
     const state = k === 'gate' ? flow.gate.state : flow[k]
-    return jsxs('g', {
+    return jsxs('span', {
       className: 'fc-sb-flow-node',
       'data-node': k,
       'data-state': state,
-      transform: `translate(${tx} ${ty})`,
-      children: [jsx('rect', { width: w, height: h, rx: 6 }, 'r'), jsx('g', { children: flowIcon(state, cx, cy) }, 'i'), jsx('text', { x: lx, y: ly, children: label || flow.gate.label }, 't')]
+      children: [flowIcon(state), jsx('span', { className: 'fc-sb-flow-label', children: label || flow.gate.label }, 't')]
     }, k)
   })
-  return jsxs('svg', {
+  return jsxs('div', {
     className: 'fc-sb-flow',
-    viewBox: loop ? '0 0 260 96' : '0 0 260 68',
+    'data-loop': loop ? 'true' : undefined,
     role: 'img',
     'aria-label': flowAria(flow),
     children: [
-      jsx('path', { className: 'fc-sb-flow-edge', d: 'M54 34H64M64 13V55M64 13H74M64 55H74M150 13H162M150 55H162M162 13V55M162 34H176' }, 'e'),
-      jsx('path', { className: 'fc-sb-flow-head', d: 'M74 10 78 13 74 16ZM74 52 78 55 74 58ZM176 31 180 34 176 37Z' }, 'h'),
-      jsxs('g', {
-        className: 'fc-sb-flow-barrier',
-        children: [
-          jsx('title', { children: 'Information barrier: Diff Check and Black-Box Check run mutually isolated' }, 't'),
-          jsx('line', { x1: 78, y1: 34, x2: 150, y2: 34 }, 'l'),
-          jsx('rect', { x: 87, y: 29.5, width: 54, height: 9, rx: 2 }, 'r'),
-          jsx('text', { x: 114, y: 36.3, children: 'BARRIER' }, 'x')
-        ]
-      }, 'b'),
+      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'fork', children: [flowSvg('fc-sb-flow-edge', '0 0 100 56', 'M0 28H50M50 12V44M50 12H100M50 44H100', 'e'), flowHead('top', 'ht'), flowHead('bottom', 'hb')] }, 'fork'),
+      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'join', children: [flowSvg('fc-sb-flow-edge', '0 0 100 56', 'M0 12H50M0 44H50M50 12V44M50 28H100', 'e'), flowHead('mid', 'hm')] }, 'join'),
       ...nodes,
       loop ? jsx(FlowLoop, { loop: flow.fixLoop }, 'loop') : null
     ]
@@ -7417,9 +7431,12 @@ function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, car
   })
 }
 
-function unitStatusIcon(unit) {
-  if (unit.state === 'running') return jsx(Spinner, {})
-  if (unit.state === 'merged' || unit.state === 'done') return jsx(SbIcon, { name: 'check', className: 'fc-sb-i--ok' })
+const flowHasRunningNode = flow => !!flow && ['impl', 'diff', 'bb'].some(k => flow[k] === 'running')
+// An expanded running unit shows a calm dot: its flow chart's active node is the one live spinner.
+function unitStatusIcon(unit, open = false) {
+  if (unit.state === 'running') return open && flowHasRunningNode(unit.flow) ? jsx('span', { className: 'fc-sb-rdot', 'aria-hidden': 'true' }) : jsx(Spinner, {})
+  if (unit.state === 'merged') return jsx(SbIcon, { name: 'merge', className: 'fc-sb-i--ok' })
+  if (unit.state === 'done') return jsx(SbIcon, { name: 'check', className: 'fc-sb-i--ok' })
   if (unit.state === 'attention') return jsx(SbIcon, { name: 'x', className: 'fc-sb-i--bad' })
   if (unit.state === 'needs_input') return jsx('span', { className: 'fc-sb-adot', 'aria-hidden': 'true' })
   if (unit.state === 'human') return jsx('span', { className: 'fc-sb-idot', 'aria-hidden': 'true' })
@@ -7447,7 +7464,6 @@ function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, rende
   const spotIds = new Set(spot.map(c => c.id))
   const hist = unit.cards.filter(c => vis.has(c) && !spotIds.has(c.id))
   const showPanel = panel && panel.lanes.some(l => unit.rounds[curIdx]?.cards.some(c => c.id === l.cardId))
-  const loopWarn = unit.flow.fixLoop.state === 'active'
   const head = jsxs('button', {
     type: 'button',
     className: 'fc-sb-unit-head',
@@ -7459,18 +7475,10 @@ function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, rende
     onClick: onToggle,
     children: [
       jsx(Icon, { name: 'chev', className: 'fc-sb-chev' }, 'c'),
-      jsx('span', { className: 'fc-sb-unit-ico', children: unitStatusIcon(unit) }, 'i'),
+      jsx('span', { className: 'fc-sb-unit-ico', children: unitStatusIcon(unit, open) }, 'i'),
       jsx('span', { className: 'fc-sb-unit-refwrap', children: unitRef(unit) }, 'r'),
       !open ? sep('s') : null,
       jsx('span', { className: 'fc-sb-unit-title', children: unit.title }, 't'),
-      unit.fixRounds > 0
-        ? jsxs('span', {
-            className: 'fc-sb-round',
-            'data-tone': loopWarn ? 'warn' : undefined,
-            title: `Fix round ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ''}`,
-            children: [jsx(LoopIcon, {}, 'i'), unit.maxFixRounds ? `${unit.fixRounds}/${unit.maxFixRounds}` : String(unit.fixRounds)]
-          }, 'f')
-        : null,
       jsx('span', { className: 'fc-sb-badge', 'data-tone': unit.tone, children: unit.badge }, 'b')
     ]
   })
@@ -7492,7 +7500,7 @@ function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, rende
                 ? jsxs('div', {
                     className: 'fc-sb-spot',
                     children: [
-                      ...spot.map(c => renderCard(c, roundOf.get(c.id) ?? 0)),
+                      ...spot.map(c => renderCard(c, roundOf.get(c.id) ?? 0, true)),
                       arena ? jsx(ArenaStrip, { ctx: ui.ctx, arena }, `arena:${arena.arena_id}`) : null,
                       showPanel ? jsx(PanelStrip, { ctx: ui.ctx, panel, tenant: ui.tenant }, `panel:${panel.id}`) : null
                     ]
@@ -7662,7 +7670,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
     return { open: isOpen, toggle: () => ui.setDiscOpen({ ...ui.discOpen, [k]: !isOpen }) }
   }
   const designAwaiting = trailRows ? part.sharedCards.filter(c => designOf(c) === 'awaiting').sort(newestFirst)[0] || null : null
-  const renderCard = (c, round) => jsx(CardRow, {
+  const renderCard = (c, round, calmRunning = false) => jsx(CardRow, {
     ctx,
     card: c,
     wsCards: ws.wsCards,
@@ -7676,6 +7684,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
     design: c === designAwaiting ? null : designOf(c),
     human: needsHuman(c),
     round,
+    calmRunning,
     onPublish: (card, publish) => setModal({ kind: 'publish', card, publish }),
     onReport
   }, c.id)
@@ -7974,7 +7983,7 @@ export {
   resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta,
   statusBucket, statusCounts, matchStatus, filterCards, isCompactArena, isCompactPanel, formatReplyPrompt, replyInChat,
   wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow,
-  partitionWorkstreamUnits, activeVerifyLanes
+  partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback
 }
 
 export default {
