@@ -222,6 +222,15 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertEqual(des_task.skills, ["factonio:design"])
             self.assertEqual(classify_phase({"skills": des_task.skills, "title": des_task.title}), "design")
             self.assertNotIn(started["holdout_dir"], des_task.body or "")
+            instructions = (des_task.body or "").split("## Instructions\n", 1)[1]
+            for needle in ("Lock the Flow first", "repo-grounded Component Decision Path", f"`{ddir}/.design-brief.md`",
+                           f"`{ddir}/DESIGN.md` (Flow, Feature Word List, Component Decision Path, State Matrix, "
+                           "Acceptance Criteria -> Behavior Map, Non-Goals)",
+                           "self-audit rendered desktop + narrow screenshots before completing",
+                           "Do not edit repository production code or open a PR from this card."):
+                self.assertIn(needle, instructions)
+            self.assertNotIn("holdout", instructions)
+            self.assertIn("Do not search for or read any `holdout/` files.", des_task.body or "")
             self.assertIn(str(ddir), imp_task.body or "")
             self.assertNotIn(started["holdout_dir"], imp_task.body or "")
             self.assertIn(str(ddir), diff_task.body or "")

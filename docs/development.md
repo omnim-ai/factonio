@@ -55,7 +55,7 @@ desktop/
 skills/
   orchestrator/SKILL.md      Interactive coordinator workflow
   define/SKILL.md            Phase 1: repo exploration, spec.md + task DAG, private holdout/ checks
-  design/SKILL.md            Phase 1b: Claude Design `/design` PTY or pure-Hermes HTML/CSS previews
+  design/SKILL.md            Phase 1b: flow-first, repo-grounded design (binding `DESIGN.md`, rendered desktop + narrow self-audit) via Claude Design `/design` PTY or pure-Hermes HTML/CSS previews
   implement/SKILL.md         Phase 2: scoped worktree coding, tests, PR creation, fix rounds
   verify-diff/SKILL.md       Phase 3a: diff & spec review (blind to holdout/)
   verify-blackbox/SKILL.md   Phase 3b: live artifact & holdout/ execution (blind to git diff)

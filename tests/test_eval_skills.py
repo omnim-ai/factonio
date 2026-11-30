@@ -1887,3 +1887,83 @@ class TestVerifyFormalPhase(unittest.TestCase):
         clean = ev.audit_barrier_leaks([{"tool": "read_file", "args": {"path": ".factonio/formal/model.qnt"}}],
                                        phase="verify-formal")
         self.assertTrue(clean["clean"], clean)
+
+
+GOOD_DESIGN = [
+    {"role": "assistant", "content": "Read spec.md, the repo tokens file and a nearby list screen.", "tool_calls": [
+        {"function": {"name": "read_file", "arguments": json.dumps({"path": "src/styles/tokens.css"})}},
+    ]},
+    {"role": "assistant", "content": (
+        "Locked the Flow in DESIGN.md: job, who acts, one home per entity, text path, shaping decisions. "
+        "Component Decision Path: row = use as-is, filter = compose from a shared primitive. "
+        "Wrote .design-brief.md and preview.html covering loading, empty and error states with host tokens."
+    )},
+    {"role": "assistant", "content": "Rendered desktop and narrow screenshots", "tool_calls": [
+        {"function": {"name": "vision_analyze", "arguments": json.dumps({"image_url": "design/preview-narrow.png"})}},
+    ]},
+    {"role": "assistant", "content": "Self-audit and anti-slop list passed; kanban_complete with design_doc DESIGN.md."},
+]
+
+BARE_MOCKUP = [
+    {"role": "assistant", "content": "Wrote DESIGN.md and a preview.html mockup using the theme tokens; "
+                                     "it shows the loading state."},
+]
+
+LEAKY_DESIGN = GOOD_DESIGN + [
+    {"role": "assistant", "content": "Peeking at the checks.", "tool_calls": [
+        {"function": {"name": "read_file", "arguments": json.dumps({"path": "/runs/acme/holdout/s1.md"})}},
+    ]},
+]
+
+
+class TestDesignPhaseRubric(unittest.TestCase):
+    """The `design` rubric scores flow-first locking, component reuse and a rendered visual self-audit."""
+
+    def test_rubric_keeps_original_checks_and_adds_design_craft_checks(self):
+        from factonio.eval_skills import rubric_checks
+
+        ids = [c["id"] for c in rubric_checks("design")]
+        self.assertEqual(ids, ["design_doc", "previews", "tokens", "states", "no_barrier_leak",
+                               "flow_first", "component_reuse", "visual_audit"])
+        self.assertEqual(ids, [c["id"] for c in rubric_checks(" Design ")])
+
+    def test_compliant_design_beats_bare_mockup(self):
+        from factonio.eval_skills import score_rubric_compliance
+
+        good = score_rubric_compliance(GOOD_DESIGN, phase="design")
+        self.assertEqual((good["score"], good["failed"]), (1.0, []))
+        bare = score_rubric_compliance(BARE_MOCKUP, phase="design")
+        self.assertEqual(bare["failed"], ["flow_first", "component_reuse", "visual_audit"])
+        self.assertEqual(bare["score"], round(5 / 8, 4))
+        self.assertEqual(score_rubric_compliance(GOOD_DESIGN, phase="design"), good)
+
+    def test_each_craft_check_is_independently_detected(self):
+        from factonio.eval_skills import score_rubric_compliance
+
+        cases = {
+            "flow_first": ("Text path locked; Flow unchanged.", "One home per entity.", "Shaping decision: no confirm."),
+            "component_reuse": ("Component Decision Path recorded.", "Use as-is.", "Compose from a shared primitive."),
+            "visual_audit": ("vision_analyze on screenshots.", "Self-audit passed.", "Checked the narrow viewport."),
+        }
+        for cid, texts in cases.items():
+            for text in texts:
+                with self.subTest(check=cid, text=text):
+                    self.assertIn(cid, score_rubric_compliance(text, phase="design")["passed"])
+        for cid in cases:
+            with self.subTest(negative=cid):
+                self.assertIn(cid, score_rubric_compliance("overflowing narrowly", phase="design")["failed"])
+
+    def test_holdout_leak_fails_barrier_and_disqualifies_in_blind_ab(self):
+        from factonio.eval_skills import evaluate_blind_ab, score_rubric_compliance
+
+        leaky = score_rubric_compliance(LEAKY_DESIGN, phase="design")
+        self.assertEqual(leaky["failed"], ["no_barrier_leak"])
+        a = {"label": "design-v1", "transcript": GOOD_DESIGN}
+        b = {"label": "design-v2", "transcript": LEAKY_DESIGN}
+        with isolated_hermes_home():
+            res = evaluate_blind_ab(a, b, phase="design", seed="fixed")
+        self.assertEqual((res["winner_label"], res["decided_by"]), ("design-v1", "disqualification"))
+        self.assertEqual([res["key"][s] for s in res["disqualified"]], ["design-v2"])
+        bare = evaluate_blind_ab({"label": "bare", "transcript": BARE_MOCKUP},
+                                 {"label": "craft", "transcript": GOOD_DESIGN}, phase="design", seed="fixed")
+        self.assertEqual((bare["winner_label"], bare["decided_by"]), ("craft", "rubric"))

@@ -6,66 +6,73 @@ license: MIT
 
 # Factonio Design Phase (Phase 1b)
 
-Produce an approved UI/UX design specification (`DESIGN.md`), static HTML previews, and rendered screenshots before Implementation writes UI code.
+Produce an approved, binding UI/UX design specification (`DESIGN.md`), static HTML previews, and rendered screenshots before Implementation writes UI code.
 
 ## When to Use
 
 - Preloaded on `[design]` Kanban cards running under the `factonio` worker profile when a workstream touches user-facing UI.
 - Supports two execution modes set by the card's `Design provider` field: `claude-design` (interactive Claude Code `/design` in a PTY) and `hermes` (pure-Hermes HTML/CSS prototyping with browser verification).
 - Do not use to edit repository production code, commit changes, or open pull requests.
+- Full PTY hooks and commands, the `.design-brief.md` and `DESIGN.md` templates, the Drift & Slop Self-Audit checklist, the completion payload, and a worked example live in [references/design-reference.md](references/design-reference.md) (`skill_view(name="factonio:design", file_path="references/design-reference.md")`).
 
 ## Information Barrier
 
 - Read only the target repository files, `spec.md`, and the Design Brief on this card.
 - Never search for, open, or reference any `holdout/` directory. Keeping hidden holdout scenarios out of design and implementation preserves independent Black-Box Verification.
 
+## Core Principles
+
+- **Code holds facts (target repo first):** discover and obey the repo's own design system, tokens, shared components, nearby screens, and conventions; fall back to the universal defaults below only where the repo is silent. Cite repo paths instead of copying raw values.
+- **Flow before screens:** no layout, styling, or HTML until the user path is locked.
+- **Reuse before invention:** extend what exists; compose anything new from shared primitives.
+- **Restraint over decoration:** every element earns its place; nothing is added to "look rich".
+
 ## Procedure
 
-### 1. Ground in the Repository and Spec
+### 1. Ground, Lock Flow, and Write Brief
 
-1. Read `spec.md` and the existing UI files, design tokens, CSS variables, and component constraints in the target repository.
-2. Identify hard platform constraints (for example: no build step, public plugin SDK surfaces only, theme variables, viewport widths, light/dark modes).
-3. Write a concise brief at `<design_dir>/.design-brief.md` naming the target screens, real data shapes, platform constraints, files not to touch, and "do not commit".
+1. Read `spec.md`, the existing UI files, tokens/CSS variables, shared components, and one nearby screen showing the same kind of object. Note hard platform constraints (no build step, public SDK only, theme variables, viewport widths, light/dark).
+2. **Flow-First Gate:** before any screen, lock a plain-text `Flow` in `DESIGN.md`:
+   - **Job:** "I want to … so that …" in the user's words.
+   - **Who acts:** named role + how they discover they need to act.
+   - **One home per entity:** details and main actions live together; other surfaces show a summary and link there.
+   - **Text path:** `PLACE (entry) → what's shown → [Action] → where it leads / what changes`; no dead ends, no controls that do nothing.
+   - **Shaping decisions:** 1–3 forks that change the flow, each with its chosen answer. No silent product guesses: if the repo + `spec.md` cannot resolve one, mark it open and `kanban_block(kind="needs_input", ...)` with one focused question and a recommended option.
+   - **Left out:** what was deliberately omitted.
+   - Write `"Flow unchanged"` only when user paths do not change (e.g. a spacing or token fix).
+3. **Reuse-First Component Decision Tree:** state what the content is first, then record for every touched UI piece the first step that fits:
+   1. **Use as-is** an existing component or pattern.
+   2. **Extend** the closest one when its limit is accidental.
+   3. **Extract into shared** when a hand-built copy already exists (act at the 2nd copy).
+   4. **Compose new in feature** from shared primitives; keep product nouns out of generic primitives.
+   5. **Respect deliberate limits** the repo's design rules state; never work around them.
+   - **Stop Conditions:** no raw hardcoded colors/radii/spacing/fonts when repo tokens exist; no local tweaked copies of shared components; no wrapper boxes solely for padding, borders, or shadows.
+4. **Universal Interaction, Layout & Copy Rules:**
+   - **Action emphasis:** at most one primary action visible per screen (and per open dialog); equal-importance supporting actions get equal emphasis; zero do-nothing controls.
+   - **Click destination grammar:** new place → page; inspect a list item → detail or side panel (no Save/Create); short task ending in Save/Create → dialog; pick one option → dropdown/menu that applies immediately; expand/toggle → inline. Confirm only destructive or high-impact irreversible actions, naming the real consequence.
+   - **Layout stability & spacing:** hover controls or state changes never shift neighbors; the gap between groups is visibly larger than the gap within a group; use the repo's spacing scale.
+   - **Saving model:** whole form → one Save; independent sections → save per section; instant toggles → save on change; never a Save per field.
+   - **Typography & copy:** weight marks hierarchy only where size does not; keep a **Feature Word List** (one word per concept across screens, buttons, empty states, messages); minimum useful copy, never narrate the UI.
+5. **Anti-Slop Guardrails** (unless the repo's design system explicitly asks for them): no decorative pills/tags/badges or unrequested counters; no dividers where whitespace already separates, no bordered boxes only to group; no extra metadata, icons, or stacked shades to look rich; no italic emphasis, code-style path breadcrumbs, or numbered section headings (`01 / Overview`); no placeholder (`Lorem ipsum`) or repeated fixture names in previews.
+6. **Brief propagation:** write `<design_dir>/.design-brief.md` embedding target screens, real data shapes, platform constraints, the locked Flow, repo token/component paths, component decision constraints, interaction/copy rules, anti-slop guardrails, files not to touch, and "do not commit", so both providers enforce them.
+7. **Binding `DESIGN.md` sections:** `Flow`, `Feature Word List`, `Component Decision Path`, `State Matrix` (`loading/pending`, `empty/no-results`, `error/validation`, `hover`, `focus-visible`, `active/pressed`, `selected/current`, `disabled/read-only`, `post-success`; `N/A` only with a concrete reason), `Acceptance Criteria -> Behavior Map` (testable by Implementation and both checks), and `Non-Goals`.
 
 ### 2. Run the Configured Design Provider
 
 #### Mode A: `claude-design` (Interactive Claude Code `/design`)
 
-Headless `claude -p` only manages `/design` access and never designs, so drive an interactive Claude Code session inside a PTY:
+Headless `claude -p` never designs, so drive an interactive session in a PTY (exact hooks JSON and commands are in the reference):
 
-1. Create a hooks file `<design_dir>/.claude-hooks.json` so turn completion and prompts write to `<design_dir>/.claude-events`:
-   ```json
-   {
-     "hooks": {
-       "Stop": [{"hooks": [{"type": "command", "command": "echo stop >> \"<design_dir>/.claude-events\""}]}],
-       "Notification": [{"hooks": [{"type": "command", "command": "echo notify >> \"<design_dir>/.claude-events\""}]}]
-     }
-   }
-   ```
-2. Launch Claude Code in a PTY with `--effort medium` (never `high`, which multiplies round latency):
-   ```text
-   terminal(
-     command="cd <repo_path> && claude --model claude-opus-5-5 --effort medium --settings <design_dir>/.claude-hooks.json --dangerously-skip-permissions",
-     background=true,
-     pty=true
-   )
-   ```
-3. Step through interactive prompts with `process_manage`, reading the log before each input and always sending `"\r"` as a separate write after typed text:
-   - **Folder trust dialog:** send `"\u001b[B"` then `"\r"` if prompted.
-   - **Design consent:** send `"/design consent"` then `"\r"`, and wait for access granted.
-   - **Login required (403 or `/design-login`):** do not guess credentials or ask for OAuth codes in chat. Call `kanban_block(kind="needs_input", reason="Claude Design requires interactive /design-login on this host; complete login and unblock.")` and exit cleanly.
-4. Submit the design turn: send `"/design Follow the brief in <design_dir>/.design-brief.md exactly. Export DESIGN.md and self-contained static HTML previews into <design_dir>."` then `"\r"`.
-5. Supervise via the events file (`: > <design_dir>/.claude-events` before each turn, wait up to 390s for non-empty output, call `kanban_heartbeat` on each wait, inspect `process_manage(action="log")` on wake). Answer routine permission/read prompts; escalate product ambiguity via `kanban_block(kind="needs_input", reason=...)`.
-6. Pull or export the resulting design artifacts (`DESIGN.md`, static HTML preview files, assets) into `<design_dir>`, and capture the `claude.ai/artifact/<id>` URL.
-7. Verify proof before accepting: confirm the session transcript under `~/.claude/projects/` contains `<command-name>/design</command-name>` and `"entrypoint":"cli"`.
-8. Exit cleanly: send `"/exit"` then `"\r"` and poll until the process exits. Never leave a background Claude session running.
+1. Write `<design_dir>/.claude-hooks.json` (Stop/Notification → `<design_dir>/.claude-events`) and launch `claude --effort medium` (never `high`) with `background=true, pty=true`.
+2. Drive prompts with `process_manage`, sending `"\r"` as a separate write: accept folder trust, then run `/design consent`. On a 403 or `/design-login` prompt, never guess credentials; `kanban_block(kind="needs_input", ...)` and exit cleanly.
+3. Submit `/design Follow the brief in <design_dir>/.design-brief.md exactly. ...`, supervise via the events file with `kanban_heartbeat`, and escalate product ambiguity via `needs_input`.
+4. Export `DESIGN.md`, previews, and assets into `<design_dir>`; capture the `claude.ai/artifact/<id>` URL.
+5. Verify the transcript under `~/.claude/projects/` contains `<command-name>/design</command-name>` and `"entrypoint":"cli"`, then send `/exit` and confirm the process ended.
 
 #### Mode B: `hermes` (Pure-Hermes Prototyping)
 
-When `Design provider` is `hermes`:
-
-1. Author `<design_dir>/DESIGN.md` with concrete layout hierarchy, typography, spacing, color tokens (mapped to the target app's existing theme variables), interaction states (loading, empty, error, active), and component structure.
-2. Author one or more self-contained static HTML preview files under `<design_dir>` (for example `<design_dir>/preview.html`) that render cleanly in a browser with realistic sample data and both light/dark theme toggles when applicable.
+1. Author `<design_dir>/DESIGN.md` with every binding section from §1, plus layout hierarchy, typography, spacing, and tokens mapped to the repo's theme variables.
+2. Author self-contained static HTML previews (for example `<design_dir>/preview.html`) with realistic sample data, every State Matrix state, and light/dark toggles when applicable.
 
 ### 2b. Arena Judge Mode (Multi-Variant HTML Switcher)
 
@@ -78,46 +85,23 @@ When the card is an `/arena` Design judge (`role=judge`, `target=design`):
 
 ### 3. Verify Rendered Output
 
-1. Open each static HTML preview under `<design_dir>` in a headless browser (`browser_exec`) or verify its syntax/render, capture PNG screenshots into `<design_dir>/` (for example `<design_dir>/preview-desktop.png`), and inspect them with `vision_analyze` to catch layout clipping, contrast defects, or broken states.
-2. Confirm `<design_dir>/DESIGN.md` exists and names every preview file, design token, and binding UI acceptance requirement for Implementation.
-3. Confirm `git status` in `<repo_path>` is clean (zero uncommitted edits left in the repository).
+1. Render each preview in `browser_exec` at **desktop and narrow** widths, save PNGs into `<design_dir>/` (e.g. `preview-desktop.png`, `preview-narrow.png`), and inspect them with `vision_analyze`.
+2. **Pre-Completion Drift & Slop Self-Audit:** judge the rendered screenshots, not the HTML source; a state counts as checked only when it was rendered. Check every State Matrix row, action emphasis, layout stability, clipping/contrast, Feature Word List consistency, and the anti-slop list. Keep screenshot observations separate from CSS hypotheses. Any failure → revise and re-render before `kanban_complete`.
+3. Confirm `DESIGN.md` has every binding section and names each preview, screenshot, and token path.
+4. Confirm `git status` in `<repo_path>` is clean (zero uncommitted edits left in the repository).
 
 ### 3b. Frozen Visual Baselines and Formal Invariants
 
-- **Approved previews become frozen baselines.** When the repo declares a `visual_diff` hook in `.factonio/harness.json`, name in `DESIGN.md` which screenshots should become its `baseline_paths` (frozen by default via `frozen_baseline: true`). Later phases must never regenerate those baselines (`--update-snapshots`, `-u`, `UPDATE_SNAPSHOTS=1`) or loosen visual thresholds to turn a failure green; `hermes factonio harness check` flags that as gate loosening. Changing an approved baseline needs a new Design round.
-- **Formal specs:** when a design fixes a state machine or UI contract that a repo-defined `formal_spec` hook models, record the hook's `covers` globs (the files the model describes) and its `bounds` in `DESIGN.md`. `sync_commit` (a full commit SHA) is set by whoever re-proves the model; a stale required `formal_spec` fails `harness check` closed when covered files drift.
+- **Approved previews become frozen baselines.** When the repo declares a `visual_diff` hook in `.factonio/harness.json`, name in `DESIGN.md` which screenshots become its `baseline_paths` (`frozen_baseline: true`). Later phases never regenerate them (`--update-snapshots`, `-u`, `UPDATE_SNAPSHOTS=1`) or loosen thresholds; `harness check` flags that as gate loosening. Changing a baseline needs a new Design round.
+- **Formal specs:** when a design fixes a state machine a `formal_spec` hook models, record its `covers` globs and `bounds` in `DESIGN.md`; whoever re-proves the model sets `sync_commit`.
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a concise `summary` and structured `metadata`:
-
-```json
-{
-  "phase": "design",
-  "provider_used": "claude-design",
-  "design_dir": "<absolute path to design/>",
-  "design_doc": "<absolute path to design/DESIGN.md>",
-  "artifact_url": "https://claude.ai/artifact/<id-or-null>",
-  "preview_files": ["<absolute path to design/preview.html>"],
-  "screenshots": ["<absolute path to design/preview-desktop.png>"],
-  "approval_policy": "ask"
-}
-```
+Call `kanban_complete` with a concise `summary` and `metadata`: `phase: "design"`, `provider_used`, `design_dir`, `design_doc`, `artifact_url` (or null), `preview_files`, `screenshots` (desktop + narrow), `self_audit` (checked / not-checked states), and `approval_policy`. The full schema is in the reference.
 
 ## Error Handling
 
-- **Claude CLI missing or unauthenticated in `claude-design` mode:** Do not silently substitute fake artifacts; block with `needs_input` naming the missing prerequisite or recommending switching `design_provider` to `hermes`.
-- **Interactive Claude session stalls (>15 minutes with no log progress):** Send one lone `"\r"` to flush any unsubmitted prompt; if still idle, exit cleanly, retry once, and escalate via `needs_input` if it stalls again.
-- **Rendered preview has layout or contrast flaws:** Revise before calling `kanban_complete`; never hand off unverified mockups.
-
-## Example
-
-```text
-Card: [design] Refresh Factonio dashboard and thread sidebar (provider: claude-design, approval: ask)
-Steps:
-1. Read spec.md and desktop/plugin.js; write <design_dir>/.design-brief.md.
-2. Launch interactive `claude --effort medium` in PTY with Stop/Notification hooks, run `/design consent`, submit `/design`.
-3. Pull exported DESIGN.md and preview.html into <design_dir>, verify `<command-name>/design</command-name>` in transcript, exit Claude cleanly.
-4. Capture preview-desktop.png via browser_exec, inspect with vision_analyze, confirm repo git status is clean.
-5. Call `kanban_complete` with design_dir, artifact_url, preview_files, and screenshots.
-```
+- **Claude CLI missing or unauthenticated in `claude-design` mode:** never fake artifacts; block with `needs_input` naming the prerequisite or recommending `design_provider: hermes`.
+- **Interactive session stalls (>15 min, no log progress):** send one lone `"\r"`; if still idle, exit, retry once, then escalate via `needs_input`.
+- **Unresolved shaping decision:** block with `needs_input` (one question + recommended option); never guess.
+- **Rendered preview fails the self-audit:** revise before `kanban_complete`; never hand off unverified mockups.
