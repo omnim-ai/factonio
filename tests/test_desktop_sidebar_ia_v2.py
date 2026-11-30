@@ -214,6 +214,51 @@ const out = {}
   out.unitPanel.mergedPending = view(prCards, [], { merged_prs: [{ repo: 'acme/api', number: 21 }] })
   out.unitPanel.wsState = P.wsState(prCards)
 }
+// --- successive same-phase panels: only the governing (newest) one holds the unit ---------
+{
+  const tgtOf = kind => kind === 'pr' ? { pr: pr(51) } : { local_target: { repo: 'acme/api', branch: 'feat/re', head_sha: 'c'.repeat(40) } }
+  const build = (kind, newKind = 'panel') => {
+    const tgt = tgtOf(kind)
+    const impl = card(`${kind}i`, 'implement', { ...tgt, at: 1 })
+    const lane = (id, panel, verdict, at) => card(id, 'verify-diff', { ...tgt, verdict, panel_id: panel, panel_vendor: at % 2 ? 'anthropic' : 'openai', parents: [impl.id], at })
+    const cards = [impl, lane(`${kind}oa`, 'vp_old', 'reject', 2), lane(`${kind}ob`, 'vp_old', 'pass', 3)]
+    if (newKind === 'panel') cards.push(lane(`${kind}na`, 'vp_new', 'pass', 4), lane(`${kind}nb`, 'vp_new', 'pass', 5))
+    else cards.push(card(`${kind}nd`, 'verify-diff', { ...tgt, verdict: 'pass', parents: [impl.id], at: 4 }))
+    return cards
+  }
+  const rec = (kind, id, result) => ({ decision: 'verify_panel_consensus', result, ts: '2026-11-30T00:00:00Z', evidence: { panel_id: id, lanes: id === 'vp_old' ? [`${kind}oa`, `${kind}ob`] : [`${kind}na`, `${kind}nb`] } })
+  const view = (cards, panels) => {
+    const part = P.partitionWorkstreamUnits(cards, cards, {}, [], panels)
+    const u = part.units[0]
+    return { state: u.state, badge: u.badge, complete: u.isComplete, hold: u.panelHold, active: u.activePanelIds, diff: u.flow.diff, gate: u.flow.gate.state, chip: part.prs[0]?.state ?? null, buckets: [...new Set(cards.map(c => P.statusBucket(c, cards)))] }
+  }
+  out.successive = {}
+  for (const kind of ['pr', 'local']) {
+    const cards = build(kind)
+    const r = {}
+    for (const old of ['reject', 'inconclusive', 'pending']) {
+      const oldRows = old === 'pending' ? [] : [rec(kind, 'vp_old', old)]
+      r[`${old}->pass`] = view(cards, P.computeWorkstreamPanels(cards, [...oldRows, rec(kind, 'vp_new', 'pass')]))
+    }
+    const oldRej = [rec(kind, 'vp_old', 'reject')]
+    r['reject->pending'] = view(cards, P.computeWorkstreamPanels(cards, oldRej))
+    r['reject->reject'] = view(cards, P.computeWorkstreamPanels(cards, [...oldRej, rec(kind, 'vp_new', 'reject')]))
+    r['reject->inconclusive'] = view(cards, P.computeWorkstreamPanels(cards, [...oldRej, rec(kind, 'vp_new', 'inconclusive')]))
+    r['pass->missing'] = view(cards, P.computeWorkstreamPanels(cards, [rec(kind, 'vp_old', 'pass')]).filter(p => p.id !== 'vp_new'))
+    const plain = build(kind, 'plain')
+    r['panelReject->plainPass'] = view(plain, P.computeWorkstreamPanels(plain, [rec(kind, 'vp_old', 'reject')]))
+    out.successive[kind] = r
+  }
+  // A newer panel supersedes an older non-panel card of the same phase (and still fails closed).
+  const impl = card('vi', 'implement', { pr: pr(52), at: 1 })
+  const plainRej = card('vd', 'verify-diff', { pr: pr(52), verdict: 'reject', parents: ['vi'], at: 2 })
+  const pl = (id, at) => card(id, 'verify-diff', { pr: pr(52), verdict: 'pass', panel_id: 'vp_late', panel_vendor: id, parents: ['vi'], at })
+  const vc = [impl, plainRej, pl('va', 3), pl('vb', 4)]
+  const late = result => [{ decision: 'verify_panel_consensus', result, ts: '2026-11-30T00:00:00Z', evidence: { panel_id: 'vp_late', lanes: ['va', 'vb'] } }]
+  out.successive.plainThenPanel = { pass: view(vc, P.computeWorkstreamPanels(vc, late('pass'))), pending: view(vc, P.computeWorkstreamPanels(vc, [])) }
+  const lanes = P.activeVerifyLanes(P.computeUnitRounds(vc)[0])
+  out.successive.lanes = { diff: lanes['verify-diff'].map(c => c.id).sort(), bb: lanes['verify-blackbox'], bad: P.activeVerifyLanes(null) }
+}
 console.log(JSON.stringify(out))
 }
 """
@@ -368,6 +413,48 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual((merged["state"], merged["complete"], merged["hold"]), ("merged", True, None))
         self.assertEqual(up["wsState"], "completed")  # card buckets alone stay done; the initiative overrides
 
+    def test_superseded_same_phase_panel_never_holds_the_unit(self):
+        for kind in ("pr", "local"):
+            r = self.r["successive"][kind]
+            for case in ("reject->pass", "inconclusive->pass", "pending->pass", "panelReject->plainPass"):
+                v = r[case]
+                with self.subTest(kind=kind, case=case):
+                    self.assertEqual(v["buckets"], ["done"])
+                    self.assertIsNone(v["hold"])
+                    self.assertEqual(v["diff"], "done")
+                    if kind == "pr":
+                        self.assertEqual((v["state"], v["badge"], v["complete"], v["chip"]), ("done", "Passed", True, "open"))
+                    elif case == "panelReject->plainPass":
+                        # Standard (non-panel) local publish still needs a Black-Box pass too.
+                        self.assertEqual((v["state"], v["badge"], v["gate"]), ("done", "Passed", "pending"))
+                    else:
+                        self.assertEqual((v["state"], v["badge"], v["gate"]), ("human", "Ready", "ready"))
+            self.assertEqual(r["reject->pass"]["active"], ["vp_new"])
+            self.assertEqual(r["panelReject->plainPass"]["active"], [])
+
+    def test_governing_same_phase_panel_still_fails_closed(self):
+        want = {"reject->pending": ("queued", "Pending", "pending", "pending"),
+                "pass->missing": ("queued", "Pending", "pending", "pending"),
+                "reject->reject": ("attention", "Rejected", "reject", "attention"),
+                "reject->inconclusive": ("attention", "Inconclusive", "inconclusive", "needs_input")}
+        for kind in ("pr", "local"):
+            for case, (state, badge, hold, diff) in want.items():
+                v = self.r["successive"][kind][case]
+                with self.subTest(kind=kind, case=case):
+                    self.assertEqual((v["state"], v["badge"], v["hold"], v["diff"]), (state, badge, hold, diff))
+                    self.assertFalse(v["complete"])
+                    self.assertEqual(v["gate"], "pending")
+                    self.assertEqual(v["active"], ["vp_new"])
+        self.assertEqual(self.r["successive"]["pr"]["reject->reject"]["chip"], "reject")
+
+    def test_newer_panel_supersedes_older_plain_verify_card(self):
+        s = self.r["successive"]
+        self.assertEqual({k: s["plainThenPanel"]["pass"][k] for k in ("state", "complete", "hold", "diff")},
+                         {"state": "done", "complete": True, "hold": None, "diff": "done"})
+        self.assertEqual({k: s["plainThenPanel"]["pending"][k] for k in ("state", "complete", "hold", "diff")},
+                         {"state": "queued", "complete": False, "hold": "pending", "diff": "pending"})
+        self.assertEqual(s["lanes"], {"diff": ["va", "vb"], "bb": [], "bad": {"verify-diff": [], "verify-blackbox": []}})
+
     def test_older_backend_meta_fallbacks(self):
         self.assertEqual(self.r["legacy"], {"merged": True, "state": "merged", "max": None, "gate": {"label": "Merged", "state": "merged"}, "chip": "merged"})
         self.assertEqual(self.r["meta"], {"merged": False, "max": 4, "complete": True, "state": "done"})
@@ -517,6 +604,7 @@ const strings = (node, out = []) => {
         state: find(u.node, n => n.props.className === 'fc-sb-unit').node.props['data-state'],
         flow: (unitsOf(u.node)[0] || {}).flow || null,
         panelStrip: !!find(u.node, n => String(n.props.className || '').includes('fc-sb-panel')),
+        panelIds: findAll(u.node, n => typeof n.props['data-panel'] === 'string').map(h => h.node.props['data-panel']),
       } : null,
     }
   })
@@ -530,6 +618,33 @@ const strings = (node, out = []) => {
     const m = mount(cards, decisions)
     const first = read(m.render())
     R.unitPanel[name] = { initial: first, opened: read(openWs(m, m.render())) }
+  }
+  // Successive same-phase panels in one round: only the newest (governing) panel counts.
+  const succWs = T => {
+    const pr = { repo: 'acme/api', number: 61, url: 'https://github.com/acme/api/pull/61' }
+    const lane = (id, panel, verdict, vendor, at) => c({ id: `${T}-${id}`, tenant: T, phase: 'verify-diff', status: 'done', verdict, panel_id: panel, panel_vendor: vendor, title: `[verify-diff] ${id}`, pr, parents: [`${T}-i`], at })
+    return [
+      c({ id: `${T}-i`, tenant: T, phase: 'implement', status: 'done', title: '[implement] unit', pr, at: 1 }),
+      lane('oa', `vp_old${T.length}`, 'reject', 'anthropic', 2), lane('ob', `vp_old${T.length}`, 'pass', 'openai', 3),
+      lane('na', `vp_new${T.length}`, 'pass', 'anthropic', 4), lane('nb', `vp_new${T.length}`, 'pass', 'openai', 5),
+    ]
+  }
+  const succRec = (T, which, result) => ({ id: `pc-${T}-${which}`, tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result, why: 'Panel', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: `vp_${which}${T.length}`, lanes: which === 'old' ? [`${T}-oa`, `${T}-ob`] : [`${T}-na`, `${T}-nb`] } })
+  const succCases = {
+    'reject-pass': T => [succRec(T, 'old', 'reject'), succRec(T, 'new', 'pass')],
+    'inconclusive-pass': T => [succRec(T, 'old', 'inconclusive'), succRec(T, 'new', 'pass')],
+    'pending-pass': T => [succRec(T, 'new', 'pass')],
+    'reject-pending': T => [succRec(T, 'old', 'reject')],
+    'reject-reject': T => [succRec(T, 'old', 'reject'), succRec(T, 'new', 'reject')],
+  }
+  R.successive = {}
+  for (const [name, rows] of Object.entries(succCases)) {
+    const T = `acme-api-succ-${name}`
+    const m = mount(succWs(T), rows(T))
+    const first = read(m.render())[0]
+    const opened = read(openWs(m, m.render()))[0]
+    const tree = m.render()
+    R.successive[name] = { initial: first, opened, chip: (find(tree, n => n.props.className === 'fc-sb-prs') ? findAll(find(tree, n => n.props.className === 'fc-sb-prs').node, n => typeof n.props['data-state'] === 'string').map(h => h.node.props['data-state']) : []), newId: `vp_new${T.length}` }
   }
 }
 
@@ -647,6 +762,28 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertEqual((loc["state"], loc["badge"], loc["okIcon"], loc["expanded"]), ("human", "Ready", False, "true"))
         self.assertIn("Diff check passed", loc["flow"])
         self.assertIn("ready to publish", loc["flow"])
+
+    def test_superseded_same_phase_panel_never_holds_rendered_unit(self):
+        for case in ("reject-pass", "inconclusive-pass", "pending-pass"):
+            r = self.r["successive"][case]
+            with self.subTest(case=case):
+                self.assertEqual((r["initial"]["wsState"], r["initial"]["wsExpanded"]), ("completed", "false"))
+                u = r["opened"]["unit"]
+                self.assertEqual((u["state"], u["badge"], u["okIcon"], u["expanded"]), ("done", "Passed", True, "false"))
+                self.assertEqual(r["chip"], ["open"])
+
+    def test_governing_same_phase_panel_fails_closed_rendered(self):
+        for case, badge in (("reject-pending", "Pending"), ("reject-reject", "Rejected")):
+            r = self.r["successive"][case]
+            with self.subTest(case=case):
+                self.assertNotEqual(r["initial"]["wsState"], "completed")
+                self.assertEqual(r["initial"]["wsExpanded"], "true")
+                u = r["initial"]["unit"]
+                self.assertEqual((u["badge"], u["expanded"], u["okIcon"]), (badge, "true", False))
+                self.assertNotEqual(u["state"], "done")
+                self.assertEqual(u["panelIds"], [r["newId"]])  # the strip shows the governing panel only
+        self.assertEqual(self.r["successive"]["reject-reject"]["chip"], ["reject"])
+        self.assertEqual(self.r["successive"]["reject-pending"]["chip"], ["open"])
 
     def test_no_raw_ids_outside_an_open_card_drawer(self):
         ids = self.r["ids2"]

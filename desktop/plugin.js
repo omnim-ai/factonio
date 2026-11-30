@@ -5782,20 +5782,39 @@ function computeUnitRounds(unitCards) {
 }
 
 const PANEL_NODE = { reject: 'attention', inconclusive: 'needs_input', pass: 'done', pending: 'pending' }
-// One flow node from the cards of one phase in one round (panel lanes resolve together).
-// A panel phase reads done only on its panel's consensus pass; a missing panel fails closed.
-function flowNodeState(cs, unitCards, panels) {
-  if (!cs.length) return 'pending'
+const VERIFY_PHASES = ['verify-diff', 'verify-blackbox']
+// The lanes governing one phase: its newest card plus that card's panel peers. Older cards
+// and panels of the same phase are superseded and never govern it (panel or not).
+function phaseLanes(cs) {
   const last = latestCard(cs)
-  const lanes = last.panel_id ? cs.filter(c => c.panel_id === last.panel_id) : [last]
+  if (!last) return []
+  return last.panel_id ? cs.filter(c => c.panel_id === last.panel_id) : [last]
+}
+// { 'verify-diff': lanes, 'verify-blackbox': lanes } for one round: the single selection
+// shared by the flow chart, the unit's panel hold and its panel strip.
+function activeVerifyLanes(round) {
+  const vc = (Array.isArray(round?.verifyCards) ? round.verifyCards : []).filter(c => c && typeof c === 'object')
+  return Object.fromEntries(VERIFY_PHASES.map(ph => [ph, phaseLanes(vc.filter(c => c.phase === ph))]))
+}
+const lanesPanelId = lanes => (lanes.length && lanes[0].panel_id ? String(lanes[0].panel_id) : null)
+// Panel ids governing the current (newest) round, one per panel-tagged verify phase.
+function activePanelIds(rounds) {
+  const cur = Array.isArray(rounds) && rounds.length ? rounds[rounds.length - 1] : null
+  return [...new Set(Object.values(activeVerifyLanes(cur)).map(lanesPanelId).filter(Boolean))]
+}
+// One flow node from a phase's governing lanes (panel lanes resolve together). A panel
+// phase reads done only on its panel's consensus pass; a missing panel fails closed.
+function flowNodeState(lanes, unitCards, panels) {
+  if (!lanes.length) return 'pending'
   const open = tone => lanes.some(c => verdictTone(c.verdict) === tone && !isSupersededVerdict(c, unitCards))
   if (lanes.some(needsInput)) return 'needs_input'
   if (lanes.some(c => c.status === 'blocked' || c.status === 'triage') || open('reject')) return 'attention'
   if (open('warn')) return 'needs_input'
   if (lanes.some(c => c.status === 'running')) return 'running'
   if (lanes.some(c => c.status !== 'done')) return 'queued'
-  if (!last.panel_id) return 'done'
-  const panel = (Array.isArray(panels) ? panels : []).find(p => p && p.id === String(last.panel_id))
+  const id = lanesPanelId(lanes)
+  if (!id) return 'done'
+  const panel = (Array.isArray(panels) ? panels : []).find(p => p && p.id === id)
   return panel && Object.hasOwn(PANEL_NODE, panel.consensus) ? PANEL_NODE[panel.consensus] : 'pending'
 }
 
@@ -5804,13 +5823,12 @@ function flowNodeState(cs, unitCards, panels) {
 function computeUnitFlow(unit, panels, isMerged, maxFixRounds) {
   const cards = Array.isArray(unit?.cards) ? unit.cards : []
   const rounds = Array.isArray(unit?.rounds) ? unit.rounds : computeUnitRounds(cards)
-  const cur = rounds[rounds.length - 1] || { verifyCards: [] }
+  const active = activeVerifyLanes(rounds[rounds.length - 1])
   const impls = cards.filter(c => c && c.phase === 'implement')
   const latestImpl = latestCard(impls)
-  const phaseCards = ph => cur.verifyCards.filter(c => c.phase === ph)
-  const diff = flowNodeState(phaseCards('verify-diff'), cards, panels)
-  const bb = flowNodeState(phaseCards('verify-blackbox'), cards, panels)
-  const panelHeld = [['verify-diff', diff], ['verify-blackbox', bb]].some(([ph, s]) => s !== 'done' && phaseCards(ph).some(c => c.panel_id))
+  const diff = flowNodeState(active['verify-diff'], cards, panels)
+  const bb = flowNodeState(active['verify-blackbox'], cards, panels)
+  const panelHeld = [['verify-diff', diff], ['verify-blackbox', bb]].some(([ph, s]) => s !== 'done' && lanesPanelId(active[ph]))
   let gate
   if (unit?.kind === 'local') gate = { label: 'Publish', state: unit.publishReady && !panelHeld ? 'ready' : 'pending' }
   else gate = isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Gate', state: 'pending' }
@@ -5826,14 +5844,12 @@ function computeUnitFlow(unit, panels, isMerged, maxFixRounds) {
 }
 
 const PANEL_HOLD_RANK = { reject: 3, inconclusive: 2, pending: 1 }
-// Worst unresolved consensus among the current round's panels ('reject' > 'inconclusive' >
-// 'pending'), or null when every panel there recorded `pass` (or the round has none). A
+// Worst unresolved consensus among the current round's governing panels ('reject' >
+// 'inconclusive' > 'pending'), or null when each recorded `pass` (or none governs). A
 // missing panel or an unknown consensus value fails closed to 'pending'.
 function unitPanelHold(rounds, panels) {
-  const cur = Array.isArray(rounds) && rounds.length ? rounds[rounds.length - 1] : null
-  const ids = new Set((cur?.verifyCards || []).filter(c => c.panel_id).map(c => String(c.panel_id)))
   let hold = null
-  for (const id of ids) {
+  for (const id of activePanelIds(rounds)) {
     const panel = (Array.isArray(panels) ? panels : []).find(x => x && x.id === id)
     const consensus = panel?.consensus
     const h = consensus === 'pass' ? null : Object.hasOwn(PANEL_HOLD_RANK, consensus) ? consensus : 'pending'
@@ -5893,6 +5909,7 @@ function buildUnit(key, cards, wsCards, o) {
     publishReady: human,
     publishIds,
     panelHold,
+    activePanelIds: activePanelIds(rounds),
     ...status,
     isComplete: !human && status.state !== 'needs_input' && (merged || (allDone && !panelHold)),
     firstAt: cards[0]
@@ -7578,8 +7595,9 @@ function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, 
   ]
 }
 
-// Unit-scoped strips: a panel / arena belongs to the unit holding one of its lane cards.
-const panelOfUnit = (panels, ids) => panels.find(p => p.lanes.some(l => ids.has(l.cardId))) || null
+// Unit-scoped strips: a unit shows the panel governing its current round (never a
+// superseded one); an arena belongs to the unit holding one of its cards.
+const panelOfUnit = (panels, unit) => panels.find(p => (unit.activePanelIds || []).includes(p.id)) || null
 const arenaOfCards = (arenas, ids) => arenas.find(a => [...a.candidates.map(c => c.task_id), a.judge?.task_id].some(id => id && ids.has(id))) || null
 
 // A workstream whose cards are all done is still not completed while a unit's panel
@@ -7675,7 +7693,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
       onHist: ho.toggle,
       renderCard,
       isHuman: needsHuman,
-      panel: panelOfUnit(panels, ids),
+      panel: panelOfUnit(panels, u),
       arena: arenaOfCards(arenas, ids)
     }, `unit:${u.key}`)
   })
@@ -7953,7 +7971,7 @@ export {
   resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta,
   statusBucket, statusCounts, matchStatus, filterCards, isCompactArena, isCompactPanel, formatReplyPrompt, replyInChat,
   wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow,
-  partitionWorkstreamUnits
+  partitionWorkstreamUnits, activeVerifyLanes
 }
 
 export default {
