@@ -1,0 +1,932 @@
+import { describe, expect, test } from 'bun:test'
+import fc from 'fast-check'
+import type { Card, LooseCard, PublishPanel, TrailDecision, Unit, UnitChecks, UnitFlow, UnitRound } from '../types/domain'
+import {
+  STEP_WORD,
+  activeVerifyLanes,
+  archiveErrorText,
+  archiveWorkstreamPath,
+  canArchiveWorkstream,
+  cardArenaTag,
+  cardAttn,
+  cardCallouts,
+  cardTitle,
+  computeUnitFlow,
+  computeUnitRounds,
+  deliveryUnitKey,
+  filterCards,
+  flowHasRunningNode,
+  groupWorkstreams,
+  initiativeState,
+  isAttention,
+  isSupersededVerdict,
+  isUnitMerged,
+  isUnresolvedInconclusive,
+  isUnresolvedReject,
+  isUnresolvedVerdict,
+  matchStatus,
+  mergedVerifyFallback,
+  partitionWorkstreamUnits,
+  sortCards,
+  spotlightCardTitle,
+  statusBucket,
+  statusCounts,
+  unitAria,
+  wsBadge,
+  wsState
+} from './workstreams'
+
+// Deterministic: every property runs with a fixed seed.
+const FC = { seed: 1111, numRuns: 100 } as const
+
+const C = (o: Partial<Card> & { id: string }): Card => o as Card
+const bad = <T>(v: unknown) => v as T
+const SHA = 'a'.repeat(40)
+const ids = (cs: readonly (Card | null | undefined)[]) => cs.map(c => c?.id)
+const panel = (id: string, consensus: string | null): PublishPanel => ({ id, consensus, lanes: [] })
+const row = (o: Partial<TrailDecision>): TrailDecision => ({ id: 'd', ...o }) as TrailDecision
+
+describe('deliveryUnitKey', () => {
+  test('non-unit phases and non-objects have no unit', () => {
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'define' }), null)).toBeNull()
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'design', pr: { number: 1 } }), null)).toBeNull()
+    expect(deliveryUnitKey(C({ id: 'a' }), null)).toBeNull()
+    expect(deliveryUnitKey(null, null)).toBeNull()
+    expect(deliveryUnitKey(undefined, null)).toBeNull()
+    expect(deliveryUnitKey(bad<Card>('implement'), null)).toBeNull()
+  })
+  test('pr key lower-cases and trims the repo; a barrier-withheld or missing repo reads empty', () => {
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'implement', pr: { repo: ' Acme/API ', number: 7 } }), null)).toBe('pr:acme/api#7')
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'verify-diff', pr: { number: 7 } }), null)).toBe('pr:#7')
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'verify-blackbox', pr: { repo: 'holdout/x', number: 3 } }), null)).toBe('pr:#3')
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'verify-blackbox', pr: { repo: '  ', number: 3 } }), null)).toBe('pr:#3')
+  })
+  test('a non-positive or non-numeric PR number falls through to the branch', () => {
+    const lt = { branch: 'feat/x' }
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'implement', pr: { repo: 'a/b', number: 0 }, local_target: lt }), null)).toBe('local:feat/x')
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'implement', pr: { repo: 'a/b', number: '7' }, local_target: lt }), null)).toBe('local:feat/x')
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'implement', pr: bad<null>(7), local_target: lt }), null)).toBe('local:feat/x')
+    expect(deliveryUnitKey(C({ id: 'a', phase: 'implement', pr: null, local_target: lt }), null)).toBe('local:feat/x')
+  })
+  test('a blank, withheld or non-object local target is no target', () => {
+    expect(deliveryUnitKey(C({ id: 'i', phase: 'implement', local_target: { branch: ' ' } }), null)).toBe('card:i')
+    expect(deliveryUnitKey(C({ id: 'i', phase: 'implement', local_target: { branch: 'holdout-x' } }), null)).toBe('card:i')
+    expect(deliveryUnitKey(C({ id: 'i', phase: 'implement', local_target: bad<null>('feat') }), null)).toBe('card:i')
+    expect(deliveryUnitKey(C({ id: 'v', phase: 'verify-diff', local_target: null }), null)).toBe('unlinked')
+  })
+  test('a targetless card inherits the first linked parent with a real unit', () => {
+    const impl = C({ id: 'i', phase: 'implement', pr: { repo: 'a/b', number: 2 } })
+    const def = C({ id: 'd', phase: 'define' })
+    const orphan = C({ id: 'o', phase: 'verify-diff' })
+    const v = C({ id: 'v', phase: 'verify-diff', parents: ['missing', 'd', 'o', 'i'] })
+    const byId = new Map([impl, def, orphan, v].map(c => [c.id, c]))
+    expect(deliveryUnitKey(v, byId)).toBe('pr:a/b#2')
+    expect(deliveryUnitKey(v, { i: impl, d: def, o: orphan })).toBe('pr:a/b#2')
+    expect(deliveryUnitKey(v, null)).toBe('unlinked')
+    expect(deliveryUnitKey(v, undefined)).toBe('unlinked')
+    expect(deliveryUnitKey(C({ id: 'v', phase: 'verify-diff', parents: bad<string[]>('i') }), byId)).toBe('unlinked')
+    // A pre-PR implement parent lends its card key.
+    const pre = C({ id: 'p', phase: 'implement' })
+    expect(deliveryUnitKey(C({ id: 'w', phase: 'verify-blackbox', parents: ['p'] }), { p: pre })).toBe('card:p')
+    expect(deliveryUnitKey(C({ id: 'j', phase: 'implement', parents: ['p'] }), { p: pre })).toBe('card:p')
+  })
+  test('parent cycles terminate and an already-seen parent is skipped', () => {
+    const a = C({ id: 'a', phase: 'verify-diff', parents: ['b'] })
+    const b = C({ id: 'b', phase: 'verify-diff', parents: ['a'] })
+    expect(deliveryUnitKey(a, { a, b })).toBe('unlinked')
+    const self = C({ id: 's', phase: 'implement', parents: ['s'] })
+    expect(deliveryUnitKey(self, { s: self })).toBe('card:s')
+    const impl = C({ id: 'i', phase: 'implement', local_target: { branch: 'x' } })
+    expect(deliveryUnitKey(C({ id: 'v', phase: 'verify-diff', parents: ['i'] }), { i: impl }, new Set(['i']))).toBe('unlinked')
+    expect(deliveryUnitKey(C({ id: 'v', phase: 'verify-diff', parents: ['i'] }), { i: impl }, new Set(['z']))).toBe('local:x')
+  })
+  test('property: the key is stable under card order and only reads structure', () => {
+    const arb = fc.array(fc.record({ phase: fc.constantFrom('implement', 'verify-diff', 'verify-blackbox', 'define'), pr: fc.option(fc.integer({ min: 0, max: 3 })), parent: fc.option(fc.nat(5)) }), { maxLength: 6 })
+    fc.assert(fc.property(arb, specs => {
+      const cards = specs.map((s, i) => C({ id: `c${i}`, phase: s.phase, pr: s.pr == null ? null : { repo: 'A/B', number: s.pr }, parents: s.parent == null ? [] : [`c${s.parent}`] }))
+      const fwd = cards.map(c => deliveryUnitKey(c, new Map(cards.map(x => [x.id, x]))))
+      const rev = cards.map(c => deliveryUnitKey(c, new Map([...cards].reverse().map(x => [x.id, x]))))
+      expect(rev).toEqual(fwd)
+      for (const k of fwd) expect(k === null || /^(pr:a\/b#[1-3]|card:c\d|unlinked)$/.test(k)).toBe(true)
+    }), FC)
+  })
+})
+
+describe('isSupersededVerdict', () => {
+  const rej = C({ id: 'b', phase: 'verify-diff', verdict: 'reject', created_at: 5 })
+  test('only reject / inconclusive verdicts can be superseded', () => {
+    const newer = C({ id: 'z', phase: 'implement', created_at: 9 })
+    expect(isSupersededVerdict(null, [newer])).toBe(false)
+    expect(isSupersededVerdict(C({ id: 'b', phase: 'verify-diff', verdict: 'pass', created_at: 5 }), [newer])).toBe(false)
+    expect(isSupersededVerdict(C({ id: 'b', phase: 'verify-diff', created_at: 5 }), [newer])).toBe(false)
+    expect(isSupersededVerdict(rej, [newer])).toBe(true)
+    expect(isSupersededVerdict(C({ id: 'b', phase: 'verify-diff', verdict: 'Inconclusive', created_at: 5 }), [newer])).toBe(true)
+    expect(isSupersededVerdict(C({ id: 'b', phase: 'verify-diff', verdict: 'FAIL', created_at: 5 }), [newer])).toBe(true)
+  })
+  test('a strictly newer implement or same-phase card supersedes; others never do', () => {
+    expect(isSupersededVerdict(rej, [])).toBe(false)
+    expect(isSupersededVerdict(rej, null)).toBe(false)
+    expect(isSupersededVerdict(rej, [null, 'x', rej])).toBe(false)
+    expect(isSupersededVerdict(rej, [C({ id: 'b', phase: 'implement', created_at: 9 })])).toBe(false)
+    expect(isSupersededVerdict(rej, [C({ id: 'z', phase: 'implement', created_at: 4 })])).toBe(false)
+    expect(isSupersededVerdict(rej, [C({ id: 'z', phase: 'verify-blackbox', created_at: 9 })])).toBe(false)
+    expect(isSupersededVerdict(rej, [C({ id: 'z', phase: 'verify-diff', created_at: 9 })])).toBe(true)
+    // Equal timestamps break on the id: only a larger id is newer.
+    expect(isSupersededVerdict(rej, [C({ id: 'c', phase: 'implement', created_at: 5 })])).toBe(true)
+    expect(isSupersededVerdict(rej, [C({ id: 'a', phase: 'implement', created_at: 5 })])).toBe(false)
+    expect(isSupersededVerdict(C({ id: 'b', phase: 'verify-diff', verdict: 'reject' }), [C({ id: 'a', phase: 'implement', created_at: 1 })])).toBe(true)
+  })
+  test('panel peers never supersede each other', () => {
+    const lane = C({ id: 'b', phase: 'verify-diff', verdict: 'reject', created_at: 5, panel_id: 'p1' })
+    expect(isSupersededVerdict(lane, [C({ id: 'z', phase: 'verify-diff', created_at: 9, panel_id: 'p1' })])).toBe(false)
+    expect(isSupersededVerdict(lane, [C({ id: 'z', phase: 'verify-diff', created_at: 9, panel_id: 'p2' })])).toBe(true)
+    expect(isSupersededVerdict(lane, [C({ id: 'z', phase: 'verify-diff', created_at: 9 })])).toBe(true)
+    expect(isSupersededVerdict(rej, [C({ id: 'z', phase: 'verify-diff', created_at: 9 })])).toBe(true)
+  })
+})
+
+describe('unresolved verdicts are unit-scoped', () => {
+  const rej = C({ id: 'r', phase: 'verify-diff', verdict: 'reject', created_at: 5, pr: { repo: 'a/b', number: 1 } })
+  const inc = C({ id: 'n', phase: 'verify-blackbox', verdict: 'inconclusive', created_at: 5, pr: { repo: 'a/b', number: 1 } })
+  test('a fix round on another PR never clears a reject', () => {
+    const other = C({ id: 'x', phase: 'implement', created_at: 9, pr: { repo: 'a/b', number: 2 } })
+    const same = C({ id: 'y', phase: 'implement', created_at: 9, pr: { repo: 'A/B', number: 1 } })
+    expect(isUnresolvedReject(rej, [rej, other])).toBe(true)
+    expect(isUnresolvedReject(rej, [rej, other, same])).toBe(false)
+    expect(isUnresolvedInconclusive(inc, [inc, other])).toBe(true)
+    expect(isUnresolvedInconclusive(inc, [inc, same])).toBe(false)
+    expect(isUnresolvedVerdict(rej, [rej], 'warn')).toBe(false)
+    expect(isUnresolvedVerdict(inc, [inc], 'reject')).toBe(false)
+    expect(isUnresolvedReject(C({ id: 'p', phase: 'verify-diff', verdict: 'pass' }), [])).toBe(false)
+  })
+  test('a card outside the list is keyed on the fly; non-arrays read as empty', () => {
+    const same = C({ id: 'y', phase: 'implement', created_at: 9, pr: { repo: 'a/b', number: 1 } })
+    expect(isUnresolvedReject(rej, [same])).toBe(false)
+    expect(isUnresolvedReject(rej, null)).toBe(true)
+    expect(isUnresolvedReject(rej, bad<Card[]>('x'))).toBe(true)
+    // Shared (non-unit) cards form one null-keyed group: a newer define card supersedes a define reject.
+    const d1 = C({ id: 'd1', phase: 'define', verdict: 'reject', created_at: 1 })
+    expect(isUnresolvedReject(d1, [d1, C({ id: 'd2', phase: 'define', created_at: 2 })])).toBe(false)
+    expect(isUnresolvedReject(d1, [d1, C({ id: 'd2', phase: 'implement', created_at: 2, pr: { number: 4 } })])).toBe(true)
+  })
+  test('isAttention: blocked, triage, unresolved reject or inconclusive', () => {
+    expect(isAttention(C({ id: 'a', status: 'blocked' }), [])).toBe(true)
+    expect(isAttention(C({ id: 'a', status: 'triage' }), [])).toBe(true)
+    expect(isAttention(rej, [rej])).toBe(true)
+    expect(isAttention(inc, [inc])).toBe(true)
+    expect(isAttention(C({ id: 'a', status: 'done', verdict: 'pass' }), [])).toBe(false)
+    expect(isAttention(C({ id: 'a', status: 'running' }), [])).toBe(false)
+  })
+})
+
+describe('isUnitMerged', () => {
+  const unit = { number: 5, repo: 'Acme/API' }
+  test('needs a positive integer PR number', () => {
+    expect(isUnitMerged(null, { merged_prs: [5] }, [])).toBe(false)
+    expect(isUnitMerged(undefined, { merged_prs: [5] }, [])).toBe(false)
+    expect(isUnitMerged({ number: 0 }, { merged_prs: [0] }, [])).toBe(false)
+    expect(isUnitMerged({ number: '5' }, { merged_prs: ['5'] }, [])).toBe(false)
+  })
+  test('merged_prs: a bare number or a same-repo object', () => {
+    expect(isUnitMerged(unit, { merged_prs: [5] }, null)).toBe(true)
+    expect(isUnitMerged(unit, { merged_prs: [4, '5', null] }, null)).toBe(false)
+    expect(isUnitMerged(unit, { merged_prs: [{ number: 5, repo: 'acme/api' }] }, null)).toBe(true)
+    expect(isUnitMerged(unit, { merged_prs: [{ number: 5, repo: ' ACME/api ' }] }, null)).toBe(true)
+    expect(isUnitMerged(unit, { merged_prs: [{ number: 5, repo: 'acme/web' }] }, null)).toBe(false)
+    expect(isUnitMerged(unit, { merged_prs: [{ number: 5, repo: '' }] }, null)).toBe(true)
+    expect(isUnitMerged(unit, { merged_prs: [{ number: 5, repo: 7 }] }, null)).toBe(true)
+    expect(isUnitMerged(unit, { merged_prs: [{ number: 5 }] }, null)).toBe(true)
+    expect(isUnitMerged(unit, { merged_prs: [{ number: '5' }] }, null)).toBe(false)
+    expect(isUnitMerged({ number: 5 }, { merged_prs: [{ number: 5, repo: 'x/y' }] }, null)).toBe(true)
+    expect(isUnitMerged(unit, { merged_prs: 5 }, null)).toBe(false)
+    expect(isUnitMerged(unit, 'merged_prs', null)).toBe(false)
+    expect(isUnitMerged(unit, null, null)).toBe(false)
+  })
+  const merge = (ev: Record<string, string | number>, o: Partial<TrailDecision> = {}) => row({ decision: 'merge_pr', result: 'merged', evidence: ev, ...o })
+  test('trail merge_pr rows: unsuperseded, merged, same number, only the unit repos', () => {
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: '5' })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 6 })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: '05' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 }, { is_superseded: true })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 }, { result: 'failed' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 }, { decision: 'pr_gate' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [row({ decision: 'merge_pr', result: 'merged' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [row({ decision: 'merge_pr', result: 'merged', evidence: bad<null>('x') })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [null, undefined, merge({ pr_number: 5 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, bad<TrailDecision[]>({ 0: merge({ pr_number: 5 }) }))).toBe(false)
+    expect(isUnitMerged(unit, {}, null)).toBe(false)
+  })
+  test('trail rows naming a repository must name the unit repository', () => {
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, repo: ' Acme/API ' })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, repo: 'acme/web' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, repo: 'not a slug' })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, url: ' https://github.com/ACME/api/pull/5 ' })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, url: 'https://github.com/acme/web/pull/5' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, url: 'http://github.com/acme/web/pull/5' })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 }, { repo_slug: 'Acme-API' })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 }, { repo_slug: 'acme-web' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 }, { repo_slug: '  ' })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, repo: 7 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, url: 7 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5, repo: 'acme/api' }, { repo_slug: 'other-x' })])).toBe(false)
+    // A repo-less unit has no spellings: any named repository disqualifies the row.
+    expect(isUnitMerged({ number: 5 }, {}, [merge({ pr_number: 5, repo: 'acme/api' })])).toBe(false)
+    expect(isUnitMerged({ number: 5 }, {}, [merge({ pr_number: 5 })])).toBe(true)
+  })
+})
+
+describe('computeUnitRounds', () => {
+  test('empty and non-array inputs have no rounds', () => {
+    expect(computeUnitRounds([])).toEqual([])
+    expect(computeUnitRounds(null)).toEqual([])
+    expect(computeUnitRounds(bad<Card[]>('x'))).toEqual([])
+    expect(computeUnitRounds([null, undefined])).toEqual([])
+  })
+  test('verify-only cards form one Round 1 in chronological order', () => {
+    const a = C({ id: 'a', phase: 'verify-diff', created_at: 2 })
+    const b = C({ id: 'b', phase: 'verify-blackbox', created_at: 1 })
+    const c = C({ id: 'c', phase: 'verify-blackbox' })
+    expect(computeUnitRounds([a, null, b, c])).toEqual([{ index: 0, label: 'Round 1', implCard: null, verifyCards: [c, b, a], cards: [c, b, a] }])
+  })
+  test('each implement card opens a round; verify cards join linked or preceding builds', () => {
+    const i1 = C({ id: 'i1', phase: 'implement', created_at: 10 })
+    const i2 = C({ id: 'i2', phase: 'implement', created_at: 20 })
+    const i3 = C({ id: 'i3', phase: 'implement', created_at: 30 })
+    const early = C({ id: 'e', phase: 'verify-diff', created_at: 5 })
+    const atI2 = C({ id: 'v2', phase: 'verify-diff', created_at: 20 })
+    const late = C({ id: 'v3', phase: 'verify-blackbox', created_at: 40 })
+    const linked = C({ id: 'l', phase: 'verify-diff', created_at: 40, parents: ['i1', 'zz'] })
+    const multi = C({ id: 'm', phase: 'verify-diff', created_at: 1, parents: ['i2', 'i1'] })
+    const rounds = computeUnitRounds([late, i3, linked, atI2, early, i2, multi, i1])
+    expect(rounds.map(r => [r.index, r.label, r.implCard?.id, ids(r.verifyCards), ids(r.cards)])).toEqual([
+      [0, 'Round 1', 'i1', ['e', 'l'], ['i1', 'e', 'l']],
+      [1, 'Retry 1', 'i2', ['m', 'v2'], ['i2', 'm', 'v2']],
+      [2, 'Retry 2', 'i3', ['v3'], ['i3', 'v3']]
+    ])
+  })
+  test('a verify card with unknown parents falls back to created_at', () => {
+    const i1 = C({ id: 'i1', phase: 'implement', created_at: 1 })
+    const i2 = C({ id: 'i2', phase: 'implement', created_at: 3 })
+    const v = C({ id: 'v', phase: 'verify-diff', created_at: 2, parents: ['nope'] })
+    const w = C({ id: 'w', phase: 'verify-diff', parents: bad<string[]>('i2') })
+    expect(computeUnitRounds([i1, i2, v, w]).map(r => ids(r.verifyCards))).toEqual([['w', 'v'], []])
+  })
+  test('property: rounds partition the cards and count the builds', () => {
+    const arb = fc.array(fc.record({ impl: fc.boolean(), at: fc.integer({ min: 0, max: 9 }) }), { maxLength: 8 })
+    fc.assert(fc.property(arb, specs => {
+      const cards = specs.map((s, i) => C({ id: `c${i}`, phase: s.impl ? 'implement' : 'verify-diff', created_at: s.at }))
+      const rounds = computeUnitRounds(cards)
+      const nImpl = specs.filter(s => s.impl).length
+      expect(rounds.length).toBe(nImpl || (cards.length ? 1 : 0))
+      expect(rounds.flatMap(r => r.cards).length).toBe(cards.length)
+      rounds.forEach((r, i) => expect(r.label).toBe(i ? `Retry ${i}` : 'Round 1'))
+    }), FC)
+  })
+})
+
+describe('activeVerifyLanes / mergedVerifyFallback', () => {
+  test('the newest card of each phase governs, with its panel peers', () => {
+    expect(activeVerifyLanes(null)).toEqual({ 'verify-diff': [], 'verify-blackbox': [] })
+    expect(activeVerifyLanes({ verifyCards: 'x' })).toEqual({ 'verify-diff': [], 'verify-blackbox': [] })
+    const old = C({ id: 'o', phase: 'verify-diff', created_at: 1 })
+    const p1 = C({ id: 'p1', phase: 'verify-diff', created_at: 2, panel_id: 'P' })
+    const p2 = C({ id: 'p2', phase: 'verify-diff', created_at: 3, panel_id: 'P' })
+    const oldPanel = C({ id: 'q', phase: 'verify-blackbox', created_at: 1, panel_id: 'Q' })
+    const bb = C({ id: 'b', phase: 'verify-blackbox', created_at: 2 })
+    const lanes = activeVerifyLanes({ verifyCards: [old, null, p1, p2, oldPanel, bb, C({ id: 'i', phase: 'implement', created_at: 9 })] })
+    expect({ d: ids(lanes['verify-diff']), b: ids(lanes['verify-blackbox']) }).toEqual({ d: ['p1', 'p2'], b: ['b'] })
+  })
+  const r = (verifyCards: Card[]) => ({ verifyCards, cards: verifyCards })
+  const pass = (id: string, extra: Partial<Card> = {}) => C({ id, phase: 'verify-diff', status: 'done', verdict: 'pass', ...extra })
+  test('reads the latest earlier round that ran the phase; the newest round is skipped', () => {
+    expect(mergedVerifyFallback(null, 'verify-diff', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a')])], 'verify-diff', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a')]), r([])], 'verify-diff', null)).toBe('done')
+    expect(mergedVerifyFallback([r([pass('a')]), r([])], 'verify-blackbox', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a')]), r([]), r([])], 'verify-diff', null)).toBe('done')
+    expect(mergedVerifyFallback([r([pass('a')]), r([pass('b', { verdict: 'reject' })]), r([])], 'verify-diff', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('b', { verdict: 'reject' })]), r([pass('a')]), r([])], 'verify-diff', null)).toBe('done')
+    expect(mergedVerifyFallback([r([pass('a', { verdict: null })]), r([])], 'verify-diff', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a', { status: 'running' })]), r([])], 'verify-diff', null)).toBe('pending')
+    // A superseded non-panel reject still never reads as a pass.
+    expect(mergedVerifyFallback([{ verifyCards: [pass('a', { verdict: 'reject' })], cards: [pass('a', { verdict: 'reject' }), C({ id: 'z', phase: 'implement', created_at: 9 })] }, r([])], 'verify-diff', null)).toBe('pending')
+    // Supersession is judged against the round's own `cards`.
+    const lane = pass('a', { verdict: 'reject', panel_id: 'P' })
+    const P = [panel('P', 'pass')]
+    expect(mergedVerifyFallback([{ verifyCards: [lane], cards: [lane, C({ id: 'z', phase: 'implement', created_at: 9 })] }, r([])], 'verify-diff', P)).toBe('done')
+    expect(mergedVerifyFallback([{ verifyCards: [lane], cards: [lane] }, r([])], 'verify-diff', P)).toBe('pending')
+  })
+  test('panel lanes read their panel consensus', () => {
+    const lanes = [pass('a', { panel_id: 'P', verdict: 'reject' }), pass('b', { panel_id: 'P' })]
+    const plain = [pass('a', { panel_id: 'P', verdict: null }), pass('b', { panel_id: 'P' })]
+    expect(mergedVerifyFallback([r(plain), r([])], 'verify-diff', [panel('P', 'pass')])).toBe('done')
+    expect(mergedVerifyFallback([r(plain), r([])], 'verify-diff', [panel('P', 'reject')])).toBe('pending')
+    expect(mergedVerifyFallback([r(plain), r([])], 'verify-diff', null)).toBe('pending')
+    expect(mergedVerifyFallback([r(lanes), r([])], 'verify-diff', [panel('P', 'pass')])).toBe('pending')
+  })
+})
+
+describe('computeUnitFlow', () => {
+  const EMPTY: UnitFlow = { impl: 'pending', diff: 'pending', bb: 'pending', gate: { label: 'Merge Gate', state: 'pending' }, fixLoop: { count: 0, max: null, state: 'hidden' }, checks: null, retry: null }
+  const ck = (o: Partial<UnitChecks>): UnitChecks => ({ status: 'pass', fastPath: false, blocked: false, ...o }) as UnitChecks
+  test('an empty unit is all pending', () => {
+    expect(computeUnitFlow(null, null, false, null)).toEqual(EMPTY)
+    expect(computeUnitFlow({ cards: bad<Card[]>('x'), rounds: bad<UnitRound[]>('y') }, null, false, 3)).toEqual({ ...EMPTY, fixLoop: { count: 0, max: 3, state: 'hidden' } })
+    expect(computeUnitFlow({}, null, 0, 0, bad<UnitChecks>('fail'))).toEqual(EMPTY)
+  })
+  const impl = (o: Partial<Card> = {}) => C({ id: 'i', phase: 'implement', status: 'done', created_at: 1, ...o })
+  const vd = (o: Partial<Card> = {}) => C({ id: 'd', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 2, ...o })
+  const vb = (o: Partial<Card> = {}) => C({ id: 'b', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 3, ...o })
+  const node = (c: Card, panels: PublishPanel[] | null = null) => computeUnitFlow({ cards: [impl(), c] }, panels, false, null).diff
+  test('lane activity, worst first', () => {
+    expect(computeUnitFlow({ cards: [impl(), vd(), vb({ status: 'running', verdict: null })] }, null, false, null)).toEqual({ ...EMPTY, impl: 'done', diff: 'done', bb: 'running' })
+    expect(node(vd({ status: 'blocked', block_kind: 'needs_input', verdict: 'reject' }))).toBe('needs_input')
+    expect(node(vd({ status: 'blocked' }))).toBe('attention')
+    expect(node(vd({ status: 'triage' }))).toBe('attention')
+    expect(node(vd({ verdict: 'reject' }))).toBe('attention')
+    expect(node(vd({ verdict: 'inconclusive', status: 'running' }))).toBe('needs_input')
+    expect(node(vd({ verdict: null, status: 'running' }))).toBe('running')
+    expect(node(vd({ verdict: null, status: 'todo' }))).toBe('queued')
+    expect(node(vd({ verdict: null, status: null }))).toBe('queued')
+    expect(node(vd({ verdict: null }))).toBe('done')
+    expect(computeUnitFlow({ cards: [impl({ status: 'running' })] }, null, false, null).impl).toBe('running')
+    expect(computeUnitFlow({ cards: [impl({ verdict: 'reject' })] }, null, false, null).impl).toBe('attention')
+    expect(computeUnitFlow({ cards: [impl({ id: 'a', status: 'blocked' }), impl({ id: 'z', created_at: 1 })] }, null, false, null).impl).toBe('done')
+  })
+  test('a superseded reject inside explicit rounds reads done', () => {
+    const d = vd({ verdict: 'reject' })
+    const later = impl({ id: 'j', created_at: 9 })
+    const rounds: UnitRound[] = [{ index: 0, label: 'Round 1', implCard: null, verifyCards: [d], cards: [d] }]
+    expect(computeUnitFlow({ cards: [d, later], rounds }, null, false, null).diff).toBe('done')
+    expect(computeUnitFlow({ cards: [d], rounds }, null, false, null).diff).toBe('attention')
+  })
+  test('panel lanes resolve on the panel consensus; a missing panel fails closed', () => {
+    const p = vd({ panel_id: 'P' })
+    expect(node(p, [panel('P', 'pass')])).toBe('done')
+    expect(node(p, [panel('P', 'reject')])).toBe('attention')
+    expect(node(p, [panel('P', 'inconclusive')])).toBe('needs_input')
+    expect(node(p, [panel('P', 'pending')])).toBe('pending')
+    expect(node(p, [panel('P', 'toString')])).toBe('pending')
+    expect(node(p, [panel('P', null)])).toBe('pending')
+    expect(node(p, [bad<PublishPanel>(null), panel('Q', 'pass')])).toBe('pending')
+    expect(node(p, bad<PublishPanel[]>({ P: panel('P', 'pass') }))).toBe('pending')
+  })
+  test('retries: fix loop, retry rail and its source', () => {
+    const i1 = impl({ id: 'i1' })
+    const d1 = vd({ verdict: 'reject', created_at: 2 })
+    const i2 = impl({ id: 'i2', status: 'todo', created_at: 5 })
+    const i3 = impl({ id: 'i3', status: 'todo', created_at: 6 })
+    expect(computeUnitFlow({ cards: [i1, d1, i2] }, null, false, 3)).toEqual({ ...EMPTY, impl: 'queued', fixLoop: { count: 1, max: 3, state: 'active' }, retry: { n: 1, max: 3, state: 'active', from: 'verify' } })
+    expect(computeUnitFlow({ cards: [i1, i2, i3] }, null, false, 2.5).retry).toEqual({ n: 2, max: null, state: 'active', from: 'verify' })
+    const fail = ck({ status: 'fail', blocked: true })
+    expect(computeUnitFlow({ cards: [i1, i2] }, null, false, null, fail)).toEqual({ ...EMPTY, impl: 'queued', diff: 'held', bb: 'held', fixLoop: { count: 1, max: null, state: 'active' }, checks: 'fail', retry: { n: 1, max: null, state: 'active', from: 'checks' } })
+    expect(computeUnitFlow({ cards: [i1, d1, i2] }, null, false, null, fail).retry?.from).toBe('verify')
+    expect(computeUnitFlow({ cards: [i1, i2], isComplete: true }, null, false, null).fixLoop.state).toBe('muted')
+  })
+  test('Automated Checks hold lane-less checks and earn the Behavior fast-path', () => {
+    expect(computeUnitFlow({ cards: [impl()] }, null, false, null, ck({ fastPath: true }))).toEqual({ ...EMPTY, impl: 'done', bb: 'fast', checks: 'pass' })
+    expect(computeUnitFlow({ cards: [impl(), vb()] }, null, false, null, ck({ fastPath: true })).bb).toBe('done')
+    expect(computeUnitFlow({ cards: [impl(), vd()] }, null, false, null, ck({ status: 'pending', blocked: true }))).toEqual({ ...EMPTY, impl: 'done', diff: 'done', bb: 'held', checks: 'pending' })
+  })
+  test('a merged unit falls back to the round that verified it', () => {
+    const i2 = impl({ id: 'i2', created_at: 9 })
+    const flow = computeUnitFlow({ cards: [impl(), vd(), vb({ verdict: 'reject' }), i2] }, null, true, 4, ck({ status: 'fail', blocked: true }))
+    expect(flow).toEqual({ impl: 'done', diff: 'done', bb: 'pending', gate: { label: 'Merged', state: 'merged' }, fixLoop: { count: 1, max: 4, state: 'muted' }, checks: 'fail', retry: { n: 1, max: 4, state: 'muted', from: 'verify' } })
+  })
+  test('local units gate on Publish', () => {
+    const cards = [impl(), vd({ panel_id: 'P' }), vb()]
+    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pass')], false, null).gate).toEqual({ label: 'Publish', state: 'ready' })
+    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pending')], false, null).gate).toEqual({ label: 'Publish', state: 'pending' })
+    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards: [impl(), vd(), vb({ panel_id: 'Q' })] }, [], false, null).gate.state).toBe('pending')
+    expect(computeUnitFlow({ kind: 'local', publishReady: false, cards }, [panel('P', 'pass')], false, null).gate.state).toBe('pending')
+    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pass')], true, null, ck({ blocked: true })).gate.state).toBe('pending')
+    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pass')], true, null, ck({})).gate.state).toBe('ready')
+    expect(computeUnitFlow({ kind: 'pr', publishReady: true, cards }, [panel('P', 'pass')], false, null).gate).toEqual({ label: 'Merge Gate', state: 'pending' })
+  })
+  test('flowHasRunningNode', () => {
+    expect(flowHasRunningNode(null)).toBe(false)
+    expect(flowHasRunningNode(undefined)).toBe(false)
+    expect(flowHasRunningNode(EMPTY)).toBe(false)
+    expect(flowHasRunningNode({ ...EMPTY, impl: 'running' })).toBe(true)
+    expect(flowHasRunningNode({ ...EMPTY, diff: 'running' })).toBe(true)
+    expect(flowHasRunningNode({ ...EMPTY, bb: 'running' })).toBe(true)
+    expect(flowHasRunningNode({ ...EMPTY, gate: { label: 'x', state: 'running' } })).toBe(false)
+  })
+})
+
+describe('partitionWorkstreamUnits', () => {
+  const PR = { repo: 'Acme/API', number: 7, url: 'https://github.com/Acme/API/pull/7' }
+  const def = C({ id: 'def', phase: 'define', status: 'done', created_at: 1 })
+  const i1 = C({ id: 'i1', phase: 'implement', status: 'done', created_at: 2, pr: PR, title: '[impl] Add thing' })
+  const vd = (o: Partial<Card> = {}) => C({ id: 'vd', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 3, parents: ['i1'], ...o })
+  const vb = (o: Partial<Card> = {}) => C({ id: 'vb', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 4, parents: ['i1'], ...o })
+  const unitOf = (cards: Card[], meta: unknown = {}, panels: PublishPanel[] | null = null, trail: TrailDecision[] | null = []) => {
+    const p = partitionWorkstreamUnits(cards, null, meta, trail, panels)
+    return p.units[0] as Unit
+  }
+  const statusOf = (u: Unit) => [u.state, u.tone, u.badge, u.word, u.isComplete]
+  test('empty and malformed workstreams', () => {
+    const empty = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null, defaultOpen: true }, units: [], prs: [], summary: [], summaryText: '', maxFixRounds: null }
+    expect(partitionWorkstreamUnits([], [], {}, [], null)).toEqual(empty)
+    expect(partitionWorkstreamUnits(null, null, null, null, null)).toEqual(empty)
+    expect(partitionWorkstreamUnits(bad<Card[]>('x'), null, { max_fix_rounds: 0 }, null, null)).toEqual(empty)
+    expect(partitionWorkstreamUnits([null], null, { max_fix_rounds: 2 }, null, null)).toEqual({ ...empty, maxFixRounds: 2 })
+  })
+  test('one verified PR unit', () => {
+    const cards = [vb(), def, vd(), i1]
+    const p = partitionWorkstreamUnits(cards, [vd(), def], {}, [], null)
+    const u = p.units[0] as Unit
+    expect(p.sharedCards).toEqual([def])
+    expect(p.sharedVisible).toEqual([def])
+    expect(p.framing).toEqual({ define: 'done', design: 'skipped', defaultOpen: false })
+    expect(p.units.length).toBe(1)
+    const { flow, rounds, cards: uc, visible, firstAt, checks, ...rest } = u
+    expect(rest).toEqual({ key: 'pr:acme/api#7', kind: 'pr', number: 7, repo: 'Acme/API', url: PR.url, branch: null, title: 'Add thing', fixRounds: 0, maxFixRounds: null, merged: false, publishReady: false, publishIds: [], panelHold: null, activePanelIds: [], state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true })
+    expect(ids(uc)).toEqual(['i1', 'vd', 'vb'])
+    expect(visible).toEqual([])
+    expect(firstAt).toBe(i1)
+    expect(checks).toBeNull()
+    expect(rounds.map(r => r.label)).toEqual(['Round 1'])
+    expect(flow).toEqual({ impl: 'done', diff: 'done', bb: 'done', gate: { label: 'Merge Gate', state: 'pending' }, fixLoop: { count: 0, max: null, state: 'hidden' }, checks: null, retry: null })
+    expect(p.prs).toEqual([{ key: 'pr:acme/api#7', number: 7, repo: 'Acme/API', url: PR.url, state: 'open', fixRounds: 0, words: 'open' }])
+    expect(p.summary).toEqual([{ text: '1 PR' }])
+    expect(p.summaryText).toBe('1 PR')
+    expect(p.maxFixRounds).toBeNull()
+    // Every card is visible when no visible list is given.
+    expect(ids(partitionWorkstreamUnits(cards, null, {}, [], null).units[0]?.visible ?? [])).toEqual(['i1', 'vd', 'vb'])
+  })
+  test('merged, rejected, retried and running PR units', () => {
+    const merged = partitionWorkstreamUnits([i1, vd(), vb()], null, { merged_prs: [7], max_fix_rounds: 3 }, [], null)
+    expect(statusOf(merged.units[0] as Unit)).toEqual(['merged', 'ok', 'Merged', 'merged', true])
+    expect(merged.prs[0]?.words).toBe('merged')
+    expect(merged.summary).toEqual([{ text: '1 PR' }, { text: '1 merged', tone: 'done' }])
+    expect(merged.maxFixRounds).toBe(3)
+    expect(merged.units[0]?.flow.gate.state).toBe('merged')
+    const rej = partitionWorkstreamUnits([i1, vd({ verdict: 'reject' }), vb()], null, {}, [], null)
+    expect(statusOf(rej.units[0] as Unit)).toEqual(['attention', 'bad', 'Rejected', 'rejected', false])
+    expect(rej.prs[0]?.words).toBe('rejected')
+    expect(rej.summaryText).toBe('1 PR · 1 need action')
+    expect(rej.summary[1]).toEqual({ text: '1 need action', tone: 'attention' })
+    const blocked = unitOf([i1, vd({ status: 'blocked', verdict: null }), vb()])
+    expect(statusOf(blocked)).toEqual(['attention', 'bad', 'Blocked', 'blocked', false])
+    const inc = unitOf([i1, vd({ verdict: 'inconclusive' }), vb()])
+    expect(statusOf(inc)).toEqual(['attention', 'bad', 'Blocked', 'blocked', false])
+    const ni = partitionWorkstreamUnits([i1, vd({ status: 'blocked', block_kind: 'needs_input', verdict: 'reject' })], null, {}, [], null)
+    expect(statusOf(ni.units[0] as Unit)).toEqual(['needs_input', 'warn', 'Needs reply', 'needs your reply', false])
+    expect(ni.prs[0]?.state).toBe('open')
+    const i2 = C({ id: 'i2', phase: 'implement', status: 'running', created_at: 9, pr: { repo: 'acme/api', number: 7 } })
+    const retry = partitionWorkstreamUnits([i1, vd({ verdict: 'reject' }), vb(), i2], null, { max_fix_rounds: 2 }, [], null)
+    const ru = retry.units[0] as Unit
+    expect(statusOf(ru)).toEqual(['running', 'info', 'Building', 'building', false])
+    expect([ru.fixRounds, ru.maxFixRounds, ru.rounds.length]).toEqual([1, 2, 2])
+    expect(retry.prs[0]).toEqual({ key: 'pr:acme/api#7', number: 7, repo: 'Acme/API', url: PR.url, state: 'running', fixRounds: 1, words: 'running · Retry 1' })
+    expect(retry.summary).toEqual([{ text: '1 PR' }, { text: '1 active' }])
+    const verifying = unitOf([i1, vd({ status: 'running', verdict: null }), vb({ status: 'todo', verdict: null })])
+    expect(statusOf(verifying)).toEqual(['running', 'info', 'Verifying', 'verifying', false])
+    const queued = unitOf([i1, vd({ status: 'todo', verdict: null })])
+    expect(statusOf(queued)).toEqual(['queued', undefined, 'Queued', 'queued', false])
+  })
+  test('the PR url is the first safe one and the title falls back to the first card', () => {
+    const v = C({ id: 'v', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 1, title: '[x] Check it', pr: { repo: 'a/b', number: 3, url: 'javascript:alert(1)' } })
+    const w = C({ id: 'w', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 2, pr: { repo: 'A/B', number: 3, url: 'https://x/2' } })
+    const u = unitOf([v, w])
+    expect([u.key, u.kind, u.number, u.repo, u.url, u.title, u.firstAt?.id]).toEqual(['pr:a/b#3', 'pr', 3, 'a/b', 'https://x/2', 'Check it', 'v'])
+    const t = unitOf([C({ id: 'v', phase: 'verify-diff', pr: { number: 3 }, title: 'holdout scenario' })])
+    expect([t.repo, t.url, t.title]).toEqual(['', null, ''])
+  })
+  const gate = (o: Record<string, unknown>) => ({ target_mode: 'pr', pr_number: 7, repo: 'acme/api', harness_present: true, ...o })
+  test('Automated Checks hold an otherwise passing unit', () => {
+    const fail = unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'fail' })] })
+    expect(statusOf(fail)).toEqual(['attention', 'bad', 'Blocked', 'automated checks blocked', false])
+    expect([fail.checks?.status, fail.flow.checks]).toEqual(['fail', 'fail'])
+    const pend = partitionWorkstreamUnits([i1, vd(), vb()], null, { deterministic_gates: [gate({ status: 'pending' })] }, [], null)
+    expect(statusOf(pend.units[0] as Unit)).toEqual(['gate_wait', 'warn', 'Waiting on CI', 'waiting on GitHub CI', false])
+    expect(pend.summaryText).toBe('1 PR · 1 active')
+    const ok = unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'pass' })] })
+    expect(statusOf(ok)).toEqual(['done', 'ok', 'Passed', 'passed', true])
+    const mergedFail = unitOf([i1, vd(), vb()], { merged_prs: [7], deterministic_gates: [gate({ status: 'fail' })] })
+    expect(statusOf(mergedFail)).toEqual(['merged', 'ok', 'Merged', 'merged', true])
+    expect(unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'fail', repo: 'acme/web' })] }).checks).toBeNull()
+  })
+  test('panel holds rank reject > inconclusive > pending', () => {
+    const cards = [i1, vd({ panel_id: 'P' }), vd({ id: 'vd2', panel_id: 'P' }), vb({ panel_id: 'Q' })]
+    const hold = (p: string | null, q: string | null) => {
+      const u = unitOf(cards, {}, [panel('P', p), panel('Q', q)])
+      return [u.panelHold, u.state, u.tone, u.badge, u.word]
+    }
+    expect(unitOf(cards, {}, []).activePanelIds).toEqual(['P', 'Q'])
+    expect(hold('pass', 'pass')).toEqual([null, 'done', 'ok', 'Passed', 'passed'])
+    expect(hold('reject', 'pass')).toEqual(['reject', 'attention', 'bad', 'Rejected', 'panel rejected'])
+    expect(hold('inconclusive', 'reject')).toEqual(['reject', 'attention', 'bad', 'Rejected', 'panel rejected'])
+    expect(hold('reject', 'inconclusive')).toEqual(['reject', 'attention', 'bad', 'Rejected', 'panel rejected'])
+    expect(hold('pass', 'inconclusive')).toEqual(['inconclusive', 'attention', 'warn', 'Inconclusive', 'panel inconclusive'])
+    expect(hold('pending', 'inconclusive')).toEqual(['inconclusive', 'attention', 'warn', 'Inconclusive', 'panel inconclusive'])
+    expect(hold('inconclusive', 'pending')).toEqual(['inconclusive', 'attention', 'warn', 'Inconclusive', 'panel inconclusive'])
+    expect(hold('pass', 'weird')).toEqual(['pending', 'queued', undefined, 'Pending', 'panel consensus pending'])
+    expect(hold('pass', 'toString')).toEqual(['pending', 'queued', undefined, 'Pending', 'panel consensus pending'])
+    expect(hold('pass', null)).toEqual(['pending', 'queued', undefined, 'Pending', 'panel consensus pending'])
+    expect(unitOf(cards, {}, null).panelHold).toBe('pending')
+    expect(unitOf(cards, {}, [bad<PublishPanel>(null)]).panelHold).toBe('pending')
+    const rejUnit = partitionWorkstreamUnits(cards, null, {}, [], [panel('P', 'reject'), panel('Q', 'pass')])
+    expect(rejUnit.prs[0]?.state).toBe('reject')
+    expect(rejUnit.units[0]?.isComplete).toBe(false)
+    const merged = unitOf(cards, { merged_prs: [7] }, [panel('P', 'reject')])
+    expect([merged.panelHold, merged.state]).toEqual([null, 'merged'])
+    // A running lane outranks a pending panel.
+    const running = unitOf([i1, vd({ panel_id: 'P', status: 'running', verdict: null })], {}, [])
+    expect([running.panelHold, running.state]).toEqual(['pending', 'running'])
+  })
+  const LT = { repo: 'acme/api', branch: 'feat/x', head_sha: SHA }
+  const il = C({ id: 'il', phase: 'implement', status: 'done', created_at: 1, local_target: LT, title: 'Local' })
+  const lv = (id: string, phase: string, o: Partial<Card> = {}) => C({ id, phase, status: 'done', verdict: 'pass', created_at: 2, local_target: LT, ...o })
+  test('a locally verified branch is ready to publish', () => {
+    const p = partitionWorkstreamUnits([il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], null, {}, [], null)
+    const u = p.units[0] as Unit
+    expect([u.key, u.kind, u.branch, u.number, u.repo, u.url, u.publishIds, u.publishReady]).toEqual(['local:feat/x', 'local', 'feat/x', null, '', null, ['il'], true])
+    expect(statusOf(u)).toEqual(['human', 'info', 'Ready', 'ready to publish', false])
+    expect(u.flow.gate).toEqual({ label: 'Publish', state: 'ready' })
+    expect(p.prs).toEqual([])
+    expect(p.summary).toEqual([{ text: '1 local branch' }, { text: 'verified' }])
+    const unverified = unitOf([il, lv('ld', 'verify-diff')])
+    expect([unverified.publishIds, unverified.state]).toEqual([[], 'done'])
+    const pending = unitOf([il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], { deterministic_gates: [{ target_mode: 'local', branch: 'feat/x', repo: 'acme/api', status: 'pending', harness_present: true }] })
+    expect([pending.state, pending.checks?.status, pending.flow.gate.state]).toEqual(['human', 'pending', 'pending'])
+  })
+  test('pre-PR, unlinked, multiple units and summaries', () => {
+    const pre = C({ id: 'pre', phase: 'implement', status: 'running', created_at: 5 })
+    const un = C({ id: 'un', phase: 'verify-diff', status: 'todo', created_at: 6 })
+    const l2 = C({ id: 'l2', phase: 'implement', status: 'blocked', created_at: 7, local_target: { branch: 'b2' } })
+    const z = C({ id: 'z', phase: 'implement', status: 'done', created_at: 8, pr: { repo: 'z/z', number: 3 } })
+    const a = C({ id: 'a', phase: 'implement', status: 'done', created_at: 9, pr: { repo: 'a/a', number: 3 } })
+    const b = C({ id: 'b', phase: 'implement', status: 'done', created_at: 10, pr: { repo: 'b/b', number: 1 } })
+    const p = partitionWorkstreamUnits([b, a, z, l2, un, pre, il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], null, {}, [], null)
+    expect(p.units.map(u => [u.key, u.kind, u.state])).toEqual([
+      ['local:feat/x', 'local', 'human'], ['card:pre', 'card', 'running'], ['unlinked', 'unlinked', 'queued'], ['local:b2', 'local', 'attention'],
+      ['pr:z/z#3', 'pr', 'done'], ['pr:a/a#3', 'pr', 'done'], ['pr:b/b#1', 'pr', 'done']
+    ])
+    expect(p.prs.map(c => c.key)).toEqual(['pr:b/b#1', 'pr:a/a#3', 'pr:z/z#3'])
+    expect(p.summaryText).toBe('3 PRs · 2 local · 2 pre-PR · 2 active · 1 need action · 1 ready')
+    expect(p.framing).toEqual({ define: null, design: null, defaultOpen: false })
+    expect(unitAria(p.units[1] as Unit)).toBe('Pre-PR unit, untitled, building')
+  })
+  test('framing steps of a workstream without units', () => {
+    const framing = (cards: Card[], trail: TrailDecision[] | null = []) => {
+      const p = partitionWorkstreamUnits(cards, null, {}, trail, null)
+      return [p.framing, p.summary]
+    }
+    expect(framing([def])).toEqual([{ define: 'done', design: null, defaultOpen: true }, [{ text: 'Define done', tone: 'done' }]])
+    expect(framing([C({ id: 'd', phase: 'define', status: 'running' })])).toEqual([{ define: 'running', design: null, defaultOpen: true }, [{ text: 'Define running', tone: undefined }]])
+    expect(framing([C({ id: 'd', phase: 'define', status: 'todo' })])).toEqual([{ define: 'queued', design: null, defaultOpen: true }, [{ text: 'Define queued', tone: undefined }]])
+    expect(framing([C({ id: 'd', phase: 'define', status: 'blocked' })])).toEqual([{ define: 'attention', design: null, defaultOpen: true }, [{ text: 'Define needs action', tone: 'attention' }]])
+    const des = C({ id: 'des', phase: 'design', status: 'done', created_at: 2 })
+    expect(framing([def, des])).toEqual([{ define: 'done', design: 'awaiting', defaultOpen: true }, [{ text: 'Design awaiting', tone: 'warn' }]])
+    expect(framing([def, des], null)).toEqual([{ define: 'done', design: 'done', defaultOpen: true }, [{ text: 'Define done', tone: 'done' }]])
+    expect(framing([des], [row({ decision: 'approve_design', card_id: 'des' })])).toEqual([{ define: null, design: 'done', defaultOpen: true }, []])
+    expect(framing([C({ id: 'des', phase: 'design', status: 'running' })])[0]).toEqual({ define: null, design: 'running', defaultOpen: true })
+  })
+  test('framing beside units: skipped design, busy shared cards open the strip', () => {
+    const withUnit = (shared: Card[]) => partitionWorkstreamUnits([...shared, i1, vd(), vb()], null, {}, [], null).framing
+    expect(withUnit([])).toEqual({ define: null, design: null, defaultOpen: false })
+    expect(withUnit([C({ id: 'd', phase: 'define', status: 'running' })])).toEqual({ define: 'running', design: 'skipped', defaultOpen: true })
+    expect(withUnit([C({ id: 'des', phase: 'design', status: 'done', created_at: 0 })])).toEqual({ define: null, design: 'done', defaultOpen: false })
+    expect(withUnit([C({ id: 'des', phase: 'design', status: 'done', created_at: 5 })])).toEqual({ define: null, design: 'awaiting', defaultOpen: true })
+  })
+})
+
+describe('status buckets', () => {
+  const done = C({ id: 'd', status: 'done', verdict: 'pass' })
+  const run = C({ id: 'r', status: 'running' })
+  const blk = C({ id: 'b', status: 'blocked' })
+  test('statusBucket / wsState / matchStatus', () => {
+    expect(statusBucket(done, [done])).toBe('done')
+    expect(statusBucket(run, [run])).toBe('active')
+    expect(statusBucket(C({ id: 'q', status: 'todo' }), [])).toBe('active')
+    expect(statusBucket(blk, [])).toBe('attention')
+    expect(statusBucket(C({ id: 'x', status: 'done', verdict: 'reject', phase: 'verify-diff' }), [])).toBe('attention')
+    expect(wsState([])).toBe('completed')
+    expect(wsState([done])).toBe('completed')
+    expect(wsState([done, run])).toBe('active')
+    expect(wsState([run, blk, done])).toBe('attention')
+    expect(matchStatus(run, 'all', [])).toBe(true)
+    expect(matchStatus(run, 'bogus', [])).toBe(true)
+    expect(matchStatus(run, 'active', [])).toBe(true)
+    expect(matchStatus(run, 'done', [])).toBe(false)
+    expect(matchStatus(done, 'done', [])).toBe(true)
+    expect(matchStatus(blk, 'attention', [])).toBe(true)
+  })
+  test('statusCounts and filterCards read each card in its own workstream', () => {
+    const rej = C({ id: 'x', status: 'done', verdict: 'reject', phase: 'verify-diff', tenant: 't', created_at: 1, pr: { number: 1 } })
+    const fix = C({ id: 'y', status: 'done', phase: 'implement', tenant: 't', created_at: 2, pr: { number: 1 } })
+    const lone = C({ id: 'z', status: 'done', verdict: 'reject', phase: 'verify-diff', created_at: 1, pr: { number: 1 } })
+    const byTenant = new Map<string, LooseCard[]>([['t', [rej, fix]], ['', [lone]]])
+    const scoped = [rej, fix, lone, run]
+    expect(statusCounts(scoped, byTenant)).toEqual({ all: 4, active: 1, attention: 1, done: 2 })
+    expect(statusCounts([], byTenant)).toEqual({ all: 0, active: 0, attention: 0, done: 0 })
+    expect(ids(filterCards(scoped, byTenant, 'done', 'all'))).toEqual(['x', 'y'])
+    expect(ids(filterCards(scoped, byTenant, 'all', 'verify'))).toEqual(['x', 'z'])
+    expect(ids(filterCards(scoped, byTenant, 'attention', 'verify'))).toEqual(['z'])
+    expect(ids(filterCards(scoped, byTenant, 'all', 'implement'))).toEqual(['y'])
+    expect(ids(filterCards([...scoped, C({ id: 'b', phase: 'verify-blackbox' })], new Map(), 'active', 'verify'))).toEqual(['b'])
+  })
+  test('property: Active + Needs action + Done = All', () => {
+    const arb = fc.array(fc.record({ status: fc.constantFrom('done', 'running', 'blocked', 'triage', 'todo', null), verdict: fc.constantFrom('pass', 'reject', 'inconclusive', null), phase: fc.constantFrom('implement', 'verify-diff', 'define'), at: fc.nat(4) }), { maxLength: 8 })
+    fc.assert(fc.property(arb, specs => {
+      const cards = specs.map((s, i) => C({ id: `c${i}`, status: s.status, verdict: s.verdict, phase: s.phase, created_at: s.at, pr: { number: 1 } }))
+      const n = statusCounts(cards, new Map([['', cards]]))
+      expect(n.active + n.attention + n.done).toBe(n.all)
+      expect(n.all).toBe(cards.length)
+      for (const f of ['active', 'attention', 'done']) expect(filterCards(cards, new Map([['', cards]]), f, 'all').length).toBe(n[f as 'done'])
+    }), FC)
+  })
+})
+
+describe('groupWorkstreams / sortCards / cardTitle', () => {
+  test('attention, then active, then completed; ties by most recent activity', () => {
+    const t = (tenant: string, status: string, at: number, started?: number) => C({ id: `${tenant}${at}`, tenant, status, verdict: 'pass', created_at: at, ...(started ? { started_at: started } : {}) })
+    const a = [t('acme-api-a', 'done', 1)]
+    const b = [t('b', 'done', 5)]
+    const c = [t('c', 'running', 1), t('c', 'done', 2, 3)]
+    const d = [t('d', 'blocked', 0)]
+    const e = [t('e', 'running', 4)]
+    const all = [...a, ...b, ...c, ...d, ...e, t('', 'done', 9)]
+    const byTenant = new Map<string, Card[]>([['acme-api-a', a], ['b', b], ['c', c], ['d', d], ['e', e]])
+    const groups = groupWorkstreams(byTenant, all, ['acme/api'])
+    expect(groups.map(g => [g.tenant, g.state, g.name])).toEqual([
+      ['d', 'attention', { repo: null, slug: 'd' }],
+      ['e', 'active', { repo: null, slug: 'e' }],
+      ['c', 'active', { repo: null, slug: 'c' }],
+      ['b', 'completed', { repo: null, slug: 'b' }],
+      ['acme-api-a', 'completed', { repo: 'api', slug: 'a' }],
+      ['', 'completed', { repo: null, slug: 'Ungrouped' }]
+    ])
+    expect(groups[2]?.visible).toEqual(c)
+    expect(groups[5]?.wsCards).toEqual([])
+    expect(groupWorkstreams(new Map(), [], [])).toEqual([])
+  })
+  test('sortCards: attention, running, queued, rest; then phase, then age', () => {
+    const cs = [
+      C({ id: 'done-impl', status: 'done', phase: 'implement', created_at: 1 }),
+      C({ id: 'ready', status: 'ready', phase: 'other', created_at: 1 }),
+      C({ id: 'review', status: 'review', phase: 'define', created_at: 1 }),
+      C({ id: 'run-late', status: 'running', phase: 'design', created_at: 9 }),
+      C({ id: 'run', status: 'running', phase: 'design', created_at: 2 }),
+      C({ id: 'run-nophase', status: 'running', created_at: 0 }),
+      C({ id: 'run-bb', status: 'running', phase: 'verify-blackbox' }),
+      C({ id: 'blk', status: 'blocked', phase: 'verify-diff' }),
+      C({ id: 'done-def', status: 'done', phase: 'define', created_at: 3 }),
+      C({ id: 'todo', status: 'todo', phase: 'define', created_at: 0 })
+    ]
+    expect(ids(sortCards(cs, cs))).toEqual(['blk', 'run', 'run-late', 'run-bb', 'run-nophase', 'todo', 'review', 'ready', 'done-def', 'done-impl'])
+    expect(ids(cs)[0]).toBe('done-impl')
+  })
+  test('cardTitle', () => {
+    expect(cardTitle(C({ id: 'a', title: '[tag]  Fix it' }))).toBe('Fix it')
+    expect(cardTitle(C({ id: 'a', title: '', phase: 'implement' }))).toBe('build')
+    expect(cardTitle(C({ id: 'a', title: 'holdout run', phase: 'verify-diff' }))).toBe('code check')
+    expect(cardTitle(C({ id: 'a', phase: 'nope' }))).toBe('task')
+    expect(cardTitle(C({ id: 'a' }))).toBe('task')
+  })
+})
+
+describe('spotlightCardTitle', () => {
+  const prUnit = { kind: 'pr', repo: 'Acme/API', number: 76 }
+  const vd = (title: string, o: Partial<Card> = {}) => C({ id: 'v', phase: 'verify-diff', title, ...o })
+  test('untitled cards read their phase', () => {
+    expect(spotlightCardTitle(null, null, null)).toBe('task')
+    expect(spotlightCardTitle(bad<Card>('x'), null, null)).toBe('task')
+    expect(spotlightCardTitle(vd(''), null, null)).toBe('code check')
+    expect(spotlightCardTitle(C({ id: 'a', phase: 'toString' }), null, null)).toBe('task')
+    expect(spotlightCardTitle(C({ id: 'a', phase: 'other', title: '  ' }), null, null)).toBe('other')
+    expect(spotlightCardTitle(C({ id: 'a', phase: 'implement', title: 'Build it' }), prUnit, null)).toBe('Build it')
+    expect(spotlightCardTitle(C({ id: 'a', phase: 'implement', title: '#76' }), prUnit, null)).toBe('#76')
+  })
+  test('a verify title naming only the unit target reads as the check name', () => {
+    expect(spotlightCardTitle(vd('acme/api#76'), prUnit, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('[x] #76'), prUnit, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('PR #76'), prUnit, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('Acme/API#76  [panel:OpenAI] '), prUnit, null)).toBe('Code Check')
+    expect(spotlightCardTitle(C({ id: 'b', phase: 'verify-blackbox', title: '#76' }), prUnit, null)).toBe('Behavior Check')
+    expect(spotlightCardTitle(vd('76'), prUnit, null)).toBe('76')
+    expect(spotlightCardTitle(vd('#76 [panel:]'), prUnit, null)).toBe('#76 [panel:]')
+    expect(spotlightCardTitle(vd('acme/api#76'), { kind: 'pr', repo: '', number: 76 }, null)).toBe('acme/api#76')
+    expect(spotlightCardTitle(vd('#76'), { kind: 'pr', repo: 'a/b', number: 0 }, null)).toBe('#76')
+    expect(spotlightCardTitle(vd('#76'), { kind: 'local', repo: 'a/b', number: 76 }, null)).toBe('#76')
+    expect(spotlightCardTitle(vd('#76'), 'pr', null)).toBe('#76')
+    expect(spotlightCardTitle(vd('a/b#5', { pr: { repo: 'A/B', number: 5 } }), null, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('#5', { pr: bad<null>('x') }), null, null)).toBe('#5')
+  })
+  test('local branch refs', () => {
+    const lu = { kind: 'local', repo: 'acme/api', branch: 'Feat/X' }
+    for (const t of ['acme/api@feat/x', '@Feat/X', 'feat/x']) expect(spotlightCardTitle(vd(t), lu, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('acme/api@feat/x'), { kind: 'local', branch: 'feat/x' }, null)).toBe('acme/api@feat/x')
+    expect(spotlightCardTitle(vd('@feat/x'), { kind: 'local', repo: 'a/b', branch: ' ' }, null)).toBe('@feat/x')
+    expect(spotlightCardTitle(vd('@feat/x'), { kind: 'pr', repo: 'a/b', branch: 'feat/x' }, null)).toBe('@feat/x')
+    expect(spotlightCardTitle(vd('r/x@b1', { local_target: { repo: 'R/X', branch: 'B1' } }), null, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('b1', { local_target: bad<null>('b1') }), null, null)).toBe('b1')
+  })
+  test('parallel verify cards sharing a title get a check-name prefix', () => {
+    const d = vd('Same')
+    const b = C({ id: 'b', phase: 'verify-blackbox', title: '[t] same' })
+    expect(spotlightCardTitle(d, null, [d, b])).toBe('Code Check · Same')
+    expect(spotlightCardTitle(b, null, [d, b])).toBe('Behavior Check · same')
+    expect(spotlightCardTitle(d, null, [d, vd('Same', { id: 'v2' })])).toBe('Same')
+    expect(spotlightCardTitle(d, null, [d, C({ id: 'i', phase: 'implement', title: 'Same' })])).toBe('Same')
+    expect(spotlightCardTitle(d, null, [d, C({ id: 'b', phase: 'verify-blackbox', title: 'Other' })])).toBe('Same')
+    expect(spotlightCardTitle(d, null, [d, null, 'Same'])).toBe('Same')
+    expect(spotlightCardTitle(d, null, { 0: b })).toBe('Same')
+    expect(spotlightCardTitle(d, null, [d, C({ id: 'b', phase: 'verify-blackbox', title: 'holdout' })])).toBe('Same')
+  })
+})
+
+describe('card decorations', () => {
+  test('cardCallouts', () => {
+    expect(cardCallouts(C({ id: 'a', status: 'done' }), [])).toEqual([])
+    expect(cardCallouts(C({ id: 'a', status: 'blocked' }), [])).toEqual([{ tone: 'danger', kind: 'blocked', text: 'Blocked' }])
+    expect(cardCallouts(C({ id: 'a', status: 'blocked', block_kind: 'needs_input', block_reason: 'why?' }), [])).toEqual([{ tone: 'warn', kind: 'needs input', text: 'why?' }])
+    expect(cardCallouts(C({ id: 'a', status: 'blocked', block_kind: 'merge_conflict_x', block_reason: 'holdout' }), [])).toEqual([{ tone: 'danger', kind: 'merge conflict x', text: 'Blocked' }])
+    expect(cardCallouts(C({ id: 'a', status: 'blocked', block_kind: 'holdout_x' }), [])).toEqual([{ tone: 'danger', kind: 'blocked', text: 'Blocked' }])
+    expect(cardCallouts(C({ id: 'a', status: 'blocked', block_kind: '_' }), [])).toEqual([{ tone: 'danger', kind: 'blocked', text: 'Blocked' }])
+    expect(cardCallouts(C({ id: 'a', status: 'triage' }), [])).toEqual([{ tone: 'warn', kind: 'triage', text: 'Waiting for triage' }])
+    expect(cardCallouts(C({ id: 'a', status: 'triage', block_reason: 'look' }), [])).toEqual([{ tone: 'warn', kind: 'triage', text: 'look' }])
+    const rej = C({ id: 'r', phase: 'verify-diff', status: 'done', verdict: 'reject', last_error: 'boom' })
+    expect(cardCallouts(rej, [rej])).toEqual([{ tone: 'danger', kind: 'rejected', text: 'Verification rejected' }, { tone: 'danger', kind: 'error', text: 'boom' }])
+    expect(cardCallouts(C({ id: 'r', phase: 'verify-diff', verdict: 'reject', summary: 'nope' }), [])).toEqual([{ tone: 'danger', kind: 'rejected', text: 'nope' }])
+    expect(cardCallouts(C({ id: 'r', last_error: 'holdout leak' }), [])).toEqual([{ tone: 'danger', kind: 'error', text: 'Details withheld' }])
+  })
+  test('cardArenaTag', () => {
+    expect(cardArenaTag(C({ id: 'a', arena_role: 'judge' }))).toBeNull()
+    expect(cardArenaTag(C({ id: 'a', arena_id: ' ', arena_role: 'judge' }))).toBeNull()
+    expect(cardArenaTag(C({ id: 'a', arena_id: 'x', arena_role: 'judge' }))).toEqual({ text: 'arena:judge', title: 'Arena judge' })
+    expect(cardArenaTag(C({ id: 'a', arena_id: 'x', arena_role: 'other' }))).toBeNull()
+    expect(cardArenaTag(C({ id: 'a', arena_id: 'x', arena_role: 'candidate', arena_vendor: 'openai', arena_slot: 'B' }))).toEqual({ text: 'arena:openai', title: 'Arena candidate B' })
+    expect(cardArenaTag(C({ id: 'a', arena_id: 'x', arena_role: 'candidate', arena_slot: 2 }))).toEqual({ text: 'arena:unknown', title: 'Arena candidate' })
+  })
+  test('cardAttn', () => {
+    expect(cardAttn(C({ id: 'a', status: 'blocked' }), false, true)).toBe('false')
+    expect(cardAttn(C({ id: 'a', status: 'done' }), true, true)).toBe('bad')
+    expect(cardAttn(C({ id: 'a', status: 'blocked' }), true, false)).toBe('bad')
+    expect(cardAttn(C({ id: 'a', status: 'blocked', block_kind: 'needs_input' }), true, false)).toBe('warn')
+    expect(cardAttn(C({ id: 'a', status: 'triage' }), true, false)).toBe('warn')
+  })
+  test('unitAria', () => {
+    const u = (o: Record<string, unknown>) => bad<Unit>({ kind: 'pr', number: 7, branch: null, title: 'T', word: 'passed', fixRounds: 0, maxFixRounds: null, ...o })
+    expect(unitAria(u({}))).toBe('PR #7, T, passed')
+    expect(unitAria(u({ fixRounds: 2, maxFixRounds: 3 }))).toBe('PR #7, T, passed, Retry 2 of 3')
+    expect(unitAria(u({ fixRounds: 2 }))).toBe('PR #7, T, passed, Retry 2')
+    expect(unitAria(u({ kind: 'local', branch: 'feat/x', title: '' }))).toBe('Local branch feat/x, untitled, passed')
+    expect(unitAria(u({ kind: 'card' }))).toBe('Pre-PR unit, T, passed')
+    expect(unitAria(u({ kind: 'unlinked' }))).toBe('Unlinked verification, T, passed')
+  })
+  test('wsBadge', () => {
+    const no = () => false
+    const yes = () => true
+    const ws = { wsCards: [C({ id: 'a', status: 'done' })] }
+    expect(wsBadge({ wsCards: [C({ id: 'a', status: 'blocked', block_kind: 'needs_input' })] }, yes, yes)).toEqual({ tone: 'warn', text: 'needs reply' })
+    expect(wsBadge(ws, yes, yes)).toEqual({ tone: 'info', text: 'ready to publish' })
+    expect(wsBadge(ws, no, yes)).toEqual({ tone: 'info', text: 'approve design' })
+    expect(wsBadge(ws, no, no)).toBeNull()
+    expect(wsBadge({ wsCards: [] }, yes, yes)).toBeNull()
+  })
+  test('STEP_WORD', () => {
+    expect(STEP_WORD).toEqual({ done: 'done', running: 'running', queued: 'queued', attention: 'needs action', awaiting: 'awaiting', skipped: 'skipped' })
+  })
+})
+
+describe('archiving', () => {
+  const idle = [C({ id: 'a', status: 'done' })]
+  test('canArchiveWorkstream', () => {
+    expect(canArchiveWorkstream({ tenant: 'acme-x', running: 0, wsCards: idle })).toBe(true)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', running: 'abc', wsCards: idle })).toBe(true)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: idle })).toBe(true)
+    expect(canArchiveWorkstream(null)).toBe(false)
+    expect(canArchiveWorkstream('acme-x')).toBe(false)
+    expect(canArchiveWorkstream({ tenant: '', wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: '-x', wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: 5, wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', running: 1, wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', running: '2', wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: [] })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: 'x' })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: [...idle, null] })).toBe(false)
+    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: [...idle, C({ id: 'r', status: 'running' })] })).toBe(false)
+  })
+  test('archive path and error text', () => {
+    expect(archiveWorkstreamPath('a b/c')).toBe('/workstreams/a%20b%2Fc/archive')
+    expect(archiveErrorText(null)).toBe('Network error. Try again.')
+    expect(archiveErrorText({ status: 0 })).toBe('Network error. Try again.')
+    expect(archiveErrorText({ status: null })).toBe('Network error. Try again.')
+    expect(archiveErrorText({ status: 409 })).toBe('A card in this workstream started running. Try again once it finishes.')
+    expect(archiveErrorText({ status: 404 })).toBe('No Factonio cards were found for this workstream.')
+    expect(archiveErrorText({ status: 500 })).toBe('500: Request failed.')
+    expect(archiveErrorText({ status: 500, detail: '  \u001b[31mboom\u001b[0m  ' })).toBe('500: boom')
+    expect(archiveErrorText({ status: 500, detail: 'holdout x' })).toBe('500: Request failed.')
+    expect(archiveErrorText({ status: 500, detail: 'x'.repeat(200) })).toBe(`500: ${'x'.repeat(160)}`)
+  })
+  test('initiativeState', () => {
+    expect(initiativeState('active', [{ panelHold: 'reject' }])).toBe('active')
+    expect(initiativeState('completed', [])).toBe('completed')
+    expect(initiativeState('completed', 'x')).toBe('completed')
+    expect(initiativeState('completed', [{ panelHold: null }, null])).toBe('completed')
+    expect(initiativeState('completed', [{ panelHold: 'pending' }])).toBe('active')
+    expect(initiativeState('completed', [{ panelHold: 'pending' }, { panelHold: 'inconclusive' }])).toBe('attention')
+  })
+})
+
+describe('edge cases pinned against mutation', () => {
+  const S = 'Stryker was here'
+  test('id-less cards, numeric ids and non-object slots', () => {
+    expect(computeUnitRounds(['x', 7, true] as unknown as Card[])).toEqual([])
+    expect(isUnresolvedVerdict(null, [], 'reject')).toBe(false)
+    const noId = bad<Card>({ phase: 'verify-diff', created_at: 1 })
+    const a = C({ id: 'a', phase: 'verify-diff', created_at: 1 })
+    expect(computeUnitRounds([a, noId])[0]?.cards).toEqual([noId, a])
+    expect(computeUnitRounds([noId, a])[0]?.cards).toEqual([noId, a])
+    const v = C({ id: 'v', phase: 'verify-diff', parents: ['undefined'] })
+    expect(deliveryUnitKey(v, { x: bad<Card>({ phase: 'implement', pr: { number: 3 } }) })).toBe('unlinked')
+    const strykerImpl = C({ id: S, phase: 'implement', pr: { number: 9 }, created_at: 5 })
+    expect(deliveryUnitKey(C({ id: 'w', phase: 'verify-diff', parents: bad<string[]>('x') }), { s: strykerImpl })).toBe('unlinked')
+    const early = C({ id: 'e', phase: 'implement', created_at: 1 })
+    const orphan = C({ id: 'o', phase: 'verify-diff', created_at: 0, parents: bad<string[]>(S) })
+    expect(computeUnitRounds([strykerImpl, early, orphan]).map(r => ids(r.verifyCards))).toEqual([['o'], []])
+    // Distinct ids that stringify alike are never newer than each other.
+    const rej = bad<Card>({ id: 1, phase: 'verify-diff', verdict: 'reject', created_at: 5 })
+    expect(isSupersededVerdict(rej, [C({ id: '1', phase: 'implement', created_at: 5 })])).toBe(false)
+  })
+  test('merge rows are matched on trimmed repo and url', () => {
+    const merge = (ev: Record<string, string | number>) => row({ decision: 'merge_pr', result: 'merged', evidence: ev })
+    expect(isUnitMerged({ number: 5, repo: 'acme/api' }, {}, [merge({ pr_number: 5, repo: ' acme/web ' })])).toBe(false)
+    expect(isUnitMerged({ number: 5, repo: 'acme/api' }, {}, [merge({ pr_number: 5, url: ' https://github.com/acme/web/pull/5' })])).toBe(false)
+  })
+  const lane = (o: Partial<Card>) => C({ id: 'x', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 2, panel_id: 'P', ...o })
+  const diffOf = (lanes: Card[], panels: PublishPanel[] = []) => computeUnitFlow({ cards: [C({ id: 'i', phase: 'implement', status: 'done', created_at: 1 }), ...lanes] }, panels, false, null).diff
+  test('panel lane activity looks at any lane', () => {
+    expect(diffOf([lane({ id: 'a', status: 'blocked', block_kind: 'needs_input', verdict: null }), lane({ id: 'b' })])).toBe('needs_input')
+    expect(diffOf([lane({ id: 'a', status: 'blocked', verdict: null }), lane({ id: 'b' })])).toBe('attention')
+    expect(diffOf([lane({ id: 'a', status: 'running', verdict: null }), lane({ id: 'b' })])).toBe('running')
+    expect(diffOf([lane({ id: 'a', status: 'todo', verdict: null }), lane({ id: 'b' })], [panel('P', 'pass')])).toBe('queued')
+    expect(diffOf([lane({ id: 'a' })], [panel('Q', 'pass'), panel('P', 'reject')])).toBe('attention')
+  })
+  test('retry source with explicit rounds', () => {
+    const i1 = C({ id: 'i1', phase: 'implement', status: 'done', created_at: 1 })
+    const i2 = C({ id: 'i2', phase: 'implement', status: 'done', created_at: 2 })
+    const ck = bad<UnitChecks>({ status: 'pass', blocked: false, fastPath: false })
+    const one: UnitRound = { index: 0, label: 'Round 1', implCard: i1, verifyCards: [], cards: [i1] }
+    expect(computeUnitFlow({ cards: [i1, i2], rounds: [one] }, null, false, null, ck).retry?.from).toBe('checks')
+    const nullVerify = bad<UnitRound>({ ...one, verifyCards: null })
+    expect(computeUnitFlow({ cards: [i1, i2], rounds: [nullVerify, { ...one, index: 1 }] }, null, false, null, ck).retry?.from).toBe('checks')
+  })
+  test('unit facts: first PR card, single governing panel, merged needs-input, visible shared cards', () => {
+    const v = C({ id: 'v', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 1, parents: ['i'] })
+    const i = C({ id: 'i', phase: 'implement', status: 'done', created_at: 2, pr: { repo: 'a/b', number: 7, url: 'https://u' } })
+    const u = partitionWorkstreamUnits([v, i], null, {}, [], null).units[0] as Unit
+    expect([u.key, u.number, u.repo, u.url]).toEqual(['pr:a/b#7', 7, 'a/b', 'https://u'])
+    const pv = C({ id: 'pv', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 3, parents: ['i'], panel_id: 'P' })
+    const held = partitionWorkstreamUnits([i, pv], null, {}, [], [panel('P', 'inconclusive'), panel('Q', 'reject')]).units[0] as Unit
+    expect(held.panelHold).toBe('inconclusive')
+    const ni = C({ id: 'n', phase: 'verify-diff', status: 'blocked', block_kind: 'needs_input', created_at: 3, parents: ['i'] })
+    const merged = partitionWorkstreamUnits([i, ni], null, { merged_prs: [7] }, [], null)
+    expect([merged.units[0]?.state, merged.units[0]?.isComplete]).toEqual(['needs_input', false])
+    expect(merged.summaryText).toBe('1 PR · 1 merged · 1 need action')
+    const def = C({ id: 'def', phase: 'define', status: 'done' })
+    expect(partitionWorkstreamUnits([def, i], [], {}, [], null).sharedVisible).toEqual([])
+    const blocked = partitionWorkstreamUnits([i, C({ id: 'b', phase: 'verify-diff', status: 'blocked', created_at: 3, parents: ['i'] })], null, {}, [], null)
+    expect([blocked.units[0]?.badge, blocked.prs[0]?.state]).toEqual(['Blocked', 'open'])
+    const lt = C({ id: 'l', phase: 'implement', status: 'done', created_at: 9, local_target: { branch: 'x' } })
+    expect(partitionWorkstreamUnits([i, lt], null, {}, [], null).summaryText).toBe('1 PR · 1 local')
+  })
+  test('one awaiting design among several keeps the strip awaiting', () => {
+    const d1 = C({ id: 'd1', phase: 'design', status: 'done', created_at: 1 })
+    const d2 = C({ id: 'd2', phase: 'design', status: 'running', created_at: 2 })
+    expect(partitionWorkstreamUnits([d1, d2], null, {}, [], null).framing.design).toBe('awaiting')
+    expect(partitionWorkstreamUnits([d1, d2], null, {}, null, null).framing.design).toBe('running')
+  })
+  test('sortCards treats a missing created_at as 0', () => {
+    const a = C({ id: 'a', status: 'done', phase: 'define' })
+    const b = C({ id: 'b', status: 'done', phase: 'define', created_at: 2 })
+    expect(ids(sortCards([b, a], []))).toEqual(['a', 'b'])
+    const c = C({ id: 'c', status: 'done', phase: 'define', created_at: 9 })
+    const d = C({ id: 'd', status: 'done', phase: 'define', created_at: 5 })
+    expect(ids(sortCards([c, b, d], []))).toEqual(['b', 'd', 'c'])
+    expect(ids(sortCards([d, c, b], []))).toEqual(['b', 'd', 'c'])
+  })
+  test('spotlight refs: panel suffix shape, PR 0, withheld repo / branch, null targets', () => {
+    const prUnit = { kind: 'pr', repo: 'a/b', number: 76 }
+    const vd = (title: string, o: Partial<Card> = {}) => C({ id: 'v', phase: 'verify-diff', title, ...o })
+    expect(spotlightCardTitle(vd('#76[panel:x]'), prUnit, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('#76 [panel:x]'), prUnit, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('pr #76[panel:x]'), prUnit, null)).toBe('Code Check')
+    expect(spotlightCardTitle(vd('a/b[panel:x]#76'), prUnit, null)).toBe('a/b[panel:x]#76')
+    expect(spotlightCardTitle(vd('#0'), { kind: 'pr', repo: 'a/b', number: 0 }, null)).toBe('#0')
+    expect(spotlightCardTitle(vd(`${S}!#76`), { kind: 'pr', repo: 'holdout/x', number: 76 }, null)).toBe(`${S}!#76`)
+    expect(spotlightCardTitle(vd(`${S}!`), { kind: 'local', repo: 'a/b', branch: 'holdout' }, null)).toBe(`${S}!`)
+    expect(spotlightCardTitle(vd('a/b@'), { kind: 'local', repo: 'a/b', branch: ' ' }, null)).toBe('a/b@')
+    expect(spotlightCardTitle(vd(`${S}!@x`), { kind: 'local', repo: 'holdout/x', branch: 'x' }, null)).toBe(`${S}!@x`)
+    expect(spotlightCardTitle(vd('#5', { pr: null, local_target: null }), null, null)).toBe('#5')
+    // Only string phases name a check or phase label (an array never coerces to a key).
+    expect(spotlightCardTitle(C({ id: 'v', phase: bad<string>(['verify-diff']), title: '#76' }), prUnit, null)).toBe('#76')
+    expect(spotlightCardTitle(C({ id: 'v', phase: bad<string>(['implement']) }), prUnit, null)).toBe('task')
+    const c = vd(`${S}!`)
+    expect(spotlightCardTitle(c, null, [c, C({ id: 'b', phase: 'verify-blackbox', title: 'holdout' })])).toBe(`${S}!`)
+  })
+})
