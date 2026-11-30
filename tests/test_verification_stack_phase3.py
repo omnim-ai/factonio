@@ -46,6 +46,10 @@ def _mut(**meta: Any) -> dict[str, Any]:
 
 FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80, "max_mutants": 60,
         "changed_only": True}
+# Manifest order: the 3 SQLite-fixture targets (tests.test_mutation_hardening), then the 5 zero-I/O ones
+# (tests.test_mutation_hardening_core).
+PURE_CORE_TARGETS = ["validators.py", "vocabulary.py", "verification.py", "formal_verification.py",
+                     "harness_profiles.py", "trail/render.py", "harness/schema.py", "harness/markdown.py"]
 
 
 class TestMutationHookContract(unittest.TestCase):
@@ -797,13 +801,16 @@ class TestPhase3Dogfood(unittest.TestCase):
         self.assertEqual({k: hook[k] for k in ("kind", "optional", "command", *FULL)},
                          {"kind": "mutation", "optional": False, "command": "python3 tools/mutation_check.py", **FULL})
         mutants = json.loads((PLUGIN_ROOT / ".factonio" / "mutation_manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual([t["path"] for t in mutants["targets"]], ["validators.py", "vocabulary.py", "verification.py"])
+        self.assertEqual([t["path"] for t in mutants["targets"]], PURE_CORE_TARGETS)
         self.assertEqual({k: mutants[k] for k in ("min_kill_rate", "max_mutants", "workers", "per_mutant_timeout_s")},
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
-        self.assertTrue(all(t["tests"] == ["tests.test_mutation_hardening"] for t in mutants["targets"]))
+        self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
+                         {p: ["tests.test_mutation_hardening" if p in PURE_CORE_TARGETS[:3]
+                              else "tests.test_mutation_hardening_core"] for p in PURE_CORE_TARGETS})
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],
-                         ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity"])
+                         ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity",
+                          "fast-path-trace-sensitivity"])
         self.assertIn("mutation-core", (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))
 
     def test_committed_sensitivity_probe_is_sensitive_and_read_only(self):
@@ -822,10 +829,19 @@ class TestPhase3Dogfood(unittest.TestCase):
         self.assertTrue(report["baseline"]["ok"])
         self.assertEqual(report["summary"]["total"], 60)
         self.assertGreaterEqual(report["summary"]["kill_rate"], 90)
-        for path in ("validators.py", "vocabulary.py", "verification.py"):
+        for path in PURE_CORE_TARGETS:
             mine = [m for m in report["mutants"] if m["path"] == path]
+            self.assertTrue(mine, f"{path} is never sampled by --all")
             killed = sum(1 for m in mine if m["status"] == "killed")
             self.assertGreaterEqual(100 * killed / len(mine), 80, path)
+
+    def test_mutation_check_kills_well_above_the_floor_on_each_zero_io_target(self):
+        for path in PURE_CORE_TARGETS[3:]:
+            code, report = _tool("--root", str(PLUGIN_ROOT), "--files", path)
+            self.assertEqual(code, 0, (path, report.get("summary")))
+            summary = report["summary"]
+            self.assertEqual((summary["error"], summary["timed_out"], report["files"]), (0, 0, [path]))
+            self.assertGreaterEqual(summary["kill_rate"], 80, path)
 
 
 class TestPhase3SkillContracts(unittest.TestCase):

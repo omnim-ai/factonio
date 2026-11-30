@@ -148,6 +148,13 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 | Harness self-check and read-only audit | `hermes factonio harness check "$PWD" --run-doctor --run-hooks --json` and `hermes factonio harness audit "$PWD" --json` (in a throwaway `HERMES_HOME`, see `.factonio/verify.md`) | Hermes Agent |
 | Desktop JS syntax check | `node --check desktop/plugin.js` | Node 22+ |
 | Manifest, skills & doc links | `uv run --with pyyaml python tools/check_repo_integrity.py` | `uv` (or Python + `pyyaml`) |
+| Mutation gate (all 8 Pure Core modules) | `python3 tools/mutation_check.py --all --json` (or `--files <module>` / `--base origin/main`) | Python 3.12+ |
+| Formal models (Quint, `--backend typescript`) | `python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json` and `python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json` | Node 22+ (`npx`) |
+
+### Mutation and formal gates
+
+- **Mutation (`mutation-core`):** `.factonio/mutation_manifest.json` targets every `PURE_CORE_RATCHET` module. `validators.py`, `vocabulary.py` and `verification.py` map to `tests.test_mutation_hardening`; `formal_verification.py`, `harness_profiles.py`, `trail/render.py`, `harness/schema.py` and `harness/markdown.py` map to the zero-I/O `tests.test_mutation_hardening_core`. Keep that module pure (stdlib `unittest` + `factonio` pure modules; no SQLite, `isolated_hermes_home()`, filesystem or subprocess) because every mutant reruns it, and add tests there when `--files <module>` drops below 80%.
+- **Formal specs:** `panel-consensus-formal` models `verification.aggregate_panel_verdicts` and `fast-path-formal` models `formal_verification.evaluate_verification_fast_path` (`.factonio/formal/fast_path.qnt`). `--self-trace-fast-path` reads only `$FACTONIO_FAST_PATH_TRACE_JSONL` (never the panel-scoped `$FACTONIO_FORMAL_TRACE_JSONL` CI exports); `--emit-fast-path-trace PATH` writes its 5 real traces. Negative controls must exit `1`: `--spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken` and `--skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl`. Editing `formal_verification.py` makes `fast-path-formal` stale until its `sync_commit` is advanced after a drift pass.
 
 ### Quality floor (`pyproject.toml`)
 

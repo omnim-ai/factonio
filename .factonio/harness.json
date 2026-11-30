@@ -35,6 +35,7 @@
       "python3 tools/code_health_check.py --json",
       "python3 tools/mutation_check.py --all --json",
       "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
+      "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --run-cqs --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness audit \"$PWD\" --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio --json models",
@@ -318,7 +319,8 @@
       ],
       "commands": [
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_verification_stack_phase4 -v'",
-        "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json"
+        "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
+        "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json"
       ],
       "scenarios": [
         "The committed Quint artifacts under `.factonio/formal/` (`panel_consensus.qnt`, the deliberately broken `panel_consensus_broken.qnt`, the `panel_consensus_trace.json` trace config and the forged `panel_consensus_invalid_trace.jsonl`) are exercised by the required `panel-consensus-formal` hook, its `mutation_proof` and the `panel-consensus-trace-sensitivity` probe (harness globs never inventory `.factonio/` itself)",
@@ -328,7 +330,10 @@
         "`classify_formal_drift` reports model drift (`model_drifted`, `intentional_promise_change` with evidence) separately from `bug_candidate` items (confirmed only after live replay) and sets `can_advance_sync_commit` only when every proof passed",
         "`evaluate_verification_fast_path` keeps Black-Box Layer A always required and grants `diff_mode: fast_path` / skips Layer B only for standard-rigor, non-UI, pure-core changes with no high-risk paths, green required architecture + property / mutation / formal hooks, in-sync formal specs and a clean Layer A; malformed, nameless, duplicate or contradictory `required_hooks` / `hook_results` entries (a passing result never outvotes an `ok: false` one), non-bool holdout `executable` flags and malformed Layer A results (any `vocabulary.LAYER_A_BOOL_FLAGS` / `*_ok` sub-flag not exactly `true`, e.g. `0`, `1`, `\"yes\"`, `[]`, `{}`) escalate to `diff_mode: full` with Layer B required, on the pure core and on real `spawn_verification_pair` cards",
         "`hermes factonio harness verify-trace <repo> --config <trace_config> --trace <trace.jsonl> --json` exits 0 on a conforming trace and 1 on a forbidden one; `factonio_bootstrap_verify(action=\"verify-trace\")` returns the same receipt",
-        "`classify_holdout_script` returns `python` / `node` only for canonical POSIX relative `.py` / `.js` / `.mjs` / `.cjs` paths (no `..`, leading `~` / `@`, backslash, wildcard, shell metacharacter, quote, whitespace or control character); orphaned pre-squash `mutation_proof` / `sensitivity_probes` `verified_commit` receipts stay valid while an unreachable `sync_commit` fails `harness check` / `harness audit` closed (`harness_gap`); `panel-consensus-formal` `sync_commit` advanced after a `no_effect` drift pass (merge with a merge commit)"
+        "`classify_holdout_script` returns `python` / `node` only for canonical POSIX relative `.py` / `.js` / `.mjs` / `.cjs` paths (no `..`, leading `~` / `@`, backslash, wildcard, shell metacharacter, quote, whitespace or control character); orphaned pre-squash `mutation_proof` / `sensitivity_probes` `verified_commit` receipts stay valid while an unreachable `sync_commit` fails `harness check` / `harness audit` closed (`harness_gap`); `panel-consensus-formal` `sync_commit` advanced after a `no_effect` drift pass (merge with a merge commit)",
+        "The committed `fast-path-formal` artifacts under `.factonio/formal/` (`fast_path.qnt`, the deliberately broken `fast_path_broken.qnt`, the `fast_path_trace.json` trace config and the forged `fast_path_invalid_trace.jsonl`) are exercised by the required `fast-path-formal` hook (`covers: [\"formal_verification.py\"]`, `sync_commit` 074cc2e), its `mutation_proof` and the `fast-path-trace-sensitivity` probe",
+        "`python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json` exits 0: Quint 0.35.0 `--backend typescript` model-checks `safety_inv` (Layer A always required, valid `diff_mode`, all 10 fast-path preconditions, `full` forces Layer B, Layer B skipped only on `fast_path` with all-executable holdouts, bad hook evidence clears `active_rungs`, non-standard rigor / non-passed Layer A force `full`; `--invariant never_skips_layer_b` exits 1, so the model is non-vacuous) and replays 5 real `evaluate_verification_fast_path` traces (46 records: earned fast path, prose holdout, subflag_bad + high rigor, duplicate hook, high-risk glob-covered file)",
+        "`--self-trace-fast-path` reads `$FACTONIO_FAST_PATH_TRACE_JSONL` when set and is never hijacked by CI's panel-scoped `$FACTONIO_FORMAL_TRACE_JSONL`; `--trace`, `--self-trace-panel` and `--self-trace-fast-path` are mutually exclusive (exit 2); `--emit-fast-path-trace PATH` writes the 5 real traces; the broken variant (`--spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken`) and the forged trace (`--skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl`) exit 1"
       ]
     },
     {
@@ -604,7 +609,8 @@
         "CHANGELOG Unreleased and docs/architecture.md document Sidebar IA v2 (Initiative \u2192 Delivery Units, unit-scoped supersession, UnitFlowSvg); tools/capture_readme_media.py renders a multi-PR sidebar fixture (merged #63 collapsed, #65 on Fix round 2/3, a local Publish PR unit, a needs_input unit and a disagreeing panel) and a workflow demo that opens round histories; CHANGELOG Unreleased and docs/architecture.md document PR #70 fix round 2 (fail-closed panel consensus in computeUnitFlow / UnitFlowSvg) and fix round 3 (fail-closed unit status / collapse on unresolved panel consensus; raw vp_* / ar_* IDs only in the card drawer) and fix round 4 (only the governing same-phase panel holds a unit, via activeVerifyLanes)",
         "CHANGELOG Unreleased and docs/architecture.md document the Sidebar IA v2 post-ship polish (responsive flow grid without BARRIER, single live spinner, git-merge icon, no fix-round pills on chips / headers, merged rebase-only flow fallback) and `merge_pr` blank-tenant inference from kanban.db; README sidebar.png / demo-workflow.gif regenerated",
         "CHANGELOG Unreleased and docs/architecture.md document the Desktop UI implement \u2192 build copy polish and the Code Check / Behavior Check glossary, dotted `Checks` flow box and spotlight phase-pill removal (phaseDisplayLabel / spotlightCardTitle, display-only, wire slugs unchanged); tools/capture_readme_media.py mock chat reads `Build \u2192 Checks (Code | Behavior) \u2192 Gate` with Code Check / Behavior Check fixture titles and captions, and README dashboard.png / settings.png / sidebar.png / demo-workflow.gif are regenerated",
-        "CHANGELOG Unreleased, docs/architecture.md (Bloat & rubric) and docs/development.md (skills/ layout) document the Compliance PR 6 progressive-disclosure skill trim and its soft-budget / reference-link guard"
+        "CHANGELOG Unreleased, docs/architecture.md (Bloat & rubric) and docs/development.md (skills/ layout) document the Compliance PR 6 progressive-disclosure skill trim and its soft-budget / reference-link guard",
+        "`tools/formal_trace_check.py` adds `--self-trace-fast-path` / `--emit-fast-path-trace` through one emitter map (`SELF_TRACES`) and one emit table, keeping every function CC <= 7 with 0% DRY clones and `uvx mypy` clean; CHANGELOG Unreleased, docs/architecture.md and docs/development.md document Compliance PR 7 (8-module mutation manifest, `fast-path-formal`)"
       ]
     },
     {
@@ -657,7 +663,8 @@
         "Sidebar IA v2 post-ship regressions (merged rebase-only fallback incl. round-local reject / inconclusive / unfinished / blocked / panel fail-closed cases and per-phase walk-back, unmerged reset; one live spinner in an expanded running unit vs the collapsed header spinner; git-merge vs check icons; zero BARRIER / `.fc-sb-round` / `.fc-sb-prround`; no `max-width` on `.fc-sb-flow` and non-scaling-stroke connectors) are covered in tests.test_desktop_sidebar_ia_v2, `sidebar-560.png` QA capture in tests.test_desktop_plugin.TestCaptureStaticTargets, and `merge_pr` tenant inference (unambiguous, explicit tenant / card_id kept, zero / ambiguous / absent / corrupt board fail closed without creating kanban.db) plus the pure infer_merge_trail_context in tests.test_unified_trail_recording",
         "Desktop UI implement → build copy polish is covered in tests.test_desktop_sidebar_ia_v2 (phaseDisplayLabel incl. non-string inputs, decisionMatchesQuery on `build` / `implement` / `Spawn build`, formatReplyPrompt, and a rendered unit asserting `Building`, the `Build` flow node on `data-node=\"impl\"`, `BUILD` / `Build` round history, no phase pill on spotlight rows, the `Build` filter option and `sidebar.phase = \"implement\"` persistence with zero rendered implement copy outside raw card titles) and tests.test_desktop_plugin (Settings PhaseModelsTable `build` rows routing to `factonio_implement`, Overview Phase Durations `build` row from `phases.implement`, Decision History search / pills / filter / empty-state chip / LogDecisionModal POST `phase: \"implement\"` and supersede quote, sidebar trail tags, design approval placeholder)",
         "Desktop UI glossary & flow refinement is covered in tests.test_desktop_sidebar_ia_v2 (phaseDisplayLabel for `implement` / `verify-diff` / `verify-blackbox` plus verbatim / prototype-key / non-string inputs, decisionMatchesQuery on display labels and raw slugs / verdict codes, formatReplyPrompt, localVerification label / reason, spotlightCardTitle on PR / short / panel-suffixed / card-PR / local-branch refs, parallel twin titles, distinct titles and barrier-withheld fallbacks, a rendered `.fc-sb-flow-checks` box with the `Checks` caption around `Code` / `Behavior` and single centered connectors, spotlight rows without `.fc-sb-tag[data-phase]` titled `Code Check` / `Behavior Check` with raw hover titles while framing-strip and expanded history cards keep their pills, `CODE` / `BUILD` history kinds, and token-only Checks / caption / `--fc-sb-unit-bg` / 48px history-kind CSS with 280px-fitting grid minimums) and tests.test_desktop_plugin (Overview `Code Check Pass` / `Behavior Check Pass`, Phase Durations display labels, pass-rate trend copy, RIGOR_HINT, panel vendor chips, flowAria and publish labels)",
-        "tests.test_plugin_registration `test_all_bundled_skills_within_soft_budget_and_references_resolve` pins every bundled skill at `status: ok` (<= 3,000 estimated tokens) and requires every `skill_view` / markdown `references/*.md` link outside fenced code to resolve to a canonical non-symlink non-empty file inside its skill, with both link forms present for the 5 progressively disclosed skills"
+        "tests.test_plugin_registration `test_all_bundled_skills_within_soft_budget_and_references_resolve` pins every bundled skill at `status: ok` (<= 3,000 estimated tokens) and requires every `skill_view` / markdown `references/*.md` link outside fenced code to resolve to a canonical non-symlink non-empty file inside its skill, with both link forms present for the 5 progressively disclosed skills",
+        "Compliance PR 7: the zero-I/O `tests/test_mutation_hardening_core.py` (stdlib `unittest` + pure modules only) kills >= 98% of `python3 tools/mutation_check.py --files <path>` mutants for formal_verification, harness_profiles, trail/render, harness/schema and harness/markdown; tests.test_architecture_invariants pins the manifest targets to the `PURE_CORE_RATCHET` module paths, tests.test_verification_stack_phase3 pins the 8-target mapping, the 3 sensitivity probes and >= 80% per target, and tests.test_fast_path_formal covers trace emission, CI env isolation, both negative controls, hook metadata, sync_commit reachability and staleness"
       ]
     }
   ],
@@ -711,7 +718,7 @@
       "kind": "mutation",
       "command": "python3 tools/mutation_check.py",
       "optional": false,
-      "description": "Differential AST mutation of changed pure-core functions (validators, vocabulary, verification) vs FACTONIO_BASE_REF; the targeted tests/test_mutation_hardening.py must kill >= min_kill_rate percent.",
+      "description": "Differential AST mutation of changed functions in all 8 Pure Core modules (validators, vocabulary, verification via tests/test_mutation_hardening.py; formal_verification, harness_profiles, trail/render, harness/schema, harness/markdown via the zero-I/O tests/test_mutation_hardening_core.py) vs FACTONIO_BASE_REF; the targeted tests must kill >= min_kill_rate percent.",
       "manifest_path": ".factonio/mutation_manifest.json",
       "min_kill_rate": 80,
       "max_mutants": 60,
@@ -736,6 +743,26 @@
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json"
+    },
+    {
+      "name": "fast-path-formal",
+      "kind": "formal_spec",
+      "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json",
+      "optional": false,
+      "timeout": 600,
+      "description": "Quint model of formal_verification.evaluate_verification_fast_path (pinned @informalsystems/quint@0.35.0, --backend typescript, no Java) model-checked for safety_inv, then real JSONL traces replayed: $FACTONIO_FAST_PATH_TRACE_JSONL when set, else 5 traces emitted from the real code (never the panel-scoped $FACTONIO_FORMAL_TRACE_JSONL).",
+      "covers": [
+        "formal_verification.py"
+      ],
+      "sync_commit": "074cc2e14fec278affec86320303f7b323a6194b",
+      "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Layer A not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_prose/all_executable; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
+      "mutation_proof": {
+        "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
+        "verified_commit": "dedf7c2b44f119be2827ca4364dce84fb06c7c10",
+        "verified_at": "2026-11-30T12:51:07Z",
+        "exit_code": 1
+      },
+      "trace_config": ".factonio/formal/fast_path_trace.json"
     },
     {
       "name": "desktop-syntax",
@@ -778,6 +805,16 @@
       "description": "The Quint trace replay passes on 5 real verification.aggregate_panel_verdicts traces and rejects a forged single-vendor pass trace (read-only, temp dir only).",
       "verified_commit": "4652050bc39925af582d0958df41ada77621c745",
       "verified_at": "2026-11-29T12:36:52Z",
+      "exit_code": 1
+    },
+    {
+      "name": "fast-path-trace-sensitivity",
+      "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json",
+      "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl --json",
+      "timeout": 300,
+      "description": "The Quint trace replay passes on 5 real formal_verification.evaluate_verification_fast_path traces and rejects a forged trace claiming fast_path / Layer B skipped with a subflag_bad Layer A (read-only, temp dir only).",
+      "verified_commit": "dedf7c2b44f119be2827ca4364dce84fb06c7c10",
+      "verified_at": "2026-11-30T12:51:07Z",
       "exit_code": 1
     }
   ],
