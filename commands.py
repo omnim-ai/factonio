@@ -37,7 +37,13 @@ from .harness import (
 )
 from .issues import triage_repo_issues
 from .metrics import RANGE_SECONDS, capture_metrics_snapshot, compute_metrics, default_kanban_db_path
-from .orchestrator import WORKSTREAM_KINDS, evaluate_verification_panel, start_workstream, workstream_status
+from .orchestrator import (
+    WORKSTREAM_KINDS,
+    evaluate_verification_panel,
+    spawn_verification_pair,
+    start_workstream,
+    workstream_status,
+)
 from .profile_setup import init_factonio_profile, run_doctor
 from .repos import (
     RepoNotFoundError,
@@ -622,6 +628,10 @@ def _print_issue_triage(res: dict[str, Any]) -> None:
 # scanning this file for those literals, and multi-action commands keep a positional `action` (no nested subparsers).
 
 _POLICY_HELP = "PR publish policy: 'ask' keeps work on verified local branches until publish-pr."
+_GATE_CI_HELP = (
+    "Remote CI pre-gate before AI verification: 'auto' (green CI before rigor=high panels on PRs), 'always' "
+    "(before every PR verification) or 'never' (local Phase 3a only)."
+)
 
 
 def _parser_init(sub: Any) -> Any:
@@ -686,12 +696,15 @@ def _parser_add(sub: Any) -> Any:
         "--overlap-rebase-policy", default=None, metavar="{strict,conflicts_only}", help=_OVERLAP_HELP + ".",
     )
     p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
+    p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=_GATE_CI_HELP)
     return p
 
 
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     policy_kwargs = {
-        k: getattr(args, k) for k in ("publish_policy", "overlap_rebase_policy") if getattr(args, k, None) is not None
+        k: getattr(args, k)
+        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci")
+        if getattr(args, k, None) is not None
     }
     try:
         if "overlap_rebase_policy" in policy_kwargs:
@@ -717,6 +730,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         f"  Merge policy: {r['merge_policy']} | Publish policy: {_publish_policy_label(r)}"
         f" | Max fix rounds: {r['max_fix_rounds']}"
     )
+    print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
 
 
 def _parser_update(sub: Any) -> Any:
@@ -754,12 +768,18 @@ def _parser_update(sub: Any) -> Any:
         metavar="{strict,conflicts_only,inherit}",
         help=_OVERLAP_HELP + " ('inherit' clears it).",
     )
+    p.add_argument(
+        "--gate-verify-on-ci",
+        choices=["auto", "always", "never", "inherit"],
+        default=None,
+        help=_GATE_CI_HELP + " 'inherit' clears the override.",
+    )
     return p
 
 
 _UPDATE_FIELDS = (
     "merge_policy", "publish_policy", "max_fix_rounds", "default_branch",
-    "design_provider", "design_approval", "default_rigor", "overlap_rebase_policy",
+    "design_provider", "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
 )
 
 
@@ -784,6 +804,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
         f" | Design approval: {r.get('design_approval') or 'inherit'}"
         f" | Default rigor: {r.get('default_rigor') or 'inherit'}"
         f" | Overlap rebase: {r.get('overlap_rebase_policy') or 'inherit'}"
+        f" | CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}"
     )
 
 
@@ -818,6 +839,7 @@ def _repo_tags(r: dict[str, Any]) -> list[str]:
         ("design_approval", "design_approval"),
         ("default_rigor", "rigor"),
         ("overlap_rebase_policy", "overlap_rebase"),
+        ("gate_verify_on_ci", "ci_pre_gate"),
     ):
         if r.get(key):
             tags.append(f"{label}={r[key]}")
@@ -967,6 +989,10 @@ def _print_status(res: dict[str, Any]) -> None:
     print(f"Factonio cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
     if res.get("settings_publish_policy_error"):
         print(f"Warning: {res['settings_publish_policy_error']}")
+    if res.get("settings_gate_verify_on_ci_error"):
+        print(f"Warning: {res['settings_gate_verify_on_ci_error']}")
+    else:
+        print(f"CI pre-gate (default_gate_verify_on_ci): {res.get('settings_gate_verify_on_ci')}")
     for card in res["cards"][:20]:
         badge = _target_badge(card)
         target = f" [{badge}]" if badge else ""
@@ -986,6 +1012,56 @@ def _handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
         _emit_json(res)
     else:
         _print_status(res)
+
+
+def _parser_verify(sub: Any) -> Any:
+    p = sub.add_parser(
+        "verify",
+        help="Run the zero-LLM Phase 3a deterministic gate, then spawn Diff + Black-Box verification cards.",
+    )
+    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("--tenant", required=True, help="Workstream tenant.")
+    p.add_argument("--pr", dest="pr_number", type=int, default=None, help="Pull request number (PR target).")
+    p.add_argument("--branch", default=None, help="Unpublished local branch (local target; needs --head-sha).")
+    p.add_argument("--head-sha", default=None, help="Expected full head commit SHA.")
+    p.add_argument("--base-branch", default=None, help="Local target only: base branch (default: repo default).")
+    p.add_argument("--deterministic-only", action="store_true", help="Run Phase 3a only; spawn no cards.")
+    p.add_argument("--rigor", choices=["standard", "high"], default=None, help="Verification rigor override.")
+    p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=_GATE_CI_HELP)
+    p.add_argument("--impl-card-id", default=None, help="Parent Implementation card id.")
+    p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Black-Box card.")
+    return p
+
+
+def _print_verify(res: dict[str, Any]) -> None:
+    target = f"PR #{res.get('pr_number')}" if res.get("pr_number") is not None else f"branch {res.get('branch')}"
+    sha = (res.get("head_sha") or "")[:12] or "unpinned"
+    print(f"Phase 3a: {res.get('phase_3a_status')} for {res.get('repo')} {target} at {sha}"
+          f" (receipt {res.get('phase_3a_decision_id') or 'none'}, CI pre-gate {res.get('gate_verify_on_ci')})")
+    for reason in res.get("phase_3a_reasons") or res.get("reasons") or []:
+        print(f"  - {reason}")
+    for err in [*(res.get("public_errors") or []), *(res.get("scenario_symptom_errors") or [])]:
+        print(f"  ! {err}")
+    if res.get("blocked_by"):
+        print("Blocked: no verification cards were spawned.")
+    elif res.get("spawned_cards"):
+        print("Spawned: " + ", ".join(res["spawned_cards"]))
+
+
+def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    try:
+        res = spawn_verification_pair(
+            args.repo, args.tenant, args.pr_number, branch=args.branch, base_branch=args.base_branch,
+            head_sha=args.head_sha, impl_card_id=args.impl_card_id, run_hint=args.run_hint, rigor=args.rigor,
+            gate_verify_on_ci=args.gate_verify_on_ci, deterministic_only=bool(args.deterministic_only),
+        )
+    except ValueError as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_verify(res)
+    _exit_unless(res.get("ok"))
 
 
 def _parser_pr_gate(sub: Any) -> Any:
@@ -1658,6 +1734,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("panel", _parser_panel, _handle_panel),
     CommandSpec("start", _parser_start, _handle_start),
     CommandSpec("status", _parser_status, _handle_status),
+    CommandSpec("verify", _parser_verify, _handle_verify),
     CommandSpec("pr-gate", _parser_pr_gate, _handle_pr_gate),
     CommandSpec("restack", _parser_restack, _handle_restack),
     CommandSpec("publish-pr", _parser_publish_pr, _handle_publish_pr),
@@ -1678,7 +1755,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 }
 
 _USAGE = (
-    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|panel|pr-gate|publish-pr|close-pr|archive"
+    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|pr-gate|publish-pr|close-pr|archive"
     "|restack|worktrees"
     "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
 )
@@ -1709,7 +1786,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, panel, publish-pr, close-pr, archive, restack, worktrees, harness, "
+            "(init, add, update, models, start, status, verify, panel, publish-pr, close-pr, archive, restack, worktrees, harness, "
             "eval, issues, "
             "trail, metrics, arena, doctor)."
         ),

@@ -1,0 +1,588 @@
+"""Phase 3a deterministic gate (Unit 2): `harness.run_phase_3a_local`, `orchestrator.run_deterministic_verify`,
+automatic gating / fast path / receipt stamps in `spawn_verification_pair`, and the CLI / tool surfaces."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import unittest
+from pathlib import Path
+from typing import Any, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_blackbox_layer_a import _harnessed_repo
+from tests.test_local_publish_gate import SHA, TWO_VENDORS, _FakeCtx, _get_task, _task_count, _trail_rows
+from tests.test_verify_harness import _commit_all, _git, _make_repo, _write
+
+TENANT = "t-p3a"
+
+
+def _feature_repo(home: Path, *, harness: bool = True, globs: Optional[list[str]] = None) -> tuple[Path, str, str]:
+    """``(repo, base_sha, head_sha)``: ``main`` plus a ``feat`` branch touching ``svc/core.py``; ``origin/main`` set."""
+    repo = _harnessed_repo(home) if harness else _make_repo(home)
+    if globs is not None:
+        manifest = repo / ".factonio" / "harness.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["pure_core_globs"] = globs
+        manifest.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        _commit_all(repo, "pure core globs")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", base)
+    _git(repo, "checkout", "-q", "-b", "feat")
+    _write(repo, "svc/core.py", "X = 1\n")
+    head = _commit_all(repo, "feature")
+    _git(repo, "checkout", "-q", "main")
+    return repo, base, head
+
+
+def _register(repo: Path, **kw: Any) -> None:
+    from factonio.repos import add_repo
+
+    add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, **kw)
+
+
+def _holdout(files: dict[str, str], tenant: str = TENANT) -> Path:
+    from factonio.config import holdout_dir_path
+
+    top = holdout_dir_path(tenant)
+    for rel, text in files.items():
+        _write(top, rel, text)
+    return top
+
+
+def _green(sha: str, **over: Any) -> dict[str, Any]:
+    return {"ok": True, "head_sha": sha, "base_branch": "main", "contexts_truncated": False,
+            "checks": {"passed": ["ci"], "failed": [], "pending": []}, "head_rollup_state": "SUCCESS",
+            "approval_gates": [], "review_automation_running": False, **over}
+
+
+class _GateStub:
+    """A recording `inspect_pr_gate` stand-in."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result, self.calls = result, 0
+
+    def __call__(self, full_repo: str, pr: int, **kw: Any) -> dict[str, Any]:
+        self.calls += 1
+        return dict(self.result)
+
+
+class _RunnerSpy:
+    """Wraps the real `run_phase_3a_local` and counts invocations."""
+
+    def __init__(self, override: Optional[dict[str, Any]] = None) -> None:
+        self.calls, self.override = 0, override
+
+    def __call__(self, repo_spec: str, **kw: Any) -> dict[str, Any]:
+        from factonio.harness import run_phase_3a_local
+
+        self.calls += 1
+        res = run_phase_3a_local(repo_spec, **kw)
+        return {**res, **(self.override or {})}
+
+
+def _receipt_rows(tenant: str = TENANT) -> list[dict[str, Any]]:
+    return _trail_rows("deterministic_verify", tenant)
+
+
+def _cli() -> Any:
+    from factonio.commands import register_cli
+
+    ctx = _FakeCtx()
+    register_cli(ctx, PLUGIN_ROOT)
+    entry = ctx.cli["factonio"]
+    parser = argparse.ArgumentParser(prog="hermes factonio")
+    entry["setup_fn"](parser)
+
+    def run(*argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                entry["handler_fn"](parser.parse_args(list(argv)))
+            except SystemExit as exc:
+                code = int(exc.code or 0)
+        return code, out.getvalue(), err.getvalue()
+
+    return run
+
+
+def _offline() -> Any:
+    """No network: `add` registers with offline remote info instead of `gh api`."""
+    from factonio.repos.registry import _offline_remote_info
+
+    return mock.patch("factonio.repos.inspect_github_repo", side_effect=_offline_remote_info)
+
+
+def _tools() -> dict[str, dict[str, Any]]:
+    from factonio.agent_tools import register_tools
+
+    ctx = _FakeCtx()
+    register_tools(ctx)
+    return ctx.tools
+
+
+class TestRunPhase3aLocal(unittest.TestCase):
+    def test_exact_head_in_a_throwaway_worktree_leaves_the_checkout_untouched(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            top = _holdout({"check_one.py": "import os\nassert os.path.exists('svc/core.py')\n", "story.md": "x"})
+            before = (_git(repo, "worktree", "list", "--porcelain"), _git(repo, "status", "--porcelain"),
+                      _git(repo, "rev-parse", "HEAD"))
+            res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main", holdout_dir=top)
+            after = (_git(repo, "worktree", "list", "--porcelain"), _git(repo, "status", "--porcelain"),
+                     _git(repo, "rev-parse", "HEAD"))
+            self.assertEqual(before, after)
+            self.assertFalse((repo / "svc" / "core.py").exists(), "the registered checkout stays on main")
+            self.assertTrue(res["harness_present"])
+            self.assertEqual(res["local_layer_a"]["status"], "pass")
+            self.assertEqual((res["local_layer_a"]["scripts_run"], res["local_layer_a"]["scripts_passed"]), (1, 1))
+            self.assertEqual(res["scenarios"], [{"name": "scenario-01", "executable": True},
+                                                {"name": "scenario-02", "executable": False}])
+            self.assertEqual(res["changed_files"], ["svc/core.py"])
+            self.assertEqual(res["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
+            self.assertEqual([h["name"] for h in res["hook_results"]], ["arch", "props"])
+
+    def test_failing_script_is_an_opaque_symptom(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            top = _holdout({"secret_probe_name.py": "raise SystemExit(3)\n"})
+            res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main", holdout_dir=top)
+            self.assertFalse(res["harness_present"])
+            self.assertEqual(res["local_layer_a"]["status"], "fail")
+            self.assertEqual(res["scenario_symptom_errors"], ["scenario-01 failed (exit 3)"])
+            blob = json.dumps(res)
+            for leak in ("secret_probe_name", str(top), "holdout"):
+                self.assertNotIn(leak, blob)
+
+    def test_unharnessed_head_without_scenarios_is_skipped(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+            self.assertEqual(res["local_layer_a"]["status"], "skipped")
+            self.assertEqual(res["formal_spec"]["status"], "skipped")
+
+    def test_missing_commit_and_unpinned_harness_fail_closed(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, _ = _feature_repo(home)
+            missing = run_phase_3a_local(str(repo), head_sha="f" * 40, base_ref="refs/heads/main")
+            self.assertEqual(missing["local_layer_a"]["status"], "fail")
+            self.assertIn("not available", missing["public_errors"][0])
+            unpinned = run_phase_3a_local(str(repo), head_sha=None)
+            self.assertEqual(unpinned["local_layer_a"]["status"], "fail")
+            with self.assertRaises(ValueError):
+                run_phase_3a_local(str(repo), head_sha="abc123")
+
+    def test_non_git_directory_skips_only_when_nothing_to_check(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            plain = home / "plain"
+            plain.mkdir()
+            self.assertEqual(run_phase_3a_local(str(plain), head_sha=SHA)["local_layer_a"]["status"], "skipped")
+            top = _holdout({"check.py": "pass\n"})
+            res = run_phase_3a_local(str(plain), head_sha=SHA, holdout_dir=top)
+            self.assertEqual(res["local_layer_a"]["status"], "fail")
+
+    def test_unresolvable_base_ref_fails_a_harnessed_head(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/nope")
+            self.assertEqual(res["local_layer_a"]["status"], "fail")
+            self.assertTrue(any("base ref" in e for e in res["public_errors"]))
+
+
+class TestRunDeterministicVerify(unittest.TestCase):
+    def test_local_pass_logs_one_pinned_receipt_and_reuses_it(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo, publish_policy="ask")
+            spy = _RunnerSpy()
+            first = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy)
+            self.assertEqual((first["status"], first["ok"], first["reused"]), ("pass", True, False))
+            self.assertEqual(first["receipt"]["ci_gate"]["status"], "skipped")
+            rows = _receipt_rows()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["phase"], rows[0]["result"], rows[0]["id"]), ("verify", "pass", first["decision_id"]))
+            self.assertEqual(rows[0]["evidence"]["head_sha"], head)
+            self.assertEqual((rows[0]["evidence"]["branch"], rows[0]["evidence"]["base_branch"]), ("feat", "main"))
+            again = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy)
+            self.assertEqual((again["reused"], again["decision_id"], spy.calls), (True, first["decision_id"], 1))
+            forced = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy,
+                                              force_rerun=True)
+            self.assertEqual((forced["reused"], spy.calls, len(_receipt_rows())), (False, 2, 2))
+
+    def test_new_head_sha_invalidates_the_receipt(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            spy = _RunnerSpy()
+            run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy)
+            _git(repo, "checkout", "-q", "feat")
+            _write(repo, "svc/core.py", "X = 2\n")
+            new_head = _commit_all(repo, "next")
+            _git(repo, "checkout", "-q", "main")
+            res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=new_head, run_layer_a_fn=spy)
+            self.assertEqual((res["reused"], res["head_sha"], spy.calls), (False, new_head, 2))
+
+    def test_local_head_drift_fails_without_running(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, base, _ = _feature_repo(home)
+            _register(repo)
+            spy = _RunnerSpy()
+            res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=base, run_layer_a_fn=spy)
+            self.assertEqual((res["status"], spy.calls), ("fail", 0))
+            self.assertIn("head_drift", res["public_errors"][0])
+
+    def test_ci_pre_gate_matrix(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        cases = [  # (policy, rigor, CI required on a PR)
+            ("auto", "standard", False), ("auto", "high", True), ("always", "standard", True),
+            ("always", "high", True), ("never", "standard", False), ("never", "high", False),
+        ]
+        for policy, rigor, required in cases:
+            with self.subTest(policy=policy, rigor=rigor), isolated_hermes_home() as home:
+                repo, _, head = _feature_repo(home)
+                _register(repo, gate_verify_on_ci=policy)
+                red = _GateStub(_green(head, checks={"passed": [], "failed": ["ci"], "pending": []}))
+                spy = _RunnerSpy()
+                res = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=red,
+                                               run_layer_a_fn=spy)
+                self.assertEqual((red.calls, res["ci_required"]), (int(required), required))
+                self.assertEqual(res["status"], "fail" if required else "pass")
+                self.assertEqual(spy.calls, 0 if required else 1, "a failing required CI skips local compute")
+                local = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, rigor=rigor,
+                                                 pr_gate_fn=red, run_layer_a_fn=spy)
+                self.assertEqual((local["status"], local["receipt"]["ci_gate"]["status"]), ("pass", "skipped"))
+                self.assertEqual(red.calls, int(required), "local targets never query remote CI")
+
+    def test_pending_ci_then_settled_ci_logs_a_fresh_receipt(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo, gate_verify_on_ci="always")
+            gate = _GateStub(_green(head, checks={"passed": [], "failed": [], "pending": ["ci"]}))
+            pending = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, pr_gate_fn=gate)
+            self.assertEqual((pending["status"], pending["ok"]), ("pending", False))
+            self.assertEqual(pending["receipt"]["local_layer_a"]["status"], "skipped")
+            gate.result = _green(head)
+            settled = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, pr_gate_fn=gate)
+            self.assertEqual((settled["status"], settled["reused"]), ("pass", False))
+            self.assertEqual([r["result"] for r in _receipt_rows()], ["pass", "pending"])
+
+    def test_receipt_without_ci_is_upgraded_with_live_ci_without_rerunning(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            spy, gate = _RunnerSpy(), _GateStub(_green(head))
+            std = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, run_layer_a_fn=spy, pr_gate_fn=gate)
+            self.assertEqual((std["receipt"]["ci_gate"]["status"], gate.calls), ("skipped", 0))
+            high = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, rigor="high", run_layer_a_fn=spy,
+                                            pr_gate_fn=gate)
+            self.assertEqual((high["status"], high["receipt"]["ci_gate"]["status"], spy.calls), ("pass", "pass", 1))
+            self.assertNotEqual(high["decision_id"], std["decision_id"])
+            self.assertEqual(len(_receipt_rows()), 2)
+
+    def test_pr_head_sha_resolved_from_the_live_gate_and_mismatch_fails(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo, gate_verify_on_ci="always")
+            res = run_deterministic_verify("acme/svc", TENANT, 7, pr_gate_fn=_GateStub(_green(head)))
+            self.assertEqual((res["status"], res["head_sha"]), ("pass", head))
+            other = run_deterministic_verify("acme/svc", TENANT, 7, head_sha="e" * 40,
+                                             pr_gate_fn=_GateStub(_green(head)))
+            self.assertEqual(other["status"], "fail")
+
+    def test_harness_failures_fail_the_gate(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        overrides = {
+            "layer_a": {"local_layer_a": {"status": "fail", "ran": True, "ok": False, "hooks_ok": False}},
+            "formal": {"formal_spec": {"status": "fail", "in_sync": False, "checked": True, "hook_count": 1}},
+            "gate_loosening": {"gate_loosening": {"checked": True, "loosened": True, "findings": ["loosened"]}},
+        }
+        for label, override in overrides.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, _, head = _feature_repo(home)
+                _register(repo)
+                res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head,
+                                               run_layer_a_fn=_RunnerSpy(override))
+                self.assertEqual((res["status"], res["ok"]), ("fail", False))
+                self.assertTrue(res["reasons"])
+                self.assertEqual(_receipt_rows()[0]["result"], "fail")
+
+    def test_receipt_and_result_are_barrier_safe(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            top = _holdout({"leaky_name_check.py": "print(open(__file__).read()); raise SystemExit(1)\n"})
+            leak = {"public_errors": [f"hook printed {top}/leaky_name_check.py"]}
+            res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head,
+                                           run_layer_a_fn=_RunnerSpy(leak))
+            self.assertEqual(res["status"], "fail")
+            self.assertEqual(res["scenario_symptom_errors"], ["scenario-01 failed (exit 1)"])
+            for blob in (json.dumps(res), json.dumps(_receipt_rows()[0]["evidence"])):
+                self.assertNotIn("leaky_name_check", blob)
+                self.assertNotIn("holdout", blob)
+
+    def test_invalid_inputs_raise_before_anything_runs(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            for kwargs in ({"gate_verify_on_ci": "sometimes"}, {"gate_verify_on_ci": ""}, {"rigor": "extreme"}):
+                with self.subTest(**kwargs), self.assertRaises(ValueError):
+                    run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, **kwargs)
+            with self.assertRaises(ValueError):
+                run_deterministic_verify("acme/svc", TENANT, 7, branch="feat", head_sha=head)
+            self.assertEqual(_receipt_rows(), [])
+
+
+class TestSpawnGate(unittest.TestCase):
+    def test_fail_and_pending_spawn_zero_cards(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo, gate_verify_on_ci="always")
+            for checks, status in (({"passed": [], "failed": ["ci"], "pending": []}, "fail"),
+                                   ({"passed": [], "failed": [], "pending": ["ci"]}, "pending")):
+                with self.subTest(status):
+                    res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head,
+                                                  pr_gate_fn=_GateStub(_green(head, checks=checks)))
+                    self.assertEqual((res["ok"], res["blocked_by"], res["phase_3a_status"]),
+                                     (False, "deterministic_gate", status))
+                    self.assertEqual(res["spawned_cards"], [])
+                    self.assertIsNone(res["verify_diff_task_id"])
+                    self.assertEqual(res["phase_3a_receipt"]["status"], status)
+                    self.assertTrue(res["phase_3a_reasons"])
+                    self.assertEqual(_task_count(), 0)
+            self.assertEqual(_trail_rows("spawn_verify", TENANT), [])
+
+    def test_high_rigor_panel_is_gated_too(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            red = _GateStub(_green(head, checks={"passed": [], "failed": ["ci"], "pending": []}))
+            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
+                                          pr_gate_fn=red)
+            self.assertEqual((res["ok"], res["phase_3a_status"], _task_count()), (False, "fail", 0))
+            ok = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
+                                         pr_gate_fn=_GateStub(_green(head)))
+            self.assertTrue(ok["ok"], ok)
+            self.assertEqual(len(ok["spawned_cards"]), 4)
+            for lane in ok["panel"]["lanes"]:
+                for key in ("verify_diff_task_id", "verify_blackbox_task_id"):
+                    self.assertIn("## Phase 3a Deterministic Gate Receipt", _get_task(lane[key]).body)
+
+    def test_layer_a_failure_blocks_with_actionable_public_errors(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            bad = {"local_layer_a": {"status": "fail", "ran": True, "ok": False, "hooks_ok": False},
+                   "public_errors": ["Required hook 'arch' failed"]}
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head,
+                                          run_layer_a_fn=_RunnerSpy(bad))
+            self.assertEqual((res["ok"], res["blocked_by"], _task_count()), (False, "deterministic_gate", 0))
+            self.assertEqual(res["public_errors"], ["Required hook 'arch' failed"])
+
+    def test_deterministic_only_logs_a_receipt_without_cards(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, deterministic_only=True)
+            self.assertEqual((res["ok"], res["status"], res["deterministic_only"]), (True, "pass", True))
+            self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
+            self.assertEqual(res["phase_3a_decision_id"], _receipt_rows()[0]["id"])
+
+    def test_pass_stamps_receipt_on_both_cards(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+            self.assertTrue(res["ok"], res)
+            did = res["phase_3a_decision_id"]
+            diff = _get_task(res["verify_diff_task_id"]).body
+            bb = _get_task(res["verify_blackbox_task_id"]).body
+            for body in (diff, bb):
+                self.assertIn("## Phase 3a Deterministic Gate Receipt", body)
+                self.assertIn(f"`{did}`", body)
+                self.assertIn(f"pinned to head `{head}`", body)
+            self.assertIn("### Phase 3a Deterministic Gate (Passed — Do Not Re-Run)", diff)
+            self.assertIn("Do NOT re-run unit tests, `ruff`, `mypy`", diff)
+            stamp = diff[diff.index("## Phase 3a Deterministic Gate Receipt"):]
+            self.assertNotIn(".factonio", stamp)
+            self.assertNotIn("holdout", stamp)
+            self.assertIn("### Phase 3a Deterministic Gate (Passed — Layer B Only)", bb)
+            self.assertIn("Execute ONLY Layer B", bb)
+            self.assertNotIn("--run-hooks", bb, "Phase 3a already proved the hooks on this head")
+            row = _trail_rows("spawn_verify", TENANT)[0]
+            self.assertEqual(row["evidence"]["phase_3a_decision_id"], did)
+            self.assertEqual(row["evidence"]["phase_3a"]["status"], "pass")
+            self.assertEqual(sorted(res["spawned_cards"]), sorted([res["verify_diff_task_id"],
+                                                                   res["verify_blackbox_task_id"]]))
+
+    def test_earned_fast_path_skips_blackbox_automatically(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, globs=["svc/*.py"])
+            _register(repo)
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=False)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["verification_mode"]["diff_mode"], "fast_path")
+            self.assertEqual((res["blackbox_mode"], res["verify_blackbox_task_id"]), ("layer_a_deterministic", None))
+            self.assertEqual(res["spawned_cards"], [res["verify_diff_task_id"]])
+            self.assertEqual(_task_count(), 1)
+            unknown_ui = spawn_verification_pair("acme/svc", TENANT + "-ui", branch="feat", head_sha=head)
+            self.assertEqual(unknown_ui["blackbox_mode"], "layer_a_and_b", "unknown has_ui never earns the fast path")
+
+    def test_caller_fast_path_still_wins(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, globs=["svc/*.py"])
+            _register(repo)
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=False,
+                                          fast_path={"enabled": False})
+            self.assertEqual((res["verification_mode"]["diff_mode"], res["blackbox_mode"]), ("full", "layer_a_and_b"))
+
+    def test_unharnessed_pass_stamps_only_what_was_proven(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register(repo)
+            _holdout({"check.py": "pass\n"})
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+            self.assertTrue(res["ok"], res)
+            diff = _get_task(res["verify_diff_task_id"]).body
+            bb = _get_task(res["verify_blackbox_task_id"]).body
+            self.assertIn("No verification harness: Phase 3a proved no tests", diff)
+            self.assertNotIn("Do Not Re-Run", diff)
+            self.assertIn("Do NOT re-run the 1 executable scenario script(s)", bb)
+            self.assertIn(f"`phase_3a_receipt: {res['phase_3a_decision_id']}`", bb)
+
+    def test_unpinned_mock_checkout_is_skipped_without_receipt(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            plain = home / "dev" / "svc"
+            plain.mkdir(parents=True)
+            _register(plain)
+            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=SHA)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["phase_3a_status"], "pass")
+            self.assertNotIn("Do Not Re-Run", _get_task(res["verify_diff_task_id"]).body)
+
+
+class TestSurfaces(unittest.TestCase):
+    def test_tool_schemas(self):
+        tools = _tools()
+        verify = tools["factonio_spawn_verify"]["schema"]["parameters"]["properties"]
+        self.assertEqual(verify["deterministic_only"]["type"], "boolean")
+        self.assertEqual(verify["gate_verify_on_ci"]["enum"], ["auto", "always", "never"])
+        add = tools["factonio_add_repo"]["schema"]["parameters"]["properties"]
+        self.assertEqual(add["gate_verify_on_ci"]["enum"], ["auto", "always", "never"])
+        update = tools["factonio_update_repo"]["schema"]["parameters"]["properties"]
+        self.assertEqual(update["gate_verify_on_ci"]["enum"], ["auto", "always", "never", "inherit"])
+        self.assertNotIn("skip_phase_3a", verify)
+
+    def test_add_update_status_tools(self):
+        from factonio.config import get_repo
+
+        tools = _tools()
+        with isolated_hermes_home() as home, _offline():
+            repo, _, head = _feature_repo(home)
+            add = tools["factonio_add_repo"]["handler"]
+            json.loads(add({"repo": "acme/svc", "local_path": str(repo), "clone": False, "gate_verify_on_ci": "always"}))
+            self.assertEqual(get_repo("acme/svc")["gate_verify_on_ci"], "always")
+            upd = tools["factonio_update_repo"]["handler"]
+            json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": "never"}))
+            self.assertEqual(get_repo("acme/svc")["gate_verify_on_ci"], "never")
+            json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": "inherit"}))
+            self.assertNotIn("gate_verify_on_ci", get_repo("acme/svc"))
+            bad = json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": ""}))
+            self.assertIn("error", bad)
+            status = json.loads(tools["factonio_status"]["handler"]({}))
+            self.assertEqual(status["settings_gate_verify_on_ci"], "auto")
+            spawn = tools["factonio_spawn_verify"]["handler"]
+            res = json.loads(spawn({"repo": "acme/svc", "tenant": TENANT, "branch": "feat", "head_sha": head,
+                                    "deterministic_only": True}))
+            self.assertEqual((res["status"], res["spawned_cards"]), ("pass", []))
+            rejected = json.loads(spawn({"repo": "acme/svc", "tenant": TENANT, "branch": "feat", "head_sha": head,
+                                         "deterministic_only": "yes"}))
+            self.assertIn("error", rejected)
+
+    def test_cli_add_update_list_status_verify(self):
+        from factonio.config import get_repo
+
+        run = _cli()
+        with isolated_hermes_home() as home, _offline():
+            repo, base, head = _feature_repo(home)
+            code, _, _ = run("add", "acme/svc", "--path", str(repo), "--no-clone", "--gate-verify-on-ci", "never")
+            self.assertEqual(code, 0)
+            self.assertEqual(get_repo("acme/svc")["gate_verify_on_ci"], "never")
+            code, out, _ = run("update", "acme/svc", "--gate-verify-on-ci", "always")
+            self.assertEqual((code, get_repo("acme/svc")["gate_verify_on_ci"]), (0, "always"))
+            self.assertIn("CI pre-gate: always", out)
+            code, out, _ = run("list")
+            self.assertIn("ci_pre_gate=always", out)
+            code, out, _ = run("status", "--json")
+            self.assertEqual(json.loads(out)["settings_gate_verify_on_ci"], "auto")
+            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", head,
+                               "--deterministic-only", "--json")
+            self.assertEqual(code, 0, out)
+            payload = json.loads(out)
+            self.assertEqual((payload["status"], payload["spawned_cards"]), ("pass", []))
+            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", base,
+                               "--deterministic-only")
+            self.assertEqual(code, 1)
+            self.assertIn("Phase 3a: fail", out)
+            self.assertIn("head_drift", out)
+            code, _, err = run("update", "acme/svc", "--gate-verify-on-ci", "sometimes")
+            self.assertNotEqual(code, 0)
+
+    def test_no_new_top_level_tool(self):
+        manifest = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("factonio_verify", manifest.replace("factonio_verify_", "").replace("factonio_spawn_verify", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

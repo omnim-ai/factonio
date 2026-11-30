@@ -17,7 +17,8 @@ from tests._env import PLUGIN_ROOT
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-SUBMODULES = ("schema", "markdown", "runtime", "detect", "cqs", "loosening", "check", "layer_a", "prove", "audit")
+SUBMODULES = ("schema", "markdown", "runtime", "detect", "cqs", "loosening", "check", "layer_a", "phase_3a", "prove",
+              "audit")
 
 PUBLIC = (
     "CODE_HEALTH_META_KEYS", "DEFAULT_HOOK_TIMEOUT", "EXTRA_SECTIONS", "FORMAL_SPEC_META_KEYS",
@@ -28,7 +29,7 @@ PUBLIC = (
     "VISUAL_META_KEYS", "audit_harness", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
     "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
-    "render_verify_md", "run_blackbox_layer_a", "run_cqs_checks", "run_harness_hooks", "show_harness",
+    "render_verify_md", "run_blackbox_layer_a", "run_cqs_checks", "run_harness_hooks", "run_phase_3a_local", "show_harness",
     "split_sections", "summarize_harness_readonly", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace",
 )

@@ -20,6 +20,11 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
+# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_phase_3a_gate.py).
+from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+
+setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
+
 SHA = "ab" * 20
 SHA256 = "cd" * 32
 TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]

@@ -20,6 +20,11 @@ from tests.test_verify_harness import TestSurfaces, _commit_all, _copy_tracked_c
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
+# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_phase_3a_gate.py).
+from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+
+setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
+
 SHA = "c" * 40
 HAS_NODE = shutil.which("node") is not None
 HAS_UVX = shutil.which("uvx") is not None
