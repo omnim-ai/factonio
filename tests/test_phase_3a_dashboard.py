@@ -97,8 +97,8 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
             self.assertIsNone(body["defaults"]["gate_verify_on_ci"])
 
 
-def _log_receipt(trail: Any, receipt: dict[str, Any], tenant: str = "t1") -> dict[str, Any]:
-    return trail.log_decision("deterministic_verify", tenant=tenant, repo_slug="acme-sample", phase="verify",
+def _log_receipt(trail: Any, receipt: dict[str, Any], tenant: str = "t1", repo_slug: str = "acme-sample") -> dict[str, Any]:
+    return trail.log_decision("deterministic_verify", tenant=tenant, repo_slug=repo_slug, phase="verify",
                               why="Automated checks on the exact head", evidence=receipt, result=receipt["status"])
 
 
@@ -154,6 +154,34 @@ class TestCardsDeterministicGates(unittest.TestCase):
             for leaked in ("holdout", "s1.py", "secret output", "scenario-01", "validators.py", "public_errors",
                            "changed_files", '"stale"'):
                 self.assertNotIn(leaked, text)
+
+    def test_same_number_prs_in_distinct_repositories_keep_separate_receipts(self):
+        from factonio import trail
+
+        fast = {"blackbox_mode": "layer_a_deterministic", "verify_blackbox_task_id": None}
+        pending = _ci(policy="always", pr_gate_result={"ok": True, "head_sha": SHA, "head_rollup_state": "PENDING",
+                                                         "checks": {"passed": [], "failed": [], "pending": ["b"]},
+                                                         "approval_gates": []}, expected_head_sha=SHA)
+        cases = {"fail": _receipt(local_layer_a={"status": "fail"}), "pending": _receipt(ci_gate=pending), "pass": _receipt()}
+        for status, api_receipt in cases.items():
+            with self.subTest(status=status), isolated_hermes_home():
+                web = _log_receipt(trail, _receipt(), repo_slug="acme-web")
+                _log_receipt(trail, _receipt(local_layer_a={"status": "fail"}), repo_slug="acme/api")
+                api = _log_receipt(trail, api_receipt, repo_slug="acme-api")
+                # Unpinned by id but on the same full SHA: under a repo-blind key it would fast-path acme-web too.
+                trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-api", phase="verify", why="spawned",
+                                   evidence={"pr_number": 7, "head_sha": SHA, **fast}, result="spawned")
+                client = _client(_load_plugin_api(f"factonio_test_p3a_xrepo_{status}"))
+                cards_gates = client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["deterministic_gates"]
+                for gates in (trail.deterministic_verify_from_trail(["t1"])["t1"], cards_gates):
+                    by_repo = {g["repo_slug"]: g for g in gates}
+                    self.assertEqual(set(by_repo), {"acme-api", "acme-web"})
+                    self.assertEqual({g["pr_number"] for g in gates}, {7})
+                    self.assertEqual((by_repo["acme-api"]["decision_id"], by_repo["acme-api"]["status"]), (api["id"], status))
+                    self.assertEqual(by_repo["acme-api"]["blackbox_mode"],
+                                     "layer_a_deterministic" if status == "pass" else None)
+                    self.assertEqual((by_repo["acme-web"]["decision_id"], by_repo["acme-web"]["status"],
+                                      by_repo["acme-web"]["blackbox_mode"]), (web["id"], "pass", None))
 
     def test_blackbox_mode_only_for_a_fast_path_spawn_on_the_passing_receipt(self):
         from factonio import trail
@@ -250,6 +278,28 @@ const unit = (n, extra = {}) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}
     { id: 'd_old', decision: 'deterministic_verify', ts: '2027-02-01T00:00:00Z', evidence: { ...ev, status: 'pass' } },
     { id: 'd_new', decision: 'deterministic_verify', ts: TS, evidence: ev },
     { id: 'd_sup', decision: 'deterministic_verify', ts: '2027-04-01T00:00:00Z', is_superseded: true, evidence: { ...ev, status: 'pass' } }])
+}
+// --- cross-repository isolation: acme/api#7 and acme/web#7 share one workstream ------------------
+{
+  const prr = (repo, n) => ({ repo, number: n, url: `https://github.com/${repo}/pull/${n}` })
+  const cards = [c({ id: 'xa', phase: 'implement', pr: prr('acme/api', 7), at: 1 }), c({ id: 'xw', phase: 'implement', pr: prr('acme/web', 7), at: 2 })]
+  const view = part => Object.fromEntries(part.units.map(u => [u.key, { state: u.state, badge: u.badge, checks: u.checks ? u.checks.status : null,
+    fast: u.checks ? u.checks.fastPath : null, diff: u.flow.diff, bb: u.flow.bb }]))
+  const meta = gates => ({ max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates })
+  const api = { repo: 'acme-api', repo_slug: 'acme-api', pr_number: 7 }
+  R.xrepo = {
+    fail: view(P.partitionWorkstreamUnits(cards, cards, meta([gate({ ...api, status: 'fail', local_layer_a: 'fail' })]), [], [])),
+    pending: view(P.partitionWorkstreamUnits(cards, cards, meta([gate({ ...api, status: 'pending', ci_gate: { policy: 'always', required: true, status: 'pending' } })]), [], [])),
+    fast: view(P.partitionWorkstreamUnits(cards, cards, meta([gate({ ...api, blackbox_mode: 'layer_a_deterministic' })]), [], [])),
+    slashSpelling: view(P.partitionWorkstreamUnits(cards, cards, meta([gate({ repo: 'Acme/API', pr_number: 7, status: 'fail' })]), [], [])),
+    repoLess: view(P.partitionWorkstreamUnits(cards, cards, meta([gate({ repo: null, pr_number: 7, status: 'fail' })]), [], [])),
+    trail: view(P.partitionWorkstreamUnits(cards, cards, {}, [
+      { id: 'd_x1', decision: 'deterministic_verify', ts: TS, repo_slug: 'acme-api',
+        evidence: { target_mode: 'pr', pr_number: 7, head_sha: 'a'.repeat(40), status: 'fail', harness_present: true, local_layer_a: { status: 'fail' } } },
+      { id: 'd_x2', decision: 'deterministic_verify', ts: TS,
+        evidence: { target_mode: 'pr', repo: 'acme/web', pr_number: 7, head_sha: 'a'.repeat(40), status: 'pending', harness_present: true,
+          ci_gate: { status: 'pending' } } }], [])),
+  }
 }
 // --- pure computeUnitFlow with Automated Checks ------------------------------------------
 {
@@ -452,6 +502,21 @@ class TestAutomatedChecksDesktop(unittest.TestCase):
         t = self.r["trail"]
         self.assertEqual((t["status"], t["decisionId"], t["fastPath"], t["harness"]["n"], t["reason"]),
                          ("fail", "d_new", False, "2/2", "Formal Check out of sync (1 of 2 stale)"))
+
+    def test_cross_repository_same_number_units_never_share_receipts(self):
+        x = self.r["xrepo"]
+        api, web = "pr:acme/api#7", "pr:acme/web#7"
+        clean = {"state": "done", "badge": "Passed", "checks": None, "fast": None, "diff": "pending", "bb": "pending"}
+        for case in ("fail", "pending", "fast", "slashSpelling", "repoLess"):
+            self.assertEqual(x[case][web], clean, case)
+        self.assertEqual((x["fail"][api]["badge"], x["fail"][api]["checks"], x["fail"][api]["diff"], x["fail"][api]["bb"]),
+                         ("Blocked", "fail", "held", "held"))
+        self.assertEqual((x["pending"][api]["badge"], x["pending"][api]["checks"], x["pending"][api]["diff"]),
+                         ("Waiting on CI", "pending", "held"))
+        self.assertEqual((x["fast"][api]["checks"], x["fast"][api]["fast"], x["fast"][api]["bb"]), ("pass", True, "fast"))
+        self.assertEqual(x["slashSpelling"][api]["checks"], "fail", "owner/repo and owner-repo name one repository")
+        self.assertEqual(x["repoLess"][api], clean, "a receipt without a repository never attaches to a repo-scoped unit")
+        self.assertEqual((x["trail"][api]["checks"], x["trail"][web]["checks"]), ("fail", "pending"))
 
     def test_compute_unit_flow_holds_and_fast_paths_lane_less_checks(self):
         h = self.r["flowHeld"]

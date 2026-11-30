@@ -6066,7 +6066,13 @@ const statusOf = (v: Wire) => (typeof v === 'string' ? v : v && typeof v === 'ob
 const countOf = (v: Wire) => (Number.isInteger(v) && v >= 0 ? v : 0)
 const ratio = (a: Wire, b: Wire) => (b > 0 ? `${a}/${b}` : null)
 const plainObj = (v: Wire) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
-function gateMatchesUnit(g: Wire, unit: Wire) {
+// Canonical `owner-repo` slug (the backend's `repo_slug`): `acme/api` and `acme-api` name one repository.
+const repoKey = (r: Wire) => low(r).replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
+// A repo-scoped Unit only takes a receipt naming the same repository (a repo-less receipt never matches),
+// so same-number PRs from distinct repositories in one workstream never share Automated Checks.
+function gateMatchesUnit(g: Wire, unit: Wire, gateRepo: Wire) {
+  const want = repoKey(unit?.repo)
+  if (want && repoKey(gateRepo) !== want) return false
   if (unit?.kind === 'pr') return g.target_mode === 'pr' && posInt(unit.number) && g.pr_number === unit.number
   return unit?.kind === 'local' && g.target_mode === 'local' && typeof g.branch === 'string' && g.branch === unit.branch
 }
@@ -6102,10 +6108,10 @@ function normalizeGate(g: Wire, decisionId: Wire) {
   }
 }
 function unitGate(unit: Wire, gates: Wire, trailRows: Wire) {
-  const g = (Array.isArray(gates) ? gates : []).find(x => x && typeof x === 'object' && gateMatchesUnit(x, unit))
+  const g = (Array.isArray(gates) ? gates : []).find(x => x && typeof x === 'object' && gateMatchesUnit(x, unit, x.repo_slug || x.repo))
   if (g) return normalizeGate(g, g.decision_id)
   const rows = (Array.isArray(trailRows) ? trailRows : []).filter(d => d && d.decision === 'deterministic_verify' && !d.is_superseded &&
-    d.evidence && typeof d.evidence === 'object' && gateMatchesUnit(d.evidence, unit))
+    d.evidence && typeof d.evidence === 'object' && gateMatchesUnit(d.evidence, unit, d.repo_slug || d.evidence.repo))
   const row = rows.sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0]
   return row ? normalizeGate({ ...row.evidence, blackbox_mode: undefined, ts: row.ts }, row.id) : null
 }
@@ -6214,7 +6220,7 @@ function buildUnit(key: Wire, cards: Wire, wsCards: Wire, o: Wire) {
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
   const branch = kind === 'local' ? key.slice('local:'.length) : null
   const gates = o.wsMeta && typeof o.wsMeta === 'object' ? o.wsMeta.deterministic_gates : null
-  const checks = resolveUnitPhase3a({ kind, number, branch, cards }, gates, o.trailRows)
+  const checks = resolveUnitPhase3a({ kind, number, repo, branch, cards }, gates, o.trailRows)
   const held = !merged && !!checks?.blocked
   const status = unitStatus(cards, wsCards, { human, merged, allDone, panelHold, checks: held ? checks.status : null })
   const unit: Record<string, Wire> = {
