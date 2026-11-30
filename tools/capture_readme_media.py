@@ -726,7 +726,7 @@ export function initialReposState() {
       merge_policy: 'auto',
       publish_policy: 'auto',
       max_fix_rounds: 3,
-      design_provider: 'auto',
+      design_provider: 'hermes',
       design_approval: 'ask',
       default_rigor: 'standard',
       gate_verify_on_ci: 'auto',
@@ -743,9 +743,9 @@ export function initialReposState() {
         max_fix_rounds: 3,
         design_provider: null,
         design_approval: null,
-        effective_design_provider: 'auto',
+        effective_design_provider: 'hermes',
         effective_design_approval: 'ask',
-        resolved_design_provider: 'claude-design',
+        resolved_design_provider: 'hermes',
         default_rigor: null,
         effective_default_rigor: 'standard',
         gate_verify_on_ci: null,
@@ -1626,7 +1626,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
             const next = {{ ...r, ...body }};
             next.effective_design_provider = next.design_provider || reposState.defaults.design_provider;
             next.effective_design_approval = next.design_approval || reposState.defaults.design_approval;
-            next.resolved_design_provider = next.effective_design_provider === 'auto' ? 'claude-design' : next.effective_design_provider;
+            next.resolved_design_provider = next.effective_design_provider === 'auto' ? 'hermes' : next.effective_design_provider;
             next.effective_default_rigor = next.default_rigor || reposState.defaults.default_rigor;
             updated = next;
             return next;

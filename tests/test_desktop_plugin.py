@@ -802,9 +802,9 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
 // ---------------------------------------------------------------------------
 // Registered Repositories editor harness (/factonio page, GET/PATCH /repos)
 // ---------------------------------------------------------------------------
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'auto', design_approval: 'ask' }
+const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'hermes', design_approval: 'ask' }
 const REPOS = [
-  { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'auto', effective_design_approval: 'ask', resolved_design_provider: 'claude-design', has_required_checks: false, models: {} },
+  { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {} },
   { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {} },
   { slug: 'acme-cli-tools', repo: 'acme/cli-tools', url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} }
 ]
@@ -1028,8 +1028,8 @@ async function runReposScenarios(report) {
   fire(editBtnHit(tree, 'tozes-factonio'))
   tree = m.render()
   L.opened = { table: readRepos(tree), editor: readEditor(tree), focus: [...m.focusLog] }
-  change(tree, 'design_provider', 'hermes'); tree = m.render()
-  L.providerHermes = readEditor(tree)
+  change(tree, 'design_provider', 'claude-design'); tree = m.render()
+  L.providerClaude = readEditor(tree)
   change(tree, 'design_provider', 'off'); tree = m.render()
   L.providerOff = readEditor(tree).fields.design_provider.hint
   change(tree, 'design_provider', 'auto'); tree = m.render()
@@ -5379,7 +5379,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(r["sectionClass"], "fc-sec fc-repos-sec")
         self.assertEqual(r["title"], "Registered repositories")
         # One concise global-defaults line replaces the 3-line prose block.
-        self.assertEqual(r["sub"], "Global defaults: merge auto · publish ask · 3 retries · design auto (ask) · rigor standard")
+        self.assertEqual(r["sub"], "Global defaults: merge auto · publish ask · 3 retries · design hermes (ask) · rigor standard")
         self.assertEqual(r["subs"], [r["sub"]])
         self.assertTrue(r["wrapped"])  # .fc-repos-wrap scrolls the 720px table on narrow containers
         self.assertEqual(r["legend"], "override inherited")
@@ -5399,7 +5399,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((a["repo"], a["path"], a["branch"], a["merge"], a["rounds"]), ("tozes/factonio", "/home/tozes/dev/factonio", "main", "auto", "3 retries"))
         self.assertEqual((a["gatesField"], a["designField"], a["roundsClass"]), ("gates", "design", "fc-pol fc-pol--n"))
         self.assertEqual(a["branchTitle"], "main")
-        self.assertEqual(a["provider"], {"cls": "fc-tag fc-tag--inherit", "text": "auto (inherited)", "title": "Inherited from global default; resolves to claude-design"})
+        self.assertEqual(a["provider"], {"cls": "fc-tag fc-tag--inherit", "text": "hermes (inherited)", "title": "Inherited from global default; resolves to hermes"})
         self.assertEqual(a["approval"], {"cls": "fc-tag fc-tag--inherit", "text": "ask (inherited)", "title": "Inherited from global default"})
         self.assertEqual(a["cells"], 6)
         self.assertEqual(a["mergeCell"], {"field": "merge_policy", "text": "auto", "pol": "auto", "title": "auto: merges automatically", "tag": False})
@@ -5580,9 +5580,12 @@ class TestDesktopPlugin(unittest.TestCase):
                 self.assertEqual(f["describedBy"], f["hint"]["id"])
                 self.assertIsNone(f["invalid"])
         self.assertEqual(ed["fields"]["max_fix_rounds"]["type"], "number")
-        self.assertEqual(ed["fields"]["design_provider"]["options"][0], ["", "Inherit (auto)"])
+        self.assertEqual(
+            ed["fields"]["design_provider"]["options"],
+            [["", "Inherit (hermes)"], ["hermes", "hermes"], ["claude-design", "claude-design"], ["off", "off"]],
+        )
         self.assertEqual(ed["fields"]["design_approval"]["options"], [["", "Inherit (ask)"], ["ask", "ask"], ["auto", "auto"]])
-        self.assertEqual(ed["fields"]["design_provider"]["hint"]["text"], "Currently resolves to claude-design .")
+        self.assertEqual(ed["fields"]["design_provider"]["hint"]["text"], "Currently resolves to hermes .")
         # Focus moves to the Default branch input; Save disabled until dirty.
         self.assertEqual(o["focus"], [ed["fields"]["default_branch"]["id"]])
         self.assertEqual(ed["save"], {"label": "Save changes", "disabled": True, "type": "submit", "spin": False})
@@ -5591,12 +5594,12 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_repo_editor_dirty_tracking_and_provider_hints(self):
         L = self.report["repos"]["lifecycle"]
-        h = L["providerHermes"]
+        h = L["providerClaude"]
         self.assertEqual(h["msg"]["text"], "1 unsaved change · design provider")
         self.assertFalse(h["save"]["disabled"])
-        self.assertEqual(h["fields"]["design_provider"]["hint"]["text"], "Resolves to hermes (overrides global auto ).")
+        self.assertEqual(h["fields"]["design_provider"]["hint"]["text"], "Resolves to claude-design (overrides global hermes ).")
         self.assertEqual(L["providerOff"]["text"], "Design phase is skipped.")
-        self.assertEqual(L["providerAuto"]["text"], "Currently resolves to claude-design .")
+        self.assertEqual(L["providerAuto"]["text"], "Legacy auto resolves to hermes .")
         # Reverting to the original value clears the dirty state.
         self.assertEqual(L["providerInherit"]["msg"]["text"], "")
         self.assertTrue(L["providerInherit"]["save"]["disabled"])
@@ -5671,7 +5674,7 @@ class TestDesktopPlugin(unittest.TestCase):
         c = self.report["repos"]["clear"]
         self.assertEqual(self._ed_vals(c["opened"])["design_provider"], "hermes")
         self.assertEqual(c["dirty"]["msg"]["text"], "2 unsaved changes · design provider, design approval")
-        self.assertEqual(c["dirty"]["fields"]["design_provider"]["hint"]["text"], "Currently resolves to claude-design .")
+        self.assertEqual(c["dirty"]["fields"]["design_provider"]["hint"]["text"], "Currently resolves to hermes .")
         self.assertEqual(
             c["after"]["rests"],
             [{"path": "/repos/acme-web-dashboard", "opts": {"method": "PATCH", "body": {"design_provider": None, "design_approval": None}}}],
@@ -5738,9 +5741,9 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_repo_editor_explicit_null_publish_policy_is_unknown_never_auto(self):
         n = self.report["repos"]["publishNull"]
-        self.assertEqual(n["subs"], ["Global defaults: merge auto · publish unknown · 3 retries · design auto (ask) · rigor standard"])
+        self.assertEqual(n["subs"], ["Global defaults: merge auto · publish unknown · 3 retries · design hermes (ask) · rigor standard"])
         self.assertEqual(n["bogusDefaultSubs"], n["subs"])
-        self.assertEqual(n["omittedDefaultSubs"], ["Global defaults: merge auto · publish auto · 3 retries · design auto (ask) · rigor standard"])
+        self.assertEqual(n["omittedDefaultSubs"], ["Global defaults: merge auto · publish auto · 3 retries · design hermes (ask) · rigor standard"])
         null_cell, ask_cell, bogus_cell = n["cells"]
         for cell in (null_cell, bogus_cell):
             self.assertEqual((cell["text"], cell["pol"], cell["title"]), ("—", None, "publish policy: unknown"))

@@ -537,7 +537,7 @@ def spawn_design_card(
     board: Optional[str] = None,
     idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Create a Phase 1b Design card (interactive Claude Design `/design` or pure-Hermes fallback)."""
+    """Create a Phase 1b Design card (pure-Hermes prototyping by default, or opt-in Claude Design `/design`)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
@@ -574,7 +574,7 @@ def spawn_design_card(
 
     if design_info["configured"] == "claude-design" and not design_info["claude_available"]:
         raise ValueError(
-            f"{design_info['reason']} Install/authenticate `claude`, or set `design_provider` to `auto` or `hermes`."
+            f"{design_info['reason']} Install `claude` on PATH, or set `design_provider` to `hermes`."
         )
 
     model_info = _phase_model_kwargs("design", slug)

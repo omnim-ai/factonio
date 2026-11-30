@@ -374,7 +374,7 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
             app.include_router(mod.router, prefix="/api/plugins/factonio")
             client = TestClient(app)
             base = "/api/plugins/factonio"
-            no_claude = {"claude_bin": None, "has_credentials": False, "available": False}
+            no_claude = {"claude_bin": None, "available": False}
             with mock.patch.object(mod._config, "detect_claude_design_support", return_value=no_claude):
                 body = client.get(f"{base}/repos").json()
                 self.assertEqual(body["defaults"]["default_rigor"], "standard")

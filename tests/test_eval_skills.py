@@ -1184,8 +1184,8 @@ class TestAllowlistTerminal(unittest.TestCase):
     """Bucket 2: one simple allowlisted command; every operator, expansion or unknown program fails closed."""
 
     def test_shell_syntax_fails_closed_before_argv(self):
-        for cmd in ("git status; cat README.md", "git status && echo ok", "git status || true", "echo a | sh",
-                    "echo hi > out.md", "cat < README.md", "echo $(pwd)", "echo `pwd`", "echo $HOME", "echo \"$HOME\"",
+        for cmd in ("git status; cat README.md", "git status && echo ok", "git status || true",
+                    "printf a | sh", "echo hi > out.md", "cat < README.md", "echo $(pwd)", "echo `pwd`", "echo $HOME", "echo \"$HOME\"",
                     "echo \"${PWD}\"", "echo $PWDX", "cat <<EOF\nhello\nEOF", "bash <<- EOF\ncat x\nEOF",
                     "git status\ngit log", "git status \\\n log", "(git status)", "cat hold{out,x}/s1.md",
                     "echo 'unterminated", "", "   ", "git status &"):

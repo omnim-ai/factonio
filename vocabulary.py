@@ -16,7 +16,9 @@ WORKER_PROFILE = "factonio"
 
 PHASES: tuple[str, ...] = ("define", "design", "implement", "verify", "watchdog")
 
-DESIGN_PROVIDERS: tuple[str, ...] = ("auto", "claude-design", "hermes", "off")
+DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
+# Read-only aliases accepted from older saved settings; legacy `auto` resolves to `hermes` without probing.
+LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")

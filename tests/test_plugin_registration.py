@@ -852,5 +852,75 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                     self.assertTrue(viewed & linked, f"{skill} must link a reference via skill_view and markdown")
 
 
+class TestMarketplaceCatalogReadiness(unittest.TestCase):
+    """Marketplace catalog contract: manifest floor, public hermes_yaml imports, and README parity."""
+
+    @staticmethod
+    def _read(rel: str) -> str:
+        return (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+
+    def _manifest(self) -> dict:
+        from hermes_yaml import safe_load
+
+        data = safe_load(self._read("plugin.yaml"))
+        self.assertIsInstance(data, dict)
+        return data
+
+    def test_manifest_requires_hermes_floor_and_design_provider_schema(self):
+        from factonio.vocabulary import DESIGN_PROVIDERS, LEGACY_DESIGN_PROVIDERS
+
+        manifest = self._manifest()
+        self.assertEqual(manifest["requires_hermes"], ">=0.23.0")
+        schema = manifest["config_schema"]["design_provider"]
+        self.assertEqual(schema["default"], "hermes")
+        self.assertEqual(schema["choices"], ["hermes", "claude-design", "off"])
+        self.assertEqual(DESIGN_PROVIDERS, ("hermes", "claude-design", "off"))
+        self.assertEqual(LEGACY_DESIGN_PROVIDERS, ("auto",))
+
+    def test_production_code_imports_only_public_hermes_yaml_names(self):
+        import ast
+
+        for rel in ("__init__.py", "config.py", "profile_setup.py"):
+            tree = ast.parse(self._read(rel))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    self.assertNotIn("hermes_yaml", [a.name for a in node.names], rel)
+                elif isinstance(node, ast.ImportFrom) and node.module == "hermes_yaml":
+                    names = {a.name for a in node.names}
+                    self.assertLessEqual(names, {"safe_load", "safe_dump"}, rel)
+
+    def test_readme_documents_every_cli_subcommand_and_agent_tool(self):
+        from factonio.commands import COMMAND_SPECS
+
+        readme = self._read("README.md")
+        self.assertEqual(len(COMMAND_SPECS), 22)
+        for spec in COMMAND_SPECS:
+            self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
+        tools = self._manifest()["provides_tools"]
+        self.assertEqual(len(tools), 17)
+        for tool in tools:
+            self.assertIn(f"- `{tool}` —", readme, tool)
+
+    def test_readme_is_marketplace_markdown_with_disclosures(self):
+        readme = self._read("README.md")
+        banner, rest = readme.split("</picture>\n</p>\n", 1)
+        self.assertIn("<picture>", banner)
+        for tag in ("<details", "<summary", '<p align="center">', "<br>", "<sub>"):
+            self.assertNotIn(tag, rest)
+        self.assertNotIn("90 clean-room tests", readme)
+        self.assertIn("hermes plugins install https://github.com/omnim-ai/factonio\n", readme)
+        headings = re.findall(r"^## (.+)$", readme, flags=re.M)
+        sec = "Security, permissions, and local storage"
+        self.assertLess(headings.index(sec), headings.index("Developing and contributing"))
+        self.assertEqual(
+            headings[headings.index("Affiliation and trademarks") - 2:headings.index("Affiliation and trademarks")],
+            ["Acknowledgments", "Setting this up for your team"],
+        )
+        body = readme.split(f"## {sec}", 1)[1].split("\n## ", 1)[0]
+        for phrase in ("`git`", "`gh`", "`claude`", "`approvals.mode: off`", "`hermes factonio init`",
+                       "--apply-config", "<HERMES_HOME>/plugin-data/factonio/", "repos.json", "runs/", "trail.db"):
+            self.assertIn(phrase, body)
+
+
 if __name__ == "__main__":
     unittest.main()

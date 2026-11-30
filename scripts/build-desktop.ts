@@ -15,7 +15,7 @@ const OUTPUT_REL = "desktop/plugin.js";
 export const ALLOWED_IMPORTS: ReadonlySet<string> = new Set(["@hermes/plugin-sdk", "react", "react/jsx-runtime"]);
 
 const FORBIDDEN: ReadonlyArray<readonly [RegExp, string]> = [
-  [/\beval\s*\(/, "eval("],
+  [/\beval\s*\(/, "eval()"],
   [/\bnew\s+Function\s*\(/, "new Function("],
   [/\binnerHTML\b/, "innerHTML"],
   [/<script\b/i, "<script>"],

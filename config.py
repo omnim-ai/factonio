@@ -25,6 +25,7 @@ from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabul
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS as DESIGN_PROVIDERS,
     GATE_VERIFY_ON_CI_POLICIES as GATE_VERIFY_ON_CI_POLICIES,
+    LEGACY_DESIGN_PROVIDERS as LEGACY_DESIGN_PROVIDERS,
     MERGE_POLICIES as MERGE_POLICIES,
     OVERLAP_REBASE_POLICIES as OVERLAP_REBASE_POLICIES,
     PHASES as PHASES,
@@ -79,7 +80,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_merge_policy": "auto",
     "default_publish_policy": "auto",
     "default_max_fix_rounds": 3,
-    "design_provider": "auto",
+    "design_provider": "hermes",
     "design_approval": "ask",
     "watchdog_interval_minutes": 5,
     "stale_heartbeat_minutes": 20,
@@ -268,14 +269,14 @@ def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[
     if not os.path.lexists(path):
         return {}
     try:
-        import hermes_yaml as yaml
+        from hermes_yaml import safe_load
 
         text = path.read_text(encoding="utf-8")
     except (ImportError, OSError, UnicodeDecodeError):
         return None
     try:
-        node: Any = yaml.safe_load(text)
-    except (yaml.YAMLError, ValueError, RecursionError):  # safe constructors raise ValueError (e.g. bad dates)
+        node: Any = safe_load(text)
+    except Exception:  # YAMLError is not public plugin API; safe constructors also raise ValueError
         return None
     if node is None:
         return {}
@@ -526,12 +527,12 @@ def save_settings(updates: Mapping[str, Any], *, config_path: Optional[Path] = N
 
 
 def _write_settings(target: Path, remaining: Mapping[str, Any]) -> None:
-    import hermes_yaml as yaml
+    from hermes_yaml import safe_dump, safe_load
 
     target.parent.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {}
     if target.is_file():
-        loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+        loaded = safe_load(target.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             data = loaded
 
@@ -555,7 +556,7 @@ def _write_settings(target: Path, remaining: Mapping[str, Any]) -> None:
     for key, value in remaining.items():
         settings[key] = copy.deepcopy(value)
 
-    _atomic_write_text(target, yaml.safe_dump(data, sort_keys=False), prefix=".config.")
+    _atomic_write_text(target, safe_dump(data, sort_keys=False), prefix=".config.")
 
 
 def list_repos() -> dict[str, dict[str, Any]]:
@@ -592,7 +593,7 @@ def get_repo(slug_or_full: str) -> Optional[dict[str, Any]]:
 
 def _profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str]:
     """Read (provider, model) from a named profile's config.yaml, falling back to root."""
-    import hermes_yaml as yaml
+    from hermes_yaml import safe_load
 
     candidates = [
         get_root_hermes_home_path() / "profiles" / profile_name / "config.yaml",
@@ -602,7 +603,7 @@ def _profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str
         if not path.is_file():
             continue
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            data = safe_load(path.read_text(encoding="utf-8")) or {}
             model_cfg = data.get("model") if isinstance(data, dict) else None
             if isinstance(model_cfg, dict):
                 provider = str(model_cfg.get("provider") or "").strip()
@@ -622,9 +623,9 @@ def _normalize_aux_pair(cfg: Mapping[str, Any]) -> tuple[str, str]:
     return ("" if provider.lower() == "auto" else provider), model
 
 
-def _parse_aux_slot_yaml(yaml: Any, cfg_path: Path, task_key: str) -> tuple[str, str]:
+def _parse_aux_slot_yaml(safe_load: Any, cfg_path: Path, task_key: str) -> tuple[str, str]:
     try:
-        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        data = safe_load(cfg_path.read_text(encoding="utf-8")) or {}
         aux = (data.get("auxiliary") or {}).get(task_key) if isinstance(data, dict) else None
         return _normalize_aux_pair(aux) if isinstance(aux, dict) else ("", "")
     except Exception:
@@ -633,12 +634,12 @@ def _parse_aux_slot_yaml(yaml: Any, cfg_path: Path, task_key: str) -> tuple[str,
 
 def _read_aux_slot_from_yaml(task_key: str) -> tuple[str, str]:
     """Direct YAML fallback when auxiliary_task_config isn't hydrated (e.g. cold CLI tests)."""
-    import hermes_yaml as yaml
+    from hermes_yaml import safe_load
 
     cfg_path = get_root_hermes_home_path() / "config.yaml"
     if not cfg_path.is_file():
         return "", ""
-    return _parse_aux_slot_yaml(yaml, cfg_path, task_key)
+    return _parse_aux_slot_yaml(safe_load, cfg_path, task_key)
 
 
 def _read_aux_slot(task_key: str) -> tuple[str, str]:
@@ -725,19 +726,28 @@ def resolve_all_phase_models(*, repo_slug: Optional[str] = None) -> dict[str, di
 
 
 def detect_claude_design_support() -> dict[str, Any]:
-    """Detect whether Claude Code CLI and local auth credentials are present for `/design`."""
-    import os
+    """Report whether the `claude` CLI is on PATH (never inspects vendor credential stores)."""
     import shutil
 
     claude_bin = shutil.which("claude")
-    home = Path(os.environ.get("HOME") or str(Path.home())).expanduser()
-    creds_path = home / ".claude" / ".credentials.json"
-    has_creds = creds_path.is_file() or bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
-    return {
-        "claude_bin": claude_bin,
-        "has_credentials": has_creds,
-        "available": bool(claude_bin and has_creds),
-    }
+    return {"claude_bin": claude_bin, "available": bool(claude_bin)}
+
+
+def _resolve_design_effective(configured: str) -> tuple[str, str, Optional[str]]:
+    """(effective, reason, claude_bin); probes `claude` only for an explicit ``claude-design``."""
+    if configured == "off":
+        return "off", "Phase 1b (Design) is disabled by design_provider=off.", None
+    if configured == "claude-design":
+        claude_bin = detect_claude_design_support()["claude_bin"]
+        reason = (
+            "Claude Code CLI found on PATH."
+            if claude_bin
+            else "design_provider=claude-design requires the `claude` CLI on PATH."
+        )
+        return "claude-design", reason, claude_bin
+    if configured in LEGACY_DESIGN_PROVIDERS:
+        return "hermes", "Legacy design_provider=auto resolves to pure-Hermes prototyping (hermes).", None
+    return "hermes", "Configured to use pure-Hermes prototyping.", None
 
 
 def resolve_design_provider(
@@ -753,10 +763,10 @@ def resolve_design_provider(
         override
         or (repo.get("design_provider") if isinstance(repo, dict) else None)
         or settings.get("design_provider")
-        or "auto"
+        or "hermes"
     )
     configured = str(configured).strip().lower()
-    if configured not in DESIGN_PROVIDERS:
+    if configured not in DESIGN_PROVIDERS + LEGACY_DESIGN_PROVIDERS:
         raise ValueError(
             f"Unsupported design_provider {configured!r} (expected one of {', '.join(DESIGN_PROVIDERS)})"
         )
@@ -770,34 +780,13 @@ def resolve_design_provider(
     if approval not in DESIGN_APPROVAL_POLICIES:
         approval = "ask"
 
-    probe = detect_claude_design_support()
-    if configured == "off":
-        effective = "off"
-        reason = "Phase 1b (Design) is disabled by design_provider=off."
-    elif configured == "hermes":
-        effective = "hermes"
-        reason = "Configured to use pure-Hermes prototyping."
-    elif configured == "claude-design":
-        effective = "claude-design"
-        reason = (
-            "Claude Code CLI and credentials detected."
-            if probe["available"]
-            else "design_provider=claude-design requires `claude` CLI on PATH and Claude login (~/.claude/.credentials.json)."
-        )
-    else:
-        if probe["available"]:
-            effective = "claude-design"
-            reason = "auto selected claude-design (claude CLI + credentials detected)."
-        else:
-            effective = "hermes"
-            reason = "auto fell back to pure-Hermes prototyping (claude CLI or credentials not found)."
-
+    effective, reason, claude_bin = _resolve_design_effective(configured)
     return {
         "configured": configured,
         "effective": effective,
         "approval": approval,
-        "claude_available": probe["available"],
-        "claude_bin": probe["claude_bin"],
+        "claude_available": bool(claude_bin),
+        "claude_bin": claude_bin,
         "reason": reason,
     }
 
@@ -1137,9 +1126,9 @@ def _read_aux_panel() -> Optional[list[Any]]:
     cfg_path = get_root_hermes_home_path() / "config.yaml"
     if cfg_path.is_file():
         try:
-            import hermes_yaml as yaml
+            from hermes_yaml import safe_load
 
-            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            data = safe_load(cfg_path.read_text(encoding="utf-8")) or {}
             if isinstance(data, dict):
                 candidates.append((data.get("auxiliary") or {}).get(VERIFY_PANEL_AUX_KEY))
         except Exception:

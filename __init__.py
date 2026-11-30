@@ -105,9 +105,9 @@ def _parse_frontmatter(skill_md: Path) -> tuple[str, dict[str, Any]]:
     if len(parts) < 3:
         return "", {}
     try:
-        import hermes_yaml as yaml
+        from hermes_yaml import safe_load
 
-        fm = yaml.safe_load(parts[1]) or {}
+        fm = safe_load(parts[1]) or {}
         if not isinstance(fm, dict):
             return "", {}
         return str(fm.get("description") or "").strip(), fm
