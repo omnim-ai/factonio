@@ -1167,14 +1167,30 @@ SIDEBAR_HTML = f"""<!doctype html>
         ok: true, exists: true, tenant: INV, filename: 'investigation.md', size_bytes: 1184, truncated: false, redacted: false,
         content: '# Cache-miss spike\\n\\nThe `/cards` cache key omits `session_id`.\\n',
       }};
+      if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
       return {{}};
     }});
 
-    // `?pane=280` / `?pane=560` render the narrowest and a wide pane for QA (the registered default is 320px).
-    const paneW = Number(new URLSearchParams(location.search).get('pane'));
-    if ([280, 320, 344, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
+    // QA-only: `?pane=260|280|480|560` render narrow and wide panes (the registered default is 320px);
+    // `?archive=1` opens the first workstream's inline Archive confirmation strip.
+    const qs = new URLSearchParams(location.search);
+    const paneW = Number(qs.get('pane'));
+    if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     await new Promise(r => setTimeout(r, 60));
+    if (qs.get('archive') === '1') {{
+      document.querySelector('[data-action="archive-ws"]')?.click();
+      await new Promise(r => setTimeout(r, 60));
+    }}
+    // Buttons clipped by the pane edge, or a horizontally scrolling body, land in data-qa-overflow.
+    const sbBody = document.querySelector('.fc-sb-body');
+    const edge = sbBody?.getBoundingClientRect();
+    const clipped = edge ? [...document.querySelectorAll('.fc-sb button')].filter(b => {{
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && (r.left < edge.left - 0.5 || r.right > edge.right + 0.5);
+    }}).map(b => b.dataset.action || b.textContent.trim()) : [];
+    if (sbBody && sbBody.scrollWidth > sbBody.clientWidth + 1) clipped.push('fc-sb-body:scroll-x');
+    document.body.dataset.qaOverflow = clipped.join(',');
     window.__ready = true;
   </script>
 </body>
@@ -1926,8 +1942,15 @@ STATIC_CAPTURES = {
 # target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
 QA_STATIC_CAPTURES = {
     "sidebar": (
+        ("sidebar-260.png", "sidebar.html?pane=260", 1040, 1560),
         ("sidebar-280.png", "sidebar.html?pane=280", 1060, 1560),
+        ("sidebar-480.png", "sidebar.html?pane=480", 1260, 1560),
         ("sidebar-560.png", "sidebar.html?pane=560", 1340, 1560),
+        ("sidebar-260-archive.png", "sidebar.html?pane=260&archive=1", 1040, 1560),
+        ("sidebar-280-archive.png", "sidebar.html?pane=280&archive=1", 1060, 1560),
+        ("sidebar-320-archive.png", "sidebar.html?pane=320&archive=1", 1100, 1560),
+        ("sidebar-480-archive.png", "sidebar.html?pane=480&archive=1", 1260, 1560),
+        ("sidebar-560-archive.png", "sidebar.html?pane=560&archive=1", 1340, 1560),
     ),
 }
 

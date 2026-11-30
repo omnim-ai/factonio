@@ -897,6 +897,10 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-sb-ws-head { padding: 4px 8px 2px 4px; }
 .fc-sb-ws-meta { text-overflow: ellipsis; }
 .fc-sb-ws-head > .fc-sb-report-btn { flex: none; }
+.fc-sb-ws-head > .fc-sb-ws-archive { margin-left: 0; color: var(--ui-text-tertiary); }
+.fc-sb-ws-head > .fc-sb-ws-archive:hover, .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="true"] { color: var(--ui-text-primary); }
+.fc-sb-ws-archive-confirm { margin: 0 8px 6px 23px; min-width: 0; }
+.fc-sb-ws-archive-confirm .fc-sb-confirm-q { margin: 0; font-size: 11.5px; overflow-wrap: anywhere; }
 .fc-sb-prs { display: flex; flex-wrap: wrap; gap: 3px; padding: 0 10px 6px 23px; min-width: 0; }
 .fc-sb-prchip { display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 5px; border-radius: 9px; border: 1px solid var(--ui-stroke-secondary); font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-primary); text-decoration: none; white-space: nowrap; }
 .fc-sb-prchip:hover { background: var(--ui-row-hover-background); border-color: var(--ui-accent); }
@@ -1999,7 +2003,7 @@ const TRAIL_TONE = {
   inconclusive: 'warn', pivot: 'warn', escape: 'warn',
   flaky: 'warn', not_reproduced: 'warn', tie: 'warn', harness_gap: 'warn', doc_drift: 'warn',
   spawned: 'info', recorded: 'info', queued: 'info',
-  actionable: 'info', no_action: 'info'
+  actionable: 'info', no_action: 'info', superseded: 'info', abandoned: 'warn', archived: 'info'
 }
 const TRAIL_SB_TONE = { ok: 'pass', bad: 'reject', warn: 'warn', info: 'info' }
 const TRAIL_ACTOR_ICON = { orchestrator: 'dash', worker: 'running', watchdog: 'queued', human: 'person', eval: 'split' }
@@ -2014,7 +2018,8 @@ const DECISION_TITLES = {
   start_workstream: 'Start workstream', approve_design: 'Design approved', request_design_revision: 'Design revision requested',
   verify_diff_verdict: 'Code check verdict', verify_blackbox_verdict: 'Behavior check verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
   harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_implement: 'Spawn build',
-  arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override'
+  arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override',
+  close_pr: 'PR closed', archive_workstream: 'Workstream archived'
 }
 // "pr_merged" -> "PR merged"
 function humanDecision(code) {
@@ -6846,7 +6851,8 @@ const ICON = {
   plus: [['path', { d: 'M6 2.4v7.2M2.4 6h7.2' }]],
   search: [['circle', { cx: 5.2, cy: 5.2, r: 3.3 }], ['path', { d: 'm7.7 7.7 2.5 2.5' }]],
   doc: [['path', { d: 'M3 1.6h4l2 2v6.8H3z' }], ['path', { d: 'M7 1.6v2h2M4.6 6h2.8M4.6 8h2.8' }]],
-  reply: [['path', { d: 'M4.6 3 1.8 5.8l2.8 2.8' }], ['path', { d: 'M1.8 5.8h5.4c1.7 0 3 1.3 3 3v.6' }]]
+  reply: [['path', { d: 'M4.6 3 1.8 5.8l2.8 2.8' }], ['path', { d: 'M1.8 5.8h5.4c1.7 0 3 1.3 3 3v.6' }]],
+  archive: [['rect', { x: 1.6, y: 2, width: 8.8, height: 2.6, rx: 0.6 }], ['path', { d: 'M2.6 4.6v5.2h6.8V4.6M4.9 6.7h2.2' }]]
 }
 
 function Icon({ name, size = 12, className = '' }) {
@@ -7609,7 +7615,88 @@ function wsBadge(ws, canPublish, awaitsDesign) {
   return null
 }
 
-function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, onReport }) {
+// Archive is offered only for a real named workstream with cards and nothing running; the
+// server re-checks under its write lock and answers 409 when a card started running meanwhile.
+function canArchiveWorkstream(ws) {
+  if (!ws || typeof ws !== 'object') return false
+  if (typeof ws.tenant !== 'string' || !TENANT_SLUG_RE.test(ws.tenant)) return false
+  if (Number(ws.running) > 0) return false
+  if (ws.wsCards === undefined) return true
+  return Array.isArray(ws.wsCards) && ws.wsCards.length > 0 && !ws.wsCards.some(c => !c || c.status === 'running')
+}
+const archiveWorkstreamPath = tenant => `/workstreams/${encodeURIComponent(tenant)}/archive`
+const ARCHIVE_DETAIL_MAX = 160
+function archiveErrorText(err) {
+  if (!err?.status) return 'Network error. Try again.'
+  if (err.status === 409) return 'A card in this workstream started running. Try again once it finishes.'
+  if (err.status === 404) return 'No Factonio cards were found for this workstream.'
+  const detail = barrierStr(String(err.detail ?? '').replace(ANSI_RE, '').trim())
+  return `${err.status}: ${detail ? detail.slice(0, ARCHIVE_DETAIL_MAX) : 'Request failed.'}`
+}
+const ARCHIVE_INVALIDATE = [['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'status']]
+
+function ArchiveWorkstreamConfirm({ ctx, tenant, count, id, triggerRef, onClose, onArchived }) {
+  const queryClient = useQueryClient()
+  const [action, run] = useAction()
+  const inflight = useRef(false)
+  const cancelRef = useRef(null)
+  const busy = action.status === 'busy'
+  const err = action.status === 'error' ? action.error : null
+  useEffect(() => {
+    try { cancelRef.current?.focus?.() } catch { /* focus is best-effort */ }
+  }, [])
+  const cancel = () => {
+    if (inflight.current) return
+    onClose()
+    try { triggerRef?.current?.focus?.() } catch { /* trigger may be gone */ }
+  }
+  const confirm = async e => {
+    e?.stopPropagation?.()
+    if (inflight.current) return
+    inflight.current = true
+    const res = await run(() => ctx.rest(archiveWorkstreamPath(tenant), { method: 'POST', body: { confirmed: true } }))
+    inflight.current = false
+    if (res.ok) {
+      host.notify?.({ kind: 'info', message: 'Workstream archived' })
+      onArchived()
+      invalidateKeys(queryClient, ARCHIVE_INVALIDATE)
+    } else if (res.error?.status === 409) {
+      invalidateKeys(queryClient, ARCHIVE_INVALIDATE)
+    }
+  }
+  const onKeyDown = e => {
+    if (e?.key !== 'Escape') return
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    cancel()
+  }
+  const cards = `${count} ${count === 1 ? 'card' : 'cards'}`
+  return jsxs('div', {
+    className: 'fc-sb-confirm fc-sb-ws-archive-confirm',
+    id,
+    role: 'group',
+    'aria-label': 'Archive workstream',
+    'aria-busy': busy ? 'true' : undefined,
+    'data-role': 'archive-ws-confirm',
+    onClick: e => e?.stopPropagation?.(),
+    onKeyDown,
+    children: [
+      err ? jsx(Banner, { key: 'e', tone: 'bad', title: 'Not archived.', children: archiveErrorText(err) }) : null,
+      jsxs('p', { key: 'q', className: 'fc-sb-confirm-q', children: [jsx('b', { children: 'Archive workstream?' }, 'b'), ` Archives ${cards} in this workstream.`] }),
+      jsxs('div', { key: 'n', className: 'fc-sb-confirm-note', children: [jsx(Icon, { name: 'archive', size: 11 }), jsx('span', { children: 'Leaves the sidebar; PRs and branches are untouched.' })] }),
+      jsxs('div', {
+        key: 'a',
+        className: 'fc-sb-confirm-a',
+        children: [
+          jsxs('button', { type: 'button', className: 'fc-sb-btn fc-sb-btn--warn', 'data-action': 'archive-ws-confirm', disabled: busy, onClick: confirm, children: [busy ? jsx('span', { key: 's', className: 'fc-spin', 'aria-hidden': 'true' }) : null, busy ? 'Archiving…' : 'Archive'] }),
+          jsx('button', { type: 'button', className: 'fc-sb-btn', 'data-action': 'archive-ws-cancel', ref: cancelRef, disabled: busy, onClick: e => { e?.stopPropagation?.(); cancel() }, children: 'Cancel' })
+        ]
+      })
+    ]
+  })
+}
+
+function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, onReport, archive }) {
   const badged = BADGED_MODES.has(mode.kind)
   const meta = [
     ws.name.repo ? jsx('span', { className: 'fc-sb-ws-repo', children: ws.name.repo }, 'repo') : null,
@@ -7649,7 +7736,24 @@ function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, 
             }, 't')
           ]
         }, 'tg'),
-        mode.kind === 'investigate' ? jsx(ReportIndicator, { mode, onOpen: onReport }, 'report') : null
+        mode.kind === 'investigate' ? jsx(ReportIndicator, { mode, onOpen: onReport }, 'report') : null,
+        archive
+          ? jsx('button', {
+              type: 'button',
+              className: 'fc-sb-iconbtn fc-sb-ws-archive',
+              'data-action': 'archive-ws',
+              'aria-label': 'Archive workstream',
+              title: 'Archive workstream',
+              'aria-expanded': String(archive.open),
+              'aria-controls': archive.open ? archive.id : undefined,
+              ref: archive.ref,
+              onClick: e => {
+                e?.stopPropagation?.()
+                archive.onToggle()
+              },
+              children: jsx(Icon, { name: 'archive' })
+            }, 'archive')
+          : null
       ]
     }, 'head'),
     part.prs.length
@@ -7675,8 +7779,13 @@ function initiativeState(state, units) {
 function Workstream({ ctx, ws: wsIn, ui }) {
   let ws = wsIn
   const [modal, setModal] = useState(null)
+  const [archiveOpen, setArchiveOpen] = useState(false)
+  const [archivedIds, setArchivedIds] = useState(null)
+  const archiveRef = useRef(null)
   const key = ws.tenant || '__ungrouped'
   const bodyId = `fc-sb-ws-${domToken(key)}`
+  // Hidden as soon as the archive succeeds; a card created afterwards brings the workstream back.
+  if (archivedIds && ws.wsCards.every(c => archivedIds.has(c.id))) return null
   const wsTrail = ui.trail?.status === 'ready' ? ui.trail.byTenant.get(ws.tenant || '') || [] : []
   const trailRows = ui.trail?.status === 'ready' ? wsTrail : null
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
@@ -7696,7 +7805,26 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const investigate = mode.kind === 'investigate'
   const onReport = investigate && ws.tenant ? () => setModal({ kind: 'report' }) : null
   const badged = BADGED_MODES.has(mode.kind)
-  const head = InitiativeHeader({ ctx, ws, part, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, onReport, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  const canArchive = canArchiveWorkstream(ws)
+  const archiveId = `${bodyId}-archive`
+  const archive = canArchive ? { open: archiveOpen, id: archiveId, ref: archiveRef, onToggle: () => setArchiveOpen(!archiveOpen) } : null
+  const head = InitiativeHeader({ ctx, ws, part, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, onReport, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  // A card that starts running closes a pending confirmation instead of resurfacing it later.
+  if (!canArchive && archiveOpen) setArchiveOpen(false)
+  if (canArchive && archiveOpen) {
+    head.splice(1, 0, jsx(ArchiveWorkstreamConfirm, {
+      ctx,
+      tenant: ws.tenant,
+      count: ws.wsCards.length,
+      id: archiveId,
+      triggerRef: archiveRef,
+      onClose: () => setArchiveOpen(false),
+      onArchived: () => {
+        setArchiveOpen(false)
+        setArchivedIds(new Set(ws.wsCards.map(c => c.id)))
+      }
+    }, 'archive-confirm'))
+  }
   const sectionProps = {
     className: 'fc-sb-ws',
     'data-state': ws.state,
@@ -8038,7 +8166,7 @@ export {
   resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta,
   statusBucket, statusCounts, matchStatus, filterCards, isCompactArena, isCompactPanel, formatReplyPrompt, replyInChat,
   wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow,
-  partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback
+  partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText
 }
 
 export default {

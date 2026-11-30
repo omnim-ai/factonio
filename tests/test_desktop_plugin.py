@@ -6885,12 +6885,17 @@ class TestCaptureStaticTargets(unittest.TestCase):
         self.assertEqual([c[1] for c in calls], ["settings.png", "architecture.png"])
         self.assertEqual(calls[1][0], "http://h/docs/images/architecture.svg")
 
-    def test_qa_dir_adds_the_narrow_280px_and_wide_560px_sidebar_variants_only_when_requested(self):
+    def test_qa_dir_adds_narrow_wide_and_archive_strip_sidebar_variants_only_when_requested(self):
         self.assertEqual([c[1] for c in self._run(["sidebar"])], ["sidebar.png"])
         calls = self._run(["sidebar"], qa_dir=True)
-        self.assertEqual([c[1] for c in calls], ["sidebar.png", "sidebar-280.png", "sidebar-560.png", "architecture.png"])
-        self.assertEqual(calls[1], ("http://h/__harness/sidebar.html?pane=280", "sidebar-280.png", 1060, 1560, 2))
-        self.assertEqual(calls[2], ("http://h/__harness/sidebar.html?pane=560", "sidebar-560.png", 1340, 1560, 2))
+        self.assertEqual([c[1] for c in calls], [
+            "sidebar.png", "sidebar-260.png", "sidebar-280.png", "sidebar-480.png", "sidebar-560.png",
+            "sidebar-260-archive.png", "sidebar-280-archive.png", "sidebar-320-archive.png", "sidebar-480-archive.png",
+            "sidebar-560-archive.png", "architecture.png",
+        ])
+        self.assertIn(("http://h/__harness/sidebar.html?pane=280", "sidebar-280.png", 1060, 1560, 2), calls)
+        self.assertIn(("http://h/__harness/sidebar.html?pane=560", "sidebar-560.png", 1340, 1560, 2), calls)
+        self.assertIn(("http://h/__harness/sidebar.html?pane=260&archive=1", "sidebar-260-archive.png", 1040, 1560, 2), calls)
 
 
 class TestCaptureHarnessReactShim(unittest.TestCase):
