@@ -1052,7 +1052,7 @@ SIDEBAR_HTML = f"""<!doctype html>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 2 delivery units</div>
             <div>Definition and the approved Phase 1b design are shared by both units. <strong>PR #63</strong> merged after two bounded fix rounds, so its lane folds to one line.</div>
             <div class="hd-tool-chip"><span class="dot run"></span>PR #65 · Fix round 2 of 3 · Diff Check PASS · Black-Box Check running</div>
-            <div>Each lane draws <code>Impl → Diff | BB → Gate</code> with the information barrier between the checks and the fix loop underneath. Superseded round-1 rejects fold into the round history.</div>
+            <div>Each lane draws <code>Impl → Diff | BB → Gate</code> with the fix loop underneath, filling the pane at any width. Superseded round-1 rejects fold into the round history.</div>
             <div style="border:1px solid var(--ui-stroke-secondary);border-radius:8px;padding:10px 12px;background:var(--ui-bg-elevated);font-size:12px;">
               <div style="font-weight:600;margin-bottom:4px;">Your turn · checkout-retry</div>
               <div style="color:var(--ui-text-primary);">PR #68's Diff Check panel disagrees, and <code>feat/idempotency-key</code> is waiting on a storage question. <code>feat/cards-enrichment</code> is verified locally and ready to publish.</div>
@@ -1164,9 +1164,9 @@ SIDEBAR_HTML = f"""<!doctype html>
       return {{}};
     }});
 
-    // `?pane=280` renders the narrowest supported pane for QA (the registered default is 320px).
+    // `?pane=280` / `?pane=560` render the narrowest and a wide pane for QA (the registered default is 320px).
     const paneW = Number(new URLSearchParams(location.search).get('pane'));
-    if ([280, 320, 344].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
+    if ([280, 320, 344, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     await new Promise(r => setTimeout(r, 60));
     window.__ready = true;
@@ -1919,7 +1919,10 @@ STATIC_CAPTURES = {
 }
 # target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
 QA_STATIC_CAPTURES = {
-    "sidebar": (("sidebar-280.png", "sidebar.html?pane=280", 1060, 1560),),
+    "sidebar": (
+        ("sidebar-280.png", "sidebar.html?pane=280", 1060, 1560),
+        ("sidebar-560.png", "sidebar.html?pane=560", 1340, 1560),
+    ),
 }
 
 
