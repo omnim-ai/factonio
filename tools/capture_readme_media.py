@@ -729,6 +729,7 @@ export function initialReposState() {
       design_provider: 'auto',
       design_approval: 'ask',
       default_rigor: 'standard',
+      gate_verify_on_ci: 'auto',
     },
     repos: [
       {
@@ -747,6 +748,8 @@ export function initialReposState() {
         resolved_design_provider: 'claude-design',
         default_rigor: null,
         effective_default_rigor: 'standard',
+        gate_verify_on_ci: null,
+        effective_gate_verify_on_ci: 'auto',
         has_required_checks: true,
         models: {},
         harness: { present: true, mode: 'full', required_hooks: 4, optional_hooks: 0, invariant_hooks: 1, visual_diff_hooks: 0, frozen_visual_hooks: 0, has_manifest_error: false },
@@ -767,6 +770,8 @@ export function initialReposState() {
         resolved_design_provider: 'off',
         default_rigor: 'high',
         effective_default_rigor: 'high',
+        gate_verify_on_ci: 'always',
+        effective_gate_verify_on_ci: 'always',
         has_required_checks: true,
         models: {},
         harness: { present: false, mode: 'absent', required_hooks: 0, optional_hooks: 0, invariant_hooks: 0, visual_diff_hooks: 0, frozen_visual_hooks: 0, has_manifest_error: false },
@@ -787,6 +792,8 @@ export function initialReposState() {
         resolved_design_provider: 'hermes',
         default_rigor: 'standard',
         effective_default_rigor: 'standard',
+        gate_verify_on_ci: 'never',
+        effective_gate_verify_on_ci: 'never',
         has_required_checks: true,
         models: {},
         harness: { present: true, mode: 'full', required_hooks: 4, optional_hooks: 1, invariant_hooks: 1, visual_diff_hooks: 2, frozen_visual_hooks: 2, has_manifest_error: false },
@@ -806,7 +813,7 @@ export const trailDecision = o => ({
 // Mirrors trail.py's signal filters: routine gate ticks (key) and attention rows.
 const ROUTINE_CODES = new Set(['pr_gate', 'bootstrap_verify']);
 const ROUTINE_KEEP = new Set(['proof_failed', 'product_regression', 'error', 'refused', 'escalated']);
-const ATTN_RESULTS = new Set(['reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete']);
+const ATTN_RESULTS = new Set(['fail', 'reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete']);
 const isRoutineRow = d => ROUTINE_CODES.has(d.decision) && d.actor !== 'human' && !d.supersedes_id && d.phase !== 'escape' && d.phase !== 'retro' && !ROUTINE_KEEP.has(d.result);
 
 // GET /trail/audit ({ok, clean, inspected, findings}; trail.audit_trail_evidence) for the Attention banner.
@@ -853,7 +860,11 @@ const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness';
 const ACME = 'acme-payments-api-rate-limit-i42';
 const d = trailDecision;
 const W5 = 'omnim-ai-factonio-wave-5-desktop-ui';
+const AC = (pr, sha, harness, formal, ci, policy, extra = {}) => ({ pr_number: pr, head_sha: sha, target_mode: 'pr', local_layer_a: { status: harness }, formal_spec: { status: formal }, ci_gate: { status: ci, policy }, ...extra });
 export const DASHBOARD_TRAIL = [
+  d({ id: 'd_ac0e7a1c2b01', ts: trailIso(2), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'deterministic_verify', why: 'Waiting on GitHub CI · 2 checks pending. Code Check and Behavior Check held.', evidence: AC(88, '3e2f1a0b9c8d', 'pass', 'pass', 'pending', 'auto'), result: 'pending' }),
+  d({ id: 'd_ac0e7a1c2b02', ts: trailIso(3), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'deterministic_verify', why: 'AI checks held · Formal Check out of sync (1 of 1 stale). Retry 2/3 sent back to Build.', evidence: AC(86, '5b4a3c2d1e0f', 'pass', 'fail', 'skipped', 'auto'), result: 'fail' }),
+  d({ id: 'd_ac0e7a1c2b03', ts: trailIso(7), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'deterministic_verify', why: 'Behavior Check covered by Harness. Code Check runs next.', evidence: AC(84, '9f8e7d6c5b4a', 'pass', 'pass', 'skipped', 'auto', { blackbox_mode: 'layer_a_deterministic' }), result: 'pass' }),
   d({ id: 'd_e5a10c7b3f01', ts: trailIso(4), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'eval', actor: 'eval', decision: 'skill_eval', why: 'Blind A/B (define, judge): define-v3 beat define-v2 on 6 of 8 fixtures; no barrier leaks.', evidence: { eval_phase: 'define', winner: 'B', winner_label: 'define-v3', verdict: 'B', decided_by: 'judge', disqualified: [] }, result: 'decided' }),
   d({ id: 'd_e5a10c7b3f02', ts: trailIso(6), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'intake', decision: 'issue_intake_triage', why: 'Read-only issue intake triage of 3 issue(s): 0 stop-the-line, 2 actionable.', evidence: { repo: 'omnim-ai/factonio', issue_numbers: [51, 52, 54], counts: { actionable: 2, no_action: 1 }, stop_the_line: [], actionable: [51, 54] }, result: 'actionable' }),
   d({ id: 'd_e5a10c7b3f03', ts: trailIso(8), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'harness', decision: 'harness_audit', why: 'Read-only drift audit of .factonio/: feature_map and hooks match the tree.', evidence: { drifted: false, hooks: 4 }, result: 'clean' }),
@@ -1137,6 +1148,9 @@ SIDEBAR_HTML = f"""<!doctype html>
       c({{ id: 't_68da', tenant: CHK, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
       c({{ id: 't_68do', tenant: CHK, phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Code Check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
       c({{ id: 't_68b', tenant: CHK, phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
+      // PR #70: Automated Checks held the first Build (Formal Check out of sync), so the Retry came from them.
+      c({{ id: 't_70i', tenant: CHK, phase: 'implement', title: '[implement] Ledger rows for declined captures', pr: pr(70), ...done(4600, 1500) }}),
+      c({{ id: 't_70f', tenant: CHK, phase: 'implement', title: '[implement] Ledger rows for declined captures', pr: pr(70), parents: ['t_70i'], ...done(2200, 1100) }}),
       c({{ id: 't_idem', tenant: CHK, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
     ];
     const CARDS = [
@@ -1151,11 +1165,20 @@ SIDEBAR_HTML = f"""<!doctype html>
       ...U68,
       c({{ id: 't_c4e11a01', tenant: INV, phase: 'define', title: '[define] [investigate] Why do /cards cache misses spike after 0.3.0?', ...done(3400, 1620) }}),
     ];
-    // GET /cards additive context: modes, max_fix_rounds and merged_prs per workstream.
+    // GET /cards `deterministic_gates`: newest Automated Checks summary per PR / local branch (counts only).
+    const iso = secsAgo => new Date((NOW - secsAgo) * 1000).toISOString();
+    const counts = o => ({{ harness_passed: 4, harness_total: 4, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o }});
+    const gate = o => ({{ decision_id: 'd_0a1b2c3d4e5f', ts: iso(60), repo: 'omnim-ai-factonio', target_mode: 'pr', branch: null, base_branch: 'main', head_sha: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: {{ policy: 'auto', required: false, status: 'skipped' }}, gate_loosening: false, formal_in_sync: true, counts: counts({{}}), blackbox_mode: null, ...o }});
+    const GATES = {{
+      [IA]: [gate({{ pr_number: 65, ts: iso(4000), ci_gate: {{ policy: 'always', required: true, status: 'pass' }}, counts: counts({{ ci_passed: 6 }}) }}), gate({{ pr_number: 63, ts: iso(16000) }})],
+      [META]: [gate({{ target_mode: 'local', pr_number: null, branch: 'feat/cards-enrichment', ts: iso(4800), formal_spec: 'skipped', counts: counts({{ formal_hooks: 0 }}) }})],
+      [CHK]: [gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}) }})],
+    }};
+    // GET /cards additive context: modes, max_fix_rounds, merged_prs and deterministic_gates per workstream.
     const WORKSTREAMS = {{
-      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}] }},
-      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [] }},
-      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [] }},
+      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], deterministic_gates: GATES[IA] }},
+      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], deterministic_gates: GATES[META] }},
+      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], deterministic_gates: GATES[CHK] }},
       [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_fix_rounds: null, merged_prs: [] }},
     }};
 
@@ -1666,7 +1689,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();
         }} else if (i === 4) {{
-          setCaption(5, 'Raise Default rigor to High — a multi-vendor verification panel; live counter tracks 3 unsaved changes');
+          setCaption(5, 'Raise Rigor to High — CI pre-gate auto now holds high-rigor PRs for GitHub CI; live counter tracks 3 unsaved changes');
           setControlValue('default_rigor', 'high');
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();

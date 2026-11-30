@@ -3,6 +3,7 @@ additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` su
 
 Patchable seams (``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
+``deterministic_verify_from_trail``,
 ``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches them.
 """
@@ -206,7 +207,7 @@ def _resolve_workstreams(
     trail_db: Optional[Path] = None,
     cards: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, merged_prs}}``.
+    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, merged_prs, deterministic_gates}}``.
 
     Strictly read-only (never mkdir, never creates `trail.db` / `repos.json` / `config.yaml`).
     """
@@ -218,6 +219,7 @@ def _resolve_workstreams(
         tenants, card_prs_by_tenant=_collect_card_prs_by_tenant(cards), repo_aliases=_repo_aliases(repos),
         db_path=trail_db,
     )
+    gates = _facade().deterministic_verify_from_trail(tenants, db_path=trail_db)
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
         card = card_modes.get(tenant) or {}
@@ -235,6 +237,7 @@ def _resolve_workstreams(
             tenant, tenant_cards, trail_repos.get(tenant), repos, default_max
         )
         entry["merged_prs"] = merged.get(tenant, [])
+        entry["deterministic_gates"] = gates.get(tenant, [])
         out[tenant] = entry
     return out
 

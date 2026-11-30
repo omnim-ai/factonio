@@ -140,7 +140,7 @@ const STYLES = `
 .fc-repos th { white-space: normal; line-height: 1.25; vertical-align: bottom; }
 .fc-repos td { vertical-align: middle; }
 .fc-repos tbody tr:not(.fc-repo-ed):hover > td { background: var(--ui-row-hover-background); }
-.fc-col-repo { width: 23%; } .fc-col-branch { width: 9%; } .fc-col-gates { width: 18%; } .fc-col-design { width: 15%; } .fc-col-rigor { width: 10%; } .fc-col-act { width: 25%; }
+.fc-col-repo { width: 22%; } .fc-col-branch { width: 9%; } .fc-col-gates { width: 21%; } .fc-col-design { width: 15%; } .fc-col-rigor { width: 10%; } .fc-col-act { width: 23%; }
 .fc-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; min-width: 0; }
 .fc-pol-k { font-family: var(--dt-font-sans); font-weight: 400; color: var(--ui-text-secondary); }
 .fc-pol:not([data-pol])::before { display: none; }
@@ -149,6 +149,11 @@ const STYLES = `
 .fc-pol::before { content: ""; flex: none; width: 6px; height: 6px; box-sizing: border-box; border-radius: 999px; border: 1.25px solid color-mix(in srgb, var(--ui-text-secondary) 58%, transparent); }
 .fc-pol[data-pol="ask"] { color: var(--ui-text-primary); font-weight: 600; }
 .fc-pol[data-pol="ask"]::before { border-color: var(--ui-accent); background: var(--ui-accent); }
+.fc-pol[data-field="gate_verify_on_ci"][data-src="set"] { color: var(--ui-text-primary); font-weight: 600; }
+.fc-pol[data-field="gate_verify_on_ci"][data-src="set"]::before { border-color: var(--ui-accent); background: var(--ui-accent); }
+.fc-pol[data-field="gate_verify_on_ci"][data-src="set"][data-pol="never"]::before { background: transparent; border-color: var(--ui-accent); }
+.fc-pol[data-field="gate_verify_on_ci"][data-src="inherit"]::before { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 75%, transparent); }
+.fc-pol[data-field="gate_verify_on_ci"][data-src="inherit"][data-pol="never"]::before { background: transparent; border-color: color-mix(in srgb, var(--ui-text-secondary) 65%, transparent); }
 .fc-th-sub { display: block; font-weight: 400; font-size: 10.5px; color: var(--ui-text-secondary); }
 .fc-num, .fc-act { text-align: right !important; }
 .fc-trunc { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -547,6 +552,7 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-trail-pill[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-trail-warn) 50%, transparent); color: var(--fc-trail-warn-text); }
 .fc-trail-pill[data-tone="info"] { border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); color: var(--fc-trail-info-text); }
 .fc-sb-trail-ev .fc-sb-chip[data-tone="warn"] { color: var(--fc-sb-warn-text); border-color: color-mix(in srgb, var(--fc-sb-warn) 45%, transparent); }
+.fc-sb-trail-ev .fc-sb-chip[data-tone="muted"] { color: var(--ui-text-secondary); border-style: dashed; }
 .fc-sb-trail-ev .fc-sb-chip[data-tone="info"] { color: var(--fc-info-text); border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); }
 @container (max-width: 640px) {
   .fc-trail-sel { flex: 1 1 220px; }
@@ -577,6 +583,7 @@ textarea.fc-input { height: auto; padding: 6px 8px; resize: vertical; line-heigh
 .fc-chip[data-tone="info"] { color: var(--fc-info-text); border-color: transparent; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
 .fc-dh-mode { margin-left: 1px; padding-left: 5px; border-left: 1px solid var(--ui-stroke-secondary); color: var(--fc-info-text); font-family: var(--dt-font-sans); }
 .fc-chip--muted { border-style: dashed; color: var(--ui-text-tertiary); }
+.fc-chip[data-tone="muted"] { border-style: dashed; color: var(--ui-text-secondary); }
 a.fc-chip, button.fc-chip { cursor: pointer; font: inherit; font-family: var(--dt-font-mono); font-size: 11px; }
 a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
 .fc-seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 7px; border: 1px solid var(--ui-stroke-tertiary); background: var(--ui-row-hover-background); }
@@ -882,7 +889,7 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 @media (prefers-reduced-motion: reduce) {
   .fc-disc-chev { transition: none !important; }
 }
-/* Sidebar IA v2 (DESIGN.md: .fc-sb-prs/-prchip, .fc-sb-frame*, .fc-sb-unit*, .fc-sb-flow*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
+/* Sidebar IA v2 (DESIGN.md: .fc-sb-prs/-prchip, .fc-sb-frame*, .fc-sb-unit*, .fc-vf*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
 .fc-sb { --fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
 .fc-sb-i { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .fc-sb-i--ok { color: var(--ui-success); }
@@ -893,7 +900,6 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-sb-adot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--fc-sb-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fc-sb-warn) 22%, transparent); }
 .fc-sb-idot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 22%, transparent); }
 @keyframes fc-sb-rot { to { transform: rotate(360deg); } }
-@keyframes fc-sb-flow { to { stroke-dashoffset: -16; } }
 .fc-sb-sep { flex: none; color: var(--ui-text-tertiary); }
 .fc-sb-ws[data-state="attention"] { background: color-mix(in srgb, var(--dt-destructive) 3%, transparent); box-shadow: inset 2px 0 0 color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
 .fc-sb-ws[data-human="true"] { box-shadow: inset 2px 0 0 var(--ui-accent); }
@@ -941,7 +947,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 
 /* delivery unit lane */
 .fc-sb-unit { min-width: 0; border: 1px solid var(--ui-stroke-tertiary); border-radius: 8px; background: transparent; }
-/* --fc-sb-unit-bg: the opaque unit surface, so the flow chart's Checks caption masks its dotted border. */
+/* --fc-sb-unit-bg: the opaque unit surface behind the flow chart's Retry pill. */
 .fc-sb-unit[data-state="attention"] { --fc-sb-unit-bg: color-mix(in srgb, var(--dt-destructive) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--dt-destructive) 40%, transparent); background: color-mix(in srgb, var(--dt-destructive) 5%, transparent); }
 .fc-sb-unit[data-state="needs_input"] { --fc-sb-unit-bg: color-mix(in srgb, var(--fc-sb-warn) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--fc-sb-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 5%, transparent); }
 .fc-sb-unit[data-state="human"] { --fc-sb-unit-bg: color-mix(in srgb, var(--ui-accent) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); background: color-mix(in srgb, var(--ui-accent) 5%, transparent); }
@@ -957,59 +963,123 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-unit-refwrap > .fc-sb-branch { max-width: 100%; }
 .fc-sb-unit-title { flex: 1 1 0; min-width: 0; font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-unit[data-open="false"] .fc-sb-unit-title { color: var(--ui-text-secondary); font-weight: 400; }
-.fc-sb-unit-body { display: flex; flex-direction: column; gap: 6px; padding: 0 6px 6px; min-width: 0; }
+.fc-sb-unit-body { display: flex; flex-direction: column; gap: 6px; padding: 0 6px 6px; min-width: 0; container: fc-unit / inline-size; }
 
-/* UnitFlowSvg: 5-column grid (Build | link | Checks: Code/Behavior | link | Gate) that fills the
-   unit body at any pane width (column minimums sum to 230px: the 237px flow of a 280px pane); type and
-   icons are fixed-size, only hairline connectors stretch. */
-.fc-sb-flow { display: grid; width: 100%; min-width: 0; box-sizing: border-box; padding-top: 5px; grid-template-columns: minmax(58px, 1fr) minmax(12px, 0.45fr) minmax(82px, 1.4fr) minmax(12px, 0.45fr) minmax(66px, 1.25fr); grid-template-rows: 64px; font-family: var(--dt-font-sans); }
-.fc-sb-flow[data-loop="true"] { grid-template-rows: 64px 18px; row-gap: 6px; }
-.fc-sb-flow-node { display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; height: 24px; padding: 0 5px; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: transparent; overflow: hidden; white-space: nowrap; font-size: 10.5px; line-height: 1; font-weight: 600; color: var(--ui-text-primary); }
-.fc-sb-flow-node[data-node="impl"] { grid-column: 1; grid-row: 1; align-self: center; }
-.fc-sb-flow-node[data-node="diff"], .fc-sb-flow-node[data-node="bb"] { flex: none; height: 22px; }
-.fc-sb-flow-node[data-node="gate"] { grid-column: 5; grid-row: 1; align-self: center; }
-.fc-sb-flow-checks { grid-column: 3; grid-row: 1; position: relative; display: flex; flex-direction: column; justify-content: center; gap: 6px; height: 64px; padding: 7px 4px 5px; box-sizing: border-box; border: 1px dotted color-mix(in srgb, var(--ui-text-secondary) 48%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); border-radius: 8px; min-width: 0; }
-.fc-sb-flow-checks-label { position: absolute; top: -6px; left: 50%; transform: translateX(-50%); padding: 0 4px; font-size: 8.5px; line-height: 11px; font-weight: 600; letter-spacing: 0.03em; color: var(--ui-text-secondary); background: var(--fc-sb-unit-bg, var(--ui-bg-sidebar, var(--ui-bg-elevated))); white-space: nowrap; }
-.fc-sb-flow-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text-primary); }
-.fc-sb-flow-node .fc-sb-i { width: 12px; height: 12px; stroke-width: 1.6; }
-.fc-sb-flow-node[data-node="diff"] .fc-sb-i, .fc-sb-flow-node[data-node="bb"] .fc-sb-i { width: 10px; height: 10px; }
-.fc-sb-flow-node .dot { fill: currentColor; stroke: none; }
-.fc-sb-flow-node .ring { fill: none; stroke: currentColor; stroke-width: 1.3; }
-.fc-sb-flow-node[data-state="done"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 10%, transparent); border-color: color-mix(in srgb, var(--ui-success) 50%, transparent); }
-.fc-sb-flow-node[data-state="running"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 13%, transparent); border-color: var(--ui-accent); }
-.fc-sb-flow-node[data-state="attention"] { color: var(--dt-destructive); background: color-mix(in srgb, var(--dt-destructive) 14%, transparent); border-color: var(--dt-destructive); }
-.fc-sb-flow-node[data-state="needs_input"] { color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 13%, transparent); border-color: var(--fc-sb-warn); }
-.fc-sb-flow-node[data-state="queued"], .fc-sb-flow-node[data-state="pending"] { color: var(--ui-text-secondary); }
-.fc-sb-flow-node[data-state="pending"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 45%, var(--ui-stroke-secondary)); }
-.fc-sb-flow-node[data-state="pending"] .fc-sb-flow-label, .fc-sb-flow-node[data-state="queued"] .fc-sb-flow-label { color: var(--ui-text-secondary); font-weight: 500; }
-.fc-sb-flow-node[data-state="ready"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 16%, transparent); border-color: var(--ui-accent); border-width: 1.5px; }
-.fc-sb-flow-node[data-state="merged"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 16%, transparent); border-color: var(--ui-success); }
-.fc-sb-flow-spin { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-dasharray: 15 8; transform-box: fill-box; transform-origin: center; animation: fc-sb-rot 0.9s linear infinite; }
-.fc-sb-flow-link { position: relative; grid-row: 1; min-width: 0; height: 64px; }
-.fc-sb-flow-link[data-link="fork"] { grid-column: 2; }
-.fc-sb-flow-link[data-link="join"] { grid-column: 4; }
-.fc-sb-flow-link > .fc-sb-flow-edge { position: absolute; top: 0; left: 0; width: calc(100% - 5px); height: 64px; overflow: visible; }
-.fc-sb-flow-edge path { fill: none; stroke: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); stroke-width: 1.25; vector-effect: non-scaling-stroke; }
-.fc-sb-flow-head { position: absolute; right: 0; width: 5px; height: 7px; }
-.fc-sb-flow-head path { fill: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); }
-.fc-sb-flow-head[data-at="mid"] { top: 28.5px; }
-.fc-sb-flow-loop { display: contents; }
-.fc-sb-flow-lseg { position: relative; grid-row: 2; min-width: 0; align-self: end; }
-.fc-sb-flow-lseg[data-seg="impl"] { grid-column: 1; height: 43px; }
-.fc-sb-flow-lseg[data-seg="fork"] { grid-column: 2; height: 18px; }
-.fc-sb-flow-lseg[data-seg="checks"] { grid-column: 3; height: 24px; }
-.fc-sb-flow-lsvg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-.fc-sb-flow-lseg .arc { fill: none; stroke-width: 1.3; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
-.fc-sb-flow-lseg .head { position: absolute; top: 0; left: calc(50% - 3.5px); width: 7px; height: 6px; }
-.fc-sb-flow-pill { grid-column: 1 / 4; grid-row: 2; justify-self: center; align-self: center; position: relative; display: inline-flex; align-items: center; gap: 3px; height: 14px; padding: 0 6px; box-sizing: border-box; border: 1px solid; border-radius: 7px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 8.6px; line-height: 1; font-weight: 600; white-space: nowrap; }
-.fc-sb-flow-pill .fc-sb-i { width: 8px; height: 8px; stroke-width: 1.4; }
-.fc-sb-flow-loop[data-state="active"] .arc { stroke: var(--fc-sb-warn); animation: fc-sb-flow 1.2s linear infinite; }
-.fc-sb-flow-loop[data-state="active"] .head path { fill: var(--fc-sb-warn); }
-.fc-sb-flow-loop[data-state="active"] .fc-sb-flow-pill { background: color-mix(in srgb, var(--fc-sb-warn) 18%, var(--ui-bg-sidebar, transparent)); border-color: var(--fc-sb-warn); color: var(--fc-sb-warn-text); }
-.fc-sb-flow-loop[data-state="muted"] .arc { stroke: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-sb-flow-loop[data-state="muted"] .head path { fill: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-sb-flow-loop[data-state="muted"] .fc-sb-flow-pill { background: var(--ui-bg-sidebar, transparent); border-color: var(--ui-stroke-secondary); color: var(--ui-text-secondary); }
-.fc-sb-unit[data-state="merged"] .fc-sb-flow, .fc-sb-unit[data-state="done"] .fc-sb-flow { opacity: 0.82; }
+/* UnitPipeline (.fc-vf): vertical Delivery Unit chart. Rows: 1 Build · 2 link · 3 Automated Checks ·
+   4 fork · 5 Code Check | Behavior Check · 6 join · 7 Merge Gate / Publish / Merged. Column 1 (10px) exists
+   only with a Retry rail; every stage sits in the last column. Capped at 420px on wide panes. */
+.fc-vf { --vf-edge: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 420px; padding-top: 2px; font-family: var(--dt-font-sans); }
+.fc-vf[data-retry] { grid-template-columns: 10px minmax(0, 1fr); column-gap: 3px; }
+.fc-vf > .fc-vf-node, .fc-vf > .fc-vf-link, .fc-vf > .fc-vf-checks, .fc-vf > .fc-vf-fork, .fc-vf > .fc-vf-ai, .fc-vf > .fc-vf-join { grid-column: -2 / -1; min-width: 0; }
+.fc-vf > [data-node="build"] { grid-row: 1; }
+.fc-vf > .fc-vf-link { grid-row: 2; }
+.fc-vf > .fc-vf-checks { grid-row: 3; }
+.fc-vf > .fc-vf-fork { grid-row: 4; }
+.fc-vf > .fc-vf-ai { grid-row: 5; }
+.fc-vf > .fc-vf-join { grid-row: 6; }
+.fc-vf > [data-node="gate"] { grid-row: 7; }
+.fc-vf-node { display: flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; min-height: 26px; padding: 3px 8px; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; color: var(--ui-text-secondary); font-size: 11.5px; line-height: 1.25; }
+.fc-vf-l { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
+.fc-vf-sub { font-size: 10px; line-height: 1.25; color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-vf-node .fc-sb-i { width: 12px; height: 12px; stroke-width: 1.6; }
+.fc-sb-i[data-icon="ring"] path { stroke-dasharray: 2 1.7; }
+.fc-vf-node[data-state="done"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 10%, transparent); border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); }
+.fc-vf-node[data-state="running"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 13%, transparent); border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); }
+.fc-vf-node[data-state="running"] .fc-vf-sub { color: var(--fc-sb-accent-text); }
+.fc-vf-node[data-state="attention"] { color: var(--dt-destructive); background: color-mix(in srgb, var(--dt-destructive) 12%, transparent); border-color: var(--dt-destructive); }
+.fc-vf-node[data-state="attention"] .fc-vf-sub { color: var(--fc-sb-danger-text); font-weight: 600; }
+.fc-vf-node[data-state="needs_input"] { color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); border-color: var(--fc-sb-warn); }
+.fc-vf-node[data-state="needs_input"] .fc-vf-sub { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-vf-node[data-state="queued"] .fc-vf-l, .fc-vf-node[data-state="pending"] .fc-vf-l { color: var(--ui-text-secondary); font-weight: 500; }
+.fc-vf-node[data-state="pending"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 45%, var(--ui-stroke-secondary)); }
+.fc-vf-node[data-state="held"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-tertiary) 60%, transparent); background: transparent; }
+.fc-vf-node[data-state="held"] .fc-vf-l { color: var(--ui-text-secondary); font-weight: 500; }
+.fc-vf-node[data-state="fast"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 8%, transparent); border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); }
+.fc-vf-node[data-state="fast"] .fc-vf-sub { color: var(--fc-sb-success-text); font-weight: 600; }
+.fc-vf-node[data-state="ready"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 16%, transparent); border-color: var(--ui-accent); }
+.fc-vf-node[data-state="ready"] .fc-vf-sub { color: var(--fc-sb-accent-text); font-weight: 600; }
+.fc-vf-node[data-state="merged"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 16%, transparent); border-color: color-mix(in srgb, var(--ui-success) 55%, transparent); }
+.fc-vf-node[data-node="gate"] .fc-vf-sub::before { content: "· "; }
+.fc-vf-ai { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.fc-vf-ai > .fc-vf-node { flex-direction: column; gap: 1px; min-height: 36px; padding: 3px 4px; text-align: center; }
+.fc-vf-ai .fc-sb-i { width: 10px; height: 10px; }
+.fc-vf-link, .fc-vf-fork, .fc-vf-join { position: relative; }
+.fc-vf-link { height: 12px; }
+.fc-vf[data-retry] > .fc-vf-link { height: 24px; }
+.fc-vf-link::before, .fc-vf-fork::before, .fc-vf-join::after { content: ""; position: absolute; left: calc(50% - .625px); width: 1.25px; background: var(--vf-edge); }
+.fc-vf-link::before { top: 0; bottom: 4px; }
+.fc-vf-head { position: absolute; bottom: 0; width: 0; height: 0; border-left: 3px solid transparent; border-right: 3px solid transparent; border-top: 4px solid var(--vf-edge); transform: translateX(-50%); }
+.fc-vf-link > .fc-vf-head, .fc-vf-join > .fc-vf-head { left: 50%; }
+.fc-vf-fork { height: 16px; }
+.fc-vf-fork::before { top: 0; height: 6px; }
+.fc-vf-bar { position: absolute; left: calc(25% - 1.5px); right: calc(25% - 1.5px); border: 1.25px solid var(--vf-edge); }
+.fc-vf-fork > .fc-vf-bar { top: 6px; bottom: 4px; border-bottom: 0; border-radius: 5px 5px 0 0; }
+.fc-vf-fork > .fc-vf-head:nth-of-type(2) { left: calc(25% - 1.5px); }
+.fc-vf-fork > .fc-vf-head:nth-of-type(3) { left: calc(75% + 1.5px); }
+.fc-vf-join { height: 16px; }
+.fc-vf-join > .fc-vf-bar { top: 0; height: 6px; border-top: 0; border-radius: 0 0 5px 5px; }
+.fc-vf-join::after { top: 6px; bottom: 4px; }
+.fc-vf[data-held="fail"] > .fc-vf-fork { --vf-edge: color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
+.fc-vf[data-held="pending"] > .fc-vf-fork { --vf-edge: color-mix(in srgb, var(--fc-sb-warn) 70%, transparent); }
+.fc-vf[data-held] > .fc-vf-fork .fc-vf-head, .fc-vf[data-held] > .fc-vf-join .fc-vf-head { display: none; }
+.fc-vf[data-held] > .fc-vf-fork > .fc-vf-bar, .fc-vf[data-held] > .fc-vf-join > .fc-vf-bar { border-style: dashed; }
+.fc-vf[data-held] > .fc-vf-fork::before, .fc-vf[data-held] > .fc-vf-join::after { width: 0; border-left: 1.25px dashed var(--vf-edge); background: none; }
+.fc-vf[data-held] > .fc-vf-join { --vf-edge: color-mix(in srgb, var(--ui-text-tertiary) 55%, transparent); }
+.fc-vf-checks { --ck-c: var(--ui-success); display: grid; gap: 4px; padding: 5px 8px 6px; border: 1px solid color-mix(in srgb, var(--ui-success) 35%, var(--ui-stroke-tertiary)); border-radius: 7px; }
+.fc-vf-checks[data-status="fail"] { --ck-c: var(--dt-destructive); border-color: color-mix(in srgb, var(--dt-destructive) 50%, transparent); background: color-mix(in srgb, var(--dt-destructive) 6%, transparent); }
+.fc-vf-checks[data-status="pending"] { --ck-c: var(--fc-sb-warn); border-color: color-mix(in srgb, var(--fc-sb-warn) 52%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 6%, transparent); }
+.fc-vf-checks[data-status="skipped"] { --ck-c: var(--ui-text-secondary); border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 42%, var(--ui-stroke-secondary)); }
+.fc-vf-ck-head { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 20px; }
+.fc-vf-ck-ico { flex: none; width: 13px; height: 13px; color: var(--ck-c); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.fc-vf-ck-k { min-width: 0; font-size: 11.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; }
+.fc-vf-ck-word { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; font-weight: 600; white-space: nowrap; color: var(--ui-text-secondary); }
+.fc-vf-checks[data-status="pass"] .fc-vf-ck-word { color: var(--fc-sb-success-text); }
+.fc-vf-checks[data-status="fail"] .fc-vf-ck-word { color: var(--fc-sb-danger-text); }
+.fc-vf-checks[data-status="pending"] .fc-vf-ck-word { color: var(--fc-sb-warn-text); }
+.fc-vf-ck-word .fc-sb-i { width: 10px; height: 10px; }
+.fc-vf-ck-list { list-style: none; margin: 0; padding: 4px 0 0; display: grid; gap: 1px; border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-vf-ck { display: flex; align-items: center; gap: 6px; min-width: 0; height: 19px; font-size: 11px; box-sizing: border-box; }
+.fc-vf-ck > .fc-sb-i { width: 11px; height: 11px; }
+.fc-vf-ck > .t { flex: 1 1 auto; min-width: 0; white-space: nowrap; color: var(--ui-text-primary); }
+.fc-vf-ck > .v { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-vf-ck[data-state="pass"] > .fc-sb-i, .fc-vf-ck[data-state="fast"] > .fc-sb-i { color: var(--ui-success); }
+.fc-vf-ck[data-state="fail"] > .fc-sb-i { color: var(--dt-destructive); }
+.fc-vf-ck[data-state="fail"] > .t, .fc-vf-ck[data-state="fail"] > .v { color: var(--fc-sb-danger-text); font-weight: 600; }
+.fc-vf-ck[data-state="pending"] > .fc-sb-i, .fc-vf-ck[data-state="pending"] > .t, .fc-vf-ck[data-state="pending"] > .v { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-vf-ck[data-state="skipped"] > .fc-sb-i, .fc-vf-ck[data-state="skipped"] > .t { color: var(--ui-text-secondary); }
+.fc-vf-why { margin: 0; padding-top: 4px; border-top: 1px solid var(--ui-stroke-tertiary); font-size: 10.5px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
+.fc-vf-why b { font-weight: 600; color: var(--ui-text-primary); }
+.fc-vf-checks[data-status="fail"] .fc-vf-why b { color: var(--fc-sb-danger-text); }
+.fc-vf-checks[data-status="pending"] .fc-vf-why b { color: var(--fc-sb-warn-text); }
+.fc-vf-rail { grid-column: 1; position: relative; pointer-events: none; }
+.fc-vf-rail[data-from="checks"] { grid-row: 1 / 3; }
+.fc-vf-rail[data-from="verify"] { grid-row: 1 / 5; }
+.fc-vf-rail > svg { position: absolute; top: 13px; left: 1px; width: calc(100% - 1px); overflow: visible; }
+.fc-vf-rail[data-from="checks"] > svg { height: calc(100% - 13px + 15px); }
+.fc-vf-rail[data-from="verify"] > svg { height: calc(100% - 13px + 18px); }
+.fc-vf-rail path { fill: none; stroke-width: 1.3; vector-effect: non-scaling-stroke; }
+.fc-vf-rail > .fc-vf-rhead { position: absolute; top: 9.5px; right: -3px; width: 0; height: 0; border-top: 3.5px solid transparent; border-bottom: 3.5px solid transparent; border-left: 5px solid var(--rail-c); }
+.fc-vf-pill { grid-column: 1 / -1; grid-row: 2; justify-self: start; align-self: center; position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 3px; height: 16px; padding: 0 6px 0 4px; box-sizing: border-box; border: 1px solid; border-radius: 999px; font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.fc-vf-pill .fc-sb-i { width: 9px; height: 9px; stroke-width: 1.5; }
+.fc-vf[data-retry="active"] { --rail-c: var(--fc-sb-warn); }
+.fc-vf[data-retry="active"] .fc-vf-rail path { stroke: var(--rail-c); stroke-dasharray: 4 4; animation: fc-vf-up 1.2s linear infinite; }
+.fc-vf[data-retry="active"] .fc-vf-pill { color: var(--fc-sb-warn-text); border-color: color-mix(in srgb, var(--fc-sb-warn) 60%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 16%, var(--fc-sb-unit-bg, var(--ui-bg-sidebar, transparent))); }
+.fc-vf[data-retry="muted"] { --rail-c: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-vf[data-retry="muted"] .fc-vf-rail path { stroke: var(--rail-c); }
+.fc-vf[data-retry="muted"] .fc-vf-pill { color: var(--ui-text-secondary); border-color: var(--ui-stroke-secondary); background: var(--fc-sb-unit-bg, var(--ui-bg-sidebar, transparent)); }
+@keyframes fc-vf-up { to { stroke-dashoffset: 16; } }
+.fc-vf-spin { flex: none; display: inline-block; width: 10px; height: 10px; box-sizing: border-box; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: fc-sb-rot 0.9s linear infinite; }
+@container fc-unit (min-width: 400px) {
+  .fc-vf-ck-list { display: flex; gap: 6px; padding-top: 5px; }
+  .fc-vf-ck > .t { flex: none; }
+  .fc-vf-ck > .v { margin-left: auto; padding-left: 4px; }
+  .fc-vf-ck { flex: 1 1 auto; height: 22px; padding: 0 7px; gap: 5px; border: 1px solid var(--ui-stroke-secondary); border-radius: 5px; }
+  .fc-vf-ck[data-state="pass"], .fc-vf-ck[data-state="fast"] { border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); }
+  .fc-vf-ck[data-state="fail"] { border-color: var(--dt-destructive); background: color-mix(in srgb, var(--dt-destructive) 12%, transparent); }
+  .fc-vf-ck[data-state="pending"] { border-style: dashed; border-color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 10%, transparent); }
+  .fc-vf-ck[data-state="skipped"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 48%, var(--ui-stroke-secondary)); }
+}
+.fc-sb-unit[data-state="merged"] .fc-vf, .fc-sb-unit[data-state="done"] .fc-vf { opacity: 0.82; }
 
 /* spotlight cards, publish CTA, fix-round pill */
 .fc-sb-spot { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -1042,8 +1112,8 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 /* reduced motion: static fallbacks for every sidebar animation */
 @media (prefers-reduced-motion: reduce) {
   .fc-sb .fc-sb-spin { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
-  .fc-sb .fc-sb-flow-spin { animation: none; stroke-dasharray: 2 2.4; }
-  .fc-sb .fc-sb-flow-loop .arc { animation: none; }
+  .fc-sb .fc-vf-spin { animation: none; border-right-color: currentColor; border-style: dotted; }
+  .fc-sb .fc-vf[data-retry="active"] .fc-vf-rail path { animation: none; }
   .fc-sb .fc-sb-dot[data-status="running"] { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
   .fc-sb .fc-sb-chev { transition: none; }
 }
@@ -1212,7 +1282,16 @@ const RIGOR_HINT: Readonly<Record<string, string>> = {
   standard: 'Single cross-model code check + behavior check.',
   high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
 }
-const REPO_FIELD_ORDER = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor']
+const REPO_FIELD_ORDER = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci']
+const REPO_FIELD_LABELS: Readonly<Record<string, string>> = {
+  default_branch: 'default branch', merge_policy: 'merge policy', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
+  design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate'
+}
+const CI_PREGATE_TITLES: Readonly<Record<string, string>> = {
+  auto: 'auto: high-rigor PRs wait for GitHub CI',
+  always: 'always: every PR waits for GitHub CI',
+  never: 'never: automated checks run locally only'
+}
 const REPOS_QUERY_KEY = ['factonio', 'repos']
 const REPO_COLS = 6
 
@@ -1277,7 +1356,8 @@ function seedRepoDraft(repo: Wire, defaults: Wire): Record<string, Wire> {
     max_fix_rounds: repo.max_fix_rounds == null ? '' : String(repo.max_fix_rounds),
     design_provider: repo.design_provider ? String(repo.design_provider) : '',
     design_approval: repo.design_approval ? String(repo.design_approval) : '',
-    default_rigor: repo.default_rigor ? String(repo.default_rigor) : ''
+    default_rigor: repo.default_rigor ? String(repo.default_rigor) : '',
+    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : ''
   }
 }
 
@@ -1293,7 +1373,8 @@ function normalizeRepoDraft(d: Wire): Record<string, Wire> {
     max_fix_rounds: Number.isSafeInteger(n) ? String(n) : rounds,
     design_provider: d.design_provider || null,
     design_approval: d.design_approval || null,
-    default_rigor: d.default_rigor || null
+    default_rigor: d.default_rigor || null,
+    gate_verify_on_ci: d.gate_verify_on_ci || null
   }
 }
 
@@ -1358,6 +1439,40 @@ function rigorHint(draft: Wire, defaults: Wire) {
   const effective = draft.default_rigor || defaults?.default_rigor || 'standard'
   const base = RIGOR_HINT[effective] || `Rigor ${effective}.`
   return draft.default_rigor ? base : `${base} (inherited)`
+}
+
+// Live CI pre-gate hint from the draft and the effective Rigor (the `auto` policy depends on it).
+function ciPreGateHint(draft: Wire, repo: Wire, defaults: Wire) {
+  const own = CI_PREGATE_OPTIONS.includes(draft.gate_verify_on_ci) ? draft.gate_verify_on_ci : null
+  const effective = own || resolveGateVerifyOnCi({}, defaults).effective
+  const rigor = draft.default_rigor || defaults?.default_rigor || 'standard'
+  let base
+  if (effective === 'auto') {
+    base = rigor === 'high'
+      ? 'High-rigor PRs wait for GitHub CI before AI checks run — this repository is high rigor, so its PRs wait.'
+      : 'High-rigor PRs wait for GitHub CI before AI checks run; this repository is standard, so automated checks run locally.'
+  } else if (effective === 'always') base = 'Every PR waits for GitHub CI before AI checks run.'
+  else if (effective === 'never') base = 'Automated checks run locally only; GitHub CI is checked at the Merge Gate.'
+  else return 'The global CI pre-gate setting is invalid; pick a policy for this repository.'
+  return `${base} Local branches always skip remote CI.${own ? '' : ' (inherited)'}`
+}
+
+// Clearable CI pre-gate: solid accent dot for an override (hollow ring for `never`), dashed ring when
+// inherited; an unknown effective value fails closed to `—` with no dot.
+// Older backends never send the CI pre-gate keys: render nothing rather than an unknown policy.
+const hasCiPreGate = (repo: Wire, defaults: Wire) => ['gate_verify_on_ci', 'effective_gate_verify_on_ci'].some(k => Object.hasOwn(plainObj(repo), k)) || Object.hasOwn(plainObj(defaults), 'gate_verify_on_ci')
+function CiPreGatePill({ repo, defaults }: { repo: Wire; defaults: Wire }) {
+  if (!hasCiPreGate(repo, defaults)) return null
+  const c = resolveGateVerifyOnCi(repo, defaults)
+  const v = c.effective
+  return jsxs('span', {
+    className: 'fc-pol',
+    'data-field': 'gate_verify_on_ci',
+    'data-src': c.inherited ? 'inherit' : 'set',
+    'data-pol': v ?? undefined,
+    title: `CI pre-gate ${v ? CI_PREGATE_TITLES[v] : 'unknown'}${c.inherited ? ' (inherited)' : ' (repository override)'}`,
+    children: [jsx('span', { key: 'k', className: 'fc-pol-k', children: 'CI' }), ' ', v ?? '—', c.inherited ? jsx('span', { key: 'sr', className: 'fc-sr', children: ' (inherited)' }) : null]
+  })
 }
 
 function DesignTag({ value, effective, resolved }: { value: Wire; effective: Wire; resolved: Wire }) {
@@ -1497,7 +1612,8 @@ function RepoRow({ repo: r, defaults, editing, busy, editorId, onEdit, buttonRef
           children: [
             jsx(PolicyPill, { key: 'm', field: 'merge_policy', label: 'merge', value: r.merge_policy }),
             jsx(PolicyPill, { key: 'p', field: 'publish_policy', label: 'publish', value: resolvePublishPolicy(r, defaults) }),
-            jsx('span', { key: 'r', className: 'fc-pol fc-pol--n', 'data-field': 'max_fix_rounds', title: 'Max fix rounds', children: rounds == null ? '— fix' : `${rounds} fix` })
+            jsx('span', { key: 'r', className: 'fc-pol fc-pol--n', 'data-field': 'max_fix_rounds', title: 'Max retries', children: rounds == null ? '— retries' : plural(rounds, 'retry', 'retries') }),
+            jsx(CiPreGatePill, { key: 'c', repo: r, defaults })
           ]
         })
       }),
@@ -1695,11 +1811,12 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
     msg = `Fix ${plural(errorCount, 'field', 'fields')} to save.`
     msgClass = 'fc-ed-msg fc-ed-msg--err'
   } else if (count) {
-    msg = `${plural(count, 'unsaved change', 'unsaved changes')} · ${Object.keys(changes).map(k => k.replace(/_/g, ' ')).join(', ')}`
+    msg = `${plural(count, 'unsaved change', 'unsaved changes')} · ${Object.keys(changes).map(k => REPO_FIELD_LABELS[k] || k).join(', ')}`
     msgClass = 'fc-ed-msg fc-ed-msg--dirty'
   }
 
   const label = repo.repo || repo.slug
+  const ciField = hasCiPreGate(repo, defaults)
   return jsx('tr', {
     className: 'fc-repo-ed',
     'data-editing': 'true',
@@ -1752,11 +1869,11 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
               }),
               field({
                 name: 'max_fix_rounds',
-                label: 'Max fix rounds',
-                hint: 'Whole number, 1 or more.',
+                label: 'Max retries',
+                hint: 'Retries before a Unit needs you (whole number, 1 or more).',
                 control: (props: Wire) => jsx('input', { ...props, ref: roundsRef, className: 'fc-input', type: 'number', min: 1, step: 1, inputMode: 'numeric' })
               })
-            ] }), jsxs('div', { key: 'r2', className: 'fc-ed-row fc-ed-row--3', 'data-row': 'design', children: [
+            ] }), jsxs('div', { key: 'r2', className: `fc-ed-row fc-ed-row--${ciField ? 4 : 3}`, 'data-row': 'verify', children: [
               field({
                 name: 'design_provider',
                 label: 'Design provider',
@@ -1771,7 +1888,7 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
               }),
               field({
                 name: 'default_rigor',
-                label: 'Default rigor',
+                label: 'Rigor',
                 hint: rigorHint(draft, defaults),
                 control: (props: Wire) => jsx('select', {
                   ...props,
@@ -1784,7 +1901,13 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
                       : null
                   ]
                 })
-              })
+              }),
+              ciField ? field({
+                name: 'gate_verify_on_ci',
+                label: 'CI pre-gate',
+                hint: ciPreGateHint(draft, repo, defaults),
+                control: select(CI_PREGATE_OPTIONS, `Inherit (${resolveGateVerifyOnCi({}, defaults).effective || 'unknown'})`)
+              }) : null
             ] })]
           }),
           jsxs('div', {
@@ -1943,9 +2066,10 @@ function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: Wire }) {
                 children: [
                   'Global defaults: merge ', mono(defaults.merge_policy || 'auto'),
                   ' · publish ', mono(resolvePublishPolicy({}, defaults) || 'unknown'),
-                  ' · ', roundsDefault == null ? 'default fix rounds' : plural(roundsDefault, 'fix round', 'fix rounds'),
+                  ' · ', roundsDefault == null ? 'default retries' : plural(roundsDefault, 'retry', 'retries'),
                   ' · design ', mono(`${defaults.design_provider || 'auto'} (${defaults.design_approval || 'ask'})`),
-                  ' · rigor ', mono(defaults.default_rigor || 'standard')
+                  ' · rigor ', mono(defaults.default_rigor || 'standard'),
+                  ...(hasCiPreGate({}, defaults) ? [' · CI pre-gate ', mono(resolveGateVerifyOnCi({}, defaults).effective || 'unknown')] : [])
                 ]
               })
             ]
@@ -1972,7 +2096,7 @@ function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: Wire }) {
                 children: [
                   jsx('th', { key: 'r', scope: 'col', children: 'Repository' }),
                   jsx('th', { key: 'b', scope: 'col', children: 'Branch' }),
-                  jsx('th', { key: 'g', scope: 'col', title: 'Merge policy · publish policy · max fix rounds', children: 'PR gates' }),
+                  jsxs('th', { key: 'g', scope: 'col', title: 'Merge policy · publish policy · max retries · CI pre-gate', children: ['PR gates', jsx('span', { key: 's', className: 'fc-th-sub', children: 'merge · publish · retries · CI' })] }),
                   jsx('th', { key: 'd', scope: 'col', title: 'Design provider · design approval', children: 'Design' }),
                   jsx('th', { key: 'g2', scope: 'col', children: 'Rigor' }),
                   jsx('th', { key: 'a', scope: 'col', className: 'fc-act', children: 'Harness & actions' })
@@ -2001,9 +2125,9 @@ const TRAIL_PHASE_GROUPS = [['define', 'design', 'implement', 'verify', 'publish
 const TRAIL_TONE: Readonly<Record<string, string>> = {
   merged: 'ok', pass: 'ok', approved: 'ok', ready: 'ok', published: 'ok',
   synthesized: 'ok', verified_fix: 'ok', decided: 'ok', clean: 'ok',
-  reject: 'bad', stalled: 'bad', dead_worker: 'bad', blocked: 'bad', refused: 'bad', error: 'bad',
+  fail: 'bad', reject: 'bad', stalled: 'bad', dead_worker: 'bad', blocked: 'bad', refused: 'bad', error: 'bad',
   stop_the_line: 'bad', fix_incomplete: 'bad', no_winner: 'bad', proof_failed: 'bad', product_regression: 'bad',
-  inconclusive: 'warn', pivot: 'warn', escape: 'warn',
+  inconclusive: 'warn', pending: 'warn', pivot: 'warn', escape: 'warn',
   flaky: 'warn', not_reproduced: 'warn', tie: 'warn', harness_gap: 'warn', doc_drift: 'warn',
   spawned: 'info', recorded: 'info', queued: 'info',
   actionable: 'info', no_action: 'info', superseded: 'info', abandoned: 'warn', archived: 'info'
@@ -2022,7 +2146,8 @@ const DECISION_TITLES: Readonly<Record<string, string>> = {
   verify_diff_verdict: 'Code check verdict', verify_blackbox_verdict: 'Behavior check verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
   harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_implement: 'Spawn build',
   arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override',
-  close_pr: 'PR closed', archive_workstream: 'Workstream archived'
+  close_pr: 'PR closed', archive_workstream: 'Workstream archived',
+  deterministic_verify: 'Automated checks'
 }
 // "pr_merged" -> "PR merged"
 function humanDecision(code: Wire) {
@@ -2168,12 +2293,40 @@ function wave5Pills(d: Wire, e: Wire, gh: Wire, used: Wire) {
   return out
 }
 
+// `deterministic_verify` (Automated checks) pills, in order: PR or branch → base, Harness, Formal, CI,
+// Fast-path, short SHA. Only enums and the target reach a pill; the receipt's objects never fall through.
+const AC_TONE: Readonly<Record<string, string>> = { pass: 'ok', fail: 'bad', pending: 'warn', skipped: 'muted' }
+function automatedChecksPills(e: Wire, prPill: Wire) {
+  const out = prPill ? [prPill] : []
+  if (!prPill && typeof e.branch === 'string' && e.branch) {
+    const base = typeof e.base_branch === 'string' && e.base_branch ? ` → ${e.base_branch}` : ''
+    out.push({ key: 'branch', text: `${e.branch.slice(0, 48)}${base}`, title: `Branch ${e.branch}${base}` })
+  }
+  const st = (key: Wire, label: Wire, full: Wire, v: Wire, extra = '') => {
+    const s = statusOf(v)
+    if (typeof s === 'string' && CHECK_STATUSES.has(s)) out.push({ key, label, text: s, tone: AC_TONE[s], title: `${full} ${s}${extra}` })
+  }
+  const policy = statusOf(e.ci_gate) !== undefined && CI_PREGATE_OPTIONS.includes(e.ci_gate?.policy) ? e.ci_gate.policy : null
+  st('harness', 'Harness', 'Harness', e.local_layer_a)
+  st('formal', 'Formal', 'Formal Check', e.formal_spec)
+  st('ci', 'CI', 'GitHub CI', e.ci_gate, policy ? ` · CI pre-gate ${policy}` : '')
+  if (e.blackbox_mode === 'layer_a_deterministic') out.push({ key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' })
+  if (typeof e.head_sha === 'string' && e.head_sha) out.push({ key: 'head_sha', text: e.head_sha.slice(0, 7), title: 'Commit' })
+  return out
+}
+
 // Ordered evidence pills: { key, text, label?, tone?, href?, title }.
 function evidencePills(d: Wire, gh: Wire) {
   const raw = d?.evidence && typeof d.evidence === 'object' && !Array.isArray(d.evidence) ? d.evidence : {}
   const e = safeEvidence(raw)
   const has = (k: Wire) => e[k] != null && e[k] !== ''
   const out = []
+  if (d?.decision === 'deterministic_verify') {
+    const n = Number(e.pr_number)
+    const ok = has('pr_number') && Number.isSafeInteger(n) && n > 0
+    const href = ok && gh ? `https://github.com/${gh}/pull/${n}` : null
+    return automatedChecksPills(e, ok ? { key: 'pr_number', text: `PR #${n}`, href, title: href ? `Open ${gh}#${n}` : `PR #${n}` } : null)
+  }
   if (has('pr_number')) {
     const n = Number(e.pr_number)
     const href = gh && Number.isSafeInteger(n) && n > 0 ? `https://github.com/${gh}/pull/${n}` : null
@@ -2243,8 +2396,8 @@ function trailWsLabel(tenant: Wire, ghRepos: Wire) {
 const ROUTINE_DECISIONS = new Set(['pr_gate', 'bootstrap_verify'])
 // Mirrors trail.py `_routine_sql`: these results keep a routine code visible under Key Decisions.
 const ROUTINE_KEEP_RESULTS = new Set(['proof_failed', 'product_regression', 'error', 'refused', 'escalated'])
-const ATTENTION_RESULTS = new Set(['reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete'])
-const TIER1_RESULTS = new Set(['reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
+const ATTENTION_RESULTS = new Set(['fail', 'reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete'])
+const TIER1_RESULTS = new Set(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
 const AUDIT_KINDS = ['gate_loosening', 'unclosed_escalation', 'weak_evidence', 'missing_evidence']
 const AUDIT_KIND_LABEL: Readonly<Record<string, string>> = { gate_loosening: 'gate loosening', missing_evidence: 'missing evidence', weak_evidence: 'weak evidence', unclosed_escalation: 'unclosed escalation' }
 const AUDIT_SEVERITY: Readonly<Record<string, string>> = { gate_loosening: 'high', unclosed_escalation: 'medium', weak_evidence: 'medium', missing_evidence: 'low' }
@@ -2469,6 +2622,8 @@ function trailPath({ tenant, limit = TRAIL_LIMIT, signal, q }: { tenant?: Wire; 
 const SCAN_ORDER = ['pr_number', 'branch', 'base_branch', 'head_sha']
 function scanEvidence(d: Wire, gh: Wire, max = 3) {
   const pills = evidencePills(d, gh)
+  // Automated checks keep their fixed order: the target plus Harness, Formal and CI stay visible.
+  if (d?.decision === 'deterministic_verify') return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) }
   const ranked = [...pills].sort((a, b) => {
     const ra = SCAN_ORDER.indexOf(a.key)
     const rb = SCAN_ORDER.indexOf(b.key)
@@ -2962,7 +3117,8 @@ function DecisionRow({ ctx, d, gh, tier, findings, open, tab, flash, superseded,
   const human = low(d.actor) === 'human'
   const tone = ROW_TONE(d.result)
   const hardFail = ['escape', 'watchdog'].includes(low(d.phase)) || TIER1_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision))
-  const accent = tier !== 1 ? undefined : hardFail || findings.some((f: Wire) => f.kind === 'gate_loosening') ? 'bad' : 'warn'
+  const waiting = d.decision === 'deterministic_verify' && low(d.result) === 'pending'
+  const accent = tier !== 1 ? (waiting ? 'warn' : undefined) : hardFail || findings.some((f: Wire) => f.kind === 'gate_loosening') ? 'bad' : 'warn'
   const title = humanDecision(d.decision)
   const supBy = superseded && Array.isArray(d.superseded_by) && d.superseded_by.length ? String(d.superseded_by[0]) : null
   // Collapsed rows stay scannable: 2 evidence pills after an audit / superseded badge, else 3.
@@ -4672,7 +4828,7 @@ function TrailItem({ d, why, hideCard }: { d: Wire; why: Wire; hideCard: Wire })
   const whyText = why ? barrierStr(d.why) : null
   const sup = !!d.is_superseded
   const pills = evidencePills(d, null).filter(p => !(hideCard && p.key === 'card_id'))
-  const max = 3
+  const max = d.decision === 'deterministic_verify' ? 4 : 3
   const chip = (p: Wire) => jsx('span', {
     key: p.key,
     className: 'fc-sb-chip',
@@ -5785,13 +5941,13 @@ function isUnitMerged(unit: Wire, wsMeta: Wire, wsTrail: Wire) {
   })
 }
 
-// Rounds in order: `Round 1`, `Fix 1`, `Fix 2`… Each verify card joins the implement card it
+// Rounds in order: `Round 1`, `Retry 1`, `Retry 2`… Each verify card joins the implement card it
 // links to via `parents`, else the newest implement card created before it.
 function computeUnitRounds(unitCards: Wire) {
   const cards = (Array.isArray(unitCards) ? unitCards : []).filter(c => c && typeof c === 'object').sort(byChrono)
   const impls = cards.filter(c => c.phase === 'implement')
   if (!impls.length) return cards.length ? [{ index: 0, label: 'Round 1', implCard: null, verifyCards: cards, cards }] : []
-  const rounds = impls.map((implCard, index) => ({ index, label: index === 0 ? 'Round 1' : `Fix ${index}`, implCard, verifyCards: [] as Wire[], cards: [implCard] }))
+  const rounds = impls.map((implCard, index) => ({ index, label: index === 0 ? 'Round 1' : `Retry ${index}`, implCard, verifyCards: [] as Wire[], cards: [implCard] }))
   const roundOf = new Map(impls.map((c, i) => [String(c.id), i]))
   for (const c of cards) {
     if (c.phase === 'implement') continue
@@ -5857,31 +6013,159 @@ function mergedVerifyFallback(rounds: Wire, phase: Wire, panels: Wire) {
   return 'pending'
 }
 
-// { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state } }. Code and Behavior
-// reflect the current (newest) round only, so a fresh fix round reads `pending`, never stale;
-// only a merged unit falls back to the earlier round that verified it (mergedVerifyFallback).
-function computeUnitFlow(unit: Wire, panels: Wire, isMerged: Wire, maxFixRounds: Wire) {
+// { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state }, checks, retry }. Code and
+// Behavior reflect the current (newest) round only, so a fresh fix round reads `pending`, never stale;
+// only a merged unit falls back to the earlier round that verified it (mergedVerifyFallback). The
+// optional `checks` (resolveUnitPhase3a) holds lane-less Code / Behavior Checks (`held`) while Automated
+// Checks fail or wait, and marks a lane-less Behavior Check `fast` on an earned Harness fast-path.
+function computeUnitFlow(unit: Wire, panels: Wire, isMerged: Wire, maxFixRounds: Wire, checks: Wire = null) {
   const cards = Array.isArray(unit?.cards) ? unit.cards : []
   const rounds = Array.isArray(unit?.rounds) ? unit.rounds : computeUnitRounds(cards)
   const active = activeVerifyLanes(rounds[rounds.length - 1])
   const impls = cards.filter((c: Wire) => c && c.phase === 'implement')
   const latestImpl = latestCard(impls)
-  const check = (ph: Wire) => (isMerged && !active[ph].length ? mergedVerifyFallback(rounds, ph, panels) : flowNodeState(active[ph], cards, panels))
+  const ck = checks && typeof checks === 'object' ? checks : null
+  const check = (ph: Wire) => {
+    if (active[ph].length) return flowNodeState(active[ph], cards, panels)
+    if (isMerged) return mergedVerifyFallback(rounds, ph, panels)
+    if (ck?.blocked) return 'held'
+    if (ck?.fastPath && ph === 'verify-blackbox') return 'fast'
+    return 'pending'
+  }
   const diff = check('verify-diff')
   const bb = check('verify-blackbox')
   const panelHeld = ([['verify-diff', diff], ['verify-blackbox', bb]] as const).some(([ph, s]) => s !== 'done' && lanesPanelId(active[ph]))
   let gate
-  if (unit?.kind === 'local') gate = { label: 'Publish', state: unit.publishReady && !panelHeld ? 'ready' : 'pending' }
-  else gate = isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Gate', state: 'pending' }
+  if (unit?.kind === 'local') gate = { label: 'Publish', state: unit.publishReady && !panelHeld && !ck?.blocked ? 'ready' : 'pending' }
+  else gate = isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Merge Gate', state: 'pending' }
   const count = Math.max(0, impls.length - 1)
   const complete = !!isMerged || !!unit?.isComplete
+  const max = posInt(maxFixRounds) ? maxFixRounds : null
+  const state = count === 0 ? 'hidden' : complete ? 'muted' : 'active'
+  // A Retry came from Code / Behavior Check when the round before it ran AI checks, else from Automated Checks.
+  const prev = rounds.length > 1 ? rounds[rounds.length - 2] : null
+  const from = prev && (prev.verifyCards || []).length ? 'verify' : ck ? 'checks' : 'verify'
   return {
     impl: latestImpl ? flowNodeState([latestImpl], cards, panels) : 'pending',
     diff,
     bb,
     gate,
-    fixLoop: { count, max: posInt(maxFixRounds) ? maxFixRounds : null, state: count === 0 ? 'hidden' : complete ? 'muted' : 'active' }
+    fixLoop: { count, max, state },
+    checks: ck ? ck.status : null,
+    retry: count ? { n: count, max, state, from } : null
   }
+}
+
+// --- Automated Checks (`deterministic_verify`) view -----------------------------------------
+// GET /cards `workstreams[tenant].deterministic_gates` (newest per target) or, on older backends, the
+// newest active `deterministic_verify` /trail row → one Unit's scrubbed view. Only enums, counts and the
+// fixed phrases below ever reach the sidebar: never errors, paths, filenames or raw output.
+const CHECK_STATUSES = new Set(['pass', 'fail', 'pending', 'skipped'])
+const checkStatus = (s: Wire, dflt: Wire) => (typeof s === 'string' && CHECK_STATUSES.has(s) ? s : dflt)
+const statusOf = (v: Wire) => (typeof v === 'string' ? v : v && typeof v === 'object' ? v.status : undefined)
+const countOf = (v: Wire) => (Number.isInteger(v) && v >= 0 ? v : 0)
+const ratio = (a: Wire, b: Wire) => (b > 0 ? `${a}/${b}` : null)
+const plainObj = (v: Wire) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
+// Canonical `owner-repo` slug (the backend's `repo_slug`): `acme/api` and `acme-api` name one repository.
+const repoKey = (r: Wire) => low(r).replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
+// A repo-scoped Unit only takes a receipt naming the same repository (a repo-less receipt never matches),
+// so same-number PRs from distinct repositories in one workstream never share Automated Checks.
+function gateMatchesUnit(g: Wire, unit: Wire, gateRepo: Wire) {
+  const want = repoKey(unit?.repo)
+  if (want && repoKey(gateRepo) !== want) return false
+  if (unit?.kind === 'pr') return g.target_mode === 'pr' && posInt(unit.number) && g.pr_number === unit.number
+  return unit?.kind === 'local' && g.target_mode === 'local' && typeof g.branch === 'string' && g.branch === unit.branch
+}
+// One GET /cards summary or raw trail receipt → the same flat shape (both wire forms, fail closed).
+function normalizeGate(g: Wire, decisionId: Wire) {
+  const counts = plainObj(g.counts)
+  const fs = plainObj(g.formal_spec)
+  const ci = plainObj(g.ci_gate)
+  const hooks = Array.isArray(g.hook_results) ? g.hook_results : null
+  const gl = g.gate_loosening
+  const loosened = typeof gl === 'boolean' ? gl : !(gl && typeof gl === 'object' && gl.loosened === false)
+  return {
+    status: g.status,
+    harnessPresent: g.harness_present,
+    targetMode: g.target_mode,
+    harness: statusOf(g.local_layer_a),
+    harnessPassed: hooks ? hooks.filter((h: Wire) => h && h.ok === true).length : countOf(counts.harness_passed),
+    harnessTotal: hooks ? hooks.length : countOf(counts.harness_total),
+    formal: statusOf(g.formal_spec),
+    formalInSync: typeof g.formal_in_sync === 'boolean' ? g.formal_in_sync : fs.in_sync === true,
+    formalHooks: countOf(counts.formal_hooks ?? fs.hook_count),
+    formalStale: countOf(counts.formal_stale ?? fs.stale_count),
+    ci: ci.status,
+    ciPolicy: typeof ci.policy === 'string' && CI_PREGATE_OPTIONS.includes(ci.policy) ? ci.policy : null,
+    ciPassed: countOf(counts.ci_passed ?? ci.checks_passed),
+    ciFailed: countOf(counts.ci_failed ?? ci.checks_failed),
+    ciPending: countOf(counts.ci_pending ?? ci.checks_pending),
+    loosened,
+    findings: countOf(counts.gate_loosening_findings ?? (Array.isArray(plainObj(gl).findings) ? gl.findings.length : 0)),
+    fastMode: g.blackbox_mode === 'layer_a_deterministic',
+    ts: g.ts,
+    decisionId: typeof decisionId === 'string' ? decisionId : null
+  }
+}
+function unitGate(unit: Wire, gates: Wire, trailRows: Wire) {
+  const g = (Array.isArray(gates) ? gates : []).find(x => x && typeof x === 'object' && gateMatchesUnit(x, unit, x.repo_slug || x.repo))
+  if (g) return normalizeGate(g, g.decision_id)
+  const rows = (Array.isArray(trailRows) ? trailRows : []).filter(d => d && d.decision === 'deterministic_verify' && !d.is_superseded &&
+    d.evidence && typeof d.evidence === 'object' && gateMatchesUnit(d.evidence, unit, d.repo_slug || d.evidence.repo))
+  const row = rows.sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0]
+  return row ? normalizeGate({ ...row.evidence, blackbox_mode: undefined, ts: row.ts }, row.id) : null
+}
+function gateReason(n: Wire, status: Wire, harness: Wire, formal: Wire, ci: Wire) {
+  if (status === 'fail') {
+    const lead = 'AI checks held'
+    if (n.loosened) return [lead, `Gate Loosening detected (${plural(n.findings || 1, 'finding', 'findings')})`]
+    if (harness.state === 'fail') return [lead, harness.n ? `Harness failed (${harness.n} checks passed)` : 'Harness failed']
+    if (formal.state === 'fail') return [lead, n.formalInSync ? 'Formal Check failed' : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`]
+    if (ci.state === 'fail') return [lead, ci.n ? `GitHub CI failed (${ci.n} checks passed)` : 'GitHub CI failed']
+    return [lead, 'Automated Checks failed']
+  }
+  if (status === 'pending') return ['Waiting on GitHub CI', `${plural(n.ciPending, 'check', 'checks')} pending`]
+  if (status === 'skipped') return ['No Harness in this repository', 'AI checks run directly']
+  return [null, null]
+}
+// Without a Harness only the Harness pillar is skipped: a failing or pending receipt (or GitHub CI)
+// still holds the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
+function noHarnessStatus(status: Wire, ciState: Wire) {
+  if (status !== 'pass' && status !== 'skipped') return status
+  return ciState === 'fail' || ciState === 'pending' ? ciState : 'skipped'
+}
+// null when no receipt matches the Unit, or when its newest Build started after the receipt (a Retry
+// whose checks have not run yet). Unknown statuses read `pending`: fail closed, never `pass`.
+function resolveUnitPhase3a(unit: Wire, gates: Wire, trailRows: Wire = null) {
+  const n = unitGate(unit, gates, trailRows)
+  if (!n) return null
+  const gateAt = trailMs(n.ts)
+  const impl = latestCard((Array.isArray(unit?.cards) ? unit.cards : []).filter((c: Wire) => c && c.phase === 'implement'))
+  if (impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt) return null
+  const noHarness = n.harnessPresent === false
+  const ciState = checkStatus(n.ci, 'pending')
+  const status = noHarness ? noHarnessStatus(checkStatus(n.status, 'pending'), ciState) : checkStatus(n.status, 'pending')
+  const fastPath = n.fastMode && status === 'pass'
+  let hState = noHarness ? 'skipped' : n.loosened ? 'fail' : checkStatus(n.harness, 'pending')
+  if (fastPath && hState === 'pass') hState = 'fast'
+  const harness = { state: hState, n: n.loosened || noHarness ? null : ratio(n.harnessPassed, n.harnessTotal) }
+  const formal = { state: checkStatus(n.formal, 'skipped') }
+  const ci = { state: ciState, n: ciState === 'skipped' ? null : ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending), policy: n.ciPolicy }
+  let [lead, reason] = gateReason(n, status, harness, formal, ci)
+  if (!lead && fastPath) lead = 'Behavior Check covered by Harness'
+  else if (!lead && status === 'pass' && n.targetMode === 'local') [lead, reason] = ['Local branch', 'GitHub CI skipped']
+  return { status, fastPath, blocked: status === 'fail' || status === 'pending', harness, formal, ci, lead, reason, decisionId: n.decisionId }
+}
+
+// GET /repos repo + defaults → CI pre-gate display; unknown or invalid → effective null ("—").
+const CI_PREGATE_OPTIONS = ['auto', 'always', 'never']
+function resolveGateVerifyOnCi(repo: Wire, defaults: Wire) {
+  const ok = (v: Wire) => (typeof v === 'string' && CI_PREGATE_OPTIONS.includes(v) ? v : null)
+  const r = plainObj(repo)
+  const value = ok(r.gate_verify_on_ci)
+  let effective = value
+  if (!effective) effective = Object.hasOwn(r, 'effective_gate_verify_on_ci') ? ok(r.effective_gate_verify_on_ci) : ok(plainObj(defaults).gate_verify_on_ci)
+  return { value, inherited: !value, effective }
 }
 
 const PANEL_HOLD_RANK: Readonly<Record<string, number>> = { reject: 3, inconclusive: 2, pending: 1 }
@@ -5907,6 +6191,8 @@ function unitStatus(cards: Wire, wsCards: Wire, f: Wire) {
     return { state: 'attention', tone: 'bad', badge: rej ? 'Rejected' : 'Blocked', word: rej ? 'rejected' : 'blocked' }
   }
   if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
+  if (f.checks === 'fail') return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'automated checks blocked' }
+  if (f.checks === 'pending') return { state: 'gate_wait', tone: 'warn', badge: 'Waiting on CI', word: 'waiting on GitHub CI' }
   if (f.panelHold === 'reject') return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'panel rejected' }
   if (f.panelHold === 'inconclusive') return { state: 'attention', tone: 'warn', badge: 'Inconclusive', word: 'panel inconclusive' }
   const running = latestCard(cards.filter((c: Wire) => c.status === 'running'))
@@ -5932,14 +6218,18 @@ function buildUnit(key: Wire, cards: Wire, wsCards: Wire, o: Wire) {
   const human = publishIds.length > 0
   const allDone = cards.every((c: Wire) => statusBucket(c, wsCards) === 'done')
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
-  const status = unitStatus(cards, wsCards, { human, merged, allDone, panelHold })
+  const branch = kind === 'local' ? key.slice('local:'.length) : null
+  const gates = o.wsMeta && typeof o.wsMeta === 'object' ? o.wsMeta.deterministic_gates : null
+  const checks = resolveUnitPhase3a({ kind, number, repo, branch, cards }, gates, o.trailRows)
+  const held = !merged && !!checks?.blocked
+  const status = unitStatus(cards, wsCards, { human, merged, allDone, panelHold, checks: held ? checks.status : null })
   const unit: Record<string, Wire> = {
     key,
     kind,
     number,
     repo,
     url: prCards.map((c: Wire) => safePrUrl(c.pr)).find(Boolean) || null,
-    branch: kind === 'local' ? key.slice('local:'.length) : null,
+    branch,
     title: barrierStr(stripTag(titleCard.title)) || '',
     cards,
     visible: cards.filter((c: Wire) => o.visibleSet.has(c)),
@@ -5951,11 +6241,12 @@ function buildUnit(key: Wire, cards: Wire, wsCards: Wire, o: Wire) {
     publishIds,
     panelHold,
     activePanelIds: activePanelIds(rounds),
+    checks,
     ...status,
-    isComplete: !human && status.state !== 'needs_input' && (merged || (allDone && !panelHold)),
+    isComplete: !human && status.state !== 'needs_input' && (merged || (allDone && !panelHold && !held)),
     firstAt: cards[0]
   }
-  unit.flow = computeUnitFlow(unit, o.panels, merged, o.maxFixRounds)
+  unit.flow = computeUnitFlow(unit, o.panels, merged, o.maxFixRounds, checks)
   return unit
 }
 
@@ -5987,7 +6278,7 @@ function unitSummary(units: Wire, framing: Wire) {
   const merged = count((u: Wire) => u.merged)
   const local = count((u: Wire) => u.kind === 'local')
   const pre = count((u: Wire) => u.kind === 'card' || u.kind === 'unlinked')
-  const active = count((u: Wire) => u.state === 'running' || u.state === 'queued')
+  const active = count((u: Wire) => u.state === 'running' || u.state === 'queued' || u.state === 'gate_wait')
   const need = count((u: Wire) => u.state === 'attention' || u.state === 'needs_input')
   const ready = count((u: Wire) => u.state === 'human')
   const out = []
@@ -6006,7 +6297,7 @@ function prChip(u: Wire) {
   if (u.merged) state = 'merged'
   else if (u.cards.some((c: Wire) => c.status === 'running')) state = 'running'
   else if (u.state === 'attention' && u.badge === 'Rejected') state = 'reject'
-  const fix = u.fixRounds ? ` · fix round ${u.fixRounds}` : ''
+  const fix = u.fixRounds ? ` · Retry ${u.fixRounds}` : ''
   return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${PR_CHIP_WORDS[state]}${fix}` }
 }
 
@@ -7226,7 +7517,7 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
             ? jsx('span', { className: 'fc-sb-vendor fc-sb-arena-tag', 'data-arena-role': c.arena_role, title: arenaTag.title, children: arenaTag.text })
             : vendor ? jsx('span', { className: 'fc-sb-vendor', 'data-panel-vendor': vendor, title: 'Panel lane vendor', children: vendor }) : null,
           verdict ? jsx('span', { className: 'fc-sb-tag', 'data-tone': tone || undefined, 'data-verdict': verdict, children: verdict }) : null,
-          round > 0 ? jsx('span', { className: 'fc-sb-tag fc-sb-fixtag', 'data-tone': 'warn', title: `Fix round ${round}`, children: `Fix ${round}` }) : null,
+          round > 0 ? jsx('span', { className: 'fc-sb-tag fc-sb-fixtag', 'data-tone': 'warn', title: `Retry ${round}`, children: `Retry ${round}` }) : null,
           rework && !open ? jsx('span', { className: 'fc-sb-tag', 'data-tone': 'warn', title: `${c.runs} runs`, children: 'rework' }) : null,
           jsx('span', { className: 'fc-sb-dur', title: `Active ${fmtDur(c.active_duration_seconds)} · Wall ${fmtDur(c.elapsed_seconds)}`, children: fmtDur(dur) })
         ]
@@ -7313,6 +7604,11 @@ const SB_ICON: Readonly<Record<string, string>> = {
   check: 'M2.5 6.2 5 8.5 9.5 3.5',
   x: 'M3 3l6 6M9 3l-6 6',
   loop: 'M9.7 6.6A3.8 3.8 0 1 1 8.6 3.3M9.2 1.4v2.3H6.9',
+  dash: 'M3.5 6h5',
+  ring: 'M6 2.4a3.6 3.6 0 1 1 0 7.2a3.6 3.6 0 1 1 0-7.2',
+  bolt: 'M6.8 1.5 3.2 6.8h2.6L5.2 10.5 8.8 5.2H6.2z',
+  publish: 'M6 9.5V3M3.3 5.6 6 2.9l2.7 2.7M2.5 10h7',
+  shield: 'M6 1.3 2.2 2.8v3c0 2.5 1.7 4.1 3.8 4.9 2.1-.8 3.8-2.4 3.8-4.9v-3z',
   // git-merge: two commits, the trunk and the merge curve.
   merge: 'M3 10.5V4.5a4.5 4.5 0 0 0 4.5 4.5M4.5 3a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0M10.5 9a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0'
 }
@@ -7346,66 +7642,106 @@ function PrChip({ ctx, pr }: { ctx: PluginContext; pr: Wire }) {
   return jsx('span', { className: 'fc-sb-prchip', title, ...data, children })
 }
 
-// Architecture-diagram grammar: Build → Checks [Code | Behavior] → Gate/Merged/Publish, with a
-// dashed fix-round return arc underneath. A 5-column CSS grid fills any pane width: nodes are HTML
-// pills with fixed-size type and 1:1 icons; only the hairline connectors stretch
-// (preserveAspectRatio none + non-scaling strokes) and their arrowheads stay fixed-size.
-const FLOW_WORD: Readonly<Record<string, string>> = { done: 'done', merged: 'merged', running: 'running', attention: 'rejected', needs_input: 'waiting for your reply', queued: 'queued', pending: 'pending', ready: 'ready to publish' }
-const flowSvg = (className: Wire, viewBox: Wire, d: Wire, k: Wire, pathClass?: Wire) => jsx('svg', { className, viewBox, preserveAspectRatio: 'none', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { className: pathClass, d }) }, k)
-const flowHead = (at: Wire, k: Wire) => jsx('svg', { className: 'fc-sb-flow-head', 'data-at': at, viewBox: '0 0 5 7', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { d: 'M0 0 5 3.5 0 7Z' }) }, k)
-function flowIcon(state: Wire) {
-  if (state === 'done') return jsx(SbIcon, { name: 'check' })
-  if (state === 'merged') return jsx(SbIcon, { name: 'merge' })
-  if (state === 'attention') return jsx(SbIcon, { name: 'x' })
-  const mark = state === 'running'
-    ? jsx('circle', { className: 'fc-sb-flow-spin', cx: 6, cy: 6, r: 3.8 })
-    : jsx('circle', { className: state === 'needs_input' || state === 'ready' ? 'dot' : 'ring', cx: 6, cy: 6, r: 3 })
-  return jsx('svg', { className: 'fc-sb-i', viewBox: '0 0 12 12', 'aria-hidden': 'true', focusable: 'false', children: mark })
+// Vertical Delivery Unit pipeline (`.fc-vf`): Build → Automated Checks [Harness · Formal Check · CI] →
+// Code Check | Behavior Check → Merge Gate / Publish / Merged, with a left-gutter Retry rail. A CSS grid
+// capped at 420px; connectors are CSS strokes and triangles, so nothing scales with the pane width.
+const VF_WORD: Readonly<Record<string, string>> = { done: 'passed', running: 'running', queued: 'queued', pending: 'queued', held: 'held', fast: 'Covered by Harness', attention: 'rejected', needs_input: 'inconclusive' }
+const VF_ICON: Readonly<Record<string, string>> = { done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring' }
+const BUILD_WORD: Readonly<Record<string, string>> = { done: 'done', running: 'running', attention: 'blocked', needs_input: 'waiting for your reply', queued: 'queued', pending: 'queued' }
+const CK_WORD: Readonly<Record<string, string>> = { pass: 'passed', fail: 'blocked', pending: 'waiting on CI', skipped: 'skipped' }
+const CK_ICON: Readonly<Record<string, string>> = { pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash' }
+const CK_SR: Readonly<Record<string, string>> = { pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped' }
+const CK_SHIELD_MARK: Readonly<Record<string, string>> = { pass: 'M4.2 6.1 5.5 7.4 7.9 4.8', fail: 'M4.6 4.6l2.8 2.8M7.4 4.6 4.6 7.4', pending: 'M6 4.2V6.3l1.3.8', skipped: 'M4.4 6h3.2', fast: 'M6.4 3.6 4.6 6.3h1.6L5.6 8.4l1.8-2.7H5.8z' }
+const vfNodeIcon = (state: Wire) => (state === 'running' ? jsx('span', { className: 'fc-vf-spin', 'aria-hidden': 'true' }) : jsx(SbIcon, { name: VF_ICON[state] || 'check' }))
+function gateNodeView(gate: Wire) {
+  if (gate.state === 'merged') return { label: 'Merged', icon: 'merge', sub: null }
+  if (gate.state === 'ready') return { label: gate.label, icon: 'publish', sub: 'ready' }
+  return { label: gate.label, icon: 'ring', sub: 'waiting' }
 }
-function flowAria(flow: Wire) {
-  const l = flow.fixLoop
-  const head = l.count ? `Fix round ${l.count}${l.max ? ` of ${l.max}` : ''}` : 'First pass'
-  const check = (s: Wire) => (s === 'done' ? 'passed' : s === 'needs_input' ? 'inconclusive' : FLOW_WORD[s])
-  const gate = flow.gate.state === 'merged' ? 'merged' : flow.gate.state === 'ready' ? 'ready to publish' : `${flow.gate.label.toLowerCase()} ${FLOW_WORD[flow.gate.state]}`
-  return `${head}: Build ${flow.impl === 'attention' ? 'blocked' : FLOW_WORD[flow.impl]}, Code check ${check(flow.diff)}, Behavior check ${check(flow.bb)}, ${gate}`
+function flowAria(flow: Wire, checks: Wire) {
+  const ck = checks ? (checks.fastPath ? 'passed, fast-path' : CK_WORD[checks.status]) : null
+  const g = gateNodeView(flow.gate)
+  const r = flow.retry
+  return [
+    `Pipeline: Build ${BUILD_WORD[flow.impl] || flow.impl}`,
+    ck ? `Automated Checks ${ck}` : null,
+    `Code Check ${VF_WORD[flow.diff] || flow.diff}`,
+    `Behavior Check ${VF_WORD[flow.bb] || flow.bb}`,
+    g.sub ? `${g.label} ${g.sub}` : g.label,
+    r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ''}` : null
+  ].filter(Boolean).join('; ')
 }
-// The return arc runs Checks → Build through grid row 2: one stretched dashed segment per column.
-function FlowLoop({ loop }: { loop: Wire }) {
+function AiNode({ node, label, state }: { node: Wire; label: Wire; state: Wire }) {
   return jsxs('div', {
-    className: 'fc-sb-flow-loop',
-    'data-state': loop.state,
+    className: 'fc-vf-node',
+    'data-node': node,
+    'data-state': state,
+    children: [jsxs('span', { className: 'fc-vf-l', children: [vfNodeIcon(state), label] }, 'l'), jsx('span', { className: 'fc-vf-sub', children: VF_WORD[state] || state }, 's')]
+  })
+}
+function CheckRow({ name, label, check, value }: { name: Wire; label: Wire; check: Wire; value: Wire }) {
+  return jsxs('li', {
+    className: 'fc-vf-ck',
+    'data-check': name,
+    'data-state': check.state,
+    children: [jsx(SbIcon, { name: CK_ICON[check.state] || 'dash' }, 'i'), jsx('span', { className: 't', children: label }, 't'), jsx('span', { className: 'v', children: value }, 'v'), jsx('span', { className: 'fc-sr', children: `: ${CK_SR[check.state] || check.state}` }, 'sr')]
+  })
+}
+function AutomatedChecks({ checks: c }: { checks: Wire }) {
+  const word = c.fastPath ? [jsx(SbIcon, { name: 'bolt' }, 'b'), 'fast-path'] : CK_WORD[c.status]
+  const ciWord = ({ pass: 'pass', fail: 'fail', pending: 'waiting' } as Readonly<Record<string, string>>)[c.ci.state]
+  const ciVal = c.ci.state === 'skipped' ? 'skipped' : `${ciWord}${c.ci.n ? ` ${c.ci.n}` : ''}`
+  const hVal = c.harness.state === 'skipped' ? 'skipped' : c.harness.n || (c.harness.state === 'fast' ? 'pass' : c.harness.state)
+  const shield = jsxs('svg', { className: 'fc-vf-ck-ico', viewBox: '0 0 12 12', 'aria-hidden': 'true', focusable: 'false', children: [jsx('path', { d: SB_ICON.shield }, 's'), jsx('path', { d: CK_SHIELD_MARK[c.fastPath ? 'fast' : c.status] }, 'm')] })
+  return jsxs('div', {
+    className: 'fc-vf-checks',
+    'data-status': c.status,
+    'data-fast': c.fastPath ? 'true' : undefined,
     children: [
-      jsxs('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'impl', children: [flowSvg('fc-sb-flow-lsvg', '0 0 100 43', 'M100 34H50V5', 'a', 'arc'), jsx('svg', { className: 'head', viewBox: '0 0 7 6', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { d: 'M0 6 3.5 0 7 6Z' }) }, 'h')] }, 'l'),
-      jsx('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'fork', children: flowSvg('fc-sb-flow-lsvg', '0 0 100 18', 'M100 9H0', undefined, 'arc') }, 'm'),
-      jsx('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'checks', children: flowSvg('fc-sb-flow-lsvg', '0 0 100 24', 'M50 0V15H0', undefined, 'arc') }, 'r'),
-      jsxs('span', { className: 'fc-sb-flow-pill', children: [jsx(LoopIcon, {}, 'i'), `Fix ${loop.count}${loop.max ? `/${loop.max}` : ''}`] }, 'p')
+      jsxs('div', { className: 'fc-vf-ck-head', children: [shield, jsx('span', { className: 'fc-vf-ck-k', children: 'Automated Checks' }, 'k'), jsx('span', { className: 'fc-vf-ck-word', children: word }, 'w')] }, 'h'),
+      jsxs('ul', {
+        className: 'fc-vf-ck-list',
+        'aria-label': 'Automated Checks',
+        children: [
+          jsx(CheckRow, { name: 'harness', label: 'Harness', check: c.harness, value: hVal }, 'h'),
+          jsx(CheckRow, { name: 'formal', label: 'Formal Check', check: c.formal, value: c.formal.state }, 'f'),
+          jsx(CheckRow, { name: 'ci', label: 'CI', check: c.ci, value: ciVal }, 'c')
+        ]
+      }, 'l'),
+      c.lead ? jsxs('p', { className: 'fc-vf-why', role: c.blocked ? 'status' : undefined, children: [jsx('b', { children: c.lead }, 'b'), c.reason ? ` · ${c.reason}` : null] }, 'y') : null
     ]
   })
 }
-const FLOW_NODES = [['impl', 'Build'], ['diff', 'Code'], ['bb', 'Behavior'], ['gate', null]] as const
-function UnitFlowSvg({ flow }: { flow: Wire }) {
-  const loop = flow.fixLoop.state !== 'hidden'
-  const nodes = Object.fromEntries(FLOW_NODES.map(([k, label]) => {
-    const state = k === 'gate' ? flow.gate.state : flow[k]
-    return [k, jsxs('span', {
-      className: 'fc-sb-flow-node',
-      'data-node': k,
-      'data-state': state,
-      children: [flowIcon(state), jsx('span', { className: 'fc-sb-flow-label', children: label || flow.gate.label }, 't')]
-    }, k)]
-  }))
+function RetryRail({ retry: r }: { retry: Wire }) {
+  const by = r.from === 'checks' ? 'Automated Checks' : 'Code Check or Behavior Check'
+  return [
+    jsxs('div', { className: 'fc-vf-rail', 'data-from': r.from, 'aria-hidden': 'true', children: [jsx('svg', { viewBox: '0 0 10 100', preserveAspectRatio: 'none', focusable: 'false', children: jsx('path', { d: 'M10 0H5Q0 0 0 6V94Q0 100 5 100H10' }) }, 's'), jsx('span', { className: 'fc-vf-rhead' }, 'h')] }, 'rail'),
+    jsxs('span', { className: 'fc-vf-pill', title: `Retry ${r.n}${r.max ? ` of ${r.max}` : ''} · sent back by ${by}`, children: [jsx(LoopIcon, {}, 'i'), `Retry ${r.n}${r.max ? `/${r.max}` : ''}`] }, 'pill')
+  ]
+}
+const VF_LINK = jsx('div', { className: 'fc-vf-link', 'aria-hidden': 'true', children: jsx('span', { className: 'fc-vf-head' }) }, 'link')
+const VF_FORK = jsxs('div', { className: 'fc-vf-fork', 'aria-hidden': 'true', children: [jsx('span', { className: 'fc-vf-bar' }, 'b'), jsx('span', { className: 'fc-vf-head' }, 'h1'), jsx('span', { className: 'fc-vf-head' }, 'h2')] }, 'fork')
+const VF_JOIN = jsxs('div', { className: 'fc-vf-join', 'aria-hidden': 'true', children: [jsx('span', { className: 'fc-vf-bar' }, 'b'), jsx('span', { className: 'fc-vf-head' }, 'h')] }, 'join')
+function UnitPipeline({ flow, checks }: { flow: Wire; checks: Wire }) {
+  const ck = checks && flow.checks ? checks : null
+  const r = flow.retry
+  const g = gateNodeView(flow.gate)
+  const held = ck?.blocked && (flow.diff === 'held' || flow.bb === 'held') ? ck.status : undefined
   return jsxs('div', {
-    className: 'fc-sb-flow',
-    'data-loop': loop ? 'true' : undefined,
-    role: 'img',
-    'aria-label': flowAria(flow),
+    className: 'fc-vf',
+    role: 'group',
+    'data-retry': r ? r.state : undefined,
+    'data-held': held,
+    'aria-label': flowAria(flow, ck),
     children: [
-      nodes.impl,
-      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'fork', children: [flowSvg('fc-sb-flow-edge', '0 0 100 64', 'M0 32H100', 'e'), flowHead('mid', 'hm')] }, 'fork'),
-      jsxs('span', { className: 'fc-sb-flow-checks', children: [jsx('span', { className: 'fc-sb-flow-checks-label', 'aria-hidden': 'true', children: 'Checks' }, 'l'), nodes.diff, nodes.bb] }, 'checks'),
-      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'join', children: [flowSvg('fc-sb-flow-edge', '0 0 100 64', 'M0 32H100', 'e'), flowHead('mid', 'hm')] }, 'join'),
-      nodes.gate,
-      loop ? jsx(FlowLoop, { loop: flow.fixLoop }, 'loop') : null
+      ...(r ? RetryRail({ retry: r }) : []),
+      jsx('div', { className: 'fc-vf-node', 'data-node': 'build', 'data-state': flow.impl, children: jsxs('span', { className: 'fc-vf-l', children: [vfNodeIcon(flow.impl), 'Build'] }) }, 'build'),
+      VF_LINK,
+      ck ? jsx(AutomatedChecks, { checks: ck }, 'checks') : null,
+      VF_FORK,
+      jsxs('div', { className: 'fc-vf-ai', children: [jsx(AiNode, { node: 'code', label: 'Code Check', state: flow.diff }, 'code'), jsx(AiNode, { node: 'behavior', label: 'Behavior Check', state: flow.bb }, 'behavior')] }, 'ai'),
+      VF_JOIN,
+      jsxs('div', { className: 'fc-vf-node', 'data-node': 'gate', 'data-state': flow.gate.state, children: [jsxs('span', { className: 'fc-vf-l', children: [jsx(SbIcon, { name: g.icon }, 'i'), g.label] }, 'l'), g.sub ? jsx('span', { className: 'fc-vf-sub', children: g.sub }, 's') : null] }, 'gate')
     ]
   })
 }
@@ -7462,7 +7798,7 @@ function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, car
   const ids = new Set(cards.map((c: Wire) => c.id))
   const last = unit.rounds.length - 1
   const groups = unit.rounds.map((r: Wire) => ({ r, cs: r.cards.filter((c: Wire) => ids.has(c.id)) })).filter((g: Wire) => g.cs.length)
-  const what = unit.fixRounds ? plural(unit.fixRounds, 'fix round', 'fix rounds') : 'first pass'
+  const what = unit.fixRounds ? plural(unit.fixRounds, 'retry', 'retries') : 'first pass'
   return jsxs('div', {
     className: 'fc-sb-hist',
     'data-open': String(open),
@@ -7512,7 +7848,7 @@ function unitRef(unit: Wire) {
 }
 function unitAria(unit: Wire) {
   const ref = unit.kind === 'pr' ? `PR #${unit.number}` : unit.kind === 'local' ? `Local branch ${unit.branch}` : unit.kind === 'card' ? 'Pre-PR unit' : 'Unlinked verification'
-  const loop = unit.fixRounds ? `, fix round ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ''}` : ''
+  const loop = unit.fixRounds ? `, Retry ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ''}` : ''
   return `${ref}, ${unit.title || 'untitled'}, ${unit.word}${loop}`
 }
 
@@ -7558,7 +7894,7 @@ function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, rende
             className: 'fc-sb-unit-body',
             id: bodyId,
             children: [
-              jsx(UnitFlowSvg, { flow: unit.flow }, 'flow'),
+              jsx(UnitPipeline, { flow: unit.flow, checks: unit.checks }, 'flow'),
               spot.length || showPanel || arena
                 ? jsxs('div', {
                     className: 'fc-sb-spot',
@@ -8197,7 +8533,8 @@ export {
   resolvePageTab, hasCustomModelSource, panelMemberVendorPill, formatDecisionCountMeta,
   statusBucket, statusCounts, matchStatus, filterCards, isCompactArena, isCompactPanel, formatReplyPrompt, replyInChat,
   wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow,
-  partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText
+  partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText,
+  resolveUnitPhase3a, resolveGateVerifyOnCi, ciPreGateHint
 }
 
 export default {
