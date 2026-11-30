@@ -1031,5 +1031,5 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-btn.fc-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent, var(--ui-bg-chrome)); font-weight: 600; }
 .fc-btn.fc-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); border-color: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); }
 .fc-btn.fc-btn--primary:active:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 78%, var(--ui-bg-chrome)); }
-.fc-btn.fc-btn--primary:disabled { opacity: 1; cursor: default; background: var(--ui-row-active-background); border-color: var(--ui-stroke-tertiary, var(--ui-stroke-secondary)); color: var(--ui-text-tertiary); }
+.fc-btn.fc-btn--primary:disabled { opacity: 1; cursor: default; background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent); border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent); color: var(--ui-text-tertiary); }
 `

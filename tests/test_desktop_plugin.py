@@ -7029,6 +7029,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertIn("color: var(--ui-on-accent, var(--ui-bg-chrome));", primary)
         disabled = rule(".fc-btn.fc-btn--primary:disabled").group(1)
         self.assertNotIn("accent", disabled)
+        # Host row/stroke/surface tokens mix in --ui-accent, so only base-derived text tokens are allowed here.
+        self.assertEqual(sorted(set(re.findall(r"var\((--[\w-]+)", disabled))), ["--ui-text-primary", "--ui-text-tertiary"])
+        self.assertIn("background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent)", disabled)
+        self.assertIn("border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent)", disabled)
         self.assertIn("color: var(--ui-text-tertiary)", disabled)
         self.assertIsNone(re.search(r"(?m)^\.fc-btn--primary\b", styles), "no lower-specificity primary rules left behind")
         # Primary wins over descendant .fc-btn colour resets of equal specificity by coming later.
