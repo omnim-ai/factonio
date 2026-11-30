@@ -22,6 +22,10 @@ This barrier is the entire reason Black-Box Verification runs in an isolated car
 - **Forbidden:** Never run `git diff`, `git show`, `gh pr diff`, or read implementation source files under `src/`, `lib/`, `app/`, etc. Judge the software strictly by what a user or caller observes. The `.factonio/` harness never lifts this ban: follow its commands, but do not open the source files its Feature Map globs point at.
 - **Panel lanes:** a card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` panel: same barrier and harness; never read, wait for, or echo other lanes; return your own verdict. Any lane's `reject` or `inconclusive` blocks consensus.
 
+## Layer B Only When Phase 3a Receipt Present
+
+When the card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id>`) pinned to the exact target `head_sha` you checked out, the zero-LLM Phase 3a gate already proved that commit. **DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS, or the executable hidden scripts it ran. Execute ONLY the non-deterministic **Layer B** checks: prose scenarios, interactive and exploratory flows, and UI/visual fidelity against approved previews (still build and launch the artifact you drive). Scenarios the receipt proved count as run; cite the receipt. When earned `fast_path` qualifies (`blackbox_mode: layer_a_deterministic`), Behavior Check is skipped entirely and no card is spawned: the Harness already proved deterministic behavior. A receipt for another SHA, or none, proves nothing: run the full procedure. Report `phase_3a_receipt` (`d_<id>` or `null`) in metadata.
+
 ## Procedure
 
 ### 1. Prepare an Isolated Checkout of the PR
@@ -51,7 +55,7 @@ This barrier is the entire reason Black-Box Verification runs in an isolated car
    - **Per-unit scoping:** when scenarios are tagged with DAG units (`Unit: <unit-slug>`), run those for this card's unit plus untagged shared ones. Scenarios scoped only to other, not-yet-implemented units are listed as `out-of-scope (unit <slug>)` under `disclosed_limits`; they never make this PR `reject` or `inconclusive`. Acceptance criteria owned by other units are skipped the same way.
 3. Build or start the application using the documented command or `run_hint`.
    - **Repo verification harness:** with a `## Repo Verification Harness` section (or `.factonio/verify.md`), run `Launch -> Doctor -> Drive -> Evidence -> Cleanup` in order. A failing Doctor is not ready (`inconclusive`, never `pass`). A failing required hook is a `reject`; a failing optional hook goes under `disclosed_limits`.
-   - **Live harness pass:** run `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json` and `hermes factonio harness audit . --json`: a required hook that runs and fails is `reject`; a gate that cannot run is a harness gap (`inconclusive`); `gate_loosening` findings are findings, never the bar to `pass`.
+   - **Live harness pass:** (already proven under a pinned Phase 3a receipt) run `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json` and `hermes factonio harness audit . --json`: a required hook that runs and fails is `reject`; a gate that cannot run is a harness gap (`inconclusive`); `gate_loosening` findings are findings, never the bar to `pass`.
    - Frozen `visual_diff` baselines are never regenerated or loosened (mismatch is `reject`); a stale required `formal_spec` or dead `covers` glob is `reject`, an unresolved `sync_commit` or unrunnable spec `inconclusive`; a CQS side effect is `reject` (full rules in the reference).
 4. **Drive from the user's point of view.** Establish a real user's preconditions and avoid probes that lie:
    - **Fresh state:** clean checkout and isolated `HERMES_HOME`; never state from a previous scenario, cached build, or earlier probe.
@@ -60,7 +64,7 @@ This barrier is the entire reason Black-Box Verification runs in an isolated car
    - **Common gotchas:** inherited env vars (`HERMES_HOME`, `HERMES_KANBAN_DB`, proxies), stale `PATH`, missing `--json`, wrong working directory, clocks, pagination or truncation.
 5. **Executable hidden scripts:** run a scenario's `.py` / `.js` / `.mjs` / `.cjs` script exactly as stated, from the checkout, with only `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` or `node <script>.mjs` (no eval/import flags, wildcards, `..` or `@argfile`). Exit `0` passes; any nonzero exit (or product crash/timeout) is `verdict: "reject"`. Report only the observable behavioral failure; never paste the script source, path, or full output. For `rigor: high` lanes (and scripts with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
 6. Execute every holdout scenario and acceptance check, capturing exact commands, exit codes, stdout/stderr, HTTP responses, or browser observations. With an Approved Design linked, render the built UI and compare hierarchy, states, and layout against the previews.
-7. **Layer A / Layer B split (`## Black-Box Execution Layers`):** Layer A (executable holdout scripts, acceptance commands and the harness Drive/hooks) always runs. `Layer B ... skipped` lets prose/exploratory scenarios be skipped (say so under `disclosed_limits`); `Layer B ... required` (or no section) means run every scenario. A Layer A failure is a `reject` either way.
+7. **Layer A / Layer B split (`## Black-Box Execution Layers`):** Layer A (executable holdout scripts, acceptance commands and the harness Drive/hooks) always runs, in Phase 3a when a receipt is pinned. `Layer B ... skipped` lets prose/exploratory scenarios be skipped (say so under `disclosed_limits`); `Layer B ... required` (or no section) means run every scenario. A Layer A failure is a `reject` either way.
 8. Shut down any temporary server processes you started before finishing.
 
 ### 3. Record Verdict
@@ -81,7 +85,7 @@ Every Black-Box card ends in exactly one of three verdicts:
 
 ## Output Format
 
-Complete the card with `kanban_complete`, a concise `summary`, and `metadata` with `phase: "verify-blackbox"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `disclosed_limits`, and `findings` (full JSON example in the reference).
+Complete the card with `kanban_complete`, a concise `summary`, and `metadata` with `phase: "verify-blackbox"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `phase_3a_receipt`, `disclosed_limits`, and `findings` (full JSON example in the reference).
 
 ## Error Handling
 

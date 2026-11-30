@@ -13,6 +13,24 @@ Mechanical properties are already enforced by the repository's `.factonio/` hook
 
 Read their result in CI or `hermes factonio harness check <repo> --run-hooks --json` instead of re-reviewing them by eye; a failing required hook is a `reject` on its own. Spend the review on what those rungs cannot see: spec fidelity, semantics, blast radius, data invariants, policy placement and gate integrity (checklist items 12-14).
 
+## Phase 3a receipt: no duplicate deterministic work (long form)
+
+Verification runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before any Code Check or Behavior Check card exists, the orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached worktree (plus the remote CI pre-gate when `gate_verify_on_ci` requires it) and records an immutable `deterministic_verify` receipt in `trail.db`. **Phase 3b (AI Verification)** is this card and the Behavior Check card; they run only after Phase 3a passed.
+
+When your card carries a `## Phase 3a Deterministic Gate` section naming a receipt `d_<id>` and the same `head_sha` you confirmed live (checklist item 1):
+
+| Already proven on `head_sha` (DO NOT re-run) | Still your job |
+| --- | --- |
+| full unit test suite | spec fidelity against every requirement and non-goal |
+| `ruff`, `mypy`, `compileall` | semantic correctness and edge cases |
+| `code_health` (CC / CRAP / clones) | blast-radius proof (climb the ladder with targeted probes) |
+| `mutation`, `property_test` hooks | Gate-Integrity Audit, including `.factonio/formal/` |
+| `formal_spec` hooks (model check, trace replay, `sync_commit` freshness) | DB/Schema invariants, no shadow policy, ratchets |
+
+Targeted commands stay allowed and expected for a specific newly suspected defect or counterexample: one failing test, a probe script, a base-vs-PR repro (item 8), or a ladder-level-4 blast-radius proof. Re-running a whole suite "to be safe" duplicates proven work and burns the card's turns.
+
+The receipt proves nothing when its `head_sha` differs from the live head, when the section is absent, or when it reports anything other than a pass: then review normally, running the suite yourself. Report `phase_3a_receipt` as the `d_<id>` you relied on, or `null`.
+
 ## Earned fast path prerequisites
 
 `Diff mode: fast_path` means every prerequisite was evaluated fail-closed by `formal_verification.evaluate_verification_fast_path`:
@@ -87,6 +105,21 @@ Anything that makes a gate easier to pass:
 - a removed/downgraded `.factonio/` required hook (`optional: false` -> `true`, dropped Doctor command).
 
 Each one is a blocking `reject` unless `spec.md` explicitly authorizes it and a countersign row exists via `factonio_log_decision` (check `hermes factonio trail --card <card> --json`). Record the audit outcome even when clean (`"gate_integrity": "clean"` or the list of loosened gates).
+
+### `.factonio/formal/` Gate-Integrity Audit
+
+Formal models are gates too, and they are easiest to weaken quietly alongside a code edit. Read every diff under `.factonio/formal/` and every `formal_spec` hook in `.factonio/harness.json`. Each of these is unauthorized gate loosening (`verdict: "reject"`, same countersign rule):
+
+| Change | Why it loosens the gate |
+| --- | --- |
+| a Quint/TLA+ invariant deleted, weakened (`and` -> `or`, a dropped conjunct, a widened guard) or removed from the checked set | the model check can no longer fail on the property it used to pin |
+| a loosened bound (fewer steps, samples or states) | the bounded check explores less behavior |
+| a dropped `covers` glob, or a covered file moved outside every glob | the code change no longer marks the spec stale |
+| a weakened trace replay assertion (`trace_config` events / state vars removed, replay no longer asserting recorded state) | real-code traces no longer have to agree with the model |
+| a weakened `mutation_proof` broken variant (it no longer violates the invariant) or a removed / weakened `sensitivity_probes` negative control | the proof that the check can fail is gone |
+| a `sync_commit` bump without matching proof | stale drift is hidden: advancing `sync_commit` is valid only when the model check, broken-variant re-proof and trace replay were re-run on the covered change (`classify_formal_drift(...).can_advance_sync_commit`) |
+
+Updating a model to match an intentional, spec-authorized promise change is fine when the diff also re-proves it; say so in `dropped`.
 
 ### Mode-specific checks
 

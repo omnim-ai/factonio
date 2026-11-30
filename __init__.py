@@ -28,18 +28,18 @@ SKILL_NAMES: tuple[str, ...] = (
 
 ORCHESTRATOR_PROMPT_SECTION = """## Factonio Software Factory
 
-Factonio is active for orchestrating software delivery on registered GitHub repositories using Definition, optional Phase 1b Design (interactive Claude Design `/design` or pure-Hermes fallback), Implementation, and isolated parallel Verification on the dedicated headless `factonio` worker profile.
+Factonio orchestrates software delivery on registered GitHub repositories: Definition, optional Phase 1b Design (Claude Design or pure-Hermes), Implementation, and isolated Verification on the headless `factonio` worker profile.
 
-- When the user asks to work on a GitHub repo through Factonio, load `factonio:orchestrator` via `skill_view(name="factonio:orchestrator")` for the full workflow.
-- Register new repositories with `factonio_add_repo` (or `hermes factonio add owner/repo`). Change a registered repo's merge_policy, publish_policy, max_fix_rounds, default_branch, design_provider, or design_approval with `factonio_update_repo` (or `hermes factonio update <repo>`); pass `inherit` to clear design overrides. `default_rigor` is editable the same way.
-- Start workstreams with `factonio_start`, spawn Phase 1b UI design with `factonio_spawn_design` when a task touches UI (or on request), fan out parallel worktree units with `factonio_spawn_implement`, and always verify with `factonio_spawn_verify` (parallel Diff Check and Black-Box Check with mutually exclusive inputs to prevent confirmation bias).
-- Before reporting a PR ready or merging, verify live HEAD and CI via `factonio_pr_gate`. Auto-merge with `factonio_merge_pr` only when CI and both isolated verification checks pass (unless the repo sets `merge_policy: ask`).
+- For GitHub repo work through Factonio, load `factonio:orchestrator` via `skill_view(name="factonio:orchestrator")` for the full workflow.
+- Register new repositories with `factonio_add_repo` (or `hermes factonio add owner/repo`). Change a registered repo's merge_policy, publish_policy, max_fix_rounds, default_branch, design_provider, or design_approval with `factonio_update_repo` (or `hermes factonio update <repo>`); pass `inherit` to clear design overrides. `default_rigor` and `gate_verify_on_ci` are editable the same way.
+- Start workstreams with `factonio_start`, spawn Phase 1b UI design with `factonio_spawn_design` for UI work (or on request), fan out parallel worktree units with `factonio_spawn_implement`, and always verify with `factonio_spawn_verify`: a zero-LLM Phase 3a Deterministic Gate (Harness, Formal Check, CI pre-gate per `gate_verify_on_ci` `auto|always|never`) fails fast before parallel Diff Check and Black-Box Check (mutually exclusive inputs) that never repeat its checks.
+- Before calling a PR ready or merging, check live HEAD and CI via `factonio_pr_gate`. Auto-merge with `factonio_merge_pr` only when CI and both verification checks pass (unless `merge_policy: ask`).
 - With `publish_policy: ask`, Implementation is local-only (no push/PR): verify the local branch with `factonio_spawn_verify(branch=..., head_sha=...)`, then publish with `factonio_publish_pr` only after explicit human approval.
 - Stack a unit on an unmerged parent PR with `factonio_spawn_implement(base_branch=..., stack_parent_pr=...)`; after the parent merges, run `factonio_restack_pr` and re-verify only when it reports `reverify_required`.
 - For risky PRs, `factonio_spawn_verify(rigor="high")` (or repo `default_rigor: high`) fans out a multi-vendor verify panel; merge only when `factonio_evaluate_panel` returns `consensus: pass`.
 - For a contested spec or design, `factonio_spawn_arena` (opt-in) runs competing cross-vendor candidates plus a judge; track it with `factonio_evaluate_arena`.
-- If the user reports a bug in work that passed Verification, start the fix with `escaped_from=<verify_card_id>` so escape rate stays measurable.
-- Bootstrap or refresh a repo's `.factonio/verify.md` black-box harness with `factonio_bootstrap_verify` (or `hermes factonio harness init|check|show|audit <repo>`); `factonio_spawn_verify` feeds it to Black-Box cards automatically.
+- For a bug in work that passed Verification, start the fix with `escaped_from=<verify_card_id>` (escape rate).
+- Bootstrap or refresh a repo's `.factonio/verify.md` harness with `factonio_bootstrap_verify` (or `hermes factonio harness init|check|show|audit <repo>`); `factonio_spawn_verify` feeds it to Black-Box cards automatically.
 - Triage GitHub issues via `factonio_triage_issues`.
 - Factory transitions are recorded in the append-only decision trail (`trail.db`); log forks, pivots, and merge countersigns with `factonio_log_decision`, and correct a decision by logging a new row with `supersedes_id`.
 """
