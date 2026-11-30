@@ -11,7 +11,13 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..vocabulary import AUDIT_FINDING_KINDS, CLOSE_PR_REASONS, GATE_LOOSENING_TOKENS, norm_token_text
+from ..vocabulary import (
+    AUDIT_FINDING_KINDS,
+    CLOSE_PR_REASONS,
+    DETERMINISTIC_VERIFY_DECISION,
+    GATE_LOOSENING_TOKENS,
+    norm_token_text,
+)
 from .store import facade, filter_sql, resolve_db_path, row_to_dict
 
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
@@ -22,14 +28,15 @@ _ARTIFACT_KEYS = (
     "verdict", "lane_count",
 )
 _ESCALATION_RESULTS = frozenset(
-    {"blocked", "escalated", "needs_input", "reject", "inconclusive", "conflict", "proof_failed"}
+    {"blocked", "escalated", "needs_input", "reject", "inconclusive", "conflict", "proof_failed", "fail"}
 )
 _RESOLVING_RESULTS = frozenset({
     "pass", "merged", "resolved", "adopted", "continuous", "ready", "published", "superseded", "abandoned", "archived",
 })
 # Dispatch rows only *describe* work (a card title may be "fix the gate_loosening detector"), and
 # rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
-# not scanned. They are flagged only when evidence carries a truthy override key.
+# not scanned. They are flagged only when evidence carries a truthy override key. A failing or pending
+# Phase 3a `deterministic_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
 _NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_verify"})
 _BASE_KEYS = ("ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "result")
 # A resolving row: ``(ts, rowid, (tenant, card_id), evidence pr_number, archived card ids, archived PR numbers)``.
@@ -50,6 +57,7 @@ def _is_non_enacting(decision: str, result: str) -> bool:
         decision in _NON_ENACTING_DECISIONS
         or result == "refused"
         or (decision == "verify_panel_consensus" and result == "reject")
+        or (decision == DETERMINISTIC_VERIFY_DECISION and result in ("fail", "pending"))
     )
 
 
@@ -212,6 +220,9 @@ def _unclosed_escalation_finding(
 
 
 def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], decision_l: str, result_l: str) -> list[str]:
+    if decision_l.strip() == DETERMINISTIC_VERIFY_DECISION:
+        # The receipt's `gate_loosening` sub-object records the check itself; it never names an override.
+        evidence = {k: v for k, v in evidence.items() if k != "gate_loosening"}
     if _is_non_enacting(decision_l.strip(), result_l):
         return _override_keys(evidence)
     # False/None evidence values record that a gate was *not* loosened; leave them out.
@@ -282,7 +293,8 @@ def audit_trail_evidence(
       its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``.
     - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
       Non-enacting rows (``start`` / ``spawn_*`` dispatches, ``refused`` results, rejecting
-      ``verify_panel_consensus``) are flagged only for a truthy override key in ``evidence``.
+      ``verify_panel_consensus``, failing / pending ``deterministic_verify`` receipts) are flagged only for a
+      truthy override key in ``evidence``.
 
     Resolution rows are looked up across every phase, so ``--phase verify`` still sees a later
     ``merged`` row. Returns ``{ok, clean, inspected, active_inspected, counts, findings, filters}``.

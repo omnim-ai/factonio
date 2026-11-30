@@ -24,6 +24,7 @@ from .validators import single_line as single_line  # re-export
 from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS as DESIGN_PROVIDERS,
+    GATE_VERIFY_ON_CI_POLICIES as GATE_VERIFY_ON_CI_POLICIES,
     MERGE_POLICIES as MERGE_POLICIES,
     PHASES as PHASES,
     PLUGIN_ID as PLUGIN_ID,
@@ -81,6 +82,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "initial_progress_minutes": 10,
     "blocked_reminder_minutes": 45,
     "default_rigor": "standard",
+    "default_gate_verify_on_ci": "auto",
     "verify_panel": [],
     "repos": {},
 }
@@ -915,6 +917,52 @@ def resolve_publish_policy(
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.publish_policy"
         return _strict_publish_policy(entry["publish_policy"], source=field)
     return resolve_default_publish_policy()
+
+
+def strict_gate_verify_on_ci(value: Any, *, source: str) -> str:
+    """Return ``"auto"`` / ``"always"`` / ``"never"`` or raise ``ValueError`` (``None``, ``""`` and non-strings included)."""
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in GATE_VERIFY_ON_CI_POLICIES:
+            return norm
+    raise ValueError(f"{source} must be one of {', '.join(GATE_VERIFY_ON_CI_POLICIES)}; got {value!r}")
+
+
+def resolve_default_gate_verify_on_ci() -> str:
+    """Global ``settings.default_gate_verify_on_ci`` from the root config.yaml (read-only), fail closed.
+
+    An absent file or omitted key yields ``"auto"``; a corrupt or unreadable config, or an explicit ``null``,
+    ``""`` or unknown value, raises ``ValueError`` rather than silently weakening the CI pre-gate.
+    """
+    raw = read_plugin_settings_strict()
+    if raw is None:
+        raise ValueError("settings.default_gate_verify_on_ci: root config.yaml is unreadable or malformed")
+    if "default_gate_verify_on_ci" in raw:
+        return strict_gate_verify_on_ci(raw["default_gate_verify_on_ci"], source="settings.default_gate_verify_on_ci")
+    return str(DEFAULT_SETTINGS["default_gate_verify_on_ci"])
+
+
+def resolve_gate_verify_on_ci(
+    *,
+    repo_slug: Optional[str] = None,
+    repo: Optional[Mapping[str, Any]] = None,
+    override: Optional[str] = None,
+) -> str:
+    """Resolve the remote CI pre-gate policy applied before Phase 3b AI verification.
+
+    Precedence: explicit ``override`` -> ``repo["gate_verify_on_ci"]`` (``repo`` or the entry registered as
+    ``repo_slug``) -> `resolve_default_gate_verify_on_ci`. Only an entry that omits the key inherits; a
+    persisted ``null``, ``""`` or unknown value raises ``ValueError``. ``override=None`` means "not given".
+    """
+    if override is not None:
+        return strict_gate_verify_on_ci(override, source="gate_verify_on_ci")
+    entry: Any = repo
+    if entry is None and repo_slug:
+        entry = get_repo(repo_slug)
+    if isinstance(entry, Mapping) and "gate_verify_on_ci" in entry:
+        field = f"repos.{entry.get('slug') or repo_slug or '?'}.gate_verify_on_ci"
+        return strict_gate_verify_on_ci(entry["gate_verify_on_ci"], source=field)
+    return resolve_default_gate_verify_on_ci()
 
 
 def normalize_panel_entry(raw: Any, *, source: str, index: int) -> Optional[dict[str, Any]]:

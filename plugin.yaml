@@ -103,6 +103,12 @@ config_schema:
     default: standard
     label: "Default verification rigor"
     description: "standard spawns one Diff + Black-Box pair per PR; high fans out a multi-vendor verify panel (one pair per panel model) and merges only on unanimous pass."
+  default_gate_verify_on_ci:
+    type: str
+    choices: [auto, always, never]
+    default: auto
+    label: "Default CI pre-gate before AI verification"
+    description: "auto requires green remote CI before spawning rigor high verify panels on published PRs (standard runs in parallel with CI); always requires green CI before any Phase 3b AI verification; never runs local Phase 3a only (the Merge Gate still enforces CI). Unpublished local branches always skip the remote CI pre-gate."
   verify_panel:
     type: list
     default: []

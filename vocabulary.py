@@ -21,6 +21,12 @@ DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
+# Remote GitHub CI pre-gate before Phase 3b: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.
+GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
+# Phase 3a deterministic gate states (overall, Layer A, formal spec and CI sub-gates).
+PHASE_3A_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
+# `trail.db` decision name of the immutable, `head_sha`-pinned Phase 3a receipt.
+DETERMINISTIC_VERIFY_DECISION = "deterministic_verify"
 WORKSTREAM_KINDS: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
 HOOK_KINDS: tuple[str, ...] = (

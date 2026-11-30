@@ -69,6 +69,8 @@ from ..vocabulary import (  # re-exports: barrier helpers and trail vocabularies
 from .audit import audit_trail_evidence as audit_trail_evidence
 from .decisions import (
     MAX_QUERY_CHARS as MAX_QUERY_CHARS,
+    deterministic_verify_from_trail as deterministic_verify_from_trail,
+    find_deterministic_verify_receipt as find_deterministic_verify_receipt,
     get_decision as get_decision,
     log_decision as log_decision,
     logger as logger,
@@ -162,6 +164,8 @@ __all__ = [
     "audit_trail_evidence",
     "best_effort",
     "contains_holdout_reference",
+    "deterministic_verify_from_trail",
+    "find_deterministic_verify_receipt",
     "flatten_metrics",
     "fold_text",
     "fold_text_plain",

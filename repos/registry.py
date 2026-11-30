@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..config import (
     DESIGN_APPROVAL_POLICIES,
@@ -19,6 +19,7 @@ from ..config import (
     repos_store_lock,
     resolve_publish_policy,
     save_settings,
+    strict_gate_verify_on_ci,
 )
 from ..validators import normalize_repo, validate_default_branch
 
@@ -40,10 +41,11 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "design_provider",
     "design_approval",
     "default_rigor",
+    "gate_verify_on_ci",
 )
 
 # Fields whose `None` (inherit) value removes the per-repo override instead of storing null.
-CLEARABLE_REPO_FIELDS = frozenset({"design_provider", "design_approval", "default_rigor"})
+CLEARABLE_REPO_FIELDS = frozenset({"design_provider", "design_approval", "default_rigor", "gate_verify_on_ci"})
 
 _INHERIT_TOKENS = frozenset({"", "inherit", "default"})
 
@@ -92,26 +94,37 @@ def _validate_rigor_override(value: Any) -> Optional[str]:
     return _validate_design_override("default_rigor", value, RIGOR_LEVELS)
 
 
+def validate_gate_verify_on_ci_override(value: Any) -> Optional[str]:
+    """Validate a per-repo ``gate_verify_on_ci``; ``None`` (or ``"inherit"``) clears the override.
+
+    Unlike the design overrides, ``""`` is not an inherit token: it, non-strings and unknown policies raise
+    ``ValueError`` so a blank form field can never silently drop the CI pre-gate override.
+    """
+    if value is None or (isinstance(value, str) and value.strip().lower() == "inherit"):
+        return None
+    return strict_gate_verify_on_ci(value, source="gate_verify_on_ci")
+
+
+_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
+    "merge_policy": _validate_merge_policy,
+    "publish_policy": validate_publish_policy,
+    "max_fix_rounds": _validate_max_fix_rounds,
+    "default_branch": validate_default_branch,
+    "design_provider": lambda v: _validate_design_override("design_provider", v, DESIGN_PROVIDERS),
+    "design_approval": lambda v: _validate_design_override("design_approval", v, DESIGN_APPROVAL_POLICIES),
+    "default_rigor": _validate_rigor_override,
+    "gate_verify_on_ci": validate_gate_verify_on_ci_override,
+}
+
+
 def _validate_editable_fields(fields: dict[str, Any]) -> dict[str, Any]:
     """Validate supplied editable fields; returns normalized values (None = clear override)."""
     validated: dict[str, Any] = {}
     for field, value in fields.items():
-        if field == "merge_policy":
-            validated[field] = _validate_merge_policy(value)
-        elif field == "publish_policy":
-            validated[field] = validate_publish_policy(value)
-        elif field == "max_fix_rounds":
-            validated[field] = _validate_max_fix_rounds(value)
-        elif field == "default_branch":
-            validated[field] = validate_default_branch(value)
-        elif field == "design_provider":
-            validated[field] = _validate_design_override(field, value, DESIGN_PROVIDERS)
-        elif field == "design_approval":
-            validated[field] = _validate_design_override(field, value, DESIGN_APPROVAL_POLICIES)
-        elif field == "default_rigor":
-            validated[field] = _validate_rigor_override(value)
-        else:
+        validator = _FIELD_VALIDATORS.get(field)
+        if validator is None:
             raise ValueError(f"Unknown editable repository field {field!r}")
+        validated[field] = validator(value)
     return validated
 
 
@@ -294,6 +307,7 @@ def add_repo(
     design_provider: Any = _UNSET,
     design_approval: Any = _UNSET,
     publish_policy: Any = _UNSET,
+    gate_verify_on_ci: Any = _UNSET,
 ) -> dict[str, Any]:
     """Register a GitHub repository with Factonio and anchor a Hermes Project.
 
@@ -313,6 +327,8 @@ def add_repo(
     )
     explicit_branch = validate_default_branch(default_branch) if default_branch is not None else None
     design_updates = _resolve_design_updates(design_provider, design_approval)
+    if gate_verify_on_ci is not _UNSET:
+        design_updates["gate_verify_on_ci"] = validate_gate_verify_on_ci_override(gate_verify_on_ci)
 
     checkout = _resolve_checkout(full_repo, local_path, settings)
     cloned = _ensure_local_clone(full_repo, checkout, clone)
@@ -398,6 +414,7 @@ def update_repo(
     design_approval: Any = _UNSET,
     default_rigor: Any = _UNSET,
     publish_policy: Any = _UNSET,
+    gate_verify_on_ci: Any = _UNSET,
 ) -> dict[str, Any]:
     """Update editable parameters of a registered repository (only fields explicitly supplied).
 
@@ -405,7 +422,7 @@ def update_repo(
     entry (including fields that only lived in config.yaml) is persisted atomically to
     ``plugin-data/factonio/repos.json``. Passing ``None``/``""``/``"inherit"``/``"default"`` for
     ``design_provider``, ``design_approval`` or ``default_rigor`` removes the per-repo override so
-    the global default applies.
+    the global default applies; ``gate_verify_on_ci`` clears only on ``None`` / ``"inherit"`` (``""`` raises).
     """
     found = get_repo(slug_or_full)
     if found is None:
@@ -419,6 +436,7 @@ def update_repo(
         "design_provider": design_provider,
         "design_approval": design_approval,
         "default_rigor": default_rigor,
+        "gate_verify_on_ci": gate_verify_on_ci,
     }
     supplied = {k: v for k, v in supplied.items() if v is not _UNSET}
     if not supplied:

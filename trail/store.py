@@ -554,6 +554,7 @@ _ATTENTION_PHASES = ("escape", "watchdog")
 _ATTENTION_RESULTS = (
     "reject", "blocked", "escalated", "needs_input", "inconclusive", "conflict", "proof_failed", "refused",
     "error", "stalled", "dead_worker", "stop_the_line", "product_regression", "changes_requested", "fix_incomplete",
+    "fail",
 )
 
 

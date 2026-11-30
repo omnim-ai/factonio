@@ -3,7 +3,9 @@
 Zero I/O and deterministic: the polyglot JSONL boundary trace schema (`parse_and_validate_trace`), the declarative
 trace config (`validate_trace_config`), Quint trace-replay generation (`quint_literal`,
 `generate_quint_trace_replay`, `quint_argv`), the formal drift maintenance classifier (`classify_formal_drift`) and
-the earned fast-path / fail-closed escalation evaluator (`evaluate_verification_fast_path`). The shells
+the earned fast-path / fail-closed escalation evaluator (`evaluate_verification_fast_path`), and the Phase 3a
+deterministic gate contracts (`evaluate_ci_pre_gate`, `build_deterministic_verify_evidence`,
+`validate_deterministic_verify_receipt`, `derive_fast_path_from_receipt`). The shells
 (`tools/formal_trace_check.py`, `harness/`, `orchestrator.py`) run Quint and stamp cards; they hold no rules.
 """
 
@@ -14,7 +16,17 @@ import math
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from .vocabulary import HOOK_KINDS, QUINT_BACKEND, QUINT_PACKAGE, RIGOR_LEVELS, layer_a_failed_flags
+from .vocabulary import (
+    GATE_VERIFY_ON_CI_POLICIES,
+    HOOK_KINDS,
+    PHASE_3A_STATUSES,
+    QUINT_BACKEND,
+    QUINT_PACKAGE,
+    RIGOR_LEVELS,
+    contains_holdout_reference,
+    layer_a_failed_flags,
+    scrub_public,
+)
 
 # ---------------------------------------------------------------------------
 # Polyglot JSONL boundary trace contract
@@ -687,3 +699,406 @@ def evaluate_verification_fast_path(
         "high_risk_files": files["high_risk"],
         "active_rungs": rungs,
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 3a deterministic gate: CI pre-gate, barrier-safe receipt, validation, earned fast path
+# ---------------------------------------------------------------------------
+
+PHASE_3A_SCHEMA_VERSION = 1
+PHASE_3A_TARGET_MODES: tuple[str, ...] = ("pr", "local")
+LOCAL_LAYER_A_FLAGS: tuple[str, ...] = (
+    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
+)
+_ROLLUP_FAIL_STATES = frozenset({"ERROR", "FAILURE"})
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _full_sha(value: Any) -> Optional[str]:
+    """Lowercase full 40/64-hex commit id, else ``None`` (a character check: this pure core may not import
+    `validators`, which owns the one ``FULL_SHA_RE``)."""
+    if not isinstance(value, str):
+        return None
+    sha = value.strip().lower()
+    return sha if len(sha) in (40, 64) and set(sha) <= _HEX_DIGITS else None
+
+
+def _choice(value: Any, allowed: tuple[str, ...], label: str) -> str:
+    if isinstance(value, str) and value in allowed:
+        return value
+    raise ValueError(f"{label} must be one of {', '.join(allowed)}; got {value!r}")
+
+
+def ci_pre_gate_required(*, policy: str, rigor: str, target_mode: str) -> bool:
+    """Whether green remote CI is required before Phase 3b; ``ValueError`` on an unknown input (fail closed)."""
+    _choice(policy, GATE_VERIFY_ON_CI_POLICIES, "gate_verify_on_ci")
+    _choice(rigor, RIGOR_LEVELS, "rigor")
+    _choice(target_mode, PHASE_3A_TARGET_MODES, "target_mode")
+    return target_mode == "pr" and (policy == "always" or (policy == "auto" and rigor == "high"))
+
+
+def _check_list(checks: Any, key: str) -> Optional[list[Any]]:
+    value = checks.get(key, []) if isinstance(checks, Mapping) else None
+    return list(value) if isinstance(value, (list, tuple)) else None
+
+
+def _ci_head_reasons(gate: Mapping[str, Any], expected_head_sha: Any) -> list[str]:
+    reasons = []
+    if gate.get("ok") is not True:
+        reasons.append("the PR gate query did not succeed")
+    head = _full_sha(gate.get("head_sha"))
+    if head is None:
+        reasons.append("the PR gate reported no full head SHA")
+    elif expected_head_sha is not None and _full_sha(expected_head_sha) != head:
+        reasons.append("the PR head SHA does not match the expected head_sha")
+    if gate.get("contexts_truncated"):
+        reasons.append("CI check contexts were truncated; remote CI state is incomplete")
+    return reasons
+
+
+def _ci_gate_reasons(gate: Any, expected_head_sha: Any) -> tuple[list[str], list[str]]:
+    """``(fail_reasons, pending_reasons)`` of a required remote CI pre-gate. Tier-4 approval gates alone (no
+    failed, pending or truncated checks) never fail or pend it, even when they turn the head rollup red."""
+    if not isinstance(gate, Mapping):
+        return ["remote CI state is unavailable (no PR gate result)"], []
+    fail = _ci_head_reasons(gate, expected_head_sha)
+    failed, pending = _check_list(gate.get("checks"), "failed"), _check_list(gate.get("checks"), "pending")
+    if failed is None or pending is None:
+        return [*fail, "malformed PR gate checks (failed/pending must be lists)"], []
+    rollup = str(gate.get("head_rollup_state") or "").upper()
+    approval_only = bool(gate.get("approval_gates")) and not failed and not pending and not gate.get(
+        "contexts_truncated")
+    if failed:
+        fail.append(f"{len(failed)} failed CI check(s): {', '.join(str(c) for c in failed)}")
+    if rollup in _ROLLUP_FAIL_STATES and not approval_only:
+        fail.append(f"head statusCheckRollup is {rollup}")
+    waiting = [f"{len(pending)} pending CI check(s): {', '.join(str(c) for c in pending)}"] if pending else []
+    if gate.get("review_automation_running"):
+        waiting.append("review automation is still running")
+    if rollup == "PENDING" and not approval_only:
+        waiting.append("head statusCheckRollup is PENDING")
+    return fail, waiting
+
+
+def _ci_counts(gate: Any) -> dict[str, int]:
+    checks = gate.get("checks") if isinstance(gate, Mapping) else None
+    return {f"checks_{key}": len(_check_list(checks, key) or []) for key in ("passed", "failed", "pending")}
+
+
+def evaluate_ci_pre_gate(*, policy: str, rigor: str, target_mode: str,
+                         pr_gate_result: Optional[Mapping[str, Any]] = None,
+                         expected_head_sha: Optional[str] = None) -> dict[str, Any]:
+    """Remote GitHub CI pre-gate before Phase 3b (``gate_verify_on_ci``).
+
+    Local targets, ``never``, and ``auto`` + ``standard`` are ``skipped`` (``ok``). ``always`` and ``auto`` + ``high``
+    on a PR require a ``factonio_pr_gate`` result for the exact head: a query failure, SHA mismatch, truncated
+    contexts, failed check or failing rollup is ``fail``; pending checks, running review automation or a pending
+    rollup is ``pending``; otherwise ``pass``. ``ValueError`` on an unknown policy, rigor or target mode.
+    """
+    required = ci_pre_gate_required(policy=policy, rigor=rigor, target_mode=target_mode)
+    fail, waiting = _ci_gate_reasons(pr_gate_result, expected_head_sha) if required else ([], [])
+    status = "skipped" if not required else "fail" if fail else "pending" if waiting else "pass"
+    return {"policy": policy, "required": required, "status": status, "ok": status in ("pass", "skipped"),
+            **_ci_counts(pr_gate_result), "reasons": fail + waiting}
+
+
+def _strict_bool(value: Any) -> bool:
+    return value is True
+
+
+def _count(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _status_or(value: Any, fallback: str) -> str:
+    return value if isinstance(value, str) and value in PHASE_3A_STATUSES else fallback
+
+
+def _str_list(value: Any) -> list[str]:
+    return [str(v) for v in value] if isinstance(value, (list, tuple)) else []
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _norm_local_layer_a(raw: Any) -> dict[str, Any]:
+    src = _mapping(raw)
+    flags = {k: _strict_bool(src.get(k)) for k in LOCAL_LAYER_A_FLAGS}
+    status = _status_or(src.get("status"), "pass" if all(flags.values()) else "fail")
+    return {"status": status, **flags, "scripts_run": _count(src.get("scripts_run")),
+            "scripts_passed": _count(src.get("scripts_passed"))}
+
+
+def _norm_formal_spec(raw: Any) -> dict[str, Any]:
+    src = _mapping(raw)
+    return {"status": _status_or(src.get("status"), "skipped" if raw is None else "fail"),
+            "in_sync": _strict_bool(src.get("in_sync")), "checked": _strict_bool(src.get("checked")),
+            "hook_count": _count(src.get("hook_count")), "stale_count": _count(src.get("stale_count")),
+            "errors": _str_list(src.get("errors"))}
+
+
+def _norm_ci_gate(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValueError("ci_gate must be an evaluate_ci_pre_gate result object")
+    policy = raw.get("policy")
+    return {"policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,
+            "required": _strict_bool(raw.get("required")), "status": _status_or(raw.get("status"), "fail"),
+            "ok": _strict_bool(raw.get("ok")),
+            **{k: _count(raw.get(k)) for k in ("checks_passed", "checks_failed", "checks_pending")},
+            "reasons": _str_list(raw.get("reasons"))}
+
+
+def _norm_gate_loosening(raw: Any) -> dict[str, Any]:
+    src = _mapping(raw)
+    findings = src.get("findings")
+    # A non-boolean `loosened` is unknown evidence and is recorded as loosened (fail closed).
+    return {"checked": _strict_bool(src.get("checked")), "loosened": src.get("loosened", False) is not False,
+            "findings": list(findings) if isinstance(findings, (list, tuple)) else []}
+
+
+def _project(entries: Any, keys: tuple[str, ...]) -> list[Any]:
+    """Keep only ``keys`` of each mapping entry; a non-mapping entry becomes ``None`` so evaluators fail closed."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    return [{k: e[k] for k in keys if k in e} if isinstance(e, Mapping) else None for e in entries]
+
+
+def _opaque_scenarios(raw: Any) -> list[dict[str, Any]]:
+    entries = raw if isinstance(raw, (list, tuple)) else []
+    return [{"name": f"scenario-{idx:02d}", "executable": isinstance(e, Mapping) and e.get("executable") is True}
+            for idx, e in enumerate(entries, 1)]
+
+
+def _clean_str(value: Any) -> bool:
+    """A non-blank string with no control characters (NUL, escapes, line breaks)."""
+    return _nonempty_str(value) and not _has_control_chars(value)
+
+
+def _receipt_target(target_mode: Any, pr_number: Any, branch: Any, base_branch: Any) -> dict[str, Any]:
+    mode = _choice(target_mode, PHASE_3A_TARGET_MODES, "target_mode")
+    if mode == "pr" and (type(pr_number) is not int or pr_number < 1):
+        raise ValueError(f"a pr target needs a positive integer pr_number; got {pr_number!r}")
+    if mode == "local" and not (_clean_str(branch) and _clean_str(base_branch)):
+        raise ValueError("a local target needs a clean non-empty branch and base_branch")
+    for label, value in (("branch", branch), ("base_branch", base_branch)):
+        if value is not None and not _clean_str(value):
+            raise ValueError(f"{label} must be a clean non-empty string when given; got {value!r}")
+    return {"target_mode": mode, "pr_number": pr_number if mode == "pr" else None, "branch": branch,
+            "base_branch": base_branch}
+
+
+def _receipt_identity(repo: Any, head_sha: Any, base_ref: Any) -> dict[str, Any]:
+    if not _clean_str(repo):
+        raise ValueError(f"repo must be a clean non-empty string; got {repo!r}")
+    sha = _full_sha(head_sha)
+    if sha is None:
+        raise ValueError(f"head_sha must be a full 40- or 64-character hex commit SHA; got {head_sha!r}")
+    if base_ref is not None and not _clean_str(base_ref):
+        raise ValueError(f"base_ref must be a clean non-empty string when given; got {base_ref!r}")
+    return {"repo": repo, "head_sha": sha, "base_ref": base_ref}
+
+
+def _sub_status_reasons(sub: Mapping[str, Any], label: str) -> tuple[list[str], list[str]]:
+    """A sub-gate passes on ``pass`` / ``skipped``, waits on ``pending`` and fails on anything else."""
+    status = sub.get("status")
+    if status == "pending":
+        return [], [f"{label} is pending"]
+    return ([] if status in ("pass", "skipped") else [f"{label} status is {status!r}"]), []
+
+
+def _local_layer_a_reasons(local: Mapping[str, Any], harness_present: Any) -> list[str]:
+    status = local.get("status")
+    fail = [] if status in ("pass", "skipped") else [f"local Layer A status is {status!r}"]
+    if not isinstance(harness_present, bool):
+        fail.append("harness_present must be a boolean")
+    if harness_present is True and status == "skipped":
+        fail.append("local Layer A was skipped on a harnessed repository")
+    flags = set(layer_a_failed_flags(local)) if harness_present is True else set()
+    flags.update(k for k in ("scripts_ok", "repo_clean") if local.get(k) is not True)
+    if flags:
+        fail.append(f"local Layer A sub-check(s) failed: {', '.join(sorted(flags))}")
+    return fail
+
+
+def _formal_reasons(formal: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    fail, waiting = _sub_status_reasons(formal, "formal spec")
+    if formal.get("status") == "pass" and formal.get("in_sync") is not True:
+        fail.append("formal spec passed without in_sync evidence")
+    return fail, waiting
+
+
+def _error_list_reasons(receipt: Mapping[str, Any]) -> list[str]:
+    reasons = []
+    for key in ("public_errors", "scenario_symptom_errors"):
+        value = receipt.get(key)
+        if not isinstance(value, list):
+            reasons.append(f"{key} must be a list")
+        elif value:
+            reasons.append(f"{len(value)} {key}")
+    return reasons
+
+
+def phase_3a_blocking_reasons(receipt: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """``(fail_reasons, pending_reasons)`` of a Phase 3a receipt; both empty means it passes.
+
+    A failing or pending remote CI pre-gate short-circuits the local checks (Layer A never ran). Otherwise
+    Layer A, the formal spec, gate loosening and the public / opaque scenario error lists must all be clean.
+    """
+    ci = _mapping(receipt.get("ci_gate"))
+    fail, waiting = _sub_status_reasons(ci, "remote CI pre-gate")
+    if not fail and not waiting and ci.get("ok") is not True:
+        fail.append("remote CI pre-gate is not ok")
+    if fail or waiting:
+        return fail, waiting
+    formal_fail, waiting = _formal_reasons(_mapping(receipt.get("formal_spec")))
+    fail = _local_layer_a_reasons(_mapping(receipt.get("local_layer_a")), receipt.get("harness_present")) + formal_fail
+    if _mapping(receipt.get("gate_loosening")).get("loosened") is not False:
+        fail.append("gate loosening detected against the base ref")
+    return fail + _error_list_reasons(receipt), waiting
+
+
+def _barrier_clean(value: Any) -> bool:
+    try:
+        text = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return not contains_holdout_reference(text)
+
+
+def build_deterministic_verify_evidence(
+    *,
+    target_mode: str,
+    repo: str,
+    head_sha: str,
+    ci_gate: Mapping[str, Any],
+    pr_number: Optional[int] = None,
+    branch: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    base_ref: Optional[str] = None,
+    harness_present: bool = False,
+    local_layer_a: Optional[Mapping[str, Any]] = None,
+    formal_spec: Optional[Mapping[str, Any]] = None,
+    gate_loosening: Optional[Mapping[str, Any]] = None,
+    required_hooks: Sequence[Mapping[str, Any]] = (),
+    hook_results: Sequence[Mapping[str, Any]] = (),
+    scenarios: Sequence[Mapping[str, Any]] = (),
+    changed_files: Sequence[str] = (),
+    pure_core_globs: Sequence[str] = (),
+    has_ui: Optional[bool] = None,
+    public_errors: Sequence[Any] = (),
+    scenario_symptom_errors: Sequence[Any] = (),
+) -> dict[str, Any]:
+    """The canonical schema-v1 ``deterministic_verify`` receipt (the `trail.db` row's evidence).
+
+    Inputs are normalized fail closed (non-boolean flags count as failed, scenarios become opaque
+    ``scenario-NN`` labels, hook entries keep only ``name`` / ``kind`` / ``optional`` / ``ok``), every field is
+    scrubbed with `scrub_public`, and the overall ``status`` (``pass`` / ``fail`` / ``pending``) and ``ok`` are
+    derived by `phase_3a_blocking_reasons`. ``ValueError`` on an invalid target, repo or SHA, a missing
+    ``ci_gate``, or if any hidden-scenario reference survives serialization.
+    """
+    out: dict[str, Any] = {
+        "schema_version": PHASE_3A_SCHEMA_VERSION,
+        **_receipt_target(target_mode, pr_number, branch, base_branch),
+        **_receipt_identity(repo, head_sha, base_ref),
+        "harness_present": _strict_bool(harness_present),
+        "local_layer_a": _norm_local_layer_a(local_layer_a),
+        "formal_spec": _norm_formal_spec(formal_spec),
+        "ci_gate": _norm_ci_gate(ci_gate),
+        "gate_loosening": _norm_gate_loosening(gate_loosening),
+        "required_hooks": _project(required_hooks, ("name", "kind", "optional")),
+        "hook_results": _project(hook_results, ("name", "kind", "ok")),
+        "scenarios": _opaque_scenarios(scenarios),
+        "changed_files": list(changed_files) if isinstance(changed_files, (list, tuple)) else [],
+        "pure_core_globs": _str_list(pure_core_globs),
+        "has_ui": has_ui if isinstance(has_ui, bool) else None,
+        "public_errors": _str_list(public_errors),
+        "scenario_symptom_errors": _str_list(scenario_symptom_errors),
+    }
+    out = scrub_public(out)
+    fail, waiting = phase_3a_blocking_reasons(out)
+    out["status"] = "fail" if fail else "pending" if waiting else "pass"
+    out["ok"] = out["status"] == "pass"
+    if not _barrier_clean(out):
+        raise ValueError("deterministic_verify receipt still references hidden scenarios after scrubbing")
+    return out
+
+
+def _receipt_target_errors(receipt: Mapping[str, Any], target_mode: Any, pr_number: Any, branch: Any,
+                           base_branch: Any) -> list[str]:
+    if target_mode not in PHASE_3A_TARGET_MODES or receipt.get("target_mode") != target_mode:
+        return [f"receipt target_mode {receipt.get('target_mode')!r} does not match {target_mode!r}"]
+    errors = []
+    if target_mode == "pr" and (type(pr_number) is not int or receipt.get("pr_number") != pr_number):
+        errors.append(f"receipt pr_number {receipt.get('pr_number')!r} does not match {pr_number!r}")
+    if target_mode == "local" and (not _nonempty_str(branch) or receipt.get("branch") != branch):
+        errors.append(f"receipt branch {receipt.get('branch')!r} does not match {branch!r}")
+    if base_branch is not None and receipt.get("base_branch") != base_branch:
+        errors.append(f"receipt base_branch {receipt.get('base_branch')!r} does not match {base_branch!r}")
+    return errors
+
+
+def _receipt_ci_errors(receipt: Mapping[str, Any], require_ci_pass: bool) -> list[str]:
+    ci = _mapping(receipt.get("ci_gate"))
+    if require_ci_pass and (ci.get("status") != "pass" or ci.get("ok") is not True):
+        return [f"remote CI pre-gate must pass on this head; the receipt's CI status is {ci.get('status')!r}"]
+    return []
+
+
+def validate_deterministic_verify_receipt(
+    receipt: Any,
+    *,
+    target_mode: str,
+    head_sha: str,
+    pr_number: Optional[int] = None,
+    branch: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    require_ci_pass: bool = False,
+) -> tuple[bool, list[str]]:
+    """``(ok, errors)``: whether ``receipt`` is a passing schema-v1 Phase 3a receipt for exactly this target and
+    ``head_sha``. Fails closed on any schema, SHA, target, strict-flag, formal-spec, gate-loosening, CI (when
+    ``require_ci_pass``) or hidden-scenario barrier violation."""
+    if not isinstance(receipt, Mapping):
+        return False, ["receipt must be an object"]
+    errors: list[str] = []
+    if type(receipt.get("schema_version")) is not int or receipt.get("schema_version") != PHASE_3A_SCHEMA_VERSION:
+        errors.append(f"receipt schema_version must be {PHASE_3A_SCHEMA_VERSION}")
+    expected = _full_sha(head_sha)
+    if expected is None or receipt.get("head_sha") != expected:
+        errors.append("receipt head_sha does not match the target head_sha")
+    errors += _receipt_target_errors(receipt, target_mode, pr_number, branch, base_branch)
+    if receipt.get("status") != "pass" or receipt.get("ok") is not True:
+        errors.append(f"receipt status is {receipt.get('status')!r}, not a passing gate")
+    fail, waiting = phase_3a_blocking_reasons(receipt)
+    errors += fail + waiting + _receipt_ci_errors(receipt, require_ci_pass is True)
+    if not _barrier_clean(receipt):
+        errors.append("receipt is not barrier-safe (hidden-scenario reference or unserializable value)")
+    return not errors, errors
+
+
+def derive_fast_path_from_receipt(receipt: Mapping[str, Any], *, rigor: str, has_ui: Optional[bool] = None,
+                                  pure_core_globs: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Earned fast path straight from a Phase 3a receipt via `evaluate_verification_fast_path`.
+
+    Enabled only for a harnessed, passing receipt with zero blocking reasons; ``has_ui`` and ``pure_core_globs``
+    default to the receipt's own values (an unknown ``has_ui`` escalates to full verification).
+    """
+    if not isinstance(receipt, Mapping):
+        raise ValueError("receipt must be an object")
+    fail, waiting = phase_3a_blocking_reasons(receipt)
+    passed = receipt.get("status") == "pass" and receipt.get("ok") is True and not fail and not waiting
+    layer_a = receipt.get("local_layer_a")
+    globs = receipt.get("pure_core_globs") if pure_core_globs is None else pure_core_globs
+    ui = receipt.get("has_ui") if has_ui is None else has_ui
+    return evaluate_verification_fast_path(
+        enabled=receipt.get("harness_present") is True and passed,
+        rigor=rigor,
+        changed_files=receipt.get("changed_files") or (),
+        pure_core_globs=globs or (),
+        required_hooks=receipt.get("required_hooks") or (),
+        hook_results=receipt.get("hook_results") or (),
+        layer_a_result=layer_a if isinstance(layer_a, Mapping) else None,
+        holdout_scenarios=receipt.get("scenarios"),
+        has_ui=ui is not False,
+        formal_specs_in_sync=_mapping(receipt.get("formal_spec")).get("in_sync") is True,
+    )
