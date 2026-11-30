@@ -181,6 +181,39 @@ const out = {}
   const junk = P.partitionWorkstreamUnits(ws, ws, { max_fix_rounds: '3', merged_prs: 'x' }, null, null)
   out.junk = { max: junk.maxFixRounds, merged: junk.units[0].merged }
 }
+// --- unit status fails closed on unresolved panel consensus (PR and local units) ----------
+{
+  const lt = { repo: 'acme/api', branch: 'feat/panel', head_sha: 'a'.repeat(40) }
+  const unitCards = kind => {
+    const tgt = kind === 'pr' ? { pr: pr(21) } : { local_target: lt }
+    const impl = card(`${kind}i`, 'implement', { ...tgt, at: 1 })
+    const lane = (id, vendor, at) => card(id, 'verify-diff', { ...tgt, verdict: 'pass', panel_id: `vp_${kind}`, panel_vendor: vendor, parents: [impl.id], at })
+    return [impl, lane(`${kind}a`, 'anthropic', 2), lane(`${kind}b`, 'openai', 3)]
+  }
+  const rec = (kind, result) => ({ decision: 'verify_panel_consensus', result, ts: '2026-11-30T00:00:00Z', evidence: { panel_id: `vp_${kind}`, lanes: [`${kind}a`, `${kind}b`] } })
+  const view = (cards, panels, meta = {}) => {
+    const part = P.partitionWorkstreamUnits(cards, cards, meta, [], panels)
+    const u = part.units[0]
+    return { state: u.state, badge: u.badge, complete: u.isComplete, hold: u.panelHold, diff: u.flow.diff, gate: u.flow.gate.state, chip: part.prs[0]?.state ?? null, summary: part.summaryText }
+  }
+  out.unitPanel = {}
+  for (const kind of ['pr', 'local']) {
+    const cards = unitCards(kind)
+    const recorded = r => P.computeWorkstreamPanels(cards, [rec(kind, r)])
+    out.unitPanel[kind] = {
+      absent: view(cards, P.computeWorkstreamPanels(cards, [])),
+      missingPanel: view(cards, []),
+      nullPanels: view(cards, null),
+      unknownConsensus: view(cards, [{ id: `vp_${kind}`, consensus: 'constructor', lanes: [] }]),
+      pass: view(cards, recorded('pass')),
+      reject: view(cards, recorded('reject')),
+      inconclusive: view(cards, recorded('inconclusive')),
+    }
+  }
+  const prCards = unitCards('pr')
+  out.unitPanel.mergedPending = view(prCards, [], { merged_prs: [{ repo: 'acme/api', number: 21 }] })
+  out.unitPanel.wsState = P.wsState(prCards)
+}
 console.log(JSON.stringify(out))
 }
 """
@@ -301,6 +334,39 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual(p["running"], "running")
         self.assertEqual(p["localGatePending"], {"label": "Publish", "state": "pending"})
         self.assertEqual(p["localGateRecorded"], {"label": "Publish", "state": "ready"})
+
+    def test_unresolved_panel_consensus_never_reads_passed_or_complete(self):
+        up = self.r["unitPanel"]
+        for kind in ("pr", "local"):
+            for case in ("absent", "missingPanel", "nullPanels", "unknownConsensus"):
+                v = up[kind][case]
+                with self.subTest(kind=kind, case=case):
+                    self.assertNotEqual(v["state"], "done")
+                    self.assertNotEqual(v["badge"], "Passed")
+                    self.assertFalse(v["complete"])
+                    self.assertEqual((v["state"], v["badge"], v["hold"]), ("queued", "Pending", "pending"))
+                    self.assertEqual((v["diff"], v["gate"]), ("pending", "pending"))
+                    self.assertIn("1 active", v["summary"])
+        for kind in ("pr", "local"):
+            self.assertEqual({k: up[kind]["reject"][k] for k in ("state", "badge", "complete", "hold")},
+                             {"state": "attention", "badge": "Rejected", "complete": False, "hold": "reject"})
+            self.assertEqual({k: up[kind]["inconclusive"][k] for k in ("state", "badge", "complete", "hold")},
+                             {"state": "attention", "badge": "Inconclusive", "complete": False, "hold": "inconclusive"})
+            self.assertIn("1 need action", up[kind]["reject"]["summary"])
+        self.assertEqual(up["pr"]["reject"]["chip"], "reject")
+        self.assertEqual(up["pr"]["absent"]["chip"], "open")
+
+    def test_recorded_panel_pass_releases_unit_status(self):
+        up = self.r["unitPanel"]
+        pr = up["pr"]["pass"]
+        self.assertEqual((pr["state"], pr["badge"], pr["complete"], pr["hold"], pr["diff"], pr["gate"]),
+                         ("done", "Passed", True, None, "done", "pending"))
+        loc = up["local"]["pass"]
+        self.assertEqual((loc["state"], loc["badge"], loc["complete"], loc["hold"], loc["diff"], loc["gate"]),
+                         ("human", "Ready", False, None, "done", "ready"))
+        merged = up["mergedPending"]
+        self.assertEqual((merged["state"], merged["complete"], merged["hold"]), ("merged", True, None))
+        self.assertEqual(up["wsState"], "completed")  # card buckets alone stay done; the initiative overrides
 
     def test_older_backend_meta_fallbacks(self):
         self.assertEqual(self.r["legacy"], {"merged": True, "state": "merged", "max": None, "gate": {"label": "Merged", "state": "merged"}, "chip": "merged"})
@@ -425,6 +491,87 @@ const strings = (node, out = []) => {
   const open = m => expandDisclosures(m, m.render())
   R.panelFlow = { unrecorded: flowLabel(open(mount(cards))), recorded: flowLabel(open(mount(cards, [rec]))) }
 }
+// --- rendered unit header / collapse fail closed on unresolved panel consensus ------------
+{
+  const lt = { repo: 'acme/api', branch: 'feat/panel', head_sha: 'b'.repeat(40) }
+  const unitWs = (T, kind) => {
+    const tgt = kind === 'pr' ? { pr: { repo: 'acme/api', number: 31, url: 'https://github.com/acme/api/pull/31' } } : { local_target: lt }
+    return [
+      c({ id: `${T}-i`, tenant: T, phase: 'implement', status: 'done', title: '[implement] unit', ...tgt, at: 1 }),
+      c({ id: `${T}-a`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', panel_id: `vp_${kind}31`, panel_vendor: 'anthropic', title: '[verify-diff] a', ...tgt, parents: [`${T}-i`], at: 2 }),
+      c({ id: `${T}-b`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', panel_id: `vp_${kind}31`, panel_vendor: 'openai', title: '[verify-diff] b', ...tgt, parents: [`${T}-i`], at: 3 }),
+    ]
+  }
+  const rec = (T, kind, result) => ({ id: `pc-${T}`, tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result, why: 'Panel', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: `vp_${kind}31`, lanes: [`${T}-a`, `${T}-b`] } })
+  const read = tree => sectionsOf(tree).map(s => {
+    const u = find(tree, n => n.type === 'section' && n.props['data-tenant'] === s.tenant)
+    const head = find(u.node, n => n.props.className === 'fc-sb-unit-head')
+    return {
+      tenant: s.tenant,
+      wsState: s.state,
+      wsExpanded: s.expanded,
+      unit: head ? {
+        expanded: head.node.props['aria-expanded'],
+        badge: normText(find(head.node, n => n.props.className === 'fc-sb-badge').node),
+        okIcon: !!find(head.node, n => String(n.props.className || '').includes('fc-sb-i--ok')),
+        state: find(u.node, n => n.props.className === 'fc-sb-unit').node.props['data-state'],
+        flow: (unitsOf(u.node)[0] || {}).flow || null,
+        panelStrip: !!find(u.node, n => String(n.props.className || '').includes('fc-sb-panel')),
+      } : null,
+    }
+  })
+  // Opens only collapsed workstreams, so unit default (auto-collapse) state stays observable.
+  const openWs = (m, tree) => { for (let i = 0; i < 20; i++) { const h = find(tree, n => n.props['data-action'] === 'toggle-ws' && n.props['aria-expanded'] === 'false'); if (!h) break; fire(h); tree = m.render() } return tree }
+  const cases = { absent: () => [], unknown: (T, k) => [rec(T, k, 'maybe')], pass: (T, k) => [rec(T, k, 'pass')] }
+  R.unitPanel = {}
+  for (const [name, rows] of Object.entries(cases)) {
+    const cards = [...unitWs(`acme-api-pr-${name}`, 'pr'), ...unitWs(`acme-api-local-${name}`, 'local')]
+    const decisions = [...rows(`acme-api-pr-${name}`, 'pr'), ...rows(`acme-api-local-${name}`, 'local')]
+    const m = mount(cards, decisions)
+    const first = read(m.render())
+    R.unitPanel[name] = { initial: first, opened: read(openWs(m, m.render())) }
+  }
+}
+
+// --- zero raw t_* / vp_* / ar_* IDs outside an open card drawer ----------------------------
+{
+  const T = 'acme-api-ids'
+  const pr = { repo: 'acme/api', number: 41, url: 'https://github.com/acme/api/pull/41' }
+  const cards = [
+    c({ id: 't_def01', tenant: T, phase: 'define', status: 'done', title: '[define] Scope', at: 1 }),
+    c({ id: 't_arc01', tenant: T, phase: 'design', status: 'done', title: '[design] Candidate', arena_id: 'ar_5c0ffee1', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design', at: 2 }),
+    c({ id: 't_arc02', tenant: T, phase: 'design', status: 'done', title: '[design] Candidate', arena_id: 'ar_5c0ffee1', arena_role: 'candidate', arena_slot: 'c2-openai', arena_vendor: 'openai', arena_target: 'design', at: 3 }),
+    c({ id: 't_arj01', tenant: T, phase: 'design', status: 'running', title: '[design] Judge', arena_id: 'ar_5c0ffee1', arena_role: 'judge', arena_vendor: 'google', arena_target: 'design', at: 4 }),
+    c({ id: 't_imp01', tenant: T, phase: 'implement', status: 'done', title: '[implement] Feature', pr, parents: ['t_def01'], at: 5 }),
+    c({ id: 't_vpa01', tenant: T, phase: 'verify-diff', status: 'done', verdict: 'reject', panel_id: 'vp_9d1e2f', panel_vendor: 'google', title: '[verify-diff] lane google', summary: 'Drops an index', pr, parents: ['t_imp01'], at: 6 }),
+    c({ id: 't_vpb01', tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', panel_id: 'vp_9d1e2f', panel_vendor: 'openai', title: '[verify-diff] lane openai', pr, parents: ['t_imp01'], at: 7 }),
+  ]
+  const m = mount(cards)
+  const ID = /\b(?:vp|ar|t)_[a-z0-9_]+\b/gi
+  // Visible text (textContent) plus hover / assistive labels, skipping open card drawers.
+  const visible = (node, out = []) => {
+    if (node == null || typeof node === 'boolean') return out
+    if (typeof node !== 'object') { out.push(String(node)); return out }
+    if (Array.isArray(node)) { node.forEach(n => visible(n, out)); return out }
+    const p = node.props || {}
+    if (String(p.className || '').split(' ').includes('fc-sb-drawer')) return out
+    for (const k of ['title', 'aria-label']) if (typeof p[k] === 'string') out.push(p[k])
+    visible(p.children, out)
+    return out
+  }
+  const leaks = tree => [...new Set(visible(tree).join(' ').match(ID) || [])]
+  let tree = expandDisclosures(m, m.render())
+  for (let i = 0; i < 20; i++) { const h = find(tree, n => n.props['data-action'] === 'toggle-strip' && n.props['aria-expanded'] === 'false'); if (!h) break; fire(h); tree = m.render() }
+  R.ids2 = {
+    strips: findAll(tree, n => n.props['data-action'] === 'toggle-strip').map(h => h.node.props['aria-expanded']),
+    drawersOpen: findAll(tree, n => String(n.props.className || '').split(' ').includes('fc-sb-drawer')).length,
+    closed: leaks(tree),
+  }
+  for (const id of ['t_vpa01', 't_arc01']) tree = openDrawer(m, tree, id)
+  const drawerText = findAll(tree, n => String(n.props.className || '').split(' ').includes('fc-sb-drawer')).map(d => text(d.node)).join(' ')
+  R.ids2.drawer = [...new Set(drawerText.match(ID) || [])].sort()
+  R.ids2.openOutside = leaks(tree)
+}
 console.log(JSON.stringify(R))
 }
 """
@@ -468,6 +615,48 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertTrue(ids["controls"])
         for ctl in ids["controls"]:
             self.assertEqual((ctl["inSection"], ctl["global"]), (1, 1), ctl)
+
+    def test_unresolved_panel_unit_header_never_reads_passed_and_stays_open(self):
+        up = self.r["unitPanel"]
+        for case in ("absent", "unknown"):
+            for ws in up[case]["initial"]:
+                u = ws["unit"]
+                with self.subTest(case=case, tenant=ws["tenant"]):
+                    self.assertEqual((ws["wsState"], ws["wsExpanded"]), ("active", "true"))
+                    self.assertIsNotNone(u)
+                    self.assertNotEqual(u["state"], "done")
+                    self.assertNotEqual(u["badge"], "Passed")
+                    self.assertEqual(u["badge"], "Pending")
+                    self.assertFalse(u["okIcon"])
+                    self.assertEqual(u["expanded"], "true")
+                    self.assertTrue(u["panelStrip"])
+                    self.assertIn("Diff check pending", u["flow"])
+                    self.assertNotIn("Diff check passed", u["flow"])
+                    gate = "publish pending" if "-local-" in ws["tenant"] else "gate pending"
+                    self.assertIn(gate, u["flow"])
+
+    def test_recorded_panel_pass_unit_header_passes_and_pr_unit_collapses(self):
+        p = self.r["unitPanel"]["pass"]
+        by = {ws["tenant"]: ws for ws in p["opened"]}
+        pr = by["acme-api-pr-pass"]["unit"]
+        self.assertEqual((pr["state"], pr["badge"], pr["okIcon"], pr["expanded"]), ("done", "Passed", True, "false"))
+        self.assertIsNone(pr["flow"])  # collapsed: the flow chart is not mounted
+        init = {ws["tenant"]: ws for ws in p["initial"]}
+        self.assertEqual(init["acme-api-pr-pass"]["wsExpanded"], "false")  # completed initiative collapses
+        loc = by["acme-api-local-pass"]["unit"]
+        self.assertEqual((loc["state"], loc["badge"], loc["okIcon"], loc["expanded"]), ("human", "Ready", False, "true"))
+        self.assertIn("Diff check passed", loc["flow"])
+        self.assertIn("ready to publish", loc["flow"])
+
+    def test_no_raw_ids_outside_an_open_card_drawer(self):
+        ids = self.r["ids2"]
+        self.assertTrue(ids["strips"])
+        self.assertEqual(set(ids["strips"]), {"true"})
+        self.assertEqual(ids["drawersOpen"], 0)
+        self.assertEqual(ids["closed"], [])
+        self.assertEqual(ids["openOutside"], [])
+        for want in ("t_vpa01", "t_arc01", "vp_9d1e2f", "ar_5c0ffee1"):
+            self.assertIn(want, ids["drawer"])
 
     def test_private_barrier_strings_never_render(self):
         p = self.r["privacy"]

@@ -501,7 +501,6 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-sb-strip-sum { flex: 1 1 auto; min-width: 0; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-strip-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 0 7px 7px; }
 .fc-sb-strip-acts { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.fc-sb-panel-id { flex: 0 1 auto; min-width: 0; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-vendors { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
 .fc-sb-callout[data-kind="disagree"] .fc-sb-callout-body { -webkit-line-clamp: 4; }
 .fc-sb-callout[data-kind="disagree"] .fc-sb-callout-body q { color: var(--ui-text-primary); }
@@ -5826,6 +5825,23 @@ function computeUnitFlow(unit, panels, isMerged, maxFixRounds) {
   }
 }
 
+const PANEL_HOLD_RANK = { reject: 3, inconclusive: 2, pending: 1 }
+// Worst unresolved consensus among the current round's panels ('reject' > 'inconclusive' >
+// 'pending'), or null when every panel there recorded `pass` (or the round has none). A
+// missing panel or an unknown consensus value fails closed to 'pending'.
+function unitPanelHold(rounds, panels) {
+  const cur = Array.isArray(rounds) && rounds.length ? rounds[rounds.length - 1] : null
+  const ids = new Set((cur?.verifyCards || []).filter(c => c.panel_id).map(c => String(c.panel_id)))
+  let hold = null
+  for (const id of ids) {
+    const panel = (Array.isArray(panels) ? panels : []).find(x => x && x.id === id)
+    const consensus = panel?.consensus
+    const h = consensus === 'pass' ? null : Object.hasOwn(PANEL_HOLD_RANK, consensus) ? consensus : 'pending'
+    if (h && (!hold || PANEL_HOLD_RANK[h] > PANEL_HOLD_RANK[hold])) hold = h
+  }
+  return hold
+}
+
 function unitStatus(cards, wsCards, f) {
   if (f.human) return { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish' }
   if (cards.some(needsInput)) return { state: 'needs_input', tone: 'warn', badge: 'Needs reply', word: 'needs your reply' }
@@ -5834,11 +5850,14 @@ function unitStatus(cards, wsCards, f) {
     return { state: 'attention', tone: 'bad', badge: rej ? 'Rejected' : 'Blocked', word: rej ? 'rejected' : 'blocked' }
   }
   if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
+  if (f.panelHold === 'reject') return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'panel rejected' }
+  if (f.panelHold === 'inconclusive') return { state: 'attention', tone: 'warn', badge: 'Inconclusive', word: 'panel inconclusive' }
   const running = latestCard(cards.filter(c => c.status === 'running'))
   if (running) {
     const impl = running.phase === 'implement'
     return { state: 'running', tone: 'info', badge: impl ? 'Implementing' : 'Verifying', word: impl ? 'implementing' : 'verifying' }
   }
+  if (f.panelHold) return { state: 'queued', tone: undefined, badge: 'Pending', word: 'panel consensus pending' }
   if (f.allDone) return { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed' }
   return { state: 'queued', tone: undefined, badge: 'Queued', word: 'queued' }
 }
@@ -5855,7 +5874,8 @@ function buildUnit(key, cards, wsCards, o) {
   const publishIds = kind === 'local' ? cards.filter(c => publishEligibility(c, wsCards, o.panels).eligible).map(c => c.id) : []
   const human = publishIds.length > 0
   const allDone = cards.every(c => statusBucket(c, wsCards) === 'done')
-  const status = unitStatus(cards, wsCards, { human, merged, allDone })
+  const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
+  const status = unitStatus(cards, wsCards, { human, merged, allDone, panelHold })
   const unit = {
     key,
     kind,
@@ -5872,8 +5892,9 @@ function buildUnit(key, cards, wsCards, o) {
     merged,
     publishReady: human,
     publishIds,
+    panelHold,
     ...status,
-    isComplete: !human && status.state !== 'needs_input' && (merged || allDone),
+    isComplete: !human && status.state !== 'needs_input' && (merged || (allDone && !panelHold)),
     firstAt: cards[0]
   }
   unit.flow = computeUnitFlow(unit, o.panels, merged, o.maxFixRounds)
@@ -6224,8 +6245,8 @@ function panelSummary(p, total) {
   return `${p.consensus[0].toUpperCase()}${p.consensus.slice(1)} · ${p.decided} of ${total} lanes`
 }
 
-// Shared collapsible strip shell for PanelStrip / ArenaStrip: the bar never carries raw
-// ar_* / vp_* IDs (those live in the expanded body), and clean outcomes start folded.
+// Shared collapsible strip shell for PanelStrip / ArenaStrip: neither the bar nor the body
+// carries raw ar_* / vp_* IDs (those live in the card drawer), and clean outcomes start folded.
 function DiagStrip({ className, label, data, tone, compact, bodyId, kind, summary, tag, children }) {
   const [choice, setChoice] = useState(null)
   const open = choice ?? !compact
@@ -6257,12 +6278,9 @@ function DiagStrip({ className, label, data, tone, compact, bodyId, kind, summar
   })
 }
 
-function stripActs(id, reevalBtn) {
-  return jsxs('div', {
-    key: 'acts',
-    className: 'fc-sb-strip-acts',
-    children: [jsx('span', { key: 'id', className: 'fc-sb-panel-id fc-sb-mono', title: id, children: id }), reevalBtn]
-  })
+// Raw vp_* / ar_* IDs stay in the card drawer (DESIGN.md §§0, 5.6), never on the strip.
+function stripActs(reevalBtn) {
+  return reevalBtn ? jsx('div', { key: 'acts', className: 'fc-sb-strip-acts', children: [reevalBtn] }) : null
 }
 
 function PanelStrip({ ctx, panel: p, tenant }) {
@@ -6336,7 +6354,7 @@ function PanelStrip({ ctx, panel: p, tenant }) {
             ]
           })
         : null,
-      stripActs(p.id, ctx ? jsx(ReevalButton, { key: 're', label: 'verification panel', state: action, onRun: reeval }) : null),
+      stripActs(ctx ? jsx(ReevalButton, { key: 're', label: 'verification panel', state: action, onRun: reeval }) : null),
       ctx ? jsx(ReevalMessage, { key: 'msg', state: action, onRun: reeval, what: 'panel' }) : null
     ]
   })
@@ -6619,7 +6637,7 @@ function ArenaStrip({ ctx, arena: a }) {
             ]
           })
         : null,
-      stripActs(a.arena_id, canEval ? jsx(ReevalButton, { key: 're', label: 'arena', state: action, onRun: reeval }) : null),
+      stripActs(canEval ? jsx(ReevalButton, { key: 're', label: 'arena', state: action, onRun: reeval }) : null),
       canEval ? jsx(ReevalMessage, { key: 'msg', state: action, onRun: reeval, what: 'arena' }) : null
     ]
   })
@@ -7564,7 +7582,17 @@ function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, 
 const panelOfUnit = (panels, ids) => panels.find(p => p.lanes.some(l => ids.has(l.cardId))) || null
 const arenaOfCards = (arenas, ids) => arenas.find(a => [...a.candidates.map(c => c.task_id), a.judge?.task_id].some(id => id && ids.has(id))) || null
 
-function Workstream({ ctx, ws, ui }) {
+// A workstream whose cards are all done is still not completed while a unit's panel
+// consensus is unresolved: a reject / inconclusive needs action, a pending one is active.
+function initiativeState(state, units) {
+  if (state !== 'completed') return state
+  const holds = (Array.isArray(units) ? units : []).map(u => u?.panelHold).filter(Boolean)
+  if (!holds.length) return state
+  return holds.some(h => h !== 'pending') ? 'attention' : 'active'
+}
+
+function Workstream({ ctx, ws: wsIn, ui }) {
+  let ws = wsIn
   const [modal, setModal] = useState(null)
   const key = ws.tenant || '__ungrouped'
   const bodyId = `fc-sb-ws-${domSafe(key)}`
@@ -7573,6 +7601,7 @@ function Workstream({ ctx, ws, ui }) {
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
   const wsMeta = ui.workstreams && typeof ui.workstreams === 'object' && !Array.isArray(ui.workstreams) ? ui.workstreams[ws.tenant || ''] : null
   const part = partitionWorkstreamUnits(ws.wsCards, ws.visible, wsMeta, trailRows || wsTrail, panels)
+  ws = { ...ws, state: initiativeState(ws.state, part.units) }
   // Cards waiting on a human (publish or design approval) keep their workstream open.
   const canPublish = c => (c.local_target ? !!publishEligibility(c, ws.wsCards, panels).eligible : false)
   const designOf = c => (trailRows ? designApprovalState(c, ws.wsCards, trailRows) : null)

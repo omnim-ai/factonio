@@ -2434,7 +2434,7 @@ async function runPolishScenarios(report) {
       init: stripInit[tenant] || null, tone: st.node.props['data-tone'] ?? null,
       tag: { tone: tag.node.props['data-tone'], text: norm(tag.node) },
       summary: norm(find(bar.node, cls('fc-sb-strip-sum')).node),
-      id: norm(find(st.node, cls('fc-sb-panel-id fc-sb-mono')).node),
+      rawIds: text(st.node).match(/\b(?:vp|ar|t)_[a-z0-9_]+\b/gi) || [],
       cardsOrder: wsCards.map(ch => String(ch.props?.className || ch.type).split(' ')[0]),
       vendors: findAll(st.node, cls('fc-sb-vendor')).map(h => [h.node.props['data-verdict'], norm(h.node), h.node.props.title]),
       callout: callout ? { tone: callout.node.props['data-tone'], kind: callout.node.props['data-kind'], role: callout.node.props.role, text: norm(callout.node), title: find(callout.node, cls('fc-sb-callout-body')).node.props.title, quote: !!find(callout.node, n => n.type === 'q') } : null,
@@ -2660,7 +2660,7 @@ async function runWave5Scenarios(report) {
       lead: { title: find(top, hasCls('fc-sb-arena-k')).node.props.title, word: norm(find(top, hasCls('fc-sb-arena-word')).node), icon: iconOf(find(top, hasCls('fc-sb-arena-k')).node) },
       summary: norm(find(top, hasCls('fc-sb-strip-sum')).node),
       tag: (() => { const t = find(top, hasCls('fc-sb-tag')).node; return { text: norm(t), tone: t.props['data-tone'] ?? null, title: t.props.title } })(),
-      id: acts ? norm(find(acts.node, hasCls('fc-sb-panel-id')).node) : null,
+      rawIds: text(s.node).match(/\b(?:vp|ar|t)_[a-z0-9_]+\b/gi) || [],
       actsOrder: acts ? acts.node.props.children.filter(Boolean).map(n => classOf(n)) : null,
       topOrder: top.props.children.filter(Boolean).map(n => classOf(n)),
       chips: findAll(find(s.node, hasCls('fc-sb-vendors')).node, hasCls('fc-sb-vendor')).map(h => ({ text: norm(h.node), run: h.node.props['data-run'] ?? null, role: h.node.props['data-role'] ?? null, cross: h.node.props['data-cross'] ?? null, icon: iconOf(h.node), title: h.node.props.title })),
@@ -6011,12 +6011,12 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(dis["label"], "Verification panel: reject, 3 of 3 lanes, lanes disagree")
         self.assertEqual((dis["consensus"], dis["disagree"], dis["tone"]), ("reject", "true", "reject"))
         self.assertEqual(dis["tag"], {"tone": "reject", "text": "reject"})
-        # Non-clean outcomes start expanded; the raw vp_* id lives in the expanded body, never on the bar.
+        # Non-clean outcomes start expanded; the raw vp_* id lives only in the card drawer (DESIGN.md §5.6).
         self.assertEqual((dis["init"]["compact"], dis["init"]["open"], dis["init"]["expanded"], dis["init"]["body"]), ("false", "true", "true", True))
         # Polish tweak 3: no redundant phase prefix, so the bar never truncates at 280px.
         self.assertEqual(dis["summary"], "Vendors disagree")
         self.assertNotIn("vp_", dis["init"]["bar"])
-        self.assertEqual(dis["id"], "vp_9a4c1e")
+        self.assertEqual(dis["rawIds"], [])  # expanded strip body carries no vp_* / t_* id
         self.assertEqual([v[:2] for v in dis["vendors"]], [["reject", "google"], ["pass", "openai"], ["inconclusive", "anthropic"]])
         self.assertEqual(dis["vendors"][0][2], "diff · google/gemini-3-pro: reject")
         co = dis["callout"]
@@ -6280,9 +6280,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(a["role"], "group")
         self.assertEqual(a["label"], "Arena on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.")
         self.assertEqual(a["topOrder"], ["fc-sb-ico fc-sb-chev", "fc-sb-strip-k fc-sb-arena-k", "fc-sb-strip-sum", "fc-sb-tag"])
-        self.assertEqual(a["actsOrder"], ["fc-sb-panel-id fc-sb-mono", "fc-sb-btn fc-sb-reeval"])
+        self.assertEqual(a["actsOrder"], ["fc-sb-btn fc-sb-reeval"])
         self.assertEqual(a["lead"], {"title": "Arena · Sidebar layout", "word": "Arena", "icon": "arena"})
-        self.assertEqual((a["summary"], a["tag"]["text"], a["tag"]["tone"], a["id"]), ("design · 2 candidates · 1/2 ready · judge google", "judging", "info", "ar_7f2c9a10"))
+        self.assertEqual((a["summary"], a["tag"]["text"], a["tag"]["tone"], a["rawIds"]), ("design · 2 candidates · 1/2 ready · judge google", "judging", "info", []))
         # A still-judging arena starts expanded; its bar never shows the raw ar_* id.
         self.assertEqual((a["init"]["compact"], a["init"]["open"], a["init"]["body"]), ("false", "true", True))
         self.assertNotIn("ar_", a["init"]["bar"])
