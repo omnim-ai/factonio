@@ -1,6 +1,6 @@
 # Factonio Architecture
 
-Factonio is a pure-Hermes software factory plugin that turns any GitHub repository into a structured, multi-phase delivery pipeline using only Hermes Agent, `git`, and `gh`.
+Factonio is a pure-Hermes software factory plugin that turns any GitHub repository into a structured, multi-phase delivery pipeline using only Hermes Agent, `git`, and `gh`. For canonical domain terminology see [GLOSSARY.md](../GLOSSARY.md).
 
 ![Factonio Software Factory Pipeline](images/architecture.svg)
 

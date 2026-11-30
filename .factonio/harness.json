@@ -567,6 +567,7 @@
       ],
       "scenarios": [
         "Manifest, skill frontmatter and local doc links stay valid",
+        "`tools/check_repo_integrity.py` also checks local Markdown and HTML links in the root `GLOSSARY.md` (domain glossary linked from README.md, AGENTS.md and docs/architecture.md), and CHANGELOG Unreleased documents the glossary",
         "README media regenerates with tools/capture_readme_media.py",
         "tools/capture_readme_media.py serves a react.js shim exporting every React hook desktop/plugin.js imports (useState, useRef, useEffect, useMemo), so --serve-only and --capture mount the plugin instead of rendering blank pages",
         "CHANGELOG Unreleased, docs/architecture.md and THIRD_PARTY_NOTICES.md document each Wave 4 and Wave 5 unit",
