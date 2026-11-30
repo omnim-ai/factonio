@@ -22,7 +22,8 @@
       "python3 -c \"import hermes_cli\"",
       "node --version",
       "uv --version",
-      "uvx --version"
+      "uvx --version",
+      "bun --version"
     ],
     "drive": [
       "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest discover -s tests -v'",
@@ -30,6 +31,8 @@
       "uvx ruff check .",
       "uvx mypy",
       "node --check desktop/plugin.js",
+      "bun run build:desktop -- --check",
+      "bun run desktop:typecheck",
       "uv run --with pyyaml python tools/check_repo_integrity.py",
       "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
       "python3 tools/code_health_check.py --json",
@@ -508,7 +511,9 @@
       "id": "desktop-ui",
       "surface": "Desktop UI",
       "paths": [
-        "desktop/**"
+        "desktop/**",
+        "desktop-src/**",
+        "scripts/**"
       ],
       "commands": [
         "node --check desktop/plugin.js",
@@ -516,6 +521,7 @@
       ],
       "scenarios": [
         "Zero-build ESM importing only @hermes/plugin-sdk, react and react/jsx-runtime",
+        "desktop/plugin.js is generated from the strictly typed desktop-src/index.tsx by `bun run build:desktop` (deterministic Bun.build, production JSX runtime regardless of NODE_ENV, fail-closed import / admission check) and `bun run build:desktop -- --check` fails when it is stale",
         "`/factonio` is an ARIA tablist (Overview / Decisions / Repositories; ArrowLeft / ArrowRight / Home / End wrap, roving tabIndex, only the active tabpanel mounted); resolvePageTab maps `?tab=` (trimmed, case-insensitive) first, then `?tenant=` to Decisions, failing closed to Overview",
         "Overview holds the 7d / 30d / 90d / all range selector in its tab header (none in `.fc-head`), a 1-line model routing strip (default rigor, panel `Ready · N vendors` / `Incomplete` / `Unconfigured` / loading / `Unavailable` + Retry, links to Settings → Plugins → Factonio and Auxiliary models) instead of the Phase Model Configuration table, a single-series Workstreams sparkline with `Workstreams · N cards done` legend, `panel disagreements` and right-aligned `.fc-num` Phase Durations columns",
         "A GovernanceAlertBar under `.fc-head` shows only when the unscoped `['factonio','trail','audit','all']` audit (staleTime 30s, no retry, no refetchInterval) has findings (`Inspect in Decisions` opens an unscoped Decisions tab with the audit expanded, overriding a route `?tenant=` scope and clearing local filters until the route changes; any route change also retires the trigger so a later Decisions remount for a `?tenant=` deep link is never replayed unscoped, while ordinary `?tenant=` deep links still scope) and/or /models reports cross_model_warning (`Factonio settings` deep link); clean, loading and error states render nothing",
@@ -794,6 +800,20 @@
       "command": "node --check desktop/plugin.js",
       "optional": false,
       "description": "Zero-build Desktop ESM parses."
+    },
+    {
+      "name": "desktop-bundle-freshness",
+      "kind": "static_check",
+      "command": "bun run build:desktop -- --check",
+      "optional": false,
+      "description": "desktop/plugin.js is byte-identical to a fresh deterministic Bun.build of desktop-src/ (built in memory, zero writes); the build admits only @hermes/plugin-sdk, react and react/jsx-runtime imports and no eval / new Function / innerHTML / <script> / <webview>."
+    },
+    {
+      "name": "desktop-typecheck",
+      "kind": "static_check",
+      "command": "bun run desktop:typecheck",
+      "optional": false,
+      "description": "tsrs --noEmit over desktop-src/ and scripts/ with the strict tsconfig.json; runs from an out-of-tree bun.lock-keyed install when the checkout has no node_modules/."
     },
     {
       "name": "repo-integrity",

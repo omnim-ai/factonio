@@ -44,6 +44,12 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: hermes-agent/uv.lock
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - name: Install Desktop TypeScript toolchain (devDependencies only)
+        working-directory: factonio
+        run: bun install --frozen-lockfile --ignore-scripts
       - name: Sync Hermes Agent runtime
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
