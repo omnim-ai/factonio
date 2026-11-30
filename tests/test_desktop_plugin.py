@@ -3897,7 +3897,12 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("dashboardError", tri)
         self.assertNotIn("sidebarError", tri)
         # /metrics additive `inconclusive` counts do not break the dashboard cards.
-        self.assertIn("Diff Check Pass", tri["dashboard"])
+        self.assertIn("Code Check Pass", tri["dashboard"])
+        self.assertIn("Behavior Check Pass", tri["dashboard"])
+        self.assertNotIn("Diff Check Pass", tri["dashboard"])
+        self.assertNotIn("Black-Box Pass", tri["dashboard"])
+        # Phase Durations rows keep their wire keys and read the glossary display labels.
+        self.assertIn("Phase Cards Done Median P90 define 0 0 — — design 0 0 — — build 0 0 — — code check 0 0 — — behavior check 0 0 — —", tri["dashboard"])
         self.assertIn("33%", tri["dashboard"])
         self.assertIn("1 pass · 1 reject", tri["dashboard"])
         # /cards `verdict: "inconclusive"` renders as a neutral (never pass-toned) tag.
@@ -4372,10 +4377,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(u44["head"], "#44 Tabbed sidebar pane with scope, status and phase filters Needs reply")
         # The fix-round implement card (no `pr`) joins PR #44 through its parent link, and its
         # Diff/BB nodes reset to pending instead of showing the stale round-1 reject.
-        self.assertEqual(u44["flow"], "Fix round 1: Build waiting for your reply, Diff check pending, Black-box check pending, gate pending")
+        self.assertEqual(u44["flow"], "Fix round 1: Build waiting for your reply, Code check pending, Behavior check pending, gate pending")
         u42 = secs[1]["units"][0]
         self.assertEqual((u42["key"], u42["state"]), ("pr:tozes/factonio#42", "running"))
-        self.assertEqual(u42["flow"], "Fix round 1: Build queued, Diff check running, Black-box check queued, gate pending")
+        self.assertEqual(u42["flow"], "Fix round 1: Build queued, Code check running, Behavior check queued, gate pending")
         # A unit-level summary replaces raw done/total card counts.
         self.assertEqual(secs[0]["meta"], "factonio · 1 PR · 1 need action")
         self.assertEqual(secs[1]["meta"], "factonio · 1 PR · 1 active")
@@ -4415,7 +4420,7 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = rows[0]["rows"][2]
         # Superseded reject: struck row with a muted X stroke icon, never the pending ring.
         self.assertEqual((sup["superseded"], sup["icon"]), ("true", "fc-sb-i fc-sb-i--sup"))
-        self.assertEqual(sup["text"], "BB reject Keyboard and theme acceptance run 16m 0s")
+        self.assertEqual(sup["text"], "BEHAVIOR reject Keyboard and theme acceptance run 16m 0s")
         self.assertEqual([r["icon"] for r in rows[0]["rows"][:2]], ["fc-sb-dot", "fc-sb-dot"])
         # A history row expands into its full card with the drawer open; the card toggle folds it back.
         self.assertEqual(pop["historyCard"], {"open": "true", "drawer": True})
@@ -4441,17 +4446,17 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = self.report["sidebar"]["superseded"]
         # Targetless legacy verify cards share the `unlinked` lane; BB reflects the newest card.
         verify = {k: sup[k]["units"][1]["flow"] for k in ("rq", "rr", "rp", "rj")}
-        self.assertEqual(verify["rq"], "First pass: Build pending, Diff check passed, Black-box check queued, gate pending")
-        self.assertEqual(verify["rr"], "First pass: Build pending, Diff check passed, Black-box check running, gate pending")
-        self.assertEqual(verify["rp"], "First pass: Build pending, Diff check passed, Black-box check passed, gate pending")
-        self.assertEqual(verify["rj"], "First pass: Build pending, Diff check passed, Black-box check rejected, gate pending")
+        self.assertEqual(verify["rq"], "First pass: Build pending, Code check passed, Behavior check queued, gate pending")
+        self.assertEqual(verify["rr"], "First pass: Build pending, Code check passed, Behavior check running, gate pending")
+        self.assertEqual(verify["rp"], "First pass: Build pending, Code check passed, Behavior check passed, gate pending")
+        self.assertEqual(verify["rj"], "First pass: Build pending, Code check passed, Behavior check rejected, gate pending")
         # A newer same-phase verify card supersedes the old reject inside its unit, so only an
         # unresolved latest reject keeps the workstream in attention.
         self.assertEqual(sup["rq"]["state"], "active")
         self.assertEqual(sup["rr"]["state"], "active")
         self.assertEqual(sup["rp"]["state"], "completed")
         self.assertEqual(sup["rj"]["state"], "attention")
-        self.assertIn("Diff check running", sup["tie"]["units"][0]["flow"])
+        self.assertIn("Code check running", sup["tie"]["units"][0]["flow"])
 
     def test_unit_flow_superseded_non_verify_cards(self):
         sup = self.report["sidebar"]["superseded"]
@@ -4479,7 +4484,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((tops["t_4ab36a14"]["dot"], tops["t_4ab36a14"]["attn"]), ("needs_input", "warn"))
         self.assertEqual(tops["t_4ab36a14"]["title"], "Fix round 1: focus order and callout contrast")
         self.assertEqual(tops["t_4ab36a14"]["fullTitle"], "[implement] Fix round 1: focus order and callout contrast")
-        self.assertEqual(tops["t_4ab36a14"]["top"], "build Fix 1 3m 32s")
+        # Spotlight rows drop the redundant phase pill; the status dot and Fix pill carry the state.
+        self.assertEqual(tops["t_4ab36a14"]["top"], "Fix 1 3m 32s")
         self.assertIn("rework", tops["t_a1b2c3d4"]["top"])
         self.assertIn("Fix 1", tops["t_a1b2c3d4"]["top"])
         co = pop["calloutsByCard"]
@@ -4606,7 +4612,7 @@ class TestDesktopPlugin(unittest.TestCase):
         p = self.report["triage"]["prompt"]
         self.assertEqual(p["plain"], "Re: Factonio define card t_ask (Confirm the Phase filter)\n> Keep the pipeline bar, or drop it?\n\nMy answer: ")
         self.assertNotRegex(p["holdout"], "(?i)holdout")
-        self.assertEqual(p["holdout"], "Re: Factonio black-box card t_ask\n\nMy answer: ")
+        self.assertEqual(p["holdout"], "Re: Factonio behavior check card t_ask\n\nMy answer: ")
         self.assertEqual(p["badId"], "Re: Factonio build card (x)\n\nMy answer: ")
         self.assertEqual(p["empty"], "Re: Factonio card\n\nMy answer: ")
 
@@ -5842,7 +5848,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(f["describedBy"], f["hint"]["id"])
         self.assertEqual(f["value"], "")
         self.assertEqual(f["options"], [["", "Inherit (standard)"], ["standard", "Standard"], ["high", "High (multi-vendor panel)"]])
-        self.assertEqual(f["hint"]["text"], "Single cross-model diff check + black-box check. (inherited)")
+        self.assertEqual(f["hint"]["text"], "Single cross-model code check + behavior check. (inherited)")
         h = r["high"]
         self.assertEqual(h["field"]["value"], "high")
         self.assertEqual(h["field"]["hint"]["text"], "Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.")
@@ -5851,9 +5857,9 @@ class TestDesktopPlugin(unittest.TestCase):
         # Choosing the live value again drops the edit.
         self.assertEqual(r["revert"]["msg"], "")
         self.assertTrue(r["revert"]["save"]["disabled"])
-        self.assertEqual(r["standardHint"]["text"], "Single cross-model diff check + black-box check.")
+        self.assertEqual(r["standardHint"]["text"], "Single cross-model code check + behavior check.")
         self.assertEqual(r["openedHigh"]["value"], "high")
-        self.assertEqual(r["inheritHint"]["text"], "Single cross-model diff check + black-box check. (inherited)")
+        self.assertEqual(r["inheritHint"]["text"], "Single cross-model code check + behavior check. (inherited)")
         self.assertEqual(r["twoDirty"], "2 unsaved changes · merge policy, default rigor")
 
     def test_repo_editor_default_rigor_patch_bodies(self):
@@ -5944,7 +5950,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(list(cards), ["pass", "escape", "throughput"])
         p = cards["pass"]
         self.assertEqual(p["title"], "Verification Pass Rate")
-        self.assertEqual(p["value"], "88% BB 82%")
+        self.assertEqual(p["value"], "88% Behavior 82%")
         self.assertEqual(p["delta"], {"tone": "ok", "text": "+10 pts", "arrow": True})
         self.assertEqual(p["svg"]["viewBox"], "0 0 240 56")
         self.assertEqual(p["svg"]["par"], "none")
@@ -5956,9 +5962,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(p["svg"]["circles"], [["fc-spark-end", 236, 19.2, 2.75]])
         self.assertEqual(p["svg"]["lines"][0], ["fc-spark-base", 50, None])  # baseline at H - PB
         self.assertEqual(p["plot"], {"tabIndex": 0, "role": "group", "label": "Verification Pass Rate: 14 snapshots, latest 88%. Use left and right arrow keys to read each snapshot."})
-        self.assertEqual(p["legend"], "Diff check Black-box")
+        self.assertEqual(p["legend"], "Code check Behavior check")
         self.assertEqual(p["read"]["live"], "polite")
-        self.assertRegex(p["read"]["text"], r"^Latest · \w+ \d+ merge Diff 88% BB 82%$")
+        self.assertRegex(p["read"]["text"], r"^Latest · \w+ \d+ merge Code 88% Behavior 82%$")
         e = cards["escape"]
         self.assertEqual(e["delta"], {"tone": "ok", "text": "−7 pts", "arrow": True})  # escape going down is good
         self.assertEqual([c for c, _ in e["svg"]["paths"]], ["fc-spark-area", "fc-spark-line"])
@@ -5976,10 +5982,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(k["homePrevented"])
         self.assertEqual(k["home"]["svg"]["hover"], "visible")
         self.assertIn(["fc-spark-hot", 4, 30.2, 3.25], k["home"]["svg"]["circles"])
-        self.assertRegex(k["home"]["read"]["text"], r"^\w+ \d+ merge Diff 78% BB 70%$")
-        self.assertRegex(k["right"], r"^\w+ \d+ merge Diff 80% BB 72%$")
-        self.assertRegex(k["leftClamped"], r"Diff 78% BB 70%$")
-        self.assertRegex(k["end"], r"^Latest · .* Diff 88% BB 82%$")
+        self.assertRegex(k["home"]["read"]["text"], r"^\w+ \d+ merge Code 78% Behavior 70%$")
+        self.assertRegex(k["right"], r"^\w+ \d+ merge Code 80% Behavior 72%$")
+        self.assertRegex(k["leftClamped"], r"Code 78% Behavior 70%$")
+        self.assertRegex(k["end"], r"^Latest · .* Code 88% Behavior 82%$")
         self.assertFalse(k["otherKeyPrevented"])
         self.assertEqual((k["focusEscape"], k["blurEscape"]), ("visible", "hidden"))
         self.assertRegex(k["pointer"], r"4 workstreams 12 cards done$")
@@ -6024,7 +6030,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(t["state"], "populated")
         self.assertRegex(t["sub"], r"^3 snapshots · ")
         cards = {c["metric"]: c for c in t["cards"]}
-        self.assertEqual(cards["pass"]["value"], "— BB 50%")
+        self.assertEqual(cards["pass"]["value"], "— Behavior 50%")
         self.assertEqual(cards["escape"]["value"], "—")
         self.assertEqual(cards["throughput"]["value"], "3 — cards done")
         for c in t["cards"]:
@@ -6094,7 +6100,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("vp_", dis["init"]["bar"])
         self.assertEqual(dis["rawIds"], [])  # expanded strip body carries no vp_* / t_* id
         self.assertEqual([v[:2] for v in dis["vendors"]], [["reject", "google"], ["pass", "openai"], ["inconclusive", "anthropic"]])
-        self.assertEqual(dis["vendors"][0][2], "diff · google/gemini-3-pro: reject")
+        self.assertEqual(dis["vendors"][0][2], "code check · google/gemini-3-pro: reject")
         co = dis["callout"]
         self.assertEqual((co["tone"], co["kind"], co["role"]), ("warn", "disagree", "note"))
         self.assertTrue(co["quote"])
@@ -6113,13 +6119,13 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((rec["init"]["compact"], rec["init"]["open"], rec["init"]["expanded"], rec["init"]["body"]), ("true", "false", "false", False))
         self.assertEqual(rec["init"]["bar"], "Panel Pass · 4 of 4 lanes agree pass")
         # Mixed diff + black-box lanes name the phase on each chip.
-        self.assertEqual([v[1] for v in rec["vendors"]], ["openai · diff", "google · diff", "openai · black-box", "google · black-box"])
+        self.assertEqual([v[1] for v in rec["vendors"]], ["openai · code check", "google · code check", "openai · behavior check", "google · behavior check"])
         # While /trail is still loading a pass is never claimed from /cards alone.
         self.assertEqual(sb["trailLoading"]["rec"]["consensus"], "pending")
         flows = {s["tenant"]: s["units"][0]["flow"] for s in sb["sections"]}
-        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "First pass: Build done, Diff check rejected, Black-box check pending, gate pending")
+        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "First pass: Build done, Code check rejected, Behavior check pending, gate pending")
         # A panel short of expected lanes reads inconclusive (amber), never a silent pass.
-        self.assertIn("Diff check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
+        self.assertIn("Code check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
         # No new polling endpoints: the pane only queries /cards and /trail.
         self.assertEqual(sb["paneQueries"]["cards"], ["factonio/cards/all"])
         self.assertEqual(sb["paneQueries"]["trail"], ["factonio/trail/200"])
@@ -6611,7 +6617,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_cp_publish_eligibility_and_request(self):
         p = self.report["cp"]["publish"]
-        self.assertEqual(p["ok"], {"eligible": True, "reason": None, "label": "Diff PASS · Black-Box PASS"})
+        self.assertEqual(p["ok"], {"eligible": True, "reason": None, "label": "Code Check PASS · Behavior Check PASS"})
         self.assertEqual(p["panelPass"], {"eligible": True, "reason": None, "label": "Panel PASS · 2 vendors"})
         for key, reason in (("noTarget", "no-local-target"), ("hasPr", "has-pr"), ("verifyCard", "verify-card"), ("shortSha", "invalid-target"), ("noRepo", "unknown-repo")):
             self.assertEqual((p[key]["eligible"], p[key]["reason"]), (False, reason), key)

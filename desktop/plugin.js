@@ -38,10 +38,11 @@ function auxModelRoute(phase) {
   return `/settings?tab=config:model&aux=factonio_${phase}`
 }
 
-// Display-only phase label: the UI says "build" for the `implement` wire slug.
+// Display-only phase glossary: wire slugs stay `implement` / `verify-diff` / `verify-blackbox`.
+const PHASE_DISPLAY = { implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' }
 function phaseDisplayLabel(phase) {
   const s = typeof phase === 'string' ? phase : ''
-  return s === 'implement' ? 'build' : s
+  return Object.hasOwn(PHASE_DISPLAY, s) ? PHASE_DISPLAY[s] : s
 }
 
 const DEFAULT_AUX_MODEL_ROUTE = auxModelRoute('define')
@@ -933,9 +934,10 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 
 /* delivery unit lane */
 .fc-sb-unit { min-width: 0; border: 1px solid var(--ui-stroke-tertiary); border-radius: 8px; background: transparent; }
-.fc-sb-unit[data-state="attention"] { border-color: color-mix(in srgb, var(--dt-destructive) 40%, transparent); background: color-mix(in srgb, var(--dt-destructive) 5%, transparent); }
-.fc-sb-unit[data-state="needs_input"] { border-color: color-mix(in srgb, var(--fc-sb-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 5%, transparent); }
-.fc-sb-unit[data-state="human"] { border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); background: color-mix(in srgb, var(--ui-accent) 5%, transparent); }
+/* --fc-sb-unit-bg: the opaque unit surface, so the flow chart's Checks caption masks its dotted border. */
+.fc-sb-unit[data-state="attention"] { --fc-sb-unit-bg: color-mix(in srgb, var(--dt-destructive) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--dt-destructive) 40%, transparent); background: color-mix(in srgb, var(--dt-destructive) 5%, transparent); }
+.fc-sb-unit[data-state="needs_input"] { --fc-sb-unit-bg: color-mix(in srgb, var(--fc-sb-warn) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--fc-sb-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 5%, transparent); }
+.fc-sb-unit[data-state="human"] { --fc-sb-unit-bg: color-mix(in srgb, var(--ui-accent) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); background: color-mix(in srgb, var(--ui-accent) 5%, transparent); }
 .fc-sb-unit[data-state="merged"], .fc-sb-unit[data-state="done"] { border-color: transparent; }
 .fc-sb-unit[data-state="merged"][data-open="true"], .fc-sb-unit[data-state="done"][data-open="true"] { border-color: var(--ui-stroke-tertiary); }
 .fc-sb-unit-head { width: 100%; display: flex; align-items: center; gap: 5px; min-height: 28px; padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; text-align: left; cursor: pointer; min-width: 0; }
@@ -950,15 +952,17 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-unit[data-open="false"] .fc-sb-unit-title { color: var(--ui-text-secondary); font-weight: 400; }
 .fc-sb-unit-body { display: flex; flex-direction: column; gap: 6px; padding: 0 6px 6px; min-width: 0; }
 
-/* UnitFlowSvg: 5-column grid (Impl | fork | Diff/BB | join | Gate) that fills the unit body at
-   any pane width; type and icons are fixed-size, only hairline connectors stretch. */
-.fc-sb-flow { display: grid; width: 100%; min-width: 0; grid-template-columns: minmax(48px, 1fr) minmax(18px, 0.55fr) minmax(56px, 1.15fr) minmax(18px, 0.55fr) minmax(66px, 1.3fr); grid-template-rows: 24px 24px; row-gap: 8px; font-family: var(--dt-font-sans); }
-.fc-sb-flow[data-loop="true"] { grid-template-rows: 24px 24px 18px; }
+/* UnitFlowSvg: 5-column grid (Build | link | Checks: Code/Behavior | link | Gate) that fills the
+   unit body at any pane width (column minimums sum to 230px: the 237px flow of a 280px pane); type and
+   icons are fixed-size, only hairline connectors stretch. */
+.fc-sb-flow { display: grid; width: 100%; min-width: 0; box-sizing: border-box; padding-top: 5px; grid-template-columns: minmax(58px, 1fr) minmax(12px, 0.45fr) minmax(82px, 1.4fr) minmax(12px, 0.45fr) minmax(66px, 1.25fr); grid-template-rows: 64px; font-family: var(--dt-font-sans); }
+.fc-sb-flow[data-loop="true"] { grid-template-rows: 64px 18px; row-gap: 6px; }
 .fc-sb-flow-node { display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; height: 24px; padding: 0 5px; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: transparent; overflow: hidden; white-space: nowrap; font-size: 10.5px; line-height: 1; font-weight: 600; color: var(--ui-text-primary); }
-.fc-sb-flow-node[data-node="impl"] { grid-column: 1; grid-row: 1 / 3; align-self: center; }
-.fc-sb-flow-node[data-node="diff"] { grid-column: 3; grid-row: 1; height: 22px; align-self: center; }
-.fc-sb-flow-node[data-node="bb"] { grid-column: 3; grid-row: 2; height: 22px; align-self: center; }
-.fc-sb-flow-node[data-node="gate"] { grid-column: 5; grid-row: 1 / 3; align-self: center; }
+.fc-sb-flow-node[data-node="impl"] { grid-column: 1; grid-row: 1; align-self: center; }
+.fc-sb-flow-node[data-node="diff"], .fc-sb-flow-node[data-node="bb"] { flex: none; height: 22px; }
+.fc-sb-flow-node[data-node="gate"] { grid-column: 5; grid-row: 1; align-self: center; }
+.fc-sb-flow-checks { grid-column: 3; grid-row: 1; position: relative; display: flex; flex-direction: column; justify-content: center; gap: 6px; height: 64px; padding: 7px 4px 5px; box-sizing: border-box; border: 1px dotted color-mix(in srgb, var(--ui-text-secondary) 48%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); border-radius: 8px; min-width: 0; }
+.fc-sb-flow-checks-label { position: absolute; top: -6px; left: 50%; transform: translateX(-50%); padding: 0 4px; font-size: 8.5px; line-height: 11px; font-weight: 600; letter-spacing: 0.03em; color: var(--ui-text-secondary); background: var(--fc-sb-unit-bg, var(--ui-bg-sidebar, var(--ui-bg-elevated))); white-space: nowrap; }
 .fc-sb-flow-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text-primary); }
 .fc-sb-flow-node .fc-sb-i { width: 12px; height: 12px; stroke-width: 1.6; }
 .fc-sb-flow-node[data-node="diff"] .fc-sb-i, .fc-sb-flow-node[data-node="bb"] .fc-sb-i { width: 10px; height: 10px; }
@@ -974,25 +978,23 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-flow-node[data-state="ready"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 16%, transparent); border-color: var(--ui-accent); border-width: 1.5px; }
 .fc-sb-flow-node[data-state="merged"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 16%, transparent); border-color: var(--ui-success); }
 .fc-sb-flow-spin { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-dasharray: 15 8; transform-box: fill-box; transform-origin: center; animation: fc-sb-rot 0.9s linear infinite; }
-.fc-sb-flow-link { position: relative; grid-row: 1 / 3; min-width: 0; height: 56px; }
+.fc-sb-flow-link { position: relative; grid-row: 1; min-width: 0; height: 64px; }
 .fc-sb-flow-link[data-link="fork"] { grid-column: 2; }
 .fc-sb-flow-link[data-link="join"] { grid-column: 4; }
-.fc-sb-flow-link > .fc-sb-flow-edge { position: absolute; top: 0; left: 0; width: calc(100% - 5px); height: 56px; overflow: visible; }
+.fc-sb-flow-link > .fc-sb-flow-edge { position: absolute; top: 0; left: 0; width: calc(100% - 5px); height: 64px; overflow: visible; }
 .fc-sb-flow-edge path { fill: none; stroke: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); stroke-width: 1.25; vector-effect: non-scaling-stroke; }
 .fc-sb-flow-head { position: absolute; right: 0; width: 5px; height: 7px; }
 .fc-sb-flow-head path { fill: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); }
-.fc-sb-flow-head[data-at="top"] { top: 8.5px; }
-.fc-sb-flow-head[data-at="bottom"] { top: 40.5px; }
-.fc-sb-flow-head[data-at="mid"] { top: 24.5px; }
+.fc-sb-flow-head[data-at="mid"] { top: 28.5px; }
 .fc-sb-flow-loop { display: contents; }
-.fc-sb-flow-lseg { position: relative; grid-row: 3; min-width: 0; align-self: end; }
-.fc-sb-flow-lseg[data-seg="impl"] { grid-column: 1; height: 42px; }
+.fc-sb-flow-lseg { position: relative; grid-row: 2; min-width: 0; align-self: end; }
+.fc-sb-flow-lseg[data-seg="impl"] { grid-column: 1; height: 43px; }
 .fc-sb-flow-lseg[data-seg="fork"] { grid-column: 2; height: 18px; }
-.fc-sb-flow-lseg[data-seg="checks"] { grid-column: 3; height: 27px; }
+.fc-sb-flow-lseg[data-seg="checks"] { grid-column: 3; height: 24px; }
 .fc-sb-flow-lsvg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .fc-sb-flow-lseg .arc { fill: none; stroke-width: 1.3; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
 .fc-sb-flow-lseg .head { position: absolute; top: 0; left: calc(50% - 3.5px); width: 7px; height: 6px; }
-.fc-sb-flow-pill { grid-column: 1 / 4; grid-row: 3; justify-self: center; align-self: center; position: relative; display: inline-flex; align-items: center; gap: 3px; height: 14px; padding: 0 6px; box-sizing: border-box; border: 1px solid; border-radius: 7px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 8.6px; line-height: 1; font-weight: 600; white-space: nowrap; }
+.fc-sb-flow-pill { grid-column: 1 / 4; grid-row: 2; justify-self: center; align-self: center; position: relative; display: inline-flex; align-items: center; gap: 3px; height: 14px; padding: 0 6px; box-sizing: border-box; border: 1px solid; border-radius: 7px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 8.6px; line-height: 1; font-weight: 600; white-space: nowrap; }
 .fc-sb-flow-pill .fc-sb-i { width: 8px; height: 8px; stroke-width: 1.4; }
 .fc-sb-flow-loop[data-state="active"] .arc { stroke: var(--fc-sb-warn); animation: fc-sb-flow 1.2s linear infinite; }
 .fc-sb-flow-loop[data-state="active"] .head path { fill: var(--fc-sb-warn); }
@@ -1023,7 +1025,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-hrow { min-width: 0; }
 .fc-sb-hrow-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; height: 20px; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
 .fc-sb-hrow-btn:hover { background: var(--ui-row-hover-background); }
-.fc-sb-hrow .fc-sb-k { flex: 0 0 30px; font-family: var(--dt-font-mono); font-size: 9.5px; color: var(--ui-text-secondary); }
+.fc-sb-hrow .fc-sb-k { flex: none; min-width: 48px; font-family: var(--dt-font-mono); font-size: 9.5px; color: var(--ui-text-secondary); }
 .fc-sb-hrow .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text-secondary); }
 .fc-sb-hrow[data-superseded="true"] .t { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ui-text-tertiary) 70%, transparent); color: var(--ui-text-tertiary); }
 .fc-sb-hrow[data-superseded="true"] .fc-sb-tag { opacity: 0.7; }
@@ -1200,7 +1202,7 @@ const DESIGN_PROVIDER_OPTIONS = ['auto', 'claude-design', 'hermes', 'off']
 const DESIGN_APPROVAL_OPTIONS = ['ask', 'auto']
 const RIGOR_OPTIONS = [['standard', 'Standard'], ['high', 'High (multi-vendor panel)']]
 const RIGOR_HINT = {
-  standard: 'Single cross-model diff check + black-box check.',
+  standard: 'Single cross-model code check + behavior check.',
   high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
 }
 const REPO_FIELD_ORDER = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor']
@@ -2010,7 +2012,7 @@ const resultTone = r => TRAIL_TONE[String(r || '').toLowerCase()] || null
 const DECISION_TITLES = {
   pr_gate: 'PR gate check', bootstrap_verify: 'Bootstrap verify', merge_pr: 'PR merged', publish_pr: 'Publish PR',
   start_workstream: 'Start workstream', approve_design: 'Design approved', request_design_revision: 'Design revision requested',
-  verify_blackbox_verdict: 'Black-box verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
+  verify_diff_verdict: 'Code check verdict', verify_blackbox_verdict: 'Behavior check verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
   harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_implement: 'Spawn build',
   arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override'
 }
@@ -4119,8 +4121,8 @@ function localVerification(target, wsCards, panels) {
   }
   const passed = ph => standard.some(c => c.phase === ph && c.status === 'done' && verdictTone(c.verdict) === 'pass')
   const allDone = standard.every(c => c.status === 'done' && verdictTone(c.verdict) === 'pass')
-  if (passed('verify-diff') && passed('verify-blackbox') && allDone) return { verified: true, mode: 'standard', label: 'Diff PASS · Black-Box PASS', reason: '', lanes }
-  return { verified: false, mode: 'standard', label: 'verifying', reason: 'Diff and Black-Box checks must both pass at this head.', lanes }
+  if (passed('verify-diff') && passed('verify-blackbox') && allDone) return { verified: true, mode: 'standard', label: 'Code Check PASS · Behavior Check PASS', reason: '', lanes }
+  return { verified: false, mode: 'standard', label: 'verifying', reason: 'Code Check and Behavior Check must both pass at this head.', lanes }
 }
 
 // Publish PR is offered only for a non-verify card with an unpublished local target, a known
@@ -5005,9 +5007,9 @@ const TREND_METRICS = [
     fmt: fmtPct,
     delta: ptsDelta,
     flat: d => Math.round(d * 100) === 0,
-    sub: s => `BB ${fmtPct(finiteOrNull(s.blackbox_pass_rate))}`,
-    legend: ['Diff check', 'Black-box'],
-    read: s => [['Diff', fmtPct(finiteOrNull(s.diff_pass_rate))], ['BB', fmtPct(finiteOrNull(s.blackbox_pass_rate))]]
+    sub: s => `Behavior ${fmtPct(finiteOrNull(s.blackbox_pass_rate))}`,
+    legend: ['Code check', 'Behavior check'],
+    read: s => [['Code', fmtPct(finiteOrNull(s.diff_pass_rate))], ['Behavior', fmtPct(finiteOrNull(s.blackbox_pass_rate))]]
   },
   {
     metric: 'escape',
@@ -5312,8 +5314,8 @@ function KpiGrid({ m }) {
     className: 'fc-grid fc-grid--6',
     children: [
       jsx(KpiCard, { key: 'ws', label: 'Workstreams', value: m?.totals?.workstreams ?? '—', hint: m ? `${m.totals.done} done · ${m.totals.running} running · ${m.totals.blocked} blocked` : 'Loading' }),
-      jsx(KpiCard, { key: 'diff', label: 'Diff Check Pass', value: fmtPct(m?.verification?.diff?.pass_rate), hint: m ? `${m.verification.diff.pass} pass · ${m.verification.diff.reject} reject` : '—' }),
-      jsx(KpiCard, { key: 'bb', label: 'Black-Box Pass', value: fmtPct(m?.verification?.blackbox?.pass_rate), hint: m ? `${m.verification.blackbox.pass} pass · ${m.verification.blackbox.reject} reject` : '—' }),
+      jsx(KpiCard, { key: 'diff', label: 'Code Check Pass', value: fmtPct(m?.verification?.diff?.pass_rate), hint: m ? `${m.verification.diff.pass} pass · ${m.verification.diff.reject} reject` : '—' }),
+      jsx(KpiCard, { key: 'bb', label: 'Behavior Check Pass', value: fmtPct(m?.verification?.blackbox?.pass_rate), hint: m ? `${m.verification.blackbox.pass} pass · ${m.verification.blackbox.reject} reject` : '—' }),
       jsx(KpiCard, { key: 'esc', label: 'Escape Rate', value: fmtPct(m?.escapes?.escape_rate), hint: m ? `${plural(m.escapes.count, 'escape', 'escapes')} / ${m.escapes.verified_total} verified` : '—' }),
       jsx(KpiCard, { key: 'rw', label: 'Rework', value: m?.rework?.avg_runs_per_implement_card ?? '—', hint: m ? `avg runs/card (${m.rework.cards_with_rework} reworked)` : '—' }),
       jsx(VerificationPanelsKpi, { key: 'vp', m })
@@ -5625,7 +5627,7 @@ function revealSidebar() {
 
 const ACTIVE = new Set(['running', 'ready', 'todo', 'review'])
 const QUEUED = new Set(['ready', 'todo', 'review'])
-const PHASE_LABEL = { define: 'define', design: 'design', implement: 'build', 'verify-diff': 'diff', 'verify-blackbox': 'black-box', other: 'other' }
+const PHASE_LABEL = { define: 'define', design: 'design', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check', other: 'other' }
 const PHASE_RANK = { define: 0, design: 1, implement: 2, 'verify-diff': 3, 'verify-blackbox': 4, other: 5 }
 const WS_RANK = { attention: 0, active: 1, completed: 2 }
 // Same reject vocabulary as metrics.py `_REJECT_VERDICTS` (counts.rejected).
@@ -5847,7 +5849,7 @@ function mergedVerifyFallback(rounds, phase, panels) {
   return 'pending'
 }
 
-// { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state } }. Diff and BB
+// { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state } }. Code and Behavior
 // reflect the current (newest) round only, so a fresh fix round reads `pending`, never stale;
 // only a merged unit falls back to the earlier round that verified it (mergedVerifyFallback).
 function computeUnitFlow(unit, panels, isMerged, maxFixRounds) {
@@ -6099,6 +6101,48 @@ const WITHHELD = 'Details withheld'
 const cardText = (v, absent = null) => (v == null || String(v).trim() === '' ? absent : barrierStr(String(v)) ?? WITHHELD)
 // Display title: a title the barrier withholds falls back to the phase name.
 const cardTitle = c => barrierStr(stripTag(c.title)) || PHASE_LABEL[c.phase] || 'task'
+
+// Spotlight rows drop the phase pill, so a verify card titled only by the unit's own target ref
+// (`owner/repo#76`, `#76`, `owner/repo@feat/x`, optionally `[panel:<vendor>]`) reads as its check
+// name, and parallel verify cards sharing any other title get a check-name prefix.
+const VERIFY_SPOTLIGHT_LABEL = { 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' }
+const PANEL_SUFFIX = /\s*\[panel:[^\]]+\]\s*$/i
+const verifySpotLabel = phase => (typeof phase === 'string' && Object.hasOwn(VERIFY_SPOTLIGHT_LABEL, phase) ? VERIFY_SPOTLIGHT_LABEL[phase] : null)
+function unitTargetRefs(unit, card) {
+  const refs = new Set()
+  const addPr = (repo, n) => {
+    if (!posInt(n)) return
+    const r = low(barrierStr(repo) || '')
+    if (r) refs.add(`${r}#${n}`)
+    refs.add(`#${n}`).add(`pr #${n}`)
+  }
+  const addBranch = (repo, branch) => {
+    const b = low(barrierStr(branch) || '')
+    if (!b) return
+    const r = low(barrierStr(repo) || '')
+    if (r) refs.add(`${r}@${b}`)
+    refs.add(`@${b}`).add(b)
+  }
+  if (unit && typeof unit === 'object') {
+    if (unit.kind === 'pr') addPr(unit.repo, unit.number)
+    if (unit.kind === 'local') addBranch(unit.repo, unit.branch)
+  }
+  if (card.pr && typeof card.pr === 'object') addPr(card.pr.repo, card.pr.number)
+  if (card.local_target && typeof card.local_target === 'object') addBranch(card.local_target.repo, card.local_target.branch)
+  return refs
+}
+function spotlightCardTitle(card, unit, spotCards) {
+  const c = card && typeof card === 'object' ? card : {}
+  const cleaned = barrierStr(stripTag(c.title))
+  if (!cleaned) return (typeof c.phase === 'string' && Object.hasOwn(PHASE_LABEL, c.phase) ? PHASE_LABEL[c.phase] : null) || 'task'
+  const label = verifySpotLabel(c.phase)
+  if (!label) return cleaned
+  if (unitTargetRefs(unit, c).has(low(cleaned.replace(PANEL_SUFFIX, '')))) return label
+  const same = low(cleaned)
+  const twin = (Array.isArray(spotCards) ? spotCards : []).some(o => o && typeof o === 'object' && o !== c &&
+    verifySpotLabel(o.phase) && o.phase !== c.phase && low(barrierStr(stripTag(o.title)) || '') === same)
+  return twin ? `${label} · ${cleaned}` : cleaned
+}
 function cardCallouts(c, wsCards) {
   const out = []
   if (c.status === 'blocked') {
@@ -7123,7 +7167,7 @@ function cardAttn(c, attn, rej) {
   return 'warn'
 }
 
-function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, onPublish, onReport }) {
+function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, hidePhaseTag = false, titleOverride = null, onPublish, onReport }) {
   const rej = isUnresolvedReject(c, wsCards)
   const inc = !rej && isUnresolvedInconclusive(c, wsCards)
   const attn = isAttention(c, wsCards)
@@ -7132,7 +7176,7 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
   const rework = c.phase === 'implement' && c.runs > 1
   const dur = c.active_duration_seconds ?? c.elapsed_seconds
   const drawerId = `fc-sb-card-${domSafe(c.id)}`
-  const title = cardTitle(c)
+  const title = titleOverride || cardTitle(c)
   const verdict = c.verdict ? barrierStr(String(c.verdict)) : null
   const vendor = c.panel_vendor ? barrierStr(String(c.panel_vendor)) : null
   const pr = c.pr && !mentionsHoldout(c.pr) ? c.pr : null
@@ -7166,7 +7210,7 @@ function CardRow({ ctx, card: c, wsCards, open, onToggle, trail, panel, mode, ar
         className: 'fc-sb-card-top',
         children: [
           jsx('span', { className: 'fc-sb-dot', 'data-status': dotStatus, 'data-calm': calmRunning && dotStatus === 'running' ? 'true' : undefined, role: 'img', 'aria-label': `Status: ${ask ? 'needs input' : rej ? 'rejected' : inc ? 'inconclusive' : c.status}` }),
-          jsx('span', { className: 'fc-sb-tag', 'data-phase': barrierStr(c.phase) || undefined, children: PHASE_LABEL[c.phase] || barrierStr(c.phase) || 'other' }),
+          hidePhaseTag ? null : jsx('span', { className: 'fc-sb-tag', 'data-phase': barrierStr(c.phase) || undefined, children: PHASE_LABEL[c.phase] || barrierStr(c.phase) || 'other' }),
           arenaTag
             ? jsx('span', { className: 'fc-sb-vendor fc-sb-arena-tag', 'data-arena-role': c.arena_role, title: arenaTag.title, children: arenaTag.text })
             : vendor ? jsx('span', { className: 'fc-sb-vendor', 'data-panel-vendor': vendor, title: 'Panel lane vendor', children: vendor }) : null,
@@ -7291,8 +7335,8 @@ function PrChip({ ctx, pr }) {
   return jsx('span', { className: 'fc-sb-prchip', title, ...data, children })
 }
 
-// Architecture-diagram grammar: Impl → [Diff | BB] → Gate/Merged/Publish, with a dashed
-// fix-round return arc underneath. A 5-column CSS grid fills any pane width: nodes are HTML
+// Architecture-diagram grammar: Build → Checks [Code | Behavior] → Gate/Merged/Publish, with a
+// dashed fix-round return arc underneath. A 5-column CSS grid fills any pane width: nodes are HTML
 // pills with fixed-size type and 1:1 icons; only the hairline connectors stretch
 // (preserveAspectRatio none + non-scaling strokes) and their arrowheads stay fixed-size.
 const FLOW_WORD = { done: 'done', merged: 'merged', running: 'running', attention: 'rejected', needs_input: 'waiting for your reply', queued: 'queued', pending: 'pending', ready: 'ready to publish' }
@@ -7312,42 +7356,44 @@ function flowAria(flow) {
   const head = l.count ? `Fix round ${l.count}${l.max ? ` of ${l.max}` : ''}` : 'First pass'
   const check = s => (s === 'done' ? 'passed' : s === 'needs_input' ? 'inconclusive' : FLOW_WORD[s])
   const gate = flow.gate.state === 'merged' ? 'merged' : flow.gate.state === 'ready' ? 'ready to publish' : `${flow.gate.label.toLowerCase()} ${FLOW_WORD[flow.gate.state]}`
-  return `${head}: Build ${flow.impl === 'attention' ? 'blocked' : FLOW_WORD[flow.impl]}, Diff check ${check(flow.diff)}, Black-box check ${check(flow.bb)}, ${gate}`
+  return `${head}: Build ${flow.impl === 'attention' ? 'blocked' : FLOW_WORD[flow.impl]}, Code check ${check(flow.diff)}, Behavior check ${check(flow.bb)}, ${gate}`
 }
-// The return arc runs BB → Impl through grid row 3: one stretched dashed segment per column.
+// The return arc runs Checks → Build through grid row 2: one stretched dashed segment per column.
 function FlowLoop({ loop }) {
   return jsxs('div', {
     className: 'fc-sb-flow-loop',
     'data-state': loop.state,
     children: [
-      jsxs('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'impl', children: [flowSvg('fc-sb-flow-lsvg', '0 0 100 42', 'M100 33H50V5', 'a', 'arc'), jsx('svg', { className: 'head', viewBox: '0 0 7 6', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { d: 'M0 6 3.5 0 7 6Z' }) }, 'h')] }, 'l'),
+      jsxs('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'impl', children: [flowSvg('fc-sb-flow-lsvg', '0 0 100 43', 'M100 34H50V5', 'a', 'arc'), jsx('svg', { className: 'head', viewBox: '0 0 7 6', 'aria-hidden': 'true', focusable: 'false', children: jsx('path', { d: 'M0 6 3.5 0 7 6Z' }) }, 'h')] }, 'l'),
       jsx('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'fork', children: flowSvg('fc-sb-flow-lsvg', '0 0 100 18', 'M100 9H0', undefined, 'arc') }, 'm'),
-      jsx('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'checks', children: flowSvg('fc-sb-flow-lsvg', '0 0 100 27', 'M50 0V18H0', undefined, 'arc') }, 'r'),
+      jsx('span', { className: 'fc-sb-flow-lseg', 'data-seg': 'checks', children: flowSvg('fc-sb-flow-lsvg', '0 0 100 24', 'M50 0V15H0', undefined, 'arc') }, 'r'),
       jsxs('span', { className: 'fc-sb-flow-pill', children: [jsx(LoopIcon, {}, 'i'), `Fix ${loop.count}${loop.max ? `/${loop.max}` : ''}`] }, 'p')
     ]
   })
 }
-const FLOW_NODES = [['impl', 'Build'], ['diff', 'Diff'], ['bb', 'BB'], ['gate', null]]
+const FLOW_NODES = [['impl', 'Build'], ['diff', 'Code'], ['bb', 'Behavior'], ['gate', null]]
 function UnitFlowSvg({ flow }) {
   const loop = flow.fixLoop.state !== 'hidden'
-  const nodes = FLOW_NODES.map(([k, label]) => {
+  const nodes = Object.fromEntries(FLOW_NODES.map(([k, label]) => {
     const state = k === 'gate' ? flow.gate.state : flow[k]
-    return jsxs('span', {
+    return [k, jsxs('span', {
       className: 'fc-sb-flow-node',
       'data-node': k,
       'data-state': state,
       children: [flowIcon(state), jsx('span', { className: 'fc-sb-flow-label', children: label || flow.gate.label }, 't')]
-    }, k)
-  })
+    }, k)]
+  }))
   return jsxs('div', {
     className: 'fc-sb-flow',
     'data-loop': loop ? 'true' : undefined,
     role: 'img',
     'aria-label': flowAria(flow),
     children: [
-      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'fork', children: [flowSvg('fc-sb-flow-edge', '0 0 100 56', 'M0 28H50M50 12V44M50 12H100M50 44H100', 'e'), flowHead('top', 'ht'), flowHead('bottom', 'hb')] }, 'fork'),
-      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'join', children: [flowSvg('fc-sb-flow-edge', '0 0 100 56', 'M0 12H50M0 44H50M50 12V44M50 28H100', 'e'), flowHead('mid', 'hm')] }, 'join'),
-      ...nodes,
+      nodes.impl,
+      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'fork', children: [flowSvg('fc-sb-flow-edge', '0 0 100 64', 'M0 32H100', 'e'), flowHead('mid', 'hm')] }, 'fork'),
+      jsxs('span', { className: 'fc-sb-flow-checks', children: [jsx('span', { className: 'fc-sb-flow-checks-label', 'aria-hidden': 'true', children: 'Checks' }, 'l'), nodes.diff, nodes.bb] }, 'checks'),
+      jsxs('span', { className: 'fc-sb-flow-link', 'data-link': 'join', children: [flowSvg('fc-sb-flow-edge', '0 0 100 64', 'M0 32H100', 'e'), flowHead('mid', 'hm')] }, 'join'),
+      nodes.gate,
       loop ? jsx(FlowLoop, { loop: flow.fixLoop }, 'loop') : null
     ]
   })
@@ -7369,8 +7415,8 @@ function FrameStep({ label, state }) {
   })
 }
 
-const HIST_KIND = { implement: 'BUILD', 'verify-diff': 'DIFF', 'verify-blackbox': 'BB' }
-const HIST_NAME = { implement: 'Build', 'verify-diff': 'Diff check', 'verify-blackbox': 'Black-box check' }
+const HIST_KIND = { implement: 'BUILD', 'verify-diff': 'CODE', 'verify-blackbox': 'BEHAVIOR' }
+const HIST_NAME = { implement: 'Build', 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' }
 function HistRow({ card: c, unitCards, onOpen }) {
   const sup = isSupersededVerdict(c, unitCards)
   const tone = verdictTone(c.verdict)
@@ -7506,7 +7552,7 @@ function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, rende
                 ? jsxs('div', {
                     className: 'fc-sb-spot',
                     children: [
-                      ...spot.map(c => renderCard(c, roundOf.get(c.id) ?? 0, true)),
+                      ...spot.map(c => renderCard(c, roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, titleOverride: spotlightCardTitle(c, unit, spot) })),
                       arena ? jsx(ArenaStrip, { ctx: ui.ctx, arena }, `arena:${arena.arena_id}`) : null,
                       showPanel ? jsx(PanelStrip, { ctx: ui.ctx, panel, tenant: ui.tenant }, `panel:${panel.id}`) : null
                     ]
@@ -7676,7 +7722,8 @@ function Workstream({ ctx, ws: wsIn, ui }) {
     return { open: isOpen, toggle: () => ui.setDiscOpen({ ...ui.discOpen, [k]: !isOpen }) }
   }
   const designAwaiting = trailRows ? part.sharedCards.filter(c => designOf(c) === 'awaiting').sort(newestFirst)[0] || null : null
-  const renderCard = (c, round, calmRunning = false) => jsx(CardRow, {
+  // Spotlight rows pass { calmRunning, hidePhaseTag, titleOverride }; framing and history rows pass none.
+  const renderCard = (c, round, spot = {}) => jsx(CardRow, {
     ctx,
     card: c,
     wsCards: ws.wsCards,
@@ -7690,7 +7737,9 @@ function Workstream({ ctx, ws: wsIn, ui }) {
     design: c === designAwaiting ? null : designOf(c),
     human: needsHuman(c),
     round,
-    calmRunning,
+    calmRunning: !!spot.calmRunning,
+    hidePhaseTag: !!spot.hidePhaseTag,
+    titleOverride: spot.titleOverride || null,
     onPublish: (card, publish) => setModal({ kind: 'publish', card, publish }),
     onReport
   }, c.id)
@@ -7982,7 +8031,7 @@ function YourTurnCard({ attrs, sessionId }) {
 export {
   validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, verdictTone, computeWorkstreamPanels, sparkPoints, sparkPath,
   workstreamMode, computeWorkstreamArenas, evidencePills, summarizeHarnessBadge,
-  isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, phaseDisplayLabel, stripHoldout, foldRoutineDecisions, groupTrailRows,
+  isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, phaseDisplayLabel, spotlightCardTitle, stripHoldout, foldRoutineDecisions, groupTrailRows,
   buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath,
   safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView, localVerification, publishEligibility,
   publishRequestBody, formatHarnessAudit, designApprovalState,
