@@ -97,7 +97,7 @@ tools/
 .agents/
   skills/
     update-readme-media/     Project-local contributor skill for auto-regenerating & QA'ing README visuals
-pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 15`) and mypy configuration (every production module + every script under `tools/`)
+pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 10`) and mypy configuration (every production module + every script under `tools/`)
 .github/workflows/
   ci.yml                     Changelog, Lint & manifest (compileall, ruff, mypy, node --check, integrity), media freshness, pinned test suite
 .factonio/
@@ -150,7 +150,7 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 
 `pyproject.toml` is the only lint and type-check configuration; CI, the `.factonio/` hooks and local runs all invoke the tools without extra arguments:
 
-- **Ruff:** `select = ["E9", "F", "B", "C901"]` with `[tool.ruff.lint.mccabe] max-complexity = 15`. The only per-file ignore is `B008` in `dashboard/plugin_api.py` (FastAPI `Query(...)` / `Depends(...)` defaults). Split a function that exceeds the threshold into private helpers instead of adding `# noqa`.
+- **Ruff:** `select = ["E9", "F", "B", "C901"]` with `[tool.ruff.lint.mccabe] max-complexity = 10`. The only per-file ignore is `B008` in `dashboard/plugin_api.py` (FastAPI `Query(...)` / `Depends(...)` defaults). Split a function that exceeds the threshold into private helpers instead of adding `# noqa`.
 - **mypy:** `[tool.mypy] files` covers 100% of the production plugin (all 18 top-level modules, including `__init__.py`, `agent_tools.py`, `arena.py`, `eval_skills.py`, `issues.py` and `metrics.py`, and the `dashboard/`, `harness/`, `repos/` and `trail/` subpackages) plus every script under `tools/` (the `"tools"` directory entry, including `tools/capture_readme_media.py`): 23 entries, 50 source files, with `check_untyped_defs`, `warn_unused_ignores`, `warn_redundant_casts` and `explicit_package_bases`. `follow_imports = "silent"` applies only to the remaining unlisted files (`tests/`, `templates/`). `TestQualityFloor` fails when a new production module or subpackage is not listed or `"tools"` is dropped; fix type errors with narrowing or annotations, never with `# type: ignore`.
 - **Enforcement:** the `Lint & manifest` CI job, the required `ruff-static` and `mypy-core` hooks in `.factonio/harness.json`, and `tests/test_architecture_invariants.py` (`TestQualityFloor`), which fails if the selected rules, the complexity threshold, the per-file ignores or the CI/hook commands are loosened.
 

@@ -152,41 +152,49 @@ def _scan(mod: str) -> _Scan:
 SCANS = {mod: _scan(mod) for mod in MODULES}
 
 
+class _Tarjan:
+    """Tarjan SCC state; ``out`` collects components with more than one module."""
+
+    def __init__(self, graph: dict[str, set[str]]) -> None:
+        self.graph = graph
+        self.index: dict[str, int] = {}
+        self.low: dict[str, int] = {}
+        self.stack: list[str] = []
+        self.on_stack: set[str] = set()
+        self.out: list[list[str]] = []
+
+    def visit(self, v: str) -> None:
+        self.index[v] = self.low[v] = len(self.index)
+        self.stack.append(v)
+        self.on_stack.add(v)
+        for w in sorted(self.graph.get(v, ())):
+            if w not in self.index:
+                self.visit(w)
+                self.low[v] = min(self.low[v], self.low[w])
+            elif w in self.on_stack:
+                self.low[v] = min(self.low[v], self.index[w])
+        if self.low[v] == self.index[v]:
+            self._pop_component(v)
+
+    def _pop_component(self, v: str) -> None:
+        comp = []
+        while True:
+            w = self.stack.pop()
+            self.on_stack.discard(w)
+            comp.append(w)
+            if w == v:
+                break
+        if len(comp) > 1:
+            self.out.append(sorted(comp))
+
+
 def _cycles(graph: dict[str, set[str]]) -> list[list[str]]:
     """Strongly connected components with more than one module (Tarjan)."""
-    index: dict[str, int] = {}
-    low: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    out: list[list[str]] = []
-    counter = [0]
-
-    def visit(v: str) -> None:
-        index[v] = low[v] = counter[0]
-        counter[0] += 1
-        stack.append(v)
-        on_stack.add(v)
-        for w in sorted(graph.get(v, ())):
-            if w not in index:
-                visit(w)
-                low[v] = min(low[v], low[w])
-            elif w in on_stack:
-                low[v] = min(low[v], index[w])
-        if low[v] == index[v]:
-            comp = []
-            while True:
-                w = stack.pop()
-                on_stack.discard(w)
-                comp.append(w)
-                if w == v:
-                    break
-            if len(comp) > 1:
-                out.append(sorted(comp))
-
+    tarjan = _Tarjan(graph)
     for v in sorted(graph):
-        if v not in index:
-            visit(v)
-    return out
+        if v not in tarjan.index:
+            tarjan.visit(v)
+    return tarjan.out
 
 
 def _source(name: str) -> str:
@@ -407,7 +415,7 @@ class TestQualityFloor(unittest.TestCase):
     def test_ruff_selects_bugbear_and_complexity_with_a_bounded_threshold(self):
         lint = self.pyproject["tool"]["ruff"]["lint"]
         self.assertTrue({"E9", "F", "B", "C901"} <= set(lint["select"]), lint["select"])
-        self.assertLessEqual(lint["mccabe"]["max-complexity"], 15)
+        self.assertLessEqual(lint["mccabe"]["max-complexity"], 10)
         self.assertEqual(lint.get("ignore", []), [])
         # The only per-file ignore is FastAPI's Query(...)/Depends(...) default idiom.
         self.assertEqual(lint.get("per-file-ignores", {}), {"dashboard/plugin_api.py": ["B008"]})
