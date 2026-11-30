@@ -893,7 +893,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.commands import COMMAND_SPECS
 
         readme = self._read("README.md")
-        self.assertEqual(len(COMMAND_SPECS), 22)
+        self.assertEqual(len(COMMAND_SPECS), 23)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]
