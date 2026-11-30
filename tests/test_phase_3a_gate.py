@@ -38,6 +38,22 @@ def _feature_repo(home: Path, *, harness: bool = True, globs: Optional[list[str]
     return repo, base, head
 
 
+def _harness_removal_repo(home: Path, *removed: str) -> tuple[Path, str]:
+    """``(repo, head_sha)``: a harnessed ``main`` (also ``origin/main``) and a ``feat`` branch deleting ``removed``."""
+    repo = _harnessed_repo(home)
+    _git(repo, "update-ref", "refs/remotes/origin/main", _git(repo, "rev-parse", "HEAD"))
+    _git(repo, "checkout", "-q", "-b", "feat")
+    _write(repo, "svc/core.py", "X = 1\n")
+    for name in removed:
+        _git(repo, "rm", "-q", f".factonio/{name}")
+    head = _commit_all(repo, "drop the harness")
+    _git(repo, "checkout", "-q", "main")
+    return repo, head
+
+
+_REMOVALS = (("verify.md", "harness.json"), ("verify.md",), ("harness.json",))
+
+
 def _register(repo: Path, **kw: Any) -> None:
     from factonio.repos import add_repo
 
@@ -189,7 +205,27 @@ class TestRunPhase3aLocal(unittest.TestCase):
             repo, _, head = _feature_repo(home, harness=False)
             res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
             self.assertEqual(res["local_layer_a"]["status"], "skipped")
+            self.assertTrue(res["local_layer_a"]["ok"])
             self.assertEqual(res["formal_spec"]["status"], "skipped")
+            self.assertEqual(res["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
+            self.assertEqual(res["public_errors"], [])
+
+    def test_removed_harness_is_gate_loosening_and_fails_closed(self):
+        from factonio.harness import run_phase_3a_local
+
+        for removed in _REMOVALS:
+            with self.subTest(removed=removed), isolated_hermes_home() as home:
+                repo, head = _harness_removal_repo(home, *removed)
+                res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/remotes/origin/main")
+                gate = res["gate_loosening"]
+                self.assertEqual((gate["checked"], gate["loosened"]), (True, True))
+                for name in removed:
+                    self.assertTrue(any(f".factonio/{name}" in f and "removed" in f for f in gate["findings"]),
+                                    gate["findings"])
+                layer_a = res["local_layer_a"]
+                self.assertEqual((layer_a["status"], layer_a["ok"]), ("fail", False))
+                for finding in gate["findings"]:
+                    self.assertIn(finding, res["public_errors"])
 
     def test_missing_commit_and_unpinned_harness_fail_closed(self):
         from factonio.harness import run_phase_3a_local
@@ -582,6 +618,30 @@ class TestSpawnGate(unittest.TestCase):
             self.assertNotIn("Do Not Re-Run", diff)
             self.assertIn("Do NOT re-run the 1 executable scenario script(s)", bb)
             self.assertIn(f"`phase_3a_receipt: {res['phase_3a_decision_id']}`", bb)
+
+    def test_removed_harness_spawns_zero_cards(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        for removed in _REMOVALS:
+            with self.subTest(removed=removed), isolated_hermes_home() as home:
+                repo, head = _harness_removal_repo(home, *removed)
+                _register(repo)
+                res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+                self.assertEqual((res["ok"], res["blocked_by"], res["phase_3a_status"]),
+                                 (False, "deterministic_gate", "fail"))
+                self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
+                self.assertTrue(any("removed" in e for e in res["public_errors"]), res["public_errors"])
+                self.assertEqual([r["result"] for r in _receipt_rows()], ["fail"])
+
+    def test_never_harnessed_repo_still_spawns(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register(repo)
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["spawned_cards"]), 2)
 
     def test_unavailable_commit_on_an_unharnessed_repo_spawns_zero_cards(self):
         from factonio.orchestrator import spawn_verification_pair

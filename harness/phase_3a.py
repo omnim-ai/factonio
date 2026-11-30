@@ -17,8 +17,9 @@ from .layer_a import (
     run_scenario_scripts,
     validate_scenario_dir,
 )
+from .loosening import existed_at
 from .runtime import discover_harness, facade, resolve_repo
-from .schema import DEFAULT_HOOK_TIMEOUT, validate_timeout
+from .schema import DEFAULT_HOOK_TIMEOUT, HARNESS_DIR_NAME, HARNESS_JSON_NAME, VERIFY_MD_NAME, validate_timeout
 
 _SKIPPED_LAYER_A: dict[str, Any] = {
     "status": "skipped", "ran": False, "ok": True, "scripts_ok": True, "repo_clean": True,
@@ -155,39 +156,64 @@ def _formal_spec(chk: dict[str, Any], in_sync: bool, hidden: tuple[str, ...]) ->
             "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []]}
 
 
+def _removed_harness_files(work: Path, base_ref: Optional[str]) -> list[str]:
+    """One finding per `.factonio/` harness file committed at ``base_ref`` but missing from ``work``."""
+    if not base_ref:
+        return []
+    names = (f"{HARNESS_DIR_NAME}/{name}" for name in (VERIFY_MD_NAME, HARNESS_JSON_NAME))
+    return [f"Gate loosening: {rel} committed at the base was removed"
+            for rel in names if existed_at(work, base_ref, rel) and not os.path.lexists(work / rel)]
+
+
+def _gate(gate: dict[str, Any], removed: list[str], base_ref: Optional[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+    findings = [*removed, *(public_error(str(f), hidden) for f in gate.get("findings") or [])]
+    return {"checked": bool(gate.get("checked") or removed) and bool(base_ref),
+            "loosened": bool(removed) or gate.get("loosened") is not False, "findings": findings}
+
+
 def _harness_result(work: Path, base_ref: Optional[str], hidden: tuple[str, ...]) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``."""
     chk = facade().check_harness(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref)
     flags = harness_flags(chk)
     required, results = hook_evidence(chk)
-    gate = chk.get("gate_loosening") or {}
-    errors = [public_error(str(e), hidden) for e in chk.get("errors") or []]
+    removed = _removed_harness_files(work, base_ref)
+    errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or [])]
     if not base_ref:
         errors.append("no resolvable base ref: gate loosening could not be checked against the base")
     return {
         "flags": flags,
         "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
-        "gate_loosening": {"checked": bool(gate.get("checked")) and bool(base_ref),
-                           "loosened": gate.get("loosened") is not False,
-                           "findings": [public_error(str(f), hidden) for f in gate.get("findings") or []]},
+        "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, base_ref, hidden),
         "required_hooks": required,
         "hook_results": results,
         "public_errors": errors,
     }
 
 
+def _absent_harness_result(work: Path, base_ref: Optional[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+    """No `.factonio/` file at HEAD: gate loosening vs ``base_ref`` still runs, so a harness removed since the base
+    fails closed while a never-harnessed repository stays clean."""
+    if not base_ref:
+        return {}
+    gate = _gate(facade().detect_harness_gate_loosening(work, base_ref), _removed_harness_files(work, base_ref),
+                 base_ref, hidden)
+    gate["checked"] = True
+    return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else []}
+
+
 def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: Optional[str], scenario_info: tuple[Any, ...],
                      timeout: int) -> dict[str, Any]:
     top, scenarios, discovery_errors, hidden = scenario_info
     info = discover_harness(work)
-    present = bool(info.get("present"))
-    result = _base_result(harness_present=present, scenarios=scenarios)
+    result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
     result.update(ran=True, changed_files=_changed_files(root, base_ref, sha), pure_core_globs=_pure_core_globs(info))
     flags: dict[str, bool] = {}
-    if present:
+    if info.get("mode") != "absent":
         harness = _harness_result(work, base_ref, hidden)
         flags = harness.pop("flags")
         result.update(harness)
+    else:
+        result.update(_absent_harness_result(work, base_ref, hidden))
     scripts = [s for s in scenarios if s["executable"]]
     run: dict[str, Any] = {"run": 0, "passed": 0, "repo_clean": True, "errors": []}
     if top is not None and scripts:
@@ -196,7 +222,7 @@ def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: Optional[str], 
     scripts_ok = not symptoms
     ok = all(flags.values()) and scripts_ok and not result["public_errors"]
     status = "pass" if ok else "fail"
-    if not present and not scripts and not symptoms:
+    if not flags and not scripts and not symptoms and not result["public_errors"]:
         status = "skipped"
     result["local_layer_a"] = {"status": status, "ran": True, "ok": ok, **flags, "scripts_ok": scripts_ok,
                                "repo_clean": run["repo_clean"], "scripts_run": run["run"],
