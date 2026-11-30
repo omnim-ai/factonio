@@ -146,6 +146,7 @@ def plan_pr_close_scope(
         "matched_card_ids": sorted({_card_id(t) for t in matches}),
         "running_card_ids": running,
         "archivable_card_ids": archivable,
+        "archivable_card_tenants": {_card_id(t): _card_tenant(t) for t in scoped if _card_id(t) in archivable},
         "refused": bool(error or running),
         "error": error or (f"running card(s) in scope: {', '.join(running)}" if running else ""),
     }
@@ -254,15 +255,23 @@ def _read_worker_cards(db_path: Path, *, tenant: Optional[str]) -> Optional[list
 # --- atomic archive shell -------------------------------------------------------------------------------
 
 
-def _scope_rows(conn: sqlite3.Connection, tenant: Optional[str], card_ids: Optional[Sequence[str]]) -> list[Any]:
-    if card_ids is None:
+def owned_scope_rows(rows: Sequence[Mapping[str, Any]], card_tenants: Mapping[str, str]) -> list[Mapping[str, Any]]:
+    """Pure: the re-selected rows still owned by the tenant each card had at preflight (drifted cards drop)."""
+    return [r for r in rows if _card_id(r) in card_tenants and _card_tenant(r) == card_tenants[_card_id(r)]]
+
+
+def _scope_rows(
+    conn: sqlite3.Connection, tenant: Optional[str], card_tenants: Optional[Mapping[str, str]],
+) -> list[Mapping[str, Any]]:
+    if card_tenants is None:
         return conn.execute(
             "SELECT id, status FROM tasks WHERE tenant = ? AND assignee = ?", (tenant, WORKER_PROFILE)
         ).fetchall()
-    return chunked_in_query(
-        conn, "SELECT id, status FROM tasks WHERE assignee = ? AND id IN ({placeholders})", list(card_ids),
-        prefix_params=(WORKER_PROFILE,),
+    rows = chunked_in_query(
+        conn, "SELECT id, status, tenant FROM tasks WHERE assignee = ? AND id IN ({placeholders})",
+        list(card_tenants), prefix_params=(WORKER_PROFILE,),
     )
+    return owned_scope_rows([dict(r) for r in rows], card_tenants)
 
 
 def _apply_archive(conn: sqlite3.Connection, ids: list[str], payload: str) -> None:
@@ -290,12 +299,14 @@ def _recompute_ready(conn: sqlite3.Connection) -> None:
 
 
 def _archive_cards_atomic(
-    db_path: Path, *, tenant: Optional[str], card_ids: Optional[Sequence[str]], reason: str, actor: str,
+    db_path: Path, *, tenant: Optional[str], card_tenants: Optional[Mapping[str, str]], reason: str, actor: str,
 ) -> dict[str, Any]:
-    """Archive the scope (``card_ids``, else every card of ``tenant``) in ONE ``BEGIN IMMEDIATE`` transaction.
+    """Archive the scope in ONE ``BEGIN IMMEDIATE`` transaction.
 
-    Re-selects the scope under the write lock and refuses with zero ``UPDATE``s when any scoped card is
-    ``running`` (closing the TOCTOU window against the dispatcher). Never creates an absent ``kanban.db``.
+    The scope is ``card_tenants`` (card id -> tenant seen at preflight, ``""`` for tenant-less) or, when
+    ``None``, every card of ``tenant``. Re-selects it under the write lock, dropping cards whose tenant
+    drifted since preflight, and refuses with zero ``UPDATE``s when any scoped card is ``running``
+    (closing the TOCTOU window against the dispatcher). Never creates an absent ``kanban.db``.
     """
     out: dict[str, Any] = {"archived_card_ids": [], "running_card_ids": [], "refused": False, "error": ""}
     if not db_path.is_file():
@@ -305,7 +316,7 @@ def _archive_cards_atomic(
     payload = json.dumps({"reason": reason, "actor": actor}, sort_keys=True)
     with connect_closing(db_path=db_path) as conn:
         with write_txn(conn):
-            rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, tenant, card_ids)]
+            rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, tenant, card_tenants)]
             running, archivable = _partition(rows)
             if running:
                 return {**out, "running_card_ids": running, "refused": True,
@@ -426,7 +437,7 @@ def _archive_planned(
     if plan["already_archived"]:
         return {**res, "ok": True, "archived": True, "already_archived": True}
     try:
-        atomic = _archive_cards_atomic(path, tenant=res["tenant"], card_ids=None, reason="archive_workstream", actor=actor)
+        atomic = _archive_cards_atomic(path, tenant=res["tenant"], card_tenants=None, reason="archive_workstream", actor=actor)
     except _DB_ERRORS as exc:
         return {**res, "db_error": True, "error": f"kanban.db archive failed: {exc}"}
     if atomic["refused"]:
@@ -617,7 +628,7 @@ def _archive_scope(run: _CloseRun, path: Path, clean: dict[str, Any]) -> dict[st
         return run.finish(clean["reason"], "closed")
     try:
         atomic = _archive_cards_atomic(
-            path, tenant=plan["tenant"], card_ids=None if ws else plan["archivable_card_ids"],
+            path, tenant=plan["tenant"], card_tenants=None if ws else plan["archivable_card_tenants"],
             reason=clean["reason"], actor=clean["actor"],
         )
     except _DB_ERRORS as exc:

@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..vocabulary import AUDIT_FINDING_KINDS, GATE_LOOSENING_TOKENS, norm_token_text
+from ..vocabulary import AUDIT_FINDING_KINDS, CLOSE_PR_REASONS, GATE_LOOSENING_TOKENS, norm_token_text
 from .store import facade, filter_sql, resolve_db_path, row_to_dict
 
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
@@ -90,9 +90,16 @@ def _evidence_pr_number(evidence: Any) -> Optional[int]:
     return None
 
 
+_ARCHIVING_RESULTS: Mapping[str, tuple[str, ...]] = {
+    "archive_workstream": ("archived",),
+    "close_pr": CLOSE_PR_REASONS,
+}
+
+
 def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozenset[str], frozenset[int]]:
-    """Cards / PRs an ``archive_workstream`` ``archived`` row explicitly lists in its evidence."""
-    if str(decision or "").strip() != "archive_workstream" or str(result or "").strip().lower() != "archived":
+    """Cards / PRs a successful ``archive_workstream`` / ``close_pr`` row explicitly lists in its evidence."""
+    accepted = _ARCHIVING_RESULTS.get(str(decision or "").strip(), ())
+    if str(result or "").strip().lower() not in accepted:
         return frozenset(), frozenset()
     if not isinstance(evidence, Mapping):
         return frozenset(), frozenset()

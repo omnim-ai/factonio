@@ -377,13 +377,13 @@ class TestArchiveWorkstream(_Base):
         from factonio.repos.close_archive import _archive_cards_atomic
 
         board = _board()
-        out = _archive_cards_atomic(board, tenant=WS, card_ids=None, reason="r", actor="a")
+        out = _archive_cards_atomic(board, tenant=WS, card_tenants=None, reason="r", actor="a")
         self.assertEqual((out["archived_card_ids"], out["refused"]), ([], False))
         self.assertFalse(board.exists())
         _seed([("t_a", "[implement] a", WS, "blocked", None)])
         with contextlib.closing(sqlite3.connect(board)) as conn, conn:
             conn.execute("UPDATE tasks SET claim_lock = 'x', claim_expires = 5, worker_pid = 9 WHERE id = 't_a'")
-        out = _archive_cards_atomic(board, tenant=None, card_ids=["t_a", "t_missing"], reason="r", actor="a")
+        out = _archive_cards_atomic(board, tenant=None, card_tenants={"t_a": WS, "t_missing": WS}, reason="r", actor="a")
         self.assertEqual(out["archived_card_ids"], ["t_a"])
         with contextlib.closing(sqlite3.connect(board)) as conn:
             row = conn.execute("SELECT status, claim_lock, claim_expires, worker_pid FROM tasks WHERE id = 't_a'").fetchone()
@@ -584,6 +584,52 @@ class TestClosePr(_Base):
         self.assertIn("pass tenant explicitly", res["error"])
         self.assertEqual(_digest(_board()), before)
 
+    def _close_moving_tenant(self, card_id: str, new_tenant: str, **kw: Any) -> dict[str, Any]:
+        """``close_pr`` whose ``gh pr close`` moves ``card_id`` to ``new_tenant`` via a separate connection."""
+        class MovingGh(FakeGh):
+            def __call__(self, args: list[str], **gh_kw: Any) -> subprocess.CompletedProcess:
+                if args[:2] == ["pr", "close"]:
+                    with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+                        conn.execute("UPDATE tasks SET tenant = ? WHERE id = ?", (new_tenant, card_id))
+                return super().__call__(args, **gh_kw)
+
+        res, gh = self._close(gh=MovingGh(), **kw)
+        self.assertEqual(len(gh.mutations()), 1)
+        return res
+
+    def test_card_moved_to_another_tenant_during_gh_close_is_not_archived(self):
+        self._seed_two_prs()
+        for kw in ({"tenant": WS}, {}):
+            with self.subTest(kw=kw):
+                with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+                    conn.execute("UPDATE tasks SET status = 'done', tenant = ? WHERE id IN ('t_imp21', 't_vd21')", (WS,))
+                res = self._close_moving_tenant("t_vd21", OTHER_WS, **kw)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["archived_card_ids"], ["t_imp21"])
+                st = _statuses()
+                self.assertEqual((st["t_imp21"], st["t_vd21"]), ("archived", "done"))
+
+    def test_tenantless_pr_cards_archive_but_not_after_moving_into_a_tenant(self):
+        _seed([("t_n1", "[implement] n1", None, "done", _pr(21)), ("t_n2", "[implement] n2", None, "done", _pr(21))])
+        res = self._close_moving_tenant("t_n2", OTHER_WS)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["tenant"], res["archived_card_ids"]), (None, ["t_n1"]))
+        self.assertEqual(_statuses(), {"t_n1": "archived", "t_n2": "done"})
+
+    def test_wide_close_resolves_card_scoped_escalations_of_archived_cards(self):
+        from factonio import trail
+
+        self._seed_two_prs()
+        for tenant in (WS, OTHER_WS):
+            trail.log_decision("verify_diff", tenant=tenant, repo_slug=REPO, phase="verify", card_id="t_def",
+                               why="Diff check rejected", evidence={"verdict": "reject"}, result="reject")
+        res, _gh = self._close(archive_workstream=True)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("t_def", res["archived_card_ids"])
+        open_rows = sorted((f["tenant"], f["card_id"]) for f in trail.audit_trail_evidence()["findings"]
+                           if f["kind"] == "unclosed_escalation")
+        self.assertEqual(open_rows, [(OTHER_WS, "t_def")])
+
     def test_close_resolves_prior_pr_scoped_escalation_in_trail_audit(self):
         from factonio import trail
 
@@ -598,13 +644,18 @@ class TestClosePr(_Base):
 
 
 class TestResolvingResults(unittest.TestCase):
-    def test_only_archived_archive_workstream_rows_cover_listed_cards_and_prs(self):
+    def test_only_successful_archiving_rows_cover_listed_cards_and_prs(self):
         from factonio.trail.audit import _archived_scope
 
         ev = {"archived_card_ids": ["t_a", "", 7, " "], "pr_numbers": [21, True, 0, -3, "22", 23]}
         self.assertEqual(_archived_scope("archive_workstream", " Archived ", ev),
                          (frozenset({"t_a"}), frozenset({21, 23})))
-        for decision, result, evidence in (("close_pr", "archived", ev), ("archive_workstream", "refused", ev),
+        for result in ("superseded", " Abandoned "):
+            self.assertEqual(_archived_scope("close_pr", result, {"archived_card_ids": ["t_a", ""]}),
+                             (frozenset({"t_a"}), frozenset()))
+        for decision, result, evidence in (("close_pr", "archived", ev), ("close_pr", "refused", ev),
+                                           ("close_pr", "error", ev), ("archive_workstream", "refused", ev),
+                                           ("other", "superseded", ev),
                                            ("archive_workstream", "archived", None),
                                            ("archive_workstream", "archived", {"archived_card_ids": "t_a", "pr_numbers": 21})):
             self.assertEqual(_archived_scope(decision, result, evidence), (frozenset(), frozenset()))
