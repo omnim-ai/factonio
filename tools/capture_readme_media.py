@@ -1051,11 +1051,11 @@ SIDEBAR_HTML = f"""<!doctype html>
           <div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 2 delivery units</div>
             <div>Definition and the approved Phase 1b design are shared by both units. <strong>PR #63</strong> merged after two bounded fix rounds, so its lane folds to one line.</div>
-            <div class="hd-tool-chip"><span class="dot run"></span>PR #65 · Fix round 2 of 3 · Diff Check PASS · Black-Box Check running</div>
-            <div>Each lane draws <code>Impl → Diff | BB → Gate</code> with the fix loop underneath, filling the pane at any width. Superseded round-1 rejects fold into the round history.</div>
+            <div class="hd-tool-chip"><span class="dot run"></span>PR #65 · Fix round 2 of 3 · Code Check PASS · Behavior Check running</div>
+            <div>Each lane draws <code>Build → Checks (Code | Behavior) → Gate</code> with the fix loop underneath, filling the pane at any width. Superseded round-1 rejects fold into the round history.</div>
             <div style="border:1px solid var(--ui-stroke-secondary);border-radius:8px;padding:10px 12px;background:var(--ui-bg-elevated);font-size:12px;">
               <div style="font-weight:600;margin-bottom:4px;">Your turn · checkout-retry</div>
-              <div style="color:var(--ui-text-primary);">PR #68's Diff Check panel disagrees, and <code>feat/idempotency-key</code> is waiting on a storage question. <code>feat/cards-enrichment</code> is verified locally and ready to publish.</div>
+              <div style="color:var(--ui-text-primary);">PR #68's Code Check panel disagrees, and <code>feat/idempotency-key</code> is waiting on a storage question. <code>feat/cards-enrichment</code> is verified locally and ready to publish.</div>
             </div>
           </div>
         </div>
@@ -1088,7 +1088,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const META = 'omnim-ai-factonio-cards-enrichment';
     const CHK = 'omnim-ai-factonio-checkout-retry';
     const INV = 'omnim-ai-factonio-cache-miss-spike';
-    const LOCAL = {{ repo: 'omnim-ai/factonio', branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c3f5a2e8d61b0c9f47a3e2d1b5c8a90', source: 'metadata', pr_title: 'feat(metrics): enrich /cards metadata', pr_body: 'Adds additive card fields. Verified locally: Diff PASS · Black-Box PASS.' }};
+    const LOCAL = {{ repo: 'omnim-ai/factonio', branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c3f5a2e8d61b0c9f47a3e2d1b5c8a90', source: 'metadata', pr_title: 'feat(metrics): enrich /cards metadata', pr_body: 'Adds additive card fields. Verified locally: Code Check PASS · Behavior Check PASS.' }};
     const IDEM = {{ repo: 'omnim-ai/factonio', branch: 'feat/idempotency-key', base_branch: 'main', head_sha: null, source: 'metadata' }};
     const pr = n => ({{ repo: 'omnim-ai/factonio', number: n, url: `https://github.com/omnim-ai/factonio/pull/${{n}}` }});
     const base = {{
@@ -1099,7 +1099,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const c = o => ({{ ...base, ...o }});
     const done = (secs, dur) => ({{ status: 'done', created_at: T(secs), started_at: T(secs - 10), completed_at: T(secs - dur - 10), elapsed_seconds: dur, active_duration_seconds: Math.round(dur * 0.8) }});
     const gpt = {{ model: 'gpt-6.1-sol', provider: 'openai' }};
-    // One delivery unit: implement + Diff/BB per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
+    // One delivery unit: implement + Code/Behavior checks per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
     function unit(prefix, tenant, target, rounds, start) {{
       const out = [];
       let parent = null;
@@ -1107,8 +1107,8 @@ SIDEBAR_HTML = f"""<!doctype html>
         const t0 = start - i * 2400;
         const id = `${{prefix}}${{i ? `f${{i}}` : 'r1'}}`;
         out.push(c({{ id: `${{id}}i`, tenant, phase: 'implement', title: `[implement] ${{impl}}`, parents: parent ? [parent] : [], ...target, ...done(t0, 1500) }}));
-        const vd = c({{ id: `${{id}}d`, tenant, phase: 'verify-diff', verdict: dv, title: `[verify-diff] ${{dt || 'Diff check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
-        const vb = c({{ id: `${{id}}b`, tenant, phase: 'verify-blackbox', verdict: bv, title: `[verify-blackbox] ${{bt || 'Black-box check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
+        const vd = c({{ id: `${{id}}d`, tenant, phase: 'verify-diff', verdict: dv, title: `[verify-diff] ${{dt || 'Code Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
+        const vb = c({{ id: `${{id}}b`, tenant, phase: 'verify-blackbox', verdict: bv, title: `[verify-blackbox] ${{bt || 'Behavior Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
         out.push(vd, vb);
         parent = dv === 'reject' ? vd.id : vb.id;
       }});
@@ -1124,13 +1124,13 @@ SIDEBAR_HTML = f"""<!doctype html>
       ['Responsive viewBox', 'reject', 'pass', 'Hardcoded hex in arc stroke'],
       ['Token-only arc stroke', 'pass', null],
     ], 9000);
-    // Fix round 2 is mid-verification: Black-Box Check still running.
-    Object.assign(U65[U65.length - 1], {{ status: 'running', completed_at: null, verdict: null, title: '[verify-blackbox] Black-box check: unit lanes at 280px & 320px', elapsed_seconds: 252, active_duration_seconds: 252 }});
+    // Fix round 2 is mid-verification: Behavior Check still running.
+    Object.assign(U65[U65.length - 1], {{ status: 'running', completed_at: null, verdict: null, title: '[verify-blackbox] Behavior Check: unit lanes at 280px & 320px', elapsed_seconds: 252, active_duration_seconds: 252 }});
     const U68 = [
       c({{ id: 't_68i', tenant: CHK, phase: 'implement', title: '[implement] Retry declined captures', pr: pr(68), ...done(5200, 2280) }}),
-      c({{ id: 't_68da', tenant: CHK, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Diff check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
-      c({{ id: 't_68do', tenant: CHK, phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Diff check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
-      c({{ id: 't_68b', tenant: CHK, phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] Black-box check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
+      c({{ id: 't_68da', tenant: CHK, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
+      c({{ id: 't_68do', tenant: CHK, phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Code Check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
+      c({{ id: 't_68b', tenant: CHK, phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
       c({{ id: 't_idem', tenant: CHK, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
     ];
     const CARDS = [
@@ -1308,7 +1308,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_start · repo=acme/payments-api · kind=feature · issue=#42</div>
             <div>Spawned <strong>Phase 1 Definition</strong> on the headless <code>factonio</code> worker profile (<code>claude-opus-4-1</code>).</div>
-            <div style="color:var(--ui-text-secondary);">Authoring <code>spec.md</code> (acceptance criteria + parallel task DAG) and private black-box tests under <code>holdout/</code>.</div>
+            <div style="color:var(--ui-text-secondary);">Authoring <code>spec.md</code> (acceptance criteria + parallel task DAG) and private behavior checks under <code>holdout/</code>.</div>
           </div></div>`,
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'running', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(180), started_at: T(175), elapsed_seconds: 175, active_duration_seconds: 142 }}),
@@ -1350,7 +1350,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       }},
       {{
         badge: 'STEP 4 / 8',
-        caption: 'Phase 3 · Isolated Parallel Verification launches Diff Check and Black-Box Check on a separate model',
+        caption: 'Phase 3 · Isolated Parallel Verification launches Code Check and Behavior Check on a separate model',
         pill: {{ dot: 'fc-dot-green', text: 'Factonio 2 run · 0 attn' }},
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
@@ -1369,14 +1369,14 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       }},
       {{
         badge: 'STEP 5 / 8',
-        caption: 'Information Barrier in action: Diff Check PASSES, while Black-Box catches a burst-concurrency bug!',
+        caption: 'Information Barrier in action: Code Check PASSES, while Behavior Check catches a burst-concurrency bug!',
         pill: {{ dot: 'fc-dot-red', text: 'Factonio 0 run · 1 attn' }},
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>verify-diff · PASS (PR #42)</div>
             <div class="hd-tool-chip"><span class="dot err"></span>verify-blackbox · REJECT (observable failure on concurrent burst)</div>
-            <div>Black-Box Verification caught a race condition under simultaneous requests: two burst calls both received <code>200 OK</code> when only 1 token remained, and <code>Retry-After</code> was <code>0</code>.</div>
+            <div>Behavior Check caught a race condition under simultaneous requests: two burst calls both received <code>200 OK</code> when only 1 token remained, and <code>Retry-After</code> was <code>0</code>.</div>
             <div style="color:var(--ui-text-secondary);">Dispatching bounded Fix Round 1 (reporting observable symptom only — never leaking <code>holdout/</code>).</div>
           </div></div>`,
         cards: [
@@ -1408,7 +1408,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       }},
       {{
         badge: 'STEP 7 / 8',
-        caption: 'Re-Verify: Both Diff Check and Black-Box Check PASS on exact HEAD → CI green → Auto squash-merged!',
+        caption: 'Re-Verify: Both Code Check and Behavior Check PASS on exact HEAD → CI green → Auto squash-merged!',
         pill: {{ dot: 'fc-dot-muted', text: 'Factonio idle' }},
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
@@ -1416,7 +1416,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
             <div class="hd-tool-chip"><span class="dot"></span>verify-diff PASS + verify-blackbox PASS (round 2 · head f8b30d9)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_pr_gate → ready_to_merge: true (CI green, exact HEAD match)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_merge_pr → squash-merged acme/payments-api#42</div>
-            <div><strong>Shipped!</strong> PR #42 passed GitHub CI, independent Diff Check, and hidden Black-Box Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
+            <div><strong>Shipped!</strong> PR #42 passed GitHub CI, independent Code Check, and hidden Behavior Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
           </div></div>`,
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(2400), active_duration_seconds: 185 }}),

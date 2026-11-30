@@ -284,6 +284,52 @@ const out = {}
     direct: [P.mergedVerifyFallback(null, 'verify-diff', []), P.mergedVerifyFallback([{}], 'verify-diff', []), P.mergedVerifyFallback(P.computeUnitRounds([...passed, rebase]), 'verify-diff', null)],
   }
 }
+// --- build vocabulary: display-only mapping of the `implement` wire slug -----------------
+{
+  const row = { id: 'd_b1', decision: 'spawn_implement', phase: 'implement', why: 'w', result: 'spawned' }
+  const q = needle => P.decisionMatchesQuery(row, needle)
+  out.display = {
+    labels: ['implement', 'define', 'verify-diff', 'verify-blackbox', 'build', 'Implement', 'verify', '__proto__', 'toString', '', null, undefined, 7, {}].map(P.phaseDisplayLabel),
+    match: { build: q('build'), implement: q('implement'), spawnBuild: q('Spawn build'), spawnImpl: q('spawn_implement'), miss: q('deploy') },
+    verifyMatch: Object.fromEntries([
+      ['diff', { id: 'd_v1', decision: 'verify_diff_verdict', phase: 'verify-diff', why: 'w', result: 'pass' }],
+      ['bb', { id: 'd_v2', decision: 'verify_blackbox_verdict', phase: 'verify-blackbox', why: 'w', result: 'reject' }],
+    ].map(([k, r]) => [k, ['code check', 'behavior check', 'Code check verdict', 'Behavior check verdict', 'verify-diff', 'verify-blackbox', 'verify_diff_verdict', 'verify_blackbox_verdict', 'diff verdict', 'black-box'].filter(n => P.decisionMatchesQuery(r, n))])),
+    defineMiss: P.decisionMatchesQuery({ ...row, decision: 'spawn_define', phase: 'define' }, 'build'),
+    holdout: P.decisionMatchesQuery({ ...row, why: 'see holdout/s1.md' }, 'holdout'),
+    reply: P.formatReplyPrompt({ id: 't_b1', phase: 'implement', title: '[implement]' }),
+    replyVerify: ['verify-diff', 'verify-blackbox'].map(phase => P.formatReplyPrompt({ id: 't_v1', phase, title: `[${phase}]` })),
+  }
+  const tgt = { repo: 'acme/api', branch: 'feat/x', head_sha: 'a'.repeat(40) }
+  const lv = (phase, o = {}) => ({ id: `l_${phase}`, phase, status: 'done', verdict: 'pass', local_target: { ...tgt }, ...o })
+  out.display.local = {
+    pass: P.localVerification(tgt, [lv('verify-diff'), lv('verify-blackbox')], []).label,
+    half: (({ label, reason }) => [label, reason])(P.localVerification(tgt, [lv('verify-diff'), lv('verify-blackbox', { status: 'running', verdict: null })], [])),
+  }
+}
+// --- spotlight titles: drop the phase pill, keep parallel verify rows distinguishable ---------
+{
+  const prU = { kind: 'pr', repo: 'omnim-ai/factonio', number: 76 }
+  const locU = { kind: 'local', repo: '', branch: 'feat/x' }
+  const v = (id, phase, title, o = {}) => ({ id, phase, title, ...o })
+  const d76 = v('d', 'verify-diff', '[verify:diff] omnim-ai/factonio#76')
+  const b76 = v('b', 'verify-blackbox', '[verify:blackbox] Omnim-AI/Factonio#76 [panel:openai]')
+  const same = [v('sd', 'verify-diff', '[verify-diff] Acceptance run'), v('sb', 'verify-blackbox', '[verify-blackbox] acceptance RUN')]
+  const t = (c, u = prU, spot = [c]) => P.spotlightCardTitle(c, u, spot)
+  out.spot = {
+    prRef: [t(d76, prU, [d76, b76]), t(b76, prU, [d76, b76])],
+    shortRefs: ['#76', 'PR #76', 'omnim-ai/factonio#76 [panel:google]'].map(r => t(v('x', 'verify-diff', `[verify:diff] ${r}`))),
+    otherPr: t(v('x', 'verify-diff', '[verify:diff] omnim-ai/factonio#77')),
+    cardPr: t(v('x', 'verify-blackbox', '[verify:blackbox] acme/api#9', { pr: { repo: 'acme/api', number: 9 } }), { kind: 'unlinked' }),
+    local: ['feat/x', '@feat/x', 'omnim-ai/factonio@feat/x'].map(r => t(v('x', 'verify-blackbox', `[verify:blackbox] ${r}`, { local_target: { repo: 'omnim-ai/factonio', branch: 'feat/x' } }), locU)),
+    twins: same.map(c => t(c, prU, same)),
+    samePhase: t(same[0], prU, [same[0], { ...same[0], id: 'sd2' }]),
+    distinct: [v('dd', 'verify-diff', '[verify-diff] Diff review'), v('db', 'verify-blackbox', '[verify-blackbox] Keyboard run')].map((c, _, all) => t(c, prU, all)),
+    implRef: t(v('i', 'implement', '[implement] omnim-ai/factonio#76')),
+    withheld: [v('w1', 'verify-diff', '[verify-diff] see holdout/s1.md'), v('w2', 'verify-blackbox', '[verify-blackbox] '), v('w3', 'implement', null), v('w4', '__proto__', null), null].map(c => t(c, prU, [c, same[0]])),
+    holdoutTwin: t(same[0], prU, [same[0], v('h', 'verify-blackbox', '[verify-blackbox] holdout/acceptance run')]),
+  }
+}
 console.log(JSON.stringify(out))
 }
 """
@@ -450,7 +496,7 @@ class TestSidebarIaV2Core(unittest.TestCase):
                     if kind == "pr":
                         self.assertEqual((v["state"], v["badge"], v["complete"], v["chip"]), ("done", "Passed", True, "open"))
                     elif case == "panelReject->plainPass":
-                        # Standard (non-panel) local publish still needs a Black-Box pass too.
+                        # Standard (non-panel) local publish still needs a Behavior Check pass too.
                         self.assertEqual((v["state"], v["badge"], v["gate"]), ("done", "Passed", "pending"))
                     else:
                         self.assertEqual((v["state"], v["badge"], v["gate"]), ("human", "Ready", "ready"))
@@ -505,6 +551,33 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual(self.r["legacy"], {"merged": True, "state": "merged", "max": None, "gate": {"label": "Merged", "state": "merged"}, "chip": "merged"})
         self.assertEqual(self.r["meta"], {"merged": False, "max": 4, "complete": True, "state": "done"})
         self.assertEqual(self.r["junk"], {"max": None, "merged": False})
+
+    def test_spotlight_card_title_names_verify_checks_without_leaking(self):
+        s = self.r["spot"]
+        self.assertEqual(s["prRef"], ["Code Check", "Behavior Check"])
+        self.assertEqual(s["shortRefs"], ["Code Check", "Code Check", "Code Check"])
+        self.assertEqual(s["otherPr"], "omnim-ai/factonio#77")
+        self.assertEqual(s["cardPr"], "Behavior Check")
+        self.assertEqual(s["local"], ["Behavior Check", "Behavior Check", "Behavior Check"])
+        self.assertEqual(s["twins"], ["Code Check · Acceptance run", "Behavior Check · acceptance RUN"])
+        self.assertEqual(s["samePhase"], "Acceptance run")
+        self.assertEqual(s["distinct"], ["Diff review", "Keyboard run"])
+        self.assertEqual(s["implRef"], "omnim-ai/factonio#76")
+        self.assertEqual(s["withheld"], ["code check", "behavior check", "build", "task", "task"])
+        self.assertEqual(s["holdoutTwin"], "Acceptance run")
+
+    def test_phase_display_label_maps_the_build_and_check_glossary(self):
+        d = self.r["display"]
+        self.assertEqual(d["labels"], ["build", "define", "code check", "behavior check", "build", "Implement", "verify", "__proto__", "toString", "", "", "", "", ""])
+        self.assertEqual(d["verifyMatch"]["diff"], ["code check", "Code check verdict", "verify-diff", "verify_diff_verdict"])
+        self.assertEqual(d["verifyMatch"]["bb"], ["behavior check", "Behavior check verdict", "verify-blackbox", "verify_blackbox_verdict"])
+        self.assertEqual(d["local"]["pass"], "Code Check PASS · Behavior Check PASS")
+        self.assertEqual(d["local"]["half"], ["verifying", "Code Check and Behavior Check must both pass at this head."])
+        self.assertEqual(d["replyVerify"], ["Re: Factonio code check card t_v1\n\nMy answer: ", "Re: Factonio behavior check card t_v1\n\nMy answer: "])
+        self.assertEqual(d["match"], {"build": True, "implement": True, "spawnBuild": True, "spawnImpl": True, "miss": False})
+        self.assertFalse(d["defineMiss"])
+        self.assertFalse(d["holdout"])
+        self.assertEqual(d["reply"], "Re: Factonio build card t_b1\n\nMy answer: ")
 
 
 RENDER_SCRIPT = r"""
@@ -821,6 +894,17 @@ const strings = (node, out = []) => {
       pill: normText(find(f, n => n.props.className === 'fc-sb-flow-pill').node),
       stretch: findAll(f, n => n.type === 'svg' && n.props.preserveAspectRatio === 'none').map(h => h.node.props.className),
       fixed: findAll(f, n => n.type === 'svg' && n.props.preserveAspectRatio !== 'none').map(h => [h.node.props.className, h.node.props.viewBox]),
+      grid: (Array.isArray(f.props.children) ? f.props.children : []).filter(Boolean).map(ch => ch.props['data-node'] || ch.props['data-link'] || ch.props.className),
+      checks: (() => {
+        const box = find(f, n => n.props.className === 'fc-sb-flow-checks').node
+        return {
+          label: normText(find(box, n => n.props.className === 'fc-sb-flow-checks-label').node),
+          nodes: findAll(box, n => typeof n.props['data-node'] === 'string').map(h => [h.node.props['data-node'], normText(h.node)]),
+          count: findAll(f, n => n.props.className === 'fc-sb-flow-checks').length,
+        }
+      })(),
+      paths: findAll(f, n => n.props.className === 'fc-sb-flow-link').map(h => [h.node.props['data-link'], find(h.node, n => n.type === 'path').node.props.d, findAll(h.node, n => n.props.className === 'fc-sb-flow-head').map(x => x.node.props['data-at'])]),
+      labels: findAll(f, n => typeof n.props['data-node'] === 'string').map(h => normText(h.node)),
     }
   }
   const headIcons = n => icons(find(byUnit(n), x => x.props.className === 'fc-sb-unit-head').node)
@@ -833,6 +917,90 @@ const strings = (node, out = []) => {
     heads: findAll(tree, n => n.props.className === 'fc-sb-unit-head').map(h => normText(h.node)),
     hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').map(h => normText(h.node)),
   }
+}
+// --- build vocabulary: display copy says build, wire slugs stay implement -----------------
+{
+  const T = 'acme-api-build'
+  const pr = { repo: 'acme/api', number: 12, url: 'https://github.com/acme/api/pull/12' }
+  const cards = [
+    c({ id: 'bi1', tenant: T, phase: 'implement', status: 'done', title: '[implement]', pr, at: 1 }),
+    c({ id: 'bd1', tenant: T, phase: 'verify-diff', status: 'done', verdict: 'reject', title: '[verify-diff] Diff check', pr, parents: ['bi1'], at: 2 }),
+    c({ id: 'bb1', tenant: T, phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify-blackbox] BB', pr, parents: ['bi1'], at: 3 }),
+    c({ id: 'bi2', tenant: T, phase: 'implement', status: 'running', title: '[implement]', pr, at: 4 }),
+  ]
+  cardsState = { data: { cards }, isLoading: false, isError: false }
+  trailState = { data: { decisions: [] }, isLoading: false, isError: false }
+  const storage = makeStorage({ 'sidebar.scope': 'all' })
+  const m = mountPane({ storage, focused: null })
+  let tree = expandDisclosures(m, m.render())
+  const unit = find(tree, n => n.props.className === 'fc-sb-unit').node
+  const flow = find(unit, n => n.props.className === 'fc-sb-flow').node
+  const spot = find(unit, n => n.type === 'article' && n.props['data-id'] === 'bi2').node
+  const sel = find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase').node
+  const textNodes = (node, out = []) => {
+    if (node == null || typeof node === 'boolean') return out
+    if (typeof node !== 'object') { out.push(String(node)); return out }
+    if (Array.isArray(node)) { node.forEach(n => textNodes(n, out)); return out }
+    for (const k of ['children', 'title', 'aria-label', 'placeholder']) {
+      const v = node.props?.[k]
+      if (k === 'children') textNodes(v, out)
+      else if (typeof v === 'string') out.push(v)
+    }
+    return out
+  }
+  R.vocab = {
+    head: normText(find(unit, n => n.props.className === 'fc-sb-unit-head').node),
+    unitAria: findAll(unit, n => typeof n.props['aria-label'] === 'string' && n.props['aria-label'].startsWith('PR #12')).map(h => h.node.props['aria-label']),
+    flowAria: flow.props['aria-label'],
+    implNode: (() => { const h = find(flow, n => n.props['data-node'] === 'impl').node; return { state: h.props['data-state'], text: normText(h) } })(),
+    hist: findAll(unit, n => n.props.className === 'fc-sb-hrow').map(h => {
+      const b = find(h.node, n => typeof n.props['aria-label'] === 'string').node
+      return { id: h.node.props['data-id'], kind: normText(find(h.node, n => n.props.className === 'fc-sb-k').node), aria: b.props['aria-label'] }
+    }),
+    spotPhaseTags: findAll(spot, n => typeof n.props['data-phase'] === 'string').length,
+    spotTitle: normText(find(spot, n => n.type === 'h4').node),
+    options: findAll(sel, n => n.type === 'option').map(h => [h.node.props.value, normText(h.node)]),
+    // Raw Kanban card titles (`[implement] ...`) are backend prose and stay verbatim in tooltips.
+    leaks: textNodes(tree).filter(t => !cards.some(k => k.title === t) && /\bimpl(ement(ing|ation|er)?)?\b/i.test(t)),
+  }
+  sel.props.onChange({ target: { value: 'implement' } })
+  tree = m.render()
+  R.vocab.filtered = { stored: storage.data['sidebar.phase'], value: find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase').node.props.value, cards: findAll(tree, isCardNode).map(h => h.node.props['data-id']).sort() }
+  const m2 = mountPane({ storage, focused: null })
+  R.vocab.restored = find(m2.render(), n => n.type === 'select' && n.props['data-filter'] === 'phase').node.props.value
+}
+// --- glossary spotlight: no phase pills, parallel verify rows read Code Check / Behavior Check ---
+{
+  const T = 'omnim-ai-factonio-glossary'
+  const pr = { repo: 'omnim-ai/factonio', number: 76, url: 'https://github.com/omnim-ai/factonio/pull/76' }
+  const cards = [
+    c({ id: 'gdef', tenant: T, phase: 'define', status: 'done', title: '[define] Glossary', at: 1 }),
+    c({ id: 'gi1', tenant: T, phase: 'implement', status: 'done', title: '[implement] Glossary unit', pr, at: 2 }),
+    c({ id: 'gd1', tenant: T, phase: 'verify-diff', status: 'done', verdict: 'reject', title: '[verify:diff] omnim-ai/factonio#76', pr, parents: ['gi1'], at: 3 }),
+    c({ id: 'gi2', tenant: T, phase: 'implement', status: 'done', title: '[implement] Glossary unit', pr, at: 4 }),
+    c({ id: 'gd2', tenant: T, phase: 'verify-diff', status: 'running', title: '[verify:diff] omnim-ai/factonio#76', pr, parents: ['gi2'], at: 5 }),
+    c({ id: 'gb2', tenant: T, phase: 'verify-blackbox', status: 'running', title: '[verify:blackbox] omnim-ai/factonio#76', pr, parents: ['gi2'], at: 6 }),
+  ]
+  const m = mount(cards)
+  const tree = expandDisclosures(m, m.render(), { cards: true })
+  const unit = find(tree, n => n.props.className === 'fc-sb-unit').node
+  const spot = find(unit, n => n.props.className === 'fc-sb-spot').node
+  const row = h => {
+    const h4 = find(h.node, n => n.type === 'h4').node
+    const tags = findAll(h.node, n => typeof n.props['data-phase'] === 'string').map(t => [t.node.props['data-phase'], normText(t.node)])
+    return { id: h.node.props['data-id'], title: normText(h4), hover: h4.props.title, tags }
+  }
+  const articles = findAll(tree, n => n.type === 'article')
+  const spotIds = new Set(findAll(spot, n => n.type === 'article').map(h => h.node.props['data-id']))
+  R.gloss = {
+    spot: findAll(spot, n => n.type === 'article').map(row),
+    spotCalm: findAll(spot, n => n.props.className === 'fc-sb-dot').map(h => h.node.props['data-calm'] ?? null),
+    outside: articles.filter(h => !spotIds.has(h.node.props['data-id'])).map(row),
+    histKinds: findAll(tree, n => n.props.className === 'fc-sb-k').map(h => normText(h.node)),
+  }
+  const m2 = mount(cards)
+  const collapsedHist = expandDisclosures(m2, m2.render())
+  R.gloss.hist = findAll(collapsedHist, n => n.props.className === 'fc-sb-hrow').map(h => [h.node.props['data-id'], normText(find(h.node, n => n.props.className === 'fc-sb-k').node), find(h.node, n => typeof n.props['aria-label'] === 'string').node.props['aria-label']])
 }
 console.log(JSON.stringify(R))
 }
@@ -860,15 +1028,15 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         s = self.r["spot"]
         self.assertEqual(s["ids"], ["i2"])
         self.assertEqual(s["idsAfter"], ["i2"])
-        self.assertIn("Implement running, Diff check pending, Black-box check pending", s["flow"])
+        self.assertIn("Build running, Code check pending, Behavior check pending", s["flow"])
         self.assertEqual(s["history"], [["Round 1", ["i1", "d1", "b1"]]])
         self.assertEqual(s["parity"], {"rendered": ["b1", "d1", "i1", "i2"], "all": "4"})
 
     def test_flow_reports_panel_pass_only_with_recorded_consensus(self):
         p = self.r["panelFlow"]
-        self.assertIn("Diff check pending", p["unrecorded"])
-        self.assertNotIn("Diff check passed", p["unrecorded"])
-        self.assertIn("Diff check passed", p["recorded"])
+        self.assertIn("Code check pending", p["unrecorded"])
+        self.assertNotIn("Code check passed", p["unrecorded"])
+        self.assertIn("Code check passed", p["recorded"])
 
     def test_disclosure_ids_are_unique_across_initiatives(self):
         ids = self.r["ids"]
@@ -902,8 +1070,8 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
                     self.assertFalse(u["okIcon"])
                     self.assertEqual(u["expanded"], "true")
                     self.assertTrue(u["panelStrip"])
-                    self.assertIn("Diff check pending", u["flow"])
-                    self.assertNotIn("Diff check passed", u["flow"])
+                    self.assertIn("Code check pending", u["flow"])
+                    self.assertNotIn("Code check passed", u["flow"])
                     gate = "publish pending" if "-local-" in ws["tenant"] else "gate pending"
                     self.assertIn(gate, u["flow"])
 
@@ -917,7 +1085,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertEqual(init["acme-api-pr-pass"]["wsExpanded"], "false")  # completed initiative collapses
         loc = by["acme-api-local-pass"]["unit"]
         self.assertEqual((loc["state"], loc["badge"], loc["okIcon"], loc["expanded"]), ("human", "Ready", False, "true"))
-        self.assertIn("Diff check passed", loc["flow"])
+        self.assertIn("Code check passed", loc["flow"])
         self.assertIn("ready to publish", loc["flow"])
 
     def test_superseded_same_phase_panel_never_holds_rendered_unit(self):
@@ -984,6 +1152,32 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         for cls, box in f["fixed"]:
             self.assertIn(box, ("0 0 12 12", "0 0 5 7", "0 0 7 6"), cls)
 
+    def test_flow_chart_groups_code_and_behavior_in_a_dotted_checks_box(self):
+        f = self.r["icons"]["passed"]["flow"]
+        self.assertEqual(f["grid"], ["impl", "fork", "fc-sb-flow-checks", "join", "gate", "fc-sb-flow-loop"])
+        self.assertEqual(f["checks"], {"label": "Checks", "nodes": [["diff", "Code"], ["bb", "Behavior"]], "count": 1})
+        self.assertEqual(f["labels"], ["Build", "Code", "Behavior", "Gate"])
+        self.assertEqual(f["paths"], [["fork", "M0 32H100", ["mid"]], ["join", "M0 32H100", ["mid"]]])
+        self.assertEqual(self.r["icons"]["merged"]["flow"]["labels"], ["Build", "Code", "Behavior", "Merged"])
+
+    def test_spotlight_rows_drop_phase_pills_and_name_parallel_verify_checks(self):
+        g = self.r["gloss"]
+        self.assertEqual(g["spot"], [
+            {"id": "gd2", "title": "Code Check", "hover": "[verify:diff] omnim-ai/factonio#76", "tags": []},
+            {"id": "gb2", "title": "Behavior Check", "hover": "[verify:blackbox] omnim-ai/factonio#76", "tags": []},
+        ])
+        self.assertEqual(g["spotCalm"], ["true", "true"])
+        outside = {r["id"]: r for r in g["outside"]}
+        # Framing-strip and expanded round-history cards keep the phase pill and the raw title.
+        self.assertEqual(outside["gdef"]["tags"], [["define", "define"]])
+        self.assertEqual(outside["gd1"]["tags"], [["verify-diff", "code check"]])
+        self.assertEqual(outside["gd1"]["title"], "omnim-ai/factonio#76")
+        self.assertEqual(outside["gi1"]["tags"], [["implement", "build"]])
+        hist = {h[0]: h for h in g["hist"]}
+        self.assertEqual(hist["gd1"][1], "CODE")
+        self.assertEqual(hist["gd1"][2], "CODE · omnim-ai/factonio#76 · reject · superseded. Show details")
+        self.assertEqual(hist["gi1"][1], "BUILD")
+
     def test_no_raw_ids_outside_an_open_card_drawer(self):
         ids = self.r["ids2"]
         self.assertTrue(ids["strips"])
@@ -994,17 +1188,36 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         for want in ("t_vpa01", "t_arc01", "vp_9d1e2f", "ar_5c0ffee1"):
             self.assertIn(want, ids["drawer"])
 
+    def test_build_vocabulary_on_sidebar_surfaces_keeps_implement_wire_slugs(self):
+        v = self.r["vocab"]
+        self.assertEqual(v["head"], "#12 Building")
+        self.assertEqual(v["unitAria"], ["PR #12, untitled, building, fix round 1"])
+        self.assertEqual(v["flowAria"], "Fix round 1: Build running, Code check pending, Behavior check pending, gate pending")
+        self.assertEqual(v["implNode"]["state"], "running")
+        self.assertEqual(v["implNode"]["text"], "Build")
+        kinds = {h["id"]: h for h in v["hist"]}
+        self.assertEqual(kinds["bi1"]["kind"], "BUILD")
+        self.assertEqual(kinds["bi1"]["aria"], "BUILD · Build. Show details")
+        self.assertEqual(v["spotPhaseTags"], 0, "spotlight rows drop the redundant phase pill")
+        self.assertEqual(v["spotTitle"], "build")
+        self.assertEqual(v["options"], [["all", "All phases"], ["define", "Define"], ["design", "Design"], ["implement", "Build"], ["verify", "Verify"]])
+        self.assertEqual(v["leaks"], [])
+        self.assertEqual(v["filtered"]["stored"], "implement")
+        self.assertEqual(v["filtered"]["value"], "implement")
+        self.assertEqual(v["filtered"]["cards"], ["bi1", "bi2"])
+        self.assertEqual(v["restored"], "implement")
+
     def test_private_barrier_strings_never_render(self):
         p = self.r["privacy"]
         self.assertEqual(p["collapsed"], [])
         self.assertEqual(p["expanded"], [])
         self.assertEqual(p["drawers"], [True, True, True])
         leak = p["leak"]
-        self.assertEqual((leak["title"], leak["attr"]), ("implement", "implement"))
+        self.assertEqual((leak["title"], leak["attr"]), ("build", "build"))
         self.assertEqual(leak["callouts"], ["needs input Blocked", "error Details withheld"])
         self.assertEqual(leak["summary"], "Details withheld")
         rej = p["rej"]
-        self.assertEqual(rej["title"], "black-box")
+        self.assertEqual(rej["title"], "behavior check")
         self.assertEqual(rej["callouts"], ["rejected Details withheld"])
         self.assertEqual(sorted(rej["why"]), ["Clean why"])
         self.assertIn("Details withheld", rej["decisions"])
@@ -1084,14 +1297,34 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertNotIn("max-width", flow)
         self.assertIn("display: grid", flow)
         self.assertIn("width: 100%", flow)
-        self.assertRegex(flow, r"grid-template-columns: minmax\(48px, 1fr\) minmax\(18px, 0\.55fr\) minmax\(56px, 1\.15fr\) minmax\(18px, 0\.55fr\) minmax\(66px, 1\.3fr\)")
-        self.assertIn("grid-template-rows: 24px 24px", flow)
+        self.assertIn("grid-template-columns: minmax(58px, 1fr) minmax(12px, 0.45fr) minmax(82px, 1.4fr) minmax(12px, 0.45fr) minmax(66px, 1.25fr)", flow)
+        mins = [int(x) for x in re.findall(r"minmax\((\d+)px", flow)]
+        self.assertLessEqual(sum(mins), 237, "flow minimums must fit the 237px flow of a 280px pane")
+        self.assertIn("grid-template-rows: 64px;", flow)
+        self.assertIn("padding-top: 5px", flow)
+        self.assertIn("grid-template-rows: 64px 18px", _rule(self.css, '.fc-sb-flow[data-loop="true"]'))
         self.assertIn("font-size: 10.5px", _rule(self.css, ".fc-sb-flow-node"))
         self.assertIn("width: 12px; height: 12px", _rule(self.css, ".fc-sb-flow-node .fc-sb-i"))
         for sel in (".fc-sb-flow-edge path", ".fc-sb-flow-lseg .arc"):
             self.assertIn("vector-effect: non-scaling-stroke", _rule(self.css, sel))
         self.assertIn("width: 5px; height: 7px", _rule(self.css, ".fc-sb-flow-head"))
         self.assertIn("width: 7px; height: 6px", _rule(self.css, ".fc-sb-flow-lseg .head"))
+
+    def test_checks_box_is_dotted_token_only_and_masks_its_caption(self):
+        box = _rule(self.css, ".fc-sb-flow-checks")
+        for want in ("grid-column: 3", "grid-row: 1", "flex-direction: column", "height: 64px", "border: 1px dotted color-mix(in srgb, var(--ui-text-secondary) 48%", "min-width: 0"):
+            self.assertIn(want, box)
+        label = _rule(self.css, ".fc-sb-flow-checks-label")
+        for want in ("position: absolute", "top: -6px", "white-space: nowrap", "background: var(--fc-sb-unit-bg, var(--ui-bg-sidebar, var(--ui-bg-elevated)))"):
+            self.assertIn(want, label)
+        for state in ("attention", "needs_input", "human"):
+            self.assertIn("--fc-sb-unit-bg: color-mix(in srgb,", _rule(self.css, f'.fc-sb-unit[data-state="{state}"]'))
+        self.assertIn("top: 28.5px", _rule(self.css, '.fc-sb-flow-head[data-at="mid"]'))
+        self.assertNotIn('.fc-sb-flow-head[data-at="top"]', self.css)
+        self.assertIn("height: 64px", _rule(self.css, ".fc-sb-flow-link"))
+        self.assertIn("grid-row: 2", _rule(self.css, ".fc-sb-flow-lseg"))
+        self.assertIn("grid-row: 2", _rule(self.css, ".fc-sb-flow-pill"))
+        self.assertIn("min-width: 48px", _rule(self.css, ".fc-sb-hrow .fc-sb-k"))
 
     def test_calm_running_cues_never_animate(self):
         calm = _rule(self.css, '.fc-sb-dot[data-status="running"][data-calm="true"]')

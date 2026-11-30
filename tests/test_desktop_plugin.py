@@ -35,6 +35,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 PLUGIN_JS = PLUGIN_ROOT / "desktop" / "plugin.js"
 PHASES = ["define", "design", "implement", "verify", "watchdog"]
+DISPLAY = {"implement": "build"}
 
 
 def aux_route(phase: str) -> str:
@@ -1509,6 +1510,23 @@ async function runTrailScenarios(report) {
   dash.cleared = readTrail(tree)
   trailSelect(tree, 'tenant', W2); tree = m.render()
   dash.tenantFiltered = readTrail(tree)
+  // Build vocabulary: rows, filters and empty-state chips say "build"; the wire slug stays `implement`.
+  {
+    const bv = dash.buildVocab = {}
+    m = mountDash(); tree = m.render()
+    trailPreset(tree, 'all'); tree = m.render()
+    for (const needle of ['build', 'implement', 'Spawn build']) {
+      trailQ(tree, needle); tree = m.render()
+      bv[`q:${needle}`] = readTrail(tree).rows.map(r => r.id)
+    }
+    trailQ(tree, ''); tree = m.render()
+    trailPhase(tree, 'implement'); tree = m.render()
+    const pv = readTrail(tree)
+    const pill = find(dhRowHit(tree, 'd_11aa82b90c3e').node, hasCls('fc-dh-phase')).node
+    bv.phaseView = { rows: pv.rows.map(r => r.id), select: pv.bar.selects.phase, pill: { text: norm(pill), title: pill.props.title, phase: pill.props['data-phase'] } }
+    trailSelect(tree, 'tenant', W2); tree = m.render()
+    bv.noMatch = readTrail(tree).box
+  }
 
   // Superseded-by chip on a shown superseded row jumps to the correction.
   m = mountDash(); tree = m.render()
@@ -1664,6 +1682,19 @@ async function runTrailScenarios(report) {
   await Promise.all(modalAction(tree, 'append-decision').results); tree = m.render()
   lg.supersedeBody = m.rests.filter(r => r.path === '/trail/decisions').map(r => r.opts.body)
   lg.supersedeAfter = readTrail(tree)
+  // Build vocabulary in the modal: option label "build", value and POST body `implement`.
+  m = mountDash(); tree = m.render()
+  trailAction(tree, 'log-decision'); tree = m.render()
+  lg.buildOptions = findAll(find(modalOf(tree).node, n => n.type === 'select' && n.props.name === 'phase').node, n => n.type === 'option').map(o => [o.node.props.value, norm(o.node)])
+  setField(tree, 'phase', 'implement'); setField(tree, 'decision', 'note'); setField(tree, 'why', 'Build context.'); setField(tree, 'confirm', true); tree = m.render()
+  m.setRest(async (p, opts) => (p === '/trail/decisions' ? { ok: true, decision: dec({ id: 'd_human00003', ts: '2026-11-25T18:02:00.000000Z', phase: opts.body.phase, actor: 'human', decision: opts.body.decision, why: opts.body.why, result: 'noted' }) } : {}))
+  await Promise.all(modalAction(tree, 'append-decision').results); tree = m.render()
+  lg.buildBody = m.rests.filter(r => r.path === '/trail/decisions').map(r => r.opts.body.phase)
+  m = mountDash(); tree = m.render()
+  trailPreset(tree, 'all'); tree = m.render()
+  rowAction(tree, 'd_11aa82b90c3e', 'toggle-row'); tree = m.render()
+  rowAction(tree, 'd_11aa82b90c3e', 'supersede'); tree = m.render()
+  lg.buildQuote = readModal(tree).quote
 
   // Empty.
   trailState = routeTrail({ decisions: [], summary: { total: 0, active: 0, superseded: 0, by_tenant: {} }, filters: {} }, AUDIT_CLEAN)
@@ -1753,7 +1784,7 @@ async function runTrailScenarios(report) {
   const readSbItem = it => ({
     id: it.props['data-id'],
     superseded: it.props['data-superseded'],
-    tags: findAll(find(it, n => n.props.className === 'fc-sb-trail-top').node, n => n.props.className === 'fc-sb-tag').map(h => ({ text: norm(h.node), tone: h.node.props['data-tone'] ?? null })),
+    tags: findAll(find(it, n => n.props.className === 'fc-sb-trail-top').node, n => n.props.className === 'fc-sb-tag').map(h => ({ text: norm(h.node), tone: h.node.props['data-tone'] ?? null, ...(h.node.props['data-phase'] !== undefined ? { phase: h.node.props['data-phase'] } : {}) })),
     supTag: !!find(it, n => n.props.className === 'fc-sb-trail-sup'),
     time: find(it, n => n.type === 'time').node.props.dateTime,
     title: norm(find(it, n => n.props.className === 'fc-sb-trail-title').node),
@@ -3229,6 +3260,7 @@ async function runControlPlaneScenarios(report) {
   fire(find(strip(tree).node, byAttr('data-action', 'design-cancel'))); tree = m.render()
   fire(find(strip(tree).node, byAttr('data-action', 'design-approve'))); tree = m.render()
   S.approveOpen = norm(strip(tree).node)
+  S.approveNote = find(strip(tree).node, byAttr('data-field', 'design-note')).node.props.placeholder
   find(strip(tree).node, byAttr('data-field', 'design-note')).node.props.onChange({ target: { value: 'Ship it.' } }); tree = m.render()
   m.rests.length = 0
   await Promise.all(fire(find(strip(tree).node, byAttr('data-action', 'design-confirm'))).results); tree = m.render()
@@ -3339,7 +3371,7 @@ function readPage(t) {
     modelsTable: !!find(t, hasCls('fc-models')),
     phaseModelHeading: allStrings(t).some(s => /Phase Model Configuration/.test(s)),
     vp: !!find(t, clsStarts('fc-card fc-vp')),
-    durations: durations ? { th: findAll(durations.node, n => n.type === 'th').map(h => [norm(h.node), h.node.props.className ?? null]), td: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr')[0].node.props.children.map(td => td.props.className ?? null) } : null,
+    durations: durations ? { rows: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => [h.node.props.key ?? null, ...h.node.props.children.map(td => norm(td))]), th: findAll(durations.node, n => n.type === 'th').map(h => [norm(h.node), h.node.props.className ?? null]), td: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr')[0].node.props.children.map(td => td.props.className ?? null) } : null,
     kpi: (() => { const g = find(t, hasCls('fc-grid--6')); return g ? norm(g.node) : null })(),
     trail: !!dhSection(t),
     repos: !!reposSec(t)
@@ -3394,7 +3426,7 @@ async function runPageScenarios(report) {
   const ok = data => ({ data, isLoading: false, isError: false })
   const MODELS_OK = { ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }
   try {
-    globalThis.__fcMetricsState = ok(POLISH_METRICS(undefined, { escapes: { count: 1, verified_total: 20, escape_rate: 0.05 }, phases: { define: { count: 18, done: 18, median_seconds: 370, p90_seconds: 842 } } }))
+    globalThis.__fcMetricsState = ok(POLISH_METRICS(undefined, { escapes: { count: 1, verified_total: 20, escape_rate: 0.05 }, phases: { define: { count: 18, done: 18, median_seconds: 370, p90_seconds: 842 }, implement: { count: 7, done: 6, median_seconds: 600, p90_seconds: 900 } } }))
     queryState = ok(MODELS_OK)
     trailState = routeTrail(TRAIL_DATA, AUDIT_FINDINGS)
     trailQueries.length = 0
@@ -3487,7 +3519,13 @@ const page = registered.find(r => r.id === 'page')
 function snapshot(renderFn) {
   globalThis.__fcHooks = makeHooks()
   const tree = expand(renderFn())
-  return { text: text(tree), clicks: clickAll(tree) }
+  const tbl = find(tree, hasCls('fc-models'))
+  const modelRows = tbl ? findAll(find(tbl.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => {
+    const [ph, model] = h.node.props.children
+    const btn = find(h.node, n => n.type === 'button').node
+    return { key: h.node.props.key ?? null, phase: text(ph).trim(), source: model.props.title, title: btn.props.title, aria: btn.props['aria-label'] }
+  }) : []
+  return { text: text(tree), clicks: clickAll(tree), modelRows }
 }
 const settingsRender = settingsPages[0]?.render
 report.settings = { full: snapshot(settingsRender) }
@@ -3859,7 +3897,12 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("dashboardError", tri)
         self.assertNotIn("sidebarError", tri)
         # /metrics additive `inconclusive` counts do not break the dashboard cards.
-        self.assertIn("Diff Check Pass", tri["dashboard"])
+        self.assertIn("Code Check Pass", tri["dashboard"])
+        self.assertIn("Behavior Check Pass", tri["dashboard"])
+        self.assertNotIn("Diff Check Pass", tri["dashboard"])
+        self.assertNotIn("Black-Box Pass", tri["dashboard"])
+        # Phase Durations rows keep their wire keys and read the glossary display labels.
+        self.assertIn("Phase Cards Done Median P90 define 0 0 — — design 0 0 — — build 0 0 — — code check 0 0 — — behavior check 0 0 — —", tri["dashboard"])
         self.assertIn("33%", tri["dashboard"])
         self.assertIn("1 pass · 1 reject", tri["dashboard"])
         # /cards `verdict: "inconclusive"` renders as a neutral (never pass-toned) tag.
@@ -3928,7 +3971,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertIn("Auxiliary Models", t)
         self.assertIn("Settings → Model → Auxiliary", t)
         for phase in PHASES:
-            self.assertIn(phase, t)
+            self.assertIn(DISPLAY.get(phase, phase), t)
         self.assertIn("anthropic/claude-x", t)
         self.assertIn("openai/gpt-y", t)
         self.assertIn("solo-model", t)
@@ -3939,6 +3982,20 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("Verification uses the same model", self.report["settings"]["noWarn"]["text"])
         self.assertNotIn("Verification uses the same model", self.report["dashboard"]["noWarn"]["text"])
         self.assertIn("Verification uses the same model", self.report["dashboard"]["full"]["text"])
+
+    def test_settings_phase_models_table_says_build_but_routes_to_implement(self):
+        for state in ("full", "noWarn", "loading", "error"):
+            with self.subTest(state=state):
+                rows = self.report["settings"][state]["modelRows"]
+                self.assertEqual([r["key"] for r in rows], PHASES)
+                self.assertEqual([r["phase"] for r in rows], ["define", "design", "build", "verify", "watchdog"])
+                b = rows[2]
+                self.assertEqual(b["title"], "Configure the build phase model in Auxiliary Models")
+                self.assertEqual(b["aria"], "Configure build model")
+                self.assertNotIn("implement", b["title"] + b["aria"])
+                nav = [c["navigated"] for c in self.report["settings"][state]["clicks"]]
+                self.assertIn(["/settings?tab=config:model&aux=factonio_implement"], nav)
+        self.assertEqual(self.report["settings"]["full"]["modelRows"][2]["source"], "auxiliary.factonio_implement")
 
     def test_models_query_contract(self):
         q = self.report["modelsQueries"][0]
@@ -3972,7 +4029,7 @@ class TestDesktopPlugin(unittest.TestCase):
             t = self.report["settings"][state]["text"]
             self.assertIn("Auxiliary Models", t)
             for phase in PHASES:
-                self.assertIn(phase, t)
+                self.assertIn(DISPLAY.get(phase, phase), t)
             self.assertIn("(profile default)", t)
         self.assertIn("Could not load", self.report["settings"]["error"]["text"])
 
@@ -4084,6 +4141,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertIn("1 escape / 20 verified", o["kpi"])
         self.assertEqual(o["durations"]["th"], [["Phase", None], ["Cards", "fc-num"], ["Done", "fc-num"], ["Median", "fc-num"], ["P90", "fc-num"]])
         self.assertEqual(o["durations"]["td"], [None, "fc-num", "fc-num", "fc-num", "fc-num"])
+        rows = {r[0]: r[1:] for r in o["durations"]["rows"]}
+        self.assertEqual(list(rows), ["define", "design", "implement", "verify-diff", "verify-blackbox"])
+        self.assertEqual(rows["implement"][:3], ["build", "7", "6"])
+        self.assertNotIn("implement", [r[1] for r in o["durations"]["rows"]])
 
     def test_settings_page_unified_verify_panel_and_decluttered_models(self):
         s = self.report["page"]["settings"]
@@ -4180,7 +4241,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertIsNone(h["count"])
         self.assertEqual(h["rows"], ["fc-sb-titlebar", "fc-sb-row2 fc-sb-filters", "fc-sb-stats"])
         self.assertEqual(h["row2"], ["Scope", "phase"])
-        self.assertEqual(h["phaseOptions"], ["All phases", "Define", "Design", "Implement", "Verify"])
+        self.assertEqual(h["phaseOptions"], ["All phases", "Define", "Design", "Build", "Verify"])
         self.assertTrue(h["dashboard"])
         # Disjoint buckets: Active + Needs action + Done == All (3 + 1 + 12 == 16). PR #44's fix
         # round supersedes its round-1 black-box reject inside the same delivery unit, so the
@@ -4316,10 +4377,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(u44["head"], "#44 Tabbed sidebar pane with scope, status and phase filters Needs reply")
         # The fix-round implement card (no `pr`) joins PR #44 through its parent link, and its
         # Diff/BB nodes reset to pending instead of showing the stale round-1 reject.
-        self.assertEqual(u44["flow"], "Fix round 1: Implement waiting for your reply, Diff check pending, Black-box check pending, gate pending")
+        self.assertEqual(u44["flow"], "Fix round 1: Build waiting for your reply, Code check pending, Behavior check pending, gate pending")
         u42 = secs[1]["units"][0]
         self.assertEqual((u42["key"], u42["state"]), ("pr:tozes/factonio#42", "running"))
-        self.assertEqual(u42["flow"], "Fix round 1: Implement queued, Diff check running, Black-box check queued, gate pending")
+        self.assertEqual(u42["flow"], "Fix round 1: Build queued, Code check running, Behavior check queued, gate pending")
         # A unit-level summary replaces raw done/total card counts.
         self.assertEqual(secs[0]["meta"], "factonio · 1 PR · 1 need action")
         self.assertEqual(secs[1]["meta"], "factonio · 1 PR · 1 active")
@@ -4359,7 +4420,7 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = rows[0]["rows"][2]
         # Superseded reject: struck row with a muted X stroke icon, never the pending ring.
         self.assertEqual((sup["superseded"], sup["icon"]), ("true", "fc-sb-i fc-sb-i--sup"))
-        self.assertEqual(sup["text"], "BB reject Keyboard and theme acceptance run 16m 0s")
+        self.assertEqual(sup["text"], "BEHAVIOR reject Keyboard and theme acceptance run 16m 0s")
         self.assertEqual([r["icon"] for r in rows[0]["rows"][:2]], ["fc-sb-dot", "fc-sb-dot"])
         # A history row expands into its full card with the drawer open; the card toggle folds it back.
         self.assertEqual(pop["historyCard"], {"open": "true", "drawer": True})
@@ -4385,25 +4446,25 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = self.report["sidebar"]["superseded"]
         # Targetless legacy verify cards share the `unlinked` lane; BB reflects the newest card.
         verify = {k: sup[k]["units"][1]["flow"] for k in ("rq", "rr", "rp", "rj")}
-        self.assertEqual(verify["rq"], "First pass: Implement pending, Diff check passed, Black-box check queued, gate pending")
-        self.assertEqual(verify["rr"], "First pass: Implement pending, Diff check passed, Black-box check running, gate pending")
-        self.assertEqual(verify["rp"], "First pass: Implement pending, Diff check passed, Black-box check passed, gate pending")
-        self.assertEqual(verify["rj"], "First pass: Implement pending, Diff check passed, Black-box check rejected, gate pending")
+        self.assertEqual(verify["rq"], "First pass: Build pending, Code check passed, Behavior check queued, gate pending")
+        self.assertEqual(verify["rr"], "First pass: Build pending, Code check passed, Behavior check running, gate pending")
+        self.assertEqual(verify["rp"], "First pass: Build pending, Code check passed, Behavior check passed, gate pending")
+        self.assertEqual(verify["rj"], "First pass: Build pending, Code check passed, Behavior check rejected, gate pending")
         # A newer same-phase verify card supersedes the old reject inside its unit, so only an
         # unresolved latest reject keeps the workstream in attention.
         self.assertEqual(sup["rq"]["state"], "active")
         self.assertEqual(sup["rr"]["state"], "active")
         self.assertEqual(sup["rp"]["state"], "completed")
         self.assertEqual(sup["rj"]["state"], "attention")
-        self.assertIn("Diff check running", sup["tie"]["units"][0]["flow"])
+        self.assertIn("Code check running", sup["tie"]["units"][0]["flow"])
 
     def test_unit_flow_superseded_non_verify_cards(self):
         sup = self.report["sidebar"]["superseded"]
         # Unlinked pre-PR implement cards are separate lanes; each lane shows its own state.
         self.assertEqual([u["state"] for u in sup["ibr"]["units"]], ["needs_input", "running"])
-        self.assertIn("Implement running", sup["ibr"]["units"][1]["flow"])
-        self.assertIn("Implement done", sup["ibd"]["units"][1]["flow"])
-        self.assertIn("Implement blocked", sup["irb"]["units"][1]["flow"])
+        self.assertIn("Build running", sup["ibr"]["units"][1]["flow"])
+        self.assertIn("Build done", sup["ibd"]["units"][1]["flow"])
+        self.assertIn("Build blocked", sup["irb"]["units"][1]["flow"])
 
     def test_zero_active_duration_is_not_replaced_by_wall_time(self):
         d = self.report["sidebar"]["durations"]
@@ -4423,7 +4484,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((tops["t_4ab36a14"]["dot"], tops["t_4ab36a14"]["attn"]), ("needs_input", "warn"))
         self.assertEqual(tops["t_4ab36a14"]["title"], "Fix round 1: focus order and callout contrast")
         self.assertEqual(tops["t_4ab36a14"]["fullTitle"], "[implement] Fix round 1: focus order and callout contrast")
-        self.assertEqual(tops["t_4ab36a14"]["top"], "implement Fix 1 3m 32s")
+        # Spotlight rows drop the redundant phase pill; the status dot and Fix pill carry the state.
+        self.assertEqual(tops["t_4ab36a14"]["top"], "Fix 1 3m 32s")
         self.assertIn("rework", tops["t_a1b2c3d4"]["top"])
         self.assertIn("Fix 1", tops["t_a1b2c3d4"]["top"])
         co = pop["calloutsByCard"]
@@ -4550,8 +4612,8 @@ class TestDesktopPlugin(unittest.TestCase):
         p = self.report["triage"]["prompt"]
         self.assertEqual(p["plain"], "Re: Factonio define card t_ask (Confirm the Phase filter)\n> Keep the pipeline bar, or drop it?\n\nMy answer: ")
         self.assertNotRegex(p["holdout"], "(?i)holdout")
-        self.assertEqual(p["holdout"], "Re: Factonio black-box card t_ask\n\nMy answer: ")
-        self.assertEqual(p["badId"], "Re: Factonio implement card (x)\n\nMy answer: ")
+        self.assertEqual(p["holdout"], "Re: Factonio behavior check card t_ask\n\nMy answer: ")
+        self.assertEqual(p["badId"], "Re: Factonio build card (x)\n\nMy answer: ")
         self.assertEqual(p["empty"], "Re: Factonio card\n\nMy answer: ")
 
     def test_reply_in_chat_prefills_focuses_and_never_submits(self):
@@ -4568,7 +4630,7 @@ class TestDesktopPlugin(unittest.TestCase):
             case = r[name]
             self.assertEqual(case["result"], "clipboard", name)
             self.assertEqual(len(case["clip"]), 1, name)
-            self.assertTrue(case["clip"][0].startswith("Re: Factonio implement card t_ask"), name)
+            self.assertTrue(case["clip"][0].startswith("Re: Factonio build card t_ask"), name)
             self.assertEqual(case["notes"], [{"kind": "info", "message": "No chat composer is open; copied the reply prompt. Paste it into the thread."}], name)
         self.assertEqual(r["copyFails"]["result"], "failed")
         self.assertEqual(r["copyFails"]["notes"][0]["kind"], "error")
@@ -4769,7 +4831,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((self._row(t, "d_2d67a4e8f012")["tier"], self._row(t, "d_2d67a4e8f012")["tone"]), ("1", "bad"))
         self.assertEqual(self._row(t, "d_6f19b3d28e45")["human"], "true")
         self.assertEqual(self._row(t, "d_4b81e2c0a119")["tone"], "warn")
-        self.assertEqual(self._row(t, "d_11aa82b90c3e")["title"], "Spawn implementation")
+        self.assertEqual(self._row(t, "d_11aa82b90c3e")["title"], "Spawn build")
         self.assertEqual(self._row(t, "d_11aa82b90c3e")["pills"][0]["href"], "https://github.com/acme/api/pull/7")
         pr = self.report["trail"]["dashboard"]["prClick"]
         self.assertTrue(pr["prevented"])
@@ -4819,6 +4881,24 @@ class TestDesktopPlugin(unittest.TestCase):
         tf = d["tenantFiltered"]
         self.assertEqual(len(tf["rows"]), 6)
         self.assertNotIn("d_11aa82b90c3e", self._rows(tf))
+
+    def test_trail_dashboard_build_vocabulary_keeps_implement_wire_slug(self):
+        bv = self.report["trail"]["dashboard"]["buildVocab"]
+        for needle in ("build", "implement", "Spawn build"):
+            self.assertIn("d_11aa82b90c3e", bv[f"q:{needle}"], needle)
+        pv = bv["phaseView"]
+        self.assertEqual(pv["rows"], ["d_11aa82b90c3e"])
+        self.assertEqual(pv["select"]["value"], "implement")
+        self.assertIn(["implement", "build (1)"], pv["select"]["options"])
+        self.assertNotIn("implement", [label.split(" (")[0] for _, label in pv["select"]["options"]])
+        self.assertEqual(pv["pill"], {"text": "build", "title": "build", "phase": "implement"})
+        self.assertEqual(bv["noMatch"]["chips"], ["workstream wave-2-watchdog-liveness", "phase build"])
+        lg = self.report["trail"]["dashboard"]["logModal"]
+        self.assertIn(["implement", "build"], lg["buildOptions"])
+        self.assertNotIn("implement", [label for _, label in lg["buildOptions"]])
+        self.assertEqual(lg["buildBody"], ["implement"])
+        self.assertEqual(lg["buildQuote"]["target"], "d_11aa82b90c3e")
+        self.assertTrue(lg["buildQuote"]["text"].startswith("Spawn build · build · spawned · "), lg["buildQuote"]["text"])
 
     def test_trail_dashboard_jump_to_correction(self):
         j = self.report["trail"]["dashboard"]["jumpCorrection"]
@@ -5084,7 +5164,7 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_trail_sidebar_workstream_counts_and_expandable_rows(self):
         sb = self.report["trail"]["sidebar"]
         c = sb["collapsed"]
-        self.assertEqual(c["meta"]["text"], "7 decisions verify · gate · implement · +2 1")
+        self.assertEqual(c["meta"]["text"], "7 decisions verify · gate · build · +2 1")
         self.assertEqual(c["meta"]["expanded"], "false")
         self.assertEqual(c["meta"]["flag"], "1")  # one active bad-tone decision; the superseded blocked one is excluded
         self.assertTrue(c["meta"]["isLastChild"])
@@ -5099,7 +5179,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual([i["id"] for i in e["list"]["items"]], ["d_m7", "d_m6", "d_m5", "d_m4", "d_m3"])
         self.assertEqual(e["list"]["more"], "+2 older Open in Decision Trail ›")
         items = {i["id"]: i for i in e["list"]["items"]}
-        self.assertEqual(items["d_m7"]["tags"], [{"text": "verify", "tone": None}, {"text": "stalled", "tone": "reject"}])
+        self.assertEqual(items["d_m7"]["tags"], [{"text": "verify", "tone": None, "phase": "verify"}, {"text": "stalled", "tone": "reject"}])
+        self.assertEqual(items["d_m5"]["tags"][0], {"text": "build", "tone": None, "phase": "implement"})
         self.assertEqual(items["d_m6"]["tags"][1], {"text": "ready", "tone": "pass"})
         self.assertEqual([ch["text"] for ch in items["d_m6"]["chips"]], ["PR #42", "abcdef1", "patch-id 91e4f0a", "+2"])
         self.assertEqual(items["d_m6"]["chips"][3]["title"], "tests_passed 88, card_id t_a1b2c3d4")
@@ -5767,7 +5848,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(f["describedBy"], f["hint"]["id"])
         self.assertEqual(f["value"], "")
         self.assertEqual(f["options"], [["", "Inherit (standard)"], ["standard", "Standard"], ["high", "High (multi-vendor panel)"]])
-        self.assertEqual(f["hint"]["text"], "Single cross-model diff check + black-box check. (inherited)")
+        self.assertEqual(f["hint"]["text"], "Single cross-model code check + behavior check. (inherited)")
         h = r["high"]
         self.assertEqual(h["field"]["value"], "high")
         self.assertEqual(h["field"]["hint"]["text"], "Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.")
@@ -5776,9 +5857,9 @@ class TestDesktopPlugin(unittest.TestCase):
         # Choosing the live value again drops the edit.
         self.assertEqual(r["revert"]["msg"], "")
         self.assertTrue(r["revert"]["save"]["disabled"])
-        self.assertEqual(r["standardHint"]["text"], "Single cross-model diff check + black-box check.")
+        self.assertEqual(r["standardHint"]["text"], "Single cross-model code check + behavior check.")
         self.assertEqual(r["openedHigh"]["value"], "high")
-        self.assertEqual(r["inheritHint"]["text"], "Single cross-model diff check + black-box check. (inherited)")
+        self.assertEqual(r["inheritHint"]["text"], "Single cross-model code check + behavior check. (inherited)")
         self.assertEqual(r["twoDirty"], "2 unsaved changes · merge policy, default rigor")
 
     def test_repo_editor_default_rigor_patch_bodies(self):
@@ -5869,7 +5950,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(list(cards), ["pass", "escape", "throughput"])
         p = cards["pass"]
         self.assertEqual(p["title"], "Verification Pass Rate")
-        self.assertEqual(p["value"], "88% BB 82%")
+        self.assertEqual(p["value"], "88% Behavior 82%")
         self.assertEqual(p["delta"], {"tone": "ok", "text": "+10 pts", "arrow": True})
         self.assertEqual(p["svg"]["viewBox"], "0 0 240 56")
         self.assertEqual(p["svg"]["par"], "none")
@@ -5881,9 +5962,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(p["svg"]["circles"], [["fc-spark-end", 236, 19.2, 2.75]])
         self.assertEqual(p["svg"]["lines"][0], ["fc-spark-base", 50, None])  # baseline at H - PB
         self.assertEqual(p["plot"], {"tabIndex": 0, "role": "group", "label": "Verification Pass Rate: 14 snapshots, latest 88%. Use left and right arrow keys to read each snapshot."})
-        self.assertEqual(p["legend"], "Diff check Black-box")
+        self.assertEqual(p["legend"], "Code check Behavior check")
         self.assertEqual(p["read"]["live"], "polite")
-        self.assertRegex(p["read"]["text"], r"^Latest · \w+ \d+ merge Diff 88% BB 82%$")
+        self.assertRegex(p["read"]["text"], r"^Latest · \w+ \d+ merge Code 88% Behavior 82%$")
         e = cards["escape"]
         self.assertEqual(e["delta"], {"tone": "ok", "text": "−7 pts", "arrow": True})  # escape going down is good
         self.assertEqual([c for c, _ in e["svg"]["paths"]], ["fc-spark-area", "fc-spark-line"])
@@ -5901,10 +5982,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(k["homePrevented"])
         self.assertEqual(k["home"]["svg"]["hover"], "visible")
         self.assertIn(["fc-spark-hot", 4, 30.2, 3.25], k["home"]["svg"]["circles"])
-        self.assertRegex(k["home"]["read"]["text"], r"^\w+ \d+ merge Diff 78% BB 70%$")
-        self.assertRegex(k["right"], r"^\w+ \d+ merge Diff 80% BB 72%$")
-        self.assertRegex(k["leftClamped"], r"Diff 78% BB 70%$")
-        self.assertRegex(k["end"], r"^Latest · .* Diff 88% BB 82%$")
+        self.assertRegex(k["home"]["read"]["text"], r"^\w+ \d+ merge Code 78% Behavior 70%$")
+        self.assertRegex(k["right"], r"^\w+ \d+ merge Code 80% Behavior 72%$")
+        self.assertRegex(k["leftClamped"], r"Code 78% Behavior 70%$")
+        self.assertRegex(k["end"], r"^Latest · .* Code 88% Behavior 82%$")
         self.assertFalse(k["otherKeyPrevented"])
         self.assertEqual((k["focusEscape"], k["blurEscape"]), ("visible", "hidden"))
         self.assertRegex(k["pointer"], r"4 workstreams 12 cards done$")
@@ -5949,7 +6030,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(t["state"], "populated")
         self.assertRegex(t["sub"], r"^3 snapshots · ")
         cards = {c["metric"]: c for c in t["cards"]}
-        self.assertEqual(cards["pass"]["value"], "— BB 50%")
+        self.assertEqual(cards["pass"]["value"], "— Behavior 50%")
         self.assertEqual(cards["escape"]["value"], "—")
         self.assertEqual(cards["throughput"]["value"], "3 — cards done")
         for c in t["cards"]:
@@ -6019,7 +6100,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("vp_", dis["init"]["bar"])
         self.assertEqual(dis["rawIds"], [])  # expanded strip body carries no vp_* / t_* id
         self.assertEqual([v[:2] for v in dis["vendors"]], [["reject", "google"], ["pass", "openai"], ["inconclusive", "anthropic"]])
-        self.assertEqual(dis["vendors"][0][2], "diff · google/gemini-3-pro: reject")
+        self.assertEqual(dis["vendors"][0][2], "code check · google/gemini-3-pro: reject")
         co = dis["callout"]
         self.assertEqual((co["tone"], co["kind"], co["role"]), ("warn", "disagree", "note"))
         self.assertTrue(co["quote"])
@@ -6038,13 +6119,13 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((rec["init"]["compact"], rec["init"]["open"], rec["init"]["expanded"], rec["init"]["body"]), ("true", "false", "false", False))
         self.assertEqual(rec["init"]["bar"], "Panel Pass · 4 of 4 lanes agree pass")
         # Mixed diff + black-box lanes name the phase on each chip.
-        self.assertEqual([v[1] for v in rec["vendors"]], ["openai · diff", "google · diff", "openai · black-box", "google · black-box"])
+        self.assertEqual([v[1] for v in rec["vendors"]], ["openai · code check", "google · code check", "openai · behavior check", "google · behavior check"])
         # While /trail is still loading a pass is never claimed from /cards alone.
         self.assertEqual(sb["trailLoading"]["rec"]["consensus"], "pending")
         flows = {s["tenant"]: s["units"][0]["flow"] for s in sb["sections"]}
-        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "First pass: Implement done, Diff check rejected, Black-box check pending, gate pending")
+        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "First pass: Build done, Code check rejected, Behavior check pending, gate pending")
         # A panel short of expected lanes reads inconclusive (amber), never a silent pass.
-        self.assertIn("Diff check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
+        self.assertIn("Code check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
         # No new polling endpoints: the pane only queries /cards and /trail.
         self.assertEqual(sb["paneQueries"]["cards"], ["factonio/cards/all"])
         self.assertEqual(sb["paneQueries"]["trail"], ["factonio/trail/200"])
@@ -6410,7 +6491,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(
             d["trail"]["phases"],
             [
-                ["Delivery", [["define", "define (2)", False], ["design", "design (1)", False], ["implement", "implement (1)", False], ["verify", "verify (0)", True], ["publish", "publish (0)", True], ["gate", "gate (0)", True], ["merge", "merge (0)", True]]],
+                ["Delivery", [["define", "define (2)", False], ["design", "design (1)", False], ["implement", "build (1)", False], ["verify", "verify (0)", True], ["publish", "publish (0)", True], ["gate", "gate (0)", True], ["merge", "merge (0)", True]]],
                 ["Factory", [["intake", "intake (2)", False], ["harness", "harness (1)", False], ["eval", "eval (2)", False]]],
                 ["Signals", [["escape", "escape (0)", True], ["watchdog", "watchdog (0)", True]]],
             ],
@@ -6536,7 +6617,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_cp_publish_eligibility_and_request(self):
         p = self.report["cp"]["publish"]
-        self.assertEqual(p["ok"], {"eligible": True, "reason": None, "label": "Diff PASS · Black-Box PASS"})
+        self.assertEqual(p["ok"], {"eligible": True, "reason": None, "label": "Code Check PASS · Behavior Check PASS"})
         self.assertEqual(p["panelPass"], {"eligible": True, "reason": None, "label": "Panel PASS · 2 vendors"})
         for key, reason in (("noTarget", "no-local-target"), ("hasPr", "has-pr"), ("verifyCard", "verify-card"), ("shortSha", "invalid-target"), ("noRepo", "unknown-repo")):
             self.assertEqual((p[key]["eligible"], p[key]["reason"]), (False, reason), key)
@@ -6647,6 +6728,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(s["designStrip"], {"state": "awaiting", "text": "awaiting approval Approve Design Request Revision"})
         self.assertEqual(s["reviseOpen"], {"text": "awaiting approval What needs to change? (required) Appends an immutable human decision · request_design_revision Send revision request Cancel", "confirmDisabled": True})
         self.assertEqual(s["approveOpen"], "awaiting approval Note (optional) Appends an immutable human decision · approve_design Confirm approval Cancel")
+        self.assertEqual(s["approveNote"], "Anything the builder should know")
         a = s["approved"]
         self.assertEqual(a["state"], "approved")
         self.assertEqual(a["text"], "approved Design approved by you · just now · d_appr0001 appended to trail.db")
