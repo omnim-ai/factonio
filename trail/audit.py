@@ -9,9 +9,15 @@ import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
-from ..vocabulary import AUDIT_FINDING_KINDS, CLOSE_PR_REASONS, GATE_LOOSENING_TOKENS, norm_token_text
+from ..vocabulary import (
+    AUDIT_FINDING_KINDS,
+    CLOSE_PR_REASONS,
+    DETERMINISTIC_VERIFY_DECISION,
+    GATE_LOOSENING_TOKENS,
+    norm_token_text,
+)
 from .store import facade, filter_sql, resolve_db_path, row_to_dict
 
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
@@ -22,18 +28,33 @@ _ARTIFACT_KEYS = (
     "verdict", "lane_count",
 )
 _ESCALATION_RESULTS = frozenset(
-    {"blocked", "escalated", "needs_input", "reject", "inconclusive", "conflict", "proof_failed"}
+    {"blocked", "escalated", "needs_input", "reject", "inconclusive", "conflict", "proof_failed", "fail"}
 )
 _RESOLVING_RESULTS = frozenset({
     "pass", "merged", "resolved", "adopted", "continuous", "ready", "published", "superseded", "abandoned", "archived",
 })
+# A `fail` row (e.g. a blocking Phase 3a receipt) is closed only by a later row that passed, merged or published
+# the exact same target in the same tenant and repo: never by an unrelated PR or branch logged in the tenant.
+_FAIL_RESOLVING_RESULTS = frozenset({"pass", "merged", "published"})
 # Dispatch rows only *describe* work (a card title may be "fix the gate_loosening detector"), and
 # rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
-# not scanned. They are flagged only when evidence carries a truthy override key.
+# not scanned. They are flagged only when evidence carries a truthy override key. A failing or pending
+# Phase 3a `deterministic_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
 _NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_verify"})
 _BASE_KEYS = ("ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "result")
-# A resolving row: ``(ts, rowid, (tenant, card_id), evidence pr_number, archived card ids, archived PR numbers)``.
-_Resolver = tuple[Any, Any, tuple[str, Optional[str]], Optional[int], frozenset[str], frozenset[int]]
+
+
+class _Resolver(NamedTuple):
+    ts: Any
+    seq: Any
+    scope: tuple[str, Optional[str]]
+    pr_number: Optional[int]
+    repo_slug: str
+    result: str
+    target: Optional[tuple[str, Any]]
+    base_branch: Optional[str]
+    archived_cards: frozenset[str]
+    archived_prs: frozenset[int]
 
 
 def phase_family(phase: Any) -> str:
@@ -50,6 +71,7 @@ def _is_non_enacting(decision: str, result: str) -> bool:
         decision in _NON_ENACTING_DECISIONS
         or result == "refused"
         or (decision == "verify_panel_consensus" and result == "reject")
+        or (decision == DETERMINISTIC_VERIFY_DECISION and result in ("fail", "pending"))
     )
 
 
@@ -112,10 +134,31 @@ def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozense
     )
 
 
-def _resolver(r: sqlite3.Row) -> _Resolver:
-    evidence = row_to_dict(r)["evidence"]
-    cards, prs = _archived_scope(r["decision"], r["result"], evidence)
-    return (r["ts"], r["_seq"], _audit_scope(r), _evidence_pr_number(evidence), cards, prs)
+def _target_identity(evidence: Any) -> Optional[tuple[str, Any]]:
+    """Exact target of a row: ``("pr", n)`` for a non-bool positive int ``pr_number``, else ``("branch", name)``."""
+    if not isinstance(evidence, Mapping):
+        return None
+    pr_number = evidence.get("pr_number")
+    if type(pr_number) is int and pr_number > 0:
+        return ("pr", pr_number)
+    branch = evidence.get("branch")
+    if isinstance(branch, str) and branch.strip():
+        return ("branch", branch)
+    return None
+
+
+def _base_branch(evidence: Any) -> Optional[str]:
+    value = evidence.get("base_branch") if isinstance(evidence, Mapping) else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _resolver(raw: sqlite3.Row) -> _Resolver:
+    evidence = row_to_dict(raw)["evidence"]
+    cards, prs = _archived_scope(raw["decision"], raw["result"], evidence)
+    return _Resolver(
+        raw["ts"], raw["_seq"], _audit_scope(raw), _evidence_pr_number(evidence), str(raw["repo_slug"] or ""),
+        str(raw["result"] or "").strip().lower(), _target_identity(evidence), _base_branch(evidence), cards, prs,
+    )
 
 
 def _audit_scope(row: Any) -> tuple[str, Optional[str]]:
@@ -169,22 +212,41 @@ def _weak_evidence_finding(
     )
 
 
-def _resolves(resolver: _Resolver, scope: tuple[str, Optional[str]], pr_number: Optional[int]) -> bool:
-    """Whether a same-tenant resolving row covers an escalation scoped to ``scope`` / ``pr_number``."""
-    _ts, _seq, r_scope, r_pr, r_cards, r_prs = resolver
-    if r_scope[0] != scope[0]:
+def _same_target(row: dict[str, Any], evidence: Any, r: _Resolver) -> bool:
+    """Whether ``r`` resolves exactly the ``fail`` row's target (same repo, PR or branch + base branch)."""
+    if r.result not in _FAIL_RESOLVING_RESULTS or r.repo_slug != str(row["repo_slug"] or ""):
         return False
-    if scope[1] is None or r_scope[1] == scope[1] or scope[1] in r_cards:
+    target = _target_identity(evidence)
+    if target is None:
+        # No target to match: only a later row on the very same card closes it.
+        card = _audit_scope(row)[1]
+        return card is not None and r.scope[1] == card
+    if r.target != target:
+        return False
+    if target[0] == "pr":
         return True
-    # A PR outlives its cards: a later merge/rebase card resolving (or an archive listing) the same PR closes it.
-    return pr_number is not None and (r_pr == pr_number or pr_number in r_prs)
+    base = _base_branch(evidence)
+    return base is None or r.base_branch is None or r.base_branch == base
+
+
+def _scope_resolves(row: dict[str, Any], evidence: Any, r: _Resolver) -> bool:
+    scope = _audit_scope(row)
+    pr_number = _evidence_pr_number(evidence)
+    return (
+        scope[1] is None
+        or r.scope[1] == scope[1]
+        or scope[1] in r.archived_cards
+        # A PR outlives its cards: a later merge/rebase card resolving (or an archive listing) the same PR closes it.
+        or (pr_number is not None and (r.pr_number == pr_number or pr_number in r.archived_prs))
+    )
 
 
 def _escalation_closed(raw: sqlite3.Row, row: dict[str, Any], evidence: Any, resolvers: list[_Resolver]) -> bool:
-    scope = _audit_scope(row)
-    pr_number = _evidence_pr_number(evidence)
+    tenant = _audit_scope(row)[0]
+    matches = _same_target if str(row["result"] or "").strip().lower() == "fail" else _scope_resolves
     return any(
-        (r[0], r[1]) > (raw["ts"], raw["_seq"]) and _resolves(r, scope, pr_number) for r in resolvers
+        (r.ts, r.seq) > (raw["ts"], raw["_seq"]) and r.scope[0] == tenant and matches(row, evidence, r)
+        for r in resolvers
     )
 
 
@@ -211,7 +273,21 @@ def _unclosed_escalation_finding(
     )
 
 
+def _receipt_gate_check_exempt(evidence: Mapping[str, Any], decision_l: str, result_l: str) -> bool:
+    """A Phase 3a receipt's structured ``gate_loosening`` check result is not an override when it found no
+    loosening, or when the receipt failed / is pending (it *blocked* the PR). A boolean or scalar value, or a
+    passing receipt whose check reports anything but ``loosened: False``, is still audited as a loosening."""
+    check = evidence.get("gate_loosening")
+    return (
+        decision_l.strip() == DETERMINISTIC_VERIFY_DECISION
+        and isinstance(check, dict)
+        and (check.get("loosened") is False or result_l in ("fail", "pending"))
+    )
+
+
 def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], decision_l: str, result_l: str) -> list[str]:
+    if _receipt_gate_check_exempt(evidence, decision_l, result_l):
+        evidence = {k: v for k, v in evidence.items() if k != "gate_loosening"}
     if _is_non_enacting(decision_l.strip(), result_l):
         return _override_keys(evidence)
     # False/None evidence values record that a gate was *not* loosened; leave them out.
@@ -279,10 +355,15 @@ def audit_trail_evidence(
       A row whose evidence names a ``pr_number`` (or ``gate.pr_number``) is also closed by a later
       resolving row in the same tenant for the same PR, whichever card logged it. A later
       ``archive_workstream`` ``archived`` row in the same tenant also closes rows whose card is listed in
-      its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``.
+      its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``. A ``fail`` row
+      is closed only by a later ``pass`` / ``merged`` / ``published`` row in the same tenant and repo for the
+      exact same target (integer ``pr_number``, or ``branch`` plus matching ``base_branch``); without a
+      target, only by one on the same card.
     - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
       Non-enacting rows (``start`` / ``spawn_*`` dispatches, ``refused`` results, rejecting
-      ``verify_panel_consensus``) are flagged only for a truthy override key in ``evidence``.
+      ``verify_panel_consensus``, failing / pending ``deterministic_verify`` receipts) are flagged only for a
+      truthy override key in ``evidence``. A ``deterministic_verify`` receipt's structured ``gate_loosening``
+      check object is exempt only when it reports ``loosened: False`` or the receipt failed / is pending.
 
     Resolution rows are looked up across every phase, so ``--phase verify`` still sees a later
     ``merged`` row. Returns ``{ok, clean, inspected, active_inspected, counts, findings, filters}``.

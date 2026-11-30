@@ -13,8 +13,22 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Union
 
 from ..config import WORKSTREAM_KINDS
-from ..validators import OWNER_REPO_RE, normalize_repo
-from ..vocabulary import TRAIL_SIGNALS, contains_holdout_reference, scrub_public
+from ..validators import (
+    OWNER_REPO_RE,
+    is_full_sha,
+    normalize_repo,
+    require_clean_str,
+    validate_full_sha,
+    validate_pr_number,
+)
+from ..vocabulary import (
+    DETERMINISTIC_VERIFY_DECISION,
+    GATE_VERIFY_ON_CI_POLICIES,
+    PHASE_3A_STATUSES,
+    TRAIL_SIGNALS,
+    contains_holdout_reference,
+    scrub_public,
+)
 from .store import (
     DEFAULT_LIMIT,
     clamp_limit,
@@ -25,6 +39,7 @@ from .store import (
     query_trail_ro,
     resolve_db_path,
     resolve_repo_slug,
+    row_to_dict,
     with_retry,
 )
 
@@ -536,3 +551,158 @@ def merged_prs_from_trail(
             if _merge_pr_matches(row_tenant, raw_slug, entry, t, *keys[t]):
                 out[t].append(dict(entry))
     return {t: _dedupe_merged(v) for t, v in out.items()}
+
+
+# --- Phase 3a `deterministic_verify` receipts (read-only) ----------------------------------------
+
+_ACTIVE_DV_SQL = (
+    "SELECT d.* FROM decisions d WHERE d.decision = ? {where} "
+    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.ts DESC, d.rowid DESC"
+)
+_RESULT_STATUSES = tuple(s for s in PHASE_3A_STATUSES if s != "skipped")
+
+
+def _receipt_lookup_target(
+    target_mode: Any, head_sha: Any, pr_number: Any, branch: Any, base_branch: Any
+) -> dict[str, Any]:
+    """Validated exact-target filter for a receipt lookup; ``ValueError`` on any malformed input."""
+    if target_mode not in ("pr", "local"):
+        raise ValueError(f"target_mode must be 'pr' or 'local'; got {target_mode!r}")
+    target: dict[str, Any] = {"target_mode": target_mode, "head_sha": validate_full_sha(head_sha, "head_sha")}
+    if target_mode == "pr":
+        target["pr_number"] = validate_pr_number(pr_number)
+    else:
+        require_clean_str(branch, "branch", non_empty=True)
+        target["branch"] = branch
+    require_clean_str(base_branch, "base_branch", optional=True, non_empty=True)
+    if base_branch is not None:
+        target["base_branch"] = base_branch
+    return target
+
+
+def find_deterministic_verify_receipt(
+    *,
+    tenant: str,
+    repo_slug: str,
+    target_mode: str,
+    head_sha: str,
+    pr_number: Optional[int] = None,
+    branch: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """The newest non-superseded ``deterministic_verify`` row for exactly ``(tenant, repo, target, head_sha)``.
+
+    Its ``evidence`` is the Phase 3a receipt; whether it *passes* is for
+    `formal_verification.validate_deterministic_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
+    unreadable `trail.db` yields ``None`` and is never created. ``ValueError`` on a malformed tenant / repo / target.
+    """
+    require_clean_str(tenant, "tenant", non_empty=True)
+    require_clean_str(repo_slug, "repo_slug", non_empty=True)
+    target = _receipt_lookup_target(target_mode, head_sha, pr_number, branch, base_branch)
+    raw_slug = repo_slug.strip()
+    rows = _read_rows_ro(
+        resolve_db_path(db_path),
+        _ACTIVE_DV_SQL.format(where="AND d.tenant = ? AND d.repo_slug IN (?, ?)"),
+        [DETERMINISTIC_VERIFY_DECISION, tenant.strip(), raw_slug, resolve_repo_slug(raw_slug)],
+    )
+    for row in rows or []:
+        found = row_to_dict(row)
+        evidence = found["evidence"]
+        if all(evidence.get(k) == v for k, v in target.items()):
+            return {**found, "superseded_by": [], "is_superseded": False}
+    return None
+
+
+def _status_of(value: Any) -> Optional[str]:
+    status = value.get("status") if isinstance(value, Mapping) else None
+    return status if isinstance(status, str) and status in PHASE_3A_STATUSES else None
+
+
+def _list_len(value: Any) -> int:
+    return len(value) if isinstance(value, list) else 0
+
+
+def _gate_target(ev: Mapping[str, Any]) -> Optional[tuple[str, Any]]:
+    """``(target_mode, pr_number | branch)`` of a well-typed receipt, else ``None``."""
+    mode, pr, branch = ev.get("target_mode"), ev.get("pr_number"), ev.get("branch")
+    if mode == "pr" and type(pr) is int and pr > 0:
+        return mode, pr
+    if mode == "local" and isinstance(branch, str) and branch.strip():
+        return mode, branch
+    return None
+
+
+def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
+    status = ev["status"]
+    raw_ci = ev.get("ci_gate")
+    ci: Mapping[str, Any] = raw_ci if isinstance(raw_ci, Mapping) else {}
+    policy = ci.get("policy")
+    gate = ev.get("gate_loosening")
+    return {
+        "decision_id": str(row["id"]),
+        "ts": str(row["ts"]),
+        "repo": str(row["repo_slug"] or "") or None,
+        "target_mode": ev["target_mode"],
+        "pr_number": ev.get("pr_number") if ev["target_mode"] == "pr" else None,
+        "branch": ev["branch"] if isinstance(ev.get("branch"), str) else None,
+        "base_branch": ev["base_branch"] if isinstance(ev.get("base_branch"), str) else None,
+        "head_sha": str(ev["head_sha"]).lower(),
+        "status": status,
+        "ok": status == "pass" and ev.get("ok") is True,
+        "harness_present": ev.get("harness_present") is True,
+        "local_layer_a": _status_of(ev.get("local_layer_a")),
+        "formal_spec": _status_of(ev.get("formal_spec")),
+        "ci_gate": {
+            "policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,
+            "required": ci.get("required") is True,
+            "status": _status_of(ci),
+        },
+        "gate_loosening": not isinstance(gate, Mapping) or gate.get("loosened") is not False,
+        "scenario_count": _list_len(ev.get("scenarios")),
+        "public_error_count": _list_len(ev.get("public_errors")),
+        "scenario_symptom_error_count": _list_len(ev.get("scenario_symptom_errors")),
+    }
+
+
+def _public_gate(row: sqlite3.Row) -> Optional[tuple[tuple[str, Any], dict[str, Any]]]:
+    """``(target_key, summary)`` of one receipt row; ``None`` when malformed or still barrier-tainted."""
+    ev = row_to_dict(row)["evidence"]
+    target = _gate_target(ev)
+    if target is None or ev.get("status") not in _RESULT_STATUSES or not is_full_sha(ev.get("head_sha")):
+        return None
+    summary = scrub_public(_gate_summary(row, ev))
+    if contains_holdout_reference(json.dumps(summary, sort_keys=True, ensure_ascii=False)):
+        return None
+    return target, summary
+
+
+def deterministic_verify_from_trail(
+    tenants: Iterable[str], *, db_path: Optional[Path] = None
+) -> dict[str, list[dict[str, Any]]]:
+    """``{tenant: [gate summary, ...]}``: the newest active Phase 3a receipt per target (PR number or branch).
+
+    Summaries are path-free and strictly typed (statuses, counts and booleans; no files, errors or scenario
+    names) and `scrub_public`-cleaned; barrier-tainted tenants are omitted and tainted values redacted.
+    Strictly read-only (``mode=ro``): an absent or unreadable `trail.db` yields ``{}`` and is never created.
+    """
+    wanted = [t for t in _wanted_tenants(tenants) if not contains_holdout_reference(t)]
+    if not wanted:
+        return {}
+    rows = _read_rows_ro(
+        resolve_db_path(db_path),
+        _ACTIVE_DV_SQL.format(where=f"AND d.tenant IN ({','.join('?' for _ in wanted)})"),
+        [DETERMINISTIC_VERIFY_DECISION, *wanted],
+    )
+    if rows is None:
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
+    seen: set[tuple[str, tuple[str, Any]]] = set()
+    for row in rows:
+        gate = _public_gate(row)
+        tenant = str(row["tenant"])
+        if gate is None or tenant not in out or (tenant, gate[0]) in seen:
+            continue
+        seen.add((tenant, gate[0]))
+        out[tenant].append(gate[1])
+    return out

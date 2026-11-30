@@ -58,6 +58,7 @@ harness = _load("harness")
 harness_profiles = _load("harness_profiles")
 verification = _load("verification")
 formal = _load("formal_verification")
+config = _load("config")
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
@@ -469,6 +470,150 @@ class TestFormalVerificationProperties(unittest.TestCase):
         self.assertEqual(st_["distinct_vendor_count"], len(st_["known_vendors"]))
         if st_["has_disagreement"]:
             self.assertNotEqual(st_["consensus"], "pass")
+
+
+SHA40 = st.text(alphabet="0123456789abcdefABCDEF", min_size=40, max_size=40)
+CI_GATE_RESULT = st.fixed_dictionaries({
+    "ok": st.sampled_from([True, False, 1, None]),
+    "head_sha": st.one_of(SHA40, st.sampled_from([None, "", "abc"])),
+    "checks": st.fixed_dictionaries({"passed": st.lists(NAME, max_size=3), "failed": st.lists(NAME, max_size=2),
+                                     "pending": st.lists(NAME, max_size=2)}),
+    "head_rollup_state": st.sampled_from([None, "SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"]),
+    "approval_gates": st.lists(NAME, max_size=2),
+    "review_automation_running": st.booleans(),
+    "contexts_truncated": st.booleans(),
+})
+POLICY = st.sampled_from(["auto", "always", "never"])
+RIGOR = st.sampled_from(["standard", "high"])
+TARGET_MODE = st.sampled_from(["pr", "local"])
+NON_TRUE = st.sampled_from([False, None, 1, 0, "true", "yes", [], {}])
+LAYER_A_PASS = {"status": "pass", **{k: True for k in ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
+                                                         "formal_specs_in_sync", "scripts_ok", "repo_clean")}}
+
+
+def _phase_3a_receipt(**over: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "target_mode": "pr", "repo": "acme/sample", "head_sha": "c" * 40, "pr_number": 3, "harness_present": True,
+        "local_layer_a": LAYER_A_PASS, "formal_spec": {"status": "skipped"},
+        "ci_gate": formal.evaluate_ci_pre_gate(policy="auto", rigor="standard", target_mode="pr"),
+        "gate_loosening": {"checked": True, "loosened": False, "findings": []},
+    }
+    kwargs.update(over)
+    return formal.build_deterministic_verify_evidence(**kwargs)
+
+
+class TestPhase3aProperties(unittest.TestCase):
+    @BOUNDED
+    @given(policy=POLICY, rigor=RIGOR, mode=TARGET_MODE, gate=st.one_of(st.none(), CI_GATE_RESULT))
+    def test_ci_pre_gate_matrix_is_total_and_fail_closed(self, policy: str, rigor: str, mode: str,
+                                                         gate: Any) -> None:
+        out = formal.evaluate_ci_pre_gate(policy=policy, rigor=rigor, target_mode=mode, pr_gate_result=gate)
+        required = mode == "pr" and (policy == "always" or (policy == "auto" and rigor == "high"))
+        self.assertEqual(out["required"], required)
+        self.assertIn(out["status"], vocabulary.PHASE_3A_STATUSES)
+        self.assertEqual(out["ok"], out["status"] in ("pass", "skipped"))
+        self.assertEqual(out["status"] == "skipped", not required)
+        if out["status"] == "pass":
+            self.assertTrue(gate["ok"] is True and validators.is_full_sha(gate["head_sha"]))
+            self.assertFalse(gate["checks"]["failed"] or gate["checks"]["pending"] or gate["contexts_truncated"])
+            self.assertFalse(gate["review_automation_running"])
+        if required and gate is not None and (gate["checks"]["failed"] or gate["contexts_truncated"]):
+            self.assertEqual(out["status"], "fail")
+
+    @BOUNDED
+    @given(rollup=st.sampled_from(["FAILURE", "ERROR", "PENDING"]), approvals=st.lists(NAME, min_size=1, max_size=3),
+           sha=SHA40)
+    def test_tier4_approval_gates_alone_never_block_ci(self, rollup: str, approvals: list[str], sha: str) -> None:
+        gate = {"ok": True, "head_sha": sha, "checks": {"passed": ["ci"], "failed": [], "pending": []},
+                "head_rollup_state": rollup, "approval_gates": approvals}
+        out = formal.evaluate_ci_pre_gate(policy="always", rigor="standard", target_mode="pr", pr_gate_result=gate,
+                                          expected_head_sha=sha.lower())
+        self.assertEqual((out["status"], out["ok"]), ("pass", True))
+
+    @BOUNDED
+    @given(policy=st.text(max_size=8), rigor=RIGOR, mode=TARGET_MODE)
+    def test_unknown_ci_policy_raises(self, policy: str, rigor: str, mode: str) -> None:
+        if policy in vocabulary.GATE_VERIFY_ON_CI_POLICIES:
+            return
+        with self.assertRaises(ValueError):
+            formal.evaluate_ci_pre_gate(policy=policy, rigor=rigor, target_mode=mode)
+
+    @BOUNDED
+    @given(prefix=SAFE_TEXT, marker=HOLDOUT_SPELLINGS, suffix=SAFE_TEXT, n=st.integers(min_value=0, max_value=4))
+    def test_receipts_never_leak_holdout_references(self, prefix: str, marker: str, suffix: str, n: int) -> None:
+        text = prefix + marker + suffix
+        receipt = _phase_3a_receipt(
+            public_errors=[text], scenario_symptom_errors=[text] if n % 2 else [],
+            scenarios=[{"name": text, "path": text, "executable": True}] * n,
+            gate_loosening={"checked": True, "loosened": False, "findings": [text, {text: text}]},
+            changed_files=[text], pure_core_globs=[text],
+            hook_results=[{"name": "h", "ok": True, "stdout": text}],
+        )
+        self.assertFalse(vocabulary.contains_holdout_reference(json.dumps(receipt, ensure_ascii=False)))
+        self.assertEqual([s["name"] for s in receipt["scenarios"]], [f"scenario-{i:02d}" for i in range(1, n + 1)])
+        self.assertEqual(receipt["status"], "fail")
+
+    @BOUNDED
+    @given(flag=st.sampled_from(sorted(formal.LOCAL_LAYER_A_FLAGS)), value=NON_TRUE)
+    def test_any_non_true_layer_a_flag_fails_the_receipt(self, flag: str, value: Any) -> None:
+        receipt = _phase_3a_receipt(local_layer_a={**LAYER_A_PASS, flag: value})
+        self.assertEqual((receipt["status"], receipt["ok"]), ("fail", False))
+        ok, errors = formal.validate_deterministic_verify_receipt(receipt, target_mode="pr", head_sha="c" * 40,
+                                                                  pr_number=3)
+        self.assertFalse(ok)
+        self.assertTrue(errors)
+        self.assertEqual(formal.derive_fast_path_from_receipt(receipt, rigor="standard")["diff_mode"], "full")
+
+    @BOUNDED
+    @given(stem=st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=12), value=NON_TRUE,
+           harness=st.booleans())
+    def test_failing_extra_ok_flag_is_never_projected_away(self, stem: str, value: Any, harness: bool) -> None:
+        flag = f"{stem}_ok"
+        receipt = _phase_3a_receipt(harness_present=harness, local_layer_a={**LAYER_A_PASS, flag: value})
+        self.assertEqual((receipt["status"], receipt["ok"]), ("fail", False))
+        forged = {**receipt, "status": "pass", "ok": True}
+        self.assertFalse(formal.validate_deterministic_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
+                                                                      pr_number=3)[0])
+        self.assertFalse(formal.derive_fast_path_from_receipt(forged, rigor="standard")["fast_path_enabled"])
+
+    @BOUNDED
+    @given(missing=st.sets(st.sampled_from(sorted(formal.LOCAL_LAYER_A_FLAGS)), min_size=1))
+    def test_harnessed_receipt_missing_any_canonical_flag_is_invalid(self, missing: set[str]) -> None:
+        receipt = _phase_3a_receipt()
+        layer_a = {k: v for k, v in receipt["local_layer_a"].items() if k not in missing}
+        forged = {**receipt, "local_layer_a": layer_a}
+        self.assertFalse(formal.validate_deterministic_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
+                                                                      pr_number=3)[0])
+        self.assertFalse(formal.derive_fast_path_from_receipt(forged, rigor="standard")["fast_path_enabled"])
+
+    @BOUNDED
+    @given(sha=SHA40, other=SHA40, pr=st.integers(min_value=1, max_value=10**6),
+           require_ci=st.booleans(), gate=st.one_of(st.none(), CI_GATE_RESULT))
+    def test_validation_is_exact_on_sha_target_and_ci(self, sha: str, other: str, pr: int, require_ci: bool,
+                                                      gate: Any) -> None:
+        policy = "always" if gate is not None else "never"
+        ci = formal.evaluate_ci_pre_gate(policy=policy, rigor="standard", target_mode="pr", pr_gate_result=gate)
+        receipt = _phase_3a_receipt(head_sha=sha, pr_number=pr, ci_gate=ci)
+        ok, _ = formal.validate_deterministic_verify_receipt(receipt, target_mode="pr", head_sha=sha, pr_number=pr,
+                                                             require_ci_pass=require_ci)
+        self.assertEqual(ok, receipt["status"] == "pass" and (not require_ci or ci["status"] == "pass"))
+        self.assertEqual(receipt["status"] == "pass", ci["status"] in ("pass", "skipped"))
+        if other.lower() != sha.lower():
+            self.assertFalse(formal.validate_deterministic_verify_receipt(
+                receipt, target_mode="pr", head_sha=other, pr_number=pr)[0])
+        self.assertFalse(formal.validate_deterministic_verify_receipt(
+            receipt, target_mode="pr", head_sha=sha, pr_number=pr + 1)[0])
+
+    @BOUNDED
+    @given(value=st.one_of(st.text(max_size=10), st.none(), st.integers(), st.booleans()))
+    def test_gate_verify_on_ci_policy_values_fail_closed(self, value: Any) -> None:
+        try:
+            norm = config.strict_gate_verify_on_ci(value, source="gate_verify_on_ci")
+        except ValueError:
+            self.assertFalse(isinstance(value, str) and value.strip().lower() in vocabulary.GATE_VERIFY_ON_CI_POLICIES)
+        else:
+            self.assertEqual(norm, value.strip().lower())
+            self.assertIn(norm, vocabulary.GATE_VERIFY_ON_CI_POLICIES)
 
 
 def _load_formal_tool() -> types.ModuleType:

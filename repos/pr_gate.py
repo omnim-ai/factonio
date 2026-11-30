@@ -819,6 +819,7 @@ def _inspect_pr_gate(
         "merge_state_status": data.get("mergeStateStatus"),
         "checks": {"passed": passed, "failed": failed, "pending": pending},
         "checks_green": checks_green,
+        "contexts_truncated": contexts_truncated,
         "ready_to_merge": not blockers,
         "blockers": blockers,
         "review_decision": review_decision,
