@@ -159,7 +159,8 @@ class TestBuildReceipt(unittest.TestCase):
         self.assertEqual(r["hook_results"][0], {"name": "arch", "kind": "architecture", "ok": True})
         self.assertEqual(set(r["local_layer_a"]), {"status", "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok",
                                                    "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
-                                                   "scripts_run", "scripts_passed"})
+                                                   "failed_sub_checks", "scripts_run", "scripts_passed"})
+        self.assertEqual(r["local_layer_a"]["failed_sub_checks"], [])
         self.assertEqual(set(r["formal_spec"]), {"status", "in_sync", "checked", "hook_count", "stale_count", "errors"})
         self.assertEqual(set(r["ci_gate"]), {"policy", "required", "status", "ok", "checks_passed", "checks_failed",
                                              "checks_pending", "reasons"})
@@ -326,6 +327,151 @@ class TestDeriveFastPath(unittest.TestCase):
         r = copy.deepcopy(_receipt())
         r["local_layer_a"]["hooks_ok"] = False
         self.assertEqual(fv.derive_fast_path_from_receipt(r, rigor="standard")["diff_mode"], "full")
+
+
+EXTRA_FAILING_FLAGS: tuple[tuple[str, Any], ...] = (
+    ("executable_holdouts_ok", False), ("executable_holdouts_ok", None), ("executable_holdouts_ok", "true"),
+    ("custom_ok", False), ("custom_ok", None), ("custom_ok", 1), ("custom_ok", "yes"), ("custom_ok", []),
+)
+EXECUTION_FLAGS = ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
+
+
+def _without(*flags: str) -> dict[str, Any]:
+    """A passing receipt whose persisted `local_layer_a` has ``flags`` deleted (forged / incomplete evidence)."""
+    r = copy.deepcopy(_receipt())
+    for flag in flags:
+        r["local_layer_a"].pop(flag)
+    return r
+
+
+class TestLayerAFailClosed(unittest.TestCase):
+    """Failing or missing Layer A evidence can never build, validate or earn a fast path as passing."""
+
+    def _assert_blocked(self, r: dict[str, Any]) -> None:
+        self.assertFalse(_validate(r)[0])
+        mode = fv.derive_fast_path_from_receipt(r, rigor="standard")
+        self.assertFalse(mode["fast_path_enabled"])
+        self.assertEqual(mode["diff_mode"], "full")
+        self.assertTrue(mode["blackbox_layer_b_required"])
+
+    def test_failing_extra_flags_survive_projection(self):
+        for harness_present in (True, False):
+            for flag, value in EXTRA_FAILING_FLAGS:
+                with self.subTest(flag=flag, value=value, harness_present=harness_present):
+                    r = _receipt(harness_present=harness_present, local_layer_a={**LAYER_A, flag: value})
+                    self.assertEqual((r["status"], r["ok"]), ("fail", False))
+                    self.assertEqual(r["local_layer_a"]["status"], "fail")
+                    self.assertEqual(len(r["local_layer_a"]["failed_sub_checks"]), 1)
+                    self.assertFalse(vocabulary.contains_holdout_reference(json.dumps(r)))
+                    self._assert_blocked(r)
+                    forged = copy.deepcopy(r)
+                    forged.update(status="pass", ok=True)
+                    forged["local_layer_a"]["status"] = "pass"
+                    self._assert_blocked(forged)
+
+    def test_passing_extra_flags_still_pass(self):
+        r = _receipt(local_layer_a={**LAYER_A, "executable_holdouts_ok": True, "custom_ok": True})
+        self.assertEqual((r["status"], r["local_layer_a"]["failed_sub_checks"]), ("pass", []))
+        self.assertEqual(_validate(r), (True, []))
+
+    def test_failed_sub_checks_must_be_an_empty_list(self):
+        for value in ("missing", None, "", "x", {}, ["[redacted]"]):
+            with self.subTest(value=value):
+                r = copy.deepcopy(_receipt())
+                if value == "missing":
+                    r["local_layer_a"].pop("failed_sub_checks")
+                else:
+                    r["local_layer_a"]["failed_sub_checks"] = value
+                self._assert_blocked(r)
+
+    def test_harnessed_receipt_requires_every_canonical_flag(self):
+        for flag in fv.LOCAL_LAYER_A_FLAGS:
+            with self.subTest(missing=flag):
+                ok, errors = _validate(_without(flag))
+                self.assertFalse(ok)
+                self.assertTrue(any(flag in e for e in errors), errors)
+                self._assert_blocked(_without(flag))
+        self._assert_blocked(_without(*EXECUTION_FLAGS))
+        minimal = copy.deepcopy(_receipt())
+        minimal["local_layer_a"] = {"status": "pass", "scripts_ok": True, "repo_clean": True, "failed_sub_checks": []}
+        self._assert_blocked(minimal)
+        self.assertEqual(_receipt(local_layer_a={"status": "pass", "scripts_ok": True, "repo_clean": True})["status"],
+                         "fail")
+
+    def test_present_failing_custom_flag_in_persisted_receipt_fails(self):
+        r = copy.deepcopy(_receipt())
+        r["local_layer_a"]["custom_ok"] = None
+        self._assert_blocked(r)
+
+    def test_unharnessed_receipt_still_needs_only_scripts_and_clean_repo(self):
+        local = {"status": "skipped", "scripts_ok": True, "repo_clean": True}
+        r = _receipt(harness_present=False, local_layer_a=local, formal_spec={"status": "skipped"}, gate_loosening=None)
+        self.assertEqual(_validate(r), (True, []))
+
+    def test_boolean_pr_number_never_matches(self):
+        r = copy.deepcopy(_receipt(pr_number=1))
+        self.assertEqual(_validate(r, pr_number=1), (True, []))
+        r["pr_number"] = True
+        ok, errors = _validate(r, pr_number=1)
+        self.assertFalse(ok)
+        self.assertTrue(any("pr_number" in e for e in errors), errors)
+        self.assertFalse(_validate(_receipt(pr_number=1), pr_number=True)[0])
+
+
+class TestLayerAFailClosedPersisted(unittest.TestCase):
+    """The same invariants after a real SQLite `trail.db` round trip (log -> find -> validate / derive)."""
+
+    def _reuse(self, receipt: dict[str, Any], pr_number: int = 7) -> tuple[bool, dict[str, Any]]:
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            _log(trail, db, receipt)
+            found = trail.find_deterministic_verify_receipt(tenant="t1", repo_slug="acme-sample", target_mode="pr",
+                                                            head_sha=SHA, pr_number=pr_number, db_path=db)
+        self.assertIsNotNone(found)
+        evidence = found["evidence"]
+        ok = fv.validate_deterministic_verify_receipt(evidence, target_mode="pr", head_sha=SHA, pr_number=pr_number)[0]
+        return ok, fv.derive_fast_path_from_receipt(evidence, rigor="standard")
+
+    def test_passing_receipt_is_reusable(self):
+        ok, mode = self._reuse(_receipt())
+        self.assertTrue(ok)
+        self.assertEqual(mode["diff_mode"], "fast_path")
+
+    def test_extra_failing_flags_are_not_reusable(self):
+        for flag, value in EXTRA_FAILING_FLAGS:
+            with self.subTest(flag=flag, value=value):
+                built = _receipt(local_layer_a={**LAYER_A, flag: value})
+                forged = {**copy.deepcopy(built), "status": "pass", "ok": True}
+                for receipt in (built, forged):
+                    ok, mode = self._reuse(receipt)
+                    self.assertFalse(ok)
+                    self.assertEqual(mode["diff_mode"], "full")
+                    self.assertFalse(mode["fast_path_enabled"])
+
+    def test_incomplete_layer_a_is_not_reusable(self):
+        cases = {f"missing {flag}": _without(flag) for flag in fv.LOCAL_LAYER_A_FLAGS}
+        cases["missing all execution flags"] = _without(*EXECUTION_FLAGS)
+        cases["missing failed_sub_checks"] = _without("failed_sub_checks")
+        for label, receipt in cases.items():
+            with self.subTest(label):
+                ok, mode = self._reuse(receipt)
+                self.assertFalse(ok)
+                self.assertFalse(mode["fast_path_enabled"])
+
+    def test_boolean_pr_number_is_not_reusable(self):
+        forged = {**copy.deepcopy(_receipt(pr_number=1)), "pr_number": True}
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            _log(trail, db, forged)
+            found = trail.find_deterministic_verify_receipt(tenant="t1", repo_slug="acme-sample", target_mode="pr",
+                                                            head_sha=SHA, pr_number=1, db_path=db)
+        if found is not None:
+            self.assertFalse(fv.validate_deterministic_verify_receipt(found["evidence"], target_mode="pr",
+                                                                      head_sha=SHA, pr_number=1)[0])
 
 
 def _write_root_config(home: Path, text: str) -> None:

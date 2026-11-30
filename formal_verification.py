@@ -823,10 +823,13 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _norm_local_layer_a(raw: Any) -> dict[str, Any]:
+    """Canonical Layer A projection. Failing sub-checks outside `LOCAL_LAYER_A_FLAGS` (e.g. vocabulary or custom
+    ``*_ok`` flags) are judged on the RAW input and kept in ``failed_sub_checks`` so projection never drops them."""
     src = _mapping(raw)
     flags = {k: _strict_bool(src.get(k)) for k in LOCAL_LAYER_A_FLAGS}
-    status = _status_or(src.get("status"), "pass" if all(flags.values()) else "fail")
-    return {"status": status, **flags, "scripts_run": _count(src.get("scripts_run")),
+    extra = [k for k in layer_a_failed_flags(src) if k not in LOCAL_LAYER_A_FLAGS]
+    status = "fail" if extra else _status_or(src.get("status"), "pass" if all(flags.values()) else "fail")
+    return {"status": status, **flags, "failed_sub_checks": extra, "scripts_run": _count(src.get("scripts_run")),
             "scripts_passed": _count(src.get("scripts_passed"))}
 
 
@@ -907,6 +910,16 @@ def _sub_status_reasons(sub: Mapping[str, Any], label: str) -> tuple[list[str], 
     return ([] if status in ("pass", "skipped") else [f"{label} status is {status!r}"]), []
 
 
+def _local_layer_a_flag_failures(local: Mapping[str, Any], harness_present: Any) -> set[str]:
+    """A harnessed repo needs EVERY canonical flag present and exactly ``True`` (absent counts as failed) plus no
+    other failing ``*_ok`` flag; ``scripts_ok`` and ``repo_clean`` are always required."""
+    required = LOCAL_LAYER_A_FLAGS if harness_present is True else ("scripts_ok", "repo_clean")
+    flags = {k for k in required if local.get(k) is not True}
+    if harness_present is True:
+        flags.update(layer_a_failed_flags(local))
+    return flags
+
+
 def _local_layer_a_reasons(local: Mapping[str, Any], harness_present: Any) -> list[str]:
     status = local.get("status")
     fail = [] if status in ("pass", "skipped") else [f"local Layer A status is {status!r}"]
@@ -914,10 +927,14 @@ def _local_layer_a_reasons(local: Mapping[str, Any], harness_present: Any) -> li
         fail.append("harness_present must be a boolean")
     if harness_present is True and status == "skipped":
         fail.append("local Layer A was skipped on a harnessed repository")
-    flags = set(layer_a_failed_flags(local)) if harness_present is True else set()
-    flags.update(k for k in ("scripts_ok", "repo_clean") if local.get(k) is not True)
+    flags = _local_layer_a_flag_failures(local, harness_present)
     if flags:
         fail.append(f"local Layer A sub-check(s) failed: {', '.join(sorted(flags))}")
+    extra = local.get("failed_sub_checks")
+    if not isinstance(extra, list):
+        fail.append("local Layer A failed_sub_checks must be a list")
+    elif extra:
+        fail.append(f"{len(extra)} other local Layer A sub-check(s) failed")
     return fail
 
 
@@ -1029,7 +1046,8 @@ def _receipt_target_errors(receipt: Mapping[str, Any], target_mode: Any, pr_numb
     if target_mode not in PHASE_3A_TARGET_MODES or receipt.get("target_mode") != target_mode:
         return [f"receipt target_mode {receipt.get('target_mode')!r} does not match {target_mode!r}"]
     errors = []
-    if target_mode == "pr" and (type(pr_number) is not int or receipt.get("pr_number") != pr_number):
+    if target_mode == "pr" and (type(pr_number) is not int or type(receipt.get("pr_number")) is not int
+                                or receipt.get("pr_number") != pr_number):
         errors.append(f"receipt pr_number {receipt.get('pr_number')!r} does not match {pr_number!r}")
     if target_mode == "local" and (not _nonempty_str(branch) or receipt.get("branch") != branch):
         errors.append(f"receipt branch {receipt.get('branch')!r} does not match {branch!r}")

@@ -565,6 +565,28 @@ class TestPhase3aProperties(unittest.TestCase):
         self.assertEqual(formal.derive_fast_path_from_receipt(receipt, rigor="standard")["diff_mode"], "full")
 
     @BOUNDED
+    @given(stem=st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=12), value=NON_TRUE,
+           harness=st.booleans())
+    def test_failing_extra_ok_flag_is_never_projected_away(self, stem: str, value: Any, harness: bool) -> None:
+        flag = f"{stem}_ok"
+        receipt = _phase_3a_receipt(harness_present=harness, local_layer_a={**LAYER_A_PASS, flag: value})
+        self.assertEqual((receipt["status"], receipt["ok"]), ("fail", False))
+        forged = {**receipt, "status": "pass", "ok": True}
+        self.assertFalse(formal.validate_deterministic_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
+                                                                      pr_number=3)[0])
+        self.assertFalse(formal.derive_fast_path_from_receipt(forged, rigor="standard")["fast_path_enabled"])
+
+    @BOUNDED
+    @given(missing=st.sets(st.sampled_from(sorted(formal.LOCAL_LAYER_A_FLAGS)), min_size=1))
+    def test_harnessed_receipt_missing_any_canonical_flag_is_invalid(self, missing: set[str]) -> None:
+        receipt = _phase_3a_receipt()
+        layer_a = {k: v for k, v in receipt["local_layer_a"].items() if k not in missing}
+        forged = {**receipt, "local_layer_a": layer_a}
+        self.assertFalse(formal.validate_deterministic_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
+                                                                      pr_number=3)[0])
+        self.assertFalse(formal.derive_fast_path_from_receipt(forged, rigor="standard")["fast_path_enabled"])
+
+    @BOUNDED
     @given(sha=SHA40, other=SHA40, pr=st.integers(min_value=1, max_value=10**6),
            require_ci=st.booleans(), gate=st.one_of(st.none(), CI_GATE_RESULT))
     def test_validation_is_exact_on_sha_target_and_ci(self, sha: str, other: str, pr: int, require_ci: bool,
