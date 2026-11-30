@@ -20,6 +20,7 @@ from .config import (
     resolve_publish_policy,
     resolve_rigor,
     resolve_verify_panel,
+    strict_overlap_rebase_policy,
 )
 from .eval_skills import add_eval_arguments, run_eval_cli
 from .harness import (
@@ -681,7 +682,7 @@ def _parser_add(sub: Any) -> Any:
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
     p.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR.")
     p.add_argument(
-        "--overlap-rebase-policy", choices=["strict", "conflicts_only"], default=None, help=_OVERLAP_HELP + ".",
+        "--overlap-rebase-policy", default=None, metavar="{strict,conflicts_only}", help=_OVERLAP_HELP + ".",
     )
     p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
     return p
@@ -692,6 +693,8 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         k: getattr(args, k) for k in ("publish_policy", "overlap_rebase_policy") if getattr(args, k, None) is not None
     }
     try:
+        if "overlap_rebase_policy" in policy_kwargs:
+            strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
         res = add_repo(
             args.repo,
             local_path=args.local_path,
@@ -746,8 +749,8 @@ def _parser_update(sub: Any) -> Any:
     )
     p.add_argument(
         "--overlap-rebase-policy",
-        choices=["strict", "conflicts_only", "inherit"],
         default=None,
+        metavar="{strict,conflicts_only,inherit}",
         help=_OVERLAP_HELP + " ('inherit' clears it).",
     )
     return p

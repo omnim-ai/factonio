@@ -14,6 +14,7 @@ from .config import (
     list_repos,
     resolve_all_phase_models,
     resolve_design_provider,
+    strict_overlap_rebase_policy,
 )
 from .harness import (
     DEFAULT_HOOK_TIMEOUT,
@@ -121,8 +122,12 @@ _MODEL_ENTRY_SCHEMA: dict[str, Any] = {
 
 
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    # An omitted publish_policy / overlap_rebase_policy inherits; an explicit null must reach add_repo and fail closed.
+    # An omitted publish_policy / overlap_rebase_policy inherits. An explicit publish_policy null fails closed in
+    # add_repo; an explicit overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit" clear only on
+    # update), checked here before add_repo touches gh or disk.
     policy_kwargs = {k: args[k] for k in ("publish_policy", "overlap_rebase_policy") if k in args}
+    if "overlap_rebase_policy" in policy_kwargs:
+        strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
     return add_repo(
         str(args["repo"]),
         local_path=args.get("local_path"),

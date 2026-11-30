@@ -494,8 +494,55 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
             for bad in ("default", "", "loose"):
                 with self.subTest(bad=bad):
                     code, _, _ = run("update", "acme-sample", "--overlap-rebase-policy", bad)
-                    self.assertNotEqual(code, 0)
+                    self.assertEqual(code, 1)
             self.assertEqual(_store(home), before)
+
+    def _assert_cli_rejects(self, run: Any, home: Path, argv: tuple[str, ...], as_json: str) -> None:
+        before = _store(home)
+        if as_json == "before":
+            argv = ("--json", *argv)
+        elif as_json == "after":
+            argv = (*argv, "--json")
+        with mock.patch("factonio.repos._run_gh") as gh, \
+                mock.patch("factonio.repos.inspect_github_repo") as inspect:
+            code, out, err = run(*argv)
+        self.assertEqual(code, 1, (out, err))
+        if as_json:
+            payload = json.loads(out)
+            self.assertIs(payload["ok"], False)
+            self.assertIn("overlap_rebase_policy", payload["error"])
+        else:
+            self.assertEqual(out, "")
+            self.assertIn("overlap_rebase_policy", err)
+        gh.assert_not_called()
+        inspect.assert_not_called()
+        self.assertEqual(_store(home), before)
+
+    def test_cli_invalid_policy_exits_1_without_writes_or_gh(self):
+        with isolated_hermes_home() as home:
+            _register(home, overlap_rebase_policy="conflicts_only")
+            run = _cli()
+            fresh = home / "dev" / "fresh"
+            for bad in ("", "  ", "default", "loose", "bogus"):
+                for as_json in ("", "before", "after"):
+                    for argv in (
+                        ("add", "acme/fresh", "--path", str(fresh), "--overlap-rebase-policy", bad),
+                        ("update", "acme-sample", "--merge-policy", "ask", "--overlap-rebase-policy", bad),
+                        ("edit", "acme-sample", "--overlap-rebase-policy", bad),
+                    ):
+                        with self.subTest(argv=argv, as_json=as_json):
+                            self._assert_cli_rejects(run, home, argv, as_json)
+            for as_json in ("", "before", "after"):
+                for argv in (
+                    ("add", "acme/fresh", "--path", str(fresh), "--overlap-rebase-policy", "inherit"),
+                    ("add", "acme/sample", "--path", str(home / "dev" / "sample"), "--no-clone",
+                     "--overlap-rebase-policy", "inherit"),
+                ):
+                    with self.subTest(argv=argv, as_json=as_json):
+                        self._assert_cli_rejects(run, home, argv, as_json)
+            self.assertFalse(fresh.exists())
+            self.assertNotIn("acme-fresh", _store(home))
+            self.assertEqual(_store(home)["acme-sample"]["overlap_rebase_policy"], "conflicts_only")
 
     def test_cli_pr_gate_prints_waiver(self):
         from factonio.commands import _print_pr_gate_signals
@@ -523,10 +570,13 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
         with mock.patch("factonio.agent_tools.add_repo", return_value={"ok": True}) as add:
             _tool_add_repo({"repo": "acme/sample"})
             self.assertNotIn("overlap_rebase_policy", add.call_args.kwargs)
-            _tool_add_repo({"repo": "acme/sample", "overlap_rebase_policy": None})
-            self.assertIsNone(add.call_args.kwargs["overlap_rebase_policy"])
             _tool_add_repo({"repo": "acme/sample", "overlap_rebase_policy": "conflicts_only"})
             self.assertEqual(add.call_args.kwargs["overlap_rebase_policy"], "conflicts_only")
+            add.reset_mock()
+            for bad in BAD_VALUES:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    _tool_add_repo({"repo": "acme/sample", "overlap_rebase_policy": bad})
+            add.assert_not_called()
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -543,6 +593,52 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
             res = json.loads(update({"repo": "acme-sample", "overlap_rebase_policy": "inherit"}))
             self.assertTrue(res["ok"], res)
             self.assertNotIn("overlap_rebase_policy", _store(home)["acme-sample"])
+
+    def test_tool_add_repo_rejects_null_and_inherit_without_writes_or_gh(self):
+        tools = _tools()
+        add = tools["factonio_add_repo"]["handler"]
+        update = tools["factonio_update_repo"]["handler"]
+        remote = {"url": "https://github.com/acme/sample", "default_branch": "main",
+                  "has_required_checks": False, "required_checks": []}
+        with isolated_hermes_home() as home:
+            local = home / "dev" / "sample"
+            (local / ".git").mkdir(parents=True)
+            base = {"repo": "acme/sample", "local_path": str(local), "clone": False}
+            for bad in (None, "inherit", "", "default", "loose", 1):
+                with self.subTest(fresh=bad), mock.patch("factonio.repos._run_gh") as gh, \
+                        mock.patch("factonio.repos.inspect_github_repo") as inspect:
+                    res = json.loads(add({**base, "overlap_rebase_policy": bad}))
+                self.assertIs(res["ok"], False, res)
+                self.assertIn("overlap_rebase_policy", res["error"])
+                gh.assert_not_called()
+                inspect.assert_not_called()
+                self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
+
+            with mock.patch("factonio.repos.inspect_github_repo", return_value=remote), \
+                    mock.patch("factonio.repos._run_gh"):
+                res = json.loads(add(base))
+            self.assertTrue(res["ok"], res)
+            self.assertNotIn("overlap_rebase_policy", _store(home)["acme-sample"])
+            from factonio.config import resolve_overlap_rebase_policy
+
+            self.assertEqual(resolve_overlap_rebase_policy(repo_slug="acme-sample"), "strict")
+            update({"repo": "acme-sample", "overlap_rebase_policy": "conflicts_only"})
+            before = _store(home)
+            for bad in (None, "inherit"):
+                with self.subTest(existing=bad), mock.patch("factonio.repos._run_gh") as gh, \
+                        mock.patch("factonio.repos.inspect_github_repo") as inspect:
+                    res = json.loads(add({**base, "overlap_rebase_policy": bad}))
+                self.assertIs(res["ok"], False, res)
+                gh.assert_not_called()
+                inspect.assert_not_called()
+                self.assertEqual(_store(home), before)
+
+            for clear in (None, "inherit"):
+                with self.subTest(clear=clear):
+                    update({"repo": "acme-sample", "overlap_rebase_policy": "conflicts_only"})
+                    res = json.loads(update({"repo": "acme-sample", "overlap_rebase_policy": clear}))
+                    self.assertTrue(res["ok"], res)
+                    self.assertNotIn("overlap_rebase_policy", _store(home)["acme-sample"])
 
     def test_dashboard_serializes_and_fails_closed(self):
         from fastapi import HTTPException
