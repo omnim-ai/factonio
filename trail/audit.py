@@ -40,7 +40,7 @@ _FAIL_RESOLVING_RESULTS = frozenset({"pass", "merged", "published"})
 # rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
 # not scanned. They are flagged only when evidence carries a truthy override key. A failing or pending
 # Phase 3a `deterministic_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
-_NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_verify"})
+_NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify"})
 _BASE_KEYS = ("ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "result")
 
 

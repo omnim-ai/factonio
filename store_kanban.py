@@ -206,6 +206,34 @@ def query_local_verify_cards(
         return "unreadable", [], {}
 
 
+def query_tenant_cards(
+    db_path: Path,
+    *,
+    tenant: str,
+    assignee: str = WORKER_PROFILE,
+    open_ro: Optional[RoOpener] = None,
+) -> tuple[str, list[dict[str, Any]], RunsByTask]:
+    """Every card of one workstream ``tenant`` (chronological) plus their runs, strictly read-only.
+
+    Returns ``("ok", tasks, runs_by_task)``, ``("missing", [], {})`` when `kanban.db` is absent (never
+    created), or ``("unreadable", [], {})`` for a corrupt, directory, dangling or otherwise unopenable DB.
+    """
+    if not isinstance(tenant, str):
+        raise ValueError(f"tenant must be a string; got {type(tenant).__name__}")
+    try:
+        conn = open_ro(db_path) if open_ro is not None else open_kanban_ro(Path(db_path), strict=True)
+    except sqlite3.Error:
+        return "unreadable", [], {}
+    if conn is None:
+        return "missing", [], {}
+    try:
+        with closing(conn):
+            tasks = _card_rows(conn, ["assignee = ?", "tenant = ?"], [assignee, tenant])
+            return "ok", tasks, (load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {})
+    except sqlite3.Error:
+        return "unreadable", [], {}
+
+
 def resolve_calling_session_id(explicit: Optional[str] = None) -> Optional[str]:
     """Resolve the active chat session id from explicit kwargs or Hermes session context."""
     if explicit and str(explicit).strip():

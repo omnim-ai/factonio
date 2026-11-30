@@ -21,11 +21,12 @@ from .store_kanban import (
     query_panel_tasks as query_panel_tasks,
 )
 from .trail import query_decisions as query_decisions, query_decisions_safe as query_decisions_safe
-from .validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE
+from .validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
 from .vocabulary import (
     ARENA_TARGETS,
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     BLACKBOX_MODE_LAYER_A_AND_B as BLACKBOX_MODE_LAYER_A_AND_B,  # public re-export (orchestrator, metrics)
+    INACTIVE_CARD_STATUSES,
     INCONCLUSIVE_VERDICTS,
     PASS_VERDICTS,
     REJECT_VERDICTS,
@@ -34,6 +35,7 @@ from .vocabulary import (
     WORKSTREAM_KINDS,
     contains_holdout_reference,
     layer_a_failed_flags,
+    normalize_card_phase,
 )
 
 _PR_REF_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
@@ -62,6 +64,13 @@ _LOCAL_TARGET_RE = re.compile(
     r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`(" + FULL_SHA_LOWER_PATTERN + r")`\)$", re.MULTILINE
 )
 _REPO_LINE_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
+# `Unit` stamps: the orchestrator-written backticked line, or a strict single-token line (no prose).
+_UNIT_STAMP_RE = re.compile(r"^- Unit: `([^`\n]*)`[ \t\r]*$", re.MULTILINE)
+_UNIT_BARE_RE = re.compile(r"^- Unit: ([^\s`]+)[ \t\r]*$", re.MULTILINE)
+# Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
+_CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
+_BEHAVIOR_TASK_KEYS: tuple[str, ...] = ("verify_behavior_task_id", "verify_blackbox_task_id")
+_BEHAVIOR_CARD_KEYS: tuple[str, ...] = (*_BEHAVIOR_TASK_KEYS, "behavior_card_id", "blackbox_card_id")
 
 
 def text_or_none(value: Any) -> Optional[str]:
@@ -199,6 +208,29 @@ def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str,
             meta_path = parse_json_dict(runs[-1].get("metadata")).get("report_path")
             report_path = meta_path.strip() if isinstance(meta_path, str) and meta_path.strip() else None
     return {"kind": kind, "report_path": report_path}
+
+
+def _unit_or_none(raw: str) -> Optional[str]:
+    try:
+        return validate_unit_slug(raw)
+    except ValueError:
+        return None
+
+
+def parse_unit_slug(body: Any) -> Optional[str]:
+    """The `Unit` slug stamped on a card body (``- Unit: `<slug>```), or ``None``.
+
+    Fail closed: ``None`` for a non-string body, no stamp, any stamp that fails `validate_unit_slug`
+    (malformed, control characters, Information Barrier reference) or two stamps naming different Units.
+    """
+    if not isinstance(body, str):
+        return None
+    raws = [m.group(1) for regex in (_UNIT_STAMP_RE, _UNIT_BARE_RE) for m in regex.finditer(body)]
+    slugs = {_unit_or_none(raw) for raw in raws}
+    if len(slugs) != 1 or None in slugs:
+        return None
+    return slugs.pop()
+
 
 def _known_vendor(vendor: Any) -> Optional[str]:
     text = str(vendor or "").strip().lower()
@@ -480,6 +512,7 @@ def panel_lane(task: dict[str, Any], runs: list[dict[str, Any]], tag: dict[str, 
         "disclosed_limits": meta.get("disclosed_limits") if isinstance(meta.get("disclosed_limits"), list) else [],
         "created_at": task.get("created_at"),
         "seq": task.get("seq"),
+        "unit": parse_unit_slug(task.get("body")),
     }
 
 
@@ -522,6 +555,7 @@ def summarize_panel(
         "tenant": first.get("tenant"),
         "pr": next((lane.get("pr") for lane in lanes if lane.get("pr")), None),
         "local_target": next((lane.get("local_target") for lane in lanes if lane.get("local_target")), None),
+        "unit": next((lane.get("unit") for lane in lanes if lane.get("unit") is not None), None),
         "created_at": min((lane.get("created_at") or 0 for lane in lanes), default=None),
         "seq": max((lane.get("seq") or 0 for lane in lanes), default=0),
         **agg,
@@ -657,8 +691,13 @@ def valid_layer_a_receipt(receipt: Any) -> bool:
     return not contains_holdout_reference(json.dumps(receipt, sort_keys=True, default=str))
 
 
+def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    """First non-``None`` evidence value among ``keys`` (canonical keys listed before legacy ones)."""
+    return next((ev[key] for key in keys if ev.get(key) is not None), None)
+
+
 def _layer_a_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
-    return (ev.get("verify_blackbox_task_id") is None and ev.get("blackbox_card_id") is None
+    return (_evidence_id(ev, _BEHAVIOR_CARD_KEYS) is None
             and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))
 
 
@@ -685,7 +724,7 @@ def _deterministic_layer_a_status(
         ev = row.get("evidence") or {}
         if row.get("decision") != "spawn_verify" or ev.get("blackbox_mode") != BLACKBOX_MODE_LAYER_A_DETERMINISTIC:
             continue
-        if str(ev.get("verify_diff_task_id")) not in diff_ids:
+        if str(_evidence_id(ev, _CODE_TASK_KEYS)) not in diff_ids:
             continue
         target_ok = _layer_a_row_matches(ev, branch=branch, base_branch=base_branch, sha=sha)
         return "pass" if target_ok and valid_layer_a_receipt(ev.get("layer_a_receipt")) else "failed"
@@ -801,19 +840,26 @@ def local_branch_verification_status(
 
 
 # Exact precedence order: skills win over titles; first match wins within each table.
+# Canonical GLOSSARY.md names (Code Check, Behavior Check, Build) classify into the legacy internal phases.
 _SKILL_PHASE_ORDER: tuple[tuple[str, str], ...] = (
     ("factonio:verify-diff", "verify-diff"),
+    ("factonio:verify-code", "verify-diff"),
     ("factonio:verify-blackbox", "verify-blackbox"),
+    ("factonio:verify-behavior", "verify-blackbox"),
     ("factonio:define", "define"),
     ("factonio:design", "design"),
     ("factonio:implement", "implement"),
+    ("factonio:build", "implement"),
 )
 _TITLE_PHASE_RULES: tuple[tuple[str, Optional[str], str], ...] = (
     ("[define]", "definition:", "define"),
     ("[design]", "design:", "design"),
     ("[verify:diff]", "diff check", "verify-diff"),
+    ("[verify:code]", "code check", "verify-diff"),
     ("[verify:blackbox]", "black-box", "verify-blackbox"),
+    ("[verify:behavior]", "behavior check", "verify-blackbox"),
     ("[implement]", None, "implement"),
+    ("[build]", None, "implement"),
 )
 
 
@@ -880,8 +926,211 @@ def expected_panel_lane_ids(
             str(lane[key])
             for lane in ev.get("panel_lanes") or []
             if isinstance(lane, dict)
-            for key in ("verify_diff_task_id", "verify_blackbox_task_id")
+            for key in (*_CODE_TASK_KEYS, *_BEHAVIOR_TASK_KEYS)
             if lane.get(key)
         ]
-        return ids or None
+        return list(dict.fromkeys(ids)) or None
     return None
+
+
+# --- Unit, Retry and Workstream closure (pure projections; no new tables) --------------------------
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    return value if type(value) is int and value >= 1 else None
+
+
+def _run_count(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
+    runs = runs_by_task.get(task_id)
+    return len(runs) if isinstance(runs, (list, tuple)) else 0
+
+
+def _retry_entry(tenant: str, unit: str, card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
+    run_count = sum(_run_count(runs, tid) for tid in card_ids)
+    executions = sum(max(_run_count(runs, tid), 1) for tid in card_ids)
+    retries = max(0, executions - 1)
+    return {
+        "tenant": tenant,
+        "unit": unit,
+        "card_ids": [str(tid) for tid in card_ids],
+        "card_count": len(card_ids),
+        "run_count": run_count,
+        "executions": executions,
+        "retries": retries,
+        "max_retries": limit,
+        "retries_remaining": max(0, limit - retries) if limit is not None else None,
+        "budget_exhausted": retries >= limit if limit is not None else None,
+    }
+
+
+def _counted_cards(tasks: Any, runs_by_task: Mapping[Any, Any]) -> list[Mapping[str, Any]]:
+    """Mapping tasks with an id, minus cancelled cards that never ran (a card that ran always counts)."""
+    out: list[Mapping[str, Any]] = []
+    for task in tasks if isinstance(tasks, (list, tuple)) else []:
+        if not isinstance(task, Mapping) or task.get("id") is None:
+            continue
+        if _card_status(task) == "cancelled" and _run_count(runs_by_task, task["id"]) == 0:
+            continue
+        out.append(task)
+    return out
+
+
+def summarize_unit_retries(
+    tasks: Any,
+    runs_by_task: Any,
+    *,
+    max_retries: Optional[int] = None,
+) -> dict[str, Any]:
+    """Unified `Retry` accounting: ``task_runs`` attempts plus repeat Build cards on one ``(tenant, unit)``.
+
+    Build (``implement``) cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one
+    Unit per ``(tenant, unit)``; ``executions = sum(max(runs, 1))`` and ``retries = max(0, executions - 1)``, budgeted
+    against a
+    positive-int ``max_retries`` (else ``None``). ``by_unit`` is keyed by slug when every Unit shares one
+    tenant, else by ``(tenant, unit)``. ``by_card`` holds every counted card's own ``max(0, runs - 1)``.
+    Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order.
+    """
+    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
+    limit = _positive_int(max_retries)
+    groups: dict[tuple[str, str], list[Any]] = {}
+    by_card: dict[str, int] = {}
+    for task in _counted_cards(tasks, runs):
+        by_card[str(task["id"])] = max(0, _run_count(runs, task["id"]) - 1)
+        unit = _card_unit(task) if classify_phase_from_card(task) == "implement" else None
+        if unit is not None:
+            groups.setdefault((str(task.get("tenant") or ""), unit), []).append(task["id"])
+    single_tenant = len({tenant for tenant, _ in groups}) <= 1
+    by_unit: dict[Any, dict[str, Any]] = {
+        (unit if single_tenant else (tenant, unit)): _retry_entry(tenant, unit, ids, runs, limit)
+        for (tenant, unit), ids in groups.items()
+    }
+    entries = list(by_unit.values())
+    return {
+        "max_retries": limit,
+        "by_unit": by_unit,
+        "by_card": by_card,
+        "units_total": len(entries),
+        "units_with_retries": sum(1 for e in entries if e["retries"] > 0),
+        "total_retries": sum(e["retries"] for e in entries),
+        "total_executions": sum(e["executions"] for e in entries),
+    }
+
+
+def check_unit_retry_budget(existing_unit_entry: Optional[Mapping[str, Any]], max_retries: Optional[int]) -> tuple[bool, str]:
+    """May another Build card be spawned for a Unit? ``(allowed, reason)``, fail closed.
+
+    No prior entry (or zero executions) is the initial Build: allowed. Otherwise the new card is retry
+    number ``executions``; it needs a positive-int ``max_retries`` and ``executions <= max_retries``.
+    """
+    if existing_unit_entry is None:
+        return True, ""
+    executions = existing_unit_entry.get("executions") if isinstance(existing_unit_entry, Mapping) else None
+    if type(executions) is not int or executions < 0:
+        return False, "Unit retry summary is malformed (executions must be a non-negative integer)."
+    if executions == 0:
+        return True, ""
+    limit = _positive_int(max_retries)
+    if limit is None:
+        return False, (f"Retry budget unknown: max_retries {max_retries!r} is not a positive integer "
+                       f"({executions} execution(s) so far).")
+    if executions > limit:
+        return False, (f"Retry budget exhausted: {executions - 1} of {limit} retries used; "
+                       f"another Build would be retry {executions}.")
+    return True, ""
+
+
+def classify_phase_from_card(card: Mapping[str, Any]) -> str:
+    """A card's internal phase: its own valid ``phase`` field (canonical or legacy), else `classify_phase`."""
+    phase = card.get("phase")
+    if isinstance(phase, str):
+        try:
+            return normalize_card_phase(phase)
+        except ValueError:
+            pass
+    return classify_phase(dict(card))
+
+
+def _card_status(card: Mapping[str, Any]) -> str:
+    return str(card.get("status") or "").strip().lower()
+
+
+def _card_unit(card: Mapping[str, Any]) -> Optional[str]:
+    if "unit" in card:
+        return _unit_or_none(card["unit"]) if isinstance(card["unit"], str) else None
+    return parse_unit_slug(card.get("body"))
+
+
+def _card_pr_key(card: Mapping[str, Any]) -> Optional[tuple[str, int]]:
+    pr = card.get("pr")
+    number = _positive_int(pr.get("number")) if isinstance(pr, Mapping) else None
+    if number is None:
+        return None
+    repo = pr.get("repo") if isinstance(pr, Mapping) else None
+    return (repo.strip().lower() if isinstance(repo, str) else "", number)
+
+
+def _merged_keys(merged_prs: Any) -> tuple[set[tuple[str, int]], set[int]]:
+    keyed: set[tuple[str, int]] = set()
+    repo_less: set[int] = set()
+    for m in merged_prs if isinstance(merged_prs, (list, tuple)) else []:
+        number = _positive_int(m.get("number")) if isinstance(m, Mapping) else None
+        if number is None:
+            continue
+        repo = m.get("repo")
+        if repo is None:
+            repo_less.add(number)
+        elif isinstance(repo, str) and repo.strip():
+            keyed.add((repo.strip().lower(), number))
+    return keyed, repo_less
+
+
+def _build_unit_key(card: Mapping[str, Any]) -> tuple[Any, ...]:
+    unit = _card_unit(card)
+    if unit is not None:
+        return ("unit", unit)
+    pr = _card_pr_key(card)
+    return ("pr", *pr) if pr is not None else ("card", str(card.get("id")))
+
+
+def _closure(closed: bool, reason: str, *, units_total: int, merged_units: int, active: int) -> dict[str, Any]:
+    return {"closed": closed, "reason": reason if closed else None, "units_total": units_total,
+            "merged_units": merged_units, "active_cards": active}
+
+
+def _investigation_closed(cards: list[Mapping[str, Any]], report_exists: Any) -> bool:
+    defines = [c for c in cards if classify_phase_from_card(c) == "define" and _card_status(c) not in ("archived", "cancelled")]
+    return bool(defines) and all(_card_status(c) == "done" for c in defines) and report_exists is True
+
+
+def evaluate_workstream_closure(
+    kind: Optional[str],
+    cards: Any,
+    merged_prs: Any,
+    *,
+    report_exists: bool = False,
+) -> dict[str, Any]:
+    """Read-only `Workstream` closure: ``{closed, reason, units_total, merged_units, active_cards}``.
+
+    Every card must be inactive (`INACTIVE_CARD_STATUSES`). ``investigate``: >= 1 non-archived Define card,
+    all ``done``, and ``report_exists is True`` -> ``investigation_complete``. Delivery: Build cards group
+    into Units (stamped ``unit``, else the card's PR, else the card) and every Unit needs a PR in
+    ``merged_prs`` (``(repo, number)``, or ``number`` for a repo-less merge) -> ``all_units_merged``.
+    Anything else (including malformed input) stays open.
+    """
+    rows = [c for c in (cards if isinstance(cards, (list, tuple)) else []) if isinstance(c, Mapping)]
+    active = sum(1 for c in rows if _card_status(c) not in INACTIVE_CARD_STATUSES)
+    if kind == "investigate":
+        closed = active == 0 and _investigation_closed(rows, report_exists)
+        return _closure(closed, "investigation_complete", units_total=0, merged_units=0, active=active)
+    keyed, repo_less = _merged_keys(merged_prs)
+    units: dict[tuple[Any, ...], bool] = {}
+    for card in rows:
+        if classify_phase_from_card(card) != "implement" or _card_status(card) in ("archived", "cancelled"):
+            continue
+        pr = _card_pr_key(card)
+        merged = pr is not None and (pr in keyed or pr[1] in repo_less)
+        key = _build_unit_key(card)
+        units[key] = units.get(key, False) or merged
+    merged_units = sum(1 for merged in units.values() if merged)
+    closed = bool(units) and merged_units == len(units) and active == 0
+    return _closure(closed, "all_units_merged", units_total=len(units), merged_units=merged_units, active=active)

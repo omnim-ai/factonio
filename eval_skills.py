@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from .config import infer_model_vendor
+from .vocabulary import CARD_PHASE_ALIASES
 from .vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS
 from .vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
 
@@ -35,20 +36,8 @@ DEFAULT_SOFT_TOKENS = 3000
 DEFAULT_HARD_TOKENS = 4500
 CHARS_PER_TOKEN = 4
 
-_PHASE_ALIASES = {
-    "verify_diff": "verify-diff",
-    "verify:diff": "verify-diff",
-    "diff": "verify-diff",
-    "verify_blackbox": "verify-blackbox",
-    "verify:blackbox": "verify-blackbox",
-    "blackbox": "verify-blackbox",
-    "black-box": "verify-blackbox",
-    "verify_formal": "verify-formal",
-    "verify:formal": "verify-formal",
-    "formal": "verify-formal",
-    "implementation": "implement",
-    "definition": "define",
-}
+# Canonical (`build`, `verify-code`, `verify-behavior`) and legacy spellings share one alias table.
+_PHASE_ALIASES = CARD_PHASE_ALIASES
 _HOLDOUT_PHASES = frozenset({"implement", "design", "verify-diff", "verify-formal"})
 
 # --- Sanitization -----------------------------------------------------------------------
@@ -366,7 +355,10 @@ _ARG_KEYS = ("arguments", "args", "input", "parameters", "params")
 
 
 def normalize_phase(phase: Any) -> str:
-    norm = str(phase or "").strip().lower()
+    """Canonical or legacy phase name -> its `PHASES` key; ``ValueError`` on non-strings or unknown names."""
+    if not isinstance(phase, str):
+        raise ValueError(f"phase must be a string; got {type(phase).__name__}")
+    norm = phase.strip().lower()
     norm = _PHASE_ALIASES.get(norm, norm)
     if norm not in PHASES:
         raise ValueError(f"unknown phase {phase!r}; expected one of {', '.join(PHASES)}")

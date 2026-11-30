@@ -674,6 +674,96 @@ class TestOverlapRebasePolicyProperties(unittest.TestCase):
             self.assertTrue(out["rebase_required"])
 
 
+UNIT_SLUG = st.from_regex(r"\A[a-z0-9](?:[a-z0-9-]{0,10}[a-z0-9])?\Z", fullmatch=True).filter(
+    lambda s: not vocabulary.contains_holdout_reference(s))
+PHASE_SPELLINGS = st.sampled_from(sorted({*vocabulary.CARD_PHASE_ALIASES, *vocabulary.CARD_PHASES}))
+RETRY_CARD = st.fixed_dictionaries({
+    "unit": st.one_of(st.none(), st.sampled_from(["u1", "u2"])),
+    "phase": st.sampled_from(["build", "implement", "verify-diff", "define"]),
+    "status": st.sampled_from(["done", "running", "cancelled", "archived", "blocked"]),
+    "tenant": st.sampled_from(["t1", "t2"]),
+    "runs": st.integers(0, 4),
+    "pr": st.one_of(st.none(), st.integers(1, 3)),
+})
+
+
+def _retry_inputs(cards: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    tasks = [{"id": f"c{i}", "phase": c["phase"], "status": c["status"], "tenant": c["tenant"],
+              "body": f"- Unit: `{c['unit']}`" if c["unit"] else "",
+              "pr": {"repo": "a/b", "number": c["pr"]} if c["pr"] else None} for i, c in enumerate(cards)]
+    return tasks, {f"c{i}": [{}] * c["runs"] for i, c in enumerate(cards)}
+
+
+class TestGlossaryUnitRetryProperties(unittest.TestCase):
+    @BOUNDED
+    @given(slug=UNIT_SLUG, pad=st.sampled_from(["", " ", "  "]), upper=st.booleans())
+    def test_unit_slug_round_trips_through_validator_and_stamp(self, slug: str, pad: str, upper: bool) -> None:
+        raw = pad + (slug.upper() if upper else slug) + pad
+        self.assertEqual(validators.validate_unit_slug(raw), slug)
+        self.assertEqual(validators.validate_unit_slug(validators.validate_unit_slug(raw)), slug)
+        self.assertEqual(verification.parse_unit_slug(f"# Card\n- Unit: `{raw.strip()}`\nbody"), slug)
+
+    @BOUNDED
+    @given(text=st.text(max_size=20))
+    def test_unit_slug_never_coerces_invalid_text(self, text: str) -> None:
+        try:
+            slug = validators.validate_unit_slug(text)
+        except ValueError:
+            return
+        self.assertRegex(slug, validators.UNIT_SLUG_RE)
+        self.assertFalse(vocabulary.contains_holdout_reference(slug))
+        self.assertEqual(slug, text.strip().lower())
+
+    @BOUNDED
+    @given(phase=PHASE_SPELLINGS)
+    def test_card_phase_aliases_are_idempotent(self, phase: str) -> None:
+        canon = vocabulary.normalize_card_phase(phase)
+        self.assertIn(canon, vocabulary.CARD_PHASES)
+        self.assertEqual(vocabulary.normalize_card_phase(canon), canon)
+        self.assertEqual(vocabulary.normalize_card_phase(phase.upper()), canon)
+
+    @BOUNDED
+    @given(phase=st.sampled_from([*vocabulary.TRAIL_PHASES, "build", "verify-code", "verify-behavior"]))
+    def test_trail_filter_values_match_both_spellings(self, phase: str) -> None:
+        values = vocabulary.trail_phase_filter_values(phase)
+        self.assertIn(phase, values)
+        for value in values:
+            self.assertEqual(set(vocabulary.trail_phase_filter_values(value)), set(values))
+
+    @BOUNDED
+    @given(cards=st.lists(RETRY_CARD, max_size=8), limit=st.one_of(st.none(), st.integers(-1, 4), st.booleans()))
+    def test_unit_retries_are_consistent_and_budgeted(self, cards: list[dict[str, Any]], limit: Any) -> None:
+        tasks, runs = _retry_inputs(cards)
+        out = verification.summarize_unit_retries(tasks, runs, max_retries=limit)
+        valid = limit if type(limit) is int and limit >= 1 else None
+        self.assertEqual(out["max_retries"], valid)
+        for entry in out["by_unit"].values():
+            self.assertEqual(entry["retries"], max(0, entry["executions"] - 1))
+            self.assertGreaterEqual(entry["executions"], entry["card_count"])
+            self.assertGreaterEqual(entry["executions"], entry["run_count"])
+            allowed, _ = verification.check_unit_retry_budget(entry, limit)
+            self.assertEqual(allowed, valid is not None and entry["executions"] <= valid)
+            if valid is not None:
+                self.assertEqual(entry["budget_exhausted"], entry["retries_remaining"] == 0)
+        self.assertEqual(out["total_retries"], sum(e["retries"] for e in out["by_unit"].values()))
+
+    @BOUNDED
+    @given(cards=st.lists(RETRY_CARD, max_size=8), merged=st.lists(st.integers(1, 3), max_size=3),
+           kind=st.sampled_from([None, "feature", "investigate"]), report=st.booleans())
+    def test_workstream_closure_is_fail_closed(self, cards: list[dict[str, Any]], merged: list[int], kind: Any,
+                                                report: bool) -> None:
+        tasks, _ = _retry_inputs(cards)
+        res = verification.evaluate_workstream_closure(kind, tasks, [{"repo": "A/B", "number": n} for n in merged],
+                                                       report_exists=report)
+        self.assertEqual(res["closed"], res["reason"] is not None)
+        if res["closed"]:
+            self.assertEqual(res["active_cards"], 0)
+            self.assertEqual(res["merged_units"], res["units_total"])
+        self.assertLessEqual(res["merged_units"], res["units_total"])
+        self.assertEqual(verification.evaluate_workstream_closure(kind, tasks, [], report_exists=report)["closed"],
+                         res["closed"] and kind == "investigate")
+
+
 def _load_formal_tool() -> types.ModuleType:
     if "_formal_trace_check_props" not in sys.modules:
         spec = importlib.util.spec_from_file_location("_formal_trace_check_props", ROOT / "tools" /

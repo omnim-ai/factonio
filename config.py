@@ -35,6 +35,9 @@ from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabul
     VENDOR_ALIASES,
     WORKER_PROFILE as WORKER_PROFILE,
     WORKSTREAM_KINDS as WORKSTREAM_KINDS,
+    canonical_glossary_phase,
+    normalize_phase,
+    normalize_verify_subphase_keys,
 )
 
 AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
@@ -101,6 +104,8 @@ PHASE_STALE_HEARTBEAT_MINUTES: dict[str, int] = {
     "implement": 25,
     "design": 30,
 }
+# Canonical GLOSSARY.md card phase -> legacy `PHASE_STALE_HEARTBEAT_MINUTES` key.
+_STALE_PHASE_ALIASES: dict[str, str] = {"build": "implement", "verify-code": "verify-diff", "verify-behavior": "verify-blackbox"}
 
 
 def _positive_minutes(value: Any) -> Optional[int]:
@@ -121,16 +126,21 @@ def resolve_stale_heartbeat_minutes(
 ) -> int:
     """Return the effective stale threshold (minutes) for a card phase.
 
-    - ``phase_overrides[phase]`` (a positive int) wins outright.
+    Canonical names read as their legacy keys (``build`` -> ``implement``, ``verify-code`` -> ``verify-diff``,
+    ``verify-behavior`` -> ``verify-blackbox``).
+
+    - ``phase_overrides[<canonical>]`` then ``phase_overrides[<legacy>]`` (a positive int) wins outright.
     - Otherwise the phase default applies (``DEFAULT_STALE_HEARTBEAT_MINUTES`` for unknown phases).
     - A global ``stale_heartbeat_minutes`` above the default acts as a floor; below the default it
       acts as a cap; ``None`` or exactly the default leaves phase defaults untouched.
     """
     key = str(phase or "").strip().lower()
+    key = _STALE_PHASE_ALIASES.get(key, key)
     if isinstance(phase_overrides, Mapping):
-        override = _positive_minutes(phase_overrides.get(key))
-        if override is not None:
-            return override
+        for override_key in (canonical_glossary_phase(key), key):
+            override = _positive_minutes(phase_overrides.get(override_key))
+            if override is not None:
+                return override
 
     base = PHASE_STALE_HEARTBEAT_MINUTES.get(key, DEFAULT_STALE_HEARTBEAT_MINUTES)
     configured = _positive_minutes(stale_heartbeat_minutes)
@@ -278,17 +288,46 @@ def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[
     return copy.deepcopy(node) if isinstance(node, dict) else None
 
 
-def resolve_default_max_fix_rounds() -> Optional[int]:
-    """Global ``settings.default_max_fix_rounds`` from the root config.yaml (read-only), fail closed.
+_UNSET: Any = object()
 
-    An absent file or omitted key yields the documented default; a corrupt or unreadable file, or an
-    explicit invalid value (``null``, bool, non-int, ``<= 0``), yields ``None``.
+
+def _strict_positive_int(value: Any) -> Optional[int]:
+    return value if type(value) is int and value >= 1 else None
+
+
+def resolve_default_max_retries() -> Optional[int]:
+    """Global Retry limit from the root config.yaml (read-only), fail closed.
+
+    ``settings.default_max_retries`` wins over the persisted ``default_max_fix_rounds``; an explicitly
+    present key is authoritative (an invalid value never falls back to the other alias). An absent file
+    or both keys omitted yields the documented default; a corrupt or unreadable file, or an explicit
+    invalid value (``null``, bool, non-int, ``<= 0``), yields ``None``.
     """
     raw = read_plugin_settings_strict()
     if raw is None:
         return None
-    value = raw.get("default_max_fix_rounds", DEFAULT_SETTINGS["default_max_fix_rounds"])
-    return value if type(value) is int and value >= 1 else None
+    for key in ("default_max_retries", "default_max_fix_rounds"):
+        if key in raw:
+            return _strict_positive_int(raw[key])
+    return int(DEFAULT_SETTINGS["default_max_fix_rounds"])
+
+
+def resolve_default_max_fix_rounds() -> Optional[int]:
+    """Legacy name of `resolve_default_max_retries` (kept as the `metrics` patch seam)."""
+    return resolve_default_max_retries()
+
+
+def resolve_repo_max_retries(repo: Optional[Mapping[str, Any]], *, default_max: Any = _UNSET) -> Optional[int]:
+    """Per-repo Retry limit: ``repo.max_retries`` > ``repo.max_fix_rounds`` > ``default_max`` (else the global).
+
+    A present key is authoritative: ``null`` / bool / non-int / ``<= 0`` fails closed to ``None``.
+    """
+    if isinstance(repo, Mapping):
+        for key in ("max_retries", "max_fix_rounds"):
+            if key in repo:
+                return _strict_positive_int(repo[key])
+    fallback = resolve_default_max_retries() if default_max is _UNSET else default_max
+    return _strict_positive_int(fallback)
 
 
 def _repos_store_path() -> Path:
@@ -612,54 +651,64 @@ def _read_aux_slot(task_key: str) -> tuple[str, str]:
         return _read_aux_slot_from_yaml(task_key)
 
 
+def _model_override(override: Any) -> Optional[tuple[Optional[str], str]]:
+    """``(provider, model)`` from a ``models.<key>`` entry (string or ``{provider, model}``), else ``None``."""
+    if isinstance(override, dict) and str(override.get("model") or "").strip():
+        return str(override.get("provider") or "").strip() or None, str(override.get("model") or "").strip()
+    if isinstance(override, str) and override.strip():
+        return None, override.strip()
+    return None
+
+
+def _repo_phase_override(repo_slug: str, keys: tuple[str, ...], canon_phase: str) -> Optional[dict[str, Any]]:
+    repo = get_repo(repo_slug)
+    models_map = repo.get("models") if repo is not None else None
+    if repo is None or not isinstance(models_map, dict):
+        return None
+    resolved_slug = str(repo.get("slug") or repo_slug)
+    for key in keys:
+        found = _model_override(models_map.get(key))
+        if found is not None:
+            return {"phase": canon_phase, "provider": found[0], "model": found[1],
+                    "source": f"repo:{resolved_slug}.models.{key}"}
+    return None
+
+
+def _aux_phase_override(canon_phase: str) -> Optional[dict[str, Any]]:
+    aux_keys = ("factonio_build", "factonio_implement") if canon_phase == "implement" else (f"factonio_{canon_phase}",)
+    for aux_key in aux_keys:
+        aux_provider, aux_model = _read_aux_slot(aux_key)
+        if aux_model:
+            return {"phase": canon_phase, "provider": aux_provider or None, "model": aux_model,
+                    "source": f"auxiliary.{aux_key}"}
+    return None
+
+
 def resolve_phase_model(
     phase: str,
     *,
     repo_slug: Optional[str] = None,
     subphase: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Resolve effective provider and model for a Factonio phase.
+    """Resolve effective provider and model for a Factonio phase (canonical ``build`` reads as ``implement``).
 
     Resolution order:
-    1. Per-repo override (``repos.<slug>.models.<subphase>`` then ``<phase>``)
-    2. Hermes auxiliary task slot (``auxiliary.factonio_<phase>``) when not ``auto``
+    1. Per-repo override (``repos.<slug>.models.<subphase>`` (canonical ``verify_code`` / ``verify_behavior``
+       before legacy ``verify_diff`` / ``verify_blackbox``) then ``<phase>`` (``build`` before ``implement``))
+    2. Hermes auxiliary task slot (``auxiliary.factonio_<phase>``, ``factonio_build`` before
+       ``factonio_implement``) when not ``auto``
     3. Fallback to the ``factonio`` worker profile default model (then root profile)
+
+    Unknown phases and unknown subphases raise ``ValueError``.
     """
-    canon_phase = (phase or "").strip().lower()
-    if canon_phase not in PHASES:
-        raise ValueError(f"Unknown Factonio phase {phase!r} (expected one of {', '.join(PHASES)})")
+    canon_phase = normalize_phase(phase)
+    subphase_keys = normalize_verify_subphase_keys(subphase) if subphase is not None else ()
+    phase_keys = ("build", "implement") if canon_phase == "implement" else (canon_phase,)
 
-    if repo_slug:
-        repo = get_repo(repo_slug)
-        models_map = repo.get("models") if repo is not None else None
-        if repo is not None and isinstance(models_map, dict):
-            resolved_slug = str(repo.get("slug") or repo_slug)
-            for key in ([subphase, canon_phase] if subphase else [canon_phase]):
-                override = models_map.get(key) if key else None
-                if isinstance(override, dict) and str(override.get("model") or "").strip():
-                    return {
-                        "phase": canon_phase,
-                        "provider": str(override.get("provider") or "").strip() or None,
-                        "model": str(override.get("model") or "").strip(),
-                        "source": f"repo:{resolved_slug}.models.{key}",
-                    }
-                if isinstance(override, str) and override.strip():
-                    return {
-                        "phase": canon_phase,
-                        "provider": None,
-                        "model": override.strip(),
-                        "source": f"repo:{resolved_slug}.models.{key}",
-                    }
-
-    aux_key = f"factonio_{canon_phase}"
-    aux_provider, aux_model = _read_aux_slot(aux_key)
-    if aux_model:
-        return {
-            "phase": canon_phase,
-            "provider": aux_provider or None,
-            "model": aux_model,
-            "source": f"auxiliary.{aux_key}",
-        }
+    found = _repo_phase_override(repo_slug, (*subphase_keys, *phase_keys), canon_phase) if repo_slug else None
+    found = found or _aux_phase_override(canon_phase)
+    if found is not None:
+        return found
 
     default_provider, default_model = _profile_default_model(WORKER_PROFILE)
     return {
