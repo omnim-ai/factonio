@@ -486,8 +486,9 @@ class TestQualityFloor(unittest.TestCase):
                          (".factonio/mutation_manifest.json", 80, 60, True))
         mutants = json.loads((ROOT / hook["manifest_path"]).read_text(encoding="utf-8"))
         self.assertEqual(sorted(t["path"] for t in mutants["targets"]),
-                         ["validators.py", "verification.py", "vocabulary.py"])
+                         sorted(MODULES[m].relative_to(ROOT).as_posix() for m in PURE_CORE_RATCHET))
         self.assertTrue((ROOT / "tests" / "test_mutation_hardening.py").is_file())
+        self.assertTrue((ROOT / "tests" / "test_mutation_hardening_core.py").is_file())
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('--base "$BASE"', ci)
         self.assertIn("--run-hooks", ci)

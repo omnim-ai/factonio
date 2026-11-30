@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "spec_path": ".factonio/formal/fast_path.qnt",
+  "module": "fast_path",
+  "invariants": [
+    "safety_inv"
+  ],
+  "stutter_action": "stutter",
+  "state_vars": [
+    "gate_enabled",
+    "rigor",
+    "has_ui",
+    "formal_sync",
+    "file_scope",
+    "hook_count",
+    "hook_evidence_ok",
+    "missing_required_hook_count",
+    "layer_a_status",
+    "holdout_status",
+    "active_rungs",
+    "fast_path_enabled",
+    "diff_mode",
+    "blackbox_layer_a_required",
+    "blackbox_layer_b_required"
+  ],
+  "set_vars": [
+    "active_rungs"
+  ],
+  "event_actions": {
+    "init": [],
+    "set_gate": [
+      "enable",
+      "level",
+      "ui_change",
+      "specs_in_sync"
+    ],
+    "set_files": [
+      "scope"
+    ],
+    "record_hook": [
+      "kind",
+      "outcome"
+    ],
+    "set_layer_a": [
+      "status"
+    ],
+    "set_holdouts": [
+      "status"
+    ]
+  },
+  "max_samples": 500,
+  "max_steps": 12,
+  "seed": 42
+}
