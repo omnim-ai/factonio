@@ -132,7 +132,10 @@ class TestManifestGlossaryLabels(unittest.TestCase):
                "fix rounds", "review/QA", "verification checks", "verify panel")
 
     def _manifest(self) -> dict:
-        import yaml
+        try:
+            import hermes_yaml as yaml
+        except ImportError:
+            import yaml
 
         return yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
