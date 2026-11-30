@@ -45,8 +45,12 @@ def _card_tenant(task: Mapping[str, Any]) -> str:
     return tenant.strip() if isinstance(tenant, str) else ""
 
 
+def _is_worker_card(task: Mapping[str, Any]) -> bool:
+    return task.get("assignee") == WORKER_PROFILE and bool(_card_id(task))
+
+
 def _is_live_worker_card(task: Mapping[str, Any]) -> bool:
-    return task.get("assignee") == WORKER_PROFILE and task.get("status") != "archived" and bool(_card_id(task))
+    return _is_worker_card(task) and task.get("status") != "archived"
 
 
 def _partition(tasks: Sequence[Mapping[str, Any]]) -> tuple[list[str], list[str]]:
@@ -117,23 +121,24 @@ def plan_pr_close_scope(
 ) -> dict[str, Any]:
     """Pure: which non-archived ``WORKER_PROFILE`` cards closing ``repo#pr_number`` archives.
 
-    Matches cards targeting the PR (``card_targets``, repo case-insensitive), restricted to an explicit
-    ``tenant``; a blank tenant is inferred only when exactly one workstream matches (several refuse).
-    ``archive_workstream`` widens the scope to every live card of the resolved tenant and refuses when
-    no tenant resolves. Any ``running`` card in scope refuses.
+    Identity: every ``WORKER_PROFILE`` card targeting the PR (``card_targets``, repo case-insensitive),
+    archived ones included, so a retry after an earlier close still resolves the same workstream. It is
+    restricted to an explicit ``tenant``; a blank tenant is inferred only when exactly one workstream
+    matches (several refuse). Mutation: only live (non-archived) cards — the live PR cards, or with
+    ``archive_workstream`` every live card of the resolved tenant (no resolvable tenant refuses).
+    Any ``running`` card in that live scope refuses.
     """
     target = repo.strip().lower()
-    live = [(t, runs) for t, runs in task_runs if _is_live_worker_card(t)]
-    matches = [t for t, runs in live if _targets_pr(t, runs, target, pr_number)]
+    matches = [t for t, runs in task_runs if _is_worker_card(t) and _targets_pr(t, runs, target, pr_number)]
     if tenant:
         matches = [t for t in matches if _card_tenant(t) == tenant]
     resolved, error = _resolve_scope_tenant(matches, tenant)
     if not error and archive_workstream and not resolved:
         error = "archive_workstream needs a tenant: pass one or close a PR whose cards name exactly one workstream"
     if archive_workstream and resolved:
-        scoped = [t for t, _runs in live if _card_tenant(t) == resolved]
+        scoped = [t for t, _runs in task_runs if _is_live_worker_card(t) and _card_tenant(t) == resolved]
     else:
-        scoped = matches
+        scoped = [t for t in matches if _is_live_worker_card(t)]
     running, archivable = _partition(scoped) if not error else ([], [])
     return {
         "tenant": resolved,
@@ -353,13 +358,19 @@ def _validate_archive_inputs(tenant: Any, why: Any, repo_spec: Any, actor: Any) 
     )
 
 
-def _card_prs(cards: TaskRuns) -> list[dict[str, Any]]:
-    prs = []
+def _card_targets(cards: TaskRuns) -> tuple[list[int], list[str]]:
+    """``(pr_numbers, repos)`` the cards target: PR numbers, and repos named by PR or local-branch targets."""
+    numbers: set[int] = set()
+    repos: set[str] = set()
     for t, runs in cards:
-        pr, _local = card_targets(dict(t), [dict(r) for r in runs])
-        if pr and isinstance(pr.get("number"), int):
-            prs.append(pr)
-    return prs
+        pr, local = card_targets(dict(t), [dict(r) for r in runs])
+        if pr and isinstance(pr.get("number"), int) and not isinstance(pr.get("number"), bool):
+            numbers.add(pr["number"])
+        for target in (pr, local):
+            repo = target.get("repo") if target else None
+            if isinstance(repo, str) and repo.strip():
+                repos.add(repo.strip())
+    return sorted(numbers), sorted(repos)
 
 
 def _canonical_repo(repo_spec: str) -> Optional[str]:
@@ -372,11 +383,10 @@ def _canonical_repo(repo_spec: str) -> Optional[str]:
         return None
 
 
-def _workstream_repo(tenant: str, repo_spec: Optional[str], prs: list[dict[str, Any]]) -> Optional[str]:
-    """Read-only: explicit repo, else the single repo the cards' PRs name, else the workstream's trail start row."""
+def _workstream_repo(tenant: str, repo_spec: Optional[str], repos: list[str]) -> Optional[str]:
+    """Read-only: explicit repo, else the single repo the cards' PR / local targets name, else the trail start row."""
     if repo_spec:
         return _canonical_repo(repo_spec) or repo_spec
-    repos = sorted({str(pr.get("repo") or "") for pr in prs if pr.get("repo")})
     if len(repos) == 1:
         return repos[0]
     from ..trail import workstream_repos_from_trail
@@ -459,9 +469,8 @@ def archive_workstream(
     plan = plan_workstream_archive(clean_tenant, [t for t, _runs in cards or []])
     if cards is None or plan["not_found"]:
         return {**res, "not_found": True, "error": f"No Factonio cards found for workstream {clean_tenant!r}"}
-    prs = _card_prs(cards)
-    res["pr_numbers"] = sorted({int(pr["number"]) for pr in prs})
-    res["repo"] = _workstream_repo(clean_tenant, clean_repo, prs)
+    res["pr_numbers"], repos = _card_targets(cards)
+    res["repo"] = _workstream_repo(clean_tenant, clean_repo, repos)
     if plan["refused"]:
         return _refuse_running(res, plan["running_card_ids"], why=clean_why, actor=clean_actor, record_trail=record_trail)
     return _archive_planned(res, path, plan, why=clean_why, actor=clean_actor, record_trail=record_trail)

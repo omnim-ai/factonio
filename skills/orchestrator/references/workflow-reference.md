@@ -90,7 +90,7 @@ Never close a Factonio PR with raw `gh pr close`: its Kanban cards stay live and
 ## Decision trail rows
 
 - `spawn_verify` rows carry `rigor` / `panel_id`; `publish_pr` rows use phase `publish` with result `published` / `refused` / `error`.
-- `close_pr` rows use phase `merge` with result `superseded` / `abandoned` / `refused` / `error`; `archive_workstream` rows use phase `gate` with `archived` / `refused`. `superseded`, `abandoned`, and `archived` resolve earlier PR- or tenant-scoped escalations in `trail --audit`.
+- `close_pr` rows use phase `merge` with result `superseded` / `abandoned` / `refused` / `error`; `archive_workstream` rows use phase `gate` with `archived` / `refused`. `superseded`, `abandoned`, and `archived` resolve earlier PR- or tenant-scoped escalations in `trail --audit`; an `archived` row also closes same-tenant escalations whose card is in its `evidence.archived_card_ids` or whose PR is in its `evidence.pr_numbers`.
 - Recall covers escapes, superseded dead ends, rejects/blocks, and keyword-relevant decisions from other workstreams on the repo.
 
 ## Example

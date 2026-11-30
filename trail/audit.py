@@ -32,8 +32,8 @@ _RESOLVING_RESULTS = frozenset({
 # not scanned. They are flagged only when evidence carries a truthy override key.
 _NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_verify"})
 _BASE_KEYS = ("ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "result")
-# A resolving row: ``(ts, rowid, (tenant, card_id), evidence pr_number)``.
-_Resolver = tuple[Any, Any, tuple[str, Optional[str]], Optional[int]]
+# A resolving row: ``(ts, rowid, (tenant, card_id), evidence pr_number, archived card ids, archived PR numbers)``.
+_Resolver = tuple[Any, Any, tuple[str, Optional[str]], Optional[int], frozenset[str], frozenset[int]]
 
 
 def phase_family(phase: Any) -> str:
@@ -90,6 +90,27 @@ def _evidence_pr_number(evidence: Any) -> Optional[int]:
     return None
 
 
+def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozenset[str], frozenset[int]]:
+    """Cards / PRs an ``archive_workstream`` ``archived`` row explicitly lists in its evidence."""
+    if str(decision or "").strip() != "archive_workstream" or str(result or "").strip().lower() != "archived":
+        return frozenset(), frozenset()
+    if not isinstance(evidence, Mapping):
+        return frozenset(), frozenset()
+    cards, prs = evidence.get("archived_card_ids"), evidence.get("pr_numbers")
+    return (
+        frozenset(c for c in cards if isinstance(c, str) and c.strip()) if isinstance(cards, list) else frozenset(),
+        frozenset(
+            n for n in prs if isinstance(n, int) and not isinstance(n, bool) and n > 0
+        ) if isinstance(prs, list) else frozenset(),
+    )
+
+
+def _resolver(r: sqlite3.Row) -> _Resolver:
+    evidence = row_to_dict(r)["evidence"]
+    cards, prs = _archived_scope(r["decision"], r["result"], evidence)
+    return (r["ts"], r["_seq"], _audit_scope(r), _evidence_pr_number(evidence), cards, prs)
+
+
 def _audit_scope(row: Any) -> tuple[str, Optional[str]]:
     """``(tenant, card_id)``; a row without a card is scoped to its whole tenant (``card_id=None``)."""
     return (str(row["tenant"] or ""), str(row["card_id"] or "") or None)
@@ -141,19 +162,22 @@ def _weak_evidence_finding(
     )
 
 
+def _resolves(resolver: _Resolver, scope: tuple[str, Optional[str]], pr_number: Optional[int]) -> bool:
+    """Whether a same-tenant resolving row covers an escalation scoped to ``scope`` / ``pr_number``."""
+    _ts, _seq, r_scope, r_pr, r_cards, r_prs = resolver
+    if r_scope[0] != scope[0]:
+        return False
+    if scope[1] is None or r_scope[1] == scope[1] or scope[1] in r_cards:
+        return True
+    # A PR outlives its cards: a later merge/rebase card resolving (or an archive listing) the same PR closes it.
+    return pr_number is not None and (r_pr == pr_number or pr_number in r_prs)
+
+
 def _escalation_closed(raw: sqlite3.Row, row: dict[str, Any], evidence: Any, resolvers: list[_Resolver]) -> bool:
     scope = _audit_scope(row)
     pr_number = _evidence_pr_number(evidence)
     return any(
-        (ts, seq) > (raw["ts"], raw["_seq"])
-        and r_scope[0] == scope[0]
-        and (
-            scope[1] is None
-            or r_scope[1] == scope[1]
-            # A PR outlives its cards: a later merge/rebase card resolving the same PR closes it.
-            or (pr_number is not None and r_pr == pr_number)
-        )
-        for ts, seq, r_scope, r_pr in resolvers
+        (r[0], r[1]) > (raw["ts"], raw["_seq"]) and _resolves(r, scope, pr_number) for r in resolvers
     )
 
 
@@ -246,7 +270,9 @@ def audit_trail_evidence(
     - ``unclosed_escalation``: an ``escape`` row or an escalating ``result`` with no later active
       resolving row in the same scope (``(tenant, card_id)``, or the tenant when no card is set).
       A row whose evidence names a ``pr_number`` (or ``gate.pr_number``) is also closed by a later
-      resolving row in the same tenant for the same PR, whichever card logged it.
+      resolving row in the same tenant for the same PR, whichever card logged it. A later
+      ``archive_workstream`` ``archived`` row in the same tenant also closes rows whose card is listed in
+      its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``.
     - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
       Non-enacting rows (``start`` / ``spawn_*`` dispatches, ``refused`` results, rejecting
       ``verify_panel_consensus``) are flagged only for a truthy override key in ``evidence``.
@@ -293,7 +319,7 @@ def audit_trail_evidence(
             }
             marks = ", ".join("?" for _ in _RESOLVING_RESULTS)
             resolvers = [
-                (r["ts"], r["_seq"], _audit_scope(r), _evidence_pr_number(row_to_dict(r)["evidence"]))
+                _resolver(r)
                 for r in conn.execute(
                     f"SELECT rowid AS _seq, * FROM decisions"
                     f" WHERE lower(trim(result)) IN ({marks})",

@@ -633,6 +633,9 @@ def archive_workstream_route(tenant: str, payload: Any = Body(None), profile: Op
             "ok": False, "archived": False, "refused": True,
             "running_card_ids": res.get("running_card_ids") or [], "error": res.get("error"),
         }
+    elif code == 503:
+        # The store error can name host paths (a directory or dangling-symlink kanban.db); never echo it.
+        detail = "kanban.db unreadable"
     else:
         detail = res.get("error") or "archive failed"
     raise HTTPException(status_code=code, detail=_scrub_public(detail))

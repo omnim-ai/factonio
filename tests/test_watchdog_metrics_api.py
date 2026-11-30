@@ -2305,7 +2305,25 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
             before = board.read_bytes()
             r = client.post(f"{_CP}/workstreams/ws-a/archive", json={"confirmed": True})
             self.assertEqual(r.status_code, 503, r.text)
+            self.assertEqual(r.json()["detail"], "kanban.db unreadable")
             self.assertEqual(board.read_bytes(), before)
+
+    def test_unreadable_kanban_path_is_503_without_host_paths(self):
+        with isolated_hermes_home() as home:
+            client = _cp_client("factonio_test_archive_dir")
+            board = home / "kanban.db"
+            for make in (board.mkdir, lambda: board.symlink_to(home / "missing-target.db")):
+                with self.subTest(make=make):
+                    if board.is_symlink():
+                        board.unlink()
+                    elif board.is_dir():
+                        board.rmdir()
+                    make()
+                    r = client.post(f"{_CP}/workstreams/ws-a/archive", json={"confirmed": True})
+                    self.assertEqual(r.status_code, 503, r.text)
+                    self.assertEqual(r.json()["detail"], "kanban.db unreadable")
+                    self.assertNotIn(str(home), r.text)
+                    self.assertNotIn("missing-target", r.text)
 
     def test_holdout_text_is_scrubbed_from_responses(self):
         with isolated_hermes_home() as home:

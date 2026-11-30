@@ -203,6 +203,30 @@ class TestPlanPrCloseScope(unittest.TestCase):
         explicit = plan(REPO, 21, [_card("t_q", "done", number=7)], tenant=WS, archive_workstream=True, card_id="t_me")
         self.assertEqual((explicit["archivable_card_ids"], explicit["card_id"]), (["t_q"], "t_me"))
 
+    def test_archived_pr_cards_keep_tenant_identity_but_are_never_mutated(self):
+        from factonio.repos.close_archive import plan_pr_close_scope as plan
+
+        cards = [_card("t_a", "archived"), _card("t_def", "done", number=None), _card("t_x", "running", number=30, tenant=OTHER_WS)]
+        narrow = plan(REPO, 21, cards, tenant=None, archive_workstream=False)
+        self.assertEqual((narrow["tenant"], narrow["refused"], narrow["archivable_card_ids"]), (WS, False, []))
+        self.assertEqual((narrow["matched_card_ids"], narrow["card_id"]), (["t_a"], "t_a"))
+        wide = plan(REPO, 21, cards, tenant=None, archive_workstream=True)
+        self.assertEqual((wide["tenant"], wide["refused"], wide["error"]), (WS, False, ""))
+        self.assertEqual((wide["archivable_card_ids"], wide["running_card_ids"]), (["t_def"], []))
+
+    def test_archived_and_live_cards_in_two_workstreams_stay_ambiguous(self):
+        from factonio.repos.close_archive import plan_pr_close_scope as plan
+
+        cards = [_card("t_a", "archived"), _card("t_b", "done", tenant=OTHER_WS)]
+        for wide in (False, True):
+            got = plan(REPO, 21, cards, tenant=None, archive_workstream=wide)
+            self.assertEqual((got["refused"], got["tenant"], got["archivable_card_ids"]), (True, None, []))
+            self.assertIn("pass tenant explicitly", got["error"])
+        both_archived = [_card("t_a", "archived"), _card("t_b", "archived", tenant=OTHER_WS)]
+        self.assertTrue(plan(REPO, 21, both_archived, tenant=None, archive_workstream=True)["refused"])
+        explicit = plan(REPO, 21, cards, tenant=WS, archive_workstream=True)
+        self.assertEqual((explicit["refused"], explicit["tenant"], explicit["archivable_card_ids"]), (False, WS, []))
+
 
 class TestValidateCloseInputs(unittest.TestCase):
     def _ok(self, **over: Any) -> dict[str, Any]:
@@ -376,6 +400,33 @@ class TestArchiveWorkstream(_Base):
         self.assertTrue(archive_workstream(WS)["ok"])
         self.assertEqual(_statuses()["t_c"], "ready")
 
+    def test_local_only_workstream_resolves_repo_from_its_local_branch_target(self):
+        from factonio.repos import archive_workstream
+
+        local = {"repo": REPO, "branch": "feat/local", "base_branch": "main", "head_sha": SHA}
+        _seed([("t_loc", "[implement] local", WS, "done", local), ("t_def", "[define] spec", WS, "done", None)])
+        res = archive_workstream(WS)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["repo"], res["pr_numbers"], res["archived_count"]), (REPO, [], 2))
+        row = _rows("archive_workstream")[-1]
+        self.assertEqual(row["repo_slug"], REPO)
+
+    def test_archive_resolves_listed_card_and_pr_escalations_only(self):
+        from factonio import trail
+        from factonio.repos import archive_workstream
+
+        self._seed_ws()
+        for tenant, card, pr in ((WS, "t_vd", 21), (WS, "t_gone", 22), (WS, "t_unrelated", 99),
+                                 (OTHER_WS, "t_sib", 30), (OTHER_WS, "t_vd", 21)):
+            trail.log_decision("verify_diff", tenant=tenant, repo_slug=REPO, phase="verify", card_id=card,
+                               why="Diff check rejected", evidence={"pr_number": pr, "verdict": "reject"}, result="reject")
+        self.assertEqual(trail.audit_trail_evidence()["counts"]["unclosed_escalation"], 5)
+        self.assertTrue(archive_workstream(WS)["ok"])
+        open_rows = sorted((f["tenant"], f["card_id"]) for f in trail.audit_trail_evidence()["findings"]
+                           if f["kind"] == "unclosed_escalation")
+        self.assertEqual(open_rows, [(OTHER_WS, "t_sib"), (OTHER_WS, "t_vd"), (WS, "t_unrelated")])
+
+
 
 # --- close_pr --------------------------------------------------------------------------------------------
 
@@ -501,6 +552,38 @@ class TestClosePr(_Base):
         self.assertEqual(len(gh.mutations()), 1)
         self.assertFalse(_board().exists())
 
+    def test_identical_wide_close_retry_without_tenant_is_idempotent(self):
+        self._seed_two_prs()
+        gh = FakeGh()
+        first, _ = self._close(gh=gh, archive_workstream=True)
+        self.assertTrue(first["ok"], first)
+        self.assertEqual((first["tenant"], first["archived_count"]), (WS, 4))
+        again, _ = self._close(gh=gh, archive_workstream=True)
+        self.assertEqual((again["ok"], again["refused"], again["error"]), (True, False, None))
+        self.assertEqual((again["pr_already_closed"], again["archived_count"], again["tenant"]), (True, 0, WS))
+        self.assertEqual(len(gh.mutations()), 1, "the retry never closes the PR again")
+        self.assertEqual([r["result"] for r in _rows("close_pr")], ["abandoned", "abandoned"])
+
+    def test_pr_only_close_then_wide_close_infers_tenant_and_archives_the_rest(self):
+        self._seed_two_prs()
+        gh = FakeGh()
+        first, _ = self._close(gh=gh)
+        self.assertEqual(first["archived_card_ids"], ["t_imp21", "t_vd21"])
+        wide, _ = self._close(gh=gh, archive_workstream=True)
+        self.assertTrue(wide["ok"], wide)
+        self.assertEqual((wide["tenant"], wide["pr_already_closed"]), (WS, True))
+        self.assertEqual(wide["archived_card_ids"], ["t_def", "t_imp22"])
+        self.assertTrue(all(s == "archived" for s in _statuses().values()))
+
+    def test_archived_and_live_pr_cards_in_two_workstreams_refuse_before_gh(self):
+        _seed([("t_imp21", "[implement] a", WS, "archived", _pr(21)),
+               ("t_o21", "[implement] o", OTHER_WS, "done", _pr(21))])
+        before = _digest(_board())
+        res, gh = self._close(archive_workstream=True)
+        self.assertEqual((res["ok"], res["refused"], gh.calls), (False, True, []))
+        self.assertIn("pass tenant explicitly", res["error"])
+        self.assertEqual(_digest(_board()), before)
+
     def test_close_resolves_prior_pr_scoped_escalation_in_trail_audit(self):
         from factonio import trail
 
@@ -515,6 +598,17 @@ class TestClosePr(_Base):
 
 
 class TestResolvingResults(unittest.TestCase):
+    def test_only_archived_archive_workstream_rows_cover_listed_cards_and_prs(self):
+        from factonio.trail.audit import _archived_scope
+
+        ev = {"archived_card_ids": ["t_a", "", 7, " "], "pr_numbers": [21, True, 0, -3, "22", 23]}
+        self.assertEqual(_archived_scope("archive_workstream", " Archived ", ev),
+                         (frozenset({"t_a"}), frozenset({21, 23})))
+        for decision, result, evidence in (("close_pr", "archived", ev), ("archive_workstream", "refused", ev),
+                                           ("archive_workstream", "archived", None),
+                                           ("archive_workstream", "archived", {"archived_card_ids": "t_a", "pr_numbers": 21})):
+            self.assertEqual(_archived_scope(decision, result, evidence), (frozenset(), frozenset()))
+
     def test_close_and_archive_results_resolve_escalations(self):
         from factonio.trail.audit import _RESOLVING_RESULTS
         from factonio.vocabulary import CLOSE_PR_REASONS
