@@ -102,7 +102,7 @@ tools/
     update-readme-media/     Project-local contributor skill for auto-regenerating & QA'ing README visuals
 pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 10`) and mypy configuration (every production module + every script under `tools/`)
 .github/workflows/
-  ci.yml                     Changelog, Lint & manifest (compileall, ruff, mypy, node --check, integrity), media freshness, pinned test suite
+  ci.yml                     Lint & manifest (compileall, ruff, mypy, node --check, integrity), media freshness, pinned test suite
 .factonio/
   verify.md, harness.json    Dogfooded black-box harness: Launch/Doctor/Drive/Evidence/Cleanup, feature map, required hooks
 docs/
@@ -198,7 +198,6 @@ No `npm install`, bundler, or build artifact is required.
 Factonio runs two GitHub Actions workflows:
 
 1. **`.github/workflows/ci.yml`** (runs on pushes to `main`, non-draft pull requests, and `workflow_dispatch`):
-   - **Changelog entry:** Ensures non-draft PRs update `CHANGELOG.md` (under `## Unreleased`) or carry the `no-changelog` label.
    - **Lint & manifest:** Runs `compileall`, `uvx ruff check .` and `uvx mypy` (both configured only by `pyproject.toml`), `node --check desktop/plugin.js`, and `tools/check_repo_integrity.py`.
    - **README media freshness:** Ensures PRs modifying `desktop/plugin.js` or `tools/capture_readme_media.py` also refresh `docs/images/`, unless the PR carries the `no-visual-change` label.
    - **Test suite on Hermes (pinned):** Checks out `NousResearch/hermes-agent` at `HERMES_REF`, syncs with `uv`, and runs all unit and Desktop UI tests.

@@ -895,7 +895,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         uncovered = [rel for rel in profile["source_files"] if not _any_match(globs, rel)]
         self.assertEqual(uncovered, [])
         for rel in ("plugin.yaml", "dashboard/manifest.json", "skills/verify-blackbox/SKILL.md",
-                    ".agents/skills/update-readme-media/SKILL.md", "CHANGELOG.md"):
+                    ".agents/skills/update-readme-media/SKILL.md", "GLOSSARY.md"):
             self.assertTrue(_any_match(globs, rel), rel)
         surfaces_by_id = {f["id"]: f["surface"] for f in manifest["feature_map"]}
         self.assertEqual(surfaces_by_id["dashboard-api"], "HTTP API")

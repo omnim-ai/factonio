@@ -21,40 +21,6 @@ env:
   HERMES_REF: 8fc0374447313e276f6b9a2764bfc750190c966a
 
 jobs:
-  changelog:
-    name: Changelog entry
-    # Every non-draft PR adds a bullet under `## Unreleased` in CHANGELOG.md, or carries the
-    # `no-changelog` label (internal refactors, CI, or test-only changes).
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.user.login != 'dependabot[bot]' &&
-      github.event.pull_request.draft == false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        with:
-          fetch-depth: 0
-      - name: Verify CHANGELOG.md or no-changelog label
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          PR: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels -q '.labels[].name' | grep -qx no-changelog; then
-            echo "no-changelog label present: skipped"
-            exit 0
-          fi
-          if git diff --name-only "$BASE...HEAD" | grep -qx CHANGELOG.md; then
-            echo "CHANGELOG.md updated"
-            exit 0
-          fi
-          echo "::error file=CHANGELOG.md::Add a bullet under '## Unreleased' in CHANGELOG.md, or add the 'no-changelog' label to this PR."
-          exit 1
-
   lint:
     name: Lint & manifest
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -204,7 +170,7 @@ jobs:
     name: CI passed
     # Single required check for branch protection: passes when every job above succeeded or was cleanly skipped.
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    needs: [changelog, lint, media, tests]
+    needs: [lint, media, tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

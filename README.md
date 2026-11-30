@@ -231,7 +231,7 @@ python3 tools/check_repo_integrity.py
 
 Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR expectations, core invariants, and the change-to-checks guide, and **[docs/development.md](docs/development.md)** for setting up a pinned Hermes checkout, understanding the zero-build Node ESM Desktop test harness, and keeping README screenshots/GIFs up to date via the [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) contributor skill (enforced on UI PRs in CI).
 
-Report security vulnerabilities privately through **[SECURITY.md](SECURITY.md)**. See **[CHANGELOG.md](CHANGELOG.md)** for release history.
+Report security vulnerabilities privately through **[SECURITY.md](SECURITY.md)**. See **[GitHub Releases](https://github.com/omnim-ai/factonio/releases)** for release history.
 
 ## Acknowledgments
 
