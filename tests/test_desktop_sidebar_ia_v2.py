@@ -284,6 +284,18 @@ const out = {}
     direct: [P.mergedVerifyFallback(null, 'verify-diff', []), P.mergedVerifyFallback([{}], 'verify-diff', []), P.mergedVerifyFallback(P.computeUnitRounds([...passed, rebase]), 'verify-diff', null)],
   }
 }
+// --- build vocabulary: display-only mapping of the `implement` wire slug -----------------
+{
+  const row = { id: 'd_b1', decision: 'spawn_implement', phase: 'implement', why: 'w', result: 'spawned' }
+  const q = needle => P.decisionMatchesQuery(row, needle)
+  out.display = {
+    labels: ['implement', 'define', 'verify-diff', 'build', 'Implement', '', null, undefined, 7, {}].map(P.phaseDisplayLabel),
+    match: { build: q('build'), implement: q('implement'), spawnBuild: q('Spawn build'), spawnImpl: q('spawn_implement'), miss: q('deploy') },
+    defineMiss: P.decisionMatchesQuery({ ...row, decision: 'spawn_define', phase: 'define' }, 'build'),
+    holdout: P.decisionMatchesQuery({ ...row, why: 'see holdout/s1.md' }, 'holdout'),
+    reply: P.formatReplyPrompt({ id: 't_b1', phase: 'implement', title: '[implement]' }),
+  }
+}
 console.log(JSON.stringify(out))
 }
 """
@@ -505,6 +517,14 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual(self.r["legacy"], {"merged": True, "state": "merged", "max": None, "gate": {"label": "Merged", "state": "merged"}, "chip": "merged"})
         self.assertEqual(self.r["meta"], {"merged": False, "max": 4, "complete": True, "state": "done"})
         self.assertEqual(self.r["junk"], {"max": None, "merged": False})
+
+    def test_phase_display_label_maps_only_the_implement_slug(self):
+        d = self.r["display"]
+        self.assertEqual(d["labels"], ["build", "define", "verify-diff", "build", "Implement", "", "", "", "", ""])
+        self.assertEqual(d["match"], {"build": True, "implement": True, "spawnBuild": True, "spawnImpl": True, "miss": False})
+        self.assertFalse(d["defineMiss"])
+        self.assertFalse(d["holdout"])
+        self.assertEqual(d["reply"], "Re: Factonio build card t_b1\n\nMy answer: ")
 
 
 RENDER_SCRIPT = r"""
@@ -834,6 +854,58 @@ const strings = (node, out = []) => {
     hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').map(h => normText(h.node)),
   }
 }
+// --- build vocabulary: display copy says build, wire slugs stay implement -----------------
+{
+  const T = 'acme-api-build'
+  const pr = { repo: 'acme/api', number: 12, url: 'https://github.com/acme/api/pull/12' }
+  const cards = [
+    c({ id: 'bi1', tenant: T, phase: 'implement', status: 'done', title: '[implement]', pr, at: 1 }),
+    c({ id: 'bd1', tenant: T, phase: 'verify-diff', status: 'done', verdict: 'reject', title: '[verify-diff] Diff check', pr, parents: ['bi1'], at: 2 }),
+    c({ id: 'bb1', tenant: T, phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify-blackbox] BB', pr, parents: ['bi1'], at: 3 }),
+    c({ id: 'bi2', tenant: T, phase: 'implement', status: 'running', title: '[implement]', pr, at: 4 }),
+  ]
+  cardsState = { data: { cards }, isLoading: false, isError: false }
+  trailState = { data: { decisions: [] }, isLoading: false, isError: false }
+  const storage = makeStorage({ 'sidebar.scope': 'all' })
+  const m = mountPane({ storage, focused: null })
+  let tree = expandDisclosures(m, m.render())
+  const unit = find(tree, n => n.props.className === 'fc-sb-unit').node
+  const flow = find(unit, n => n.props.className === 'fc-sb-flow').node
+  const spot = find(unit, n => n.type === 'article' && n.props['data-id'] === 'bi2').node
+  const tag = find(spot, n => n.props.className === 'fc-sb-tag').node
+  const sel = find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase').node
+  const textNodes = (node, out = []) => {
+    if (node == null || typeof node === 'boolean') return out
+    if (typeof node !== 'object') { out.push(String(node)); return out }
+    if (Array.isArray(node)) { node.forEach(n => textNodes(n, out)); return out }
+    for (const k of ['children', 'title', 'aria-label', 'placeholder']) {
+      const v = node.props?.[k]
+      if (k === 'children') textNodes(v, out)
+      else if (typeof v === 'string') out.push(v)
+    }
+    return out
+  }
+  R.vocab = {
+    head: normText(find(unit, n => n.props.className === 'fc-sb-unit-head').node),
+    unitAria: findAll(unit, n => typeof n.props['aria-label'] === 'string' && n.props['aria-label'].startsWith('PR #12')).map(h => h.node.props['aria-label']),
+    flowAria: flow.props['aria-label'],
+    implNode: (() => { const h = find(flow, n => n.props['data-node'] === 'impl').node; return { state: h.props['data-state'], text: normText(h) } })(),
+    hist: findAll(unit, n => n.props.className === 'fc-sb-hrow').map(h => {
+      const b = find(h.node, n => typeof n.props['aria-label'] === 'string').node
+      return { id: h.node.props['data-id'], kind: normText(find(h.node, n => n.props.className === 'fc-sb-k').node), aria: b.props['aria-label'] }
+    }),
+    tag: { phase: tag.props['data-phase'], text: normText(tag) },
+    spotTitle: normText(find(spot, n => n.type === 'h4').node),
+    options: findAll(sel, n => n.type === 'option').map(h => [h.node.props.value, normText(h.node)]),
+    // Raw Kanban card titles (`[implement] ...`) are backend prose and stay verbatim in tooltips.
+    leaks: textNodes(tree).filter(t => !cards.some(k => k.title === t) && /\bimpl(ement(ing|ation|er)?)?\b/i.test(t)),
+  }
+  sel.props.onChange({ target: { value: 'implement' } })
+  tree = m.render()
+  R.vocab.filtered = { stored: storage.data['sidebar.phase'], value: find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase').node.props.value, cards: findAll(tree, isCardNode).map(h => h.node.props['data-id']).sort() }
+  const m2 = mountPane({ storage, focused: null })
+  R.vocab.restored = find(m2.render(), n => n.type === 'select' && n.props['data-filter'] === 'phase').node.props.value
+}
 console.log(JSON.stringify(R))
 }
 """
@@ -860,7 +932,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         s = self.r["spot"]
         self.assertEqual(s["ids"], ["i2"])
         self.assertEqual(s["idsAfter"], ["i2"])
-        self.assertIn("Implement running, Diff check pending, Black-box check pending", s["flow"])
+        self.assertIn("Build running, Diff check pending, Black-box check pending", s["flow"])
         self.assertEqual(s["history"], [["Round 1", ["i1", "d1", "b1"]]])
         self.assertEqual(s["parity"], {"rendered": ["b1", "d1", "i1", "i2"], "all": "4"})
 
@@ -994,13 +1066,32 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         for want in ("t_vpa01", "t_arc01", "vp_9d1e2f", "ar_5c0ffee1"):
             self.assertIn(want, ids["drawer"])
 
+    def test_build_vocabulary_on_sidebar_surfaces_keeps_implement_wire_slugs(self):
+        v = self.r["vocab"]
+        self.assertEqual(v["head"], "#12 Building")
+        self.assertEqual(v["unitAria"], ["PR #12, untitled, building, fix round 1"])
+        self.assertEqual(v["flowAria"], "Fix round 1: Build running, Diff check pending, Black-box check pending, gate pending")
+        self.assertEqual(v["implNode"]["state"], "running")
+        self.assertEqual(v["implNode"]["text"], "Build")
+        kinds = {h["id"]: h for h in v["hist"]}
+        self.assertEqual(kinds["bi1"]["kind"], "BUILD")
+        self.assertEqual(kinds["bi1"]["aria"], "BUILD · Build. Show details")
+        self.assertEqual(v["tag"], {"phase": "implement", "text": "build"})
+        self.assertEqual(v["spotTitle"], "build")
+        self.assertEqual(v["options"], [["all", "All phases"], ["define", "Define"], ["design", "Design"], ["implement", "Build"], ["verify", "Verify"]])
+        self.assertEqual(v["leaks"], [])
+        self.assertEqual(v["filtered"]["stored"], "implement")
+        self.assertEqual(v["filtered"]["value"], "implement")
+        self.assertEqual(v["filtered"]["cards"], ["bi1", "bi2"])
+        self.assertEqual(v["restored"], "implement")
+
     def test_private_barrier_strings_never_render(self):
         p = self.r["privacy"]
         self.assertEqual(p["collapsed"], [])
         self.assertEqual(p["expanded"], [])
         self.assertEqual(p["drawers"], [True, True, True])
         leak = p["leak"]
-        self.assertEqual((leak["title"], leak["attr"]), ("implement", "implement"))
+        self.assertEqual((leak["title"], leak["attr"]), ("build", "build"))
         self.assertEqual(leak["callouts"], ["needs input Blocked", "error Details withheld"])
         self.assertEqual(leak["summary"], "Details withheld")
         rej = p["rej"]

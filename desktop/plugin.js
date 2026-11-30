@@ -38,6 +38,12 @@ function auxModelRoute(phase) {
   return `/settings?tab=config:model&aux=factonio_${phase}`
 }
 
+// Display-only phase label: the UI says "build" for the `implement` wire slug.
+function phaseDisplayLabel(phase) {
+  const s = typeof phase === 'string' ? phase : ''
+  return s === 'implement' ? 'build' : s
+}
+
 const DEFAULT_AUX_MODEL_ROUTE = auxModelRoute('define')
 // Hermes `pluginSettingsHref('factonio')`: Settings → Plugins → Factonio.
 const PLUGIN_SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
@@ -1072,7 +1078,7 @@ function PhaseModelsTable({ models }) {
           return jsxs('tr', {
             key: phase,
             children: [
-              jsx('td', { key: 'p', className: 'fc-mono', children: phase }),
+              jsx('td', { key: 'p', className: 'fc-mono', children: phaseDisplayLabel(phase) }),
               jsx('td', {
                 key: 'm',
                 className: 'fc-mono',
@@ -1089,8 +1095,8 @@ function PhaseModelsTable({ models }) {
                 children: jsx('button', {
                   type: 'button',
                   className: 'fc-btn fc-btn--s',
-                  title: `Configure the ${phase} phase model in Auxiliary Models`,
-                  'aria-label': `Configure ${phase} model`,
+                  title: `Configure the ${phaseDisplayLabel(phase)} phase model in Auxiliary Models`,
+                  'aria-label': `Configure ${phaseDisplayLabel(phase)} model`,
                   onClick: () => host.navigate(auxModelRoute(phase)),
                   children: 'Configure'
                 })
@@ -2005,7 +2011,7 @@ const DECISION_TITLES = {
   pr_gate: 'PR gate check', bootstrap_verify: 'Bootstrap verify', merge_pr: 'PR merged', publish_pr: 'Publish PR',
   start_workstream: 'Start workstream', approve_design: 'Design approved', request_design_revision: 'Design revision requested',
   verify_blackbox_verdict: 'Black-box verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
-  harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_implement: 'Spawn implementation',
+  harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_implement: 'Spawn build',
   arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override'
 }
 // "pr_merged" -> "PR merged"
@@ -2276,7 +2282,7 @@ function decisionMatchesQuery(d, q) {
   if (!d || mentionsHoldout(needle)) return false
   let ev = ''
   try { ev = JSON.stringify(stripHoldout(d.evidence ?? {})) } catch { ev = '' }
-  return [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.tenant, d.repo_slug, d.id, d.phase, d.actor, ev]
+  return [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.tenant, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev]
     .some(v => typeof v === 'string' && !mentionsHoldout(v) && v.toLowerCase().includes(needle))
 }
 
@@ -2746,7 +2752,7 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
               'data-target': target.id,
               children: [
                 jsx('b', { children: humanDecision(target.decision) }),
-                ` · ${target.phase || '—'} · ${target.result || '—'} · `,
+                ` · ${target.phase ? phaseDisplayLabel(target.phase) : '—'} · ${target.result || '—'} · `,
                 jsx('code', { children: target.id }),
                 target.why ? [jsx('br', { key: 'br' }), target.why] : null
               ]
@@ -2756,7 +2762,7 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
           key: 'g1',
           className: 'fc-m-grid2',
           children: [
-            field('phase', 'Phase', props => jsx('select', { ...props, ref: phaseRef, className: 'fc-input', children: HUMAN_DECISION_PHASES.map(p => jsx('option', { key: p, value: p, children: p })) })),
+            field('phase', 'Phase', props => jsx('select', { ...props, ref: phaseRef, className: 'fc-input', children: HUMAN_DECISION_PHASES.map(p => jsx('option', { key: p, value: p, children: phaseDisplayLabel(p) })) })),
             field('decision', 'Decision', input({ mono: true, placeholder: 'override_gate', list: 'fc-hd-decision-presets' }))
           ]
         }),
@@ -2981,7 +2987,7 @@ function DecisionRow({ ctx, d, gh, tier, findings, open, tab, flash, superseded,
             className: 'fc-dh-time',
             children: [jsx('time', { dateTime: d.ts, title: d.ts, children: fmtTrailClock(d.ts) }), jsx('small', { children: fmtAgo(d.ts) })]
           }),
-          jsx('span', { key: 'p', className: 'fc-dh-phase', 'data-phase': d.phase || '', title: d.phase || '', children: d.phase || '—' }),
+          jsx('span', { key: 'p', className: 'fc-dh-phase', 'data-phase': d.phase || '', title: phaseDisplayLabel(d.phase) || '', children: phaseDisplayLabel(d.phase) || '—' }),
           jsxs('div', {
             key: 'b',
             className: 'fc-dh-body',
@@ -3103,7 +3109,7 @@ function FoldChip({ fold, open, onToggle, children }) {
         onClick: onToggle,
         children: [
           jsx('span', { key: 'i', className: 'fc-dh-fold-ico', children: jsx(Icon, { name: 'chev', size: 12, className: 'fc-dh-fold-chev' }) }),
-          jsx('span', { key: 'p', className: 'fc-dh-phase', 'data-phase': fold.phase, children: fold.phase || '—' }),
+          jsx('span', { key: 'p', className: 'fc-dh-phase', 'data-phase': fold.phase, children: phaseDisplayLabel(fold.phase) || '—' }),
           jsxs('span', { key: 'l', className: 'fc-dh-fold-l', children: [jsx('b', { children: t.lead }), ` · ${t.detail} · `, jsx('span', { className: 'fc-mono', children: t.span })] }),
           jsx('span', { key: 'x', className: 'fc-dh-fold-x', children: open ? 'Collapse' : 'Expand' })
         ]
@@ -3360,7 +3366,7 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
               label: g,
               children: ps.map(p => {
                 const n = hasData ? phaseN(p) : 0
-                return opt(p, `${p} (${n})`, { disabled: n === 0 && phase !== p })
+                return opt(p, `${phaseDisplayLabel(p)} (${n})`, { disabled: n === 0 && phase !== p })
               })
             }))
           ], phase),
@@ -3770,7 +3776,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
         q ? ['q', `“${mentionsHoldout(q) ? '[redacted]' : q}”`] : null,
         repo ? ['repo', `repo ${repo}`] : null,
         tenant ? ['ws', [`workstream ${trailWsLabel(tenant, ghRepos)}`, BADGED_MODES.has(modeKind(tenant)) ? jsx('span', { key: 'm', className: 'fc-dh-mode', children: modeKind(tenant) }) : null]] : null,
-        phase ? ['phase', `phase ${phase}`] : null
+        phase ? ['phase', `phase ${phaseDisplayLabel(phase)}`] : null
       ].filter(Boolean)
     : []
   const body = ledgerState
@@ -4569,7 +4575,7 @@ function DesignApproval({ ctx, card, state: initial }) {
               'data-field': 'design-note',
               value: note,
               disabled: busy,
-              placeholder: approve ? 'Anything the implementer should know' : 'e.g. Attention banner should collapse to one line when clean',
+              placeholder: approve ? 'Anything the builder should know' : 'e.g. Attention banner should collapse to one line when clean',
               onChange: ev => setNote(ev?.target?.value ?? '')
             })
           ]
@@ -4679,7 +4685,7 @@ function TrailItem({ d, why, hideCard }) {
       jsxs('div', {
         className: 'fc-sb-trail-top',
         children: [
-          jsx('span', { className: 'fc-sb-tag', 'data-phase': phase || '', children: phase || '—' }),
+          jsx('span', { className: 'fc-sb-tag', 'data-phase': phase || '', children: phaseDisplayLabel(phase) || '—' }),
           jsx('span', { className: 'fc-sb-tag', 'data-tone': TRAIL_SB_TONE[tone] || undefined, 'data-result': result || '', children: result || '—' }),
           sup
             ? jsx('span', { className: 'fc-sb-trail-sup', title: `Superseded by ${(d.superseded_by || []).join(', ')}`, children: 'superseded' })
@@ -4733,7 +4739,7 @@ function TrailStrip({ tenant, trail, open, onToggle }) {
   if (!ds.length) return null
   const listId = `fc-sb-trail-${domSafe(tenant || '__ungrouped')}`
   const bad = ds.filter(d => resultTone(d.result) === 'bad' && !d.is_superseded)
-  const uniq = [...new Set(ds.map(d => barrierStr(d.phase)).filter(Boolean))]
+  const uniq = [...new Set(ds.map(d => phaseDisplayLabel(barrierStr(d.phase))).filter(Boolean))]
   const phases = uniq.length > 3 ? `${uniq.slice(0, 3).join(' · ')} · +${uniq.length - 3}` : uniq.join(' · ')
   const cap = 5
   return jsxs('div', {
@@ -5344,7 +5350,7 @@ function PhaseDurations({ m }) {
                 return jsxs('tr', {
                   key: phase,
                   children: [
-                    jsx('td', { key: 'p', children: jsx('span', { className: 'fc-ph', children: phase }) }),
+                    jsx('td', { key: 'p', children: jsx('span', { className: 'fc-ph', children: phaseDisplayLabel(phase) }) }),
                     jsx('td', { key: 'c', ...num(row.count ?? 0) }),
                     jsx('td', { key: 'd', ...num(row.done ?? 0) }),
                     jsx('td', { key: 'm', ...num(fmtDur(row.median_seconds)) }),
@@ -5619,7 +5625,7 @@ function revealSidebar() {
 
 const ACTIVE = new Set(['running', 'ready', 'todo', 'review'])
 const QUEUED = new Set(['ready', 'todo', 'review'])
-const PHASE_LABEL = { define: 'define', design: 'design', implement: 'implement', 'verify-diff': 'diff', 'verify-blackbox': 'black-box', other: 'other' }
+const PHASE_LABEL = { define: 'define', design: 'design', implement: 'build', 'verify-diff': 'diff', 'verify-blackbox': 'black-box', other: 'other' }
 const PHASE_RANK = { define: 0, design: 1, implement: 2, 'verify-diff': 3, 'verify-blackbox': 4, other: 5 }
 const WS_RANK = { attention: 0, active: 1, completed: 2 }
 // Same reject vocabulary as metrics.py `_REJECT_VERDICTS` (counts.rejected).
@@ -5896,7 +5902,7 @@ function unitStatus(cards, wsCards, f) {
   const running = latestCard(cards.filter(c => c.status === 'running'))
   if (running) {
     const impl = running.phase === 'implement'
-    return { state: 'running', tone: 'info', badge: impl ? 'Implementing' : 'Verifying', word: impl ? 'implementing' : 'verifying' }
+    return { state: 'running', tone: 'info', badge: impl ? 'Building' : 'Verifying', word: impl ? 'building' : 'verifying' }
   }
   if (f.panelHold) return { state: 'queued', tone: undefined, badge: 'Pending', word: 'panel consensus pending' }
   if (f.allDone) return { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed' }
@@ -6835,7 +6841,7 @@ function Seg({ label, items, value, onSelect, fit }) {
 }
 
 const STATUS_TILES = [['all', 'All', 'All cards in scope'], ['active', 'Active', 'Running, queued and in review'], ['attention', 'Needs action', 'Active blockers and human actions'], ['done', 'Done', 'Cleanly completed']]
-const PHASE_OPTIONS = [['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Implement'], ['verify', 'Verify']]
+const PHASE_OPTIONS = [['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Build'], ['verify', 'Verify']]
 
 // Three rows: title + Dashboard · Scope + Phase select · four disjoint status tiles.
 function SidebarHeader({ n, scope, setScope, status, setStatus, phase, setPhase }) {
@@ -7306,7 +7312,7 @@ function flowAria(flow) {
   const head = l.count ? `Fix round ${l.count}${l.max ? ` of ${l.max}` : ''}` : 'First pass'
   const check = s => (s === 'done' ? 'passed' : s === 'needs_input' ? 'inconclusive' : FLOW_WORD[s])
   const gate = flow.gate.state === 'merged' ? 'merged' : flow.gate.state === 'ready' ? 'ready to publish' : `${flow.gate.label.toLowerCase()} ${FLOW_WORD[flow.gate.state]}`
-  return `${head}: Implement ${flow.impl === 'attention' ? 'blocked' : FLOW_WORD[flow.impl]}, Diff check ${check(flow.diff)}, Black-box check ${check(flow.bb)}, ${gate}`
+  return `${head}: Build ${flow.impl === 'attention' ? 'blocked' : FLOW_WORD[flow.impl]}, Diff check ${check(flow.diff)}, Black-box check ${check(flow.bb)}, ${gate}`
 }
 // The return arc runs BB → Impl through grid row 3: one stretched dashed segment per column.
 function FlowLoop({ loop }) {
@@ -7321,7 +7327,7 @@ function FlowLoop({ loop }) {
     ]
   })
 }
-const FLOW_NODES = [['impl', 'Impl'], ['diff', 'Diff'], ['bb', 'BB'], ['gate', null]]
+const FLOW_NODES = [['impl', 'Build'], ['diff', 'Diff'], ['bb', 'BB'], ['gate', null]]
 function UnitFlowSvg({ flow }) {
   const loop = flow.fixLoop.state !== 'hidden'
   const nodes = FLOW_NODES.map(([k, label]) => {
@@ -7363,8 +7369,8 @@ function FrameStep({ label, state }) {
   })
 }
 
-const HIST_KIND = { implement: 'IMPL', 'verify-diff': 'DIFF', 'verify-blackbox': 'BB' }
-const HIST_NAME = { implement: 'Implement', 'verify-diff': 'Diff check', 'verify-blackbox': 'Black-box check' }
+const HIST_KIND = { implement: 'BUILD', 'verify-diff': 'DIFF', 'verify-blackbox': 'BB' }
+const HIST_NAME = { implement: 'Build', 'verify-diff': 'Diff check', 'verify-blackbox': 'Black-box check' }
 function HistRow({ card: c, unitCards, onOpen }) {
   const sup = isSupersededVerdict(c, unitCards)
   const tone = verdictTone(c.verdict)
@@ -7976,7 +7982,7 @@ function YourTurnCard({ attrs, sessionId }) {
 export {
   validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, verdictTone, computeWorkstreamPanels, sparkPoints, sparkPath,
   workstreamMode, computeWorkstreamArenas, evidencePills, summarizeHarnessBadge,
-  isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, stripHoldout, foldRoutineDecisions, groupTrailRows,
+  isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, phaseDisplayLabel, stripHoldout, foldRoutineDecisions, groupTrailRows,
   buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath,
   safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView, localVerification, publishEligibility,
   publishRequestBody, formatHarnessAudit, designApprovalState,
