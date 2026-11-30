@@ -23,6 +23,8 @@ PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Remote GitHub CI pre-gate before Phase 3b: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.
 GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
+# Merge Gate trunk-overlap handling: `strict` blocks any overlap; `conflicts_only` waives GitHub-MERGEABLE overlap.
+OVERLAP_REBASE_POLICIES: tuple[str, ...] = ("strict", "conflicts_only")
 # Phase 3a deterministic gate states (overall, Layer A, formal spec and CI sub-gates).
 PHASE_3A_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
 # `trail.db` decision name of the immutable, `head_sha`-pinned Phase 3a receipt.

@@ -109,6 +109,12 @@ config_schema:
     default: auto
     label: "Default CI pre-gate before AI verification"
     description: "auto requires green remote CI before spawning rigor high verify panels on published PRs (standard runs in parallel with CI); always requires green CI before any Phase 3b AI verification; never runs local Phase 3a only (the Merge Gate still enforces CI). Unpublished local branches always skip the remote CI pre-gate."
+  default_overlap_rebase_policy:
+    type: str
+    choices: [strict, conflicts_only]
+    default: strict
+    label: "Default Merge Gate trunk-overlap policy"
+    description: "strict blocks the Merge Gate at Tier 1 whenever trunk and the PR touched the same file (overlap_rebase_required); conflicts_only allows that overlap only when GitHub reports the PR MERGEABLE and not DIRTY/CONFLICTING. Actual conflicts, workflow_rebase_required and unknown mergeability always block."
   verify_panel:
     type: list
     default: []

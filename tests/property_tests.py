@@ -616,6 +616,64 @@ class TestPhase3aProperties(unittest.TestCase):
             self.assertIn(norm, vocabulary.GATE_VERIFY_ON_CI_POLICIES)
 
 
+pr_gate = _load("repos.pr_gate")
+DRIFT_POLICIES = st.sampled_from(
+    ["clean", "disjoint", "lockfile_only", "overlap_rebase_required", "workflow_rebase_required", "unavailable"]
+)
+MERGEABLE = st.sampled_from(["MERGEABLE", "CONFLICTING", "UNKNOWN", ""])
+MERGE_STATES = st.sampled_from(["CLEAN", "DIRTY", "CONFLICTING", "BLOCKED", "UNSTABLE", "BEHIND", "UNKNOWN", ""])
+
+
+class TestOverlapRebasePolicyProperties(unittest.TestCase):
+    @BOUNDED
+    @given(value=st.one_of(st.text(max_size=16), st.none(), st.integers(), st.booleans(),
+                           st.sampled_from([" Strict", "CONFLICTS_ONLY ", "default", "inherit"])))
+    def test_policy_values_fail_closed(self, value: Any) -> None:
+        try:
+            norm = config.strict_overlap_rebase_policy(value, source="overlap_rebase_policy")
+        except ValueError:
+            self.assertFalse(isinstance(value, str) and value.strip().lower() in vocabulary.OVERLAP_REBASE_POLICIES)
+        else:
+            self.assertEqual(norm, value.strip().lower())
+            self.assertIn(norm, vocabulary.OVERLAP_REBASE_POLICIES)
+
+    @BOUNDED
+    @given(
+        policy=st.one_of(st.sampled_from(["strict", "conflicts_only", "", "Conflicts_Only"]), st.text(max_size=8)),
+        drift_policy=DRIFT_POLICIES,
+        ok=st.booleans(),
+        mergeable=MERGEABLE,
+        state=MERGE_STATES,
+        files=st.lists(REL_PATH, max_size=3),
+    )
+    def test_waiver_truth_table(self, policy: str, drift_policy: str, ok: bool, mergeable: str, state: str,
+                                files: list[str]) -> None:
+        drift = {
+            "ok": ok, "policy": drift_policy, "has_overlap": bool(files), "overlapping_files": list(files),
+            "rebase_required": drift_policy in {"overlap_rebase_required", "workflow_rebase_required"},
+        }
+        snapshot = json.loads(json.dumps(drift))
+        out = pr_gate.evaluate_overlap_rebase_drift(
+            drift, overlap_rebase_policy=policy, mergeable_u=mergeable, merge_state_u=state
+        )
+        self.assertEqual(drift, snapshot)
+        waive = (policy == "conflicts_only" and ok and drift_policy == "overlap_rebase_required"
+                 and mergeable == "MERGEABLE" and state not in {"DIRTY", "CONFLICTING"})
+        self.assertIs(out["overlap_waived"], waive)
+        self.assertEqual(out["overlap_rebase_policy"], "conflicts_only" if policy == "conflicts_only" else "strict")
+        self.assertEqual((out["overlapping_files"], out["has_overlap"]), (snapshot["overlapping_files"],
+                                                                          snapshot["has_overlap"]))
+        if waive:
+            self.assertEqual((out["policy"], out["rebase_required"]), ("overlap_allowed", False))
+            self.assertTrue(out["waiver_reason"])
+            self.assertFalse(any(t in out["waiver_reason"].lower() for t in vocabulary.GATE_LOOSENING_TOKENS))
+        else:
+            self.assertEqual((out["policy"], out["rebase_required"]), (drift_policy, snapshot["rebase_required"]))
+            self.assertIsNone(out["waiver_reason"])
+        if drift_policy == "workflow_rebase_required":
+            self.assertTrue(out["rebase_required"])
+
+
 def _load_formal_tool() -> types.ModuleType:
     if "_formal_trace_check_props" not in sys.modules:
         spec = importlib.util.spec_from_file_location("_formal_trace_check_props", ROOT / "tools" /

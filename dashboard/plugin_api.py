@@ -213,6 +213,24 @@ def _safe_publish_policy(info: Optional[dict[str, Any]] = None) -> Optional[str]
         return None
 
 
+def _safe_overlap_rebase_policy(info: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Effective Merge Gate ``overlap_rebase_policy``, or None when a stored value or config.yaml is invalid.
+
+    Never falls back to ``"conflicts_only"`` (or any value) on bad config: ``None`` marks it unknown.
+    """
+    try:
+        if info is None:
+            return _config.resolve_default_overlap_rebase_policy()
+        return _config.resolve_overlap_rebase_policy(repo=info)
+    except ValueError:
+        return None
+
+
+def _explicit_overlap_rebase_policy(info: dict[str, Any]) -> Optional[str]:
+    value = info.get("overlap_rebase_policy")
+    return value if isinstance(value, str) and value else None
+
+
 def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
     return {
         "merge_policy": settings.get("default_merge_policy") or "auto",
@@ -221,6 +239,7 @@ def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
         "design_provider": settings.get("design_provider") or "auto",
         "design_approval": settings.get("design_approval") or "ask",
         "default_rigor": settings.get("default_rigor") or "standard",
+        "overlap_rebase_policy": _safe_overlap_rebase_policy(),
     }
 
 
@@ -262,6 +281,8 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "resolved_design_provider": resolved_provider,
         "default_rigor": info.get("default_rigor") or None,
         "effective_default_rigor": _safe_rigor(slug),
+        "overlap_rebase_policy": _explicit_overlap_rebase_policy(info),
+        "effective_overlap_rebase_policy": _safe_overlap_rebase_policy({**info, "slug": slug}),
         "has_required_checks": bool(info.get("has_required_checks")),
         "models": _config.resolve_all_phase_models(repo_slug=slug),
         "harness": _harness.summarize_harness_readonly(info.get("path")),

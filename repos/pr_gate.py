@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from ..config import get_repo
+from ..config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
 from ..validators import normalize_repo, validate_default_branch, validate_pr_number
 from ..vocabulary import scrub_loosening_hints
@@ -658,6 +658,51 @@ def _paginate_contexts(
     return contexts, bool(ctx_more and ctx_cursor)
 
 
+_OVERLAP_WAIVER_REASON = "overlap_rebase_policy=conflicts_only; GitHub reports MERGEABLE"
+
+
+def evaluate_overlap_rebase_drift(
+    trunk_drift: Optional[dict[str, Any]],
+    *,
+    overlap_rebase_policy: str,
+    mergeable_u: str,
+    merge_state_u: str,
+) -> Optional[dict[str, Any]]:
+    """Apply the Merge Gate ``overlap_rebase_policy`` to an `assess_trunk_drift` result (pure, non-mutating).
+
+    Only ``conflicts_only`` + ``policy == "overlap_rebase_required"`` + GitHub ``MERGEABLE`` (and a merge
+    state other than ``DIRTY`` / ``CONFLICTING``) waives the rebase: ``policy`` becomes ``overlap_allowed`` and
+    ``rebase_required`` ``False`` while ``overlapping_files`` / ``has_overlap`` are preserved. Any other policy
+    value is treated as ``strict``; ``workflow_rebase_required`` and unknown mergeability are never waived.
+    """
+    if not isinstance(trunk_drift, dict):
+        return trunk_drift
+    effective = "conflicts_only" if overlap_rebase_policy == "conflicts_only" else "strict"
+    out = dict(trunk_drift)
+    github_mergeable = mergeable_u == "MERGEABLE" and merge_state_u not in {"DIRTY", "CONFLICTING"}
+    waive = (
+        effective == "conflicts_only"
+        and bool(out.get("ok"))
+        and out.get("policy") == "overlap_rebase_required"
+        and github_mergeable
+    )
+    if waive:
+        out["policy"] = "overlap_allowed"
+        out["rebase_required"] = False
+    out["overlap_rebase_policy"] = effective
+    out["overlap_waived"] = waive
+    out["waiver_reason"] = _OVERLAP_WAIVER_REASON if waive else None
+    return out
+
+
+def _resolve_gate_overlap_policy(repo_entry: Optional[dict[str, Any]]) -> str:
+    """Effective ``overlap_rebase_policy`` for the gate; invalid or unreadable config fails closed to ``strict``."""
+    try:
+        return resolve_overlap_rebase_policy(repo=repo_entry)
+    except ValueError:
+        return "strict"
+
+
 def _gate_tier1(
     tiers: dict[int, list[str]], mergeable_u: str, merge_state_u: str, trunk_drift: Optional[dict[str, Any]],
 ) -> None:
@@ -777,6 +822,11 @@ def _inspect_pr_gate(
         default_branch=default_branch, pr_number=int(pr_number), remote=remote,
     )
 
+    overlap_rebase_policy = _resolve_gate_overlap_policy(repo_entry)
+    trunk_drift = evaluate_overlap_rebase_drift(
+        trunk_drift, overlap_rebase_policy=overlap_rebase_policy, mergeable_u=mergeable_u, merge_state_u=merge_state_u,
+    )
+
     # A BLOCKED/failing rollup is the approval gate's doing when every actual CI check is clean.
     rollup_from_approval = bool(approval_gates) and not failed and not pending and not contexts_truncated
 
@@ -833,6 +883,7 @@ def _inspect_pr_gate(
         "pending_review_automations": pending_automations,
         "had_previous_passing_ci": _had_previous_passing_ci(data),
         "trunk_drift": trunk_drift,
+        "overlap_rebase_policy": overlap_rebase_policy,
         "patch_continuity": patch_continuity,
         "formal_spec_gate": formal_spec_gate,
         "blocker_tiers": {str(tier): list(tiers[tier]) for tier in (1, 2, 3, 4)},

@@ -235,7 +235,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(
                     body["defaults"],
                     {"merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": 3, "design_provider": "auto",
-                     "design_approval": "ask", "default_rigor": "standard"},
+                     "design_approval": "ask", "default_rigor": "standard", "overlap_rebase_policy": "strict"},
                 )
                 item = body["repos"][0]
                 for key in ("slug", "repo", "url", "path", "default_branch", "merge_policy", "publish_policy", "max_fix_rounds",
