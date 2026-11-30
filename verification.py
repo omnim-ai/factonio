@@ -263,6 +263,63 @@ def _dissent_evidence(lanes: list[dict[str, Any]]) -> str:
     return "; ".join(shown) + (f" (+{extra} more)" if extra > 0 else "")
 
 
+def _normalize_panel_lane(raw: Any) -> dict[str, Any]:
+    """Shallow copy of one panel lane with normalized ``verdict``/``bucket``/``complete``/``label``."""
+    lane = dict(raw or {})
+    verdict = lane.get("verdict")
+    verdict = str(verdict).strip().lower() if verdict is not None and str(verdict).strip() else None
+    status = str(lane.get("status") or "").strip().lower()
+    lane.update({
+        "verdict": verdict,
+        "bucket": verdict_bucket(verdict),
+        "complete": status == "done" and verdict is not None,
+        "label": _lane_label(lane),
+    })
+    return lane
+
+
+def _collect_lane_evidence(
+    lane: dict[str, Any], findings: list[dict[str, Any]], limits: list[dict[str, Any]]
+) -> None:
+    for key, sink in (("findings", findings), ("disclosed_limits", limits)):
+        for item in _lane_items(lane, key):
+            sink.append({"lane": lane["label"], "vendor": lane.get("vendor"), "phase": lane.get("phase"), "item": item})
+
+
+def _panel_consensus(
+    norm_lanes: list[dict[str, Any]], buckets: dict[str, list[str]], vendors: list[str]
+) -> tuple[str, str]:
+    """Precedence mirrors ``panel_consensus.qnt``: reject > inconclusive > pending > pass > degenerate."""
+    if buckets["reject"]:
+        return "reject", f"{len(buckets['reject'])} lane(s) rejected"
+    if buckets["inconclusive"]:
+        return "inconclusive", f"{len(buckets['inconclusive'])} lane(s) inconclusive"
+    if any(not lane["complete"] for lane in norm_lanes):
+        return "pending", f"{len(buckets['pending'])} lane(s) still pending"
+    if len(norm_lanes) >= 2 and len(vendors) >= 2:
+        return "pass", f"all {len(norm_lanes)} lanes passed across {len(vendors)} vendor families"
+    return "inconclusive", (
+        f"degenerate panel: {len(norm_lanes)} lane(s) across {len(vendors)} known vendor famil"
+        f"{'y' if len(vendors) == 1 else 'ies'}; a pass needs >= 2 lanes and >= 2 vendors"
+    )
+
+
+def _panel_disagreement(
+    norm_lanes: list[dict[str, Any]], buckets: dict[str, list[str]]
+) -> tuple[bool, Optional[str]]:
+    decided = [b for b in ("pass", "reject", "inconclusive") if buckets[b]]
+    if len(decided) <= 1:
+        return False, None
+    parts = [f"{b}: {', '.join(buckets[b])}" for b in decided]
+    summary = "Panel lanes disagree -- " + "; ".join(parts)
+    evidence = _dissent_evidence(norm_lanes)
+    if evidence:
+        summary += ". Dissenting evidence: " + evidence
+    if buckets["pending"]:
+        summary += f" ({len(buckets['pending'])} lane(s) still pending)"
+    return True, summary + "."
+
+
 def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
     """Fail-closed consensus over high-rigor verification panel lanes.
 
@@ -278,57 +335,18 @@ def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
     limits: list[dict[str, Any]] = []
     vendors: list[str] = []
     for raw in lanes or []:
-        lane = dict(raw or {})
-        verdict = lane.get("verdict")
-        verdict = str(verdict).strip().lower() if verdict is not None and str(verdict).strip() else None
-        bucket = verdict_bucket(verdict)
-        status = str(lane.get("status") or "").strip().lower()
-        complete = status == "done" and verdict is not None
-        label = _lane_label(lane)
-        lane.update({"verdict": verdict, "bucket": bucket, "complete": complete, "label": label})
+        lane = _normalize_panel_lane(raw)
         norm_lanes.append(lane)
         vendor = _known_vendor(lane.get("vendor"))
         if vendor and vendor not in vendors:
             vendors.append(vendor)
-        if bucket is not None and (complete or bucket != "pass"):
-            buckets[bucket].append(label)
-        else:
-            buckets["pending"].append(label)
-        for key, sink in (("findings", findings), ("disclosed_limits", limits)):
-            items = lane.get(key)
-            if isinstance(items, (list, tuple)):
-                for item in items:
-                    sink.append({"lane": label, "vendor": lane.get("vendor"), "phase": lane.get("phase"), "item": item})
-            elif items:
-                sink.append({"lane": label, "vendor": lane.get("vendor"), "phase": lane.get("phase"), "item": items})
+        bucket = lane["bucket"]
+        decided = bucket is not None and (lane["complete"] or bucket != "pass")
+        buckets[bucket if decided else "pending"].append(lane["label"])
+        _collect_lane_evidence(lane, findings, limits)
 
-    if buckets["reject"]:
-        consensus, reason = "reject", f"{len(buckets['reject'])} lane(s) rejected"
-    elif buckets["inconclusive"]:
-        consensus, reason = "inconclusive", f"{len(buckets['inconclusive'])} lane(s) inconclusive"
-    elif any(not lane["complete"] for lane in norm_lanes):
-        consensus, reason = "pending", f"{len(buckets['pending'])} lane(s) still pending"
-    elif len(norm_lanes) >= 2 and len(vendors) >= 2:
-        consensus, reason = "pass", f"all {len(norm_lanes)} lanes passed across {len(vendors)} vendor families"
-    else:
-        consensus = "inconclusive"
-        reason = (
-            f"degenerate panel: {len(norm_lanes)} lane(s) across {len(vendors)} known vendor famil"
-            f"{'y' if len(vendors) == 1 else 'ies'}; a pass needs >= 2 lanes and >= 2 vendors"
-        )
-
-    decided = [b for b in ("pass", "reject", "inconclusive") if buckets[b]]
-    has_disagreement = len(decided) > 1
-    disagreement_summary: Optional[str] = None
-    if has_disagreement:
-        parts = [f"{b}: {', '.join(buckets[b])}" for b in decided]
-        disagreement_summary = "Panel lanes disagree -- " + "; ".join(parts)
-        evidence = _dissent_evidence(norm_lanes)
-        if evidence:
-            disagreement_summary += ". Dissenting evidence: " + evidence
-        if buckets["pending"]:
-            disagreement_summary += f" ({len(buckets['pending'])} lane(s) still pending)"
-        disagreement_summary += "."
+    consensus, reason = _panel_consensus(norm_lanes, buckets, vendors)
+    has_disagreement, disagreement_summary = _panel_disagreement(norm_lanes, buckets)
 
     return {
         "consensus": consensus,
@@ -525,24 +543,13 @@ def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str
     return out
 
 
-def load_panel_lanes(
-    db_path: Path,
-    *,
-    panel_ids: Optional[list[str]] = None,
-    tenant: Optional[str] = None,
-    pr_number: Optional[int] = None,
-    branch: Optional[str] = None,
-    assignee: str = WORKER_PROFILE,
-) -> dict[str, list[dict[str, Any]]]:
-    """Read panel verification cards from `kanban.db` (read-only), grouped by ``panel_id``.
-
-    ``pr_number`` keeps only PR-target lanes for that PR; ``branch`` only local-branch-target lanes
-    for that branch.
-    """
+def _query_panel_tasks(
+    db_path: Path, *, assignee: str, tenant: Optional[str], panel_ids: Optional[list[str]]
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Read-only panel card rows plus their runs; ``([], {})`` when the DB is missing or unreadable."""
     conn = open_kanban_ro(db_path)
     if conn is None:
-        return {}
-    grouped: dict[str, list[dict[str, Any]]] = {}
+        return [], {}
     try:
         with closing(conn):
             where = ["assignee = ?", "body LIKE ?"]
@@ -562,24 +569,45 @@ def load_panel_lanes(
                 ).fetchall()
             ]
             if not tasks:
-                return {}
-            runs_by_task = load_runs_by_task(conn, [t["id"] for t in tasks])
+                return [], {}
+            return tasks, load_runs_by_task(conn, [t["id"] for t in tasks])
     except sqlite3.Error:
-        return {}
+        return [], {}
 
+
+def _lane_matches_filters(lane: dict[str, Any], *, pr_number: Optional[int], branch: Optional[str]) -> bool:
+    if pr_number is not None and int((lane.get("pr") or {}).get("number") or -1) != int(pr_number):
+        return False
+    if branch is None:
+        return True
+    local = lane.get("local_target") or {}
+    return lane.get("pr") is None and local.get("source") == "card" and local.get("branch") == branch
+
+
+def load_panel_lanes(
+    db_path: Path,
+    *,
+    panel_ids: Optional[list[str]] = None,
+    tenant: Optional[str] = None,
+    pr_number: Optional[int] = None,
+    branch: Optional[str] = None,
+    assignee: str = WORKER_PROFILE,
+) -> dict[str, list[dict[str, Any]]]:
+    """Read panel verification cards from `kanban.db` (read-only), grouped by ``panel_id``.
+
+    ``pr_number`` keeps only PR-target lanes for that PR; ``branch`` only local-branch-target lanes
+    for that branch.
+    """
+    tasks, runs_by_task = _query_panel_tasks(db_path, assignee=assignee, tenant=tenant, panel_ids=panel_ids)
+    grouped: dict[str, list[dict[str, Any]]] = {}
     wanted = set(panel_ids or [])
     for task in tasks:
         tag = parse_panel_tag(task.get("body"))
         if tag is None or (wanted and tag["panel_id"] not in wanted):
             continue
         lane = panel_lane(task, runs_by_task.get(task["id"], []), tag)
-        if pr_number is not None and int((lane.get("pr") or {}).get("number") or -1) != int(pr_number):
-            continue
-        if branch is not None:
-            local = lane.get("local_target") or {}
-            if lane.get("pr") is not None or local.get("source") != "card" or local.get("branch") != branch:
-                continue
-        grouped.setdefault(tag["panel_id"], []).append(lane)
+        if _lane_matches_filters(lane, pr_number=pr_number, branch=branch):
+            grouped.setdefault(tag["panel_id"], []).append(lane)
     return grouped
 
 
@@ -833,31 +861,33 @@ def local_branch_verification_status(
     return out
 
 
+# Exact precedence order: skills win over titles; first match wins within each table.
+_SKILL_PHASE_ORDER: tuple[tuple[str, str], ...] = (
+    ("factonio:verify-diff", "verify-diff"),
+    ("factonio:verify-blackbox", "verify-blackbox"),
+    ("factonio:define", "define"),
+    ("factonio:design", "design"),
+    ("factonio:implement", "implement"),
+)
+_TITLE_PHASE_RULES: tuple[tuple[str, Optional[str], str], ...] = (
+    ("[define]", "definition:", "define"),
+    ("[design]", "design:", "design"),
+    ("[verify:diff]", "diff check", "verify-diff"),
+    ("[verify:blackbox]", "black-box", "verify-blackbox"),
+    ("[implement]", None, "implement"),
+)
+
+
 def classify_phase(task: dict[str, Any]) -> str:
     """Classify a Factonio Kanban card into its pipeline phase."""
-    skills = parse_json_list(task.get("skills"))
-    skill_set = {s.lower() for s in skills}
-    if "factonio:verify-diff" in skill_set:
-        return "verify-diff"
-    if "factonio:verify-blackbox" in skill_set:
-        return "verify-blackbox"
-    if "factonio:define" in skill_set:
-        return "define"
-    if "factonio:design" in skill_set:
-        return "design"
-    if "factonio:implement" in skill_set:
-        return "implement"
+    skill_set = {s.lower() for s in parse_json_list(task.get("skills"))}
+    for skill, phase in _SKILL_PHASE_ORDER:
+        if skill in skill_set:
+            return phase
     title = str(task.get("title") or "").lower()
-    if title.startswith("[define]") or "definition:" in title:
-        return "define"
-    if title.startswith("[design]") or "design:" in title:
-        return "design"
-    if title.startswith("[verify:diff]") or "diff check" in title:
-        return "verify-diff"
-    if title.startswith("[verify:blackbox]") or "black-box" in title:
-        return "verify-blackbox"
-    if title.startswith("[implement]"):
-        return "implement"
+    for prefix, needle, phase in _TITLE_PHASE_RULES:
+        if title.startswith(prefix) or (needle is not None and needle in title):
+            return phase
     return "other"
 
 

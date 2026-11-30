@@ -117,7 +117,8 @@
         "`verification` owns phase classification, panel / arena / mode stamp parsing, card targets and verdicts, panel consensus and local-branch verification status, re-exported unchanged by `metrics` and `orchestrator`",
         "`watchdog.scan_stuck_cards` reads comments, latest runs and events in batched chunked queries instead of per-card queries",
         "`verification.py` stays byte-identical since the `panel-consensus-formal` `sync_commit`, so the required Quint model of `aggregate_panel_verdicts` is in sync; editing it without re-proving the model fails `harness check --base` and `harness audit` closed",
-        "`verification.valid_layer_a_receipt` (mapping, `ran` / `ok` true, every boolean sub-flag (`vocabulary.LAYER_A_BOOL_FLAGS` or any `*_ok` key) exactly `true`, no `false` / `null` value, no holdout reference) and `local_branch_verification_status` accept a missing Black-Box card only for the newest non-superseded `layer_a_deterministic` `spawn_verify` row naming a matching `verify-diff` card at the exact `(branch, base_branch, head_sha)`; a missing, malformed, mismatched or failing receipt stays `pending` (tests.test_mutation_hardening, tests.test_blackbox_layer_a)"
+        "`verification.valid_layer_a_receipt` (mapping, `ran` / `ok` true, every boolean sub-flag (`vocabulary.LAYER_A_BOOL_FLAGS` or any `*_ok` key) exactly `true`, no `false` / `null` value, no holdout reference) and `local_branch_verification_status` accept a missing Black-Box card only for the newest non-superseded `layer_a_deterministic` `spawn_verify` row naming a matching `verify-diff` card at the exact `(branch, base_branch, head_sha)`; a missing, malformed, mismatched or failing receipt stays `pending` (tests.test_mutation_hardening, tests.test_blackbox_layer_a)",
+        "`verification.aggregate_panel_verdicts`, `load_panel_lanes` and `classify_phase` stay at `CC <= 7` through same-module helpers (`_normalize_panel_lane`, `_collect_lane_evidence`, `_panel_consensus`, `_panel_disagreement`, `_query_panel_tasks`, `_lane_matches_filters`) and the `_SKILL_PHASE_ORDER` / `_TITLE_PHASE_RULES` tables (Compliance PR 4b), preserving the `panel_consensus.qnt` precedence, reason / disagreement text, shallow-copy non-mutation and the `open_kanban_ro` patch seam"
       ]
     },
     {
@@ -570,7 +571,7 @@
         "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 1 (deep Show decision jumps, base-poll audit/signal refresh, 409 drift heads)",
         "CHANGELOG Unreleased and docs/architecture.md document Unit 2 fix round 2 (ConfirmModal focus trap across disabled and busy controls)",
         "CHANGELOG Unreleased and docs/architecture.md document the Unit 2 canonical (fully resolved) `settings_lock` target",
-        "pyproject.toml is the single lint/type floor: `uvx ruff check .` selects E9, F, B and C901 (max-complexity 15, only FastAPI B008 ignored in dashboard/plugin_api.py) and `uvx mypy` checks the typed core modules listed in `[tool.mypy] files`; CI's `Lint & manifest` job and the required `ruff-static` / `mypy-core` hooks run both with no extra arguments",
+        "pyproject.toml is the single lint/type floor: `uvx ruff check .` selects E9, F, B and C901 (max-complexity 10, only FastAPI B008 ignored in dashboard/plugin_api.py) and `uvx mypy` checks the typed core modules listed in `[tool.mypy] files`; CI's `Lint & manifest` job and the required `ruff-static` / `mypy-core` hooks run both with no extra arguments",
         "CHANGELOG Unreleased, docs/development.md, docs/architecture.md and the AGENTS.md Rule-to-Enforcer Ledger document the Unit 9 quality floor (pyproject.toml Ruff + incremental mypy, CI and harness hooks, architecture invariants)",
         "`tools/code_health_check.py` (required `code-health` hook: `max_crap: 10`, `max_clone_percent: 5`, `changed_only: true`) computes Ruff-identical McCabe complexity and CRAP for the production Python functions changed since `FACTONIO_BASE_REF` (coverage from `FACTONIO_COVERAGE_JSON`, else the static CC floor; one flat dispatch chain is exempt) plus a pinned `npx --yes jscpd@4.0.5` DRY check, read-only and exit 0 on an empty diff; CI's `tests` job writes coverage JSON (coverage==7.8.0) to a temp dir outside the checkout and passes `FACTONIO_COVERAGE_JSON` to `harness check --run-hooks`",
         "`tools/code_health_check.py` reads changed paths NUL-delimited and per-file literal-pathspec `git diff -U0` hunks, so committed `café.py`, `my \"file\".py` and `tab<TAB>mod.py` with a CC > 10 function fail `--base HEAD~1` exactly like `--all`, and jscpd receives the exact paths after `--`",
@@ -588,7 +589,8 @@
         "CHANGELOG Unreleased and docs/architecture.md document the additive `GET /cards` `workstreams` `max_fix_rounds` / `merged_prs` enrichment (Sidebar IA v2 Unit 1 metrics-workstream-enrichment)",
         "`uvx mypy` checks 100% of the production plugin (all 18 top-level modules and the `dashboard`, `harness`, `repos`, `trail` subpackages) plus every script under `tools/` (the `\"tools\"` entry; 23 `[tool.mypy] files` entries, 50 source files) with 0 errors, also from a hyphenated checkout such as `factonio-hyphen-check/`",
         "`uvx ruff check --select C901 --config \"lint.mccabe.max-complexity=10\" __init__.py agent_tools.py arena.py eval_skills.py issues.py metrics.py dashboard tools/formal_trace_check.py orchestrator.py` reports 0 violations (Compliance PR 3 Cohort 1), and `python3 tools/code_health_check.py --base origin/main --json` stays `ok: true` with coverage-weighted CRAP <= 10",
-        "`uvx ruff check --select C901 --config \"lint.mccabe.max-complexity=10\" config.py repos trail watchdog.py tools` reports 0 violations (Compliance PR 4a Cohort 2a), and `python3 tools/code_health_check.py --files` over `config.py`, `repos/`, `trail/`, `watchdog.py` and `tools/capture_readme_media.py` stays `ok: true` with static and coverage-weighted CRAP <= 10"
+        "`uvx ruff check --select C901 --config \"lint.mccabe.max-complexity=10\" config.py repos trail watchdog.py tools` reports 0 violations (Compliance PR 4a Cohort 2a), and `python3 tools/code_health_check.py --files` over `config.py`, `repos/`, `trail/`, `watchdog.py` and `tools/capture_readme_media.py` stays `ok: true` with static and coverage-weighted CRAP <= 10",
+        "`pyproject.toml` sets `[tool.ruff.lint.mccabe] max-complexity = 10`, so `uvx ruff check .` reports 0 `C901` violations across production, `tools/` and `tests/` with no ignores or `# noqa` (Compliance PR 4b), and `python3 tools/code_health_check.py --files verification.py --json` stays `ok: true` with static and coverage-weighted CRAP <= 10"
       ]
     },
     {
@@ -618,7 +620,7 @@
         "The Decision History CSS coverage gate in tests.test_desktop_plugin keeps `assertGreater(len(trail_rules), 60)` (Unit 2 fix round 3 restores the base threshold)",
         "tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording pin package identity, `_kanban_db()`, atomic `save_settings` and domain/CLI/tool/Dashboard trail-row parity with zero duplicates and a gate-loosening-free `trail --audit`",
         "Unit 2 fix round 1 regressions (subprocess-with-timeout nested `settings_lock` + `save_settings` across relative/absolute, lexical-alias and symlinked-parent spellings, cross-process `flock` exclusion on an aliased lock, and `restack_pr` recording no `pr_gate` row) are covered in tests.test_dashboard_identity_and_settings and tests.test_unified_trail_recording",
-        "tests.test_architecture_invariants pins the quality floor (pyproject.toml Ruff E9/F/B/C901 with max-complexity <= 15, every `[tool.mypy] files` entry exists, CI runs `uvx ruff check .` and `uvx mypy`), the 5-layer import DAG and the stdlib-only `python3 -S tools/eval_skills.py` import closure",
+        "tests.test_architecture_invariants pins the quality floor (pyproject.toml Ruff E9/F/B/C901 with max-complexity <= 10, every `[tool.mypy] files` entry exists, CI runs `uvx ruff check .` and `uvx mypy`), the 5-layer import DAG and the stdlib-only `python3 -S tools/eval_skills.py` import closure",
         "Verification Stack Phase 2: `tests/property_tests.py` (required `property-tests` hook; not `test_*.py`, so plain discovery stays dependency-free) and `tests/test_verification_stack_phase2.py` cover multi-stack fixture repos, ratcheted architecture scaffolding, `code_health` metadata / env / gate loosening, the verify-blackbox script allowlist and `tools/code_health_check.py`; tests.test_architecture_invariants adds `TestPureCore` and `TestStableDependencies` ratchets",
         "Verification Stack Phase 3: `tests/test_mutation_hardening.py` (dedicated, separate from the behavioral suites) kills well above 80% of `python3 tools/mutation_check.py --all --json` mutants across validators, vocabulary and verification, and `tests/test_verification_stack_phase3.py` covers the mutation hook contract, `mutation_tools` scaffolding, probe sensitivity and the mutator CLI",
         "Verification Stack Phase 3 fix round 1: `tests/test_verification_stack_phase3.py` `TestMutationCheckFixRound1` fails a weak suite and passes a strong one for runtime guard branches (differential and `--all`) and decorator-only edits (sync, multiline `async def`, method), and rejects non-canonical manifest targets / `--files` arguments with exit 2",
@@ -635,7 +637,8 @@
         "PR #64 fix round 5 regressions (a scenario that leaves a read-only `$TMPDIR` and `$TMPDIR/sub` still has its private TMPDIR fully removed; a failed or incomplete teardown fails Layer A closed with the path-free `Temporary directory cleanup failed.`; a TMPDIR swapped for a symlink is unlinked, never followed; deterministic Layer A metrics follow the `compute_metrics` assignee filter by the Diff card assignee, a missing Diff card staying `inconclusive`) are covered in tests.test_blackbox_layer_a.TestLayerATempDirCleanup and tests.test_blackbox_layer_a.TestLayerAMetricsAssigneeScope",
         "Sidebar IA v2 Unit 1 enrichment (max_fix_rounds repo override / config default / global 3 / unknown and invalid values, merged_prs tenant and (repo, pr_number) matching beyond the 100-row window, refused / queued / superseded exclusion, dedupe and sort, holdout repo withholding, corrupt-store fail-closed and read-only non-creation) is covered in tests.test_watchdog_metrics_api.TestWorkstreamEnrichment; the trail facade `__all__` adds merged_prs_from_trail / workstream_repos_from_trail (tests.test_trail_package)",
         "PR #69 fix round 1 regressions (oversized URL PR number on an unrelated tenant, invalid YAML / invalid UTF-8 / non-mapping / unreadable config.yaml, explicit null repo and default budgets, absent config.yaml default 3 and non-creation, via thread_cards and HTTP GET /cards) are covered in tests.test_watchdog_metrics_api.TestWorkstreamEnrichmentFailClosed",
-        "TestQualityFloor in tests.test_architecture_invariants derives every top-level production module and production subpackage dynamically and fails unless each, plus the `\"tools\"` directory entry covering every `tools/*.py` script, is listed in `[tool.mypy] files` with `explicit_package_bases` and `warn_redundant_casts` enabled"
+        "TestQualityFloor in tests.test_architecture_invariants derives every top-level production module and production subpackage dynamically and fails unless each, plus the `\"tools\"` directory entry covering every `tools/*.py` script, is listed in `[tool.mypy] files` with `explicit_package_bases` and `warn_redundant_casts` enabled",
+        "tests.test_architecture_invariants `_cycles` (Tarjan state in `_Tarjan`), tests.test_eval_skills `_fix_round2_cases` (the same 601 ordered cases built by section helpers) and tests.test_verify_harness `test_default_audit_gates_against_pinned_base_commit` (mutators and assertions as class helpers, same 4 subtests) stay under `CC 10`; TestQualityFloor requires `max-complexity <= 10`"
       ]
     }
   ],
@@ -652,7 +655,7 @@
       "kind": "static_check",
       "command": "uvx ruff check .",
       "optional": false,
-      "description": "Ruff E9, F, B and C901 (max-complexity 15) from pyproject.toml."
+      "description": "Ruff E9, F, B and C901 (max-complexity 10) from pyproject.toml."
     },
     {
       "name": "mypy-core",
@@ -705,7 +708,7 @@
       "covers": [
         "verification.py"
       ],
-      "sync_commit": "48228c660b1a7334c3fc7f6cf9d9afb724943d65",
+      "sync_commit": "a3f2cb9bf9bf8702a105e21c405bb48f2af18614",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",

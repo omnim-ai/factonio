@@ -5,7 +5,7 @@ target-version = "py312"
 select = ["E9", "F", "B", "C901"]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 15
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 # FastAPI Query(...)/Depends(...) defaults are the framework's idiom.

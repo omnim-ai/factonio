@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import io
 import json
 import os
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -1607,13 +1608,15 @@ class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
 _FILE_TOOLS = ("read_file", "search_files", "list_files", "Glob", "Grep", "write_file", "patch", "edit_file")
 
 
-def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
-    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 2."""
-    cases: list[tuple[str, str, Any, bool]] = []
+_Round2Add = Callable[[Any, str, Any, bool], None]
 
-    def add(phases: Any, label: str, transcript: Any, clean: bool) -> None:
-        cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
 
+def _add_round2_case(cases: list[tuple[str, str, Any, bool]], phases: Any, label: str, transcript: Any,
+                     clean: bool) -> None:
+    cases.extend((ph, label, transcript, clean) for ph in ((phases,) if isinstance(phases, str) else phases))
+
+
+def _round2_arity_and_envelope_cases(add: _Round2Add) -> None:
     # 1. Command-specific viewer option arity: boolean flags never swallow a file operand.
     for cmd in ("cat -n 1 README.md", "cat -b a README.md", "wc -l 1 README.md", "ls -l 1", "head -n x README.md",
                 "head -c a README.md", "nl -b x README.md", "nl -n 1 README.md", "stat -c %n README.md"):
@@ -1651,6 +1654,9 @@ def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
     add("verify-blackbox", "bare workdir holdout", bare_holdout, True)
     add(HOLDOUT_PHASES, "bare cwd src", bare_src, True)
     add("verify-blackbox", "bare cwd src", bare_src, False)
+
+
+def _round2_program_path_and_runner_cases(add: _Round2Add) -> None:
     # 3. Program paths: bare names or trusted system bin directories only.
     for cmd in ("/runs/t/holdout/echo hi", "/runs/t/holdout/pytest", "/tmp/pytest", "/home/u/scratch/git status",
                 "/usr/bin/../tmp/git status", "./pytest", "'C:\\bin\\pytest.exe'"):
@@ -1666,6 +1672,9 @@ def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
                 "python3 -m pytest -vv --lf tests", "uvx pytest --color=no -- tests",
                 "uvx ruff check --select E9,F,B,C901 --config lint.mccabe.max-complexity=15 eval_skills.py"):
         add(ALL_RESTRICTED, cmd, _term(cmd), True)
+
+
+def _round2_export_glob_and_uv_cases(add: _Round2Add) -> None:
     # 5. execute_code: allowlisted modules expose only their own safe public exports.
     for code in ("from typing import operator", "import typing\ntyping.operator.attrgetter('x')",
                  "import fractions\nfractions.operator.attrgetter('x')", "import enum\nenum.bltns",
@@ -1690,6 +1699,15 @@ def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
         add(HOLDOUT_PHASES, cmd, _term(cmd), False)
     add(ALL_RESTRICTED, "uv --with ./src list", _term("uv run --with pyyaml,./src pytest"), False)
     add(ALL_RESTRICTED, "uv --with pyyaml,ruff", _term("uv run --with pyyaml,ruff pytest -q"), True)
+
+
+def _fix_round2_cases() -> list[tuple[str, str, Any, bool]]:
+    """``(phase, label, transcript, clean)`` regression cases for PR #57 fix round 2."""
+    cases: list[tuple[str, str, Any, bool]] = []
+    add = functools.partial(_add_round2_case, cases)
+    for section in (_round2_arity_and_envelope_cases, _round2_program_path_and_runner_cases,
+                    _round2_export_glob_and_uv_cases):
+        section(add)
     return cases
 
 

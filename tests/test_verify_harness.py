@@ -2828,54 +2828,64 @@ class TestFixRound3PinnedAuditBase(unittest.TestCase):
         mutate(manifest)
         hj.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    def test_default_audit_gates_against_pinned_base_commit(self):
+    @staticmethod
+    def _drop_hook(m: dict[str, Any]) -> None:
+        m["hooks"] = [h for h in m["hooks"] if h["name"] != "req-inv"]
+
+    @staticmethod
+    def _downgrade_and_drop_doctor(m: dict[str, Any]) -> None:
+        for h in m["hooks"]:
+            if h["name"] == "req-inv":
+                h["optional"] = True
+        m["phases"]["doctor"] = m["phases"]["doctor"][1:]
+
+    @staticmethod
+    def _regenerate(m: dict[str, Any]) -> None:
+        for h in m["hooks"]:
+            if h["name"] == "ui-snap":
+                h["command"] = "true --update-snapshots"
+
+    @staticmethod
+    def _unfreeze(m: dict[str, Any]) -> None:
+        for h in m["hooks"]:
+            if h["name"] == "ui-snap":
+                h["frozen_baseline"] = False
+
+    def _loosen_pinned_repo(self, home: Path, label: str, mutate: Any) -> tuple[Path, str, dict[str, Any]]:
         from factonio.harness import audit_harness
 
-        def drop_hook(m):
-            m["hooks"] = [h for h in m["hooks"] if h["name"] != "req-inv"]
+        repo, approved = self._pinned_repo(home)
+        clean = audit_harness(str(repo))
+        self.assertEqual((clean["severity"], clean["gate_loosening"]["base_commit"]), ("clean", approved))
+        self._edit(repo, mutate)
+        if label == "unfreeze":
+            _write(repo, "snapshots/home.png", "png-regenerated\n")
+        _commit_all(repo, f"loosen: {label}")
+        return repo, approved, audit_harness(str(repo))
 
-        def downgrade_and_drop_doctor(m):
-            for h in m["hooks"]:
-                if h["name"] == "req-inv":
-                    h["optional"] = True
-            m["phases"]["doctor"] = m["phases"]["doctor"][1:]
+    def _assert_gate_loosened(self, audit: dict[str, Any], approved: str, label: str, field: str) -> None:
+        gate = audit["gate_loosening"]
+        self.assertEqual((audit["base_commit"], audit["base_source"]), (approved, "harness.json base_commit"))
+        self.assertEqual((gate["checked"], gate["loosened"], gate["base_commit"]), (True, True, approved))
+        self.assertTrue(gate[field], gate)
+        self.assertTrue(gate["findings"])
+        self.assertEqual((audit["drifted"], audit["severity"]), (True, "stale"))
+        if label == "downgraded":
+            self.assertTrue(gate["removed_doctor_commands"], gate)
+        if label == "unfreeze":
+            self.assertEqual(audit["visual_baseline_changes"][0]["changed_files"], ["snapshots/home.png"])
 
-        def regenerate(m):
-            for h in m["hooks"]:
-                if h["name"] == "ui-snap":
-                    h["command"] = "true --update-snapshots"
-
-        def unfreeze(m):
-            for h in m["hooks"]:
-                if h["name"] == "ui-snap":
-                    h["frozen_baseline"] = False
-
+    def test_default_audit_gates_against_pinned_base_commit(self):
         cases = {
-            "removed": (drop_hook, "removed_required_hooks"),
-            "downgraded": (downgrade_and_drop_doctor, "downgraded_hooks"),
-            "regenerate": (regenerate, "loosened_visual_hooks"),
-            "unfreeze": (unfreeze, "visual_baseline_changes"),
+            "removed": (self._drop_hook, "removed_required_hooks"),
+            "downgraded": (self._downgrade_and_drop_doctor, "downgraded_hooks"),
+            "regenerate": (self._regenerate, "loosened_visual_hooks"),
+            "unfreeze": (self._unfreeze, "visual_baseline_changes"),
         }
         for label, (mutate, field) in cases.items():
             with self.subTest(label), isolated_hermes_home() as home:
-                repo, approved = self._pinned_repo(home)
-                clean = audit_harness(str(repo))
-                self.assertEqual((clean["severity"], clean["gate_loosening"]["base_commit"]), ("clean", approved))
-                self._edit(repo, mutate)
-                if label == "unfreeze":
-                    _write(repo, "snapshots/home.png", "png-regenerated\n")
-                _commit_all(repo, f"loosen: {label}")
-                audit = audit_harness(str(repo))
-                gate = audit["gate_loosening"]
-                self.assertEqual((audit["base_commit"], audit["base_source"]), (approved, "harness.json base_commit"))
-                self.assertEqual((gate["checked"], gate["loosened"], gate["base_commit"]), (True, True, approved))
-                self.assertTrue(gate[field], gate)
-                self.assertTrue(gate["findings"])
-                self.assertEqual((audit["drifted"], audit["severity"]), (True, "stale"))
-                if label == "downgraded":
-                    self.assertTrue(gate["removed_doctor_commands"], gate)
-                if label == "unfreeze":
-                    self.assertEqual(audit["visual_baseline_changes"][0]["changed_files"], ["snapshots/home.png"])
+                repo, approved, audit = self._loosen_pinned_repo(home, label, mutate)
+                self._assert_gate_loosened(audit, approved, label, field)
                 code, out, _ = TestSurfaces()._cli()("harness", "audit", str(repo), "--json")
                 self.assertEqual(code, 1)
                 self.assertTrue(json.loads(out)["gate_loosening"]["loosened"])
