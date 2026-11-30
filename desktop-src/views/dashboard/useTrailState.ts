@@ -1,0 +1,88 @@
+import { prefersReducedMotion } from '../../api/host'
+import { useEffect, useMemo, useRef, useState } from '../../api/runtime'
+import { DH_PAGE, TRAIL_LIMIT } from '../../pure/constants'
+import type { TrailDecision } from '../../types/domain'
+
+/** The open Log / Supersede decision modal (`target` is the superseded row, if any). */
+export interface TrailModalState {
+  target: TrailDecision | null
+}
+
+// Decision History view state: filters, pagination, per-row disclosure, supersession chains, deep
+// jumps and the Log Human Decision modal. State-only actions live here; data-dependent ones in TrailSection.
+export function useTrailState(routeTenant: string | null) {
+  const [preset, setPreset] = useState('key')
+  const [q, setQ] = useState('')
+  const [qServer, setQServer] = useState('')
+  const [repo, setRepo] = useState('')
+  const [tenant, setTenant] = useState(routeTenant || '')
+  const [phase, setPhase] = useState('')
+  const [showSup, setShowSup] = useState(false)
+  const [scoped, setScoped] = useState(routeTenant || null)
+  const [limit, setLimit] = useState(TRAIL_LIMIT)
+  const [shown, setShown] = useState(DH_PAGE)
+  const [open, setOpen] = useState<Record<string, boolean>>({})
+  const [tabs, setTabs] = useState<Record<string, string>>({})
+  const [folds, setFolds] = useState<Record<string, boolean>>({})
+  const [chains, setChains] = useState<Record<string, boolean>>({})
+  const [chainLoading, setChainLoading] = useState<Record<string, boolean>>({})
+  const [chainFailed, setChainFailed] = useState<Record<string, boolean>>({})
+  const [auditOpen, setAuditOpen] = useState(false)
+  const [reveal, setReveal] = useState<string | null>(null)
+  const [flash, setFlash] = useState<string | null>(null)
+  const [msg, setMsg] = useState('')
+  const [pinned, setPinned] = useState<Record<string, TrailDecision>>({})
+  const [modal, setModal] = useState<TrailModalState | null>(null)
+  const headingRef = useRef<HTMLHeadingElement | null>(null)
+  const rowEls = useRef<Record<string, HTMLLIElement | null>>({})
+  const chevEls = useRef<Record<string, HTMLButtonElement | null>>({})
+  const pendingJump = useRef<string | null>(null)
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const qTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const jumpSeq = useRef(0)
+
+  useEffect(() => {
+    if (!routeTenant) return
+    setTenant(routeTenant)
+    setScoped(routeTenant)
+    setRepo('')
+    setPhase('')
+    headingRef.current?.scrollIntoView?.({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  }, [routeTenant])
+
+  // State-only actions touch nothing but state setters and refs, so one stable identity serves every
+  // render: effects can depend on them without re-running.
+  const actions = useMemo(() => {
+    const resetFilters = () => {
+      setRepo(''); setTenant(''); setPhase(''); setQ(''); setQServer(''); setScoped(null)
+    }
+    const clearAll = () => {
+      resetFilters()
+      setShowSup(false)
+      setPreset('all')
+      setMsg('Filters cleared.')
+    }
+    const onQuery = (v: string | null | undefined) => {
+      const next = String(v ?? '')
+      setQ(next)
+      clearTimeout(qTimer.current)
+      qTimer.current = setTimeout(() => setQServer(next.trim()), 250)
+    }
+    const onShowSup = (v: boolean) => {
+      setShowSup(v)
+      setMsg(v ? 'Superseded decisions shown in place.' : 'Superseded decisions hidden; open a chain to see them.')
+    }
+    const openAuditList = () => setAuditOpen(true)
+    return { resetFilters, clearAll, onQuery, onShowSup, openAuditList }
+  }, [])
+
+  return {
+    preset, setPreset, q, qServer, repo, setRepo, tenant, setTenant, phase, setPhase, showSup, setShowSup,
+    scoped, setScoped, limit, setLimit, shown, setShown, open, setOpen, tabs, setTabs, folds, setFolds,
+    chains, setChains, chainLoading, setChainLoading, chainFailed, setChainFailed, auditOpen, setAuditOpen,
+    reveal, setReveal, flash, setFlash, msg, setMsg, pinned, setPinned, modal, setModal,
+    headingRef, rowEls, chevEls, pendingJump, flashTimer, jumpSeq,
+    ...actions
+  }
+}
+

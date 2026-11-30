@@ -1,0 +1,198 @@
+import type { PanelMember, PhaseModel } from '../types/domain'
+import { fieldOf, recordOr } from './barrier'
+import { PAGE_TABS, PHASE_DISPLAY, PHASE_ORDER, REJECT_VERDICTS, SHA_SHORT } from './constants'
+
+export function auxModelRoute(phase: string) {
+  return `/settings?tab=config:model&aux=factonio_${phase}`
+}
+
+export function phaseDisplayLabel(phase: unknown): string {
+  const s = typeof phase === 'string' ? phase : ''
+  return Object.hasOwn(PHASE_DISPLAY, s) ? PHASE_DISPLAY[s]! : s
+}
+
+export const DEFAULT_AUX_MODEL_ROUTE = auxModelRoute('define')
+
+// `?tab=` wins when it names a known tab; otherwise `?tenant=` opens Decisions, else Overview.
+export function resolvePageTab(tabParam: unknown, tenantParam: unknown) {
+  const t = typeof tabParam === 'string' ? tabParam.trim().toLowerCase() : ''
+  if (PAGE_TABS.includes(t)) return t
+  return typeof tenantParam === 'string' && tenantParam.trim() ? 'decisions' : 'overview'
+}
+
+export function formatPhaseModelLabel(info: PhaseModel | null | undefined) {
+  const i: PhaseModel = info || {}
+  return i.provider && i.model ? `${i.provider}/${i.model}` : (i.model || '(profile default)')
+}
+
+// Standard sources: unset, profile:*, or the phase's own auxiliary.factonio_<phase> slot.
+export function isStandardModelSource(phase: string, source: unknown) {
+  const s = typeof source === 'string' ? source.trim() : ''
+  return !s || s === 'unset' || s.startsWith('profile:') || s === `auxiliary.factonio_${phase}`
+}
+
+export function hasCustomModelSource(models: unknown) {
+  const map = recordOr(models)
+  return PHASE_ORDER.some(phase => !isStandardModelSource(phase, fieldOf(map[phase], 'source')))
+}
+
+// Vendor pill for one verify-panel member: null when the label already names the vendor.
+export function panelMemberVendorPill(entry: PanelMember | null | undefined, duplicateVendors: unknown) {
+  const vendor = entry?.vendor ? String(entry.vendor) : ''
+  if (!vendor) return { text: 'unknown', warn: true }
+  if ((Array.isArray(duplicateVendors) ? duplicateVendors : []).includes(vendor)) return { text: `${vendor} · dup`, warn: true }
+  const label = String(entry?.label ?? '').toLowerCase()
+  if (label.startsWith(`${vendor.toLowerCase()}/`)) return null
+  return { text: vendor, warn: false }
+}
+
+export function fmtDur(seconds: number | null | undefined) {
+  if (seconds == null || Number.isNaN(seconds)) return '—'
+  const s = Math.round(seconds)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+export function fmtPct(ratio: number | null | undefined) {
+  if (ratio == null || Number.isNaN(ratio)) return '—'
+  return `${Math.round(ratio * 100)}%`
+}
+
+export const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+
+// trail.db stores microsecond ISO timestamps; Date.parse needs milliseconds.
+export function trailMs(ts: unknown) {
+  const ms = Date.parse(String(ts || '').replace(/(\.\d{3})\d+/, '$1'))
+  return Number.isNaN(ms) ? null : ms
+}
+
+export function fmtTrailClock(ts: unknown) {
+  const ms = trailMs(ts)
+  return ms == null ? '—' : new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+export function fmtAgo(ts: unknown, now = Date.now()) {
+  const ms = trailMs(ts)
+  if (ms == null) return ''
+  const m = Math.round((now - ms) / 60000)
+  if (m < 1) return 'just now'
+  if (m < 60) return `${m}m ago`
+  if (m < 1440) return `${Math.floor(m / 60)}h ${m % 60}m ago`
+  return `${Math.floor(m / 1440)}d ago`
+}
+
+export function fmtIdle(seconds: unknown) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0))
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.round(s / 60)}m`
+  return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`
+}
+
+export const low = (v: unknown) => String(v ?? '').trim().toLowerCase()
+
+export const utf8Bytes = (s: unknown) => (typeof TextEncoder === 'function' ? new TextEncoder().encode(String(s)).length : unescape(encodeURIComponent(String(s))).length)
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+export function dayKeyOfMs(ms: number) {
+  const t = new Date(ms)
+  return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`
+}
+
+export const shortSha = (s: unknown) => String(s || '').slice(0, SHA_SHORT)
+
+export const fmtKiB = (n: unknown) => `${(Math.max(0, Number(n) || 0) / 1024).toFixed(1)} KiB`
+
+// Inline-SVG sparkline geometry. Pure helpers, exported for tests.
+export const SPARK = { W: 240, H: 56, PX: 4, PT: 6, PB: 6 }
+
+export const finiteOrNull = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+
+export function sparkX(i: number, n: number) {
+  return n === 1 ? SPARK.W / 2 : SPARK.PX + (i * (SPARK.W - 2 * SPARK.PX)) / (n - 1)
+}
+
+function sparkY(v: number, lo: number, hi: number) {
+  return SPARK.PT + (1 - (v - lo) / (hi - lo || 1)) * (SPARK.H - SPARK.PT - SPARK.PB)
+}
+
+export type SparkPoint = [number, number]
+
+// [[x, y] | null] per snapshot; null where the value is missing.
+export function sparkPoints(values: readonly unknown[], lo: number, hi: number): (SparkPoint | null)[] {
+  const n = values.length
+  return values.map((raw, i) => {
+    const v = finiteOrNull(raw)
+    return v == null ? null : [Number(sparkX(i, n).toFixed(1)), Number(sparkY(v, lo, hi).toFixed(1))]
+  })
+}
+
+// "M x,y L x,y …"; a missing value starts a new segment instead of bridging the gap.
+export function sparkPath(points: Iterable<readonly [number, number] | null | undefined>) {
+  let d = ''
+  let pen = false
+  for (const p of points) {
+    if (!p) { pen = false; continue }
+    d += `${d ? ' ' : ''}${pen ? 'L' : 'M'}${p[0]},${p[1]}`
+    pen = true
+  }
+  return d
+}
+
+export const fmtCount = (v: unknown) => (finiteOrNull(v) == null ? '—' : String(v))
+
+export const fmtShortDate = (ts: unknown) => {
+  const ms = trailMs(ts)
+  return ms == null ? '—' : new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' })
+}
+
+export const ptsDelta = (d: number) => `${Math.round(Math.abs(d) * 100)} pts`
+
+export const passDomain = (vals: readonly (number | null | undefined)[]) => (vals.some(v => v != null && v < 0.6) ? [0, 1] : [0.6, 1])
+
+export const maxOf = (vals: readonly (number | null | undefined)[]) => Math.max(0, ...vals.filter((v): v is number => v != null))
+
+export function fmtTime(ts: number | null | undefined) {
+  if (!ts) return '—'
+  return new Date(ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
+export type VerdictTone = 'pass' | 'reject' | 'warn'
+
+// 'pass' | 'reject' | 'warn' (inconclusive) | null — normalizes the API verdict for tones and resolution.
+export function verdictTone(v: unknown): VerdictTone | null {
+  const s = String(v || '').toLowerCase()
+  if (!s) return null
+  if (REJECT_VERDICTS.has(s)) return 'reject'
+  if (s === 'pass') return 'pass'
+  if (s === 'inconclusive') return 'warn'
+  return null
+}
+
+export function groupBy<T, K>(list: Iterable<T>, key: (x: T) => K): Map<K, T[]> {
+  const m = new Map<K, T[]>()
+  for (const x of list) {
+    const k = key(x)
+    let bucket = m.get(k)
+    if (!bucket) {
+      bucket = []
+      m.set(k, bucket)
+    }
+    bucket.push(x)
+  }
+  return m
+}
+
+// "tozes-factonio-improve-factonio-sidebar" + repo "tozes/factonio" -> { repo: "factonio", slug: "improve-factonio-sidebar" }
+export function wsName(tenant: string | null | undefined, repos: Iterable<unknown>): { repo: string | null; slug: string } {
+  if (!tenant) return { repo: null, slug: 'Ungrouped' }
+  for (const r of repos) {
+    const [owner, name] = String(r).split('/')
+    if (!owner || !name) continue
+    const p = `${owner}-${name}-`
+    if (tenant.startsWith(p) && tenant.length > p.length) return { repo: name, slug: tenant.slice(p.length) }
+  }
+  return { repo: null, slug: tenant }
+}

@@ -1257,9 +1257,15 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertIn("--fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary))", self.css)
 
     def test_flow_svg_has_no_inline_paint_or_marker_ids(self):
-        # The vertical pipeline block: VF_WORD through FRAME_LINK (bundle-format agnostic).
-        start = re.search(r"(?:const|var) VF_WORD\b", self.src).start()
-        flow_src = self.src[start: re.search(r"(?:const|var) FRAME_LINK\b", self.src).start()]
+        # The vertical pipeline block: the bundled pure/pipeline.ts words (VF_WORD .. flowAria) and the
+        # UnitPipeline view module, each delimited by Bun's per-module `// desktop-src/...` banners.
+        def module(path):
+            start = self.src.index(f"// desktop-src/{path}\n")
+            return self.src[start:self.src.index("\n// desktop-src/", start + 1)]
+        words_src = module("pure/pipeline.ts")
+        self.assertRegex(words_src, r"(?:const|var) VF_WORD\b")
+        self.assertIn("function flowAria(", words_src)
+        flow_src = words_src + module("views/sidebar/UnitPipeline.tsx")
         self.assertIn("function UnitPipeline(", flow_src)
         self.assertNotRegex(flow_src, r"\b(fill|stroke)\s*:\s*['\"]")
         self.assertNotIn("marker", flow_src)
@@ -1278,7 +1284,7 @@ class TestSidebarIaV2Styles(unittest.TestCase):
 
     def test_polish_retry_cues_are_amber(self):
         self.assertIn("var(--fc-sb-warn-text)", _rule(self.css, '.fc-vf[data-retry="active"] .fc-vf-pill'))
-        self.assertRegex(self.src, r"['\"]fc-sb-tag fc-sb-fixtag['\"], ['\"]data-tone['\"]: ['\"]warn['\"]")
+        self.assertRegex(self.src, r"['\"]fc-sb-tag fc-sb-fixtag['\"],\s*['\"]data-tone['\"]: ['\"]warn['\"]")
         self.assertIn("var(--fc-sb-warn)", _rule(self.css, '.fc-vf[data-retry="active"]'))
         self.assertIn("stroke: var(--rail-c)", _rule(self.css, '.fc-vf[data-retry="active"] .fc-vf-rail path'))
 
@@ -1341,7 +1347,7 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertNotIn("Diff check · Vendors disagree", self.src)
 
     def test_polish_superseded_history_rows_use_muted_x_icon(self):
-        self.assertRegex(self.src, r"sup \? jsx\(SbIcon, \{ name: ['\"]x['\"], className: ['\"]fc-sb-i--sup['\"] \}")
+        self.assertRegex(self.src, r"sup \? (?:/\* @__PURE__ \*/ )?jsx\d*\(SbIcon, \{\s*name: ['\"]x['\"],\s*className: ['\"]fc-sb-i--sup['\"]\s*\}")
         self.assertIn("var(--ui-text-tertiary)", _rule(self.css, ".fc-sb-i--sup"))
 
 
