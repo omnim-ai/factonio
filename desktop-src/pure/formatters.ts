@@ -216,10 +216,16 @@ const countOrNull = (v: unknown): number | null => (typeof v === 'number' && Num
 
 // Attention = `unresolved_attention` (blocked + triage + unresolved reject/inconclusive verdicts) when the
 // backend sends a valid count; older backends that omit it fall back to blocked + triage.
+const attentionCount = (c: StatusPillCounts): number =>
+  countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0)
+
+const statusPillDot = (running: number, attention: number): StatusPillSummary['dot'] =>
+  attention ? 'red' : (running ? 'green' : 'muted')
+
 export function statusPillSummary(counts: StatusPillCounts | null | undefined): StatusPillSummary {
   const c: StatusPillCounts = counts && typeof counts === 'object' ? counts : {}
   const running = countOrNull(c.running) ?? 0
-  const attention = countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0)
-  const dot = attention ? 'red' : (running ? 'green' : 'muted')
-  return { running, attention, dot, label: running || attention ? `Factonio ${running} run · ${attention} attn` : 'Factonio idle' }
+  const attention = attentionCount(c)
+  const label = running || attention ? `Factonio ${running} run · ${attention} attn` : 'Factonio idle'
+  return { running, attention, dot: statusPillDot(running, attention), label }
 }

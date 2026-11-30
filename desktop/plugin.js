@@ -1573,12 +1573,14 @@ function wsName(tenant, repos) {
   return { repo: null, slug: tenant };
 }
 var countOrNull = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
+var attentionCount = (c) => countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0);
+var statusPillDot = (running, attention) => attention ? "red" : running ? "green" : "muted";
 function statusPillSummary(counts) {
   const c = counts && typeof counts === "object" ? counts : {};
   const running = countOrNull(c.running) ?? 0;
-  const attention = countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0);
-  const dot = attention ? "red" : running ? "green" : "muted";
-  return { running, attention, dot, label: running || attention ? `Factonio ${running} run · ${attention} attn` : "Factonio idle" };
+  const attention = attentionCount(c);
+  const label = running || attention ? `Factonio ${running} run · ${attention} attn` : "Factonio idle";
+  return { running, attention, dot: statusPillDot(running, attention), label };
 }
 
 // desktop-src/pure/cards.ts
