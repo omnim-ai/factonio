@@ -39,6 +39,10 @@ const norm = n => text(n).replace(/\s+/g, ' ').trim()
     rejected: P.canArchiveWorkstream({ tenant: 'acme-api', wsCards: [{ id: 'a', status: 'done', verdict: 'reject' }] }),
     blocked: P.canArchiveWorkstream({ tenant: 'acme-api', wsCards: cs('blocked', 'triage', 'ready', 'todo', 'review') }),
     countOnly: P.canArchiveWorkstream({ tenant: 'acme-api', running: 0 }),
+    missingCards: P.canArchiveWorkstream({ tenant: 'acme-api' }),
+    undefCards: P.canArchiveWorkstream({ tenant: 'acme-api', running: 0, wsCards: undefined }),
+    nullCards: P.canArchiveWorkstream({ tenant: 'acme-api', wsCards: null }),
+    objCards: P.canArchiveWorkstream({ tenant: 'acme-api', wsCards: { length: 1, 0: { status: 'done' } } }),
     running: P.canArchiveWorkstream({ tenant: 'acme-api', wsCards: cs('done', 'running') }),
     runningCount: P.canArchiveWorkstream({ tenant: 'acme-api', running: 1 }),
     runningCountStr: P.canArchiveWorkstream({ tenant: 'acme-api', running: '2', wsCards: cs('done') }),
@@ -310,12 +314,13 @@ class TestArchiveEligibility(unittest.TestCase):
 
     def test_non_running_named_workstreams_are_eligible(self):
         e = self.r["eligible"]
-        for k in ("done", "rejected", "blocked", "countOnly"):
+        for k in ("done", "rejected", "blocked"):
             self.assertIs(e[k], True, k)
 
     def test_running_missing_or_invalid_tenant_and_empty_rows_are_not(self):
         e = self.r["eligible"]
         for k in ("running", "runningCount", "runningCountStr", "noCards", "badCards", "emptyTenant", "blankTenant",
+                  "countOnly", "missingCards", "undefCards", "nullCards", "objCards",
                   "nulTenant", "nullTenant", "numTenant", "missingTenant", "nullWs", "undef"):
             self.assertIs(e[k], False, k)
 

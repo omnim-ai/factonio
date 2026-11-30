@@ -7621,7 +7621,6 @@ function canArchiveWorkstream(ws) {
   if (!ws || typeof ws !== 'object') return false
   if (typeof ws.tenant !== 'string' || !TENANT_SLUG_RE.test(ws.tenant)) return false
   if (Number(ws.running) > 0) return false
-  if (ws.wsCards === undefined) return true
   return Array.isArray(ws.wsCards) && ws.wsCards.length > 0 && !ws.wsCards.some(c => !c || c.status === 'running')
 }
 const archiveWorkstreamPath = tenant => `/workstreams/${encodeURIComponent(tenant)}/archive`
