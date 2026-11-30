@@ -235,7 +235,10 @@ class TestSpawnImplementationRepro(unittest.TestCase):
     def test_explicit_repro_test_path_and_cap(self):
         with isolated_hermes_home() as home:
             _register(home)
-            explicit = "/runs/acme-sample-i9/repro/test_repro_crash.py"
+            explicit_dir = home.resolve() / "define-out"
+            explicit_dir.mkdir()
+            explicit = str(explicit_dir / "test_repro_crash.py")
+            Path(explicit).write_text("raise SystemExit(1)\n", encoding="utf-8")
             res = _spawn(repro_test_path=explicit)
             self.assertTrue(res["repro_linked"])
             body = _task(res["task_id"]).body
@@ -317,6 +320,81 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             repro = _seed_repro()
             res = json.loads(tool["handler"](dict(args)))
             self.assertEqual((res["ok"], res["repro_linked"], res["repro_dir"]), (True, True, str(repro)))
+
+
+class TestExplicitReproFileFailsClosed(unittest.TestCase):
+    """An explicit `repro_test_path` must name an existing regular file with no symlink or `..` on its path."""
+
+    ARGS = {"repo": "acme/sample", "tenant": TENANT, "title": "x", "body": "y"}
+
+    @staticmethod
+    def _unsafe_paths(root: Path) -> dict[str, str]:
+        (root / "real").mkdir()
+        target = root / "real" / "target.py"
+        target.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        (root / "alias.py").symlink_to(target)
+        (root / "link_dir").symlink_to(root / "real", target_is_directory=True)
+        (root / "fifo").mkdir()
+        os.mkfifo(root / "fifo" / "pipe.py")
+        return {
+            "symlink_file": str(root / "alias.py"),
+            "symlinked_parent": str(root / "link_dir" / "target.py"),
+            "nonexistent": str(root / "real" / "missing.py"),
+            "directory": str(root / "real"),
+            "dotdot": str(root / "real" / ".." / "real" / "target.py"),
+            "fifo": str(root / "fifo" / "pipe.py"),
+        }
+
+    def test_api_refuses_unsafe_paths_without_cards(self):
+        with isolated_hermes_home() as home:
+            _register(home)
+            for case, value in self._unsafe_paths(home.resolve()).items():
+                with self.subTest(case=case), self.assertRaises(ValueError) as ctx:
+                    _spawn(repro_test_path=value)
+                self.assertIn("repro_test_path", str(ctx.exception))
+            self.assertEqual(_task_count(), 0)
+
+    def test_tool_refuses_unsafe_paths_without_cards(self):
+        tool = _spawn_tool()
+        with isolated_hermes_home() as home:
+            _register(home)
+            for case, value in self._unsafe_paths(home.resolve()).items():
+                with self.subTest(case=case):
+                    res = json.loads(tool["handler"]({**self.ARGS, "repro_test_path": value}))
+                    self.assertFalse(res["ok"])
+                    self.assertIn("repro_test_path", res["error"])
+            self.assertEqual(_task_count(), 0)
+
+    def test_symlink_into_hidden_scenarios_refused(self):
+        from factonio.config import holdout_dir_path
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            hidden = holdout_dir_path(TENANT)
+            hidden.mkdir(parents=True, exist_ok=True)
+            (hidden / "01.py").write_text("x\n", encoding="utf-8")
+            alias = home.resolve() / "regression.py"
+            alias.symlink_to(hidden / "01.py")
+            with self.assertRaises(ValueError):
+                _spawn(repro_test_path=str(alias))
+            self.assertEqual(_task_count(), 0)
+
+    def test_regular_file_accepted_by_api_and_tool(self):
+        tool = _spawn_tool()
+        with isolated_hermes_home() as home:
+            _register(home)
+            regular = home.resolve() / "test_bug.py"
+            regular.write_text("raise SystemExit(1)\n", encoding="utf-8")
+            api = _spawn(repro_test_path=str(regular))
+            via_tool = json.loads(tool["handler"]({**self.ARGS, "repro_test_path": str(regular)}))
+            self.assertTrue(via_tool["ok"])
+            for res in (api, via_tool):
+                self.assertTrue(res["repro_linked"])
+                body = _task(res["task_id"]).body
+                section = body.split(REPRO_HEADING, 1)[1].split("\n## ", 1)[0]
+                self.assertIn(f"- Primary regression test: `{regular}`", section)
+                self.assertIn(f"`{regular}`", body.split("## Information Barrier", 1)[1])
+            self.assertEqual(_task_count(), 2)
 
 
 class TestSkillContracts(unittest.TestCase):

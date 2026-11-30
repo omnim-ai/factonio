@@ -873,6 +873,22 @@ def _validate_repro_test_path(repro_test_path: Any) -> Optional[str]:
     return token
 
 
+def _validate_explicit_repro_file(raw_path: str) -> str:
+    """Read-only: ``raw_path`` when it names an existing regular file with no ``..`` part and no symlink
+    on itself or any ancestor (and whose resolved path is holdout-free); anything else raises ``ValueError``."""
+    p = Path(raw_path)
+    try:
+        if ".." in p.parts or any(q.is_symlink() for q in (p, *p.parents)):
+            raise ValueError("repro_test_path must not traverse `..` or any symlink")
+        st = os.lstat(p)
+        resolved = str(p.resolve(strict=True))
+    except OSError as exc:
+        raise ValueError(f"repro_test_path is not a readable file: {exc.strerror or 'unreadable'}") from None
+    if not stat.S_ISREG(st.st_mode) or contains_holdout_reference(resolved):
+        raise ValueError("repro_test_path must be a regular file outside hidden-scenario directories")
+    return raw_path
+
+
 def _discover_repro_files(tenant: str) -> tuple[Optional[Path], list[str]]:
     """Read-only: ``(repro dir, sorted direct regular non-symlink files)``; ``(None, [])`` on anything unsafe."""
     try:
@@ -919,6 +935,8 @@ def _format_impl_repro_section(tenant: str, repro_test_path: Optional[str]) -> t
     problems only drop the section. All three are empty / ``None`` when nothing is linked.
     """
     explicit = _validate_repro_test_path(repro_test_path)
+    if explicit is not None:
+        explicit = _validate_explicit_repro_file(explicit)
     repro_dir, files = _discover_repro_files(tenant)
     dir_ref = str(repro_dir) if repro_dir else None
     section = _render_impl_repro_section(dir_ref, files, explicit)
