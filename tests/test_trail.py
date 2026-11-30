@@ -373,7 +373,8 @@ class TestAutomaticTransitions(unittest.TestCase):
 
             design = spawn_design_card("acme/sample", tenant, provider="hermes", parents=[started["task_id"]])
             impl = spawn_implementation_card("acme/sample", tenant, "Idempotency keys", "Dedupe by delivery id")
-            ver = spawn_verification_pair("acme/sample", tenant, 21, impl_card_id=impl["task_id"], head_sha="abc1234def")
+            ver = spawn_verification_pair("acme/sample", tenant, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
+                                          pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
             spawn_design_card("acme/sample", tenant, provider="off")
 
             rows = list(reversed(trail.query_decisions(tenant=tenant)))

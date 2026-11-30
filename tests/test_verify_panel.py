@@ -18,6 +18,11 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
+# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_phase_3a_gate.py).
+from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+
+setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
+
 TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
 ROUTED_SAME_VENDOR = ["openrouter/anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6"]
 
@@ -404,6 +409,7 @@ class TestPanelSpawn(unittest.TestCase):
         "ok", "tenant", "repo", "pr_number", "verify_diff_task_id", "verify_blackbox_task_id", "diff_model",
         "blackbox_model", "subscribed", "harness_present", "harness_path",
         "target_mode", "branch", "base_branch", "head_sha", "blackbox_card_id", "blackbox_mode",
+        "phase_3a_status", "phase_3a_decision_id", "phase_3a", "spawned_cards",
     }
 
     def test_standard_rigor_unchanged(self):

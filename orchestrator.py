@@ -20,7 +20,9 @@ from .config import (
     get_repo,
     load_settings,
     resolve_design_provider,
+    resolve_default_gate_verify_on_ci,
     resolve_default_publish_policy,
+    resolve_gate_verify_on_ci,
     resolve_phase_model,
     resolve_publish_policy,
     resolve_rigor,
@@ -35,13 +37,31 @@ from .config import (  # public re-exports: run-dir helpers live in `config`
     run_data_dir as run_data_dir,
     spec_file_path as spec_file_path,
 )
-from .formal_verification import evaluate_verification_fast_path
+from .formal_verification import (
+    build_deterministic_verify_evidence,
+    ci_pre_gate_required,
+    derive_fast_path_from_receipt,
+    evaluate_ci_pre_gate,
+    evaluate_verification_fast_path,
+    phase_3a_blocking_reasons,
+    validate_deterministic_verify_receipt,
+)
 from .git_cli import run_git
-from .harness import HARNESS_DIR_NAME, HOOK_KINDS, REQUIRED_SECTIONS, VERIFY_MD_NAME, discover_harness
+from .harness import (
+    DEFAULT_HOOK_TIMEOUT,
+    HARNESS_DIR_NAME,
+    HOOK_KINDS,
+    REQUIRED_SECTIONS,
+    VERIFY_MD_NAME,
+    discover_harness,
+    run_phase_3a_local,
+)
 from .metrics import capture_metrics_snapshot, thread_cards
 from .store_kanban import auto_subscribe_task, resolve_calling_session_id, resolve_kanban_db_path
 from .trail import (
     contains_holdout_reference,
+    find_deterministic_verify_receipt,
+    log_decision,
     scrub_public,
     query_decisions,
     recall_decisions,
@@ -52,6 +72,7 @@ from .validators import is_full_sha, stamp_token, validate_branch_field, validat
 from .validators import make_tenant as make_tenant  # public re-export
 from .validators import require_clean_str, validate_git_ref_name, validate_pr_number
 from .verification import aggregate_panel_verdicts as aggregate_panel_verdicts  # public re-export
+from .vocabulary import DETERMINISTIC_VERIFY_DECISION
 from .verification import (
     BLACKBOX_MODE_LAYER_A_AND_B,
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
@@ -1135,8 +1156,10 @@ def spawn_implementation_card(
     }
 
 
-def _format_harness_section(repo_path: str | Path, *, checkout: str = "the PR head", fallback: str = "the PR") -> str:
-    """Black-Box-only card section pointing at the repo's `.factonio/` harness ("" when absent)."""
+def _format_harness_section(repo_path: str | Path, *, checkout: str = "the PR head", fallback: str = "the PR",
+                            proven: bool = False) -> str:
+    """Black-Box-only card section pointing at the repo's `.factonio/` harness ("" when absent). ``proven``: a
+    passing Phase 3a receipt already ran Doctor, every hook and CQS on this head, so they are not re-run."""
     try:
         info = discover_harness(repo_path)
     except Exception:
@@ -1154,13 +1177,19 @@ def _format_harness_section(repo_path: str | Path, *, checkout: str = "the PR he
     hooks_line = _contract_hooks_line(info.get("hooks") or [], forbid_holdout=False)
     if hooks_line:
         lines.append(hooks_line)
+    run_hooks = (
+        f"Phase 3a already ran Doctor, every declared hook ({', '.join(HOOK_KINDS)}) and CQS on this exact head (see "
+        f"the Phase 3a receipt): do not re-run them; use the playbook only to launch, drive and clean up Layer B. "
+        if proven else
+        f"Run every declared hook ({', '.join(HOOK_KINDS)}) or `hermes factonio harness check <repo> --run-doctor "
+        f"--run-hooks --json` from the checkout: a failing required hook is a `reject`, a failing optional hook is a "
+        f"`disclosed_limits` entry. "
+    )
     lines += [
         "",
         f"Read `.factonio/verify.md` (and `.factonio/harness.json` when present) from your fresh checkout of {checkout} "
         f"(fall back to the paths above if {fallback} does not carry them). Execute its stages in order: {stages}. "
-        f"Run every declared hook ({', '.join(HOOK_KINDS)}) or `hermes factonio harness check <repo> --run-doctor "
-        f"--run-hooks --json` from the checkout: a failing required hook is a `reject`, a failing optional hook is a "
-        f"`disclosed_limits` entry. The harness is a black-box playbook, not implementation source: it does not lift "
+        f"{run_hooks}The harness is a black-box playbook, not implementation source: it does not lift "
         f"the ban on `git diff` or reading source files.",
     ]
     return "\n".join(lines) + "\n"
@@ -1522,13 +1551,15 @@ def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str
     )
 
 
-def _verify_harness_hint(repo_path: str, local: Optional[dict[str, str]], run_hint: Optional[str]) -> tuple[str, str]:
+def _verify_harness_hint(repo_path: str, local: Optional[dict[str, str]], run_hint: Optional[str],
+                         proven: bool = False) -> tuple[str, str]:
     """``(hint_section, harness_section)`` for Black-Box cards."""
     hint_section = f"\n## Run / Target Hint\n{run_hint.strip()}\n" if run_hint else ""
     if local:
-        harness_section = _format_harness_section(repo_path, checkout=f"`{local['head_sha']}`", fallback="that commit")
+        harness_section = _format_harness_section(repo_path, checkout=f"`{local['head_sha']}`", fallback="that commit",
+                                                  proven=proven)
     else:
-        harness_section = _format_harness_section(repo_path)
+        harness_section = _format_harness_section(repo_path, proven=proven)
     if harness_section:
         hint_section += f"\n{harness_section}"
     return hint_section, harness_section
@@ -1536,11 +1567,14 @@ def _verify_harness_hint(repo_path: str, local: Optional[dict[str, str]], run_hi
 
 def _verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: Optional[dict[str, str]], *,
                     head_sha: Optional[str], impl_card_id: Optional[str], run_hint: Optional[str],
-                    session_id: Optional[str], board: Optional[str]) -> dict[str, Any]:
+                    session_id: Optional[str], board: Optional[str],
+                    gate: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Everything both card bodies, the `spawn_verify` row and the result share for one verification target."""
     full_repo, repo_path = str(repo["repo"]), str(repo["path"])
     pr_ref = f"{full_repo}@{local['branch']}" if local else f"{full_repo}#{pr}"
-    hint_section, harness_section = _verify_harness_hint(repo_path, local, run_hint)
+    stamps = _phase_3a_sections(gate)
+    proven = bool(stamps[0]) and _mapping_or_empty((gate or {}).get("receipt")).get("harness_present") is True
+    hint_section, harness_section = _verify_harness_hint(repo_path, local, run_hint, proven)
     target_why = (
         f"Local branch {local['branch']} (base {local['base_branch']}) at {local['head_sha'][:12]}"
         if local
@@ -1562,6 +1596,8 @@ def _verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local:
         "harness_present": bool(harness_section),
         "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
         "target_why": target_why,
+        "p3a_stamps": stamps,
+        "p3a_evidence": {"phase_3a_decision_id": gate.get("decision_id"), "phase_3a": _p3a_summary(gate)} if gate else {},
         "common": {
             "full_repo": full_repo,
             "repo_path": repo_path,
@@ -1604,7 +1640,8 @@ def _record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, A
         phase="verify",
         card_id=ctx["impl_card_id"] or "",
         why=why,
-        evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, "harness_present": ctx["harness_present"],
+        evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("p3a_evidence", {}),
+                  "harness_present": ctx["harness_present"],
                   **_acceptance_result(ctx["acceptance_path"])},
         result="spawned",
     )
@@ -1622,6 +1659,7 @@ def _spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     from hermes_cli.kanban_db_connect import connect_closing
 
     diff_suffix, bb_suffix = _mode_sections(mode)
+    diff_suffix, bb_suffix = ctx["p3a_stamps"][0] + diff_suffix, ctx["p3a_stamps"][1] + bb_suffix
     diff_model = _phase_model_kwargs("verify", ctx["slug"], subphase="verify_diff")
     bb_model = None if receipt is not None else _phase_model_kwargs("verify", ctx["slug"], subphase="verify_blackbox")
     bb_id: Optional[str] = None
@@ -1703,7 +1741,8 @@ def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Option
     from hermes_cli.kanban_db_connect import connect_closing
 
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
-    suffixes = _mode_sections(mode)
+    diff_suffix, bb_suffix = _mode_sections(mode)
+    suffixes = (ctx["p3a_stamps"][0] + diff_suffix, ctx["p3a_stamps"][1] + bb_suffix)
     with connect_closing(board=ctx["board"]) as conn:
         lanes = [_spawn_panel_lane(ctx, conn, panel, panel_id, entry, suffixes) for entry in panel["entries"]]
     # A list, not a generator: the private key is popped from every lane before aggregating.
@@ -1743,6 +1782,388 @@ def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Option
     }
 
 
+# ---------------------------------------------------------------------------
+# Phase 3a: zero-LLM deterministic gate (local Layer A + remote CI pre-gate), pinned to head_sha in trail.db
+# ---------------------------------------------------------------------------
+
+_P3A_RECEIPT_FIELDS = (
+    "harness_present", "local_layer_a", "formal_spec", "gate_loosening", "required_hooks", "hook_results",
+    "scenarios", "changed_files", "pure_core_globs", "has_ui", "public_errors", "scenario_symptom_errors",
+)
+_P3A_SKIPPED_LOCAL: dict[str, Any] = {
+    "status": "skipped", "ran": False, "ok": True, "scripts_ok": True, "repo_clean": True,
+    "scripts_run": 0, "scripts_passed": 0,
+}
+
+
+def _git_ok(cwd: str, args: list[str]) -> Optional[str]:
+    """Stripped stdout of a read-only git probe, or ``None`` when it fails (never raises)."""
+    try:
+        proc = run_git(["--no-optional-locks", *args], cwd=cwd, timeout=60, capture_errors=True)
+    except Exception:
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _fetch_pr_commit(repo_path: str, pr: int, sha: str, base: str) -> None:
+    """Best effort: fetch the PR head and ``origin/<base>`` when either is missing (Phase 3a then fails closed)."""
+    have_head = _git_ok(repo_path, ["cat-file", "-e", f"{sha}^{{commit}}"]) is not None
+    have_base = _git_ok(repo_path, ["rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}"])
+    if have_head and have_base:
+        return
+    try:
+        run_git(["fetch", "--no-tags", "origin", f"refs/pull/{pr}/head", f"+refs/heads/{base}:refs/remotes/origin/{base}"],
+                cwd=repo_path, timeout=300, capture_errors=True)
+    except Exception as exc:
+        logger.warning("factonio phase 3a: fetching PR #%s failed: %s", pr, exc)
+
+
+def _safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
+    """A live `inspect_pr_gate` result; any error becomes a failed gate (``ok: False``), never an exception."""
+    from .repos import inspect_pr_gate
+
+    try:
+        gate = (pr_gate_fn or inspect_pr_gate)(full_repo, pr, fetch=True, record_trail=False)
+    except Exception as exc:
+        return {"ok": False, "error": scrub_public(str(exc))}
+    return gate if isinstance(gate, dict) else {"ok": False, "error": "malformed PR gate result"}
+
+
+def _p3a_target(repo: dict[str, Any], tenant: Any, pr_number: Any, branch: Any, base_branch: Any, head_sha: Any,
+                rigor: Any, gate_verify_on_ci: Any) -> dict[str, Any]:
+    """Validated Phase 3a target and policy; ``ValueError`` (fail closed) before anything runs."""
+    require_clean_str(tenant, "tenant", non_empty=True)
+    pr, local = _resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
+    slug = str(repo["slug"])
+    eff_rigor = resolve_rigor(repo_slug=slug, override=rigor)
+    policy = resolve_gate_verify_on_ci(repo=repo, override=gate_verify_on_ci)
+    mode = "local" if local else "pr"
+    sha = local["head_sha"] if local else (head_sha.strip().lower() if is_full_sha(head_sha) else None)
+    base = local["base_branch"] if local else None  # a PR's actual base is resolved from live PR metadata
+    return {
+        "tenant": str(tenant).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
+        "pr": pr, "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
+        "base_branch": base, "branch": local["branch"] if local else None,
+        "ci_required": ci_pre_gate_required(policy=policy, rigor=eff_rigor, target_mode=mode),
+    }
+
+
+def _p3a_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any]] = None,
+                decision_id: Optional[str] = None, reasons: Optional[list[str]] = None, reused: bool = False,
+                mode: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    rec = receipt or {}
+    return {
+        "ok": status in ("pass", "skipped"),
+        "status": status,
+        "phase_3a_status": status,
+        "decision_id": decision_id,
+        "receipt": receipt,
+        "reused": reused,
+        "reasons": list(reasons or []),
+        "public_errors": list(rec.get("public_errors") or []),
+        "scenario_symptom_errors": list(rec.get("scenario_symptom_errors") or []),
+        "verification_mode": mode,
+        "tenant": t["tenant"],
+        "repo": t["full_repo"],
+        "target_mode": t["target_mode"],
+        "pr_number": t["pr"],
+        "branch": t["branch"],
+        "base_branch": t["base_branch"],
+        "head_sha": t["head_sha"],
+        "rigor": t["rigor"],
+        "gate_verify_on_ci": t["policy"],
+        "ci_required": t["ci_required"],
+    }
+
+
+def _p3a_mode(t: dict[str, Any], receipt: dict[str, Any], has_ui: Any, globs: Any) -> Optional[dict[str, Any]]:
+    """Earned fast path from a passing harnessed receipt (``None`` keeps full verification)."""
+    if receipt.get("status") != "pass" or receipt.get("harness_present") is not True:
+        return None
+    return derive_fast_path_from_receipt(receipt, rigor=t["rigor"], has_ui=has_ui, pure_core_globs=globs)
+
+
+def _p3a_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional[str], actor: str) -> str:
+    target = f"local branch {t['branch']}" if t["local"] else f"PR #{t['pr']}"
+    row = log_decision(
+        DETERMINISTIC_VERIFY_DECISION, tenant=t["tenant"], repo_slug=t["slug"], phase="verify",
+        card_id=impl_card_id or "", actor=actor, evidence=receipt, result=receipt["status"],
+        why=f"Phase 3a {receipt['status']} for {target} at {receipt['head_sha'][:12]}",
+    )
+    return str(row["id"])
+
+
+def _p3a_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    return build_deterministic_verify_evidence(
+        target_mode=t["target_mode"], repo=t["full_repo"], head_sha=t["head_sha"], ci_gate=ci,
+        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
+        base_ref=_p3a_base_ref(t) if t["base_branch"] else None,
+        **{k: fields[k] for k in _P3A_RECEIPT_FIELDS if k in fields},
+    )
+
+
+def _p3a_base_ref(t: dict[str, Any]) -> str:
+    return f"refs/heads/{t['base_branch']}" if t["local"] else f"origin/{t['base_branch']}"
+
+
+def _p3a_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[str, dict[str, Any], bool]]:
+    """``(decision_id, receipt, fresh)`` from a passing receipt on this exact target and head, else ``None``.
+
+    A receipt whose local checks passed but whose CI pre-gate was ``skipped`` / ``pending`` is re-evaluated with the
+    live CI result (``fresh``: a new receipt row must be logged) instead of re-running the local checks."""
+    row = find_deterministic_verify_receipt(
+        tenant=t["tenant"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
+        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
+    )
+    if row is None:
+        return None
+    receipt = row["evidence"]
+    kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
+          "base_branch": t["base_branch"]}
+    if validate_deterministic_verify_receipt(receipt, **kw, require_ci_pass=t["ci_required"])[0]:
+        return str(row["id"]), receipt, False
+    if ci is None or ci["status"] != "pass" or not isinstance(receipt, Mapping):
+        return None
+    if _mapping_or_empty(receipt.get("local_layer_a")).get("ran") is not True:
+        return None  # a CI-blocked receipt never ran its local checks: run them now
+    local_only = {**receipt, "ci_gate": {**_mapping_or_empty(receipt.get("ci_gate")), "status": "skipped", "ok": True}}
+    local_only.update(status="pass", ok=True)
+    if not validate_deterministic_verify_receipt(local_only, **kw)[0]:
+        return None
+    return "", _p3a_receipt(t, ci, receipt), True
+
+
+def _mapping_or_empty(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _p3a_local(t: dict[str, Any], *, run_layer_a_fn: Any, timeout: int, head_drift: Optional[str]) -> dict[str, Any]:
+    """Local Layer A fields for the receipt (a head drift or unresolved PR base fails closed without running)."""
+    if head_drift:
+        return {"local_layer_a": {**_P3A_SKIPPED_LOCAL, "status": "fail", "ok": False}, "public_errors": [head_drift]}
+    if t["pr"] is not None and t["head_sha"] and t["path"] and Path(t["path"]).is_dir():
+        _fetch_pr_commit(t["path"], t["pr"], t["head_sha"], t["base_branch"])
+    runner = run_layer_a_fn or run_phase_3a_local
+    try:
+        return runner(t["path"] or t["slug"], head_sha=t["head_sha"], base_ref=_p3a_base_ref(t),
+                      holdout_dir=holdout_dir_path(t["tenant"]), timeout=timeout)
+    except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
+        return {"local_layer_a": {**_P3A_SKIPPED_LOCAL, "status": "fail", "ok": False},
+                "public_errors": [f"Phase 3a local checks could not run: {scrub_public(str(exc))}"]}
+
+
+def _p3a_pr_metadata(t: dict[str, Any], pr_gate_fn: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """``(live PR gate, error)`` for a PR target, whatever the CI pre-gate policy; ``(None, None)`` for a local one.
+
+    Pins the PR's actual base branch (and, when unpinned, its head) into ``t``. A failed query or a missing / malformed
+    ``base_branch`` is an error: gate loosening must never be judged against a guessed base such as the default
+    branch, because a stacked PR's own base may carry harness gates the default branch predates."""
+    if t["pr"] is None:
+        return None, None
+    gate = _safe_pr_gate(pr_gate_fn, t["full_repo"], t["pr"])
+    if t["head_sha"] is None and gate.get("ok") and is_full_sha(gate.get("head_sha")):
+        t["head_sha"] = str(gate["head_sha"]).lower()
+    raw = gate.get("base_branch") if gate.get("ok") is True else None
+    try:
+        base = validate_branch_field(raw, "base_branch")
+    except ValueError:
+        base = None
+    if base is None or base != raw:
+        return gate, (f"base_unresolved: the actual base branch of PR #{t['pr']} could not be resolved from live PR "
+                      f"metadata; Phase 3a fails closed")
+    t["base_branch"] = base
+    return gate, None
+
+
+def _p3a_head_drift(t: dict[str, Any]) -> Optional[str]:
+    """For a local target: an error unless ``refs/heads/<branch>`` is exactly ``head_sha``."""
+    if not t["local"]:
+        return None
+    tip = _git_ok(t["path"], ["rev-parse", "--verify", "-q", f"refs/heads/{t['branch']}^{{commit}}"]) \
+        if t["path"] and Path(t["path"]).is_dir() else None
+    if tip is not None and tip.lower() == t["head_sha"]:
+        return None
+    return f"head_drift: refs/heads/{t['branch']} is not at the expected head_sha {t['head_sha'][:12]}"
+
+
+def _p3a_unpinned(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    """No full head SHA could be pinned: no receipt; ``skipped`` only when nothing deterministic needs to run."""
+    local = _mapping_or_empty(fields.get("local_layer_a"))
+    errors = [str(e) for e in fields.get("public_errors") or []]
+    if ci["status"] in ("fail", "pending"):
+        return _p3a_result(t, ci["status"], reasons=list(ci["reasons"]))
+    if local.get("status") == "skipped" and not errors and not fields.get("scenario_symptom_errors"):
+        return _p3a_result(t, "skipped", reasons=["no full head_sha to pin; nothing deterministic to check"])
+    res = _p3a_result(t, "fail", reasons=errors or ["Phase 3a could not be pinned to a full head_sha"])
+    res.update(public_errors=errors, scenario_symptom_errors=list(fields.get("scenario_symptom_errors") or []))
+    return res
+
+
+def run_deterministic_verify(
+    repo_spec: str,
+    tenant: str,
+    pr_number: Optional[int] = None,
+    *,
+    branch: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    head_sha: Optional[str] = None,
+    impl_card_id: Optional[str] = None,
+    rigor: Optional[str] = None,
+    gate_verify_on_ci: Optional[str] = None,
+    has_ui: Optional[bool] = None,
+    pure_core_globs: Optional[list[str]] = None,
+    force_rerun: bool = False,
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+    actor: str = "orchestrator",
+    run_layer_a_fn: Any = None,
+    pr_gate_fn: Any = None,
+) -> dict[str, Any]:
+    """Phase 3a: the synchronous, zero-LLM, fail-closed deterministic gate before any Phase 3b card.
+
+    Resolves the target (``pr_number`` XOR ``branch`` + full ``head_sha``), the effective ``rigor`` and the
+    ``gate_verify_on_ci`` CI pre-gate policy. A PR target's actual base branch always comes from live PR metadata
+    (`inspect_pr_gate`, whatever the policy); an unresolvable base fails closed. A passing ``deterministic_verify``
+    receipt for exactly this target, base branch and ``head_sha`` is reused unless ``force_rerun``. Otherwise a
+    required remote CI pre-gate (live `inspect_pr_gate`)
+    that fails or is pending is recorded and returned without running local checks; else `run_phase_3a_local`
+    checks the exact commit in a throwaway detached worktree. The barrier-safe receipt is logged to `trail.db`
+    (``decision="deterministic_verify"``) and, on ``pass``, the earned fast path is returned as
+    ``verification_mode``. ``status`` is ``pass``, ``fail``, ``pending`` or (nothing to pin and nothing to check)
+    ``skipped``. ``ValueError`` on an unregistered repo or invalid target / rigor / policy.
+    """
+    repo = get_repo(repo_spec)
+    if repo is None:
+        raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
+    t = _p3a_target(repo, tenant, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci)
+    gate, base_error = _p3a_pr_metadata(t, pr_gate_fn)  # before receipt reuse and local checks, for every policy
+    ci = evaluate_ci_pre_gate(policy=t["policy"], rigor=t["rigor"], target_mode=t["target_mode"],
+                              pr_gate_result=gate if t["ci_required"] else None,
+                              expected_head_sha=t["head_sha"] or head_sha)
+    if t["head_sha"] is None:
+        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, head_drift=base_error)
+        return _p3a_unpinned(t, ci, fields)
+    # before any receipt reuse: an unresolved PR base or a moved local branch never reuses an old pass
+    drift = base_error or _p3a_head_drift(t)
+    may_reuse = not force_rerun and drift is None and (not t["ci_required"] or ci["status"] == "pass")
+    reused = _p3a_reuse(t, ci if t["ci_required"] else None) if may_reuse else None
+    if reused is not None and not reused[2]:
+        decision_id, receipt, _ = reused
+        return _p3a_result(t, "pass", receipt=receipt, decision_id=decision_id, reused=True,
+                           mode=_p3a_mode(t, receipt, has_ui, pure_core_globs))
+    if reused is not None:
+        receipt = reused[1]
+    elif ci["status"] in ("fail", "pending"):
+        receipt = _p3a_receipt(t, ci, {"local_layer_a": _P3A_SKIPPED_LOCAL, "has_ui": has_ui})
+    else:
+        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, head_drift=drift)
+        receipt = _p3a_receipt(t, ci, {**fields, "has_ui": has_ui,
+                                       **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})})
+    decision_id = _p3a_log(t, receipt, impl_card_id=impl_card_id, actor=actor)
+    fail, waiting = phase_3a_blocking_reasons(receipt)
+    return _p3a_result(t, receipt["status"], receipt=receipt, decision_id=decision_id, reasons=fail + waiting,
+                       mode=_p3a_mode(t, receipt, has_ui, pure_core_globs))
+
+
+run_deterministic_verification = run_deterministic_verify
+
+
+def _p3a_proven_line(receipt: Mapping[str, Any]) -> str:
+    hooks = [h for h in receipt.get("hook_results") or [] if isinstance(h, Mapping)]
+    passed = sum(1 for h in hooks if h.get("ok") is True)
+    ci = _mapping_or_empty(receipt.get("ci_gate")).get("status")
+    formal = _mapping_or_empty(receipt.get("formal_spec")).get("status")
+    return (f"- Proven on this head: {passed}/{len(hooks)} required hooks passed (unit tests, lint, type checks and "
+            f"every other declared check), Doctor and CQS ok, formal specs `{formal}`, no gate loosening, remote CI "
+            f"pre-gate `{ci}`\n")
+
+
+def _phase_3a_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, str]:
+    """``(diff_stamp, blackbox_stamp)`` for a passing pinned Phase 3a receipt; the Diff stamp never names the harness
+    directory or hidden scenarios. ``("", "")`` when Phase 3a did not pass with a recorded receipt."""
+    if not gate or gate.get("status") != "pass" or not gate.get("decision_id") or not gate.get("receipt"):
+        return "", ""
+    receipt, did = gate["receipt"], stamp_token(gate["decision_id"], "unknown")
+    title = "\n## Phase 3a Deterministic Gate Receipt\n"
+    pin = f"- Receipt: `{did}` (`deterministic_verify`, status `pass`) pinned to head `{receipt['head_sha']}`\n"
+    record = f"Record `phase_3a_receipt: {did}` in your metadata.\n"
+    scripts = _count_of(_mapping_or_empty(receipt.get("local_layer_a")).get("scripts_passed"))
+    scripts_line = f"- Executable scenario scripts proven on this head: {scripts}\n" if scripts else ""
+    if receipt.get("harness_present") is not True:
+        diff = title + pin + "- No verification harness: Phase 3a proved no tests, lint or type checks here; run the full Diff Check.\n"
+        bb_rule = (f"- Do NOT re-run the {scripts} executable scenario script(s) already proven on this head; run the "
+                   f"rest of Layer A and Layer B as usual. " if scripts else
+                   "- Nothing deterministic was proven locally; run Layer A and Layer B as usual. ")
+        return diff, title + pin + scripts_line + bb_rule + record
+    proven = _p3a_proven_line(receipt)
+    diff = (title + "### Phase 3a Deterministic Gate (Passed — Do Not Re-Run)\n" + pin + proven
+            + "- Do NOT re-run unit tests, `ruff`, `mypy`, hooks, formal specs or other deterministic checks already "
+              "proven on this head. Run a targeted command ONLY to reproduce a specific new bug or counterexample you "
+              "found in the diff.\n")
+    bb = (title + "### Phase 3a Deterministic Gate (Passed — Layer B Only)\n" + pin + proven + scripts_line
+          + "- Do NOT re-run Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS or executable "
+            "scenario scripts already proven on this head. Execute ONLY Layer B: prose, interactive, exploratory and "
+            "UI scenarios. " + record)
+    return diff, bb
+
+
+def _count_of(value: Any) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+def _p3a_blocked(gate: dict[str, Any]) -> dict[str, Any]:
+    """Phase 3a ``fail`` / ``pending``: zero Phase 3b cards."""
+    return {
+        **gate,
+        "ok": False,
+        "blocked_by": "deterministic_gate",
+        "phase_3a_blocked": True,
+        "phase_3a_decision_id": gate["decision_id"],
+        "phase_3a_receipt": gate["receipt"],
+        "phase_3a_reasons": list(gate["reasons"]),
+        "phase_3a": _p3a_summary(gate),
+        "spawned_cards": [],
+        "verify_diff_task_id": None,
+        "verify_blackbox_task_id": None,
+        "blackbox_card_id": None,
+        "panel": None,
+    }
+
+
+def _p3a_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
+    """Compact scrubbed Phase 3a summary for results and the `spawn_verify` row (no receipt body)."""
+    receipt = _mapping_or_empty(gate.get("receipt"))
+    return scrub_public({
+        "status": gate.get("status"),
+        "decision_id": gate.get("decision_id"),
+        "reused": gate.get("reused"),
+        "head_sha": gate.get("head_sha"),
+        "gate_verify_on_ci": gate.get("gate_verify_on_ci"),
+        "ci_gate": _mapping_or_empty(receipt.get("ci_gate")).get("status"),
+        "local_layer_a": _mapping_or_empty(receipt.get("local_layer_a")).get("status"),
+        "formal_spec": _mapping_or_empty(receipt.get("formal_spec")).get("status"),
+        "harness_present": receipt.get("harness_present"),
+    })
+
+
+def _p3a_spawn_inputs(gate: dict[str, Any], fast_path: Optional[Mapping[str, Any]], rigor: str
+                      ) -> tuple[Optional[dict[str, Any]], Optional[Mapping[str, Any]]]:
+    """``(mode, layer_a_evidence)``: the caller's ``fast_path`` wins (backward compatible); otherwise the earned
+    fast path derived from the passing pinned receipt."""
+    if fast_path is not None:
+        return _verification_mode(fast_path, rigor), fast_path
+    mode = gate.get("verification_mode")
+    receipt = gate.get("receipt") or {}
+    return mode, ({"layer_a_result": receipt.get("local_layer_a")} if mode is not None else None)
+
+
+def _p3a_spawned(res: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:
+    panel = res.get("panel") or {}
+    lanes = panel.get("lanes") or [res]
+    ids = [lane.get(k) for lane in lanes for k in ("verify_diff_task_id", "verify_blackbox_task_id")]
+    return {**res, "phase_3a_status": gate["status"], "phase_3a_decision_id": gate["decision_id"],
+            "phase_3a": _p3a_summary(gate), "spawned_cards": [i for i in ids if i]}
+
+
 def spawn_verification_pair(
     repo_spec: str,
     tenant: str,
@@ -1758,8 +2179,22 @@ def spawn_verification_pair(
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     fast_path: Optional[Mapping[str, Any]] = None,
+    gate_verify_on_ci: Optional[str] = None,
+    deterministic_only: bool = False,
+    has_ui: Optional[bool] = None,
+    run_layer_a_fn: Any = None,
+    pr_gate_fn: Any = None,
 ) -> dict[str, Any]:
-    """Spawn isolated parallel Verification cards (Diff Check and Black-Box Check).
+    """Run the Phase 3a deterministic gate, then spawn isolated parallel Verification cards (Diff + Black-Box).
+
+    Phase 3a (`run_deterministic_verify`: zero LLM, synchronous, fail closed) always runs or reuses a passing
+    ``head_sha``-pinned ``deterministic_verify`` receipt first, for every rigor and target. ``deterministic_only``
+    returns its result without creating any card. A ``fail`` or ``pending`` gate creates **zero** cards and returns
+    ``ok: False``, ``blocked_by: "deterministic_gate"``, ``phase_3a_status``, ``phase_3a_receipt``,
+    ``phase_3a_reasons``, ``public_errors`` and opaque ``scenario_symptom_errors``. On ``pass`` every Diff and
+    Black-Box card carries a `## Phase 3a Deterministic Gate Receipt` section (pinned ``head_sha``, receipt id, proven
+    checks, do-not-re-run instruction) and, unless the caller passes ``fast_path``, the earned fast path is derived
+    from the receipt.
 
     ``rigor`` (default: the repo's / global ``default_rigor``) of ``"standard"`` spawns one pair.
     ``"high"`` resolves a multi-vendor ``verify_panel`` and spawns one Diff + Black-Box pair per
@@ -1773,36 +2208,50 @@ def spawn_verification_pair(
     local commit (Diff: ``git diff <base_ref>...<head_sha>``; Black-Box: a ``--no-hardlinks`` clone
     detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
 
-    ``fast_path`` (default ``None``: full verification, cards unchanged) is the evidence for
-    `formal_verification.evaluate_verification_fast_path` (evaluated at the effective rigor): Diff cards get a
-    `## Verification Mode` section, Black-Box cards a `## Black-Box Execution Layers` section (Layer A always
-    required), and the result is returned as ``verification_mode``. When a standard-rigor fast path earns
-    ``diff_mode: fast_path`` with Layer B skipped, no escalation reason and a clean passing ``layer_a_result``
-    (from `harness.run_blackbox_layer_a`), only the Diff card is created: the result and the `spawn_verify` row
-    carry ``blackbox_mode: layer_a_deterministic``, ``verify_blackbox_task_id`` / ``blackbox_card_id`` ``None``
-    and the scrubbed ``layer_a_receipt``. Otherwise ``blackbox_mode`` is ``layer_a_and_b``.
+    ``fast_path`` (or the receipt-derived evidence) feeds `formal_verification.evaluate_verification_fast_path`
+    (evaluated at the effective rigor): Diff cards get a `## Verification Mode` section, Black-Box cards a
+    `## Black-Box Execution Layers` section (Layer A always required), and the result is returned as
+    ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Layer B skipped, no
+    escalation reason and a clean passing Layer A receipt, only the Diff card is created: the result and the
+    `spawn_verify` row carry ``blackbox_mode: layer_a_deterministic``, ``verify_blackbox_task_id`` /
+    ``blackbox_card_id`` ``None`` and the scrubbed ``layer_a_receipt``. Otherwise ``blackbox_mode`` is
+    ``layer_a_and_b``.
     """
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
 
     pr, local = _resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
-    if local is not None:
-        head_sha = local["head_sha"]
     slug = str(repo["slug"])
     effective_rigor = resolve_rigor(repo_slug=slug, override=rigor)
-    mode = _verification_mode(fast_path, effective_rigor)
+    if fast_path is not None:
+        _verification_mode(fast_path, effective_rigor)
     panel: Optional[dict[str, Any]] = None
-    if effective_rigor == "high":
+    if effective_rigor == "high" and not deterministic_only:
         panel = resolve_verify_panel(repo_slug=slug, override=panel_models)
         if not panel["valid"]:
             raise ValueError(panel["warning"])
-    ctx = _verify_context(repo, tenant, pr, local, head_sha=head_sha, impl_card_id=impl_card_id, run_hint=run_hint,
-                          session_id=session_id, board=board)
+    ui = has_ui if has_ui is not None else (True if _has_design_artifacts(tenant) else None)
+    gate = run_deterministic_verify(
+        repo_spec, tenant, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
+        rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_layer_a_fn=run_layer_a_fn,
+        pr_gate_fn=pr_gate_fn,
+    )
+    if deterministic_only:
+        extra = {} if gate["ok"] else {"blocked_by": "deterministic_gate"}
+        return {**gate, **extra, "deterministic_only": True, "phase_3a_decision_id": gate["decision_id"],
+                "phase_3a_receipt": gate["receipt"], "phase_3a_reasons": list(gate["reasons"]),
+                "spawned_cards": [], "verify_diff_task_id": None, "verify_blackbox_task_id": None}
+    if not gate["ok"]:
+        return _p3a_blocked(gate)
+    pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
+    mode, evidence = _p3a_spawn_inputs(gate, fast_path, effective_rigor)
+    ctx = _verify_context(repo, tenant, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
+                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None)
     if panel is not None:
-        return _spawn_panel_verify(ctx, panel, mode)
-    return _spawn_standard_verify(ctx, mode, _deterministic_layer_a(panel, effective_rigor, mode, fast_path,
-                                                                             head_sha))
+        return _p3a_spawned(_spawn_panel_verify(ctx, panel, mode), gate)
+    receipt = _deterministic_layer_a(panel, effective_rigor, mode, evidence, pinned)
+    return _p3a_spawned(_spawn_standard_verify(ctx, mode, receipt), gate)
 
 
 _TERMINAL_CONSENSUS = frozenset({"pass", "reject", "inconclusive"})
@@ -1958,6 +2407,14 @@ def _settings_publish_policy() -> dict[str, Any]:
         return {"settings_publish_policy": None, "settings_publish_policy_error": str(exc)}
 
 
+def _settings_gate_verify_on_ci() -> dict[str, Any]:
+    """Global ``default_gate_verify_on_ci`` for status; an invalid value surfaces as an error, never ``auto``."""
+    try:
+        return {"settings_gate_verify_on_ci": resolve_default_gate_verify_on_ci()}
+    except ValueError as exc:
+        return {"settings_gate_verify_on_ci": None, "settings_gate_verify_on_ci_error": str(exc)}
+
+
 def workstream_status(
     *,
     tenant: Optional[str] = None,
@@ -1984,6 +2441,7 @@ def workstream_status(
         "tenant": tenant,
         "settings_merge_policy": load_settings(use_root=True).get("default_merge_policy", "auto"),
         **_settings_publish_policy(),
+        **_settings_gate_verify_on_ci(),
         **data,
         "panels": panels,
     }

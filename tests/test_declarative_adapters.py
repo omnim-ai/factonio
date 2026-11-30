@@ -19,7 +19,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 CLI_COMMANDS = [
-    "init", "add", "update", "remove", "list", "models", "panel", "start", "status", "pr-gate",
+    "init", "add", "update", "remove", "list", "models", "panel", "start", "status", "verify", "pr-gate",
     "restack", "publish-pr", "close-pr", "archive", "worktrees", "trail", "metrics", "harness", "issues", "eval", "doctor", "arena",
 ]
 
@@ -71,12 +71,12 @@ def _cli() -> tuple[argparse.ArgumentParser, Any]:
 
 
 class TestCommandSpecRegistry(unittest.TestCase):
-    def test_registry_lists_twenty_two_commands_with_literal_add_parser_calls(self):
+    def test_registry_lists_twenty_three_commands_with_literal_add_parser_calls(self):
         from factonio import commands
 
         names = [spec.name for spec in commands.COMMAND_SPECS]
         self.assertEqual(names, CLI_COMMANDS)
-        self.assertEqual(len(set(names)), 22)
+        self.assertEqual(len(set(names)), 23)
         update = next(s for s in commands.COMMAND_SPECS if s.name == "update")
         self.assertEqual(update.aliases, ("edit",))
         with self.assertRaises(FrozenInstanceError):

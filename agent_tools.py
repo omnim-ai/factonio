@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 from .arena import ARENA_TARGETS, evaluate_arena, spawn_arena
 from .config import (
     DESIGN_PROVIDERS,
+    GATE_VERIFY_ON_CI_POLICIES,
     PLUGIN_ID,
     check_cross_model_warning,
     list_repos,
@@ -122,11 +123,18 @@ _MODEL_ENTRY_SCHEMA: dict[str, Any] = {
 }
 
 
+_GATE_VERIFY_ON_CI_HELP = (
+    "Remote CI pre-gate before Phase 3b AI verification: 'auto' requires green CI before rigor=high panels on "
+    "PRs, 'always' before every PR verification, 'never' runs local Phase 3a only (CI stays enforced at the merge "
+    "gate)."
+)
+
+
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    # An omitted publish_policy / overlap_rebase_policy inherits. An explicit publish_policy null fails closed in
-    # add_repo; an explicit overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit" clear only on
-    # update), checked here before add_repo touches gh or disk.
-    policy_kwargs = {k: args[k] for k in ("publish_policy", "overlap_rebase_policy") if k in args}
+    # An omitted publish_policy / overlap_rebase_policy / gate_verify_on_ci inherits. An explicit publish_policy null
+    # fails closed in add_repo; an explicit overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit"
+    # clear only on update), checked here before add_repo touches gh or disk.
+    policy_kwargs = {k: args[k] for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci") if k in args}
     if "overlap_rebase_policy" in policy_kwargs:
         strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
     return add_repo(
@@ -169,6 +177,11 @@ _ADD_REPO_TOOL = ToolSpec(
             },
             "max_fix_rounds": {"type": "integer", "minimum": 1, "description": "Max repair loops per PR."},
             "clone": {"type": "boolean", "default": True, "description": "Clone via gh if not present locally."},
+            "gate_verify_on_ci": {
+                "type": "string",
+                "enum": list(GATE_VERIFY_ON_CI_POLICIES),
+                "description": _GATE_VERIFY_ON_CI_HELP + " Omit to inherit the global default.",
+            },
         },
         "required": ["repo"],
     },
@@ -192,8 +205,9 @@ _UPDATE_REPO_TOOL = ToolSpec(
     description=(
         "Update settings of an already-registered Factonio repository. Only fields you pass are changed: "
         "merge_policy, publish_policy, max_fix_rounds, default_branch, design_provider, design_approval, "
-        "default_rigor, overlap_rebase_policy. Pass "
-        "'inherit' (or null) for design_provider/design_approval/default_rigor/overlap_rebase_policy to clear the "
+        "default_rigor, overlap_rebase_policy, gate_verify_on_ci. Pass "
+        "'inherit' (or null) for design_provider/design_approval/default_rigor/overlap_rebase_policy/gate_verify_on_ci "
+        "to clear the "
         "per-repo override and use the global default."
     ),
     parameters={
@@ -235,6 +249,11 @@ _UPDATE_REPO_TOOL = ToolSpec(
                     "Merge Gate trunk-overlap policy: 'strict' blocks any overlap at Tier 1; 'conflicts_only' "
                     "allows overlap only when GitHub reports MERGEABLE; 'inherit' clears it."
                 ),
+            },
+            "gate_verify_on_ci": {
+                "type": "string",
+                "enum": [*GATE_VERIFY_ON_CI_POLICIES, "inherit"],
+                "description": _GATE_VERIFY_ON_CI_HELP + " 'inherit' clears the override.",
             },
         },
         "required": ["repo"],
@@ -394,7 +413,16 @@ def _tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         panel_models=args.get("panel_models") or None,
         session_id=kwargs.get("session_id"),
         fast_path=args.get("fast_path"),
+        gate_verify_on_ci=args.get("gate_verify_on_ci"),
+        deterministic_only=_strict_bool(args.get("deterministic_only", False), "deterministic_only"),
+        has_ui=args.get("has_ui"),
     )
+
+
+def _strict_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean; got {value!r}")
+    return value
 
 
 _HOOK_EVIDENCE_ITEMS: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
@@ -439,7 +467,10 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
         "families; aggregate the lanes with factonio_evaluate_panel. Optional fast_path evidence (from "
         "factonio_bootstrap_verify action=run-layer-a) can earn a fast_path Diff Check and, at rigor=standard with a "
         "clean passing Layer A receipt, replace the Black-Box card with the deterministic Layer A "
-        "(blackbox_mode: layer_a_deterministic)."
+        "(blackbox_mode: layer_a_deterministic). The zero-LLM Phase 3a deterministic gate always runs (or reuses a "
+        "passing head_sha-pinned deterministic_verify receipt) first: on fail or pending it spawns zero cards "
+        "(blocked_by: deterministic_gate); on pass it derives the earned fast path from the receipt and stamps it "
+        "on every card. deterministic_only=true runs Phase 3a without spawning cards."
     ),
     parameters={
         "type": "object",
@@ -488,6 +519,20 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
                 "description": "rigor=high: explicit panel members overriding the configured verify_panel.",
             },
             "fast_path": _FAST_PATH_SCHEMA,
+            "deterministic_only": {
+                "type": "boolean",
+                "default": False,
+                "description": "Run (or reuse) only the Phase 3a deterministic gate and log its receipt; spawn no cards.",
+            },
+            "gate_verify_on_ci": {
+                "type": "string",
+                "enum": list(GATE_VERIFY_ON_CI_POLICIES),
+                "description": "Override the repo's CI pre-gate policy for this run. " + _GATE_VERIFY_ON_CI_HELP,
+            },
+            "has_ui": {
+                "type": "boolean",
+                "description": "Whether the change touches UI (true forces full verification; unknown escalates).",
+            },
         },
         "required": ["repo", "tenant"],
     },

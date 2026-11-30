@@ -11,7 +11,7 @@ base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`),
 
 This package is the public facade over `schema` and `markdown` (pure core: constants, validation, glob
 matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `cqs`,
-`loosening`, `check`, `layer_a`, `prove` and `audit`. It is also the single home of every patchable seam: the
+`loosening`, `check`, `layer_a`, `phase_3a`, `prove` and `audit`. It is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
 `_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `_MAX_LAYER_A_SCAN`, `run_git`, `shutil` and `subprocess` up here at
 call time (`runtime.facade()`), so `mock.patch("factonio.harness.<name>")` reaches them.
@@ -80,6 +80,9 @@ from .check import (
 from .layer_a import (
     LAYER_A_MAX_ENTRIES as LAYER_A_MAX_ENTRIES,
     run_blackbox_layer_a as run_blackbox_layer_a,
+)
+from .phase_3a import (
+    run_phase_3a_local as run_phase_3a_local,
 )
 from .prove import (
     bootstrap_verify_harness as bootstrap_verify_harness,
@@ -183,6 +186,7 @@ __all__ = [
     "render_verify_md",
     "run_blackbox_layer_a",
     "run_cqs_checks",
+    "run_phase_3a_local",
     "run_harness_hooks",
     "show_harness",
     "split_sections",

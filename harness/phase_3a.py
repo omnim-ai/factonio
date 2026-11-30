@@ -1,0 +1,282 @@
+"""Phase 3a local runner: the zero-LLM deterministic gate on a throwaway detached worktree of an exact commit."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+from ..validators import validate_full_sha
+from .layer_a import (
+    classify_scenarios,
+    harness_flags,
+    hook_evidence,
+    public_error,
+    remove_temp_dir,
+    run_scenario_scripts,
+    validate_scenario_dir,
+)
+from .loosening import existed_at
+from .runtime import discover_harness, facade, resolve_repo
+from .schema import DEFAULT_HOOK_TIMEOUT, HARNESS_DIR_NAME, HARNESS_JSON_NAME, VERIFY_MD_NAME, validate_timeout
+
+_SKIPPED_LAYER_A: dict[str, Any] = {
+    "status": "skipped", "ran": False, "ok": True, "scripts_ok": True, "repo_clean": True,
+    "scripts_run": 0, "scripts_passed": 0,
+}
+
+
+def _git_toplevel(root: Path) -> bool:
+    """True when ``root`` is itself the top of a git work tree (not merely nested inside one)."""
+    proc = facade()._git_ro(root, ["rev-parse", "--show-toplevel"])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    try:
+        return Path(proc.stdout.strip()).resolve() == root.resolve()
+    except OSError:
+        return False
+
+
+def _commit_available(root: Path, sha: str) -> bool:
+    return facade()._git_ro(root, ["cat-file", "-e", f"{sha}^{{commit}}"]).returncode == 0
+
+
+def _scenarios(holdout_dir: Any) -> tuple[Optional[Path], list[dict[str, Any]], list[str], tuple[str, ...]]:
+    """``(top, scenarios, errors, hidden)``; an absent directory has no scenarios, a malformed one fails closed."""
+    if holdout_dir is None or not os.path.lexists(os.path.expanduser(str(holdout_dir))):
+        return None, [], [], ()
+    hidden = tuple(dict.fromkeys([str(holdout_dir), str(Path(holdout_dir).expanduser())]))
+    try:
+        top = validate_scenario_dir(holdout_dir)
+    except ValueError:
+        return None, [], ["the scenario directory is not a real directory"], hidden
+    scenarios, errors = classify_scenarios(top)
+    return top, scenarios, errors, tuple(dict.fromkeys([*hidden, str(top)]))
+
+
+def _opaque(scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{"name": s["name"], "executable": s["executable"]} for s in scenarios]
+
+
+def _unpinned_result(root: Path, scenarios: list[dict[str, Any]], errors: list[str], why: str) -> dict[str, Any]:
+    """No exact commit to check out: ``skipped`` only when there is nothing deterministic to run, else ``fail``."""
+    harness_present = bool(discover_harness(root).get("present"))
+    executable = any(s["executable"] for s in scenarios)
+    result = _base_result(harness_present=False, scenarios=scenarios)
+    if harness_present or executable or errors:
+        result["local_layer_a"] = {**_SKIPPED_LAYER_A, "status": "fail", "ok": False}
+        result["public_errors"] = [why]
+        result["scenario_symptom_errors"] = list(errors)
+        result["harness_present"] = harness_present
+        result["formal_spec"] = {"status": "fail", "in_sync": False, "checked": False, "errors": []}
+    return result
+
+
+def _pin_failure(root: Path, scenarios: list[dict[str, Any]], errors: list[str], why: str) -> dict[str, Any]:
+    """A real git checkout whose exact commit could not be checked out: always ``fail``, harness or not."""
+    result = _base_result(harness_present=bool(discover_harness(root).get("present")), scenarios=scenarios)
+    result["local_layer_a"] = {**_SKIPPED_LAYER_A, "status": "fail", "ok": False}
+    result["public_errors"] = [why]
+    result["scenario_symptom_errors"] = list(errors)
+    result["formal_spec"] = {"status": "fail", "in_sync": False, "checked": False, "errors": []}
+    return result
+
+
+def _base_result(*, harness_present: bool, scenarios: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "ran": False,
+        "harness_present": harness_present,
+        "local_layer_a": dict(_SKIPPED_LAYER_A),
+        "formal_spec": {"status": "skipped", "in_sync": True, "checked": False, "hook_count": 0, "stale_count": 0,
+                        "errors": []},
+        "gate_loosening": {"checked": False, "loosened": False, "findings": []},
+        "required_hooks": [],
+        "hook_results": [],
+        "scenarios": _opaque(scenarios),
+        "changed_files": [],
+        "pure_core_globs": [],
+        "public_errors": [],
+        "scenario_symptom_errors": [],
+    }
+
+
+def _add_worktree(root: Path, sha: str) -> tuple[Path, Path, bool]:
+    """``(tmp_dir, worktree, ok)``; the attempted worktree path is returned even when ``ok`` is False.
+
+    ``git worktree add`` can register and populate the worktree and still exit nonzero (e.g. a failing
+    ``post-checkout`` hook), so the caller must roll back the attempted path on failure too.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="factonio-phase3a-wt-"))
+    wt = tmp / "wt"
+    proc = facade().run_git(["worktree", "add", "--detach", str(wt), sha], cwd=root, timeout=300, capture_errors=True)
+    return tmp, wt, proc.returncode == 0 and wt.is_dir()
+
+
+def _worktree_registered(root: Path, paths: set[str]) -> bool:
+    """True when ``git worktree list`` still names any of ``paths`` (or cannot be listed: fail closed)."""
+    proc = facade()._git_ro(root, ["worktree", "list", "--porcelain", "-z"])
+    if proc.returncode != 0:
+        return True
+    listed = {f[len("worktree "):] for f in proc.stdout.split("\0") if f.startswith("worktree ")}
+    return bool(listed & paths)
+
+
+def _remove_worktree(root: Path, tmp: Path, wt: Path) -> bool:
+    """Remove the throwaway worktree, its git registration and its temp dir; True only when nothing is left."""
+    paths = {str(wt), str(wt.resolve())}
+    removed = facade().run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120,
+                               capture_errors=True).returncode == 0
+    cleaned = remove_temp_dir(tmp)
+    if not removed:
+        removed = facade().run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True).returncode == 0
+    return cleaned and removed and not _worktree_registered(root, paths)
+
+
+def _changed_files(root: Path, base_ref: Optional[str], sha: str) -> list[str]:
+    if not base_ref:
+        return []
+    proc = facade()._git_ro(root, ["diff", "--name-only", "-z", f"{base_ref}...{sha}", "--"], timeout=60)
+    return sorted(p for p in proc.stdout.split("\0") if p) if proc.returncode == 0 else []
+
+
+def _ref_resolves(root: Path, ref: Optional[str]) -> bool:
+    return bool(ref) and facade()._git_ro(root, ["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"]).returncode == 0
+
+
+def _pure_core_globs(info: dict[str, Any]) -> list[str]:
+    globs = (info.get("manifest") or {}).get("pure_core_globs")
+    if not isinstance(globs, list):
+        return []
+    return [g for g in globs if isinstance(g, str) and g.strip()]
+
+
+def _formal_spec(chk: dict[str, Any], in_sync: bool, hidden: tuple[str, ...]) -> dict[str, Any]:
+    formal = chk.get("formal_invariants") or {}
+    count = sum(1 for h in chk.get("hooks") or [] if isinstance(h, dict) and h.get("kind") == "formal_spec")
+    status = "skipped" if not count and in_sync else "pass" if in_sync else "fail"
+    return {"status": status, "in_sync": in_sync, "checked": bool(formal.get("checked")), "hook_count": count,
+            "stale_count": len(formal.get("stale_formal_specs") or []),
+            "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []]}
+
+
+def _removed_harness_files(work: Path, base_ref: str) -> list[str]:
+    """One finding per `.factonio/` harness file committed at ``base_ref`` but missing from ``work``."""
+    names = (f"{HARNESS_DIR_NAME}/{name}" for name in (VERIFY_MD_NAME, HARNESS_JSON_NAME))
+    return [f"Gate loosening: {rel} committed at the base was removed"
+            for rel in names if existed_at(work, base_ref, rel) and not os.path.lexists(work / rel)]
+
+
+def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+    findings = [*removed, *(public_error(str(f), hidden) for f in gate.get("findings") or [])]
+    return {"checked": bool(gate.get("checked") or removed),
+            "loosened": bool(removed) or gate.get("loosened") is not False, "findings": findings}
+
+
+def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+    """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``."""
+    chk = facade().check_harness(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref)
+    flags = harness_flags(chk)
+    required, results = hook_evidence(chk)
+    removed = _removed_harness_files(work, base_ref)
+    errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or [])]
+    return {
+        "flags": flags,
+        "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
+        "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
+        "required_hooks": required,
+        "hook_results": results,
+        "public_errors": errors,
+    }
+
+
+def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+    """No `.factonio/` file at HEAD: gate loosening vs ``base_ref`` still runs, so a harness removed since the base
+    fails closed while a never-harnessed repository stays clean."""
+    gate = _gate(facade().detect_harness_gate_loosening(work, base_ref), _removed_harness_files(work, base_ref),
+                 hidden)
+    gate["checked"] = True
+    return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else []}
+
+
+def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str, scenario_info: tuple[Any, ...],
+                     timeout: int) -> dict[str, Any]:
+    top, scenarios, discovery_errors, hidden = scenario_info
+    info = discover_harness(work)
+    result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
+    result.update(ran=True, changed_files=_changed_files(root, base_ref, sha), pure_core_globs=_pure_core_globs(info))
+    flags: dict[str, bool] = {}
+    if info.get("mode") != "absent":
+        harness = _harness_result(work, base_ref, hidden)
+        flags = harness.pop("flags")
+        result.update(harness)
+    else:
+        result.update(_absent_harness_result(work, base_ref, hidden))
+    scripts = [s for s in scenarios if s["executable"]]
+    run: dict[str, Any] = {"run": 0, "passed": 0, "repo_clean": True, "errors": []}
+    if top is not None and scripts:
+        run = run_scenario_scripts(work, top, scripts, timeout)
+    symptoms = [*discovery_errors, *run["errors"]]
+    scripts_ok = not symptoms
+    ok = all(flags.values()) and scripts_ok and not result["public_errors"]
+    status = "pass" if ok else "fail"
+    if not flags and not scripts and not symptoms and not result["public_errors"]:
+        status = "skipped"
+    result["local_layer_a"] = {"status": status, "ran": True, "ok": ok, **flags, "scripts_ok": scripts_ok,
+                               "repo_clean": run["repo_clean"], "scripts_run": run["run"],
+                               "scripts_passed": run["passed"]}
+    result["scenario_symptom_errors"] = symptoms
+    return result
+
+
+def run_phase_3a_local(
+    repo_spec: str,
+    *,
+    head_sha: Optional[str] = None,
+    base_ref: Optional[str] = None,
+    holdout_dir: Optional[str | Path] = None,
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+) -> dict[str, Any]:
+    """Phase 3a local checks of exactly ``head_sha`` in a throwaway detached worktree of the registered checkout.
+
+    The worktree is always removed (a failed cleanup fails closed); the registered checkout's files are never
+    touched. With a `.factonio/` harness: `check_harness` with Doctor, every hook, CQS, formal specs and gate
+    loosening against ``base_ref``; without one, only gate loosening against ``base_ref`` (so a harness removed since
+    the base fails closed). In a git checkout an unset or unresolvable ``base_ref`` always fails closed, before any
+    harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Every executable scenario in
+    ``holdout_dir`` runs between full-tree snapshots. Returns `formal_verification.build_deterministic_verify_evidence`
+    keyword fields; ``public_errors`` never name hidden scenarios and ``scenario_symptom_errors`` only use opaque
+    ``scenario-NN`` labels. In a git checkout a missing ``head_sha``, an unavailable commit or a failed
+    ``git worktree add`` always fails closed. Only a non-git checkout cannot be pinned: ``skipped`` when there is
+    nothing to check, else ``fail``.
+    """
+    timeout = validate_timeout(timeout)
+    root: Path = resolve_repo(repo_spec)["path"]
+    scenario_info = _scenarios(holdout_dir)
+    _top, scenarios, errors, _hidden = scenario_info
+    is_git = _git_toplevel(root)
+    if head_sha is None:
+        why = "head_sha is required to pin Phase 3a to an exact commit"
+        return (_pin_failure if is_git else _unpinned_result)(root, scenarios, errors, why)
+    sha = validate_full_sha(head_sha, "head_sha")
+    if not is_git:
+        return _unpinned_result(root, scenarios, errors, "the registered checkout is not a git repository")
+    if not _commit_available(root, sha):
+        return _pin_failure(root, scenarios, errors, f"commit {sha[:12]} is not available in the checkout")
+    if base_ref is None or not _ref_resolves(root, base_ref):
+        why = (f"base_unresolved: base ref {base_ref or '(none)'!r} cannot be resolved in the checkout, so gate "
+               f"loosening cannot be checked against the base; Phase 3a fails closed")
+        return _pin_failure(root, scenarios, errors, why)
+    tmp, wt, added = _add_worktree(root, sha)
+    if not added:
+        rolled_back = _remove_worktree(root, tmp, wt)
+        why = f"could not check out {sha[:12]} in a detached worktree"
+        return _pin_failure(root, scenarios, errors, why if rolled_back else f"{why}; partial worktree cleanup failed")
+    try:
+        result = _run_in_worktree(root, wt, sha, base_ref, scenario_info, timeout)
+    finally:
+        cleaned = _remove_worktree(root, tmp, wt)
+    if not cleaned:
+        result["scenario_symptom_errors"].append("Phase 3a worktree cleanup failed.")
+        result["local_layer_a"].update(status="fail", ok=False, repo_clean=False)
+    return result
