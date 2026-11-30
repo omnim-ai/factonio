@@ -1,0 +1,794 @@
+import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, LooseCards, PrRef, PublishPanel, TrailDecision, Unit, UnitChecks, UnitCore, UnitFixLoop, UnitFlow, UnitFlowInput, UnitGate, UnitPrChip, UnitRetry, UnitRound, UnitStatusView, UnitSummaryPart, VerifyLanes, VerifyPhase, WorkstreamGroup, WorkstreamUnits } from '../types/domain'
+import { ANSI_RE, GH_PR_URL, GH_SLUG, arrayOr, barrierStr, cardText, fieldOf, needsInput, recordOr, safePrUrl, stripTag } from './barrier'
+import { latestCard, posInt } from './cards'
+import { resolveUnitPhase3a } from './checks'
+import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, TENANT_SLUG_RE, WS_RANK } from './constants'
+import { groupBy, low, plural, verdictTone, wsName } from './formatters'
+import { PANEL_NODE } from './panels'
+import { publishEligibility } from './publish'
+import { designApprovalState } from './trail'
+
+type UnitPanels = PublishPanel[] | null | undefined
+
+type StatusBucket = 'attention' | 'done' | 'active'
+
+// Wire values are compared against these sets as-is (a malformed status never matches).
+const QUEUED_STATUS: ReadonlySet<unknown> = QUEUED
+
+/** A card slot that is an object (arrays included, exactly like `c && typeof c === 'object'`). */
+const isCardObj = (c: unknown): c is Card => !!c && typeof c === 'object'
+
+// A reject / inconclusive is unresolved until it is superseded inside its own delivery unit
+// (isSupersededVerdict): a pass or fix round on another PR never clears it.
+export function isUnresolvedVerdict(c: LooseCard, wsCards: LooseCards, tone: string) {
+  if (verdictTone(c?.verdict) !== tone) return false
+  return !isSupersededVerdict(c, unitCardsOf(c, wsCards))
+}
+
+export const isUnresolvedReject = (c: LooseCard, wsCards: LooseCards) => isUnresolvedVerdict(c, wsCards, 'reject')
+
+export const isUnresolvedInconclusive = (c: LooseCard, wsCards: LooseCards) => isUnresolvedVerdict(c, wsCards, 'warn')
+
+export const isAttention = (c: Card, wsCards: LooseCards) => c.status === 'blocked' || c.status === 'triage' || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards)
+
+const isCollapsibleDone = (c: Card, wsCards: LooseCards) => c.status === 'done' && !isUnresolvedReject(c, wsCards) && !isUnresolvedInconclusive(c, wsCards)
+
+function cardRank(c: Card, wsCards: LooseCards) {
+  if (isAttention(c, wsCards)) return 0
+  if (c.status === 'running') return 1
+  if (QUEUED_STATUS.has(c.status)) return 2
+  return 3
+}
+
+// --- Sidebar IA v2: Initiative → Delivery Units (pure core) ------------------
+// Structural partition only: PR number, local branch, parent links and card order.
+// No title parsing anywhere (spec non-goal).
+const UNIT_PHASES: ReadonlySet<unknown> = new Set(['implement', 'verify-diff', 'verify-blackbox'])
+
+const byChrono = (a: Card, b: Card) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? '').localeCompare(String(b.id ?? ''))
+
+function cardIndex(cards: unknown): Map<string, Card> {
+  const m = new Map<string, Card>()
+  for (const c of arrayOr(cards)) if (isCardObj(c) && c.id != null) m.set(String(c.id), c)
+  return m
+}
+
+function prUnitKey(pr: PrRef | null | undefined) {
+  if (!pr || typeof pr !== 'object' || !posInt(pr.number)) return null
+  return `pr:${low(barrierStr(pr.repo) || '')}#${pr.number}`
+}
+
+type CardsById = Map<string, Card> | Readonly<Record<string, unknown>> | null | undefined
+
+const isUnitCard = (card: LooseCard): card is Card => !!card && typeof card === 'object' && UNIT_PHASES.has(card.phase)
+
+// `pr:<repo_lower>#<n>`, else `local:<branch>`, else null.
+function targetUnitKey(card: Card) {
+  const pr = prUnitKey(card.pr)
+  if (pr) return pr
+  const lt = card.local_target
+  const branch = lt && typeof lt === 'object' ? barrierStr(lt.branch) : null
+  return branch ? `local:${branch}` : null
+}
+
+const asCardIndex = (cardsById: CardsById) => (cardsById instanceof Map ? cardsById : cardIndex(Object.values(cardsById || {})))
+
+// The first linked parent's unit key (a parent already on the path is skipped).
+function parentUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>) {
+  for (const p of Array.isArray(card.parents) ? card.parents : []) {
+    const parent = byId.get(String(p))
+    if (!parent || seen.has(String(parent.id))) continue
+    const k = deliveryUnitKey(parent, byId, seen)
+    if (k && k !== 'unlinked') return k
+  }
+  return null
+}
+
+// `pr:<repo_lower>#<n>` → `local:<branch>` → (a targetless card inherits its parent unit card's
+// key) → `card:<id>` for a pre-PR implement card → `unlinked`. Non-unit phases return null.
+export function deliveryUnitKey(card: LooseCard, cardsById: CardsById, seen = new Set<string>()): string | null {
+  if (!isUnitCard(card)) return null
+  const target = targetUnitKey(card)
+  if (target) return target
+  seen.add(String(card.id))
+  const inherited = parentUnitKey(card, asCardIndex(cardsById), seen)
+  if (inherited) return inherited
+  return card.phase === 'implement' ? `card:${card.id}` : 'unlinked'
+}
+
+type UnitKeys = Map<LooseCard, string | null>
+
+// Per-render cache: wsCards arrays are rebuilt from every poll, so identity keys are safe.
+const UNIT_KEYS = new WeakMap<LooseCard[], UnitKeys>()
+
+function unitKeysOf(wsCards: LooseCards): UnitKeys {
+  if (!Array.isArray(wsCards)) return new Map()
+  let keys = UNIT_KEYS.get(wsCards)
+  if (!keys) {
+    const byId = cardIndex(wsCards)
+    keys = new Map(wsCards.filter(isCardObj).map(c => [c, deliveryUnitKey(c, byId)]))
+    UNIT_KEYS.set(wsCards, keys)
+  }
+  return keys
+}
+
+function unitCardsOf(c: LooseCard, wsCards: LooseCards) {
+  const list = Array.isArray(wsCards) ? wsCards : []
+  const keys = unitKeysOf(list)
+  const k = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list))
+  return list.filter(o => keys.get(o) === k)
+}
+
+// `o` supersedes `card`'s verdict: a strictly newer implement card or same-phase card, never a panel peer.
+function supersedes(o: unknown, card: Card) {
+  return isCardObj(o) && o !== card && o.id !== card.id &&
+    (o.phase === 'implement' || o.phase === card.phase) && byChrono(o, card) > 0 &&
+    !(card.panel_id && o.panel_id === card.panel_id)
+}
+
+// A reject / inconclusive verify card is superseded by a strictly newer implement card (fix
+// round) or a newer card of the same phase in the same unit. Panel peers never supersede.
+export function isSupersededVerdict(card: LooseCard, unitCards: unknown) {
+  if (!card) return false
+  const tone = verdictTone(card.verdict)
+  if (tone !== 'reject' && tone !== 'warn') return false
+  return arrayOr(unitCards).some(o => supersedes(o, card))
+}
+
+// Every repository a `merge_pr` row names (evidence.repo, evidence.url, row.repo_slug), lower-cased.
+function mergeRowRepos(d: TrailDecision, ev: Readonly<Record<string, unknown>>) {
+  const out = []
+  if (typeof ev.repo === 'string' && GH_SLUG.test(ev.repo.trim())) out.push(low(ev.repo))
+  const m = typeof ev.url === 'string' ? GH_PR_URL.exec(ev.url.trim()) : null
+  if (m) out.push(low(m[1]))
+  if (typeof d.repo_slug === 'string' && d.repo_slug.trim()) out.push(low(d.repo_slug))
+  return out
+}
+
+// A unit repo is named either `owner/repo` or by the hyphenated `owner-repo` slug.
+const repoSpellings = (repo: string) => (repo ? [repo, repo.replace('/', '-')] : [])
+
+interface UnitRef {
+  number?: unknown
+  repo?: unknown
+}
+
+// GET /cards `merged_prs` names PR `n` (a bare number, or `{ number, repo }` in the unit's repo).
+function metaMergesPr(wsMeta: unknown, n: number, repo: string) {
+  const sameRepo = (r: unknown) => !repo || typeof r !== 'string' || !r || low(r) === repo
+  return arrayOr(recordOr(wsMeta).merged_prs).some(e => e === n || (!!e && typeof e === 'object' && fieldOf(e, 'number') === n && sameRepo(fieldOf(e, 'repo'))))
+}
+
+// An unsuperseded `merge_pr` /trail row merged PR `n` and names only the unit's repositories.
+function trailMergesPr(d: TrailDecision | null | undefined, n: number, mine: readonly string[]) {
+  const ev = d?.evidence
+  if (!d || !ev || typeof ev !== 'object' || d.decision !== 'merge_pr' || d.result !== 'merged' || d.is_superseded) return false
+  if (ev.pr_number !== n && ev.pr_number !== String(n)) return false
+  return mergeRowRepos(d, ev).every(r => mine.includes(r))
+}
+
+// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded `merge_pr` /trail row
+// for the same number whose named repositories all match the unit's (no repo named = any).
+export function isUnitMerged(unit: UnitRef | null | undefined, wsMeta: unknown, wsTrail: readonly (TrailDecision | null | undefined)[] | null | undefined) {
+  const n = unit?.number
+  if (!unit || !posInt(n)) return false
+  const repo = low(unit.repo)
+  if (metaMergesPr(wsMeta, n, repo)) return true
+  const mine = repoSpellings(repo)
+  return (Array.isArray(wsTrail) ? wsTrail : []).some(d => trailMergesPr(d, n, mine))
+}
+
+// The round a verify card joins: the newest implement card it links to, else the newest
+// implement card created at or before it (round 0 when none).
+function roundIndexOf(c: Card, roundOf: Map<string, number>, impls: readonly Card[]) {
+  const linked = (Array.isArray(c.parents) ? c.parents : []).map(p => roundOf.get(String(p))).filter((i): i is number => i != null)
+  let i = linked.length ? Math.max(...linked) : 0
+  if (!linked.length) impls.forEach((impl, j) => { if ((impl.created_at || 0) <= (c.created_at || 0)) i = j })
+  return i
+}
+
+// Rounds in order: `Round 1`, `Retry 1`, `Retry 2`… Each verify card joins the implement card it
+// links to via `parents`, else the newest implement card created before it.
+export function computeUnitRounds(unitCards: LooseCards): UnitRound[] {
+  const cards = (Array.isArray(unitCards) ? unitCards : []).filter(isCardObj).sort(byChrono)
+  const impls = cards.filter(c => c.phase === 'implement')
+  if (!impls.length) return cards.length ? [{ index: 0, label: 'Round 1', implCard: null, verifyCards: cards, cards }] : []
+  const rounds: UnitRound[] = impls.map((implCard, index) => ({ index, label: index === 0 ? 'Round 1' : `Retry ${index}`, implCard, verifyCards: [], cards: [implCard] }))
+  const roundOf = new Map(impls.map((c, i) => [String(c.id), i]))
+  for (const c of cards) {
+    if (c.phase === 'implement') continue
+    const i = roundIndexOf(c, roundOf, impls)
+    rounds[i]!.verifyCards.push(c)
+    rounds[i]!.cards.push(c)
+  }
+  return rounds
+}
+
+// The lanes governing one phase: its newest card plus that card's panel peers. Older cards
+// and panels of the same phase are superseded and never govern it (panel or not).
+function phaseLanes(cs: Card[]): Card[] {
+  const last = latestCard(cs)
+  if (!last) return []
+  return last.panel_id ? cs.filter(c => c.panel_id === last.panel_id) : [last]
+}
+
+// { 'verify-diff': lanes, 'verify-blackbox': lanes } for one round: the single selection
+// shared by the flow chart, the unit's panel hold and its panel strip.
+export function activeVerifyLanes(round: unknown): VerifyLanes {
+  const vc = arrayOr(fieldOf(round, 'verifyCards')).filter(isCardObj)
+  const lanesOf = (ph: VerifyPhase) => phaseLanes(vc.filter(c => c.phase === ph))
+  return { 'verify-diff': lanesOf('verify-diff'), 'verify-blackbox': lanesOf('verify-blackbox') }
+}
+
+const lanesPanelId = (lanes: readonly Card[]) => (lanes.length && lanes[0]!.panel_id ? String(lanes[0]!.panel_id) : null)
+
+// Panel ids governing the current (newest) round, one per panel-tagged verify phase.
+function activePanelIds(rounds: readonly UnitRound[]): string[] {
+  const cur = Array.isArray(rounds) && rounds.length ? rounds[rounds.length - 1] : null
+  return [...new Set(Object.values(activeVerifyLanes(cur)).map(lanesPanelId).filter((id): id is string => Boolean(id)))]
+}
+
+// Own-property lookup with the wire value as the key (a non-key reads as undefined).
+const ownValue = <T>(table: Readonly<Record<string, T>>, key: unknown): T | undefined => (Object.hasOwn(table, String(key)) ? table[String(key)] : undefined)
+
+// Live lane activity, worst first; null once every lane is done.
+function laneActivity(lanes: readonly Card[], unitCards: unknown) {
+  const open = (tone: string) => lanes.some(c => verdictTone(c.verdict) === tone && !isSupersededVerdict(c, unitCards))
+  if (lanes.some(needsInput)) return 'needs_input'
+  if (lanes.some(c => c.status === 'blocked' || c.status === 'triage') || open('reject')) return 'attention'
+  if (open('warn')) return 'needs_input'
+  if (lanes.some(c => c.status === 'running')) return 'running'
+  if (lanes.some(c => c.status !== 'done')) return 'queued'
+  return null
+}
+
+// A finished phase: done, or (panel lanes) its panel's consensus; a missing panel fails closed.
+function panelNodeState(lanes: readonly Card[], panels: UnitPanels) {
+  const id = lanesPanelId(lanes)
+  if (!id) return 'done'
+  const panel = (Array.isArray(panels) ? panels : []).find(p => p && p.id === id)
+  return (panel && ownValue(PANEL_NODE, panel.consensus)) || 'pending'
+}
+
+// One flow node from a phase's governing lanes (panel lanes resolve together). A panel
+// phase reads done only on its panel's consensus pass; a missing panel fails closed.
+function flowNodeState(lanes: readonly Card[], unitCards: unknown, panels: UnitPanels): string {
+  if (!lanes.length) return 'pending'
+  return laneActivity(lanes, unitCards) ?? panelNodeState(lanes, panels)
+}
+
+// A merged unit whose newest round has no `phase` verify cards (e.g. a rebase-only fix round)
+// reads that phase from the latest earlier round that ran it: `done` only on a real pass judged
+// against that round's own cards (a later implement card never masks its reject), else `pending`.
+export function mergedVerifyFallback(rounds: unknown, phase: VerifyPhase, panels: UnitPanels) {
+  const rs = arrayOr(rounds)
+  for (let i = rs.length - 2; i >= 0; i--) {
+    const r = rs[i]
+    const lanes = activeVerifyLanes(r)[phase]
+    if (!lanes.length) continue
+    const state = flowNodeState(lanes, arrayOr(fieldOf(r, 'cards')), panels)
+    const passed = !!lanesPanelId(lanes) || lanes.every(c => verdictTone(c.verdict) === 'pass')
+    return state === 'done' && passed ? 'done' : 'pending'
+  }
+  return 'pending'
+}
+
+function unitGate(unit: UnitFlowInput | null | undefined, isMerged: unknown, panelHeld: boolean, ck: UnitChecks | null): UnitGate {
+  if (unit?.kind === 'local') return { label: 'Publish', state: unit.publishReady && !panelHeld && !ck?.blocked ? 'ready' : 'pending' }
+  return isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Merge Gate', state: 'pending' }
+}
+
+function fixLoopOf(count: number, maxFixRounds: unknown, complete: boolean): UnitFixLoop {
+  return { count, max: posInt(maxFixRounds) ? maxFixRounds : null, state: count === 0 ? 'hidden' : complete ? 'muted' : 'active' }
+}
+
+// A Retry came from Code / Behavior Check when the round before it ran AI checks, else from Automated Checks.
+function retryOf(loop: UnitFixLoop, rounds: readonly UnitRound[], ck: UnitChecks | null): UnitRetry | null {
+  if (!loop.count) return null
+  const prev = rounds.length > 1 ? rounds[rounds.length - 2] : null
+  const from = (prev?.verifyCards || []).length || !ck ? 'verify' : 'checks'
+  return { n: loop.count, max: loop.max, state: loop.state, from }
+}
+
+interface VerifyNodeCtx {
+  active: VerifyLanes
+  cards: readonly LooseCard[]
+  rounds: readonly UnitRound[]
+  panels: UnitPanels
+  isMerged: unknown
+  ck: UnitChecks | null
+}
+
+// A lane-less Code / Behavior Check is `held` while Automated Checks fail or wait, and a lane-less
+// Behavior Check reads `fast` on an earned Harness fast-path.
+function verifyNodeState(ph: VerifyPhase, x: VerifyNodeCtx) {
+  if (x.active[ph].length) return flowNodeState(x.active[ph], x.cards, x.panels)
+  if (x.isMerged) return mergedVerifyFallback(x.rounds, ph, x.panels)
+  if (x.ck?.blocked) return 'held'
+  return x.ck?.fastPath && ph === 'verify-blackbox' ? 'fast' : 'pending'
+}
+
+// { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state }, checks, retry }. Code and
+// Behavior reflect the current (newest) round only, so a fresh fix round reads `pending`, never stale;
+// only a merged unit falls back to the earlier round that verified it (mergedVerifyFallback). The
+// optional `checks` (resolveUnitPhase3a) holds lane-less Code / Behavior Checks (`held`) while Automated
+// Checks fail or wait, and marks a lane-less Behavior Check `fast` on an earned Harness fast-path.
+function flowCards(unit: UnitFlowInput | null | undefined) {
+  const cards = Array.isArray(unit?.cards) ? unit.cards : []
+  return { cards, rounds: Array.isArray(unit?.rounds) ? unit.rounds : computeUnitRounds(cards) }
+}
+
+function buildNodeState(impls: readonly Card[], cards: readonly LooseCard[], panels: UnitPanels) {
+  const latestImpl = latestCard(impls)
+  return latestImpl ? flowNodeState([latestImpl], cards, panels) : 'pending'
+}
+
+export function computeUnitFlow(unit: UnitFlowInput | null | undefined, panels: UnitPanels, isMerged: unknown, maxFixRounds: unknown, checks: UnitChecks | null = null): UnitFlow {
+  const { cards, rounds } = flowCards(unit)
+  const active = activeVerifyLanes(rounds[rounds.length - 1])
+  const impls = cards.filter((c): c is Card => !!c && c.phase === 'implement')
+  const ck = checks && typeof checks === 'object' ? checks : null
+  const x: VerifyNodeCtx = { active, cards, rounds, panels, isMerged, ck }
+  const diff = verifyNodeState('verify-diff', x)
+  const bb = verifyNodeState('verify-blackbox', x)
+  const panelHeld = ([['verify-diff', diff], ['verify-blackbox', bb]] as const).some(([ph, s]) => s !== 'done' && lanesPanelId(active[ph]))
+  const fixLoop = fixLoopOf(Math.max(0, impls.length - 1), maxFixRounds, !!isMerged || !!unit?.isComplete)
+  return {
+    impl: buildNodeState(impls, cards, panels),
+    diff,
+    bb,
+    gate: unitGate(unit, isMerged, panelHeld, ck),
+    fixLoop,
+    checks: ck ? ck.status : null,
+    retry: retryOf(fixLoop, rounds, ck)
+  }
+}
+
+const PANEL_HOLD_RANK: Readonly<Record<string, number>> = { reject: 3, inconclusive: 2, pending: 1 }
+
+// One governing panel's hold: null on a recorded `pass`, its consensus when ranked, else 'pending'.
+function panelHoldOf(panels: UnitPanels, id: string) {
+  const panel = (Array.isArray(panels) ? panels : []).find(x => x && x.id === id)
+  const consensus = panel?.consensus
+  if (consensus === 'pass') return null
+  return consensus != null && Object.hasOwn(PANEL_HOLD_RANK, String(consensus)) ? consensus : 'pending'
+}
+
+// Worst unresolved consensus among the current round's governing panels ('reject' >
+// 'inconclusive' > 'pending'), or null when each recorded `pass` (or none governs). A
+// missing panel or an unknown consensus value fails closed to 'pending'.
+function unitPanelHold(rounds: readonly UnitRound[], panels: UnitPanels) {
+  let hold: string | null = null
+  for (const id of activePanelIds(rounds)) {
+    const h = panelHoldOf(panels, id)
+    if (h && (!hold || PANEL_HOLD_RANK[h]! > PANEL_HOLD_RANK[hold]!)) hold = h
+  }
+  return hold
+}
+
+interface UnitFacts {
+  human: boolean
+  merged: boolean
+  allDone: boolean
+  panelHold: string | null
+  /** Automated Checks status while they hold the Unit (`fail` / `pending`), else null. */
+  checks: string | null
+}
+
+function attentionStatus(cards: readonly Card[], wsCards: LooseCards): UnitStatusView | null {
+  if (!cards.some(c => isAttention(c, wsCards))) return null
+  const rej = cards.some(c => isUnresolvedReject(c, wsCards))
+  return { state: 'attention', tone: 'bad', badge: rej ? 'Rejected' : 'Blocked', word: rej ? 'rejected' : 'blocked' }
+}
+
+function runningStatus(running: Card): UnitStatusView {
+  const impl = running.phase === 'implement'
+  return { state: 'running', tone: 'info', badge: impl ? 'Building' : 'Verifying', word: impl ? 'building' : 'verifying' }
+}
+
+function checksHoldStatus(checks: string | null): UnitStatusView | null {
+  if (checks === 'fail') return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'automated checks blocked' }
+  if (checks === 'pending') return { state: 'gate_wait', tone: 'warn', badge: 'Waiting on CI', word: 'waiting on GitHub CI' }
+  return null
+}
+
+// Status once nothing needs the user: merged, Automated Checks / panel holds, running, passed or queued.
+function settledStatus(cards: readonly Card[], f: UnitFacts): UnitStatusView {
+  if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
+  const held = checksHoldStatus(f.checks)
+  if (held) return held
+  if (f.panelHold === 'reject') return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'panel rejected' }
+  if (f.panelHold === 'inconclusive') return { state: 'attention', tone: 'warn', badge: 'Inconclusive', word: 'panel inconclusive' }
+  const running = latestCard(cards.filter(c => c.status === 'running'))
+  if (running) return runningStatus(running)
+  if (f.panelHold) return { state: 'queued', tone: undefined, badge: 'Pending', word: 'panel consensus pending' }
+  if (f.allDone) return { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed' }
+  return { state: 'queued', tone: undefined, badge: 'Queued', word: 'queued' }
+}
+
+function unitStatus(cards: readonly Card[], wsCards: LooseCards, f: UnitFacts): UnitStatusView {
+  if (f.human) return { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish' }
+  if (cards.some(needsInput)) return { state: 'needs_input', tone: 'warn', badge: 'Needs reply', word: 'needs your reply' }
+  return attentionStatus(cards, wsCards) ?? settledStatus(cards, f)
+}
+
+interface UnitBuildOpts {
+  wsMeta: unknown
+  trailRows: TrailDecision[] | null
+  panels: UnitPanels
+  maxFixRounds: number | null
+  visibleSet: ReadonlySet<LooseCard>
+}
+
+const unitKindOf = (key: string) => (key.includes(':') ? key.slice(0, key.indexOf(':')) : key)
+
+// The PR a `pr:` unit targets: number, repo and first safe URL of its PR-linked cards.
+function unitPr(key: string, cards: readonly Card[]) {
+  const prCards = cards.filter(c => prUnitKey(c.pr) === key)
+  const pr = prCards.length ? prCards[0]!.pr : null
+  return {
+    number: pr && posInt(pr.number) ? pr.number : null,
+    repo: pr ? barrierStr(pr.repo) || '' : '',
+    url: prCards.map(c => safePrUrl(c.pr)).find(Boolean) || null
+  }
+}
+
+const unitPublishIds = (kind: string, cards: readonly Card[], wsCards: LooseCards, panels: UnitPanels) =>
+  (kind === 'local' ? cards.filter(c => publishEligibility(c, wsCards, panels).eligible).map(c => c.id) : [])
+
+const unitIsComplete = (status: UnitStatusView, f: UnitFacts) => !f.human && status.state !== 'needs_input' && (f.merged || (f.allDone && !f.panelHold && !f.checks))
+
+const wsGates = (wsMeta: unknown) => fieldOf(recordOr(wsMeta), 'deterministic_gates')
+
+function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuildOpts): Unit {
+  const kind = unitKindOf(key)
+  const pr = unitPr(key, cards)
+  const impls = cards.filter(c => c.phase === 'implement')
+  const titleCard = impls[0] || cards[0]
+  const rounds = computeUnitRounds(cards)
+  const merged = kind === 'pr' && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows)
+  const publishIds = unitPublishIds(kind, cards, wsCards, o.panels)
+  const human = publishIds.length > 0
+  const allDone = cards.every(c => statusBucket(c, wsCards) === 'done')
+  const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
+  const branch = kind === 'local' ? key.slice('local:'.length) : null
+  const checks = resolveUnitPhase3a({ kind, number: pr.number, repo: pr.repo, branch, cards }, wsGates(o.wsMeta), o.trailRows)
+  const facts: UnitFacts = { human, merged, allDone, panelHold, checks: !merged && checks?.blocked ? checks.status : null }
+  const status = unitStatus(cards, wsCards, facts)
+  const unit: UnitCore = {
+    key,
+    kind,
+    number: pr.number,
+    repo: pr.repo,
+    url: pr.url,
+    branch,
+    title: barrierStr(stripTag(titleCard?.title)) || '',
+    cards,
+    visible: cards.filter(c => o.visibleSet.has(c)),
+    rounds,
+    fixRounds: Math.max(0, impls.length - 1),
+    maxFixRounds: o.maxFixRounds,
+    merged,
+    publishReady: human,
+    publishIds,
+    panelHold,
+    activePanelIds: activePanelIds(rounds),
+    checks,
+    ...status,
+    isComplete: unitIsComplete(status, facts),
+    firstAt: cards[0]
+  }
+  return { ...unit, flow: computeUnitFlow(unit, o.panels, merged, o.maxFixRounds, checks) }
+}
+
+export const STEP_WORD: Readonly<Record<string, string>> = { done: 'done', running: 'running', queued: 'queued', attention: 'needs action', awaiting: 'awaiting', skipped: 'skipped' }
+
+function sharedStep(cs: readonly Card[], wsCards: LooseCards) {
+  const last = latestCard(cs)
+  if (!last) return null
+  if (isAttention(last, wsCards)) return 'attention'
+  if (last.status === 'running') return 'running'
+  return last.status === 'done' ? 'done' : 'queued'
+}
+
+function framingSteps(shared: readonly Card[], wsCards: LooseCards, trailRows: TrailDecision[] | null, hasUnits: boolean): FramingSteps {
+  const designCards = shared.filter(c => c.phase === 'design')
+  let design = sharedStep(designCards, wsCards)
+  if (trailRows && designCards.some(c => designApprovalState(c, wsCards, trailRows) === 'awaiting')) design = 'awaiting'
+  const define = sharedStep(shared.filter(c => c.phase === 'define'), wsCards)
+  if (!designCards.length) design = hasUnits && define ? 'skipped' : null
+  const busy = shared.some(c => statusBucket(c, wsCards) !== 'done')
+  return { define, design, defaultOpen: !hasUnits || busy || design === 'awaiting' }
+}
+
+const defineTone = (define: string) => (define === 'done' ? 'done' : define === 'attention' ? 'attention' : undefined)
+
+// The summary of a workstream that has no delivery units yet: its framing steps.
+function framingSummary(framing: FramingSteps): UnitSummaryPart[] {
+  if (framing.design === 'awaiting') return [{ text: 'Design awaiting', tone: 'warn' }]
+  if (!framing.define) return []
+  return [{ text: `Define ${STEP_WORD[framing.define]}`, tone: defineTone(framing.define) }]
+}
+
+function unitCounts(units: readonly Unit[]) {
+  const count = (pred: (u: Unit) => boolean) => units.filter(pred).length
+  return {
+    prs: count(u => u.kind === 'pr'),
+    merged: count(u => u.merged),
+    local: count(u => u.kind === 'local'),
+    pre: count(u => u.kind === 'card' || u.kind === 'unlinked'),
+    active: count(u => u.state === 'running' || u.state === 'queued' || u.state === 'gate_wait'),
+    need: count(u => u.state === 'attention' || u.state === 'needs_input'),
+    ready: count(u => u.state === 'human')
+  }
+}
+
+const localText = (local: number, total: number) => (local === 1 && total === 1 ? '1 local branch' : `${local} local`)
+
+const readyText = (ready: number, total: number) => (ready === total ? 'verified' : `${ready} ready`)
+
+function unitSummary(units: readonly Unit[], framing: FramingSteps): UnitSummaryPart[] {
+  if (!units.length) return framingSummary(framing)
+  const n = unitCounts(units)
+  const out: UnitSummaryPart[] = []
+  if (n.prs) out.push({ text: plural(n.prs, 'PR', 'PRs') })
+  if (n.merged) out.push({ text: `${n.merged} merged`, tone: 'done' })
+  if (n.local) out.push({ text: localText(n.local, units.length) })
+  if (n.pre) out.push({ text: `${n.pre} pre-PR` })
+  if (n.active) out.push({ text: `${n.active} active` })
+  if (n.need) out.push({ text: `${n.need} need action`, tone: 'attention' })
+  if (n.ready) out.push({ text: readyText(n.ready, units.length) })
+  return out
+}
+
+const PR_CHIP_WORDS: Readonly<Record<string, string>> = { merged: 'merged', running: 'running', reject: 'rejected', open: 'open' }
+
+function prChipState(u: Unit) {
+  if (u.merged) return 'merged'
+  if (u.cards.some(c => c.status === 'running')) return 'running'
+  return u.state === 'attention' && u.badge === 'Rejected' ? 'reject' : 'open'
+}
+
+function prChip(u: Unit): UnitPrChip {
+  const state = prChipState(u)
+  const fix = u.fixRounds ? ` · Retry ${u.fixRounds}` : ''
+  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${PR_CHIP_WORDS[state]}${fix}` }
+}
+
+const metaMaxFixRounds = (wsMeta: unknown) => {
+  const m = recordOr(wsMeta).max_fix_rounds
+  return posInt(m) ? m : null
+}
+
+// { sharedCards, sharedVisible, framing, units, prs, summary, summaryText, maxFixRounds } for
+// one workstream. Units sort by their earliest card so lanes never jump between polls.
+export function partitionWorkstreamUnits(wsCards: LooseCards, visibleCards: LooseCards, wsMeta: unknown, wsTrail: TrailDecision[] | null | undefined, panels: UnitPanels): WorkstreamUnits {
+  const all = (Array.isArray(wsCards) ? wsCards : []).filter(isCardObj)
+  const keys = unitKeysOf(Array.isArray(wsCards) ? wsCards : all)
+  const visibleSet = new Set<LooseCard>(Array.isArray(visibleCards) ? visibleCards : all)
+  const sharedCards = all.filter(c => keys.get(c) == null)
+  const trailRows = Array.isArray(wsTrail) ? wsTrail : null
+  const maxFixRounds = metaMaxFixRounds(wsMeta)
+  const o: UnitBuildOpts = { wsMeta, trailRows, panels, maxFixRounds, visibleSet }
+  const groups = groupBy(all.filter(c => keys.get(c) != null).sort(byChrono), c => String(keys.get(c)))
+  const units = [...groups].map(([key, cards]) => buildUnit(key, cards, wsCards, o))
+  const prs = units.filter(u => u.kind === 'pr').sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.repo.localeCompare(b.repo)).map(prChip)
+  const framing = framingSteps(sharedCards, wsCards, trailRows, units.length > 0)
+  const summary = unitSummary(units, framing)
+  return {
+    sharedCards,
+    sharedVisible: sharedCards.filter(c => visibleSet.has(c)),
+    framing,
+    units,
+    prs,
+    summary,
+    summaryText: summary.map(s => s.text).join(' · '),
+    maxFixRounds
+  }
+}
+
+// Derived from statusBucket so any card the Active tile counts keeps its workstream active
+// (and open by default); only an all-`done` workstream is completed.
+export function wsState(wsCards: Card[]) {
+  const buckets = wsCards.map(c => statusBucket(c, wsCards))
+  if (buckets.includes('attention')) return 'attention'
+  if (buckets.includes('active')) return 'active'
+  return 'completed'
+}
+
+// Strict partition of every card into exactly one status tile: Needs action (`attention`)
+// wins, then a cleanly completed card (`done`), and everything else is `active`, so
+// Active + Needs action + Done always equals All.
+export function statusBucket(c: Card, wsCards: LooseCards): StatusBucket {
+  if (isAttention(c, wsCards)) return 'attention'
+  if (isCollapsibleDone(c, wsCards)) return 'done'
+  return 'active'
+}
+
+export function matchStatus(c: Card, f: string, wsCards: LooseCards) {
+  return f === 'all' || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards) === f
+}
+
+function matchPhase(c: Card, f: string) {
+  if (f === 'all') return true
+  if (f === 'verify') return c.phase === 'verify-diff' || c.phase === 'verify-blackbox'
+  return c.phase === f
+}
+
+/** Workstream cards by tenant (`''` for untenanted cards). */
+type CardsByTenant = ReadonlyMap<string, LooseCard[]>
+
+export function statusCounts(scoped: readonly Card[], byTenant: CardsByTenant) {
+  const n = { all: scoped.length, active: 0, attention: 0, done: 0 }
+  for (const c of scoped) n[statusBucket(c, byTenant.get(c.tenant || '') || [])]++
+  return n
+}
+
+export function filterCards(scoped: readonly Card[], byTenant: CardsByTenant, status: string, phase: string) {
+  return scoped.filter(c => matchStatus(c, status, byTenant.get(c.tenant || '') || []) && matchPhase(c, phase))
+}
+
+// Visible workstreams (>= 1 card passes the filters), ordered attention → active → completed,
+// ties by most recent max(started_at || created_at). Pipelines use every scoped card.
+export function groupWorkstreams(byTenant: ReadonlyMap<string, Card[]>, visible: readonly Card[], repos: Iterable<unknown>): WorkstreamGroup[] {
+  const vis = groupBy(visible, c => c.tenant || '')
+  const latest = (cs: readonly Card[]) => Math.max(0, ...cs.map(c => c.started_at || c.created_at || 0))
+  return [...vis].map(([t, cards]): WorkstreamGroup => {
+    const wsCards = byTenant.get(t) || []
+    return { tenant: t, wsCards, visible: cards, state: wsState(wsCards), name: wsName(t, repos) }
+  }).sort((a, b) => WS_RANK[a.state]! - WS_RANK[b.state]! || latest(b.wsCards) - latest(a.wsCards))
+}
+
+export function sortCards(list: readonly Card[], wsCards: LooseCards) {
+  return [...list].sort((a, b) =>
+    cardRank(a, wsCards) - cardRank(b, wsCards) ||
+    (PHASE_RANK[String(a.phase)] ?? 5) - (PHASE_RANK[String(b.phase)] ?? 5) ||
+    (a.created_at || 0) - (b.created_at || 0))
+}
+
+// Display title: a title the barrier withholds falls back to the phase name.
+export const cardTitle = (c: Card) => barrierStr(stripTag(c.title)) || PHASE_LABEL[String(c.phase)] || 'task'
+
+// Spotlight rows drop the phase pill, so a verify card titled only by the unit's own target ref
+// (`owner/repo#76`, `#76`, `owner/repo@feat/x`, optionally `[panel:<vendor>]`) reads as its check
+// name, and parallel verify cards sharing any other title get a check-name prefix.
+const VERIFY_SPOTLIGHT_LABEL: Readonly<Record<string, string>> = { 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' }
+
+const PANEL_SUFFIX = /\s*\[panel:[^\]]+\]\s*$/i
+
+const verifySpotLabel = (phase: unknown) => (typeof phase === 'string' && Object.hasOwn(VERIFY_SPOTLIGHT_LABEL, phase) ? VERIFY_SPOTLIGHT_LABEL[phase] : null)
+
+const phaseSpotLabel = (phase: unknown) => (typeof phase === 'string' && Object.hasOwn(PHASE_LABEL, phase) ? PHASE_LABEL[phase] : null) || 'task'
+
+function addPrRefs(refs: Set<string>, repo: unknown, n: unknown) {
+  if (!posInt(n)) return
+  const r = low(barrierStr(repo) || '')
+  if (r) refs.add(`${r}#${n}`)
+  refs.add(`#${n}`).add(`pr #${n}`)
+}
+
+function addBranchRefs(refs: Set<string>, repo: unknown, branch: unknown) {
+  const b = low(barrierStr(branch) || '')
+  if (!b) return
+  const r = low(barrierStr(repo) || '')
+  if (r) refs.add(`${r}@${b}`)
+  refs.add(`@${b}`).add(b)
+}
+
+function unitTargetRefs(unit: unknown, card: Partial<Card>) {
+  const refs = new Set<string>()
+  if (unit && typeof unit === 'object') {
+    const kind = fieldOf(unit, 'kind')
+    if (kind === 'pr') addPrRefs(refs, fieldOf(unit, 'repo'), fieldOf(unit, 'number'))
+    if (kind === 'local') addBranchRefs(refs, fieldOf(unit, 'repo'), fieldOf(unit, 'branch'))
+  }
+  if (card.pr && typeof card.pr === 'object') addPrRefs(refs, card.pr.repo, card.pr.number)
+  if (card.local_target && typeof card.local_target === 'object') addBranchRefs(refs, card.local_target.repo, card.local_target.branch)
+  return refs
+}
+
+// Another spotlight verify card of a different check phase shares this (lower-cased) title.
+function hasVerifyTwin(c: Partial<Card>, cleaned: string, spotCards: unknown) {
+  const same = low(cleaned)
+  return arrayOr(spotCards).some(o => isCardObj(o) && o !== c &&
+    !!verifySpotLabel(o.phase) && o.phase !== c.phase && low(barrierStr(stripTag(o.title)) || '') === same)
+}
+
+export function spotlightCardTitle(card: LooseCard, unit: unknown, spotCards: unknown) {
+  const c: Partial<Card> = card && typeof card === 'object' ? card : {}
+  const cleaned = barrierStr(stripTag(c.title))
+  if (!cleaned) return phaseSpotLabel(c.phase)
+  const label = verifySpotLabel(c.phase)
+  if (!label) return cleaned
+  if (unitTargetRefs(unit, c).has(low(cleaned.replace(PANEL_SUFFIX, '')))) return label
+  return hasVerifyTwin(c, cleaned, spotCards) ? `${label} · ${cleaned}` : cleaned
+}
+
+function blockedCallout(c: Card): CardCallout {
+  const kind = barrierStr(String(c.block_kind || 'blocked').replace(/_/g, ' ')) || 'blocked'
+  return { tone: c.block_kind === 'needs_input' ? 'warn' : 'danger', kind, text: barrierStr(c.block_reason) || 'Blocked' }
+}
+
+export function cardCallouts(c: Card, wsCards: LooseCards) {
+  const out: CardCallout[] = []
+  if (c.status === 'blocked') out.push(blockedCallout(c))
+  if (c.status === 'triage') out.push({ tone: 'warn', kind: 'triage', text: barrierStr(c.block_reason) || 'Waiting for triage' })
+  if (isUnresolvedReject(c, wsCards)) out.push({ tone: 'danger', kind: 'rejected', text: cardText(c.summary, 'Verification rejected') })
+  if (c.last_error) out.push({ tone: 'danger', kind: 'error', text: cardText(c.last_error) })
+  return out
+}
+
+// `arena:<vendor>` / `arena:judge` tag for arena candidate and judge cards.
+export function cardArenaTag(c: Card): CardArenaTagView | null {
+  const id = barrierStr(c.arena_id)
+  if (!id) return null
+  if (c.arena_role === 'judge') return { text: 'arena:judge', title: 'Arena judge' }
+  if (c.arena_role !== 'candidate') return null
+  const slot = barrierStr(c.arena_slot)
+  return { text: `arena:${barrierStr(c.arena_vendor) || 'unknown'}`, title: `Arena candidate${slot ? ` ${slot}` : ''}` }
+}
+
+// Amber (`warn`) marks cards a human must answer or look at (needs_input, triage,
+// inconclusive); red (`bad`) is reserved for rejects and hard blocks.
+export function cardAttn(c: Card, attn: boolean, rej: boolean) {
+  if (!attn) return 'false'
+  if (rej || (c.status === 'blocked' && !needsInput(c))) return 'bad'
+  return 'warn'
+}
+
+const FLOW_NODE_KEYS = ['impl', 'diff', 'bb'] as const
+
+export const flowHasRunningNode = (flow: UnitFlow | null | undefined) => !!flow && FLOW_NODE_KEYS.some(k => flow[k] === 'running')
+
+export function unitAria(unit: Unit) {
+  const ref = unit.kind === 'pr' ? `PR #${unit.number}` : unit.kind === 'local' ? `Local branch ${unit.branch}` : unit.kind === 'card' ? 'Pre-PR unit' : 'Unlinked verification'
+  const loop = unit.fixRounds ? `, Retry ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ''}` : ''
+  return `${ref}, ${unit.title || 'untitled'}, ${unit.word}${loop}`
+}
+
+export function wsBadge(ws: { wsCards: Card[] }, canPublish: (c: Card) => boolean, awaitsDesign: (c: Card) => boolean) {
+  if (ws.wsCards.some(needsInput)) return { tone: 'warn', text: 'needs reply' }
+  if (ws.wsCards.some(canPublish)) return { tone: 'info', text: 'ready to publish' }
+  if (ws.wsCards.some(awaitsDesign)) return { tone: 'info', text: 'approve design' }
+  return null
+}
+
+// A non-empty card list with nothing running (a missing card counts as running).
+function idleCards(cards: unknown) {
+  return Array.isArray(cards) && cards.length > 0 && !cards.some((c: unknown) => !c || fieldOf(c, 'status') === 'running')
+}
+
+// Archive is offered only for a real named workstream with cards and nothing running; the
+// server re-checks under its write lock and answers 409 when a card started running meanwhile.
+export function canArchiveWorkstream(ws: unknown): boolean {
+  if (!ws || typeof ws !== 'object') return false
+  const tenant = fieldOf(ws, 'tenant')
+  if (typeof tenant !== 'string' || !TENANT_SLUG_RE.test(tenant)) return false
+  if (Number(fieldOf(ws, 'running')) > 0) return false
+  return idleCards(fieldOf(ws, 'wsCards'))
+}
+
+export const archiveWorkstreamPath = (tenant: string) => `/workstreams/${encodeURIComponent(tenant)}/archive`
+
+/** An archive failure as surfaced by `useAction` (`status: null` for network errors). */
+interface ArchiveError {
+  status?: unknown
+  detail?: unknown
+}
+
+export function archiveErrorText(err: ArchiveError | null | undefined): string {
+  if (!err?.status) return 'Network error. Try again.'
+  if (err.status === 409) return 'A card in this workstream started running. Try again once it finishes.'
+  if (err.status === 404) return 'No Factonio cards were found for this workstream.'
+  const detail = barrierStr(String(err.detail ?? '').replace(ANSI_RE, '').trim())
+  return `${err.status}: ${detail ? detail.slice(0, ARCHIVE_DETAIL_MAX) : 'Request failed.'}`
+}
+
+// A workstream whose cards are all done is still not completed while a unit's panel
+// consensus is unresolved: a reject / inconclusive needs action, a pending one is active.
+export function initiativeState(state: string, units: unknown) {
+  if (state !== 'completed') return state
+  const holds = arrayOr(units).map(u => fieldOf(u, 'panelHold')).filter(Boolean)
+  if (!holds.length) return state
+  return holds.some(h => h !== 'pending') ? 'attention' : 'active'
+}

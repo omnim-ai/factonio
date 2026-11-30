@@ -239,7 +239,7 @@ function expand(node, p = 'root') {
   }
   const props = { ...(node.props || {}) }
   props.children = expand(props.children, p + '/' + node.type)
-  return { type: node.type, props }
+  return { type: node.type, props, key: node.key ?? null }
 }
 function text(node) {
   if (node == null) return ''
@@ -3390,7 +3390,7 @@ function readPage(t) {
     modelsTable: !!find(t, hasCls('fc-models')),
     phaseModelHeading: allStrings(t).some(s => /Phase Model Configuration/.test(s)),
     vp: !!find(t, clsStarts('fc-card fc-vp')),
-    durations: durations ? { rows: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => [h.node.props.key ?? null, ...h.node.props.children.map(td => norm(td))]), th: findAll(durations.node, n => n.type === 'th').map(h => [norm(h.node), h.node.props.className ?? null]), td: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr')[0].node.props.children.map(td => td.props.className ?? null) } : null,
+    durations: durations ? { rows: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => [h.node.key ?? h.node.props.key ?? null, ...h.node.props.children.map(td => norm(td))]), th: findAll(durations.node, n => n.type === 'th').map(h => [norm(h.node), h.node.props.className ?? null]), td: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr')[0].node.props.children.map(td => td.props.className ?? null) } : null,
     kpi: (() => { const g = find(t, hasCls('fc-grid--6')); return g ? norm(g.node) : null })(),
     trail: !!dhSection(t),
     repos: !!reposSec(t)
@@ -3542,7 +3542,7 @@ function snapshot(renderFn) {
   const modelRows = tbl ? findAll(find(tbl.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => {
     const [ph, model] = h.node.props.children
     const btn = find(h.node, n => n.type === 'button').node
-    return { key: h.node.props.key ?? null, phase: text(ph).trim(), source: model.props.title, title: btn.props.title, aria: btn.props['aria-label'] }
+    return { key: h.node.key ?? h.node.props.key ?? null, phase: text(ph).trim(), source: model.props.title, title: btn.props.title, aria: btn.props['aria-label'] }
   }) : []
   return { text: text(tree), clicks: clickAll(tree), modelRows }
 }
