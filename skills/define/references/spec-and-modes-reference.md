@@ -15,11 +15,32 @@ Barrier reminder: `spec.md` and `acceptance.md` never mention or leak `holdout/`
 
 Diagnose before writing anything:
 
-1. Reproduce the failure with an actual command or test trace. Save the smallest failing repro.
+1. Reproduce the failing behavior with an actual command or test trace.
 2. Binary-search hypothesis elimination: list candidate causes, then halve the search space with each probe (bisect inputs, code paths, config, or commits with `git bisect`) until one hypothesis survives. Record each eliminated hypothesis and the probe that killed it.
 3. Check git/PR history for intent: run `git log -L`, `git log -S`, or `git blame` on the failing lines and read the PR that introduced them (`gh pr view`). Decide whether the behavior is a regression or a deliberate choice before proposing a fix.
 4. Isolate the exact root cause (file, symbol, and failing condition).
-5. Failing repro first: when cheap, order the Task DAG so the failing regression test lands before (or in the same commit ahead of) the fix, proving the test fails on the base.
+5. Failing repro first: author ONE self-contained failing regression test (see below) so Implementation commits it before the fix and proves it fails on the base.
+
+### Failing regression test (`mode: bug`)
+
+The card lists `- Regression test artifact directory: <runs/<tenant>/repro/>` and a `## Bug Regression Contract`.
+
+- Write the test into that `repro/` directory only. Never write to, commit in, or otherwise mutate the repository checkout (`repo_path`); probe in a scratch copy.
+- Exercise the bug through a public boundary (CLI, HTTP API, documented entrypoint) in the repository's own test style, so Implementation can copy it verbatim into the test suite (only trivial import/path boilerplate may change).
+- Run it read-only against the current base checkout and confirm a real failure (nonzero exit, not `126`/`127` or a timeout).
+- This regression test is shared with Implementation and Diff Check. Keep hidden black-box bug checks separate and keep both `spec.md` and `repro/` free of hidden-scenario paths or content.
+
+Record it in `spec.md`:
+
+```markdown
+## Failing Regression Test
+- Artifact: `<runs/<tenant>/repro/test_empty_body.py>`
+- Repo destination: `tests/test_empty_body.py`
+- Command: `python3 -m unittest tests/test_empty_body.py`
+- Base result: exit `1`: `AssertionError: 500 != 400` (1-line error signature)
+```
+
+Completion metadata adds `"repro_test_path"` (the artifact), `"repro_command"`, and `"repro_base_exit_code"`.
 
 ## Architect before locking the approach
 
@@ -106,7 +127,7 @@ No Technical approach, file/function names beyond public entrypoints, Task DAG, 
 
 ## Hidden scenario authoring (long form)
 
-Write 2 to 5 concrete black-box verification scenarios under the `holdout/` directory (for example `holdout/01-happy-path.md`, `holdout/02-edge-case.md`). Each file must contain:
+Write 2 to 5 concrete black-box verification scenarios under the `holdout/` directory (for example `holdout/01-happy-path.py`, `holdout/02-edge-case.mjs`). Each scenario states (in the script's docstring/header comment, or in the `.md` file for a prose scenario):
 
 - **Setup:** exact precondition or input payload.
 - **Action:** exact user-visible command, HTTP request, or UI interaction.
@@ -120,15 +141,22 @@ Guardrails that keep Black-Box verdicts decisive:
 - Strictly black-box executable: every scenario must be runnable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping implementation code; Black-Box Check cannot do that and would return `inconclusive`.
 - Per-unit scoping for multi-PR DAGs: tag each scenario with the DAG unit(s) it verifies (for example a first line `Unit: <unit-slug>`). Black-Box Check of an early PR runs only its unit's scenarios plus untagged shared ones, so unimplemented future units never fail or go `inconclusive` there.
 
-### Executable boundary scripts
+### Executable boundary scripts (default)
 
-A scenario may ship a self-contained property/fuzz script under `holdout/` (`holdout/04-props.py` or `.mjs`). Black-Box Check runs it with one of:
+For `feature`, `bug`, `refactor`, and `perf` workstreams, every scenario whose behavior is observable through a public CLI, HTTP API, or documented public entrypoint is a self-contained script under `holdout/` (`.py`, `.mjs`, `.js`, or `.cjs`, the hidden-script types Black-Box Check accepts). Black-Box Check runs it from the checkout with one of:
 
 - `python3 <script>.py`
 - `uv run --with hypothesis python3 <script>.py`
-- `node <script>.mjs`
+- `node <script>.mjs` (or `.js` / `.cjs`)
 
-The script exits nonzero on any violated property. Anchor it strictly to public CLI / HTTP / use-case boundaries (subprocess the CLI, call the HTTP API, import only the documented public entrypoint), never private helpers or file layout, so `refactor` mode keeps it green. Keep runs bounded and deterministic (fixed seed, `database=None`), and write temp files outside the checkout.
+The script exits `0` on pass and nonzero on any violated property. Before completing the card:
+
+- Syntax-check every script (`python3 -m py_compile <script>.py` / `node --check <script>.mjs`) with bytecode written outside the checkout.
+- For `mode: bug` or a change to existing behavior, run it read-only against the base checkout and confirm it fails (zero writes to `repo_path`).
+
+Prose-only `.md` scenarios are reserved for genuinely non-scriptable visual, UX, or external-service flows; state why it is not scriptable inside that `.md` file only (never in `spec.md`).
+
+Anchor every script strictly to public CLI / HTTP / use-case boundaries (subprocess the CLI, call the HTTP API, import only the documented public entrypoint), never private helpers or file layout, so `refactor` mode keeps it green. Keep runs bounded and deterministic (fixed seed, `database=None`), and write temp files outside the checkout.
 
 ## Verification Gap Analysis walkthrough
 
@@ -151,10 +179,22 @@ Log the gap verdict with `factonio_log_decision` (phase `escape`, evidence = gat
   "acceptance_path": "<absolute path to acceptance.md, when written>",
   "has_ui": false,
   "holdout_count": 3,
+  "executable_holdout_count": 2,
+  "prose_holdout_count": 1,
   "units": [
     {"slug": "unit-1", "title": "...", "depends_on": []}
   ],
   "run_hint": "<command to build/run for black-box verification>"
+}
+```
+
+The holdout counts are integers only: never put scenario paths or names in metadata. For `mode: bug`, add:
+
+```json
+{
+  "repro_test_path": "<absolute path under runs/<tenant>/repro/>",
+  "repro_command": "python3 -m unittest tests/test_empty_body.py",
+  "repro_base_exit_code": 1
 }
 ```
 

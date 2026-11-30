@@ -31,6 +31,7 @@ from .config import (  # public re-exports: run-dir helpers live in `config`
     design_dir_path as design_dir_path,
     holdout_dir_path as holdout_dir_path,
     investigation_report_path as investigation_report_path,
+    repro_dir_path as repro_dir_path,
     run_data_dir as run_data_dir,
     spec_file_path as spec_file_path,
 )
@@ -128,8 +129,28 @@ def verification_gap_section(escaped_from: str) -> str:
     )
 
 
-def mode_contract_section(kind: str, *, report_path: Optional[Path] = None) -> str:
-    """Mode-specific card section for `refactor`, `perf`, and `investigate` workstreams ("" otherwise)."""
+def _bug_repro_contract(repro_dir: Optional[Path]) -> str:
+    """Pure: the Definition-only `## Bug Regression Contract` (failing public-boundary test in `repro/`)."""
+    target = f"`{repro_dir}`" if repro_dir is not None else "`runs/<tenant>/repro/`"
+    return (
+        "## Bug Regression Contract\n"
+        f"1. Author ONE self-contained failing regression test into {target} that exercises the bug through a "
+        "public boundary (CLI, HTTP API, or documented entrypoint). Never write to, commit in, or mutate the "
+        "repository checkout; run probes against a scratch copy.\n"
+        "2. Prove it fails on the current base checkout (read-only) and record the exit code.\n"
+        "3. Add `## Failing Regression Test` to `spec.md` with: the exact artifact path, the intended repo "
+        "destination path, the exact run command, and the observed failing exit code plus a 1-line error "
+        "signature on base.\n"
+        "4. This regression test is shared with Implementation and Diff Check; keep the hidden black-box bug "
+        "checks distinct from it, and keep `spec.md` and the regression test free of `holdout/` references.\n"
+        "5. Complete with `repro_test_path`, `repro_command`, and `repro_base_exit_code` in metadata.\n"
+    )
+
+
+def mode_contract_section(kind: str, *, report_path: Optional[Path] = None, repro_dir: Optional[Path] = None) -> str:
+    """Mode-specific card section for `bug`, `refactor`, `perf`, and `investigate` workstreams ("" otherwise)."""
+    if kind == "bug":
+        return _bug_repro_contract(repro_dir)
     if kind == "refactor":
         return (
             "## Refactor Contract (behavior preservation)\n"
@@ -290,6 +311,12 @@ _DEFINE_MODE_LABELS = {
 }
 
 
+_EXECUTABLE_SCENARIO_INSTRUCTION = (
+    "Hidden black-box verification prefers executable public-boundary scripts (`.py`, `.mjs`, `.js`, `.cjs`) "
+    "over prose-only `.md` scenarios whenever public CLI/HTTP/API surfaces are observable.\n"
+)
+
+
 def _acceptance_instructions(acceptance_path: Path) -> str:
     return (
         f"Also write `{acceptance_path}`: the public acceptance contract Black-Box Verification reads instead of "
@@ -306,6 +333,7 @@ def _build_define_card(
     holdout_dir: Path,
     report_path: Optional[Path],
     acceptance_path: Optional[Path],
+    repro_dir: Optional[Path] = None,
 ) -> tuple[str, str]:
     """``(title, body)`` of a Definition card (read-only ``investigate`` or spec-writing)."""
     if acceptance_path is None:
@@ -318,12 +346,14 @@ def _build_define_card(
         f"- Spec output path: `{spec_path}`\n"
         f"- Acceptance spec output path: `{acceptance_path}`\n"
         f"- Hidden holdout directory: `{holdout_dir}`\n"
-        f"{ctx['issue_line']}{ctx['escape_line']}\n"
+        + (f"- Regression test artifact directory: `{repro_dir}`\n" if repro_dir is not None else "")
+        + f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Request\n{ctx['request'].strip()}\n\n"
         f"## Instructions\n"
         f"Follow the preloaded `factonio:define` skill. Inspect the repository at `{ctx['repo_path']}`, "
         f"write `{spec_path}` (goals, acceptance criteria, technical approach, and parallel task DAG), "
         f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
+        + _EXECUTABLE_SCENARIO_INSTRUCTION
         + _acceptance_instructions(acceptance_path)
     )
     if ctx["mode_section"]:
@@ -375,9 +405,12 @@ def start_workstream(
     spec_path = spec_file_path(tenant)
     holdout_dir = holdout_dir_path(tenant)
     report_path = investigation_report_path(tenant) if read_only else None
-    mode_section = mode_contract_section(canon_kind, report_path=report_path)
-
     go_direct = skip_define or canon_kind == "quick"
+    repro_dir = repro_dir_path(tenant) if canon_kind == "bug" and not go_direct else None
+    # The bug contract is Definition-only: a direct Implementation card has no `[define]` to author the test.
+    mode_section = "" if go_direct and canon_kind == "bug" else mode_contract_section(
+        canon_kind, report_path=report_path, repro_dir=repro_dir
+    )
     publish_policy = resolve_publish_policy(repo=repo)
     recall_count = 0
     phase = "implement" if go_direct else "define"
@@ -405,7 +438,7 @@ def start_workstream(
     else:
         card_title, card_body = _build_define_card(
             ctx, kind=canon_kind, spec_path=spec_path, holdout_dir=holdout_dir,
-            report_path=report_path, acceptance_path=acceptance_path,
+            report_path=report_path, acceptance_path=acceptance_path, repro_dir=repro_dir,
         )
         recall_section, recall_count = _definition_recall([full_repo, slug], request, tenant)
         if recall_section:
@@ -487,6 +520,7 @@ def start_workstream(
         "read_only": read_only,
         "report_path": str(report_path) if report_path is not None else None,
         "acceptance_path": str(acceptance_path) if acceptance_path is not None else None,
+        "repro_dir": str(repro_dir) if repro_dir is not None else None,
         "recall_count": recall_count,
     }
 
@@ -822,6 +856,78 @@ def _format_impl_verification_contract(repo_path: str | Path) -> str:
         return ""
 
 
+_REPRO_MAX_FILES = 16
+_REPRO_PROVE_RED = 'hermes factonio harness prove-red . --base origin/<base> --cmd "<test command>" --test-file <test path> --json'
+
+
+def _validate_repro_test_path(repro_test_path: Any) -> Optional[str]:
+    """Pure: an explicit ``repro_test_path`` or ``None``; malformed or holdout-referencing values raise ``ValueError``."""
+    if repro_test_path is None:
+        return None
+    token = _contract_token(repro_test_path)
+    if token is None:
+        raise ValueError(
+            "repro_test_path must be a non-blank single-line string of at most "
+            f"{_CONTRACT_TOKEN_MAX_CHARS} characters without backticks, control characters or hidden-scenario references"
+        )
+    return token
+
+
+def _discover_repro_files(tenant: str) -> tuple[Optional[Path], list[str]]:
+    """Read-only: ``(repro dir, sorted direct regular non-symlink files)``; ``(None, [])`` on anything unsafe."""
+    try:
+        repro_dir = repro_dir_path(tenant)
+        unsafe = repro_dir.parent.is_symlink() or repro_dir.is_symlink() or not _contract_token(str(repro_dir))
+        if unsafe or not repro_dir.is_dir():
+            return None, []
+        names = sorted(os.listdir(repro_dir))
+    except (OSError, ValueError):
+        return None, []
+    files = [str(repro_dir / n) for n in names if n != ".gitkeep" and _regular_file_in_root(repro_dir / n, repro_dir)]
+    return repro_dir, [f for f in files if _contract_token(f)][:_REPRO_MAX_FILES]
+
+
+def _render_impl_repro_section(repro_dir: Optional[str], files: list[str], repro_test_path: Optional[str]) -> str:
+    """Pure: the `## Failing Bug Regression Test (from define)` section (``""`` when nothing safe is linked)."""
+    explicit = _contract_token(repro_test_path)
+    others = [f for f in (_contract_token(x) for x in files) if f and f != explicit]
+    if not explicit and not others:
+        return ""
+    lines = ["## Failing Bug Regression Test (from define)"]
+    directory = _contract_token(repro_dir)
+    if directory:
+        lines.append(f"- Regression test directory: `{directory}`")
+    if explicit:
+        lines.append(f"- Primary regression test: `{explicit}`")
+    if others:
+        lines.append(f"- Artifacts: {', '.join(f'`{f}`' for f in others)}")
+    lines += [
+        "",
+        "1. Copy the regression test into the repository test suite verbatim and commit it before the fix; "
+        "only trivial import/path boilerplate may change (note it in the PR body).",
+        f"2. Prove it fails on the base and passes on the PR (`{_REPRO_PROVE_RED}` when applicable).",
+        "3. Fix the bug without deleting, skipping, or weakening any of its assertions.",
+    ]
+    rendered = "\n".join(lines) + "\n"
+    return "" if contains_holdout_reference(rendered) else rendered
+
+
+def _format_impl_repro_section(tenant: str, repro_test_path: Optional[str]) -> tuple[str, str, Optional[str]]:
+    """Thin shell: ``(section block, barrier note, repro dir)`` for an Implementation card.
+
+    An explicit invalid ``repro_test_path`` raises ``ValueError`` (before any card exists); discovery
+    problems only drop the section. All three are empty / ``None`` when nothing is linked.
+    """
+    explicit = _validate_repro_test_path(repro_test_path)
+    repro_dir, files = _discover_repro_files(tenant)
+    dir_ref = str(repro_dir) if repro_dir else None
+    section = _render_impl_repro_section(dir_ref, files, explicit)
+    if not section:
+        return "", "", None
+    barrier_note = "".join(f", `{ref}`" for ref in (dir_ref, explicit) if ref)
+    return f"{section}\n", barrier_note, dir_ref
+
+
 def _stack_sections(
     *, full_repo: str, target_base: str, default_branch: str, stack_parent_pr: Optional[int], publish_policy: str
 ) -> tuple[str, str]:
@@ -857,8 +963,12 @@ def spawn_implementation_card(
     idempotency_key: Optional[str] = None,
     base_branch: Optional[str] = None,
     stack_parent_pr: Optional[int] = None,
+    repro_test_path: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create one scoped Implementation worktree card (never exposes holdout/).
+
+    A `bug` workstream's define-authored failing regression test (``repro_test_path`` or the files in
+    `repro_dir_path(tenant)`) is surfaced in a `## Failing Bug Regression Test (from define)` section.
 
     ``base_branch`` (default: the repo's default branch) and ``stack_parent_pr`` make it a stacked
     card: a local branch is pre-seeded at the base tip when resolvable so the dispatcher's worktree
@@ -873,6 +983,7 @@ def spawn_implementation_card(
         base_branch = validate_default_branch(base_branch)
     if stack_parent_pr is not None:
         stack_parent_pr = validate_pr_number(stack_parent_pr, "stack_parent_pr")
+    repro_block, repro_barrier_note, repro_dir = _format_impl_repro_section(tenant, repro_test_path)
 
     repo = get_repo(repo_spec)
     if repo is None:
@@ -915,9 +1026,11 @@ def spawn_implementation_card(
         f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n\n"
         f"## Work Unit\n{unit_body.strip()}\n"
         f"{stack_section}{local_section}\n"
+        f"{repro_block}"
         f"{contract_block}"
         f"## Information Barrier\n"
-        f"Read only the repository, `{spec_path}`{design_barrier_note}. Do not search for or read any `holdout/` files.\n"
+        f"Read only the repository, `{spec_path}`{design_barrier_note}{repro_barrier_note}. "
+        f"Do not search for or read any `holdout/` files.\n"
     )
     harness_path = str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if contract_section else None
 
@@ -974,6 +1087,7 @@ def spawn_implementation_card(
             "branch_name": branch_kwargs.get("branch_name"),
             "seed_reason": (seed or {}).get("reason"),
             "harness_present": bool(contract_section),
+            "repro_linked": bool(repro_block),
         },
         result="spawned",
     )
@@ -995,6 +1109,8 @@ def spawn_implementation_card(
         "branch_name": branch_kwargs.get("branch_name"),
         "harness_present": bool(contract_section),
         "harness_path": harness_path,
+        "repro_linked": bool(repro_block),
+        "repro_dir": repro_dir,
     }
 
 

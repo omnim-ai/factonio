@@ -17,7 +17,7 @@ Deliver one scoped, tested change inside your assigned git worktree and publish 
 
 ## Information Barrier
 
-- Read only the repository files, `spec.md` (if linked), approved `design/` artifacts (if linked on this card), and review/fix findings attached to this card. A linked `DESIGN.md` and its previews/tokens are binding UI acceptance criteria alongside `spec.md`.
+- Read only the repository files, `spec.md` (if linked), approved `design/` artifacts (if linked on this card), a linked `runs/<tenant>/repro/` regression test, and review/fix findings attached to this card. A linked `DESIGN.md` and its previews/tokens are binding UI acceptance criteria alongside `spec.md`.
 - Never search for, open, or reference any `holdout/` directory or hidden test files. Holding back those scenarios is what keeps Black-Box Verification independent.
 
 ## Procedure
@@ -38,6 +38,8 @@ Working rules: **Idempotency** (every step safe to re-run; check before creating
 ### 2. Implement and Verify Locally
 
 Write failing tests (or a reproducing test) first; make minimal, surgical changes traced to the unit (no unrelated refactors); run the repo's build, lint/typecheck, and test commands until all pass.
+
+**Bug regression test:** when the card has `## Failing Bug Regression Test (from define)`, first commit the linked `repro/` test verbatim into the repo test suite (note any trivial import/path boilerplate), prove base-fail / PR-pass (`hermes factonio harness prove-red`), then fix the bug without weakening its assertions.
 
 ### 2a. Pre-PR Verification Contract
 

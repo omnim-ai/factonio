@@ -34,6 +34,21 @@ Working rules:
 2. Make minimal, surgical code changes traced directly to the work unit. Avoid unrelated refactors.
 3. Run the repository's build, lint/typecheck, and test commands until every check passes cleanly.
 
+### Bug regression test from Definition
+
+A `bug` workstream's Definition card authors one failing regression test under `runs/<tenant>/repro/` and records it in `spec.md` under `## Failing Regression Test` (artifact path, repo destination, command, base exit code and error signature). The Implementation card links it in a `## Failing Bug Regression Test (from define)` section and allows reading that path in `## Information Barrier`.
+
+1. Copy the linked test verbatim to the repo destination named in `spec.md` and commit it on its own, before the fix. Only trivial import/path boilerplate may change; list each such edit in the PR body.
+2. Confirm it fails on the base and passes on your branch (after the fix):
+
+   ```sh
+   hermes factonio harness prove-red . --base origin/<base> --cmd "<repro command>" --test-file <repo destination> --json
+   ```
+
+   `red_proven: true` is the proof; quote the command and outcome under the PR briefing's Verification heading. When the repository cannot run `prove-red`, run the command on a base checkout yourself and record the failing exit code.
+3. Fix the bug. Never delete, skip, `xfail`, or loosen the regression test's assertions to make it pass; a test that is wrong is a spec question (`needs_input`), not something to edit away.
+4. Report `repro_test_path` (the committed repo path) and the `prove-red` outcome in completion metadata `checks_run`.
+
 ## Pre-PR verification contract (long form)
 
 Diff Check enforces these non-secret rules:
