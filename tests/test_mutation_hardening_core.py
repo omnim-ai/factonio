@@ -2532,5 +2532,12 @@ class TestPhase3aReceiptHardening(unittest.TestCase):
         self.assertEqual(mode({**r, "formal_spec": {**r["formal_spec"], "in_sync": 1}})[1], "full")
 
 
+class TestTraceValueDepthHardening(unittest.TestCase):
+    def test_dict_key_at_max_depth_fails_on_the_key_label(self):
+        fv._check_value({}, "x", depth=8)
+        with self.assertRaisesRegex(ValueError, r"^x key: value nests deeper than 8 levels$"):
+            fv._check_value({"k": 1}, "x", depth=8)
+
+
 if __name__ == "__main__":
     unittest.main()
