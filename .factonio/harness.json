@@ -118,7 +118,8 @@
         "`watchdog.scan_stuck_cards` reads comments, latest runs and events in batched chunked queries instead of per-card queries",
         "`verification.py` stays byte-identical since the `panel-consensus-formal` `sync_commit`, so the required Quint model of `aggregate_panel_verdicts` is in sync; editing it without re-proving the model fails `harness check --base` and `harness audit` closed",
         "`verification.valid_layer_a_receipt` (mapping, `ran` / `ok` true, every boolean sub-flag (`vocabulary.LAYER_A_BOOL_FLAGS` or any `*_ok` key) exactly `true`, no `false` / `null` value, no holdout reference) and `local_branch_verification_status` accept a missing Black-Box card only for the newest non-superseded `layer_a_deterministic` `spawn_verify` row naming a matching `verify-diff` card at the exact `(branch, base_branch, head_sha)`; a missing, malformed, mismatched or failing receipt stays `pending` (tests.test_mutation_hardening, tests.test_blackbox_layer_a)",
-        "`verification.aggregate_panel_verdicts`, `load_panel_lanes` and `classify_phase` stay at `CC <= 7` through same-module helpers (`_normalize_panel_lane`, `_collect_lane_evidence`, `_panel_consensus`, `_panel_disagreement`, `_query_panel_tasks`, `_lane_matches_filters`) and the `_SKILL_PHASE_ORDER` / `_TITLE_PHASE_RULES` tables (Compliance PR 4b), preserving the `panel_consensus.qnt` precedence, reason / disagreement text, shallow-copy non-mutation and the `open_kanban_ro` patch seam"
+        "`verification.aggregate_panel_verdicts`, `load_panel_lanes` and `classify_phase` stay at `CC <= 7` through same-module helpers (`_normalize_panel_lane`, `_collect_lane_evidence`, `_panel_consensus`, `_panel_disagreement`, `_lane_matches_filters`) and the `_SKILL_PHASE_ORDER` / `_TITLE_PHASE_RULES` tables (Compliance PR 4b), preserving the `panel_consensus.qnt` precedence, reason / disagreement text, shallow-copy non-mutation and the `open_kanban_ro` patch seam",
+        "`verification.py` is pure core with zero I/O imports (`PURE_CORE_RATCHET` all `frozenset()`, Compliance PR 5): `store_kanban.load_runs_by_task` (re-exported as `verification.load_runs_by_task`, same object), `store_kanban.query_panel_tasks` / `query_local_verify_cards` and `trail.query_decisions_safe` own every SQL query and `sqlite3.Error` / `OSError` / `ValueError` boundary, receiving `verification.open_kanban_ro` / `verification.query_decisions` at call time so `mock.patch(\"factonio.verification.open_kanban_ro\")` / `mock.patch(\"factonio.verification.query_decisions\")` still reach them; a missing `kanban.db` reports `kanban.db not found`, an unreadable one `kanban.db unreadable` (tests.test_metrics_package, tests.test_mutation_hardening)"
       ]
     },
     {
@@ -407,7 +408,7 @@
       "surface": "Decision trail, metrics & watchdog",
       "paths": [
         "trail/**",
-        "metrics.py",
+        "metrics/**",
         "watchdog.py"
       ],
       "commands": [
@@ -417,6 +418,8 @@
         "`trail --json` lists append-only decisions",
         "Watchdog ticks flag silent and blocked cards",
         "`metrics --history --json` returns chronological append-only snapshots from trail.db v2 with summary.snapshot_count",
+        "`metrics/` is a facade subpackage (Compliance PR 5): `kpi` (KPIs, Layer A tallies, snapshot capture; never imports `arena`) and `cards` (Thread Cards, workstream / arena enrichment) resolve every patch seam (`record_metric_snapshot`, `compute_metrics`, `default_kanban_db_path`, `query_decisions`, `summarize_trail`, `summarize_metric_snapshots`, `best_effort`, `list_repos`, `resolve_default_max_fix_rounds`, `get_root_hermes_home_path`, `list_arena_summaries`, `workstream_modes_from_trail`, `workstream_repos_from_trail`, `merged_prs_from_trail`, `_open_ro`, `_table_columns`, `logger`) on `factonio.metrics` at call time, also under an alternate package root; every public name, `__all__`, re-export identity (`metrics.<fn> is verification.<fn>`, `repos.capture_metrics_snapshot is metrics.capture_metrics_snapshot`) and legacy private alias (`_card_targets`, `_card_expected_head`, `_open_ro`, `_table_columns`, ...) is preserved and `metrics.py` is gone (tests.test_metrics_package)",
+        "`tests/test_architecture_invariants.py` pins `SDP_RATCHET == frozenset()` and every `PURE_CORE_RATCHET` entry as `frozenset()`: zero component and zero per-module (non-facade) instability-inverting edges, zero pure-core I/O imports (Compliance PR 5)",
         "`trail --audit --json` flags missing_evidence, weak_evidence, unclosed_escalation and gate_loosening read-only, never creating trail.db",
         "`trail --audit --json` fails closed (ok/clean false, exit 1) when trail.db is a directory or dangling symlink",
         "Watchdog flags `silent_start` before the phase threshold when only heartbeats/startup bookkeeping exist, then escalates to stale_running / no_side_effects",
@@ -592,8 +595,8 @@
         "CHANGELOG Unreleased and docs/architecture.md document the fail-closed Black-Box harness hook sanitization and non-string `formal_spec` name rejection",
         "`uvx mypy` passes from a hyphenated checkout or worktree such as `factonio-audit/` (`pyproject.toml` `explicit_package_bases = true`)",
         "CHANGELOG Unreleased and docs/architecture.md document the additive `GET /cards` `workstreams` `max_fix_rounds` / `merged_prs` enrichment (Sidebar IA v2 Unit 1 metrics-workstream-enrichment)",
-        "`uvx mypy` checks 100% of the production plugin (all 18 top-level modules and the `dashboard`, `harness`, `repos`, `trail` subpackages) plus every script under `tools/` (the `\"tools\"` entry; 23 `[tool.mypy] files` entries, 50 source files) with 0 errors, also from a hyphenated checkout such as `factonio-hyphen-check/`",
-        "`uvx ruff check --select C901 --config \"lint.mccabe.max-complexity=10\" __init__.py agent_tools.py arena.py eval_skills.py issues.py metrics.py dashboard tools/formal_trace_check.py orchestrator.py` reports 0 violations (Compliance PR 3 Cohort 1), and `python3 tools/code_health_check.py --base origin/main --json` stays `ok: true` with coverage-weighted CRAP <= 10",
+        "`uvx mypy` checks 100% of the production plugin (all 17 top-level modules and the `dashboard`, `harness`, `metrics`, `repos`, `trail` subpackages) plus every script under `tools/` (the `\"tools\"` entry; 23 `[tool.mypy] files` entries, 52 source files) with 0 errors, also from a hyphenated checkout such as `factonio-hyphen-check/`",
+        "`uvx ruff check --select C901 --config \"lint.mccabe.max-complexity=10\" __init__.py agent_tools.py arena.py eval_skills.py issues.py metrics dashboard tools/formal_trace_check.py orchestrator.py` reports 0 violations (Compliance PR 3 Cohort 1), and `python3 tools/code_health_check.py --base origin/main --json` stays `ok: true` with coverage-weighted CRAP <= 10",
         "`uvx ruff check --select C901 --config \"lint.mccabe.max-complexity=10\" config.py repos trail watchdog.py tools` reports 0 violations (Compliance PR 4a Cohort 2a), and `python3 tools/code_health_check.py --files` over `config.py`, `repos/`, `trail/`, `watchdog.py` and `tools/capture_readme_media.py` stays `ok: true` with static and coverage-weighted CRAP <= 10",
         "`pyproject.toml` sets `[tool.ruff.lint.mccabe] max-complexity = 10`, so `uvx ruff check .` reports 0 `C901` violations across production, `tools/` and `tests/` with no ignores or `# noqa` (Compliance PR 4b), and `python3 tools/code_health_check.py --files verification.py --json` stays `ok: true` with static and coverage-weighted CRAP <= 10",
         "CHANGELOG Unreleased and docs/architecture.md document Sidebar IA v2 (Initiative \u2192 Delivery Units, unit-scoped supersession, UnitFlowSvg); tools/capture_readme_media.py renders a multi-PR sidebar fixture (merged #63 collapsed, #65 on Fix round 2/3, a local Publish PR unit, a needs_input unit and a disagreeing panel) and a workflow demo that opens round histories; CHANGELOG Unreleased and docs/architecture.md document PR #70 fix round 2 (fail-closed panel consensus in computeUnitFlow / UnitFlowSvg) and fix round 3 (fail-closed unit status / collapse on unresolved panel consensus; raw vp_* / ar_* IDs only in the card drawer) and fix round 4 (only the governing same-phase panel holds a unit, via activeVerifyLanes)",
@@ -720,7 +723,7 @@
       "covers": [
         "verification.py"
       ],
-      "sync_commit": "a3f2cb9bf9bf8702a105e21c405bb48f2af18614",
+      "sync_commit": "9e4144be09f58f33aebeff5260d596684b74add4",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
