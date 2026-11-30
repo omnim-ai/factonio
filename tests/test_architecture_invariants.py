@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 # `templates/` holds standalone reference files materialized into other repositories, never imported here.
-_NON_PRODUCTION = {"tests", "tools", "docs", "skills", "desktop", "templates", "__pycache__"}
+_NON_PRODUCTION = {"tests", "tools", "docs", "skills", "desktop", "desktop-src", "scripts", "node_modules", "templates", "__pycache__"}
 
 
 def _production_files() -> dict[str, Path]:

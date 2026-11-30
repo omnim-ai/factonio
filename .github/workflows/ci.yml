@@ -35,6 +35,11 @@ jobs:
         with:
           node-version: "22"
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - name: Install Desktop TypeScript toolchain (devDependencies only)
+        run: bun install --frozen-lockfile --ignore-scripts
       - name: Python bytecode compile check
         run: python -W error -m compileall -q .
       - name: Ruff static checks (pyproject.toml E9,F,B,C901<=15)
@@ -43,6 +48,10 @@ jobs:
         run: uvx mypy
       - name: Desktop plugin JS syntax check
         run: node --check desktop/plugin.js
+      - name: Desktop bundle freshness (desktop/plugin.js == bun run build:desktop)
+        run: bun run build:desktop -- --check
+      - name: Desktop TypeScript type check (tsrs --noEmit)
+        run: bun run desktop:typecheck
       - name: Manifest, skills, and documentation link integrity
         run: uv run --with pyyaml python tools/check_repo_integrity.py
 
@@ -113,6 +122,12 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: hermes-agent/uv.lock
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - name: Install Desktop TypeScript toolchain (devDependencies only)
+        working-directory: factonio
+        run: bun install --frozen-lockfile --ignore-scripts
       - name: Sync Hermes Agent runtime
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
