@@ -101,12 +101,16 @@ def _base_result(*, harness_present: bool, scenarios: list[dict[str, Any]]) -> d
     }
 
 
-def _add_worktree(root: Path, sha: str) -> tuple[Path, Optional[Path]]:
-    """``(tmp_dir, worktree)``; the worktree is ``None`` when git could not create it."""
+def _add_worktree(root: Path, sha: str) -> tuple[Path, Path, bool]:
+    """``(tmp_dir, worktree, ok)``; the attempted worktree path is returned even when ``ok`` is False.
+
+    ``git worktree add`` can register and populate the worktree and still exit nonzero (e.g. a failing
+    ``post-checkout`` hook), so the caller must roll back the attempted path on failure too.
+    """
     tmp = Path(tempfile.mkdtemp(prefix="factonio-phase3a-wt-"))
     wt = tmp / "wt"
     proc = facade().run_git(["worktree", "add", "--detach", str(wt), sha], cwd=root, timeout=300, capture_errors=True)
-    return tmp, (wt if proc.returncode == 0 and wt.is_dir() else None)
+    return tmp, wt, proc.returncode == 0 and wt.is_dir()
 
 
 def _worktree_registered(root: Path, paths: set[str]) -> bool:
@@ -263,10 +267,11 @@ def run_phase_3a_local(
         why = (f"base_unresolved: base ref {base_ref or '(none)'!r} cannot be resolved in the checkout, so gate "
                f"loosening cannot be checked against the base; Phase 3a fails closed")
         return _pin_failure(root, scenarios, errors, why)
-    tmp, wt = _add_worktree(root, sha)
-    if wt is None:
-        remove_temp_dir(tmp)
-        return _pin_failure(root, scenarios, errors, f"could not check out {sha[:12]} in a detached worktree")
+    tmp, wt, added = _add_worktree(root, sha)
+    if not added:
+        rolled_back = _remove_worktree(root, tmp, wt)
+        why = f"could not check out {sha[:12]} in a detached worktree"
+        return _pin_failure(root, scenarios, errors, why if rolled_back else f"{why}; partial worktree cleanup failed")
     try:
         result = _run_in_worktree(root, wt, sha, base_ref, scenario_info, timeout)
     finally:

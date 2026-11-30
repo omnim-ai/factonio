@@ -282,6 +282,36 @@ class TestRunPhase3aLocal(unittest.TestCase):
                 self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
                 self.assertIn("could not check out", res["public_errors"][0])
 
+    def test_failing_post_checkout_hook_rolls_back_the_partial_worktree(self):
+        import os
+        import tempfile
+
+        from factonio.harness import run_phase_3a_local
+        from factonio.orchestrator import spawn_verification_pair
+
+        for harness in (False, True):
+            with self.subTest(harness=harness), isolated_hermes_home() as home:
+                repo, _, head = _feature_repo(home, harness=harness)
+                _register(repo)
+                hook = repo / _git(repo, "rev-parse", "--git-path", "hooks/post-checkout").strip()
+                hook.parent.mkdir(parents=True, exist_ok=True)
+                hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                os.chmod(hook, 0o755)
+                before = _git(repo, "worktree", "list", "--porcelain")
+                scratch = home / "phase3a-tmp"
+                scratch.mkdir()
+                with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                    res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+                    self.assertEqual(list(scratch.iterdir()), [], "temp dir left behind")
+                    spawned = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+                    self.assertEqual(list(scratch.iterdir()), [], "temp dir left behind")
+                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
+                self.assertIn("could not check out", res["public_errors"][0])
+                self.assertNotIn("cleanup failed", res["public_errors"][0])
+                self.assertEqual((spawned["ok"], spawned["phase_3a_status"]), (False, "fail"))
+                self.assertEqual((spawned["spawned_cards"], _task_count()), ([], 0))
+                self.assertEqual(_git(repo, "worktree", "list", "--porcelain"), before)
+
     def test_failed_worktree_teardown_fails_closed(self):
         from factonio.harness import run_phase_3a_local
 
