@@ -143,6 +143,7 @@ hermes factonio update owner/repo --publish-policy ask   # verify locally, publi
 hermes factonio update owner-repo --default-branch develop
 hermes factonio update owner/repo --design-provider hermes --design-approval auto
 hermes factonio update owner/repo --design-provider inherit   # revert to global default
+hermes factonio update owner/repo --overlap-rebase-policy conflicts_only   # Merge Gate allows GitHub-MERGEABLE trunk overlap
 hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an alias
 ```
 
@@ -157,8 +158,8 @@ You can also edit settings from chat via `factonio_update_repo`, or inline on `/
 |---|---|
 | `hermes factonio init [--apply-config] [--workers N] [--force] [--force-link]` | Create or update the headless `factonio` worker profile and plugin link (refuses to link a persistent profile to an ephemeral worktree/workspace/scratch checkout unless `--force-link`) |
 | `hermes factonio doctor [--json]` | Check `git`, `gh auth`, worker profile, Kanban config, and cross-model setup |
-| `hermes factonio add <owner/repo> [--path DIR] [--merge-policy auto\|ask] [--publish-policy auto\|ask] [--max-fix-rounds N]` | Register, clone (unless `--no-clone`), anchor Hermes Project, and inspect CI |
-| `hermes factonio update\|edit <repo> [--merge-policy ...] [--publish-policy auto\|ask] [--max-fix-rounds N] [--default-branch B] [--design-provider ...] [--design-approval ...] [--default-rigor standard\|high\|inherit]` | Update per-repo settings (`inherit` clears design and rigor overrides) |
+| `hermes factonio add <owner/repo> [--path DIR] [--merge-policy auto\|ask] [--publish-policy auto\|ask] [--max-fix-rounds N] [--overlap-rebase-policy strict\|conflicts_only]` | Register, clone (unless `--no-clone`), anchor Hermes Project, and inspect CI |
+| `hermes factonio update\|edit <repo> [--merge-policy ...] [--publish-policy auto\|ask] [--max-fix-rounds N] [--default-branch B] [--design-provider ...] [--design-approval ...] [--default-rigor standard\|high\|inherit] [--overlap-rebase-policy strict\|conflicts_only\|inherit]` | Update per-repo settings (`inherit` clears design and rigor overrides) |
 | `hermes factonio list [--json]` | List registered repositories and active settings |
 | `hermes factonio remove <repo>` | Unregister a repository (keeps local files intact) |
 | `hermes factonio models [--repo SLUG] [--json]` | Show resolved provider/model per phase, default rigor, the high-rigor verify panel, and cross-model warning |
@@ -180,7 +181,7 @@ You can also edit settings from chat via `factonio_update_repo`, or inline on `/
 <summary>Agent tools registered in toolset <code>factonio</code></summary>
 
 - `factonio_add_repo` — register a GitHub repository and anchor its Hermes Project
-- `factonio_update_repo` — update per-repository settings (`merge_policy`, `publish_policy`, `max_fix_rounds`, `default_branch`, `design_provider`, `design_approval`, `default_rigor`)
+- `factonio_update_repo` — update per-repository settings (`merge_policy`, `publish_policy`, `max_fix_rounds`, `default_branch`, `design_provider`, `design_approval`, `default_rigor`, `overlap_rebase_policy`)
 - `factonio_start` — start a workstream (`feature`, `bug`, `quick`, behavior-preserving `refactor`, benchmark-checked `perf`, read-only `investigate`, or `escaped_from` for post-merge regressions); CLI: `hermes factonio start <repo> "<request>" --kind ...`
 - `factonio_spawn_design` — spawn a Phase 1b UI/UX Design card
 - `factonio_spawn_implement` — spawn a scoped git-worktree Implementation card (optionally stacked on a parent PR via `base_branch` / `stack_parent_pr`)

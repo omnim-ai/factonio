@@ -833,6 +833,14 @@ class TestDeterministicLayerAStatusHardening(unittest.TestCase):
             self.assertNotIn("blackbox_mode", res)
 
 
+class TestOverlapRebasePolicyVocabularyHardening(unittest.TestCase):
+    def test_pinned_overlap_rebase_policies(self):
+        from factonio import vocabulary
+
+        self.assertEqual(vocabulary.OVERLAP_REBASE_POLICIES, ("strict", "conflicts_only"))
+        self.assertIsInstance(vocabulary.OVERLAP_REBASE_POLICIES, tuple)
+
+
 class TestQuintVocabularyHardening(unittest.TestCase):
     def test_pinned_quint_constants(self):
         from factonio import vocabulary

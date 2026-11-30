@@ -121,8 +121,8 @@ _MODEL_ENTRY_SCHEMA: dict[str, Any] = {
 
 
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    # An omitted publish_policy inherits; an explicit null must reach add_repo and fail closed.
-    policy_kwargs = {"publish_policy": args["publish_policy"]} if "publish_policy" in args else {}
+    # An omitted publish_policy / overlap_rebase_policy inherits; an explicit null must reach add_repo and fail closed.
+    policy_kwargs = {k: args[k] for k in ("publish_policy", "overlap_rebase_policy") if k in args}
     return add_repo(
         str(args["repo"]),
         local_path=args.get("local_path"),
@@ -153,6 +153,14 @@ _ADD_REPO_TOOL = ToolSpec(
                     "verified local branches until factonio_publish_pr."
                 ),
             },
+            "overlap_rebase_policy": {
+                "type": "string",
+                "enum": ["strict", "conflicts_only"],
+                "description": (
+                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap at Tier 1; 'conflicts_only' "
+                    "allows overlap only when GitHub reports MERGEABLE."
+                ),
+            },
             "max_fix_rounds": {"type": "integer", "minimum": 1, "description": "Max repair loops per PR."},
             "clone": {"type": "boolean", "default": True, "description": "Clone via gh if not present locally."},
         },
@@ -178,9 +186,9 @@ _UPDATE_REPO_TOOL = ToolSpec(
     description=(
         "Update settings of an already-registered Factonio repository. Only fields you pass are changed: "
         "merge_policy, publish_policy, max_fix_rounds, default_branch, design_provider, design_approval, "
-        "default_rigor. Pass "
-        "'inherit' (or null) for design_provider/design_approval/default_rigor to clear the per-repo override "
-        "and use the global default."
+        "default_rigor, overlap_rebase_policy. Pass "
+        "'inherit' (or null) for design_provider/design_approval/default_rigor/overlap_rebase_policy to clear the "
+        "per-repo override and use the global default."
     ),
     parameters={
         "type": "object",
@@ -212,6 +220,14 @@ _UPDATE_REPO_TOOL = ToolSpec(
                 "enum": ["standard", "high", "inherit"],
                 "description": (
                     "Verification rigor override: 'high' runs a multi-vendor verify panel; 'inherit' clears it."
+                ),
+            },
+            "overlap_rebase_policy": {
+                "type": "string",
+                "enum": ["strict", "conflicts_only", "inherit"],
+                "description": (
+                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap at Tier 1; 'conflicts_only' "
+                    "allows overlap only when GitHub reports MERGEABLE; 'inherit' clears it."
                 ),
             },
         },

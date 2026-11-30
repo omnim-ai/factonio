@@ -667,6 +667,12 @@ def _handle_init(args: Any, as_json: bool, plugin_dir: Path) -> None:
         _print_init(res)
 
 
+_OVERLAP_HELP = (
+    "Merge Gate trunk-overlap policy: strict blocks any same-file overlap; conflicts_only allows it only when "
+    "GitHub reports MERGEABLE"
+)
+
+
 def _parser_add(sub: Any) -> Any:
     p = sub.add_parser("add", help="Register a GitHub repository (`owner/repo`) with Factonio.")
     p.add_argument("repo", help="GitHub repository ('owner/repo' or URL).")
@@ -674,13 +680,17 @@ def _parser_add(sub: Any) -> Any:
     p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="PR merge policy.")
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
     p.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR.")
+    p.add_argument(
+        "--overlap-rebase-policy", choices=["strict", "conflicts_only"], default=None, help=_OVERLAP_HELP + ".",
+    )
     p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
     return p
 
 
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    cli_policy = getattr(args, "publish_policy", None)
-    policy_kwargs = {"publish_policy": cli_policy} if cli_policy is not None else {}
+    policy_kwargs = {
+        k: getattr(args, k) for k in ("publish_policy", "overlap_rebase_policy") if getattr(args, k, None) is not None
+    }
     try:
         res = add_repo(
             args.repo,
@@ -734,12 +744,18 @@ def _parser_update(sub: Any) -> Any:
         default=None,
         help="Verification rigor override; 'high' runs a multi-vendor verify panel ('inherit' clears it).",
     )
+    p.add_argument(
+        "--overlap-rebase-policy",
+        choices=["strict", "conflicts_only", "inherit"],
+        default=None,
+        help=_OVERLAP_HELP + " ('inherit' clears it).",
+    )
     return p
 
 
 _UPDATE_FIELDS = (
     "merge_policy", "publish_policy", "max_fix_rounds", "default_branch",
-    "design_provider", "design_approval", "default_rigor",
+    "design_provider", "design_approval", "default_rigor", "overlap_rebase_policy",
 )
 
 
@@ -763,6 +779,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
         f"  Design provider: {r.get('design_provider') or 'inherit'}"
         f" | Design approval: {r.get('design_approval') or 'inherit'}"
         f" | Default rigor: {r.get('default_rigor') or 'inherit'}"
+        f" | Overlap rebase: {r.get('overlap_rebase_policy') or 'inherit'}"
     )
 
 
@@ -792,7 +809,12 @@ def _repo_tags(r: dict[str, Any]) -> list[str]:
         f"publish={_publish_policy_label(r)}",
         f"fix_rounds={r.get('max_fix_rounds', 3)}",
     ]
-    for key, label in (("design_provider", "design"), ("design_approval", "design_approval"), ("default_rigor", "rigor")):
+    for key, label in (
+        ("design_provider", "design"),
+        ("design_approval", "design_approval"),
+        ("default_rigor", "rigor"),
+        ("overlap_rebase_policy", "overlap_rebase"),
+    ):
         if r.get(key):
             tags.append(f"{label}={r[key]}")
     return tags
@@ -996,6 +1018,10 @@ def _pr_gate_verdict(res: dict[str, Any]) -> str:
     return f"BLOCKED (tier {tier})" if tier else "BLOCKED"
 
 
+def _overlap_waived_suffix(drift: dict[str, Any]) -> str:
+    return " overlap_waived=True" if drift.get("overlap_waived") else ""
+
+
 def _print_pr_gate_signals(res: dict[str, Any]) -> None:
     if res.get("approval_gates"):
         print(f"  Approval gates: {', '.join(res['approval_gates'])}")
@@ -1007,7 +1033,7 @@ def _print_pr_gate_signals(res: dict[str, Any]) -> None:
     if isinstance(drift, dict):
         print(
             f"  Trunk drift: policy={drift.get('policy')} rebase_required={bool(drift.get('rebase_required'))}"
-            f" ahead={drift.get('trunk_commits_ahead')}"
+            f" ahead={drift.get('trunk_commits_ahead')}" + _overlap_waived_suffix(drift)
         )
     cont = res.get("patch_continuity")
     if isinstance(cont, dict):

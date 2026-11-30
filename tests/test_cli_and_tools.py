@@ -151,9 +151,10 @@ class TestUpdateRepoTool(unittest.TestCase):
         self.assertEqual(
             set(props),
             {"repo", "merge_policy", "publish_policy", "max_fix_rounds", "default_branch", "design_provider",
-             "design_approval", "default_rigor"},
+             "design_approval", "default_rigor", "overlap_rebase_policy"},
         )
         self.assertEqual(props["default_rigor"]["enum"], ["standard", "high", "inherit"])
+        self.assertEqual(props["overlap_rebase_policy"]["enum"], ["strict", "conflicts_only", "inherit"])
         self.assertIn("inherit", props["design_provider"]["enum"])
         self.assertIn("inherit", props["design_approval"]["enum"])
 

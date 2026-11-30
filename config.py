@@ -26,6 +26,7 @@ from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabul
     DESIGN_PROVIDERS as DESIGN_PROVIDERS,
     GATE_VERIFY_ON_CI_POLICIES as GATE_VERIFY_ON_CI_POLICIES,
     MERGE_POLICIES as MERGE_POLICIES,
+    OVERLAP_REBASE_POLICIES as OVERLAP_REBASE_POLICIES,
     PHASES as PHASES,
     PLUGIN_ID as PLUGIN_ID,
     PUBLISH_POLICIES as PUBLISH_POLICIES,
@@ -83,6 +84,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "blocked_reminder_minutes": 45,
     "default_rigor": "standard",
     "default_gate_verify_on_ci": "auto",
+    "default_overlap_rebase_policy": "strict",
     "verify_panel": [],
     "repos": {},
 }
@@ -963,6 +965,54 @@ def resolve_gate_verify_on_ci(
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.gate_verify_on_ci"
         return strict_gate_verify_on_ci(entry["gate_verify_on_ci"], source=field)
     return resolve_default_gate_verify_on_ci()
+
+
+def strict_overlap_rebase_policy(value: Any, *, source: str) -> str:
+    """Return ``"strict"`` / ``"conflicts_only"`` or raise ``ValueError`` (``None``, ``""`` and non-strings included)."""
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in OVERLAP_REBASE_POLICIES:
+            return norm
+    raise ValueError(f"{source} must be one of {', '.join(OVERLAP_REBASE_POLICIES)}; got {value!r}")
+
+
+def resolve_default_overlap_rebase_policy() -> str:
+    """Global ``settings.default_overlap_rebase_policy`` from the root config.yaml (read-only), fail closed.
+
+    An absent file or omitted key yields ``"strict"``; a corrupt or unreadable config, or an explicit ``null``,
+    ``""`` or unknown value, raises ``ValueError`` rather than silently waiving trunk-overlap rebases.
+    """
+    raw = read_plugin_settings_strict()
+    if raw is None:
+        raise ValueError("settings.default_overlap_rebase_policy: root config.yaml is unreadable or malformed")
+    if "default_overlap_rebase_policy" in raw:
+        return strict_overlap_rebase_policy(
+            raw["default_overlap_rebase_policy"], source="settings.default_overlap_rebase_policy"
+        )
+    return str(DEFAULT_SETTINGS["default_overlap_rebase_policy"])
+
+
+def resolve_overlap_rebase_policy(
+    *,
+    repo_slug: Optional[str] = None,
+    repo: Optional[Mapping[str, Any]] = None,
+    override: Optional[str] = None,
+) -> str:
+    """Resolve the Merge Gate trunk-overlap policy (``"strict"`` or ``"conflicts_only"``).
+
+    Precedence: explicit ``override`` -> ``repo["overlap_rebase_policy"]`` (``repo`` or the entry registered as
+    ``repo_slug``) -> `resolve_default_overlap_rebase_policy`. Only an entry that omits the key inherits; a
+    persisted ``null``, ``""`` or unknown value raises ``ValueError``. ``override=None`` means "not given".
+    """
+    if override is not None:
+        return strict_overlap_rebase_policy(override, source="overlap_rebase_policy")
+    entry: Any = repo
+    if entry is None and repo_slug:
+        entry = get_repo(repo_slug)
+    if isinstance(entry, Mapping) and "overlap_rebase_policy" in entry:
+        field = f"repos.{entry.get('slug') or repo_slug or '?'}.overlap_rebase_policy"
+        return strict_overlap_rebase_policy(entry["overlap_rebase_policy"], source=field)
+    return resolve_default_overlap_rebase_policy()
 
 
 def normalize_panel_entry(raw: Any, *, source: str, index: int) -> Optional[dict[str, Any]]:
