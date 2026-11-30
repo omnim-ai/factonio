@@ -156,52 +156,46 @@ def _formal_spec(chk: dict[str, Any], in_sync: bool, hidden: tuple[str, ...]) ->
             "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []]}
 
 
-def _removed_harness_files(work: Path, base_ref: Optional[str]) -> list[str]:
+def _removed_harness_files(work: Path, base_ref: str) -> list[str]:
     """One finding per `.factonio/` harness file committed at ``base_ref`` but missing from ``work``."""
-    if not base_ref:
-        return []
     names = (f"{HARNESS_DIR_NAME}/{name}" for name in (VERIFY_MD_NAME, HARNESS_JSON_NAME))
     return [f"Gate loosening: {rel} committed at the base was removed"
             for rel in names if existed_at(work, base_ref, rel) and not os.path.lexists(work / rel)]
 
 
-def _gate(gate: dict[str, Any], removed: list[str], base_ref: Optional[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> dict[str, Any]:
     findings = [*removed, *(public_error(str(f), hidden) for f in gate.get("findings") or [])]
-    return {"checked": bool(gate.get("checked") or removed) and bool(base_ref),
+    return {"checked": bool(gate.get("checked") or removed),
             "loosened": bool(removed) or gate.get("loosened") is not False, "findings": findings}
 
 
-def _harness_result(work: Path, base_ref: Optional[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``."""
     chk = facade().check_harness(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref)
     flags = harness_flags(chk)
     required, results = hook_evidence(chk)
     removed = _removed_harness_files(work, base_ref)
     errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or [])]
-    if not base_ref:
-        errors.append("no resolvable base ref: gate loosening could not be checked against the base")
     return {
         "flags": flags,
         "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
-        "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, base_ref, hidden),
+        "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
         "required_hooks": required,
         "hook_results": results,
         "public_errors": errors,
     }
 
 
-def _absent_harness_result(work: Path, base_ref: Optional[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
     """No `.factonio/` file at HEAD: gate loosening vs ``base_ref`` still runs, so a harness removed since the base
     fails closed while a never-harnessed repository stays clean."""
-    if not base_ref:
-        return {}
     gate = _gate(facade().detect_harness_gate_loosening(work, base_ref), _removed_harness_files(work, base_ref),
-                 base_ref, hidden)
+                 hidden)
     gate["checked"] = True
     return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else []}
 
 
-def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: Optional[str], scenario_info: tuple[Any, ...],
+def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str, scenario_info: tuple[Any, ...],
                      timeout: int) -> dict[str, Any]:
     top, scenarios, discovery_errors, hidden = scenario_info
     info = discover_harness(work)
@@ -243,7 +237,9 @@ def run_phase_3a_local(
 
     The worktree is always removed (a failed cleanup fails closed); the registered checkout's files are never
     touched. With a `.factonio/` harness: `check_harness` with Doctor, every hook, CQS, formal specs and gate
-    loosening against ``base_ref`` (an unresolvable base ref fails closed). Every executable scenario in
+    loosening against ``base_ref``; without one, only gate loosening against ``base_ref`` (so a harness removed since
+    the base fails closed). In a git checkout an unset or unresolvable ``base_ref`` always fails closed, before any
+    harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Every executable scenario in
     ``holdout_dir`` runs between full-tree snapshots. Returns `formal_verification.build_deterministic_verify_evidence`
     keyword fields; ``public_errors`` never name hidden scenarios and ``scenario_symptom_errors`` only use opaque
     ``scenario-NN`` labels. In a git checkout a missing ``head_sha``, an unavailable commit or a failed
@@ -263,13 +259,16 @@ def run_phase_3a_local(
         return _unpinned_result(root, scenarios, errors, "the registered checkout is not a git repository")
     if not _commit_available(root, sha):
         return _pin_failure(root, scenarios, errors, f"commit {sha[:12]} is not available in the checkout")
-    resolved_base = base_ref if _ref_resolves(root, base_ref) else None
+    if base_ref is None or not _ref_resolves(root, base_ref):
+        why = (f"base_unresolved: base ref {base_ref or '(none)'!r} cannot be resolved in the checkout, so gate "
+               f"loosening cannot be checked against the base; Phase 3a fails closed")
+        return _pin_failure(root, scenarios, errors, why)
     tmp, wt = _add_worktree(root, sha)
     if wt is None:
         remove_temp_dir(tmp)
         return _pin_failure(root, scenarios, errors, f"could not check out {sha[:12]} in a detached worktree")
     try:
-        result = _run_in_worktree(root, wt, sha, resolved_base, scenario_info, timeout)
+        result = _run_in_worktree(root, wt, sha, base_ref, scenario_info, timeout)
     finally:
         cleaned = _remove_worktree(root, tmp, wt)
     if not cleaned:

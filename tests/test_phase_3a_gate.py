@@ -807,6 +807,85 @@ class TestStackedPrBase(unittest.TestCase):
             self.assertEqual((res["reused"], res["status"], spy.calls), (False, "fail", 1))
 
 
+class TestUnavailableGitBaseRef(unittest.TestCase):
+    """A comparison base that cannot be resolved in Git fails closed before any harness-presence branch."""
+
+    def _assert_blocked(self, res: dict[str, Any], ref: str) -> None:
+        self.assertEqual((res["ok"], res["blocked_by"], res["phase_3a_status"]), (False, "deterministic_gate", "fail"))
+        layer_a = res["phase_3a_receipt"]["local_layer_a"]
+        self.assertEqual((layer_a["status"], layer_a["ok"]), ("fail", False))
+        self.assertTrue(any("base_unresolved" in e and ref in e for e in res["public_errors"]), res["public_errors"])
+        self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
+        self.assertEqual([r["result"] for r in _receipt_rows()], ["fail"], "no passing receipt is persisted")
+
+    def test_pr_whose_base_remote_ref_is_missing_fails_closed_under_every_policy(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        for policy, rigor in (("never", "standard"), ("auto", "standard"), ("always", "standard")):
+            with self.subTest(policy=policy), isolated_hermes_home() as home:
+                repo, head = _stacked_removal_repo(home)
+                _git(repo, "update-ref", "-d", "refs/remotes/origin/stack-base")
+                _register(repo, gate_verify_on_ci=policy)
+                spy = _RunnerSpy()
+                gate = _GateStub(_green(head, base_branch="stack-base"))
+                res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate,
+                                              run_layer_a_fn=spy)
+                self.assertEqual(spy.calls, 1)
+                self._assert_blocked(res, "origin/stack-base")
+                again = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate)
+                self.assertEqual((again["ok"], again["spawned_cards"], _task_count()), (False, [], 0))
+
+    def test_local_missing_base_branch_fails_closed_harnessed_or_not(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        for label in ("harness deleted", "never harnessed"):
+            with self.subTest(head=label), isolated_hermes_home() as home:
+                if label == "harness deleted":
+                    repo, head = _harness_removal_repo(home, "verify.md", "harness.json")
+                else:
+                    repo, _, head = _feature_repo(home, harness=False)
+                _register(repo)
+                res = spawn_verification_pair("acme/svc", TENANT, branch="feat", base_branch="missing-local-base",
+                                              head_sha=head)
+                self._assert_blocked(res, "refs/heads/missing-local-base")
+
+    def test_cli_verify_with_missing_local_base_exits_non_zero_with_zero_cards(self):
+        run = _cli()
+        with isolated_hermes_home() as home, _offline():
+            repo, head = _harness_removal_repo(home, "verify.md", "harness.json")
+            _register(repo)
+            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat",
+                               "--base-branch", "missing-local-base", "--head-sha", head, "--json")
+            payload = json.loads(out)
+            self.assertNotEqual(code, 0)
+            self.assertEqual((payload["phase_3a_status"], payload["spawned_cards"], _task_count()), ("fail", [], 0))
+            self.assertEqual([r["result"] for r in _receipt_rows()], ["fail"])
+
+    def test_runner_without_a_base_ref_fails_closed_in_a_git_checkout(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            res = run_phase_3a_local(str(repo), head_sha=head, base_ref=None)
+            self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
+            self.assertTrue(any("base_unresolved" in e for e in res["public_errors"]), res["public_errors"])
+
+    def test_resolvable_never_harnessed_repository_still_skips_and_spawns(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register(repo)
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", base_branch="main", head_sha=head)
+            self.assertEqual((res["ok"], res["phase_3a_status"]), (True, "pass"))
+            self.assertEqual((len(res["spawned_cards"]), _task_count()), (2, 2))
+            rows = _receipt_rows()
+            self.assertEqual([r["result"] for r in rows], ["pass"])
+            receipt = rows[0]["evidence"]
+            self.assertEqual(receipt["local_layer_a"]["status"], "skipped")
+            self.assertEqual(receipt["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
+
+
 class TestSurfaces(unittest.TestCase):
     def test_tool_schemas(self):
         tools = _tools()
