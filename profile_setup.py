@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import (
+    LEGACY_DESIGN_PROVIDERS,
     PLUGIN_ID,
     WORKER_PROFILE,
     check_cross_model_warning,
@@ -50,18 +51,18 @@ You are a headless Factonio worker executing one scoped Kanban card inside a ded
 def _read_yaml(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    import hermes_yaml as yaml
+    from hermes_yaml import safe_load
 
-    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    loaded = safe_load(path.read_text(encoding="utf-8"))
     return loaded if isinstance(loaded, dict) else {}
 
 
 def _write_yaml(path: Path, data: dict[str, Any]) -> None:
-    import hermes_yaml as yaml
+    from hermes_yaml import safe_dump
 
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    target.write_text(safe_dump(data, sort_keys=False), encoding="utf-8")
 
 
 _EPHEMERAL_SEGMENTS: tuple[tuple[str, ...], ...] = (("kanban", "workspaces"), (".worktrees",), ("cache", "scratch"))
@@ -325,6 +326,23 @@ def _rigor_diagnostics(warnings: list[str]) -> dict[str, Any]:
     return {"default_rigor": rigor, "verify_panel": panel}
 
 
+def _design_diagnostics(checks: list[dict[str, Any]], warnings: list[str]) -> dict[str, Any]:
+    """Phase 1b doctor rows: fail closed on explicit ``claude-design`` without `claude`, warn on legacy ``auto``."""
+    design_info = resolve_design_provider()
+    if design_info["configured"] == "claude-design":
+        checks.append({
+            "name": "claude_design",
+            "ok": bool(design_info["claude_available"]),
+            "detail": design_info["reason"],
+        })
+    elif design_info["configured"] in LEGACY_DESIGN_PROVIDERS:
+        warnings.append(
+            "Phase 1b design_provider=auto is deprecated and now resolves to `hermes`; "
+            "set design_provider to `hermes` or `claude-design` explicitly."
+        )
+    return design_info
+
+
 def run_doctor(plugin_dir: Path) -> dict[str, Any]:
     """Run clean-room readiness checks for Factonio."""
     from hermes_cli.profiles import get_profile_dir, profile_exists
@@ -397,17 +415,7 @@ def run_doctor(plugin_dir: Path) -> dict[str, Any]:
     if cross_warn:
         warnings.append(cross_warn)
 
-    design_info = resolve_design_provider()
-    if design_info["configured"] == "claude-design":
-        checks.append({
-            "name": "claude_design",
-            "ok": bool(design_info["claude_available"]),
-            "detail": design_info["reason"],
-        })
-    elif design_info["configured"] == "auto" and not design_info["claude_available"]:
-        warnings.append(
-            "Phase 1b design_provider=auto: Claude CLI/credentials not detected, will use pure-Hermes prototyping fallback."
-        )
+    design_info = _design_diagnostics(checks, warnings)
 
     rigor_info = _rigor_diagnostics(warnings)
 

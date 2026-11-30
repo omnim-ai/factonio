@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 
 from .arena import ARENA_TARGETS, evaluate_arena, spawn_arena
 from .config import (
+    DESIGN_PROVIDERS,
     PLUGIN_ID,
     check_cross_model_warning,
     list_repos,
@@ -212,7 +213,7 @@ _UPDATE_REPO_TOOL = ToolSpec(
             "default_branch": {"type": "string", "description": "Base branch for PRs and worktrees."},
             "design_provider": {
                 "type": "string",
-                "enum": ["auto", "claude-design", "hermes", "off", "inherit"],
+                "enum": [*DESIGN_PROVIDERS, "inherit"],
                 "description": "Phase 1b design provider override; 'inherit' clears it.",
             },
             "design_approval": {
@@ -298,7 +299,7 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
     name="factonio_spawn_design",
     description=(
         "Spawn a Phase 1b Design card for UI/UX work in an existing Factonio workstream. "
-        "Drives interactive Claude Design (/design) when available or falls back to pure-Hermes prototyping, "
+        "Uses pure-Hermes prototyping by default, or interactive Claude Design (/design) when design_provider is explicitly claude-design, "
         "writing DESIGN.md, static HTML previews, and screenshots to the run's design/ directory without exposing holdout/."
     ),
     parameters={
@@ -310,7 +311,7 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
             "brief": {"type": "string", "description": "UI/UX design brief, constraints, and surface scope."},
             "provider": {
                 "type": "string",
-                "enum": ["auto", "claude-design", "hermes", "off"],
+                "enum": list(DESIGN_PROVIDERS),
                 "description": "Optional per-card override for design_provider.",
             },
             "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent card ids (e.g. Definition card)."},

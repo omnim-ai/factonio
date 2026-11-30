@@ -1275,7 +1275,7 @@ const POLICY_TITLES: Readonly<Record<string, Readonly<Record<string, string>>>> 
   merge_policy: { ask: 'ask: waits for your approval to merge', auto: 'auto: merges automatically' },
   publish_policy: { ask: 'ask: waits for your approval to publish', auto: 'auto: publishes automatically' }
 }
-const DESIGN_PROVIDER_OPTIONS = ['auto', 'claude-design', 'hermes', 'off']
+const DESIGN_PROVIDER_OPTIONS = ['hermes', 'claude-design', 'off']
 const DESIGN_APPROVAL_OPTIONS = ['ask', 'auto']
 const RIGOR_OPTIONS = [['standard', 'Standard'], ['high', 'High (multi-vendor panel)']]
 const RIGOR_HINT: Readonly<Record<string, string>> = {
@@ -1417,20 +1417,14 @@ function describeSaveError(err: Wire) {
   return { status, detail: detail || `HTTP ${status}` }
 }
 
-function providerHint(draft: Wire, repo: Wire, defaults: Wire, autoResolved: Wire) {
-  const globalProvider = defaults?.design_provider || 'auto'
+function providerHint(draft: Wire, defaults: Wire) {
+  const globalProvider = defaults?.design_provider || 'hermes'
   const target = draft.design_provider || globalProvider
   const mono = (v: Wire) => jsx('span', { className: 'fc-mono', children: v })
   if (target === 'off') return 'Design phase is skipped.'
-  if (draft.design_provider && draft.design_provider !== 'auto') {
+  if (target === 'auto') return ['Legacy ', mono('auto'), ' resolves to ', mono('hermes'), '.']
+  if (draft.design_provider) {
     return ['Resolves to ', mono(draft.design_provider), ' (overrides global ', mono(globalProvider), ').']
-  }
-  if (target === 'auto') {
-    const resolved = repo.effective_design_provider === 'auto' && repo.resolved_design_provider
-      ? repo.resolved_design_provider
-      : autoResolved
-    if (resolved) return ['Currently resolves to ', mono(resolved), '.']
-    return 'Picks a provider automatically at run time.'
   }
   return ['Currently resolves to ', mono(target), '.']
 }
@@ -1680,7 +1674,7 @@ function AlertIcon() {
   })
 }
 
-function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, saving, setSaving, onClose, onSaved }: { ctx: PluginContext; repo: Wire; defaults: Wire; autoResolved: Wire; reposQ: Wire; editorId: Wire; saving: Wire; setSaving: Handler; onClose: Handler; onSaved: Handler }) {
+function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, onClose, onSaved }: { ctx: PluginContext; repo: Wire; defaults: Wire; reposQ: Wire; editorId: Wire; saving: Wire; setSaving: Handler; onClose: Handler; onSaved: Handler }) {
   const queryClient = useQueryClient()
   // Explicit per-field edits: { [field]: userValue } only for fields the user changed.
   // Untouched fields always show the live (possibly refreshed) repo value and are never
@@ -1877,8 +1871,8 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
               field({
                 name: 'design_provider',
                 label: 'Design provider',
-                hint: providerHint(draft, repo, defaults, autoResolved),
-                control: select(DESIGN_PROVIDER_OPTIONS, `Inherit (${defaults?.design_provider || 'auto'})`)
+                hint: providerHint(draft, defaults),
+                control: select(DESIGN_PROVIDER_OPTIONS, `Inherit (${defaults?.design_provider || 'hermes'})`)
               }),
               field({
                 name: 'design_approval',
@@ -2003,9 +1997,6 @@ function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: Wire }) {
   const auditIdFor = (slug: Wire) => `fc-repo-au-${domSafe(slug)}`
   const editorIdFor = (slug: Wire) => `fc-repo-ed-${domSafe(slug)}`
   const editingSlug = repos.some((r: Wire) => r.slug === editing) ? editing : null
-  // `auto` resolves the same for every repo (a host capability probe), so any
-  // repo currently on `auto` tells us what inheriting/choosing `auto` resolves to.
-  const autoResolved = repos.find((r: Wire) => r.effective_design_provider === 'auto' && r.resolved_design_provider)?.resolved_design_provider || null
 
   const rows = []
   for (const r of repos) {
@@ -2034,7 +2025,6 @@ function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: Wire }) {
         ctx,
         repo: r,
         defaults,
-        autoResolved,
         reposQ,
         editorId: editorIdFor(r.slug),
         saving,
@@ -2067,7 +2057,7 @@ function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: Wire }) {
                   'Global defaults: merge ', mono(defaults.merge_policy || 'auto'),
                   ' · publish ', mono(resolvePublishPolicy({}, defaults) || 'unknown'),
                   ' · ', roundsDefault == null ? 'default retries' : plural(roundsDefault, 'retry', 'retries'),
-                  ' · design ', mono(`${defaults.design_provider || 'auto'} (${defaults.design_approval || 'ask'})`),
+                  ' · design ', mono(`${defaults.design_provider || 'hermes'} (${defaults.design_approval || 'ask'})`),
                   ' · rigor ', mono(defaults.default_rigor || 'standard'),
                   ...(hasCiPreGate({}, defaults) ? [' · CI pre-gate ', mono(resolveGateVerifyOnCi({}, defaults).effective || 'unknown')] : [])
                 ]

@@ -13,6 +13,7 @@ from typing import Any, Callable, NoReturn, Optional
 
 from .arena import ARENA_TARGETS, evaluate_arena, spawn_arena
 from .config import (
+    DESIGN_PROVIDERS,
     check_cross_model_warning,
     list_repos,
     resolve_all_phase_models,
@@ -731,7 +732,7 @@ def _parser_update(sub: Any) -> Any:
     p.add_argument("--default-branch", default=None, help="Base branch for PRs and worktrees.")
     p.add_argument(
         "--design-provider",
-        choices=["auto", "claude-design", "hermes", "off", "inherit"],
+        choices=[*DESIGN_PROVIDERS, "inherit"],
         default=None,
         help="Phase 1b design provider override ('inherit' clears it to use the global default).",
     )

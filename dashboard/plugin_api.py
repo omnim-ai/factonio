@@ -251,7 +251,7 @@ def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
         "merge_policy": settings.get("default_merge_policy") or "auto",
         "publish_policy": _safe_publish_policy(),
         "max_fix_rounds": settings.get("default_max_fix_rounds") or 3,
-        "design_provider": settings.get("design_provider") or "auto",
+        "design_provider": settings.get("design_provider") or "hermes",
         "design_approval": settings.get("design_approval") or "ask",
         "default_rigor": settings.get("default_rigor") or "standard",
         "overlap_rebase_policy": _safe_overlap_rebase_policy(),

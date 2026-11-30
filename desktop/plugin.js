@@ -1234,7 +1234,7 @@ var POLICY_TITLES = {
   merge_policy: { ask: "ask: waits for your approval to merge", auto: "auto: merges automatically" },
   publish_policy: { ask: "ask: waits for your approval to publish", auto: "auto: publishes automatically" }
 };
-var DESIGN_PROVIDER_OPTIONS = ["auto", "claude-design", "hermes", "off"];
+var DESIGN_PROVIDER_OPTIONS = ["hermes", "claude-design", "off"];
 var DESIGN_APPROVAL_OPTIONS = ["ask", "auto"];
 var RIGOR_OPTIONS = [["standard", "Standard"], ["high", "High (multi-vendor panel)"]];
 var RIGOR_HINT = {
@@ -1383,20 +1383,16 @@ function describeSaveError(err) {
   detail = String(detail ?? "").trim();
   return { status, detail: detail || `HTTP ${status}` };
 }
-function providerHint(draft, repo, defaults, autoResolved) {
-  const globalProvider = defaults?.design_provider || "auto";
+function providerHint(draft, defaults) {
+  const globalProvider = defaults?.design_provider || "hermes";
   const target = draft.design_provider || globalProvider;
   const mono = (v) => jsx("span", { className: "fc-mono", children: v });
   if (target === "off")
     return "Design phase is skipped.";
-  if (draft.design_provider && draft.design_provider !== "auto") {
+  if (target === "auto")
+    return ["Legacy ", mono("auto"), " resolves to ", mono("hermes"), "."];
+  if (draft.design_provider) {
     return ["Resolves to ", mono(draft.design_provider), " (overrides global ", mono(globalProvider), ")."];
-  }
-  if (target === "auto") {
-    const resolved = repo.effective_design_provider === "auto" && repo.resolved_design_provider ? repo.resolved_design_provider : autoResolved;
-    if (resolved)
-      return ["Currently resolves to ", mono(resolved), "."];
-    return "Picks a provider automatically at run time.";
   }
   return ["Currently resolves to ", mono(target), "."];
 }
@@ -1631,7 +1627,7 @@ function AlertIcon() {
     ]
   });
 }
-function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, saving, setSaving, onClose, onSaved }) {
+function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, onClose, onSaved }) {
   const queryClient = useQueryClient();
   const [edits, setEdits] = useState({});
   const live = seedRepoDraft(repo, defaults);
@@ -1820,8 +1816,8 @@ function RepoEditor({ ctx, repo, defaults, autoResolved, reposQ, editorId, savin
               field({
                 name: "design_provider",
                 label: "Design provider",
-                hint: providerHint(draft, repo, defaults, autoResolved),
-                control: select(DESIGN_PROVIDER_OPTIONS, `Inherit (${defaults?.design_provider || "auto"})`)
+                hint: providerHint(draft, defaults),
+                control: select(DESIGN_PROVIDER_OPTIONS, `Inherit (${defaults?.design_provider || "hermes"})`)
               }),
               field({
                 name: "design_approval",
@@ -1942,7 +1938,6 @@ function ReposSection({ ctx, reposQ }) {
   const auditIdFor = (slug) => `fc-repo-au-${domSafe(slug)}`;
   const editorIdFor = (slug) => `fc-repo-ed-${domSafe(slug)}`;
   const editingSlug = repos.some((r) => r.slug === editing) ? editing : null;
-  const autoResolved = repos.find((r) => r.effective_design_provider === "auto" && r.resolved_design_provider)?.resolved_design_provider || null;
   const rows = [];
   for (const r of repos) {
     const open = editingSlug === r.slug;
@@ -1975,7 +1970,6 @@ function ReposSection({ ctx, reposQ }) {
         ctx,
         repo: r,
         defaults,
-        autoResolved,
         reposQ,
         editorId: editorIdFor(r.slug),
         saving,
@@ -2011,7 +2005,7 @@ function ReposSection({ ctx, reposQ }) {
                   " · ",
                   roundsDefault == null ? "default retries" : plural(roundsDefault, "retry", "retries"),
                   " · design ",
-                  mono(`${defaults.design_provider || "auto"} (${defaults.design_approval || "ask"})`),
+                  mono(`${defaults.design_provider || "hermes"} (${defaults.design_approval || "ask"})`),
                   " · rigor ",
                   mono(defaults.default_rigor || "standard"),
                   ...hasCiPreGate({}, defaults) ? [" · CI pre-gate ", mono(resolveGateVerifyOnCi({}, defaults).effective || "unknown")] : []

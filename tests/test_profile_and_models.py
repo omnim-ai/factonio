@@ -58,6 +58,45 @@ class TestProfileAndModels(unittest.TestCase):
             for key in ("worker_profile", "worker_plugin_link", "worker_plugin_enabled", "worker_approvals_off"):
                 self.assertTrue(by_name[key]["ok"], f"Check {key} failed: {by_name[key]}")
 
+    def test_doctor_warns_on_legacy_auto_design_provider(self):
+        from unittest import mock
+
+        from factonio.config import save_settings
+        from factonio.profile_setup import run_doctor
+
+        with isolated_hermes_home():
+            with mock.patch("factonio.config.detect_claude_design_support") as probe:
+                default = run_doctor(PLUGIN_ROOT)
+                save_settings({"design_provider": "auto"})
+                legacy = run_doctor(PLUGIN_ROOT)
+            probe.assert_not_called()
+        self.assertEqual(default["design"]["effective"], "hermes")
+        self.assertFalse([w for w in default["warnings"] if "design_provider" in w])
+        self.assertNotIn("claude_design", {c["name"] for c in legacy["checks"]})
+        deprecations = [w for w in legacy["warnings"] if "design_provider=auto" in w]
+        self.assertEqual(len(deprecations), 1)
+        self.assertIn("deprecated", deprecations[0])
+        self.assertIn("`hermes`", deprecations[0])
+        self.assertIn("`claude-design`", deprecations[0])
+        self.assertEqual(legacy["design"]["effective"], "hermes")
+
+    def test_doctor_fails_closed_on_claude_design_without_claude_cli(self):
+        from unittest import mock
+
+        from factonio.config import save_settings
+        from factonio.profile_setup import run_doctor
+
+        with isolated_hermes_home():
+            save_settings({"design_provider": "claude-design"})
+            with mock.patch("factonio.config.detect_claude_design_support",
+                            return_value={"claude_bin": None, "available": False}):
+                doc = run_doctor(PLUGIN_ROOT)
+        check = {c["name"]: c for c in doc["checks"]}["claude_design"]
+        self.assertFalse(check["ok"])
+        self.assertFalse(doc["ok"])
+        self.assertIn("`claude` CLI on PATH", check["detail"])
+        self.assertNotIn("credentials", check["detail"])
+
     def test_worker_soul_execution_contract_preserves_information_barriers(self):
         from factonio.profile_setup import WORKER_SOUL_MD, init_factonio_profile
 

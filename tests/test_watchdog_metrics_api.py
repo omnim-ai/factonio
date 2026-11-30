@@ -214,7 +214,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             local = home / "dev" / "sample"
             (local / ".git").mkdir(parents=True)
             add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
-            save_settings({"design_provider": "auto", "design_approval": "ask"})
+            save_settings({"design_approval": "ask"})
 
             spec = importlib.util.spec_from_file_location(
                 "factonio_test_plugin_api_repos", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
@@ -226,7 +226,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             app.include_router(mod.router, prefix="/api/plugins/factonio")
             client = TestClient(app)
             base = "/api/plugins/factonio"
-            no_claude = {"claude_bin": None, "has_credentials": False, "available": False}
+            no_claude = {"claude_bin": None, "available": False}
 
             with mock.patch.object(mod._config, "detect_claude_design_support", return_value=no_claude):
                 r = client.get(f"{base}/repos")
@@ -234,7 +234,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 body = r.json()
                 self.assertEqual(
                     body["defaults"],
-                    {"merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": 3, "design_provider": "auto",
+                    {"merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": 3, "design_provider": "hermes",
                      "design_approval": "ask", "default_rigor": "standard", "overlap_rebase_policy": "strict",
                      "gate_verify_on_ci": "auto"},
                 )
@@ -244,7 +244,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                     self.assertIn(key, item)
                 self.assertIsNone(item["design_provider"])
                 self.assertIsNone(item["design_approval"])
-                self.assertEqual(item["effective_design_provider"], "auto")
+                self.assertEqual(item["effective_design_provider"], "hermes")
                 self.assertEqual(item["effective_design_approval"], "ask")
                 self.assertEqual(item["resolved_design_provider"], "hermes")
 
@@ -270,8 +270,17 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 repo = r.json()["repo"]
                 self.assertIsNone(repo["design_provider"])
                 self.assertIsNone(repo["design_approval"])
-                self.assertEqual(repo["effective_design_provider"], "auto")
+                self.assertEqual(repo["effective_design_provider"], "hermes")
                 self.assertEqual(repo["effective_design_approval"], "ask")
+
+                save_settings({"design_provider": "auto"})
+                legacy = client.get(f"{base}/repos").json()
+                self.assertEqual(legacy["defaults"]["design_provider"], "auto")
+                self.assertEqual(legacy["repos"][0]["effective_design_provider"], "auto")
+                self.assertEqual(legacy["repos"][0]["resolved_design_provider"], "hermes")
+                r = client.patch(f"{base}/repos/acme-sample", json={"design_provider": "auto"})
+                self.assertEqual(r.status_code, 422, r.text)
+                save_settings({"design_provider": "hermes"})
 
                 store = json.loads((home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8"))
                 before = store
@@ -1384,7 +1393,7 @@ class TestHarnessSummary(unittest.TestCase):
             api = _load_plugin_api("factonio_test_plugin_api_harness")
             client = _client(api)
             base = "/api/plugins/factonio"
-            no_claude = {"claude_bin": None, "has_credentials": False, "available": False}
+            no_claude = {"claude_bin": None, "available": False}
             mod = api._config
             with mock.patch.object(mod, "detect_claude_design_support", return_value=no_claude), \
                     mock.patch.object(subprocess, "run", boom), mock.patch.object(subprocess, "Popen", boom):

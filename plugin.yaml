@@ -16,7 +16,7 @@ tags:
   - kanban
   - verification
   - automation
-requires_hermes: ">=0.1.0"
+requires_hermes: ">=0.23.0"
 provides_tools:
   - factonio_add_repo
   - factonio_update_repo
@@ -67,10 +67,10 @@ config_schema:
     description: "Maximum review/QA repair loops per PR before escalating to the user."
   design_provider:
     type: str
-    choices: [auto, claude-design, hermes, off]
-    default: auto
+    choices: [hermes, claude-design, "off"]
+    default: hermes
     label: "Design subphase provider"
-    description: "auto uses interactive Claude Design (/design) when claude CLI is authenticated, else falls back to pure-Hermes prototyping; off skips Phase 1b."
+    description: "hermes (default) prototypes with pure Hermes; claude-design opts in to interactive Claude Design (/design) and requires the claude CLI on PATH; off skips Phase 1b. Legacy saved auto resolves to hermes."
   design_approval:
     type: str
     choices: [ask, auto]

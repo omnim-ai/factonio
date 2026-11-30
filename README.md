@@ -6,37 +6,25 @@
   </picture>
 </p>
 
-<p align="center">
-  <b>Pure-Hermes, phase-based software factory plugin for any GitHub repository.</b><br>
-  Definition, optional UI Design, parallel git-worktree Implementation, and mutually isolated Diff + Black-Box Verification — using only <a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a>, <code>git</code>, and <code>gh</code>.
-</p>
+**Pure-Hermes, phase-based software factory plugin for any GitHub repository.**
+Definition, optional UI Design, parallel git-worktree Implementation, and mutually isolated Diff + Black-Box Verification — using only [Hermes Agent](https://github.com/NousResearch/hermes-agent), `git`, and `gh`.
 
-<p align="center">
-  <a href="https://github.com/omnim-ai/factonio/actions/workflows/ci.yml"><img src="https://github.com/omnim-ai/factonio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml"><img src="https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml/badge.svg" alt="Hermes Upstream"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
-</p>
+[![CI](https://github.com/omnim-ai/factonio/actions/workflows/ci.yml/badge.svg)](https://github.com/omnim-ai/factonio/actions/workflows/ci.yml)
+[![Hermes Upstream](https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml/badge.svg)](https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<p align="center">
-  <a href="#quick-start"><b>Quick Start</b></a> ·
-  <a href="#how-it-works"><b>How It Works</b></a> ·
-  <a href="#desktop-ui"><b>Desktop UI</b></a> ·
-  <a href="#developing-and-contributing"><b>Develop &amp; Contribute</b></a> ·
-  <a href="GLOSSARY.md">Glossary</a> ·
-  <a href="docs/architecture.md">Architecture</a>
-</p>
+**[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Develop & Contribute](#developing-and-contributing)** · [Glossary](GLOSSARY.md) · [Architecture](docs/architecture.md)
 
-<p align="center">
-  <img src="docs/images/demo-workflow.gif" width="900" alt="Animated walkthrough of Factonio taking an issue from Definition and Design through parallel Implementation, isolated Black-Box catch, Fix Round 1, Verification pass, and PR merge in Hermes Desktop">
-  <br><sub>End-to-end Factonio workstream in Hermes Desktop: Define → Design → Implement → isolated Diff + Black-Box Verification → bounded fix round → exact-HEAD merge.</sub>
-</p>
+![Animated walkthrough of Factonio taking an issue from Definition and Design through parallel Implementation, isolated Black-Box catch, Fix Round 1, Verification pass, and PR merge in Hermes Desktop](docs/images/demo-workflow.gif)
+
+*End-to-end Factonio workstream in Hermes Desktop: Define → Design → Implement → isolated Diff + Black-Box Verification → bounded fix round → exact-HEAD merge.*
 
 ## Choose your starting point
 
 | Run Factonio on your repos | Tune cross-model verification | Develop or contribute |
 |---|---|---|
 | [Quick Start](#quick-start) | [Configure phase models](#3-configure-phase-models) | [Development guide](docs/development.md) |
-| Install the plugin, initialize the headless `factonio` worker profile, and register a GitHub repo. | Assign distinct models to `factonio_implement` and `factonio_verify` in Hermes Auxiliary Models. | Run all 90 clean-room tests locally, inspect the Desktop UI harness, and read [CONTRIBUTING.md](CONTRIBUTING.md). |
+| Install the plugin, initialize the headless `factonio` worker profile, and register a GitHub repo. | Assign distinct models to `factonio_implement` and `factonio_verify` in Hermes Auxiliary Models. | Run the clean-room test suite locally, inspect the Desktop UI harness, and read [CONTRIBUTING.md](CONTRIBUTING.md). |
 
 ## How it works
 
@@ -45,7 +33,7 @@ Factonio runs autonomous software delivery on a dedicated headless `factonio` wo
 ![Factonio pipeline: Define, optional Design, parallel Implementation, isolated Diff and Black-Box checks behind an information barrier, then the exact-HEAD merge gate](docs/images/architecture.svg)
 
 1. **Phase 1 — Definition (`factonio:define`)** explores the repository, writes `spec.md` (acceptance criteria, technical plan, and a parallel task DAG), and authors hidden black-box acceptance checks under `holdout/`.
-2. **Phase 1b — Optional UI/UX Design (`factonio:design`)** runs when a task touches UI (`has_ui: true` or on request). It supervises interactive Claude Design (`/design`) when the `claude` CLI is authenticated, or falls back automatically to pure-Hermes HTML/CSS previews.
+2. **Phase 1b — Optional UI/UX Design (`factonio:design`)** runs when a task touches UI (`has_ui: true` or on request). By default (`design_provider: hermes`) it builds pure-Hermes HTML/CSS previews; set `design_provider: claude-design` to opt in to supervising interactive Claude Design (`/design`) through the `claude` CLI on `PATH`.
 3. **Phase 2 — Parallel Implementation (`factonio:implement`)** dispatches independent spec units in parallel git worktrees (reading `spec.md` and approved `design/` only — never `holdout/`), runs repository tests, and opens GitHub pull requests.
 4. **Phase 3 — Isolated Parallel Verification (`factonio:verify-diff` + `factonio:verify-blackbox`)** launches two concurrent, mutually isolated checks on every PR:
    - **Diff Check** inspects `spec.md` and `git diff` without ever seeing `holdout/`.
@@ -85,12 +73,12 @@ Monitor active workstreams beside your chat transcript in the hideable **Factoni
 
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) installed and configured
 - `git` and GitHub CLI (`gh`), authenticated via `gh auth login`
-- Optional: `claude` CLI (authenticated) if you want Phase 1b to use interactive Claude Design (`/design`); otherwise Factonio falls back cleanly to pure-Hermes prototyping
+- Optional: the `claude` CLI on `PATH`, only if you explicitly opt in to interactive Claude Design (`/design`) for Phase 1b with `design_provider: claude-design`; the default `design_provider: hermes` needs nothing beyond Hermes
 
 ### 1. Install and enable the plugin
 
 ```bash
-hermes plugins install git@github.com:omnim-ai/factonio.git
+hermes plugins install https://github.com/omnim-ai/factonio
 hermes plugins enable factonio
 ```
 
@@ -151,8 +139,7 @@ You can also edit settings from chat via `factonio_update_repo`, or inline on `/
 
 ## CLI and agent tools reference
 
-<details>
-<summary>CLI subcommands (<code>hermes factonio ...</code>)</summary>
+### CLI subcommands (`hermes factonio ...`)
 
 | Command | Purpose |
 |---|---|
@@ -169,36 +156,49 @@ You can also edit settings from chat via `factonio_update_repo`, or inline on `/
 | `hermes factonio arena spawn\|status [repo] [--request R] [--target define\|design] [--tenant T] [--candidate M ...] [--judge-model M] [--no-judge] [--strict-cross-vendor] [--arena-id ID] [--spawn-judge] [--json]` | Opt-in arena: fan out competing cross-vendor Definition or Design candidates (fails closed unless >= 2 vendor families) plus a dependent judge that hand-grafts the canonical artifact, or report read-only arena progress |
 | `hermes factonio pr-gate <repo> <pr_number> [--json]` | Inspect live PR HEAD SHA, mergeability, and CI check status |
 | `hermes factonio publish-pr <repo> <branch> --expected-head-sha <sha> --title <title> [--body <text> \| --body-file <path>] [--base B] [--draft] [--remote R] [--tenant T] [--card-id ID] [--json]` | Publish a locally verified branch (`publish_policy: ask`): refuses on any HEAD drift before any remote call, pushes exactly `<sha>:refs/heads/<branch>`, opens the PR via a temporary body file, and confirms it by live readback (exit `0` only when published) |
-| `hermes factonio harness init\|check\|show\|audit <repo> [--force] [--dry-run] [--prove] [--base REF] [--run-doctor] [--run-hooks] [--json]` | Bootstrap, validate, show, or read-only drift-audit the repo's `.factonio/verify.md` + `harness.json` black-box verification harness (`init --prove` fails closed and rolls back unless Doctor, required hooks and evidence survival pass; `check` fails when required gates were removed/downgraded vs `--base`, default `HEAD`; `audit` exits non-zero when `stale` or `missing` and classifies drift as `doc_drift` / `harness_gap` / `product_regression`) |
+| `hermes factonio harness init\|check\|show\|audit\|prove-red\|prove-sensitivity\|verify-trace\|run-layer-a <repo> [--force] [--dry-run] [--prove] [--base REF] [--run-doctor] [--run-hooks] [--run-cqs] [--cmd C] [--negative-cmd C] [--test-file F] [--config P] [--trace P] [--spec P] [--holdout-dir D] [--timeout S] [--json]` | Bootstrap, validate, show, or read-only drift-audit the repo's `.factonio/verify.md` + `harness.json` black-box verification harness; `prove-red` proves a regression test fails at `--base`, `prove-sensitivity` proves a faulted negative control fails for real, `verify-trace` replays a formal trace against its Quint model, and `run-layer-a` runs Layer A black-box scenarios (`init --prove` fails closed and rolls back unless Doctor, required hooks and evidence survival pass; `check` fails when required gates were removed/downgraded vs `--base`, default `HEAD`; `audit` exits non-zero when `stale` or `missing` and classifies drift as `doc_drift` / `harness_gap` / `product_regression`) |
+| `hermes factonio close-pr <repo> <pr_number> [--reason superseded\|abandoned] [--superseded-by N] [--delete-branch] [--archive-workstream] [--tenant T] [--card-id ID] [--why W] [--json]` | Close an abandoned or superseded PR, archive the cards targeting it (or the whole workstream), optionally delete its head branch, and record the decision in `trail.db` |
+| `hermes factonio archive <tenant> [--repo R] [--why W] [--json]` | Archive every card of a workstream and record the decision in `trail.db` |
+| `hermes factonio worktrees [repo] [--base REF] [--prune-safe] [--json]` | Safety-bucketed worktree audit across registered repos; `--prune-safe` removes only worktrees in the `safe` bucket |
+| `hermes factonio issues <repo> [--issue N] [--label L] [--require-label L] [--allow-author A] [--allow-label L] [--limit N] [--json]` | Read-only GitHub Issues triage: stop-the-line labels, ownership/allowlist gate, and active-workstream / linked-PR / duplicate detection |
 | `hermes factonio restack <repo> [pr_number] [--parent-pr N] [--from-branch B] [--new-base B] [--old-base-sha SHA] [--verified-sha SHA] [--no-push] [--no-retarget] [--dry-run] [--json]` | Rebase a stacked PR (or every open child of a parent) onto its new base in a throwaway worktree and report `git patch-id` verdict continuity |
 | `hermes factonio eval ab\|audit\|bloat <inputs...> [--phase P] [--seed S] [--model-a/-b M] [--provider-a/-b P] [--judge-model M] [--judge-provider P] [--strict-vendor] [--record-trail] [--dry-run] [--baseline PATH] [--strict] [--json]` | Offline, deterministic blind skill/model eval: `ab` blinds two candidate transcripts into seeded `Candidate X` / `Candidate Y` packets and unblinds the winner (barrier leaks disqualify; `--strict-vendor` fails closed on any unknown candidate/judge vendor or a shared judge vendor; `--dry-run` never writes `trail.db`); `audit` flags real Information Barrier leaks (exit 1); `bloat` measures skill token budgets (soft 3000 / hard 4500) for files or whole skill directories and reports `over_budget` skills with exit 0, or exit 1 with `--strict` / `--fail-on-over-budget`. Also runs without Hermes as `python3 tools/eval_skills.py ...` |
-| `hermes factonio trail [--tenant T] [--repo R] [--phase P] [--card ID] [--limit N] [--markdown] [--json]` | Show the append-only decision trail (`trail.db`) as text, a Markdown table, or the `{decisions, summary, filters}` JSON contract |
+| `hermes factonio trail [--tenant T] [--repo R] [--phase P] [--card ID] [--limit N] [--markdown] [--audit] [--recall] [--query Q] [--json]` | Show the append-only decision trail (`trail.db`) as text, a Markdown table, or the `{decisions, summary, filters}` JSON contract; `--audit` runs a read-only pre-handoff evidence audit (exit 1 on findings), `--recall` surfaces prior escapes, dead ends and relevant decisions across workstreams |
 | `hermes factonio metrics [--range 7d\|30d\|90d\|all] [--tenant T] [--repo R] [--history] [--snapshot] [--source S] [--since S] [--limit N] [--json]` | Show factory KPIs; `--snapshot` appends a factory-wide snapshot to `trail.db`; `--history` lists long-term snapshots oldest -> newest as `{snapshots, summary, filters}` |
 
-</details>
-
-<details>
-<summary>Agent tools registered in toolset <code>factonio</code></summary>
+### Agent tools (toolset `factonio`)
 
 - `factonio_add_repo` — register a GitHub repository and anchor its Hermes Project
 - `factonio_update_repo` — update per-repository settings (`merge_policy`, `publish_policy`, `max_fix_rounds`, `default_branch`, `design_provider`, `design_approval`, `default_rigor`, `overlap_rebase_policy`)
 - `factonio_start` — start a workstream (`feature`, `bug`, `quick`, behavior-preserving `refactor`, benchmark-checked `perf`, read-only `investigate`, or `escaped_from` for post-merge regressions); CLI: `hermes factonio start <repo> "<request>" --kind ...`
-- `factonio_spawn_design` — spawn a Phase 1b UI/UX Design card
+- `factonio_spawn_design` — spawn a Phase 1b UI/UX Design card (pure-Hermes `hermes` by default; `claude-design` only on explicit opt-in)
 - `factonio_spawn_implement` — spawn a scoped git-worktree Implementation card (optionally stacked on a parent PR via `base_branch` / `stack_parent_pr`)
 - `factonio_spawn_verify` — spawn mutually isolated Diff Check and Black-Box Check cards in parallel for a PR (`pr_number`) or an unpublished local branch (`branch` + `head_sha` [+ `base_branch`]); `rigor: "high"` (or a repo's `default_rigor: high`) fans out one isolated pair per model of a multi-vendor `verify_panel`, failing closed unless it spans >= 2 vendor families
 - `factonio_evaluate_panel` — aggregate a high-rigor panel's lanes into a fail-closed consensus (`merge_allowed` only on unanimous `pass`), with `disagreement_summary` and aggregated findings, and log `verify_panel_consensus` to `trail.db`
-- `factonio_spawn_arena` / `factonio_evaluate_arena` — opt-in arena for contested specs or designs: isolated cross-vendor candidates per vendor family plus a dependent hand-grafting judge, and read-only progress (`ready_for_synthesis`, `synthesized`)
+- `factonio_spawn_arena` — opt-in arena for contested specs or designs: isolated cross-vendor candidates per vendor family plus a dependent hand-grafting judge
+- `factonio_evaluate_arena` — read-only arena progress (`ready_for_synthesis`, `synthesized`)
 - `factonio_status` — inspect active workstream cards, registered repos, and resolved phase models
 - `factonio_pr_gate` — verify live PR HEAD SHA and CI status checks via `gh`
 - `factonio_merge_pr` — verify exact HEAD SHA and squash-merge a verified PR
 - `factonio_publish_pr` — after explicit human approval, push the exact locally verified `expected_head_sha` of an unpublished branch and open its GitHub PR (fail-closed on HEAD drift, invalid input, or unregistered repo; logs `publish_pr` to `trail.db`)
 - `factonio_bootstrap_verify` — `init` / `check` / `show` / `audit` a repo's `.factonio/` verification harness (Launch / Doctor / Drive / Evidence / Cleanup playbook, feature map, schema v2 hooks: `static_check` / `architecture` / `code_health` / `property_test` / `mutation` / `formal_spec` / `visual_diff` / `custom`, fail-closed `formal_spec` staleness, `--run-cqs` read-only checks) and `prove-red` a regression test against a base ref; Black-Box Verification cards receive it automatically
 - `factonio_restack_pr` — after a parent PR lands, rebase its child PR(s) onto the new base, push with `--force-with-lease`, retarget, and report whether verification verdicts carry over (`verdict_continuous`)
+- `factonio_triage_issues` — Hermes-native GitHub Issues intake: read-only `triage` of open issues, or `verify_existing_fix` (deterministic before/after verdict on an existing PR) before writing a duplicate fix; issue text is treated as untrusted data
 - `factonio_log_decision` — append a decision (fork, pivot, Attack the Premise probe, gate countersign) to the append-only `trail.db`; correct one by logging a new row with `supersedes_id`
 
 Factory transitions (start, escape, design/implement/verify spawns, PR publication, PR gate and merge outcomes) are recorded in `<HERMES_HOME>/plugin-data/factonio/trail.db` automatically and served at `GET /api/plugins/factonio/trail?tenant=&repo=&phase=&card_id=&limit=` (single rows at `GET /api/plugins/factonio/trail/{decision_id}`; additive `actor`, `q`, `signal=all|key|attention` and `include_superseded` filters; read-only `trail --audit` findings at `GET /api/plugins/factonio/trail/audit`; confirmation-gated human decisions via `POST /api/plugins/factonio/trail/decisions`). The same API exposes the Desktop control-plane actions documented in [docs/architecture.md](docs/architecture.md): `POST /publish-pr` (locally verified branches only), `POST /repos/{slug}/harness/audit`, `POST /panels/evaluate`, `POST /arenas/evaluate`, and the read-only `GET /workstreams/{tenant}/report` investigation viewer. Merges, terminal verification panel consensus, and `retro` decisions also append a factory KPI snapshot to `trail.db` (schema v2 `metric_snapshots`), so trends survive `kanban.db` resets; read them at `GET /api/plugins/factonio/metrics/history?repo=&tenant=&source=&since=7d|30d|90d|all|<ISO-8601>&limit=` or with `hermes factonio metrics --history`.
 
-</details>
+## Security, permissions, and local storage
+
+Factonio runs with your OS user's permissions. Before enabling it, know what it does on your machine:
+
+- **Subprocesses:** runs `git` and the GitHub CLI `gh`, your repositories' own build/test/verification commands (from `.factonio/harness.json` and the Kanban cards), and the `claude` CLI only when you explicitly set `design_provider: claude-design`. It never reads vendor credential stores such as `~/.claude/`.
+- **GitHub operations via `gh`:** with your existing `gh auth` token it reads repo metadata, CI checks, and issues, and pushes branches, opens, closes, and squash-merges pull requests according to each repository's `publish_policy` and `merge_policy`. Use `ask` for either policy and GitHub branch protection to keep a human in the loop.
+- **Dedicated worker profile:** `hermes factonio init` (run explicitly, never on install) creates a separate headless `factonio` profile with `approvals.mode: off` so Kanban workers can run non-interactively. It never changes your active profile's approval settings.
+- **Root config:** `hermes factonio init` only *recommends* root `config.yaml` Kanban settings (`kanban.dispatch_in_gateway`, `kanban.auto_decompose`, `kanban.max_in_progress`); it writes them only when you pass `--apply-config`. Plugin settings you change live under `plugins.entries.factonio.settings`.
+- **Local storage:** registered repos in `<HERMES_HOME>/plugin-data/factonio/repos.json`, per-workstream specs, designs, and reports under `<HERMES_HOME>/plugin-data/factonio/runs/`, and the append-only decision trail in `<HERMES_HOME>/plugin-data/factonio/trail.db`. `hermes factonio add` clones a repository (unless `--no-clone`) to `--path` or `<repos_root>/<name>` (default `~/dev`), and Implementation works in git worktrees under that checkout.
+
+See [SECURITY.md](SECURITY.md) for the full trust model and how to report vulnerabilities.
 
 ## Developing and contributing
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -158,13 +159,20 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertFalse(skipped["ok"])
             self.assertTrue(skipped["skipped"])
 
-            # 2. Strict claude-design fails fast when claude CLI/creds are absent
-            missing_probe = {"claude_bin": None, "has_credentials": False, "available": False}
-            with mock.patch("factonio.config.detect_claude_design_support", return_value=missing_probe):
-                with self.assertRaises(ValueError):
-                    spawn_design_card("acme/uiapp", tenant, provider="claude-design", session_id="sess_ui")
+            # 2. Strict claude-design fails fast when the claude CLI is not on PATH
+            real_which = shutil.which
 
-                # 3. auto falls back gracefully to pure-Hermes prototyping
+            def which_claude(path):
+                return lambda name, *a, **k: path if name == "claude" else real_which(name, *a, **k)
+
+            with mock.patch("shutil.which", side_effect=which_claude(None)):
+                with self.assertRaises(ValueError) as ctx:
+                    spawn_design_card("acme/uiapp", tenant, provider="claude-design", session_id="sess_ui")
+            self.assertIn("`claude` CLI on PATH", str(ctx.exception))
+            self.assertNotIn("credentials", str(ctx.exception))
+
+            # 3. Legacy auto resolves to pure-Hermes prototyping without probing claude
+            with mock.patch("factonio.config.detect_claude_design_support") as probe:
                 auto_res = spawn_design_card(
                     "acme/uiapp",
                     tenant,
@@ -174,18 +182,18 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                     parents=[started["task_id"]],
                     session_id="sess_ui",
                 )
+            probe.assert_not_called()
             self.assertTrue(auto_res["ok"])
             self.assertTrue(auto_res["subscribed"])
             self.assertEqual(auto_res["design_provider"]["effective"], "hermes")
 
-            # 4. auto selects claude-design when claude CLI + credentials exist
-            present_probe = {"claude_bin": "/usr/local/bin/claude", "has_credentials": True, "available": True}
-            with mock.patch("factonio.config.detect_claude_design_support", return_value=present_probe):
+            # 4. Explicit claude-design only needs the claude binary on PATH (no credential files)
+            with mock.patch("shutil.which", side_effect=which_claude("/usr/local/bin/claude")):
                 cd_res = spawn_design_card(
                     "acme/uiapp",
                     tenant,
                     title="Claude Design pass",
-                    provider="auto",
+                    provider="claude-design",
                     session_id="sess_ui",
                 )
             self.assertTrue(cd_res["ok"])
@@ -818,6 +826,84 @@ class TestRepoStoreConcurrency(unittest.TestCase):
             self.assertEqual(self._store_path(home).read_text(encoding="utf-8"), before)
             self.assertEqual(list(self._store_path(home).parent.glob("*.tmp")), [])
             self.assertFalse((self._store_path(home).parent / "repos.json.tmp").exists())
+
+
+class TestDesignProviderResolution(unittest.TestCase):
+    """Pure-Hermes default, legacy `auto` alias, and `claude` probing only on explicit opt-in."""
+
+    def _vendor_creds(self, home: Path) -> None:
+        creds = home / ".claude" / ".credentials.json"
+        creds.parent.mkdir(parents=True, exist_ok=True)
+        creds.write_text("{}", encoding="utf-8")
+
+    def test_detect_ignores_credential_store_and_oauth_env(self):
+        from factonio.config import detect_claude_design_support
+
+        with isolated_hermes_home() as home:
+            self._vendor_creds(home)
+            env = {"HOME": str(home), "CLAUDE_CODE_OAUTH_TOKEN": "tok"}
+            with mock.patch.dict(os.environ, env), mock.patch("shutil.which", return_value=None):
+                self.assertEqual(detect_claude_design_support(), {"claude_bin": None, "available": False})
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": ""}), \
+                    mock.patch("shutil.which", return_value="/opt/bin/claude"):
+                self.assertEqual(detect_claude_design_support(), {"claude_bin": "/opt/bin/claude", "available": True})
+
+    def test_default_and_legacy_auto_resolve_to_hermes_without_probing(self):
+        from factonio.config import resolve_design_provider, save_settings
+
+        with isolated_hermes_home() as home:
+            self._vendor_creds(home)
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "tok"}), \
+                    mock.patch("shutil.which", return_value="/opt/bin/claude") as which:
+                d = resolve_design_provider()
+                self.assertEqual((d["configured"], d["effective"]), ("hermes", "hermes"))
+                save_settings({"design_provider": "auto"})
+                legacy = resolve_design_provider()
+                override = resolve_design_provider(override="AUTO")
+            which.assert_not_called()
+            for res in (legacy, override):
+                self.assertEqual((res["configured"], res["effective"]), ("auto", "hermes"))
+                self.assertEqual((res["claude_available"], res["claude_bin"]), (False, None))
+                self.assertNotIn("credentials", res["reason"])
+
+    def test_legacy_auto_in_repos_json_resolves_and_stays_editable(self):
+        from factonio.config import resolve_design_provider
+        from factonio.repos import add_repo, update_repo
+
+        with isolated_hermes_home() as home:
+            local = home / "dev" / "sample"
+            (local / ".git").mkdir(parents=True)
+            add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
+            store = home / "plugin-data" / "factonio" / "repos.json"
+            data = json.loads(store.read_text(encoding="utf-8"))
+            data["acme-sample"]["design_provider"] = "auto"
+            store.write_text(json.dumps(data), encoding="utf-8")
+            with mock.patch("factonio.config.detect_claude_design_support") as probe:
+                d = resolve_design_provider(repo_slug="acme-sample")
+                update_repo("acme/sample", max_fix_rounds=4)
+            probe.assert_not_called()
+            self.assertEqual((d["configured"], d["effective"]), ("auto", "hermes"))
+            with self.assertRaises(ValueError):
+                update_repo("acme/sample", design_provider="auto")
+
+    def test_claude_design_probes_only_the_cli(self):
+        from factonio.config import resolve_design_provider
+
+        with isolated_hermes_home():
+            for configured in ("hermes", "off"):
+                with mock.patch("factonio.config.detect_claude_design_support") as probe:
+                    resolve_design_provider(override=configured)
+                probe.assert_not_called()
+            with mock.patch("shutil.which", return_value=None):
+                missing = resolve_design_provider(override="claude-design")
+            self.assertEqual((missing["effective"], missing["claude_available"]), ("claude-design", False))
+            self.assertIn("`claude` CLI on PATH", missing["reason"])
+            self.assertNotIn(".credentials.json", missing["reason"])
+            with mock.patch("shutil.which", return_value="/opt/bin/claude"):
+                found = resolve_design_provider(override="claude-design")
+            self.assertEqual((found["claude_available"], found["claude_bin"]), (True, "/opt/bin/claude"))
+            with self.assertRaises(ValueError):
+                resolve_design_provider(override="claude")
 
 
 if __name__ == "__main__":
