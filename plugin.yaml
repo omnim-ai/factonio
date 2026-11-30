@@ -3,10 +3,10 @@ label: Factonio
 version: 0.3.0
 manifest_version: 2
 description: >
-  Pure-Hermes, phase-based software factory plugin for any GitHub repository.
-  Runs Definition, Implementation, and isolated parallel Verification (Diff Check
-  and Black-Box Check) in a dedicated headless factonio worker profile with
-  configurable per-phase model selection, tick watchdog, and Desktop metrics UI.
+  Pure-Hermes, phase-based software factory plugin for any GitHub Repository.
+  Runs Define, optional Design, Build, and isolated parallel Verify (Code Check
+  and Behavior Check) in a dedicated headless factonio worker profile with
+  configurable per-phase model selection, a tick Watchdog, and a Desktop metrics UI.
 author: tozes
 license: MIT
 homepage: https://github.com/omnim-ai/factonio
@@ -42,73 +42,73 @@ config_schema:
     type: str
     default: "~/dev"
     label: "Repositories directory"
-    description: "Default directory where `hermes factonio add owner/repo` clones repositories."
+    description: "Default directory where `hermes factonio add owner/repo` clones each Repository."
   max_concurrent_workers:
     type: int
     default: 4
     label: "Max concurrent workers"
-    description: "Default concurrent worker limit for the dedicated factonio profile."
+    description: "Default concurrent worker limit for the dedicated factonio profile (Cards running at once)."
   default_merge_policy:
     type: str
     choices: [auto, ask]
     default: auto
-    label: "Default PR merge policy"
-    description: "auto squash-merges once CI and both isolated verification checks pass; ask waits for human approval."
+    label: "Default Merge Gate policy"
+    description: "auto squash-merges once the Merge Gate sees green CI plus a passing Code Check and Behavior Check; ask waits for human approval."
   default_publish_policy:
     type: str
     choices: [auto, ask]
     default: auto
     label: "Default PR publish policy"
-    description: "auto lets Implementation push branches and open GitHub PRs; ask keeps implementation and verification on local branches until an explicit factonio_publish_pr / `hermes factonio publish-pr`."
+    description: "auto lets Build push branches and open GitHub PRs; ask keeps Build and Verify on local branches until an explicit factonio_publish_pr / `hermes factonio publish-pr`."
   default_max_fix_rounds:
     type: int
     default: 3
-    label: "Default max fix rounds"
-    description: "Maximum review/QA repair loops per PR before escalating to the user."
+    label: "Default max retries"
+    description: "Maximum Retries per Unit (after a rejected Verdict, CI failure, crash, or timeout) before escalating to the user."
   design_provider:
     type: str
     choices: [hermes, claude-design, "off"]
     default: hermes
-    label: "Design subphase provider"
-    description: "hermes (default) prototypes with pure Hermes; claude-design opts in to interactive Claude Design (/design) and requires the claude CLI on PATH; off skips Phase 1b. Legacy saved auto resolves to hermes."
+    label: "Design provider"
+    description: "hermes (default) builds pure-Hermes previews; claude-design opts in to interactive Claude Design (/design) and requires the claude CLI on PATH; off skips the Design phase. Legacy saved auto resolves to hermes."
   design_approval:
     type: str
     choices: [ask, auto]
     default: ask
     label: "Design approval policy"
-    description: "ask pauses after Phase 1b (Design) to present previews/artifacts before Implementation; auto proceeds immediately."
+    description: "ask pauses after Design to present previews and artifacts before Build; auto proceeds immediately."
   watchdog_interval_minutes:
     type: int
     default: 5
     label: "Watchdog interval (minutes)"
-    description: "Minimum interval between in-process stall and triage checks on Kanban dispatch ticks."
+    description: "Minimum interval between in-process Watchdog stall and triage checks on Kanban dispatch ticks."
   stale_heartbeat_minutes:
     type: int
     default: 20
     label: "Stale heartbeat threshold (minutes)"
-    description: "Minutes without a heartbeat before a running Factonio card is flagged as silent."
+    description: "Minutes without a heartbeat before a running Factonio Card is flagged as silent."
   initial_progress_minutes:
     type: int
     default: 10
     label: "Initial progress window (minutes)"
-    description: "Minutes after a card starts before the watchdog flags silent_start when no post-start side effect (beyond heartbeats and startup bookkeeping) exists; capped at the phase stale threshold. 0 disables."
+    description: "Minutes after a Card starts before the Watchdog flags silent_start when no post-start side effect (beyond heartbeats and startup bookkeeping) exists; capped at the phase stale threshold. 0 disables."
   blocked_reminder_minutes:
     type: int
     default: 45
     label: "Blocked reminder threshold (minutes)"
-    description: "Minutes a needs_input card waits before escalating to the owning thread."
+    description: "Minutes a needs_input Card waits before escalating to the owning Session."
   default_rigor:
     type: str
     choices: [standard, high]
     default: standard
-    label: "Default verification rigor"
-    description: "standard spawns one Diff + Black-Box pair per PR; high fans out a multi-vendor verify panel (one pair per panel model) and merges only on unanimous pass."
+    label: "Default Verify rigor"
+    description: "standard runs one Code Check + Behavior Check pair per Unit; high fans out a multi-vendor Verification Panel (one pair per panel model) and merges only on unanimous pass."
   default_gate_verify_on_ci:
     type: str
     choices: [auto, always, never]
     default: auto
-    label: "Default CI pre-gate before AI verification"
-    description: "auto requires green remote CI before spawning rigor high verify panels on published PRs (standard runs in parallel with CI); always requires green CI before any Phase 3b AI verification; never runs local Phase 3a only (the Merge Gate still enforces CI). Unpublished local branches always skip the remote CI pre-gate."
+    label: "Default CI pre-gate before Verify"
+    description: "auto requires green remote CI before spawning a high-rigor Verification Panel on published PRs (standard runs in parallel with CI); always requires green CI before any AI Code Check or Behavior Check; never runs only the local deterministic checks (the Merge Gate still enforces CI). Unpublished local branches always skip the remote CI pre-gate."
   default_overlap_rebase_policy:
     type: str
     choices: [strict, conflicts_only]
@@ -118,10 +118,10 @@ config_schema:
   verify_panel:
     type: list
     default: []
-    label: "High-rigor verification panel"
-    description: "Panel models for rigor=high, as 'provider/model' strings or {provider, model, label} objects; needs >= 2 models from distinct vendor families. Overridden by auxiliary.factonio_verify_panel and repos.<slug>.models.verify_panel."
+    label: "High-rigor Verification Panel"
+    description: "Verification Panel models for rigor=high, as 'provider/model' strings or {provider, model, label} objects; needs >= 2 models from distinct vendor families. Overridden by auxiliary.factonio_verify_panel and repos.<slug>.models.verify_panel."
   repos:
     type: dict
     default: {}
-    label: "Registered repositories"
-    description: "Per-repository settings keyed by slug (managed by `hermes factonio add` / `hermes factonio update`)."
+    label: "Registered Repositories"
+    description: "Per-Repository settings keyed by slug (managed by `hermes factonio add` / `hermes factonio update`)."

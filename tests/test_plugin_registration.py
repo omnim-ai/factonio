@@ -106,6 +106,82 @@ class TestPluginRegistration(unittest.TestCase):
             )
 
 
+class TestManifestGlossaryLabels(unittest.TestCase):
+    """`plugin.yaml` user-facing copy uses GLOSSARY.md terms; keys, types, defaults and choices are frozen."""
+
+    FROZEN_SCHEMA = {
+        "repos_root": {"type": "str", "default": "~/dev"},
+        "max_concurrent_workers": {"type": "int", "default": 4},
+        "default_merge_policy": {"type": "str", "choices": ["auto", "ask"], "default": "auto"},
+        "default_publish_policy": {"type": "str", "choices": ["auto", "ask"], "default": "auto"},
+        "default_max_fix_rounds": {"type": "int", "default": 3},
+        "design_provider": {"type": "str", "choices": ["hermes", "claude-design", "off"], "default": "hermes"},
+        "design_approval": {"type": "str", "choices": ["ask", "auto"], "default": "ask"},
+        "watchdog_interval_minutes": {"type": "int", "default": 5},
+        "stale_heartbeat_minutes": {"type": "int", "default": 20},
+        "initial_progress_minutes": {"type": "int", "default": 10},
+        "blocked_reminder_minutes": {"type": "int", "default": 45},
+        "default_rigor": {"type": "str", "choices": ["standard", "high"], "default": "standard"},
+        "default_gate_verify_on_ci": {"type": "str", "choices": ["auto", "always", "never"], "default": "auto"},
+        "default_overlap_rebase_policy": {"type": "str", "choices": ["strict", "conflicts_only"], "default": "strict"},
+        "verify_panel": {"type": "list", "default": []},
+        "repos": {"type": "dict", "default": {}},
+    }
+    # Retired internal / non-glossary phrasing that must not reappear in user-facing copy.
+    RETIRED = ("Implementation", "Definition", "Diff Check", "Black-Box", "Phase 1b", "Phase 3a", "Phase 3b",
+               "fix rounds", "review/QA", "verification checks", "verify panel")
+
+    def _manifest(self) -> dict:
+        try:
+            import hermes_yaml as yaml
+        except ImportError:
+            import yaml
+
+        return yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+
+    def test_config_keys_types_defaults_and_choices_unchanged(self):
+        schema = self._manifest()["config_schema"]
+        self.assertEqual(list(schema), list(self.FROZEN_SCHEMA))
+        for key, frozen in self.FROZEN_SCHEMA.items():
+            entry = schema[key]
+            self.assertEqual({k: v for k, v in entry.items() if k not in ("label", "description")}, frozen, key)
+            self.assertIsInstance(entry.get("label"), str, key)
+            self.assertIsInstance(entry.get("description"), str, key)
+        raw = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertIn('choices: [hermes, claude-design, "off"]', raw)
+
+    def test_tools_hooks_and_identity_unchanged(self):
+        manifest = self._manifest()
+        self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick"])
+        self.assertEqual(len(manifest["provides_tools"]), 17)
+        self.assertEqual(len(set(manifest["provides_tools"])), 17)
+        for tool in ("factonio_start", "factonio_spawn_implement", "factonio_spawn_verify", "factonio_merge_pr",
+                     "factonio_publish_pr", "factonio_evaluate_panel", "factonio_triage_issues"):
+            self.assertIn(tool, manifest["provides_tools"])
+        self.assertEqual((manifest["name"], manifest["label"]), ("factonio", "Factonio"))
+
+    def test_user_facing_copy_uses_glossary_terms(self):
+        manifest = self._manifest()
+        schema = manifest["config_schema"]
+        description = " ".join(manifest["description"].split())
+        for term in ("Define", "Build", "Verify", "Code Check", "Behavior Check", "Repository"):
+            self.assertIn(term, description)
+        self.assertEqual(schema["default_max_fix_rounds"]["label"], "Default max retries")
+        self.assertIn("Merge Gate", schema["default_merge_policy"]["label"])
+        for key in ("default_merge_policy", "default_rigor"):
+            self.assertIn("Code Check", schema[key]["description"])
+            self.assertIn("Behavior Check", schema[key]["description"])
+        self.assertIn("Verification Panel", schema["default_rigor"]["description"])
+        self.assertIn("Verification Panel", schema["verify_panel"]["label"])
+        self.assertIn("Retries", schema["default_max_fix_rounds"]["description"])
+        self.assertIn("Build", schema["default_publish_policy"]["description"])
+        self.assertIn("Repositories", schema["repos"]["label"])
+        texts = [description] + [str(e[f]) for e in schema.values() for f in ("label", "description")]
+        for retired in self.RETIRED:
+            for text in texts:
+                self.assertNotIn(retired, text, f"retired phrase {retired!r} in {text!r}")
+
+
 class TestBundledSkillRigorAndAttribution(unittest.TestCase):
     """Static contract checks on bundled phase skills, README credits, and third-party notices."""
 
