@@ -605,6 +605,42 @@ def workstream_report(tenant: str, profile: Optional[str] = Query(None)):
 # --- on-demand control-plane actions ------------------------------------------------------------
 
 
+def _archive_status(res: dict[str, Any]) -> int:
+    if res.get("db_error"):
+        return 503
+    if res.get("not_found"):
+        return 404
+    if res.get("refused"):
+        return 409
+    return 200 if res.get("ok") else 422
+
+
+@router.post("/workstreams/{tenant}/archive")
+def archive_workstream_route(tenant: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Archive every Factonio card of ``tenant`` (explicit human confirmation; refuses while any card runs)."""
+    tenant = _validate_tenant_slug(tenant)
+    body = _require_json_object(payload)
+    _reject_unknown_keys(body, ("confirmed", "why", "repo"))
+    _require_confirmed(body)
+    why = _require_clean_str(body, "why", max_len=500)
+    repo = _require_clean_str(body, "repo")
+    res = _repos.archive_workstream(tenant, why=why, repo_spec=repo, actor="human", db_path=_kanban_db())
+    code = _archive_status(res)
+    if code == 200:
+        return _scrub_public(res)
+    if code == 409:
+        detail: Any = {
+            "ok": False, "archived": False, "refused": True,
+            "running_card_ids": res.get("running_card_ids") or [], "error": res.get("error"),
+        }
+    elif code == 503:
+        # The store error can name host paths (a directory or dangling-symlink kanban.db); never echo it.
+        detail = "kanban.db unreadable"
+    else:
+        detail = res.get("error") or "archive failed"
+    raise HTTPException(status_code=code, detail=_scrub_public(detail))
+
+
 @router.post("/repos/{slug}/harness/audit")
 def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Read-only `.factonio/` drift audit of a registered checkout, logged as `harness_audit` (actor human)."""

@@ -1,0 +1,690 @@
+"""Atomic, fail-closed PR close/supersede (``close_pr``) and workstream archive (``archive_workstream``).
+
+Pure planning (``plan_workstream_archive``, ``plan_pr_close_scope``, ``_validate_close_pr_inputs``) decides
+the scope; the shell pre-reads ``kanban.db`` strictly read-only, calls ``gh`` through the package facade
+seam, and archives cards in ONE ``BEGIN IMMEDIATE`` transaction that refuses if any scoped card is
+``running``. An absent ``kanban.db`` is never created.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+from ..config import get_repo
+from ..metrics import card_targets, classify_phase
+from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
+from ..validators import normalize_repo, validate_tenant_slug
+from ..vocabulary import CLOSE_PR_REASONS, WORKER_PROFILE, scrub_loosening_hints
+
+# Patch seams (`factonio.repos._run_gh`, `_require_clean_str`) resolve through the package facade at call time.
+_facade = sys.modules[__package__]
+
+TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]
+
+_TASK_COLUMNS = ("id", "title", "assignee", "status", "tenant", "skills", "body", "result", "created_at")
+_CLAIM_COLUMNS = ("claim_lock", "claim_expires", "worker_pid", "worker_started_at", "current_run_id")
+_DB_ERRORS = (sqlite3.Error, OSError, RuntimeError)
+
+
+# --- pure core ---------------------------------------------------------------------------------------------
+
+
+def _card_id(task: Mapping[str, Any]) -> str:
+    return str(task.get("id") or "")
+
+
+def _card_tenant(task: Mapping[str, Any]) -> str:
+    tenant = task.get("tenant")
+    return tenant.strip() if isinstance(tenant, str) else ""
+
+
+def _is_worker_card(task: Mapping[str, Any]) -> bool:
+    return task.get("assignee") == WORKER_PROFILE and bool(_card_id(task))
+
+
+def _is_live_worker_card(task: Mapping[str, Any]) -> bool:
+    return _is_worker_card(task) and task.get("status") != "archived"
+
+
+def _partition(tasks: Sequence[Mapping[str, Any]]) -> tuple[list[str], list[str]]:
+    """``(running_card_ids, archivable_card_ids)`` of the non-archived ``tasks``, each sorted."""
+    running = {_card_id(t) for t in tasks if t.get("status") == "running"}
+    archivable = {_card_id(t) for t in tasks if t.get("status") not in ("running", "archived")} - running
+    return sorted(running), sorted(archivable)
+
+
+def plan_workstream_archive(tenant: str, tasks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Pure: archive plan for ``tenant`` over Kanban task rows (only its ``WORKER_PROFILE`` cards count).
+
+    Any ``running`` card refuses the whole archive; all cards already ``archived`` is idempotent success.
+    """
+    scoped = [
+        t for t in tasks
+        if t.get("assignee") == WORKER_PROFILE and _card_tenant(t) == tenant and _card_id(t)
+    ]
+    running, archivable = _partition(scoped)
+    total = len({_card_id(t) for t in scoped})
+    return {
+        "tenant": tenant,
+        "total_cards": total,
+        "running_card_ids": running,
+        "archivable_card_ids": archivable,
+        "not_found": total == 0,
+        "refused": bool(running),
+        "already_archived": total > 0 and not running and not archivable,
+    }
+
+
+def _targets_pr(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo: str, number: int) -> bool:
+    pr, _local = card_targets(dict(task), [dict(r) for r in runs])
+    return bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
+
+
+def _created_at(task: Mapping[str, Any]) -> float:
+    ts = task.get("created_at")
+    return float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts == ts else 0.0
+
+
+def _newest_card(tasks: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    impls = [t for t in tasks if classify_phase(dict(t)) == "implement"]
+    pool = impls or list(tasks)
+    if not pool:
+        return None
+    return _card_id(max(pool, key=lambda t: (_created_at(t), _card_id(t)))) or None
+
+
+def _resolve_scope_tenant(matches: Sequence[Mapping[str, Any]], tenant: Optional[str]) -> tuple[Optional[str], str]:
+    """``(tenant, error)``: an explicit tenant wins; a blank one is inferred only when unambiguous."""
+    if tenant:
+        return tenant, ""
+    tenants = sorted({_card_tenant(t) for t in matches if _card_tenant(t)})
+    if len(tenants) > 1:
+        return None, f"cards in {len(tenants)} workstreams target this PR; pass tenant explicitly"
+    return (tenants[0] if tenants else None), ""
+
+
+def plan_pr_close_scope(
+    repo: str,
+    pr_number: int,
+    task_runs: TaskRuns,
+    *,
+    tenant: Optional[str],
+    archive_workstream: bool,
+    card_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Pure: which non-archived ``WORKER_PROFILE`` cards closing ``repo#pr_number`` archives.
+
+    Identity: every ``WORKER_PROFILE`` card targeting the PR (``card_targets``, repo case-insensitive),
+    archived ones included, so a retry after an earlier close still resolves the same workstream. It is
+    restricted to an explicit ``tenant``; a blank tenant is inferred only when exactly one workstream
+    matches (several refuse). Mutation: only live (non-archived) cards — the live PR cards, or with
+    ``archive_workstream`` every live card of the resolved tenant (no resolvable tenant refuses).
+    Any ``running`` card in that live scope refuses.
+    """
+    target = repo.strip().lower()
+    matches = [t for t, runs in task_runs if _is_worker_card(t) and _targets_pr(t, runs, target, pr_number)]
+    if tenant:
+        matches = [t for t in matches if _card_tenant(t) == tenant]
+    resolved, error = _resolve_scope_tenant(matches, tenant)
+    if not error and archive_workstream and not resolved:
+        error = "archive_workstream needs a tenant: pass one or close a PR whose cards name exactly one workstream"
+    if archive_workstream and resolved:
+        scoped = [t for t, _runs in task_runs if _is_live_worker_card(t) and _card_tenant(t) == resolved]
+    else:
+        scoped = [t for t in matches if _is_live_worker_card(t)]
+    running, archivable = _partition(scoped) if not error else ([], [])
+    return {
+        "tenant": resolved,
+        "card_id": card_id or _newest_card(matches),
+        "matched_card_ids": sorted({_card_id(t) for t in matches}),
+        "running_card_ids": running,
+        "archivable_card_ids": archivable,
+        "archivable_card_tenants": {_card_id(t): _card_tenant(t) for t in scoped if _card_id(t) in archivable},
+        "refused": bool(error or running),
+        "error": error or (f"running card(s) in scope: {', '.join(running)}" if running else ""),
+    }
+
+
+def _strict_pr(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{field} must be a positive integer; got {value!r}")
+    return value
+
+
+def _strict_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be a boolean; got {type(value).__name__}")
+    return value
+
+
+def _clean_optional(value: Any, field: str) -> Optional[str]:
+    if value is None:
+        return None
+    _facade._require_clean_str(value, field, non_empty=True)
+    return str(value).strip()
+
+
+def _validate_superseded_by(reason: str, superseded_by_pr: Any, pr_number: int) -> Optional[int]:
+    if superseded_by_pr is None:
+        return None
+    if reason == "abandoned":
+        raise ValueError("superseded_by_pr is only valid with reason 'superseded'")
+    number = _strict_pr(superseded_by_pr, "superseded_by_pr")
+    if number == pr_number:
+        raise ValueError("superseded_by_pr must differ from pr_number")
+    return number
+
+
+def _validate_close_pr_inputs(
+    repo_spec: Any,
+    pr_number: Any,
+    *,
+    reason: Any,
+    superseded_by_pr: Any,
+    delete_branch: Any,
+    archive_workstream: Any,
+    tenant: Any,
+    card_id: Any,
+    why: Any,
+    actor: Any,
+) -> dict[str, Any]:
+    """Pure: strictly validated ``close_pr`` inputs (``ValueError`` on any bad value, never coerced)."""
+    _facade._require_clean_str(repo_spec, "repo", non_empty=True)
+    number = _strict_pr(pr_number, "pr_number")
+    if not isinstance(reason, str) or reason not in CLOSE_PR_REASONS:
+        raise ValueError(f"reason must be one of {', '.join(CLOSE_PR_REASONS)}; got {reason!r}")
+    return {
+        "repo_spec": str(repo_spec).strip(),
+        "pr_number": number,
+        "reason": reason,
+        "superseded_by_pr": _validate_superseded_by(reason, superseded_by_pr, number),
+        "delete_branch": _strict_bool(delete_branch, "delete_branch"),
+        "archive_workstream": _strict_bool(archive_workstream, "archive_workstream"),
+        "tenant": validate_tenant_slug(tenant) if tenant is not None else None,
+        "card_id": _clean_optional(card_id, "card_id"),
+        "why": _clean_optional(why, "why"),
+        "actor": _clean_optional(actor, "actor") or "orchestrator",
+    }
+
+
+# --- read-only kanban.db access -------------------------------------------------------------------------
+
+
+def _db_path(db_path: Optional[Path], board: Optional[str]) -> Path:
+    return Path(db_path) if db_path is not None else resolve_kanban_db_path(board)
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    # Unlike `table_columns`, this raises on a corrupt file instead of reading it as empty.
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
+def _read_worker_cards(db_path: Path, *, tenant: Optional[str]) -> Optional[list[tuple[dict[str, Any], list[dict[str, Any]]]]]:
+    """Strict read-only ``(task, runs)`` pairs of ``WORKER_PROFILE`` cards; ``None`` when ``kanban.db`` is absent.
+
+    Raises ``sqlite3.Error`` / ``OSError`` for an unreadable, non-regular or corrupt board.
+    """
+    conn = open_kanban_ro(db_path, strict=True)
+    if conn is None:
+        return None
+    with closing(conn):
+        if not _has_table(conn, "tasks"):
+            return []
+        cols = select_list(_TASK_COLUMNS, table_columns(conn, "tasks"))
+        where, params = "assignee = ?", [WORKER_PROFILE]
+        if tenant is not None:
+            where, params = where + " AND tenant = ?", [*params, tenant]
+        tasks = [dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks WHERE {where}", params).fetchall()]
+        runs: dict[str, list[dict[str, Any]]] = {}
+        if tasks and _has_table(conn, "task_runs"):
+            for r in chunked_in_query(
+                conn, "SELECT task_id, metadata FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id ASC",
+                [t["id"] for t in tasks],
+            ):
+                runs.setdefault(str(r["task_id"]), []).append(dict(r))
+    return [(t, runs.get(str(t["id"]), [])) for t in tasks]
+
+
+# --- atomic archive shell -------------------------------------------------------------------------------
+
+
+def owned_scope_rows(rows: Sequence[Mapping[str, Any]], card_tenants: Mapping[str, str]) -> list[Mapping[str, Any]]:
+    """Pure: the re-selected rows still owned by the tenant each card had at preflight (drifted cards drop)."""
+    return [r for r in rows if _card_id(r) in card_tenants and _card_tenant(r) == card_tenants[_card_id(r)]]
+
+
+def _scope_rows(
+    conn: sqlite3.Connection, tenant: Optional[str], card_tenants: Optional[Mapping[str, str]],
+) -> list[Mapping[str, Any]]:
+    if card_tenants is None:
+        return conn.execute(
+            "SELECT id, status FROM tasks WHERE tenant = ? AND assignee = ?", (tenant, WORKER_PROFILE)
+        ).fetchall()
+    rows = chunked_in_query(
+        conn, "SELECT id, status, tenant FROM tasks WHERE assignee = ? AND id IN ({placeholders})",
+        list(card_tenants), prefix_params=(WORKER_PROFILE,),
+    )
+    return owned_scope_rows([dict(r) for r in rows], card_tenants)
+
+
+def _apply_archive(conn: sqlite3.Connection, ids: list[str], payload: str) -> None:
+    clear = [c for c in _CLAIM_COLUMNS if c in table_columns(conn, "tasks")]
+    assignments = ", ".join(["status = 'archived'", *(f"{c} = NULL" for c in clear)])
+    chunked_in_query(
+        conn, f"UPDATE tasks SET {assignments} WHERE status != 'archived' AND id IN ({{placeholders}})", ids,
+    )
+    if _has_table(conn, "task_events"):
+        now = int(time.time())
+        conn.executemany(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, 'archived', ?, ?)",
+            [(i, payload, now) for i in ids],
+        )
+
+
+def _recompute_ready(conn: sqlite3.Connection) -> None:
+    """Best-effort: archived parents no longer block children (Hermes opens its own transaction)."""
+    try:
+        from hermes_cli import kanban_db
+
+        kanban_db.recompute_ready(conn)
+    except Exception:
+        pass  # promotion is advisory: the archive already committed
+
+
+def _archive_cards_atomic(
+    db_path: Path, *, tenant: Optional[str], card_tenants: Optional[Mapping[str, str]], reason: str, actor: str,
+) -> dict[str, Any]:
+    """Archive the scope in ONE ``BEGIN IMMEDIATE`` transaction.
+
+    The scope is ``card_tenants`` (card id -> tenant seen at preflight, ``""`` for tenant-less) or, when
+    ``None``, every card of ``tenant``. Re-selects it under the write lock, dropping cards whose tenant
+    drifted since preflight, and refuses with zero ``UPDATE``s when any scoped card is ``running``
+    (closing the TOCTOU window against the dispatcher). Never creates an absent ``kanban.db``.
+    """
+    out: dict[str, Any] = {"archived_card_ids": [], "running_card_ids": [], "refused": False, "error": ""}
+    if not db_path.is_file():
+        return out
+    from hermes_cli.kanban_db_connect import connect_closing, write_txn
+
+    payload = json.dumps({"reason": reason, "actor": actor}, sort_keys=True)
+    with connect_closing(db_path=db_path) as conn:
+        with write_txn(conn):
+            rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, tenant, card_tenants)]
+            running, archivable = _partition(rows)
+            if running:
+                return {**out, "running_card_ids": running, "refused": True,
+                        "error": f"running card(s) in scope: {', '.join(running)}"}
+            if archivable:
+                _apply_archive(conn, archivable, payload)
+        if archivable:
+            _recompute_ready(conn)
+    return {**out, "archived_card_ids": archivable}
+
+
+# --- trail ---------------------------------------------------------------------------------------------
+
+
+def _record(decision: str, *, phase: str, repo_slug: str, why: str, fallback: str, evidence: dict[str, Any],
+            result: str, tenant: Optional[str], card_id: Optional[str], actor: str) -> None:
+    from ..trail import best_effort, record_transition
+
+    with best_effort():
+        record_transition(
+            decision, repo_slug=repo_slug, phase=phase, why=scrub_loosening_hints(why, fallback)[:500],
+            evidence=evidence, result=result, tenant=tenant or "", card_id=card_id or "", actor=actor,
+        )
+
+
+def _echo(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    return value[:200].encode("utf-8", "replace").decode("utf-8").replace("\x00", "")
+
+
+# --- archive_workstream ---------------------------------------------------------------------------------
+
+
+def _archive_result(tenant: Any) -> dict[str, Any]:
+    return {
+        "ok": False, "archived": False, "already_archived": False, "not_found": False, "refused": False,
+        "db_error": False, "tenant": _echo(tenant), "repo": None, "archived_count": 0, "archived_card_ids": [],
+        "running_card_ids": [], "pr_numbers": [], "error": None,
+    }
+
+
+def _validate_archive_inputs(tenant: Any, why: Any, repo_spec: Any, actor: Any) -> tuple[str, Optional[str], Optional[str], str]:
+    clean_tenant = validate_tenant_slug(tenant)
+    return (
+        clean_tenant,
+        _clean_optional(why, "why"),
+        _clean_optional(repo_spec, "repo"),
+        _clean_optional(actor, "actor") or "orchestrator",
+    )
+
+
+def _card_targets(cards: TaskRuns) -> tuple[list[int], list[str]]:
+    """``(pr_numbers, repos)`` the cards target: PR numbers, and repos named by PR or local-branch targets."""
+    numbers: set[int] = set()
+    repos: set[str] = set()
+    for t, runs in cards:
+        pr, local = card_targets(dict(t), [dict(r) for r in runs])
+        if pr and isinstance(pr.get("number"), int) and not isinstance(pr.get("number"), bool):
+            numbers.add(pr["number"])
+        for target in (pr, local):
+            repo = target.get("repo") if target else None
+            if isinstance(repo, str) and repo.strip():
+                repos.add(repo.strip())
+    return sorted(numbers), sorted(repos)
+
+
+def _canonical_repo(repo_spec: str) -> Optional[str]:
+    entry = get_repo(repo_spec)
+    if entry and isinstance(entry.get("repo"), str) and entry["repo"].strip():
+        return str(entry["repo"])
+    try:
+        return normalize_repo(repo_spec)[0]
+    except ValueError:
+        return None
+
+
+def _workstream_repo(tenant: str, repo_spec: Optional[str], repos: list[str]) -> Optional[str]:
+    """Read-only: explicit repo, else the single repo the cards' PR / local targets name, else the trail start row."""
+    if repo_spec:
+        return _canonical_repo(repo_spec) or repo_spec
+    if len(repos) == 1:
+        return repos[0]
+    from ..trail import workstream_repos_from_trail
+
+    return workstream_repos_from_trail([tenant]).get(tenant)
+
+
+def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], actor: str) -> None:
+    count = int(res["archived_count"])
+    default = (
+        f"Archived {count} card(s) in workstream {res['tenant']}" if result == "archived"
+        else str(res.get("error") or "archive refused")
+    )
+    _record(
+        "archive_workstream", phase="gate", repo_slug=str(res.get("repo") or ""),
+        why=f"{default}: {why}" if why else default, fallback=f"workstream {result}",
+        evidence={
+            "tenant": res["tenant"], "archived_card_ids": res["archived_card_ids"], "archived_count": count,
+            "running_card_ids": res["running_card_ids"], "pr_numbers": res["pr_numbers"],
+            "gate": {"check": "no_running_cards", "archived_count": count, "running_count": len(res["running_card_ids"])},
+        },
+        result=result, tenant=res["tenant"], card_id=None, actor=actor,
+    )
+
+
+def _refuse_running(res: dict[str, Any], running: list[str], *, why: Optional[str], actor: str, record_trail: bool) -> dict[str, Any]:
+    res.update(refused=True, running_card_ids=running,
+               error=f"Refusing to archive: running card(s) {', '.join(running)}; wait for them to finish")
+    if record_trail:
+        _record_archive(res, result="refused", why=why, actor=actor)
+    return res
+
+
+def _archive_planned(
+    res: dict[str, Any], path: Path, plan: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool,
+) -> dict[str, Any]:
+    if plan["already_archived"]:
+        return {**res, "ok": True, "archived": True, "already_archived": True}
+    try:
+        atomic = _archive_cards_atomic(path, tenant=res["tenant"], card_tenants=None, reason="archive_workstream", actor=actor)
+    except _DB_ERRORS as exc:
+        return {**res, "db_error": True, "error": f"kanban.db archive failed: {exc}"}
+    if atomic["refused"]:
+        return _refuse_running(res, atomic["running_card_ids"], why=why, actor=actor, record_trail=record_trail)
+    archived = atomic["archived_card_ids"]
+    res.update(ok=True, archived=True, archived_card_ids=archived, archived_count=len(archived),
+               already_archived=not archived)
+    if archived and record_trail:
+        _record_archive(res, result="archived", why=why, actor=actor)
+    return res
+
+
+def archive_workstream(
+    tenant: str,
+    *,
+    why: Optional[str] = None,
+    repo_spec: Optional[str] = None,
+    actor: str = "orchestrator",
+    board: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    record_trail: bool = True,
+) -> dict[str, Any]:
+    """Atomically archive every non-archived Factonio card of ``tenant`` (fail closed on any ``running`` card).
+
+    ``not_found`` when ``kanban.db`` is absent (never created) or holds no Factonio card for ``tenant``;
+    ``db_error`` when it is unreadable or corrupt; idempotent ``already_archived`` when nothing is left.
+    Archiving and running-card refusals append one ``archive_workstream`` row (phase ``gate``).
+    """
+    res = _archive_result(tenant)
+    try:
+        clean_tenant, clean_why, clean_repo, clean_actor = _validate_archive_inputs(tenant, why, repo_spec, actor)
+    except ValueError as exc:
+        return {**res, "error": str(exc)}
+    res["tenant"] = clean_tenant
+    path = _db_path(db_path, board)
+    try:
+        cards = _read_worker_cards(path, tenant=clean_tenant)
+    except _DB_ERRORS as exc:
+        return {**res, "db_error": True, "error": f"kanban.db is unreadable: {exc}"}
+    plan = plan_workstream_archive(clean_tenant, [t for t, _runs in cards or []])
+    if cards is None or plan["not_found"]:
+        return {**res, "not_found": True, "error": f"No Factonio cards found for workstream {clean_tenant!r}"}
+    res["pr_numbers"], repos = _card_targets(cards)
+    res["repo"] = _workstream_repo(clean_tenant, clean_repo, repos)
+    if plan["refused"]:
+        return _refuse_running(res, plan["running_card_ids"], why=clean_why, actor=clean_actor, record_trail=record_trail)
+    return _archive_planned(res, path, plan, why=clean_why, actor=clean_actor, record_trail=record_trail)
+
+
+# --- close_pr -------------------------------------------------------------------------------------------
+
+
+def _close_result(repo_spec: Any, pr_number: Any, reason: Any, superseded_by_pr: Any) -> dict[str, Any]:
+    return {
+        "ok": False, "closed": False, "pr_closed": False, "pr_already_closed": False, "refused": False,
+        "db_error": False, "repo": _echo(repo_spec),
+        "pr_number": pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None,
+        "reason": reason if reason in CLOSE_PR_REASONS else None,
+        "superseded_by_pr": superseded_by_pr if isinstance(superseded_by_pr, int) and not isinstance(superseded_by_pr, bool) else None,
+        "url": None, "head_sha": None, "state": None, "delete_branch": False, "archive_workstream": False,
+        "tenant": None, "card_id": None, "archived_card_ids": [], "archived_count": 0, "running_card_ids": [],
+        "error": None,
+    }
+
+
+class _CloseRun:
+    """One ``close_pr`` attempt: shared result dict plus its single trail row on finish."""
+
+    def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool) -> None:
+        self.res, self.why, self.actor, self.record_trail = res, why, actor, record_trail
+        self.scope: dict[str, Any] = {}
+
+    def finish(self, outcome: str, check: str, error: Optional[str] = None) -> dict[str, Any]:
+        res = self.res
+        if error:
+            res["error"] = error
+        res["refused"] = outcome == "refused"
+        res["ok"] = outcome in CLOSE_PR_REASONS
+        res["closed"] = res["ok"]
+        if self.record_trail:
+            self._record(outcome, check)
+        return res
+
+    def _record(self, outcome: str, check: str) -> None:
+        res = self.res
+        if outcome in CLOSE_PR_REASONS:
+            sup = f" by #{res['superseded_by_pr']}" if res.get("superseded_by_pr") else ""
+            default = f"Closed PR #{res['pr_number']} as {outcome}{sup}; archived {res['archived_count']} card(s)"
+        else:
+            default = str(res.get("error") or f"close_pr {outcome}")
+        evidence = {k: res.get(k) for k in (
+            "repo", "pr_number", "reason", "url", "head_sha", "delete_branch", "pr_closed", "pr_already_closed",
+            "archive_workstream", "archived_card_ids", "archived_count",
+        )}
+        if res.get("superseded_by_pr"):
+            evidence["superseded_by_pr"] = res["superseded_by_pr"]
+        evidence["gate"] = {"check": check, "state": res.get("state"), "running_card_ids": res["running_card_ids"]}
+        _record(
+            "close_pr", phase="merge", repo_slug=str(res.get("repo") or ""),
+            why=f"{default}: {self.why}" if self.why and outcome in CLOSE_PR_REASONS else default,
+            fallback=f"close_pr {outcome}", evidence=evidence, result=outcome,
+            tenant=res.get("tenant"), card_id=res.get("card_id"), actor=self.actor,
+        )
+
+
+def _gh_pr_view(full_repo: str, pr_number: int) -> tuple[Optional[dict[str, Any]], str]:
+    try:
+        view = _facade._run_gh(
+            ["pr", "view", str(pr_number), "--repo", full_repo, "--json", "state,url,headRefName,headRefOid,baseRefName"],
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    if view.returncode != 0:
+        return None, (view.stderr or view.stdout or f"exit {view.returncode}").strip()
+    try:
+        live = json.loads(view.stdout or "")
+    except ValueError:
+        return None, "invalid JSON"
+    return (live, "") if isinstance(live, dict) else (None, "invalid JSON")
+
+
+def _gh_pr_close(full_repo: str, pr_number: int, delete_branch: bool) -> str:
+    """``""`` on success, else the failure detail."""
+    args = ["pr", "close", str(pr_number), "--repo", full_repo, *(["--delete-branch"] if delete_branch else [])]
+    try:
+        proc = _facade._run_gh(args, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    return "" if proc.returncode == 0 else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+
+def _apply_live(res: dict[str, Any], live: Mapping[str, Any]) -> str:
+    res["url"] = str(live.get("url") or "") or None
+    res["head_sha"] = str(live.get("headRefOid") or "").lower() or None
+    res["state"] = str(live.get("state") or "").upper() or None
+    return res["state"] or ""
+
+
+def _close_live_pr(run: _CloseRun, full_repo: str, pr_number: int, delete_branch: bool) -> Optional[dict[str, Any]]:
+    """Close the live PR (or accept it already closed); a returned dict is the finished refusal/error."""
+    res = run.res
+    live, detail = _gh_pr_view(full_repo, pr_number)
+    if live is None:
+        return run.finish("error", "pr_view_failed", f"cannot read PR #{pr_number}: {detail}")
+    state = _apply_live(res, live)
+    if state == "MERGED":
+        return run.finish("refused", "pr_merged", f"PR #{pr_number} is already MERGED; refusing to close or archive it")
+    if state == "CLOSED":
+        res.update(pr_closed=True, pr_already_closed=True)
+        return None
+    if state != "OPEN":
+        return run.finish("error", "pr_state_unknown", f"PR #{pr_number} has unexpected state {state or '?'}")
+    failure = _gh_pr_close(full_repo, pr_number, delete_branch)
+    if failure:
+        return run.finish("error", "pr_close_failed", f"gh pr close failed: {failure}")
+    readback, detail = _gh_pr_view(full_repo, pr_number)
+    if readback is None or _apply_live(res, readback) != "CLOSED":
+        observed = detail or res.get("state") or "?"
+        return run.finish("error", "readback_failed", f"gh pr close exited 0 but live state is {observed}, not CLOSED")
+    res["pr_closed"] = True
+    return None
+
+
+def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: str) -> Optional[dict[str, Any]]:
+    """Strict read-only pre-check (before any ``gh`` call); a returned dict is the finished refusal."""
+    res = run.res
+    try:
+        cards = _read_worker_cards(path, tenant=None)
+    except _DB_ERRORS as exc:
+        res["db_error"] = True
+        return run.finish("refused", "kanban_unreadable", f"kanban.db is unreadable: {exc}")
+    plan = plan_pr_close_scope(
+        full_repo, clean["pr_number"], cards or [], tenant=clean["tenant"],
+        archive_workstream=clean["archive_workstream"], card_id=clean["card_id"],
+    )
+    res.update(tenant=plan["tenant"], card_id=plan["card_id"], running_card_ids=plan["running_card_ids"])
+    if plan["refused"]:
+        return run.finish("refused", "no_running_cards" if plan["running_card_ids"] else "scope", plan["error"])
+    run.scope = plan
+    return None
+
+
+def _archive_scope(run: _CloseRun, path: Path, clean: dict[str, Any]) -> dict[str, Any]:
+    res, plan = run.res, run.scope
+    ws = clean["archive_workstream"]
+    if not (plan["archivable_card_ids"] or ws):
+        return run.finish(clean["reason"], "closed")
+    try:
+        atomic = _archive_cards_atomic(
+            path, tenant=plan["tenant"], card_tenants=None if ws else plan["archivable_card_tenants"],
+            reason=clean["reason"], actor=clean["actor"],
+        )
+    except _DB_ERRORS as exc:
+        res["db_error"] = True
+        return run.finish("error", "archive_failed", f"PR closed but kanban.db archive failed: {exc}")
+    if atomic["refused"]:
+        res["running_card_ids"] = atomic["running_card_ids"]
+        return run.finish("refused", "no_running_cards", f"PR closed but {atomic['error']}; cards left unarchived")
+    res.update(archived_card_ids=atomic["archived_card_ids"], archived_count=len(atomic["archived_card_ids"]))
+    return run.finish(clean["reason"], "closed")
+
+
+def close_pr(
+    repo_spec: str,
+    pr_number: int,
+    *,
+    reason: str = "abandoned",
+    superseded_by_pr: Optional[int] = None,
+    delete_branch: bool = False,
+    archive_workstream: bool = False,
+    tenant: Optional[str] = None,
+    card_id: Optional[str] = None,
+    why: Optional[str] = None,
+    actor: str = "orchestrator",
+    board: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    record_trail: bool = True,
+) -> dict[str, Any]:
+    """Close (``abandoned``) or supersede a Factonio PR and archive its Kanban cards, fail closed.
+
+    Order: validate inputs; strictly read ``kanban.db`` (a corrupt board, an unresolvable tenant for
+    ``archive_workstream``, or any ``running`` card in scope refuses with zero ``gh`` calls and zero
+    writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent, ``OPEN`` is closed via
+    ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards atomically. Sibling PR
+    cards stay untouched unless ``archive_workstream``. Appends one ``close_pr`` row (phase ``merge``).
+    """
+    res = _close_result(repo_spec, pr_number, reason, superseded_by_pr)
+    run = _CloseRun(res, why=None, actor=_echo(actor) or "orchestrator", record_trail=bool(record_trail))
+    try:
+        clean = _validate_close_pr_inputs(
+            repo_spec, pr_number, reason=reason, superseded_by_pr=superseded_by_pr, delete_branch=delete_branch,
+            archive_workstream=archive_workstream, tenant=tenant, card_id=card_id, why=why, actor=actor,
+        )
+    except ValueError as exc:
+        return run.finish("refused", "invalid_input", str(exc))
+    run.why, run.actor = clean["why"], clean["actor"]
+    res.update(delete_branch=clean["delete_branch"], archive_workstream=clean["archive_workstream"])
+    full_repo = _canonical_repo(clean["repo_spec"])
+    if full_repo is None:
+        return run.finish("refused", "invalid_input", f"repo must be a registered slug or 'owner/repo'; got {res['repo']!r}")
+    res["repo"] = full_repo
+    path = _db_path(db_path, board)
+    stop = _plan_close(run, path, clean, full_repo)
+    if stop is not None:
+        return stop
+    stop = _close_live_pr(run, full_repo, clean["pr_number"], clean["delete_branch"])
+    if stop is not None:
+        return stop
+    return _archive_scope(run, path, clean)

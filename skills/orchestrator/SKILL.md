@@ -6,13 +6,13 @@ license: MIT
 
 # Factonio Orchestrator
 
-Coordinate delivery on registered GitHub repositories across Definition, optional Phase 1b Design, Implementation, and isolated Verification via the `factonio` worker profile.
+Coordinate delivery across Definition, optional Phase 1b Design, Implementation, and isolated Verification via the `factonio` worker profile.
 
 ## When to Use
 
 - The user asks Factonio to build a feature, fix a bug, or resolve a GitHub issue on a repository.
 - A Factonio Kanban card completes, blocks with `needs_input`, or triggers a watchdog alert.
-- Do not load this skill for quick local edits outside Factonio or inside headless `factonio` worker cards.
+- Not for quick local edits or headless `factonio` worker cards.
 
 ## Prerequisites
 
@@ -102,5 +102,6 @@ When stopping for a user decision (design approval, `publish_policy: ask`, `merg
 - **Card blocks with `needs_input`:** decide routine in-scope choices; escalate product or policy questions with a recommendation.
 - **Stale HEAD on merge:** check patch-id continuity, else re-verify the new `head_sha`.
 - **Merge reported but PR not `MERGED`:** treat as queued.
+- **Closing or superseding a PR:** never raw `gh pr close` a Factonio PR; use `hermes factonio close-pr` (or `hermes factonio archive <tenant>`) so its cards are archived too (syntax: reference).
 - **Unregistered repo or missing `gh` auth:** report `hermes factonio add owner/repo` or `gh auth login`.
 - **Crash pickup (reclaimed or crashed card):** inspect runs, comments, branch, and open PR; respawn to resume (`factonio:implement` §1b) or cold-restart reusing the PR. Never duplicate a card or PR.

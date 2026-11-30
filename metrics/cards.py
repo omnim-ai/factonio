@@ -395,8 +395,11 @@ def _thread_card(
 def _query_thread_task_rows(
     conn: sqlite3.Connection, *, session_id: Optional[str], tenant: Optional[str], assignee: str, limit: int
 ) -> list[dict[str, Any]]:
-    """Newest-first card rows scoped to ``tenant`` (or the chat ``session_id``) for ``assignee``."""
-    where = ["assignee = ?"]
+    """Newest-first card rows scoped to ``tenant`` (or the chat ``session_id``) for ``assignee``.
+
+    Archived cards (closed PRs, archived workstreams) leave every live view here, at the SQL boundary.
+    """
+    where = ["assignee = ?", "status != 'archived'"]
     params: list[Any] = [assignee]
     if tenant:
         where.append("tenant = ?")

@@ -482,5 +482,71 @@ def _load_formal_tool() -> types.ModuleType:
     return sys.modules["_formal_trace_check_props"]
 
 
+close_archive = _load("repos.close_archive")
+CARD_STATUSES = st.sampled_from(["todo", "ready", "running", "blocked", "done", "review", "triage", "archived"])
+ARCHIVE_TASK = st.fixed_dictionaries({
+    "id": st.sampled_from([f"t_{i}" for i in range(8)]),
+    "status": CARD_STATUSES,
+    "tenant": st.sampled_from(["ws-a", "ws-b"]),
+    "assignee": st.sampled_from(["factonio", "other"]),
+})
+PR_CARD = st.tuples(ARCHIVE_TASK, st.integers(20, 22)).map(lambda tn: (
+    {**tn[0], "title": "[implement] x", "skills": json.dumps(["factonio:implement"]), "body": "", "result": ""},
+    [{"metadata": json.dumps({"repo": "acme/x", "pr_number": tn[1]})}],
+))
+
+
+class TestCloseArchiveProperties(unittest.TestCase):
+    @BOUNDED
+    @given(tasks=st.lists(ARCHIVE_TASK, max_size=10))
+    def test_workstream_plan_refuses_any_running_card_and_never_rearchives(self, tasks: list[dict[str, Any]]) -> None:
+        plan = close_archive.plan_workstream_archive("ws-a", tasks)
+        scoped = [t for t in tasks if t["tenant"] == "ws-a" and t["assignee"] == "factonio"]
+        running = {t["id"] for t in scoped if t["status"] == "running"}
+        self.assertEqual(set(plan["running_card_ids"]), running)
+        self.assertEqual(plan["refused"], bool(running))
+        self.assertEqual(plan["not_found"], not scoped)
+        archivable = set(plan["archivable_card_ids"])
+        self.assertTrue(archivable <= {t["id"] for t in scoped if t["status"] not in ("running", "archived")})
+        self.assertEqual(archivable & running, set())
+        self.assertEqual(plan["already_archived"], bool(scoped) and all(t["status"] == "archived" for t in scoped))
+        self.assertEqual(plan, close_archive.plan_workstream_archive("ws-a", list(reversed(tasks))))
+
+    @BOUNDED
+    @given(cards=st.lists(PR_CARD, max_size=8), ws=st.booleans(), tenant=st.sampled_from([None, "ws-a"]))
+    def test_pr_scope_never_touches_running_or_foreign_cards(self, cards: list[Any], ws: bool, tenant: Any) -> None:
+        plan = close_archive.plan_pr_close_scope("ACME/X", 21, cards, tenant=tenant, archive_workstream=ws)
+        self.assertEqual(set(plan["archivable_card_ids"]) & set(plan["running_card_ids"]), set())
+        if plan["refused"]:
+            self.assertTrue(plan["error"])
+            return
+        self.assertEqual(plan["running_card_ids"], [])
+        for card_id in plan["archivable_card_ids"]:
+            live = [(t, runs) for t, runs in cards if t["id"] == card_id and t["assignee"] == "factonio"
+                    and t["status"] not in ("archived", "running")]
+            if not ws:
+                live = [(t, runs) for t, runs in live if json.loads(runs[0]["metadata"])["pr_number"] == 21]
+            if plan["tenant"]:
+                live = [(t, runs) for t, runs in live if t["tenant"] == plan["tenant"]]
+            self.assertTrue(live, card_id)
+
+    @BOUNDED
+    @given(reason=st.sampled_from(["superseded", "abandoned", "merged", ""]),
+           sup=st.one_of(st.none(), st.integers(-2, 23), st.booleans(), st.floats(allow_nan=True)),
+           pr=st.one_of(st.integers(-1, 22), st.booleans()))
+    def test_close_inputs_accept_exactly_the_valid_combinations(self, reason: str, sup: Any, pr: Any) -> None:
+        valid_pr = type(pr) is int and pr >= 1
+        valid_sup = sup is None or (reason == "superseded" and type(sup) is int and sup >= 1 and sup != pr)
+        valid = valid_pr and reason in ("superseded", "abandoned") and valid_sup
+        kwargs = dict(reason=reason, superseded_by_pr=sup, delete_branch=False, archive_workstream=False,
+                      tenant=None, card_id=None, why=None, actor="cli")
+        if valid:
+            got = close_archive._validate_close_pr_inputs("acme/x", pr, **kwargs)
+            self.assertEqual((got["pr_number"], got["reason"], got["superseded_by_pr"]), (pr, reason, sup))
+        else:
+            with self.assertRaises(ValueError):
+                close_archive._validate_close_pr_inputs("acme/x", pr, **kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()

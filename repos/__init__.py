@@ -54,6 +54,7 @@ from ..validators import (
 )
 from ..vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
 from . import git_ops, pr_gate, registry, worktrees
+from .close_archive import archive_workstream, close_pr
 from .git_ops import (
     assess_trunk_drift,
     compute_patch_id,
@@ -78,8 +79,10 @@ __all__ = [
     "WORKTREE_BUCKETS",
     "RepoNotFoundError",
     "add_repo",
+    "archive_workstream",
     "assess_trunk_drift",
     "audit_worktrees",
+    "close_pr",
     "compute_patch_id",
     "inspect_github_repo",
     "inspect_pr_gate",
