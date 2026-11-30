@@ -18,7 +18,17 @@ config.py                    Layer 1 settings (atomic, locked `save_settings`), 
 orchestrator.py              Workstream lifecycle, Kanban DAG creation, holdout/ isolation, session notify+wake subscriptions
 arena.py                     Opt-in arena: cross-vendor define/design candidate fan-out, dependent judge, read-only progress
 profile_setup.py             Dedicated headless `factonio` profile initializer and `doctor` diagnostics
-harness.py                   Repo-local `.factonio/` verification harness: stack/route/CLI detection, init/check/show, hooks, read-only drift audit
+harness/                     Repo-local `.factonio/` verification harness (facade `__init__.py` re-exports the public API and owns every patch seam)
+  schema.py                  Pure core: constants, glob matching, hook / probe / manifest validation
+  markdown.py                Pure core: `verify.md` rendering and Markdown section / hook parsing
+  runtime.py                 Read-only git, walks, discovery, hook execution, tree snapshots, `facade()` seam lookup
+  detect.py                  Stack / route / CLI detection, feature map and generated phases
+  cqs.py                     `read_only` feature-command CQS probes
+  loosening.py               Stale `formal_spec`, frozen-baseline and gate-loosening detection
+  check.py                   `harness check`
+  layer_a.py                 Deterministic Black-Box Layer A scenario runner
+  prove.py                   `init` / `--prove`, `prove-red`, probe sensitivity, `verify-trace`
+  audit.py                   Read-only drift audit and drift classification
 repos/                       GitHub repo operations; `__init__.py` is the public facade and patch-seam owner
   registry.py                Repo registration, validation, `gh` inspection, registry CRUD
   git_ops.py                 Pure git helpers: patch-id continuity, trunk drift, default-branch sync, stacked-branch seeding
@@ -55,6 +65,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_declarative_adapters.py  `CommandSpec` (20 CLI subcommands) and `ToolSpec` (17 agent tools) registries, `--json` parity, patch seams
   test_repos_facade.py       `repos/` facade re-exports and patch seams
   test_trail_package.py      `trail/` facade re-exports, seams, standalone `-S` import
+  test_harness_facade.py     `harness/` facade: public / legacy-private names, call-time seam forwarding, alternate package roots
   test_unified_trail_recording.py  Domain-owned `pr_gate` / `merge_pr` / `harness_audit` rows: CLI / tool / API parity, zero duplicates
   test_dashboard_identity_and_settings.py  Canonical Dashboard package identity, `_kanban_db()`, atomic `save_settings`
   test_plugin_registration.py  Manifest, prompts, skills, AGENTS.md Rule-to-Enforcer Ledger
@@ -140,7 +151,7 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 `pyproject.toml` is the only lint and type-check configuration; CI, the `.factonio/` hooks and local runs all invoke the tools without extra arguments:
 
 - **Ruff:** `select = ["E9", "F", "B", "C901"]` with `[tool.ruff.lint.mccabe] max-complexity = 15`. The only per-file ignore is `B008` in `dashboard/plugin_api.py` (FastAPI `Query(...)` / `Depends(...)` defaults). Split a function that exceeds the threshold into private helpers instead of adding `# noqa`.
-- **mypy:** incremental. `[tool.mypy] files` lists the typed core (`vocabulary.py`, `validators.py`, `git_cli.py`, `store_kanban.py`, `config.py`, `verification.py`, `watchdog.py`, `profile_setup.py`, `commands.py`, `trail/`, `repos/`) with `check_untyped_defs`, `warn_unused_ignores` and `warn_redundant_casts`; `follow_imports = "silent"` keeps unlisted modules out of the report until they are added. Grow the list as modules become clean, never with `# type: ignore`.
+- **mypy:** incremental. `[tool.mypy] files` lists the typed core (`vocabulary.py`, `validators.py`, `git_cli.py`, `store_kanban.py`, `config.py`, `verification.py`, `formal_verification.py`, `harness_profiles.py`, `watchdog.py`, `profile_setup.py`, `commands.py`, `trail/`, `repos/`, `harness/`, `orchestrator.py`) with `check_untyped_defs`, `warn_unused_ignores` and `warn_redundant_casts`; `follow_imports = "silent"` keeps unlisted modules out of the report until they are added. Grow the list as modules become clean, never with `# type: ignore`.
 - **Enforcement:** the `Lint & manifest` CI job, the required `ruff-static` and `mypy-core` hooks in `.factonio/harness.json`, and `tests/test_architecture_invariants.py` (`TestQualityFloor`), which fails if the selected rules, the complexity threshold, the per-file ignores or the CI/hook commands are loosened.
 
 ### Running tests against the pinned Hermes Agent commit

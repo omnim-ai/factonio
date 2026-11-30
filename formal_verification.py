@@ -4,7 +4,7 @@ Zero I/O and deterministic: the polyglot JSONL boundary trace schema (`parse_and
 trace config (`validate_trace_config`), Quint trace-replay generation (`quint_literal`,
 `generate_quint_trace_replay`, `quint_argv`), the formal drift maintenance classifier (`classify_formal_drift`) and
 the earned fast-path / fail-closed escalation evaluator (`evaluate_verification_fast_path`). The shells
-(`tools/formal_trace_check.py`, `harness.py`, `orchestrator.py`) run Quint and stamp cards; they hold no rules.
+(`tools/formal_trace_check.py`, `harness/`, `orchestrator.py`) run Quint and stamp cards; they hold no rules.
 """
 
 from __future__ import annotations

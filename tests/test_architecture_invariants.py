@@ -323,6 +323,8 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness_profiles": frozenset(),
     "verification": frozenset({"sqlite3"}),
     "formal_verification": frozenset(),
+    "harness.schema": frozenset(),
+    "harness.markdown": frozenset(),
 }
 
 
@@ -415,7 +417,7 @@ class TestQualityFloor(unittest.TestCase):
         files = mypy["files"]
         self.assertEqual([f for f in files if not (ROOT / f).exists()], [])
         for core in ("vocabulary.py", "validators.py", "git_cli.py", "store_kanban.py", "config.py",
-                     "verification.py", "trail", "repos"):
+                     "verification.py", "trail", "repos", "harness", "orchestrator.py"):
             self.assertIn(core, files)
         self.assertTrue(mypy["check_untyped_defs"])
         self.assertTrue(mypy["warn_unused_ignores"])

@@ -1,0 +1,137 @@
+"""Command-query separation probes: `read_only` feature commands must leave the repository untouched."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+from .runtime import discover_harness, facade, is_git_repo_path, path_fingerprint
+from .schema import DEFAULT_HOOK_TIMEOUT, MAX_SCAN_FILES, any_match, could_prefix_match, str_feature_map, str_list
+
+
+def watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
+    """Live paths matching ``watch_paths`` (one `os.walk(followlinks=False)` pruned to reachable directories);
+    the flag is True past `_MAX_LIVE_SCAN` entries or when any reachable directory cannot be listed (fail closed)."""
+    found: set[str] = set()
+    if not globs:
+        return found, False
+    seen = 0
+    walk_errors: list[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append, followlinks=False):
+        sub = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        prefix = "" if sub == "." else f"{sub}/"
+        seen += len(dirnames) + len(filenames)
+        if seen > facade()._MAX_LIVE_SCAN:
+            return found, True
+        found.update(prefix + n for n in [*dirnames, *filenames] if any_match(globs, prefix + n))
+        dirnames[:] = [d for d in dirnames if d != ".git" and not os.path.islink(os.path.join(dirpath, d))
+                       and could_prefix_match(globs, prefix + d)]
+    return found, bool(walk_errors)
+
+
+def cqs_repo_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
+    """Every tracked + untracked non-ignored path (no `SKIP_DIRS` pruning, dangling symlinks kept); the flag is
+    True when the inventory is unreadable or exceeds `MAX_SCAN_FILES` (fail closed)."""
+    if is_git:
+        proc = facade()._git_ro(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
+        if proc.returncode != 0:
+            return [], True
+        files = sorted({rel for rel in proc.stdout.split("\0") if rel})
+        return files[:MAX_SCAN_FILES], len(files) > MAX_SCAN_FILES
+    found: list[str] = []
+    walk_errors: list[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        sub = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        prefix = "" if sub == "." else f"{sub}/"
+        found.extend(prefix + n for n in [*dirnames, *filenames])
+        if len(found) > MAX_SCAN_FILES:
+            return sorted(found)[:MAX_SCAN_FILES], True
+    return sorted(found), bool(walk_errors)
+
+
+def snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
+    """Read-only snapshot: git status, the resolved git index file, and every tracked/untracked + watched file."""
+    state: dict[str, Any] = {"git_status": None, "git_index": None, "files": {}, "truncated": False,
+                             "inventory_truncated": False}
+    if is_git:
+        proc = facade()._git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
+        state["git_status"] = (proc.returncode, proc.stdout)
+        index = facade()._git_ro(root, ["rev-parse", "--git-path", "index"]).stdout.strip()
+        state["git_index"] = path_fingerprint(root / index) if index else ("unresolved",)
+    watched, state["truncated"] = watched_files(root, watch_paths)
+    # A capped repository inventory would leave files past the cap unhashed, so CQS fails closed on it too.
+    inventory, state["inventory_truncated"] = cqs_repo_files(root, is_git)
+    for rel in sorted({*inventory, *watched}):
+        state["files"][rel] = path_fingerprint(root / rel)
+    state["unreadable"] = sorted(rel for rel, fp in state["files"].items() if fp[0] == "error")
+    return state
+
+
+def cqs_state_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    changes = [label for key, label in (("git_status", "git status"), ("git_index", "git index"))
+               if before[key] != after[key]]
+    a, b = before["files"], after["files"]
+    changes += sorted(rel for rel in {*a, *b} if a.get(rel) != b.get(rel))
+    return changes
+
+
+def cqs_digest(res: dict[str, Any]) -> tuple[Any, ...]:
+    return res["exit_code"], res["stdout_sha256"], res["stderr_sha256"]
+
+
+def cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int) -> dict[str, Any]:
+    """Run ``command`` twice between snapshots; a query must succeed, change nothing and answer identically."""
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    s0 = snapshot_cqs_state(root, watch, is_git)
+    r1 = facade()._run_command(command, root, timeout, env)
+    s1 = snapshot_cqs_state(root, watch, is_git)
+    r2 = facade()._run_command(command, root, timeout, env)
+    s2 = snapshot_cqs_state(root, watch, is_git)
+    reasons = [f"{label} {'timed out' if r['timed_out'] else 'exited ' + str(r['exit_code'])}"
+               for label, r in (("run 1", r1), ("run 2", r2)) if not r["ok"]]
+    changes = {"run_1": cqs_state_changes(s0, s1), "run_2": cqs_state_changes(s0, s2)}
+    for label, changed in changes.items():
+        if changed:
+            reasons.append(f"{label.replace('_', ' ')} changed {', '.join(changed[:5])}")
+    if any(s["truncated"] for s in (s0, s1, s2)):
+        reasons.append(f"watch_paths scan exceeded {facade()._MAX_LIVE_SCAN} entries or hit an unreadable directory; "
+                       "unlisted watched paths are unverifiable")
+    unreadable = sorted({rel for s in (s0, s1, s2) for rel in s["unreadable"]})
+    if unreadable:
+        reasons.append(f"could not read {', '.join(unreadable[:5])}; unreadable paths are unverifiable")
+    if any(s["inventory_truncated"] for s in (s0, s1, s2)):
+        reasons.append(f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; "
+                       "unlisted files are unverifiable")
+    diverged = cqs_digest(r1) != cqs_digest(r2)
+    if diverged:
+        reasons.append("the two runs returned different exit codes or output")
+    return {"command": command, "ok": not reasons, "reasons": reasons, "state_changes": changes,
+            "output_diverged": diverged, "runs": [r1, r2]}
+
+
+def run_cqs_checks(
+    repo_path: str | Path, *, feature_map: Optional[list[Any]] = None, timeout: int = DEFAULT_HOOK_TIMEOUT,
+) -> dict[str, Any]:
+    """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
+    leave git status, the git index and every tracked/untracked/`watch_paths` file untouched, and return the same
+    `(exit_code, stdout_sha256, stderr_sha256)`. ``ok`` is False on any violation."""
+    root = Path(repo_path).expanduser()
+    fmap = feature_map if feature_map is not None else str_feature_map(discover_harness(root)["manifest"])
+    is_git = is_git_repo_path(root)
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for feat in fmap:
+        if not isinstance(feat, dict) or feat.get("read_only") is not True:
+            continue
+        watch = str_list(feat.get("watch_paths"))
+        for command in str_list(feat.get("commands")):
+            res = {"feature": str(feat.get("id")), **cqs_probe(root, command, watch, is_git, timeout)}
+            results.append(res)
+            if not res["ok"]:
+                errors.append(f"CQS read-only feature {res['feature']!r} command `{command}` is not a pure query: "
+                              + "; ".join(res["reasons"]))
+    return {"ok": not errors, "ran": len(results), "passed": sum(1 for r in results if r["ok"]),
+            "results": results, "errors": errors}

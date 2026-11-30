@@ -1,6 +1,6 @@
 """Pure decision core for stack-agnostic harness scaffolding (Layer 2, zero I/O imports).
 
-`harness.py` (the I/O shell) pre-scans the repository and injects ``which``; this module only decides:
+`harness/` (the I/O shell) pre-scans the repository and injects ``which``; this module only decides:
 which stack profiles match, which verification capabilities are configured / installed, which ratcheted
 schema-v2 hooks to scaffold, and the Python architecture baseline (ADP cycles, Pure Core I/O imports and
 SDP violations) that lets a legacy repo pass `harness init --prove` while any NEW violation fails.

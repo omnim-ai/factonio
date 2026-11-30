@@ -1,0 +1,731 @@
+"""Harness runtime primitives: read-only git, filesystem walks, discovery, hook execution and tree snapshots.
+
+Patchable seams (`_git_ro`, `_run_command`, `_run_doctor`, `_MAX_LIVE_SCAN`, `run_git`, `shutil`, `subprocess`, ...)
+are read from the `harness` package facade at call time (`facade()`), so `mock.patch("factonio.harness.<name>")`
+reaches every module of the package.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable, Optional
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
+    tomllib = None  # type: ignore[assignment]
+
+from ..git_cli import is_git_repo, run_git as run_git, run_git_ro
+from ..vocabulary import HOOK_KINDS
+from .markdown import effective_hooks_and_phases, split_sections
+from .schema import (
+    DEFAULT_HOOK_TIMEOUT,
+    HARNESS_DIR_NAME,
+    HARNESS_JSON_NAME,
+    HARNESS_SCHEMA_VERSION,
+    INVARIANT_SKIP_DIRS,
+    MAX_DEPTH,
+    MAX_FILE_BYTES,
+    MAX_OUTPUT_CHARS,
+    MAX_SCAN_FILES,
+    REQUIRED_SECTIONS,
+    SKIP_DIRS,
+    VERIFY_MD_NAME,
+    glob_matches,
+    is_str_list,
+    schema_deprecation_error,
+    str_list,
+    validate_hooks,
+    validate_ref,
+    validate_sensitivity_probes,
+)
+
+
+def facade() -> ModuleType:
+    """The `harness` package module, where every patchable seam is looked up at call time."""
+    return sys.modules[__name__.rpartition(".")[0]]
+
+
+GITHUB_REMOTE_RE = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?\Z")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    """Read-only git probe: never refreshes/rewrites the index or takes optional locks; never raises."""
+    return run_git_ro(args, cwd=repo_path, timeout=timeout, capture_errors=True)
+
+
+def is_git_repo_path(repo_path: Path) -> bool:
+    return is_git_repo(repo_path)
+
+
+def head_commit(repo_path: Path) -> Optional[str]:
+    proc = facade()._git_ro(repo_path, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
+def resolve_commit(repo_path: Path, ref: str) -> Optional[str]:
+    proc = facade()._git_ro(repo_path, ["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"])
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
+def read_text(path: Path, limit: int = MAX_FILE_BYTES) -> str:
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(limit)
+    except OSError:
+        return ""
+    return data.decode("utf-8", errors="replace")
+
+
+def tail(text: Optional[str], limit: int = MAX_OUTPUT_CHARS) -> str:
+    text = text or ""
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def harness_paths(repo_path: Path) -> tuple[Path, Path, Path]:
+    hdir = repo_path / HARNESS_DIR_NAME
+    return hdir, hdir / VERIFY_MD_NAME, hdir / HARNESS_JSON_NAME
+
+
+def origin_full_repo(repo_path: Path) -> Optional[str]:
+    proc = facade()._git_ro(repo_path, ["remote", "get-url", "origin"])
+    m = GITHUB_REMOTE_RE.search(proc.stdout.strip()) if proc.returncode == 0 else None
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def resolve_repo(repo_spec: Any) -> dict[str, Any]:
+    """Resolve a registered repo (slug / owner/repo) or a local directory path."""
+    spec = str(repo_spec or "").strip()
+    if not spec:
+        raise ValueError("repo is required (registered slug, 'owner/repo', or a local path)")
+    try:
+        from ..config import get_repo
+
+        entry = get_repo(spec)
+    except Exception:
+        entry = None
+    if entry and entry.get("path"):
+        path = Path(str(entry["path"])).expanduser()
+        if not path.is_dir():
+            raise ValueError(f"Registered repo {spec!r} has no local checkout at {path}")
+        return {"path": path.resolve(), "repo": str(entry.get("repo") or spec), "slug": str(entry.get("slug") or "")}
+    path = Path(spec).expanduser()
+    if path.is_dir():
+        path = path.resolve()
+        return {"path": path, "repo": origin_full_repo(path) or path.name, "slug": ""}
+    raise ValueError(
+        f"Repository {spec!r} is neither registered with Factonio nor an existing local directory."
+    )
+
+
+def walk_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> tuple[list[str], bool]:
+    """Bounded walk returning POSIX relative paths (skipping vendored/cache dirs)."""
+    files: list[str] = []
+    truncated = False
+    root_depth = len(repo_path.parts)
+    for dirpath, dirnames, filenames in os.walk(repo_path):
+        depth = len(Path(dirpath).parts) - root_depth
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in skip_dirs and not d.endswith(".egg-info") and depth < MAX_DEPTH
+        )
+        for name in sorted(filenames):
+            rel = (Path(dirpath) / name).relative_to(repo_path).as_posix()
+            files.append(rel)
+            if len(files) >= MAX_SCAN_FILES:
+                return files, True
+    return files, truncated
+
+
+def list_repo_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> tuple[list[str], bool]:
+    """Tracked + untracked (non-ignored) files via read-only git, else a bounded walk."""
+    if is_git_repo_path(repo_path):
+        proc = facade()._git_ro(repo_path, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
+        if proc.returncode == 0:
+            seen: set[str] = set()
+            files: list[str] = []
+            for rel in proc.stdout.split("\0"):
+                if not rel or rel in seen:
+                    continue
+                if any(part in skip_dirs for part in rel.split("/")[:-1]):
+                    continue
+                if not (repo_path / rel).exists():
+                    continue
+                seen.add(rel)
+                files.append(rel)
+            files.sort()
+            truncated = len(files) > MAX_SCAN_FILES
+            return files[:MAX_SCAN_FILES], truncated
+    return walk_files(repo_path, skip_dirs)
+
+
+def invariant_files(root: Path) -> list[str]:
+    return list_repo_files(root, INVARIANT_SKIP_DIRS)[0]
+
+
+def load_toml(path: Path) -> dict[str, Any]:
+    if tomllib is None or not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(read_text(path))
+    except Exception:
+        return {}
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(read_text(path))
+    except (ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def atomic_write(path: Path, content: str | bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+TreeSnapshot = Optional[dict[str, tuple[Any, ...]]]
+
+
+def lstat_entry(path: Path, strict: bool) -> tuple[Any, ...]:
+    """One path's exact `lstat` state (never following a symlink). ``strict`` raises on an unreadable file or
+    a special file (FIFO, socket, device); otherwise those become ``("error",)`` / ``("other", ...)``."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return ("link", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if stat.S_ISREG(st.st_mode):
+        try:
+            return ("file", path.read_bytes(), stat.S_IMODE(st.st_mode))
+        except OSError:
+            if strict:
+                raise
+            return ("error",)
+    if strict:
+        raise OSError(f"cannot snapshot special file {path}")
+    return ("other", stat.S_IFMT(st.st_mode))
+
+
+def raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def snapshot_tree(top: Path, *, strict: bool = True) -> TreeSnapshot:
+    """Exact `lstat` state of ``top`` itself (key ``""``) and everything under it (dirs + mode, regular-file
+    bytes + mode, symlink targets; never following a symlink), or None when ``top`` does not exist.
+
+    ``strict`` (the pre-proof snapshot) raises ``OSError`` on any unreadable directory, file, or special file:
+    an incomplete snapshot would make `restore_tree` delete the entries it could not see."""
+    if not os.path.lexists(top):
+        return None
+    if strict and (top.is_symlink() or not top.is_dir()):
+        raise OSError(f"{top} is a symlink or non-directory")
+    snap: dict[str, tuple[Any, ...]] = {"": lstat_entry(top, strict)}
+    if snap[""][0] != "dir":
+        return snap
+    onerror = raise_walk_error if strict else None
+    for dirpath, dirnames, filenames in os.walk(top, onerror=onerror, followlinks=False):
+        for name in [*dirnames, *filenames]:
+            path = Path(dirpath) / name
+            snap[path.relative_to(top).as_posix()] = lstat_entry(path, strict)
+    return snap
+
+
+def remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        facade().shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def make_tree_writable(top: Path) -> None:
+    """``chmod u+rwx`` ``top`` and every real directory below it (symlinks are never followed or chmodded)."""
+    os.chmod(top, stat.S_IMODE(os.lstat(top).st_mode) | 0o700)
+    for dirpath, dirnames, _ in os.walk(top, followlinks=False):
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(path, stat.S_IMODE(mode) | 0o700)
+
+
+def restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any, ...]]) -> None:
+    if want[0] == "dir":
+        path.mkdir(exist_ok=True)
+    elif want[0] == "link" and not os.path.lexists(path):
+        os.symlink(want[1], path)
+    elif want[0] == "file":
+        if current != want:
+            atomic_write(path, want[1])
+        os.chmod(path, want[2])
+
+
+def restore_tree(top: Path, snap: TreeSnapshot) -> None:
+    """Restore ``top`` byte-for-byte to `snapshot_tree` state ``snap`` (removing it when ``snap`` is None). A
+    ``top`` replaced by a symlink or file is unlinked, never followed."""
+    _prepare_restore_root(top)
+    if snap is None or snap[""][0] != "dir":
+        if os.path.lexists(top):
+            facade().shutil.rmtree(top)
+        if snap is not None:
+            restore_entry(top, snap[""], None)
+        return
+    current = snapshot_tree(top, strict=False) or {}
+    _prune_unexpected_entries(top, current, snap)
+    top.mkdir(exist_ok=True)
+    for rel in sorted((r for r in snap if r), key=lambda r: r.count("/")):
+        restore_entry(top / rel, snap[rel], current.get(rel))
+    _restore_dir_modes(top, snap)
+
+
+def _prepare_restore_root(top: Path) -> None:
+    """Unlink a ``top`` replaced by a symlink or file (never followed); make a real directory writable."""
+    if os.path.lexists(top) and (top.is_symlink() or not top.is_dir()):
+        os.unlink(top)
+    elif os.path.lexists(top):
+        make_tree_writable(top)
+
+
+def _prune_unexpected_entries(top: Path, current: dict[str, tuple[Any, ...]], snap: dict[str, tuple[Any, ...]]) -> None:
+    """Remove (deepest first) every entry that is absent from ``snap`` or changed its type or symlink target."""
+    for rel in sorted(current, key=lambda r: r.count("/"), reverse=True):
+        cur, want = current[rel], snap.get(rel)
+        if rel and (want is None or cur[0] != want[0] or (cur[0] == "link" and cur != want)):
+            if os.path.lexists(top / rel):
+                remove_path(top / rel)
+
+
+def _restore_dir_modes(top: Path, snap: dict[str, tuple[Any, ...]]) -> None:
+    """Restore directory modes last and deepest first, so a read-only directory never blocks its children."""
+    for rel, want in sorted(snap.items(), key=lambda kv: kv[0].count("/") + bool(kv[0]), reverse=True):
+        if want[0] == "dir":
+            os.chmod(top / rel, want[1])
+
+
+def discover_harness(repo_path: str | Path) -> dict[str, Any]:
+    """Read-only discovery of `<repo>/.factonio/` (full harness or a hand-authored `verify.md` only)."""
+    root = Path(repo_path).expanduser()
+    hdir, verify_md, harness_json = harness_paths(root)
+    has_md = verify_md.is_file()
+    has_json = harness_json.is_file()
+    md_text = read_text(verify_md) if has_md else ""
+    sections_map = split_sections(md_text) if has_md else {}
+    sections = list(sections_map)
+    manifest: Optional[dict[str, Any]] = None
+    manifest_error: Optional[str] = None
+    if has_json:
+        try:
+            loaded = json.loads(read_text(harness_json))
+            if isinstance(loaded, dict):
+                manifest = loaded
+            else:
+                manifest_error = "harness.json must contain a JSON object"
+        except ValueError as exc:
+            manifest_error = f"harness.json is not valid JSON: {exc}"
+    hooks, phases = effective_hooks_and_phases(manifest, sections_map if has_md else None)
+    return {
+        "present": has_md,
+        "schema_error": schema_deprecation_error(manifest, hooks),
+        "mode": "full" if (has_md and has_json) else ("verify_md_only" if has_md else ("json_only" if has_json else "absent")),
+        "harness_dir": str(hdir),
+        "verify_md": str(verify_md) if has_md else None,
+        "harness_json": str(harness_json) if has_json else None,
+        "sections": sections,
+        "missing_sections": [s for s in REQUIRED_SECTIONS if s not in sections_map] if has_md else list(REQUIRED_SECTIONS),
+        "manifest": manifest,
+        "manifest_error": manifest_error,
+        "phases": phases,
+        "hooks": hooks,
+        "sensitivity_probes": discovered_probes(manifest),
+    }
+
+
+def discovered_probes(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The manifest's valid `sensitivity_probes` (``[]`` when absent or invalid: `check` reports the error)."""
+    try:
+        return validate_sensitivity_probes((manifest or {}).get("sensitivity_probes"))
+    except ValueError:
+        return []
+
+
+def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any]:
+    """Dashboard-safe `.factonio/` summary from direct file reads only.
+
+    Runs no subprocess, git command, Doctor check or hook. A missing or non-directory path reads as
+    absent; malformed `harness.json` (invalid JSON, non-object, a schema_version other than 2, non-list
+    or non-object hooks) or a deprecated/unknown hook kind sets ``has_manifest_error`` instead of raising.
+    """
+    summary: dict[str, Any] = {
+        "present": False,
+        "mode": "absent",
+        "required_hooks": 0,
+        "optional_hooks": 0,
+        "invariant_hooks": 0,
+        "formal_spec_hooks": 0,
+        "visual_diff_hooks": 0,
+        "frozen_visual_hooks": 0,
+        "has_manifest_error": False,
+    }
+    if not repo_path or not str(repo_path).strip():
+        return summary
+    try:
+        root = Path(repo_path).expanduser()
+        if not root.is_dir():
+            return summary
+        info = discover_harness(root)
+    except (OSError, ValueError):
+        return {**summary, "has_manifest_error": True}
+    manifest = info.get("manifest")
+    # An omitted "hooks" key is valid; an explicit null (or any non-list) is a schema error.
+    raw_hooks = manifest.get("hooks", []) if isinstance(manifest, dict) else []
+    error = bool(info.get("manifest_error")) or (
+        isinstance(manifest, dict)
+        and (
+            type(manifest.get("schema_version")) is not int
+            or manifest.get("schema_version") != HARNESS_SCHEMA_VERSION
+            or not isinstance(raw_hooks, list)
+            or not all(isinstance(h, dict) for h in raw_hooks)
+        )
+    )
+    hooks = [h for h in info.get("hooks") or [] if isinstance(h, dict)]
+    error = error or any("kind" in h and h["kind"] not in HOOK_KINDS for h in hooks)
+    formal = sum(1 for h in hooks if h.get("kind") == "formal_spec")
+    visual = [h for h in hooks if h.get("kind") == "visual_diff"]
+    summary.update({
+        "present": bool(info.get("present")),
+        "mode": str(info.get("mode") or "absent"),
+        "required_hooks": sum(1 for h in hooks if h.get("optional") is not True),
+        "optional_hooks": sum(1 for h in hooks if h.get("optional") is True),
+        # `invariant_hooks` is the Desktop UI's field for formal-model hooks: in schema v2 it counts `formal_spec`.
+        "invariant_hooks": formal,
+        "formal_spec_hooks": formal,
+        "visual_diff_hooks": len(visual),
+        "frozen_visual_hooks": sum(
+            1 for h in visual if is_str_list(h.get("baseline_paths"), non_empty_items=True) and h["baseline_paths"] and h.get("frozen_baseline") is not False
+        ),
+        "has_manifest_error": bool(error),
+    })
+    return summary
+
+
+def show_harness(repo_spec: str) -> dict[str, Any]:
+    """Return discovered harness metadata, parsed `harness.json`, and `verify.md` content."""
+    target = resolve_repo(repo_spec)
+    info = discover_harness(target["path"])
+    content = read_text(Path(info["verify_md"])) if info["verify_md"] else None
+    return {
+        "ok": bool(info["present"]),
+        "repo": target["repo"],
+        "repo_path": str(target["path"]),
+        **info,
+        "verify_md_content": content,
+        **({} if info["present"] else {"error": f"No {HARNESS_DIR_NAME}/{VERIFY_MD_NAME} found; run `hermes factonio harness init`."}),
+    }
+
+
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    """SIGKILL the command's whole process group (POSIX) so shell descendants cannot outlive a timeout."""
+    if os.name != "posix":
+        proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        proc.poll()  # reap the leader so its zombie does not keep the group alive
+        try:
+            os.killpg(proc.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.02)
+
+
+def run_command_default(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, str]] = None) -> dict[str, Any]:
+    started = time.monotonic()
+    shell = isinstance(command, str)
+    # A dedicated session/process group lets a timeout kill every descendant, not just `/bin/sh`.
+    isolation: dict[str, Any] = (
+        {"start_new_session": True} if os.name == "posix"
+        else {"creationflags": getattr(facade().subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    )
+    code: Optional[int] = None
+    # Raw bytes: CQS digests must see CRLF vs LF and invalid UTF-8; only the tails are decoded.
+    out, err, timed_out = b"", b"", False
+    try:
+        proc = facade().subprocess.Popen(
+            command, cwd=str(cwd), shell=shell, stdin=facade().subprocess.DEVNULL, stdout=facade().subprocess.PIPE,
+            stderr=facade().subprocess.PIPE, env=env, **isolation,
+        )
+    except OSError as exc:
+        code, err = 127, str(exc).encode("utf-8", "replace")
+    else:
+        try:
+            try:
+                out, err = proc.communicate(timeout=timeout)
+                code = proc.returncode
+            except facade().subprocess.TimeoutExpired:
+                timed_out = True
+                kill_process_tree(proc)
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except facade().subprocess.TimeoutExpired:  # a descendant escaped the group and holds the pipes
+                    out, err = b"", b""
+                err = ((err or b"") + f"\nTimed out after {timeout}s".encode()).strip()
+        finally:
+            if proc.poll() is None:
+                kill_process_tree(proc)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            proc.wait()
+    return {
+        "command": command,
+        "exit_code": code,
+        "ok": code == 0 and not timed_out,
+        "timed_out": timed_out,
+        "duration_s": round(time.monotonic() - started, 3),
+        "stdout": tail((out or b"").decode("utf-8", errors="replace")),
+        "stderr": tail((err or b"").decode("utf-8", errors="replace")),
+        "stdout_sha256": hashlib.sha256(out or b"").hexdigest(),
+        "stderr_sha256": hashlib.sha256(err or b"").hexdigest(),
+    }
+
+
+HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
+    "formal_spec": (("trace_config", "FACTONIO_FORMAL_TRACE_CONFIG"),),
+    "code_health": (("max_crap", "FACTONIO_MAX_CRAP"), ("max_clone_percent", "FACTONIO_MAX_CLONE_PERCENT")),
+    "mutation": (("manifest_path", "FACTONIO_MUTATION_MANIFEST"), ("min_kill_rate", "FACTONIO_MIN_KILL_RATE"),
+                 ("max_mutants", "FACTONIO_MAX_MUTANTS")),
+}
+
+
+def hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> Optional[dict[str, str]]:
+    """The hook's environment: declared thresholds reach the committed command as `FACTONIO_*` variables."""
+    extra: dict[str, str] = {}
+    if "max_diff" in hook:
+        extra["FACTONIO_MAX_DIFF"] = repr(hook["max_diff"])
+    if base_ref is not None:
+        extra["FACTONIO_BASE_REF"] = base_ref
+    for key, var in HOOK_ENV_VARS.get(hook["kind"], ()):
+        if key in hook:
+            extra[var] = hook[key] if isinstance(hook[key], str) else repr(hook[key])
+    if hook["kind"] in ("code_health", "mutation"):
+        extra["FACTONIO_CHANGED_ONLY"] = "1" if hook.get("changed_only", True) else "0"
+    return {**os.environ, **extra} if extra else None
+
+
+def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
+                    kinds: Optional[list[str]]) -> list[dict[str, Any]]:
+    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``."""
+    bad = [k for k in kinds or [] if k not in HOOK_KINDS]
+    if bad:
+        raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
+    if hooks is None:
+        info = discover_harness(root)
+        if info["schema_error"]:
+            raise ValueError(info["schema_error"])
+        hooks = info["hooks"]
+    hook_list = validate_hooks(hooks)
+    return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]
+
+
+def run_harness_hooks(
+    repo_path: str | Path,
+    *,
+    hooks: Optional[list[dict[str, Any]]] = None,
+    kinds: Optional[list[str]] = None,
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+    base_ref: Optional[str] = None,
+) -> dict[str, Any]:
+    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. ``base_ref``
+    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base."""
+    root = Path(repo_path).expanduser()
+    base_ref = validate_ref(base_ref) if base_ref is not None else None
+    hook_list = selected_hooks(root, hooks, kinds)
+    results: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    failed_required: list[str] = []
+    for hook in hook_list:
+        res = facade()._run_command(hook["command"], root, int(hook.get("timeout") or timeout), hook_env(hook, base_ref))
+        entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res}
+        results.append(entry)
+        if not res["ok"]:
+            why = "timed out" if res["timed_out"] else f"exit {res['exit_code']}"
+            if hook["optional"]:
+                warnings.append(f"Optional hook {hook['name']!r} ({hook['kind']}) failed: {why}")
+            else:
+                failed_required.append(hook["name"])
+    return {
+        "ok": not failed_required,
+        "ran": len(results),
+        "passed": sum(1 for r in results if r["ok"]),
+        "failed_required": failed_required,
+        "warnings": warnings,
+        "results": results,
+    }
+
+
+def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT) -> dict[str, Any]:
+    results = [facade()._run_command(cmd, root, timeout) for cmd in commands]
+    return {"ok": all(r["ok"] for r in results), "ran": len(results), "results": results}
+
+
+def path_fingerprint(path: Path) -> tuple[Any, ...]:
+    """`lstat`-based identity of one path (never following a symlink): regular files and directories include their
+    permission bits (a `chmod` is a mutation); regular files also include a SHA-256."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return ("missing",)
+    except OSError as exc:
+        return ("error", exc.errno)
+    if stat.S_ISLNK(st.st_mode):
+        return ("link", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if not stat.S_ISREG(st.st_mode):
+        return ("other", stat.S_IFMT(st.st_mode))
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        return ("error", exc.errno)
+    return ("reg", stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, digest.hexdigest())
+
+
+def is_real_file_under(base: Path, rel: str, leaf: Callable[[int], bool] = stat.S_ISREG) -> bool:
+    """Whether every ancestor of ``rel`` below ``base`` is a real directory and the leaf a real regular file (or
+    whatever ``leaf`` accepts, e.g. `stat.S_ISLNK`)."""
+    cur = base
+    parts = rel.split("/")
+    try:
+        for n, comp in enumerate(parts):
+            cur = cur / comp
+            mode = os.lstat(cur).st_mode
+            if not (leaf(mode) if n == len(parts) - 1 else stat.S_ISDIR(mode)):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def dead_globs(manifest: Optional[dict[str, Any]], files: list[str]) -> list[dict[str, str]]:
+    dead: list[dict[str, str]] = []
+    if not manifest or not isinstance(manifest.get("feature_map"), list):
+        return dead
+    for feat in manifest["feature_map"]:
+        if not isinstance(feat, dict):
+            continue
+        for pattern in str_list(feat.get("paths")):
+            if pattern.strip() and not any(glob_matches(pattern, f) for f in files):
+                dead.append({"feature": str(feat.get("id")), "glob": pattern})
+    return dead
+
+
+def verify_md_hook_errors(info: dict[str, Any]) -> list[str]:
+    """Schema errors of hooks sourced from verify.md (no harness.json, or one without `hooks`), which
+    `validate_manifest` never sees."""
+    manifest = info.get("manifest")
+    if not info.get("present") or not info.get("hooks") or (manifest is not None and manifest.get("hooks") is not None):
+        return []
+    try:
+        validate_hooks(info["hooks"])
+    except ValueError as exc:
+        return [f"{VERIFY_MD_NAME} hooks invalid: {exc}"]
+    return []
+
+
+def audit_base(root: Path, base_ref: Optional[str], manifest: Optional[dict[str, Any]]) -> tuple[Optional[str], str]:
+    if base_ref:
+        ref = validate_ref(base_ref)
+        sha = resolve_commit(root, ref)
+        if not sha:
+            raise ValueError(f"base_ref {ref!r} does not resolve to a commit in {root}")
+        return sha, "base_ref"
+    recorded = (manifest or {}).get("base_commit")
+    if isinstance(recorded, str) and recorded.strip():
+        sha = resolve_commit(root, recorded.strip())
+        if sha:
+            return sha, "harness.json base_commit"
+    proc = facade()._git_ro(root, ["log", "-1", "--format=%H", "--", HARNESS_DIR_NAME])
+    sha = proc.stdout.strip()
+    if proc.returncode == 0 and sha:
+        return sha, f"last commit touching {HARNESS_DIR_NAME}/"
+    return None, "none"
+
+
+def changed_files(
+    root: Path, base_sha: Optional[str], *, include_harness_dir: bool = False, trust_filemode: bool = False,
+    failed: Optional[list[str]] = None,
+) -> list[str]:
+    """Paths changed in ``base_sha..HEAD`` plus the working tree; ``trust_filemode`` forces `core.filemode=true` so
+    an exec-bit flip is never hidden by a repository's `core.filemode=false`. Each failing git probe is appended
+    to ``failed`` when given."""
+    failures = failed if failed is not None else []
+    changed: set[str] = set()
+    filemode = ["-c", "core.filemode=true"] if trust_filemode else []
+    if base_sha:
+        proc = facade()._git_ro(root, ["diff", "--name-only", "-z", "--no-renames", base_sha, "HEAD"], timeout=60)
+        if proc.returncode == 0:
+            changed.update(p for p in proc.stdout.split("\0") if p)
+        else:
+            failures.append("git diff")
+    proc = facade()._git_ro(root, [*filemode, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+                   timeout=60)
+    if proc.returncode == 0:
+        for rec in proc.stdout.split("\0"):
+            if len(rec) > 3:
+                changed.add(rec[3:])
+    else:
+        failures.append("git status")
+    if include_harness_dir:
+        return sorted(changed)
+    return sorted(p for p in changed if not (p == HARNESS_DIR_NAME or p.startswith(HARNESS_DIR_NAME + "/")))
+
+
+def frozen_baseline_base(root: Path, base_ref: Optional[str], base_sha: Optional[str]) -> Optional[str]:
+    """Audit baseline for frozen files: ``base_ref`` when given, else the last commit touching `.factonio/`
+    (baselines committed together with the harness are the frozen bar), else the audit base."""
+    if base_ref:
+        return base_sha
+    proc = facade()._git_ro(root, ["log", "-1", "--format=%H", "--", HARNESS_DIR_NAME])
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else base_sha
