@@ -1258,8 +1258,12 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertIn("--fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary))", self.css)
 
     def test_flow_svg_has_no_inline_paint_or_marker_ids(self):
-        start = self.src.index("function UnitFlowSvg")
-        flow_src = self.src[self.src.index("// Architecture-diagram grammar"): self.src.index("const FRAME_LINK", start)]
+        # The flow grammar block: FLOW_WORD through the end of UnitFlowSvg (bundle-format agnostic).
+        start = re.search(r"(?:const|var) FLOW_WORD = ", self.src).start()
+        end = self.src.index("\n}\n", self.src.index("function UnitFlowSvg(", start))
+        flow_src = self.src[start:end]
+        self.assertIn("function flowIcon(", flow_src)
+        self.assertIn("function FlowLoop(", flow_src)
         self.assertNotRegex(flow_src, r"\b(fill|stroke)\s*:\s*['\"]")
         self.assertNotIn("marker", flow_src)
         self.assertNotRegex(flow_src, r"\bid\s*:")
@@ -1277,7 +1281,7 @@ class TestSidebarIaV2Styles(unittest.TestCase):
 
     def test_polish_fix_round_cues_are_amber(self):
         self.assertIn("var(--fc-sb-warn-text)", _rule(self.css, '.fc-sb-flow-loop[data-state="active"] .fc-sb-flow-pill'))
-        self.assertIn("'fc-sb-tag fc-sb-fixtag', 'data-tone': 'warn'", self.src)
+        self.assertRegex(self.src, r"['\"]fc-sb-tag fc-sb-fixtag['\"], ['\"]data-tone['\"]: ['\"]warn['\"]")
         self.assertIn("var(--fc-sb-warn)", _rule(self.css, '.fc-sb-flow-loop[data-state="active"] .arc'))
 
     def test_polish_publish_cta_is_solid_accent(self):
@@ -1334,18 +1338,18 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertIn("animation: none", _rule(self.css, ".fc-sb-rdot"))
 
     def test_git_merge_icon_is_a_12px_stroke_svg(self):
-        self.assertIn("merge: 'M3 10.5V4.5a4.5 4.5 0 0 0 4.5 4.5", self.src)
-        self.assertIn("'data-icon': name", self.src)
+        self.assertRegex(self.src, r"merge: ['\"]M3 10\.5V4\.5a4\.5 4\.5 0 0 0 4\.5 4\.5")
+        self.assertRegex(self.src, r"['\"]data-icon['\"]: name\b")
         self.assertIn("width: 12px; height: 12px", _rule(self.css, 'svg.fc-sb-i[data-icon="merge"]'))
 
     def test_polish_narrow_pane_branch_cap_and_short_panel_summary(self):
         self.assertIn("max-width: 38%", _rule(self.css, ".fc-sb-branch"))
         self.assertIn("text-overflow: ellipsis", _rule(self.css, ".fc-sb-branch"))
-        self.assertIn("return 'Vendors disagree'", self.src)
+        self.assertRegex(self.src, r"return ['\"]Vendors disagree['\"]")
         self.assertNotIn("Diff check · Vendors disagree", self.src)
 
     def test_polish_superseded_history_rows_use_muted_x_icon(self):
-        self.assertIn("sup ? jsx(SbIcon, { name: 'x', className: 'fc-sb-i--sup' }", self.src)
+        self.assertRegex(self.src, r"sup \? jsx\(SbIcon, \{ name: ['\"]x['\"], className: ['\"]fc-sb-i--sup['\"] \}")
         self.assertIn("var(--ui-text-tertiary)", _rule(self.css, ".fc-sb-i--sup"))
 
 

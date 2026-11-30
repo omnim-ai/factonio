@@ -482,9 +482,10 @@ class TestArchiveStatic(unittest.TestCase):
         self.assertIn("var(--ui-text-tertiary)", " ".join(rules))
 
     def test_trail_vocabulary_for_close_and_archive(self):
-        self.assertIn("close_pr: 'PR closed'", self.src)
-        self.assertIn("archive_workstream: 'Workstream archived'", self.src)
-        self.assertIn("superseded: 'info', abandoned: 'warn', archived: 'info'", self.src)
+        q = r"['\"]"
+        self.assertRegex(self.src, rf"close_pr: {q}PR closed{q}")
+        self.assertRegex(self.src, rf"archive_workstream: {q}Workstream archived{q}")
+        self.assertRegex(self.src, rf"superseded: {q}info{q},\s+abandoned: {q}warn{q},\s+archived: {q}info{q}")
 
     def test_sidebar_never_polls_github(self):
         self.assertNotRegex(self.src, r"api\.github\.com")

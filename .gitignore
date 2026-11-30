@@ -11,3 +11,6 @@ build/
 # `uv run` treats the pyproject.toml lint/type config as a virtual project and creates these.
 .venv/
 uv.lock
+# JS/TS tooling (`bun install`) and Stryker sandboxes; desktop/plugin.js is the committed bundle.
+node_modules/
+.stryker-tmp/

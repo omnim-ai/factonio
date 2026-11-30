@@ -1,0 +1,25 @@
+{
+  "name": "factonio-desktop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:desktop": "bun scripts/build-desktop.ts",
+    "desktop:typecheck": "bun scripts/desktop-gate.ts typecheck",
+    "desktop:lint": "bun scripts/desktop-gate.ts lint",
+    "desktop:arch": "bun scripts/desktop-gate.ts arch",
+    "desktop:test": "bun scripts/desktop-gate.ts test",
+    "desktop:health": "bun scripts/desktop-gate.ts health",
+    "desktop:mutation": "bun scripts/desktop-gate.ts mutation"
+  },
+  "devDependencies": {
+    "@stryker-mutator/core": "10.1.1",
+    "@types/bun": "1.4.5",
+    "@types/react": "19.3.3",
+    "dependency-cruiser": "18.9.0",
+    "fast-check": "4.11.0",
+    "jscpd": "4.0.5",
+    "oxlint": "1.96.0",
+    "tsrs": "7.1.0-beta.tsrs6",
+    "typescript": "5.9.3"
+  }
+}

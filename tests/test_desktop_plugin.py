@@ -34,6 +34,24 @@ except ImportError:
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 PLUGIN_JS = PLUGIN_ROOT / "desktop" / "plugin.js"
+# desktop/plugin.js is emitted by `bun run build:desktop`, which lowers module-scope `const` to
+# `var` and prints string literals with double quotes; these source-text helpers accept both.
+_STYLES_OPEN_RE = re.compile(r"(?:const|var)\s+STYLES\s*=\s*`")
+_IMPORT_LINE_RE = re.compile(r"^import .* from ['\"]([^'\"]+)['\"]", re.M)
+_IMPORT_CLOSE_RE = re.compile(r"^} from ['\"]([^'\"]+)['\"]", re.M)
+
+
+def _styles_sheet(source):
+    """The STYLES template literal, from its declaration up to the closing backtick."""
+    m = _STYLES_OPEN_RE.search(source)
+    if m is None:
+        raise AssertionError("desktop/plugin.js has no STYLES template literal")
+    return source[m.start() : source.index("`", m.end())]
+
+
+def _bundle_imports(source):
+    """Every module specifier of the bundle's single- and multi-line static imports."""
+    return _IMPORT_LINE_RE.findall(source) + _IMPORT_CLOSE_RE.findall(source)
 PHASES = ["define", "design", "implement", "verify", "watchdog"]
 DISPLAY = {"implement": "build"}
 
@@ -4651,8 +4669,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(s["panelReeval"], {"label": "Re-evaluate verification panel", "text": "Re-evaluate", "title": "Re-evaluate verification panel"})
         self.assertEqual((s["arenaCompact"], s["panelCompact"]), ("false", "true"))
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         rules = [ln for ln in styles.splitlines() if "fc-sb-reeval-l" in ln]
         self.assertEqual(rules, ["@container (max-width: 240px) { .fc-sb-reeval-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }"])
         self.assertNotIn("max-width: 340px", styles)
@@ -4669,8 +4686,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_sidebar_triage_styles(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         for needed in (
             ".fc-sb-stats { display: grid; grid-template-columns: minmax(0, 0.78fr) minmax(0, 0.92fr) minmax(0, 1.52fr) minmax(0, 0.78fr); gap: 3px; }",
             ".fc-sb-ws { min-width: 0; border-bottom: 1px solid var(--ui-stroke-tertiary); }",
@@ -4704,8 +4720,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_sidebar_styles_use_theme_tokens_only(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         sb_rules = [line for line in styles.splitlines() if ".fc-sb" in line]
         self.assertTrue(sb_rules)
         for line in sb_rules:
@@ -4716,7 +4731,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn(".fc-pane {", styles)
         for kept in (".fc-page", ".fc-settings", ".fc-step", ".fc-pill"):
             self.assertIn(kept, styles)
-        for imp in re.findall(r"^import .* from '([^']+)'", source, re.M):
+        imports = _bundle_imports(source)
+        self.assertTrue(imports, "expected the bundle's static imports")
+        for imp in imports:
             self.assertIn(imp, ("@hermes/plugin-sdk", "react", "react/jsx-runtime"))
 
 
@@ -5303,7 +5320,7 @@ class TestDesktopPlugin(unittest.TestCase):
         memo = self.report["trailMemo"]
         self.assertEqual(memo["components"], ["TrailAuditBanner", "TrailFilterBar", "TrailHeader", "TrailLedger", "TrailSection"])
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        self.assertIn("import { useEffect, useMemo, useRef, useState } from 'react'", source)
+        self.assertRegex(source, r"(?m)^import \{ useEffect, useMemo, useRef, useState \} from ['\"]react['\"]")
         self.assertIn("function useTrailState(routeTenant) {", source)
         start = source.index("function TrailSection(")
         body = source[start : source.index("\n}\n", start)]
@@ -5333,8 +5350,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_trail_styles_use_theme_tokens_only(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         trail_rules = [line for line in styles.splitlines() if "fc-trail" in line or "fc-sb-trail" in line or 'fc-sb-tag[data-tone="info"]' in line]
         self.assertGreater(len(trail_rules), 60)
         for line in trail_rules:
@@ -5783,8 +5799,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_publish_policy_styles_and_layout_rules(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         self.assertNotRegex(styles, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(")
         for needed in (
             ".fc-repos-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--ui-stroke-secondary);",
@@ -5806,16 +5821,16 @@ class TestDesktopPlugin(unittest.TestCase):
             widths,
             {"repo": "23", "branch": "9", "gates": "18", "design": "15", "rigor": "10", "act": "25"},
         )
-        self.assertIn("const TRAIL_TONE = {\n  merged: 'ok', pass: 'ok', approved: 'ok', ready: 'ok', published: 'ok',", source)
-        self.assertIn(
-            "const REPO_FIELD_ORDER = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor']",
-            source,
-        )
+        q = r"['\"]"
+        tone_head = r"\s*,\s*".join(rf"{k}:\s*{q}ok{q}" for k in ("merged", "pass", "approved", "ready", "published"))
+        self.assertRegex(source, rf"(?:const|var) TRAIL_TONE = \{{\s*{tone_head},")
+        fields = ("default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor")
+        field_list = r",\s*".join(rf"{q}{f}{q}" for f in fields)
+        self.assertRegex(source, rf"(?:const|var) REPO_FIELD_ORDER = \[{field_list}\]")
 
     def test_repos_editor_styles_use_theme_tokens_only(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         prefixes = (".fc-repos", ".fc-repo-", ".fc-tag", ".fc-ed", ".fc-field", ".fc-input", "select.fc-input", ".fc-alert", ".fc-spin", ".fc-legend", ".fc-sec-sub", ".fc-btn", ".fc-col-", ".fc-th-sub", ".fc-trunc", ".fc-num", ".fc-sr")
         rules = [line for line in styles.splitlines() if line.strip().startswith(prefixes) or line.strip().startswith("@container")]
         self.assertGreater(len(rules), 30)
@@ -6218,8 +6233,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_polish_styles_use_theme_tokens_only(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         block = styles[styles.index("/* v0.2.0 polish") :]
         self.assertNotRegex(block, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(")
         # The sidebar's warn tone now resolves through the shared host-token alias.
@@ -6231,7 +6245,9 @@ class TestDesktopPlugin(unittest.TestCase):
             self.assertIn(needed, styles)
         cols = re.findall(r"\.fc-col-[a-z]+ \{ width: (\d+)%; \}", styles)
         self.assertEqual(sum(int(c) for c in cols), 100)
-        for imp in re.findall(r"^import .* from '([^']+)'", source, re.M):
+        imports = _bundle_imports(source)
+        self.assertTrue(imports, "expected the bundle's static imports")
+        for imp in imports:
             self.assertIn(imp, ("@hermes/plugin-sdk", "react", "react/jsx-runtime"))
 
     # --- Wave 5: workstream modes, /arena, 12-phase trail, harness badge ---------
@@ -6520,8 +6536,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_wave5_styles_tokens_only_and_responsive_rules(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         block = styles[styles.index("/* v0.4.0 Wave 5") :]
         self.assertNotRegex(block, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(")
         self.assertNotIn(".pv-", block)  # preview scaffolding is never ported
@@ -6777,8 +6792,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_cp_styles_tokens_only_and_design_rules(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        start = source.index("const STYLES = `")
-        styles = source[start : source.index("`", start + len("const STYLES = `"))]
+        styles = _styles_sheet(source)
         block = styles[styles.index("/* Decision History + control plane") :]
         self.assertNotRegex(block, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(")
         self.assertNotIn(".pv-", block)
@@ -6801,7 +6815,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("max-height", scroll)
         self.assertNotIn("overflow", scroll)
         self.assertEqual(source.count("setInterval("), 0)
-        imports = re.findall(r"^import .* from '([^']+)'", source, re.M) + re.findall(r"^} from '([^']+)'", source, re.M)
+        imports = _bundle_imports(source)
+        self.assertTrue(imports, "expected the bundle's static imports")
         self.assertEqual(sorted(set(imports)), ["@hermes/plugin-sdk", "react", "react/jsx-runtime"])
 
 
@@ -6929,7 +6944,7 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
     def test_shim_exports_every_react_import_of_plugin(self):
         source = PLUGIN_JS.read_text()
         named = set()
-        for clause in re.findall(r"^import\s*\{([^}]*)\}\s*from\s*'react'", source, re.M):
+        for clause in re.findall(r"^import\s*\{([^}]*)\}\s*from\s*['\"]react['\"]", source, re.M):
             named.update(part.split(" as ")[0].strip() for part in clause.split(",") if part.strip())
         self.assertIn("useMemo", named)
         self.assertLessEqual(named, set(self.report["exports"]))
