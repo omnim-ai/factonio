@@ -60,10 +60,7 @@ def inspect_pr_patch_id(
         base_branch = validate_default_branch(gate.get("base_branch") or gate.get("default_branch") or "main")
         head = validate_git_ref(str(gate.get("head_sha") or ""), "head_sha")
         if fetch:
-            fetch_branch(cwd, remote, base_branch)
-            if not verify_commit(cwd, head):
-                if not (gate.get("head_branch") and fetch_branch(cwd, remote, str(gate["head_branch"]))):
-                    fetch_pull_head(cwd, remote, int(pr_number))
+            _fetch_patch_id_refs(cwd, remote, base_branch, head, gate.get("head_branch"), pr_number)
         resolved_base = validate_git_ref(base_ref, "base_ref") if base_ref else f"{remote}/{base_branch}"
         if not verify_commit(cwd, head):
             return {**out, "base_ref": resolved_base, "error": f"PR head {head} is not available locally (try fetch=True)"}
@@ -74,6 +71,14 @@ def inspect_pr_patch_id(
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {**out, "error": str(exc)}
     return {**out, "ok": True, "base_ref": resolved_base, "merge_base": mb.stdout.strip(), "patch_id": patch_id}
+
+
+def _fetch_patch_id_refs(
+    cwd: Path, remote: str, base_branch: str, head: str, head_branch: Any, pr_number: int
+) -> None:
+    fetch_branch(cwd, remote, base_branch)
+    if not verify_commit(cwd, head) and not (head_branch and fetch_branch(cwd, remote, str(head_branch))):
+        fetch_pull_head(cwd, remote, int(pr_number))
 
 
 def _gh_pr_view(full_repo: str, pr_number: int, fields: str) -> Optional[dict[str, Any]]:
@@ -90,6 +95,40 @@ def _gh_pr_view(full_repo: str, pr_number: int, fields: str) -> Optional[dict[st
     return data if isinstance(data, dict) else None
 
 
+def _verify_or_fetch_commit(cwd: Path, ref: str, fetch_fn: Callable[[], Any]) -> Optional[str]:
+    sha = verify_commit(cwd, ref)
+    if not sha and fetch_fn():
+        sha = verify_commit(cwd, ref)
+    return sha
+
+
+def _resolve_explicit_old_base(cwd: Path, remote: str, old_base_sha: str) -> tuple[Optional[str], str]:
+    ref = validate_git_ref(old_base_sha, "old_base_sha")
+    sha = _verify_or_fetch_commit(cwd, ref, lambda: fetch_refspec(cwd, remote, ref))
+    if not sha:
+        raise RuntimeError(f"old_base_sha {ref!r} is not available locally")
+    return sha, "old_base_sha"
+
+
+def _resolve_parent_pr_base(
+    cwd: Path, full_repo: str, remote: str, parent_pr: int
+) -> Optional[tuple[Optional[str], str]]:
+    parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state") or {}
+    oid = str(parent.get("headRefOid") or "")
+    sha = oid and _verify_or_fetch_commit(cwd, oid, lambda: fetch_pull_head(cwd, remote, parent_pr))
+    return (sha, f"parent_pr #{int(parent_pr)}") if sha else None
+
+
+def _resolve_old_branch_base(
+    cwd: Path, remote: str, old_base_branch: Optional[str], target_base: str
+) -> Optional[tuple[Optional[str], str]]:
+    if not old_base_branch or old_base_branch == target_base:
+        return None
+    fetch_branch(cwd, remote, old_base_branch)
+    sha = verify_commit(cwd, f"refs/remotes/{remote}/{old_base_branch}")
+    return (sha, f"{remote}/{old_base_branch}") if sha else None
+
+
 def _resolve_old_base(
     cwd: Path,
     full_repo: str,
@@ -102,28 +141,13 @@ def _resolve_old_base(
 ) -> tuple[Optional[str], str]:
     """Commit the PR's own commits were stacked on: explicit sha -> parent PR head -> old base branch."""
     if old_base_sha:
-        ref = validate_git_ref(old_base_sha, "old_base_sha")
-        sha = verify_commit(cwd, ref)
-        if not sha and fetch_refspec(cwd, remote, ref):
-            sha = verify_commit(cwd, ref)
-        if not sha:
-            raise RuntimeError(f"old_base_sha {ref!r} is not available locally")
-        return sha, "old_base_sha"
-    if parent_pr is not None:
-        parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state") or {}
-        oid = str(parent.get("headRefOid") or "")
-        if oid:
-            sha = verify_commit(cwd, oid)
-            if not sha and fetch_pull_head(cwd, remote, parent_pr):
-                sha = verify_commit(cwd, oid)
-            if sha:
-                return sha, f"parent_pr #{int(parent_pr)}"
-    if old_base_branch and old_base_branch != target_base:
-        fetch_branch(cwd, remote, old_base_branch)
-        sha = verify_commit(cwd, f"refs/remotes/{remote}/{old_base_branch}")
-        if sha:
-            return sha, f"{remote}/{old_base_branch}"
-    return None, "none"
+        return _resolve_explicit_old_base(cwd, remote, old_base_sha)
+    from_parent = _resolve_parent_pr_base(cwd, full_repo, remote, parent_pr) if parent_pr is not None else None
+    return (
+        from_parent
+        or _resolve_old_branch_base(cwd, remote, old_base_branch, target_base)
+        or (None, "none")
+    )
 
 
 def _record_restack(result: dict[str, Any], *, repo_slug: str, tenant: Optional[str],
@@ -300,6 +324,66 @@ def _restack_in_worktree(
     return finish(ok=True)
 
 
+def _initial_restack_result(gate: dict[str, Any], full_repo: str, pr_number: int, dry_run: bool) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "repo": full_repo,
+        "pr_number": pr_number,
+        "head_branch": gate.get("head_branch"),
+        "old_head_sha": gate.get("head_sha"),
+        "new_head_sha": None,
+        "old_base_branch": gate.get("base_branch"),
+        "target_base": None,
+        "old_base_commit": None,
+        "old_base_source": None,
+        "rebase_mode": None,
+        "before_patch_id": None,
+        "after_patch_id": None,
+        "verdict_continuous": False,
+        "reverify_required": True,
+        "conflict": False,
+        "conflict_files": [],
+        "pushed": False,
+        "retargeted": False,
+        "dry_run": bool(dry_run),
+        "noop": False,
+    }
+
+
+def _validate_restack_gate(
+    gate: dict[str, Any], cwd: Optional[Path], pr_number: int, new_base: Optional[str]
+) -> tuple[Optional[str], Optional[Path], tuple[str, str, str]]:
+    """Refusal message (or None), checkout, and validated ``(head_branch, old_head, target_base)``."""
+    unset = ("", "", "")
+    if not gate.get("ok"):
+        return str(gate.get("error") or "PR gate inspection failed"), None, unset
+    if str(gate.get("state") or "").upper() != "OPEN":
+        return f"PR #{pr_number} is {gate.get('state')}; only OPEN PRs can be restacked", None, unset
+    if cwd is None:
+        return "local checkout not registered or missing", None, unset
+    try:
+        head_branch = validate_default_branch(str(gate.get("head_branch") or ""))
+        old_head = validate_git_ref(str(gate.get("head_sha") or ""), "head_sha")
+        target_base = validate_default_branch(new_base or gate.get("default_branch") or "main")
+    except ValueError as exc:
+        return str(exc), None, unset
+    return None, cwd, (head_branch, old_head, target_base)
+
+
+def _record_before_patch_id(result: dict[str, Any], cwd: Path, head: str, before_ref: str) -> None:
+    try:
+        result["before_patch_id"] = compute_patch_id(cwd, head, base_ref=before_ref)
+    except (ValueError, RuntimeError) as exc:
+        result["before_patch_note"] = str(exc)
+
+
+def _cleanup_restack_worktree(cwd: Path, tmp_root: Path, wt: Path) -> None:
+    if wt.exists():
+        _facade._run_git(["worktree", "remove", "--force", str(wt)], cwd=cwd, timeout=120)
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    _facade._run_git(["worktree", "prune"], cwd=cwd)
+
+
 def restack_pr(
     repo_spec: str,
     pr_number: int,
@@ -333,47 +417,19 @@ def restack_pr(
     entry, cwd = registered_checkout(repo_spec)
     full_repo = str(gate.get("repo") or (entry or {}).get("repo") or normalize_repo(repo_spec)[0])
     repo_slug = str((entry or {}).get("slug") or normalize_repo(full_repo)[1])
-    result: dict[str, Any] = {
-        "ok": False,
-        "repo": full_repo,
-        "pr_number": pr_number,
-        "head_branch": gate.get("head_branch"),
-        "old_head_sha": gate.get("head_sha"),
-        "new_head_sha": None,
-        "old_base_branch": gate.get("base_branch"),
-        "target_base": None,
-        "old_base_commit": None,
-        "old_base_source": None,
-        "rebase_mode": None,
-        "before_patch_id": None,
-        "after_patch_id": None,
-        "verdict_continuous": False,
-        "reverify_required": True,
-        "conflict": False,
-        "conflict_files": [],
-        "pushed": False,
-        "retargeted": False,
-        "dry_run": bool(dry_run),
-        "noop": False,
-    }
+    result = _initial_restack_result(gate, full_repo, pr_number, dry_run)
 
     def finish(**updates: Any) -> dict[str, Any]:
         result.update(updates)
         _record_restack(result, repo_slug=repo_slug, tenant=tenant, card_id=card_id, actor=actor)
         return result
 
-    if not gate.get("ok"):
-        return finish(error=str(gate.get("error") or "PR gate inspection failed"))
-    if str(gate.get("state") or "").upper() != "OPEN":
-        return finish(error=f"PR #{pr_number} is {gate.get('state')}; only OPEN PRs can be restacked")
-    if cwd is None:
-        return finish(error="local checkout not registered or missing")
-    try:
-        head_branch = validate_default_branch(str(gate.get("head_branch") or ""))
-        old_head = validate_git_ref(str(gate.get("head_sha") or ""), "head_sha")
-        target_base = validate_default_branch(new_base or gate.get("default_branch") or "main")
-    except ValueError as exc:
-        return finish(error=str(exc))
+    gate_error, checkout, (head_branch, old_head, target_base) = _validate_restack_gate(
+        gate, cwd, pr_number, new_base
+    )
+    if gate_error is not None or checkout is None:
+        return finish(error=gate_error)
+    cwd = checkout
     old_base_branch = gate.get("base_branch")
     result["target_base"] = target_base
     target_ref = f"{remote}/{target_base}"
@@ -395,10 +451,7 @@ def restack_pr(
     result.update(old_base_commit=old_base_commit, old_base_source=source)
 
     before_ref = old_base_commit or (f"{remote}/{old_base_branch}" if old_base_branch else target_ref)
-    try:
-        result["before_patch_id"] = compute_patch_id(cwd, verified_head_sha or old_head, base_ref=before_ref)
-    except (ValueError, RuntimeError) as exc:
-        result["before_patch_note"] = str(exc)
+    _record_before_patch_id(result, cwd, verified_head_sha or old_head, before_ref)
 
     tmp_root = Path(_facade.tempfile.mkdtemp(prefix="factonio-restack-"))
     wt = tmp_root / "wt"
@@ -412,10 +465,31 @@ def restack_pr(
     except (OSError, subprocess.SubprocessError) as exc:
         return finish(error=str(exc))
     finally:
-        if wt.exists():
-            _facade._run_git(["worktree", "remove", "--force", str(wt)], cwd=cwd, timeout=120)
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        _facade._run_git(["worktree", "prune"], cwd=cwd)
+        _cleanup_restack_worktree(cwd, tmp_root, wt)
+
+
+def _list_open_child_prs(full_repo: str, from_branch: str) -> tuple[Optional[str], list[int]]:
+    """Open PR numbers targeting ``from_branch``, or an error message."""
+    proc = _facade._run_gh([
+        "pr", "list", "--repo", full_repo, "--base", from_branch, "--state", "open",
+        "--json", "number,headRefName,headRefOid,baseRefName", "--limit", "100",
+    ])
+    if proc.returncode != 0:
+        return f"gh pr list failed: {(proc.stderr or proc.stdout or '').strip()[:200]}", []
+    try:
+        children = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return "gh pr list returned invalid JSON", []
+    return None, sorted(int(c["number"]) for c in children if isinstance(c, dict) and c.get("number"))
+
+
+def _apply_parent_stack_defaults(parent: dict[str, Any], out: dict[str, Any], kwargs: dict[str, Any]) -> None:
+    """Default ``from_branch`` / ``new_base`` / ``old_base_sha`` from the parent PR (mutates ``out`` and ``kwargs``)."""
+    from_branch = out["from_branch"] or (str(parent.get("headRefName") or "") or None)
+    new_base = out["new_base"] or (str(parent.get("baseRefName") or "") or None)
+    if parent.get("headRefOid") and not kwargs.get("old_base_sha"):
+        kwargs["old_base_sha"] = str(parent["headRefOid"])
+    out.update(from_branch=from_branch, new_base=new_base, parent_head_sha=parent.get("headRefOid"))
 
 
 def restack_stack(
@@ -447,24 +521,13 @@ def restack_stack(
         parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state")
         if parent is None:
             return {**out, "error": f"cannot read parent PR #{parent_pr}"}
-        from_branch = from_branch or (str(parent.get("headRefName") or "") or None)
-        new_base = new_base or (str(parent.get("baseRefName") or "") or None)
-        if parent.get("headRefOid") and not kwargs.get("old_base_sha"):
-            kwargs["old_base_sha"] = str(parent["headRefOid"])
-        out.update(from_branch=from_branch, new_base=new_base, parent_head_sha=parent.get("headRefOid"))
+        _apply_parent_stack_defaults(parent, out, kwargs)
+    from_branch, new_base = out["from_branch"], out["new_base"]
     if not from_branch:
         raise ValueError("restack_stack needs parent_pr or from_branch")
-    proc = _facade._run_gh([
-        "pr", "list", "--repo", full_repo, "--base", from_branch, "--state", "open",
-        "--json", "number,headRefName,headRefOid,baseRefName", "--limit", "100",
-    ])
-    if proc.returncode != 0:
-        return {**out, "error": f"gh pr list failed: {(proc.stderr or proc.stdout or '').strip()[:200]}"}
-    try:
-        children = json.loads(proc.stdout or "[]")
-    except ValueError:
-        return {**out, "error": "gh pr list returned invalid JSON"}
-    numbers = sorted(int(c["number"]) for c in children if isinstance(c, dict) and c.get("number"))
+    list_error, numbers = _list_open_child_prs(full_repo, from_branch)
+    if list_error is not None:
+        return {**out, "error": list_error}
     results = [
         restack_pr(repo_spec, n, new_base=new_base, parent_pr=parent_pr, **kwargs) for n in numbers
     ]

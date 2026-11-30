@@ -67,6 +67,31 @@ def is_configured_remote(cwd: Path, remote: str) -> bool:
     return _facade._run_git(["remote", "get-url", "--", remote], cwd=cwd).returncode == 0
 
 
+def _sync_checked_out_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
+    status = _facade._run_git(["status", "--porcelain"], cwd=repo_path)
+    if status.returncode != 0:
+        return False, "skipped: " + git_err(status, "status")
+    if status.stdout.strip():
+        return False, f"skipped: working tree on '{branch}' is dirty"
+    fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
+    if fetch.returncode != 0:
+        return False, "skipped: " + git_err(fetch, "fetch")
+    ff = _facade._run_git(["merge", "--ff-only", f"origin/{branch}"], cwd=repo_path, timeout=60)
+    if ff.returncode != 0:
+        return False, "skipped: " + git_err(ff, "merge --ff-only")
+    return True, f"fast-forwarded checked-out '{branch}' to origin/{branch}"
+
+
+def _sync_via_refspec(repo_path: Path, branch: str, current: str) -> tuple[bool, str]:
+    fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
+    if fetch.returncode != 0:
+        return False, "skipped: " + git_err(fetch, "fetch")
+    upd = _facade._run_git(["fetch", "origin", f"{branch}:{branch}"], cwd=repo_path, timeout=120)
+    if upd.returncode != 0:
+        return False, "skipped: " + git_err(upd, "fetch (fast-forward refspec)")
+    return True, f"fast-forwarded local '{branch}' to origin/{branch} (checkout on '{current}' untouched)"
+
+
 def sync_local_default_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
     """Fast-forward the local `branch` to `origin/<branch>` without disturbing any checkout.
 
@@ -84,25 +109,8 @@ def sync_local_default_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
             return False, "skipped: " + git_err(head, "rev-parse")
         current = head.stdout.strip()
         if current == branch:
-            status = _facade._run_git(["status", "--porcelain"], cwd=repo_path)
-            if status.returncode != 0:
-                return False, "skipped: " + git_err(status, "status")
-            if status.stdout.strip():
-                return False, f"skipped: working tree on '{branch}' is dirty"
-            fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
-            if fetch.returncode != 0:
-                return False, "skipped: " + git_err(fetch, "fetch")
-            ff = _facade._run_git(["merge", "--ff-only", f"origin/{branch}"], cwd=repo_path, timeout=60)
-            if ff.returncode != 0:
-                return False, "skipped: " + git_err(ff, "merge --ff-only")
-            return True, f"fast-forwarded checked-out '{branch}' to origin/{branch}"
-        fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
-        if fetch.returncode != 0:
-            return False, "skipped: " + git_err(fetch, "fetch")
-        upd = _facade._run_git(["fetch", "origin", f"{branch}:{branch}"], cwd=repo_path, timeout=120)
-        if upd.returncode != 0:
-            return False, "skipped: " + git_err(upd, "fetch (fast-forward refspec)")
-        return True, f"fast-forwarded local '{branch}' to origin/{branch} (checkout on '{current}' untouched)"
+            return _sync_checked_out_branch(repo_path, branch)
+        return _sync_via_refspec(repo_path, branch, current)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return False, f"skipped: {exc}"
 
@@ -203,6 +211,51 @@ def _is_lockfile(path: bytes) -> bool:
     return path.rsplit(b"/", 1)[-1].lower() in _LOCKFILE_NAMES_B
 
 
+def _diff_name_bytes(cwd: Path, rng: str) -> set[bytes]:
+    """Raw byte paths changed in ``rng`` (Git paths need not be UTF-8; never fail on decoding)."""
+    out = run_git(["--no-optional-locks", "diff", "--name-only", "-z", rng, "--"], cwd=cwd, timeout=60, text=False)
+    if out.returncode != 0:
+        detail = out.stderr.decode("utf-8", "replace").strip() or f"exit {out.returncode}"
+        raise RuntimeError(f"git diff --name-only failed: {detail}")
+    return {p for p in out.stdout.split(b"\0") if p}
+
+
+def _display_paths(paths: Iterable[bytes]) -> list[str]:
+    return sorted({p.decode("utf-8", "replace") for p in paths})
+
+
+def _classify_drift_policy(ahead: int, trunk_raw: set[bytes], overlap_raw: set[bytes], workflow_raw: set[bytes]) -> str:
+    if ahead == 0:
+        return "clean"
+    if workflow_raw:
+        return "workflow_rebase_required"
+    if overlap_raw:
+        return "overlap_rebase_required"
+    if trunk_raw and all(_is_lockfile(p) for p in trunk_raw):
+        return "lockfile_only"
+    return "disjoint"
+
+
+def _collect_drift_inputs(
+    cwd: Path, trunk_ref: str, head_ref: str, remote: str, branch: str, fetch: bool
+) -> tuple[str, int, set[bytes], set[bytes]]:
+    if fetch:
+        proc = _facade._run_git(["fetch", remote, branch], cwd=cwd, timeout=120)
+        if proc.returncode != 0:
+            raise RuntimeError(git_err(proc, "fetch"))
+    proc = _facade._run_git(["merge-base", trunk_ref, head_ref], cwd=cwd)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(git_err(proc, "merge-base"))
+    merge_base = proc.stdout.strip()
+    proc = _facade._run_git(["rev-list", "--count", f"{merge_base}..{trunk_ref}"], cwd=cwd)
+    if proc.returncode != 0:
+        raise RuntimeError(git_err(proc, "rev-list"))
+    ahead = int(proc.stdout.strip() or 0)
+    trunk_raw = _diff_name_bytes(cwd, f"{merge_base}..{trunk_ref}")
+    pr_raw = _diff_name_bytes(cwd, f"{merge_base}..{head_ref}")
+    return merge_base, ahead, trunk_raw, pr_raw
+
+
 def assess_trunk_drift(
     repo_path: str | Path,
     head_ref: str = "HEAD",
@@ -226,69 +279,30 @@ def assess_trunk_drift(
         remote = validate_remote(remote)
         head_ref = validate_git_ref(head_ref, "head_ref")
         trunk_ref = f"{remote}/{branch}"
-        if fetch:
-            proc = _facade._run_git(["fetch", remote, branch], cwd=cwd, timeout=120)
-            if proc.returncode != 0:
-                raise RuntimeError(git_err(proc, "fetch"))
-        proc = _facade._run_git(["merge-base", trunk_ref, head_ref], cwd=cwd)
-        if proc.returncode != 0 or not proc.stdout.strip():
-            raise RuntimeError(git_err(proc, "merge-base"))
-        merge_base = proc.stdout.strip()
-        proc = _facade._run_git(["rev-list", "--count", f"{merge_base}..{trunk_ref}"], cwd=cwd)
-        if proc.returncode != 0:
-            raise RuntimeError(git_err(proc, "rev-list"))
-        ahead = int(proc.stdout.strip() or 0)
-
-        def _names(rng: str) -> set[bytes]:
-            # -z + bytes: Git paths are arbitrary bytes (not necessarily UTF-8); classify them raw so one
-            # undecodable filename can never make the drift gate unavailable (fail open).
-            out = run_git(
-                ["--no-optional-locks", "diff", "--name-only", "-z", rng, "--"], cwd=cwd, timeout=60, text=False
-            )
-            if out.returncode != 0:
-                detail = out.stderr.decode("utf-8", "replace").strip() or f"exit {out.returncode}"
-                raise RuntimeError(f"git diff --name-only failed: {detail}")
-            return {p for p in out.stdout.split(b"\0") if p}
-
-        trunk_raw = _names(f"{merge_base}..{trunk_ref}")
-        pr_raw = _names(f"{merge_base}..{head_ref}")
+        merge_base, ahead, trunk_raw, pr_raw = _collect_drift_inputs(cwd, trunk_ref, head_ref, remote, branch, fetch)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {
             "ok": False, "has_drift": False, "has_overlap": False, "overlapping_files": [],
             "policy": "unavailable", "rebase_required": False, "workflow_files": [], "error": str(exc),
         }
-
-    def _display(paths: Iterable[bytes]) -> list[str]:
-        return sorted({p.decode("utf-8", "replace") for p in paths})
-
     overlap_raw = trunk_raw & pr_raw
     workflow_raw = {p for p in trunk_raw if p.startswith(_WORKFLOW_DIR_B)}
-    overlapping = _display(overlap_raw)
-    workflow_files = _display(workflow_raw)
-    if ahead == 0:
-        policy = "clean"
-    elif workflow_raw:
-        policy = "workflow_rebase_required"
-    elif overlap_raw:
-        policy = "overlap_rebase_required"
-    elif trunk_raw and all(_is_lockfile(p) for p in trunk_raw):
-        policy = "lockfile_only"
-    else:
-        policy = "disjoint"
+    overlapping = _display_paths(overlap_raw)
+    policy = _classify_drift_policy(ahead, trunk_raw, overlap_raw, workflow_raw)
     return {
         "ok": True,
         "trunk_ref": trunk_ref,
         "head_ref": head_ref,
         "merge_base": merge_base,
         "trunk_commits_ahead": ahead,
-        "trunk_files": _display(trunk_raw),
-        "pr_files": _display(pr_raw),
+        "trunk_files": _display_paths(trunk_raw),
+        "pr_files": _display_paths(pr_raw),
         "overlapping_files": overlapping,
         "has_drift": ahead > 0,
         "has_overlap": bool(overlapping),
         "policy": policy,
         "rebase_required": policy in _REBASE_REQUIRED_POLICIES,
-        "workflow_files": workflow_files,
+        "workflow_files": _display_paths(workflow_raw),
     }
 
 

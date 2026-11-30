@@ -45,9 +45,5 @@ files = [
     "metrics.py",
     "eval_skills.py",
     "dashboard",
-    "tools/check_repo_integrity.py",
-    "tools/code_health_check.py",
-    "tools/eval_skills.py",
-    "tools/formal_trace_check.py",
-    "tools/mutation_check.py",
+    "tools",
 ]

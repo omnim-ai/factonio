@@ -35,6 +35,7 @@ _REGENERABLE_IGNORED_DIRS: tuple[str, ...] = (
 )
 _REGENERABLE_IGNORED_FILES: tuple[str, ...] = ("*.pyc", ".coverage", ".DS_Store", "uv.lock")
 _MAX_LISTED_PATHS = 50
+_Refusal = tuple[Optional[tuple[str, str]], str, Optional[str]]
 
 
 def _human_size(num_bytes: int) -> str:
@@ -67,28 +68,29 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
+def _apply_porcelain_line(current: dict[str, Any], key: str, value: str) -> None:
+    if key == "HEAD":
+        current["head_sha"] = value
+    elif key == "branch":
+        current["branch"] = value[len("refs/heads/"):] if value.startswith("refs/heads/") else value
+    elif key in ("detached", "bare"):
+        current[key] = True
+    elif key in ("locked", "prunable"):
+        current[key] = value or True
+
+
 def parse_worktree_porcelain(text: str) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     current: dict[str, Any] = {}
     for line in text.splitlines():
-        if not line.strip():
-            if current:
-                entries.append(current)
-                current = {}
-            continue
+        blank = not line.strip()
         key, _, value = line.partition(" ")
-        if key == "worktree":
+        if blank or key == "worktree":
             if current:
                 entries.append(current)
-            current = {"path": value}
-        elif key == "HEAD":
-            current["head_sha"] = value
-        elif key == "branch":
-            current["branch"] = value[len("refs/heads/"):] if value.startswith("refs/heads/") else value
-        elif key in ("detached", "bare"):
-            current[key] = True
-        elif key in ("locked", "prunable"):
-            current[key] = value or True
+            current = {} if blank else {"path": value}
+        else:
+            _apply_porcelain_line(current, key, value)
     if current:
         entries.append(current)
     return entries
@@ -111,6 +113,43 @@ def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None) -> b
     return not entry.is_symlink() and entry.is_file()
 
 
+def _classify_status_entries(
+    wt_path: Path, stdout: str
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Split ``git status -z`` output into ``(tracked, ignored_data, scratch, nested_repos)``."""
+    tracked: list[str] = []
+    ignored_data: list[str] = []
+    scratch: list[str] = []
+    nested_repos: list[str] = []
+    for code, rel in parse_status_z(stdout):
+        if code in ("??", "!!") and rel.endswith("/") and (wt_path / rel / ".git").exists():
+            # Nested repository/worktree: git lists it as one opaque entry, but it holds its own history.
+            nested_repos.append(rel.rstrip("/"))
+        elif code == "??":
+            scratch.append(rel)
+        elif code == "!!":
+            if not _is_regenerable_ignored(rel, wt_path):
+                ignored_data.append(rel)
+        else:
+            tracked.append(rel)
+    return tracked, ignored_data, scratch, nested_repos
+
+
+def _summarize_dirty_state(tracked: list[str], ignored_data: list[str], scratch: list[str]) -> tuple[str, str]:
+    wip = len(tracked) + len(ignored_data)
+    if wip:
+        dirty = f"wip:{wip}"
+        parts = []
+        if tracked:
+            parts.append(f"{len(tracked)} tracked edit(s)")
+        if ignored_data:
+            parts.append(f"{len(ignored_data)} ignored local data file(s), e.g. {ignored_data[0]}")
+        return dirty, f"uncommitted work ({dirty}: {', '.join(parts)})"
+    if scratch:
+        return f"scratch:{len(scratch)}", ""
+    return "clean", ""
+
+
 def dirty_inventory(wt_path: Path) -> dict[str, Any]:
     """Classify a worktree's local state, including ignored files.
 
@@ -123,34 +162,8 @@ def dirty_inventory(wt_path: Path) -> dict[str, Any]:
     if proc.returncode != 0:
         # Unknown state must never look prunable.
         return {"dirty": "wip:?", "tracked": [], "ignored_data": [], "scratch": [], "hold_reason": "git status failed"}
-    tracked: list[str] = []
-    ignored_data: list[str] = []
-    scratch: list[str] = []
-    nested_repos: list[str] = []
-    for code, rel in parse_status_z(proc.stdout):
-        if code in ("??", "!!") and rel.endswith("/") and (wt_path / rel / ".git").exists():
-            # Nested repository/worktree: git lists it as one opaque entry, but it holds its own history.
-            nested_repos.append(rel.rstrip("/"))
-        elif code == "??":
-            scratch.append(rel)
-        elif code == "!!":
-            if not _is_regenerable_ignored(rel, wt_path):
-                ignored_data.append(rel)
-        else:
-            tracked.append(rel)
-    wip = len(tracked) + len(ignored_data)
-    if wip:
-        dirty = f"wip:{wip}"
-        parts = []
-        if tracked:
-            parts.append(f"{len(tracked)} tracked edit(s)")
-        if ignored_data:
-            parts.append(f"{len(ignored_data)} ignored local data file(s), e.g. {ignored_data[0]}")
-        reason = f"uncommitted work ({dirty}: {', '.join(parts)})"
-    elif scratch:
-        dirty, reason = f"scratch:{len(scratch)}", ""
-    else:
-        dirty, reason = "clean", ""
+    tracked, ignored_data, scratch, nested_repos = _classify_status_entries(wt_path, proc.stdout)
+    dirty, reason = _summarize_dirty_state(tracked, ignored_data, scratch)
     return {
         "dirty": dirty,
         "tracked": tracked[:_MAX_LISTED_PATHS],
@@ -343,16 +356,18 @@ def _origin_full_repo(main_path: Path) -> Optional[str]:
         return None
 
 
-def _bucket_for(entry: dict[str, Any]) -> tuple[str, str]:
-    dirty = str(entry.get("dirty") or "")
+def _hold_bucket_for(entry: dict[str, Any], dirty: str, pr_state: str) -> Optional[tuple[str, str]]:
     if dirty.startswith("wip:"):
         return "hold-wip", str(entry.get("dirty_reason") or f"uncommitted work ({dirty})")
     if entry.get("active_card"):
         where = f" via nested workspace {entry['active_card_workspace']}" if entry.get("active_card_workspace") else ""
         return "hold-active-card", f"active card {entry['active_card']} ({entry.get('active_card_status') or 'active'}){where}"
-    pr_state = str(entry.get("pr_state") or "").upper()
     if pr_state in ("OPEN", "DRAFT"):
         return "hold-open-pr", f"open PR {entry['pr'].split('/')[0]}"
+    return None
+
+
+def _structural_review_bucket(entry: dict[str, Any]) -> Optional[tuple[str, str]]:
     nested = entry.get("nested") or []
     if nested:
         more = f" (+{len(nested) - 1} more)" if len(nested) > 1 else ""
@@ -361,14 +376,26 @@ def _bucket_for(entry: dict[str, Any]) -> tuple[str, str]:
         return "review", "worktree is locked"
     if entry.get("prunable") or entry.get("exists") is False:
         return "review", "worktree directory is missing or prunable"
-    if dirty == "clean" or dirty.startswith("scratch:"):
-        if entry.get("merged") is True:
-            return "safe", ""
-        if pr_state in ("MERGED", "CLOSED"):
-            return "safe", ""
+    return None
+
+
+def _merge_bucket(entry: dict[str, Any], dirty: str, pr_state: str) -> tuple[str, str]:
+    clean = dirty == "clean" or dirty.startswith("scratch:")
+    if clean and (entry.get("merged") is True or pr_state in ("MERGED", "CLOSED")):
+        return "safe", ""
     if entry.get("merged") is None:
         return "review", "merge state unknown (base ref unresolved)"
     return "review", "not merged into base and no merged/closed PR"
+
+
+def _bucket_for(entry: dict[str, Any]) -> tuple[str, str]:
+    dirty = str(entry.get("dirty") or "")
+    pr_state = str(entry.get("pr_state") or "").upper()
+    return (
+        _hold_bucket_for(entry, dirty, pr_state)
+        or _structural_review_bucket(entry)
+        or _merge_bucket(entry, dirty, pr_state)
+    )
 
 
 def _resolve_audit_targets(repo_spec: Optional[str]) -> list[dict[str, Any]]:
@@ -650,6 +677,65 @@ def _is_lock_refusal(proc: subprocess.CompletedProcess[str]) -> bool:
     return "locked" in text or "lock reason" in text
 
 
+def _handle_still_registered(
+    wt: dict[str, Any],
+    main_path: Path,
+    proc: subprocess.CompletedProcess[str],
+    list_err: Optional[str],
+    recheck: dict[str, Any],
+    *,
+    hold: Callable[..., None],
+    note_kanban_error: Callable[[Optional[str]], None],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Git refused (or the listing failed): report why, never override it."""
+    held_as, _, kanban_error = (None, [], None) if list_err else _recheck_before_removal(wt, main_path, **recheck)
+    note_kanban_error(kanban_error)
+    if held_as is not None:
+        hold(wt, *held_as)
+    else:
+        errors.append({"path": wt["path"], "error": list_err or git_err(proc, "worktree remove")})
+
+
+def _apply_fallback_refusal(
+    wt: dict[str, Any],
+    proc: subprocess.CompletedProcess[str],
+    refusal: _Refusal,
+    *,
+    hold: Callable[..., None],
+    note_kanban_error: Callable[[Optional[str]], None],
+    errors: list[dict[str, Any]],
+) -> None:
+    note_kanban_error(refusal[2])
+    if refusal[0] is not None:
+        hold(wt, *refusal[0])
+    else:
+        errors.append({"path": wt["path"], "error": f"{git_err(proc, 'worktree remove')}; {refusal[1]}"})
+
+
+def _remove_deregistered_leftover(
+    wt: dict[str, Any],
+    wt_path: Path,
+    main_path: Path,
+    proc: subprocess.CompletedProcess[str],
+    *,
+    db_path: Optional[Path],
+    db_required: bool,
+    hold: Callable[..., None],
+    note_kanban_error: Callable[[Optional[str]], None],
+    errors: list[dict[str, Any]],
+) -> Optional[str]:
+    refusal = _fallback_refusal(wt_path, main_path, wt["branch"], db_path, db_required)
+    if refusal is not None:
+        _apply_fallback_refusal(wt, proc, refusal, hold=hold, note_kanban_error=note_kanban_error, errors=errors)
+        return None
+    shutil.rmtree(wt_path, ignore_errors=True)
+    if wt_path.exists():
+        errors.append({"path": wt["path"], "error": git_err(proc, "worktree remove")})
+        return None
+    return "fallback rmtree"
+
+
 def _handle_failed_removal(
     wt: dict[str, Any],
     wt_path: Path,
@@ -667,33 +753,83 @@ def _handle_failed_removal(
     if _is_lock_refusal(proc):
         hold(wt, "review", "worktree is locked (git refused removal)")
         return None
+    sinks: dict[str, Any] = {"hold": hold, "note_kanban_error": note_kanban_error, "errors": errors}
     current, list_err = _live_worktree_entry(main_path, wt["path"])
     if list_err or current is not None:
-        # Still registered: git refused. Report why, never override it.
-        held_as, _, kanban_error = (
-            (None, [], None) if list_err else _recheck_before_removal(wt, main_path, **recheck)
-        )
-        note_kanban_error(kanban_error)
-        if held_as is not None:
-            hold(wt, *held_as)
-        else:
-            errors.append({"path": wt["path"], "error": list_err or git_err(proc, "worktree remove")})
+        _handle_still_registered(wt, main_path, proc, list_err, recheck, **sinks)
         return None
     if wt_path.exists():
-        refusal = _fallback_refusal(wt_path, main_path, wt["branch"], db_path, db_required)
-        if refusal is not None:
-            note_kanban_error(refusal[2])
-            if refusal[0] is not None:
-                hold(wt, *refusal[0])
-            else:
-                errors.append({"path": wt["path"], "error": f"{git_err(proc, 'worktree remove')}; {refusal[1]}"})
-            return None
-        shutil.rmtree(wt_path, ignore_errors=True)
-        if wt_path.exists():
-            errors.append({"path": wt["path"], "error": git_err(proc, "worktree remove")})
-            return None
-        return "fallback rmtree"
+        return _remove_deregistered_leftover(
+            wt, wt_path, main_path, proc, db_path=db_path, db_required=db_required, **sinks
+        )
     return "git worktree remove"
+
+
+def _prune_single_candidate(
+    wt: dict[str, Any],
+    main_path: Path,
+    recheck: dict[str, Any],
+    *,
+    hold: Callable[..., None],
+    note_kanban_error: Callable[[Optional[str]], None],
+    removed: list[dict[str, Any]],
+    errors: list[dict[str, Any]],
+) -> bool:
+    """Re-check and remove one ``safe`` candidate; returns whether ``git worktree remove`` was attempted."""
+    wt_path = Path(wt["path"])
+    held_as, dropped_scratch, kanban_error = _recheck_before_removal(wt, main_path, **recheck)
+    note_kanban_error(kanban_error)
+    if held_as is not None:
+        hold(wt, *held_as)
+        return False
+    proc = _facade._run_git(["worktree", "remove", "--force", str(wt_path)], cwd=main_path, timeout=120)
+    method: Optional[str] = "git worktree remove"
+    if proc.returncode != 0 or wt_path.exists():
+        method = _handle_failed_removal(
+            wt, wt_path, main_path, proc, recheck, db_path=recheck["db_path"], db_required=recheck["db_required"],
+            hold=hold, note_kanban_error=note_kanban_error, errors=errors,
+        )
+    if method is not None:
+        removed.append({
+            "path": wt["path"], "branch": wt["branch"], "size_bytes": wt["size_bytes"],
+            "size_human": wt["size_human"], "method": method, "dropped_scratch": dropped_scratch,
+        })
+    return True
+
+
+def _prune_repo_candidates(
+    repo_out: dict[str, Any],
+    *,
+    db_path: Optional[Path],
+    db_required: bool,
+    check_pr: bool,
+    hold: Callable[..., None],
+    note_kanban_error: Callable[[Optional[str]], None],
+    removed: list[dict[str, Any]],
+    errors: list[dict[str, Any]],
+) -> bool:
+    """Prune one repository's ``safe`` worktrees; returns the (monotonic) updated ``db_required``."""
+    main_path = Path(repo_out["path"])
+    candidates = [wt for wt in repo_out["worktrees"] if wt["bucket"] == "safe"]
+    for wt in repo_out["worktrees"]:
+        if wt["bucket"] != "safe":
+            hold(wt, wt["bucket"], wt["hold_reason"])
+    if not candidates:
+        return db_required
+    # PR state is re-read too; a lookup failure only demotes closed-PR candidates to review.
+    prs = _list_prs_by_branch(repo_out.get("repo"))[0] if check_pr else {}
+    touched = False
+    for wt in candidates:
+        if db_path is not None and db_path.exists():
+            db_required = True
+        recheck = dict(repo_out=repo_out, prs=prs, db_path=db_path, db_required=db_required)
+        attempted = _prune_single_candidate(
+            wt, main_path, recheck, hold=hold, note_kanban_error=note_kanban_error, removed=removed, errors=errors
+        )
+        touched = touched or attempted
+    if touched:
+        _facade._run_git(["worktree", "prune"], cwd=main_path)
+    return db_required
 
 
 def prune_safe_worktrees(
@@ -732,44 +868,10 @@ def prune_safe_worktrees(
             kanban_errors.append(err)
 
     for repo_out in audit["repos"]:
-        main_path = Path(repo_out["path"])
-        candidates = [wt for wt in repo_out["worktrees"] if wt["bucket"] == "safe"]
-        for wt in repo_out["worktrees"]:
-            if wt["bucket"] != "safe":
-                hold(wt, wt["bucket"], wt["hold_reason"])
-        if not candidates:
-            continue
-        # PR state is re-read too; a lookup failure only demotes closed-PR candidates to review.
-        prs = _list_prs_by_branch(repo_out.get("repo"))[0] if check_pr else {}
-        touched = False
-        for wt in candidates:
-            wt_path = Path(wt["path"])
-            if db_path is not None and db_path.exists():
-                db_required = True
-            recheck = dict(repo_out=repo_out, prs=prs, db_path=db_path, db_required=db_required)
-            held_as, dropped_scratch, kanban_error = _recheck_before_removal(wt, main_path, **recheck)
-            note_kanban_error(kanban_error)
-            if held_as is not None:
-                hold(wt, *held_as)
-                continue
-
-            touched = True
-            proc = _facade._run_git(["worktree", "remove", "--force", str(wt_path)], cwd=main_path, timeout=120)
-            method = "git worktree remove"
-            if proc.returncode != 0 or wt_path.exists():
-                fallback = _handle_failed_removal(
-                    wt, wt_path, main_path, proc, recheck, db_path=db_path, db_required=db_required,
-                    hold=hold, note_kanban_error=note_kanban_error, errors=errors,
-                )
-                if fallback is None:
-                    continue
-                method = fallback
-            removed.append({
-                "path": wt["path"], "branch": wt["branch"], "size_bytes": wt["size_bytes"],
-                "size_human": wt["size_human"], "method": method, "dropped_scratch": dropped_scratch,
-            })
-        if touched:
-            _facade._run_git(["worktree", "prune"], cwd=main_path)
+        db_required = _prune_repo_candidates(
+            repo_out, db_path=db_path, db_required=db_required, check_pr=check_pr, hold=hold,
+            note_kanban_error=note_kanban_error, removed=removed, errors=errors,
+        )
 
     reclaimed = sum(int(r["size_bytes"]) for r in removed)
     return {
@@ -784,13 +886,7 @@ def prune_safe_worktrees(
     }
 
 
-def _fallback_refusal(
-    wt_path: Path, main_path: Path, branch: Optional[str], db_path: Optional[Path], db_required: bool
-) -> Optional[tuple[Optional[tuple[str, str]], str, Optional[str]]]:
-    """Why leftover files of a git-de-registered worktree must NOT be rmtree'd, or ``None`` if allowed.
-
-    Returns ``(hold, error_text, kanban_error)``.
-    """
+def _checkout_layout_refusal(wt_path: Path, main_path: Path) -> Optional[_Refusal]:
     wt_resolved, main_resolved = wt_path.resolve(), main_path.resolve()
     if wt_resolved == main_resolved or main_resolved.is_relative_to(wt_resolved):
         return None, "refusing rmtree: path is or contains the main checkout", None
@@ -800,15 +896,33 @@ def _fallback_refusal(
     if admin.exists():
         # Admin dir (and any lock file in it) still present: git did not release this worktree.
         return None, f"refusing rmtree: worktree admin dir still exists ({admin})", None
-    registered, list_err = _live_worktree_listing(main_path)
-    if list_err:
-        return None, f"refusing rmtree: {list_err}", None
+    return None
+
+
+def _nested_worktree_refusal(registered: list[dict[str, Any]], wt_path: Path) -> Optional[_Refusal]:
     for other in registered:
         if other.get("path") and _is_within(other["path"], wt_path, strict=True):
             return (("review", f"contains nested worktree {other['path']}; removal would delete it"), "", None)
+    return None
+
+
+def _nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
     for root, dirs, files in os.walk(wt_path):
         if Path(root) != wt_path and (".git" in dirs or ".git" in files):
             return (("review", f"contains nested repository {root}; removal would delete it"), "", None)
+    return None
+
+
+def _nested_path_refusal(wt_path: Path, main_path: Path) -> Optional[_Refusal]:
+    registered, list_err = _live_worktree_listing(main_path)
+    if list_err:
+        return None, f"refusing rmtree: {list_err}", None
+    return _nested_worktree_refusal(registered, wt_path) or _nested_repo_refusal(wt_path)
+
+
+def _kanban_leftover_refusal(
+    wt_path: Path, branch: Optional[str], db_path: Optional[Path], db_required: bool
+) -> Optional[_Refusal]:
     cards, kanban_err = _query_active_cards(db_path, required=db_required)
     if kanban_err:
         return (
@@ -819,3 +933,17 @@ def _fallback_refusal(
     if card:
         return (("hold-active-card", f"active card {card.get('id')} claimed leftover directory"), "", None)
     return None
+
+
+def _fallback_refusal(
+    wt_path: Path, main_path: Path, branch: Optional[str], db_path: Optional[Path], db_required: bool
+) -> Optional[_Refusal]:
+    """Why leftover files of a git-de-registered worktree must NOT be rmtree'd, or ``None`` if allowed.
+
+    Returns ``(hold, error_text, kanban_error)``.
+    """
+    return (
+        _checkout_layout_refusal(wt_path, main_path)
+        or _nested_path_refusal(wt_path, main_path)
+        or _kanban_leftover_refusal(wt_path, branch, db_path, db_required)
+    )

@@ -115,43 +115,47 @@ def _validate_editable_fields(fields: dict[str, Any]) -> dict[str, Any]:
     return validated
 
 
-def inspect_github_repo(full_repo: str) -> dict[str, Any]:
-    """Query default branch and required status checks via `gh api` (best-effort)."""
-    default_branch = "main"
-    required_checks: list[str] = []
+def _parse_json_object(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {}
 
-    proc = _facade._run_gh(["repo", "view", full_repo, "--json", "defaultBranchRef,url,isPrivate"])
-    repo_url = f"https://github.com/{full_repo}"
-    is_private: Optional[bool] = None
-    if proc.returncode == 0 and proc.stdout.strip():
-        try:
-            data = json.loads(proc.stdout)
-            branch_ref = data.get("defaultBranchRef")
-            if isinstance(branch_ref, dict) and branch_ref.get("name"):
-                default_branch = str(branch_ref["name"])
-            if data.get("url"):
-                repo_url = str(data["url"])
-            if "isPrivate" in data:
-                is_private = bool(data["isPrivate"])
-        except ValueError:
-            pass
 
-    prot = _facade._run_gh([
+def _gh_json_dict(args: list[str]) -> Any:
+    """Run a `gh` command and parse its JSON stdout; `{}` on failure or empty output."""
+    proc = _facade._run_gh(args)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {}
+    return _parse_json_object(proc.stdout)
+
+
+def _fetch_repo_metadata(full_repo: str) -> tuple[str, str, Optional[bool]]:
+    data = _gh_json_dict(["repo", "view", full_repo, "--json", "defaultBranchRef,url,isPrivate"])
+    branch_ref = data.get("defaultBranchRef")
+    default_branch = str(branch_ref["name"]) if isinstance(branch_ref, dict) and branch_ref.get("name") else "main"
+    repo_url = str(data["url"]) if data.get("url") else f"https://github.com/{full_repo}"
+    is_private = bool(data["isPrivate"]) if "isPrivate" in data else None
+    return default_branch, repo_url, is_private
+
+
+def _fetch_required_checks(full_repo: str, default_branch: str) -> list[str]:
+    pdata = _gh_json_dict([
         "api",
         f"repos/{full_repo}/branches/{default_branch}/protection/required_status_checks",
     ])
-    if prot.returncode == 0 and prot.stdout.strip():
-        try:
-            pdata = json.loads(prot.stdout)
-            contexts = pdata.get("contexts") or []
-            checks = pdata.get("checks") or []
-            names = [str(c) for c in contexts if c] + [
-                str(c.get("context")) for c in checks if isinstance(c, dict) and c.get("context")
-            ]
-            required_checks = list(dict.fromkeys(names))
-        except ValueError:
-            pass
+    contexts = pdata.get("contexts") or []
+    checks = pdata.get("checks") or []
+    names = [str(c) for c in contexts if c] + [
+        str(c.get("context")) for c in checks if isinstance(c, dict) and c.get("context")
+    ]
+    return list(dict.fromkeys(names))
 
+
+def inspect_github_repo(full_repo: str) -> dict[str, Any]:
+    """Query default branch and required status checks via `gh api` (best-effort)."""
+    default_branch, repo_url, is_private = _fetch_repo_metadata(full_repo)
+    required_checks = _fetch_required_checks(full_repo, default_branch)
     return {
         "repo": full_repo,
         "url": repo_url,
@@ -186,6 +190,98 @@ def _ensure_hermes_project(slug: str, full_repo: str, local_path: Path) -> Optio
         return None
 
 
+def _resolve_add_repo_options(
+    existing: dict[str, Any],
+    settings: dict[str, Any],
+    *,
+    merge_policy: Optional[str],
+    publish_policy: Any,
+    max_fix_rounds: Optional[int],
+) -> tuple[str, str, Any]:
+    if merge_policy is not None:
+        policy = _validate_merge_policy(merge_policy)
+    elif existing.get("merge_policy"):
+        policy = str(existing["merge_policy"])
+    else:
+        policy = _validate_merge_policy(settings.get("default_merge_policy") or "auto")
+
+    # Omitted inherits (missing key -> global default); an explicit value, including None, must be
+    # valid, and a persisted null/"" fails closed here.
+    if publish_policy is _UNSET:
+        publish = resolve_publish_policy(repo=existing)
+    else:
+        publish = validate_publish_policy(publish_policy)
+
+    if max_fix_rounds is not None:
+        rounds: Any = _validate_max_fix_rounds(max_fix_rounds)
+    elif existing.get("max_fix_rounds") is not None:
+        rounds = existing["max_fix_rounds"]
+    else:
+        rounds = _validate_max_fix_rounds(int(settings.get("default_max_fix_rounds") or 3))
+    return policy, publish, rounds
+
+
+def _resolve_design_updates(design_provider: Any, design_approval: Any) -> dict[str, Optional[str]]:
+    design_updates: dict[str, Optional[str]] = {}
+    if design_provider is not _UNSET:
+        design_updates["design_provider"] = _validate_design_override(
+            "design_provider", design_provider, DESIGN_PROVIDERS
+        )
+    if design_approval is not _UNSET:
+        design_updates["design_approval"] = _validate_design_override(
+            "design_approval", design_approval, DESIGN_APPROVAL_POLICIES
+        )
+    return design_updates
+
+
+def _resolve_checkout(full_repo: str, local_path: Optional[str], settings: dict[str, Any]) -> Path:
+    if local_path:
+        return Path(local_path).expanduser().resolve()
+    repos_root = Path(str(settings.get("repos_root") or "~/dev")).expanduser().resolve()
+    return repos_root / full_repo.split("/", 1)[1]
+
+
+def _ensure_local_clone(full_repo: str, checkout: Path, clone: bool) -> bool:
+    """Clone `full_repo` into `checkout` when requested and missing; returns whether it cloned."""
+    if not clone or (checkout / ".git").exists():
+        return False
+    checkout.parent.mkdir(parents=True, exist_ok=True)
+    proc = _facade._run_gh(["repo", "clone", full_repo, str(checkout)], timeout=120)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"gh repo clone {full_repo} failed: {err}")
+    return True
+
+
+def _offline_remote_info(full_repo: str) -> dict[str, Any]:
+    return {
+        "repo": full_repo,
+        "url": f"https://github.com/{full_repo}",
+        "default_branch": "main",
+        "required_checks": [],
+        "has_required_checks": False,
+    }
+
+
+def _refresh_inherited_options(
+    existing: dict[str, Any],
+    options: tuple[str, str, Any],
+    *,
+    merge_policy: Optional[str],
+    publish_policy: Any,
+    max_fix_rounds: Optional[int],
+) -> tuple[str, str, Any]:
+    """Re-apply inherited (non-explicit) options from the freshly re-read registry entry."""
+    policy, publish, rounds = options
+    if merge_policy is None and existing.get("merge_policy"):
+        policy = str(existing["merge_policy"])
+    if publish_policy is _UNSET and "publish_policy" in existing:
+        publish = resolve_publish_policy(repo=existing)
+    if max_fix_rounds is None and existing.get("max_fix_rounds") is not None:
+        rounds = existing["max_fix_rounds"]
+    return policy, publish, rounds
+
+
 def add_repo(
     repo_spec: str,
     *,
@@ -212,66 +308,15 @@ def add_repo(
     existing: dict[str, Any] = raw_existing if isinstance(raw_existing, dict) else {}
 
     # Validate every explicit argument before any side effects (clone, project, disk writes).
-    if merge_policy is not None:
-        policy = _validate_merge_policy(merge_policy)
-    elif existing.get("merge_policy"):
-        policy = str(existing["merge_policy"])
-    else:
-        policy = _validate_merge_policy(settings.get("default_merge_policy") or "auto")
-
-    # Omitted inherits (missing key -> global default); an explicit value, including None, must be
-    # valid, and a persisted null/"" fails closed here.
-    if publish_policy is _UNSET:
-        publish = resolve_publish_policy(repo=existing)
-    else:
-        publish = validate_publish_policy(publish_policy)
-
-    if max_fix_rounds is not None:
-        rounds = _validate_max_fix_rounds(max_fix_rounds)
-    elif existing.get("max_fix_rounds") is not None:
-        rounds = existing["max_fix_rounds"]
-    else:
-        rounds = _validate_max_fix_rounds(int(settings.get("default_max_fix_rounds") or 3))
-
-    explicit_branch = validate_default_branch(default_branch) if default_branch is not None else None
-    design_updates: dict[str, Optional[str]] = {}
-    if design_provider is not _UNSET:
-        design_updates["design_provider"] = _validate_design_override(
-            "design_provider", design_provider, DESIGN_PROVIDERS
-        )
-    if design_approval is not _UNSET:
-        design_updates["design_approval"] = _validate_design_override(
-            "design_approval", design_approval, DESIGN_APPROVAL_POLICIES
-        )
-
-    repo_name = full_repo.split("/", 1)[1]
-    if local_path:
-        checkout = Path(local_path).expanduser().resolve()
-    else:
-        repos_root = Path(str(settings.get("repos_root") or "~/dev")).expanduser().resolve()
-        checkout = repos_root / repo_name
-
-    cloned = False
-    if clone and not (checkout / ".git").exists():
-        checkout.parent.mkdir(parents=True, exist_ok=True)
-        proc = _facade._run_gh(["repo", "clone", full_repo, str(checkout)], timeout=120)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            raise RuntimeError(f"gh repo clone {full_repo} failed: {err}")
-        cloned = True
-
-    remote_info = (
-        _facade.inspect_github_repo(full_repo)
-        if inspect_remote
-        else {
-            "repo": full_repo,
-            "url": f"https://github.com/{full_repo}",
-            "default_branch": "main",
-            "required_checks": [],
-            "has_required_checks": False,
-        }
+    options = _resolve_add_repo_options(
+        existing, settings, merge_policy=merge_policy, publish_policy=publish_policy, max_fix_rounds=max_fix_rounds
     )
+    explicit_branch = validate_default_branch(default_branch) if default_branch is not None else None
+    design_updates = _resolve_design_updates(design_provider, design_approval)
 
+    checkout = _resolve_checkout(full_repo, local_path, settings)
+    cloned = _ensure_local_clone(full_repo, checkout, clone)
+    remote_info = _facade.inspect_github_repo(full_repo) if inspect_remote else _offline_remote_info(full_repo)
     project_slug = _ensure_hermes_project(slug, full_repo, checkout) if checkout.exists() else None
 
     # Re-read the live store under the transaction lock so concurrent writers that
@@ -280,12 +325,9 @@ def add_repo(
         repos = list_repos()
         raw_existing = repos.get(slug)
         existing = raw_existing if isinstance(raw_existing, dict) else {}
-        if merge_policy is None and existing.get("merge_policy"):
-            policy = str(existing["merge_policy"])
-        if publish_policy is _UNSET and "publish_policy" in existing:
-            publish = resolve_publish_policy(repo=existing)
-        if max_fix_rounds is None and existing.get("max_fix_rounds") is not None:
-            rounds = existing["max_fix_rounds"]
+        policy, publish, rounds = _refresh_inherited_options(
+            existing, options, merge_policy=merge_policy, publish_policy=publish_policy, max_fix_rounds=max_fix_rounds
+        )
         entry = _build_added_entry(
             existing,
             slug=slug,

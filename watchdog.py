@@ -131,26 +131,36 @@ def _walk_max_mtime(root: Path, *, skip_dirs: tuple[str, ...] = ()) -> Optional[
         best = root.stat().st_mtime
     except OSError:
         return None
-    seen = 0
+    acc: dict[str, Any] = {"seen": 0, "best": best}
     stack = [root]
-    while stack and seen < _MTIME_WALK_LIMIT:
-        current = stack.pop()
+    while stack and acc["seen"] < _MTIME_WALK_LIMIT:
         try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    seen += 1
-                    if seen >= _MTIME_WALK_LIMIT:
-                        break
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    best = max(best, st.st_mtime)
-                    if entry.is_dir(follow_symlinks=False) and entry.name not in skip_dirs:
-                        stack.append(Path(entry.path))
+            _scan_dir_mtimes(stack.pop(), stack, acc, skip_dirs)
         except OSError:
             continue
-    return best
+    return acc["best"]
+
+
+def _scan_dir_mtimes(current: Path, stack: list[Path], acc: dict[str, Any], skip_dirs: tuple[str, ...]) -> None:
+    """Fold one directory's entry mtimes into ``acc`` and queue its subdirectories."""
+    with os.scandir(current) as it:
+        for entry in it:
+            acc["seen"] += 1
+            if acc["seen"] >= _MTIME_WALK_LIMIT:
+                break
+            st = _entry_stat(entry)
+            if st is None:
+                continue
+            acc["best"] = max(acc["best"], st.st_mtime)
+            if entry.is_dir(follow_symlinks=False) and entry.name not in skip_dirs:
+                stack.append(Path(entry.path))
+
+
+def _entry_stat(entry: os.DirEntry[str]) -> Optional[os.stat_result]:
+    try:
+        return entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
 
 
 def _git(args: list[str], cwd: Path) -> Optional[str]:
@@ -168,27 +178,35 @@ def _workspace_activity_ts(workspace_path: Any) -> Optional[float]:
         return None
     if not (ws / ".git").exists():
         return _walk_max_mtime(ws, skip_dirs=(".git", "node_modules", "__pycache__"))
+    stamps = _git_activity_stamps(ws)
+    return max(stamps) if stamps else None
 
+
+def _git_activity_stamps(ws: Path) -> list[float]:
     stamps: list[float] = []
     ct = _git(["log", "-1", "--format=%ct"], ws)
     if ct and ct.strip().isdigit():
         stamps.append(float(ct.strip()))
     git_dir = _git(["rev-parse", "--absolute-git-dir"], ws)
     if git_dir and git_dir.strip():
-        try:
-            stamps.append((Path(git_dir.strip()) / "index").stat().st_mtime)
-        except OSError:
-            pass
+        stamps.extend(_lstat_mtimes([Path(git_dir.strip()) / "index"], follow=True))
     # ``--untracked-files=all`` lists files inside new directories individually, so a fresh
     # write to an existing nested file is seen (a collapsed ``newdir/`` mtime would not change).
     status = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], ws)
     if status:
-        for _code, rel in parse_status_z(status)[:_STATUS_MTIME_LIMIT]:
-            try:
-                stamps.append((ws / rel).lstat().st_mtime)
-            except OSError:
-                continue
-    return max(stamps) if stamps else None
+        stamps.extend(_lstat_mtimes([ws / rel for _code, rel in parse_status_z(status)[:_STATUS_MTIME_LIMIT]]))
+    return stamps
+
+
+def _lstat_mtimes(paths: list[Path], *, follow: bool = False) -> list[float]:
+    """mtimes of ``paths`` that exist (``stat`` when ``follow``, else ``lstat``), skipping OSErrors."""
+    out: list[float] = []
+    for path in paths:
+        try:
+            out.append((path.stat() if follow else path.lstat()).st_mtime)
+        except OSError:
+            continue
+    return out
 
 
 def _default_runs_root() -> Optional[Path]:
@@ -364,50 +382,73 @@ def _batched_card_activity(
     if not task_ids:
         return out
     if comment_cols is not None:
-        author_col = "author" if "author" in comment_cols else "NULL AS author"
-        body_col = "body" if "body" in comment_cols else "NULL AS body"
-        # rowid DESC breaks created_at ties like Hermes's (task_id, created_at) index scan does.
-        for c in chunked_in_query(
-            conn,
-            "SELECT task_id, author, body, created_at FROM ("
-            f"SELECT task_id, {author_col}, {body_col}, created_at, ROW_NUMBER() OVER ("
-            "PARTITION BY task_id ORDER BY created_at DESC, rowid DESC) AS rn_ FROM task_comments"
-            " WHERE task_id IN ({placeholders})) WHERE rn_ <= 8 ORDER BY task_id, rn_",
-            task_ids,
-        ):
-            out["comments"].setdefault(c["task_id"], []).append(
-                {"author": c["author"], "body": c["body"], "created_at": c["created_at"]}
-            )
+        _collect_recent_comments(conn, task_ids, comment_cols, out["comments"])
     if run_select is not None:
-        for r in chunked_in_query(
-            conn,
-            f"SELECT task_id AS task_id_, {run_select} FROM task_runs WHERE id IN ("
-            "SELECT MAX(id) FROM task_runs WHERE task_id IN ({placeholders}) GROUP BY task_id)",
-            task_ids,
-        ):
-            run = dict(r)
-            out["runs"][run.pop("task_id_")] = run
+        _collect_latest_runs(conn, task_ids, run_select, out["runs"])
     if event_cols is not None:
+        _collect_event_activity(conn, task_ids, running_ids, event_cols, out)
+    return out
+
+
+def _collect_recent_comments(
+    conn: sqlite3.Connection, task_ids: list[Any], comment_cols: set[str], comments: dict[Any, Any]
+) -> None:
+    author_col = "author" if "author" in comment_cols else "NULL AS author"
+    body_col = "body" if "body" in comment_cols else "NULL AS body"
+    # rowid DESC breaks created_at ties like Hermes's (task_id, created_at) index scan does.
+    for c in chunked_in_query(
+        conn,
+        "SELECT task_id, author, body, created_at FROM ("
+        f"SELECT task_id, {author_col}, {body_col}, created_at, ROW_NUMBER() OVER ("
+        "PARTITION BY task_id ORDER BY created_at DESC, rowid DESC) AS rn_ FROM task_comments"
+        " WHERE task_id IN ({placeholders})) WHERE rn_ <= 8 ORDER BY task_id, rn_",
+        task_ids,
+    ):
+        comments.setdefault(c["task_id"], []).append(
+            {"author": c["author"], "body": c["body"], "created_at": c["created_at"]}
+        )
+
+
+def _collect_latest_runs(
+    conn: sqlite3.Connection, task_ids: list[Any], run_select: str, runs: dict[Any, Any]
+) -> None:
+    for r in chunked_in_query(
+        conn,
+        f"SELECT task_id AS task_id_, {run_select} FROM task_runs WHERE id IN ("
+        "SELECT MAX(id) FROM task_runs WHERE task_id IN ({placeholders}) GROUP BY task_id)",
+        task_ids,
+    ):
+        run = dict(r)
+        runs[run.pop("task_id_")] = run
+
+
+def _collect_event_activity(
+    conn: sqlite3.Connection,
+    task_ids: list[Any],
+    running_ids: list[Any],
+    event_cols: set[str],
+    out: dict[str, dict[Any, Any]],
+) -> None:
+    for e in chunked_in_query(
+        conn,
+        "SELECT task_id, created_at FROM task_events WHERE id IN ("
+        "SELECT MAX(id) FROM task_events WHERE task_id IN ({placeholders}) GROUP BY task_id)",
+        task_ids,
+    ):
+        out["last_event"][e["task_id"]] = e["created_at"]
+    if "kind" not in event_cols or not running_ids:
+        return
+    excluded = (*_NON_PROGRESS_EVENT_KINDS, *_STARTUP_EVENT_KINDS)
+    for key, kinds in (("event_ts", _NON_PROGRESS_EVENT_KINDS), ("progress_event_ts", excluded)):
+        marks = ", ".join("?" for _ in kinds)
         for e in chunked_in_query(
             conn,
-            "SELECT task_id, created_at FROM task_events WHERE id IN ("
-            "SELECT MAX(id) FROM task_events WHERE task_id IN ({placeholders}) GROUP BY task_id)",
-            task_ids,
+            "SELECT task_id, MAX(created_at) AS ts FROM task_events WHERE task_id IN ({placeholders})"
+            f" AND (kind IS NULL OR kind NOT IN ({marks})) GROUP BY task_id",
+            running_ids,
+            suffix_params=kinds,
         ):
-            out["last_event"][e["task_id"]] = e["created_at"]
-        if "kind" in event_cols and running_ids:
-            excluded = (*_NON_PROGRESS_EVENT_KINDS, *_STARTUP_EVENT_KINDS)
-            for key, kinds in (("event_ts", _NON_PROGRESS_EVENT_KINDS), ("progress_event_ts", excluded)):
-                marks = ", ".join("?" for _ in kinds)
-                for e in chunked_in_query(
-                    conn,
-                    "SELECT task_id, MAX(created_at) AS ts FROM task_events WHERE task_id IN ({placeholders})"
-                    f" AND (kind IS NULL OR kind NOT IN ({marks})) GROUP BY task_id",
-                    running_ids,
-                    suffix_params=kinds,
-                ):
-                    out[key][e["task_id"]] = e["ts"]
-    return out
+            out[key][e["task_id"]] = e["ts"]
 
 
 def _blocked_finding(
@@ -480,242 +521,24 @@ def scan_stuck_cards(
     if conn is None:
         return []
 
-    pid_probe = pid_alive_fn or _is_pid_alive
-    blocked_s = max(60, int(blocked_reminder_minutes) * 60)
-    runs_root = Path(runs_root) if runs_root is not None else _default_runs_root()
+    opts: dict[str, Any] = {
+        "now_ts": now_ts,
+        "pid_probe": pid_alive_fn or _is_pid_alive,
+        "blocked_s": max(60, int(blocked_reminder_minutes) * 60),
+        "runs_root": Path(runs_root) if runs_root is not None else _default_runs_root(),
+        "max_fix_rounds": max_fix_rounds,
+        "stale_heartbeat_minutes": stale_heartbeat_minutes,
+        "initial_progress_minutes": initial_progress_minutes,
+        "phase_overrides": phase_overrides,
+    }
     findings: list[dict[str, Any]] = []
     ambiguous: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     try:
         with closing(conn):
-            task_cols = table_columns(conn, "tasks")
-            run_cols = table_columns(conn, "task_runs")
-            event_cols = table_columns(conn, "task_events")
-            comment_cols = table_columns(conn, "task_comments")
-
-            task_select = select_list(
-                (
-                    "id", "title", "assignee", "status", "tenant", "session_id", "skills",
-                    "block_kind", "result", "consecutive_failures", "block_recurrences",
-                    "last_heartbeat_at", "started_at", "created_at", "worker_pid", "claim_lock",
-                    "max_runtime_seconds", "workspace_path",
-                ),
-                task_cols,
-            )
-            order = "created_at" if "created_at" in task_cols else "id"
-            rows = conn.execute(
-                f"""
-                SELECT {task_select}
-                  FROM tasks
-                 WHERE assignee = ?
-                   AND status IN ('running', 'blocked', 'triage')
-                 ORDER BY {order} ASC
-                """,
-                (assignee,),
-            ).fetchall()
-
-            run_select = select_list(
-                (
-                    "id", "status", "worker_pid", "claim_lock", "max_runtime_seconds", "started_at",
-                    "ended_at", "last_heartbeat_at", "outcome", "error",
-                ),
-                run_cols,
-            )
-            has_comments = {"task_id", "created_at"} <= comment_cols
-            has_events = {"task_id", "created_at"} <= event_cols
-            activity = _batched_card_activity(
-                conn,
-                [row["id"] for row in rows],
-                running_ids=[row["id"] for row in rows if row["status"] == "running"],
-                comment_cols=comment_cols if has_comments else None,
-                run_select=run_select if run_cols else None,
-                event_cols=event_cols if has_events else None,
-            )
-
+            rows, activity = _load_watched_cards(conn, assignee)
             for row in rows:
-                task = dict(row)
-                tid = task["id"]
-                status = task["status"]
-                comments = activity["comments"].get(tid, [])
-                run: Optional[dict[str, Any]] = activity["runs"].get(tid)
-                last_ev_ts = activity["last_event"].get(tid)
-                last_activity = (
-                    last_ev_ts
-                    or (run or {}).get("ended_at")
-                    or (run or {}).get("started_at")
-                    or task.get("started_at")
-                    or task.get("created_at")
-                )
-
-                base = {
-                    "task_id": tid,
-                    "title": task.get("title") or "",
-                    "tenant": task.get("tenant") or "",
-                    "session_id": task.get("session_id") or "",
-                    "status": status,
-                    "digest": _card_revision_digest(task, comments),
-                    "run_id": (run or {}).get("id"),
-                }
-
-                if status == "triage":
-                    findings.append({
-                        **base,
-                        "kind": "triage",
-                        "reason": task.get("result") or "Card escalated to triage and needs intervention.",
-                    })
-                    continue
-
-                if status == "blocked":
-                    blocked_finding = _blocked_finding(
-                        base, task, last_activity, now_ts=now_ts, blocked_s=blocked_s, max_fix_rounds=max_fix_rounds
-                    )
-                    if blocked_finding is not None:
-                        findings.append(blocked_finding)
-                    continue
-
-                # status == "running"
-                run = run or {}
-                phase = classify_phase(task)
-                threshold_min = resolve_stale_heartbeat_minutes(
-                    phase,
-                    stale_heartbeat_minutes=stale_heartbeat_minutes,
-                    phase_overrides=phase_overrides,
-                )
-                threshold_s = max(60, threshold_min * 60)
-                started_at = _float_or_none(run.get("started_at")) or _float_or_none(task.get("started_at"))
-
-                raw_pid = _float_or_none(run.get("worker_pid")) or _float_or_none(task.get("worker_pid"))
-                pid = int(raw_pid) if raw_pid and raw_pid > 0 else None
-                claim = run.get("claim_lock") or task.get("claim_lock")
-                pid_alive = _probe_local_pid(pid, claim, pid_probe)
-
-                running = {**base, "phase": phase, "threshold_minutes": threshold_min,
-                           "worker_pid": pid, "pid_alive": pid_alive}
-
-                if pid_alive is False:
-                    findings.append({
-                        **running,
-                        "kind": "dead_worker",
-                        "reason": f"Worker PID {pid} is no longer running (crashed or orphaned worker).",
-                    })
-                    continue
-
-                max_runtime = _float_or_none(run.get("max_runtime_seconds")) or _float_or_none(
-                    task.get("max_runtime_seconds")
-                )
-                if max_runtime and max_runtime > 0 and started_at is not None and (now_ts - started_at) >= max_runtime:
-                    findings.append({
-                        **running,
-                        "kind": "runtime_exceeded",
-                        "reason": f"Running for {int((now_ts - started_at) // 60)}m, exceeding "
-                        f"max_runtime_seconds ({int(max_runtime)}s).",
-                    })
-                    continue
-
-                event_ts = activity["event_ts"].get(tid)
-                progress_event_ts = _float_or_none(activity["progress_event_ts"].get(tid))
-                comment_ts = _max_ts(*(c.get("created_at") for c in comments if c.get("author") != WATCHDOG_AUTHOR))
-                workspace_ts = _workspace_activity_ts(task.get("workspace_path"))
-                run_dir_ts = _run_dir_activity_ts(runs_root, task.get("tenant"))
-                last_side_effect_at = _max_ts(
-                    event_ts, comment_ts, workspace_ts, run_dir_ts,
-                    started_at, task.get("created_at"),
-                )
-                last_beat = _max_ts(run.get("last_heartbeat_at"), task.get("last_heartbeat_at")) or _max_ts(
-                    started_at, task.get("created_at")
-                )
-                side_age = (now_ts - last_side_effect_at) if last_side_effect_at is not None else None
-                beat_age = (now_ts - last_beat) if last_beat is not None else None
-                running.update({
-                    "last_side_effect_at": last_side_effect_at,
-                    "side_effect_age_seconds": int(side_age) if side_age is not None else None,
-                    "heartbeat_age_seconds": int(beat_age) if beat_age is not None else None,
-                    "side_effect_sources": {
-                        "task_events": _float_or_none(event_ts),
-                        "task_comments": comment_ts,
-                        "workspace": workspace_ts,
-                        "run_dir": run_dir_ts,
-                    },
-                })
-
-                if side_age is None or side_age < threshold_s:
-                    initial_min = resolve_initial_progress_minutes(
-                        phase,
-                        initial_progress_minutes=initial_progress_minutes,
-                        stale_heartbeat_minutes=stale_heartbeat_minutes,
-                        phase_overrides=phase_overrides,
-                    )
-                    has_post_start_progress = started_at is not None and any(
-                        ts is not None and ts > started_at
-                        for ts in (progress_event_ts, comment_ts, workspace_ts, run_dir_ts)
-                    )
-                    if (
-                        initial_min is not None
-                        and started_at is not None
-                        and not has_post_start_progress
-                        and (now_ts - started_at) >= max(60, initial_min * 60)
-                    ):
-                        age_min = int((now_ts - started_at) // 60)
-                        finding = {
-                            **running,
-                            "kind": "silent_start",
-                            "stall_signal": "silent_start",
-                            "initial_progress_minutes": initial_min,
-                            "reason": f"Running card started {age_min}m ago but has produced no post-start side "
-                            f"effects beyond heartbeats and startup bookkeeping (phase {phase} initial window "
-                            f"{initial_min}m, stale threshold {threshold_min}m).",
-                        }
-                        findings.append(finding)
-                        ambiguous.append((finding, {
-                            "task_id": tid,
-                            "title": task.get("title") or "",
-                            "phase": phase,
-                            "stall_signal": "silent_start",
-                            "threshold_minutes": threshold_min,
-                            "initial_progress_minutes": initial_min,
-                            "minutes_since_start": age_min,
-                            "heartbeat_age_minutes": int(beat_age // 60) if beat_age is not None else None,
-                            "worker_pid_alive": pid_alive,
-                            "recent_comments": [
-                                {"author": c.get("author"), "body": str(c.get("body") or "")[:300]}
-                                for c in comments
-                                if c.get("author") != WATCHDOG_AUTHOR
-                            ][:3],
-                        }))
-                    continue
-
-                if beat_age is not None and beat_age >= threshold_s:
-                    finding = {
-                        **running,
-                        "kind": "stale_running",
-                        "stall_signal": "stale_heartbeat",
-                        "reason": f"Running card has no heartbeat for {int(beat_age // 60)}m and no side "
-                        f"effects for {int(side_age // 60)}m (phase {phase} threshold {threshold_min}m).",
-                    }
-                else:
-                    finding = {
-                        **running,
-                        "kind": "no_side_effects",
-                        "stall_signal": "no_side_effects",
-                        "reason": f"Running card keeps heartbeating but has produced no side effects for "
-                        f"{int(side_age // 60)}m (phase {phase} threshold {threshold_min}m).",
-                    }
-                findings.append(finding)
-                ambiguous.append((finding, {
-                    "task_id": tid,
-                    "title": task.get("title") or "",
-                    "phase": phase,
-                    "stall_signal": finding["stall_signal"],
-                    "threshold_minutes": threshold_min,
-                    "heartbeat_age_minutes": int(beat_age // 60) if beat_age is not None else None,
-                    "side_effect_age_minutes": int(side_age // 60),
-                    "worker_pid_alive": pid_alive,
-                    "recent_comments": [
-                        {"author": c.get("author"), "body": str(c.get("body") or "")[:300]}
-                        for c in comments
-                        if c.get("author") != WATCHDOG_AUTHOR
-                    ][:3],
-                }))
+                _evaluate_card(dict(row), activity, opts, findings, ambiguous)
     except sqlite3.Error as exc:
         logger.debug("factonio watchdog scan skipped (%s)", exc)
         return []
@@ -733,6 +556,309 @@ def scan_stuck_cards(
     return findings
 
 
+def _load_watched_cards(conn: sqlite3.Connection, assignee: str) -> tuple[list[Any], dict[str, dict[Any, Any]]]:
+    """Running / blocked / triage cards for ``assignee`` plus their batched side-effect inputs."""
+    task_cols = table_columns(conn, "tasks")
+    run_cols = table_columns(conn, "task_runs")
+    event_cols = table_columns(conn, "task_events")
+    comment_cols = table_columns(conn, "task_comments")
+
+    task_select = select_list(
+        (
+            "id", "title", "assignee", "status", "tenant", "session_id", "skills",
+            "block_kind", "result", "consecutive_failures", "block_recurrences",
+            "last_heartbeat_at", "started_at", "created_at", "worker_pid", "claim_lock",
+            "max_runtime_seconds", "workspace_path",
+        ),
+        task_cols,
+    )
+    order = "created_at" if "created_at" in task_cols else "id"
+    rows = conn.execute(
+        f"""
+        SELECT {task_select}
+          FROM tasks
+         WHERE assignee = ?
+           AND status IN ('running', 'blocked', 'triage')
+         ORDER BY {order} ASC
+        """,
+        (assignee,),
+    ).fetchall()
+
+    run_select = select_list(
+        (
+            "id", "status", "worker_pid", "claim_lock", "max_runtime_seconds", "started_at",
+            "ended_at", "last_heartbeat_at", "outcome", "error",
+        ),
+        run_cols,
+    )
+    has_comments = {"task_id", "created_at"} <= comment_cols
+    has_events = {"task_id", "created_at"} <= event_cols
+    activity = _batched_card_activity(
+        conn,
+        [row["id"] for row in rows],
+        running_ids=[row["id"] for row in rows if row["status"] == "running"],
+        comment_cols=comment_cols if has_comments else None,
+        run_select=run_select if run_cols else None,
+        event_cols=event_cols if has_events else None,
+    )
+    return rows, activity
+
+
+def _evaluate_card(
+    task: dict[str, Any],
+    activity: dict[str, dict[Any, Any]],
+    opts: dict[str, Any],
+    findings: list[dict[str, Any]],
+    ambiguous: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> None:
+    tid = task["id"]
+    status = task["status"]
+    comments = activity["comments"].get(tid, [])
+    run: Optional[dict[str, Any]] = activity["runs"].get(tid)
+    last_activity = (
+        activity["last_event"].get(tid)
+        or (run or {}).get("ended_at")
+        or (run or {}).get("started_at")
+        or task.get("started_at")
+        or task.get("created_at")
+    )
+    base = {
+        "task_id": tid,
+        "title": task.get("title") or "",
+        "tenant": task.get("tenant") or "",
+        "session_id": task.get("session_id") or "",
+        "status": status,
+        "digest": _card_revision_digest(task, comments),
+        "run_id": (run or {}).get("id"),
+    }
+
+    if status == "triage":
+        findings.append({
+            **base,
+            "kind": "triage",
+            "reason": task.get("result") or "Card escalated to triage and needs intervention.",
+        })
+        return
+    if status == "blocked":
+        blocked_finding = _blocked_finding(
+            base, task, last_activity,
+            now_ts=opts["now_ts"], blocked_s=opts["blocked_s"], max_fix_rounds=opts["max_fix_rounds"],
+        )
+        if blocked_finding is not None:
+            findings.append(blocked_finding)
+        return
+    _evaluate_running_card(task, run or {}, base, comments, activity, opts, findings, ambiguous)
+
+
+def _evaluate_running_card(
+    task: dict[str, Any],
+    run: dict[str, Any],
+    base: dict[str, Any],
+    comments: list[dict[str, Any]],
+    activity: dict[str, dict[Any, Any]],
+    opts: dict[str, Any],
+    findings: list[dict[str, Any]],
+    ambiguous: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> None:
+    """Dead PID, hard runtime cap, then side-effect freshness and the ``silent_start`` window."""
+    running = _running_base(task, run, base, opts)
+    started_at = _float_or_none(run.get("started_at")) or _float_or_none(task.get("started_at"))
+    hard_stop = _hard_stop_finding(running, task, run, started_at, opts["now_ts"])
+    if hard_stop is not None:
+        findings.append(hard_stop)
+        return
+    signals = _side_effect_signals(running, task, run, comments, activity, started_at, opts)
+    threshold_s = max(60, running["threshold_minutes"] * 60)
+    side_age = signals["side_age"]
+    if side_age is None or side_age < threshold_s:
+        stall = _silent_start_stall(running, task, comments, started_at, signals, opts)
+    else:
+        stall = _stale_stall(running, task, comments, signals, threshold_s)
+    if stall is not None:
+        findings.append(stall[0])
+        ambiguous.append(stall)
+
+
+def _running_base(task: dict[str, Any], run: dict[str, Any], base: dict[str, Any], opts: dict[str, Any]) -> dict[str, Any]:
+    phase = classify_phase(task)
+    threshold_min = resolve_stale_heartbeat_minutes(
+        phase,
+        stale_heartbeat_minutes=opts["stale_heartbeat_minutes"],
+        phase_overrides=opts["phase_overrides"],
+    )
+    raw_pid = _float_or_none(run.get("worker_pid")) or _float_or_none(task.get("worker_pid"))
+    pid = int(raw_pid) if raw_pid and raw_pid > 0 else None
+    claim = run.get("claim_lock") or task.get("claim_lock")
+    pid_alive = _probe_local_pid(pid, claim, opts["pid_probe"])
+    return {**base, "phase": phase, "threshold_minutes": threshold_min, "worker_pid": pid, "pid_alive": pid_alive}
+
+
+def _hard_stop_finding(
+    running: dict[str, Any], task: dict[str, Any], run: dict[str, Any], started_at: Optional[float], now_ts: float
+) -> Optional[dict[str, Any]]:
+    if running["pid_alive"] is False:
+        return {
+            **running,
+            "kind": "dead_worker",
+            "reason": f"Worker PID {running['worker_pid']} is no longer running (crashed or orphaned worker).",
+        }
+    max_runtime = _float_or_none(run.get("max_runtime_seconds")) or _float_or_none(task.get("max_runtime_seconds"))
+    if max_runtime and max_runtime > 0 and started_at is not None and (now_ts - started_at) >= max_runtime:
+        return {
+            **running,
+            "kind": "runtime_exceeded",
+            "reason": f"Running for {int((now_ts - started_at) // 60)}m, exceeding "
+            f"max_runtime_seconds ({int(max_runtime)}s).",
+        }
+    return None
+
+
+def _side_effect_signals(
+    running: dict[str, Any],
+    task: dict[str, Any],
+    run: dict[str, Any],
+    comments: list[dict[str, Any]],
+    activity: dict[str, dict[Any, Any]],
+    started_at: Optional[float],
+    opts: dict[str, Any],
+) -> dict[str, Any]:
+    """Gather side-effect / heartbeat timestamps, record them on ``running``, and return the raw signals."""
+    now_ts = opts["now_ts"]
+    tid = running["task_id"]
+    event_ts = activity["event_ts"].get(tid)
+    progress_event_ts = _float_or_none(activity["progress_event_ts"].get(tid))
+    comment_ts = _max_ts(*(c.get("created_at") for c in comments if c.get("author") != WATCHDOG_AUTHOR))
+    workspace_ts = _workspace_activity_ts(task.get("workspace_path"))
+    run_dir_ts = _run_dir_activity_ts(opts["runs_root"], task.get("tenant"))
+    last_side_effect_at = _max_ts(
+        event_ts, comment_ts, workspace_ts, run_dir_ts,
+        started_at, task.get("created_at"),
+    )
+    last_beat = _max_ts(run.get("last_heartbeat_at"), task.get("last_heartbeat_at")) or _max_ts(
+        started_at, task.get("created_at")
+    )
+    side_age = (now_ts - last_side_effect_at) if last_side_effect_at is not None else None
+    beat_age = (now_ts - last_beat) if last_beat is not None else None
+    running.update({
+        "last_side_effect_at": last_side_effect_at,
+        "side_effect_age_seconds": int(side_age) if side_age is not None else None,
+        "heartbeat_age_seconds": int(beat_age) if beat_age is not None else None,
+        "side_effect_sources": {
+            "task_events": _float_or_none(event_ts),
+            "task_comments": comment_ts,
+            "workspace": workspace_ts,
+            "run_dir": run_dir_ts,
+        },
+    })
+    return {
+        "progress_ts": (progress_event_ts, comment_ts, workspace_ts, run_dir_ts),
+        "side_age": side_age,
+        "beat_age": beat_age,
+    }
+
+
+def _recent_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {"author": c.get("author"), "body": str(c.get("body") or "")[:300]}
+        for c in comments
+        if c.get("author") != WATCHDOG_AUTHOR
+    ][:3]
+
+
+def _silent_start_stall(
+    running: dict[str, Any],
+    task: dict[str, Any],
+    comments: list[dict[str, Any]],
+    started_at: Optional[float],
+    signals: dict[str, Any],
+    opts: dict[str, Any],
+) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+    """``silent_start`` (finding, triage context) when no post-start side effect landed in the initial window."""
+    now_ts = opts["now_ts"]
+    phase = running["phase"]
+    threshold_min = running["threshold_minutes"]
+    beat_age = signals["beat_age"]
+    initial_min = resolve_initial_progress_minutes(
+        phase,
+        initial_progress_minutes=opts["initial_progress_minutes"],
+        stale_heartbeat_minutes=opts["stale_heartbeat_minutes"],
+        phase_overrides=opts["phase_overrides"],
+    )
+    has_post_start_progress = started_at is not None and any(
+        ts is not None and ts > started_at for ts in signals["progress_ts"]
+    )
+    if not (
+        initial_min is not None
+        and started_at is not None
+        and not has_post_start_progress
+        and (now_ts - started_at) >= max(60, initial_min * 60)
+    ):
+        return None
+    age_min = int((now_ts - started_at) // 60)
+    finding = {
+        **running,
+        "kind": "silent_start",
+        "stall_signal": "silent_start",
+        "initial_progress_minutes": initial_min,
+        "reason": f"Running card started {age_min}m ago but has produced no post-start side "
+        f"effects beyond heartbeats and startup bookkeeping (phase {phase} initial window "
+        f"{initial_min}m, stale threshold {threshold_min}m).",
+    }
+    return finding, {
+        "task_id": running["task_id"],
+        "title": task.get("title") or "",
+        "phase": phase,
+        "stall_signal": "silent_start",
+        "threshold_minutes": threshold_min,
+        "initial_progress_minutes": initial_min,
+        "minutes_since_start": age_min,
+        "heartbeat_age_minutes": int(beat_age // 60) if beat_age is not None else None,
+        "worker_pid_alive": running["pid_alive"],
+        "recent_comments": _recent_comments(comments),
+    }
+
+
+def _stale_stall(
+    running: dict[str, Any],
+    task: dict[str, Any],
+    comments: list[dict[str, Any]],
+    signals: dict[str, Any],
+    threshold_s: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``stale_running`` / ``no_side_effects`` (finding, triage context) past the phase threshold."""
+    phase = running["phase"]
+    threshold_min = running["threshold_minutes"]
+    side_age = signals["side_age"]
+    beat_age = signals["beat_age"]
+    if beat_age is not None and beat_age >= threshold_s:
+        finding = {
+            **running,
+            "kind": "stale_running",
+            "stall_signal": "stale_heartbeat",
+            "reason": f"Running card has no heartbeat for {int(beat_age // 60)}m and no side "
+            f"effects for {int(side_age // 60)}m (phase {phase} threshold {threshold_min}m).",
+        }
+    else:
+        finding = {
+            **running,
+            "kind": "no_side_effects",
+            "stall_signal": "no_side_effects",
+            "reason": f"Running card keeps heartbeating but has produced no side effects for "
+            f"{int(side_age // 60)}m (phase {phase} threshold {threshold_min}m).",
+        }
+    return finding, {
+        "task_id": running["task_id"],
+        "title": task.get("title") or "",
+        "phase": phase,
+        "stall_signal": finding["stall_signal"],
+        "threshold_minutes": threshold_min,
+        "heartbeat_age_minutes": int(beat_age // 60) if beat_age is not None else None,
+        "side_effect_age_minutes": int(side_age // 60),
+        "worker_pid_alive": running["pid_alive"],
+        "recent_comments": _recent_comments(comments),
+    }
+
+
 def _apply_triage(
     findings: list[dict[str, Any]],
     ambiguous: list[tuple[dict[str, Any], dict[str, Any]]],
@@ -743,27 +869,16 @@ def _apply_triage(
     cooldown_s: float,
     timeout_s: float,
 ) -> list[dict[str, Any]]:
-    slugs: Optional[list[str]] = None
-    resolvers: dict[Optional[str], Optional[TriageFn]] = {}
+    resolver_cache: dict[str, Any] = {"slugs": None, "resolvers": {}}
     suppressed: set[str] = set()
 
     for finding, context in ambiguous:
         fn = triage_fn
         if fn is None:
-            if slugs is None:
-                try:
-                    slugs = sorted(list_repos().keys())
-                except Exception:
-                    slugs = []
-            slug = _repo_slug_for_tenant(finding.get("tenant"), slugs)
-            if slug not in resolvers:
-                model = _explicit_watchdog_model(slug)
-                resolvers[slug] = _llm_triage_fn(model, timeout_s) if model else None
-            fn = resolvers[slug]
+            fn = _resolve_triage_fn(finding, resolver_cache, timeout_s)
         if fn is None:
             finding["triage"] = None
             continue
-
         verdict = _triage_ambiguous_stall(
             finding,
             context,
@@ -774,23 +889,45 @@ def _apply_triage(
             timeout_s=timeout_s,
         )
         finding["triage"] = verdict
-        if verdict is None:
-            continue
-        rationale = verdict.get("rationale") or "no rationale given"
-        if verdict["classification"] == "working":
-            suppressed.add(finding["task_id"])
-        elif verdict["classification"] == "needs_input":
-            finding["kind"] = "triage_needs_input"
-            finding["reason"] = f"{finding['reason']} Triage: needs input — {rationale}"
-        else:
-            finding["reason"] = f"{finding['reason']} Triage: stalled — {rationale}"
+        _apply_verdict(finding, verdict, suppressed)
 
-    # Forget cooldown entries for long-gone tasks so ctx.state stays small.
+    _prune_cooldowns(cooldowns, now_ts, cooldown_s)
+    return [f for f in findings if f["task_id"] not in suppressed]
+
+
+def _resolve_triage_fn(finding: dict[str, Any], cache: dict[str, Any], timeout_s: float) -> Optional[TriageFn]:
+    """Per-repo explicit watchdog model triage fn, memoized in ``cache`` (repo slugs listed lazily once)."""
+    if cache["slugs"] is None:
+        try:
+            cache["slugs"] = sorted(list_repos().keys())
+        except Exception:
+            cache["slugs"] = []
+    slug = _repo_slug_for_tenant(finding.get("tenant"), cache["slugs"])
+    resolvers: dict[Optional[str], Optional[TriageFn]] = cache["resolvers"]
+    if slug not in resolvers:
+        model = _explicit_watchdog_model(slug)
+        resolvers[slug] = _llm_triage_fn(model, timeout_s) if model else None
+    return resolvers[slug]
+
+
+def _apply_verdict(finding: dict[str, Any], verdict: Optional[dict[str, Any]], suppressed: set[str]) -> None:
+    if verdict is None:
+        return
+    rationale = verdict.get("rationale") or "no rationale given"
+    if verdict["classification"] == "working":
+        suppressed.add(finding["task_id"])
+    elif verdict["classification"] == "needs_input":
+        finding["kind"] = "triage_needs_input"
+        finding["reason"] = f"{finding['reason']} Triage: needs input — {rationale}"
+    else:
+        finding["reason"] = f"{finding['reason']} Triage: stalled — {rationale}"
+
+
+def _prune_cooldowns(cooldowns: dict[str, Any], now_ts: float, cooldown_s: float) -> None:
+    """Forget cooldown entries for long-gone tasks so ctx.state stays small."""
     horizon = max(cooldown_s, 60) * 4
     for tid in [t for t, v in cooldowns.items() if not isinstance(v, dict) or now_ts - float(v.get("ts") or 0) > horizon]:
         cooldowns.pop(tid, None)
-
-    return [f for f in findings if f["task_id"] not in suppressed]
 
 
 def run_watchdog_tick(

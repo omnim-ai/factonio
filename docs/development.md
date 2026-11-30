@@ -97,7 +97,7 @@ tools/
 .agents/
   skills/
     update-readme-media/     Project-local contributor skill for auto-regenerating & QA'ing README visuals
-pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 15`) and mypy configuration (every production module + 5 verification tools)
+pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 15`) and mypy configuration (every production module + every script under `tools/`)
 .github/workflows/
   ci.yml                     Changelog, Lint & manifest (compileall, ruff, mypy, node --check, integrity), media freshness, pinned test suite
 .factonio/
@@ -139,7 +139,7 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 | Single test module | `PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m unittest tests/test_desktop_plugin.py -v` | Hermes Agent checkout + Node 22.15+ |
 | Python syntax check | `python3 -W error -m compileall -q .` | Python 3.11+ |
 | Static lint (syntax, pyflakes, bugbear, complexity <= 15) | `uvx ruff check .` | `uv` or `ruff` |
-| Type check (every production module + 5 verification tools) | `uvx mypy` | `uv` or `mypy` |
+| Type check (every production module + every script under `tools/`) | `uvx mypy` | `uv` or `mypy` |
 | Skill bloat budget | `python3 tools/eval_skills.py bloat skills --fail-on-over-budget` | Python 3.12+ |
 | Standalone eval (no site-packages) | `python3 -S tools/eval_skills.py bloat skills/implement --json` | Python 3.12+ |
 | Harness self-check and read-only audit | `hermes factonio harness check "$PWD" --run-doctor --run-hooks --json` and `hermes factonio harness audit "$PWD" --json` (in a throwaway `HERMES_HOME`, see `.factonio/verify.md`) | Hermes Agent |
@@ -151,7 +151,7 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 `pyproject.toml` is the only lint and type-check configuration; CI, the `.factonio/` hooks and local runs all invoke the tools without extra arguments:
 
 - **Ruff:** `select = ["E9", "F", "B", "C901"]` with `[tool.ruff.lint.mccabe] max-complexity = 15`. The only per-file ignore is `B008` in `dashboard/plugin_api.py` (FastAPI `Query(...)` / `Depends(...)` defaults). Split a function that exceeds the threshold into private helpers instead of adding `# noqa`.
-- **mypy:** `[tool.mypy] files` covers 100% of the production plugin (all 18 top-level modules, including `__init__.py`, `agent_tools.py`, `arena.py`, `eval_skills.py`, `issues.py` and `metrics.py`, and the `dashboard/`, `harness/`, `repos/` and `trail/` subpackages) plus the 5 non-media verification tools (`tools/check_repo_integrity.py`, `tools/code_health_check.py`, `tools/eval_skills.py`, `tools/formal_trace_check.py`, `tools/mutation_check.py`): 27 entries, 49 source files, with `check_untyped_defs`, `warn_unused_ignores`, `warn_redundant_casts` and `explicit_package_bases`. `follow_imports = "silent"` still applies to the remaining unlisted files (tests, `tools/capture_readme_media.py`). `TestQualityFloor` fails when a new production module or subpackage is not listed; fix type errors with narrowing or annotations, never with `# type: ignore`.
+- **mypy:** `[tool.mypy] files` covers 100% of the production plugin (all 18 top-level modules, including `__init__.py`, `agent_tools.py`, `arena.py`, `eval_skills.py`, `issues.py` and `metrics.py`, and the `dashboard/`, `harness/`, `repos/` and `trail/` subpackages) plus every script under `tools/` (the `"tools"` directory entry, including `tools/capture_readme_media.py`): 23 entries, 50 source files, with `check_untyped_defs`, `warn_unused_ignores`, `warn_redundant_casts` and `explicit_package_bases`. `follow_imports = "silent"` applies only to the remaining unlisted files (`tests/`, `templates/`). `TestQualityFloor` fails when a new production module or subpackage is not listed or `"tools"` is dropped; fix type errors with narrowing or annotations, never with `# type: ignore`.
 - **Enforcement:** the `Lint & manifest` CI job, the required `ruff-static` and `mypy-core` hooks in `.factonio/harness.json`, and `tests/test_architecture_invariants.py` (`TestQualityFloor`), which fails if the selected rules, the complexity threshold, the per-file ignores or the CI/hook commands are loosened.
 
 ### Running tests against the pinned Hermes Agent commit
