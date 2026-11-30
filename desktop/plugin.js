@@ -6080,6 +6080,9 @@ function cardCallouts(c, wsCards) {
   return out
 }
 const domSafe = s => String(s || '').replace(/[^A-Za-z0-9_-]/g, '_')
+// Injective id segment: every non-alphanumeric code point (including `_` and `-`) becomes
+// `_<hex>_`, so output never contains `-` and segments can be joined with `-` unambiguously.
+const domToken = s => Array.from(String(s ?? ''), ch => (/^[A-Za-z0-9]$/.test(ch) ? ch : `_${ch.codePointAt(0).toString(16)}_`)).join('')
 
 // --- verification panels (rigor=high) ------------------------------------
 // Client-side mirror of metrics.aggregate_panel_verdicts over the already-polled
@@ -7378,7 +7381,7 @@ function HistRow({ card: c, unitCards, onOpen }) {
 }
 
 function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, cardOpen }) {
-  const listId = `fc-sb-hist-${domSafe(wsKey)}-${domSafe(unit.key)}`
+  const listId = `fc-sb-hist-${domToken(wsKey)}-${domToken(unit.key)}`
   const ids = new Set(cards.map(c => c.id))
   const last = unit.rounds.length - 1
   const groups = unit.rounds.map(r => ({ r, cs: r.cards.filter(c => ids.has(c.id)) })).filter(g => g.cs.length)
@@ -7434,7 +7437,7 @@ function unitAria(unit) {
 }
 
 function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, renderCard, isHuman, panel, arena }) {
-  const bodyId = `fc-sb-unit-${domSafe(wsKey)}-${domSafe(unit.key)}`
+  const bodyId = `fc-sb-unit-${domToken(wsKey)}-${domToken(unit.key)}`
   const vis = new Set(unit.visible)
   const curIdx = unit.rounds.length - 1
   const roundOf = new Map(unit.rounds.flatMap(r => r.cards.map(c => [c.id, r.index])))
@@ -7504,7 +7507,7 @@ function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, rende
 }
 
 function InitiativeFramingStrip({ ws, part, mode, open, onToggle, cards, arena, ctx, designCard, designState }) {
-  const bodyId = `fc-sb-frame-${domSafe(ws.tenant || '__ungrouped')}`
+  const bodyId = `fc-sb-frame-${domToken(ws.tenant || '__ungrouped')}`
   const f = part.framing
   const steps = []
   if (f.define) steps.push(jsx(FrameStep, { label: mode.kind === 'investigate' ? 'Investigate' : 'Define', state: f.define }, 'define'))
@@ -7613,7 +7616,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   let ws = wsIn
   const [modal, setModal] = useState(null)
   const key = ws.tenant || '__ungrouped'
-  const bodyId = `fc-sb-ws-${domSafe(key)}`
+  const bodyId = `fc-sb-ws-${domToken(key)}`
   const wsTrail = ui.trail?.status === 'ready' ? ui.trail.byTenant.get(ws.tenant || '') || [] : []
   const trailRows = ui.trail?.status === 'ready' ? wsTrail : null
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)

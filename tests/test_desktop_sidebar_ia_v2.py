@@ -530,6 +530,35 @@ const strings = (node, out = []) => {
   R.ids = { count: ids.length, dup, controls, units: findAll(tree, n => n.props['data-action'] === 'toggle-unit').length, hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').length }
 }
 
+// --- disclosure ids stay injective for lossy-looking branch / tenant tuples --------------
+{
+  const unitCards = (T, branch, n) => [
+    c({ id: `inj${n}-l`, tenant: T, phase: 'implement', status: 'running', title: '[implement] l', local_target: { branch }, at: 2 * n }),
+    c({ id: `inj${n}-d`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] d', parents: [`inj${n}-l`], at: 2 * n + 1 }),
+  ]
+  const framed = (T, n) => [c({ id: `inj${n}-def`, tenant: T, phase: 'define', status: 'done', title: '[define] Scope', at: 2 * n }), ...unitCards(T, 'feat/f', n + 50)]
+  const units = [
+    ['acme-same', 'feat/a'], ['acme-same', 'feat_a'], ['acme-same', 'feat-a'],
+    ['acme-uni', 'feat/ü'], ['acme-uni', 'feat/é'], ['acme-uni', 'feat/😀'], ['acme-uni', 'feat/_fc_'],
+    ['w', 'a-local:b'], ['w-local_a', 'b'],
+  ]
+  const cards = [...units.flatMap(([T, b], i) => unitCards(T, b, i + 1)), ...framed('fr.x', 20), ...framed('fr_x', 21), ...framed('fr-x', 22)]
+  const m = mount(cards)
+  const tree = expandDisclosures(m, m.render())
+  const ids = findAll(tree, n => typeof n.props.id === 'string').map(h => h.node.props.id)
+  const count = id => ids.filter(x => x === id).length
+  const buttons = findAll(tree, n => typeof n.props['aria-controls'] === 'string')
+  R.inj = {
+    dup: [...new Set(ids.filter((id, i) => ids.indexOf(id) !== i))],
+    units: findAll(tree, n => n.props['data-action'] === 'toggle-unit').length,
+    hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').length,
+    frames: findAll(tree, n => n.props['data-action'] === 'toggle-frame').length,
+    collapsed: buttons.filter(h => DISCLOSURES.includes(h.node.props['data-action']) && h.node.props['aria-expanded'] === 'false').map(h => h.node.props['aria-controls']),
+    controls: buttons.filter(h => h.node.props['aria-expanded'] === 'true').map(h => [h.node.props['aria-controls'], count(h.node.props['aria-controls'])]),
+    idChars: ids.filter(id => !/^[A-Za-z0-9_-]+$/.test(id)),
+  }
+}
+
 // --- private-barrier scrubbing in cards, callouts and drawers ---------------------------
 {
   const T = 'acme-api-privacy'
@@ -730,6 +759,16 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertTrue(ids["controls"])
         for ctl in ids["controls"]:
             self.assertEqual((ctl["inSection"], ctl["global"]), (1, 1), ctl)
+
+    def test_disclosure_ids_are_injective_for_lossy_branch_and_tenant_tuples(self):
+        inj = self.r["inj"]
+        self.assertEqual(inj["dup"], [])
+        self.assertEqual((inj["units"], inj["hist"], inj["frames"]), (12, 12, 3))
+        self.assertEqual(inj["collapsed"], [])
+        self.assertGreaterEqual(len(inj["controls"]), 12 + 12 + 3)
+        for ctl, n in inj["controls"]:
+            self.assertEqual(n, 1, ctl)
+        self.assertEqual(inj["idChars"], [])
 
     def test_unresolved_panel_unit_header_never_reads_passed_and_stays_open(self):
         up = self.r["unitPanel"]
