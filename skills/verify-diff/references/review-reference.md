@@ -90,6 +90,11 @@ Each one is a blocking `reject` unless `spec.md` explicitly authorizes it and a 
 
 ### Mode-specific checks
 
+- `bug` (`## Failing Regression Test`): Definition authored one failing regression test under `runs/<tenant>/repro/` and recorded its artifact path, repo destination, command, and base exit code in `spec.md`.
+  1. The diff adds that test at the recorded repo destination. Compare it with the `repro/` artifact: only trivial import/path boilerplate may differ, and every assertion is intact (none deleted, skipped, `xfail`ed, loosened, or wrapped in a broad `try`).
+  2. It fails on the base commit: run `hermes factonio harness prove-red <scratch checkout> --base <base_sha> --cmd "<recorded command>" --test-file <repo destination> --json` (expect `red_proven: true`), or give a verified trace showing the recorded base failure reproduces.
+  3. It passes on the PR head.
+  A missing test, a weakened assertion, or a test that already passes on base is a blocking finding under the Gate-Integrity Audit.
 - `refactor`: the pinned contract/characterization tests are unchanged by the diff and pass on both base and PR; any changed output, error, side effect, schema, or wire format is a blocking finding unless `spec.md` authorizes it.
 - `perf`: rerun the before/after benchmark on identical inputs (base vs PR), with warmup and repeated runs, and report median plus variance. Reject unproven speedups (single sample, different inputs, noise within variance) and any correctness regression.
 

@@ -323,6 +323,10 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
 
 
 def _tool_spawn_implement(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    # repro_test_path passes through raw so spawn_implementation_card fails closed on bad input.
+    extra: dict[str, Any] = {}
+    if args.get("repro_test_path") is not None:
+        extra["repro_test_path"] = args["repro_test_path"]
     return spawn_implementation_card(
         str(args["repo"]),
         str(args["tenant"]),
@@ -333,6 +337,7 @@ def _tool_spawn_implement(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
         idempotency_key=args.get("idempotency_key"),
         base_branch=args.get("base_branch") or None,
         stack_parent_pr=args.get("stack_parent_pr"),
+        **extra,
     )
 
 
@@ -360,6 +365,11 @@ _SPAWN_IMPLEMENT_TOOL = ToolSpec(
                 "type": "integer",
                 "minimum": 1,
                 "description": "Parent PR number this unit stacks on.",
+            },
+            "repro_test_path": {
+                "type": "string",
+                "description": "Optional absolute path of the `bug` regression test from define (metadata.repro_test_path); "
+                "the run's repro/ directory is linked automatically when it holds files.",
             },
         },
         "required": ["repo", "tenant", "title", "body"],

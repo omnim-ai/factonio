@@ -189,6 +189,14 @@ def holdout_dir_path(tenant: str) -> Path:
     return path
 
 
+def repro_dir_path(tenant: str) -> Path:
+    """Bug-mode failing regression test artifacts (`runs/<tenant>/repro/`); never created eagerly.
+
+    Disjoint from `holdout/`: Implementation and Diff Check may read it, Black-Box Check may not.
+    """
+    return run_data_dir(tenant) / "repro"
+
+
 def design_dir_path(tenant: str) -> Path:
     path = run_data_dir(tenant) / "design"
     path.mkdir(parents=True, exist_ok=True)
