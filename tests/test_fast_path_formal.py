@@ -177,7 +177,7 @@ class TestFastPathQuint(unittest.TestCase):
         code, res = _run_tool("--config", CONFIG_REL, "--self-trace-fast-path", "--skip-model-check",
                               env={**CLEAN_ENV, "FACTONIO_FAST_PATH_TRACE_JSONL": str(panel)})
         self.assertEqual(code, 1, res)
-        self.assertTrue(any("unknown event 'add_lane'" in e for e in res["errors"]), res["errors"])
+        self.assertTrue(any("unknown state key(s)" in e for e in res["errors"]), res["errors"])
 
     def test_negative_controls_and_non_vacuity_exit_one(self):
         code, res = _run_tool("--config", CONFIG_REL, "--spec", ".factonio/formal/fast_path_broken.qnt", "--module",
