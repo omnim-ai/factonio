@@ -75,7 +75,8 @@
       "scenarios": [
         "Plugin loads in an isolated HERMES_HOME and `hermes factonio --help` lists every subcommand.",
         "`plugin.yaml` declares every `factonio_*` tool, hook, and bundled skill with matching config_schema defaults.",
-        "`ORCHESTRATOR_PROMPT_SECTION` stays under 2,900 characters."
+        "`ORCHESTRATOR_PROMPT_SECTION` stays under 2,900 characters.",
+        "`ORCHESTRATOR_PROMPT_SECTION` (still < 2,900 chars) names the zero-LLM Phase 3a Deterministic Gate before parallel Diff Check and Black-Box Check and the `gate_verify_on_ci` `auto|always|never` CI pre-gate, editable like `default_rigor` (tests.test_plugin_registration)"
       ]
     },
     {
@@ -263,7 +264,8 @@
       ],
       "scenarios": [
         "`eval ab` blinds candidate identities, models, vendors, card IDs, and home paths deterministically by seed.",
-        "`audit_barrier_leaks` fails closed on `holdout/` leaks in implement/design/verify-diff and source/diff reads in verify-blackbox."
+        "`audit_barrier_leaks` fails closed on `holdout/` leaks in implement/design/verify-diff and source/diff reads in verify-blackbox.",
+        "`score_skill_contract(skill, text)` checks a bundled SKILL.md for its exact verification-contract phrases (`verify-diff`: `phase_3a_no_rerun`, `formal_gate_integrity`; `verify-blackbox`: `phase_3a_layer_b_only`; `orchestrator`: `phase_3a_deterministic_gate`) and lists each failed check's `missing` phrases; dropping or softening any phrase fails only that check, phases without a contract are `ok`, unknown phases and non-string text raise `ValueError` (tests.test_eval_skills TestSkillContractRubric)"
       ]
     },
     {
@@ -331,7 +333,8 @@
         "uv run --with pyyaml python tools/check_repo_integrity.py"
       ],
       "scenarios": [
-        "Every bundled `SKILL.md` has valid frontmatter, stays within the skill bloat budget, and enforces the `holdout/` information barrier and verification contracts."
+        "Every bundled `SKILL.md` has valid frontmatter, stays within the skill bloat budget, and enforces the `holdout/` information barrier and verification contracts.",
+        "verify-diff carries `### Phase 3a Receipt: No Duplicate Deterministic Work` (no full suite / `ruff` / `mypy` / `compileall` / `code_health` / `mutation` / `property_test` / `formal_spec` re-runs on a receipt pinned to the exact `head_sha`; targeted repros only) and a `.factonio/formal/` audit inside Gate-Integrity item 10; verify-blackbox carries `## Layer B Only When Phase 3a Receipt Present`; orchestrator section 4 runs Phase 3a (zero-LLM Harness + Formal Check + `gate_verify_on_ci` CI pre-gate, `deterministic_verify` receipt, fail-fast) before Phase 3b; every SKILL.md stays <= 3,000 tokens (tests.test_eval_skills, tests.test_plugin_registration)"
       ]
     },
     {
@@ -350,7 +353,8 @@
         "uvx mypy"
       ],
       "scenarios": [
-        "`tools/check_repo_integrity.py`, `ruff`, and `mypy` pass across the repository, including local Markdown links under `docs/`."
+        "`tools/check_repo_integrity.py`, `ruff`, and `mypy` pass across the repository, including local Markdown links under `docs/`.",
+        "README, docs/architecture.md, docs/development.md and SECURITY.md document the Phase 3a Deterministic Verification Gate (Harness + Formal Check on the exact `head_sha`, `deterministic_verify` receipt, fail-fast), the `gate_verify_on_ci` `auto` / `always` / `never` CI pre-gate matrix and zero-duplicate Phase 3b AI Verification, with every local doc link resolving (`tools/check_repo_integrity.py`)"
       ]
     },
     {
@@ -363,7 +367,8 @@
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest discover -s tests -v'"
       ],
       "scenarios": [
-        "Full unittest suite passes in isolated `HERMES_HOME` from any checkout or worktree path."
+        "Full unittest suite passes in isolated `HERMES_HOME` from any checkout or worktree path.",
+        "tests.test_eval_skills.TestSkillContractRubric and tests.test_plugin_registration pin the Phase 3a no-rerun, Layer-B-only and `.factonio/formal/` gate-integrity skill contracts, the orchestrator two-stage flow and `gate_verify_on_ci` matrix in references, the prompt's Phase 3a mention under 2,900 chars, and the 3,000-token soft budget for every bundled SKILL.md"
       ]
     }
   ],
