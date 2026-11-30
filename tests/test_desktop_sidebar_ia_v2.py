@@ -145,6 +145,31 @@ const out = {}
   out.flowNaN = P.computeUnitFlow({ cards: [i1, i2] }, [], false, NaN).fixLoop
 }
 
+// --- panel-tagged phases fail closed: done only on a recorded consensus pass --------------
+{
+  const pi = card('pi', 'implement', { pr: pr(11), at: 1 })
+  const lane = (id, vendor, o = {}) => card(id, 'verify-diff', { pr: pr(11), verdict: 'pass', panel_id: 'vp_9', panel_vendor: vendor, parents: ['pi'], at: 2, ...o })
+  const la = lane('la', 'anthropic')
+  const lb = lane('lb', 'openai', { at: 3 })
+  const cards = [pi, la, lb]
+  const rec = result => ({ decision: 'verify_panel_consensus', result, ts: '2026-11-30T00:00:00Z', evidence: { panel_id: 'vp_9', lanes: ['la', 'lb'] } })
+  const flowWith = rows => { const panels = P.computeWorkstreamPanels(cards, rows); return { consensus: panels[0].consensus, diff: P.computeUnitFlow({ cards }, panels, false, 3).diff } }
+  const local = panels => P.computeUnitFlow({ kind: 'local', publishReady: true, cards }, panels, false, 3).gate
+  out.panelFlow = {
+    unrecorded: flowWith([]),
+    recordedPass: flowWith([rec('pass')]),
+    recordedReject: flowWith([rec('reject')]),
+    recordedInconclusive: flowWith([rec('inconclusive')]),
+    noPanels: P.computeUnitFlow({ cards }, [], false, 3).diff,
+    nullPanels: P.computeUnitFlow({ cards }, null, false, 3).diff,
+    lookupMiss: P.computeUnitFlow({ cards }, [{ id: 'vp_other', consensus: 'pass' }], false, 3).diff,
+    unknownConsensus: P.computeUnitFlow({ cards }, [{ id: 'vp_9', consensus: 'constructor' }], false, 3).diff,
+    running: P.computeUnitFlow({ cards: [pi, la, { ...lb, status: 'running', verdict: null }] }, [], false, 3).diff,
+    localGatePending: local(P.computeWorkstreamPanels(cards, [])),
+    localGateRecorded: local(P.computeWorkstreamPanels(cards, [rec('pass')])),
+  }
+}
+
 // --- workstream meta: max_fix_rounds / merged_prs fallbacks -------------------------------
 {
   const ws = [card('i', 'implement', { pr: pr(5) }), card('d', 'verify-diff', { pr: pr(5), verdict: 'pass', at: 1 }), card('b', 'verify-blackbox', { pr: pr(5), verdict: 'pass', at: 2 })]
@@ -265,6 +290,18 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual(self.r["flowLocal"]["gate"], {"label": "Publish", "state": "ready"})
         self.assertEqual(self.r["flowNaN"], {"count": 1, "max": None, "state": "active"})
 
+    def test_panel_phase_without_recorded_consensus_fails_closed(self):
+        p = self.r["panelFlow"]
+        self.assertEqual(p["unrecorded"], {"consensus": "pending", "diff": "pending"})
+        self.assertEqual(p["recordedPass"], {"consensus": "pass", "diff": "done"})
+        self.assertEqual(p["recordedReject"], {"consensus": "reject", "diff": "attention"})
+        self.assertEqual(p["recordedInconclusive"], {"consensus": "inconclusive", "diff": "needs_input"})
+        for k in ("noPanels", "nullPanels", "lookupMiss", "unknownConsensus"):
+            self.assertEqual(p[k], "pending", k)
+        self.assertEqual(p["running"], "running")
+        self.assertEqual(p["localGatePending"], {"label": "Publish", "state": "pending"})
+        self.assertEqual(p["localGateRecorded"], {"label": "Publish", "state": "ready"})
+
     def test_older_backend_meta_fallbacks(self):
         self.assertEqual(self.r["legacy"], {"merged": True, "state": "merged", "max": None, "gate": {"label": "Merged", "state": "merged"}, "chip": "merged"})
         self.assertEqual(self.r["meta"], {"merged": False, "max": 4, "complete": True, "state": "done"})
@@ -374,6 +411,20 @@ const strings = (node, out = []) => {
   R.privacy.rej = card('t_rej')
   R.privacy.clean = card('t_clean')
 }
+// --- rendered flow: a panel phase reads passed only with recorded consensus ---------------
+{
+  const T = 'acme-api-panel'
+  const pr = { repo: 'acme/api', number: 12, url: 'https://github.com/acme/api/pull/12' }
+  const cards = [
+    c({ id: 'pi', tenant: T, phase: 'implement', status: 'done', title: '[implement] pi', pr, at: 1 }),
+    c({ id: 'pa', tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', panel_id: 'vp_r', panel_vendor: 'anthropic', title: '[verify-diff] pa', pr, parents: ['pi'], at: 2 }),
+    c({ id: 'pb', tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', panel_id: 'vp_r', panel_vendor: 'openai', title: '[verify-diff] pb', pr, parents: ['pi'], at: 3 }),
+  ]
+  const rec = { id: 'pc1', tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result: 'pass', why: 'Unanimous', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: 'vp_r', lanes: ['pa', 'pb'] } }
+  const flowLabel = tree => unitsOf(tree).map(u => u.flow).join(' | ')
+  const open = m => expandDisclosures(m, m.render())
+  R.panelFlow = { unrecorded: flowLabel(open(mount(cards))), recorded: flowLabel(open(mount(cards, [rec]))) }
+}
 console.log(JSON.stringify(R))
 }
 """
@@ -403,6 +454,12 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertIn("Implement running, Diff check pending, Black-box check pending", s["flow"])
         self.assertEqual(s["history"], [["Round 1", ["i1", "d1", "b1"]]])
         self.assertEqual(s["parity"], {"rendered": ["b1", "d1", "i1", "i2"], "all": "4"})
+
+    def test_flow_reports_panel_pass_only_with_recorded_consensus(self):
+        p = self.r["panelFlow"]
+        self.assertIn("Diff check pending", p["unrecorded"])
+        self.assertNotIn("Diff check passed", p["unrecorded"])
+        self.assertIn("Diff check passed", p["recorded"])
 
     def test_disclosure_ids_are_unique_across_initiatives(self):
         ids = self.r["ids"]

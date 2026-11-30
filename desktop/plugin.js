@@ -5782,8 +5782,9 @@ function computeUnitRounds(unitCards) {
   return rounds
 }
 
-const PANEL_NODE = { reject: 'attention', inconclusive: 'needs_input', pass: 'done' }
+const PANEL_NODE = { reject: 'attention', inconclusive: 'needs_input', pass: 'done', pending: 'pending' }
 // One flow node from the cards of one phase in one round (panel lanes resolve together).
+// A panel phase reads done only on its panel's consensus pass; a missing panel fails closed.
 function flowNodeState(cs, unitCards, panels) {
   if (!cs.length) return 'pending'
   const last = latestCard(cs)
@@ -5794,8 +5795,9 @@ function flowNodeState(cs, unitCards, panels) {
   if (open('warn')) return 'needs_input'
   if (lanes.some(c => c.status === 'running')) return 'running'
   if (lanes.some(c => c.status !== 'done')) return 'queued'
-  const panel = last.panel_id ? (Array.isArray(panels) ? panels : []).find(p => p && p.id === String(last.panel_id)) : null
-  return (panel && PANEL_NODE[panel.consensus]) || 'done'
+  if (!last.panel_id) return 'done'
+  const panel = (Array.isArray(panels) ? panels : []).find(p => p && p.id === String(last.panel_id))
+  return panel && Object.hasOwn(PANEL_NODE, panel.consensus) ? PANEL_NODE[panel.consensus] : 'pending'
 }
 
 // { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state } }. Diff and BB
@@ -5806,16 +5808,19 @@ function computeUnitFlow(unit, panels, isMerged, maxFixRounds) {
   const cur = rounds[rounds.length - 1] || { verifyCards: [] }
   const impls = cards.filter(c => c && c.phase === 'implement')
   const latestImpl = latestCard(impls)
-  const node = ph => flowNodeState(cur.verifyCards.filter(c => c.phase === ph), cards, panels)
+  const phaseCards = ph => cur.verifyCards.filter(c => c.phase === ph)
+  const diff = flowNodeState(phaseCards('verify-diff'), cards, panels)
+  const bb = flowNodeState(phaseCards('verify-blackbox'), cards, panels)
+  const panelHeld = [['verify-diff', diff], ['verify-blackbox', bb]].some(([ph, s]) => s !== 'done' && phaseCards(ph).some(c => c.panel_id))
   let gate
-  if (unit?.kind === 'local') gate = { label: 'Publish', state: unit.publishReady ? 'ready' : 'pending' }
+  if (unit?.kind === 'local') gate = { label: 'Publish', state: unit.publishReady && !panelHeld ? 'ready' : 'pending' }
   else gate = isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Gate', state: 'pending' }
   const count = Math.max(0, impls.length - 1)
   const complete = !!isMerged || !!unit?.isComplete
   return {
     impl: latestImpl ? flowNodeState([latestImpl], cards, panels) : 'pending',
-    diff: node('verify-diff'),
-    bb: node('verify-blackbox'),
+    diff,
+    bb,
     gate,
     fixLoop: { count, max: posInt(maxFixRounds) ? maxFixRounds : null, state: count === 0 ? 'hidden' : complete ? 'muted' : 'active' }
   }
