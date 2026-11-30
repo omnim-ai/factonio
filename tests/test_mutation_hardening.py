@@ -246,6 +246,14 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertIsNone(parse_arena_tag(None))
         self.assertIsNone(parse_arena_tag("- Arena: none"))
 
+    def test_arena_tag_redacts_holdout_stamp_fields(self):
+        from factonio.verification import parse_arena_tag
+
+        leaky = ("- Arena: `ar_abcdef` (role=`candidate`, target=`design`, slot=`holdout/s1`, "
+                 "vendor=`openai`, model=`see holdout/x.md`)")
+        self.assertEqual(parse_arena_tag(leaky), {"arena_id": "ar_abcdef", "role": "candidate", "target": "design",
+                                                  "slot": None, "vendor": "openai", "model": None})
+
     def test_workstream_mode(self):
         from factonio.verification import parse_workstream_mode
 
@@ -517,6 +525,24 @@ class TestVerificationBoardHardening(unittest.TestCase):
             self.assertEqual(sorted(load_panel_lanes(db, assignee="someone")), ["vp_c"])
             (home / "bad.db").write_text("not sqlite", encoding="utf-8")
             self.assertEqual(load_panel_lanes(home / "bad.db"), {})
+
+    def test_load_panel_lanes_skips_sql_prefilter_false_positives(self):
+        from factonio.verification import load_panel_lanes
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _make_board(db, [
+                {"id": "m1", "skills": DIFF, "body": "- Verification panel: `vp_broken` (malformed)\n"},
+                {"id": "o1", "skills": DIFF, "body": _panel_body("vp_other", "openai") + "Ref `vp_b`\n"},
+                {"id": "b1", "skills": BB, "body": _panel_body("vp_b", "google")},
+            ], [])
+            grouped = load_panel_lanes(db)
+            self.assertEqual(sorted(grouped), ["vp_b", "vp_other"])
+            self.assertEqual([x["task_id"] for x in grouped["vp_b"]], ["b1"])
+            only_b = load_panel_lanes(db, panel_ids=["vp_b"])
+            self.assertEqual(sorted(only_b), ["vp_b"])
+            self.assertEqual([x["task_id"] for x in only_b["vp_b"]], ["b1"])
+            self.assertEqual(load_panel_lanes(db, panel_ids=["vp_broken"]), {})
 
 
 def _status(db: Path, **kw: Any) -> dict[str, Any]:
