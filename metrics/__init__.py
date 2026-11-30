@@ -1,0 +1,154 @@
+"""Read-only SQLite metrics and Thread Cards queries over Hermes kanban.db.
+
+Public facade for the ``metrics/`` subpackage: `kpi` (factory KPIs, Layer A tallies, `metric_snapshots`
+capture) and `cards` (Thread Cards and their workstream / arena enrichment). Every public name, re-export and
+legacy private alias of the former monolithic ``metrics.py`` is importable from here, and this module is the
+single home of every patchable seam: the submodules look ``record_metric_snapshot``, ``compute_metrics``,
+``default_kanban_db_path``, ``query_decisions``, ``summarize_trail``, ``summarize_metric_snapshots``,
+``best_effort``, ``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
+``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``,
+``merged_prs_from_trail``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
+``mock.patch("factonio.metrics.<name>")`` reaches every caller.
+"""
+
+from __future__ import annotations
+
+# Legacy stdlib/typing names the former ``metrics.py`` exposed as module attributes.
+import logging as logging
+import sqlite3 as sqlite3
+import statistics as statistics
+import time as time
+from contextlib import closing as closing, nullcontext as nullcontext
+from datetime import datetime as datetime, timezone as timezone
+from pathlib import Path as Path
+from typing import (
+    Any as Any,
+    Iterable as Iterable,
+    Mapping as Mapping,
+    Optional as Optional,
+    Sequence as Sequence,
+)
+
+from ..arena import list_arena_summaries
+from ..config import (
+    PLUGIN_ID,
+    WORKER_PROFILE,
+    get_root_hermes_home_path,
+    list_repos,
+    resolve_default_max_fix_rounds,
+)
+from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
+from ..trail import (
+    BEST_EFFORT_BUDGET_S,
+    best_effort,
+    contains_holdout_reference,
+    merged_prs_from_trail,
+    query_decisions,
+    record_metric_snapshot,
+    summarize_metric_snapshots,
+    summarize_trail,
+    workstream_modes_from_trail,
+    workstream_repos_from_trail,
+)
+from ..validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_tenant_dirname
+from ..verification import (  # public re-exports: verification projections moved out of metrics
+    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
+    aggregate_panel_verdicts,
+    card_targets,
+    card_verdict,
+    classify_phase,
+    expected_panel_lane_ids,
+    extract_local_target,
+    load_panel_lanes,
+    load_runs_by_task,
+    local_branch_verification_status,
+    local_target_from_metadata,
+    panel_lane,
+    parse_arena_tag,
+    parse_panel_tag,
+    parse_workstream_mode,
+    summarize_panel,
+    text_or_none,
+    valid_layer_a_receipt,
+)
+from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
+
+from .cards import thread_cards
+from .kpi import (
+    RANGE_SECONDS,
+    capture_metrics_snapshot,
+    card_expected_head,
+    compute_metrics,
+    default_kanban_db_path,
+)
+
+logger = logging.getLogger("factonio.metrics")
+
+# Legacy private names (imported by older callers and tests); `_open_ro` / `_table_columns` are seams.
+_card_targets = card_targets
+_card_verdict = card_verdict
+_extract_local_target = extract_local_target
+_local_target_from_metadata = local_target_from_metadata
+_panel_lane = panel_lane
+_text_or_none = text_or_none
+_open_ro = open_kanban_ro
+_table_columns = table_columns
+_card_expected_head = card_expected_head
+_REJECT_VERDICTS = REJECT_VERDICTS
+_INCONCLUSIVE_VERDICTS = INCONCLUSIVE_VERDICTS
+_VERIFY_PHASES = VERIFY_PHASES
+
+__all__ = [
+    "BEST_EFFORT_BUDGET_S",
+    "BLACKBOX_MODE_LAYER_A_DETERMINISTIC",
+    "INCONCLUSIVE_VERDICTS",
+    "OWNER_REPO_RE",
+    "PLUGIN_ID",
+    "RANGE_SECONDS",
+    "REJECT_VERDICTS",
+    "SLUG_RE",
+    "VERIFY_PHASES",
+    "WORKER_PROFILE",
+    "aggregate_panel_verdicts",
+    "best_effort",
+    "capture_metrics_snapshot",
+    "card_expected_head",
+    "card_targets",
+    "card_verdict",
+    "chunked_in_query",
+    "classify_phase",
+    "compute_metrics",
+    "contains_holdout_reference",
+    "default_kanban_db_path",
+    "expected_panel_lane_ids",
+    "extract_local_target",
+    "get_root_hermes_home_path",
+    "is_full_sha",
+    "list_arena_summaries",
+    "list_repos",
+    "load_panel_lanes",
+    "load_runs_by_task",
+    "local_branch_verification_status",
+    "local_target_from_metadata",
+    "logger",
+    "merged_prs_from_trail",
+    "open_kanban_ro",
+    "panel_lane",
+    "parse_arena_tag",
+    "parse_panel_tag",
+    "parse_workstream_mode",
+    "query_decisions",
+    "record_metric_snapshot",
+    "resolve_default_max_fix_rounds",
+    "resolve_kanban_db_path",
+    "safe_tenant_dirname",
+    "summarize_metric_snapshots",
+    "summarize_panel",
+    "summarize_trail",
+    "table_columns",
+    "text_or_none",
+    "thread_cards",
+    "valid_layer_a_receipt",
+    "workstream_modes_from_trail",
+    "workstream_repos_from_trail",
+]

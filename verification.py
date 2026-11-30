@@ -9,13 +9,18 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from .store_kanban import chunked_in_query, open_kanban_ro, table_columns
-from .trail import query_decisions
+# `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
+# reaches the thin `store_kanban` / `trail` query shells.
+from .store_kanban import (
+    load_runs_by_task as load_runs_by_task,
+    open_kanban_ro as open_kanban_ro,
+    query_local_verify_cards as query_local_verify_cards,
+    query_panel_tasks as query_panel_tasks,
+)
+from .trail import query_decisions as query_decisions, query_decisions_safe as query_decisions_safe
 from .validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE
 from .vocabulary import (
     ARENA_TARGETS,
@@ -525,56 +530,6 @@ def summarize_panel(
     }
 
 
-def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
-    """``{task_id: [run, ...]}`` (oldest first) for ``task_ids``, chunked under SQLite's variable limit.
-
-    Optional ``summary`` / ``error`` columns are selected only when the board schema has them.
-    """
-    run_cols = table_columns(conn, "task_runs")
-    run_extra = "".join(f", {c}" for c in ("summary", "error") if c in run_cols)
-    out: dict[str, list[dict[str, Any]]] = {}
-    for r in chunked_in_query(
-        conn,
-        f"SELECT id, task_id, started_at, ended_at, outcome, metadata{run_extra} FROM task_runs "
-        "WHERE task_id IN ({placeholders}) ORDER BY id ASC",
-        task_ids,
-    ):
-        out.setdefault(r["task_id"], []).append(dict(r))
-    return out
-
-
-def _query_panel_tasks(
-    db_path: Path, *, assignee: str, tenant: Optional[str], panel_ids: Optional[list[str]]
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Read-only panel card rows plus their runs; ``([], {})`` when the DB is missing or unreadable."""
-    conn = open_kanban_ro(db_path)
-    if conn is None:
-        return [], {}
-    try:
-        with closing(conn):
-            where = ["assignee = ?", "body LIKE ?"]
-            params: list[Any] = [assignee, "%Verification panel: `vp_%"]
-            if tenant:
-                where.append("tenant = ?")
-                params.append(tenant)
-            if panel_ids:
-                where.append("(" + " OR ".join("body LIKE ?" for _ in panel_ids) + ")")
-                params.extend(f"%`{pid}`%" for pid in panel_ids)
-            tasks = [
-                dict(r)
-                for r in conn.execute(
-                    f"SELECT rowid AS seq, id, title, status, tenant, skills, created_at, result, body FROM tasks "
-                    f"WHERE {' AND '.join(where)} ORDER BY created_at ASC, rowid ASC",
-                    params,
-                ).fetchall()
-            ]
-            if not tasks:
-                return [], {}
-            return tasks, load_runs_by_task(conn, [t["id"] for t in tasks])
-    except sqlite3.Error:
-        return [], {}
-
-
 def _lane_matches_filters(lane: dict[str, Any], *, pr_number: Optional[int], branch: Optional[str]) -> bool:
     if pr_number is not None and int((lane.get("pr") or {}).get("number") or -1) != int(pr_number):
         return False
@@ -598,7 +553,9 @@ def load_panel_lanes(
     ``pr_number`` keeps only PR-target lanes for that PR; ``branch`` only local-branch-target lanes
     for that branch.
     """
-    tasks, runs_by_task = _query_panel_tasks(db_path, assignee=assignee, tenant=tenant, panel_ids=panel_ids)
+    tasks, runs_by_task = query_panel_tasks(
+        db_path, assignee=assignee, tenant=tenant, panel_ids=panel_ids, open_ro=open_kanban_ro
+    )
     grouped: dict[str, list[dict[str, Any]]] = {}
     wanted = set(panel_ids or [])
     for task in tasks:
@@ -609,6 +566,12 @@ def load_panel_lanes(
         if _lane_matches_filters(lane, pr_number=pr_number, branch=branch):
             grouped.setdefault(tag["panel_id"], []).append(lane)
     return grouped
+
+
+_KANBAN_UNAVAILABLE = {
+    "missing": "kanban.db not found: no local verification recorded.",
+    "unreadable": "kanban.db unreadable: local verification cannot be confirmed.",
+}
 
 
 def _status_result(**fields: Any) -> dict[str, Any]:
@@ -623,26 +586,6 @@ def _status_result(**fields: Any) -> dict[str, Any]:
     }
     base.update(fields)
     return base
-
-
-def _load_local_verify_cards(
-    conn: sqlite3.Connection, *, branch: str, tenant: Optional[str]
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    where = ["assignee = ?", "status != 'archived'", "instr(body, ?) > 0"]
-    params: list[Any] = [WORKER_PROFILE, f"- Local branch target: `{branch}` (base=`"]
-    if tenant:
-        where.append("tenant = ?")
-        params.append(tenant)
-    tasks = [
-        dict(r)
-        for r in conn.execute(
-            f"SELECT rowid AS seq, id, title, status, tenant, skills, created_at, result, body FROM tasks "
-            f"WHERE {' AND '.join(where)} ORDER BY created_at ASC, rowid ASC",
-            params,
-        ).fetchall()
-    ]
-    runs_by_task = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
-    return tasks, runs_by_task
 
 
 def _match_local_verify_cards(
@@ -734,10 +677,9 @@ def _deterministic_layer_a_status(
     counts. It passes only with no Black-Box card ids, the exact ``(branch, base_branch, head_sha)`` target and a
     `valid_layer_a_receipt`; any mismatch or malformed receipt is ``failed`` (fail closed)."""
     diff_ids = {str(c["task_id"]) for c in standard if c["phase"] == "verify-diff"}
-    try:
-        rows = query_decisions(tenant=tenant or None, phase="verify", limit=500, db_path=trail_db,
-                               include_superseded=False)
-    except (sqlite3.Error, OSError, ValueError):
+    rows = query_decisions_safe(tenant=tenant or None, phase="verify", limit=500, db_path=trail_db,
+                                include_superseded=False, query_fn=query_decisions)
+    if rows is None:
         return "none"
     for row in rows:
         ev = row.get("evidence") or {}
@@ -825,14 +767,11 @@ def local_branch_verification_status(
     repo_key = repo.strip().lower() if isinstance(repo, str) else ""
     if not (repo_key and isinstance(branch, str) and branch.strip() and FULL_SHA_RE.fullmatch(sha)):
         return _status_result(reason="Invalid verification target: repo, branch and a full head SHA are required.")
-    conn = open_kanban_ro(Path(db_path))
-    if conn is None:
-        return _status_result(reason="kanban.db not found: no local verification recorded.")
-    try:
-        with closing(conn):
-            tasks, runs_by_task = _load_local_verify_cards(conn, branch=branch, tenant=tenant)
-    except sqlite3.Error:
-        return _status_result(reason="kanban.db unreadable: local verification cannot be confirmed.")
+    state, tasks, runs_by_task = query_local_verify_cards(
+        Path(db_path), branch=branch, tenant=tenant, open_ro=open_kanban_ro
+    )
+    if state != "ok":
+        return _status_result(reason=_KANBAN_UNAVAILABLE[state])
 
     matched = _match_local_verify_cards(tasks, runs_by_task, branch=branch, sha=sha, repo_key=repo_key)
     if not matched:
@@ -929,9 +868,9 @@ def expected_panel_lane_ids(
 ) -> Optional[list[str]]:
     """Every task id ``spawn_verification_pair`` recorded in `trail.db` for ``panel_id``; ``None`` if unknown."""
     tenant = next((lane.get("tenant") for lane in lanes if lane.get("tenant")), None)
-    try:
-        rows = query_decisions(tenant=tenant or None, phase="verify", limit=500, db_path=db_path)
-    except (sqlite3.Error, OSError):
+    rows = query_decisions_safe(tenant=tenant or None, phase="verify", limit=500, db_path=db_path,
+                                query_fn=query_decisions)
+    if rows is None:
         return None
     for row in rows:
         ev = row.get("evidence") or {}

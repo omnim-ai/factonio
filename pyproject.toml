@@ -42,7 +42,7 @@ files = [
     "agent_tools.py",
     "issues.py",
     "arena.py",
-    "metrics.py",
+    "metrics",
     "eval_skills.py",
     "dashboard",
     "tools",

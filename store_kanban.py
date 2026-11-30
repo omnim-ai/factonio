@@ -10,10 +10,12 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+from contextlib import closing
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
+from .vocabulary import WORKER_PROFILE
 
 PathLike = Union[str, Path]
 DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
@@ -115,6 +117,93 @@ def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 def select_list(wanted: tuple[str, ...], available: set[str]) -> str:
     return ", ".join(c if c in available else f"NULL AS {c}" for c in wanted)
+
+
+RoOpener = Callable[[PathLike], Optional[sqlite3.Connection]]
+RunsByTask = dict[str, list[dict[str, Any]]]
+_CARD_COLUMNS = "rowid AS seq, id, title, status, tenant, skills, created_at, result, body"
+
+
+def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
+    """``{task_id: [run, ...]}`` (oldest first) for ``task_ids``, chunked under SQLite's variable limit.
+
+    Optional ``summary`` / ``error`` columns are selected only when the board schema has them.
+    """
+    run_cols = table_columns(conn, "task_runs")
+    run_extra = "".join(f", {c}" for c in ("summary", "error") if c in run_cols)
+    out: dict[str, list[dict[str, Any]]] = {}
+    for r in chunked_in_query(
+        conn,
+        f"SELECT id, task_id, started_at, ended_at, outcome, metadata{run_extra} FROM task_runs "
+        "WHERE task_id IN ({placeholders}) ORDER BY id ASC",
+        task_ids,
+    ):
+        out.setdefault(r["task_id"], []).append(dict(r))
+    return out
+
+
+def _card_rows(conn: sqlite3.Connection, where: list[str], params: list[Any]) -> list[dict[str, Any]]:
+    sql = f"SELECT {_CARD_COLUMNS} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at ASC, rowid ASC"
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def query_panel_tasks(
+    db_path: Path,
+    *,
+    assignee: str = WORKER_PROFILE,
+    tenant: Optional[str] = None,
+    panel_ids: Optional[list[str]] = None,
+    open_ro: Optional[RoOpener] = None,
+) -> tuple[list[dict[str, Any]], RunsByTask]:
+    """Read-only panel card rows plus their runs; ``([], {})`` when the DB is missing or unreadable."""
+    conn = (open_ro or open_kanban_ro)(db_path)
+    if conn is None:
+        return [], {}
+    where = ["assignee = ?", "body LIKE ?"]
+    params: list[Any] = [assignee, "%Verification panel: `vp_%"]
+    if tenant:
+        where.append("tenant = ?")
+        params.append(tenant)
+    if panel_ids:
+        where.append("(" + " OR ".join("body LIKE ?" for _ in panel_ids) + ")")
+        params.extend(f"%`{pid}`%" for pid in panel_ids)
+    try:
+        with closing(conn):
+            tasks = _card_rows(conn, where, params)
+            if not tasks:
+                return [], {}
+            return tasks, load_runs_by_task(conn, [t["id"] for t in tasks])
+    except sqlite3.Error:
+        return [], {}
+
+
+def query_local_verify_cards(
+    db_path: Path,
+    *,
+    branch: str,
+    tenant: Optional[str] = None,
+    assignee: str = WORKER_PROFILE,
+    open_ro: Optional[RoOpener] = None,
+) -> tuple[str, list[dict[str, Any]], RunsByTask]:
+    """Non-archived cards stamped ``- Local branch target: `<branch>```, plus their runs (read-only).
+
+    Returns ``("ok", tasks, runs_by_task)``, ``("missing", [], {})`` when `kanban.db` is absent, or
+    ``("unreadable", [], {})`` on any ``sqlite3.Error``.
+    """
+    conn = (open_ro or open_kanban_ro)(Path(db_path))
+    if conn is None:
+        return "missing", [], {}
+    where = ["assignee = ?", "status != 'archived'", "instr(body, ?) > 0"]
+    params: list[Any] = [assignee, f"- Local branch target: `{branch}` (base=`"]
+    if tenant:
+        where.append("tenant = ?")
+        params.append(tenant)
+    try:
+        with closing(conn):
+            tasks = _card_rows(conn, where, params)
+            return "ok", tasks, (load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {})
+    except sqlite3.Error:
+        return "unreadable", [], {}
 
 
 def resolve_calling_session_id(explicit: Optional[str] = None) -> Optional[str]:

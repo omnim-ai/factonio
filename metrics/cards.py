@@ -1,0 +1,478 @@
+"""Thread Cards over `kanban.db` (read-only): card rows, runs, parents, verdict/attention counts, and the
+additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` summary enrichment.
+
+Patchable seams (``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
+``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
+``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
+``mock.patch("factonio.metrics.<name>")`` reaches them.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Iterable, Mapping, Optional, Sequence
+
+from ..store_kanban import chunked_in_query, load_runs_by_task
+from ..validators import OWNER_REPO_RE, SLUG_RE, safe_tenant_dirname
+from ..verification import (
+    card_targets,
+    card_verdict,
+    classify_phase,
+    parse_arena_tag,
+    parse_panel_tag,
+    parse_workstream_mode,
+    text_or_none,
+)
+from ..vocabulary import (
+    INCONCLUSIVE_VERDICTS,
+    PLUGIN_ID,
+    REJECT_VERDICTS,
+    VERIFY_PHASES,
+    WORKER_PROFILE,
+    contains_holdout_reference,
+)
+
+
+def _facade() -> ModuleType:
+    """The `metrics` package facade: patchable seams resolve there at call time."""
+    return sys.modules[__name__.rpartition(".")[0]]
+
+
+_COUNT_KEYS = ("running", "blocked", "triage", "ready", "done", "todo", "review")
+
+# Run outcomes that are not failures: a clean latest run clears any stale error.
+_CLEAN_OUTCOMES = frozenset({"completed", "review_requested", "changes_requested", "scheduled", "approved"})
+
+
+def _empty_counts() -> dict[str, int]:
+    counts = {k: 0 for k in _COUNT_KEYS}
+    counts.update({"rejected": 0, "inconclusive": 0, "attention": 0, "total": 0})
+    return counts
+
+
+def _active_duration_seconds(runs: list[dict[str, Any]], now_ts: float) -> Optional[int]:
+    """Sum of run durations, including live elapsed time for an in-flight run."""
+    total = 0.0
+    seen = False
+    for run in runs:
+        started = run.get("started_at")
+        if started is None:
+            continue
+        try:
+            start_f = float(started)
+            ended = run.get("ended_at")
+            end_f = float(ended) if ended is not None else now_ts
+        except (TypeError, ValueError):
+            continue
+        seen = True
+        total += max(0.0, end_f - start_f)
+    return int(total) if seen else None
+
+
+def _card_summary(task: dict[str, Any], status: str, runs: list[dict[str, Any]]) -> Optional[str]:
+    for run in reversed(runs):
+        text = text_or_none(run.get("summary"))
+        if text:
+            return text
+    if status not in ("blocked", "triage"):
+        return text_or_none(task.get("result"))
+    return None
+
+
+def _card_last_error(task: dict[str, Any], status: str, runs: list[dict[str, Any]]) -> Optional[str]:
+    if runs:
+        last = runs[-1]
+        if last.get("outcome") in _CLEAN_OUTCOMES:
+            return None
+        err = text_or_none(last.get("error"))
+        if err:
+            return err
+    if status != "done":
+        return text_or_none(task.get("last_failure_error"))
+    return None
+
+
+def _report_exists(path: str) -> bool:
+    try:
+        p = Path(path)
+        return p.is_file() and p.stat().st_size > 0
+    except (OSError, ValueError):
+        return False
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    return value if type(value) is int and value >= 1 else None
+
+
+def _card_repo(card: Mapping[str, Any]) -> Optional[str]:
+    for target in (card.get("pr"), card.get("local_target")):
+        repo = target.get("repo") if isinstance(target, Mapping) else None
+        if isinstance(repo, str) and repo.strip():
+            return repo.strip()
+    return None
+
+
+def _registered_repo(needle: Optional[str], repos: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """The registry entry whose slug or ``owner/repo`` equals ``needle`` (case-insensitive)."""
+    key = (needle or "").strip().lower()
+    if not key:
+        return None
+    for slug, info in repos.items():
+        if isinstance(info, Mapping) and key in (str(slug).lower(), str(info.get("repo") or "").lower()):
+            return info
+    return None
+
+
+def _tenant_prefix_repo(tenant: str, repos: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """Longest registered ``slug-`` / ``owner-name-`` prefix of ``tenant`` (`make_tenant` naming)."""
+    best: tuple[int, Optional[Mapping[str, Any]]] = (0, None)
+    for slug, info in repos.items():
+        if not isinstance(info, Mapping):
+            continue
+        for base in {SLUG_RE.sub("-", str(name).lower()).strip("-") for name in (slug, info.get("repo") or "")}:
+            if base and (tenant == base or tenant.startswith(base + "-")) and len(base) > best[0]:
+                best = (len(base), info)
+    return best[1]
+
+
+def _resolve_repo_max_fix_rounds(
+    tenant: str,
+    cards_for_tenant: Sequence[Mapping[str, Any]],
+    trail_repo: Optional[str],
+    repos: Mapping[str, Any],
+    default_max: Any,
+) -> Optional[int]:
+    """Fix-round budget of the tenant's registered repo (newest card target, trail slug, tenant prefix).
+
+    ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
+    (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
+    """
+    card_repo = next((r for r in map(_card_repo, cards_for_tenant) if r), None)
+    info = (
+        _registered_repo(card_repo, repos)
+        or _registered_repo(trail_repo, repos)
+        or _tenant_prefix_repo(tenant.lower(), repos)
+    )
+    if info is None:
+        return None
+    # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
+    return _positive_int(info["max_fix_rounds"] if "max_fix_rounds" in info else default_max)
+
+
+def _collect_card_prs_by_tenant(cards: Iterable[Mapping[str, Any]]) -> dict[str, set[tuple[str, int]]]:
+    """``{tenant: {(owner/repo lowercase, pr_number)}}`` for the PRs present on each tenant's cards."""
+    out: dict[str, set[tuple[str, int]]] = {}
+    for card in cards:
+        pr, tenant = card.get("pr"), card.get("tenant")
+        if not isinstance(pr, Mapping) or not isinstance(tenant, str) or not tenant:
+            continue
+        repo, number = pr.get("repo"), _positive_int(pr.get("number"))
+        if isinstance(repo, str) and repo.strip() and number is not None:
+            out.setdefault(tenant, set()).add((repo.strip().lower(), number))
+    return out
+
+
+def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
+    """Lowercase slug and ``owner/repo`` keys onto each registered repo's canonical ``owner/repo``."""
+    aliases: dict[str, str] = {}
+    for slug, info in repos.items():
+        full = info.get("repo") if isinstance(info, Mapping) else None
+        if isinstance(full, str) and OWNER_REPO_RE.match(full) and not contains_holdout_reference(full):
+            aliases[str(slug).lower()] = full
+            aliases[full.lower()] = full
+    return aliases
+
+
+def _registry_snapshot() -> tuple[dict[str, Any], Any]:
+    """``(repos, default_max_fix_rounds)`` read-only from the root profile; fail-closed ``({}, None)``."""
+    try:
+        repos = _facade().list_repos()
+        default_max = _facade().resolve_default_max_fix_rounds()
+    except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
+        _facade().logger.debug("factonio metrics: repo registry unavailable: %s", exc)
+        return {}, None
+    return (repos if isinstance(repos, dict) else {}), default_max
+
+
+def _resolve_workstreams(
+    tenants: list[str],
+    card_modes: Mapping[str, dict[str, Any]],
+    *,
+    trail_db: Optional[Path] = None,
+    cards: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, dict[str, Any]]:
+    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, merged_prs}}``.
+
+    Strictly read-only (never mkdir, never creates `trail.db` / `repos.json` / `config.yaml`).
+    """
+    trail_modes = _facade().workstream_modes_from_trail(tenants, db_path=trail_db)
+    runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
+    repos, default_max = _registry_snapshot() if tenants else ({}, None)
+    trail_repos = _facade().workstream_repos_from_trail(tenants, db_path=trail_db)
+    merged = _facade().merged_prs_from_trail(
+        tenants, card_prs_by_tenant=_collect_card_prs_by_tenant(cards), repo_aliases=_repo_aliases(repos),
+        db_path=trail_db,
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for tenant in tenants:
+        card = card_modes.get(tenant) or {}
+        kind = (trail_modes.get(tenant) or {}).get("kind") or card.get("kind")
+        entry: dict[str, Any] = {"kind": kind, "read_only": False, "report_path": None, "report_exists": False}
+        if kind == "investigate":
+            safe = safe_tenant_dirname(tenant)
+            path = card.get("report_path") or str(runs_root / safe / "investigation.md")
+            entry["read_only"] = True
+            if not contains_holdout_reference(path):
+                entry["report_path"] = path
+                entry["report_exists"] = _report_exists(path)
+        tenant_cards = [c for c in cards if c.get("tenant") == tenant]
+        entry["max_fix_rounds"] = _resolve_repo_max_fix_rounds(
+            tenant, tenant_cards, trail_repos.get(tenant), repos, default_max
+        )
+        entry["merged_prs"] = merged.get(tenant, [])
+        out[tenant] = entry
+    return out
+
+
+def thread_cards(
+    db_path: Path,
+    *,
+    session_id: Optional[str] = None,
+    tenant: Optional[str] = None,
+    assignee: str = WORKER_PROFILE,
+    limit: int = 100,
+    trail_db: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Return Factonio Kanban cards for a chat session (or all active cards if omitted).
+
+    Additive read-only context: ``workstreams`` (mode per in-scope tenant, plus an explicitly queried
+    ``tenant``) and ``arenas`` (Dashboard-safe `/arena` summaries for the same tenants, newest first).
+    """
+    result, card_modes = _thread_card_rows(db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
+    tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | ({tenant} if tenant else set()))
+    workstreams = _resolve_workstreams(tenants, card_modes, trail_db=trail_db, cards=result["cards"])
+    for card in result["cards"]:
+        card["workstream_kind"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("kind")
+    result["workstreams"] = workstreams
+    result["arenas"] = _arena_summaries(tenants, db_path)
+    return result
+
+
+def _arena_summaries(tenants: list[str], db_path: Path) -> list[dict[str, Any]]:
+    if not tenants:
+        return []
+    try:
+        return _facade().list_arena_summaries(tenants=tenants, db_path=db_path)
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+
+
+def _session_scope(
+    conn: sqlite3.Connection, session_id: str, where: list[str], params: list[Any]
+) -> None:
+    # Include cards directly stamped with session_id, subscribed via kanban_notify_subs,
+    # and sibling cards sharing their tenant.
+    matched_ids: set[str] = set()
+    seed_tenants_set: set[str] = set()
+    for r in conn.execute(
+        "SELECT id, tenant FROM tasks WHERE session_id = ?",
+        (session_id,),
+    ).fetchall():
+        matched_ids.add(r["id"])
+        if r["tenant"]:
+            seed_tenants_set.add(r["tenant"])
+    try:
+        for r in conn.execute(
+            """
+            SELECT t.id, t.tenant
+              FROM kanban_notify_subs s
+              JOIN tasks t ON t.id = s.task_id
+             WHERE s.chat_id = ?
+            """,
+            (session_id,),
+        ).fetchall():
+            matched_ids.add(r["id"])
+            if r["tenant"]:
+                seed_tenants_set.add(r["tenant"])
+    except sqlite3.Error:
+        pass
+    clauses = ["session_id = ?"]
+    params.append(session_id)
+    if matched_ids:
+        ph_ids = ",".join("?" for _ in matched_ids)
+        clauses.append(f"id IN ({ph_ids})")
+        params.extend(sorted(matched_ids))
+    if seed_tenants_set:
+        ph_t = ",".join("?" for _ in seed_tenants_set)
+        clauses.append(f"tenant IN ({ph_t})")
+        params.extend(sorted(seed_tenants_set))
+    where.append("(" + " OR ".join(clauses) + ")")
+
+
+def _card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
+    parents_by_child: dict[str, list[str]] = {}
+    for link_table in ("task_links", "task_deps"):
+        try:
+            for edge in chunked_in_query(
+                conn,
+                f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})",
+                task_ids,
+            ):
+                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
+            break
+        except sqlite3.Error:
+            continue
+    return parents_by_child
+
+
+def _stamp_card_modes(
+    rows: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]]
+) -> dict[str, dict[str, Any]]:
+    card_modes: dict[str, dict[str, Any]] = {}
+    # Oldest first, so a workstream's root card stamps its mode before any follow-up card.
+    for r in reversed(rows):
+        mode = parse_workstream_mode(r, runs_by_task.get(r["id"], [])) if r.get("tenant") else None
+        if mode is not None:
+            tenant_modes = card_modes.setdefault(str(r["tenant"]), {"kind": mode["kind"], "report_path": None})
+            if tenant_modes["kind"] == mode["kind"] and not tenant_modes["report_path"]:
+                tenant_modes["report_path"] = mode["report_path"]
+    return card_modes
+
+
+def _thread_card(
+    r: dict[str, Any], st: str, runs: list[dict[str, Any]], parents: list[str], now_ts: float
+) -> dict[str, Any]:
+    created = r.get("created_at")
+    completed = r.get("completed_at")
+    elapsed = None
+    if created:
+        end = float(completed) if completed else now_ts
+        elapsed = max(0, int(end - float(created)))
+    phase = classify_phase(r)
+    verdict = card_verdict(phase, st, runs)
+    panel_tag = parse_panel_tag(r.get("body")) if phase in VERIFY_PHASES else None
+    arena_tag = parse_arena_tag(r.get("body"))
+    pr_ref, local_target = card_targets(r, runs)
+    return {
+        "id": r["id"],
+        "title": r["title"],
+        "status": st,
+        "phase": phase,
+        "tenant": r.get("tenant"),
+        "parents": parents,
+        "model": r.get("model_override"),
+        "provider": r.get("provider_override"),
+        "block_kind": r.get("block_kind"),
+        "block_reason": r.get("result") if st in ("blocked", "triage") else None,
+        "pr": pr_ref,
+        "local_target": local_target,
+        "runs": len(runs),
+        "elapsed_seconds": elapsed,
+        "created_at": created,
+        "completed_at": completed,
+        "started_at": r.get("started_at"),
+        "session_id": r.get("session_id"),
+        "active_duration_seconds": _active_duration_seconds(runs, now_ts),
+        "verdict": verdict,
+        "summary": _card_summary(r, st, runs),
+        "last_outcome": runs[-1].get("outcome") if runs else None,
+        "last_error": _card_last_error(r, st, runs),
+        "panel_id": (panel_tag or {}).get("panel_id"),
+        "panel_vendor": (panel_tag or {}).get("vendor"),
+        "arena_id": (arena_tag or {}).get("arena_id"),
+        "arena_role": (arena_tag or {}).get("role"),
+        "arena_slot": (arena_tag or {}).get("slot"),
+        "arena_vendor": (arena_tag or {}).get("vendor"),
+        "arena_target": (arena_tag or {}).get("target"),
+    }
+
+
+def _query_thread_task_rows(
+    conn: sqlite3.Connection, *, session_id: Optional[str], tenant: Optional[str], assignee: str, limit: int
+) -> list[dict[str, Any]]:
+    """Newest-first card rows scoped to ``tenant`` (or the chat ``session_id``) for ``assignee``."""
+    where = ["assignee = ?"]
+    params: list[Any] = [assignee]
+    if tenant:
+        where.append("tenant = ?")
+        params.append(tenant)
+    elif session_id:
+        _session_scope(conn, session_id, where, params)
+
+    task_cols = _facade()._table_columns(conn, "tasks")
+    task_extra = ", last_failure_error" if "last_failure_error" in task_cols else ""
+    return [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT id, title, assignee, status, tenant, session_id, skills,
+                   model_override, provider_override, block_kind,
+                   created_at, started_at, completed_at, result, body{task_extra}
+              FROM tasks
+             WHERE {' AND '.join(where)}
+             ORDER BY created_at DESC
+             LIMIT ?
+            """,
+            [*params, int(limit)],
+        ).fetchall()
+    ]
+
+
+def _build_thread_cards(
+    rows: list[dict[str, Any]],
+    runs_by_task: dict[str, list[dict[str, Any]]],
+    parents_by_child: dict[str, list[str]],
+) -> dict[str, Any]:
+    """``{cards, counts}`` with status, rejected/inconclusive verdict, and attention counts."""
+    counts = _empty_counts()
+    cards: list[dict[str, Any]] = []
+    now_ts = time.time()
+    for r in rows:
+        st = str(r.get("status") or "")
+        if st in counts:
+            counts[st] += 1
+        card = _thread_card(r, st, runs_by_task.get(r["id"], []), parents_by_child.get(r["id"], []), now_ts)
+        if card["verdict"] in REJECT_VERDICTS:
+            counts["rejected"] += 1
+        elif card["verdict"] in INCONCLUSIVE_VERDICTS:
+            counts["inconclusive"] += 1
+        cards.append(card)
+    counts["attention"] = (
+        counts["blocked"] + counts["triage"] + counts["rejected"] + counts["inconclusive"]
+    )
+    counts["total"] = len(cards)
+    return {"cards": cards, "counts": counts}
+
+
+def _thread_card_rows(
+    db_path: Path,
+    *,
+    session_id: Optional[str],
+    tenant: Optional[str],
+    assignee: str,
+    limit: int,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """``({cards, counts}, {tenant: card-stamped mode})`` from a read-only `kanban.db` connection."""
+    empty: tuple[dict[str, Any], dict[str, dict[str, Any]]] = ({"cards": [], "counts": _empty_counts()}, {})
+    conn = _facade()._open_ro(db_path)
+    if conn is None:
+        return empty
+
+    try:
+        with closing(conn):
+            rows = _query_thread_task_rows(conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
+            task_ids = [r["id"] for r in rows]
+            runs_by_task: dict[str, list[dict[str, Any]]] = {}
+            parents_by_child: dict[str, list[str]] = {}
+            if task_ids:
+                runs_by_task = load_runs_by_task(conn, task_ids)
+                parents_by_child = _card_parents(conn, task_ids)
+            card_modes = _stamp_card_modes(rows, runs_by_task)
+            return _build_thread_cards(rows, runs_by_task, parents_by_child), card_modes
+    except sqlite3.Error:
+        return empty

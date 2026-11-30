@@ -12,8 +12,8 @@ commands.py                  CLI subcommands as a declarative `CommandSpec` regi
 vocabulary.py                Layer 0 canonical vocabularies + holdout barrier / gate-loosening text helpers (stdlib only)
 validators.py                Layer 0 validators: single `FULL_SHA_RE`, repo/tenant/branch/PR checks, `normalize_repo`, `make_tenant`
 git_cli.py                   Layer 0 `git` / `gh` subprocess seam (`run_git`, `run_git_ro`, `run_gh`, injectable runner)
-store_kanban.py              Layer 0 read-only `kanban.db` access: path resolution, `mode=ro` opener, chunked `IN (...)` queries
-verification.py              Layer 2 phase classification, panel/arena/mode stamps, card targets, panel consensus, local-branch verification
+store_kanban.py              Layer 0 read-only `kanban.db` access: path resolution, `mode=ro` opener, chunked `IN (...)` queries, card/run loaders
+verification.py              Layer 2 pure core (zero I/O imports): phase classification, panel/arena/mode stamps, card targets, panel consensus, local-branch verification
 config.py                    Layer 1 settings (atomic, locked `save_settings`), durable repos.json store (atomic writes + flock), phase model & design resolution
 orchestrator.py              Workstream lifecycle, Kanban DAG creation, holdout/ isolation, session notify+wake subscriptions
 arena.py                     Opt-in arena: cross-vendor define/design candidate fan-out, dependent judge, read-only progress
@@ -43,7 +43,9 @@ trail/                       Append-only SQLite `trail.db` package; `__init__.py
   snapshots.py               Append-only `metric_snapshots` KPI time series
   recall.py                  Read-only cross-workstream `trail --recall`
   render.py                  CLI text and Markdown renderers
-metrics.py                   Read-only SQLite queries over `kanban.db` (phase timings, pass rates, rework, escapes, enriched cards) + best-effort snapshot capture
+metrics/                     Read-only SQLite metrics over `kanban.db`; `__init__.py` is the facade and seam home
+  kpi.py                     Phase timings, pass rates, rework, escapes, Layer A tallies + best-effort snapshot capture
+  cards.py                   Thread Cards (runs, parents, verdict counts) + workstream / arena enrichment
 watchdog.py                  In-process `on_kanban_dispatch_tick` PID/side-effect liveness, phase-aware stall detection, bounded triage
 dashboard/
   manifest.json              Hermes Dashboard API discovery manifest
@@ -151,7 +153,7 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 `pyproject.toml` is the only lint and type-check configuration; CI, the `.factonio/` hooks and local runs all invoke the tools without extra arguments:
 
 - **Ruff:** `select = ["E9", "F", "B", "C901"]` with `[tool.ruff.lint.mccabe] max-complexity = 10`. The only per-file ignore is `B008` in `dashboard/plugin_api.py` (FastAPI `Query(...)` / `Depends(...)` defaults). Split a function that exceeds the threshold into private helpers instead of adding `# noqa`.
-- **mypy:** `[tool.mypy] files` covers 100% of the production plugin (all 18 top-level modules, including `__init__.py`, `agent_tools.py`, `arena.py`, `eval_skills.py`, `issues.py` and `metrics.py`, and the `dashboard/`, `harness/`, `repos/` and `trail/` subpackages) plus every script under `tools/` (the `"tools"` directory entry, including `tools/capture_readme_media.py`): 23 entries, 50 source files, with `check_untyped_defs`, `warn_unused_ignores`, `warn_redundant_casts` and `explicit_package_bases`. `follow_imports = "silent"` applies only to the remaining unlisted files (`tests/`, `templates/`). `TestQualityFloor` fails when a new production module or subpackage is not listed or `"tools"` is dropped; fix type errors with narrowing or annotations, never with `# type: ignore`.
+- **mypy:** `[tool.mypy] files` covers 100% of the production plugin (all 17 top-level modules, including `__init__.py`, `agent_tools.py`, `arena.py`, `eval_skills.py` and `issues.py`, and the `dashboard/`, `harness/`, `metrics/`, `repos/` and `trail/` subpackages) plus every script under `tools/` (the `"tools"` directory entry, including `tools/capture_readme_media.py`): 23 entries, 52 source files, with `check_untyped_defs`, `warn_unused_ignores`, `warn_redundant_casts` and `explicit_package_bases`. `follow_imports = "silent"` applies only to the remaining unlisted files (`tests/`, `templates/`). `TestQualityFloor` fails when a new production module or subpackage is not listed or `"tools"` is dropped; fix type errors with narrowing or annotations, never with `# type: ignore`.
 - **Enforcement:** the `Lint & manifest` CI job, the required `ruff-static` and `mypy-core` hooks in `.factonio/harness.json`, and `tests/test_architecture_invariants.py` (`TestQualityFloor`), which fails if the selected rules, the complexity threshold, the per-file ignores or the CI/hook commands are loosened.
 
 ### Running tests against the pinned Hermes Agent commit

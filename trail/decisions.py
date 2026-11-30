@@ -10,7 +10,7 @@ import uuid
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional, Union
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Union
 
 from ..config import WORKSTREAM_KINDS
 from ..validators import OWNER_REPO_RE, normalize_repo
@@ -216,6 +216,24 @@ def query_decisions(
                     if len(rows) >= cap:
                         break
         return enrich(conn, rows)
+
+
+def query_decisions_safe(
+    *,
+    tenant: Optional[str] = None,
+    phase: Optional[str] = None,
+    limit: Any = DEFAULT_LIMIT,
+    db_path: Optional[Path] = None,
+    include_superseded: Optional[bool] = None,
+    query_fn: Optional[Callable[..., list[dict[str, Any]]]] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """`query_decisions` (or ``query_fn``) that fails closed: ``None`` when `trail.db` is unreadable or a
+    filter is rejected (``sqlite3.Error`` / ``OSError`` / ``ValueError``), so callers never see a raise."""
+    fn = query_fn or facade().query_decisions
+    try:
+        return fn(tenant=tenant, phase=phase, limit=limit, db_path=db_path, include_superseded=include_superseded)
+    except (sqlite3.Error, OSError, ValueError):
+        return None
 
 
 def get_decision(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:

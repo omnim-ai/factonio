@@ -329,7 +329,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "validators": frozenset(),
     "trail.render": frozenset(),
     "harness_profiles": frozenset(),
-    "verification": frozenset({"sqlite3"}),
+    "verification": frozenset(),
     "formal_verification": frozenset(),
     "harness.schema": frozenset(),
     "harness.markdown": frozenset(),
@@ -377,8 +377,8 @@ def _sdp_violations(graph: dict[str, set[str]], sources: set[str] | None = None)
     }
 
 
-# Per-module legacy SDP violations: `metrics` aggregates the more volatile arena / verification projections.
-SDP_RATCHET = frozenset({("metrics", "arena"), ("metrics", "verification")})
+# Per-module legacy SDP violations (none left: `metrics/` split into `kpi` / `cards` behind its facade).
+SDP_RATCHET: frozenset[tuple[str, str]] = frozenset()
 
 
 class TestStableDependencies(unittest.TestCase):
@@ -437,7 +437,7 @@ class TestQualityFloor(unittest.TestCase):
         top_level = {p.relative_to(ROOT).as_posix() for p in MODULES.values() if p.parent == ROOT}
         packages = {p.relative_to(ROOT).parts[0] for p in MODULES.values() if p.parent != ROOT}
         self.assertIn("__init__.py", top_level)
-        self.assertTrue({"dashboard", "harness", "repos", "trail"} <= packages, packages)
+        self.assertTrue({"dashboard", "harness", "metrics", "repos", "trail"} <= packages, packages)
         self.assertEqual(sorted(top_level - files), [])
         self.assertEqual(sorted(packages - files), [])
         self.assertIn("tools", files)
