@@ -772,6 +772,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
 
         if register:
             _register(home)
+        kwargs.setdefault("pr_gate_fn", lambda repo, pr, **kw: {"ok": True, "head_sha": SHA, "base_branch": "main"})
         res = spawn_verification_pair("acme/svc", "t-fast", 5, head_sha=SHA, **kwargs)
         bb_id = res["verify_blackbox_task_id"]
         return res, _get_task(res["verify_diff_task_id"]), _get_task(bb_id) if bb_id else None

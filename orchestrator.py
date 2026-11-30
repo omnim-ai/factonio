@@ -1839,7 +1839,7 @@ def _p3a_target(repo: dict[str, Any], tenant: Any, pr_number: Any, branch: Any, 
     policy = resolve_gate_verify_on_ci(repo=repo, override=gate_verify_on_ci)
     mode = "local" if local else "pr"
     sha = local["head_sha"] if local else (head_sha.strip().lower() if is_full_sha(head_sha) else None)
-    base = local["base_branch"] if local else str(repo.get("default_branch") or "main")
+    base = local["base_branch"] if local else None  # a PR's actual base is resolved from live PR metadata
     return {
         "tenant": str(tenant).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
         "pr": pr, "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
@@ -1868,7 +1868,7 @@ def _p3a_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, A
         "target_mode": t["target_mode"],
         "pr_number": t["pr"],
         "branch": t["branch"],
-        "base_branch": t["base_branch"] if t["local"] else None,
+        "base_branch": t["base_branch"],
         "head_sha": t["head_sha"],
         "rigor": t["rigor"],
         "gate_verify_on_ci": t["policy"],
@@ -1896,8 +1896,9 @@ def _p3a_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Option
 def _p3a_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
     return build_deterministic_verify_evidence(
         target_mode=t["target_mode"], repo=t["full_repo"], head_sha=t["head_sha"], ci_gate=ci,
-        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"] if t["local"] else None,
-        base_ref=_p3a_base_ref(t), **{k: fields[k] for k in _P3A_RECEIPT_FIELDS if k in fields},
+        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
+        base_ref=_p3a_base_ref(t) if t["base_branch"] else None,
+        **{k: fields[k] for k in _P3A_RECEIPT_FIELDS if k in fields},
     )
 
 
@@ -1912,12 +1913,13 @@ def _p3a_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tupl
     live CI result (``fresh``: a new receipt row must be logged) instead of re-running the local checks."""
     row = find_deterministic_verify_receipt(
         tenant=t["tenant"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
-        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"] if t["local"] else None,
+        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
     )
     if row is None:
         return None
     receipt = row["evidence"]
-    kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"]}
+    kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
+          "base_branch": t["base_branch"]}
     if validate_deterministic_verify_receipt(receipt, **kw, require_ci_pass=t["ci_required"])[0]:
         return str(row["id"]), receipt, False
     if ci is None or ci["status"] != "pass" or not isinstance(receipt, Mapping):
@@ -1935,14 +1937,11 @@ def _mapping_or_empty(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _p3a_local(t: dict[str, Any], *, run_layer_a_fn: Any, timeout: int, pr_gate: Optional[dict[str, Any]],
-               head_drift: Optional[str]) -> dict[str, Any]:
-    """Local Layer A fields for the receipt (a head drift fails closed without running anything)."""
+def _p3a_local(t: dict[str, Any], *, run_layer_a_fn: Any, timeout: int, head_drift: Optional[str]) -> dict[str, Any]:
+    """Local Layer A fields for the receipt (a head drift or unresolved PR base fails closed without running)."""
     if head_drift:
         return {"local_layer_a": {**_P3A_SKIPPED_LOCAL, "status": "fail", "ok": False}, "public_errors": [head_drift]}
     if t["pr"] is not None and t["head_sha"] and t["path"] and Path(t["path"]).is_dir():
-        if pr_gate and pr_gate.get("ok") and isinstance(pr_gate.get("base_branch"), str) and pr_gate["base_branch"]:
-            t["base_branch"] = pr_gate["base_branch"]
         _fetch_pr_commit(t["path"], t["pr"], t["head_sha"], t["base_branch"])
     runner = run_layer_a_fn or run_phase_3a_local
     try:
@@ -1951,6 +1950,29 @@ def _p3a_local(t: dict[str, Any], *, run_layer_a_fn: Any, timeout: int, pr_gate:
     except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
         return {"local_layer_a": {**_P3A_SKIPPED_LOCAL, "status": "fail", "ok": False},
                 "public_errors": [f"Phase 3a local checks could not run: {scrub_public(str(exc))}"]}
+
+
+def _p3a_pr_metadata(t: dict[str, Any], pr_gate_fn: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """``(live PR gate, error)`` for a PR target, whatever the CI pre-gate policy; ``(None, None)`` for a local one.
+
+    Pins the PR's actual base branch (and, when unpinned, its head) into ``t``. A failed query or a missing / malformed
+    ``base_branch`` is an error: gate loosening must never be judged against a guessed base such as the default
+    branch, because a stacked PR's own base may carry harness gates the default branch predates."""
+    if t["pr"] is None:
+        return None, None
+    gate = _safe_pr_gate(pr_gate_fn, t["full_repo"], t["pr"])
+    if t["head_sha"] is None and gate.get("ok") and is_full_sha(gate.get("head_sha")):
+        t["head_sha"] = str(gate["head_sha"]).lower()
+    raw = gate.get("base_branch") if gate.get("ok") is True else None
+    try:
+        base = validate_branch_field(raw, "base_branch")
+    except ValueError:
+        base = None
+    if base is None or base != raw:
+        return gate, (f"base_unresolved: the actual base branch of PR #{t['pr']} could not be resolved from live PR "
+                      f"metadata; Phase 3a fails closed")
+    t["base_branch"] = base
+    return gate, None
 
 
 def _p3a_head_drift(t: dict[str, Any]) -> Optional[str]:
@@ -1999,8 +2021,10 @@ def run_deterministic_verify(
     """Phase 3a: the synchronous, zero-LLM, fail-closed deterministic gate before any Phase 3b card.
 
     Resolves the target (``pr_number`` XOR ``branch`` + full ``head_sha``), the effective ``rigor`` and the
-    ``gate_verify_on_ci`` CI pre-gate policy. A passing ``deterministic_verify`` receipt for exactly this target and
-    ``head_sha`` is reused unless ``force_rerun``. Otherwise a required remote CI pre-gate (live `inspect_pr_gate`)
+    ``gate_verify_on_ci`` CI pre-gate policy. A PR target's actual base branch always comes from live PR metadata
+    (`inspect_pr_gate`, whatever the policy); an unresolvable base fails closed. A passing ``deterministic_verify``
+    receipt for exactly this target, base branch and ``head_sha`` is reused unless ``force_rerun``. Otherwise a
+    required remote CI pre-gate (live `inspect_pr_gate`)
     that fails or is pending is recorded and returned without running local checks; else `run_phase_3a_local`
     checks the exact commit in a throwaway detached worktree. The barrier-safe receipt is logged to `trail.db`
     (``decision="deterministic_verify"``) and, on ``pass``, the earned fast path is returned as
@@ -2011,16 +2035,15 @@ def run_deterministic_verify(
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     t = _p3a_target(repo, tenant, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci)
-    gate = _safe_pr_gate(pr_gate_fn, t["full_repo"], t["pr"]) if t["pr"] is not None and (
-        t["ci_required"] or t["head_sha"] is None) else None
-    if t["head_sha"] is None and gate and gate.get("ok") and is_full_sha(gate.get("head_sha")):
-        t["head_sha"] = str(gate["head_sha"]).lower()
+    gate, base_error = _p3a_pr_metadata(t, pr_gate_fn)  # before receipt reuse and local checks, for every policy
     ci = evaluate_ci_pre_gate(policy=t["policy"], rigor=t["rigor"], target_mode=t["target_mode"],
-                              pr_gate_result=gate, expected_head_sha=t["head_sha"] or head_sha)
+                              pr_gate_result=gate if t["ci_required"] else None,
+                              expected_head_sha=t["head_sha"] or head_sha)
     if t["head_sha"] is None:
-        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, pr_gate=gate, head_drift=None)
+        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, head_drift=base_error)
         return _p3a_unpinned(t, ci, fields)
-    drift = _p3a_head_drift(t)  # before any receipt reuse: a moved local branch never reuses an old pass
+    # before any receipt reuse: an unresolved PR base or a moved local branch never reuses an old pass
+    drift = base_error or _p3a_head_drift(t)
     may_reuse = not force_rerun and drift is None and (not t["ci_required"] or ci["status"] == "pass")
     reused = _p3a_reuse(t, ci if t["ci_required"] else None) if may_reuse else None
     if reused is not None and not reused[2]:
@@ -2032,7 +2055,7 @@ def run_deterministic_verify(
     elif ci["status"] in ("fail", "pending"):
         receipt = _p3a_receipt(t, ci, {"local_layer_a": _P3A_SKIPPED_LOCAL, "has_ui": has_ui})
     else:
-        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, pr_gate=gate, head_drift=drift)
+        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, head_drift=drift)
         receipt = _p3a_receipt(t, ci, {**fields, "has_ui": has_ui,
                                        **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})})
     decision_id = _p3a_log(t, receipt, impl_card_id=impl_card_id, actor=actor)

@@ -51,6 +51,23 @@ def _harness_removal_repo(home: Path, *removed: str) -> tuple[Path, str]:
     return repo, head
 
 
+def _stacked_removal_repo(home: Path) -> tuple[Path, str]:
+    """``(repo, head_sha)``: ``main`` (= ``origin/main``) predates the harness, ``stack-base`` (= ``origin/stack-base``)
+    adds it with required hooks, and ``feat``, stacked on ``stack-base``, deletes the whole ``.factonio/``."""
+    repo = _harnessed_repo(home)
+    harnessed = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "branch", "stack-base", harnessed)
+    _git(repo, "update-ref", "refs/remotes/origin/stack-base", harnessed)
+    _git(repo, "reset", "-q", "--hard", "HEAD~1")
+    _git(repo, "update-ref", "refs/remotes/origin/main", _git(repo, "rev-parse", "HEAD"))
+    _git(repo, "checkout", "-q", "-b", "feat", "stack-base")
+    _write(repo, "svc/core.py", "X = 1\n")
+    _git(repo, "rm", "-r", "-q", ".factonio")
+    head = _commit_all(repo, "drop the stack base's harness")
+    _git(repo, "checkout", "-q", "main")
+    return repo, head
+
+
 _REMOVALS = (("verify.md", "harness.json"), ("verify.md",), ("harness.json",))
 
 
@@ -388,13 +405,14 @@ class TestRunDeterministicVerify(unittest.TestCase):
                 spy = _RunnerSpy()
                 res = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=red,
                                                run_layer_a_fn=spy)
-                self.assertEqual((red.calls, res["ci_required"]), (int(required), required))
+                self.assertEqual((red.calls, res["ci_required"]), (1, required),
+                                 "a PR's actual base is always resolved from live metadata")
                 self.assertEqual(res["status"], "fail" if required else "pass")
                 self.assertEqual(spy.calls, 0 if required else 1, "a failing required CI skips local compute")
                 local = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, rigor=rigor,
                                                  pr_gate_fn=red, run_layer_a_fn=spy)
                 self.assertEqual((local["status"], local["receipt"]["ci_gate"]["status"]), ("pass", "skipped"))
-                self.assertEqual(red.calls, int(required), "local targets never query remote CI")
+                self.assertEqual(red.calls, 1, "local targets never query remote CI")
 
     def test_pending_ci_then_settled_ci_logs_a_fresh_receipt(self):
         from factonio.orchestrator import run_deterministic_verify
@@ -419,7 +437,8 @@ class TestRunDeterministicVerify(unittest.TestCase):
             _register(repo)
             spy, gate = _RunnerSpy(), _GateStub(_green(head))
             std = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, run_layer_a_fn=spy, pr_gate_fn=gate)
-            self.assertEqual((std["receipt"]["ci_gate"]["status"], gate.calls), ("skipped", 0))
+            self.assertEqual((std["receipt"]["ci_gate"]["status"], gate.calls), ("skipped", 1))
+            self.assertEqual(std["receipt"]["ci_gate"]["checks_passed"], 0, "a skipped CI pre-gate counts nothing")
             high = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, rigor="high", run_layer_a_fn=spy,
                                             pr_gate_fn=gate)
             self.assertEqual((high["status"], high["receipt"]["ci_gate"]["status"], spy.calls), ("pass", "pass", 1))
@@ -649,7 +668,8 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, _ = _feature_repo(home, harness=False)
             _register(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha="f" * 40)
+            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha="f" * 40,
+                                          pr_gate_fn=_GateStub(_green("f" * 40)))
             self.assertEqual((res["ok"], res["blocked_by"], res["phase_3a_status"]),
                              (False, "deterministic_gate", "fail"))
             self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
@@ -662,10 +682,129 @@ class TestSpawnGate(unittest.TestCase):
             plain = home / "dev" / "svc"
             plain.mkdir(parents=True)
             _register(plain)
-            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=SHA)
+            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=SHA, pr_gate_fn=_GateStub(_green(SHA)))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["phase_3a_status"], "pass")
             self.assertNotIn("Do Not Re-Run", _get_task(res["verify_diff_task_id"]).body)
+
+
+class TestStackedPrBase(unittest.TestCase):
+    """A PR is judged against its own live base branch, never the repository default, under every CI policy."""
+
+    def test_stacked_pr_deleting_its_base_harness_fails_closed_under_every_policy(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        for policy, rigor in (("never", "standard"), ("auto", "standard"), ("always", "standard")):
+            with self.subTest(policy=policy), isolated_hermes_home() as home:
+                repo, head = _stacked_removal_repo(home)
+                _register(repo, gate_verify_on_ci=policy)
+                gate = _GateStub(_green(head, base_branch="stack-base"))
+                res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate)
+                self.assertEqual((res["ok"], res["blocked_by"], res["phase_3a_status"]),
+                                 (False, "deterministic_gate", "fail"))
+                receipt = res["phase_3a_receipt"]
+                self.assertEqual((receipt["gate_loosening"]["checked"], receipt["gate_loosening"]["loosened"]),
+                                 (True, True))
+                self.assertEqual((receipt["base_branch"], receipt["base_ref"]), ("stack-base", "origin/stack-base"))
+                self.assertEqual((res["spawned_cards"], _task_count(), gate.calls), ([], 0, 1))
+                self.assertEqual([r["result"] for r in _receipt_rows()], ["fail"])
+
+    def test_same_head_against_the_older_default_branch_passes(self):
+        """Sensitivity control: only the actual base makes the deletion visible."""
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, head = _stacked_removal_repo(home)
+            _register(repo, gate_verify_on_ci="never")
+            res = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head,
+                                           pr_gate_fn=_GateStub(_green(head, base_branch="main")))
+            self.assertEqual((res["status"], res["base_branch"]), ("pass", "main"))
+            self.assertFalse(res["receipt"]["gate_loosening"]["loosened"])
+
+    def test_unresolvable_pr_base_fails_closed_with_zero_cards(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        def boom(full_repo: str, pr: int, **kw: Any) -> dict[str, Any]:
+            raise RuntimeError("gh unavailable")
+
+        for policy in ("never", "auto", "always"):
+            with isolated_hermes_home() as home:
+                repo, head = _stacked_removal_repo(home)
+                _register(repo, gate_verify_on_ci=policy)
+                gates = {
+                    "query failed": _GateStub({"ok": False, "error": "gh failed"}),
+                    "query raised": boom,
+                    "missing base": _GateStub(_green(head, base_branch=None)),
+                    "empty base": _GateStub(_green(head, base_branch="")),
+                    "padded base": _GateStub(_green(head, base_branch=" stack-base")),
+                    "non-string base": _GateStub(_green(head, base_branch=["stack-base"])),
+                }
+                for label, gate in gates.items():
+                    with self.subTest(policy=policy, gate=label):
+                        spy = _RunnerSpy()
+                        res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, pr_gate_fn=gate,
+                                                      run_layer_a_fn=spy)
+                        self.assertEqual((res["ok"], res["blocked_by"]), (False, "deterministic_gate"))
+                        self.assertEqual((res["spawned_cards"], _task_count(), spy.calls), ([], 0, 0))
+                        if policy != "always":  # a required CI pre-gate on a failed query already fails first
+                            self.assertEqual(res["phase_3a_status"], "fail")
+                            self.assertTrue(any("base_unresolved" in e for e in res["public_errors"]),
+                                            res["public_errors"])
+                        self.assertNotEqual(res["phase_3a_status"], "pass")
+
+    def test_unpinned_pr_with_unresolvable_base_fails_closed(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, head = _stacked_removal_repo(home)
+            _register(repo, gate_verify_on_ci="never")
+            spy = _RunnerSpy()
+            res = run_deterministic_verify("acme/svc", TENANT, 7, run_layer_a_fn=spy,
+                                           pr_gate_fn=_GateStub(_green(head, base_branch=None)))
+            self.assertEqual((res["status"], res["ok"], spy.calls), ("fail", False, 0))
+            self.assertTrue(any("base_unresolved" in e for e in res["public_errors"]), res)
+
+    def test_retargeted_pr_never_reuses_a_receipt_from_another_base(self):
+        from factonio.orchestrator import run_deterministic_verify, spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, head = _stacked_removal_repo(home)
+            _register(repo, gate_verify_on_ci="never")
+            spy, gate = _RunnerSpy(), _GateStub(_green(head, base_branch="main"))
+            first = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, run_layer_a_fn=spy, pr_gate_fn=gate)
+            self.assertEqual((first["status"], first["receipt"]["base_branch"]), ("pass", "main"))
+            again = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, run_layer_a_fn=spy, pr_gate_fn=gate)
+            self.assertEqual((again["reused"], again["decision_id"], spy.calls), (True, first["decision_id"], 1))
+            gate.result = _green(head, base_branch="stack-base")
+            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, run_layer_a_fn=spy, pr_gate_fn=gate)
+            self.assertFalse(res["reused"])
+            self.assertEqual((res["ok"], res["phase_3a_status"], spy.calls), (False, "fail", 2))
+            self.assertEqual(res["phase_3a_receipt"]["base_branch"], "stack-base")
+            self.assertTrue(res["phase_3a_receipt"]["gate_loosening"]["loosened"])
+            self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
+
+    def test_a_pr_receipt_without_a_base_branch_is_never_reused(self):
+        from factonio.formal_verification import build_deterministic_verify_evidence, evaluate_ci_pre_gate
+        from factonio.orchestrator import run_deterministic_verify
+        from factonio.trail import log_decision
+        from factonio.vocabulary import DETERMINISTIC_VERIFY_DECISION
+
+        with isolated_hermes_home() as home:
+            repo, head = _stacked_removal_repo(home)
+            _register(repo, gate_verify_on_ci="never")
+            ci = evaluate_ci_pre_gate(policy="never", rigor="standard", target_mode="pr")
+            legacy = build_deterministic_verify_evidence(target_mode="pr", repo="acme/svc", head_sha=head, ci_gate=ci,
+                                                         pr_number=7, base_ref="origin/main",
+                                                         local_layer_a={"status": "skipped", "ok": True,
+                                                                        "scripts_ok": True, "repo_clean": True},
+                                                         gate_loosening={"checked": True, "loosened": False})
+            self.assertEqual((legacy["status"], legacy["base_branch"]), ("pass", None))
+            log_decision(DETERMINISTIC_VERIFY_DECISION, tenant=TENANT, repo_slug="acme/svc", phase="verify",
+                         card_id="", actor="test", evidence=legacy, result="pass", why="legacy receipt")
+            spy = _RunnerSpy()
+            res = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, run_layer_a_fn=spy,
+                                           pr_gate_fn=_GateStub(_green(head, base_branch="stack-base")))
+            self.assertEqual((res["reused"], res["status"], spy.calls), (False, "fail", 1))
 
 
 class TestSurfaces(unittest.TestCase):
