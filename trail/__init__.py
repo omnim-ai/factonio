@@ -74,6 +74,7 @@ from .decisions import (
     logger as logger,
     merged_prs_from_trail as merged_prs_from_trail,
     query_decisions as query_decisions,
+    query_decisions_safe as query_decisions_safe,
     record_transition as record_transition,
     summarize_trail as summarize_trail,
     trail_payload as trail_payload,

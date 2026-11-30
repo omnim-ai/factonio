@@ -1,0 +1,532 @@
+"""Factory KPIs over `kanban.db` + `trail.db`: phase durations, verification pass rates, rework, escapes,
+deterministic Black-Box Layer A tallies, and best-effort `metric_snapshots` capture (read-only on `kanban.db`).
+
+Patchable seams (``record_metric_snapshot``, ``compute_metrics``, ``default_kanban_db_path``, ``query_decisions``,
+``summarize_trail``, ``summarize_metric_snapshots``, ``best_effort``, ``_open_ro``, ``logger``) are looked up on the
+`metrics` facade at call time, so ``mock.patch("factonio.metrics.<name>")`` reaches them.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import statistics
+import sys
+import time
+from contextlib import closing, nullcontext
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Mapping, Optional
+
+from ..store_kanban import chunked_in_query, resolve_kanban_db_path
+from ..trail import BEST_EFFORT_BUDGET_S
+from ..validators import is_full_sha
+from ..verification import (
+    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
+    aggregate_panel_verdicts,
+    card_targets,
+    card_verdict,
+    classify_phase,
+    panel_lane,
+    parse_panel_tag,
+    valid_layer_a_receipt,
+)
+from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
+
+
+def _facade() -> ModuleType:
+    """The `metrics` package facade: patchable seams resolve there at call time."""
+    return sys.modules[__name__.rpartition(".")[0]]
+
+
+RANGE_SECONDS: dict[str, Optional[int]] = {
+    "7d": 7 * 86400,
+    "30d": 30 * 86400,
+    "90d": 90 * 86400,
+    "all": None,
+}
+
+
+def _percentile(values: list[float], pct: float) -> Optional[float]:
+    if not values:
+        return None
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(round((pct / 100.0) * (len(s) - 1)))))
+    return round(s[idx], 1)
+
+
+def _since_iso(cutoff: Optional[float]) -> Optional[str]:
+    return datetime.fromtimestamp(cutoff, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ") if cutoff is not None else None
+
+
+def _trail_metrics(
+    *, tenant: Optional[str], cutoff: Optional[float], trail_db: Optional[Path] = None
+) -> dict[str, Any]:
+    """Additive `trail` block summarizing `trail.db` decisions for the same tenant/range window."""
+    since = _since_iso(cutoff)
+    try:
+        summary = _facade().summarize_trail(tenant=tenant, since=since, db_path=trail_db)
+    except (sqlite3.Error, OSError):
+        # An unreadable trail.db must not take down the Kanban KPIs it is appended to.
+        summary = {}
+    return {
+        "decision_count": int(summary.get("total") or 0),
+        "active_count": int(summary.get("active") or 0),
+        "superseded_count": int(summary.get("superseded") or 0),
+        "by_tenant": dict(summary.get("by_tenant") or {}),
+        "by_phase": dict(summary.get("by_phase") or {}),
+    }
+
+
+def _history_metrics(*, tenant: Optional[str], trail_db: Optional[Path] = None) -> dict[str, Any]:
+    """Additive `history` block: how many long-term `metric_snapshots` exist (all time) for ``tenant``."""
+    try:
+        summary = _facade().summarize_metric_snapshots(tenant=tenant, db_path=trail_db)
+    except (sqlite3.Error, OSError, ValueError):
+        # A missing or unreadable trail.db must not take down the Kanban KPIs.
+        summary = {}
+    return {"snapshot_count": int(summary.get("total") or 0), "latest_ts": summary.get("latest_ts")}
+
+
+def _layer_a_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
+    """Active `spawn_verify` rows that replaced the Black-Box card with a deterministic Layer A (read-only);
+    each is its evidence plus the row's ``tenant`` under ``_row_tenant``."""
+    try:
+        rows = _facade().query_decisions(tenant=tenant, phase="verify", since=since, limit=500, db_path=trail_db,
+                               include_superseded=False)
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        ev = r.get("evidence") or {}
+        if (r.get("decision") == "spawn_verify" and ev.get("blackbox_mode") == BLACKBOX_MODE_LAYER_A_DETERMINISTIC
+                and ev.get("verify_blackbox_task_id") is None):
+            out.append({**ev, "_row_tenant": r.get("tenant")})
+    return out
+
+
+def _layer_a_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The ``verify_diff_task_id`` cards the rows name, by id (read-only; unreadable -> none, so fail closed)."""
+    ids = sorted({ev["verify_diff_task_id"] for ev in rows if isinstance(ev.get("verify_diff_task_id"), str)
+                  and ev["verify_diff_task_id"]})
+    conn = _facade()._open_ro(db_path) if ids else None
+    if conn is None:
+        return {}
+    try:
+        with closing(conn):
+            found = chunked_in_query(conn, "SELECT id, title, assignee, tenant, skills, body, result FROM tasks "
+                                           "WHERE id IN ({placeholders})", ids)
+    except sqlite3.Error:
+        return {}
+    return {str(r["id"]): dict(r) for r in found}
+
+
+def _layer_a_target_mode(ev: Mapping[str, Any]) -> Optional[str]:
+    """``local`` / ``pr`` when the row names exactly one target kind consistent with ``target_mode``, else None."""
+    has_local = ev.get("branch") is not None or ev.get("base_branch") is not None
+    inferred = {(True, False): "local", (False, True): "pr"}.get((has_local, ev.get("pr_number") is not None))
+    return inferred if ev.get("target_mode") in (None, inferred) else None
+
+
+def _same_repo(ev: Mapping[str, Any], repo: Any) -> bool:
+    want = ev.get("repo")
+    return want is None or (isinstance(want, str) and isinstance(repo, str) and want.lower() == repo.lower())
+
+
+def _local_target_matches(ev: Mapping[str, Any], local: Optional[dict[str, Any]]) -> bool:
+    if local is None or not is_full_sha(ev.get("head_sha")):
+        return False
+    return ((ev.get("branch"), ev.get("base_branch")) == (local["branch"], local["base_branch"])
+            and str(ev["head_sha"]).lower() == str(local["head_sha"]).lower() and _same_repo(ev, local.get("repo")))
+
+
+_EXPECTED_HEAD_PREFIX = "- Expected HEAD SHA: `"
+
+
+def card_expected_head(card: Mapping[str, Any]) -> Optional[str]:
+    """The one full SHA (lowercased) the Diff card's ``- Expected HEAD SHA:`` stamp binds; missing, malformed or
+    conflicting stamps -> None."""
+    stamps = {line[len(_EXPECTED_HEAD_PREFIX):] for line in str(card.get("body") or "").splitlines()
+              if line.startswith(_EXPECTED_HEAD_PREFIX)}
+    value = stamps.pop() if len(stamps) == 1 else ""
+    return value[:-1].lower() if value.endswith("`") and is_full_sha(value[:-1]) else None
+
+
+def _pr_target_matches(ev: Mapping[str, Any], pr: Optional[dict[str, Any]], card: Mapping[str, Any]) -> bool:
+    num, sha, expected = ev.get("pr_number"), ev.get("head_sha"), card_expected_head(card)
+    if pr is None or isinstance(num, bool) or not isinstance(num, int):
+        return False
+    if expected is None or not is_full_sha(sha) or str(sha).lower() != expected:
+        return False
+    return num == pr["number"] and _same_repo(ev, pr.get("repo"))
+
+
+def _layer_a_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]]) -> bool:
+    """A Layer A row counts as a pass only with a valid receipt, no Black-Box card, and a target that matches the
+    named ``verify-diff`` card (same tenant) exactly, PR targets including the card's expected full HEAD SHA;
+    anything else fails closed."""
+    if not valid_layer_a_receipt(ev.get("layer_a_receipt")) or ev.get("blackbox_card_id") is not None:
+        return False
+    card = diff_cards.get(str(ev.get("verify_diff_task_id")))
+    if card is None or classify_phase(card) != "verify-diff":
+        return False
+    if ev.get("_row_tenant") and card.get("tenant") != ev.get("_row_tenant"):
+        return False
+    pr, local = card_targets(card, [])
+    mode = _layer_a_target_mode(ev)
+    return (mode == "local" and _local_target_matches(ev, local)) or (mode == "pr" and _pr_target_matches(ev, pr, card))
+
+
+def _in_assignee_scope(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]], assignee: str) -> bool:
+    """A Layer A row belongs to ``assignee`` unless its named Diff card exists under another assignee; a missing
+    card stays in scope so a tampered receipt still counts as ``inconclusive`` (fail closed)."""
+    card = diff_cards.get(str(ev.get("verify_diff_task_id")))
+    return card is None or card.get("assignee") == assignee
+
+
+def _apply_layer_a_metrics(result: dict[str, Any], rows: list[dict[str, Any]],
+                           diff_cards: Mapping[str, dict[str, Any]]) -> None:
+    """Count each deterministic Layer A as a Black-Box pass only when `_layer_a_row_verified`, else `inconclusive`;
+    additive ``deterministic_layer_a`` (the verified count) appears only when such rows exist."""
+    if not rows:
+        return
+    bb = result["verification"]["blackbox"]
+    passed = sum(1 for ev in rows if _layer_a_row_verified(ev, diff_cards))
+    bb["deterministic_layer_a"] = passed
+    bb["pass"] += passed
+    bb["inconclusive"] += len(rows) - passed
+    total = bb["pass"] + bb["reject"] + bb["inconclusive"]
+    bb["pass_rate"] = round(bb["pass"] / total, 3) if total else None
+    esc = result["escapes"]
+    esc["verified_total"] = max(result["verification"]["diff"]["pass"], bb["pass"])
+    esc["escape_rate"] = round(esc["count"] / esc["verified_total"], 3) if esc["verified_total"] else None
+
+
+def compute_metrics(
+    db_path: Path,
+    *,
+    range_key: str = "30d",
+    tenant: Optional[str] = None,
+    assignee: str = WORKER_PROFILE,
+    now: Optional[float] = None,
+    trail_db: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Compute phase durations, verification pass rates, rework, escape rate, trail and history counts."""
+    result = _compute_kanban_metrics(db_path, range_key=range_key, tenant=tenant, assignee=assignee, now=now)
+    window = RANGE_SECONDS[range_key]
+    now_ts = float(now if now is not None else time.time())
+    cutoff = (now_ts - window) if window is not None else None
+    result["trail"] = _trail_metrics(tenant=tenant, cutoff=cutoff, trail_db=trail_db)
+    rows = _layer_a_rows(tenant=tenant, since=_since_iso(cutoff), trail_db=trail_db)
+    diff_cards = _layer_a_diff_cards(db_path, rows)
+    rows = [ev for ev in rows if _in_assignee_scope(ev, diff_cards, assignee)]
+    _apply_layer_a_metrics(result, rows, diff_cards)
+    result["history"] = _history_metrics(tenant=tenant, trail_db=trail_db)
+    return result
+
+
+def default_kanban_db_path(board: Optional[str] = None) -> Path:
+    """Hermes's active `kanban.db` (honors ``HERMES_KANBAN_DB`` / boards); see `store_kanban.resolve_kanban_db_path`."""
+    return resolve_kanban_db_path(board)
+
+
+def capture_metrics_snapshot(
+    db_path: Optional[Path] = None,
+    *,
+    source: str = "manual",
+    range_key: str = "all",
+    repo_slug: Optional[str] = None,
+    tenant: Optional[str] = None,
+    scope_to_tenant: bool = False,
+    extra: Optional[Mapping[str, Any]] = None,
+    trail_db: Optional[Path] = None,
+    lock_budget_s: Optional[float] = BEST_EFFORT_BUDGET_S,
+) -> Optional[dict[str, Any]]:
+    """Best-effort: compute metrics and append them to `trail.db` `metric_snapshots`.
+
+    Metrics are factory-wide (``scope_to_tenant=False``) so milestone trends stay cumulative,
+    while ``repo_slug`` / ``tenant`` tag the triggering scope for filtering. Returns the stored
+    snapshot, or ``None`` on any failure; it never raises, so it cannot break factory execution.
+    Every `trail.db` read and write here shares one ``lock_budget_s`` wall-clock budget, so lock
+    contention skips the snapshot instead of stalling the caller; ``None`` (an explicit capture)
+    keeps the bounded durable retry semantics instead.
+    """
+    budget = _facade().best_effort(lock_budget_s) if lock_budget_s is not None else nullcontext()
+    try:
+        with budget:
+            kanban = Path(db_path) if db_path is not None else _facade().default_kanban_db_path()
+            metrics = _facade().compute_metrics(
+                kanban,
+                range_key=range_key,
+                tenant=tenant if scope_to_tenant and tenant else None,
+                trail_db=trail_db,
+            )
+            return _facade().record_metric_snapshot(
+                metrics,
+                source=source,
+                range_key=range_key,
+                repo_slug=repo_slug,
+                tenant=tenant,
+                extra=extra,
+                db_path=trail_db,
+            )
+    except Exception as exc:
+        _facade().logger.warning("factonio metrics: failed to capture %s snapshot: %s", source, exc)
+        return None
+
+
+def _empty_panel_counts() -> dict[str, int]:
+    return {"total": 0, "pass": 0, "reject": 0, "inconclusive": 0, "pending": 0, "disagreements": 0}
+
+
+_METRIC_PHASES = ("define", "design", "implement", "verify-diff", "verify-blackbox")
+
+
+def _empty_kanban_metrics(range_key: str, tenant: Optional[str]) -> dict[str, Any]:
+    return {
+        "range": range_key,
+        "tenant": tenant,
+        "totals": {"cards": 0, "done": 0, "running": 0, "blocked": 0, "triage": 0, "workstreams": 0},
+        "phases": {
+            p: {"count": 0, "done": 0, "median_seconds": None, "p90_seconds": None}
+            for p in _METRIC_PHASES
+        },
+        "verification": {
+            "diff": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
+            "blackbox": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
+        },
+        "rework": {"avg_runs_per_implement_card": None, "cards_with_rework": 0, "first_pass_rate": None},
+        "escapes": {"count": 0, "verified_total": 0, "escape_rate": None},
+        "verification_panels": _empty_panel_counts(),
+    }
+
+
+def _metric_tasks(
+    conn: sqlite3.Connection, *, assignee: str, tenant: Optional[str], cutoff: Optional[float]
+) -> list[dict[str, Any]]:
+    where = ["assignee = ?"]
+    params: list[Any] = [assignee]
+    if tenant:
+        where.append("tenant = ?")
+        params.append(tenant)
+    if cutoff is not None:
+        where.append("created_at >= ?")
+        params.append(cutoff)
+
+    return [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT id, title, status, tenant, skills, created_at, completed_at, consecutive_failures, result, body
+              FROM tasks
+             WHERE {' AND '.join(where)}
+             ORDER BY created_at ASC
+            """,
+            params,
+        ).fetchall()
+    ]
+
+
+def _metric_runs(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
+    runs_by_task: dict[str, list[dict[str, Any]]] = {}
+    for r in chunked_in_query(
+        conn,
+        "SELECT id, task_id, started_at, ended_at, outcome, metadata FROM task_runs"
+        " WHERE task_id IN ({placeholders}) ORDER BY id ASC",
+        task_ids,
+    ):
+        runs_by_task.setdefault(r["task_id"], []).append(dict(r))
+    return runs_by_task
+
+
+def _phase_active_seconds(t: dict[str, Any], runs: list[dict[str, Any]]) -> float:
+    """Active duration from runs (fallback to completed_at - created_at)."""
+    active_s = 0.0
+    for r in runs:
+        if r.get("started_at") and r.get("ended_at") and r["ended_at"] >= r["started_at"]:
+            active_s += float(r["ended_at"]) - float(r["started_at"])
+    if active_s <= 0 and t.get("completed_at") and t.get("created_at"):
+        active_s = max(0.0, float(t["completed_at"]) - float(t["created_at"]))
+    return active_s
+
+
+def _record_phase(
+    phase_counts: dict[str, dict[str, int]],
+    phase_durations: dict[str, list[float]],
+    phase: str,
+    status: str,
+    t: dict[str, Any],
+    runs: list[dict[str, Any]],
+) -> None:
+    phase_counts[phase]["count"] += 1
+    if status == "done":
+        phase_counts[phase]["done"] += 1
+    active_s = _phase_active_seconds(t, runs)
+    if status == "done" and active_s > 0:
+        phase_durations[phase].append(active_s)
+
+
+def _verdict_key(verdict: Optional[str]) -> Optional[str]:
+    if verdict == "pass":
+        return "pass"
+    if verdict in REJECT_VERDICTS:
+        return "reject"
+    if verdict in INCONCLUSIVE_VERDICTS:
+        return "inconclusive"
+    return None
+
+
+def _tally_verify_card(
+    t: dict[str, Any],
+    phase: str,
+    status: str,
+    runs: list[dict[str, Any]],
+    panel_lanes: dict[str, list[dict[str, Any]]],
+    verdicts: dict[str, dict[str, int]],
+) -> None:
+    tag = parse_panel_tag(t.get("body"))
+    if tag is not None:
+        panel_lanes.setdefault(tag["panel_id"], []).append(panel_lane(t, runs, tag))
+    key = _verdict_key(card_verdict(phase, status, runs))
+    if key is not None:
+        verdicts["diff" if phase == "verify-diff" else "blackbox"][key] += 1
+
+
+def _fill_phases(
+    phases: dict[str, Any], phase_durations: dict[str, list[float]], phase_counts: dict[str, dict[str, int]]
+) -> None:
+    for p, durs in phase_durations.items():
+        phases[p] = {
+            "count": phase_counts[p]["count"],
+            "done": phase_counts[p]["done"],
+            "median_seconds": round(statistics.median(durs), 1) if durs else None,
+            "p90_seconds": _percentile(durs, 90),
+        }
+
+
+def _verification_block(verdicts: dict[str, dict[str, int]]) -> dict[str, Any]:
+    # `inconclusive` counts toward the denominator: it is neither a pass nor hidden.
+    out: dict[str, Any] = {}
+    for name in ("diff", "blackbox"):
+        c = verdicts[name]
+        total = c["pass"] + c["reject"] + c["inconclusive"]
+        out[name] = {
+            "pass": c["pass"],
+            "reject": c["reject"],
+            "inconclusive": c["inconclusive"],
+            "pass_rate": round(c["pass"] / total, 3) if total else None,
+        }
+    return out
+
+
+def _rework_block(impl_run_counts: list[int]) -> dict[str, Any]:
+    impl_rework_cards = sum(1 for n in impl_run_counts if n > 1)
+    return {
+        "avg_runs_per_implement_card": round(sum(impl_run_counts) / len(impl_run_counts), 2),
+        "cards_with_rework": impl_rework_cards,
+        "first_pass_rate": round((len(impl_run_counts) - impl_rework_cards) / len(impl_run_counts), 3),
+    }
+
+
+def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    panel_counts = _empty_panel_counts()
+    for lanes in panel_lanes.values():
+        agg = aggregate_panel_verdicts(lanes)
+        panel_counts["total"] += 1
+        panel_counts[agg["consensus"]] += 1
+        if agg["has_disagreement"]:
+            panel_counts["disagreements"] += 1
+    return panel_counts
+
+
+def _tally_metric_tasks(
+    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any]
+) -> dict[str, Any]:
+    """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
+    phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
+    phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
+    verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("diff", "blackbox")}
+    impl_run_counts: list[int] = []
+    escape_count = 0
+    panel_lanes: dict[str, list[dict[str, Any]]] = {}
+
+    for t in tasks:
+        status = str(t.get("status") or "")
+        totals["cards"] += 1
+        if status in ("done", "running", "blocked", "triage"):
+            totals[status] += 1
+
+        if str(t.get("title") or "").lower().startswith("[escape]"):
+            escape_count += 1
+
+        phase = classify_phase(t)
+        runs = runs_by_task.get(t["id"], [])
+
+        if phase in phase_counts:
+            _record_phase(phase_counts, phase_durations, phase, status, t, runs)
+
+        if phase == "implement" and runs:
+            impl_run_counts.append(len(runs))
+
+        if phase in VERIFY_PHASES:
+            _tally_verify_card(t, phase, status, runs, panel_lanes, verdicts)
+    return {
+        "phase_durations": phase_durations,
+        "phase_counts": phase_counts,
+        "verdicts": verdicts,
+        "impl_run_counts": impl_run_counts,
+        "escape_count": escape_count,
+        "panel_lanes": panel_lanes,
+    }
+
+
+def _compute_kanban_metrics(
+    db_path: Path,
+    *,
+    range_key: str,
+    tenant: Optional[str],
+    assignee: str,
+    now: Optional[float],
+) -> dict[str, Any]:
+    if range_key not in RANGE_SECONDS:
+        raise ValueError(f"Unsupported range {range_key!r} (expected one of {', '.join(RANGE_SECONDS)})")
+
+    now_ts = float(now if now is not None else time.time())
+    window = RANGE_SECONDS[range_key]
+    cutoff = (now_ts - window) if window is not None else None
+
+    empty = _empty_kanban_metrics(range_key, tenant)
+
+    conn = _facade()._open_ro(db_path)
+    if conn is None:
+        return empty
+
+    try:
+        with closing(conn):
+            tasks = _metric_tasks(conn, assignee=assignee, tenant=tenant, cutoff=cutoff)
+            if not tasks:
+                return empty
+
+            runs_by_task = _metric_runs(conn, [t["id"] for t in tasks])
+
+            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"])
+            phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
+            impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
+
+            empty["totals"]["workstreams"] = len({str(t["tenant"]) for t in tasks if t.get("tenant")})
+            _fill_phases(empty["phases"], phase_durations, phase_counts)
+            empty["verification"] = _verification_block(verdicts)
+
+            if impl_run_counts:
+                empty["rework"] = _rework_block(impl_run_counts)
+
+            verified_total = max(verdicts["diff"]["pass"], verdicts["blackbox"]["pass"])
+            empty["escapes"] = {
+                "count": escape_count,
+                "verified_total": verified_total,
+                "escape_rate": round(escape_count / verified_total, 3) if verified_total else None,
+            }
+            empty["verification_panels"] = _panel_block(acc["panel_lanes"])
+            return empty
+    except sqlite3.Error:
+        return empty
