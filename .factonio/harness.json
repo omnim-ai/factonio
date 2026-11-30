@@ -946,16 +946,19 @@
       "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; cp -R desktop-src scripts package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { useState } from \\\"react\\\"\\nexport const leak = useState\\n\" >> \"$d/desktop-src/pure/cards.ts\" && bun \"$d/scripts/desktop-gate.ts\" arch'",
       "timeout": 600,
       "description": "The desktop-arch gate passes on desktop-src/ and rejects a temp copy whose pure core imports React (pure-core-isolation and react-runtime-only-in-api violations); the copy runs the real scripts/desktop-gate.ts out of tree (read-only).",
-      "verified_commit": "1e974545c2a039abdc18d206d6d14b7d77e491ab",
-      "verified_at": "2026-11-30T22:28:46Z",
-      "exit_code": 2
+      "verified_at": "2026-11-30T23:08:45Z",
+      "exit_code": 2,
+      "verified_commit": "ab98a4b0f85965b15b65c61001f6225cd310c70c"
     },
     {
       "name": "desktop-arch-sdk-sensitivity",
       "command": "bun run desktop:arch",
       "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; cp -R desktop-src scripts package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { host as sdkLeak } from \\\"@hermes/plugin-sdk\\\"\\nexport const leak = sdkLeak\\n\" >> \"$d/desktop-src/components/Banner.tsx\" && bun \"$d/scripts/desktop-gate.ts\" arch'",
       "timeout": 600,
-      "description": "The desktop-arch gate passes on desktop-src/ and rejects a temp copy whose components/ layer imports a @hermes/plugin-sdk runtime value (sdk-runtime-only-in-api AST violation that dependency-cruiser alone cannot see); the copy runs the real scripts/desktop-gate.ts out of tree (read-only)."
+      "description": "The desktop-arch gate passes on desktop-src/ and rejects a temp copy whose components/ layer imports a @hermes/plugin-sdk runtime value (sdk-runtime-only-in-api AST violation that dependency-cruiser alone cannot see); the copy runs the real scripts/desktop-gate.ts out of tree (read-only).",
+      "verified_at": "2026-11-30T23:08:45Z",
+      "exit_code": 1,
+      "verified_commit": "ab98a4b0f85965b15b65c61001f6225cd310c70c"
     }
   ],
   "discovered_surfaces": {
