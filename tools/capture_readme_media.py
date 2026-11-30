@@ -1686,30 +1686,31 @@ class HarnessHandler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path in VIRTUAL_ROUTES:
             ctype, body = VIRTUAL_ROUTES[path]
-            data = body.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
-            return
+            self._send_bytes(ctype, body.encode("utf-8"))
+        else:
+            self._serve_repo_file(path)
 
-        rel = path.lstrip("/")
-        target = (REPO_ROOT / rel).resolve()
+    def _serve_repo_file(self, path: str) -> None:
+        target = (REPO_ROOT / path.lstrip("/")).resolve()
         if not str(target).startswith(str(REPO_ROOT)) or not target.is_file():
             self.send_error(404)
             return
-        ctype, _ = mimetypes.guess_type(str(target))
-        if target.suffix == ".js":
-            ctype = "application/javascript; charset=utf-8"
-        data = target.read_bytes()
+        self._send_bytes(_file_content_type(target), target.read_bytes())
+
+    def _send_bytes(self, ctype: str, data: bytes) -> None:
         self.send_response(200)
-        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+
+
+def _file_content_type(target: Path) -> str:
+    guessed, _ = mimetypes.guess_type(str(target))
+    if target.suffix == ".js":
+        return "application/javascript; charset=utf-8"
+    return guessed or "application/octet-stream"
 
 
 def encode_gif(frame_paths: list[Path], durations_s: list[float], out_gif: Path, width: int = 960) -> None:
@@ -1754,9 +1755,8 @@ def serve(port: int) -> None:
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer(("127.0.0.1", port), HarnessHandler) as httpd:
         print(f"Serving Factonio Desktop capture harness on http://127.0.0.1:{port}", flush=True)
-        for route in sorted(VIRTUAL_ROUTES):
-            if route.endswith(".html"):
-                print(f"  http://127.0.0.1:{port}{route}", flush=True)
+        for route in [r for r in sorted(VIRTUAL_ROUTES) if r.endswith(".html")]:
+            print(f"  http://127.0.0.1:{port}{route}", flush=True)
         httpd.serve_forever()
 
 
@@ -1767,14 +1767,29 @@ GIF_TARGETS = frozenset({"workflow", "repo-editor"})
 
 def find_chrome() -> str:
     """Locate a headless Chromium / Chrome binary across Linux, macOS, and Playwright caches."""
+    found = _chrome_from_env() or _chrome_on_path() or _chrome_mac_app() or _chrome_playwright_cache()
+    if found:
+        return found
+    raise FileNotFoundError(
+        "Could not find Chrome/Chromium. Install chromium/google-chrome, run `npx playwright install chromium`, "
+        "or set CHROME_BIN=/path/to/chrome."
+    )
+
+
+def _chrome_from_env() -> str | None:
+    """``CHROME_BIN`` when set (a missing file is an error), else None."""
     env_chrome = os.environ.get("CHROME_BIN", "").strip()
-    if env_chrome:
-        p = Path(env_chrome).expanduser()
-        if p.is_file():
-            return str(p)
+    p = Path(env_chrome).expanduser()
+    if not env_chrome:
+        return None
+    elif p.is_file():
+        return str(p)
+    else:
         raise FileNotFoundError(f"CHROME_BIN points to a missing file: {env_chrome}")
 
-    for name in (
+
+def _chrome_on_path() -> str | None:
+    names = (
         "chromium",
         "chromium-browser",
         "google-chrome",
@@ -1782,38 +1797,34 @@ def find_chrome() -> str:
         "chrome-headless-shell",
         "brave-browser",
         "microsoft-edge",
-    ):
-        hit = shutil.which(name)
-        if hit:
-            return hit
+    )
+    return next((hit for name in names if (hit := shutil.which(name))), None)
 
+
+def _chrome_mac_app() -> str | None:
     mac_paths = (
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     )
-    for mp in mac_paths:
-        if Path(mp).is_file():
-            return mp
+    return next((mp for mp in mac_paths if Path(mp).is_file()), None)
 
+
+def _chrome_playwright_cache() -> str | None:
     cache_roots = (
         Path.home() / ".cache" / "ms-playwright",
         Path.home() / "Library" / "Caches" / "ms-playwright",
     )
-    candidates: list[str] = []
-    for root in cache_roots:
-        if root.is_dir():
-            candidates.extend(glob.glob(str(root / "chromium*" / "**" / "chrome-headless-shell"), recursive=True))
-            candidates.extend(glob.glob(str(root / "chromium*" / "**" / "chrome"), recursive=True))
-            candidates.extend(glob.glob(str(root / "chromium*" / "**" / "Google Chrome for Testing"), recursive=True))
-    for path in sorted(candidates, reverse=True):
-        if Path(path).is_file():
-            return path
-    raise FileNotFoundError(
-        "Could not find Chrome/Chromium. Install chromium/google-chrome, run `npx playwright install chromium`, "
-        "or set CHROME_BIN=/path/to/chrome."
-    )
+    binaries = ("chrome-headless-shell", "chrome", "Google Chrome for Testing")
+    candidates = [
+        hit
+        for root in cache_roots
+        if root.is_dir()
+        for binary in binaries
+        for hit in glob.glob(str(root / "chromium*" / "**" / binary), recursive=True)
+    ]
+    return next((path for path in sorted(candidates, reverse=True) if Path(path).is_file()), None)
 
 
 def find_ffmpeg() -> str | None:
@@ -1822,21 +1833,28 @@ def find_ffmpeg() -> str | None:
 
 def check_deps() -> int:
     """Report availability of headless Chrome/Chromium and ffmpeg."""
-    ok = True
+    ok = _check_chrome()
+    _check_ffmpeg()
+    return 0 if ok else 1
+
+
+def _check_chrome() -> bool:
     try:
         chrome = find_chrome()
         print(f"  [OK  ] chrome: {chrome}")
     except FileNotFoundError as exc:
         print(f"  [FAIL] chrome: {exc}")
-        ok = False
+        return False
+    return True
 
+
+def _check_ffmpeg() -> None:
     ffmpeg = find_ffmpeg()
     if ffmpeg:
         print(f"  [OK  ] ffmpeg: {ffmpeg}")
     else:
         print("  [WARN] ffmpeg: not found on PATH (needed only for GIF targets: workflow, repo-editor)")
         print("         Install with: brew install ffmpeg | sudo apt install ffmpeg | sudo dnf install ffmpeg")
-    return 0 if ok else 1
 
 
 def _verify_image(path: Path, expected_magic: bytes) -> None:
@@ -1846,26 +1864,24 @@ def _verify_image(path: Path, expected_magic: bytes) -> None:
 
 
 def parse_targets(raw_only: list[str] | None) -> list[str]:
-    if not raw_only:
-        return list(DEFAULT_CAPTURE_TARGETS)
     selected: list[str] = []
-    for item in raw_only:
-        for tok in item.split(","):
-            name = tok.strip().lower()
-            if not name:
-                continue
-            if name == "all":
-                for t in DEFAULT_CAPTURE_TARGETS:
-                    if t not in selected:
-                        selected.append(t)
-                continue
-            if name not in VALID_TARGETS:
-                raise ValueError(
-                    f"Unknown target {name!r}. Valid targets: all, {', '.join(VALID_TARGETS)}"
-                )
-            if name not in selected:
-                selected.append(name)
+    tokens = (name for item in raw_only or [] for tok in item.split(",") if (name := tok.strip().lower()))
+    for name in tokens:
+        _select_target(selected, name)
     return selected or list(DEFAULT_CAPTURE_TARGETS)
+
+
+def _select_target(selected: list[str], name: str) -> None:
+    if name == "all":
+        _merge_targets(selected, DEFAULT_CAPTURE_TARGETS)
+    elif name not in VALID_TARGETS:
+        raise ValueError(f"Unknown target {name!r}. Valid targets: all, {', '.join(VALID_TARGETS)}")
+    else:
+        _merge_targets(selected, (name,))
+
+
+def _merge_targets(selected: list[str], names: tuple[str, ...]) -> None:
+    selected.extend([t for t in names if t not in selected])
 
 
 def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scale: int = 2) -> None:
@@ -1935,37 +1951,66 @@ def _capture_gif_demo(
     keyframes: tuple[int, ...],
 ) -> None:
     """Capture one stepped demo page frame-by-frame, encode `demo-<name>.gif`, and copy QA keyframes."""
-    width, height = size
     frames_dir = tmp_path / name
     frames_dir.mkdir()
-    frames: list[Path] = []
-    for i in range(len(durations)):
-        frame = frames_dir / f"frame_{i:02d}.png"
-        capture_url(chrome, f"{base}/__harness/{page}?step={i}", frame, width, height, scale=2)
-        frames.append(frame)
+    frames = _capture_frames(chrome, base, frames_dir, page, size, len(durations))
     out_gif = out_dir / f"demo-{name}.gif"
-    encode_gif(frames, durations, out_gif, width=width)
+    encode_gif(frames, durations, out_gif, width=size[0])
     _verify_image(out_gif, b"GIF89a")
     print(f"Wrote {out_gif} ({out_gif.stat().st_size} bytes)")
     if qa_dir is not None:
-        for idx in keyframes:
-            qa_dest = qa_dir / f"{name}_step{idx}.png"
-            shutil.copy2(frames[idx], qa_dest)
-            print(f"Wrote QA keyframe {qa_dest}")
+        _copy_keyframes(qa_dir, name, frames, keyframes)
+
+
+def _capture_frames(
+    chrome: str, base: str, frames_dir: Path, page: str, size: tuple[int, int], count: int
+) -> list[Path]:
+    width, height = size
+    frames: list[Path] = []
+    for i in range(count):
+        frame = frames_dir / f"frame_{i:02d}.png"
+        capture_url(chrome, f"{base}/__harness/{page}?step={i}", frame, width, height, scale=2)
+        frames.append(frame)
+    return frames
+
+
+def _copy_keyframes(qa_dir: Path, name: str, frames: list[Path], keyframes: tuple[int, ...]) -> None:
+    for idx in keyframes:
+        qa_dest = qa_dir / f"{name}_step{idx}.png"
+        shutil.copy2(frames[idx], qa_dest)
+        print(f"Wrote QA keyframe {qa_dest}")
 
 
 def capture_selected(out_dir: Path, targets: list[str], qa_dir: Path | None = None) -> None:
     """Render the requested static screenshots and animated GIFs into `out_dir`."""
     chrome = find_chrome()
+    _require_ffmpeg_for(targets)
+    _prepare_output_dirs(out_dir, qa_dir)
+    httpd, base = _start_capture_server()
+    try:
+        _capture_static(chrome, base, out_dir, targets, qa_dir)
+        if any(t in GIF_TARGETS for t in targets):
+            _capture_gifs(chrome, base, out_dir, targets, qa_dir)
+    finally:
+        httpd.shutdown()
+
+
+def _require_ffmpeg_for(targets: list[str]) -> None:
     if any(t in GIF_TARGETS for t in targets) and not find_ffmpeg():
         raise FileNotFoundError(
             "ffmpeg is required to encode GIF targets (workflow, repo-editor). "
             "Install ffmpeg or restrict capture to static PNGs with --only dashboard,sidebar,settings."
         )
 
+
+def _prepare_output_dirs(out_dir: Path, qa_dir: Path | None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if qa_dir is not None:
         qa_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _start_capture_server() -> tuple[socketserver.TCPServer, str]:
+    """Serve the harness on an ephemeral loopback port in a daemon thread; return the server and base URL."""
 
     class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
@@ -1974,25 +2019,21 @@ def capture_selected(out_dir: Path, targets: list[str], qa_dir: Path | None = No
     httpd = ThreadedServer(("127.0.0.1", 0), HarnessHandler)
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{port}"
+    return httpd, f"http://127.0.0.1:{port}"
 
-    try:
-        _capture_static(chrome, base, out_dir, targets, qa_dir)
-        if any(t in GIF_TARGETS for t in targets):
-            with tempfile.TemporaryDirectory(prefix="factonio-media-") as tmp:
-                tmp_path = Path(tmp)
-                if "workflow" in targets:
-                    _capture_gif_demo(
-                        chrome, base, tmp_path, out_dir, qa_dir, name="workflow", page="workflow-demo.html",
-                        size=(960, 760), durations=[2.2, 2.0, 2.0, 2.2, 3.0, 2.0, 2.5, 3.2], keyframes=(0, 4, 7),
-                    )
-                if "repo-editor" in targets:
-                    _capture_gif_demo(
-                        chrome, base, tmp_path, out_dir, qa_dir, name="repo-editor", page="repo-editor-demo.html",
-                        size=(1080, 640), durations=[2.0, 1.8, 1.5, 1.5, 2.0, 3.0], keyframes=(0, 4, 5),
-                    )
-    finally:
-        httpd.shutdown()
+
+def _capture_gifs(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
+    demos: tuple[tuple[str, str, tuple[int, int], list[float], tuple[int, ...]], ...] = (
+        ("workflow", "workflow-demo.html", (960, 760), [2.2, 2.0, 2.0, 2.2, 3.0, 2.0, 2.5, 3.2], (0, 4, 7)),
+        ("repo-editor", "repo-editor-demo.html", (1080, 640), [2.0, 1.8, 1.5, 1.5, 2.0, 3.0], (0, 4, 5)),
+    )
+    with tempfile.TemporaryDirectory(prefix="factonio-media-") as tmp:
+        tmp_path = Path(tmp)
+        for name, page, size, durations, keyframes in [d for d in demos if d[0] in targets]:
+            _capture_gif_demo(
+                chrome, base, tmp_path, out_dir, qa_dir,
+                name=name, page=page, size=size, durations=durations, keyframes=keyframes,
+            )
 
 
 def capture_all(out_dir: Path) -> None:
@@ -2000,7 +2041,7 @@ def capture_all(out_dir: Path) -> None:
     capture_selected(out_dir, list(DEFAULT_CAPTURE_TARGETS))
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Factonio README media harness and GIF encoder.")
     parser.add_argument("--check-deps", action="store_true", help="Check Chrome/Chromium and ffmpeg availability.")
     parser.add_argument("--capture", action="store_true", help="Capture README screenshots and animated GIFs.")
@@ -2021,47 +2062,60 @@ def main() -> int:
     parser.add_argument("--encode-gifs", action="store_true", help="Encode GIFs from captured PNG frames.")
     parser.add_argument("--frames-dir", type=Path, default=None, help="Directory containing workflow/ and repo-editor/ PNG frames.")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "docs" / "images", help="Output directory for PNGs and GIFs.")
-    args = parser.parse_args()
+    return parser
 
+
+def main() -> int:
+    parser = _build_parser()
+    args = parser.parse_args()
     if args.check_deps:
         return check_deps()
-
-    if args.capture:
-        try:
-            targets = parse_targets(args.only)
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 2
-        try:
-            capture_selected(args.out, targets, qa_dir=args.qa_dir)
-        except FileNotFoundError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        return 0
-
-    if args.serve_only:
+    elif args.capture:
+        return _run_capture(args)
+    elif args.serve_only:
         serve(args.port)
         return 0
-
-    if args.encode_gifs:
-        if not args.frames_dir:
-            print("Error: --frames-dir is required with --encode-gifs", file=sys.stderr)
-            return 2
-        args.out.mkdir(parents=True, exist_ok=True)
-        wf_frames = sorted((args.frames_dir / "workflow").glob("frame_*.png"))
-        if wf_frames:
-            wf_durs = [2.1, 2.0, 2.0, 2.2, 2.8, 2.0, 2.4, 3.0][: len(wf_frames)]
-            encode_gif(wf_frames, wf_durs, args.out / "demo-workflow.gif", width=960)
-            print(f"Wrote {args.out / 'demo-workflow.gif'} ({(args.out / 'demo-workflow.gif').stat().st_size} bytes)")
-        re_frames = sorted((args.frames_dir / "repo-editor").glob("frame_*.png"))
-        if re_frames:
-            re_durs = [2.0, 1.8, 1.5, 1.5, 2.0, 2.8][: len(re_frames)]
-            encode_gif(re_frames, re_durs, args.out / "demo-repo-editor.gif", width=1080)
-            print(f"Wrote {args.out / 'demo-repo-editor.gif'} ({(args.out / 'demo-repo-editor.gif').stat().st_size} bytes)")
-        return 0
-
+    elif args.encode_gifs:
+        return _run_encode_gifs(args)
     parser.print_help()
     return 0
+
+
+def _run_capture(args: argparse.Namespace) -> int:
+    try:
+        targets = parse_targets(args.only)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    return _capture_and_report(args, targets)
+
+
+def _capture_and_report(args: argparse.Namespace, targets: list[str]) -> int:
+    try:
+        capture_selected(args.out, targets, qa_dir=args.qa_dir)
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _run_encode_gifs(args: argparse.Namespace) -> int:
+    if not args.frames_dir:
+        print("Error: --frames-dir is required with --encode-gifs", file=sys.stderr)
+        return 2
+    args.out.mkdir(parents=True, exist_ok=True)
+    _encode_frames_dir(args.frames_dir / "workflow", args.out / "demo-workflow.gif",
+                       [2.1, 2.0, 2.0, 2.2, 2.8, 2.0, 2.4, 3.0], width=960)
+    _encode_frames_dir(args.frames_dir / "repo-editor", args.out / "demo-repo-editor.gif",
+                       [2.0, 1.8, 1.5, 1.5, 2.0, 2.8], width=1080)
+    return 0
+
+
+def _encode_frames_dir(frames_dir: Path, out_gif: Path, durations: list[float], *, width: int) -> None:
+    frames = sorted(frames_dir.glob("frame_*.png"))
+    if frames:
+        encode_gif(frames, durations[: len(frames)], out_gif, width=width)
+        print(f"Wrote {out_gif} ({out_gif.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":

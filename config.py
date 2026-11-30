@@ -565,35 +565,39 @@ def _profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str
     return "", ""
 
 
+def _normalize_aux_pair(cfg: Mapping[str, Any]) -> tuple[str, str]:
+    provider = str(cfg.get("provider") or "").strip()
+    model = str(cfg.get("model") or "").strip()
+    return ("" if provider.lower() == "auto" else provider), model
+
+
+def _parse_aux_slot_yaml(yaml: Any, cfg_path: Path, task_key: str) -> tuple[str, str]:
+    try:
+        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        aux = (data.get("auxiliary") or {}).get(task_key) if isinstance(data, dict) else None
+        return _normalize_aux_pair(aux) if isinstance(aux, dict) else ("", "")
+    except Exception:
+        return "", ""
+
+
+def _read_aux_slot_from_yaml(task_key: str) -> tuple[str, str]:
+    """Direct YAML fallback when auxiliary_task_config isn't hydrated (e.g. cold CLI tests)."""
+    import hermes_yaml as yaml
+
+    cfg_path = get_root_hermes_home_path() / "config.yaml"
+    if not cfg_path.is_file():
+        return "", ""
+    return _parse_aux_slot_yaml(yaml, cfg_path, task_key)
+
+
 def _read_aux_slot(task_key: str) -> tuple[str, str]:
     """Read configured (provider, model) for a Hermes auxiliary task slot."""
     try:
         from agent.auxiliary_task_config import _get_auxiliary_task_config
 
-        cfg = _get_auxiliary_task_config(task_key) or {}
-        provider = str(cfg.get("provider") or "").strip()
-        model = str(cfg.get("model") or "").strip()
-        if provider.lower() == "auto":
-            provider = ""
-        return provider, model
+        return _normalize_aux_pair(_get_auxiliary_task_config(task_key) or {})
     except Exception:
-        # Direct YAML fallback when auxiliary_task_config isn't hydrated (e.g. cold CLI tests).
-        import hermes_yaml as yaml
-
-        cfg_path = get_root_hermes_home_path() / "config.yaml"
-        if cfg_path.is_file():
-            try:
-                data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-                aux = (data.get("auxiliary") or {}).get(task_key) if isinstance(data, dict) else None
-                if isinstance(aux, dict):
-                    provider = str(aux.get("provider") or "").strip()
-                    model = str(aux.get("model") or "").strip()
-                    if provider.lower() == "auto":
-                        provider = ""
-                    return provider, model
-            except Exception:
-                pass
-    return "", ""
+        return _read_aux_slot_from_yaml(task_key)
 
 
 def resolve_phase_model(
@@ -992,13 +996,7 @@ def _read_aux_panel() -> Optional[list[Any]]:
     return None
 
 
-def validate_verify_panel(raw_entries: Any, *, source: str = "override") -> dict[str, Any]:
-    """Normalize panel members and check vendor-family diversity.
-
-    ``valid`` requires at least two members spanning at least two distinct *known* vendor
-    families; members whose vendor cannot be inferred never count toward diversity.
-    """
-    raw_list = _coerce_panel_list(raw_entries) or []
+def _normalize_panel_entries(raw_list: list[Any], source: str) -> tuple[list[dict[str, Any]], list[Any]]:
     entries: list[dict[str, Any]] = []
     invalid: list[Any] = []
     for idx, raw in enumerate(raw_list):
@@ -1007,7 +1005,54 @@ def validate_verify_panel(raw_entries: Any, *, source: str = "override") -> dict
             invalid.append(raw)
         else:
             entries.append(entry)
+    return entries, invalid
 
+
+def _panel_invalid_warning(
+    entries: list[dict[str, Any]], vendors: list[str], unknown: list[str], source: str
+) -> str:
+    if not entries:
+        return (
+            "rigor=high requires a verification panel of at least 2 models from distinct vendor families, "
+            "but no verify_panel is configured (set repos.<slug>.models.verify_panel, "
+            f"auxiliary.{VERIFY_PANEL_AUX_KEY}, or settings.verify_panel)."
+        )
+    if len(entries) < 2:
+        return (
+            f"rigor=high requires at least 2 panel models from distinct vendor families; only "
+            f"{entries[0]['label']} is configured ({source})."
+        )
+    if unknown:
+        known = f"only {vendors[0]} is known and " if vendors else ""
+        return (
+            f"rigor=high requires at least 2 distinct known vendor families; {known}the vendor of "
+            f"{', '.join(unknown)} could not be inferred ({source}). Use vendor-prefixed model ids "
+            "(e.g. `nous/anthropic/...`, `nous/openai/...`, or `openrouter/google/...`)."
+        )
+    return (
+        f"rigor=high verify panel collapses to a single vendor family ({vendors[0]}): "
+        f"{', '.join(e['label'] for e in entries)}. Add a model from a different vendor ({source})."
+    )
+
+
+def _panel_advisories(valid: bool, duplicate_vendors: list[str], unknown: list[str], invalid: list[Any]) -> list[str]:
+    advisories: list[str] = []
+    if valid and duplicate_vendors:
+        advisories.append(f"Panel repeats vendor family: {', '.join(duplicate_vendors)}.")
+    if valid and unknown:
+        advisories.append(f"Vendor could not be inferred for: {', '.join(unknown)} (not counted toward diversity).")
+    if invalid:
+        advisories.append(f"Ignored {len(invalid)} malformed panel entr{'y' if len(invalid) == 1 else 'ies'}.")
+    return advisories
+
+
+def validate_verify_panel(raw_entries: Any, *, source: str = "override") -> dict[str, Any]:
+    """Normalize panel members and check vendor-family diversity.
+
+    ``valid`` requires at least two members spanning at least two distinct *known* vendor
+    families; members whose vendor cannot be inferred never count toward diversity.
+    """
+    entries, invalid = _normalize_panel_entries(_coerce_panel_list(raw_entries) or [], source)
     vendor_counts: dict[str, int] = {}
     for entry in entries:
         if entry["vendor"]:
@@ -1016,40 +1061,8 @@ def validate_verify_panel(raw_entries: Any, *, source: str = "override") -> dict
     duplicate_vendors = [v for v, n in vendor_counts.items() if n > 1]
     unknown = [e["label"] for e in entries if not e["vendor"]]
     valid = len(entries) >= 2 and len(vendors) >= 2
-
-    warning: Optional[str] = None
-    if not valid:
-        if not entries:
-            warning = (
-                "rigor=high requires a verification panel of at least 2 models from distinct vendor families, "
-                "but no verify_panel is configured (set repos.<slug>.models.verify_panel, "
-                f"auxiliary.{VERIFY_PANEL_AUX_KEY}, or settings.verify_panel)."
-            )
-        elif len(entries) < 2:
-            warning = (
-                f"rigor=high requires at least 2 panel models from distinct vendor families; only "
-                f"{entries[0]['label']} is configured ({source})."
-            )
-        elif unknown:
-            known = f"only {vendors[0]} is known and " if vendors else ""
-            warning = (
-                f"rigor=high requires at least 2 distinct known vendor families; {known}the vendor of "
-                f"{', '.join(unknown)} could not be inferred ({source}). Use vendor-prefixed model ids "
-                "(e.g. `nous/anthropic/...`, `nous/openai/...`, or `openrouter/google/...`)."
-            )
-        else:
-            warning = (
-                f"rigor=high verify panel collapses to a single vendor family ({vendors[0]}): "
-                f"{', '.join(e['label'] for e in entries)}. Add a model from a different vendor ({source})."
-            )
-    advisories: list[str] = []
-    if valid and duplicate_vendors:
-        advisories.append(f"Panel repeats vendor family: {', '.join(duplicate_vendors)}.")
-    if valid and unknown:
-        advisories.append(f"Vendor could not be inferred for: {', '.join(unknown)} (not counted toward diversity).")
-    if invalid:
-        advisories.append(f"Ignored {len(invalid)} malformed panel entr{'y' if len(invalid) == 1 else 'ies'}.")
-
+    warning = None if valid else _panel_invalid_warning(entries, vendors, unknown, source)
+    advisories = _panel_advisories(valid, duplicate_vendors, unknown, invalid)
     return {
         "entries": entries,
         "vendors": vendors,

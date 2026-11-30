@@ -432,9 +432,12 @@ class TestQualityFloor(unittest.TestCase):
         self.assertTrue({"dashboard", "harness", "repos", "trail"} <= packages, packages)
         self.assertEqual(sorted(top_level - files), [])
         self.assertEqual(sorted(packages - files), [])
-        tools = {"tools/check_repo_integrity.py", "tools/code_health_check.py", "tools/eval_skills.py",
-                 "tools/formal_trace_check.py", "tools/mutation_check.py"}
-        self.assertEqual(sorted(tools - files), [])
+        self.assertIn("tools", files)
+        tools = {p.relative_to(ROOT).as_posix() for p in (ROOT / "tools").glob("*.py")}
+        self.assertTrue({"tools/capture_readme_media.py", "tools/check_repo_integrity.py",
+                         "tools/code_health_check.py", "tools/eval_skills.py", "tools/formal_trace_check.py",
+                         "tools/mutation_check.py"} <= tools, tools)
+        self.assertEqual(sorted(t for t in tools if t not in files and t.split("/")[0] not in files), [])
 
     def test_ci_and_required_harness_hooks_run_the_floor_without_extra_arguments(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

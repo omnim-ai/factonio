@@ -153,7 +153,7 @@ def _is_retryable_graphql_error(message: Any) -> bool:
     return any(m in text for m in _GRAPHQL_TRANSIENT_MARKERS)
 
 
-def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Optional[str]]) -> dict[str, Any]:
+def _build_gate_graphql_args(full_repo: str, pr_number: int, cursors: dict[str, Optional[str]]) -> list[str]:
     owner, name = full_repo.split("/", 1)
     args = [
         "api", "graphql",
@@ -165,12 +165,27 @@ def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Option
     for key, value in cursors.items():
         if value:
             args.extend(["-f", f"{key}={value}"])
+    return args
+
+
+def _run_gate_graphql(args: list[str]) -> subprocess.CompletedProcess[str]:
     try:
-        proc = _facade._run_gh(args)
+        return _facade._run_gh(args)
     except FileNotFoundError as exc:
         raise GateQueryError(f"gh api graphql failed: {exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise GateQueryError(f"gh api graphql failed: {exc}", retryable=True) from exc
+
+
+def _graphql_errors_exception(errors: Any) -> GateQueryError:
+    msgs = [str(e.get("message") or e) if isinstance(e, dict) else str(e) for e in errors]
+    types = " ".join(str(e.get("type") or "") for e in errors if isinstance(e, dict)).lower()
+    message = "GraphQL error: " + "; ".join(msgs)
+    retryable = "rate_limited" in types or any(m in message.lower() for m in _GRAPHQL_RATE_LIMIT_MARKERS)
+    return GateQueryError(message, retryable=retryable)
+
+
+def _parse_gate_graphql_payload(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     if proc.returncode != 0:
         message = (proc.stderr or proc.stdout or f"gh exit {proc.returncode}").strip()
         raise GateQueryError(message, retryable=_is_retryable_graphql_error(message))
@@ -182,11 +197,11 @@ def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Option
         raise GateQueryError("gh api graphql returned an unexpected payload", retryable=True)
     errors = payload.get("errors")
     if errors:
-        msgs = [str(e.get("message") or e) if isinstance(e, dict) else str(e) for e in errors]
-        types = " ".join(str(e.get("type") or "") for e in errors if isinstance(e, dict)).lower()
-        message = "GraphQL error: " + "; ".join(msgs)
-        retryable = "rate_limited" in types or any(m in message.lower() for m in _GRAPHQL_RATE_LIMIT_MARKERS)
-        raise GateQueryError(message, retryable=retryable)
+        raise _graphql_errors_exception(errors)
+    return payload
+
+
+def _extract_pr_node(payload: dict[str, Any], full_repo: str, pr_number: int) -> dict[str, Any]:
     data = _as_dict(payload.get("data"))
     repo_node = _as_dict(data.get("repository"))
     pr = repo_node.get("pullRequest")
@@ -196,6 +211,11 @@ def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Option
     if isinstance(default_ref, dict) and default_ref.get("name"):
         pr = {**pr, "_default_branch": str(default_ref["name"])}
     return pr
+
+
+def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Optional[str]]) -> dict[str, Any]:
+    proc = _run_gate_graphql(_build_gate_graphql_args(full_repo, pr_number, cursors))
+    return _extract_pr_node(_parse_gate_graphql_payload(proc), full_repo, pr_number)
 
 
 def gate_graphql(
@@ -311,6 +331,48 @@ def _name_matches(name: str, tokens: tuple[str, ...]) -> bool:
     return any(token in lowered for token in tokens)
 
 
+def _record_pending(pending: list[str], automations: list[str], name: str, label: str) -> None:
+    pending.append(label)
+    if _name_matches(name, _REVIEW_AUTOMATION_TOKENS):
+        automations.append(name)
+
+
+def _is_status_context(item: dict[str, Any]) -> bool:
+    kind = item.get("__typename")
+    return kind == "StatusContext" or (kind is None and "context" in item and "conclusion" not in item)
+
+
+def _classify_status_context(item: dict[str, Any], buckets: tuple[list[str], ...]) -> None:
+    passed, failed, pending, approval_gates, automations = buckets
+    name = str(item.get("context") or item.get("name") or "unnamed")
+    state = str(item.get("state") or "").upper()
+    if state == "SUCCESS":
+        passed.append(name)
+    elif _name_matches(name, _APPROVAL_GATE_TOKENS):
+        approval_gates.append(name)
+    elif state in _STATUS_FAIL:
+        failed.append(f"{name} ({state.lower()})")
+    else:
+        _record_pending(pending, automations, name, name)
+
+
+def _classify_check_run(item: dict[str, Any], buckets: tuple[list[str], ...]) -> None:
+    passed, failed, pending, approval_gates, automations = buckets
+    name = str(item.get("name") or item.get("context") or "unnamed")
+    status = str(item.get("status") or "").upper()
+    conclusion = str(item.get("conclusion") or "").upper()
+    if conclusion in _CHECK_PASS:
+        passed.append(name)
+    elif conclusion in _APPROVAL_GATE_CONCLUSIONS or _name_matches(name, _APPROVAL_GATE_TOKENS):
+        approval_gates.append(name)
+    elif conclusion in _CHECK_FAIL:
+        failed.append(f"{name} ({conclusion.lower()})")
+    elif not conclusion or status in _PENDING_STATUSES:
+        _record_pending(pending, automations, name, name)
+    else:
+        _record_pending(pending, automations, name, f"{name} ({conclusion.lower()})")
+
+
 def _classify_contexts(
     contexts: list[Any],
 ) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
@@ -325,42 +387,24 @@ def _classify_contexts(
     pending: list[str] = []
     approval_gates: list[str] = []
     automations: list[str] = []
-
-    def _pending(name: str, label: str) -> None:
-        pending.append(label)
-        if _name_matches(name, _REVIEW_AUTOMATION_TOKENS):
-            automations.append(name)
-
+    buckets = (passed, failed, pending, approval_gates, automations)
     for item in contexts:
         if not isinstance(item, dict):
             continue
-        kind = item.get("__typename")
-        if kind == "StatusContext" or (kind is None and "context" in item and "conclusion" not in item):
-            name = str(item.get("context") or item.get("name") or "unnamed")
-            state = str(item.get("state") or "").upper()
-            if state == "SUCCESS":
-                passed.append(name)
-            elif _name_matches(name, _APPROVAL_GATE_TOKENS):
-                approval_gates.append(name)
-            elif state in _STATUS_FAIL:
-                failed.append(f"{name} ({state.lower()})")
-            else:
-                _pending(name, name)
-            continue
-        name = str(item.get("name") or item.get("context") or "unnamed")
-        status = str(item.get("status") or "").upper()
-        conclusion = str(item.get("conclusion") or "").upper()
-        if conclusion in _CHECK_PASS:
-            passed.append(name)
-        elif conclusion in _APPROVAL_GATE_CONCLUSIONS or _name_matches(name, _APPROVAL_GATE_TOKENS):
-            approval_gates.append(name)
-        elif conclusion in _CHECK_FAIL:
-            failed.append(f"{name} ({conclusion.lower()})")
-        elif not conclusion or status in _PENDING_STATUSES:
-            _pending(name, name)
+        if _is_status_context(item):
+            _classify_status_context(item, buckets)
         else:
-            _pending(name, f"{name} ({conclusion.lower()})")
+            _classify_check_run(item, buckets)
     return passed, failed, pending, approval_gates, automations
+
+
+def _fetch_head_branch_quietly(cwd: Path, remote: str, head_branch: Optional[str]) -> None:
+    if not head_branch:
+        return
+    try:
+        fetch_branch(cwd, remote, validate_default_branch(str(head_branch)))
+    except ValueError:
+        pass
 
 
 def _fetch_gate_refs(
@@ -387,11 +431,7 @@ def _fetch_gate_refs(
         head = validate_git_ref(str(head_sha), "head_sha")
         if verify_commit(cwd, head):
             return
-        if head_branch:
-            try:
-                fetch_branch(cwd, remote, validate_default_branch(str(head_branch)))
-            except ValueError:
-                pass
+        _fetch_head_branch_quietly(cwd, remote, head_branch)
         if not verify_commit(cwd, head):
             fetch_pull_head(cwd, remote, pr_number)
     except (ValueError, OSError, subprocess.SubprocessError):
@@ -818,9 +858,7 @@ _STACK_TIERS: tuple[StackTier, ...] = (
 _STACK_TIER_BY_KEY = {tier.key: tier for tier in _STACK_TIERS}
 
 
-def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[list[int], list[str]]:
-    """Order PRs root-to-tip via ``base_branch -> head_branch`` links; cycle-safe (never loops)."""
-    warnings: list[str] = []
+def _index_stack_heads(gates: dict[int, dict[str, Any]], numbers: list[int], warnings: list[str]) -> dict[str, int]:
     by_head: dict[str, int] = {}
     for n in numbers:
         head = gates[n].get("head_branch")
@@ -828,6 +866,12 @@ def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[
             if head in by_head:
                 warnings.append(f"PRs #{by_head[head]} and #{n} share head branch {head!r}")
             by_head.setdefault(str(head), n)
+    return by_head
+
+
+def _stack_links(
+    gates: dict[int, dict[str, Any]], numbers: list[int], by_head: dict[str, int]
+) -> tuple[dict[int, Optional[int]], dict[int, list[int]]]:
     parent: dict[int, Optional[int]] = {}
     for n in numbers:
         p = by_head.get(str(gates[n].get("base_branch") or ""))
@@ -837,6 +881,12 @@ def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[
         p = parent[n]
         if p is not None:
             children[p].append(n)
+    return parent, children
+
+
+def _walk_stack(
+    numbers: list[int], parent: dict[int, Optional[int]], children: dict[int, list[int]], warnings: list[str]
+) -> tuple[list[int], set[int]]:
     order: list[int] = []
     seen: set[int] = set()
     for root in (n for n in numbers if parent[n] is None):
@@ -851,6 +901,15 @@ def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[
             if len(kids) > 1:
                 warnings.append(f"PR #{cur} has multiple stacked children {kids}; stack is a tree")
             stack.extend(reversed(kids))
+    return order, seen
+
+
+def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[list[int], list[str]]:
+    """Order PRs root-to-tip via ``base_branch -> head_branch`` links; cycle-safe (never loops)."""
+    warnings: list[str] = []
+    by_head = _index_stack_heads(gates, numbers, warnings)
+    parent, children = _stack_links(gates, numbers, by_head)
+    order, seen = _walk_stack(numbers, parent, children, warnings)
     leftover = [n for n in numbers if n not in seen]
     if leftover:
         warnings.append(f"Stack cycle detected among PRs {leftover}; appended in input order")
@@ -938,6 +997,87 @@ def _stack_gate_buckets(gate: dict[str, Any]) -> dict[str, list[Any]]:
     }
 
 
+def _stack_pr_entry(n: int, position: int, gate: dict[str, Any]) -> dict[str, Any]:
+    checks = gate.get("checks") or {}
+    return {
+        "pr_number": n,
+        "position": position,
+        "url": gate.get("url"),
+        "head_branch": gate.get("head_branch"),
+        "base_branch": gate.get("base_branch"),
+        "head_sha": gate.get("head_sha"),
+        "is_stacked": gate.get("is_stacked"),
+        "ready_to_merge": bool(gate.get("ready_to_merge")),
+        "blocker_tier": gate.get("blocker_tier"),
+        "blockers": list(gate.get("blockers") or []),
+        "pending_checks": list(checks.get("pending") or []),
+        "review_automation_running": bool(gate.get("review_automation_running")),
+        "pending_review_automations": list(gate.get("pending_review_automations") or []),
+        "approval_gates": list(gate.get("approval_gates") or []),
+        "trunk_drift_policy": (gate.get("trunk_drift") or {}).get("policy"),
+    }
+
+
+def _collect_stack_prs(
+    order: list[int], gates: dict[int, dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    tiers_summary: dict[str, list[dict[str, Any]]] = {tier.key: [] for tier in _STACK_TIERS}
+    prs: list[dict[str, Any]] = []
+    for position, n in enumerate(order):
+        gate = gates[n]
+        for key, items in _stack_gate_buckets(gate).items():
+            if items:
+                tiers_summary[key].append({"pr_number": n, "position": position, "blockers": items})
+        prs.append(_stack_pr_entry(n, position, gate))
+    return prs, tiers_summary
+
+
+def _contiguous_ready_run(prs: list[dict[str, Any]]) -> list[int]:
+    run: list[int] = []
+    for entry in prs:
+        if not entry["ready_to_merge"]:
+            break
+        run.append(entry["pr_number"])
+    return run
+
+
+def _stack_ceiling(prs: list[dict[str, Any]], run: list[int]) -> Optional[dict[str, Any]]:
+    if len(run) >= len(prs):
+        return None
+    top = prs[len(run)]
+    return {k: top[k] for k in ("pr_number", "blocker_tier", "blockers", "head_branch", "base_branch", "head_sha")}
+
+
+def _pending_frontier(prs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    pending_entry = next((e for e in prs if e["pending_checks"] or e["review_automation_running"]), None)
+    if pending_entry is None:
+        return None
+    return {
+        k: pending_entry[k]
+        for k in (
+            "pr_number", "pending_checks", "pending_review_automations", "review_automation_running",
+            "head_branch", "base_branch", "head_sha",
+        )
+    }
+
+
+def _stack_next_action(
+    tiers_summary: dict[str, list[dict[str, Any]]], active: list[str], cycle: bool, warnings: list[str], run: list[int]
+) -> dict[str, Any]:
+    if active:
+        key = active[0]
+        first = tiers_summary[key][0]
+        return {
+            "action": _STACK_TIER_BY_KEY[key].next_action,
+            "tier": key,
+            "pr_number": first["pr_number"],
+            "blockers": first["blockers"],
+        }
+    if cycle:
+        return {"action": "fix_stack_cycle", "tier": None, "pr_number": None, "blockers": warnings}
+    return {"action": "merge_bottom", "tier": None, "pr_number": run[0] if run else None, "blockers": []}
+
+
 def _inspect_stack_gate(
     repo_spec: str,
     pr_numbers: Any,
@@ -978,68 +1118,9 @@ def _inspect_stack_gate(
 
     order, warnings = _order_stack(gates, numbers)
     cycle = any(w.startswith("Stack cycle") for w in warnings)
-    tiers_summary: dict[str, list[dict[str, Any]]] = {tier.key: [] for tier in _STACK_TIERS}
-    prs: list[dict[str, Any]] = []
-    for position, n in enumerate(order):
-        gate = gates[n]
-        checks = gate.get("checks") or {}
-        buckets = _stack_gate_buckets(gate)
-        for key, items in buckets.items():
-            if items:
-                tiers_summary[key].append({"pr_number": n, "position": position, "blockers": items})
-        prs.append({
-            "pr_number": n,
-            "position": position,
-            "url": gate.get("url"),
-            "head_branch": gate.get("head_branch"),
-            "base_branch": gate.get("base_branch"),
-            "head_sha": gate.get("head_sha"),
-            "is_stacked": gate.get("is_stacked"),
-            "ready_to_merge": bool(gate.get("ready_to_merge")),
-            "blocker_tier": gate.get("blocker_tier"),
-            "blockers": list(gate.get("blockers") or []),
-            "pending_checks": list(checks.get("pending") or []),
-            "review_automation_running": bool(gate.get("review_automation_running")),
-            "pending_review_automations": list(gate.get("pending_review_automations") or []),
-            "approval_gates": list(gate.get("approval_gates") or []),
-            "trunk_drift_policy": (gate.get("trunk_drift") or {}).get("policy"),
-        })
-
-    run: list[int] = []
-    for entry in prs:
-        if not entry["ready_to_merge"]:
-            break
-        run.append(entry["pr_number"])
-    ceiling: Optional[dict[str, Any]] = None
-    if len(run) < len(prs):
-        top = prs[len(run)]
-        ceiling = {k: top[k] for k in ("pr_number", "blocker_tier", "blockers", "head_branch", "base_branch", "head_sha")}
-    frontier: Optional[dict[str, Any]] = None
-    pending_entry = next((e for e in prs if e["pending_checks"] or e["review_automation_running"]), None)
-    if pending_entry is not None:
-        frontier = {
-            k: pending_entry[k]
-            for k in (
-                "pr_number", "pending_checks", "pending_review_automations", "review_automation_running",
-                "head_branch", "base_branch", "head_sha",
-            )
-        }
+    prs, tiers_summary = _collect_stack_prs(order, gates)
+    run = _contiguous_ready_run(prs)
     active = [tier.key for tier in _STACK_TIERS if tiers_summary[tier.key]]
-    highest = min((_STACK_TIER_BY_KEY[key].number for key in active), default=None)
-    ready = len(run) == len(prs) and not cycle
-    if active:
-        key = active[0]
-        first = tiers_summary[key][0]
-        next_action: dict[str, Any] = {
-            "action": _STACK_TIER_BY_KEY[key].next_action,
-            "tier": key,
-            "pr_number": first["pr_number"],
-            "blockers": first["blockers"],
-        }
-    elif cycle:
-        next_action = {"action": "fix_stack_cycle", "tier": None, "pr_number": None, "blockers": warnings}
-    else:
-        next_action = {"action": "merge_bottom", "tier": None, "pr_number": run[0] if run else None, "blockers": []}
     return {
         "ok": True,
         "repo": full_repo,
@@ -1049,11 +1130,11 @@ def _inspect_stack_gate(
         "warnings": warnings,
         "prs": prs,
         "tiers_summary": tiers_summary,
-        "lowest_pending_frontier": frontier,
+        "lowest_pending_frontier": _pending_frontier(prs),
         "contiguous_ready_run": run,
-        "ceiling": ceiling,
-        "highest_blocker_tier": highest,
-        "next_action": next_action,
-        "ready_to_merge": ready,
+        "ceiling": _stack_ceiling(prs, run),
+        "highest_blocker_tier": min((_STACK_TIER_BY_KEY[key].number for key in active), default=None),
+        "next_action": _stack_next_action(tiers_summary, active, cycle, warnings, run),
+        "ready_to_merge": len(run) == len(prs) and not cycle,
         "gates": {str(n): gates[n] for n in order},
     }

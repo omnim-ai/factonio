@@ -571,6 +571,60 @@ def _routine_sql(a: str) -> str:
     )
 
 
+def _append_scalar_filters(
+    where: list[str],
+    params: list[Any],
+    a: str,
+    *,
+    tenant: Optional[str],
+    repo: Optional[str],
+    phase: Optional[str],
+    card_id: Optional[str],
+    since: Optional[str],
+    actor: Optional[str],
+) -> None:
+    if tenant:
+        where.append(f"{a}tenant = ?")
+        params.append(str(tenant).strip())
+    if repo:
+        raw = str(repo).strip()
+        slug = resolve_repo_slug(raw)
+        where.append(f"{a}repo_slug IN (?, ?)")
+        params.extend([slug, raw])
+    for column, value in (("phase", phase), ("card_id", card_id)):
+        if value:
+            where.append(f"{a}{column} = ?")
+            params.append(str(value).strip())
+    if since:
+        where.append(f"{a}ts >= ?")
+        params.append(since)
+    if actor and actor.strip():
+        where.append(f"{a}actor = ?")
+        params.append(actor.strip())
+
+
+def _append_signal_filter(
+    where: list[str],
+    params: list[Any],
+    a: str,
+    active: str,
+    signal: Optional[str],
+    attention_ids: Optional[tuple[list[str], list[str]]],
+) -> None:
+    if signal == "key":
+        where.append(f"NOT {_routine_sql(a)}")
+    elif signal == "attention":
+        # Evidence findings always surface; routine polls never bury real escalations, escapes and failures.
+        evidence_ids, escalation_ids = attention_ids or ([], [])
+        where.append(
+            f"({active} AND ({a}id IN (SELECT value FROM json_each(?))"
+            f" OR (NOT {_routine_sql(a)} AND ({a}id IN (SELECT value FROM json_each(?))"
+            f" OR lower(trim({a}phase)) IN ({_sql_list(_ATTENTION_PHASES)})"
+            f" OR lower(trim({a}result)) IN ({_sql_list(_ATTENTION_RESULTS)})))))"
+        )
+        params.extend([json.dumps(evidence_ids), json.dumps(escalation_ids)])
+
+
 def filter_sql(
     *,
     tenant: Optional[str],
@@ -590,26 +644,7 @@ def filter_sql(
     outer = alias or "decisions"
     where: list[str] = []
     params: list[Any] = []
-    if tenant:
-        where.append(f"{a}tenant = ?")
-        params.append(str(tenant).strip())
-    if repo:
-        raw = str(repo).strip()
-        slug = resolve_repo_slug(raw)
-        where.append(f"{a}repo_slug IN (?, ?)")
-        params.extend([slug, raw])
-    if phase:
-        where.append(f"{a}phase = ?")
-        params.append(str(phase).strip())
-    if card_id:
-        where.append(f"{a}card_id = ?")
-        params.append(str(card_id).strip())
-    if since:
-        where.append(f"{a}ts >= ?")
-        params.append(since)
-    if actor and actor.strip():
-        where.append(f"{a}actor = ?")
-        params.append(actor.strip())
+    _append_scalar_filters(where, params, a, tenant=tenant, repo=repo, phase=phase, card_id=card_id, since=since, actor=actor)
     if isinstance(q, str) and contains_holdout_reference(q.strip()):
         # Barrier oracle guard: a search naming holdout must not reveal which rows were redacted.
         # Every other `q` is matched in Python on decoded public text (`public_match`), never via SQL LIKE.
@@ -617,16 +652,5 @@ def filter_sql(
     active = f"NOT EXISTS (SELECT 1 FROM decisions s_ WHERE s_.supersedes_id = {outer}.id)"
     if include_superseded is False:
         where.append(active)
-    if signal == "key":
-        where.append(f"NOT {_routine_sql(a)}")
-    elif signal == "attention":
-        # Evidence findings always surface; routine polls never bury real escalations, escapes and failures.
-        evidence_ids, escalation_ids = attention_ids or ([], [])
-        where.append(
-            f"({active} AND ({a}id IN (SELECT value FROM json_each(?))"
-            f" OR (NOT {_routine_sql(a)} AND ({a}id IN (SELECT value FROM json_each(?))"
-            f" OR lower(trim({a}phase)) IN ({_sql_list(_ATTENTION_PHASES)})"
-            f" OR lower(trim({a}result)) IN ({_sql_list(_ATTENTION_RESULTS)})))))"
-        )
-        params.extend([json.dumps(evidence_ids), json.dumps(escalation_ids)])
+    _append_signal_filter(where, params, a, active, signal, attention_ids)
     return (" WHERE " + " AND ".join(where)) if where else "", params

@@ -232,6 +232,84 @@ def _recall_interleave(buckets: dict[str, list[tuple[int, int, dict[str, Any]]]]
     return items
 
 
+def _load_recall_rows(
+    path: Path, repo_keys: set[str], excluded: str, filters: dict[str, Any], terms: list[str]
+) -> Union[dict[str, Any], tuple[list[sqlite3.Row], list[sqlite3.Row]]]:
+    """``(rows, links)`` from a readable store, or the early-exit recall result."""
+
+    def _unreadable(reason: str) -> dict[str, Any]:
+        return {**_empty_recall(filters, terms), "ok": False, "error": f"trail.db unreadable: {reason}"}
+
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return _empty_recall(filters, terms)
+    except OSError as exc:
+        return _unreadable(f"{path}: {exc}")
+    problem = _recall_stat_problem(path)
+    if problem is not None:
+        return _unreadable(problem)
+
+    where_sql, params = _recall_where(repo_keys, excluded)
+    seams = facade()
+    try:
+        return _recall_fetch(seams, path, where_sql, params)
+    except (sqlite3.Error, OSError) as exc:
+        return _unreadable(str(exc))
+
+
+def _recall_item(
+    raw: sqlite3.Row,
+    row: dict[str, Any],
+    category: str,
+    hits: list[str],
+    is_superseded: bool,
+    current: list[sqlite3.Row],
+) -> dict[str, Any]:
+    corrections = [_recall_brief(t) for t in current]
+    return {
+        "category": category,
+        **_recall_brief(raw),
+        "repo_slug": _recall_clip(row["repo_slug"], 120),
+        "evidence": _recall_scrub(row["evidence"]),
+        "matched_terms": _recall_scrub(hits),
+        "correction": corrections[0] if corrections else None,
+        "corrections": corrections,
+        # Superseded, but every current correction lies outside this recall's repo/tenant scope.
+        "correction_out_of_scope": is_superseded and not corrections,
+    }
+
+
+def _bucket_recall_rows(
+    rows: list[sqlite3.Row], links: list[sqlite3.Row], terms: list[str], excluded: str, repo_keys: set[str]
+) -> dict[str, list[tuple[int, int, dict[str, Any]]]]:
+    children: dict[str, list[sqlite3.Row]] = {}
+    parent_of: dict[str, str] = {}
+    for r in links:
+        children.setdefault(r["supersedes_id"], []).append(r)
+        parent_of[r["id"]] = r["supersedes_id"]
+    scanned = {r["id"]: r for r in rows}
+
+    buckets: dict[str, list[tuple[int, int, dict[str, Any]]]] = {c: [] for c in RECALL_CATEGORIES}
+    for order, raw in enumerate(rows):
+        # Intermediate and terminal corrections are shown only through their chain's root item.
+        if _recall_chain_root(raw["id"], parent_of, scanned) != raw["id"]:
+            continue
+        row = row_to_dict(raw)
+        hits = [t for t in terms if t in _recall_haystack(row)]
+        is_superseded = bool(children.get(raw["id"]))
+        current = (
+            [t for t in _recall_terminals(raw["id"], children) if _recall_in_scope(t, excluded, repo_keys)]
+            if is_superseded
+            else []
+        )
+        category = _recall_category(row, is_superseded, hits)
+        if category is None:
+            continue
+        buckets[category].append((-len(hits), order, _recall_item(raw, row, category, hits, is_superseded, current)))
+    return buckets
+
+
 def recall_decisions(
     *,
     repo: Union[str, Iterable[str], None] = None,
@@ -277,66 +355,11 @@ def recall_decisions(
         "limit": cap,
     }
     path = resolve_db_path(db_path)
-
-    def _unreadable(reason: str) -> dict[str, Any]:
-        return {**_empty_recall(filters, terms), "ok": False, "error": f"trail.db unreadable: {reason}"}
-
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return _empty_recall(filters, terms)
-    except OSError as exc:
-        return _unreadable(f"{path}: {exc}")
-    problem = _recall_stat_problem(path)
-    if problem is not None:
-        return _unreadable(problem)
-
-    where_sql, params = _recall_where(repo_keys, excluded)
-    seams = facade()
-    try:
-        rows, links = _recall_fetch(seams, path, where_sql, params)
-    except (sqlite3.Error, OSError) as exc:
-        return _unreadable(str(exc))
-
-    children: dict[str, list[sqlite3.Row]] = {}
-    parent_of: dict[str, str] = {}
-    for r in links:
-        children.setdefault(r["supersedes_id"], []).append(r)
-        parent_of[r["id"]] = r["supersedes_id"]
-    scanned = {r["id"]: r for r in rows}
-
-    buckets: dict[str, list[tuple[int, int, dict[str, Any]]]] = {c: [] for c in RECALL_CATEGORIES}
-    for order, raw in enumerate(rows):
-        # Intermediate and terminal corrections are shown only through their chain's root item.
-        if _recall_chain_root(raw["id"], parent_of, scanned) != raw["id"]:
-            continue
-        row = row_to_dict(raw)
-        evidence = row["evidence"]
-        haystack = _recall_haystack(row)
-        hits = [t for t in terms if t in haystack]
-        is_superseded = bool(children.get(raw["id"]))
-        current = (
-            [t for t in _recall_terminals(raw["id"], children) if _recall_in_scope(t, excluded, repo_keys)]
-            if is_superseded
-            else []
-        )
-        category = _recall_category(row, is_superseded, hits)
-        if category is None:
-            continue
-        corrections = [_recall_brief(t) for t in current]
-        item = {
-            "category": category,
-            **_recall_brief(raw),
-            "repo_slug": _recall_clip(row["repo_slug"], 120),
-            "evidence": _recall_scrub(evidence),
-            "matched_terms": _recall_scrub(hits),
-            "correction": corrections[0] if corrections else None,
-            "corrections": corrections,
-            # Superseded, but every current correction lies outside this recall's repo/tenant scope.
-            "correction_out_of_scope": is_superseded and not corrections,
-        }
-        buckets[category].append((-len(hits), order, item))
-
+    loaded = _load_recall_rows(path, repo_keys, excluded, filters, terms)
+    if isinstance(loaded, dict):
+        return loaded
+    rows, links = loaded
+    buckets = _bucket_recall_rows(rows, links, terms, excluded, repo_keys)
     items = _recall_interleave(buckets, cap)
     counts = {c: sum(1 for i in items if i["category"] == c) for c in RECALL_CATEGORIES}
     return {

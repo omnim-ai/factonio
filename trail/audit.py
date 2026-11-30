@@ -105,6 +105,107 @@ def _empty_audit(filters: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _finding(kind: str, head: dict[str, Any], message: str, **extra: Any) -> dict[str, Any]:
+    return {"kind": kind, **head, "message": message, **extra}
+
+
+def _missing_evidence_finding(
+    row: dict[str, Any], evidence: Mapping[str, Any], head: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    gaps = []
+    if not str(row["why"] or "").strip():
+        gaps.append("blank why")
+    if not evidence or all(_is_nullish(v) for v in evidence.values()):
+        gaps.append("empty evidence")
+    if not gaps:
+        return None
+    return _finding("missing_evidence", head, "Decision has " + " and ".join(gaps) + ".", gaps=gaps)
+
+
+def _weak_evidence_finding(
+    decision_l: str, family: str, evidence: Mapping[str, Any], head: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    override = any(tok in decision_l for tok in _OVERRIDE_DECISION_TOKENS)
+    if not (family in _HIGH_STAKES_PHASES or override):
+        return None
+    if any(not _is_nullish(evidence.get(k)) for k in _ARTIFACT_KEYS):
+        return None
+    why_stakes = "override/countersign decision" if override else f"high-stakes phase '{family}'"
+    return _finding(
+        "weak_evidence",
+        head,
+        f"{why_stakes.capitalize()} cites no verifiable artifact "
+        f"(expected one of: {', '.join(_ARTIFACT_KEYS)}).",
+    )
+
+
+def _escalation_closed(raw: sqlite3.Row, row: dict[str, Any], evidence: Any, resolvers: list[_Resolver]) -> bool:
+    scope = _audit_scope(row)
+    pr_number = _evidence_pr_number(evidence)
+    return any(
+        (ts, seq) > (raw["ts"], raw["_seq"])
+        and r_scope[0] == scope[0]
+        and (
+            scope[1] is None
+            or r_scope[1] == scope[1]
+            # A PR outlives its cards: a later merge/rebase card resolving the same PR closes it.
+            or (pr_number is not None and r_pr == pr_number)
+        )
+        for ts, seq, r_scope, r_pr in resolvers
+    )
+
+
+def _unclosed_escalation_finding(
+    raw: sqlite3.Row,
+    row: dict[str, Any],
+    evidence: Any,
+    family: str,
+    result_l: str,
+    resolvers: list[_Resolver],
+    head: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    if not (family == "escape" or result_l in _ESCALATION_RESULTS) or result_l in _RESOLVING_RESULTS:
+        return None
+    if _escalation_closed(raw, row, evidence, resolvers):
+        return None
+    scope = _audit_scope(row)
+    what = "escape row" if family == "escape" else f"result '{result_l}'"
+    return _finding(
+        "unclosed_escalation",
+        head,
+        f"Unresolved {what}: no later {'/'.join(sorted(_RESOLVING_RESULTS))} row for "
+        f"{'card ' + scope[1] if scope[1] else 'tenant ' + (scope[0] or '(none)')}.",
+    )
+
+
+def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], decision_l: str, result_l: str) -> list[str]:
+    if _is_non_enacting(decision_l.strip(), result_l):
+        return _override_keys(evidence)
+    # False/None evidence values record that a gate was *not* loosened; leave them out.
+    asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}
+    haystack = norm_token_text(
+        " ".join(
+            [str(row["decision"] or ""), str(row["why"] or ""), str(row["result"] or ""),
+             json.dumps(asserted, sort_keys=True, default=str)]
+        )
+    )
+    return [t for t in GATE_LOOSENING_TOKENS if norm_token_text(t) in haystack]
+
+
+def _gate_loosening_finding(
+    row: dict[str, Any], evidence: Mapping[str, Any], decision_l: str, result_l: str, head: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    tokens = _gate_loosening_tokens(row, evidence, decision_l, result_l)
+    if not tokens:
+        return None
+    return _finding(
+        "gate_loosening",
+        head,
+        f"Gate-loosening signal ({', '.join(tokens)}): confirm spec.md authorization and a countersign.",
+        tokens=tokens,
+    )
+
+
 def _row_findings(raw: sqlite3.Row, resolvers: list[_Resolver]) -> list[dict[str, Any]]:
     """Every finding for one active row, in `AUDIT_FINDING_KINDS` check order."""
     row = row_to_dict(raw)
@@ -113,71 +214,13 @@ def _row_findings(raw: sqlite3.Row, resolvers: list[_Resolver]) -> list[dict[str
     result_l = str(row["result"] or "").strip().lower()
     family = phase_family(row["phase"])
     head = {"decision_id": row["id"], **{k: row[k] for k in _BASE_KEYS}}
-    findings: list[dict[str, Any]] = []
-
-    def flag(kind: str, message: str, **extra: Any) -> None:
-        findings.append({"kind": kind, **head, "message": message, **extra})
-
-    gaps = []
-    if not str(row["why"] or "").strip():
-        gaps.append("blank why")
-    if not evidence or all(_is_nullish(v) for v in evidence.values()):
-        gaps.append("empty evidence")
-    if gaps:
-        flag("missing_evidence", "Decision has " + " and ".join(gaps) + ".", gaps=gaps)
-
-    override = any(tok in decision_l for tok in _OVERRIDE_DECISION_TOKENS)
-    if family in _HIGH_STAKES_PHASES or override:
-        artifacts = [k for k in _ARTIFACT_KEYS if not _is_nullish(evidence.get(k))]
-        if not artifacts:
-            why_stakes = "override/countersign decision" if override else f"high-stakes phase '{family}'"
-            flag(
-                "weak_evidence",
-                f"{why_stakes.capitalize()} cites no verifiable artifact "
-                f"(expected one of: {', '.join(_ARTIFACT_KEYS)}).",
-            )
-
-    if (family == "escape" or result_l in _ESCALATION_RESULTS) and result_l not in _RESOLVING_RESULTS:
-        scope = _audit_scope(row)
-        pr_number = _evidence_pr_number(evidence)
-        closed = any(
-            (ts, seq) > (raw["ts"], raw["_seq"])
-            and r_scope[0] == scope[0]
-            and (
-                scope[1] is None
-                or r_scope[1] == scope[1]
-                # A PR outlives its cards: a later merge/rebase card resolving the same PR closes it.
-                or (pr_number is not None and r_pr == pr_number)
-            )
-            for ts, seq, r_scope, r_pr in resolvers
-        )
-        if not closed:
-            what = "escape row" if family == "escape" else f"result '{result_l}'"
-            flag(
-                "unclosed_escalation",
-                f"Unresolved {what}: no later {'/'.join(sorted(_RESOLVING_RESULTS))} row for "
-                f"{'card ' + scope[1] if scope[1] else 'tenant ' + (scope[0] or '(none)')}.",
-            )
-
-    if _is_non_enacting(decision_l.strip(), result_l):
-        tokens = _override_keys(evidence)
-    else:
-        # False/None evidence values record that a gate was *not* loosened; leave them out.
-        asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}
-        haystack = norm_token_text(
-            " ".join(
-                [str(row["decision"] or ""), str(row["why"] or ""), str(row["result"] or ""),
-                 json.dumps(asserted, sort_keys=True, default=str)]
-            )
-        )
-        tokens = [t for t in GATE_LOOSENING_TOKENS if norm_token_text(t) in haystack]
-    if tokens:
-        flag(
-            "gate_loosening",
-            f"Gate-loosening signal ({', '.join(tokens)}): confirm spec.md authorization and a countersign.",
-            tokens=tokens,
-        )
-    return findings
+    candidates = [
+        _missing_evidence_finding(row, evidence, head),
+        _weak_evidence_finding(decision_l, family, evidence, head),
+        _unclosed_escalation_finding(raw, row, evidence, family, result_l, resolvers, head),
+        _gate_loosening_finding(row, evidence, decision_l, result_l, head),
+    ]
+    return [f for f in candidates if f is not None]
 
 
 def audit_trail_evidence(

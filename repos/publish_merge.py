@@ -191,6 +191,85 @@ def _merge_confirmed(
     }
 
 
+def _run_gh_merge(
+    gate: dict[str, Any], pr_number: int, method: str, delete_branch: bool
+) -> subprocess.CompletedProcess[str]:
+    flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}.get(method, "--squash")
+    args = ["pr", "merge", str(int(pr_number)), "--repo", str(gate["repo"]), flag]
+    if delete_branch:
+        args.append("--delete-branch")
+    if gate.get("head_sha"):
+        args.extend(["--match-head-commit", str(gate["head_sha"])])
+    return _facade._run_gh(args, timeout=60)
+
+
+def _merge_base_result(
+    gate: dict[str, Any], method: str, delete_branch: bool, expected_head_sha: Optional[str]
+) -> dict[str, Any]:
+    base_result = {
+        "repo": gate["repo"],
+        "pr_number": gate["pr_number"],
+        "url": gate["url"],
+        "head_sha": gate["head_sha"],
+        "method": method,
+        "base_branch": gate.get("base_branch"),
+        "is_stacked": bool(gate.get("is_stacked")),
+        "delete_branch": bool(delete_branch),
+    }
+    if expected_head_sha and gate.get("head_sha") != expected_head_sha:
+        base_result["expected_head_sha"] = expected_head_sha
+        base_result["patch_continuity"] = gate.get("patch_continuity")
+    return base_result
+
+
+def _read_live_merge_state(gate: dict[str, Any], pr_number: int) -> tuple[Any, subprocess.CompletedProcess[str]]:
+    readback = _facade._run_gh([
+        "pr", "view", str(int(pr_number)), "--repo", str(gate["repo"]), "--json", "state,mergedAt,baseRefName",
+    ])
+    live: Any = None
+    if readback.returncode == 0:
+        try:
+            live = json.loads(readback.stdout or "")
+        except ValueError:
+            live = None
+    return live, readback
+
+
+def _readback_merge_state(
+    repo_spec: str, gate: dict[str, Any], pr_number: int, base_result: dict[str, Any], *, tenant: Optional[str],
+) -> dict[str, Any]:
+    live, readback = _read_live_merge_state(gate, pr_number)
+    if not isinstance(live, dict):
+        detail = (readback.stderr or readback.stdout or "").strip() if readback.returncode != 0 else "invalid JSON"
+        return {
+            "ok": False,
+            "merged": False,
+            "queued": False,
+            "error": f"gh pr merge exited 0 but live PR state readback failed: {detail}",
+            "gate": gate,
+        }
+    live_state = str(live.get("state") or "").upper()
+    if live_state == "MERGED" and live.get("mergedAt"):
+        return _merge_confirmed(repo_spec, gate, live, base_result, tenant=tenant)
+    if live_state == "CLOSED":
+        return {
+            "ok": False,
+            "merged": False,
+            "queued": False,
+            "error": "PR is CLOSED without merging after gh pr merge",
+            "gate": gate,
+        }
+    return {
+        "ok": True,
+        "merged": False,
+        "queued": True,
+        **base_result,
+        "state": live.get("state"),
+        "local_synced": False,
+        "local_sync_note": "skipped: PR queued or not yet merged",
+    }
+
+
 def _merge_pr(
     repo_spec: str,
     pr_number: int,
@@ -238,16 +317,7 @@ def _merge_pr(
     )
     if refusal is not None:
         return refusal
-    continuity = gate.get("patch_continuity")
-
-    flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}.get(method, "--squash")
-    args = ["pr", "merge", str(int(pr_number)), "--repo", str(gate["repo"]), flag]
-    if delete_branch:
-        args.append("--delete-branch")
-    if gate.get("head_sha"):
-        args.extend(["--match-head-commit", str(gate["head_sha"])])
-
-    proc = _facade._run_gh(args, timeout=60)
+    proc = _run_gh_merge(gate, pr_number, method, delete_branch)
     if proc.returncode != 0:
         return {
             "ok": False,
@@ -256,59 +326,8 @@ def _merge_pr(
             "error": (proc.stderr or proc.stdout or f"gh merge exit {proc.returncode}").strip(),
             "gate": gate,
         }
-
-    base_result = {
-        "repo": gate["repo"],
-        "pr_number": gate["pr_number"],
-        "url": gate["url"],
-        "head_sha": gate["head_sha"],
-        "method": method,
-        "base_branch": gate.get("base_branch"),
-        "is_stacked": bool(gate.get("is_stacked")),
-        "delete_branch": bool(delete_branch),
-    }
-    if expected_head_sha and gate.get("head_sha") != expected_head_sha:
-        base_result["expected_head_sha"] = expected_head_sha
-        base_result["patch_continuity"] = continuity
-    readback = _facade._run_gh([
-        "pr", "view", str(int(pr_number)), "--repo", str(gate["repo"]), "--json", "state,mergedAt,baseRefName",
-    ])
-    live: Any = None
-    if readback.returncode == 0:
-        try:
-            live = json.loads(readback.stdout or "")
-        except ValueError:
-            live = None
-    if not isinstance(live, dict):
-        detail = (readback.stderr or readback.stdout or "").strip() if readback.returncode != 0 else "invalid JSON"
-        return {
-            "ok": False,
-            "merged": False,
-            "queued": False,
-            "error": f"gh pr merge exited 0 but live PR state readback failed: {detail}",
-            "gate": gate,
-        }
-
-    live_state = str(live.get("state") or "").upper()
-    if live_state == "MERGED" and live.get("mergedAt"):
-        return _merge_confirmed(repo_spec, gate, live, base_result, tenant=tenant)
-    if live_state == "CLOSED":
-        return {
-            "ok": False,
-            "merged": False,
-            "queued": False,
-            "error": "PR is CLOSED without merging after gh pr merge",
-            "gate": gate,
-        }
-    return {
-        "ok": True,
-        "merged": False,
-        "queued": True,
-        **base_result,
-        "state": live.get("state"),
-        "local_synced": False,
-        "local_sync_note": "skipped: PR queued or not yet merged",
-    }
+    base_result = _merge_base_result(gate, method, delete_branch, expected_head_sha)
+    return _readback_merge_state(repo_spec, gate, pr_number, base_result, tenant=tenant)
 
 
 _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
@@ -571,6 +590,84 @@ def _apply_live_pr(result: dict[str, Any], live: dict[str, Any]) -> tuple[str, s
     return live_head, live_base
 
 
+def _publish_finisher(
+    result: dict[str, Any], slug: list[str], *,
+    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+) -> _Finish:
+    """Build the trail-recording ``finish``; ``slug[0]`` is read at call time so later re-resolution applies."""
+    def finish(outcome: str, reason: str, error: Optional[str] = None) -> dict[str, Any]:
+        if error:
+            result["error"] = error
+        result["refused"] = outcome == "refused"
+        _record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
+                        tenant=tenant, card_id=card_id, actor=actor)
+        return result
+    return finish
+
+
+def _resolve_publish_checkout(
+    finish: _Finish, result: dict[str, Any], spec: str, slug: list[str],
+) -> tuple[Any, Optional[Path], str, Optional[dict[str, Any]]]:
+    entry, cwd = registered_checkout(spec)
+    if entry is None:
+        slug[0] = _apply_normalized_repo(result, spec, slug[0])
+        return None, None, "", finish("refused", "unregistered_repo", f"Repository {spec!r} is not registered with Factonio")
+    slug[0] = str(entry.get("slug") or "")
+    full_repo = str(entry.get("repo") or "")
+    if not OWNER_REPO_RE.match(full_repo):
+        return None, None, "", finish(
+            "refused", "unregistered_repo", f"Registered entry for {spec!r} has no valid owner/repo"
+        )
+    result["repo"] = full_repo
+    if cwd is None:
+        return None, None, "", finish(
+            "refused", "missing_checkout", f"Local checkout for {full_repo} is not registered or missing"
+        )
+    return entry, cwd, full_repo, None
+
+
+def _create_and_verify_pr(
+    finish: _Finish,
+    result: dict[str, Any],
+    body_text: str,
+    *,
+    full_repo: str,
+    target_base: str,
+    clean_branch: str,
+    clean_title: str,
+    draft: bool,
+    sha: str,
+) -> dict[str, Any]:
+    created, stop = _publish_create(
+        finish, body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
+        clean_title=clean_title, draft=draft,
+    )
+    if stop is not None:
+        return stop
+    if created.returncode != 0:
+        detail = (created.stderr or created.stdout or f"exit {created.returncode}").strip()
+        return finish("error", "create_failed", f"gh pr create failed: {detail}")
+    result["created"] = True
+
+    urls = _PR_URL_RE.findall(created.stdout or "")
+    pr_ref = urls[-1] if urls else clean_branch
+    live, detail = _publish_readback(full_repo, pr_ref)
+    if not isinstance(live, dict):
+        return finish("error", "readback_failed", f"gh pr create succeeded but live PR readback failed: {detail}")
+
+    live_head, live_base = _apply_live_pr(result, live)
+    if result["pr_number"] is None or live_head != sha or live_base != target_base:
+        return finish(
+            "error", "readback_mismatch",
+            f"live PR does not match the verified publish (head {live_head or '?'} vs {sha}, "
+            f"base {live_base or '?'} vs {target_base})",
+        )
+    result["head_sha"] = live_head
+    result["ok"] = True
+    result["published"] = True
+    return finish("published", "published")
+
+
 def publish_pr(
     repo_spec: str,
     branch: str,
@@ -613,15 +710,8 @@ def publish_pr(
         "state": None,
     }
     # trail.record_transition maps a registered spec to its slug and keeps unknown specs verbatim.
-    repo_slug = (_echo(repo_spec.strip()) or "") if isinstance(repo_spec, str) else ""
-
-    def finish(outcome: str, reason: str, error: Optional[str] = None) -> dict[str, Any]:
-        if error:
-            result["error"] = error
-        result["refused"] = outcome == "refused"
-        _record_publish(result, outcome=outcome, reason=reason, repo_slug=repo_slug,
-                        tenant=tenant, card_id=card_id, actor=actor)
-        return result
+    slug = [(_echo(repo_spec.strip()) or "") if isinstance(repo_spec, str) else ""]
+    finish = _publish_finisher(result, slug, tenant=tenant, card_id=card_id, actor=actor)
 
     try:
         spec, clean_branch, clean_remote, sha, clean_title, clean_base = _publish_preflight(
@@ -636,17 +726,9 @@ def publish_pr(
     if stop is not None:
         return stop
 
-    entry, cwd = registered_checkout(spec)
-    if entry is None:
-        repo_slug = _apply_normalized_repo(result, spec, repo_slug)
-        return finish("refused", "unregistered_repo", f"Repository {spec!r} is not registered with Factonio")
-    repo_slug = str(entry.get("slug") or "")
-    full_repo = str(entry.get("repo") or "")
-    if not OWNER_REPO_RE.match(full_repo):
-        return finish("refused", "unregistered_repo", f"Registered entry for {spec!r} has no valid owner/repo")
-    result["repo"] = full_repo
-    if cwd is None:
-        return finish("refused", "missing_checkout", f"Local checkout for {full_repo} is not registered or missing")
+    entry, cwd, full_repo, stop = _resolve_publish_checkout(finish, result, spec, slug)
+    if stop is not None or cwd is None:
+        return stop or result
     target_base, stop = _publish_target_base(finish, result, entry, cwd, clean_branch, clean_base)
     if stop is not None:
         return stop
@@ -660,31 +742,7 @@ def publish_pr(
         return stop
     result["pushed"] = True
 
-    created, stop = _publish_create(
-        finish, body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
-        clean_title=clean_title, draft=draft,
+    return _create_and_verify_pr(
+        finish, result, body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
+        clean_title=clean_title, draft=draft, sha=sha,
     )
-    if stop is not None:
-        return stop
-    if created.returncode != 0:
-        detail = (created.stderr or created.stdout or f"exit {created.returncode}").strip()
-        return finish("error", "create_failed", f"gh pr create failed: {detail}")
-    result["created"] = True
-
-    urls = _PR_URL_RE.findall(created.stdout or "")
-    pr_ref = urls[-1] if urls else clean_branch
-    live, detail = _publish_readback(full_repo, pr_ref)
-    if not isinstance(live, dict):
-        return finish("error", "readback_failed", f"gh pr create succeeded but live PR readback failed: {detail}")
-
-    live_head, live_base = _apply_live_pr(result, live)
-    if result["pr_number"] is None or live_head != sha or live_base != target_base:
-        return finish(
-            "error", "readback_mismatch",
-            f"live PR does not match the verified publish (head {live_head or '?'} vs {sha}, "
-            f"base {live_base or '?'} vs {target_base})",
-        )
-    result["head_sha"] = live_head
-    result["ok"] = True
-    result["published"] = True
-    return finish("published", "published")
