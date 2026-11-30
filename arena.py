@@ -110,6 +110,45 @@ def _normalize_provider(provider: Any) -> Optional[str]:
     return None if not text or text.lower() == "auto" else text
 
 
+def _resolve_phase_judge(
+    *, repo_slug: str, target: str, candidate_vendors: set[str]
+) -> tuple[Optional[dict[str, Any]], str]:
+    """Pick the ``<target>`` then ``verify`` phase model, preferring a vendor no candidate shares."""
+    options: list[tuple[dict[str, Any], str]] = []
+    for phase in (target, "verify"):
+        resolved = resolve_phase_model(phase, repo_slug=repo_slug)
+        if not resolved.get("model"):
+            continue
+        provider = _normalize_provider(resolved.get("provider"))
+        model = str(resolved["model"])
+        options.append((
+            {
+                "provider": provider,
+                "model": model,
+                "label": f"{provider}/{model}" if provider else model,
+                "vendor": infer_model_vendor(provider, model),
+            },
+            str(resolved.get("source") or phase),
+        ))
+    distinct = [opt for opt in options if opt[0]["vendor"] and opt[0]["vendor"] not in candidate_vendors]
+    pool = distinct or options
+    if not pool:
+        return None, "unset"
+    return pool[0]
+
+
+def _judge_non_independence_reason(
+    entry: Optional[dict[str, Any]], vendor: Any, candidate_vendors: set[str]
+) -> str:
+    if not entry:
+        return "no judge model is configured (it would run on the worker profile default)"
+    if not vendor:
+        return f"the vendor of judge model {entry['label']} could not be inferred"
+    if vendor in candidate_vendors:
+        return f"judge model {entry['label']} shares vendor family {vendor} with a candidate"
+    return "a candidate's vendor family could not be inferred, so judge independence is unprovable"
+
+
 def _resolve_judge(
     *,
     repo_slug: str,
@@ -126,8 +165,7 @@ def _resolve_judge(
     the repo/aux ``<target>`` then ``verify`` phase models. Independence is only provable when every
     candidate vendor is known, so an unknown-vendor candidate makes ``cross_vendor`` false.
     """
-    entry: Optional[dict[str, Any]] = None
-    source = "unset"
+    entry: Optional[dict[str, Any]]
     if judge_model not in (None, "", {}):
         entry = normalize_panel_entry(judge_model, source="override", index=0)
         if entry is None:
@@ -139,26 +177,7 @@ def _resolve_judge(
         )
         source = "manifest"
     else:
-        options: list[tuple[dict[str, Any], str]] = []
-        for phase in (target, "verify"):
-            resolved = resolve_phase_model(phase, repo_slug=repo_slug)
-            if not resolved.get("model"):
-                continue
-            provider = _normalize_provider(resolved.get("provider"))
-            model = str(resolved["model"])
-            options.append((
-                {
-                    "provider": provider,
-                    "model": model,
-                    "label": f"{provider}/{model}" if provider else model,
-                    "vendor": infer_model_vendor(provider, model),
-                },
-                str(resolved.get("source") or phase),
-            ))
-        distinct = [opt for opt in options if opt[0]["vendor"] and opt[0]["vendor"] not in candidate_vendors]
-        chosen = (distinct or options or [None])[0]
-        if chosen is not None:
-            entry, source = chosen
+        entry, source = _resolve_phase_judge(repo_slug=repo_slug, target=target, candidate_vendors=candidate_vendors)
     if entry is not None:
         provider = _normalize_provider(entry.get("provider"))
         entry = {**entry, "provider": provider, "label": f"{provider}/{entry['model']}" if provider else str(entry["model"])}
@@ -167,14 +186,7 @@ def _resolve_judge(
     cross_vendor = bool(vendor) and vendor not in candidate_vendors and not has_unknown_candidate
     advisory: Optional[str] = None
     if not cross_vendor:
-        if not entry:
-            reason = "no judge model is configured (it would run on the worker profile default)"
-        elif not vendor:
-            reason = f"the vendor of judge model {entry['label']} could not be inferred"
-        elif vendor in candidate_vendors:
-            reason = f"judge model {entry['label']} shares vendor family {vendor} with a candidate"
-        else:
-            reason = "a candidate's vendor family could not be inferred, so judge independence is unprovable"
+        reason = _judge_non_independence_reason(entry, vendor, candidate_vendors)
         if strict_cross_vendor:
             raise ValueError(
                 f"strict_cross_vendor: {reason}; candidates span {', '.join(sorted(candidate_vendors))}. "
@@ -417,30 +429,16 @@ def _canonical_baseline(path: Path) -> dict[str, Any]:
     return {"existed": True, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns), "sha256": _sha256(path)}
 
 
-def spawn_arena(
+def _validate_spawn_arena(
     repo_spec: str,
-    tenant: Optional[str],
-    request: str,
     *,
-    target: str = "define",
-    title: Optional[str] = None,
-    candidate_models: Optional[list[Any]] = None,
-    judge_model: Any = None,
-    auto_judge: bool = True,
-    strict_cross_vendor: bool = False,
-    parents: Optional[list[str]] = None,
-    session_id: Optional[str] = None,
-    board: Optional[str] = None,
+    target: str,
+    request: str,
+    candidate_models: Optional[list[Any]],
+    judge_model: Any,
+    strict_cross_vendor: bool,
 ) -> dict[str, Any]:
-    """Fan out competing ``define`` or ``design`` candidates across vendors plus a dependent judge.
-
-    Fails closed with ``ValueError`` before any directory or card is created when ``target`` is
-    unknown, the repo is unregistered, the candidate panel has fewer than 2 members across 2
-    distinct known vendor families, or ``strict_cross_vendor`` and the judge is not provably from
-    another vendor family. ``tenant`` may be empty to derive a new workstream tenant.
-    """
-    from hermes_cli.kanban_db_connect import connect_closing
-
+    """Fail closed (``ValueError``) on any invalid input before a directory or card exists."""
     canon_target = str(target or "define").strip().lower()
     if canon_target not in ARENA_TARGETS:
         raise ValueError(f"target must be one of {', '.join(ARENA_TARGETS)}; got {target!r}")
@@ -466,137 +464,248 @@ def spawn_arena(
         strict_cross_vendor=bool(strict_cross_vendor),
         has_unknown_candidate=any(not e.get("vendor") for e in panel["entries"]),
     )
+    return {
+        "target": canon_target,
+        "request": request_text,
+        "repo": repo,
+        "slug": slug,
+        "panel": panel,
+        "judge": judge,
+    }
+
+
+def _arena_canonical(tenant: str, canon_target: str) -> dict[str, Any]:
+    canonical: dict[str, Any] = {"spec_path": str(spec_file_path(tenant))}
+    if canon_target == "define":
+        canonical["holdout_dir"] = str(holdout_dir_path(tenant))
+    else:
+        canonical["design_dir"] = str(design_dir_path(tenant))
+    return canonical
+
+
+def _prepare_candidate_slots(entries: list[dict[str, Any]], arena_dir: Path, canon_target: str) -> list[dict[str, Any]]:
+    """Create each candidate's isolated slot directory and return its manifest entry."""
+    candidates: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries, start=1):
+        slot = _slot_name(idx, entry.get("vendor"))
+        slot_dir = arena_dir / "candidates" / slot
+        cand: dict[str, Any] = {
+            "slot": slot,
+            "vendor": entry.get("vendor"),
+            "provider": entry.get("provider"),
+            "model": entry["model"],
+            "label": entry["label"],
+            "dir": str(slot_dir),
+        }
+        if canon_target == "define":
+            cand["spec_path"] = str(slot_dir / "spec.md")
+            cand["holdout_dir"] = str(slot_dir / "holdout")
+            (slot_dir / "holdout").mkdir(parents=True, exist_ok=True)
+        else:
+            cand["design_dir"] = str(slot_dir / "design")
+            (slot_dir / "design").mkdir(parents=True, exist_ok=True)
+        candidates.append(cand)
+    return candidates
+
+
+def _commit_arena_spawn(
+    conn: Any,
+    *,
+    spec: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    tenant: str,
+    arena_id: str,
+    arena_dir: Path,
+    manifest_path: Path,
+    short_title: str,
+    parents: list[str],
+    auto_judge: bool,
+    session_id: Optional[str],
+    board: Optional[str],
+    manifest_extra: dict[str, Any],
+) -> dict[str, Any]:
+    """Create every candidate card, the optional judge card, and the manifest inside one transaction."""
+    from hermes_cli import kanban_db as kb
+
+    canon_target = spec["target"]
+    repo = spec["repo"]
+    judge = spec["judge"]
+    repo_path = str(repo["path"])
+    canonical_spec = spec_file_path(tenant)
+    for cand in candidates:
+        body = _candidate_body(
+            target=canon_target,
+            arena_id=arena_id,
+            cand=cand,
+            full_repo=str(repo["repo"]),
+            repo_path=repo_path,
+            tenant=tenant,
+            arena_dir=arena_dir,
+            request=spec["request"],
+            canonical_spec=canonical_spec,
+        )
+        vendor_tag = stamp_token(cand["vendor"], "unknown")
+        cand["task_id"] = kb.create_task(
+            conn,
+            title=f"[{canon_target}] [arena:{vendor_tag}] {short_title}"[:120],
+            body=body,
+            assignee=WORKER_PROFILE,
+            created_by=PLUGIN_ID,
+            workspace_kind="dir",
+            workspace_path=repo_path,
+            project_id="",
+            tenant=tenant,
+            parents=list(parents),
+            idempotency_key=f"arena:{arena_id}:{cand['slot']}",
+            skills=[f"factonio:{canon_target}"],
+            model_override=cand["model"],
+            provider_override=cand.get("provider") or None,
+            goal_mode=True,
+            session_id=session_id,
+            board=board,
+            completion_contract="local-only",
+        )
+    judge_task_id: Optional[str] = None
+    if auto_judge:
+        judge_task_id = _create_judge_card(
+            conn,
+            target=canon_target,
+            arena_id=arena_id,
+            judge=judge,
+            candidates=candidates,
+            repo=repo,
+            tenant=tenant,
+            manifest_path=manifest_path,
+            request=spec["request"],
+            short_title=short_title,
+            session_id=session_id,
+            board=board,
+        )
+    judge_info = {k: judge[k] for k in ("provider", "model", "label", "vendor", "source", "cross_vendor")}
+    judge_info["task_id"] = judge_task_id
+    panel = spec["panel"]
+    manifest = {
+        "arena_id": arena_id,
+        "tenant": tenant,
+        "repo": str(repo["repo"]),
+        "repo_slug": spec["slug"],
+        "target": canon_target,
+        "title": short_title,
+        "request": spec["request"],
+        "created_at": manifest_extra["created_at_ns"] // 1_000_000_000,
+        "created_at_ns": manifest_extra["created_at_ns"],
+        "panel_source": panel["source"],
+        "vendors": list(panel["vendors"]),
+        "strict_cross_vendor": manifest_extra["strict_cross_vendor"],
+        "parents": list(parents),
+        "candidates": candidates,
+        "judge": judge_info,
+        "canonical": manifest_extra["canonical"],
+        "canonical_baseline": manifest_extra["canonical_baseline"],
+        "advisories": manifest_extra["advisories"],
+    }
+    _write_json_atomic(manifest_path, manifest)
+    return judge_info
+
+
+def _subscribe_arena_tasks(conn: Any, task_ids: list[str], session_id: Optional[str]) -> bool:
+    all_subscribed = True
+    for task_id in task_ids:
+        all_subscribed = auto_subscribe_task(conn, task_id, session_id=session_id) and all_subscribed
+    return all_subscribed
+
+
+def spawn_arena(
+    repo_spec: str,
+    tenant: Optional[str],
+    request: str,
+    *,
+    target: str = "define",
+    title: Optional[str] = None,
+    candidate_models: Optional[list[Any]] = None,
+    judge_model: Any = None,
+    auto_judge: bool = True,
+    strict_cross_vendor: bool = False,
+    parents: Optional[list[str]] = None,
+    session_id: Optional[str] = None,
+    board: Optional[str] = None,
+) -> dict[str, Any]:
+    """Fan out competing ``define`` or ``design`` candidates across vendors plus a dependent judge.
+
+    Fails closed with ``ValueError`` before any directory or card is created when ``target`` is
+    unknown, the repo is unregistered, the candidate panel has fewer than 2 members across 2
+    distinct known vendor families, or ``strict_cross_vendor`` and the judge is not provably from
+    another vendor family. ``tenant`` may be empty to derive a new workstream tenant.
+    """
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    spec = _validate_spawn_arena(
+        repo_spec,
+        target=target,
+        request=request,
+        candidate_models=candidate_models,
+        judge_model=judge_model,
+        strict_cross_vendor=strict_cross_vendor,
+    )
+    canon_target, request_text, repo, slug = spec["target"], spec["request"], spec["repo"], spec["slug"]
+    panel, judge = spec["panel"], spec["judge"]
 
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
     tenant = str(tenant or "").strip() or make_tenant(slug, label=short_title)
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = _arena_dir(tenant, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME
-    canonical_spec = spec_file_path(tenant)
     full_repo = str(repo["repo"])
-    repo_path = str(repo["path"])
 
     created_at_ns = time.time_ns()
-    canonical: dict[str, Any] = {"spec_path": str(canonical_spec)}
-    if canon_target == "define":
-        canonical["holdout_dir"] = str(holdout_dir_path(tenant))
-    else:
-        canonical["design_dir"] = str(design_dir_path(tenant))
+    canonical = _arena_canonical(tenant, canon_target)
     canonical_baseline = _canonical_baseline(_canonical_artifact_path(tenant, canon_target))
 
     advisories = list(panel.get("advisories") or [])
     if judge.get("advisory"):
         advisories.append(judge["advisory"])
 
-    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import write_txn
 
     effective_session_id = resolve_calling_session_id(session_id)
-    judge_task_id: Optional[str] = None
     candidates: list[dict[str, Any]] = []
     committed = False
     try:
-        for idx, entry in enumerate(panel["entries"], start=1):
-            slot = _slot_name(idx, entry.get("vendor"))
-            slot_dir = arena_dir / "candidates" / slot
-            cand: dict[str, Any] = {
-                "slot": slot,
-                "vendor": entry.get("vendor"),
-                "provider": entry.get("provider"),
-                "model": entry["model"],
-                "label": entry["label"],
-                "dir": str(slot_dir),
-            }
-            if canon_target == "define":
-                cand["spec_path"] = str(slot_dir / "spec.md")
-                cand["holdout_dir"] = str(slot_dir / "holdout")
-                (slot_dir / "holdout").mkdir(parents=True, exist_ok=True)
-            else:
-                cand["design_dir"] = str(slot_dir / "design")
-                (slot_dir / "design").mkdir(parents=True, exist_ok=True)
-            candidates.append(cand)
-
+        candidates = _prepare_candidate_slots(panel["entries"], arena_dir, canon_target)
         with connect_closing(board=board) as conn:
-            # One outer transaction: a failure on any card, or on the manifest write below, rolls
-            # back every card so the dispatcher never sees a partial arena.
+            # One outer transaction: a failure on any card, or on the manifest write, rolls back
+            # every card so the dispatcher never sees a partial arena.
             with write_txn(conn):
-                for cand in candidates:
-                    body = _candidate_body(
-                        target=canon_target,
-                        arena_id=arena_id,
-                        cand=cand,
-                        full_repo=full_repo,
-                        repo_path=repo_path,
-                        tenant=tenant,
-                        arena_dir=arena_dir,
-                        request=request_text,
-                        canonical_spec=canonical_spec,
-                    )
-                    vendor_tag = stamp_token(cand["vendor"], "unknown")
-                    cand["task_id"] = kb.create_task(
-                        conn,
-                        title=f"[{canon_target}] [arena:{vendor_tag}] {short_title}"[:120],
-                        body=body,
-                        assignee=WORKER_PROFILE,
-                        created_by=PLUGIN_ID,
-                        workspace_kind="dir",
-                        workspace_path=repo_path,
-                        project_id="",
-                        tenant=tenant,
-                        parents=list(parents or []),
-                        idempotency_key=f"arena:{arena_id}:{cand['slot']}",
-                        skills=[f"factonio:{canon_target}"],
-                        model_override=cand["model"],
-                        provider_override=cand.get("provider") or None,
-                        goal_mode=True,
-                        session_id=effective_session_id,
-                        board=board,
-                        completion_contract="local-only",
-                    )
-                if auto_judge:
-                    judge_task_id = _create_judge_card(
-                        conn,
-                        target=canon_target,
-                        arena_id=arena_id,
-                        judge=judge,
-                        candidates=candidates,
-                        repo=repo,
-                        tenant=tenant,
-                        manifest_path=manifest_path,
-                        request=request_text,
-                        short_title=short_title,
-                        session_id=effective_session_id,
-                        board=board,
-                    )
-                judge_info = {k: judge[k] for k in ("provider", "model", "label", "vendor", "source", "cross_vendor")}
-                judge_info["task_id"] = judge_task_id
-                manifest = {
-                    "arena_id": arena_id,
-                    "tenant": tenant,
-                    "repo": full_repo,
-                    "repo_slug": slug,
-                    "target": canon_target,
-                    "title": short_title,
-                    "request": request_text,
-                    "created_at": created_at_ns // 1_000_000_000,
-                    "created_at_ns": created_at_ns,
-                    "panel_source": panel["source"],
-                    "vendors": list(panel["vendors"]),
-                    "strict_cross_vendor": bool(strict_cross_vendor),
-                    "parents": list(parents or []),
-                    "candidates": candidates,
-                    "judge": judge_info,
-                    "canonical": canonical,
-                    "canonical_baseline": canonical_baseline,
-                    "advisories": advisories,
-                }
-                _write_json_atomic(manifest_path, manifest)
+                judge_info = _commit_arena_spawn(
+                    conn,
+                    spec=spec,
+                    candidates=candidates,
+                    tenant=tenant,
+                    arena_id=arena_id,
+                    arena_dir=arena_dir,
+                    manifest_path=manifest_path,
+                    short_title=short_title,
+                    parents=list(parents or []),
+                    auto_judge=auto_judge,
+                    session_id=effective_session_id,
+                    board=board,
+                    manifest_extra={
+                        "created_at_ns": created_at_ns,
+                        "strict_cross_vendor": bool(strict_cross_vendor),
+                        "canonical": canonical,
+                        "canonical_baseline": canonical_baseline,
+                        "advisories": advisories,
+                    },
+                )
             committed = True
+            judge_task_id = judge_info["task_id"]
             # Notify subscriptions open their own (non-nestable) write transaction, so they run
             # after the cards are committed; a failed subscription only reports subscribed=false.
-            all_subscribed = True
-            for task_id in [c["task_id"] for c in candidates] + ([judge_task_id] if judge_task_id else []):
-                all_subscribed = auto_subscribe_task(conn, task_id, session_id=effective_session_id) and all_subscribed
+            all_subscribed = _subscribe_arena_tasks(
+                conn,
+                [c["task_id"] for c in candidates] + ([judge_task_id] if judge_task_id else []),
+                effective_session_id,
+            )
     except BaseException:
         if not committed:
             shutil.rmtree(arena_dir, ignore_errors=True)
@@ -657,20 +766,18 @@ def _load_manifest(path: Path) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) and data.get("arena_id") else None
 
 
-def _find_manifest(arena_id: Optional[str], tenant: Optional[str]) -> tuple[Optional[Path], Optional[str]]:
-    """Locate a manifest by id (optionally within a tenant) or the newest one for a tenant."""
-    root = _runs_root()
-    if arena_id:
-        if not ARENA_ID_RE.match(arena_id):
-            return None, f"Invalid arena_id {arena_id!r} (expected ar_<hex>)."
-        tenants = [_safe_tenant(tenant)] if tenant else sorted(p.name for p in root.glob("*") if p.is_dir())
-        for name in tenants:
-            path = root / name / "arena" / arena_id / MANIFEST_NAME
-            if path.is_file():
-                return path, None
-        return None, f"No arena found for {arena_id}."
-    if not tenant:
-        return None, "Pass arena_id and/or tenant to select an arena."
+def _find_manifest_by_id(root: Path, arena_id: str, tenant: Optional[str]) -> tuple[Optional[Path], Optional[str]]:
+    if not ARENA_ID_RE.match(arena_id):
+        return None, f"Invalid arena_id {arena_id!r} (expected ar_<hex>)."
+    tenants = [_safe_tenant(tenant)] if tenant else sorted(p.name for p in root.glob("*") if p.is_dir())
+    for name in tenants:
+        path = root / name / "arena" / arena_id / MANIFEST_NAME
+        if path.is_file():
+            return path, None
+    return None, f"No arena found for {arena_id}."
+
+
+def _find_newest_tenant_manifest(root: Path, tenant: str) -> tuple[Optional[Path], Optional[str]]:
     newest: Optional[tuple[tuple[int, int, str], Path]] = None
     for path in (root / _safe_tenant(tenant) / "arena").glob(f"ar_*/{MANIFEST_NAME}"):
         data = _load_manifest(path)
@@ -686,6 +793,16 @@ def _find_manifest(arena_id: Optional[str], tenant: Optional[str]) -> tuple[Opti
     if newest is None:
         return None, f"No arena found for tenant={tenant}."
     return newest[1], None
+
+
+def _find_manifest(arena_id: Optional[str], tenant: Optional[str]) -> tuple[Optional[Path], Optional[str]]:
+    """Locate a manifest by id (optionally within a tenant) or the newest one for a tenant."""
+    root = _runs_root()
+    if arena_id:
+        return _find_manifest_by_id(root, arena_id, tenant)
+    if not tenant:
+        return None, "Pass arena_id and/or tenant to select an arena."
+    return _find_newest_tenant_manifest(root, tenant)
 
 
 def _manifest_candidates(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -916,7 +1033,7 @@ def _evaluate_manifest_state(
             )
 
     judge_failed = bool(judge_out and judge_out["status"] in _FAILED)
-    if judge_failed:
+    if judge_out is not None and judge_failed:
         advisories.append(
             f"Judge card {judge_out['task_id']} ended in terminal state '{judge_out['status']}'; "
             "re-run or replace it before synthesis."
@@ -1020,6 +1137,85 @@ def _spawn_judge_card_txn(
     return judge_id, row, created, updated_manifest
 
 
+def _maybe_spawn_deferred_judge(
+    manifest: dict[str, Any],
+    manifest_path: Path,
+    *,
+    aid: str,
+    target: str,
+    cand_meta: list[dict[str, Any]],
+    ids: list[str],
+    judge_model: Any,
+    strict_cross_vendor: bool,
+    session_id: Optional[str],
+    board: Optional[str],
+) -> dict[str, Any]:
+    """Create the on-demand judge card unless one already exists; ``{error}`` if the repo is gone."""
+    arena_tenant = str(manifest.get("tenant") or "")
+    raw_judge = manifest.get("judge")
+    manifest_judge: dict[str, Any] = raw_judge if isinstance(raw_judge, dict) else {}
+    repo = get_repo(str(manifest.get("repo_slug") or manifest.get("repo") or ""))
+    if repo is None:
+        return {"error": f"Repository {manifest.get('repo')!r} is no longer registered."}
+    effective_strict = bool(strict_cross_vendor) or bool(manifest.get("strict_cross_vendor"))
+    vendors = {str(c["vendor"]) for c in cand_meta if c.get("vendor")}
+    judge = _resolve_judge(
+        repo_slug=str(repo["slug"]),
+        target=target,
+        judge_model=judge_model if judge_model not in (None, "", {}) else None,
+        candidate_vendors=vendors,
+        strict_cross_vendor=effective_strict,
+        has_unknown_candidate=any(not c.get("vendor") for c in cand_meta),
+        saved_judge=manifest_judge,
+    )
+    judge_id, row, created, updated_manifest = _spawn_judge_card_txn(
+        manifest,
+        manifest_path,
+        aid=aid,
+        target=target,
+        judge=judge,
+        cand_meta=cand_meta,
+        repo=repo,
+        arena_tenant=arena_tenant,
+        effective_strict=effective_strict,
+        session_id=session_id,
+        board=board,
+    )
+    judge_rows = [{"id": judge_id, "status": str(row[0]) if row else "unknown", "model_override": row[1] if row else None}]
+    if not (created and updated_manifest is not None):
+        return {
+            "manifest": manifest,
+            "judge_rows": judge_rows,
+            "spawned": False,
+            "advisories": [f"Judge card {judge_id} already exists; not spawning another."],
+        }
+    record_transition(
+        "spawn_arena_judge",
+        tenant=arena_tenant,
+        repo_slug=str(repo["slug"]),
+        phase=target,
+        card_id=judge_id,
+        why=f"Arena {aid} judge spawned on demand",
+        evidence={
+            "arena_id": aid,
+            "judge_task_id": judge_id,
+            "candidate_task_ids": ids,
+            "judge_vendor": judge.get("vendor"),
+            "judge_model": judge.get("label"),
+            "judge_source": judge.get("source"),
+            "judge_cross_vendor": judge["cross_vendor"],
+            "strict_cross_vendor": effective_strict,
+        },
+        result="spawned",
+    )
+    return {
+        "manifest": updated_manifest,
+        "judge_rows": judge_rows,
+        "spawned": True,
+        "advisories": [judge["advisory"]] if judge.get("advisory") else [],
+    }
+
+
 def evaluate_arena(
     *,
     arena_id: Optional[str] = None,
@@ -1066,63 +1262,24 @@ def evaluate_arena(
                 "Judge not spawned: every candidate card must exist in kanban.db and none may be archived, failed or cancelled."
             )
         else:
-            raw_judge = manifest.get("judge")
-            manifest_judge: dict[str, Any] = raw_judge if isinstance(raw_judge, dict) else {}
-            repo = get_repo(str(manifest.get("repo_slug") or manifest.get("repo") or ""))
-            if repo is None:
-                return {"ok": False, "error": f"Repository {manifest.get('repo')!r} is no longer registered.", "arena_id": aid}
-            effective_strict = bool(strict_cross_vendor) or bool(manifest.get("strict_cross_vendor"))
-            vendors = {str(c["vendor"]) for c in cand_meta if c.get("vendor")}
-            judge = _resolve_judge(
-                repo_slug=str(repo["slug"]),
-                target=target,
-                judge_model=judge_model if judge_model not in (None, "", {}) else None,
-                candidate_vendors=vendors,
-                strict_cross_vendor=effective_strict,
-                has_unknown_candidate=any(not c.get("vendor") for c in cand_meta),
-                saved_judge=manifest_judge,
-            )
-            judge_id, row, created, updated_manifest = _spawn_judge_card_txn(
+            spawn = _maybe_spawn_deferred_judge(
                 manifest,
                 manifest_path,
                 aid=aid,
                 target=target,
-                judge=judge,
                 cand_meta=cand_meta,
-                repo=repo,
-                arena_tenant=arena_tenant,
-                effective_strict=effective_strict,
+                ids=ids,
+                judge_model=judge_model,
+                strict_cross_vendor=strict_cross_vendor,
                 session_id=session_id,
                 board=board,
             )
-            judge_rows = [{"id": judge_id, "status": str(row[0]) if row else "unknown", "model_override": row[1] if row else None}]
-            if created and updated_manifest is not None:
-                if judge.get("advisory"):
-                    extra_advisories.append(judge["advisory"])
-                manifest = updated_manifest
-                record_transition(
-                    "spawn_arena_judge",
-                    tenant=arena_tenant,
-                    repo_slug=str(repo["slug"]),
-                    phase=target,
-                    card_id=judge_id,
-                    why=f"Arena {aid} judge spawned on demand",
-                    evidence={
-                        "arena_id": aid,
-                        "judge_task_id": judge_id,
-                        "candidate_task_ids": ids,
-                        "judge_vendor": judge.get("vendor"),
-                        "judge_model": judge.get("label"),
-                        "judge_source": judge.get("source"),
-                        "judge_cross_vendor": judge["cross_vendor"],
-                        "strict_cross_vendor": effective_strict,
-                    },
-                    result="spawned",
-                )
-                spawned_judge = True
-            else:
-                extra_advisories.append(f"Judge card {judge_id} already exists; not spawning another.")
-            state = _evaluate_manifest_state(manifest, tasks, judge_rows, db_error, include_paths=True)
+            if spawn.get("error"):
+                return {"ok": False, "error": spawn["error"], "arena_id": aid}
+            manifest = spawn["manifest"]
+            spawned_judge = spawn["spawned"]
+            extra_advisories.extend(spawn["advisories"])
+            state = _evaluate_manifest_state(manifest, tasks, spawn["judge_rows"], db_error, include_paths=True)
     elif spawn_judge:
         extra_advisories.append(f"Judge card {state['judge']['task_id']} already exists; not spawning another.")
 
@@ -1178,6 +1335,14 @@ def _read_arena_tasks(
         return {}, {}, "kanban.db unreadable"
     finally:
         conn.close()
+    tasks, judges = _partition_arena_rows(rows, ids, arena_ids)
+    return tasks, judges, None
+
+
+def _partition_arena_rows(
+    rows: list[Any], ids: list[str], arena_ids: list[str]
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Split query rows into candidate tasks by id and non-archived judge cards per arena."""
     wanted = set(ids)
     tasks: dict[str, dict[str, Any]] = {}
     judges: dict[str, list[dict[str, Any]]] = {aid: [] for aid in arena_ids}
@@ -1191,7 +1356,7 @@ def _read_arena_tasks(
         for aid in arena_ids:
             if f"- Arena: `{aid}` (role=`judge`" in body:
                 judges[aid].append(row)
-    return tasks, judges, None
+    return tasks, judges
 
 
 def _scrub(text: Any) -> Optional[str]:
@@ -1236,15 +1401,8 @@ def _public_manifest_ok(manifest: dict[str, Any], tenant: str, arena_id: str) ->
     )
 
 
-def list_arena_summaries(
-    *, tenants: Iterable[str], db_path: Optional[Path] = None, board: Optional[str] = None
-) -> list[dict[str, Any]]:
-    """Dashboard-safe summaries of every arena of ``tenants``, newest first.
-
-    Strictly read-only: never creates directories, `kanban.db`, or manifests, and reads `kanban.db`
-    with a single ``mode=ro`` query. Corrupt or unreadable manifests are skipped. Summaries never
-    carry filesystem paths, holdout counts, or any string that references holdout.
-    """
+def _discover_public_manifests(tenants: Iterable[str]) -> list[dict[str, Any]]:
+    """Every Dashboard-safe manifest of ``tenants``, newest first; unreadable or corrupt ones are skipped."""
     root = _runs_root()
     found: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
     for name in sorted({_safe_tenant(str(t)) for t in tenants if t}):
@@ -1266,22 +1424,40 @@ def list_arena_summaries(
                 found.append(((_created_ns(manifest), int(path.stat().st_mtime_ns), entry.name), manifest))
             except _MANIFEST_ERRORS:
                 continue
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [manifest for _, manifest in found]
+
+
+def _candidate_task_ids(manifests: Iterable[dict[str, Any]]) -> list[str]:
+    """Sorted unique candidate task ids; a non-list ``candidates`` contributes none."""
+    ids: set[str] = set()
+    for m in manifests:
+        raw_cands = m.get("candidates")
+        if not isinstance(raw_cands, list):
+            continue
+        ids.update(str(c["task_id"]) for c in raw_cands if isinstance(c, dict) and c.get("task_id"))
+    return sorted(ids)
+
+
+def list_arena_summaries(
+    *, tenants: Iterable[str], db_path: Optional[Path] = None, board: Optional[str] = None
+) -> list[dict[str, Any]]:
+    """Dashboard-safe summaries of every arena of ``tenants``, newest first.
+
+    Strictly read-only: never creates directories, `kanban.db`, or manifests, and reads `kanban.db`
+    with a single ``mode=ro`` query. Corrupt or unreadable manifests are skipped. Summaries never
+    carry filesystem paths, holdout counts, or any string that references holdout.
+    """
+    found = _discover_public_manifests(tenants)
     if not found:
         return []
-    found.sort(key=lambda item: item[0], reverse=True)
-
-    arena_ids = [m["arena_id"] for _, m in found]
-    ids = sorted({
-        str(c["task_id"])
-        for _, m in found
-        for c in (m.get("candidates") if isinstance(m.get("candidates"), list) else [])
-        if isinstance(c, dict) and c.get("task_id")
-    })
+    arena_ids = [m["arena_id"] for m in found]
+    ids = _candidate_task_ids(found)
     kanban = Path(db_path) if db_path is not None else resolve_kanban_db_path(board)
     tasks, judges, db_error = _read_arena_tasks(kanban, ids, arena_ids)
 
     summaries: list[dict[str, Any]] = []
-    for _, manifest in found:
+    for manifest in found:
         aid = str(manifest["arena_id"])
         try:
             state = _evaluate_manifest_state(manifest, tasks, judges.get(aid, []), db_error, include_paths=False)
@@ -1328,11 +1504,7 @@ def evaluate_arena_public(
         if manifest is None or not _public_manifest_ok(manifest, path.parent.parent.parent.name, path.parent.name):
             return not_found
         aid = str(manifest["arena_id"])
-        ids = sorted({
-            str(c["task_id"])
-            for c in (manifest.get("candidates") if isinstance(manifest.get("candidates"), list) else [])
-            if isinstance(c, dict) and c.get("task_id")
-        })
+        ids = _candidate_task_ids([manifest])
         tasks, judges, db_error = _read_arena_tasks(resolve_kanban_db_path(board), ids, [aid])
         state = _evaluate_manifest_state(manifest, tasks, judges.get(aid, []), db_error, include_paths=False)
         return {"ok": True, "arena": _public_summary(manifest, state)}

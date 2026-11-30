@@ -165,7 +165,7 @@ def _author_association(issue: Mapping[str, Any]) -> str:
 
 def _issue_number(issue: Mapping[str, Any]) -> int:
     raw = issue.get("number")
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or raw is None:
         raise ValueError("issue must carry an integer 'number'")
     try:
         num = int(raw)
@@ -364,10 +364,10 @@ def _closing_ref_repo(ref: Mapping[str, Any]) -> Optional[str]:
 
 def _pr_links_issue(pr: Mapping[str, Any], number: int, full_repo: Optional[str]) -> Optional[str]:
     for ref in pr.get("closingIssuesReferences") or []:
-        if not isinstance(ref, Mapping) or isinstance(ref.get("number"), bool):
+        if not isinstance(ref, Mapping) or isinstance(ref.get("number"), bool) or ref.get("number") is None:
             continue
         try:
-            ref_number = int(ref.get("number"))
+            ref_number = int(ref["number"])
         except (TypeError, ValueError):
             continue
         if ref_number == number and _same_repo(_closing_ref_repo(ref), full_repo):
@@ -378,6 +378,59 @@ def _pr_links_issue(pr: Mapping[str, Any], number: int, full_repo: Optional[str]
             if int(m.group(2)) == number and _same_repo(m.group(1), full_repo):
                 return "closing_keyword"
     return None
+
+
+def _collect_linked_prs(
+    open_prs: Sequence[Mapping[str, Any]], number: int, full_repo: Optional[str]
+) -> list[dict[str, Any]]:
+    linked: list[dict[str, Any]] = []
+    for pr in open_prs:
+        how = _pr_links_issue(pr, number, full_repo)
+        if how:
+            linked.append({
+                "number": pr.get("number"),
+                "url": pr.get("url"),
+                "head_sha": pr.get("headRefOid") or pr.get("head_sha"),
+                "head_ref": pr.get("headRefName"),
+                "is_draft": bool(pr.get("isDraft")),
+                "match": how,
+            })
+    return linked
+
+
+def _explicit_duplicates(body: str, number: int, full_repo: Optional[str]) -> list[dict[str, Any]]:
+    duplicate_of: list[dict[str, Any]] = []
+    for m in _DUPLICATE_OF_RE.finditer(body):
+        other = int(m.group(2))
+        if other != number and _same_repo(m.group(1), full_repo) and all(d["number"] != other for d in duplicate_of):
+            duplicate_of.append({"number": other, "reason": "explicit_duplicate_of", "score": 1.0})
+    return duplicate_of
+
+
+def _find_similar_issues(
+    mine: set[str],
+    open_issues: Sequence[Mapping[str, Any]],
+    number: int,
+    threshold: float,
+    duplicate_of: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Title look-alikes, best first; an older look-alike is also appended to ``duplicate_of``."""
+    similar: list[dict[str, Any]] = []
+    for other_issue in open_issues:
+        try:
+            other_num = _issue_number(other_issue)
+        except ValueError:
+            continue
+        if other_num == number or other_issue.get("pull_request"):
+            continue
+        score = _similarity(mine, _title_tokens(other_issue.get("title")))
+        if score >= threshold:
+            similar.append({"number": other_num, "score": round(score, 3), "url": other_issue.get("url") or other_issue.get("html_url")})
+            # The older issue is canonical; a newer look-alike is reported but never marks this one duplicate.
+            if other_num < number and all(d["number"] != other_num for d in duplicate_of):
+                duplicate_of.append({"number": other_num, "reason": "title_similarity", "score": round(score, 3)})
+    similar.sort(key=lambda s: (-s["score"], s["number"]))
+    return similar
 
 
 def detect_duplicates_and_linked_prs(
@@ -402,41 +455,11 @@ def detect_duplicates_and_linked_prs(
     db = Path(kanban_db_path) if kanban_db_path else _default_kanban_db()
     cards, kanban_error = _active_workstream_cards(db, tenant) if tenant else ([], None)
 
-    linked: list[dict[str, Any]] = []
-    for pr in open_prs or []:
-        how = _pr_links_issue(pr, number, full_repo)
-        if how:
-            linked.append({
-                "number": pr.get("number"),
-                "url": pr.get("url"),
-                "head_sha": pr.get("headRefOid") or pr.get("head_sha"),
-                "head_ref": pr.get("headRefName"),
-                "is_draft": bool(pr.get("isDraft")),
-                "match": how,
-            })
-
-    duplicate_of: list[dict[str, Any]] = []
-    for m in _DUPLICATE_OF_RE.finditer(str(issue.get("body") or "")):
-        other = int(m.group(2))
-        if other != number and _same_repo(m.group(1), full_repo) and all(d["number"] != other for d in duplicate_of):
-            duplicate_of.append({"number": other, "reason": "explicit_duplicate_of", "score": 1.0})
-
-    similar: list[dict[str, Any]] = []
-    mine = _title_tokens(issue.get("title"))
-    for other in open_issues or []:
-        try:
-            other_num = _issue_number(other)
-        except ValueError:
-            continue
-        if other_num == number or other.get("pull_request"):
-            continue
-        score = _similarity(mine, _title_tokens(other.get("title")))
-        if score >= threshold:
-            similar.append({"number": other_num, "score": round(score, 3), "url": other.get("url") or other.get("html_url")})
-            # The older issue is canonical; a newer look-alike is reported but never marks this one duplicate.
-            if other_num < number and all(d["number"] != other_num for d in duplicate_of):
-                duplicate_of.append({"number": other_num, "reason": "title_similarity", "score": round(score, 3)})
-    similar.sort(key=lambda s: (-s["score"], s["number"]))
+    linked = _collect_linked_prs(open_prs or [], number, full_repo)
+    duplicate_of = _explicit_duplicates(str(issue.get("body") or ""), number, full_repo)
+    similar = _find_similar_issues(
+        _title_tokens(issue.get("title")), open_issues or [], number, threshold, duplicate_of
+    )
 
     return {
         "number": number,
@@ -552,6 +575,48 @@ def _route_mentions(routes_known: list[str], text_low: str) -> list[str]:
     return route_mentions
 
 
+def _known_surfaces(root: Path, manifest: Optional[Mapping[str, Any]]) -> tuple[list[str], list[str], bool]:
+    """``(cli_commands, routes, from_profile)``: the harness's discovered surfaces, else a live repo profile."""
+    surfaces = (manifest or {}).get("discovered_surfaces")
+    surfaces = surfaces if isinstance(surfaces, dict) else {}
+    cli_known = _str_items(surfaces.get("cli_commands"))
+    routes_known = _str_items(surfaces.get("routes"))
+    if cli_known or routes_known:
+        return cli_known, routes_known, False
+    try:
+        profile = detect_repo_profile(root)
+        return list(profile["cli_commands"]), list(profile["routes"]), True
+    except (OSError, ValueError):
+        return cli_known, routes_known, False
+
+
+def _collect_feature_commands(matched: list[dict[str, Any]]) -> list[str]:
+    feature_commands: list[str] = []
+    for feat in matched:
+        for cmd in feat["commands"]:
+            if cmd not in feature_commands:
+                feature_commands.append(cmd)
+    return feature_commands
+
+
+def _env_recommendations(info: Mapping[str, Any], matched: list[dict[str, Any]]) -> list[str]:
+    recommendations: list[str] = []
+    if not info.get("present"):
+        recommendations.append(
+            "No committed .factonio/verify.md: run `hermes factonio harness init <repo>` (and commit it) before reproducing."
+        )
+    if info.get("worktree_dirty"):
+        recommendations.append(
+            "Working-tree .factonio/ differs from HEAD (modified, staged or untracked); those changes were ignored. "
+            "Commit them through review before relying on them."
+        )
+    if info.get("manifest_error"):
+        recommendations.append(f"Repair .factonio/harness.json before relying on its feature_map: {info['manifest_error']}")
+    if not matched:
+        recommendations.append("No feature_map entry matched the issue; reproduce through the full Drive phase.")
+    return recommendations
+
+
 def translate_issue_environment(repo_path: str | Path, issue: Mapping[str, Any]) -> dict[str, Any]:
     """Map an issue's mentions onto the repo's committed `.factonio/` Launch/Doctor/Drive + feature_map.
 
@@ -570,47 +635,15 @@ def translate_issue_environment(repo_path: str | Path, issue: Mapping[str, Any])
     text_low = _issue_text(issue).lower()
 
     features = [f for f in ((manifest or {}).get("feature_map") or []) if isinstance(f, dict)]
-    matched: list[dict[str, Any]] = []
-    for feat in features:
-        entry = _match_feature(feat, text_low)
-        if entry is not None:
-            matched.append(entry)
+    matched = [entry for entry in (_match_feature(feat, text_low) for feat in features) if entry is not None]
 
-    surfaces = (manifest or {}).get("discovered_surfaces")
-    surfaces = surfaces if isinstance(surfaces, dict) else {}
-    cli_known = _str_items(surfaces.get("cli_commands"))
-    routes_known = _str_items(surfaces.get("routes"))
-    profile_used = False
-    if not cli_known and not routes_known:
-        try:
-            profile = detect_repo_profile(root)
-            cli_known, routes_known = list(profile["cli_commands"]), list(profile["routes"])
-            profile_used = True
-        except (OSError, ValueError):
-            pass
+    cli_known, routes_known, profile_used = _known_surfaces(root, manifest)
     cli_mentions = [c for c in cli_known if _cli_mentioned(text_low, c)]
     route_mentions = _route_mentions(routes_known, text_low)
 
     phases = info.get("phases") or {}
-    feature_commands: list[str] = []
-    for feat in matched:
-        for cmd in feat["commands"]:
-            if cmd not in feature_commands:
-                feature_commands.append(cmd)
-    recommendations: list[str] = []
-    if not info.get("present"):
-        recommendations.append(
-            "No committed .factonio/verify.md: run `hermes factonio harness init <repo>` (and commit it) before reproducing."
-        )
-    if info.get("worktree_dirty"):
-        recommendations.append(
-            "Working-tree .factonio/ differs from HEAD (modified, staged or untracked); those changes were ignored. "
-            "Commit them through review before relying on them."
-        )
-    if info.get("manifest_error"):
-        recommendations.append(f"Repair .factonio/harness.json before relying on its feature_map: {info['manifest_error']}")
-    if not matched:
-        recommendations.append("No feature_map entry matched the issue; reproduce through the full Drive phase.")
+    feature_commands = _collect_feature_commands(matched)
+    recommendations = _env_recommendations(info, matched)
     return {
         "present": bool(info.get("present")),
         "mode": info.get("mode"),
@@ -659,14 +692,8 @@ def _run_identity(run: Mapping[str, Any], index: int) -> Optional[str]:
     return text or None
 
 
-def _normalize_run(run: Any, index: int) -> dict[str, Any]:
-    """A run is a mapping with a boolean `reproduced` and/or `passed` (scenario passed = not reproduced), a
-    boolean `fresh_state` and a `run_id` (or `env_id`). Bare booleans and runs missing `fresh_state` or an
-    identity are kept for reporting but never count as independent evidence."""
-    if isinstance(run, bool):
-        return {"index": index, "reproduced": run, "fresh_state": None, "run_id": None, "head_sha": None}
-    if not isinstance(run, Mapping):
-        raise ValueError(f"run {index} must be an object with 'reproduced' or 'passed'")
+def _parse_run_reproduced(run: Mapping[str, Any], index: int) -> bool:
+    """The run's boolean outcome from `reproduced` and/or `passed` (which must agree)."""
     has_rep, has_pass = "reproduced" in run, "passed" in run
     if not has_rep and not has_pass:
         raise ValueError(f"run {index} needs a boolean 'reproduced' or 'passed'")
@@ -676,27 +703,40 @@ def _normalize_run(run: Any, index: int) -> dict[str, Any]:
         raise ValueError(f"run {index} 'passed' must be a boolean")
     if has_rep and has_pass and run["reproduced"] == run["passed"]:
         raise ValueError(f"run {index} has contradictory 'reproduced' and 'passed'")
-    reproduced = run["reproduced"] if has_rep else not run["passed"]
+    return bool(run["reproduced"] if has_rep else not run["passed"])
+
+
+def _normalize_run_sha(run: Mapping[str, Any]) -> Optional[str]:
+    """Lowercased `head_sha` (or `sha`); a non-string is kept as its ``repr`` so it never validates."""
+    sha = run.get("head_sha")
+    if sha is None:
+        sha = run.get("sha")
+    if sha is None:
+        return None
+    sha_text = sha.strip().lower() if isinstance(sha, str) else repr(sha)
+    return sha_text or None
+
+
+def _normalize_run(run: Any, index: int) -> dict[str, Any]:
+    """A run is a mapping with a boolean `reproduced` and/or `passed` (scenario passed = not reproduced), a
+    boolean `fresh_state` and a `run_id` (or `env_id`). Bare booleans and runs missing `fresh_state` or an
+    identity are kept for reporting but never count as independent evidence."""
+    if isinstance(run, bool):
+        return {"index": index, "reproduced": run, "fresh_state": None, "run_id": None, "head_sha": None}
+    if not isinstance(run, Mapping):
+        raise ValueError(f"run {index} must be an object with 'reproduced' or 'passed'")
+    reproduced = _parse_run_reproduced(run, index)
     fresh: Optional[bool] = None
     if "fresh_state" in run:
         if not isinstance(run["fresh_state"], bool):
             raise ValueError(f"run {index} 'fresh_state' must be a boolean")
         fresh = run["fresh_state"]
-    sha = run.get("head_sha")
-    if sha is None:
-        sha = run.get("sha")
-    if sha is None:
-        sha_text = ""
-    elif isinstance(sha, str):
-        sha_text = sha.strip().lower()
-    else:
-        sha_text = repr(sha)
     return {
         "index": index,
         "reproduced": reproduced,
         "fresh_state": fresh,
         "run_id": _run_identity(run, index),
-        "head_sha": sha_text or None,
+        "head_sha": _normalize_run_sha(run),
     }
 
 
@@ -704,6 +744,29 @@ def _normalize_runs(runs: Any, name: str) -> list[dict[str, Any]]:
     if isinstance(runs, (str, bytes)) or not isinstance(runs, Sequence):
         raise ValueError(f"{name} must be a list")
     return [_normalize_run(r, i) for i, r in enumerate(runs)]
+
+
+def _run_rejection_reason(run: Mapping[str, Any], seen: set[str]) -> Optional[str]:
+    """Why a run is not independent evidence (fresh state + distinct run_id), else None."""
+    if run["fresh_state"] is None:
+        return "missing_fresh_state"
+    if run["fresh_state"] is False:
+        return "not_fresh_state"
+    if not run["run_id"]:
+        return "missing_run_id"
+    if run["run_id"] in seen:
+        return "duplicate_run_id"
+    return None
+
+
+def _tally_verdict(*, flaky: bool, reproduced: bool, kept: int, required: int) -> str:
+    if flaky:
+        return "flaky"
+    if reproduced:
+        return "reproduced"
+    if kept < required:
+        return "insufficient_runs"
+    return "not_reproduced"
 
 
 def _tally(normalized: list[dict[str, Any]], required: int, pre_rejected: Optional[Mapping[int, str]] = None) -> dict[str, Any]:
@@ -716,14 +779,7 @@ def _tally(normalized: list[dict[str, Any]], required: int, pre_rejected: Option
     for run in normalized:
         reason = pre.get(run["index"])
         if reason is None:
-            if run["fresh_state"] is None:
-                reason = "missing_fresh_state"
-            elif run["fresh_state"] is False:
-                reason = "not_fresh_state"
-            elif not run["run_id"]:
-                reason = "missing_run_id"
-            elif run["run_id"] in seen:
-                reason = "duplicate_run_id"
+            reason = _run_rejection_reason(run, seen)
         if reason:
             rejected.append({"index": run["index"], "reason": reason})
             continue
@@ -733,14 +789,7 @@ def _tally(normalized: list[dict[str, Any]], required: int, pre_rejected: Option
     no = len(kept) - yes
     flaky = yes > 0 and no > 0
     reproduced = not flaky and yes >= required
-    if flaky:
-        verdict = "flaky"
-    elif reproduced:
-        verdict = "reproduced"
-    elif len(kept) < required:
-        verdict = "insufficient_runs"
-    else:
-        verdict = "not_reproduced"
+    verdict = _tally_verdict(flaky=flaky, reproduced=reproduced, kept=len(kept), required=required)
     return {
         "reproduced": reproduced,
         "flaky": flaky,
@@ -812,6 +861,37 @@ def _before_run_rejects(normalized_before: list[dict[str, Any]], sha: str, base:
     return before_rejects
 
 
+def _resolve_before_base_sha(
+    normalized_before: list[dict[str, Any]], before_rejects: Mapping[int, str], base: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
+    """``(base_sha, source)``: the pinned base, else the one commit shared by every eligible before-run."""
+    if base is not None:
+        return base, "pinned"
+    candidates = sorted({
+        r["head_sha"] for r in normalized_before
+        if r["index"] not in before_rejects and r["fresh_state"] is True and r["run_id"]
+    })
+    if len(candidates) > 1:
+        raise ValueError(
+            "verify-existing-fix before-runs span multiple base commits (" + ", ".join(c[:12] for c in candidates)
+            + "); every before-run must be on one base commit (pin base_sha)"
+        )
+    if candidates:
+        return candidates[0], "inferred"
+    return None, None
+
+
+def _existing_fix_verdict(before: Mapping[str, Any], after: Mapping[str, Any], required: int) -> str:
+    base_deterministic = before["reproduced_count"] >= required and before["not_reproduced_count"] == 0
+    if before["reproduced_count"] == 0:
+        return "not_reproduced"
+    if not base_deterministic:
+        return "flaky"
+    if after["reproduced_count"] > 0:
+        return "fix_incomplete"
+    return "verified_fix"
+
+
 def evaluate_existing_fix_verification(
     before_runs: Sequence[Any],
     after_runs: Sequence[Any],
@@ -851,19 +931,7 @@ def evaluate_existing_fix_verification(
         raise ValueError(f"run_id(s) reused across before_runs and after_runs: {', '.join(reused)}")
 
     before_rejects = _before_run_rejects(normalized_before, sha, base)
-    base_source = "pinned" if base is not None else None
-    if base is None:
-        candidates = sorted({
-            r["head_sha"] for r in normalized_before
-            if r["index"] not in before_rejects and r["fresh_state"] is True and r["run_id"]
-        })
-        if len(candidates) > 1:
-            raise ValueError(
-                "verify-existing-fix before-runs span multiple base commits (" + ", ".join(c[:12] for c in candidates)
-                + "); every before-run must be on one base commit (pin base_sha)"
-            )
-        if candidates:
-            base, base_source = candidates[0], "inferred"
+    base, base_source = _resolve_before_base_sha(normalized_before, before_rejects, base)
     before = _tally(normalized_before, required, before_rejects)
     if before["independent_runs"] < required:
         raise ValueError(
@@ -884,15 +952,7 @@ def evaluate_existing_fix_verification(
             f"at exact head_sha {sha} (got {after['independent_runs']}; {len(stale)} run(s) on another or unknown commit)"
         )
 
-    base_deterministic = before["reproduced_count"] >= required and before["not_reproduced_count"] == 0
-    if before["reproduced_count"] == 0:
-        verdict = "not_reproduced"
-    elif not base_deterministic:
-        verdict = "flaky"
-    elif after["reproduced_count"] > 0:
-        verdict = "fix_incomplete"
-    else:
-        verdict = "verified_fix"
+    verdict = _existing_fix_verdict(before, after, required)
     return {
         "verdict": verdict,
         "should_write_duplicate_fix": verdict == "fix_incomplete",
@@ -1083,6 +1143,62 @@ def _all_closing_refs(full_repo: str, pr: Mapping[str, Any]) -> tuple[list[Mappi
     return refs, cursor is None
 
 
+def _fetch_open_pr_page(owner: str, name: str, cursor: Optional[str]) -> Mapping[str, Any]:
+    """One open-PR GraphQL page's `pullRequests` connection; a failed call or missing `nodes` list raises."""
+    args = ["api", "graphql", "-f", f"query={_OPEN_PRS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}"]
+    if cursor:
+        args += ["-f", f"cursor={cursor}"]
+    data = _gh_json(args, "list open pull requests")
+    if not isinstance(data, dict) or data.get("errors"):
+        raise RuntimeError("gh returned no pull request list" + (f": {data.get('errors')}"[:300] if isinstance(data, dict) else ""))
+    conn = _graphql_repository(data).get("pullRequests")
+    if not isinstance(conn, Mapping) or not isinstance(conn.get("nodes"), list):
+        raise RuntimeError("gh returned no pull request list")
+    return conn
+
+
+def _collect_open_pr_nodes(
+    full_repo: str, nodes: list[Any], out: list[dict[str, Any]], partial_refs: list[Any]
+) -> int:
+    """Append each valid node (with its complete closing references) to ``out``; return the malformed count."""
+    malformed = 0
+    for node in nodes:
+        if not _valid_open_pr_node(node):
+            malformed += 1
+            continue
+        refs, complete = _all_closing_refs(full_repo, node)
+        if not complete:
+            partial_refs.append(node.get("number"))
+        out.append({**node, "closingIssuesReferences": refs})
+    return malformed
+
+
+def _advance_pr_cursor(conn: Mapping[str, Any], page: int, cap: int) -> tuple[Optional[str], Optional[str], bool]:
+    """``(next_cursor, incomplete, stop)`` from one page's `pageInfo`; malformed info stops and fails closed."""
+    info = conn.get("pageInfo")
+    if not isinstance(info, Mapping) or not isinstance(info.get("hasNextPage"), bool):
+        return None, f"open-PR page {page} returned missing or malformed pageInfo.hasNextPage", True
+    if not info["hasNextPage"]:
+        return None, None, True
+    cursor = info.get("endCursor")
+    if not isinstance(cursor, str) or not cursor:
+        return None, f"open-PR page {page} reported hasNextPage without an endCursor", True
+    if page == cap:
+        return cursor, f"open-PR enumeration hit its safety cap of {cap} page(s)", True
+    return cursor, None, False
+
+
+def _format_incomplete_prs(incomplete: Optional[str], malformed_nodes: int, partial_refs: list[Any]) -> Optional[str]:
+    if malformed_nodes:
+        node_problem = f"{malformed_nodes} malformed open pull request node(s) could not be checked for links"
+        incomplete = f"{incomplete}; {node_problem}" if incomplete else node_problem
+    if partial_refs:
+        refs_problem = "closing issue references of open PR(s) " + ", ".join(
+            f"#{n}" for n in partial_refs[:10]) + (" ..." if len(partial_refs) > 10 else "") + " could not be enumerated completely"
+        incomplete = f"{incomplete}; {refs_problem}" if incomplete else refs_problem
+    return incomplete
+
+
 def _fetch_open_pr_pages(full_repo: str, *, max_pages: Optional[int] = None) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Every open PR via GraphQL cursor pagination, each with its complete `closingIssuesReferences` list, plus
     `incomplete`: None when the walk is complete, else why linked-PR detection cannot be trusted (open-PR page
@@ -1096,43 +1212,12 @@ def _fetch_open_pr_pages(full_repo: str, *, max_pages: Optional[int] = None) -> 
     cursor: Optional[str] = None
     incomplete: Optional[str] = None
     for page in range(1, cap + 1):
-        args = ["api", "graphql", "-f", f"query={_OPEN_PRS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}"]
-        if cursor:
-            args += ["-f", f"cursor={cursor}"]
-        data = _gh_json(args, "list open pull requests")
-        if not isinstance(data, dict) or data.get("errors"):
-            raise RuntimeError("gh returned no pull request list" + (f": {data.get('errors')}"[:300] if isinstance(data, dict) else ""))
-        conn = _graphql_repository(data).get("pullRequests")
-        if not isinstance(conn, Mapping) or not isinstance(conn.get("nodes"), list):
-            raise RuntimeError("gh returned no pull request list")
-        for node in conn["nodes"]:
-            if not _valid_open_pr_node(node):
-                malformed_nodes += 1
-                continue
-            refs, complete = _all_closing_refs(full_repo, node)
-            if not complete:
-                partial_refs.append(node.get("number"))
-            out.append({**node, "closingIssuesReferences": refs})
-        info = conn.get("pageInfo")
-        if not isinstance(info, Mapping) or not isinstance(info.get("hasNextPage"), bool):
-            incomplete = f"open-PR page {page} returned missing or malformed pageInfo.hasNextPage"
+        conn = _fetch_open_pr_page(owner, name, cursor)
+        malformed_nodes += _collect_open_pr_nodes(full_repo, conn["nodes"], out, partial_refs)
+        cursor, incomplete, stop = _advance_pr_cursor(conn, page, cap)
+        if stop:
             break
-        if not info["hasNextPage"]:
-            break
-        cursor = info.get("endCursor")
-        if not isinstance(cursor, str) or not cursor:
-            incomplete = f"open-PR page {page} reported hasNextPage without an endCursor"
-            break
-        if page == cap:
-            incomplete = f"open-PR enumeration hit its safety cap of {cap} page(s)"
-    if malformed_nodes:
-        node_problem = f"{malformed_nodes} malformed open pull request node(s) could not be checked for links"
-        incomplete = f"{incomplete}; {node_problem}" if incomplete else node_problem
-    if partial_refs:
-        refs_problem = "closing issue references of open PR(s) " + ", ".join(
-            f"#{n}" for n in partial_refs[:10]) + (" ..." if len(partial_refs) > 10 else "") + " could not be enumerated completely"
-        incomplete = f"{incomplete}; {refs_problem}" if incomplete else refs_problem
-    return out, incomplete
+    return out, _format_incomplete_prs(incomplete, malformed_nodes, partial_refs)
 
 
 def fetch_open_prs(full_repo: str, *, max_pages: Optional[int] = None) -> list[dict[str, Any]]:
@@ -1185,6 +1270,34 @@ def _dedup_blocker(dedup: Mapping[str, Any]) -> Optional[str]:
     return "; ".join(problems) or None
 
 
+def _stop_the_line_disposition(allow: Mapping[str, Any], dedup: Mapping[str, Any]) -> tuple[str, str, bool]:
+    """Stop-the-line always escalates; any gate, dedup or Kanban blocker still forbids automated work."""
+    blockers: list[str] = []
+    if not allow["allowed"]:
+        blockers.append("the deny-label/author/opt-in gate did not pass")
+    incomplete = _dedup_blocker(dedup)
+    if incomplete:
+        blockers.append(incomplete)
+    if dedup["in_progress"]:
+        blockers.append(f"workstream `{dedup['tenant']}` already has active cards")
+    if dedup["is_duplicate"]:
+        blockers.append("it duplicates an older open issue")
+    if blockers:
+        return "stop_the_line", (
+            "STOP THE LINE: escalate to a human owner now. Do not start automated work: "
+            + "; ".join(blockers) + "."
+        ), False
+    if dedup["has_linked_pr"]:
+        return "stop_the_line", (
+            "STOP THE LINE: escalate to a human owner now, then run verify-existing-fix (2x before / 2x after "
+            "at the PR head) on the linked PR; do not write a duplicate fix unless it returns fix_incomplete."
+        ), False
+    return "stop_the_line", (
+        "STOP THE LINE: escalate now and pre-empt other intake; reproduce 2x on fresh state, then "
+        "`factonio_start(kind=\"bug\", issue_number=N)`."
+    ), True
+
+
 def _disposition(
     stl: list[str], allow: dict[str, Any], dedup: dict[str, Any], *, closed: bool = False
 ) -> tuple[str, str, bool]:
@@ -1193,30 +1306,7 @@ def _disposition(
     if closed:
         return "skip_closed", "Skip: the issue is not open.", False
     if stl:
-        blockers: list[str] = []
-        if not allow["allowed"]:
-            blockers.append("the deny-label/author/opt-in gate did not pass")
-        incomplete = _dedup_blocker(dedup)
-        if incomplete:
-            blockers.append(incomplete)
-        if dedup["in_progress"]:
-            blockers.append(f"workstream `{dedup['tenant']}` already has active cards")
-        if dedup["is_duplicate"]:
-            blockers.append("it duplicates an older open issue")
-        if blockers:
-            return "stop_the_line", (
-                "STOP THE LINE: escalate to a human owner now. Do not start automated work: "
-                + "; ".join(blockers) + "."
-            ), False
-        if dedup["has_linked_pr"]:
-            return "stop_the_line", (
-                "STOP THE LINE: escalate to a human owner now, then run verify-existing-fix (2x before / 2x after "
-                "at the PR head) on the linked PR; do not write a duplicate fix unless it returns fix_incomplete."
-            ), False
-        return "stop_the_line", (
-            "STOP THE LINE: escalate now and pre-empt other intake; reproduce 2x on fresh state, then "
-            "`factonio_start(kind=\"bug\", issue_number=N)`."
-        ), True
+        return _stop_the_line_disposition(allow, dedup)
     if allow["denied_labels"]:
         return "skip_denied", "Skip: a deny label opts this issue out of automation.", False
     if not allow["allowed"]:
@@ -1397,7 +1487,7 @@ def triage_repo_issues(
     by_disposition: dict[str, list[int]] = {d: [] for d in DISPOSITIONS}
     for r in results:
         by_disposition[r["disposition"]].append(r["number"])
-    summary = {
+    summary: dict[str, Any] = {
         "total": len(results),
         "counts": {d: len(v) for d, v in by_disposition.items()},
         "by_disposition": by_disposition,

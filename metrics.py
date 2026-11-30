@@ -665,6 +665,47 @@ def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]
     return panel_counts
 
 
+def _tally_metric_tasks(
+    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any]
+) -> dict[str, Any]:
+    """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
+    phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
+    phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
+    verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("diff", "blackbox")}
+    impl_run_counts: list[int] = []
+    escape_count = 0
+    panel_lanes: dict[str, list[dict[str, Any]]] = {}
+
+    for t in tasks:
+        status = str(t.get("status") or "")
+        totals["cards"] += 1
+        if status in ("done", "running", "blocked", "triage"):
+            totals[status] += 1
+
+        if str(t.get("title") or "").lower().startswith("[escape]"):
+            escape_count += 1
+
+        phase = classify_phase(t)
+        runs = runs_by_task.get(t["id"], [])
+
+        if phase in phase_counts:
+            _record_phase(phase_counts, phase_durations, phase, status, t, runs)
+
+        if phase == "implement" and runs:
+            impl_run_counts.append(len(runs))
+
+        if phase in _VERIFY_PHASES:
+            _tally_verify_card(t, phase, status, runs, panel_lanes, verdicts)
+    return {
+        "phase_durations": phase_durations,
+        "phase_counts": phase_counts,
+        "verdicts": verdicts,
+        "impl_run_counts": impl_run_counts,
+        "escape_count": escape_count,
+        "panel_lanes": panel_lanes,
+    }
+
+
 def _compute_kanban_metrics(
     db_path: Path,
     *,
@@ -694,33 +735,9 @@ def _compute_kanban_metrics(
 
             runs_by_task = _metric_runs(conn, [t["id"] for t in tasks])
 
-            phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
-            phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
-            verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("diff", "blackbox")}
-            impl_run_counts: list[int] = []
-            escape_count = 0
-            panel_lanes: dict[str, list[dict[str, Any]]] = {}
-
-            for t in tasks:
-                status = str(t.get("status") or "")
-                empty["totals"]["cards"] += 1
-                if status in ("done", "running", "blocked", "triage"):
-                    empty["totals"][status] += 1
-
-                if str(t.get("title") or "").lower().startswith("[escape]"):
-                    escape_count += 1
-
-                phase = classify_phase(t)
-                runs = runs_by_task.get(t["id"], [])
-
-                if phase in phase_counts:
-                    _record_phase(phase_counts, phase_durations, phase, status, t, runs)
-
-                if phase == "implement" and runs:
-                    impl_run_counts.append(len(runs))
-
-                if phase in _VERIFY_PHASES:
-                    _tally_verify_card(t, phase, status, runs, panel_lanes, verdicts)
+            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"])
+            phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
+            impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
 
             empty["totals"]["workstreams"] = len({str(t["tenant"]) for t in tasks if t.get("tenant")})
             _fill_phases(empty["phases"], phase_durations, phase_counts)
@@ -735,7 +752,7 @@ def _compute_kanban_metrics(
                 "verified_total": verified_total,
                 "escape_rate": round(escape_count / verified_total, 3) if verified_total else None,
             }
-            empty["verification_panels"] = _panel_block(panel_lanes)
+            empty["verification_panels"] = _panel_block(acc["panel_lanes"])
             return empty
     except sqlite3.Error:
         return empty
@@ -894,6 +911,63 @@ def _thread_card(
     }
 
 
+def _query_thread_task_rows(
+    conn: sqlite3.Connection, *, session_id: Optional[str], tenant: Optional[str], assignee: str, limit: int
+) -> list[dict[str, Any]]:
+    """Newest-first card rows scoped to ``tenant`` (or the chat ``session_id``) for ``assignee``."""
+    where = ["assignee = ?"]
+    params: list[Any] = [assignee]
+    if tenant:
+        where.append("tenant = ?")
+        params.append(tenant)
+    elif session_id:
+        _session_scope(conn, session_id, where, params)
+
+    task_cols = _table_columns(conn, "tasks")
+    task_extra = ", last_failure_error" if "last_failure_error" in task_cols else ""
+    return [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT id, title, assignee, status, tenant, session_id, skills,
+                   model_override, provider_override, block_kind,
+                   created_at, started_at, completed_at, result, body{task_extra}
+              FROM tasks
+             WHERE {' AND '.join(where)}
+             ORDER BY created_at DESC
+             LIMIT ?
+            """,
+            [*params, int(limit)],
+        ).fetchall()
+    ]
+
+
+def _build_thread_cards(
+    rows: list[dict[str, Any]],
+    runs_by_task: dict[str, list[dict[str, Any]]],
+    parents_by_child: dict[str, list[str]],
+) -> dict[str, Any]:
+    """``{cards, counts}`` with status, rejected/inconclusive verdict, and attention counts."""
+    counts = _empty_counts()
+    cards: list[dict[str, Any]] = []
+    now_ts = time.time()
+    for r in rows:
+        st = str(r.get("status") or "")
+        if st in counts:
+            counts[st] += 1
+        card = _thread_card(r, st, runs_by_task.get(r["id"], []), parents_by_child.get(r["id"], []), now_ts)
+        if card["verdict"] in _REJECT_VERDICTS:
+            counts["rejected"] += 1
+        elif card["verdict"] in _INCONCLUSIVE_VERDICTS:
+            counts["inconclusive"] += 1
+        cards.append(card)
+    counts["attention"] = (
+        counts["blocked"] + counts["triage"] + counts["rejected"] + counts["inconclusive"]
+    )
+    counts["total"] = len(cards)
+    return {"cards": cards, "counts": counts}
+
+
 def _thread_card_rows(
     db_path: Path,
     *,
@@ -910,57 +984,14 @@ def _thread_card_rows(
 
     try:
         with closing(conn):
-            where = ["assignee = ?"]
-            params: list[Any] = [assignee]
-            if tenant:
-                where.append("tenant = ?")
-                params.append(tenant)
-            elif session_id:
-                _session_scope(conn, session_id, where, params)
-
-            task_cols = _table_columns(conn, "tasks")
-            task_extra = ", last_failure_error" if "last_failure_error" in task_cols else ""
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT id, title, assignee, status, tenant, session_id, skills,
-                           model_override, provider_override, block_kind,
-                           created_at, started_at, completed_at, result, body{task_extra}
-                      FROM tasks
-                     WHERE {' AND '.join(where)}
-                     ORDER BY created_at DESC
-                     LIMIT ?
-                    """,
-                    [*params, int(limit)],
-                ).fetchall()
-            ]
-
+            rows = _query_thread_task_rows(conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
             task_ids = [r["id"] for r in rows]
             runs_by_task: dict[str, list[dict[str, Any]]] = {}
             parents_by_child: dict[str, list[str]] = {}
             if task_ids:
                 runs_by_task = load_runs_by_task(conn, task_ids)
                 parents_by_child = _card_parents(conn, task_ids)
-
-            counts = _empty_counts()
-            cards: list[dict[str, Any]] = []
-            now_ts = time.time()
             card_modes = _stamp_card_modes(rows, runs_by_task)
-            for r in rows:
-                st = str(r.get("status") or "")
-                if st in counts:
-                    counts[st] += 1
-                card = _thread_card(r, st, runs_by_task.get(r["id"], []), parents_by_child.get(r["id"], []), now_ts)
-                if card["verdict"] in _REJECT_VERDICTS:
-                    counts["rejected"] += 1
-                elif card["verdict"] in _INCONCLUSIVE_VERDICTS:
-                    counts["inconclusive"] += 1
-                cards.append(card)
-            counts["attention"] = (
-                counts["blocked"] + counts["triage"] + counts["rejected"] + counts["inconclusive"]
-            )
-            counts["total"] = len(cards)
-            return {"cards": cards, "counts": counts}, card_modes
+            return _build_thread_cards(rows, runs_by_task, parents_by_child), card_modes
     except sqlite3.Error:
         return empty
