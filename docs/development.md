@@ -51,7 +51,17 @@ dashboard/
   manifest.json              Hermes Dashboard API discovery manifest
   plugin_api.py              FastAPI router mounted at `/api/plugins/factonio/*`
 desktop/
-  plugin.js                  Zero-build ESM Desktop plugin (`/factonio`, right-sidebar tab, Settings page, status pill, `::your-turn`)
+  plugin.js                  GENERATED zero-build ESM Desktop plugin (`/factonio`, right-sidebar tab, Settings page, status pill, `::your-turn`); never hand-edit, run `bun run build:desktop`
+desktop-src/                 Strictly typed Desktop sources (layered: index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/)
+  pure/                      I/O-, React-, DOM- and SDK-free core + seeded fast-check `*.test.ts` suites (never bundled)
+scripts/
+  build-desktop.ts           Deterministic Bun.build of desktop-src/index.tsx -> desktop/plugin.js; `--check` is read-only
+  desktop-gate.ts            Read-only, out-of-tree-capable runner for the `desktop:*` gates
+package.json, bun.lock       Dev-only TypeScript toolchain (`"private": true`, devDependencies only)
+tsconfig.json                Strict TypeScript config (`strict`, `noUncheckedIndexedAccess`, `jsx: react-jsx`)
+.oxlintrc.json               oxlint rules (complexity <= 10, React hooks rules, no explicit any)
+.dependency-cruiser.cjs      Desktop import DAG, pure-core isolation and layering rules
+stryker.config.mjs           Stryker mutation config for desktop-src/pure/ (`break: 80`)
 skills/
   orchestrator/SKILL.md      Interactive coordinator workflow
   define/SKILL.md            Phase 1: repo exploration, spec.md + task DAG, private holdout/ checks
@@ -102,7 +112,7 @@ tools/
     update-readme-media/     Project-local contributor skill for auto-regenerating & QA'ing README visuals
 pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 10`) and mypy configuration (every production module + every script under `tools/`)
 .github/workflows/
-  ci.yml                     Lint & manifest (compileall, ruff, mypy, node --check, integrity), media freshness, pinned test suite
+  ci.yml                     Lint & manifest (compileall, ruff, mypy, node --check, Desktop bundle + `desktop:*` gates, integrity), media freshness, pinned test suite
 .factonio/
   verify.md, harness.json    Dogfooded black-box harness: Launch/Doctor/Drive/Evidence/Cleanup, feature map, required hooks
 docs/
@@ -117,6 +127,7 @@ docs/
 
 - **Hermes Agent** (with Python 3.14 runtime via `uv`, matching `.github/workflows/ci.yml`)
 - **Node.js 22.15+** (required by `tests/test_desktop_plugin.py`, which uses `node:module`'s `registerHooks`)
+- **Bun 1.4+** (Desktop contributors only: `bun install --frozen-lockfile` installs the dev-only TypeScript toolchain; end users installing the plugin never need it)
 - **`git`** and **`gh`** (authenticated via `gh auth login` for live GitHub workflows; unit tests do not make network calls)
 - Optional: **`uv`** / **`uvx`** (for `ruff`, `mypy` and syncing a local `hermes-agent` checkout) and **`ffmpeg`** + Chromium (only if regenerating README screenshots/GIFs)
 
@@ -132,7 +143,35 @@ hermes factonio init --apply-config
 hermes factonio doctor
 ```
 
-Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `dashboard/plugin_api.py`.
+Restart Hermes Desktop or reload plugins after rebuilding `desktop/plugin.js` (`bun run build:desktop`) or editing `dashboard/plugin_api.py`.
+
+## Desktop TypeScript source (`desktop-src/`)
+
+`desktop/plugin.js` is a committed, unminified, deterministic build of `desktop-src/index.tsx` and is marked `linguist-generated=true` in `.gitattributes`. **Never hand-edit or hand-resolve it.** Edit `desktop-src/**`, then regenerate:
+
+```bash
+bun install --frozen-lockfile        # once; dev-only toolchain into git-ignored node_modules/
+bun run build:desktop                # validates allowed imports + admission rules, then writes desktop/plugin.js
+bun run build:desktop -- --check     # read-only freshness check (CI / desktop-bundle-freshness hook)
+```
+
+On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bundle, resolve the conflicting `desktop-src/**` files, and run `bun run build:desktop` again.
+
+**Layers.** `index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/`, strictly downward and acyclic. `pure/` holds every decision (formatters, barrier redaction, repo drafts, trail folding, Markdown parsing, publish eligibility, panels, workstream units) and imports only `pure/` and `types/`: no React, DOM, `@hermes/plugin-sdk`, Node builtins or I/O. `api/` is the only layer that touches React hooks and SDK runtime values; `components/` and `views/` render TSX and delegate decisions to `pure/`.
+
+**Gates.** Each `bun run desktop:<gate>` goes through `scripts/desktop-gate.ts`, which never writes to the checkout: with a local `node_modules/` the read-only tools run in place, otherwise it installs `bun.lock` once into an out-of-tree cache under the system temp dir (keyed by the lockfile hash) and runs the gate in a temp staging copy. jscpd and Stryker always run in a staging copy, so `.stryker-tmp/` and reports never reach the checkout.
+
+| Gate | Command | Enforces |
+|---|---|---|
+| `desktop-bundle-freshness` | `bun run build:desktop -- --check` | `desktop/plugin.js` is byte-identical to a fresh build |
+| `desktop-typecheck` | `bun run desktop:typecheck` | `tsrs --noEmit` with the strict `tsconfig.json` |
+| `desktop-lint` | `bun run desktop:lint` | `oxlint --deny-warnings` with `.oxlintrc.json`: `eslint/complexity <= 10`, `react/rules-of-hooks`, `react/exhaustive-deps`, `typescript/no-explicit-any` |
+| `desktop-arch` | `bun run desktop:arch` | `dependency-cruiser` with `.dependency-cruiser.cjs`: no cycles, isolated `pure/`, downward layering |
+| `desktop-property-tests` | `bun run desktop:test` | `bun test desktop-src/pure`: seeded, deterministic `fast-check` properties and boundary tests |
+| `desktop-code-health` | `bun run desktop:health` | `jscpd@4.0.5`: under 5% duplicated production code (tests excluded) |
+| `desktop-mutation` | `bun run desktop:mutation` (`-- --all`) | Stryker (`stryker.config.mjs`): `>= 80%` of mutants killed in the `desktop-src/pure/*.ts` files changed since `merge-base($FACTONIO_BASE_REF, HEAD)` (default `HEAD`: uncommitted changes); exits 0 with a `skipped` JSON summary when none changed. `--all` mutates the whole pure core |
+
+**Tests.** Put pure-core tests next to the module as `desktop-src/pure/<module>.test.ts`, importing only `bun:test`, `fast-check`, `pure/` and `types/`. Pass a fixed `{ seed, numRuns }` to every `fc.assert`, never read the wall clock or `Math.random`, and keep each file fast: Stryker reruns the whole suite once per mutant. Test files are type-checked and linted but never bundled. When `desktop:mutation` reports survivors, add assertions that pin the exact output rather than loosening `break: 80`.
 
 ## Test suites and checks
 
@@ -147,6 +186,7 @@ Restart Hermes Desktop or reload plugins after editing `desktop/plugin.js` or `d
 | Standalone eval (no site-packages) | `python3 -S tools/eval_skills.py bloat skills/implement --json` | Python 3.12+ |
 | Harness self-check and read-only audit | `hermes factonio harness check "$PWD" --run-doctor --run-hooks --json` and `hermes factonio harness audit "$PWD" --json` (in a throwaway `HERMES_HOME`, see `.factonio/verify.md`) | Hermes Agent |
 | Desktop JS syntax check | `node --check desktop/plugin.js` | Node 22+ |
+| Desktop bundle freshness and TypeScript gates | `bun run build:desktop -- --check`, `bun run desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` (see [Desktop TypeScript source](#desktop-typescript-source-desktop-src)) | Bun 1.4+ |
 | Manifest, skills & doc links | `uv run --with pyyaml python tools/check_repo_integrity.py` | `uv` (or Python + `pyyaml`) |
 | Mutation gate (all 8 Pure Core modules) | `python3 tools/mutation_check.py --all --json` (or `--files <module>` / `--base origin/main`) | Python 3.12+ |
 | Formal models (Quint, `--backend typescript`) | `python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json` and `python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json` | Node 22+ (`npx`) |
@@ -182,24 +222,24 @@ PYTHONPATH="$PWD/../hermes-agent" ../hermes-agent/.venv/bin/python -m unittest d
 
 Every Python test runs inside `tests._env.isolated_hermes_home()`, which creates a temporary `HOME` and `HERMES_HOME` (`kanban.db`, `workspaces/`, `config.yaml`, `plugin-data/`) and clears Hermes's cached SQLite initialization paths. Running the test suite never reads or modifies your real `~/.hermes`.
 
-### How Desktop UI tests work without a build step
+### How Desktop UI tests exercise the generated bundle
 
-`tests/test_desktop_plugin.py` executes the real `desktop/plugin.js` directly in Node.js using `node:module` `registerHooks` to stub `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime` in memory. It verifies:
+`tests/test_desktop_plugin.py` executes the committed `desktop/plugin.js` directly in Node.js using `node:module` `registerHooks` to stub `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime` in memory. It verifies:
 
 - Settings landing page registration and older-host compatibility
 - `/factonio` Overview / Decisions / Repositories tabs (ARIA keyboard navigation, `?tab=` / `?tenant=` deep links, governance alerts, model routing strip), dashboard metrics, Auxiliary Models deep-links, and the editable Registered Repositories table (dirty tracking, validation, background-refresh isolation, error preservation, `PATCH` payload filtering)
 - Docked right-sidebar Factonio tab (visibility-aware polling, workstream grouping, phase pipeline resolution across multi-round verification, disjoint status tiles and Phase select, human-turn-first card order, compact strips, Reply in chat prefill, card detail drawer, external URL sanitization)
 - Hermes's official Desktop SDK surface lint (`hermes_cli.plugin_validate_desktop`) and theme-token-only CSS checks
 
-No `npm install`, bundler, or build artifact is required.
+The Python suites need no `bun install`: they test the committed bundle, while the `desktop:*` gates cover `desktop-src/`.
 
 ## CI workflows
 
 Factonio runs two GitHub Actions workflows:
 
 1. **`.github/workflows/ci.yml`** (runs on pushes to `main`, non-draft pull requests, and `workflow_dispatch`):
-   - **Lint & manifest:** Runs `compileall`, `uvx ruff check .` and `uvx mypy` (both configured only by `pyproject.toml`), `node --check desktop/plugin.js`, and `tools/check_repo_integrity.py`.
-   - **README media freshness:** Ensures PRs modifying `desktop/plugin.js` or `tools/capture_readme_media.py` also refresh `docs/images/`, unless the PR carries the `no-visual-change` label.
+   - **Lint & manifest:** Runs `compileall`, `uvx ruff check .` and `uvx mypy` (both configured only by `pyproject.toml`), `node --check desktop/plugin.js`, `bun run build:desktop -- --check`, every `bun run desktop:*` gate (`desktop:mutation` diffs against the PR base), and `tools/check_repo_integrity.py`.
+   - **README media freshness:** Ensures PRs modifying `desktop/plugin.js`, `desktop-src/` or `tools/capture_readme_media.py` also refresh `docs/images/`, unless the PR carries the `no-visual-change` label.
    - **Test suite on Hermes (pinned):** Checks out `NousResearch/hermes-agent` at `HERMES_REF`, syncs with `uv`, and runs all unit and Desktop UI tests.
    - **CI passed:** Single aggregator check required by branch protection on `main`.
 2. **`.github/workflows/hermes-upstream.yml`** (runs daily and on `workflow_dispatch`):
@@ -225,4 +265,4 @@ python3 tools/capture_readme_media.py --capture --only sidebar,workflow --qa-dir
 python3 tools/capture_readme_media.py --capture --only all --qa-dir /tmp/factonio-media-qa
 ```
 
-Valid `--only` targets: `all`, `dashboard`, `sidebar`, `settings`, `workflow`, `repo-editor`, `architecture`. Always visually inspect the regenerated PNGs and `--qa-dir` keyframes before committing (and delete the temporary `--qa-dir` folder afterward). For non-visual refactors to `desktop/plugin.js`, skip media churn and add the `no-visual-change` label to the PR.
+Valid `--only` targets: `all`, `dashboard`, `sidebar`, `settings`, `workflow`, `repo-editor`, `architecture`. Always visually inspect the regenerated PNGs and `--qa-dir` keyframes before committing (and delete the temporary `--qa-dir` folder afterward). For non-visual refactors to `desktop-src/` (and the regenerated `desktop/plugin.js`), skip media churn and add the `no-visual-change` label to the PR.

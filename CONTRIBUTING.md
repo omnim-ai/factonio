@@ -48,6 +48,20 @@ node --check desktop/plugin.js
 python3 tools/check_repo_integrity.py
 ```
 
+Desktop UI work happens in the strictly typed TypeScript sources under `desktop-src/`, never in the generated `desktop/plugin.js`. Install the pinned dev-only toolchain once with [Bun](https://bun.sh) 1.4+ (end users never need it), rebuild, and run the Desktop gates:
+
+```bash
+bun install --frozen-lockfile        # devDependencies only; node_modules/ is git-ignored
+bun run build:desktop                # regenerate desktop/plugin.js from desktop-src/ (deterministic)
+bun run build:desktop -- --check     # read-only: fails if desktop/plugin.js is stale
+bun run desktop:typecheck            # tsrs --noEmit, strict tsconfig.json
+bun run desktop:lint                 # oxlint: complexity <= 10, React hooks rules, no explicit any
+bun run desktop:arch                 # dependency-cruiser: acyclic layers, isolated pure core
+bun run desktop:test                 # seeded fast-check + bun test over desktop-src/pure/
+bun run desktop:health               # jscpd: <= 5% duplicated code
+bun run desktop:mutation             # Stryker on changed desktop-src/pure/*.ts (>= 80% killed); -- --all for every module
+```
+
 See [docs/development.md](docs/development.md) for full environment details, running against a pinned `hermes-agent` checkout, and regenerating README screenshots and animations.
 
 ## Core invariants
@@ -56,15 +70,16 @@ Every contribution must preserve these invariants:
 
 1. **The `holdout/` information barrier.** Implementation workers (`factonio:implement`), Design workers (`factonio:design`), and Diff Verification (`factonio:verify-diff`) must never receive or read `holdout/` paths or contents. Black-Box Verification (`factonio:verify-blackbox`) must never inspect source files or `git diff`.
 2. **Exact-HEAD verification and merge gate.** Pull requests are only merged when live GitHub CI is green, both isolated verification checks passed, and the live PR `head_sha` matches the verified commit SHA.
-3. **Zero-build Desktop UI on public SDK surfaces.** `desktop/plugin.js` must remain a standalone ES module importing only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`, using host CSS theme tokens only (no private host imports, no build step, no hardcoded light/dark palette surfaces).
+3. **Zero-build Desktop UI on public SDK surfaces.** `desktop/plugin.js` must remain a standalone ES module importing only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`, using host CSS theme tokens only (no private host imports, no install or build step for end users, no hardcoded light/dark palette surfaces).
 4. **Isolated tests.** Every test must use `tests._env.isolated_hermes_home()` and never read or mutate the operator's real `~/.hermes` or `kanban.db`.
+5. **`desktop/plugin.js` is generated: never hand-edit or hand-resolve it.** It is committed and marked `linguist-generated=true` in `.gitattributes` (collapsed in GitHub reviews). Edit `desktop-src/**`, then run `bun run build:desktop`; on a merge or rebase conflict in `desktop/plugin.js`, resolve the conflicting `desktop-src/**` files and regenerate the bundle instead of editing it. CI and the `desktop-bundle-freshness` hook fail on a stale bundle.
 
 ## Pull requests
 
 - **Keep each PR to one focused change.** Use a clear, descriptive title such as `feat(desktop): add phase filter persistence` or `fix(repos): reject branch names containing '..'`.
 - **Say why, then what, then how you know it works.** Include the exact commands you ran and their outcomes, plus anything you could not check. For bugs, describe the failing behavior before the fix and the verified behavior afterward.
 - **CI must pass before merging.** `main` is protected and requires the `CI passed` check (lint, manifest/link integrity, README media freshness, and full test suite against the pinned Hermes Agent commit). Draft PRs skip CI until marked ready for review.
-- **Keep README screenshots and GIFs fresh on UI PRs.** Any PR that changes `desktop/plugin.js` or `tools/capture_readme_media.py` must regenerate and visually verify the affected assets in `docs/images/` using the project skill [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) (`python3 tools/capture_readme_media.py --capture`), **or** carry the `no-visual-change` label when the change has no visible effect. CI enforces this automatically in the **README media freshness** job, and code reviewers verify the rendered diffs. If you use Hermes, Codex, or Claude Code, trust/load `.agents/skills/` so your agent runs this workflow for you automatically.
+- **Keep README screenshots and GIFs fresh on UI PRs.** Any PR that changes `desktop/plugin.js`, `desktop-src/` or `tools/capture_readme_media.py` must regenerate and visually verify the affected assets in `docs/images/` using the project skill [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) (`python3 tools/capture_readme_media.py --capture`), **or** carry the `no-visual-change` label when the change has no visible effect. CI enforces this automatically in the **README media freshness** job, and code reviewers verify the rendered diffs. If you use Hermes, Codex, or Claude Code, trust/load `.agents/skills/` so your agent runs this workflow for you automatically.
 - **Update relevant docs.** Keep [README.md](README.md) and `docs/` in sync when behavior, CLI flags, APIs, or workflows change.
 - **Test observable behavior.** Prefer tests that exercise real state transitions, API responses, CLI exit codes, and DOM interactions rather than asserting that an internal helper was merely called.
 - **Preserve authorship.** Keep contributor authorship and attribution intact when rebasing, fixing, or building on someone else's PR.
@@ -76,7 +91,7 @@ Every contribution must preserve these invariants:
 | Orchestrator, repos, config, watchdog, metrics | [docs/architecture.md](docs/architecture.md), [README.md](README.md) | Full `unittest` suite (`test_orchestrator_and_repos.py`, `test_profile_and_models.py`, `test_watchdog_metrics_api.py`), including concurrency and `holdout/` barrier tests |
 | Bundled phase skills (`skills/*/SKILL.md`) | [docs/architecture.md](docs/architecture.md) | `tools/check_repo_integrity.py` and `tests/test_plugin_registration.py`; verify skill instructions do not leak `holdout/` or bypass merge gates |
 | CLI commands, agent tools, `plugin.yaml` | [README.md](README.md), [docs/architecture.md](docs/architecture.md) | `tests/test_cli_and_tools.py`, `tests/test_plugin_registration.py`, `tools/check_repo_integrity.py` |
-| Dashboard API & Desktop UI (`dashboard/`, `desktop/plugin.js`) | [README.md](README.md), [docs/development.md](docs/development.md); follow [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) to refresh `docs/images/` | `node --check desktop/plugin.js`, `tests/test_desktop_plugin.py` (including Desktop SDK surface lint), `tests/test_watchdog_metrics_api.py`, and `python3 tools/capture_readme_media.py --capture` (or `no-visual-change` label if non-visual) |
+| Dashboard API & Desktop UI (`dashboard/`, `desktop-src/`, generated `desktop/plugin.js`) | [README.md](README.md), [docs/development.md](docs/development.md); follow [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) to refresh `docs/images/` | `bun run build:desktop -- --check`, all `bun run desktop:*` gates, `node --check desktop/plugin.js`, `tests/test_desktop_plugin.py` (including Desktop SDK surface lint), `tests/test_watchdog_metrics_api.py`, and `python3 tools/capture_readme_media.py --capture` (or `no-visual-change` label if non-visual) |
 | Docs, templates, or CI workflows | [docs/development.md](docs/development.md), [CONTRIBUTING.md](CONTRIBUTING.md) | `python3 tools/check_repo_integrity.py` |
 
 Keep `README.md` concise and scannable; put deep architectural or development reference material under `docs/`.

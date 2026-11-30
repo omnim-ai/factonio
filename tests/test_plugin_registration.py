@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -814,7 +815,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 5 and cells[0] not in ("Rule", "---"):
                 rows[cells[0]] = cells[1:]
-        self.assertEqual(len(rows), 21, rows)
+        self.assertEqual(len(rows), 28, rows)
 
         def row(prefix: str) -> list[str]:
             return next(v for k, v in rows.items() if k.startswith(prefix))
@@ -854,6 +855,29 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("tests/test_dashboard_identity_and_settings.py", row("Atomic, locked `config.save_settings`")[0])
         self.assertIn("tests/test_verify_harness.py", row("Simplified `visual_diff` gate")[0])
         self.assertIn("tests/test_eval_skills.py", row("Allowlist-first, fail-closed `eval_skills.py`")[0])
+        # Desktop TypeScript (desktop-src/) verification stack: one row per gate, each naming its hook.
+        self.assertIn("never hand-edit or hand-resolve `desktop/plugin.js`",
+                      next(k for k in rows if k.startswith("Desktop single-source bundle")))
+        self.assertIn("`desktop-bundle-freshness`", row("Desktop single-source bundle")[0])
+        self.assertIn("`desktop-typecheck`", row("Desktop strict TypeScript")[0])
+        self.assertEqual(row("Desktop strict TypeScript")[1], "Types")
+        for prefix, hook, rung in (
+            ("Desktop lint", "`desktop-lint`", "Lint/CI + Harness"),
+            ("Desktop acyclic layered DAG", "`desktop-arch`", "Architecture + Harness"),
+            ("Desktop deterministic pure-core property suite", "`desktop-property-tests`", "Harness + Test"),
+            ("Desktop DRY clones", "`desktop-code-health`", "Harness"),
+            ("Desktop differential mutation kill rate", "`desktop-mutation`", "Harness"),
+        ):
+            self.assertIn(hook, row(prefix)[0], prefix)
+            self.assertEqual(row(prefix)[1], rung, prefix)
+        self.assertIn("`.oxlintrc.json`", row("Desktop lint")[0])
+        self.assertIn("`.dependency-cruiser.cjs`", row("Desktop acyclic layered DAG")[0])
+        self.assertIn("`desktop-arch-purity-sensitivity`", row("Desktop acyclic layered DAG")[0])
+        self.assertIn("`stryker.config.mjs`", row("Desktop differential mutation kill rate")[0])
+        hooks = {h["name"]: h for h in json.loads(self._read(".factonio/harness.json"))["hooks"]}
+        for name in ("desktop-bundle-freshness", "desktop-typecheck", "desktop-lint", "desktop-arch",
+                     "desktop-property-tests", "desktop-code-health", "desktop-mutation"):
+            self.assertIs(hooks[name]["optional"], False, name)
         for enforcer, *_ in rows.values():
             for path in re.findall(r"`((?:tests|tools)/[\w./]+\.py|pyproject\.toml|\.github/workflows/ci\.yml)`", enforcer):
                 self.assertTrue((PLUGIN_ROOT / path).is_file(), path)

@@ -33,6 +33,11 @@
       "node --check desktop/plugin.js",
       "bun run build:desktop -- --check",
       "bun run desktop:typecheck",
+      "bun run desktop:lint",
+      "bun run desktop:arch",
+      "bun run desktop:test",
+      "bun run desktop:health",
+      "bun run desktop:mutation -- --all",
       "uv run --with pyyaml python tools/check_repo_integrity.py",
       "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
       "python3 tools/code_health_check.py --json",
@@ -533,14 +538,23 @@
       "paths": [
         "desktop/**",
         "desktop-src/**",
-        "scripts/**"
+        "scripts/**",
+        ".oxlintrc.json",
+        ".dependency-cruiser.cjs",
+        "stryker.config.mjs"
       ],
       "commands": [
         "node --check desktop/plugin.js",
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_desktop_plugin tests.test_desktop_sidebar_ia_v2 tests.test_desktop_sidebar_archive -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_desktop_plugin tests.test_desktop_sidebar_ia_v2 tests.test_desktop_sidebar_archive -v'",
+        "bun run desktop:lint",
+        "bun run desktop:arch",
+        "bun run desktop:test",
+        "bun run desktop:health",
+        "bun run desktop:mutation"
       ],
       "scenarios": [
         "Zero-build ESM importing only @hermes/plugin-sdk, react and react/jsx-runtime",
+        "Desktop verification stack (scripts/desktop-gate.ts, read-only, out-of-tree when node_modules/ is absent): `desktop:lint` runs oxlint --deny-warnings with .oxlintrc.json (eslint/complexity <= 10, react/rules-of-hooks, react/exhaustive-deps, typescript/no-explicit-any as errors); `desktop:arch` runs dependency-cruiser with .dependency-cruiser.cjs (no cycles, pure/ imports only pure/ and types/, strict downward layering index.tsx -> views -> components -> api -> pure | styles | types, React runtime only in api/); `desktop:test` runs the deterministic seeded fast-check + bun:test suites desktop-src/pure/*.test.ts (never bundled); `desktop:health` runs jscpd 4.0.5 (<= 5% clones, tests excluded); `desktop:mutation` runs Stryker (stryker.config.mjs, break 80) on changed desktop-src/pure/*.ts since merge-base(FACTONIO_BASE_REF, HEAD), exiting 0 with a skipped JSON summary when none changed, and `--all` over the whole pure core",
         "desktop-src/ is a strictly typed, acyclic layered architecture (index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/): pure/ imports only pure/ and types/ (no React, DOM, SDK or I/O), React hooks and SDK runtime values enter only through api/runtime.ts, all UI is standard .tsx JSX with no `any` escapes, and every function has cyclomatic complexity <= 10",
         "desktop/plugin.js is generated from the strictly typed desktop-src/index.tsx by `bun run build:desktop` (deterministic Bun.build, production JSX runtime regardless of NODE_ENV, fail-closed import / admission check) and `bun run build:desktop -- --check` fails when it is stale",
         "`/factonio` is an ARIA tablist (Overview / Decisions / Repositories; ArrowLeft / ArrowRight / Home / End wrap, roving tabIndex, only the active tabpanel mounted); resolvePageTab maps `?tab=` (trimmed, case-insensitive) first, then `?tenant=` to Decisions, failing closed to Overview",
@@ -855,6 +869,44 @@
       "command": "python3 tools/eval_skills.py bloat skills --fail-on-over-budget",
       "optional": false,
       "description": "Every bundled skill stays within the 4,500-token hard bloat budget."
+    },
+    {
+      "name": "desktop-lint",
+      "kind": "static_check",
+      "command": "bun run desktop:lint",
+      "optional": false,
+      "description": "oxlint --deny-warnings over desktop-src/ and scripts/ with .oxlintrc.json: eslint/complexity <= 10, react/rules-of-hooks, react/exhaustive-deps and typescript/no-explicit-any are errors."
+    },
+    {
+      "name": "desktop-arch",
+      "kind": "architecture",
+      "command": "bun run desktop:arch",
+      "optional": false,
+      "description": "dependency-cruiser with .dependency-cruiser.cjs: zero cycles, an I/O-, React-, DOM- and SDK-free desktop-src/pure/ (imports only pure/ and types/) and strict downward layering index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/."
+    },
+    {
+      "name": "desktop-property-tests",
+      "kind": "property_test",
+      "command": "bun run desktop:test",
+      "optional": false,
+      "description": "Deterministic seeded fast-check properties and boundary tests over every desktop-src/pure/ module (bun test desktop-src/pure; test files never reach desktop/plugin.js)."
+    },
+    {
+      "name": "desktop-code-health",
+      "kind": "code_health",
+      "command": "bun run desktop:health",
+      "optional": false,
+      "description": "Pinned jscpd 4.0.5 DRY check over desktop-src/ production .ts/.tsx (tests excluded), failing at >= 5% duplication; runs in a temp staging copy.",
+      "max_clone_percent": 5
+    },
+    {
+      "name": "desktop-mutation",
+      "kind": "mutation",
+      "command": "bun run desktop:mutation",
+      "optional": false,
+      "description": "Differential Stryker mutation (stryker.config.mjs, command runner `bun test desktop-src/pure`) of desktop-src/pure/*.ts changed since merge-base(FACTONIO_BASE_REF, HEAD) in a temp staging copy; the pure-core tests must kill >= min_kill_rate percent (`bun run desktop:mutation -- --all` mutates the whole pure core).",
+      "min_kill_rate": 80,
+      "changed_only": true
     }
   ],
   "sensitivity_probes": [
@@ -887,6 +939,13 @@
       "verified_commit": "dedf7c2b44f119be2827ca4364dce84fb06c7c10",
       "verified_at": "2026-11-30T12:51:07Z",
       "exit_code": 1
+    },
+    {
+      "name": "desktop-arch-purity-sensitivity",
+      "command": "bun run desktop:arch",
+      "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; cp -R desktop-src scripts package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { useState } from \\\"react\\\"\\nexport const leak = useState\\n\" >> \"$d/desktop-src/pure/cards.ts\" && bun \"$d/scripts/desktop-gate.ts\" arch'",
+      "timeout": 600,
+      "description": "The desktop-arch gate passes on desktop-src/ and rejects a temp copy whose pure core imports React (pure-core-isolation and react-runtime-only-in-api violations); the copy runs the real scripts/desktop-gate.ts out of tree (read-only)."
     }
   ],
   "discovered_surfaces": {
