@@ -8,6 +8,34 @@ Supporting detail for `skills/build/SKILL.md`. The skill is the operational cont
 2. Read the Card's Unit section, `spec.md` (if present), and the Repository's `AGENTS.md` or contributing guidelines.
 3. Inspect existing code and tests before editing; match Repository conventions and reuse existing utilities.
 4. When an Approved Design directory is linked, treat `DESIGN.md` and its previews/tokens as binding UI acceptance criteria alongside `spec.md`.
+5. On brownfield and external Repositories, the target Repository's own `AGENTS.md`, contributing guides, and established architectural idioms govern (see below).
+
+### Brownfield and external Repositories
+
+Factonio's own layering (a pure core module, thin adapters, `.factonio/` hooks) is one way to meet the Pre-PR verification contract, not a structure to impose. Read the target Repository's `AGENTS.md`, contributing guides, lint config, and neighbouring code first, then express each rule in that stack's idiom:
+
+| Stack | Idiomatic home for policy and invariants | Do not force |
+| --- | --- | --- |
+| Rails | model validations and callbacks backed by migration constraints (`null: false`, unique indexes, foreign keys); service objects only where the codebase already uses them | a separate pure-core package beside ActiveRecord models |
+| Django | model `constraints` / `UniqueConstraint`, `clean()` and form/serializer validation, `transaction.atomic` | moving model logic out of models or bypassing the ORM |
+| React | hooks, reducers, and selectors that keep pure logic out of render; the Repository's existing state library | a new store, layer, or folder convention |
+| Go | small packages, explicit `error` returns, interfaces declared at the consumer, table-driven tests | Python-style module layering or extra interfaces with one implementer |
+| Rust | modules and traits, `Result` error types, newtypes and enums that make invalid states unrepresentable | runtime validators the type system already guarantees |
+
+Apply the contract rules only where relevant to the diff and stack:
+
+- **Pure Core vs Thin Shell:** applies when the diff adds or moves a decision (validation, policy, state transition); keep it in the place the Repository already tests, and never re-derive it in a handler, view, or component. A framework's own controller/model split already satisfies it.
+- **DB-level constraints:** apply when the diff changes a schema, migration, or persisted model; use the Repository's migration tool and ORM constraint idiom. They do not apply to a diff with no persisted state.
+- **git `-z` plumbing:** applies only when the diff shells out to `git` or parses its output; it is irrelevant to ordinary application code.
+
+When the Repository's documented convention conflicts with a Factonio habit, follow the Repository and note the choice under `## Tradeoffs` in the PR briefing.
+
+### Parallel Worktrees and clean-Worktree setup
+
+Several Build Cards can run in parallel Worktrees of the same Repository on one machine, so:
+
+- **Dynamic ports:** bind dev servers, test servers, and fixtures to an ephemeral port (`:0`, `PORT=0`, `listen(0)`) or an env-driven port (`PORT`, `DATABASE_URL`, `REDIS_URL`) and read the bound port back; never hardcode a localhost port that two Worktrees would collide on. Prefer per-Worktree temp directories, databases, and socket paths for the same reason.
+- **Clean-Worktree setup in `AGENTS.md`:** a fresh Worktree lacks gitignored files (`.env`, `node_modules/`, virtualenvs, build output, local databases). When setup was not obvious, document it in the Repository's `AGENTS.md` (bootstrap and dependency-install commands, env/fixture setup, port variables, and the exact test commands) so the next Worktree and every Verify worker can start from a clean checkout. Keep that edit in scope: only when the Unit touches setup or the missing step blocked you.
 
 ### Scope before writing
 
@@ -95,7 +123,7 @@ A `bug` Workstream's Define Card authors one failing regression test under `runs
 
 ## Pre-PR verification contract (long form)
 
-Code Check enforces these non-secret rules:
+Code Check enforces these non-secret rules, applied where relevant to the diff and Repository stack (see `### Brownfield and external Repositories` above; on external Repositories the target Repository's `AGENTS.md`, contributing guides, and idioms govern how each rule is expressed):
 
 - Pure Core vs Thin Shell: decisions (validation, policy, state transitions) live in the pure core; adapters (CLI, HTTP, UI, DB, filesystem, subprocess) only gather inputs, call the core, and render. No shadow policy in adapters.
 - DB/Schema invariants: enforce invariants with constraints, types, or one canonical validator, not scattered ad-hoc checks; migrations are idempotent and safe to re-run.
