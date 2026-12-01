@@ -764,6 +764,85 @@ class TestTriStateVerdicts(_SeededHome):
         self.assertEqual(r.json()["counts"]["attention"], 5)
 
 
+def _seed_window_tasks(db_path: Path, now_ts: float, slack: float = 0) -> None:
+    """Four cards straddling the 1d and 3d window boundaries by `slack` (+1s) seconds."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    ages = {"t_1d_in": 86400 - slack, "t_1d_out": 86401 + slack, "t_3d_in": 259200 - slack, "t_3d_out": 259201 + slack}
+    with connect_closing(db_path=db_path) as conn:
+        for tid, age in ages.items():
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at)"
+                " VALUES (?, ?, 'factonio', 'todo', 'ws-win', 's_win', ?, ?)",
+                (tid, f"[define] {tid}", json.dumps(["factonio:define"]), now_ts - age),
+            )
+        conn.commit()
+
+
+class TestShortRanges(unittest.TestCase):
+    BAD_RANGES = ("2d", "24h", "1D", "3D", " 1d", "1d ", "3d\n", "", "7")
+
+    def test_range_seconds_order_and_default(self):
+        import inspect
+
+        from factonio import metrics
+
+        self.assertEqual(list(metrics.RANGE_SECONDS), ["1d", "3d", "7d", "30d", "90d", "all"])
+        self.assertEqual((metrics.RANGE_SECONDS["1d"], metrics.RANGE_SECONDS["3d"]), (86400, 259200))
+        self.assertEqual(inspect.signature(metrics.compute_metrics).parameters["range_key"].default, "30d")
+
+    def test_compute_metrics_1d_3d_cutoffs_include_boundary(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            now_ts = time.time()
+            _seed_window_tasks(home / "kanban.db", now_ts)
+            cards = {
+                r: metrics.compute_metrics(home / "kanban.db", range_key=r, now=now_ts)["totals"]["cards"]
+                for r in ("1d", "3d", "7d", "all")
+            }
+            self.assertEqual(cards, {"1d": 1, "3d": 3, "7d": 4, "all": 4})
+            self.assertEqual(metrics.compute_metrics(home / "kanban.db", range_key="1d", now=now_ts)["range"], "1d")
+
+    def test_compute_metrics_trail_decisions_follow_1d_3d_windows(self):
+        from factonio import metrics, trail
+
+        with isolated_hermes_home() as home:
+            logged = time.time()
+            trail.log_decision("explicit:window", tenant="ws-win")
+            db = home / "kanban.db"
+
+            def count(r: str, later: float) -> int:
+                return metrics.compute_metrics(db, range_key=r, now=logged + later)["trail"]["decision_count"]
+
+            self.assertEqual(count("1d", 86400 - 60), 1)
+            self.assertEqual(count("1d", 86400 + 60), 0)
+            self.assertEqual(count("3d", 259200 - 60), 1)
+            self.assertEqual(count("3d", 259200 + 60), 0)
+
+    def test_compute_metrics_rejects_non_literal_ranges(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            for bad in self.BAD_RANGES:
+                with self.assertRaisesRegex(ValueError, "1d, 3d, 7d, 30d, 90d, all"):
+                    metrics.compute_metrics(home / "kanban.db", range_key=bad)
+
+    def test_metrics_api_default_short_ranges_and_422(self):
+        with isolated_hermes_home() as home:
+            now_ts = time.time()
+            # The route reads the wall clock, so keep a margin around each boundary.
+            _seed_window_tasks(home / "kanban.db", now_ts, slack=600)
+            client = _client(_load_plugin_api("factonio_test_plugin_api_short_ranges"))
+            base = "/api/plugins/factonio/metrics"
+            self.assertEqual(client.get(base).json()["range"], "30d")
+            for r, cards in (("1d", 1), ("3d", 3), ("7d", 4), ("30d", 4), ("90d", 4), ("all", 4)):
+                resp = client.get(base, params={"range": r})
+                self.assertEqual(resp.status_code, 200, r)
+                self.assertEqual((resp.json()["range"], resp.json()["totals"]["cards"]), (r, cards))
+            for bad in self.BAD_RANGES:
+                self.assertEqual(client.get(base, params={"range": bad}).status_code, 422, repr(bad))
+
 
 def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
     """Workstream cards stamped the way `orchestrator.start_workstream` stamps them."""

@@ -148,9 +148,9 @@ export const SHA_SHORT = 12
 
 export const HISTORY_LIMIT = 100
 
-export const RANGES = ['7d', '30d', '90d', 'all']
+export const RANGES = ['1d', '3d', '7d', '30d', '90d', 'all']
 
-export const RANGE_LABEL: Readonly<Record<string, string>> = { '7d': 'Last 7 days', '30d': 'Last 30 days', '90d': 'Last 90 days', all: 'All time' }
+export const RANGE_LABEL: Readonly<Record<string, string>> = { '1d': 'Last 24 hours', '3d': 'Last 3 days', '7d': 'Last 7 days', '30d': 'Last 30 days', '90d': 'Last 90 days', all: 'All time' }
 
 export const PHASE_DURATION_ROWS = ['define', 'design', 'implement', 'verify-diff', 'verify-blackbox']
 

@@ -655,7 +655,7 @@ export const MODELS_DATA = {
 export function metricsHistory(path = '') {
   const params = new URLSearchParams(String(path).split('?')[1] || '');
   const since = params.get('since') || 'all';
-  const days = { '7d': 7, '30d': 30, '90d': 90 }[since] ?? null;
+  const days = { '1d': 1, '3d': 3, '7d': 7, '30d': 30, '90d': 90 }[since] ?? null;
   const SRC = ['merge', 'merge', 'retro', 'merge', 'panel_consensus', 'merge', 'merge', 'retro', 'merge', 'panel_consensus', 'merge', 'merge', 'panel_consensus', 'merge'];
   const DIFF = [0.78, 0.80, 0.79, 0.82, 0.83, 0.81, 0.84, 0.85, 0.84, 0.86, 0.87, 0.86, 0.88, 0.88];
   const BB = [0.70, 0.72, 0.73, 0.72, 0.75, 0.76, 0.75, 0.78, 0.79, 0.78, 0.80, 0.81, 0.80, 0.82];
@@ -680,6 +680,44 @@ export function metricsHistory(path = '') {
 }
 
 export const METRICS_BY_RANGE = {
+  '1d': {
+    range: '1d',
+    totals: { workstreams: 2, done: 5, running: 2, blocked: 0 },
+    verification: {
+      diff:     { pass: 2, reject: 0, pass_rate: 1.0 },
+      blackbox: { pass: 1, reject: 1, pass_rate: 0.5 },
+    },
+    escapes: { count: 0, verified_total: 1, escape_rate: 0.0 },
+    rework: { avg_runs_per_implement_card: 1.0, cards_with_rework: 0, first_pass_rate: 1.0 },
+    verification_panels: { total: 0, pass: 0, reject: 0, inconclusive: 0, pending: 0, disagreements: 0 },
+    history: { snapshot_count: 0, latest_ts: null },
+    phases: {
+      define:            { count: 1, done: 1, median_seconds: 160, p90_seconds: 160 },
+      design:            { count: 0, done: 0, median_seconds: null, p90_seconds: null },
+      implement:         { count: 2, done: 1, median_seconds: 540, p90_seconds: 540 },
+      'verify-diff':     { count: 2, done: 2, median_seconds: 120, p90_seconds: 150 },
+      'verify-blackbox': { count: 2, done: 2, median_seconds: 230, p90_seconds: 260 },
+    },
+  },
+  '3d': {
+    range: '3d',
+    totals: { workstreams: 4, done: 12, running: 2, blocked: 0 },
+    verification: {
+      diff:     { pass: 4, reject: 1, pass_rate: 0.8 },
+      blackbox: { pass: 3, reject: 1, pass_rate: 0.75 },
+    },
+    escapes: { count: 0, verified_total: 3, escape_rate: 0.0 },
+    rework: { avg_runs_per_implement_card: 1.25, cards_with_rework: 1, first_pass_rate: 0.75 },
+    verification_panels: { total: 1, pass: 0, reject: 1, inconclusive: 0, pending: 0, disagreements: 1 },
+    history: { snapshot_count: 1, latest_ts: null },
+    phases: {
+      define:            { count: 3, done: 3, median_seconds: 170, p90_seconds: 260 },
+      design:            { count: 1, done: 1, median_seconds: 380, p90_seconds: 380 },
+      implement:         { count: 4, done: 3, median_seconds: 560, p90_seconds: 980 },
+      'verify-diff':     { count: 5, done: 4, median_seconds: 125, p90_seconds: 210 },
+      'verify-blackbox': { count: 4, done: 3, median_seconds: 235, p90_seconds: 400 },
+    },
+  },
   '30d': {
     range: '30d',
     totals: { workstreams: 18, done: 74, running: 2, blocked: 0 },

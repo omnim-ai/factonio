@@ -1690,7 +1690,7 @@ def _parser_metrics(sub: Any) -> Any:
     p.add_argument("--history", action="store_true", help="Show long-term metric snapshots (oldest first).")
     p.add_argument("--snapshot", action="store_true", help="Capture a factory-wide snapshot into trail.db now.")
     p.add_argument("--source", default=None, help="history: filter by source (merge, panel_consensus, retro, manual).")
-    p.add_argument("--since", default=None, help="history: 7d, 30d, 90d, all, or an ISO-8601 timestamp.")
+    p.add_argument("--since", default=None, help="history: 1d, 3d, 7d, 30d, 90d, all, or an ISO-8601 timestamp.")
     p.add_argument("--limit", type=int, default=100, help="history: latest N snapshots, 1..1000 (default: 100).")
     return p
 
