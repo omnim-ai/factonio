@@ -274,6 +274,11 @@ class TestRunBlackboxLayerA(unittest.TestCase):
             self.assertEqual((res["action"], res["ok"], res["holdout_scenarios"]), ("run-layer-a", True, _prose(1)))
             res = _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo)})
             self.assertEqual((res["ok"], res["holdout_scenarios"]), (True, None))
+            for blank in ("", "  "):
+                with self.subTest(blank=blank), self.assertRaises(ValueError):
+                    _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo), "holdout_dir": blank})
+            code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", "", "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
             self.assertFalse(marker.exists())
 
 

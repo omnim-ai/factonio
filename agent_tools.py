@@ -1006,7 +1006,7 @@ def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _harness_run_layer_a(repo: str, args: dict[str, Any]) -> dict[str, Any]:
-    return run_blackbox_layer_a(repo, holdout_dir=args.get("holdout_dir") or None, base_ref=args.get("base_ref") or None,
+    return run_blackbox_layer_a(repo, holdout_dir=args.get("holdout_dir"), base_ref=args.get("base_ref") or None,
                                 timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT), **_unit_arg(args))
 
 
