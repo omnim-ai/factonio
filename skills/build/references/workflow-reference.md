@@ -11,7 +11,7 @@ Supporting detail for `skills/build/SKILL.md`. The skill is the operational cont
 
 ### Scope before writing
 
-Before the first edit, write down (in your head or a scratch note) every place the change must reach and what it could break:
+Before the first edit, list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break for users; skip unrequested features, options, and abstractions. Check each of:
 
 - callers and call sites (grep the symbol, including string-based dispatch, CLI wiring, and docs that quote it);
 - tests and fixtures that pin the current behavior;
@@ -49,10 +49,10 @@ Working rules:
 
 Walk the rungs in order and stop at the first one that fully meets the Unit, including its edge cases and tests:
 
-1. **Skip it:** the change is unnecessary (the behavior already exists, or the Unit is satisfied without code).
-2. **Reuse:** an existing Repository helper, component, or pattern already does it; call or extend that.
-3. **Stdlib/platform:** a standard library or platform feature does it, unless the Repository has its own wrapper (then use the wrapper).
-4. **Installed dependency:** a dependency already in the lockfile does it. Never add a new dependency for a few lines of code.
+1. **Skip it:** skip if unnecessary (the behavior already exists, or the Unit is satisfied without code).
+2. **Reuse:** reuse existing Repository helper/component/pattern when one already does it; call or extend that.
+3. **Stdlib/platform:** a stdlib/platform feature does it, unless the Repository has its own (then use the Repository's wrapper).
+4. **Installed dependency:** a dependency already in the lockfile does it. Never add a dependency for a few lines of code.
 5. **One readable line:** a single clear expression does it.
 6. **Minimum working code:** write the least new code that is complete and correct.
 
@@ -60,16 +60,16 @@ Walk the rungs in order and stop at the first one that fully meets the Unit, inc
 
 ### Minimal diff & root-cause discipline
 
-- No unrequested abstractions, wrappers, options, config knobs, or speculative boilerplate; a single caller does not need an interface.
+- No unrequested abstractions, wrappers, options, config, or speculative boilerplate; a single caller does not need an interface.
 - Deletion beats addition: when removing dead code or a redundant branch fixes the problem, prefer that.
-- Keep the Repository's existing layers and conventions; do not introduce a new pattern beside an established one.
-- Bug fixes: grep every caller of the faulty code before editing, then fix the root cause once in the shared code instead of patching each caller.
-- Moving or merging code keeps its error handling and input validation; a refactor that drops a check is a regression.
-- Between options of equal size, pick the one that is correct on edge cases (empty input, missing files, concurrency, Unicode).
+- Keep Repository layers and conventions; do not introduce a new pattern beside an established one.
+- Bug fixes: grep callers before editing (every caller of the faulty code), then fix the root cause once in shared code instead of patching each caller.
+- Moved/merged code keeps error handling and validation (including input validation); a refactor that drops a check is a regression.
+- Between equal-size options pick the one correct on edge cases (empty input, missing files, concurrency, Unicode).
 
 ### Never-cut safety floor
 
-Minimal never cuts these, even when a shorter diff is possible:
+Never cut trust-boundary validation, data-loss error handling, security, accessibility, tests for new non-trivial logic, or anything required by the Specification/Unit, even when a shorter diff is possible:
 
 - validation at trust boundaries (user input, network, files, subprocess output);
 - error handling that prevents data loss or corruption;
@@ -159,7 +159,7 @@ Keep the PR body a crisp briefing of at most 40 lines that a reviewer can read i
 
 ### Residual risk & skipped checks
 
-State plainly what you did not verify and what a reviewer must know, in both the PR briefing and the Card completion summary:
+State what was skipped or not checked and any risk a reviewer must know in the `<= 40`-line PR briefing and Card completion summary:
 
 - under `## Tradeoffs`: residual risk, known limits, and any `shortcut:` comments added;
 - under `## Verification`: checks skipped or not run (and why), environments not exercised, and anything verified only partially;

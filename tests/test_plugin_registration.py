@@ -886,30 +886,60 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "build 1")
         build = step("### 2. Build and Verify Locally")
         self._assert_all_in(build, (
-            "**Smallest-complete-change ladder**", "first rung that fully works", "1 skip", "2 reuse a Repository",
-            "3 stdlib/platform", "4 an installed dependency (never add one for a few lines)", "5 one readable line",
-            "6 minimum working code", "**Minimal diff & root-cause discipline:**", "deletion beats addition",
-            "grep callers", "root cause once in shared code", "error handling and validation", "edge cases",
-            "**Never-cut safety floor:**", "trust-boundary validation", "data-loss error handling", "security",
-            "accessibility", "tests for new non-trivial logic", "Specification/Unit requirements",
+            "**Smallest-complete-change ladder**", "first rung that fully works", "(1) skip if unnecessary",
+            "(2) reuse existing Repository helper/component/pattern",
+            "(3) stdlib/platform feature unless the Repository has its own",
+            "(4) installed dependency (never add a dependency for a few lines)", "(5) one readable line",
+            "(6) minimum working code", "**Minimal diff & root-cause discipline:**",
+            "no unrequested abstractions, wrappers, options, config, or speculative boilerplate",
+            "deletion beats addition", "keep Repository layers and conventions", "grep callers before editing",
+            "fix the root cause once in shared code", "moved/merged code keeps error handling and validation",
+            "between equal-size options pick the one correct on edge cases", "**Never-cut safety floor:**",
+            "never cut trust-boundary validation, data-loss error handling, security, accessibility, tests for new "
+            "non-trivial logic, or anything required by the Specification/Unit",
             "repro/", "verbatim", "prove-red", "weaken",
         ), "build 2")
-        rungs = [build.index(n) for n in ("1 skip", "2 reuse", "3 stdlib", "4 an installed", "5 one", "6 minimum")]
+        rungs = [build.index(f"({n}) ") for n in range(1, 7)]
         self.assertEqual(rungs, sorted(rungs), "ladder rungs out of order")
         hygiene = step("### 2b. Pre-PR Code and Comment Hygiene")
         self.assertIn("**Explicit `shortcut:` comments:**", hygiene)
-        self.assertIn("`shortcut: <the limit>, <when to upgrade>`", hygiene)
+        self.assertIn("any deliberate shortcut with a known limit carries `shortcut: <the limit>, <when to upgrade>`",
+                      hygiene)
         self.assertLess(hygiene.index("**Strip comment bloat:**"), hygiene.index("**Explicit `shortcut:` comments:**"))
         template = text.split("#### PR Briefing Template", 1)[1].split("### 3b.", 1)[0]
         self.assertIn("residual risk", template.split("## Tradeoffs", 1)[1].split("## Blast Radius", 1)[0])
         self.assertIn("Skipped / not checked", template.split("## Verification", 1)[1])
         complete = step("### 4. Complete the Card", "\n## ")
-        self._assert_all_in(complete, ("residual risk", "skipped or not checked"), "build 4")
+        self._assert_all_in(complete, ("what was skipped or not checked and any risk a reviewer must know",), "build 4")
 
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "build" / "SKILL.md")
         self.assertEqual(res["status"], "ok", res)
         self.assertLessEqual(res["estimated_tokens"], 2850)
         self.assertLessEqual(res["chars"], 11400)
+
+    def test_build_skill_keeps_existing_invariants_beside_ponytail_rules(self):
+        text = self._read("skills/build/SKILL.md")
+
+        def step(heading: str) -> str:
+            return text.split(heading, 1)[1].split("\n### ", 1)[0]
+
+        for heading, needles in (
+            ("### 1. Orient in the Worktree", ("matching conventions",)),
+            ("### 1b. Crash-Pickup Protocol", ("continue from it", "check before creating anything", "when in scope")),
+            ("### 2. Build and Verify Locally", ("verbatim into the Repository test suite",)),
+            ("### 2a. Pre-PR Verification Contract", ("only gather inputs, call the core, and render",
+                                                      "structural guard (type, assertion, or test), then delete them",
+                                                      "`gate_loosening` finding before pushing")),
+            ("### 2b. Pre-PR Code and Comment Hygiene", ("`tests/test_mutation_hardening.py`), separate from "
+                                                         "behavioral tests",)),
+            ("### 2c. Stacked Units", ("(usually with `Stack parent PR`)", "Never target the default branch",
+                                       "`factonio_restack_pr`")),
+            ("### 2d. Local-Only Delivery", ("never rewrite history verifiers saw unless asked",)),
+            ("### 3. Publish or Update the Pull Request", ("(orchestrator tracks pending CI)", "(or CI-fix Retry)")),
+            ("### 3c. Attack the Premise", ("each Retry repairs the whole defect class",)),
+        ):
+            with self.subTest(step=heading):
+                self._assert_all_in(step(heading), needles, heading)
 
     def test_build_reference_expands_ponytail_rules_in_long_form_sections(self):
         ref = self._read("skills/build/references/workflow-reference.md")
@@ -923,16 +953,19 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         build = section("Build and Verify locally (long form)")
         self._assert_all_in(build, (
             "### Smallest-complete-change ladder (6 rungs)", "**Skip it:**", "**Reuse:**", "**Stdlib/platform:**",
-            "**Installed dependency:**", "Never add a new dependency for a few lines", "**One readable line:**",
+            "**Installed dependency:**", "Never add a dependency for a few lines", "**One readable line:**",
             "**Minimum working code:**", "### Minimal diff & root-cause discipline", "Deletion beats addition",
-            "grep every caller", "root cause once in the shared code", "keeps its error handling and input validation",
-            "correct on edge cases", "### Never-cut safety floor", "trust boundaries", "data loss", "security controls",
-            "accessibility", "tests for new non-trivial logic", "Specification or Unit explicitly requires",
+            "speculative boilerplate", "Keep Repository layers and conventions", "grep callers before editing",
+            "fix the root cause once in shared code", "keeps error handling and validation",
+            "pick the one correct on edge cases", "### Never-cut safety floor", "Never cut trust-boundary validation",
+            "data-loss error handling", "security controls", "accessibility", "tests for new non-trivial logic",
+            "anything required by the Specification/Unit",
             "Failing Bug Regression Test (from define)", "prove-red",
         ), "reference Build")
         self.assertIn("`shortcut: <the limit>, <when to upgrade>`", section("Code and comment hygiene (long form)"))
         publish = section("Publish or update the PR (long form)")
         self._assert_all_in(publish, ("### Residual risk & skipped checks", "`## Tradeoffs`", "`## Verification`",
+                                      "what was skipped or not checked and any risk a reviewer must know",
                                       "`kanban_complete` `summary`"), "reference Publish")
         self.assertIn("residual risk and skipped or unchecked items", section("Completion metadata payloads"))
 
