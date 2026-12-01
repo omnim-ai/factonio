@@ -18,6 +18,8 @@ from .config import (
     WORKER_PROFILE,
     WORKSTREAM_KINDS,
     get_repo,
+    get_root_hermes_home_path,
+    list_repos,
     load_settings,
     resolve_design_provider,
     resolve_default_gate_verify_on_ci,
@@ -25,6 +27,7 @@ from .config import (
     resolve_gate_verify_on_ci,
     resolve_phase_model,
     resolve_publish_policy,
+    resolve_repo_max_retries,
     resolve_rigor,
     resolve_verify_panel,
 )
@@ -56,8 +59,8 @@ from .harness import (
     discover_harness,
     run_phase_3a_local,
 )
-from .metrics import capture_metrics_snapshot, thread_cards
-from .store_kanban import auto_subscribe_task, resolve_calling_session_id, resolve_kanban_db_path
+from .metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
+from .store_kanban import auto_subscribe_task, query_tenant_cards, resolve_calling_session_id, resolve_kanban_db_path
 from .trail import (
     contains_holdout_reference,
     find_deterministic_verify_receipt,
@@ -70,15 +73,21 @@ from .trail import (
 )
 from .validators import is_full_sha, stamp_token, validate_branch_field, validate_default_branch, validate_full_sha
 from .validators import make_tenant as make_tenant  # public re-export
-from .validators import require_clean_str, validate_git_ref_name, validate_pr_number
+from .validators import require_clean_str, safe_tenant_dirname, validate_git_ref_name, validate_pr_number
+from .validators import validate_unit_slug
 from .verification import aggregate_panel_verdicts as aggregate_panel_verdicts  # public re-export
 from .vocabulary import DETERMINISTIC_VERIFY_DECISION
 from .verification import (
     BLACKBOX_MODE_LAYER_A_AND_B,
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
+    card_targets,
+    check_unit_retry_budget,
+    evaluate_workstream_closure,
     expected_panel_lane_ids,
     load_panel_lanes,
+    parse_workstream_mode,
     summarize_panel,
+    summarize_unit_retries,
     valid_layer_a_receipt,
 )
 
@@ -275,6 +284,7 @@ def _build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tupl
         f"## Factonio Implementation Card\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream tenant: `{ctx['tenant']}`\n"
+        f"{_unit_line(ctx.get('unit'))}"
         f"- Merge policy: `{repo.get('merge_policy', 'auto')}`\n"
         f"- Publish policy: `{publish_policy}`\n"
         f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n"
@@ -384,6 +394,32 @@ def _build_define_card(
     return f"{ctx['escape_prefix']}[define] {ctx['short_title']}", body
 
 
+def _unit_line(unit: Optional[str]) -> str:
+    """The ``- Unit:`` card header stamp parsed by `verification.parse_unit_slug` (\"\" when unset)."""
+    return f"- Unit: `{unit}`\n" if unit is not None else ""
+
+
+def _optional_unit(unit: Any) -> Optional[str]:
+    return None if unit is None else validate_unit_slug(unit)
+
+
+def _unit_field(unit: Optional[str]) -> dict[str, Any]:
+    """Additive ``unit`` result / evidence key; ``{}`` keeps legacy keys unchanged."""
+    return {} if unit is None else {"unit": unit}
+
+
+def _strict_flag(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean; got {value!r}")
+    return value
+
+
+def _direct_unit(unit: Any, go_direct: bool) -> Optional[str]:
+    if unit is not None and not go_direct:
+        raise ValueError("unit applies only to direct Build workstreams (kind='quick' or skip_define=True)")
+    return _optional_unit(unit)
+
+
 def start_workstream(
     repo_spec: str,
     request: str,
@@ -395,8 +431,12 @@ def start_workstream(
     escaped_from: Optional[str] = None,
     session_id: Optional[str] = None,
     board: Optional[str] = None,
+    unit: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Start a Factonio workstream on a registered GitHub repository."""
+    """Start a Factonio workstream on a registered GitHub repository.
+
+    ``unit`` (direct ``quick`` / ``skip_define`` Build cards only) stamps a validated `Unit` slug on the card.
+    """
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
@@ -409,6 +449,7 @@ def start_workstream(
             "kind='investigate' is a read-only Definition-phase workstream and cannot skip_define; "
             "use kind='bug' or 'quick' for a code change."
         )
+    clean_unit = _direct_unit(unit, bool(skip_define) or canon_kind == "quick")
 
     repo = get_repo(repo_spec)
     if repo is None:
@@ -449,6 +490,7 @@ def start_workstream(
         "escape_line": f"\nEscaped from: {escaped_from}\n" if escaped_from else "",
         "issue_line": f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else "",
         "escaped_from": escaped_from,
+        "unit": clean_unit,
     }
 
     if go_direct:
@@ -508,6 +550,7 @@ def start_workstream(
             "escaped_from": escaped_from,
             "completion_contract": contract,
             "publish_policy": publish_policy,
+            **_unit_field(clean_unit),
         },
         result="spawned",
     )
@@ -543,7 +586,136 @@ def start_workstream(
         "acceptance_path": str(acceptance_path) if acceptance_path is not None else None,
         "repro_dir": str(repro_dir) if repro_dir is not None else None,
         "recall_count": recall_count,
+        **_unit_field(clean_unit),
     }
+
+
+# ---------------------------------------------------------------------------
+# Read-only Workstream closure and Unit Retry guards (no new state: kanban.db + trail.db projections)
+# ---------------------------------------------------------------------------
+
+
+def _closure_cards(tasks: list[dict[str, Any]], runs_by_task: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Raw tenant cards plus the ``pr`` target `evaluate_workstream_closure` matches against merged PRs."""
+    return [{**task, "pr": card_targets(task, list(runs_by_task.get(task["id"]) or []))[0]} for task in tasks]
+
+
+def _card_pr_keys(cards: list[dict[str, Any]]) -> set[tuple[str, int]]:
+    keys: set[tuple[str, int]] = set()
+    for card in cards:
+        pr = card.get("pr") or {}
+        repo, number = pr.get("repo"), pr.get("number")
+        if isinstance(repo, str) and repo.strip() and type(number) is int and number > 0:
+            keys.add((repo.strip().lower(), number))
+    return keys
+
+
+def _registry_repo_aliases() -> dict[str, str]:
+    """Lowercase slug / ``owner/repo`` -> canonical ``owner/repo``; ``{}`` when the registry is unreadable."""
+    try:
+        repos = list_repos()
+    except (OSError, ValueError, TypeError):
+        return {}
+    aliases: dict[str, str] = {}
+    for slug, info in repos.items():
+        full = info.get("repo") if isinstance(info, Mapping) else None
+        if isinstance(full, str) and full.strip() and not contains_holdout_reference(full):
+            aliases.update({str(slug).lower(): full, full.lower(): full})
+    return aliases
+
+
+def _workstream_mode(tenant: str, cards: list[dict[str, Any]], runs_by_task: Mapping[str, Any],
+                     trail_db: Optional[Path]) -> tuple[Optional[str], Optional[str]]:
+    """``(kind, stamped report_path)``: the newest ``start_workstream`` row wins over the card stamp."""
+    stamped = next((m for m in (parse_workstream_mode(c, list(runs_by_task.get(c["id"]) or [])) for c in cards) if m),
+                   None) or {}
+    trail_kind = (workstream_modes_from_trail([tenant], db_path=trail_db).get(tenant) or {}).get("kind")
+    return trail_kind or stamped.get("kind"), stamped.get("report_path")
+
+
+def _report_exists(tenant: str, stamped_path: Optional[str]) -> bool:
+    """Read-only: is the investigation report a regular file? (never creates the run directory)"""
+    path = stamped_path or str(
+        get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_tenant_dirname(tenant) / "investigation.md"
+    )
+    if contains_holdout_reference(path):
+        return False
+    try:
+        return Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _closure_snapshot(tenant: str, board: Optional[str], trail_db: Optional[Path]
+                      ) -> tuple[dict[str, Any], list[dict[str, Any]], Mapping[str, Any]]:
+    """``(closure status, tenant tasks, runs_by_task)`` strictly read-only; ``ok: False`` on an unreadable DB."""
+    db_path = resolve_kanban_db_path(board)
+    status, tasks, runs = query_tenant_cards(db_path, tenant=tenant)
+    if status == "unreadable":
+        return {"ok": False, "tenant": tenant, "closed": False, "closed_reason": None,
+                "error": f"kanban.db at {db_path} is unreadable; workstream closure cannot be determined"}, [], {}
+    cards = _closure_cards(tasks, runs)
+    kind, report_path = _workstream_mode(tenant, cards, runs, trail_db)
+    merged = merged_prs_from_trail(
+        [tenant], card_prs_by_tenant={tenant: _card_pr_keys(cards)}, repo_aliases=_registry_repo_aliases(),
+        db_path=trail_db,
+    ).get(tenant, [])
+    report_exists = kind == "investigate" and _report_exists(tenant, report_path)
+    closure = evaluate_workstream_closure(kind, cards, merged, report_exists=report_exists)
+    return {"ok": True, "tenant": tenant, "kind": kind, **closure, "closed_reason": closure["reason"],
+            "merged_prs": merged, "report_exists": report_exists}, tasks, runs
+
+
+def workstream_closure_status(
+    tenant: str,
+    *,
+    board: Optional[str] = None,
+    trail_db: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Read-only `Workstream` closure: ``{ok, tenant, kind, closed, reason, closed_reason, units_total,
+    merged_units, active_cards, merged_prs, report_exists}``.
+
+    Projects `query_tenant_cards` + `workstream_modes_from_trail` + `merged_prs_from_trail` through
+    `evaluate_workstream_closure`; never creates `kanban.db`, `trail.db` or run directories. An unreadable
+    `kanban.db` fails closed (``ok: False``, ``closed: False``, ``error``).
+    """
+    return _closure_snapshot(tenant, board, trail_db)[0]
+
+
+def _guard_closed_workstream(tenant: str, board: Optional[str], allow: bool
+                             ) -> tuple[bool, list[dict[str, Any]], Mapping[str, Any]]:
+    """Refuse (``ValueError``) to spawn onto a closed or undeterminable workstream unless ``allow``.
+
+    Returns ``(override_used, tenant tasks, runs_by_task)``.
+    """
+    closure, tasks, runs = _closure_snapshot(tenant, board, None)
+    if not closure["ok"]:
+        raise ValueError(f"Refusing to spawn onto workstream {tenant!r}: {closure['error']}.")
+    if closure["closed"] and not allow:
+        raise ValueError(
+            f"Workstream {tenant!r} is closed ({closure['reason']}). Start a new workstream "
+            "(factonio_start(..., escaped_from=<card id>) for a regression) or pass allow_closed_workstream=True."
+        )
+    return bool(closure["closed"]), tasks, runs
+
+
+def _guard_unit_retry_budget(unit: Optional[str], repo: Mapping[str, Any], tasks: list[dict[str, Any]],
+                             runs: Mapping[str, Any], allow: bool) -> bool:
+    """Unified `Retry` budget for another Build card on ``unit``; returns whether the override was used."""
+    if unit is None:
+        return False
+    limit = resolve_repo_max_retries(repo)
+    entry = summarize_unit_retries(tasks, runs, max_retries=limit)["by_unit"].get(unit)
+    allowed, reason = check_unit_retry_budget(entry, limit)
+    if allowed:
+        return False
+    if not allow:
+        used = (entry or {}).get("retries")
+        raise ValueError(
+            f"Unit {unit!r}: {reason} (retries used: {used}, max_retries: {limit}). Escalate, or pass "
+            "allow_retry_overflow=True to spawn another Build card (recorded in trail.db)."
+        )
+    return True
 
 
 def spawn_design_card(
@@ -557,14 +729,21 @@ def spawn_design_card(
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     idempotency_key: Optional[str] = None,
+    allow_closed_workstream: bool = False,
 ) -> dict[str, Any]:
-    """Create a Phase 1b Design card (pure-Hermes prototyping by default, or opt-in Claude Design `/design`)."""
+    """Create a Phase 1b Design card (pure-Hermes prototyping by default, or opt-in Claude Design `/design`).
+
+    A closed workstream (`workstream_closure_status`) is refused before any card or directory exists unless
+    ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in trail.db).
+    """
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
+    allow_closed = _strict_flag(allow_closed_workstream, "allow_closed_workstream")
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
+    closed_override = _guard_closed_workstream(tenant, board, allow_closed)[0]
 
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
@@ -659,6 +838,7 @@ def spawn_design_card(
             "design_provider": design_info["effective"],
             "approval": design_info["approval"],
             "parents": list(parents or []),
+            **({"closed_workstream_override": True} if closed_override else {}),
         },
         result="spawned",
     )
@@ -993,6 +1173,17 @@ def _stack_sections(
     )
 
 
+def _spawn_implement_guards(tenant: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                            allow_overflow: bool, allow_closed: bool) -> dict[str, bool]:
+    """Closed-workstream then Unit Retry budget guards; the ``*_override`` evidence keys actually used."""
+    closed_override, tasks, runs = _guard_closed_workstream(tenant, board, allow_closed)
+    overflow = _guard_unit_retry_budget(unit, repo, tasks, runs, allow_overflow)
+    return {
+        **({"retry_overflow_override": True} if overflow else {}),
+        **({"closed_workstream_override": True} if closed_override else {}),
+    }
+
+
 def spawn_implementation_card(
     repo_spec: str,
     tenant: str,
@@ -1006,8 +1197,16 @@ def spawn_implementation_card(
     base_branch: Optional[str] = None,
     stack_parent_pr: Optional[int] = None,
     repro_test_path: Optional[str] = None,
+    unit: Optional[str] = None,
+    allow_retry_overflow: bool = False,
+    allow_closed_workstream: bool = False,
 ) -> dict[str, Any]:
     """Create one scoped Implementation worktree card (never exposes holdout/).
+
+    ``unit`` stamps a validated `Unit` slug and enforces the unified `Retry` budget (``resolve_repo_max_retries``):
+    a repeat Build card past the budget raises ``ValueError`` unless ``allow_retry_overflow=True``. A closed
+    workstream raises unless ``allow_closed_workstream=True``. Both guards run read-only before any card,
+    directory or branch exists; used overrides are recorded in the ``spawn_implement`` trail row.
 
     A `bug` workstream's define-authored failing regression test (``repro_test_path`` or the files in
     `repro_dir_path(tenant)`) is surfaced in a `## Failing Bug Regression Test (from define)` section.
@@ -1021,15 +1220,22 @@ def spawn_implementation_card(
 
     from .repos import seed_stacked_branch
 
+    clean_unit = _optional_unit(unit)
+    allow_overflow = _strict_flag(allow_retry_overflow, "allow_retry_overflow")
+    allow_closed = _strict_flag(allow_closed_workstream, "allow_closed_workstream")
     if base_branch is not None:
         base_branch = validate_default_branch(base_branch)
     if stack_parent_pr is not None:
         stack_parent_pr = validate_pr_number(stack_parent_pr, "stack_parent_pr")
-    repro_block, repro_barrier_note, repro_dir = _format_impl_repro_section(tenant, repro_test_path)
+    explicit_repro = _validate_repro_test_path(repro_test_path)
+    if explicit_repro is not None:
+        _validate_explicit_repro_file(explicit_repro)
 
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
+    overrides = _spawn_implement_guards(tenant, board, repo, clean_unit, allow_overflow, allow_closed)
+    repro_block, repro_barrier_note, repro_dir = _format_impl_repro_section(tenant, repro_test_path)
 
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
@@ -1060,12 +1266,13 @@ def spawn_implementation_card(
         f"## Factonio Implementation Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
         f"- Workstream tenant: `{tenant}`\n"
+        f"{_unit_line(clean_unit)}"
         f"- Spec: `{spec_path}`\n"
         f"{design_line}"
         f"- Default branch: `{repo.get('default_branch', 'main')}`\n"
         f"{stack_lines}"
         f"- Publish policy: `{publish_policy}`\n"
-        f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n\n"
+        f"- Max fix rounds: `{resolve_repo_max_retries(repo) or 3}`\n\n"
         f"## Work Unit\n{unit_body.strip()}\n"
         f"{stack_section}{local_section}\n"
         f"{repro_block}"
@@ -1130,6 +1337,8 @@ def spawn_implementation_card(
             "seed_reason": (seed or {}).get("reason"),
             "harness_present": bool(contract_section),
             "repro_linked": bool(repro_block),
+            **_unit_field(clean_unit),
+            **overrides,
         },
         result="spawned",
     )
@@ -1153,6 +1362,7 @@ def spawn_implementation_card(
         "harness_path": harness_path,
         "repro_linked": bool(repro_block),
         "repro_dir": repro_dir,
+        **_unit_field(clean_unit),
     }
 
 
@@ -1207,6 +1417,7 @@ def _diff_card_body(
     design_dir: Optional[Path],
     panel_line: str = "",
     local: Optional[dict[str, str]] = None,
+    unit_line: str = "",
 ) -> str:
     # Diff Check: sees spec + approved design (if any) + PR diff; NEVER given holdout_dir.
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
@@ -1220,6 +1431,7 @@ def _diff_card_body(
             f"{_local_target_lines(local)}"
             f"{sha_line}"
             f"- Workstream tenant: `{tenant}`\n"
+            f"{unit_line}"
             f"{panel_line}"
             f"- Spec: `{spec_path}`\n"
             f"{design_line}\n"
@@ -1244,6 +1456,7 @@ def _diff_card_body(
         f"- Pull Request: `{pr_ref}`\n"
         f"{sha_line}"
         f"- Workstream tenant: `{tenant}`\n"
+        f"{unit_line}"
         f"{panel_line}"
         f"- Spec: `{spec_path}`\n"
         f"{design_line}\n"
@@ -1316,6 +1529,7 @@ def _blackbox_card_body(
     panel_line: str = "",
     local: Optional[dict[str, str]] = None,
     acceptance_path: Optional[Path] = None,
+    unit_line: str = "",
 ) -> str:
     # Black-Box Check: sees acceptance criteria + approved design previews (if any) + holdout + built app;
     # FORBIDDEN from reading git diff or source files. A linked acceptance.md replaces spec.md entirely.
@@ -1331,6 +1545,7 @@ def _blackbox_card_body(
             f"{_local_target_lines(local)}"
             f"{sha_line}"
             f"- Workstream tenant: `{tenant}`\n"
+            f"{unit_line}"
             f"{panel_line}"
             f"{acceptance_line}"
             f"{design_line}"
@@ -1354,6 +1569,7 @@ def _blackbox_card_body(
         f"- Pull Request: `{pr_ref}`\n"
         f"{sha_line}"
         f"- Workstream tenant: `{tenant}`\n"
+        f"{unit_line}"
         f"{panel_line}"
         f"{acceptance_line}"
         f"{design_line}"
@@ -1568,7 +1784,7 @@ def _verify_harness_hint(repo_path: str, local: Optional[dict[str, str]], run_hi
 def _verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: Optional[dict[str, str]], *,
                     head_sha: Optional[str], impl_card_id: Optional[str], run_hint: Optional[str],
                     session_id: Optional[str], board: Optional[str],
-                    gate: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                    gate: Optional[dict[str, Any]] = None, unit: Optional[str] = None) -> dict[str, Any]:
     """Everything both card bodies, the `spawn_verify` row and the result share for one verification target."""
     full_repo, repo_path = str(repo["repo"]), str(repo["path"])
     pr_ref = f"{full_repo}@{local['branch']}" if local else f"{full_repo}#{pr}"
@@ -1596,6 +1812,7 @@ def _verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local:
         "harness_present": bool(harness_section),
         "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
         "target_why": target_why,
+        "unit": unit,
         "p3a_stamps": stamps,
         "p3a_evidence": {"phase_3a_decision_id": gate.get("decision_id"), "phase_3a": _p3a_summary(gate)} if gate else {},
         "common": {
@@ -1608,6 +1825,7 @@ def _verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local:
             "spec_path": spec_file_path(tenant),
             "design_dir": _has_design_artifacts(tenant),
             "local": local,
+            "unit_line": _unit_line(unit),
         },
         "target_info": {
             "target_mode": "local" if local else "pr",
@@ -1629,6 +1847,7 @@ def _base_result(ctx: dict[str, Any], rigor: str) -> dict[str, Any]:
         "harness_path": ctx["harness_path"],
         "rigor": rigor,
         **_acceptance_result(ctx["acceptance_path"]),
+        **_unit_field(ctx.get("unit")),
     }
 
 
@@ -1642,7 +1861,7 @@ def _record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, A
         why=why,
         evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("p3a_evidence", {}),
                   "harness_present": ctx["harness_present"],
-                  **_acceptance_result(ctx["acceptance_path"])},
+                  **_acceptance_result(ctx["acceptance_path"]), **_unit_field(ctx.get("unit"))},
         result="spawned",
     )
 
@@ -2184,6 +2403,7 @@ def spawn_verification_pair(
     has_ui: Optional[bool] = None,
     run_layer_a_fn: Any = None,
     pr_gate_fn: Any = None,
+    unit: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run the Phase 3a deterministic gate, then spawn isolated parallel Verification cards (Diff + Black-Box).
 
@@ -2216,7 +2436,11 @@ def spawn_verification_pair(
     `spawn_verify` row carry ``blackbox_mode: layer_a_deterministic``, ``verify_blackbox_task_id`` /
     ``blackbox_card_id`` ``None`` and the scrubbed ``layer_a_receipt``. Otherwise ``blackbox_mode`` is
     ``layer_a_and_b``.
+
+    ``unit`` (validated before any side effect) stamps ``- Unit:`` on every Diff and Black-Box card and is returned
+    and recorded in the ``spawn_verify`` row additively.
     """
+    clean_unit = _optional_unit(unit)
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
@@ -2247,7 +2471,8 @@ def spawn_verification_pair(
     pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
     mode, evidence = _p3a_spawn_inputs(gate, fast_path, effective_rigor)
     ctx = _verify_context(repo, tenant, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
-                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None)
+                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
+                          unit=clean_unit)
     if panel is not None:
         return _p3a_spawned(_spawn_panel_verify(ctx, panel, mode), gate)
     receipt = _deterministic_layer_a(panel, effective_rigor, mode, evidence, pinned)

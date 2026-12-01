@@ -21,6 +21,7 @@ from .config import (
     resolve_default_publish_policy,
     resolve_gate_verify_on_ci,
     resolve_publish_policy,
+    resolve_repo_max_retries,
     resolve_rigor,
     resolve_verify_panel,
     strict_overlap_rebase_policy,
@@ -720,6 +721,12 @@ def _parser_add(sub: Any) -> Any:
     return p
 
 
+def _max_retries_label(r: dict[str, Any]) -> str:
+    """The repo's resolved Retry limit (`resolve_repo_max_retries`); ``invalid`` when it fails closed."""
+    limit = resolve_repo_max_retries(r)
+    return str(limit) if limit is not None else "invalid"
+
+
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     policy_kwargs = {
         k: getattr(args, k)
@@ -748,7 +755,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  Default branch: {r['default_branch']} | Required checks: {len(r['required_checks'])}")
     print(
         f"  Merge policy: {r['merge_policy']} | Publish policy: {_publish_policy_label(r)}"
-        f" | Max fix rounds: {r['max_fix_rounds']}"
+        f" | Max fix rounds: {_max_retries_label(r)}"
     )
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
 
@@ -817,7 +824,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"Updated {r.get('repo')} (slug: {r['slug']}): {', '.join(res['updated_fields'])}")
     print(
         f"  Branch: {r.get('default_branch', 'main')} | Merge policy: {r.get('merge_policy', 'auto')}"
-        f" | Publish policy: {_publish_policy_label(r)} | Max fix rounds: {r.get('max_fix_rounds', 3)}"
+        f" | Publish policy: {_publish_policy_label(r)} | Max fix rounds: {_max_retries_label(r)}"
     )
     print(
         f"  Design provider: {r.get('design_provider') or 'inherit'}"
@@ -852,7 +859,7 @@ def _repo_tags(r: dict[str, Any]) -> list[str]:
         f"branch={r.get('default_branch', 'main')}",
         f"merge={r.get('merge_policy', 'auto')}",
         f"publish={_publish_policy_label(r)}",
-        f"fix_rounds={r.get('max_fix_rounds', 3)}",
+        f"fix_rounds={_max_retries_label(r)}",
     ]
     for key, label in (
         ("design_provider", "design"),
@@ -975,6 +982,11 @@ def _parser_start(sub: Any) -> Any:
         help="Skip Definition and open an Implementation card (rejected for --kind investigate).",
     )
     p.add_argument("--escaped-from", default=None, help="Verification card id the regression escaped from.")
+    p.add_argument(
+        "--unit",
+        default=None,
+        help="Unit slug stamped on the direct Build card (only with --kind quick or --skip-define).",
+    )
     return p
 
 
@@ -988,6 +1000,7 @@ def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
             issue_number=args.issue_number,
             skip_define=bool(args.skip_define),
             escaped_from=args.escaped_from,
+            **({"unit": args.unit} if args.unit is not None else {}),
         )
     except ValueError as exc:
         _emit_error_and_exit(exc, as_json)
@@ -996,6 +1009,8 @@ def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
         return
     print(f"Started {res['kind']} workstream {res['tenant']} on {res['repo']}")
     print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
+    if res.get("unit"):
+        print(f"  Unit: {res['unit']}")
     if res.get("read_only"):
         print(f"  Read-only investigation report: {res['report_path']}")
     elif res["phase"] == "define":
