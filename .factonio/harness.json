@@ -481,7 +481,7 @@
       "covers": [
         "formal_verification.py"
       ],
-      "sync_commit": "e322eff53dfcb3ec6765fd912e4e888c42ffe526",
+      "sync_commit": "054009e64be73c09651bd917815c82ded2c77662",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Layer A not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",

@@ -7,7 +7,8 @@ append-only, enforced by SQLite triggers; a correction is a new row whose
 `metric_snapshots` time series, so factory KPIs survive `kanban.db` archival or reset.
 
 This package is the public facade over `store` (schema, migration, locking, retry budget),
-`decisions`, `audit`, `snapshots`, `recall` and `render`. It is also the single home of every
+`decisions`, `audit`, `snapshots`, `recall`, `render` and `live_progress` (atomic live Phase 3a progress
+snapshots outside `trail.db`). It is also the single home of every
 patchable seam: the submodules look `_connect`, `_open`, `_open_trail_ro`, `log_decision`,
 `trail_db_path`, `audit_trail_evidence` and the `_BUSY_TIMEOUT_MS` / `_DURABLE_DEADLINE_S` /
 `_RETRY_ATTEMPTS` tunables up here at call time, so `mock.patch("factonio.trail.<name>")` reaches them.
@@ -83,6 +84,11 @@ from .decisions import (
     workstream_modes_from_trail as workstream_modes_from_trail,
     workstream_repos_from_trail as workstream_repos_from_trail,
 )
+from .live_progress import (
+    LiveCheckTracker as LiveCheckTracker,
+    merge_live_gates as merge_live_gates,
+    read_live_check_progress as read_live_check_progress,
+)
 from .recall import (
     RECALL_DEFAULT_LIMIT as RECALL_DEFAULT_LIMIT,
     RECALL_MAX_LIMIT as RECALL_MAX_LIMIT,
@@ -149,6 +155,7 @@ __all__ = [
     "GATE_LOOSENING_TOKENS",
     "HOLDOUT_RE",
     "HOLDOUT_REDACTED",
+    "LiveCheckTracker",
     "MAX_LIMIT",
     "MAX_QUERY_CHARS",
     "PLUGIN_ID",
@@ -174,12 +181,14 @@ __all__ = [
     "has_holdout_reference",
     "log_decision",
     "logger",
+    "merge_live_gates",
     "merged_prs_from_trail",
     "metrics_history_payload",
     "norm_token_text",
     "normalize_repo",
     "query_decisions",
     "query_metric_snapshots",
+    "read_live_check_progress",
     "recall_decisions",
     "record_metric_snapshot",
     "record_transition",

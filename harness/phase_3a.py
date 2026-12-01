@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -12,12 +13,13 @@ from .layer_a import (
     classify_scenarios,
     harness_flags,
     hook_evidence,
+    optional_hook_evidence,
     public_error,
     remove_temp_dir,
     resolve_holdout_scope,
 )
 from .loosening import existed_at
-from .runtime import discover_harness, facade, resolve_repo
+from .runtime import ProgressCallback, discover_harness, facade, resolve_repo
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
     DEFAULT_SETUP_TIMEOUT,
@@ -169,13 +171,20 @@ def _pure_core_globs(info: dict[str, Any]) -> list[str]:
     return [g for g in globs if isinstance(g, str) and g.strip()]
 
 
+def _formal_duration(chk: dict[str, Any]) -> dict[str, Any]:
+    """``{"duration_s": total}`` of the `formal_spec` hooks that ran (wall seconds), else ``{}``."""
+    durations = [r["duration_s"] for r in (chk.get("hook_results") or {}).get("results") or []
+                 if isinstance(r, dict) and r.get("kind") == "formal_spec" and type(r.get("duration_s")) in (int, float)]
+    return {"duration_s": round(sum(durations), 3)} if durations else {}
+
+
 def _formal_spec(chk: dict[str, Any], in_sync: bool, hidden: tuple[str, ...]) -> dict[str, Any]:
     formal = chk.get("formal_invariants") or {}
     count = sum(1 for h in chk.get("hooks") or [] if isinstance(h, dict) and h.get("kind") == "formal_spec")
     status = "skipped" if not count and in_sync else "pass" if in_sync else "fail"
     return {"status": status, "in_sync": in_sync, "checked": bool(formal.get("checked")), "hook_count": count,
             "stale_count": len(formal.get("stale_formal_specs") or []),
-            "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []]}
+            "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []], **_formal_duration(chk)}
 
 
 def _removed_harness_files(work: Path, base_ref: str) -> list[str]:
@@ -191,11 +200,13 @@ def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> 
             "loosened": bool(removed) or gate.get("loosened") is not False, "findings": findings}
 
 
-def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
+                    progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``."""
-    chk = facade().check_harness(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref)
+    chk = facade().check_harness(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
+                                 progress_cb=progress_cb)
     flags = harness_flags(chk)
-    required, results = hook_evidence(chk)
+    required, results = hook_evidence(chk, timings=True)
     removed = _removed_harness_files(work, base_ref)
     errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or [])]
     return {
@@ -204,6 +215,7 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[
         "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
         "required_hooks": required,
         "hook_results": results,
+        "optional_hook_results": optional_hook_evidence(chk),
         "public_errors": errors,
     }
 
@@ -323,7 +335,8 @@ def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gat
 
 
 def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str,
-                     scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]) -> dict[str, Any]:
+                     scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
+                     progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
     scenarios, hidden = scenario_info
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
@@ -335,7 +348,7 @@ def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str,
             return _setup_failed(result, why, hidden, _tamper_gate(work, (base_ref, sha), hidden))
     flags: dict[str, bool] = {}
     if info.get("mode") != "absent":
-        harness = _harness_result(work, base_ref, hidden)
+        harness = _harness_result(work, base_ref, hidden, progress_cb)
         flags = harness.pop("flags")
         result.update(harness)
     else:
@@ -354,6 +367,7 @@ def run_phase_3a_local(
     holdout_dir: Optional[str | Path] = None,
     timeout: int = DEFAULT_HOOK_TIMEOUT,
     unit: Optional[str] = None,
+    progress_cb: Optional[ProgressCallback] = None,
 ) -> dict[str, Any]:
     """Phase 3a local checks of exactly ``head_sha`` in a throwaway detached worktree of the registered checkout.
 
@@ -368,6 +382,8 @@ def run_phase_3a_local(
     unavailable commit or a failed ``git worktree add`` always fails closed. Only a non-git checkout cannot be pinned:
     ``skipped`` without a harness, else ``fail``. ``unit`` (validated first, before any repo, git or disk access) scopes
     the inventory to ``holdout_dir/<unit>/`` via `resolve_holdout_scope`.
+    ``progress_cb`` (optional, best effort) receives the public per-hook progress events of `run_harness_hooks`; a run
+    that checked out the commit records its monotonic wall ``duration_s`` on ``local_layer_a``.
     """
     clean_unit = optional_unit_slug(unit)
     validate_timeout(timeout)
@@ -387,15 +403,17 @@ def run_phase_3a_local(
         why = (f"base_unresolved: base ref {base_ref or '(none)'!r} cannot be resolved in the checkout, so gate "
                f"loosening cannot be checked against the base; Phase 3a fails closed")
         return _pin_failure(root, scenarios, why)
+    started = time.monotonic()
     tmp, wt, added = _add_worktree(root, sha)
     if not added:
         rolled_back = _remove_worktree(root, tmp, wt)
         why = f"could not check out {sha[:12]} in a detached worktree"
         return _pin_failure(root, scenarios, why if rolled_back else f"{why}; partial worktree cleanup failed")
     try:
-        result = _run_in_worktree(root, wt, sha, base_ref, scenario_info)
+        result = _run_in_worktree(root, wt, sha, base_ref, scenario_info, progress_cb)
     finally:
         cleaned = _remove_worktree(root, tmp, wt)
+    result["local_layer_a"]["duration_s"] = round(time.monotonic() - started, 3)
     if not cleaned:
         result["public_errors"].append("Phase 3a worktree cleanup failed.")
         result["local_layer_a"].update(status="fail", ok=False)

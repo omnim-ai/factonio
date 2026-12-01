@@ -59,6 +59,7 @@ harness_schema = _load("harness.schema")
 harness_profiles = _load("harness_profiles")
 verification = _load("verification")
 formal = _load("formal_verification")
+live_progress = _load("trail.live_progress")
 config = _load("config")
 summaries_core = _load("summaries.core")
 template = _load_template()
@@ -1286,6 +1287,89 @@ class TestSetupCommandProperties(unittest.TestCase):
         raw = {"ran": True, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False, "duration_s": duration}
         out = self.schema.normalize_setup_receipt(raw)["duration_s"]
         self.assertTrue(isinstance(out, float) and math.isfinite(out) and out >= 0)
+
+
+TIMING_VALUE = st.one_of(st.floats(allow_nan=True, allow_infinity=True), st.integers(min_value=-10, max_value=10**6),
+                         st.booleans(), st.none(), st.text(max_size=3))
+LIVE_HOOK = st.fixed_dictionaries({"name": st.sampled_from(["arch", "props", "model", "lint"]),
+                                   "kind": st.sampled_from(["architecture", "property_test", "formal_spec"]),
+                                   "optional": st.booleans(), "timeout_s": st.integers(min_value=1, max_value=4000)})
+
+
+class TestPhase3aTimingProperties(unittest.TestCase):
+    @BOUNDED
+    @given(value=TIMING_VALUE)
+    def test_duration_normalization_is_finite_non_negative_and_idempotent(self, value: Any) -> None:
+        out = vocabulary.duration_or_none(value)
+        if out is not None:
+            self.assertIsInstance(out, float)
+            self.assertTrue(math.isfinite(out) and out >= 0)
+            self.assertEqual(vocabulary.duration_or_none(out), out)
+        timeout = vocabulary.timeout_or_none(value)
+        self.assertTrue(timeout is None or (type(timeout) is int and timeout > 0))
+
+    @BOUNDED
+    @given(overall=TIMING_VALUE, local=TIMING_VALUE, hook_d=TIMING_VALUE, hook_t=TIMING_VALUE)
+    def test_receipt_timings_are_well_typed_and_never_change_the_status(self, overall: Any, local: Any,
+                                                                       hook_d: Any, hook_t: Any) -> None:
+        hooks = [{"name": "arch", "kind": "architecture", "ok": True, "duration_s": hook_d, "timeout_s": hook_t},
+                 {"name": "props", "kind": "property_test", "ok": True}]
+        plain = _phase_3a_receipt(hook_results=[{k: v for k, v in h.items() if k in ("name", "kind", "ok")}
+                                                for h in hooks])
+        timed = _phase_3a_receipt(duration_s=overall, hook_results=hooks,
+                                  local_layer_a={**LAYER_A_PASS, "duration_s": local})
+        self.assertEqual((timed["status"], timed["ok"]), (plain["status"], plain["ok"]))
+        self.assertEqual(formal._timing_errors(timed), [])
+        for holder in (timed, timed["local_layer_a"], *timed["hook_results"]):
+            if "duration_s" in holder:
+                self.assertIsNotNone(vocabulary.duration_or_none(holder["duration_s"]))
+        json.dumps(timed, allow_nan=False)
+
+    @BOUNDED
+    @given(timeouts=st.lists(st.integers(min_value=0, max_value=5000), max_size=4))
+    def test_stale_window_is_bounded_and_covers_the_active_timeout(self, timeouts: list[int]) -> None:
+        hooks = [{"name": f"h{i}", "status": "running", "timeout_s": t} for i, t in enumerate(timeouts)]
+        window = live_progress.max_stale_s({"active_timeout_s": None, "hooks": hooks})
+        self.assertTrue(180 <= window <= 1800)
+        self.assertGreaterEqual(window, min(1800, max(timeouts, default=0) + 60))
+
+    @BOUNDED
+    @given(hooks=st.lists(LIVE_HOOK, max_size=6), finished=st.lists(st.tuples(st.integers(0, 5), st.booleans()),
+                                                                      max_size=8))
+    def test_progress_events_always_yield_a_normalized_snapshot(self, hooks: list[dict[str, Any]],
+                                                                finished: list[tuple[int, bool]]) -> None:
+        now = "2026-12-01T12:00:00.000000Z"
+        snap = live_progress.new_live_snapshot(
+            tenant="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
+            base_branch="main", head_sha="a" * 40, ci_policy="auto", ci_required=False, writer_pid=1, now_iso=now)
+        snap = live_progress.apply_progress_event(snap, {"event": "hooks_planned", "hooks": hooks}, now)
+        for idx, ok in finished:
+            name = hooks[idx]["name"] if idx < len(hooks) else "missing"
+            snap = live_progress.apply_progress_event(snap, {"event": "hook_started", "name": name}, now)
+            snap = live_progress.apply_progress_event(
+                snap, {"event": "hook_finished", "name": name, "ok": ok, "duration_s": 1.0}, now)
+        self.assertEqual(live_progress.normalize_live_snapshot(snap), snap)
+        entry = live_progress.live_gate_entry(snap)
+        self.assertEqual((entry["live"], entry["status"], entry["ok"]), (True, "running", False))
+        self.assertFalse(vocabulary.contains_holdout_reference(json.dumps(entry)))
+
+    @BOUNDED
+    @given(prs=st.lists(st.integers(1, 5), max_size=5, unique=True), live_prs=st.lists(st.integers(1, 7), max_size=4,
+                                                                                         unique=True),
+           live_newer=st.booleans())
+    def test_merge_keeps_one_entry_per_target(self, prs: list[int], live_prs: list[int], live_newer: bool) -> None:
+        receipts = [{"live": False, "repo_slug": "acme-x", "target_mode": "pr", "pr_number": n,
+                     "ts": "2026-12-01T12:00:00.000000Z"} for n in prs]
+        started = "2026-12-01T12:00:01.000000Z" if live_newer else "2026-12-01T11:59:59.000000Z"
+        live = [{"live": True, "repo_slug": "acme-x", "target_mode": "pr", "pr_number": n, "started_at": started}
+                for n in live_prs]
+        merged = live_progress.merge_live_gates(receipts, live)
+        keys = [g["pr_number"] for g in merged]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(set(keys), set(prs) | set(live_prs))
+        for g in merged:
+            expect_live = g["pr_number"] not in prs or live_newer
+            self.assertEqual(g["live"], g["pr_number"] in live_prs and expect_live)
 
 
 if __name__ == "__main__":

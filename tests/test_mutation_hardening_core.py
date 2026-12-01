@@ -3248,5 +3248,144 @@ class TestTraceValueDepthHardening(unittest.TestCase):
             fv._check_value({"k": 1}, "x", depth=8)
 
 
+
+class TestPhase3aTimingHardening(unittest.TestCase):
+    def test_with_duration_keeps_only_valid_durations(self):
+        self.assertEqual(fv._with_duration({"a": 1}, {"duration_s": 2}), {"a": 1, "duration_s": 2.0})
+        self.assertEqual(fv._with_duration({"a": 1}, {"duration_s": 0}), {"a": 1, "duration_s": 0.0})
+        for raw in ({"duration_s": -1}, {"duration_s": True}, {}, None, "x"):
+            self.assertEqual(fv._with_duration({"a": 1}, raw), {"a": 1}, raw)
+
+    def test_timed_hook_results(self):
+        self.assertEqual(fv._timed_hook_results("x"), [])
+        self.assertEqual(fv._timed_hook_results(({"name": "a", "ok": True},)), [{"name": "a", "ok": True}])
+        self.assertEqual(fv._timed_hook_results([None, 3]), [None, None])
+        self.assertEqual(fv._timed_hook_results([{"name": "a", "kind": "custom", "ok": False, "stdout": "x",
+                                                  "duration_s": 1, "timeout_s": 5}]),
+                         [{"name": "a", "kind": "custom", "ok": False, "duration_s": 1.0, "timeout_s": 5}])
+        self.assertEqual(fv._timed_hook_results([{"name": "a", "ok": True, "timeout_s": 0, "duration_s": -1}]),
+                         [{"name": "a", "ok": True}])
+        self.assertEqual(fv._timed_hook_results([{"name": "a", "ok": True, "timeout_s": 1}]),
+                         [{"name": "a", "ok": True, "timeout_s": 1}])
+
+    def test_bad_timing(self):
+        self.assertFalse(fv._bad_timing({}, "duration_s", fv._duration_or_none))
+        self.assertFalse(fv._bad_timing({"duration_s": 0}, "duration_s", fv._duration_or_none))
+        self.assertTrue(fv._bad_timing({"duration_s": None}, "duration_s", fv._duration_or_none))
+        self.assertFalse(fv._bad_timing(None, "duration_s", fv._duration_or_none))
+        self.assertFalse(fv._bad_timing([("duration_s", -1)], "duration_s", fv._duration_or_none))
+
+    def test_timing_errors(self):
+        r = _p3a_receipt()
+        self.assertEqual(fv._timing_errors(r), [])
+        self.assertEqual(fv._timing_errors({**r, "duration_s": -1}),
+                         ["receipt duration_s must be a finite non-negative number"])
+        self.assertEqual(fv._timing_errors({**r, "ci_gate": {"duration_s": "1"}}),
+                         ["ci_gate duration_s must be a finite non-negative number"])
+        self.assertEqual(fv._timing_errors({**r, "local_layer_a": {"duration_s": True}, "formal_spec": "x"}),
+                         ["local_layer_a duration_s must be a finite non-negative number"])
+        hooks = [{"name": "a", "ok": True, "duration_s": 1.0, "timeout_s": 1},
+                 {"name": "b", "ok": True, "duration_s": -2, "timeout_s": 0}, "junk"]
+        self.assertEqual(fv._timing_errors({**r, "hook_results": hooks}),
+                         ["hook_results[1] duration_s must be a finite non-negative number",
+                          "hook_results[1] timeout_s must be a positive integer"])
+        self.assertEqual(fv._timing_errors({**r, "hook_results": "x", "timeout_s": 0}), [])
+        self.assertEqual(fv._timing_errors({**r, "ci_gate": {"timeout_s": 0}}), [])
+
+    def test_build_and_validate_timings(self):
+        r = _p3a_receipt(duration_s=1.5)
+        self.assertEqual(r["duration_s"], 1.5)
+        self.assertNotIn("duration_s", _p3a_receipt())
+        self.assertNotIn("duration_s", _p3a_receipt(duration_s=float("nan")))
+        kw = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
+        self.assertTrue(fv.validate_deterministic_verify_receipt(r, **kw)[0])
+        ok, errors = fv.validate_deterministic_verify_receipt({**r, "duration_s": -1}, **kw)
+        self.assertEqual((ok, errors), (False, ["receipt duration_s must be a finite non-negative number"]))
+        self.assertNotIn("duration_s", _p3a_receipt(duration_s=10 ** 400))
+        ok, errors = fv.validate_deterministic_verify_receipt({**r, "duration_s": 10 ** 400}, **kw)
+        self.assertEqual((ok, errors), (False, ["receipt duration_s must be a finite non-negative number"]))
+
+    def test_optional_hook_results(self):
+        self.assertEqual(fv._list_or_empty([1]), [1])
+        self.assertEqual((fv._list_or_empty((1,)), fv._list_or_empty(None)), ([], []))
+        msg = ["optional_hook_results must be a list of hook results (canonical `name`, bool `ok`)"]
+        self.assertEqual(fv._optional_hook_errors({}), [])
+        self.assertEqual(fv._optional_hook_errors({"optional_hook_results": []}), [])
+        self.assertEqual(fv._optional_hook_errors({"optional_hook_results": [{"name": "a", "ok": False}]}), [])
+        for bad in ({}, "ab", None, [{"name": "a"}], [{"name": "a", "ok": True}, 3]):
+            self.assertEqual(fv._optional_hook_errors({"optional_hook_results": bad}), msg, bad)
+        good = {"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1, "timeout_s": 5, "stdout": "x"}
+        r = _p3a_receipt(optional_hook_results=[good, {"name": " x", "ok": True}, None])
+        self.assertEqual(r["optional_hook_results"],
+                         [{"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1.0, "timeout_s": 5}])
+        self.assertEqual((r["status"], r["ok"]), ("pass", True))
+        self.assertNotIn("optional_hook_results", _p3a_receipt(optional_hook_results=[None]))
+        kw = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
+        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **kw), (True, []))
+        bad_timing = {**r, "optional_hook_results": [{"name": "a", "ok": True, "duration_s": -1, "timeout_s": 0}]}
+        self.assertEqual(fv._timing_errors(bad_timing),
+                         ["optional_hook_results[0] duration_s must be a finite non-negative number",
+                          "optional_hook_results[0] timeout_s must be a positive integer"])
+        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "optional_hook_results": {}}, **kw),
+                         (False, msg))
+
+
+class TestPhase3aPublicHookNameHardening(unittest.TestCase):
+    """Path-like or surrogate hook names and unknown hook kinds fail closed in Phase 3a receipts."""
+
+    KW: dict[str, Any] = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
+    ENTRY_MSG = ["{} must be a list of hook entries with a public, path-free `name` and a known `kind`"]
+
+    def test_hook_entry_validity(self):
+        self.assertTrue(fv._valid_hook_result({"name": "a", "ok": True}))
+        self.assertTrue(fv._valid_hook_result({"name": "a", "ok": False, "kind": "mutation"}))
+        for bad in ({"name": "/a", "ok": True}, {"name": "a\ud800", "ok": True}, {"name": "a", "ok": True, "kind": None},
+                    {"name": "a", "ok": True, "kind": "lint"}, {"name": "a", "ok": 1}, ["a"]):
+            self.assertFalse(fv._valid_hook_result(bad), bad)
+        self.assertTrue(fv._valid_required_hook({"name": "a", "kind": "mutation"}))
+        self.assertFalse(fv._valid_required_hook({"name": "a/b", "kind": "mutation"}))
+
+    def test_hook_entry_errors(self):
+        r = _p3a_receipt()
+        self.assertEqual(fv._hook_entry_errors(r), [])
+        self.assertEqual(fv._hook_entry_errors({**r, "required_hooks": [], "hook_results": []}), [])
+        req, res = (m.format(k) for m in self.ENTRY_MSG for k in ("required_hooks", "hook_results"))
+        self.assertEqual(fv._hook_entry_errors({}), [req, res])
+        self.assertEqual(fv._hook_entry_errors({**r, "required_hooks": ({"name": "a", "kind": "mutation"},)}), [req])
+        self.assertEqual(fv._hook_entry_errors({**r, "hook_results": [{"name": "x/y", "ok": True}]}), [res])
+        self.assertEqual(fv._hook_entry_errors({**r, "hook_results": [{"name": "y", "ok": True, "kind": "z"}]}),
+                         [res])
+        self.assertEqual(fv.phase_3a_blocking_reasons({**r, "hook_results": [None]}), ([res], []))
+        ok, errors = fv.validate_deterministic_verify_receipt({**r, "required_hooks": [None]}, **self.KW)
+        self.assertEqual((ok, errors), (False, [req]))
+        bad_kind = {**r, "optional_hook_results": [{"name": "o", "ok": True, "kind": "nope"}]}
+        self.assertEqual(fv.validate_deterministic_verify_receipt(bad_kind, **self.KW),
+                         (False, ["optional_hook_results must be a list of hook results (canonical `name`, bool `ok`)"]))
+
+    def test_public_named_and_builder(self):
+        self.assertEqual(fv._public_named({"name": "a", "ok": True}), {"name": "a", "ok": True})
+        self.assertEqual(fv._public_named({"name": "/a", "ok": True}), {"name": None, "ok": True})
+        self.assertEqual(fv._public_named({"ok": True}), {"ok": True})
+        self.assertEqual((fv._public_named(None), fv._public_named("a/b")), (None, "a/b"))
+        r = _p3a_receipt(required_hooks=[{"name": "C:\\x", "kind": "architecture", "optional": False}],
+                         hook_results=[{"name": "C:\\x", "kind": "architecture", "ok": True}],
+                         optional_hook_results=[{"name": "a/b", "ok": True}, {"name": "ok", "ok": True}])
+        self.assertEqual((r["required_hooks"][0]["name"], r["hook_results"][0]["name"]), (None, None))
+        self.assertEqual(r["optional_hook_results"], [{"name": "ok", "ok": True}])
+        self.assertEqual((r["status"], r["ok"]), ("fail", False))
+
+    def test_surrogates_are_never_clean(self):
+        self.assertTrue(fv._clean_str("main"))
+        for bad in ("m\ud800", "a\x00", " ", 3):
+            self.assertFalse(fv._clean_str(bad), repr(bad))
+        self.assertTrue(fv._barrier_clean({"a": "é"}))
+        self.assertFalse(fv._barrier_clean({"a": "\ud800"}))
+        self.assertFalse(fv._barrier_clean({"a": "holdout/x"}))
+        with self.assertRaises(ValueError):
+            _p3a_receipt(base_branch="main\ud800")
+        r = _p3a_receipt()
+        self.assertFalse(fv.validate_deterministic_verify_receipt({**r, "base_branch": "\ud800"}, **self.KW)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

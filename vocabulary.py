@@ -33,6 +33,10 @@ GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
 OVERLAP_REBASE_POLICIES: tuple[str, ...] = ("strict", "conflicts_only")
 # Phase 3a deterministic gate states (overall, Layer A, formal spec and CI sub-gates).
 PHASE_3A_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
+# Live Phase 3a progress (`GET /cards` wire contract): pillars, their states and per-hook statuses.
+PHASE_3A_PILLARS: tuple[str, ...] = ("harness", "formal", "ci")
+PHASE_3A_PILLAR_STATES: tuple[str, ...] = ("queued", "running", "pass", "fail", "pending", "skipped")
+PHASE_3A_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail")
 # `trail.db` decision name of the immutable, `head_sha`-pinned Phase 3a receipt.
 DETERMINISTIC_VERIFY_DECISION = "deterministic_verify"
 WORKSTREAM_KINDS: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
@@ -416,17 +420,64 @@ def _is_layer_a_flag(key: Any) -> bool:
         key in LAYER_A_BOOL_FLAGS or key in LEGACY_LAYER_A_BOOL_FLAGS or key.endswith("_ok"))
 
 
+def duration_or_none(value: Any) -> Optional[float]:
+    """A finite non-negative wall-clock duration in seconds (rounded to milliseconds), else ``None``.
+
+    Total and fail closed: booleans, strings, ``NaN``, infinities, negative numbers and integers too large for a
+    float (e.g. a JSON ``10**400``) are never durations; never raises."""
+    if type(value) not in (int, float) or value < 0:
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return round(seconds, 3) + 0.0 if math.isfinite(seconds) else None
+
+
+def timeout_or_none(value: Any) -> Optional[int]:
+    """A positive integer timeout in seconds, else ``None`` (booleans and floats are rejected, not coerced)."""
+    return value if type(value) is int and value > 0 else None
+
+
+def is_utf8_text(value: Any) -> bool:
+    """A ``str`` that encodes to UTF-8: no unpaired UTF-16 surrogate (e.g. ``"\\ud800"`` from a JSON escape)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def is_public_hook_name(value: Any) -> bool:
+    """A display-safe hook name: non-empty, unpadded, printable UTF-8 text that never looks like a filesystem path.
+
+    Fail closed: control and format characters, unpaired surrogates, ``/``, ``\\`` and ``..`` are rejected, so a
+    path such as ``/etc/passwd`` or ``C:\\Windows`` never reaches the Decision Trail or `GET /cards`."""
+    return (is_utf8_text(value) and value != "" and value == value.strip() and value.isprintable()
+            and not any(marker in value for marker in ("/", "\\", "..")))
+
+
+def _public_key(key: Any) -> bool:
+    return not contains_holdout_reference(str(key)) and (not isinstance(key, str) or is_utf8_text(key))
+
+
 def scrub_public(value: Any) -> Any:
     """Public serializer: drop holdout-named keys, redact any string referencing holdout, null non-finite floats.
 
-    Strings without a holdout reference pass through byte-for-byte, so ordinary rows are unchanged.
+    Strings without a holdout reference pass through byte-for-byte, so ordinary rows are unchanged; a string that
+    cannot encode to UTF-8 (an unpaired surrogate) has each such code point replaced with ``?`` and such a key is
+    dropped, so a public JSON response never fails to encode.
     """
     if isinstance(value, str):
-        return HOLDOUT_REDACTED if contains_holdout_reference(value) else value
+        if contains_holdout_reference(value):
+            return HOLDOUT_REDACTED
+        return value if is_utf8_text(value) else value.encode("utf-8", "replace").decode("utf-8")
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, Mapping):
-        return {k: scrub_public(v) for k, v in value.items() if not contains_holdout_reference(str(k))}
+        return {k: scrub_public(v) for k, v in value.items() if _public_key(k)}
     if isinstance(value, (list, tuple)):
         return [scrub_public(v) for v in value]
     return value

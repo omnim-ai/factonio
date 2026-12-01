@@ -15,7 +15,6 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Union
 from ..config import WORKSTREAM_KINDS
 from ..validators import (
     OWNER_REPO_RE,
-    SLUG_RE,
     is_full_sha,
     normalize_repo,
     require_clean_str,
@@ -27,12 +26,18 @@ from ..vocabulary import (
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     DETERMINISTIC_VERIFY_DECISION,
     GATE_VERIFY_ON_CI_POLICIES,
+    HOOK_KINDS,
     PHASE_3A_STATUSES,
     TRAIL_SIGNALS,
     contains_holdout_reference,
+    duration_or_none,
+    is_public_hook_name,
+    is_utf8_text,
     layer_a_failed_flags,
     scrub_public,
+    timeout_or_none,
 )
+from .live_progress import canonical_repo_key
 from .store import (
     DEFAULT_LIMIT,
     clamp_limit,
@@ -752,14 +757,52 @@ def _gate_target(ev: Mapping[str, Any]) -> Optional[tuple[str, Any]]:
     mode, pr, branch = ev.get("target_mode"), ev.get("pr_number"), ev.get("branch")
     if mode == "pr" and type(pr) is int and pr > 0:
         return mode, pr
-    if mode == "local" and isinstance(branch, str) and branch.strip():
+    if mode == "local" and _display_text(branch):
         return mode, branch
     return None
 
 
+def _display_text(value: Any) -> bool:
+    """A non-blank string that encodes to UTF-8 and is printable (no control characters or unpaired surrogates)."""
+    return is_utf8_text(value) and bool(value.strip()) and value.isprintable()
+
+
 def _repo_key(raw: Any) -> str:
     """Canonical ``owner-repo`` slug of a row's ``repo_slug`` (``acme/api`` == ``acme-api``); ``""`` when absent."""
-    return SLUG_RE.sub("-", str(raw or "").strip().lower()).strip("-")[:64]
+    return canonical_repo_key(raw)
+
+
+def _public_hook(res: Any, required: Mapping[str, Any], *, optional: bool) -> Optional[dict[str, Any]]:
+    if not isinstance(res, Mapping) or not is_public_hook_name(res.get("name")):
+        return None
+    req = required.get(res["name"], {})
+    kind = next((k for k in (res.get("kind"), req.get("kind")) if isinstance(k, str) and k in HOOK_KINDS), None)
+    return {"name": res["name"], "kind": kind, "optional": optional or req.get("optional") is True,
+            "status": "pass" if res.get("ok") is True else "fail",
+            "duration_s": duration_or_none(res.get("duration_s")), "timeout_s": timeout_or_none(res.get("timeout_s"))}
+
+
+def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` then its
+    executed ``optional_hook_results`` (``optional: true``; a name already listed is not repeated); ``kind`` and
+    ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed: no commands, output or errors."""
+    required_raw = ev.get("required_hooks")
+    required = {h["name"]: h for h in (required_raw if isinstance(required_raw, list) else [])
+                if isinstance(h, Mapping) and is_public_hook_name(h.get("name"))}
+    out: list[dict[str, Any]] = []
+    for key, optional in (("hook_results", False), ("optional_hook_results", True)):
+        results = ev.get(key)
+        for res in results if isinstance(results, list) else []:
+            hook = _public_hook(res, required, optional=optional)
+            if hook is not None and all(h["name"] != hook["name"] for h in out):
+                out.append(hook)
+    return out
+
+
+def _pillar_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
+    """``{harness, formal, ci}`` wall durations of a receipt's ``local_layer_a`` / ``formal_spec`` / ``ci_gate``."""
+    return {pillar: duration_or_none(_as_mapping(ev.get(key)).get("duration_s"))
+            for pillar, key in (("harness", "local_layer_a"), ("formal", "formal_spec"), ("ci", "ci_gate"))}
 
 
 def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
@@ -775,8 +818,8 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "repo_slug": _repo_key(row["repo_slug"]) or None,
         "target_mode": ev["target_mode"],
         "pr_number": ev.get("pr_number") if ev["target_mode"] == "pr" else None,
-        "branch": ev["branch"] if isinstance(ev.get("branch"), str) else None,
-        "base_branch": ev["base_branch"] if isinstance(ev.get("base_branch"), str) else None,
+        "branch": ev["branch"] if _display_text(ev.get("branch")) else None,
+        "base_branch": ev["base_branch"] if _display_text(ev.get("base_branch")) else None,
         "head_sha": str(ev["head_sha"]).lower(),
         "status": status,
         "ok": status == "pass" and ev.get("ok") is True,
@@ -796,6 +839,10 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "scenario_count": _list_len(ev.get("scenarios")),
         "public_error_count": _list_len(ev.get("public_errors")),
         "scenario_symptom_error_count": _list_len(ev.get("scenario_symptom_errors")),
+        "live": False,
+        "duration_s": duration_or_none(ev.get("duration_s")),
+        "pillar_durations": _pillar_durations(ev),
+        "hooks": _public_hooks(ev),
     }
 
 

@@ -9,6 +9,7 @@ half (pure contracts, rendered pipeline, Repositories CI pre-gate field, Decisio
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from typing import Any
 
@@ -289,6 +290,91 @@ class TestCardsLayerAFailures(unittest.TestCase):
                 got = {k: v for k, v in gates[i + 1]["counts"].items() if k.startswith("scripts_")}
                 self.assertEqual(got, want, extra)
                 self.assertEqual((gates[i + 1]["counts"]["harness_passed"], gates[i + 1]["counts"]["harness_total"]), (1, 1))
+
+
+def _live_snapshot(started: Any, **over: Any) -> dict[str, Any]:
+    from factonio.trail.live_progress import apply_progress_event, iso_utc, new_live_snapshot, set_pillar
+
+    now = iso_utc(started)
+    kw: dict[str, Any] = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
+                          "pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA, "ci_policy": "auto",
+                          "ci_required": False, "writer_pid": os.getpid(), "now_iso": now}
+    kw.update(over)
+    snap = new_live_snapshot(**kw)
+    snap = set_pillar(snap, "ci", "skipped", now)
+    snap = set_pillar(snap, "harness", "running", now)
+    snap = apply_progress_event(snap, {"event": "hooks_planned", "hooks": [
+        {"name": "arch", "kind": "architecture", "optional": False, "timeout_s": 120},
+        {"name": "model", "kind": "formal_spec", "optional": False, "timeout_s": 600}]}, now)
+    return apply_progress_event(snap, {"event": "hook_started", "name": "arch"}, now)
+
+
+class TestCardsAutomatedChecksTimings(unittest.TestCase):
+    def test_completed_receipts_expose_timings_and_legacy_receipts_null_them(self):
+        from factonio import trail
+
+        timed_hooks = [{"name": "arch", "kind": "architecture", "ok": True, "duration_s": 1.5, "timeout_s": 120,
+                        "stdout": "secret output", "command": "pytest holdout/s1.py"},
+                       {"name": "props", "kind": "property_test", "ok": False, "duration_s": 2.25, "timeout_s": 600}]
+        with isolated_hermes_home():
+            _log_receipt(trail, _receipt(pr_number=7, duration_s=10.5, hook_results=timed_hooks,
+                                         local_layer_a={"status": "pass", "duration_s": 8.0},
+                                         ci_gate={**_ci(), "duration_s": 0.5}))
+            _log_receipt(trail, _receipt(pr_number=8))
+            client = _client(_load_plugin_api("factonio_test_p3a_cards_timings"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["deterministic_gates"]}
+            timed, legacy = gates[7], gates[8]
+            self.assertEqual((timed["live"], timed["duration_s"]), (False, 10.5))
+            self.assertEqual(timed["pillar_durations"], {"harness": 8.0, "formal": None, "ci": 0.5})
+            self.assertEqual(timed["hooks"], [
+                {"name": "arch", "kind": "architecture", "optional": False, "status": "pass", "duration_s": 1.5,
+                 "timeout_s": 120},
+                {"name": "props", "kind": "property_test", "optional": False, "status": "fail", "duration_s": 2.25,
+                 "timeout_s": 600}])
+            self.assertEqual((legacy["live"], legacy["duration_s"]), (False, None))
+            self.assertEqual(legacy["pillar_durations"], {"harness": None, "formal": None, "ci": None})
+            self.assertEqual([(h["name"], h["status"], h["duration_s"], h["timeout_s"]) for h in legacy["hooks"]],
+                             [("arch", "pass", None, None), ("props", "pass", None, None)])
+            text = json.dumps(gates)
+            for leaked in ("secret output", "pytest", "holdout", "s1.py", "stdout", "command"):
+                self.assertNotIn(leaked, text)
+
+    def test_live_run_overrides_an_older_receipt_and_a_newer_receipt_wins(self):
+        from datetime import datetime, timedelta, timezone
+
+        from factonio import trail
+        from factonio.trail.live_progress import live_checks_dir, write_live_check_progress
+
+        with isolated_hermes_home():
+            client = _client(_load_plugin_api("factonio_test_p3a_cards_live"))
+            body = client.get(f"{BASE}/cards?tenant=t1").json()
+            self.assertEqual(body["workstreams"]["t1"]["deterministic_gates"], [])
+            self.assertFalse(live_checks_dir().exists())
+            _log_receipt(trail, _receipt(pr_number=7))
+            _log_receipt(trail, _receipt(pr_number=8))
+            now = datetime.now(timezone.utc)  # after the receipts above, before the final one below
+            write_live_check_progress(_live_snapshot(now))
+            write_live_check_progress(_live_snapshot(now - timedelta(hours=1), pr_number=8))  # orphaned + older
+            write_live_check_progress(_live_snapshot(now, repo="acme-web", repo_slug="acme-web"))
+            gates = client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["deterministic_gates"]
+            by_key = {(g["repo_slug"], g["pr_number"]): g for g in gates}
+            self.assertEqual(set(by_key), {("acme-sample", 7), ("acme-sample", 8), ("acme-web", 7)})
+            live = by_key[("acme-sample", 7)]
+            self.assertEqual((live["live"], live["status"], live["ok"], live["decision_id"], live["duration_s"]),
+                             (True, "running", False, None, None))
+            self.assertEqual((live["local_layer_a"], live["formal_spec"], live["ci_gate"]["status"]),
+                             ("running", "queued", "skipped"))
+            self.assertEqual([(h["name"], h["status"]) for h in live["hooks"]], [("arch", "running"), ("model", "pending")])
+            self.assertEqual(live["pillars"]["harness"]["state"], "running")
+            self.assertEqual((by_key[("acme-sample", 8)]["live"], by_key[("acme-sample", 8)]["status"]), (False, "pass"))
+            self.assertTrue(by_key[("acme-web", 7)]["live"])
+            # the run finished: its newer receipt beats the leftover snapshot
+            _log_receipt(trail, _receipt(pr_number=7, local_layer_a={"status": "fail"}))
+            client2 = _client(_load_plugin_api("factonio_test_p3a_cards_live_after"))
+            gates = client2.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["deterministic_gates"]
+            by_key = {(g["repo_slug"], g["pr_number"]): g for g in gates}
+            self.assertEqual((by_key[("acme-sample", 7)]["live"], by_key[("acme-sample", 7)]["status"]), (False, "fail"))
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -432,9 +432,10 @@ def cards(
 ):
     """Kanban cards for the focused chat session or workstream tenant.
 
-    ``workstreams[tenant].deterministic_gates`` (read-only Automated Checks summaries) are re-scrubbed here,
-    and the opt-in `summaries.db` fields are re-checked against the barrier (tainted values are dropped).
-    Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
+    ``workstreams[tenant].deterministic_gates`` (read-only Automated Checks summaries: completed receipts with
+    timings, merged with active live Phase 3a progress) are re-scrubbed here, and the opt-in `summaries.db` fields
+    are re-checked against the barrier (tainted values are dropped). Due `pending` summaries kick the background
+    drainer without blocking; nothing is ever enqueued here.
     """
     result = _metrics.thread_cards(_kanban_db(), session_id=session_id, tenant=tenant, limit=limit)
     for entry in (result.get("workstreams") or {}).values():
