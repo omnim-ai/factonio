@@ -35,7 +35,8 @@ from .schema import (
 _SKIPPED_LAYER_A: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 _HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
 _SETUP_DETAIL_CHARS = 200
-_STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false")
+_STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
+                       *(("-c", "core.filemode=true") if os.name == "posix" else ()))
 _INDEX_LISTING = ["ls-files", "-v", "-z"]
 _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
     ("diff", "--name-only", "-z", "HEAD", "--"),
@@ -291,10 +292,21 @@ def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float]) -> tup
             f"{mutation}; Phase 3a failed closed before Doctor, hooks and CQS")
 
 
-def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> dict[str, Any]:
+    """Strictly read-only gate loosening of the setup-tampered ``work`` against each of ``refs`` (the base, and the
+    target commit so setup-only removals of gates the target added are named too), merged without duplicates."""
+    gates = [_gate(facade().detect_harness_gate_loosening(work, ref), _removed_harness_files(work, ref), hidden)
+             for ref in dict.fromkeys(refs)]
+    return {"checked": any(g["checked"] for g in gates), "loosened": any(g["loosened"] for g in gates),
+            "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
+
+
+def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gate: dict[str, Any]) -> dict[str, Any]:
+    """Fail closed before Doctor, hooks and CQS, still reporting what setup loosened (read-only)."""
     result["local_layer_a"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
     result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
-    result["public_errors"] = [public_error(why, hidden)]
+    result["gate_loosening"] = gate
+    result["public_errors"] = [public_error(why, hidden), *(gate["findings"] if gate["loosened"] else [])]
     return result
 
 
@@ -308,7 +320,7 @@ def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str,
     if plan is not None:  # before Doctor, hooks, CQS and gate loosening, so they all see the prepared worktree
         result["setup"], why = _run_setup(work, sha, plan)
         if why is not None:
-            return _setup_failed(result, why, hidden)
+            return _setup_failed(result, why, hidden, _tamper_gate(work, (base_ref, sha), hidden))
     flags: dict[str, bool] = {}
     if info.get("mode") != "absent":
         harness = _harness_result(work, base_ref, hidden)

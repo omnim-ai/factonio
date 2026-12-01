@@ -510,6 +510,11 @@ def validate_setup_command(value: Any) -> list[str]:
     for idx, item in enumerate(value):
         if not isinstance(item, str) or not item.strip() or "\x00" in item:
             raise ValueError(f"setup_command[{idx}] must be a non-blank string without NUL bytes; got {item!r}")
+        try:
+            item.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"setup_command[{idx}] must be valid UTF-8 text (no lone surrogates); got {item!r}") \
+                from None
     return list(value)
 
 

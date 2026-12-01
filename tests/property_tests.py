@@ -1233,7 +1233,8 @@ class TestSummariesCoreProperties(unittest.TestCase):
 
 ARGV_ITEM = st.text(min_size=1, max_size=12).filter(lambda s: s.strip() and "\x00" not in s)
 BAD_ARGV_ITEM = st.one_of(st.just(""), st.text(alphabet=" \t\n\r", min_size=1, max_size=4),
-                          st.text(max_size=6).map(lambda s: s + "\x00"), st.integers(), st.none(), st.booleans())
+                          st.text(max_size=6).map(lambda s: s + "\x00"), st.text(max_size=6).map(lambda s: s + "\ud800"),
+                          st.integers(), st.none(), st.booleans())
 
 
 class TestSetupCommandProperties(unittest.TestCase):

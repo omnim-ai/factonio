@@ -2570,7 +2570,9 @@ class TestHarnessSchemaSetupCommandHardening(_HsBase):
                                 ([1], 0, 1), (["\t"], 0, "\t")):
             self.assertValueError(lambda a=argv: hs.validate_setup_command(a),
                                   f"setup_command[{idx}] must be a non-blank string without NUL bytes; got {item!r}")
-        argv = [" x ", "Y", "\x01"]
+        self.assertValueError(lambda: hs.validate_setup_command(["a", "b\udfff"]),
+                              "setup_command[1] must be valid UTF-8 text (no lone surrogates); got 'b\\udfff'")
+        argv = [" x ", "Y", "\x01", "\U0001f600"]
         out = hs.validate_setup_command(argv)
         self.assertEqual(out, argv)
         self.assertIsNot(out, argv)

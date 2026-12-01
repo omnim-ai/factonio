@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ PY = sys.executable
 SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0}
 INVALID_COMMANDS: tuple[Any, ...] = (
     None, "pip install -r requirements.txt", True, 3, 1.5, {"argv": ["true"]}, [], ["true", 1], ["true", None],
-    [""], ["   "], ["true", "\t\n"], ["tr\x00ue"], [["true"]],
+    [""], ["   "], ["true", "\t\n"], ["tr\x00ue"], [["true"]], ["true", "\ud800"],
 )
 INVALID_TIMEOUTS: tuple[Any, ...] = (None, True, False, "300", [300], 0, -1, 0.0, -0.5, math.nan, math.inf, -math.inf,
                                      1800.0001, 1801)
@@ -37,12 +38,15 @@ def _edit_manifest(repo: Path, **fields: Any) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def _setup_repo(home: Path, *, hooks: Optional[list[dict[str, Any]]] = None, **fields: Any) -> tuple[Path, str]:
+def _setup_repo(home: Path, *, hooks: Optional[list[dict[str, Any]]] = None, files: Optional[dict[str, str]] = None,
+                **fields: Any) -> tuple[Path, str]:
     """``(repo, head_sha)``: a harnessed ``main`` (= ``origin/main``) whose manifest carries ``fields`` (and extra
-    ``hooks``), plus a ``feat`` branch touching ``svc/core.py``; the checkout stays on ``main``."""
+    ``hooks`` and ``files``), plus a ``feat`` branch touching ``svc/core.py``; the checkout stays on ``main``."""
     repo = _harnessed_repo(home)
     data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
     _edit_manifest(repo, hooks=[*data["hooks"], *(hooks or [])], **fields)
+    for rel, text in (files or {}).items():
+        _write(repo, rel, text)
     if _git(repo, "status", "--porcelain"):
         _commit_all(repo, "setup fields")
     _git(repo, "update-ref", "refs/remotes/origin/main", _git(repo, "rev-parse", "HEAD"))
@@ -246,6 +250,23 @@ class TestPhase3aSetup(unittest.TestCase):
             self.assertEqual(res["setup"]["status"], "fail")
             self.assertEqual(res["local_layer_a"]["status"], "fail")
             self.assertIn(".factonio/harness.json", res["public_errors"][0])
+            self.assertTrue(res["gate_loosening"]["checked"])
+            self.assertTrue(res["gate_loosening"]["loosened"])
+            self.assertTrue(any("'arch'" in f for f in res["gate_loosening"]["findings"]), res["gate_loosening"])
+            self.assertEqual(res["public_errors"][1:], res["gate_loosening"]["findings"])
+
+    def test_setup_overwriting_a_frozen_visual_baseline_reports_gate_loosening(self):
+        with isolated_hermes_home() as home:
+            pixels = {"name": "pixels", "kind": "visual_diff", "optional": True, "command": "true",
+                      "baseline_paths": ["snapshots/**"]}
+            repo, head = _setup_repo(home, hooks=[pixels], files={"snapshots/home.png": "frozen"},
+                                     setup_command=_py("open('snapshots/home.png', 'w').write('thawed')"))
+            res = _phase_3a(repo, head)
+            self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("fail", "fail"))
+            self.assertIn("snapshots/home.png", res["public_errors"][0])
+            self.assertTrue(res["gate_loosening"]["loosened"], res["gate_loosening"])
+            self.assertTrue(any("snapshots/home.png" in f for f in res["gate_loosening"]["findings"]))
+            self.assertEqual(res["public_errors"][1:], res["gate_loosening"]["findings"])
 
     def test_invalid_committed_setup_is_never_run_and_fails_the_harness(self):
         with isolated_hermes_home() as home:
@@ -278,16 +299,22 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
     """`setup_command` may only add untracked / ignored files: any change to a tracked file, the index, `HEAD` or
     anything under `.factonio/` fails Phase 3a closed before Doctor, hooks and CQS run."""
 
-    def _assert_mutation_fails_closed(self, res: dict[str, Any], needle: str) -> None:
+    def _assert_mutation_fails_closed(self, res: dict[str, Any], needle: str, loosened: Optional[str] = None) -> None:
+        """``loosened``: the gate a read-only gate-loosening check must still name (else nothing loosened)."""
         self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                          {"ran": True, "status": "fail", "ok": False, "exit_code": 0, "timed_out": False})
         self.assertEqual(res["local_layer_a"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
                                                 "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
                                                 "formal_specs_in_sync": False})
         self.assertEqual((res["hook_results"], res["required_hooks"]), ([], []))
-        self.assertEqual(len(res["public_errors"]), 1, res["public_errors"])
         self.assertIn(needle, res["public_errors"][0])
         self.assertIn("failed closed before Doctor, hooks and CQS", res["public_errors"][0])
+        gate = res["gate_loosening"]
+        self.assertTrue(gate["checked"])
+        self.assertEqual(gate["loosened"], loosened is not None, gate)
+        self.assertEqual(res["public_errors"][1:], gate["findings"] if loosened else [])
+        if loosened:
+            self.assertTrue(any(loosened in f for f in gate["findings"]), gate)
 
     def _run(self, home: Path, *, main_hooks: Optional[list[dict[str, Any]]] = None, **main_fields: Any
              ) -> dict[str, Any]:
@@ -329,7 +356,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
             head = _feat_commit(repo, hooks=[*data["hooks"], new_hook], setup_command=_rewrite_manifest(
                 "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'new-security-check']"))
             res = _phase_3a(repo, head)
-            self._assert_mutation_fails_closed(res, ".factonio/harness.json")
+            self._assert_mutation_fails_closed(res, ".factonio/harness.json", "required hook 'new-security-check'")
             self.assertNotIn("new-security-check", json.dumps(res["required_hooks"]))
 
     def test_removing_a_doctor_command_added_at_the_target_commit_fails_closed(self):
@@ -339,7 +366,8 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
             head = _feat_commit(repo, phases={**phases, "doctor": [*phases.get("doctor", []), "exit 1"]},
                                 setup_command=_rewrite_manifest(
                                     "d['phases']['doctor'] = [c for c in d['phases']['doctor'] if c != 'exit 1']"))
-            self._assert_mutation_fails_closed(_phase_3a(repo, head), ".factonio/harness.json")
+            self._assert_mutation_fails_closed(_phase_3a(repo, head), ".factonio/harness.json",
+                                               "Doctor command `exit 1`")
 
     def test_overwriting_a_tracked_source_file_fails_closed(self):
         with isolated_hermes_home() as home:
@@ -375,7 +403,11 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
                                     "open('svc/core.py', 'w').write('X = 3\\n')"),
             "commit": _py(f"import subprocess; subprocess.check_call({[*git, 'commit', '-q', '--allow-empty', '-m', 'x']!r})"),
         }
-        needles = {"stage": "git index", "assume-unchanged": "git index", "commit": "moved HEAD"}
+        if os.name == "posix":
+            cases["filemode-off"] = _py("import os, subprocess; subprocess.check_call(['git', 'config', 'core.filemode', "
+                                        "'false']); os.chmod('svc/core.py', 0o755)")
+        needles = {"stage": "git index", "assume-unchanged": "git index", "commit": "moved HEAD",
+                   "filemode-off": "svc/core.py"}
         for name, setup in cases.items():
             with self.subTest(name), isolated_hermes_home() as home:
                 self._assert_mutation_fails_closed(self._run(home, setup_command=setup), needles[name])
