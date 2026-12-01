@@ -94,17 +94,20 @@ function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | 
   </div>
 }
 
+// An expanded pillar shows its `Held` callout when it blocks the checks, else its one-line summary.
+const pillarBody = (row: CheckPillarRow, c: UnitChecks, id: string) =>
+  row.heldLead ? heldCallout('held', c, row.heldLead, row.heldReason, id) : <p key="s" className="fc-vf-ck-row-sub" id={id}>{row.detail}</p>
+
 function PillarRow({ id, row, c, open, onToggle }: { id: string; row: CheckPillarRow; c: UnitChecks; open: boolean; onToggle: () => void }) {
   const subId = `${id}-${row.key}`
   return <li className="fc-vf-ck-row" data-check={row.key} data-state={row.state} data-tone={row.tone}>
-    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-pillar" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open || row.heldLead ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
+    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-pillar" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
       <SbIcon key="i" name={wordOf(CK_ICON, row.state) ?? 'dash'} />
       <span key="n" className="fc-vf-ck-row-name">{row.label}</span>
       <span key="v" className="fc-vf-ck-row-val">{row.value}</span>
       <Icon key="c" name="chev" className="fc-sb-chev" />
     </button>
-    {row.heldLead ? heldCallout('held', c, row.heldLead, row.heldReason, subId) : null}
-    {open && !row.heldLead ? <p key="s" className="fc-vf-ck-row-sub" id={subId}>{row.detail}</p> : null}
+    {open ? pillarBody(row, c, subId) : null}
   </li>
 }
 

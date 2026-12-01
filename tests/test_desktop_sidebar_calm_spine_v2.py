@@ -93,6 +93,12 @@ const unitByKey = (tree, key) => find(tree, n => n.props.className === 'fc-sb-un
   // A pillar row toggles its one-line summary.
   fire(find(blocked, n => n.props['data-action'] === 'toggle-check-pillar' && n.props['data-check'] === 'formal')); tree = m.render()
   R.blocked.afterToggle = breakdown(unitByKey(tree, 'pr:acme/api#85'))
+  // Collapsing the blocking pillar hides its Held callout; expanding it again restores it.
+  fire(find(unitByKey(tree, 'pr:acme/api#85'), n => n.props['data-action'] === 'toggle-check-pillar' && n.props['data-check'] === 'harness')); tree = m.render()
+  const collapsed = unitByKey(tree, 'pr:acme/api#85')
+  R.blocked.collapsed = { rows: breakdown(collapsed), held: held(collapsed), controls: find(collapsed, n => n.props['data-action'] === 'toggle-check-pillar' && n.props['data-check'] === 'harness').node.props['aria-controls'] ?? null }
+  fire(find(collapsed, n => n.props['data-action'] === 'toggle-check-pillar' && n.props['data-check'] === 'harness')); tree = m.render()
+  R.blocked.reopened = held(unitByKey(tree, 'pr:acme/api#85')).map(h => h.pillar)
   // Pending CI: the checks stage runs (sweep + data-running) and the CI pillar holds the unit.
   tree = selectStage(m, tree, 'pr:acme/api#88', 'checks')
   const wait = unitByKey(tree, 'pr:acme/api#88')
@@ -189,6 +195,14 @@ class TestCalmSpineV2Rendered(unittest.TestCase):
         toggled = {r["check"]: (r["expanded"], r["sub"]) for r in b["afterToggle"]}
         self.assertEqual(toggled["formal"], ("true", "Formal specs in sync with this commit"))
         self.assertEqual(toggled["harness"][0], "true")
+
+    def test_collapsing_the_blocking_pillar_hides_its_held_callout(self):
+        b = self.r["blocked"]
+        rows = {r["check"]: r["expanded"] for r in b["collapsed"]["rows"]}
+        self.assertEqual(rows["harness"], "false")
+        self.assertEqual(b["collapsed"]["held"], [])
+        self.assertIsNone(b["collapsed"]["controls"])
+        self.assertEqual(b["reopened"], ["harness"])
 
     def test_footer_shows_validated_short_head_sha_and_one_pr_link(self):
         b = self.r["blocked"]

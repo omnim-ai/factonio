@@ -11124,6 +11124,11 @@ function heldCallout(key, c, lead, reason, id) {
     ]
   }, key);
 }
+var pillarBody = (row, c, id) => row.heldLead ? heldCallout("held", c, row.heldLead, row.heldReason, id) : /* @__PURE__ */ jsx33("p", {
+  className: "fc-vf-ck-row-sub",
+  id,
+  children: row.detail
+}, "s");
 function PillarRow({ id, row, c, open, onToggle }) {
   const subId = `${id}-${row.key}`;
   return /* @__PURE__ */ jsxs33("li", {
@@ -11138,7 +11143,7 @@ function PillarRow({ id, row, c, open, onToggle }) {
         "data-action": "toggle-check-pillar",
         "data-check": row.key,
         "aria-expanded": ariaBool(open),
-        "aria-controls": open || row.heldLead ? subId : undefined,
+        "aria-controls": open ? subId : undefined,
         onClick: (e) => stop(e, onToggle),
         children: [
           /* @__PURE__ */ jsx33(SbIcon, {
@@ -11158,12 +11163,7 @@ function PillarRow({ id, row, c, open, onToggle }) {
           }, "c")
         ]
       }, "b"),
-      row.heldLead ? heldCallout("held", c, row.heldLead, row.heldReason, subId) : null,
-      open && !row.heldLead ? /* @__PURE__ */ jsx33("p", {
-        className: "fc-vf-ck-row-sub",
-        id: subId,
-        children: row.detail
-      }, "s") : null
+      open ? pillarBody(row, c, subId) : null
     ]
   });
 }
