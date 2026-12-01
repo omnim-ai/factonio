@@ -86,6 +86,44 @@ describe('Sidebar names and collapsed attention subtitles', () => {
     expect(String(head.props['title'])).toContain('#118')
   })
 
+  describe('canonical and legacy Build phases keep one cached Unit name across pre-PR -> local branch -> PR', () => {
+    const NAME = 'OAuth Refresh Flow'
+    const stages = [['pre-PR', {}, 'card:t_qa_root'], ['local branch', { local_target: { repo: 'acme/api', branch: 'feat/oauth' } }, 'local:feat/oauth'], ['PR', { pr: pr(7) }, 'pr:acme/api#7']] as const
+    const unitTitle = (cards: unknown[], names: Record<string, string>, key: string) => {
+      const m = mountSidebar(cards, { [T]: { kind: 'feature', unit_names: names } })
+      const tree = expandDisclosures(m, m.render())
+      return normText(get(get(unitByKey(tree, key), byCls('fc-sb-unit-head')), byCls('fc-sb-unit-title')))
+    }
+    for (const [root, retry] of [['build', 'build'], ['implement', 'implement'], ['build', 'implement'], ['implement', 'build']] as const) {
+      for (const [stage, target, key] of stages) {
+        test(`${root} root + ${retry} retry, ${stage}: unstamped root card key and stamped unit slug`, () => {
+          const cards = (o: Record<string, unknown>) => [
+            c({ id: 't_qa_root', phase: root, status: 'done', title: `[${root}] Raw unit title`, at: 1, ...target, ...o }),
+            c({ id: 't_qa_retry', phase: retry, status: 'running', title: `[${retry}] Fix round 1`, parents: ['t_qa_root'], at: 2, ...target, ...o }),
+          ]
+          expect(unitTitle(cards({}), { 'card:t_qa_root': NAME }, key)).toBe(NAME)
+          expect(unitTitle(cards({ unit: 'oauth-refresh' }), { 'unit:oauth-refresh': NAME, 'card:t_qa_root': 'Stale root name' }, key)).toBe(NAME)
+        })
+      }
+    }
+    // Untagged titles: only the phase keeps a Verify card's summary name out.
+    test('canonical verify-code / verify-behavior cards keep the deterministic labels of their legacy twins', () => {
+      const labels = (code: string, behavior: string) => {
+        const cards = [
+          c({ id: 't_qa_root', phase: 'build', title: '[build] Raw unit title', pr: pr(7), at: 1, display_title: NAME }),
+          c({ id: 't_qa_c', phase: code, verdict: 'pass', title: 'Code Check acme/api#7', pr: pr(7), parents: ['t_qa_root'], at: 2, display_title: 'Never shown' }),
+          c({ id: 't_qa_b', phase: behavior, verdict: 'pass', title: 'Behavior Check acme/api#7', pr: pr(7), parents: ['t_qa_root'], at: 3, display_title: 'Never shown' }),
+        ]
+        const m = mountSidebar(cards, { [T]: { kind: 'feature', unit_names: { 'card:t_qa_root': NAME } } })
+        const h4 = (stage: string, id: string) => normText(get(get(selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#7', stage), n => n.type === 'article' && n.props['data-id'] === id), n => n.type === 'h4'))
+        return [h4('code', 't_qa_c'), h4('behavior', 't_qa_b')]
+      }
+      const canonical = labels('verify-code', 'verify-behavior')
+      expect(canonical).toEqual(labels('verify-diff', 'verify-blackbox'))
+      expect(canonical.join(' ')).not.toContain('Never shown')
+    })
+  })
+
   test('calm invariant: open, running and completed rows render zero subtitles', () => {
     const m = mountSidebar([BLOCKED, ...CALM_CARDS])
     let tree = m.render()
@@ -337,6 +375,17 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
         tree = m.render()
         expect(sections(tree)).toEqual([T])
         expect(normText(tree as HostNode)).not.toContain('Every workstream in this scope is complete')
+      })
+
+      test('lights the Active hot dot even when the backend reports counts.unresolved_attention = 0', () => {
+        for (const [extra, n, hot] of [[{ deterministic_gates: [failing] }, '1', 'true'], [{ deterministic_gates: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }, '0', null]] as const) {
+          env.queryData = {
+            cards: { data: { cards: [impl], workstreams: meta(extra), counts: { unresolved_attention: 0 } }, isLoading: false, isError: false },
+            trail: { data: { decisions: [] }, isLoading: false, isError: false },
+          }
+          const tree = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' }).render()
+          expect([activePill(tree).n, activePill(tree).hot]).toEqual([n, hot])
+        }
       })
 
       for (const [label, extra] of [

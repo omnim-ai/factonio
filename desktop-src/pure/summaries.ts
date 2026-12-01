@@ -5,7 +5,7 @@
 import type { Card, CardCallout, LooseCard, PhaseModel, TrailDecision, TrailFilters, WorkstreamMeta } from '../types/domain'
 import { fieldOf, isPlainRecord, mentionsHoldout } from './barrier'
 import { posInt } from './cards'
-import { formatPhaseModelLabel } from './formatters'
+import { formatPhaseModelLabel, normalizeWirePhase } from './formatters'
 import { matchesTrailQuery, renderedMentionsHoldout } from './labels'
 import { cardAttn, isAttention, isUnresolvedReject } from './workstreams'
 
@@ -14,8 +14,9 @@ export const MAX_HEADLINE_CHARS = 80
 export const MAX_DETAIL_CHARS = 320
 export const SUMMARY_OFF_LABEL = 'Off (not configured)'
 
-const VERIFY_PHASES: ReadonlySet<unknown> = new Set(['verify-diff', 'verify-blackbox', 'verify-formal'])
-const UNIT_PHASES: ReadonlySet<unknown> = new Set(['implement', 'verify-diff', 'verify-blackbox'])
+// Legacy wire phases: canonical `build` / `verify-code` / `verify-behavior` fold onto them via `normalizeWirePhase`.
+const VERIFY_PHASES: ReadonlySet<string> = new Set(['verify-diff', 'verify-blackbox', 'verify-formal'])
+const UNIT_PHASES: ReadonlySet<string> = new Set(['implement', 'verify-diff', 'verify-blackbox'])
 const ATTENTION_UNIT_STATES: ReadonlySet<unknown> = new Set(['attention', 'needs_input'])
 // `summaries/core.py` `clean_line`: no control / separator characters other than the plain space.
 const NOT_ONE_LINE = /(?! )[\p{C}\p{Z}]/u
@@ -50,11 +51,11 @@ export function workstreamDisplayName(workstreams: unknown, tenant: string): str
 
 const token = (v: unknown): string | null => (typeof v === 'string' && v.trim() && !NOT_A_TOKEN.test(v.trim()) ? v.trim() : null)
 
-/** The unit's root Build card: the earliest created `implement` card (ties keep list order). */
+/** The unit's root Build card: the earliest created `build` / `implement` card (ties keep list order). */
 function rootBuild(cards: readonly Card[]): Card | null {
   let root: Card | null = null
   for (const c of cards) {
-    if (c.phase === 'implement' && (!root || Number(c.created_at) < Number(root.created_at))) root = c
+    if (normalizeWirePhase(c.phase) === 'implement' && (!root || Number(c.created_at) < Number(root.created_at))) root = c
   }
   return root
 }
@@ -62,7 +63,7 @@ function rootBuild(cards: readonly Card[]): Card | null {
 /** `summaries.core.stable_unit_key`: `unit:<slug>`, else `card:<root Build id>`, else `pr:<repo>#<n>` / `local:<branch>`. */
 export function unitStableKey(unit: { kind?: unknown; number?: unknown; repo?: unknown; branch?: unknown; cards?: readonly LooseCard[] | null }): string | null {
   const cards = (unit.cards || []).filter((c): c is Card => isPlainRecord(c))
-  const slug = cards.filter(c => UNIT_PHASES.has(c.phase)).map(c => token(c.unit)).find(Boolean)
+  const slug = cards.filter(c => UNIT_PHASES.has(normalizeWirePhase(c.phase))).map(c => token(c.unit)).find(Boolean)
   if (slug) return `unit:${slug}`
   const root = token(rootBuild(cards)?.id)
   if (root) return `card:${root}`
@@ -79,7 +80,7 @@ export function unitDisplayTitle(unit: Parameters<typeof unitStableKey>[0], unit
 
 /** Substantive cards only: Code / Behavior / Formal Check cards keep their deterministic labels. */
 export function cardDisplayTitle(card: Card | null | undefined): string | null {
-  if (!card || VERIFY_PHASES.has(card.phase) || String(card.title ?? '').toLowerCase().startsWith('[verify')) return null
+  if (!card || VERIFY_PHASES.has(normalizeWirePhase(card.phase)) || String(card.title ?? '').toLowerCase().startsWith('[verify')) return null
   return servedLine(card.display_title, MAX_NAME_CHARS)
 }
 

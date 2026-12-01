@@ -6997,14 +6997,14 @@ var token = (v) => typeof v === "string" && v.trim() && !NOT_A_TOKEN.test(v.trim
 function rootBuild(cards) {
   let root = null;
   for (const c of cards) {
-    if (c.phase === "implement" && (!root || Number(c.created_at) < Number(root.created_at)))
+    if (normalizeWirePhase(c.phase) === "implement" && (!root || Number(c.created_at) < Number(root.created_at)))
       root = c;
   }
   return root;
 }
 function unitStableKey(unit) {
   const cards = (unit.cards || []).filter((c) => isPlainRecord(c));
-  const slug = cards.filter((c) => UNIT_PHASES2.has(c.phase)).map((c) => token(c.unit)).find(Boolean);
+  const slug = cards.filter((c) => UNIT_PHASES2.has(normalizeWirePhase(c.phase))).map((c) => token(c.unit)).find(Boolean);
   if (slug)
     return `unit:${slug}`;
   const root = token(rootBuild(cards)?.id);
@@ -7021,7 +7021,7 @@ function unitDisplayTitle(unit, unitNames) {
   return key ? servedLine(own(unitNames, key), MAX_NAME_CHARS) : null;
 }
 function cardDisplayTitle(card) {
-  if (!card || VERIFY_PHASES.has(card.phase) || String(card.title ?? "").toLowerCase().startsWith("[verify"))
+  if (!card || VERIFY_PHASES.has(normalizeWirePhase(card.phase)) || String(card.title ?? "").toLowerCase().startsWith("[verify"))
     return null;
   return servedLine(card.display_title, MAX_NAME_CHARS);
 }
@@ -14077,7 +14077,7 @@ function headerCounts(loading, scoped, byTenant, states, data) {
     return null;
   const ws = workstreamFilterCounts([...states.byTenant.values()]);
   const heldAttention = [...states.held].filter((t) => states.byTenant.get(t) === "attention").length;
-  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention + heldAttention) : 0;
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) + heldAttention : 0;
   return { ...ws, hot };
 }
 function ThreadCardsPane({ ctx, visible = true }) {

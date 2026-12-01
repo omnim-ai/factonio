@@ -349,10 +349,56 @@ class TestCardSummaryHelpers(unittest.TestCase):
         self.assertEqual(card_summaries.unit_key_candidates(verify), {"local:feat/x"})
         self.assertEqual(card_summaries.unit_key_candidates({"phase": "define", "id": "t_3", "unit": "u"}), set())
 
+    def test_canonical_and_legacy_phases_yield_identical_unit_keys(self):
+        legacy = {"build": "implement", "verify-code": "verify-diff", "verify-behavior": "verify-blackbox"}
+        targets = ({}, {"local_target": {"branch": "feat/oauth"}}, {"pr": {"repo": "Acme/API", "number": 7}})
+        for phase, old in legacy.items():
+            for target in targets:
+                for slug in (None, "oauth-refresh"):
+                    card = {"phase": phase, "id": "t_root", "unit": slug, **target}
+                    self.assertEqual(card_summaries.unit_key_candidates(card),
+                                     card_summaries.unit_key_candidates({**card, "phase": old}), (phase, target, slug))
+        # Unstamped root Build: `card:<root-id>` on every lifecycle stage; a stamped slug adds `unit:<slug>`.
+        for target in targets:
+            keys = card_summaries.unit_key_candidates({"phase": "build", "id": "t_root", **target})
+            self.assertIn("card:t_root", keys)
+            self.assertIn("unit:oauth-refresh", card_summaries.unit_key_candidates(
+                {"phase": "verify-behavior", "id": "t_vb", "unit": "oauth-refresh", **target}))
+        self.assertNotIn("card:t_vc", card_summaries.unit_key_candidates({"phase": "verify-code", "id": "t_vc"}))
+        for phase in ("Build", " build", "define", None, 3):
+            self.assertEqual(card_summaries.unit_key_candidates({"phase": phase, "id": "t_x", "unit": "u"}), set())
+
+    def test_canonical_cards_enrich_like_legacy_cards(self):
+        names = {"t_root": "OAuth refresh flow", "t_vc": "Never shown", "t_vb": "Never shown"}
+        units = {f"{TENANT}::card:t_root": "OAuth unit", f"{TENANT}::unit:oauth-refresh": "Stamped OAuth unit"}
+
+        def read(kind: str, keys: list[str]) -> dict[str, Any]:
+            table = {"card_name": names, "unit_name": units}.get(kind, {})
+            return {k: {"payload": table[k]} for k in keys if k in table}
+
+        def enrich(build: str, code: str, behavior: str) -> tuple[Any, Any]:
+            cards = [{"id": "t_root", "tenant": TENANT, "phase": build, "status": "done", "title": "Root"},
+                     {"id": "t_retry", "tenant": TENANT, "phase": "implement", "status": "running", "unit": "oauth-refresh",
+                      "local_target": {"branch": "feat/oauth"}, "title": "Retry"},
+                     {"id": "t_vc", "tenant": TENANT, "phase": code, "status": "done", "title": "Code Check"},
+                     {"id": "t_vb", "tenant": TENANT, "phase": behavior, "status": "done", "title": "Behavior Check"}]
+            workstreams: dict[str, dict[str, Any]] = {TENANT: {}}
+            with mock.patch("factonio.metrics.read_summary_details", side_effect=read):
+                card_summaries.enrich_with_summaries(cards, workstreams, {})
+            return workstreams[TENANT]["unit_names"], {c["id"]: c["display_title"] for c in cards}
+
+        canonical = enrich("build", "verify-code", "verify-behavior")
+        self.assertEqual(canonical, enrich("implement", "verify-diff", "verify-blackbox"))
+        self.assertEqual(canonical[0], {"card:t_root": "OAuth unit", "unit:oauth-refresh": "Stamped OAuth unit"})
+        self.assertEqual(canonical[1], {"t_root": "OAuth refresh flow", "t_retry": None, "t_vc": None, "t_vb": None})
+
     def test_boilerplate_verify_and_gate_key(self):
         self.assertTrue(card_summaries.is_boilerplate_verify({"phase": "other", "title": "[verify:formal] x"}))
         self.assertTrue(card_summaries.is_boilerplate_verify({"phase": "verify-blackbox", "title": "x"}))
         self.assertFalse(card_summaries.is_boilerplate_verify({"phase": "implement", "title": "[implement] x"}))
+        for phase in ("verify-code", "verify-behavior", "verify-diff"):
+            self.assertTrue(card_summaries.is_boilerplate_verify({"phase": phase, "title": "Check"}), phase)
+        self.assertFalse(card_summaries.is_boilerplate_verify({"phase": "build", "title": "[build] x"}))
         self.assertEqual(card_summaries.gate_key({"pr": {"repo": "Acme/API", "number": 7}}), "acme/api#7")
         for pr in (None, {"repo": "a/b", "number": True}, {"repo": " ", "number": 1}, {"repo": "a/b", "number": 0}):
             self.assertIsNone(card_summaries.gate_key({"pr": pr}), pr)

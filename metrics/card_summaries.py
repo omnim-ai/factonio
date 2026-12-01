@@ -19,9 +19,11 @@ from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional
 
 from ..summaries import stable_unit_key, unit_entity_key
-from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
+from ..vocabulary import GLOSSARY_CANONICAL_PHASES, INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
 _UNIT_PHASES = frozenset({"implement", "verify-diff", "verify-blackbox"})
+# Canonical `build` / `verify-code` / `verify-behavior` -> the legacy keys above (Desktop `normalizeWirePhase`).
+_LEGACY_PHASES = {canon: legacy for legacy, canon in GLOSSARY_CANONICAL_PHASES.items()}
 _ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 _SETTLED_STATUSES = frozenset({"done", "archived"})
 _OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
@@ -48,9 +50,15 @@ def _read(kind: str, keys: Iterable[str]) -> Details:
     return _facade().read_summary_details(kind, wanted) if wanted else {}
 
 
+def card_phase(card: Mapping[str, Any]) -> Optional[str]:
+    """The card's legacy wire phase: canonical and legacy spellings of one phase compare equal."""
+    phase = card.get("phase")
+    return _LEGACY_PHASES.get(phase, phase) if isinstance(phase, str) else None
+
+
 def is_boilerplate_verify(card: Mapping[str, Any]) -> bool:
     """Code / Behavior / Formal Check cards keep their deterministic labels (never a summary name)."""
-    return card.get("phase") in VERIFY_PHASES or str(card.get("title") or "").lower().startswith("[verify")
+    return card_phase(card) in VERIFY_PHASES or str(card.get("title") or "").lower().startswith("[verify")
 
 
 def needs_attention(card: Mapping[str, Any]) -> bool:
@@ -68,14 +76,15 @@ def is_fresh(entry: Mapping[str, Any], run_started: Optional[float]) -> bool:
 
 def unit_key_candidates(card: Mapping[str, Any]) -> set[str]:
     """Every `stable_unit_key` form a delivery card can contribute (slug, root Build card, PR, branch)."""
-    if card.get("phase") not in _UNIT_PHASES:
+    phase = card_phase(card)
+    if phase not in _UNIT_PHASES:
         return set()
     pr, local = card.get("pr"), card.get("local_target")
     pr = pr if isinstance(pr, Mapping) else {}
     local = local if isinstance(local, Mapping) else {}
     forms: tuple[dict[str, Any], ...] = (
         {"unit_slug": card.get("unit")},
-        {"earliest_impl_card_id": card.get("id")} if card.get("phase") == "implement" else {},
+        {"earliest_impl_card_id": card.get("id")} if phase == "implement" else {},
         {"repo": pr.get("repo"), "pr_number": pr.get("number")},
         {"branch": local.get("branch")},
     )

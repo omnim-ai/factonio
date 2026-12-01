@@ -99,6 +99,31 @@ describe('unitStableKey', () => {
       return keys.every(k => k === `card:${id}`)
     }), FC)
   })
+  test('canonical build / verify-code / verify-behavior phases key exactly like legacy implement / verify-diff / verify-blackbox', () => {
+    const lifecycle = (cards: Card[]) => [{ kind: 'card', cards }, { kind: 'local', branch: 'feat/auth', cards }, { kind: 'pr', repo: 'acme/api', number: 7, cards }].map(unitStableKey)
+    // Unstamped root Build: canonical-only, legacy-only and mixed rounds all resolve to the root card.
+    for (const [root, retry] of [['build', 'build'], ['implement', 'implement'], ['build', 'implement'], ['implement', 'build']] as const) {
+      const cards = [card({ id: 't_late', phase: retry, created_at: 9 }), card({ id: 't_root', phase: root, created_at: 1 }), card({ id: 't_v', phase: 'verify-code', created_at: 0 })]
+      expect(lifecycle(cards)).toEqual(['card:t_root', 'card:t_root', 'card:t_root'])
+    }
+    // A stamped slug on any canonical delivery card wins across the lifecycle.
+    for (const phase of ['build', 'verify-code', 'verify-behavior']) {
+      expect(lifecycle([card({ id: 't_root', phase: 'build', created_at: 1 }), card({ id: 't_s', phase, unit: 'auth-unit', created_at: 2 })])).toEqual(['unit:auth-unit', 'unit:auth-unit', 'unit:auth-unit'])
+    }
+    // Non-delivery phases and case / whitespace variants are not Build aliases.
+    for (const phase of ['define', 'design', 'Build', ' build', 'verify']) expect(unitStableKey({ cards: [card({ id: 't_x', phase, unit: 'slug', created_at: 1 })] })).toBeNull()
+  })
+  test('property: a canonical-phase unit keys identically to its legacy-phase twin', () => {
+    const legacyOf: Record<string, string> = { build: 'implement', 'verify-code': 'verify-diff', 'verify-behavior': 'verify-blackbox' }
+    const phase = fc.constantFrom('build', 'verify-code', 'verify-behavior', 'implement', 'verify-diff', 'verify-blackbox', 'define')
+    const cardArb = fc.record({ phase, created_at: fc.integer({ min: 0, max: 9 }), unit: fc.option(fc.constantFrom('auth-unit', 'other'), { nil: null }) })
+    fc.assert(fc.property(fc.array(cardArb, { maxLength: 5 }), fc.constantFrom('card', 'local', 'pr'), (raw, kind) => {
+      const cards = raw.map((o, i) => card({ id: `t_${i}`, ...o }))
+      const legacy = cards.map(c => ({ ...c, phase: legacyOf[String(c.phase)] ?? String(c.phase) }))
+      const unit = { kind, branch: 'feat/x', repo: 'acme/api', number: 3 }
+      return unitStableKey({ ...unit, cards }) === unitStableKey({ ...unit, cards: legacy })
+    }), FC)
+  })
 })
 
 describe('unitDisplayTitle', () => {
@@ -110,13 +135,19 @@ describe('unitDisplayTitle', () => {
     expect(unitDisplayTitle(unit, null)).toBeNull()
     expect(unitDisplayTitle({ kind: 'unlinked', cards: [] }, { 'null': 'x' })).toBeNull()
   })
+  test('a canonical build root resolves the same cached name before PR, on a local branch and on its PR', () => {
+    const cards = [card({ id: 't_qa_root', phase: 'build', created_at: 1 })]
+    const names = { 'card:t_qa_root': 'OAuth Refresh Flow' }
+    for (const u of [{ kind: 'card', cards }, { kind: 'local', branch: 'feat/oauth', cards }, { kind: 'pr', repo: 'acme/api', number: 4, cards }]) expect(unitDisplayTitle(u, names)).toBe('OAuth Refresh Flow')
+  })
 })
 
 describe('cardDisplayTitle', () => {
   test('substantive cards show their display title; Verify cards never do', () => {
     expect(cardDisplayTitle(card({ phase: 'implement', display_title: 'Add session revocation' }))).toBe('Add session revocation')
     expect(cardDisplayTitle(card({ phase: 'define', display_title: ' Spec ' }))).toBe('Spec')
-    for (const phase of ['verify-diff', 'verify-blackbox', 'verify-formal']) expect(cardDisplayTitle(card({ phase, display_title: 'Name' }))).toBeNull()
+    for (const phase of ['verify-diff', 'verify-blackbox', 'verify-formal', 'verify-code', 'verify-behavior']) expect(cardDisplayTitle(card({ phase, display_title: 'Name' }))).toBeNull()
+    expect(cardDisplayTitle(card({ phase: 'build', display_title: 'Add session revocation' }))).toBe('Add session revocation')
     expect(cardDisplayTitle(card({ phase: 'custom', title: '[Verify:diff] x', display_title: 'Name' }))).toBeNull()
     expect(cardDisplayTitle(card({ phase: 'custom', title: '[verify] x', display_title: 'Name' }))).toBeNull()
     expect(cardDisplayTitle(card({ phase: 'custom', title: 'Verify x', display_title: 'Name' }))).toBe('Name')

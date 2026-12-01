@@ -86,10 +86,11 @@ function staleCardsBanner(isError: boolean, dataUpdatedAt: number, hasData: bool
 function headerCounts(loading: boolean, scoped: Card[], byTenant: Map<string, Card[]>, states: WsStates, data: CardsPayload | undefined): HeaderCounts | null {
   if (loading) return null
   const ws = workstreamFilterCounts([...states.byTenant.values()])
-  // Held workstreams needing action have no attention card, so they add to the local count.
+  // Held workstreams needing action have no attention card, so neither the backend nor the local
+  // card count includes them: they add on top of whichever count is used.
   const heldAttention = [...states.held].filter(t => states.byTenant.get(t) === 'attention').length
   // With no cards in scope nothing can need attention, whatever the payload's counts say.
-  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention + heldAttention) : 0
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) + heldAttention : 0
   return { ...ws, hot }
 }
 
