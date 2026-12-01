@@ -1,4 +1,5 @@
-// Read-only Desktop verification runner: `bun scripts/desktop-gate.ts <gate> [--all]`.
+// Read-only Desktop verification runner: `bun scripts/desktop-gate.ts <gate>`, or
+// `bun scripts/desktop-gate.ts mutation [--all | --base <ref>]`.
 //
 // With a local `node_modules/` (dev, CI) read-only tools run in the checkout. Without one (a
 // tracked-only checkout such as the harness dogfood copy) `bun install --frozen-lockfile` is cached
@@ -137,10 +138,21 @@ function runGate(gate: Gate): number {
 
 // Differential mutation gate ------------------------------------------------------------------
 
-function git(args: readonly string[]): string {
-  const proc = Bun.spawnSync(["git", "--no-optional-locks", ...args], { cwd: ROOT, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString().trim()}`);
-  return proc.stdout.toString();
+/** 1-based inclusive line range, passed to Stryker as `path:start-end`. */
+export interface LineRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/** `--all` targets: the `mutate` globs of stryker.config.mjs. */
+export const ALL_MUTATE_SPECS: readonly string[] = ["desktop-src/pure/*.ts", "!desktop-src/pure/*.test.ts"];
+
+/** Fail closed on refs git could read as an option or that differ from their trimmed form. */
+export function validateBaseRef(base: string): string {
+  if (base === "" || base.trim() !== base || base.startsWith("-")) {
+    throw new Error(`base ref must be non-empty, trimmed and must not start with '-': ${JSON.stringify(base)}`);
+  }
+  return base;
 }
 
 /** Production pure-core modules (never tests) among repo-relative paths, sorted and unique. */
@@ -148,13 +160,133 @@ export function pureTargets(paths: readonly string[]): string[] {
   return [...new Set(paths.filter(p => PURE_SOURCE_RE.test(p) && !TEST_RE.test(p)))].sort();
 }
 
-/** Pure-core modules added, copied, modified or renamed since merge-base(base, HEAD), plus untracked ones. */
-function changedPureFiles(base: string): string[] {
-  if (base === "" || base.startsWith("-")) throw new Error(`base ref must be non-empty and must not start with '-': ${JSON.stringify(base)}`);
-  const mergeBase = git(["merge-base", base, "HEAD"]).trim();
-  const changed = git(["diff", "--name-only", "-z", "--diff-filter=ACMR", mergeBase, "--", "desktop-src/pure"]);
-  const untracked = git(["ls-files", "-z", "--others", "--exclude-standard", "--", "desktop-src/pure"]);
-  return pureTargets(`${changed}\0${untracked}`.split("\0")).filter(p => existsSync(join(ROOT, p)));
+function token(tokens: readonly string[], i: number): string {
+  const value = tokens[i];
+  if (value === undefined || value === "") throw new Error("truncated git diff --name-status -z output");
+  return value;
+}
+
+/**
+ * Classify `git diff --name-status -z` entries: A, and the destination of C / R, are new files; M and T
+ * are modified in place; D is gone. Any other status fails closed.
+ */
+export function parseNameStatusZ(raw: string): { added: string[]; modified: string[] } {
+  const tokens = raw.split("\0");
+  const added: string[] = [];
+  const modified: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i] ?? "";
+    if (status === "") {
+      i += 1;
+    } else if (/^[CR]\d*$/.test(status)) {
+      token(tokens, i + 1);
+      added.push(token(tokens, i + 2));
+      i += 3;
+    } else if (/^[AMTD]$/.test(status)) {
+      const path = token(tokens, i + 1);
+      if (status === "A") added.push(path);
+      else if (status !== "D") modified.push(path);
+      i += 2;
+    } else {
+      throw new Error(`unexpected git diff --name-status entry: ${JSON.stringify(status)}`);
+    }
+  }
+  const newFiles = pureTargets(added);
+  return { added: newFiles, modified: pureTargets(modified).filter(p => !newFiles.includes(p)) };
+}
+
+const HUNK_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@(?:\s|$)/gm;
+
+function hunkRange(startText: string, countText: string | undefined): LineRange {
+  const start = Number(startText);
+  const count = countText === undefined ? 1 : Number(countText);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(count)) throw new Error(`hunk header out of range: +${startText},${countText}`);
+  // A delete-only hunk `+N,0` sits after line N: anchor on the surviving neighbours N and N+1.
+  if (count === 0) return { start: Math.max(1, start), end: start + 1 };
+  if (start < 1) throw new Error(`hunk header starts before line 1: +${startText},${countText}`);
+  return { start, end: start + count - 1 };
+}
+
+/** New-side line ranges of the hunk headers in a unified diff (`git diff -U0`). */
+export function parseHunkRanges(diff: string): LineRange[] {
+  return [...diff.matchAll(HUNK_RE)].map(m => hunkRange(m[1] ?? "", m[2]));
+}
+
+function assertRange(r: LineRange): void {
+  if (!Number.isSafeInteger(r.start) || !Number.isSafeInteger(r.end) || r.start < 1 || r.end < r.start) {
+    throw new Error(`invalid line range: ${JSON.stringify(r)}`);
+  }
+}
+
+/** Sorted ranges with overlapping and directly adjacent ranges merged; invalid ranges throw. */
+export function mergeLineRanges(ranges: readonly LineRange[]): LineRange[] {
+  ranges.forEach(assertRange);
+  const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: LineRange[] = [];
+  for (const r of sorted) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && r.start <= last.end + 1) merged[merged.length - 1] = { start: last.start, end: Math.max(last.end, r.end) };
+    else merged.push({ start: r.start, end: r.end });
+  }
+  return merged;
+}
+
+/** Stryker `--mutate` specs for one file: the whole file, or one `path:start-end` per merged range. */
+export function formatMutateTargets(file: string, ranges: readonly LineRange[] | "full"): string[] {
+  // `,` separates --mutate specs and `:` starts a range, so such paths cannot be passed safely.
+  if (file === "" || /[,:\0\r\n]/.test(file)) throw new Error(`unsupported mutate path: ${JSON.stringify(file)}`);
+  if (ranges === "full") return [file];
+  return mergeLineRanges(ranges).map(r => `${file}:${r.start}-${r.end}`);
+}
+
+/** `mutation` CLI flags: `[]`, `[--all]`, `[--base <ref>]` or `[--base=<ref>]`; anything else is null. */
+export function parseMutationArgs(rest: readonly string[], envBase: string | undefined): { all: boolean; base: string } | null {
+  const fallback = envBase ? envBase : "HEAD";
+  const [first, second, ...extra] = rest;
+  if (first === undefined) return { all: false, base: fallback };
+  if (extra.length > 0) return null;
+  if (first === "--base") return second === undefined ? null : { all: false, base: second };
+  if (second !== undefined) return null;
+  if (first === "--all") return { all: true, base: fallback };
+  if (first.startsWith("--base=")) return { all: false, base: first.slice("--base=".length) };
+  return null;
+}
+
+function gitEnv(): Record<string, string | undefined> {
+  // Repository-selecting variables (set inside git hooks) would override `cwd`;
+  // GIT_DIFF_OPTS overrides `-U0` and GIT_EXTERNAL_DIFF replaces the patch output.
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF"]) delete env[key];
+  return env;
+}
+
+function git(args: readonly string[], cwd: string = ROOT): string {
+  const proc = Bun.spawnSync(["git", "--no-optional-locks", ...args], { cwd, env: gitEnv(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString().trim()}`);
+  return proc.stdout.toString();
+}
+
+/** Raw-source diff flags: no binary (`-diff`) attribute, textconv, external driver or config may alter hunks. */
+const HUNK_DIFF_FLAGS = ["-U0", "--inter-hunk-context=0", "--text", "--no-textconv", "--no-ext-diff", "--no-color", "--no-relative", "--no-renames"];
+
+function changedLineTargets(file: string, mergeBase: string, root: string): string[] {
+  const diff = git(["--literal-pathspecs", "diff", ...HUNK_DIFF_FLAGS, "--diff-filter=AMCR", mergeBase, "--", file], root);
+  return formatMutateTargets(file, parseHunkRanges(diff));
+}
+
+/**
+ * Stryker `--mutate` specs for the pure-core changes since merge-base(base, HEAD), working tree included:
+ * changed line ranges of modified files, whole files for added, renamed and untracked ones.
+ */
+export function changedPureTargets(base: string, root: string = ROOT): string[] {
+  const mergeBase = git(["merge-base", validateBaseRef(base), "HEAD"], root).trim();
+  const status = parseNameStatusZ(git(["diff", "--name-status", "-z", "--no-relative", "--no-renames", "--diff-filter=ACMR", mergeBase, "--", "desktop-src/pure"], root));
+  const untracked = git(["ls-files", "-z", "--others", "--exclude-standard", "--", "desktop-src/pure"], root).split("\0");
+  const onDisk = (p: string): boolean => existsSync(join(root, p));
+  const full = new Set(pureTargets([...status.added, ...untracked]).filter(onDisk));
+  const files = pureTargets([...full, ...status.modified]).filter(onDisk);
+  return files.flatMap(file => (full.has(file) ? formatMutateTargets(file, "full") : changedLineTargets(file, mergeBase, root)));
 }
 
 export interface MutationScore {
@@ -172,17 +304,30 @@ export interface MutationSummary {
 }
 
 const DETECTED = new Set(["Killed", "Timeout"]);
-// CompileError / RuntimeError / Ignored mutants are invalid and excluded, as in Stryker's score.
 const UNDETECTED = new Set(["Survived", "NoCoverage"]);
+// Valid mutation-testing-report-schema statuses excluded from the score, as in Stryker's own score.
+const EXCLUDED = new Set(["CompileError", "RuntimeError", "Ignored", "Pending"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function mutantStatus(file: string, mutant: unknown): string {
+  const status = isRecord(mutant) ? mutant["status"] : undefined;
+  if (typeof status !== "string" || !(DETECTED.has(status) || UNDETECTED.has(status) || EXCLUDED.has(status))) {
+    throw new Error(`mutation report entry ${file} has a mutant with invalid status: ${JSON.stringify(mutant)}`);
+  }
+  return status;
+}
 
 function rate(killed: number, total: number): number {
   return total === 0 ? 100 : (100 * killed) / total;
 }
 
 function fileScore(file: string, data: unknown): MutationScore {
-  const mutants: unknown = (data as { mutants?: unknown } | null)?.mutants;
+  const mutants = isRecord(data) ? data["mutants"] : undefined;
   if (!Array.isArray(mutants)) throw new Error(`mutation report entry ${file} has no mutants array`);
-  const statuses = mutants.map(m => String((m as { status?: unknown } | null)?.status));
+  const statuses = mutants.map((m: unknown) => mutantStatus(file, m));
   const killed = statuses.filter(s => DETECTED.has(s)).length;
   const total = killed + statuses.filter(s => UNDETECTED.has(s)).length;
   return { file, killed, total, kill_rate: rate(killed, total) };
@@ -190,8 +335,8 @@ function fileScore(file: string, data: unknown): MutationScore {
 
 /** Kill rate per file and overall from a Stryker mutation-testing-report-schema JSON report. */
 export function scoreReport(report: unknown): MutationSummary {
-  const files: unknown = (report as { files?: unknown } | null)?.files;
-  if (files === null || typeof files !== "object" || Array.isArray(files)) throw new Error("mutation report has no files object");
+  const files = isRecord(report) ? report["files"] : undefined;
+  if (!isRecord(files)) throw new Error("mutation report has no files object");
   const scores = Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1)).map(([file, data]) => fileScore(file, data));
   const killed = scores.reduce((n, s) => n + s.killed, 0);
   const total = scores.reduce((n, s) => n + s.total, 0);
@@ -206,17 +351,20 @@ function strykerRun(targets: readonly string[] | undefined, modules: string, sta
   return { code, summary: scoreReport(JSON.parse(readFileSync(reportPath, "utf8"))) };
 }
 
-/** Fail closed: Stryker's own `break` threshold and our recomputed kill rate must both pass. */
-export function mutationPassed(strykerExit: number, summary: MutationSummary): boolean {
-  return strykerExit === 0 && summary.total > 0 && summary.kill_rate >= MIN_KILL_RATE;
+/**
+ * Fail closed: Stryker's own `break` threshold and our recomputed kill rate must both pass. Zero mutants
+ * pass only when allowed (changed line ranges may hold no mutable code) and Stryker still exited 0,
+ * which it does only after the baseline test run passed and the report was written.
+ */
+export function mutationPassed(strykerExit: number, summary: MutationSummary, allowZeroMutants = false): boolean {
+  return strykerExit === 0 && (summary.total > 0 || allowZeroMutants) && summary.kill_rate >= MIN_KILL_RATE;
 }
 
-function mutation(all: boolean): number {
-  const base = process.env["FACTONIO_BASE_REF"] || "HEAD";
+function mutation(all: boolean, base: string): number {
   const mode = all ? "all" : "changed";
-  const targets = all ? undefined : changedPureFiles(base);
+  const targets = all ? undefined : changedPureTargets(base);
   if (targets !== undefined && targets.length === 0) {
-    console.log(JSON.stringify({ gate: "mutation", mode, base, ok: true, mutated: [], skipped: "no changed desktop-src/pure/*.ts modules" }));
+    console.log(JSON.stringify({ gate: "mutation", mode, base, ok: true, mutated: [], skipped: "no changed desktop-src/pure/*.ts lines" }));
     return 0;
   }
   const modules = localNodeModules() ?? cachedNodeModules();
@@ -226,19 +374,24 @@ function mutation(all: boolean): number {
     console.error(`desktop-gate: Stryker produced no mutation report (exit ${code})`);
     return 1;
   }
-  const ok = mutationPassed(code, summary);
-  console.log(JSON.stringify({ gate: "mutation", mode, base, ok, min_kill_rate: MIN_KILL_RATE, stryker_exit: code, ...summary }));
+  const ok = mutationPassed(code, summary, !all);
+  const mutated = targets ?? [...ALL_MUTATE_SPECS];
+  console.log(JSON.stringify({ gate: "mutation", mode, base, ok, min_kill_rate: MIN_KILL_RATE, stryker_exit: code, mutated, ...summary }));
   return ok ? 0 : 1;
+}
+
+function usage(): number {
+  console.error(`usage: bun scripts/desktop-gate.ts <${[...Object.keys(GATES), "mutation [--all | --base <ref>]"].join("|")}>`);
+  return 2;
 }
 
 export function main(argv: readonly string[]): number {
   const [name, ...rest] = argv;
-  const flagsOk = name === "mutation" ? rest.length === 0 || (rest.length === 1 && rest[0] === "--all") : rest.length === 0;
-  if (name === undefined || !flagsOk) {
-    console.error(`usage: bun scripts/desktop-gate.ts <${[...Object.keys(GATES), "mutation [--all]"].join("|")}>`);
-    return 2;
+  if (name === "mutation") {
+    const args = parseMutationArgs(rest, process.env["FACTONIO_BASE_REF"]);
+    return args === null ? usage() : mutation(args.all, args.base);
   }
-  if (name === "mutation") return mutation(rest.length === 1);
+  if (name === undefined || rest.length > 0) return usage();
   const gate = GATES[name];
   if (gate === undefined) {
     console.error(`desktop-gate: unknown gate '${name}'`);
