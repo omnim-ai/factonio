@@ -220,6 +220,48 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                     self.assertEqual((auth["max_retries"], auth["retries_remaining"], auth["budget_exhausted"]),
                                      (2, 0, True))
 
+    def test_local_target_retry_limit_independent_of_card_page(self):
+        from factonio import metrics
+
+        now = time.time()
+        handoff = {"publish_policy": "ask", "repo": "acme/api", "branch": "feat/auth",
+                   "base_branch": "main", "head_sha": "a" * 40}
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_fix_rounds": 7}}, None)
+            _seed(db, [
+                {"id": "t_local", "tenant": "zz-local", "unit": "auth", "runs": [handoff], "created": now - 500},
+                {"id": "t_newer", "tenant": "zz-local", "body": "Plain follow-up.\n", "created": now - 100},
+            ], now)
+            before = db.read_bytes()
+            pages = {limit: metrics.thread_cards(db, tenant="zz-local", limit=limit) for limit in (1, 100)}
+            self.assertEqual([c["id"] for c in pages[1]["cards"]], ["t_newer"])
+            local = {c["id"]: c for c in pages[100]["cards"]}["t_local"]
+            self.assertIsNone(local["pr"])
+            self.assertEqual(local["local_target"]["repo"], "acme/api")
+            ws = pages[1]["workstreams"]["zz-local"]
+            self.assertEqual(ws, pages[100]["workstreams"]["zz-local"])
+            self.assertEqual((ws["max_fix_rounds"], ws["max_retries"], ws["units"]["auth"]["max_retries"]), (7, 7, 7))
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_snapshot_rows_keep_both_card_targets(self):
+        from factonio.metrics import cards as metric_cards
+
+        now = time.time()
+        handoff = {"repo": "acme/api", "branch": "feat/x", "head_sha": "b" * 40}
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed(db, [
+                {"id": "t_pr", "tenant": "zz-t", "runs": [_pr_meta(7)]},
+                {"id": "t_loc", "tenant": "zz-t", "runs": [handoff]},
+            ], now)
+            snapshot = metric_cards._tenant_snapshot(db, "zz-t", "factonio")
+            assert snapshot is not None
+            rows = {r["id"]: r for r in snapshot[0]}
+            self.assertEqual((rows["t_pr"]["pr"]["number"], rows["t_pr"]["local_target"]), (7, None))
+            self.assertIsNone(rows["t_loc"]["pr"])
+            self.assertEqual(rows["t_loc"]["local_target"]["head_sha"], "b" * 40)
+
     def test_investigation_mode_and_closure_independent_of_card_page(self):
         from factonio import metrics, trail
 

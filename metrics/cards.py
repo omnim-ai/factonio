@@ -347,7 +347,8 @@ TenantSnapshot = Optional[tuple[list[dict[str, Any]], dict[str, list[dict[str, A
 
 
 def _tenant_snapshot(db_path: Optional[Path], tenant: str, assignee: str) -> TenantSnapshot:
-    """``(rows with "pr", runs_by_task)`` for every card of ``tenant`` (archived included, never paginated).
+    """``(rows with "pr" and "local_target", runs_by_task)`` for every card of ``tenant`` (archived included,
+    never paginated); both `card_targets` halves are kept so repo inference sees unpublished local Builds.
 
     ``None`` when `kanban.db` is missing or unreadable (fail closed).
     """
@@ -356,7 +357,12 @@ def _tenant_snapshot(db_path: Optional[Path], tenant: str, assignee: str) -> Ten
     status, tasks, runs = query_tenant_cards(db_path, tenant=tenant, assignee=assignee, open_ro=_facade()._open_ro)
     if status != "ok":
         return None
-    return [{**t, "pr": card_targets(t, runs.get(t["id"], []))[0]} for t in tasks], runs
+    return [_snapshot_row(t, runs.get(t["id"], [])) for t in tasks], runs
+
+
+def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]]) -> dict[str, Any]:
+    pr, local_target = card_targets(task, runs)
+    return {**task, "pr": pr, "local_target": local_target}
 
 
 def _unit_projection(
