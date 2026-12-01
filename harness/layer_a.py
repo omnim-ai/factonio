@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import stat
 from pathlib import Path
@@ -25,6 +26,17 @@ from .schema import (
 
 
 LAYER_A_MAX_ENTRIES = 200
+
+
+def parallel_hooks_kwargs(checker: Any) -> dict[str, Any]:
+    """``{"parallel_hooks": True}`` when ``checker`` takes ``parallel_hooks`` (or ``**kwargs``), else ``{}``, so
+    fixed-signature `check_harness` doubles keep working unchanged."""
+    try:
+        params = inspect.signature(checker).parameters.values()
+    except (TypeError, ValueError):
+        return {}
+    accepts = any(p.name == "parallel_hooks" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    return {"parallel_hooks": True} if accepts else {}
 
 
 def validate_scenario_dir(holdout_dir: Any) -> Path:
@@ -240,7 +252,8 @@ def run_blackbox_layer_a(
     clean_unit = optional_unit_slug(unit)
     target = resolve_repo(repo_spec)
     scenarios, hidden = _inventory(holdout_dir, clean_unit)
-    chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref)
+    chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
+                        **parallel_hooks_kwargs(check_harness))
     flags = harness_flags(chk)
     ok = all(flags.values())
     required_hooks, hook_results = hook_evidence(chk)

@@ -25,7 +25,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 
 from factonio import formal_verification as fv
 from factonio import vocabulary
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _write
+from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write
 from tests._phase3a import (
     FORMAL,
     LAYER_A,
@@ -1098,6 +1098,82 @@ class _GitFault:
 
     def patch(self) -> Any:
         return mock.patch("factonio.harness.run_git", side_effect=self)
+
+
+def _rendezvous_feature_repo(home: Path) -> tuple[Path, Path, str]:
+    """``(repo, markers, head_sha)``: `_feature_repo`'s shape over a harness whose two hooks wait for each other."""
+    repo, markers = _rendezvous_repo(home)
+    _git(repo, "update-ref", "refs/remotes/origin/main", _git(repo, "rev-parse", "HEAD"))
+    _git(repo, "checkout", "-q", "-b", "feat")
+    _write(repo, "svc/core.py", "X = 1\n")
+    head = _commit_all(repo, "feature")
+    _git(repo, "checkout", "-q", "main")
+    return repo, markers, head
+
+
+class TestPhase3aParallelHooks(unittest.TestCase):
+    """`run_phase_3a_local` runs the hooks concurrently whenever `check_harness` accepts ``parallel_hooks``."""
+
+    def test_rendezvous_hooks_overlap_with_serialized_progress_and_no_checkout_writes(self):
+        import threading
+        import time
+
+        from factonio.harness import run_phase_3a_local
+
+        gate = threading.Lock()
+        events: list[dict[str, Any]] = []
+        overlapped: list[dict[str, Any]] = []
+
+        def progress(event: dict[str, Any]) -> None:
+            if not gate.acquire(blocking=False):
+                overlapped.append(event)
+                return
+            try:
+                time.sleep(0.01)  # widen the window an unserialized concurrent delivery would hit
+                events.append(event)
+            finally:
+                gate.release()
+
+        with isolated_hermes_home() as home, mock.patch("os.cpu_count", return_value=4):
+            repo, markers, head = _rendezvous_feature_repo(home)
+            before = (_git(repo, "worktree", "list", "--porcelain"), _git(repo, "status", "--porcelain", "--ignored"),
+                      _git(repo, "rev-parse", "HEAD"))
+            res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main", progress_cb=progress)
+            after = (_git(repo, "worktree", "list", "--porcelain"), _git(repo, "status", "--porcelain", "--ignored"),
+                     _git(repo, "rev-parse", "HEAD"))
+            self.assertEqual(before, after)
+            self.assertEqual(res["local_layer_a"]["status"], "pass", res)
+            self.assertEqual([(h["name"], h["ok"]) for h in res["hook_results"]], [("arch", True), ("props", True)])
+            self.assertEqual([h["name"] for h in res["required_hooks"]], ["arch", "props"])
+            self.assertEqual(sorted(p.name for p in markers.iterdir()), ["arch", "props"])
+        self.assertEqual(overlapped, [])
+        for kind in ("hook_started", "hook_finished"):
+            self.assertEqual(sorted(e["name"] for e in events if e.get("event") == kind), ["arch", "props"])
+
+    def test_forwards_parallel_hooks_and_keeps_fixed_signature_doubles(self):
+        from factonio.harness import run_phase_3a_local
+        from factonio.harness.check import check_harness as real
+
+        seen: list[dict[str, Any]] = []
+
+        def spy(repo_spec: str, **kwargs: Any) -> dict[str, Any]:
+            seen.append({k: v for k, v in kwargs.items() if k != "base_ref"})
+            return real(repo_spec, **kwargs)
+
+        def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_cqs: bool, base_ref: Any,
+                  progress_cb: Any) -> dict[str, Any]:
+            seen.append({"fixed": True})
+            return real(repo_spec, run_doctor=run_doctor, run_hooks=run_hooks, run_cqs=run_cqs, base_ref=base_ref,
+                        progress_cb=progress_cb)
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            for double in (spy, fixed):
+                with mock.patch("factonio.harness.check_harness", double):
+                    res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+                self.assertEqual(res["local_layer_a"]["status"], "pass", res)
+        self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_cqs": True, "progress_cb": None,
+                                 "parallel_hooks": True}, {"fixed": True}])
 
 
 class TestRunPhase3aLocal(unittest.TestCase):
