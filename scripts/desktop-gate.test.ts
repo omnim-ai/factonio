@@ -1,0 +1,453 @@
+import { describe, expect, test } from "bun:test";
+import fc from "fast-check";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  ALL_MUTATE_SPECS,
+  type LineRange,
+  MIN_KILL_RATE,
+  type MutationSummary,
+  changedPureTargets,
+  formatMutateTargets,
+  main,
+  mergeLineRanges,
+  mutationPassed,
+  parseHunkRanges,
+  parseMutationArgs,
+  parseNameStatusZ,
+  pureTargets,
+  scoreReport,
+  validateBaseRef,
+} from "./desktop-gate";
+
+// Deterministic: every property runs with a fixed seed.
+const FC = { seed: 4242, numRuns: 200 } as const;
+
+const summary = (killed: number, total: number): MutationSummary => ({
+  files: [],
+  killed,
+  total,
+  kill_rate: total === 0 ? 100 : (100 * killed) / total,
+});
+
+describe("constants", () => {
+  test("full-mode specs and the kill-rate floor are pinned", () => {
+    expect(MIN_KILL_RATE).toBe(80);
+    expect([...ALL_MUTATE_SPECS]).toEqual(["desktop-src/pure/*.ts", "!desktop-src/pure/*.test.ts"]);
+  });
+});
+
+describe("pureTargets", () => {
+  test("keeps only production desktop-src/pure/*.ts files, sorted and unique", () => {
+    expect(
+      pureTargets([
+        "desktop-src/pure/b.ts",
+        "desktop-src/pure/a.ts",
+        "desktop-src/pure/b.ts",
+        "desktop-src/pure/a.test.ts",
+        "desktop-src/pure/sub/c.ts",
+        "desktop-src/api/x.ts",
+        "desktop-src/pure/d.tsx",
+        "xdesktop-src/pure/e.ts",
+        "",
+      ]),
+    ).toEqual(["desktop-src/pure/a.ts", "desktop-src/pure/b.ts"]);
+  });
+});
+
+describe("validateBaseRef", () => {
+  test("accepts ordinary refs unchanged", () => {
+    for (const ref of ["HEAD", "origin/main", "main~2", "abc123", "refs/heads/x"]) expect(validateBaseRef(ref)).toBe(ref);
+  });
+  test("rejects empty, option-like and untrimmed refs", () => {
+    for (const ref of ["", " ", "\t", " HEAD", "HEAD ", "HEAD\n", "-x", "--all", "--output=/tmp/x"]) {
+      expect(() => validateBaseRef(ref)).toThrow();
+    }
+  });
+});
+
+describe("parseNameStatusZ", () => {
+  test("classifies modified, added, renamed and copied entries", () => {
+    const raw = [
+      "M", "desktop-src/pure/cards.ts",
+      "A", "desktop-src/pure/new.ts",
+      "R100", "desktop-src/pure/old.ts", "desktop-src/pure/renamed.ts",
+      "C075", "desktop-src/pure/cards.ts", "desktop-src/pure/copy.ts",
+      "T", "desktop-src/pure/typed.ts",
+      "D", "desktop-src/pure/gone.ts",
+      "",
+    ].join("\0");
+    expect(parseNameStatusZ(raw)).toEqual({
+      added: ["desktop-src/pure/copy.ts", "desktop-src/pure/new.ts", "desktop-src/pure/renamed.ts"],
+      modified: ["desktop-src/pure/cards.ts", "desktop-src/pure/typed.ts"],
+    });
+  });
+  test("excludes tests and non-pure paths, dedupes, and never lists a file as both", () => {
+    const raw = ["M", "desktop-src/pure/b.ts", "M", "desktop-src/pure/a.test.ts", "A", "desktop-src/pure/b.ts", "M", "desktop-src/api/x.ts", "M", "desktop-src/pure/a.ts", "M", "desktop-src/pure/a.ts"].join("\0");
+    expect(parseNameStatusZ(raw)).toEqual({ added: ["desktop-src/pure/b.ts"], modified: ["desktop-src/pure/a.ts"] });
+  });
+  test("paths with spaces, tabs and newlines stay whole", () => {
+    expect(parseNameStatusZ("M\0desktop-src/pure/a b\tc.ts\0").modified).toEqual(["desktop-src/pure/a b\tc.ts"]);
+  });
+  test("empty output has no entries", () => {
+    expect(parseNameStatusZ("")).toEqual({ added: [], modified: [] });
+    expect(parseNameStatusZ("\0")).toEqual({ added: [], modified: [] });
+  });
+  test("unknown statuses and truncated entries fail closed", () => {
+    for (const raw of ["X\0desktop-src/pure/a.ts\0", "M\0", "M", "R100\0desktop-src/pure/a.ts\0", "R100\0desktop-src/pure/a.ts", "MM\0desktop-src/pure/a.ts\0", "desktop-src/pure/a.ts\0"]) {
+      expect(() => parseNameStatusZ(raw)).toThrow();
+    }
+  });
+});
+
+describe("parseHunkRanges", () => {
+  test("single-line, multi-line and multi-hunk headers", () => {
+    const diff = [
+      "diff --git a/desktop-src/pure/cards.ts b/desktop-src/pure/cards.ts",
+      "--- a/desktop-src/pure/cards.ts",
+      "+++ b/desktop-src/pure/cards.ts",
+      "@@ -3 +3 @@ export function x() {",
+      "-old",
+      "+new",
+      "@@ -10,0 +11,4 @@",
+      "+a",
+      "@@ -20,2 +25,1 @@",
+      "+b",
+    ].join("\n");
+    expect(parseHunkRanges(diff)).toEqual([{ start: 3, end: 3 }, { start: 11, end: 14 }, { start: 25, end: 25 }]);
+  });
+  test("delete-only hunks anchor on the surviving neighbours, never line 0", () => {
+    expect(parseHunkRanges("@@ -5,2 +4,0 @@\n-x\n-y\n")).toEqual([{ start: 4, end: 5 }]);
+    expect(parseHunkRanges("@@ -1,3 +0,0 @@\n-x\n")).toEqual([{ start: 1, end: 1 }]);
+    expect(parseHunkRanges("@@ -1 +0,0 @@")).toEqual([{ start: 1, end: 1 }]);
+  });
+  test("ignores @@ inside diff body lines and malformed headers", () => {
+    const diff = ["@@ -1 +1 @@", "+@@ -1 +99 @@", "-@@ -1 +98 @@", " @@ -1 +97 @@", "@@ -1 +x @@", "@@ -1 +5", "@@ -1 +5 @@@", "x@@ -1 +96 @@"].join("\n");
+    expect(parseHunkRanges(diff)).toEqual([{ start: 1, end: 1 }]);
+  });
+  test("empty and mode-only diffs have no ranges", () => {
+    expect(parseHunkRanges("")).toEqual([]);
+    expect(parseHunkRanges("diff --git a/x.ts b/x.ts\nold mode 100644\nnew mode 100755\n")).toEqual([]);
+  });
+  test("a content hunk starting at line 0 or out of safe range fails closed", () => {
+    expect(() => parseHunkRanges("@@ -1 +0,2 @@")).toThrow();
+    expect(() => parseHunkRanges("@@ -1 +0 @@")).toThrow();
+    expect(() => parseHunkRanges("@@ -1 +99999999999999999999,1 @@")).toThrow();
+  });
+  test("parsing is idempotent across CRLF line endings", () => {
+    expect(parseHunkRanges("@@ -1 +2,3 @@\r\n+x\r\n")).toEqual([{ start: 2, end: 4 }]);
+  });
+});
+
+describe("mergeLineRanges", () => {
+  test("sorts, merges overlapping and adjacent, keeps disjoint", () => {
+    expect(mergeLineRanges([{ start: 10, end: 11 }, { start: 3, end: 3 }, { start: 4, end: 5 }, { start: 11, end: 12 }, { start: 20, end: 20 }, { start: 14, end: 15 }])).toEqual([
+      { start: 3, end: 5 },
+      { start: 10, end: 12 },
+      { start: 14, end: 15 },
+      { start: 20, end: 20 },
+    ]);
+    expect(mergeLineRanges([{ start: 1, end: 10 }, { start: 2, end: 3 }])).toEqual([{ start: 1, end: 10 }]);
+    expect(mergeLineRanges([{ start: 5, end: 5 }, { start: 5, end: 5 }])).toEqual([{ start: 5, end: 5 }]);
+    expect(mergeLineRanges([])).toEqual([]);
+  });
+  test("invalid ranges throw", () => {
+    const bad: LineRange[] = [
+      { start: 0, end: 1 },
+      { start: -1, end: 1 },
+      { start: 3, end: 2 },
+      { start: 1.5, end: 2 },
+      { start: 1, end: Number.NaN },
+      { start: 1, end: Number.POSITIVE_INFINITY },
+      { start: Number.NaN, end: 1 },
+    ];
+    for (const r of bad) expect(() => mergeLineRanges([{ start: 1, end: 1 }, r])).toThrow();
+  });
+  const range = fc.record({ start: fc.integer({ min: 1, max: 200 }), len: fc.integer({ min: 0, max: 20 }) }).map(({ start, len }) => ({ start, end: start + len }));
+  const lines = (rs: readonly LineRange[]): number[] => [...new Set(rs.flatMap(r => Array.from({ length: r.end - r.start + 1 }, (_, i) => r.start + i)))].sort((a, b) => a - b);
+  test("property: strictly increasing, non-adjacent, same line set, idempotent", () => {
+    fc.assert(
+      fc.property(fc.array(range, { maxLength: 30 }), rs => {
+        const merged = mergeLineRanges(rs);
+        for (const r of merged) expect(r.start).toBeLessThanOrEqual(r.end);
+        merged.slice(1).forEach((r, i) => expect(r.start).toBeGreaterThan((merged[i]?.end ?? 0) + 1));
+        expect(lines(merged)).toEqual(lines(rs));
+        expect(mergeLineRanges(merged)).toEqual(merged);
+      }),
+      FC,
+    );
+  });
+});
+
+describe("formatMutateTargets", () => {
+  const file = "desktop-src/pure/cards.ts";
+  test("full files have no range suffix; ranges are merged and 1-based inclusive", () => {
+    expect(formatMutateTargets(file, "full")).toEqual([file]);
+    expect(formatMutateTargets(file, [{ start: 10, end: 11 }, { start: 3, end: 3 }, { start: 4, end: 4 }])).toEqual([`${file}:3-4`, `${file}:10-11`]);
+    expect(formatMutateTargets(file, [])).toEqual([]);
+  });
+  test("rejects --mutate delimiter injection and empty paths", () => {
+    for (const bad of ["", "a,b.ts", "a:1-2", "a\0.ts", "a\r.ts", "a\n.ts"]) {
+      expect(() => formatMutateTargets(bad, "full")).toThrow();
+      expect(() => formatMutateTargets(bad, [{ start: 1, end: 1 }])).toThrow();
+    }
+  });
+  test("invalid ranges throw", () => {
+    expect(() => formatMutateTargets(file, [{ start: 0, end: 1 }])).toThrow();
+  });
+  const hunk = fc.oneof(
+    fc.record({ start: fc.integer({ min: 1, max: 5000 }), count: fc.integer({ min: 1, max: 50 }) }),
+    fc.record({ start: fc.integer({ min: 0, max: 5000 }), count: fc.constant(0) }),
+  );
+  test("property: parsed hunks always format as valid path:start-end specs covering each hunk", () => {
+    fc.assert(
+      fc.property(fc.array(hunk, { maxLength: 20 }), hunks => {
+        const diff = hunks.map(h => `@@ -1,1 +${h.start},${h.count} @@\n+x`).join("\n");
+        const ranges = parseHunkRanges(diff);
+        expect(ranges.length).toBe(hunks.length);
+        const specs = formatMutateTargets(file, ranges);
+        const parsed = specs.map(spec => {
+          const m = /^desktop-src\/pure\/cards\.ts:(\d+)-(\d+)$/.exec(spec);
+          expect(m).not.toBeNull();
+          const start = Number(m?.[1]);
+          const end = Number(m?.[2]);
+          expect(start).toBeGreaterThanOrEqual(1);
+          expect(end).toBeGreaterThanOrEqual(start);
+          return { start, end };
+        });
+        for (const h of hunks) {
+          const first = Math.max(1, h.start);
+          expect(parsed.some(r => r.start <= first && first <= r.end)).toBe(true);
+        }
+      }),
+      FC,
+    );
+  });
+});
+
+describe("parseMutationArgs", () => {
+  test("defaults to FACTONIO_BASE_REF, then HEAD", () => {
+    expect(parseMutationArgs([], undefined)).toEqual({ all: false, base: "HEAD" });
+    expect(parseMutationArgs([], "")).toEqual({ all: false, base: "HEAD" });
+    expect(parseMutationArgs([], "origin/main")).toEqual({ all: false, base: "origin/main" });
+    expect(parseMutationArgs(["--all"], undefined)).toEqual({ all: true, base: "HEAD" });
+    expect(parseMutationArgs(["--all"], "origin/main")).toEqual({ all: true, base: "origin/main" });
+  });
+  test("--base beats FACTONIO_BASE_REF and keeps empty values for validation to reject", () => {
+    expect(parseMutationArgs(["--base", "main"], "origin/main")).toEqual({ all: false, base: "main" });
+    expect(parseMutationArgs(["--base=main"], "origin/main")).toEqual({ all: false, base: "main" });
+    expect(parseMutationArgs(["--base", ""], "origin/main")).toEqual({ all: false, base: "" });
+    expect(parseMutationArgs(["--base="], "origin/main")).toEqual({ all: false, base: "" });
+  });
+  test("unknown, missing, extra and conflicting flags are rejected", () => {
+    const bad = [
+      ["--base"],
+      ["--all", "--base", "x"],
+      ["--base", "x", "--all"],
+      ["--all", "--base=x"],
+      ["--base=x", "--all"],
+      ["--all", "--all"],
+      ["--base", "x", "--base", "y"],
+      ["--base=x", "--base=y"],
+      ["--bogus"],
+      ["-a"],
+      ["HEAD"],
+      ["--all="],
+      ["--base-ref=x"],
+    ];
+    for (const args of bad) expect(parseMutationArgs(args, undefined)).toBeNull();
+  });
+});
+
+describe("main", () => {
+  test("usage errors exit 2", () => {
+    expect(main([])).toBe(2);
+    expect(main(["mutation", "--bogus"])).toBe(2);
+    expect(main(["mutation", "--all", "--base", "HEAD"])).toBe(2);
+    expect(main(["mutation", "--base"])).toBe(2);
+    expect(main(["typecheck", "--all"])).toBe(2);
+    expect(main(["nope"])).toBe(2);
+  });
+  test("invalid base refs fail closed before git runs", () => {
+    for (const args of [["--base", ""], ["--base="], ["--base", "-x"], ["--base= HEAD"], ["--base", "HEAD "]]) {
+      expect(() => main(["mutation", ...args])).toThrow();
+    }
+  });
+});
+
+describe("scoreReport and mutationPassed", () => {
+  const report = {
+    files: {
+      "desktop-src/pure/b.ts": { mutants: [{ status: "Killed" }, { status: "Timeout" }, { status: "Survived" }, { status: "CompileError" }] },
+      "desktop-src/pure/a.ts": { mutants: [{ status: "NoCoverage" }, { status: "Ignored" }] },
+    },
+  };
+  test("scores detected / valid mutants per file and overall", () => {
+    const s = scoreReport(report);
+    expect(s.files.map(f => [f.file, f.killed, f.total])).toEqual([["desktop-src/pure/a.ts", 0, 1], ["desktop-src/pure/b.ts", 2, 3]]);
+    expect([s.killed, s.total, s.kill_rate]).toEqual([2, 4, 50]);
+    expect(scoreReport({ files: {} })).toEqual({ files: [], killed: 0, total: 0, kill_rate: 100 });
+  });
+  test("malformed reports throw", () => {
+    for (const bad of [null, {}, { files: [] }, { files: null }, { files: { a: {} } }, { files: { a: { mutants: 1 } } }]) expect(() => scoreReport(bad)).toThrow();
+  });
+  test("full mode fails closed on zero mutants, nonzero exit or a low kill rate", () => {
+    expect(mutationPassed(0, summary(8, 10))).toBe(true);
+    expect(mutationPassed(0, summary(7, 10))).toBe(false);
+    expect(mutationPassed(1, summary(10, 10))).toBe(false);
+    expect(mutationPassed(0, summary(0, 0))).toBe(false);
+    expect(mutationPassed(0, summary(0, 0), false)).toBe(false);
+  });
+  test("changed mode allows zero mutants only when Stryker exited 0", () => {
+    expect(mutationPassed(0, summary(0, 0), true)).toBe(true);
+    expect(mutationPassed(1, summary(0, 0), true)).toBe(false);
+    expect(mutationPassed(2, summary(0, 0), true)).toBe(false);
+    expect(mutationPassed(0, summary(7, 10), true)).toBe(false);
+    expect(mutationPassed(0, summary(8, 10), true)).toBe(true);
+    expect(mutationPassed(1, summary(10, 10), true)).toBe(false);
+  });
+  test("property: pass iff exit 0, kill rate >= 80 and (mutants or allowed)", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: -1, max: 3 }), fc.integer({ min: 0, max: 50 }), fc.integer({ min: 0, max: 50 }), fc.boolean(), (exit, a, b, allow) => {
+        const s = summary(Math.min(a, b), Math.max(a, b));
+        expect(mutationPassed(exit, s, allow)).toBe(exit === 0 && (s.total > 0 || allow) && s.kill_rate >= 80);
+      }),
+      FC,
+    );
+  });
+});
+
+// Real temporary git repositories ----------------------------------------------------------------
+
+const GIT_ENV = (() => {
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@example.invalid",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@example.invalid",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[key];
+  return env;
+})();
+
+function sh(repo: string, ...args: string[]): void {
+  const proc = Bun.spawnSync(["git", ...args], { cwd: repo, env: GIT_ENV, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${proc.stderr.toString()}`);
+}
+
+function write(repo: string, rel: string, body: string): void {
+  mkdirSync(dirname(join(repo, rel)), { recursive: true });
+  writeFileSync(join(repo, rel), body);
+}
+
+const numbered = (n: number): string => Array.from({ length: n }, (_, i) => `export const v${i + 1} = ${i + 1};\n`).join("");
+const edit = (n: number, changed: readonly number[]): string =>
+  Array.from({ length: n }, (_, i) => (changed.includes(i + 1) ? `export const v${i + 1} = -${i + 1};\n` : `export const v${i + 1} = ${i + 1};\n`)).join("");
+
+const CARDS = "desktop-src/pure/cards.ts";
+
+/** A repo whose initial commit holds cards.ts (20 lines), a test file, and an api module. */
+function withRepo(body: (repo: string) => void): void {
+  const repo = mkdtempSync(join(tmpdir(), "factonio-desktop-gate-test-"));
+  try {
+    sh(repo, "init", "-q", "-b", "main");
+    sh(repo, "config", "core.fileMode", "true");
+    write(repo, CARDS, numbered(20));
+    write(repo, "desktop-src/pure/cards.test.ts", "test\n");
+    write(repo, "desktop-src/api/client.ts", "x\n");
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-q", "-m", "init");
+    body(repo);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+describe("changedPureTargets (temporary git repos)", () => {
+  test("clean tree has no targets", () => {
+    withRepo(repo => expect(changedPureTargets("HEAD", repo)).toEqual([]));
+  });
+  test("modified file, single hunk (uncommitted)", () => {
+    withRepo(repo => {
+      write(repo, CARDS, edit(20, [3]));
+      expect(changedPureTargets("HEAD", repo)).toEqual([`${CARDS}:3-3`]);
+    });
+  });
+  test("multiple hunks, merged when adjacent, against a committed branch base", () => {
+    withRepo(repo => {
+      sh(repo, "checkout", "-q", "-b", "feature");
+      write(repo, CARDS, edit(20, [3, 10, 11, 12, 15]));
+      sh(repo, "commit", "-q", "-am", "edit");
+      expect(changedPureTargets("main", repo)).toEqual([`${CARDS}:3-3`, `${CARDS}:10-12`, `${CARDS}:15-15`]);
+      expect(changedPureTargets("HEAD", repo)).toEqual([]);
+    });
+  });
+  test("merge-base, not the base tip: base-side edits are ignored", () => {
+    withRepo(repo => {
+      sh(repo, "checkout", "-q", "-b", "feature");
+      write(repo, CARDS, edit(20, [5]));
+      sh(repo, "commit", "-q", "-am", "feature");
+      sh(repo, "checkout", "-q", "main");
+      write(repo, "desktop-src/pure/mainonly.ts", "x\n");
+      sh(repo, "add", "-A");
+      sh(repo, "commit", "-q", "-m", "main");
+      sh(repo, "checkout", "-q", "feature");
+      expect(changedPureTargets("main", repo)).toEqual([`${CARDS}:5-5`]);
+    });
+  });
+  test("delete-only hunks anchor on surviving neighbours, including the top of the file", () => {
+    withRepo(repo => {
+      const lines = numbered(20).split("\n");
+      write(repo, CARDS, [...lines.slice(0, 7), ...lines.slice(9)].join("\n"));
+      expect(changedPureTargets("HEAD", repo)).toEqual([`${CARDS}:7-8`]);
+      write(repo, CARDS, lines.slice(2).join("\n"));
+      expect(changedPureTargets("HEAD", repo)).toEqual([`${CARDS}:1-1`]);
+    });
+  });
+  test("added (staged and committed), renamed and untracked files are full-file targets", () => {
+    withRepo(repo => {
+      sh(repo, "checkout", "-q", "-b", "feature");
+      write(repo, "desktop-src/pure/committed.ts", "a\n");
+      sh(repo, "add", "-A");
+      sh(repo, "commit", "-q", "-m", "add");
+      write(repo, "desktop-src/pure/staged.ts", "b\n");
+      sh(repo, "add", "desktop-src/pure/staged.ts");
+      write(repo, "desktop-src/pure/untracked.ts", "c\n");
+      write(repo, "desktop-src/pure/untracked.test.ts", "c\n");
+      sh(repo, "mv", CARDS, "desktop-src/pure/renamed.ts");
+      expect(changedPureTargets("main", repo)).toEqual([
+        "desktop-src/pure/committed.ts",
+        "desktop-src/pure/renamed.ts",
+        "desktop-src/pure/staged.ts",
+        "desktop-src/pure/untracked.ts",
+      ]);
+    });
+  });
+  test("mode-only, test-only, non-pure and deleted changes have no targets", () => {
+    withRepo(repo => {
+      chmodSync(join(repo, CARDS), 0o755);
+      write(repo, "desktop-src/pure/cards.test.ts", "changed\n");
+      write(repo, "desktop-src/api/client.ts", "changed\n");
+      write(repo, "desktop-src/pure/nested/deep.ts", "x\n");
+      expect(changedPureTargets("HEAD", repo)).toEqual([]);
+      rmSync(join(repo, CARDS));
+      expect(changedPureTargets("HEAD", repo)).toEqual([]);
+    });
+  });
+  test("paths that would inject --mutate delimiters fail closed", () => {
+    withRepo(repo => {
+      write(repo, "desktop-src/pure/a,b.ts", "x\n");
+      expect(() => changedPureTargets("HEAD", repo)).toThrow();
+    });
+  });
+  test("invalid and unresolvable base refs fail closed", () => {
+    withRepo(repo => {
+      write(repo, CARDS, edit(20, [3]));
+      for (const base of ["", " HEAD", "HEAD ", "-x", "--all", "no-such-ref"]) expect(() => changedPureTargets(base, repo)).toThrow();
+    });
+  });
+});

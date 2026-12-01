@@ -1,6 +1,7 @@
 // Desktop mutation gate (`bun run desktop:mutation`): Stryker mutates the pure core and the
 // deterministic `bun test` suite in desktop-src/pure/ must kill >= 80% of the mutants.
-// scripts/desktop-gate.ts narrows `mutate` to the changed pure files (or all with --all) and
+// scripts/desktop-gate.ts narrows `mutate` to the changed line ranges (`path:start-end`) of
+// modified pure files plus whole added / renamed / untracked ones (or all with --all) and
 // always runs Stryker in an out-of-tree staging copy, so `.stryker-tmp/` and reports never
 // land in the checkout.
 /** @type {import('@stryker-mutator/api/core').PartialStrykerOptions} */
