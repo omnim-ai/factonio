@@ -89,7 +89,7 @@ Every contribution must preserve these invariants:
 | Change area | Documentation to review | Required verification |
 |---|---|---|
 | Orchestrator, define, design, arena, implement | [docs/architecture/workflow.md](docs/architecture/workflow.md), [README.md](README.md) | Full `unittest` suite (`test_orchestrator_and_repos.py`, `test_arena.py`, `test_profile_and_models.py`), including `holdout/` barrier tests |
-| Verification, harness, formal checks | [docs/architecture/verification-harness.md](docs/architecture/verification-harness.md) | `tests/test_verify_harness.py`, `tests/test_verify_panel.py`, `tests/test_verification_stack_phase4.py` |
+| Verification, harness, formal checks | [docs/architecture/verification-harness.md](docs/architecture/verification-harness.md) | `tests/test_verify_harness.py`, `tests/test_verify_panel.py`, `tests/test_code_health_and_profiles.py`, `tests/test_mutation_and_sensitivity.py`, `tests/test_formal_verification.py` |
 | PR gate, merge, publish, close/archive, repos | [docs/architecture/pr-gate-and-repos.md](docs/architecture/pr-gate-and-repos.md), [README.md](README.md) | `tests/test_pr_gate_and_git.py`, `tests/test_publish_pr.py`, `tests/test_close_archive.py` |
 | Layering, quality floor, config & model resolution | [docs/architecture/layering-and-models.md](docs/architecture/layering-and-models.md) | `tests/test_architecture_invariants.py`, `tests/test_profile_and_models.py` |
 | Watchdog, metrics, trail, issues, Dashboard API | [docs/architecture/observability-and-dashboard.md](docs/architecture/observability-and-dashboard.md), [README.md](README.md) | `tests/test_watchdog_metrics_api.py`, `tests/test_trail.py`, `tests/test_issue_intake.py` |

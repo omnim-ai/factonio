@@ -1,11 +1,16 @@
-"""Verification Stack Phase 4: the pure-core `formal_verification` contracts (JSONL boundary traces, trace config,
-Quint replay generation, formal drift classification, earned fast path), `tools/formal_trace_check.py`, the
-`formal_spec` `trace_config` hook metadata and `harness verify-trace`, `spawn_verification_pair(fast_path=...)` and
-the live `panel-consensus-formal` dogfood on `verification.aggregate_panel_verdicts`."""
+"""Formal verification: the pure-core `formal_verification` contracts (JSONL boundary traces, trace config, Quint
+replay generation, formal drift classification, earned fast path), `tools/formal_trace_check.py` and its negative
+controls, the `formal_spec` `trace_config` hook metadata and `harness verify-trace`,
+`spawn_verification_pair(fast_path=...)`, the `panel-consensus-formal` model of
+`verification.aggregate_panel_verdicts`, the `fast-path-formal` model of
+`formal_verification.evaluate_verification_fast_path` (isolated from CI's panel-scoped
+`$FACTONIO_FORMAL_TRACE_JSONL`), and both hooks' manifest wiring and `sync_commit` pins. CI's `harness` job runs
+both live `formal_spec` hooks on every PR."""
 
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib.util
 import io
 import json
@@ -14,15 +19,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from tests import test_verify_harness
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests.test_verify_harness import (
-    TestSurfaces,
     _commit_all,
     _copy_tracked_checkout,
     _formal,
@@ -38,8 +46,10 @@ from factonio import formal_verification as fv
 
 TOOL = PLUGIN_ROOT / "tools" / "formal_trace_check.py"
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
-CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
-SYNC_COMMIT = "161e3bfb6fc16ddff6723ad8c6b4c912451975e4"
+PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
+PANEL_SYNC_COMMIT = "161e3bfb6fc16ddff6723ad8c6b4c912451975e4"
+FAST_PATH_CONFIG_REL = ".factonio/formal/fast_path_trace.json"
+FAST_PATH_SYNC_COMMIT = "e322eff53dfcb3ec6765fd912e4e888c42ffe526"
 HAS_NPX = shutil.which("npx") is not None
 
 
@@ -55,8 +65,8 @@ def _load_tool() -> types.ModuleType:
 tool = _load_tool()
 
 
-def _config() -> dict[str, Any]:
-    return json.loads((PLUGIN_ROOT / CONFIG_REL).read_text(encoding="utf-8"))
+def _panel_config() -> dict[str, Any]:
+    return json.loads((PLUGIN_ROOT / PANEL_CONFIG_REL).read_text(encoding="utf-8"))
 
 
 def _line(**record: Any) -> str:
@@ -91,9 +101,192 @@ def _run_tool(*argv: str, env: dict[str, str] | None = None) -> tuple[int, dict[
     return code, payload
 
 
+ARTIFACTS = ("fast_path.qnt", "fast_path_broken.qnt", "fast_path_trace.json", "fast_path_invalid_trace.jsonl")
+# The env a CI step exports for the panel hook; it must never leak into the fast-path replay.
+CLEAN_ENV = {"FACTONIO_FORMAL_TRACE_JSONL": "", "FACTONIO_FAST_PATH_TRACE_JSONL": ""}
+FINAL_MODES = {
+    "earned_fast_path_skips_layer_b": ("fast_path", False),
+    "holdout_keeps_diff_fast_path_requires_layer_b": ("fast_path", True),
+    "subflag_bad_and_high_rigor_escalate_to_full": ("full", True),
+    "duplicate_hook_clears_rungs_and_escalates": ("full", True),
+    "high_risk_file_escalates_even_when_glob_covered": ("full", True),
+}
+
+
+def _fast_path_config() -> dict[str, Any]:
+    return fv.validate_trace_config(json.loads((PLUGIN_ROOT / FAST_PATH_CONFIG_REL).read_text(encoding="utf-8")))
+
+
+def _records() -> list[dict[str, Any]]:
+    return [json.loads(line) for line in tool.emit_fast_path_traces().splitlines()]
+
+
+def _harness_manifest() -> dict[str, Any]:
+    return json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+
+
+# The Quint (`npx`) cases are independent `tools/formal_trace_check.py` subprocesses: `setUpModule` starts them all on a
+# bounded pool while the in-process tests run (`load_tests` orders the consuming classes last). Each job gets its own
+# TMPDIR and the import-time env (never a test's patched HOME / HERMES_HOME, whose mutation would race a worker's
+# `os.environ` read). One warm-up run goes first so a cold npx cache installs Quint once instead of racing
+# concurrent installs into the same `_npx` dir.
+_BASE_ENV = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+_QUINT_WORKERS = 4
+_QUINT_LOCK = threading.Lock()
+_QUINT: dict[str, Any] = {}
+
+ToolRun = tuple[int, dict[str, Any], list[str]]
+
+
+def _quint_leftovers(tmp: str) -> list[str]:
+    return [n for n in os.listdir(tmp) if n.startswith("factonio-quint-")]
+
+
+def _tool_proc(root: Path, *argv: str, env: dict[str, str], cwd: Path = PLUGIN_ROOT, tmp: str = "",
+               bytecode: bool = False) -> ToolRun:
+    """Run `tools/formal_trace_check.py ... --json` as a subprocess; returns (exit, receipt, leftover quint dirs)."""
+    tmp = tmp or tempfile.mkdtemp(prefix="job-", dir=root)
+    full = {**_BASE_ENV, **env, "TMPDIR": tmp}
+    if not bytecode:
+        full["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run([sys.executable, "tools/formal_trace_check.py", *argv, "--json"], cwd=cwd, env=full,
+                          capture_output=True, text=True, check=False, timeout=600)
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        payload = {"raw": proc.stdout, "stderr": proc.stderr}
+    return proc.returncode, payload, _quint_leftovers(tmp)
+
+
+def _quint_inputs(root: Path) -> dict[str, Path]:
+    inputs = root / "inputs"
+    inputs.mkdir()
+    files = {"panel": (inputs / "panel_trace.jsonl", tool.emit_panel_traces()),
+             "fast_path": (inputs / "fast_path.jsonl", tool.emit_fast_path_traces()),
+             "out_of_order": (inputs / "bad.jsonl", _jsonl(_rec(1), _rec(3)))}
+    for path, text in files.values():
+        path.write_text(text, encoding="utf-8")
+    return {name: path for name, (path, _) in files.items()}
+
+
+def _fast_path_jobs(inputs: dict[str, Path]) -> dict[str, tuple[tuple[str, ...], dict[str, str]]]:
+    """name -> (argv after ``--config <fast-path config>``, env overrides)."""
+    replay = ("--self-trace-fast-path", "--skip-model-check")
+    return {
+        "fp_model": (("--self-trace-fast-path",), {**CLEAN_ENV, "FACTONIO_FORMAL_TRACE_JSONL": str(inputs["panel"])}),
+        "fp_override": (replay, {**CLEAN_ENV, "FACTONIO_FAST_PATH_TRACE_JSONL": str(inputs["fast_path"])}),
+        "fp_override_panel": (replay, {**CLEAN_ENV, "FACTONIO_FAST_PATH_TRACE_JSONL": str(inputs["panel"])}),
+        "fp_broken": (("--spec", ".factonio/formal/fast_path_broken.qnt", "--module", "fast_path_broken"), CLEAN_ENV),
+        "fp_nonvacuity": (("--invariant", "never_skips_layer_b"), CLEAN_ENV),
+    }
+
+
+def _panel_emit_and_replay(root: Path, env: dict[str, str]) -> tuple[ToolRun, ToolRun, str]:
+    tmp = tempfile.mkdtemp(prefix="job-", dir=root)
+    out = str(Path(tmp) / "panel_trace.jsonl")
+    emitted = _tool_proc(root, "--emit-panel-trace", out, env=env, tmp=tmp)
+    replay = _tool_proc(root, "--config", PANEL_CONFIG_REL, "--skip-model-check", tmp=tmp,
+                        env={**env, "FACTONIO_FORMAL_TRACE_JSONL": out})
+    return emitted, replay, out
+
+
+def _cold_checkout(root: Path) -> dict[str, Any]:
+    """Snapshot the cold clone (main thread: `_git` inherits `os.environ`) before its replay job runs."""
+    clone = _copy_tracked_checkout(PLUGIN_ROOT, root / "cold" / "factonio")
+    status = ["git", "--no-optional-locks", "status", "--porcelain", "--ignored"]
+    return {"clone": clone, "status": status, "tree": _tree(clone),
+            "status_before": subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout}
+
+
+def _tree(clone: Path) -> set[str]:
+    return {str(p.relative_to(clone)) for p in clone.rglob("*") if ".git" not in p.relative_to(clone).parts}
+
+
+def _submit_panel_jobs(pool: ThreadPoolExecutor, gated: Any, root: Path, inputs: dict[str, Path]) -> dict[str, Any]:
+    run = functools.partial(_tool_proc, root)
+    env = {"FACTONIO_FORMAL_TRACE_JSONL": ""}
+    jobs = {
+        "panel_broken": pool.submit(gated, run, "--config", PANEL_CONFIG_REL, "--spec",
+                                    ".factonio/formal/panel_consensus_broken.qnt", "--module",
+                                    "panel_consensus_broken", env=env),
+        "panel_invalid": pool.submit(gated, run, "--config", PANEL_CONFIG_REL, "--skip-model-check", "--trace",
+                                     ".factonio/formal/panel_consensus_invalid_trace.jsonl", env=env),
+        "panel_out_of_order": pool.submit(gated, run, "--config", PANEL_CONFIG_REL, "--skip-model-check",
+                                          env={**env, "FACTONIO_FORMAL_TRACE_JSONL": str(inputs["out_of_order"])}),
+        "panel_emit_replay": pool.submit(gated, _panel_emit_and_replay, root, env),
+    }
+    try:
+        cold = _cold_checkout(root)
+    except unittest.SkipTest as exc:  # not a git checkout: only the cold-checkout test skips
+        return {**jobs, "cold": exc}
+    jobs["panel_cold"] = pool.submit(gated, run, "--config", PANEL_CONFIG_REL, "--self-trace-panel", env=env,
+                                     cwd=cold["clone"], tmp=tempfile.mkdtemp(prefix="job-", dir=root), bytecode=True)
+    return {**jobs, "cold": cold}
+
+
+def _start_quint_jobs() -> dict[str, Any]:
+    with _QUINT_LOCK:
+        if _QUINT:
+            return _QUINT
+        root = Path(tempfile.mkdtemp(prefix="factonio-formal-jobs-"))
+        pool = ThreadPoolExecutor(max_workers=_QUINT_WORKERS, thread_name_prefix="quint")
+        _QUINT.update(root=root, pool=pool)
+        inputs = _quint_inputs(root)
+        warm = pool.submit(_tool_proc, root, "--config", FAST_PATH_CONFIG_REL, "--skip-model-check", "--trace",
+                           ".factonio/formal/fast_path_invalid_trace.jsonl", env=CLEAN_ENV)
+
+        def gated(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            warm.result()
+            return fn(*args, **kwargs)
+
+        _QUINT.update(gated=gated, fp_invalid=warm)
+        for name, (argv, env) in _fast_path_jobs(inputs).items():
+            _QUINT[name] = pool.submit(gated, _tool_proc, root, "--config", FAST_PATH_CONFIG_REL, *argv, env=env)
+        _QUINT.update(_submit_panel_jobs(pool, gated, root, inputs))
+        return _QUINT
+
+
+def _quint(name: str) -> Any:
+    return _start_quint_jobs()[name].result()
+
+
+def _quint_consumers() -> tuple[type[unittest.TestCase], ...]:
+    return (TestFastPathQuint, TestFormalTraceCheckTool, TestVerifyFormalTrace)
+
+
+def _flatten(suite: unittest.TestSuite) -> list[unittest.TestCase]:
+    return [t for s in suite for t in (_flatten(s) if isinstance(s, unittest.TestSuite) else [s])]
+
+
+_EAGER_QUINT = False
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Any) -> unittest.TestSuite:
+    """Quint-consuming classes run last, so the pool `setUpModule` starts overlaps every in-process test."""
+    global _EAGER_QUINT
+    quint = _quint_consumers()
+    cases = _flatten(tests)
+    last = [t for t in cases if isinstance(t, quint)]
+    _EAGER_QUINT = HAS_NPX and bool(last)
+    return unittest.TestSuite([*(t for t in cases if not isinstance(t, quint)), *last])
+
+
+def setUpModule() -> None:
+    if _EAGER_QUINT:
+        _start_quint_jobs()
+
+
+def tearDownModule() -> None:
+    with _QUINT_LOCK:
+        if _QUINT:
+            _QUINT["pool"].shutdown(wait=True, cancel_futures=True)
+            shutil.rmtree(_QUINT["root"], ignore_errors=True)
+            _QUINT.clear()
+
+
 class TestTraceParser(unittest.TestCase):
     def test_real_panel_traces_parse_against_the_committed_config(self):
-        cfg = fv.validate_trace_config(_config())
+        cfg = fv.validate_trace_config(_panel_config())
         parsed = fv.parse_and_validate_trace(tool.emit_panel_traces(), allowed_events=cfg["event_actions"],
                                              state_vars=cfg["state_vars"])
         self.assertEqual((parsed["schema_version"], parsed["trace_count"], parsed["record_count"]), (1, 5, 19))
@@ -178,18 +371,18 @@ class TestTraceParser(unittest.TestCase):
 
 class TestTraceConfig(unittest.TestCase):
     def test_committed_config_normalizes_with_defaults(self):
-        cfg = fv.validate_trace_config(_config())
+        cfg = fv.validate_trace_config(_panel_config())
         self.assertEqual((cfg["spec_path"], cfg["module"], cfg["invariants"], cfg["set_vars"]),
                          (".factonio/formal/panel_consensus.qnt", "panel_consensus", ["safety_inv"], ["known_vendors"]))
         self.assertEqual((cfg["max_samples"], cfg["max_steps"], cfg["seed"]), (500, 8, 42))
-        minimal = {k: v for k, v in _config().items() if k not in ("max_samples", "max_steps", "seed", "set_vars")}
+        minimal = {k: v for k, v in _panel_config().items() if k not in ("max_samples", "max_steps", "seed", "set_vars")}
         cfg = fv.validate_trace_config(minimal)
         self.assertEqual((cfg["max_samples"], cfg["max_steps"], cfg["seed"], cfg["set_vars"]),
                          (fv.DEFAULT_MAX_SAMPLES, fv.DEFAULT_MAX_STEPS, fv.DEFAULT_SEED, []))
-        self.assertEqual(fv.validate_trace_config({**_config(), "seed": 0})["seed"], 0)
+        self.assertEqual(fv.validate_trace_config({**_panel_config(), "seed": 0})["seed"], 0)
 
     def test_fail_closed_config(self):
-        base = _config()
+        base = _panel_config()
         bad_paths = ("/abs/m.qnt", "m.qnt/", "./m.qnt", "a//m.qnt", "a\\m.qnt", "a/../m.qnt", "a/*.qnt", "m?.qnt",
                      "a/[m].qnt", "{a,b}.qnt", " m.qnt", "m.qnt ", "a b/m.qnt", "m.tla", "a/m-x.qnt", "a/1m.qnt",
                      ".qnt", "a/\u0007m.qnt", 5, None)
@@ -230,7 +423,7 @@ class TestQuintReplay(unittest.TestCase):
             fv.quint_literal("openai", as_set=True)
 
     def test_generated_replay_asserts_state_and_invariants_after_every_step(self):
-        cfg = _config()
+        cfg = _panel_config()
         parsed = fv.parse_and_validate_trace(tool.emit_panel_traces())
         module = fv.generate_quint_trace_replay(parsed, cfg)
         self.assertEqual(module, fv.generate_quint_trace_replay(parsed, cfg))
@@ -247,7 +440,7 @@ class TestQuintReplay(unittest.TestCase):
         self.assertIn("module other_replay {", named)
 
     def test_replay_generation_fails_closed(self):
-        cfg = _config()
+        cfg = _panel_config()
         no_init = fv.parse_and_validate_trace(_jsonl(_rec(1, "add_lane", args={"vendor": "a", "status": "done",
                                                                                 "bucket": "pass"})))
         late_init = fv.parse_and_validate_trace(_jsonl(_rec(1), _rec(2)))
@@ -517,23 +710,14 @@ class TestEarnedFastPath(unittest.TestCase):
 
 @unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
 class TestFormalTraceCheckTool(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="factonio-phase4-")
-        self.env = {"FACTONIO_FORMAL_TRACE_JSONL": ""}
-        patcher = mock.patch.object(tempfile, "tempdir", self._tmp)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def tearDown(self):
-        shutil.rmtree(self._tmp, ignore_errors=True)
-
-    def _status(self) -> str:
-        return subprocess.run(["git", "--no-optional-locks", "status", "--porcelain", "--ignored"], cwd=PLUGIN_ROOT,
-                              capture_output=True, text=True, check=False).stdout
-
-    def test_model_and_real_traces_pass_without_writing_the_checkout(self):
-        before = self._status()
-        code, res = _run_tool("--config", CONFIG_REL, "--self-trace-panel", env=self.env)
+    def test_model_and_real_traces_pass_in_a_cold_checkout_without_writing_it(self):
+        cold = _start_quint_jobs()["cold"]
+        if isinstance(cold, unittest.SkipTest):
+            raise cold
+        clone, status, before = cold["clone"], cold["status"], cold["tree"]
+        self.assertEqual([p for p in before if p.endswith(".pyc") or "__pycache__" in p], [])
+        self.assertEqual(cold["status_before"], "")
+        code, res, leftovers = _quint("panel_cold")
         self.assertEqual(code, 0, res)
         self.assertEqual((res["ok"], res["backend"], res["module"]), (True, "typescript", "panel_consensus"))
         self.assertEqual((res["model_check"]["ran"], res["model_check"]["ok"], res["model_check"]["invariants"]),
@@ -541,74 +725,51 @@ class TestFormalTraceCheckTool(unittest.TestCase):
         tv = res["trace_validation"]
         self.assertEqual((tv["ran"], tv["ok"], tv["trace_count"], tv["record_count"]), (True, True, 5, 19))
         self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
-        self.assertEqual(self._status(), before)
-        self.assertEqual([n for n in os.listdir(self._tmp) if n.startswith("factonio-quint-")], [],
-                         "the factonio-quint-* temp dir is removed")
-
-    def test_cold_checkout_run_writes_no_bytecode(self):
-        clone = _copy_tracked_checkout(PLUGIN_ROOT, Path(self._tmp) / "cold" / "factonio")
-
-        def tree() -> set[str]:
-            return {str(p.relative_to(clone)) for p in clone.rglob("*") if ".git" not in p.relative_to(clone).parts}
-
-        before = tree()
-        self.assertEqual([p for p in before if p.endswith(".pyc") or "__pycache__" in p], [])
-        status = ["git", "--no-optional-locks", "status", "--porcelain", "--ignored"]
         self.assertEqual(subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout, "")
-        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
-        env.update({"FACTONIO_FORMAL_TRACE_JSONL": "", "TMPDIR": self._tmp})
-        proc = subprocess.run([sys.executable, "tools/formal_trace_check.py", "--config", CONFIG_REL,
-                               "--self-trace-panel", "--json"], cwd=clone, env=env, capture_output=True, text=True,
-                              check=False, timeout=600)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertTrue(json.loads(proc.stdout)["ok"])
-        self.assertEqual(subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout, "")
-        self.assertEqual(tree() - before, set())
+        self.assertEqual(_tree(clone) - before, set())
         self.assertEqual(list(clone.rglob("*.pyc")) + list(clone.rglob("__pycache__")), [])
+        self.assertEqual(leftovers, [], "the factonio-quint-* temp dir is removed")
 
     def test_negative_controls_exit_one(self):
-        code, res = _run_tool("--config", CONFIG_REL, "--spec", ".factonio/formal/panel_consensus_broken.qnt",
-                              "--module", "panel_consensus_broken", env=self.env)
+        code, res, leftovers = _quint("panel_broken")
         self.assertEqual(code, 1, res)
         self.assertEqual((res["model_check"]["ok"], res["model_check"]["exit_code"]), (False, 1))
         self.assertTrue(any("Invariant violated" in e for e in res["errors"]), res["errors"])
-        code, res = _run_tool("--config", CONFIG_REL, "--skip-model-check", "--trace",
-                              ".factonio/formal/panel_consensus_invalid_trace.jsonl", env=self.env)
+        self.assertEqual(leftovers, [])
+        code, res, leftovers = _quint("panel_invalid")
         self.assertEqual(code, 1, res)
         self.assertFalse(res["model_check"]["ran"])
         self.assertEqual((res["trace_validation"]["ok"], res["trace_validation"]["exit_code"]), (False, 1))
-        out_of_order = Path(self._tmp) / "bad.jsonl"
-        out_of_order.write_text(_jsonl(_rec(1), _rec(3)), encoding="utf-8")
-        env = {**self.env, "FACTONIO_FORMAL_TRACE_JSONL": str(out_of_order)}
-        code, res = _run_tool("--config", CONFIG_REL, "--skip-model-check", env=env)
+        self.assertEqual(leftovers, [])
+        out_of_order = _start_quint_jobs()["root"] / "inputs" / "bad.jsonl"
+        code, res, leftovers = _quint("panel_out_of_order")
         self.assertEqual(code, 1, res)
         self.assertTrue(any("out of order" in e for e in res["errors"]), res["errors"])
         self.assertEqual(res["trace_validation"]["trace_path"], str(out_of_order))
-        self.assertEqual([n for n in os.listdir(self._tmp) if n.startswith("factonio-quint-")], [])
+        self.assertEqual(leftovers, [])
 
     def test_emitted_trace_file_replays_and_matches_the_real_code(self):
-        out = Path(self._tmp) / "panel_trace.jsonl"
-        code, res = _run_tool("--emit-panel-trace", str(out), env=self.env)
+        (code, res, _), replay, out = _quint("panel_emit_replay")
         self.assertEqual((code, res["trace_count"], res["record_count"]), (0, 5, 19), res)
-        code, res = _run_tool("--config", CONFIG_REL, "--skip-model-check", env={
-            **self.env, "FACTONIO_FORMAL_TRACE_JSONL": str(out)})
+        self.assertEqual(Path(out).read_text(encoding="utf-8"), tool.emit_panel_traces())
+        code, res, _ = replay
         self.assertEqual(code, 0, res)
-        self.assertEqual(res["trace_validation"]["trace_path"], str(out))
+        self.assertEqual(res["trace_validation"]["trace_path"], out)
 
 
 class TestFormalTraceCheckUsage(unittest.TestCase):
     def test_usage_and_unrunnable_errors_exit_two(self):
         env = {"FACTONIO_FORMAL_TRACE_JSONL": "", "FACTONIO_FORMAL_TRACE_CONFIG": ""}
-        for argv in ((), ("--config", "missing.json"), ("--config", CONFIG_REL, "--skip-model-check"),
-                     ("--config", CONFIG_REL, "--trace", "x.jsonl", "--self-trace-panel"),
-                     ("--config", CONFIG_REL, "--module", "bad-module"),
-                     ("--config", CONFIG_REL, "--spec", "../escape.qnt"),
-                     ("--config", CONFIG_REL, "--spec", ".factonio/formal/missing.qnt"),
-                     ("--config", CONFIG_REL, "--max-steps", "0")):
+        for argv in ((), ("--config", "missing.json"), ("--config", PANEL_CONFIG_REL, "--skip-model-check"),
+                     ("--config", PANEL_CONFIG_REL, "--trace", "x.jsonl", "--self-trace-panel"),
+                     ("--config", PANEL_CONFIG_REL, "--module", "bad-module"),
+                     ("--config", PANEL_CONFIG_REL, "--spec", "../escape.qnt"),
+                     ("--config", PANEL_CONFIG_REL, "--spec", ".factonio/formal/missing.qnt"),
+                     ("--config", PANEL_CONFIG_REL, "--max-steps", "0")):
             code, res = _run_tool(*argv, env=env)
             self.assertEqual(code, 2, (argv, res))
         with tempfile.TemporaryDirectory() as empty:
-            code, res = _run_tool("--config", CONFIG_REL, env={**env, "PATH": empty})
+            code, res = _run_tool("--config", PANEL_CONFIG_REL, env={**env, "PATH": empty})
         self.assertEqual(code, 2, res)
         self.assertEqual(res["steps"][0]["exit_code"], 127)
 
@@ -719,9 +880,9 @@ class TestVerifyFormalTrace(unittest.TestCase):
             repo = _formal_repo(home)
             _write(repo, "traces/bad.jsonl", _jsonl(_rec(1), _rec(1, "add_lane")))
             with mock.patch("factonio.harness._run_command") as run:
-                res = verify_formal_trace(str(repo), config_path=CONFIG_REL, trace_path="traces/bad.jsonl")
-                missing = verify_formal_trace(str(repo), config_path=CONFIG_REL, trace_path="traces/none.jsonl")
-                no_spec = verify_formal_trace(str(repo), config_path=CONFIG_REL, trace_path="traces/real.jsonl",
+                res = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/bad.jsonl")
+                missing = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/none.jsonl")
+                no_spec = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/real.jsonl",
                                               spec_path=".factonio/formal/absent.qnt")
             run.assert_not_called()
             self.assertEqual((res["ok"], res["exit_code"], res["trace_count"]), (False, None, 0))
@@ -729,7 +890,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
             self.assertFalse(missing["ok"])
             self.assertFalse(no_spec["ok"])
             for kwargs in ({"config_path": "/abs.json"}, {"config_path": "missing.json"},
-                           {"config_path": CONFIG_REL, "spec_path": "../x.qnt"}, {"config_path": CONFIG_REL,
+                           {"config_path": PANEL_CONFIG_REL, "spec_path": "../x.qnt"}, {"config_path": PANEL_CONFIG_REL,
                                                                                   "timeout": 0}):
                 with self.assertRaises(ValueError, msg=kwargs):
                     verify_formal_trace(str(repo), trace_path="traces/real.jsonl", **kwargs)
@@ -742,43 +903,52 @@ class TestVerifyFormalTrace(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _formal_repo(home)
             before = _git(repo, "status", "--porcelain")
-            ok = verify_formal_trace(str(repo), config_path=CONFIG_REL, trace_path=str(repo / "traces/real.jsonl"))
+            # Runs alone first: it installs Quint into this isolated HOME's npx cache, which later runs then share.
+            ok = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path=str(repo / "traces/real.jsonl"))
             self.assertEqual((ok["ok"], ok["exit_code"], ok["trace_count"], ok["record_count"], ok["backend"]),
                              (True, 0, 5, 19, "typescript"), ok)
-            bad = verify_formal_trace(str(repo), config_path=CONFIG_REL,
-                                      trace_path=".factonio/formal/panel_consensus_invalid_trace.jsonl")
+            jobs = _start_quint_jobs()
+            bad_job = jobs["pool"].submit(verify_formal_trace, str(repo), config_path=PANEL_CONFIG_REL,
+                                          trace_path=".factonio/formal/panel_consensus_invalid_trace.jsonl")
+            tool_job = jobs["pool"].submit(_tool_bootstrap_verify, {
+                "action": "verify-trace", "repo": str(repo), "config_path": PANEL_CONFIG_REL,
+                "trace_path": "traces/real.jsonl"})
+            try:
+                run = test_verify_harness.TestSurfaces()._cli()
+                code, out, _ = run("harness", "verify-trace", str(repo), "--config", PANEL_CONFIG_REL, "--trace",
+                                   "traces/real.jsonl", "--json")
+                self.assertEqual((code, json.loads(out)["action"], json.loads(out)["ok"]), (0, "verify-trace", True))
+                code, out, _ = run("harness", "verify-trace", str(repo), "--config", PANEL_CONFIG_REL, "--trace",
+                                   ".factonio/formal/panel_consensus_invalid_trace.jsonl")
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL", out)
+                code, _, _ = run("harness", "verify-trace", str(repo), "--config", PANEL_CONFIG_REL)
+                self.assertNotEqual(code, 0)
+                with self.assertRaisesRegex(ValueError, "requires config_path and trace_path"):
+                    _tool_bootstrap_verify({"action": "verify-trace", "repo": str(repo)})
+            finally:
+                futures_wait([bad_job, tool_job])  # never tear the isolated home down under a running replay
+            res = tool_job.result()
+            self.assertEqual((res["action"], res["ok"]), ("verify-trace", True))
+            bad = bad_job.result()
             self.assertEqual((bad["ok"], bad["exit_code"], bad["unrunnable"]), (False, 1, False), bad)
             self.assertIn("QNT508", bad["stdout"] + bad["stderr"])
             self.assertEqual(_git(repo, "status", "--porcelain"), before)
-            run = TestSurfaces()._cli()
-            code, out, _ = run("harness", "verify-trace", str(repo), "--config", CONFIG_REL, "--trace",
-                               "traces/real.jsonl", "--json")
-            self.assertEqual((code, json.loads(out)["action"], json.loads(out)["ok"]), (0, "verify-trace", True))
-            code, out, _ = run("harness", "verify-trace", str(repo), "--config", CONFIG_REL, "--trace",
-                               ".factonio/formal/panel_consensus_invalid_trace.jsonl")
-            self.assertEqual(code, 1)
-            self.assertIn("FAIL", out)
-            code, _, _ = run("harness", "verify-trace", str(repo), "--config", CONFIG_REL)
-            self.assertNotEqual(code, 0)
-            res = _tool_bootstrap_verify({"action": "verify-trace", "repo": str(repo), "config_path": CONFIG_REL,
-                                          "trace_path": "traces/real.jsonl"})
-            self.assertEqual((res["action"], res["ok"]), ("verify-trace", True))
-            with self.assertRaisesRegex(ValueError, "requires config_path and trace_path"):
-                _tool_bootstrap_verify({"action": "verify-trace", "repo": str(repo)})
 
 
 SHA = "ab" * 20
 
 
 class TestSpawnVerificationFastPath(unittest.TestCase):
-    def _spawn(self, home: Path, *, register: bool = True, **kwargs: Any) -> tuple[dict[str, Any], Any, Any]:
+    def _spawn(self, home: Path, *, register: bool = True, pr: int = 5,
+               **kwargs: Any) -> tuple[dict[str, Any], Any, Any]:
         from factonio.orchestrator import spawn_verification_pair
         from tests.test_local_publish_gate import _get_task, _register
 
         if register:
             _register(home)
         kwargs.setdefault("pr_gate_fn", lambda repo, pr, **kw: {"ok": True, "head_sha": SHA, "base_branch": "main"})
-        res = spawn_verification_pair("acme/svc", "t-fast", 5, head_sha=SHA, **kwargs)
+        res = spawn_verification_pair("acme/svc", "t-fast", pr, head_sha=SHA, **kwargs)
         bb_id = res["verify_blackbox_task_id"]
         return res, _get_task(res["verify_diff_task_id"]), _get_task(bb_id) if bb_id else None
 
@@ -834,29 +1004,28 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
 
 
     def test_malformed_or_conflicting_hook_evidence_never_stamps_the_fast_path(self):
-        for label, over in _BAD_HOOK_EVIDENCE.items():
-            with self.subTest(label), isolated_hermes_home() as home:
-                res, diff, bb = self._spawn(home, fast_path=_eligible(**over))
-                mode = res["verification_mode"]
-                self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
-                self.assertTrue(mode["diff_escalation_reasons"])
-                self.assertIn("- Diff mode: `full` (run the full Diff Check)", diff.body)
-                self.assertNotIn("`fast_path`", diff.body)
-                self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
-                self.assertNotIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
+        # One isolated home (a fresh Kanban DB costs ~2s); each case spawns its own PR's cards.
+        with isolated_hermes_home() as home:
+            for pr, (label, over) in enumerate(_BAD_HOOK_EVIDENCE.items(), start=100):
+                with self.subTest(label):
+                    res, diff, bb = self._spawn(home, register=pr == 100, pr=pr, fast_path=_eligible(**over))
+                    mode = res["verification_mode"]
+                    self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
+                    self.assertTrue(mode["diff_escalation_reasons"])
+                    self.assertIn("- Diff mode: `full` (run the full Diff Check)", diff.body)
+                    self.assertNotIn("`fast_path`", diff.body)
+                    self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
+                    self.assertNotIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
 
 
-class TestPanelConsensusDogfood(unittest.TestCase):
-    def _manifest(self) -> dict[str, Any]:
-        return json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-
+class TestPanelConsensusManifestWiring(unittest.TestCase):
     def test_required_formal_hook_probe_and_ci_wiring(self):
         from factonio.harness import validate_hooks, validate_sensitivity_probes
 
-        manifest = self._manifest()
+        manifest = _harness_manifest()
         hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["panel-consensus-formal"]
         self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["sync_commit"], hook["trace_config"]),
-                         ("formal_spec", False, ["verification.py"], SYNC_COMMIT, CONFIG_REL))
+                         ("formal_spec", False, ["verification.py"], PANEL_SYNC_COMMIT, PANEL_CONFIG_REL))
         self.assertIn("tools/formal_trace_check.py", hook["command"])
         self.assertIn("panel_consensus_broken.qnt", json.dumps(hook["mutation_proof"]["command"]))
         probes = {p["name"]: p for p in validate_sensitivity_probes(manifest["sensitivity_probes"])}
@@ -865,7 +1034,7 @@ class TestPanelConsensusDogfood(unittest.TestCase):
         self.assertIn("panel_consensus_invalid_trace.jsonl", probe["negative_command"])
         md = (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8")
         self.assertIn("**panel-consensus-formal** (`formal_spec`, required)", md)
-        self.assertIn(f"trace_config: `{CONFIG_REL}`", md)
+        self.assertIn(f"trace_config: `{PANEL_CONFIG_REL}`", md)
         paths = [p for f in manifest["feature_map"] for p in f["paths"]]
         for path in ("formal_verification.py", "tools/formal_trace_check.py"):
             self.assertIn(path, paths)
@@ -879,52 +1048,181 @@ class TestPanelConsensusDogfood(unittest.TestCase):
                        "panel_trace.jsonl\"", "panel_consensus_broken.qnt", "panel_consensus_invalid_trace.jsonl"):
             self.assertIn(needle, ci)
 
-    @unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
-    def test_committed_probe_and_mutation_proof_fail_for_real(self):
-        from factonio.harness import prove_probe_sensitivity, validate_hooks
-
-        manifest = self._manifest()
-        probe = {p["name"]: p for p in manifest["sensitivity_probes"]}["panel-consensus-trace-sensitivity"]
-        res = prove_probe_sensitivity(str(PLUGIN_ROOT), command=probe["command"],
-                                      negative_command=probe["negative_command"], timeout=probe.get("timeout", 300))
-        self.assertTrue(res["sensitive"], res["errors"])
-        self.assertEqual(res["negative_result"]["exit_code"], probe["exit_code"])
-        hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["panel-consensus-formal"]
-        proof = hook["mutation_proof"]
-        code, receipt = _run_tool(*proof["command"].split()[2:-1], env={"FACTONIO_FORMAL_TRACE_JSONL": ""})
-        self.assertEqual((code, receipt["model_check"]["ok"]), (proof["exit_code"], False), receipt)
-
     def test_verification_py_is_in_sync_with_the_formal_model(self):
-        proc = subprocess.run(["git", "--no-optional-locks", "cat-file", "-e", f"{SYNC_COMMIT}^{{commit}}"],
+        proc = subprocess.run(["git", "--no-optional-locks", "cat-file", "-e", f"{PANEL_SYNC_COMMIT}^{{commit}}"],
                               cwd=PLUGIN_ROOT, capture_output=True, check=False)
         if proc.returncode != 0:
             self.skipTest("sync_commit is not in this checkout's history (shallow clone)")
-        diff = subprocess.run(["git", "--no-optional-locks", "diff", "--name-only", SYNC_COMMIT, "--",
+        diff = subprocess.run(["git", "--no-optional-locks", "diff", "--name-only", PANEL_SYNC_COMMIT, "--",
                                "verification.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
         self.assertEqual(diff.stdout.strip(), "")
 
-    def test_changing_verification_py_without_bumping_sync_commit_fails_closed(self):
-        from factonio.harness import audit_harness, check_harness
 
-        with isolated_hermes_home() as home:
-            repo = _copy_tracked_checkout(PLUGIN_ROOT, home / "dogfood" / "factonio")
-            if subprocess.run(["git", "cat-file", "-e", f"{SYNC_COMMIT}^{{commit}}"], cwd=repo,
-                              capture_output=True, check=False).returncode != 0:
-                self.skipTest("sync_commit is not in this checkout's history (shallow clone)")
-            base = _git(repo, "rev-parse", "HEAD")
-            in_sync = check_harness(str(repo))
-            self.assertEqual(in_sync["formal_invariants"]["stale_formal_specs"], [], in_sync["errors"])
-            with (repo / "verification.py").open("a", encoding="utf-8") as fh:
-                fh.write("\n# behavior drift without a model update\n")
-            _commit_all(repo, "drift verification.py")
-            chk = check_harness(str(repo), base_ref=base)
-            self.assertFalse(chk["valid"])
-            self.assertEqual([s["name"] for s in chk["formal_invariants"]["stale_formal_specs"]],
-                             ["panel-consensus-formal"])
-            self.assertTrue(any("Stale required formal_spec 'panel-consensus-formal'" in e for e in chk["errors"]))
-            audit = audit_harness(str(repo))
-            self.assertTrue(audit["drifted"])
-            self.assertEqual([s["name"] for s in audit["stale_formal_specs"]], ["panel-consensus-formal"])
+class TestFastPathTraceEmission(unittest.TestCase):
+    def test_emitted_traces_match_the_config_schema(self):
+        cfg = _fast_path_config()
+        parsed = fv.parse_and_validate_trace(tool.emit_fast_path_traces(), allowed_events=cfg["event_actions"],
+                                             state_vars=cfg["state_vars"])
+        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (5, 46))
+        self.assertEqual(list(parsed["traces"]), [name for name, _ in tool.FAST_PATH_SCENARIOS])
+        for records in parsed["traces"].values():
+            self.assertEqual(records[0]["event"], "init")
+            self.assertEqual(set(records[-1]["state"]), set(cfg["state_vars"]))
+        self.assertEqual((cfg["module"], cfg["set_vars"], cfg["invariants"]), ("fast_path", ["active_rungs"],
+                                                                                ["safety_inv"]))
+        self.assertNotIn("passed_rungs", cfg["state_vars"])
+        self.assertIn("run trace_5_Test = init", fv.generate_quint_trace_replay(parsed, cfg))
+
+    def test_final_states_cover_escalation_and_earned_fast_path(self):
+        final = {r["trace_id"]: r["state"] for r in _records()}
+        self.assertEqual({k: (v["diff_mode"], v["blackbox_layer_b_required"]) for k, v in final.items()}, FINAL_MODES)
+        self.assertTrue(all(v["blackbox_layer_a_required"] for v in final.values()))
+        dup = final["duplicate_hook_clears_rungs_and_escalates"]
+        self.assertEqual((dup["active_rungs"], dup["hook_evidence_ok"], dup["missing_required_hook_count"]),
+                         ([], False, 1))
+        events = {(r["event"], json.dumps(r.get("args", {}), sort_keys=True)) for r in _records()}
+        for needle in ('"outcome": "fail"', '"outcome": "missing"', '"outcome": "duplicate"', '"status": "not_clean"',
+                       '"status": "subflag_bad"', '"scope": "high_risk"', '"scope": "uncovered"', '"level": "bogus"'):
+            self.assertTrue(any(needle in args for _, args in events), needle)
+
+    def test_states_are_the_real_evaluate_verification_fast_path_outputs(self):
+        records = {r["trace_id"]: r for r in _records() if r["seq"] == 7}
+        earned = records["earned_fast_path_skips_layer_b"]["state"]
+        real = fv.evaluate_verification_fast_path(
+            enabled=True, rigor="standard", changed_files=["validators.py", "formal_verification.py"],
+            pure_core_globs=["validators.py", "vocabulary.py", "formal_verification.py"],
+            required_hooks=[{"name": "h1", "kind": "architecture", "optional": False},
+                            {"name": "h2", "kind": "property_test", "optional": False}],
+            hook_results=[{"name": "h1", "ok": True}, {"name": "h2", "ok": True}],
+            layer_a_result={"ran": True, "ok": True, "hooks_ok": True},
+            holdout_scenarios=[])
+        self.assertEqual({k: earned[k] for k in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",
+                                                 "blackbox_layer_b_required", "active_rungs")},
+                         {k: real[k] for k in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",
+                                               "blackbox_layer_b_required", "active_rungs")})
+        init = _records()[0]["state"]
+        default = fv.evaluate_verification_fast_path()
+        self.assertEqual((init["diff_mode"], init["fast_path_enabled"], init["blackbox_layer_b_required"]),
+                         (default["diff_mode"], default["fast_path_enabled"], default["blackbox_layer_b_required"]))
+
+    def test_forged_trace_differs_from_real_code_only_in_the_claimed_outputs(self):
+        forged = [json.loads(line) for line in (FORMAL / "fast_path_invalid_trace.jsonl").read_text(
+            encoding="utf-8").splitlines()]
+        self.assertEqual(len(forged), 7)
+        last = forged[-1]["state"]
+        self.assertEqual((last["layer_a_status"], last["diff_mode"], last["blackbox_layer_b_required"]),
+                         ("subflag_bad", "fast_path", False))
+        cfg = _fast_path_config()
+        fv.parse_and_validate_trace("\n".join(json.dumps(r) for r in forged), allowed_events=cfg["event_actions"],
+                                    state_vars=cfg["state_vars"])
+
+
+class TestFastPathCliContract(unittest.TestCase):
+    def _source(self, *argv: str, env: dict[str, str]) -> Any:
+        with mock.patch.dict(os.environ, env):
+            return tool._trace_source(tool.build_parser().parse_args(list(argv)))
+
+    def test_ci_panel_trace_env_never_hijacks_the_fast_path_replay(self):
+        panel = {**CLEAN_ENV, "FACTONIO_FORMAL_TRACE_JSONL": "/ci/panel_trace.jsonl"}
+        self.assertEqual(self._source("--self-trace-fast-path", env=panel), "<self-trace-fast-path>")
+        own = {**panel, "FACTONIO_FAST_PATH_TRACE_JSONL": "/ci/fast_path.jsonl"}
+        self.assertEqual(self._source("--self-trace-fast-path", env=own), "/ci/fast_path.jsonl")
+        self.assertEqual(self._source("--self-trace-panel", env=own), "/ci/panel_trace.jsonl")
+        self.assertEqual(self._source("--trace", "t.jsonl", env=own), "t.jsonl")
+        self.assertEqual(self._source(env=own), "/ci/panel_trace.jsonl")
+        self.assertEqual(self._source("--self-trace-panel", env=CLEAN_ENV), "<self-trace-panel>")
+        self.assertIsNone(self._source(env=CLEAN_ENV))
+
+    def test_trace_sources_are_mutually_exclusive(self):
+        for argv in (("--trace", "x.jsonl", "--self-trace-fast-path"), ("--self-trace-panel", "--self-trace-fast-path"),
+                     ("--trace", "x.jsonl", "--self-trace-panel", "--self-trace-fast-path")):
+            code, res = _run_tool("--config", FAST_PATH_CONFIG_REL, *argv, env=CLEAN_ENV)
+            self.assertEqual(code, 2, (argv, res))
+            self.assertIn("mutually exclusive", res["errors"][0])
+
+    def test_emit_fast_path_trace_writes_the_real_traces(self):
+        with tempfile.TemporaryDirectory(prefix="factonio-fast-path-") as tmp:
+            out = Path(tmp) / "fast_path.jsonl"
+            code, res = _run_tool("--emit-fast-path-trace", str(out), env=CLEAN_ENV)
+            self.assertEqual((code, res["ok"], res["trace_count"], res["record_count"], res["module"]),
+                             (0, True, 5, 46, "formal_verification.evaluate_verification_fast_path"), res)
+            self.assertEqual(out.read_text(encoding="utf-8"), tool.emit_fast_path_traces())
+            both = Path(tmp) / "panel.jsonl"
+            code, _ = _run_tool("--emit-panel-trace", str(both), "--emit-fast-path-trace", str(out), env=CLEAN_ENV)
+            self.assertEqual(code, 0)
+            self.assertEqual(both.read_text(encoding="utf-8"), tool.emit_panel_traces())
+
+
+@unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
+class TestFastPathQuint(unittest.TestCase):
+    def test_model_check_and_real_traces_pass_under_the_ci_panel_env(self):
+        code, res, _ = _quint("fp_model")
+        self.assertEqual(code, 0, res)
+        self.assertEqual((res["module"], res["model_check"]["ok"], res["model_check"]["invariants"]),
+                         ("fast_path", True, ["safety_inv"]))
+        tv = res["trace_validation"]
+        self.assertEqual((tv["ok"], tv["trace_path"], tv["trace_count"], tv["record_count"]),
+                         (True, "<self-trace-fast-path>", 5, 46))
+        self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
+
+    def test_fast_path_env_override_is_replayed(self):
+        inputs = _start_quint_jobs()["root"] / "inputs"
+        code, res, _ = _quint("fp_override")
+        self.assertEqual((code, res["trace_validation"]["trace_path"]), (0, str(inputs / "fast_path.jsonl")), res)
+        code, res, _ = _quint("fp_override_panel")
+        self.assertEqual(code, 1, res)
+        self.assertTrue(any("unknown state key(s)" in e for e in res["errors"]), res["errors"])
+
+    def test_negative_controls_and_non_vacuity_exit_one(self):
+        code, res, _ = _quint("fp_broken")
+        self.assertEqual((code, res["model_check"]["exit_code"]), (1, 1), res)
+        self.assertTrue(any("Invariant violated" in e for e in res["errors"]), res["errors"])
+        code, res, _ = _quint("fp_invalid")
+        self.assertEqual((code, res["trace_validation"]["exit_code"]), (1, 1), res)
+        self.assertTrue(any("QNT508" in e for e in res["errors"]), res["errors"])
+        # The simulation genuinely reaches an earned Layer-B skip, so `safety_inv` is not vacuous.
+        code, res, _ = _quint("fp_nonvacuity")
+        self.assertEqual((code, res["model_check"]["exit_code"]), (1, 1), res)
+
+
+class TestFastPathManifestWiring(unittest.TestCase):
+    def test_required_hook_probe_and_artifacts(self):
+        from factonio.harness import validate_hooks, validate_sensitivity_probes
+
+        manifest = _harness_manifest()
+        hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["fast-path-formal"]
+        self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["sync_commit"], hook["trace_config"],
+                          hook["timeout"]), ("formal_spec", False, ["formal_verification.py"], FAST_PATH_SYNC_COMMIT,
+                                             FAST_PATH_CONFIG_REL, 600))
+        self.assertEqual(hook["command"], f"python3 tools/formal_trace_check.py --config {FAST_PATH_CONFIG_REL} "
+                                          "--self-trace-fast-path --json")
+        self.assertIn("--max-steps 12", hook["bounds"])
+        proof = hook["mutation_proof"]
+        self.assertIn("fast_path_broken.qnt", proof["command"])
+        self.assertEqual(proof["exit_code"], 1)
+        probe = {p["name"]: p for p in validate_sensitivity_probes(manifest["sensitivity_probes"])}[
+            "fast-path-trace-sensitivity"]
+        self.assertIn("--self-trace-fast-path", probe["command"])
+        self.assertIn("fast_path_invalid_trace.jsonl", probe["negative_command"])
+        self.assertEqual(probe["exit_code"], 1)
+        md = (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8")
+        self.assertIn("**fast-path-formal** (`formal_spec`, required)", md)
+        self.assertIn(f"trace_config: `{FAST_PATH_CONFIG_REL}`", md)
+        feature = {f["id"]: f for f in manifest["feature_map"]}["formal-verification"]
+        self.assertIn(hook["command"], feature["commands"])
+        self.assertIn(hook["command"], manifest["phases"]["drive"])
+        for name in ARTIFACTS:
+            self.assertTrue((FORMAL / name).is_file(), name)
+            self.assertIn(name, " ".join(feature["scenarios"]))
+
+    def test_formal_verification_py_is_in_sync_with_the_model(self):
+        proc = subprocess.run(["git", "--no-optional-locks", "cat-file", "-e", f"{FAST_PATH_SYNC_COMMIT}^{{commit}}"],
+                              cwd=PLUGIN_ROOT, capture_output=True, check=False)
+        if proc.returncode != 0:
+            self.skipTest("sync_commit is not in this checkout's history (shallow clone)")
+        diff = subprocess.run(["git", "--no-optional-locks", "diff", "--name-only", FAST_PATH_SYNC_COMMIT, "--",
+                               "formal_verification.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
+        self.assertEqual(diff.stdout.strip(), "")
 
 
 if __name__ == "__main__":
