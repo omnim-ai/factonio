@@ -2020,6 +2020,7 @@ def _verify_models(code_model: Any, behavior_model: Any) -> dict[str, Any]:
 
 
 _LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id", "verify_blackbox_task_id")
+_LANE_MODEL_KEYS = ("code_model", "behavior_model", "diff_model", "blackbox_model")
 
 
 def _blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -2053,13 +2054,14 @@ def _spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
         subscribed = all([auto_subscribe_task(conn, tid, session_id=ctx["session_id"]) for tid in (diff_id, bb_id) if tid])
     fields = _blackbox_fields(bb_id, receipt)
     diff_mode = {"diff_mode": mode["diff_mode"]} if mode is not None else {}
+    models = _verify_models(diff_model["resolved"], bb_model["resolved"] if bb_model is not None else None)
     _record_spawn_verify(ctx, why=ctx["target_why"], evidence={
-        **_verify_task_ids(diff_id, bb_id), "rigor": "standard", **fields, **diff_mode,
+        **_verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **fields, **diff_mode,
     })
     return {
         **_base_result(ctx, "standard"),
         **_verify_task_ids(diff_id, bb_id),
-        **_verify_models(diff_model["resolved"], bb_model["resolved"] if bb_model is not None else None),
+        **models,
         "subscribed": bool(subscribed),
         "panel": None,
         **fields,
@@ -2116,6 +2118,7 @@ def _spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], ent
         "model": entry["model"],
         "label": entry["label"],
         **_verify_task_ids(diff_id, bb_id),
+        **_verify_models(model["resolved"], model["resolved"]),
         "model_resolved": model["resolved"],
         "_subscribed": bool(subscribed),
     }
@@ -2136,23 +2139,25 @@ def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Option
     all_subscribed = all([bool(lane.pop("_subscribed")) for lane in lanes])
     first = lanes[0]
     fields = _blackbox_fields(first["verify_behavior_task_id"], None)
+    models = _verify_models(first["model_resolved"], first["model_resolved"])
     _record_spawn_verify(ctx, why=ctx["target_why"] + f"; high-rigor panel {panel_id} ({', '.join(panel['vendors'])})",
                          evidence={
         **_verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
+        **models,
         **fields,
         "rigor": "high",
         "panel_id": panel_id,
         "vendors": list(panel["vendors"]),
         "panel_source": panel["source"],
         "panel_lanes": [
-            {k: lane[k] for k in ("vendor", "label", *_LANE_ID_KEYS)}
+            {k: lane[k] for k in ("vendor", "label", *_LANE_ID_KEYS, *_LANE_MODEL_KEYS)}
             for lane in lanes
         ],
     })
     return {
         **_base_result(ctx, "high"),
         **_verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
-        **_verify_models(first["model_resolved"], first["model_resolved"]),
+        **models,
         "subscribed": bool(all_subscribed),
         "panel": {
             "panel_id": panel_id,

@@ -153,9 +153,11 @@ class TestCanonicalCardWriters(unittest.TestCase):
             self.assertIn(f"- Expected HEAD SHA: `{SHA}`", code["body"])
             self.assertEqual([classify_phase(code), classify_phase(behavior)], ["verify-diff", "verify-blackbox"])
             [row] = _rows("t-std", "spawn_verify")
-            for canon, legacy in DUAL_IDS:
+            for canon, legacy in DUAL_IDS + DUAL_MODELS:
                 self.assertEqual(row["evidence"][canon], res[canon])
                 self.assertEqual(row["evidence"][legacy], res[canon])
+            self.assertEqual(row["evidence"]["code_model"]["phase"], "verify")
+            self.assertIsNotNone(row["evidence"]["behavior_model"])
 
             local = spawn_verification_pair("acme/svc", "t-loc", branch="feat/x", base_branch="main", head_sha=SHA)
             lcode = _task(local["verify_code_task_id"])
@@ -180,11 +182,15 @@ class TestCanonicalCardWriters(unittest.TestCase):
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
                 self.assertEqual(res[canon], res[legacy], canon)
             [row] = _rows("t-hi", "spawn_verify")
+            for canon, legacy in DUAL_MODELS:
+                self.assertEqual((row["evidence"][canon], row["evidence"][legacy]), (res[canon], res[canon]))
             recorded = row["evidence"]["panel_lanes"]
             for lane, ev_lane in zip(lanes, recorded, strict=True):
                 vendor = lane["vendor"]
-                for canon, legacy in DUAL_IDS:
+                for canon, legacy in DUAL_IDS + DUAL_MODELS:
                     self.assertEqual((lane[canon], ev_lane[canon], ev_lane[legacy]), (lane[legacy],) * 3)
+                self.assertEqual(lane["code_model"], lane["model_resolved"])
+                self.assertEqual(lane["behavior_model"]["model"], lane["model"])
                 code = _task(lane["verify_code_task_id"])
                 self.assertEqual(code["title"], f"[verify:code] acme/svc#7 [panel:{vendor}]")
                 self.assertEqual(_task(lane["verify_behavior_task_id"])["title"],
