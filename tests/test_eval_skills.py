@@ -1908,16 +1908,18 @@ class TestSkillContractRubric(unittest.TestCase):
                     failed_check = next(c for c in res["checks"] if c["id"] == check["id"])
                     self.assertIn(phrase, failed_check["missing"])
 
-    def test_softened_no_rerun_and_formal_audit_rules_fail(self):
+    def test_softening_one_contract_phrase_fails_only_that_check_under_every_alias(self):
         from factonio.eval_skills import score_skill_contract
 
-        diff = self._skill("verify-code")
-        softened = diff.replace("**DO NOT re-run**", "Consider re-running")
-        self.assertEqual(score_skill_contract("verify-code", softened)["failed"], ["phase_3a_no_rerun"])
-        weakened = diff.replace('unauthorized gate loosening -> `verdict: "reject"`', "worth a comment")
-        self.assertEqual(score_skill_contract("verify-diff", weakened)["failed"], ["formal_gate_integrity"])
-        bb = self._skill("verify-behavior").replace("ONLY the non-deterministic **Layer B** checks", "every check")
-        self.assertEqual(score_skill_contract("verify:blackbox", bb)["failed"], ["phase_3a_layer_b_only"])
+        aliases = {"verify-code": ("verify-code", "verify-diff"),
+                   "verify-behavior": ("verify-behavior", "verify:blackbox"), "orchestrator": ("orchestrator",)}
+        for skill in self.CONTRACT_SKILLS:
+            text = self._skill(skill)
+            for check in score_skill_contract(skill, "")["checks"]:
+                softened = text.replace(check["missing"][0], "worth a comment")
+                for alias in aliases[skill]:
+                    with self.subTest(skill=skill, alias=alias, check=check["id"]):
+                        self.assertEqual(score_skill_contract(alias, softened)["failed"], [check["id"]])
 
     def test_phases_without_contract_and_invalid_inputs(self):
         from factonio.eval_skills import score_skill_contract
