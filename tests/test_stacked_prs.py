@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -162,6 +163,16 @@ def _checkout_state(repo: Path) -> tuple[str, str, str]:
 
 def _restack_dirs() -> set[str]:
     return {p.name for p in Path(tempfile.gettempdir()).glob("factonio-restack-*")}
+
+
+def _isolate_tempdir(test: unittest.TestCase) -> None:
+    """Point `tempfile` and `TMPDIR` at a private per-test dir so `_restack_dirs()` never sees parallel workers' dirs."""
+    private = tempfile.TemporaryDirectory(prefix="factonio-test-tmp-")
+    test.addCleanup(private.cleanup)
+    for patcher in (mock.patch.object(tempfile, "tempdir", private.name),
+                    mock.patch.dict(os.environ, {"TMPDIR": private.name})):
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -377,6 +388,9 @@ def _child_gh(fx: StackFixture) -> StackGh:
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
 class TestRestack(unittest.TestCase):
+    def setUp(self) -> None:
+        _isolate_tempdir(self)
+
     def _assert_clean(self, fx: StackFixture, before: tuple, tmp_before: set[str]) -> None:
         self.assertEqual(_checkout_state(fx.local), before)
         self.assertEqual(_worktree_count(fx.local), 1)

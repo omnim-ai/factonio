@@ -606,6 +606,11 @@ GENERATED_KEYS = (
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
 class TestRestackGeneratedRecovery(unittest.TestCase):
+    def setUp(self) -> None:
+        from tests.test_stacked_prs import _isolate_tempdir
+
+        _isolate_tempdir(self)
+
     def _snapshot(self, repo: GenRestackRepo) -> tuple[Any, ...]:
         from tests.test_stacked_prs import _checkout_state, _restack_dirs
 
