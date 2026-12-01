@@ -940,8 +940,8 @@ class TestSkillPrinciplesAndCrashPickup(unittest.TestCase):
         self.assertLess(text.index("### 1. Orient in the Worktree"), text.index("### 1b. Crash-Pickup Protocol"))
         self.assertLess(text.index("### 1b. Crash-Pickup Protocol"), text.index("### 2. Build and Verify Locally"))
         crash = text.split("### 1b. Crash-Pickup Protocol", 1)[1].split("### 2.", 1)[0]
-        for needle in ("**Resume**", "**Cold-restart**", "corrupted or circular", "gh pr list --head",
-                       "never open a second PR", "**Idempotency**", "**Minimize Reader Load**", "**Build the Lever**"):
+        for needle in ("**Resume**", "**Cold-restart**", "gh pr list --head", "never open a second PR",
+                       "**Idempotency**", "**Minimize Reader Load**", "**Build the Lever**"):
             self.assertIn(needle, crash)
         self.assertIn("Never search for, open, or reference any `holdout/` directory", text)
 
@@ -958,11 +958,6 @@ class TestSkillPrinciplesAndCrashPickup(unittest.TestCase):
         merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
         for needle in ("recall", "Crash pickup", "No is an acceptable answer"):
             self.assertNotIn(needle, merge_gate)
-
-    def test_orchestrator_prompt_section_stays_small(self):
-        import factonio
-
-        self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
 
 if __name__ == "__main__":

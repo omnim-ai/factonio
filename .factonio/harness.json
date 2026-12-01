@@ -112,7 +112,7 @@
       "scenarios": [
         "Layer 0 modules (`vocabulary`, `validators`, `git_cli`, `store_kanban`, `verification`) stay acyclic with zero cross-module `_private` imports.",
         "`python3 -S tools/eval_skills.py` runs with stdlib only.",
-        "Canonical/legacy glossary read-compat and pure closure primitives preserve invariants."
+        "Canonical/legacy glossary read-compat and pure closure primitives preserve invariants; the additive `max_retries` / `--max-retries` alias fails closed with zero writes on registry, agent-tool, CLI and Dashboard surfaces, and CLI / tool / config / eval copy uses GLOSSARY.md terms (tests.test_glossary_read_compat)."
       ]
     },
     {

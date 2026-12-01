@@ -78,6 +78,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   _env.py                    Clean-room `isolated_hermes_home()` context manager
   test_architecture_invariants.py  AST-checked 5-layer acyclic import DAG, no cross-module private imports, single kanban.db opener / SHA regex / git seam, `pyproject.toml` quality floor, stdlib-only `-S` eval closure
   test_foundation_layer.py   vocabulary / validators / git_cli / store_kanban / verification units, batched watchdog queries
+  test_glossary_read_compat.py  Canonical + legacy glossary read-compat, Unit / Retry / Workstream closure, `max_retries` alias and GLOSSARY.md copy on every surface
   test_declarative_adapters.py  `CommandSpec` (20 CLI subcommands) and `ToolSpec` (17 agent tools) registries, `--json` parity, patch seams
   test_repos_facade.py       `repos/` facade re-exports and patch seams
   test_trail_package.py      `trail/` facade re-exports, seams, standalone `-S` import
