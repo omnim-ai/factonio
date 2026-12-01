@@ -35,6 +35,7 @@ files = [
     "profile_setup.py",
     "commands.py",
     "trail",
+    "summaries",
     "repos",
     "harness",
     "orchestrator.py",

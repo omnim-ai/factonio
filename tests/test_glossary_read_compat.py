@@ -26,7 +26,7 @@ NON_STRINGS: tuple[Any, ...] = (None, True, False, 0, 1, 3.5, b"build", ["build"
 
 class TestVocabularyAliases(unittest.TestCase):
     def test_legacy_tables_unchanged(self):
-        self.assertEqual(vocabulary.PHASES, ("define", "design", "implement", "verify", "watchdog"))
+        self.assertEqual(vocabulary.PHASES, ("define", "design", "implement", "verify", "watchdog", "summary"))
         self.assertEqual(vocabulary.VERIFY_PHASES, frozenset({"verify-diff", "verify-blackbox"}))
         self.assertNotIn("build", vocabulary.TRAIL_PHASES)
 

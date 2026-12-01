@@ -14,7 +14,9 @@ from typing import Any, Mapping, Optional
 PLUGIN_ID = "factonio"
 WORKER_PROFILE = "factonio"
 
-PHASES: tuple[str, ...] = ("define", "design", "implement", "verify", "watchdog")
+PHASES: tuple[str, ...] = ("define", "design", "implement", "verify", "watchdog", "summary")
+# Model slots that stay off (`source: "off"`) unless explicitly configured: no worker-profile default fallback.
+OPT_IN_PHASES: frozenset[str] = frozenset({"summary"})
 
 DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 # Read-only aliases accepted from older saved settings; legacy `auto` resolves to `hermes` without probing.

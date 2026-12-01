@@ -189,7 +189,7 @@ On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bu
 | Desktop JS syntax check | `node --check desktop/plugin.js` | Node 22+ |
 | Desktop bundle freshness and TypeScript gates | `bun run build:desktop -- --check`, `bun run desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` (see [Desktop TypeScript source](#desktop-typescript-source-desktop-src)) | Bun 1.4+ |
 | Manifest, skills & doc links | `uv run --with pyyaml python tools/check_repo_integrity.py` | `uv` (or Python + `pyyaml`) |
-| Mutation gate (all 8 Pure Core modules) | `python3 tools/mutation_check.py --all --json` (or `--files <module>` / `--base origin/main`) | Python 3.12+ |
+| Mutation gate (all 9 Pure Core modules) | `python3 tools/mutation_check.py --all --json` (or `--files <module>` / `--base origin/main`) | Python 3.12+ |
 | Formal models (Quint, `--backend typescript`) | `python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json` and `python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json` | Node 22+ (`npx`) |
 
 ### Phase 3a Deterministic Verification Gate
@@ -198,7 +198,7 @@ Verification runs in two stages (see [docs/architecture.md](architecture.md)): t
 
 ### Mutation and formal gates
 
-- **Mutation (`mutation-core`):** `.factonio/mutation_manifest.json` targets every `PURE_CORE_RATCHET` module. `validators.py`, `vocabulary.py` and `verification.py` map to `tests.test_mutation_hardening`; `formal_verification.py`, `harness_profiles.py`, `trail/render.py`, `harness/schema.py` and `harness/markdown.py` map to the zero-I/O `tests.test_mutation_hardening_core`. Keep that module pure (stdlib `unittest` + `factonio` pure modules; no SQLite, `isolated_hermes_home()`, filesystem or subprocess) because every mutant reruns it, and add tests there when `--files <module>` drops below 80%.
+- **Mutation (`mutation-core`):** `.factonio/mutation_manifest.json` targets every `PURE_CORE_RATCHET` module. `validators.py`, `vocabulary.py` and `verification.py` map to `tests.test_mutation_hardening`; `formal_verification.py`, `harness_profiles.py`, `trail/render.py`, `harness/schema.py`, `harness/markdown.py` and `summaries/core.py` map to the zero-I/O `tests.test_mutation_hardening_core`. Keep that module pure (stdlib `unittest` + `factonio` pure modules; no SQLite, `isolated_hermes_home()`, filesystem or subprocess) because every mutant reruns it, and add tests there when `--files <module>` drops below 80%.
 - **Formal specs:** `panel-consensus-formal` models `verification.aggregate_panel_verdicts` and `fast-path-formal` models `formal_verification.evaluate_verification_fast_path` (`.factonio/formal/fast_path.qnt`). `--self-trace-fast-path` reads only `$FACTONIO_FAST_PATH_TRACE_JSONL` (never the panel-scoped `$FACTONIO_FORMAL_TRACE_JSONL` CI exports); `--emit-fast-path-trace PATH` writes its 5 real traces. Negative controls must exit `1`: `--spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken` and `--skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl`. Editing `formal_verification.py` makes `fast-path-formal` stale until its `sync_commit` is advanced after a drift pass.
 
 ### Quality floor (`pyproject.toml`)

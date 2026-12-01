@@ -15,6 +15,7 @@ from typing import Any, Callable, NoReturn, Optional
 from .arena import ARENA_TARGETS, evaluate_arena, spawn_arena
 from .config import (
     DESIGN_PROVIDERS,
+    OPT_IN_PHASES,
     check_cross_model_warning,
     list_repos,
     resolve_all_phase_models,
@@ -1026,6 +1027,8 @@ def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
         return
     for phase, info in models.items():
         label = f"{info['provider']}/{info['model']}" if info.get("provider") else (info.get("model") or "(unset)")
+        if phase in OPT_IN_PHASES and not info.get("model"):
+            label = "Off (not configured)"
         print(f"  {labels[phase]:<15} -> {label:<36} ({info['source']})")
     _print_verify_panel(panel, rigor)
     if rigor == "high" and not panel["valid"]:

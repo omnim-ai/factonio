@@ -288,6 +288,20 @@
       ]
     },
     {
+      "id": "summaries",
+      "surface": "Opt-in summary names & attention summaries",
+      "paths": [
+        "summaries/**"
+      ],
+      "commands": [
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_summaries tests.test_mutation_hardening_core tests.test_architecture_invariants -v'"
+      ],
+      "scenarios": [
+        "With `factonio_summary` unset (`source: \"off\"`) nothing is enqueued, no LLM call is made and `summaries.db` is never created; readers open `summaries.db` `?mode=ro` and fail closed to `{}` on a missing, directory or corrupt file.",
+        "Model output is accepted only as strict JSON within the 55 / 80 / 320 character limits, single-line, holdout-free and prefix-free, re-checked again at read time; failed rows retry twice with backoff, then stay `failed` (tests.test_summaries)."
+      ]
+    },
+    {
       "id": "dashboard-api",
       "surface": "HTTP API",
       "paths": [
@@ -429,7 +443,7 @@
       "kind": "mutation",
       "command": "python3 tools/mutation_check.py",
       "optional": false,
-      "description": "Differential AST mutation of changed functions in all 8 Pure Core modules (validators, vocabulary, verification via tests/test_mutation_hardening.py; formal_verification, harness_profiles, trail/render, harness/schema, harness/markdown via the zero-I/O tests/test_mutation_hardening_core.py) vs FACTONIO_BASE_REF; the targeted tests must kill >= min_kill_rate percent.",
+      "description": "Differential AST mutation of changed functions in all 9 Pure Core modules (validators, vocabulary, verification via tests/test_mutation_hardening.py; formal_verification, harness_profiles, trail/render, harness/schema, harness/markdown, summaries/core via the zero-I/O tests/test_mutation_hardening_core.py) vs FACTONIO_BASE_REF; the targeted tests must kill >= min_kill_rate percent.",
       "manifest_path": ".factonio/mutation_manifest.json",
       "min_kill_rate": 80,
       "max_mutants": 60,

@@ -59,6 +59,7 @@ harness_profiles = _load("harness_profiles")
 verification = _load("verification")
 formal = _load("formal_verification")
 config = _load("config")
+summaries_core = _load("summaries.core")
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
@@ -1042,6 +1043,58 @@ class TestUnitScopedScenarioProperties(unittest.TestCase):
     def test_invalid_unit_slugs_raise(self, bad: Any) -> None:
         with self.assertRaises(ValueError):
             self.schema.resolve_unit_scenario_scope(bad, ["a"])
+
+
+ANY_TEXT = st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS, st.text(max_size=80), LINE_BREAKING_TEXT)
+FIELD_VALUE = st.one_of(ANY_TEXT, st.integers(), st.floats(), st.booleans(), st.none(), st.lists(ANY_TEXT, max_size=3))
+
+
+class TestSummariesCoreProperties(unittest.TestCase):
+    sc = summaries_core
+
+    @BOUNDED
+    @given(kind=st.sampled_from(summaries_core.SUMMARY_KINDS),
+           fields=st.dictionaries(st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS), FIELD_VALUE, max_size=6))
+    def test_prepared_input_is_scrubbed_finite_and_order_independent(self, kind: str, fields: dict[str, Any]) -> None:
+        prepared = self.sc.prepare_summary_input(kind, fields)
+        self.assertFalse(any(vocabulary.contains_holdout_reference(s) for s in _strings(prepared["fields"])))
+        json.dumps(prepared, allow_nan=False)
+        reordered = self.sc.prepare_summary_input(kind, dict(reversed(list(fields.items()))))
+        self.assertEqual(self.sc.compute_input_digest(prepared), self.sc.compute_input_digest(reordered))
+        self.assertEqual(self.sc.prepare_summary_input(kind, prepared["fields"]), prepared)
+
+    @BOUNDED
+    @given(name=ANY_TEXT)
+    def test_parsed_names_are_clean_bounded_single_lines(self, name: str) -> None:
+        got = self.sc.parse_name_output(json.dumps({"name": name}))
+        if got is not None:
+            self.assertLessEqual(len(got), self.sc.MAX_NAME_CHARS)
+            self.assertEqual(got, got.strip())
+            self.assertFalse(vocabulary.contains_holdout_reference(got))
+            self.assertTrue(got.isprintable())
+            self.assertEqual(self.sc.sanitize_served_entry("card_name", {"name": got}), got)
+
+    @BOUNDED
+    @given(headline=ANY_TEXT, detail=ANY_TEXT, raw=st.text(max_size=60))
+    def test_parsed_attention_obeys_the_output_contract(self, headline: str, detail: str, raw: str) -> None:
+        self.assertIn(self.sc.parse_attention_output(raw), (None, self.sc.parse_attention_output(raw.strip())))
+        got = self.sc.parse_attention_output(json.dumps({"headline": headline, "detail": detail}))
+        if got is None:
+            return
+        self.assertLessEqual(len(got["headline"]), self.sc.MAX_HEADLINE_CHARS)
+        self.assertLessEqual(len(got["detail"]), self.sc.MAX_DETAIL_CHARS)
+        for text in got.values():
+            self.assertFalse(vocabulary.contains_holdout_reference(text))
+            self.assertTrue(text.isprintable())
+        self.assertEqual(self.sc.sanitize_served_entry("watchdog_alert", got), got)
+
+    @BOUNDED
+    @given(attempts=st.integers(min_value=1, max_value=50))
+    def test_retry_policy_is_bounded_and_monotone(self, attempts: int) -> None:
+        delay = self.sc.retry_backoff_seconds(attempts)
+        self.assertLessEqual(self.sc.retry_backoff_seconds(attempts - 1 or 1), delay)
+        self.assertLessEqual(delay, self.sc.RETRY_MAX_SECONDS)
+        self.assertEqual(self.sc.status_after_failure(attempts) == "failed", attempts >= self.sc.MAX_SUMMARY_ATTEMPTS)
 
 
 if __name__ == "__main__":
