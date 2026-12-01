@@ -454,6 +454,57 @@ class TestReceipt(unittest.TestCase):
             self.assertTrue(any("setup_command exited with code 4" in e for e in res["receipt"]["public_errors"]))
 
 
+_DROP_GIT = "import os, sys; os.remove('.git'); "
+_DROP_ARCH = ("import json, pathlib; p = pathlib.Path('.factonio/harness.json'); d = json.loads(p.read_text()); "
+              "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'arch']; p.write_text(json.dumps(d)); ")
+
+
+class TestSetupBreakingGitMetadata(unittest.TestCase):
+    """A `setup_command` that deletes or re-initialises the worktree's `.git` (exit 0 or not) never crashes Phase 3a:
+    setup stays failed with its exit code, gate loosening fails closed, and the temp worktree path never leaks."""
+
+    CASES: tuple[tuple[str, list[str], int], ...] = (
+        ("delete .git, exit 0", _py(_DROP_GIT), 0),
+        ("delete .git and a required hook, exit 0", _py(_DROP_GIT + _DROP_ARCH), 0),
+        ("rm -f .git && git init, exit 0",
+         _py(_DROP_GIT + "import subprocess; subprocess.run(['git', 'init', '-q'], check=True)"), 0),
+        ("delete .git, exit 2", _py(_DROP_GIT + "sys.exit(2)"), 2),
+    )
+
+    def _assert_failed_closed(self, setup: dict[str, Any], gate: dict[str, Any], errors: list[str], code: int
+                              ) -> None:
+        self.assertEqual({k: setup[k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
+                         {"ran": True, "status": "fail", "ok": False, "exit_code": code, "timed_out": False})
+        self.assertTrue(gate["loosened"], gate)
+        self.assertTrue(any("after setup_command broke git metadata" in f for f in gate["findings"]), gate)
+        self.assertTrue(errors and all("factonio-phase3a-wt-" not in e for e in errors), errors)
+
+    def test_phase_3a_local_fails_closed_without_leaking_the_worktree(self):
+        for label, argv, code in self.CASES:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, head = _setup_repo(home, setup_command=argv)
+                before = _worktrees(repo)
+                res = _phase_3a(repo, head)
+                self.assertEqual(_worktrees(repo), before)
+                self.assertEqual(res["local_layer_a"]["status"], "fail")
+                self._assert_failed_closed(res["setup"], res["gate_loosening"], res["public_errors"], code)
+
+    def test_deterministic_verify_records_the_failed_setup(self):
+        from factonio.orchestrator import run_deterministic_verify
+        from factonio.repos import add_repo
+
+        for label, argv, code in self.CASES:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, head = _setup_repo(home, setup_command=argv)
+                add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, publish_policy="ask")
+                _git(repo, "branch", "-f", "feat", head)
+                res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+                self.assertEqual(res["status"], "fail")
+                receipt = res["receipt"]
+                self._assert_failed_closed(receipt["setup"], receipt["gate_loosening"], receipt["public_errors"],
+                                           code)
+
+
 class TestReadOnlySurfaces(unittest.TestCase):
     def test_check_and_audit_never_run_setup_and_accept_valid_fields(self):
         from factonio.harness import audit_harness, check_harness

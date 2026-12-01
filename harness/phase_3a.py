@@ -292,11 +292,23 @@ def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float]) -> tup
             f"{mutation}; Phase 3a failed closed before Doctor, hooks and CQS")
 
 
+def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+    """Gate loosening of ``work`` against ``ref``; loosened (fail closed) when setup broke ``work``'s git metadata
+    (e.g. deleted or re-initialised ``.git``) so ``ref`` can no longer be compared. The `ValueError` text names the
+    temp worktree path, so it is never surfaced."""
+    try:
+        loosening = facade().detect_harness_gate_loosening(work, ref)
+    except ValueError:
+        why = (f"Gate loosening: could not compare {HARNESS_DIR_NAME}/ against {ref} after setup_command broke git "
+               "metadata")
+        return {"checked": False, "loosened": True, "findings": [public_error(why, hidden)]}
+    return _gate(loosening, _removed_harness_files(work, ref), hidden)
+
+
 def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> dict[str, Any]:
     """Strictly read-only gate loosening of the setup-tampered ``work`` against each of ``refs`` (the base, and the
     target commit so setup-only removals of gates the target added are named too), merged without duplicates."""
-    gates = [_gate(facade().detect_harness_gate_loosening(work, ref), _removed_harness_files(work, ref), hidden)
-             for ref in dict.fromkeys(refs)]
+    gates = [_ref_tamper_gate(work, ref, hidden) for ref in dict.fromkeys(refs)]
     return {"checked": any(g["checked"] for g in gates), "loosened": any(g["loosened"] for g in gates),
             "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
 
