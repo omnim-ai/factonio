@@ -17,6 +17,7 @@ from ..config import (
     list_repos,
     load_settings,
     repos_store_lock,
+    resolve_default_max_retries,
     resolve_publish_policy,
     save_settings,
     strict_gate_verify_on_ci,
@@ -70,12 +71,28 @@ def validate_publish_policy(value: Any) -> str:
     raise ValueError(f"publish_policy must be one of {', '.join(PUBLISH_POLICIES)}; got {value!r}")
 
 
-def _validate_max_fix_rounds(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"max_fix_rounds must be an integer >= 1; got {value!r}")
-    if value < 1:
-        raise ValueError(f"max_fix_rounds must be an integer >= 1; got {value!r}")
+def _validate_max_fix_rounds(value: Any, field: str = "max_fix_rounds") -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{field} must be an integer >= 1; got {value!r}")
     return int(value)
+
+
+def _existing_max_fix_rounds(existing: dict[str, Any]) -> Any:
+    """The entry's own Retry limit: a present ``max_retries`` wins and must be valid (fail closed), else the
+    persisted ``max_fix_rounds`` (``None`` when the entry has neither)."""
+    if "max_retries" in existing:
+        return _validate_max_fix_rounds(existing["max_retries"], "max_retries")
+    return existing.get("max_fix_rounds")
+
+
+def _default_max_fix_rounds() -> int:
+    """Global Retry limit (``default_max_retries`` > ``default_max_fix_rounds`` > 3) read strictly from the root
+    config.yaml; an explicit invalid value (including ``null``) or an unreadable file fails closed."""
+    limit = resolve_default_max_retries()
+    if limit is None:
+        raise ValueError("default_max_retries / default_max_fix_rounds must be an integer >= 1 in a readable "
+                         "config.yaml; pass max_fix_rounds explicitly")
+    return limit
 
 
 def _validate_design_override(field: str, value: Any, allowed: tuple[str, ...]) -> Optional[str]:
@@ -243,10 +260,10 @@ def _resolve_add_repo_options(
 
     if max_fix_rounds is not None:
         rounds: Any = _validate_max_fix_rounds(max_fix_rounds)
-    elif existing.get("max_fix_rounds") is not None:
-        rounds = existing["max_fix_rounds"]
     else:
-        rounds = _validate_max_fix_rounds(int(settings.get("default_max_fix_rounds") or 3))
+        rounds = _existing_max_fix_rounds(existing)
+        if rounds is None:
+            rounds = _default_max_fix_rounds()
     return policy, publish, rounds
 
 
@@ -306,8 +323,9 @@ def _refresh_inherited_options(
         policy = str(existing["merge_policy"])
     if publish_policy is _UNSET and "publish_policy" in existing:
         publish = resolve_publish_policy(repo=existing)
-    if max_fix_rounds is None and existing.get("max_fix_rounds") is not None:
-        rounds = existing["max_fix_rounds"]
+    inherited = _existing_max_fix_rounds(existing) if max_fix_rounds is None else None
+    if inherited is not None:
+        rounds = inherited
     return policy, publish, rounds
 
 

@@ -250,7 +250,7 @@ def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
     return {
         "merge_policy": settings.get("default_merge_policy") or "auto",
         "publish_policy": _safe_publish_policy(),
-        "max_fix_rounds": settings.get("default_max_fix_rounds") or 3,
+        "max_fix_rounds": _config.resolve_default_max_retries(),
         "design_provider": settings.get("design_provider") or "hermes",
         "design_approval": settings.get("design_approval") or "ask",
         "default_rigor": settings.get("default_rigor") or "standard",
@@ -289,7 +289,7 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "default_branch": info.get("default_branch", "main"),
         "merge_policy": info.get("merge_policy", defaults["merge_policy"]),
         "publish_policy": _safe_publish_policy(info),
-        "max_fix_rounds": info.get("max_fix_rounds", defaults["max_fix_rounds"]),
+        "max_fix_rounds": _config.resolve_repo_max_retries(info, default_max=defaults["max_fix_rounds"]),
         "design_provider": explicit_provider,
         "design_approval": explicit_approval,
         "effective_design_provider": effective_provider,
@@ -491,8 +491,10 @@ def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query
     decision = _require_clean_str(body, "decision", required=True)
     why = _require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
     phase = _require_clean_str(body, "phase", required=True)
-    if phase not in _HUMAN_DECISION_PHASES:
-        raise _unprocessable(f"phase must be one of {', '.join(_HUMAN_DECISION_PHASES)}.")
+    # Exact spellings only (no case folding); the canonical ``build`` alias is stored as ``implement``.
+    if phase not in _HUMAN_DECISION_PHASES and phase not in _vocabulary.TRAIL_PHASE_ALIASES:
+        raise _unprocessable(f"phase must be one of {', '.join(_HUMAN_DECISION_PHASES)} (or build).")
+    phase = _vocabulary.normalize_trail_phase(phase)
     tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
     repo = _require_clean_str(body, "repo")
     card_id = _require_clean_str(body, "card_id")
