@@ -110,9 +110,8 @@ var PHASE_LABEL = { define: "define", design: "design", implement: "build", "ver
 var PHASE_RANK = { define: 0, design: 1, implement: 2, "verify-diff": 3, "verify-blackbox": 4, other: 5 };
 var WS_RANK = { attention: 0, active: 1, completed: 2 };
 var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
-var SCOPES = ["thread", "all"];
+var SIDEBAR_FILTERS = ["all", "open"];
 var STATUS_FILTERS = ["all", "active", "attention", "done"];
-var PHASE_FILTERS = ["all", "define", "design", "implement", "verify"];
 var WORKSTREAM_KINDS = new Set(["feature", "bug", "quick", "refactor", "perf", "investigate"]);
 var BADGED_MODES = new Set(["refactor", "perf", "investigate"]);
 var MODE_GLYPH = { perf: "trend", refactor: "retry", investigate: "eye" };
@@ -121,12 +120,8 @@ var MODE_TITLE = {
   refactor: "Refactor mode: behaviour-preservation contract",
   investigate: "Investigate mode · read-only: workers may not change the repository"
 };
-var STATUS_TILES = [["all", "All", "All cards in scope"], ["active", "Active", "Running, queued and in review"], ["attention", "Needs action", "Active blockers and human actions"], ["done", "Done", "Cleanly completed"]];
-var PHASE_OPTIONS = [["all", "All phases"], ["define", "Define"], ["design", "Design"], ["implement", "Build"], ["verify", "Verify"]];
 var HIST_KIND = { implement: "BUILD", "verify-diff": "CODE", "verify-blackbox": "BEHAVIOR" };
 var HIST_NAME = { implement: "Build", "verify-diff": "Code Check", "verify-blackbox": "Behavior Check" };
-var WS_GLYPH = { attention: "attention", active: "running", completed: "check" };
-var WS_TONE = { attention: "attention", active: "running", completed: "done" };
 var ARCHIVE_DETAIL_MAX = 160;
 
 // desktop-src/pure/barrier.ts
@@ -477,6 +472,8 @@ select.fc-input { padding: 0 22px 0 8px; }
   --fc-sb-danger-text: color-mix(in srgb, var(--dt-destructive) 72%, var(--ui-text-primary));
   --fc-sb-warn-text: color-mix(in srgb, var(--fc-sb-warn) 48%, var(--ui-text-primary));
   --fc-sb-success-text: color-mix(in srgb, var(--ui-success) 78%, var(--ui-text-primary));
+  --fc-sb-run: var(--ui-info, var(--ui-accent));
+  container: fc-sb / inline-size;
   position: relative; height: 100%; min-width: 0; display: flex; flex-direction: column;
   color: var(--ui-text-primary); font-size: 12px; line-height: 1.4;
 }
@@ -486,33 +483,21 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ico { flex: none; display: block; }
 .fc-sb-mono { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; }
 
-/* header + controls */
-.fc-sb-head { flex: none; display: flex; flex-direction: column; gap: 7px; padding: 10px 12px 9px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-titlebar { display: flex; align-items: center; gap: 6px; min-height: 24px; }
-.fc-sb-title { margin: 0; font-size: 13px; font-weight: 600; }
-.fc-sb-spacer { flex: 1; }
+/* header: one compact bar with All / Active pills and Dashboard ↗ */
+.fc-sb-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; padding: 7px 10px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
 .fc-sb-btn { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: transparent; font-size: 11.5px; cursor: pointer; white-space: nowrap; }
 .fc-sb-btn:hover { background: var(--ui-row-hover-background); }
-.fc-sb-btn--primary { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); font-weight: 600; }
-.fc-sb-btn--primary:hover { background: color-mix(in srgb, var(--ui-accent) 22%, transparent); }
 .fc-sb-btn--warn { border-color: color-mix(in srgb, var(--fc-sb-warn) 55%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-sb-btn--warn:hover { background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); }
-.fc-sb-seg { display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--ui-row-hover-background); border: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-seg button { flex: 1 1 0; min-width: 0; height: 22px; padding: 0 4px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary); font-size: 11.5px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-seg button:hover { color: var(--ui-text-primary); }
-.fc-sb-seg button[aria-pressed="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-primary); font-weight: 600; box-shadow: 0 0 0 1px var(--ui-stroke-secondary); }
-.fc-sb-seg--fit button { flex: 1 1 auto; font-size: 11px; }
-.fc-sb-row2 { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.fc-sb-row2 > .fc-sb-seg { flex: 1 1 auto; min-width: 0; }
-.fc-sb-sel { flex: 0 0 96px; width: 96px; min-width: 0; height: 28px; padding: 0 4px 0 6px; border: 1px solid var(--ui-stroke-tertiary); border-radius: 7px; background: var(--ui-row-hover-background); color: var(--ui-text-primary); font: inherit; font-size: 11.5px; cursor: pointer; }
-.fc-sb-stats { display: grid; grid-template-columns: minmax(0, 0.78fr) minmax(0, 0.92fr) minmax(0, 1.52fr) minmax(0, 0.78fr); gap: 3px; }
-.fc-sb-stat { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 4px 5px 4px 6px; border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
-.fc-sb-stat:hover { background: var(--ui-row-hover-background); }
-.fc-sb-stat[aria-pressed="true"] { border-color: color-mix(in srgb, var(--ui-accent) 60%, transparent); background: color-mix(in srgb, var(--ui-accent) 11%, transparent); }
-.fc-sb-stat-n { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 14px; font-weight: 600; line-height: 1.15; }
-.fc-sb-stat-l { max-width: 100%; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-stat[data-hot="true"] .fc-sb-stat-n { color: var(--fc-sb-warn-text); }
-.fc-sb-stat[data-hot="true"] { border-color: color-mix(in srgb, var(--fc-sb-warn) 45%, transparent); }
+.fc-sb-filters { display: inline-flex; gap: 2px; min-width: 0; }
+.fc-sb-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11.5px; cursor: pointer; white-space: nowrap; }
+.fc-sb-pill:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
+.fc-sb-pill[aria-pressed="true"] { background: var(--ui-row-active-background); color: var(--ui-text-primary) !important; font-weight: 600; }
+.fc-sb-pill-n { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); }
+.fc-sb-hot { flex: none; width: 6px; height: 6px; border-radius: 999px; background: var(--fc-sb-warn, var(--fc-warn)); }
+.fc-sb-dash { flex: none; height: 24px; padding: 0 7px; font-size: 11px; color: var(--ui-text-secondary) !important; }
+.fc-sb-dash:hover { color: var(--ui-text-primary) !important; }
+@container fc-sb (max-width: 270px) { .fc-sb-dash-l { display: none; } }
 
 /* loading line + banner */
 .fc-sb-progress { flex: none; height: 2px; overflow: hidden; background: transparent; }
@@ -528,26 +513,21 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-body::-webkit-scrollbar-thumb { background: var(--ui-stroke-secondary); border-radius: 999px; }
 
 /* workstream */
-/* Flat workstreams: hairline dividers + tints instead of nested box borders. */
+/* Flat workstreams: hairline dividers, no tints (attention lives on badges, dots and Git icons). */
 .fc-sb-ws { min-width: 0; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-ws[data-state="attention"] { background: color-mix(in srgb, var(--fc-sb-warn) 4%, transparent); box-shadow: inset 2px 0 0 color-mix(in srgb, var(--fc-sb-warn) 70%, transparent); }
-.fc-sb-ws[data-human="true"] { box-shadow: inset 2px 0 0 var(--ui-accent); }
 .fc-sb-badge { flex: none; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-sb-badge[data-tone="ok"] { background: color-mix(in srgb, var(--ui-success) 16%, transparent); color: var(--fc-sb-success-text); }
 .fc-sb-badge[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
 .fc-sb-badge[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 15%, transparent); color: var(--fc-sb-danger-text); }
 .fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
-.fc-sb-ws-head { display: flex; align-items: center; gap: 4px; padding: 4px 8px 4px 4px; }
-.fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 4px; border: 0; border-radius: 5px; background: transparent; text-align: left; cursor: pointer; }
+.fc-sb-ws-head { display: flex; align-items: center; gap: 4px; min-width: 0; padding: 4px 8px 2px 4px; }
+.fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 4px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
 .fc-sb-ws-toggle:hover { background: var(--ui-row-hover-background); }
 .fc-sb-chev { flex: none; color: var(--ui-text-tertiary); transition: transform 120ms ease; }
 [aria-expanded="true"] > .fc-sb-chev, [aria-expanded="true"] .fc-sb-chev { transform: rotate(90deg); }
-.fc-sb-ws-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.fc-sb-ws-label { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-ws-meta { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; }
-.fc-sb-ws-meta > span { flex: none; }
-.fc-sb-ws-meta > .fc-sb-ws-repo { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-ws-meta .fc-sb-mono { font-size: 10.5px; }
+.fc-sb-ws-label { flex: 0 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-ws-toggle > .fc-sb-mode, .fc-sb-ws-toggle > .fc-sb-badge { flex: none; }
+.fc-sb-ws-count { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; }
 .fc-sb-attn-text { color: var(--fc-sb-danger-text); font-weight: 600; }
 .fc-sb-tone-done { color: var(--fc-sb-success-text); }
 .fc-sb-tone-running { color: var(--ui-accent); }
@@ -800,16 +780,9 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 }
 
 /* v0.4.0 Wave 5 — workstream modes, /arena strip, 12-phase trail, harness badge: host tokens, transparent, currentColor and color-mix only. */
-.fc-sb-ws-labelrow { display: flex; align-items: center; gap: 5px; min-width: 0; container-type: inline-size; }
-.fc-sb-ws-labelrow > .fc-sb-ws-label { flex: 0 1 auto; min-width: 0; }
 .fc-sb-mode { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 16px; padding: 0 5px 0 4px; border: 1px solid transparent; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--ui-text-secondary); background: var(--ui-row-active-background); }
 .fc-sb-mode[data-mode="perf"] { color: var(--fc-info-text); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
 .fc-sb-mode[data-mode="investigate"] { color: var(--fc-info-text); background: transparent; border: 1px dashed color-mix(in srgb, var(--ui-accent) 55%, transparent); }
-.fc-sb-mode-ro { color: var(--ui-text-secondary); }
-@container (max-width: 230px) { .fc-sb-mode-ro { display: none; } }
-.fc-sb-report { display: inline-flex; align-items: center; gap: 3px; font-weight: 500; }
-.fc-sb-report[data-ready="true"] { color: var(--fc-sb-success-text); }
-.fc-sb-report[data-ready="false"] { color: var(--ui-text-secondary); }
 .fc-sb-arena { container-type: inline-size; }
 .fc-sb-arena-target { flex: none; font-family: var(--dt-font-mono); font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
 .fc-sb-vendor[data-run="ready"] { color: var(--fc-ok-text); }
@@ -1048,15 +1021,14 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-sb-reeval { flex: none; height: 20px; padding: 0 6px; font-size: 10.5px; color: var(--ui-text-primary); }
 .fc-sb-reeval:disabled { cursor: default; opacity: 0.7; }
 .fc-sb-reeval .fc-spin { width: 9px; height: 9px; margin-right: 0; }
-/* One shared Re-evaluate rule for both strips: labelled at 280–344px panes, icon-only (aria-label kept) below 240px. */
-@container (max-width: 240px) { .fc-sb-reeval-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }
+/* One shared Re-evaluate rule for both strips: always text-labelled, Re-check in panes <= 380px (never icon-only). */
+.fc-sb-reeval-s { display: none; }
+@container fc-sb (max-width: 380px) { .fc-sb-reeval-l { display: none; } .fc-sb-reeval-s { display: inline; } }
 .fc-sb-strip-acts > .fc-sb-reeval { margin-left: auto; }
 .fc-sb-strip-msg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 10.5px; color: var(--ui-text-secondary); }
 .fc-sb-strip-msg[data-tone="ok"] { color: var(--fc-ok-text); }
 .fc-sb-strip-msg[data-tone="bad"] { color: var(--fc-bad-text); }
 .fc-sb-linkbtn { border: 0; padding: 0; background: transparent; color: var(--fc-info-text) !important; cursor: pointer; font: inherit; text-decoration: underline; text-underline-offset: 2px; }
-.fc-sb-report-btn { height: 16px; padding: 0 4px 0 3px; border: 1px solid color-mix(in srgb, var(--ui-success) 55%, transparent); border-radius: 4px; background: color-mix(in srgb, var(--ui-success) 9%, transparent); font: inherit; font-size: 10.5px; cursor: pointer; }
-.fc-sb-report-btn:hover { background: color-mix(in srgb, var(--ui-success) 18%, transparent); border-color: var(--ui-success); }
 .fc-sb-pub { height: 22px; font-size: 11px; }
 .fc-sb-appr { margin: 0 8px 6px; padding: 6px 7px; display: grid; gap: 6px; border: 1px solid color-mix(in srgb, var(--fc-warn) 38%, var(--ui-stroke-tertiary)); border-radius: 6px; background: color-mix(in srgb, var(--fc-warn) 6%, transparent); font-size: 11px; }
 .fc-sb-appr[data-state="approved"], .fc-sb-appr[data-state="revising"] { border-color: var(--ui-stroke-tertiary); background: transparent; }
@@ -1165,206 +1137,153 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 @media (prefers-reduced-motion: reduce) {
   .fc-disc-chev { transition: none !important; }
 }
-/* Sidebar IA v2 (DESIGN.md: .fc-sb-prs/-prchip, .fc-sb-frame*, .fc-sb-unit*, .fc-vf*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
+/* Sidebar A2 Calm Signal Spine (DESIGN.md: .fc-sb-frame*, .fc-sb-unit*, .fc-vf*, .fc-sb-detail*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
 .fc-sb { --fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
 .fc-sb-i { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .fc-sb-i--ok { color: var(--ui-success); }
 .fc-sb-i--bad { color: var(--dt-destructive); }
 .fc-sb-i--sup { width: 9px; height: 9px; stroke-width: 1.5; color: var(--ui-text-tertiary); }
-.fc-sb-spin { flex: none; display: inline-block; width: 9px; height: 9px; border: 1.5px solid var(--ui-accent); border-right-color: transparent; border-radius: 999px; animation: fc-sb-rot 0.8s linear infinite; }
-.fc-sb-rdot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 22%, transparent); animation: none; }
-.fc-sb-adot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--fc-sb-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fc-sb-warn) 22%, transparent); }
-.fc-sb-idot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 22%, transparent); }
 @keyframes fc-sb-rot { to { transform: rotate(360deg); } }
-.fc-sb-sep { flex: none; color: var(--ui-text-tertiary); }
-.fc-sb-ws[data-state="attention"] { background: color-mix(in srgb, var(--dt-destructive) 3%, transparent); box-shadow: inset 2px 0 0 color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
-.fc-sb-ws[data-human="true"] { box-shadow: inset 2px 0 0 var(--ui-accent); }
-.fc-sb-ws-head { padding: 4px 8px 2px 4px; }
-.fc-sb-ws-meta { text-overflow: ellipsis; }
-.fc-sb-ws-head > .fc-sb-report-btn { flex: none; }
 .fc-sb-ws-head > .fc-sb-ws-archive { margin-left: 0; color: var(--ui-text-tertiary); }
 .fc-sb-ws-head > .fc-sb-ws-archive:hover, .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="true"] { color: var(--ui-text-primary); }
-.fc-sb-ws-archive-confirm { margin: 0 8px 6px 23px; min-width: 0; }
+.fc-sb-ws-archive-confirm { margin: 0 8px 6px 23px; min-width: 0; border-color: color-mix(in srgb, var(--dt-destructive) 35%, transparent); background: color-mix(in srgb, var(--dt-destructive) 6%, var(--ui-bg-elevated, transparent)); }
 .fc-sb-ws-archive-confirm .fc-sb-confirm-q { margin: 0; font-size: 11.5px; overflow-wrap: anywhere; }
-.fc-sb-prs { display: flex; flex-wrap: wrap; gap: 3px; padding: 0 10px 6px 23px; min-width: 0; }
-.fc-sb-prchip { display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 5px; border-radius: 9px; border: 1px solid var(--ui-stroke-secondary); font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-primary); text-decoration: none; white-space: nowrap; }
-.fc-sb-prchip:hover { background: var(--ui-row-hover-background); border-color: var(--ui-accent); }
-.fc-sb-prchip[data-state="merged"] { border-color: color-mix(in srgb, var(--ui-success) 45%, transparent); color: var(--fc-sb-success-text); }
-.fc-sb-prchip[data-state="running"] { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 9%, transparent); }
-.fc-sb-prchip[data-state="reject"] { border-color: color-mix(in srgb, var(--dt-destructive) 50%, transparent); background: color-mix(in srgb, var(--dt-destructive) 9%, transparent); color: var(--fc-sb-danger-text); }
-.fc-sb-prchip .fc-sb-spin { width: 8px; height: 8px; }
-.fc-sb-prchip .fc-sb-i { width: 9px; height: 9px; }
+.fc-sb-ws-archive-confirm [data-action="archive-ws-confirm"] { border-color: color-mix(in srgb, var(--dt-destructive) 55%, transparent); background: color-mix(in srgb, var(--dt-destructive) 10%, transparent); color: var(--fc-sb-danger-text); }
+.fc-sb-ws-archive-confirm [data-action="archive-ws-confirm"]:hover:not(:disabled) { background: color-mix(in srgb, var(--dt-destructive) 18%, transparent); }
 svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
-.fc-sb-ws-body { display: flex; flex-direction: column; gap: 6px; padding: 0 8px 10px 10px; min-width: 0; }
+.fc-sb-ws-body { display: flex; flex-direction: column; gap: 5px; padding: 0 8px 10px 10px; min-width: 0; }
 
-/* shared framing strip */
-.fc-sb-frame { min-width: 0; border-radius: 6px; background: var(--ui-row-hover-background); }
-.fc-sb-frame-toggle { width: 100%; display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 7px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; min-width: 0; }
-.fc-sb-frame-toggle:hover { background: var(--ui-row-active-background); }
-.fc-sb-frame-k { flex: none; font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ui-text-tertiary); }
-.fc-sb-frame-steps { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; white-space: nowrap; overflow: hidden; }
-.fc-sb-step { display: inline-flex; align-items: center; gap: 3px; min-width: 0; font-size: 11px; font-weight: 500; }
-.fc-sb-step[data-state="done"] { color: var(--ui-text-primary); }
-.fc-sb-step[data-state="done"] .fc-sb-i { color: var(--ui-success); }
-.fc-sb-step[data-state="skipped"], .fc-sb-step[data-state="queued"] { color: var(--ui-text-secondary); font-weight: 400; }
-.fc-sb-step[data-state="skipped"] em { font-style: normal; font-size: 10px; color: var(--ui-text-tertiary); }
-.fc-sb-step[data-state="awaiting"] { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-sb-step[data-state="running"] { color: var(--fc-sb-accent-text); }
-.fc-sb-step[data-state="attention"] { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-sb-linkwrap { flex: 0 1 22px; min-width: 10px; display: flex; }
-.fc-sb-link { width: 100%; height: 8px; display: block; }
-.fc-sb-link path { fill: none; stroke: var(--ui-text-tertiary); stroke-width: 1.2; }
-.fc-sb-link .h { fill: var(--ui-text-tertiary); stroke: none; }
-.fc-sb-frame-acts { padding: 0 7px 7px; }
+/* A2 Calm Signal Spine (DESIGN.md sidebar addendum): one tone variable per semantic state. */
+.fc-sb [data-tone="ok"] { --fc-tone: var(--ui-success); }
+.fc-sb [data-tone="bad"] { --fc-tone: var(--dt-destructive); }
+.fc-sb [data-tone="warn"] { --fc-tone: var(--fc-sb-warn); }
+.fc-sb [data-tone="run"] { --fc-tone: var(--fc-sb-run); }
+.fc-sb [data-tone="wait"], .fc-sb [data-tone="muted"] { --fc-tone: var(--ui-text-tertiary); }
+@keyframes fc-sb-breath { 50% { opacity: 0.4; } }
+@keyframes fc-sb-sweep { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
+.fc-sb-git { flex: none; width: 13px; height: 13px; color: var(--fc-tone, var(--ui-text-tertiary)); }
+
+/* shared Phase 1 / 1b strip */
+.fc-sb-frame { min-width: 0; margin-left: 10px; border-left: 1.5px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 0 6px 6px 0; }
+.fc-sb-frame[data-attn="true"] { border-left-color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 7%, transparent); }
+.fc-sb-frame-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; min-height: 24px; padding: 3px 8px; border: 0; border-radius: 0 6px 6px 0; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11.5px; text-align: left; cursor: pointer; }
+.fc-sb-frame-toggle:hover, .fc-sb-frame[data-attn="true"] .fc-sb-frame-toggle { color: var(--ui-text-primary) !important; }
+.fc-sb-frame-toggle:hover { background: var(--ui-row-hover-background); }
+.fc-sb-frame-steps { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.fc-sb-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.fc-sb-sdot, .fc-vf-dot, .fc-sb-detail-dot { flex: none; width: 6.5px; height: 6.5px; border-radius: 999px; background: var(--fc-tone, var(--ui-text-tertiary)); }
+[data-tone="run"] > .fc-sb-sdot, .fc-vf-tile[data-tone="run"] .fc-vf-dot { animation: fc-sb-breath 1.9s ease-in-out infinite; }
+[data-tone="wait"] > .fc-sb-sdot, .fc-vf-tile[data-tone="wait"] .fc-vf-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ui-text-tertiary); }
+.fc-sb-frame-acts { padding: 2px 0; }
 .fc-sb-frame-acts .fc-sb-appr { margin: 0; }
-.fc-sb-frame-cards { display: flex; flex-direction: column; gap: 2px; padding: 0 3px 4px; }
-.fc-sb-units-h { display: flex; align-items: center; gap: 6px; margin: 4px 0 -1px; font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ui-text-tertiary); white-space: nowrap; }
-.fc-sb-units-h::after { content: ""; flex: 1; height: 1px; background: var(--ui-stroke-tertiary); }
+.fc-sb-frame-cards { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 2px; padding: 6px 6px 6px 8px; border-top: 1px solid var(--ui-stroke-tertiary); }
 
-/* delivery unit lane */
-.fc-sb-unit { min-width: 0; border: 1px solid var(--ui-stroke-tertiary); border-radius: 8px; background: transparent; }
-/* --fc-sb-unit-bg: the opaque unit surface behind the flow chart's Retry pill. */
-.fc-sb-unit[data-state="attention"] { --fc-sb-unit-bg: color-mix(in srgb, var(--dt-destructive) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--dt-destructive) 40%, transparent); background: color-mix(in srgb, var(--dt-destructive) 5%, transparent); }
-.fc-sb-unit[data-state="needs_input"] { --fc-sb-unit-bg: color-mix(in srgb, var(--fc-sb-warn) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--fc-sb-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 5%, transparent); }
-.fc-sb-unit[data-state="human"] { --fc-sb-unit-bg: color-mix(in srgb, var(--ui-accent) 5%, var(--ui-bg-sidebar, transparent)); border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); background: color-mix(in srgb, var(--ui-accent) 5%, transparent); }
-.fc-sb-unit[data-state="merged"], .fc-sb-unit[data-state="done"] { border-color: transparent; }
-.fc-sb-unit[data-state="merged"][data-open="true"], .fc-sb-unit[data-state="done"][data-open="true"] { border-color: var(--ui-stroke-tertiary); }
-.fc-sb-unit-head { width: 100%; display: flex; align-items: center; gap: 5px; min-height: 28px; padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; text-align: left; cursor: pointer; min-width: 0; }
+/* units: folded 1-line rows and the expanded unit card */
+.fc-sb-unit { min-width: 0; border: 1px solid transparent; border-radius: 8px; background: transparent; }
+.fc-sb-unit[data-open="true"] { border-color: var(--ui-stroke-secondary); background: var(--ui-bg-elevated, transparent); }
+.fc-sb-unit-head { width: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; text-align: left; cursor: pointer; }
 .fc-sb-unit-head:hover { background: var(--ui-row-hover-background); }
-.fc-sb-unit-ico { flex: none; display: inline-flex; align-items: center; }
-.fc-sb-unit-ico:empty { display: none; }
-.fc-sb-unit-refwrap { flex: 0 1 auto; min-width: 0; max-width: 38%; display: flex; }
-.fc-sb-unit-ref { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; font-weight: 600; }
-.fc-sb-branch { flex: 0 1 auto; min-width: 0; max-width: 38%; font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-unit-refwrap > .fc-sb-branch { max-width: 100%; }
-.fc-sb-unit-title { flex: 1 1 0; min-width: 0; font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-unit-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.fc-sb-unit-refrow { flex: 0 1 auto; order: -1; min-width: 0; max-width: 50%; display: inline-flex; align-items: center; gap: 5px; }
+.fc-sb-unit-ref { min-width: 0; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-unit-ref.fc-sb-branch { font-weight: 500; }
+.fc-sb-unit-title { flex: 1 1 0; min-width: 0; font-size: 11.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-unit[data-open="false"] .fc-sb-unit-title { color: var(--ui-text-secondary); font-weight: 400; }
-.fc-sb-unit-body { display: flex; flex-direction: column; gap: 6px; padding: 0 6px 6px; min-width: 0; container: fc-unit / inline-size; }
+.fc-sb-unit-head > .fc-sb-badge { margin-left: auto; }
+.fc-sb-unit-body { display: flex; flex-direction: column; gap: 8px; padding: 0 8px 8px; min-width: 0; }
+@container fc-sb (max-width: 380px) {
+  .fc-sb-unit[data-open="true"] .fc-sb-unit-head { align-items: flex-start; }
+  .fc-sb-unit[data-open="true"] .fc-sb-unit-main { flex-direction: column; align-items: stretch; gap: 2px; }
+  .fc-sb-unit[data-open="true"] .fc-sb-unit-refrow { order: 0; max-width: 100%; }
+  .fc-sb-unit[data-open="true"] .fc-sb-unit-title { flex: none; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .fc-sb-unit[data-open="true"] .fc-sb-chev { margin-top: 3px; }
+}
 
-/* UnitPipeline (.fc-vf): vertical Delivery Unit chart. Rows: 1 Build · 2 link · 3 Automated Checks ·
-   4 fork · 5 Code Check | Behavior Check · 6 join · 7 Merge Gate / Publish / Merged. Column 1 (10px) exists
-   only with a Retry rail; every stage sits in the last column. Capped at 420px on wide panes. */
-.fc-vf { --vf-edge: color-mix(in srgb, var(--ui-text-secondary) 46%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 420px; padding-top: 2px; font-family: var(--dt-font-sans); }
-.fc-vf[data-retry] { grid-template-columns: 10px minmax(0, 1fr); column-gap: 3px; }
-.fc-vf > .fc-vf-node, .fc-vf > .fc-vf-link, .fc-vf > .fc-vf-checks, .fc-vf > .fc-vf-fork, .fc-vf > .fc-vf-ai, .fc-vf > .fc-vf-join { grid-column: -2 / -1; min-width: 0; }
-.fc-vf > [data-node="build"] { grid-row: 1; }
-.fc-vf > .fc-vf-link { grid-row: 2; }
-.fc-vf > .fc-vf-checks { grid-row: 3; }
-.fc-vf > .fc-vf-fork { grid-row: 4; }
-.fc-vf > .fc-vf-ai { grid-row: 5; }
-.fc-vf > .fc-vf-join { grid-row: 6; }
-.fc-vf > [data-node="gate"] { grid-row: 7; }
-.fc-vf-node { display: flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; min-height: 26px; padding: 3px 8px; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; color: var(--ui-text-secondary); font-size: 11.5px; line-height: 1.25; }
-.fc-vf-l { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
-.fc-vf-sub { font-size: 10px; line-height: 1.25; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-vf-node .fc-sb-i { width: 12px; height: 12px; stroke-width: 1.6; }
-.fc-sb-i[data-icon="ring"] path { stroke-dasharray: 2 1.7; }
-.fc-vf-node[data-state="done"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 10%, transparent); border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); }
-.fc-vf-node[data-state="running"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 13%, transparent); border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); }
-.fc-vf-node[data-state="running"] .fc-vf-sub { color: var(--fc-sb-accent-text); }
-.fc-vf-node[data-state="attention"] { color: var(--dt-destructive); background: color-mix(in srgb, var(--dt-destructive) 12%, transparent); border-color: var(--dt-destructive); }
-.fc-vf-node[data-state="attention"] .fc-vf-sub { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-vf-node[data-state="needs_input"] { color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); border-color: var(--fc-sb-warn); }
-.fc-vf-node[data-state="needs_input"] .fc-vf-sub { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-node[data-state="queued"] .fc-vf-l, .fc-vf-node[data-state="pending"] .fc-vf-l { color: var(--ui-text-secondary); font-weight: 500; }
-.fc-vf-node[data-state="pending"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 45%, var(--ui-stroke-secondary)); }
-.fc-vf-node[data-state="held"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-tertiary) 60%, transparent); background: transparent; }
-.fc-vf-node[data-state="held"] .fc-vf-l { color: var(--ui-text-secondary); font-weight: 500; }
-.fc-vf-node[data-state="fast"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 8%, transparent); border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); }
-.fc-vf-node[data-state="fast"] .fc-vf-sub { color: var(--fc-sb-success-text); font-weight: 600; }
-.fc-vf-node[data-state="ready"] { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 16%, transparent); border-color: var(--ui-accent); }
-.fc-vf-node[data-state="ready"] .fc-vf-sub { color: var(--fc-sb-accent-text); font-weight: 600; }
-.fc-vf-node[data-state="merged"] { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 16%, transparent); border-color: color-mix(in srgb, var(--ui-success) 55%, transparent); }
-.fc-vf-node[data-node="gate"] .fc-vf-sub::before { content: "· "; }
-.fc-vf-ai { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-.fc-vf-ai > .fc-vf-node { flex-direction: column; gap: 1px; min-height: 36px; padding: 3px 4px; text-align: center; }
-.fc-vf-ai .fc-sb-i { width: 10px; height: 10px; }
-.fc-vf-link, .fc-vf-fork, .fc-vf-join { position: relative; }
-.fc-vf-link { height: 12px; }
-.fc-vf[data-retry] > .fc-vf-link { height: 24px; }
-.fc-vf-link::before, .fc-vf-fork::before, .fc-vf-join::after { content: ""; position: absolute; left: calc(50% - .625px); width: 1.25px; background: var(--vf-edge); }
-.fc-vf-link::before { top: 0; bottom: 4px; }
-.fc-vf-head { position: absolute; bottom: 0; width: 0; height: 0; border-left: 3px solid transparent; border-right: 3px solid transparent; border-top: 4px solid var(--vf-edge); transform: translateX(-50%); }
-.fc-vf-link > .fc-vf-head, .fc-vf-join > .fc-vf-head { left: 50%; }
-.fc-vf-fork { height: 16px; }
-.fc-vf-fork::before { top: 0; height: 6px; }
-.fc-vf-bar { position: absolute; left: calc(25% - 1.5px); right: calc(25% - 1.5px); border: 1.25px solid var(--vf-edge); }
-.fc-vf-fork > .fc-vf-bar { top: 6px; bottom: 4px; border-bottom: 0; border-radius: 5px 5px 0 0; }
-.fc-vf-fork > .fc-vf-head:nth-of-type(2) { left: calc(25% - 1.5px); }
-.fc-vf-fork > .fc-vf-head:nth-of-type(3) { left: calc(75% + 1.5px); }
-.fc-vf-join { height: 16px; }
-.fc-vf-join > .fc-vf-bar { top: 0; height: 6px; border-top: 0; border-radius: 0 0 5px 5px; }
-.fc-vf-join::after { top: 6px; bottom: 4px; }
-.fc-vf[data-held="fail"] > .fc-vf-fork { --vf-edge: color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
-.fc-vf[data-held="pending"] > .fc-vf-fork { --vf-edge: color-mix(in srgb, var(--fc-sb-warn) 70%, transparent); }
-.fc-vf[data-held] > .fc-vf-fork .fc-vf-head, .fc-vf[data-held] > .fc-vf-join .fc-vf-head { display: none; }
-.fc-vf[data-held] > .fc-vf-fork > .fc-vf-bar, .fc-vf[data-held] > .fc-vf-join > .fc-vf-bar { border-style: dashed; }
-.fc-vf[data-held] > .fc-vf-fork::before, .fc-vf[data-held] > .fc-vf-join::after { width: 0; border-left: 1.25px dashed var(--vf-edge); background: none; }
-.fc-vf[data-held] > .fc-vf-join { --vf-edge: color-mix(in srgb, var(--ui-text-tertiary) 55%, transparent); }
-.fc-vf-checks { --ck-c: var(--ui-success); display: grid; gap: 4px; padding: 5px 8px 6px; border: 1px solid color-mix(in srgb, var(--ui-success) 35%, var(--ui-stroke-tertiary)); border-radius: 7px; }
-.fc-vf-checks[data-status="fail"] { --ck-c: var(--dt-destructive); border-color: color-mix(in srgb, var(--dt-destructive) 50%, transparent); background: color-mix(in srgb, var(--dt-destructive) 6%, transparent); }
-.fc-vf-checks[data-status="pending"] { --ck-c: var(--fc-sb-warn); border-color: color-mix(in srgb, var(--fc-sb-warn) 52%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 6%, transparent); }
-.fc-vf-checks[data-status="skipped"] { --ck-c: var(--ui-text-secondary); border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 42%, var(--ui-stroke-secondary)); }
-.fc-vf-ck-head { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 20px; }
-.fc-vf-ck-ico { flex: none; width: 13px; height: 13px; color: var(--ck-c); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.fc-vf-ck-k { min-width: 0; font-size: 11.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; }
-.fc-vf-ck-word { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; font-weight: 600; white-space: nowrap; color: var(--ui-text-secondary); }
-.fc-vf-checks[data-status="pass"] .fc-vf-ck-word { color: var(--fc-sb-success-text); }
-.fc-vf-checks[data-status="fail"] .fc-vf-ck-word { color: var(--fc-sb-danger-text); }
-.fc-vf-checks[data-status="pending"] .fc-vf-ck-word { color: var(--fc-sb-warn-text); }
+/* the spine: a static 1.5px hairline rail with one dot per stage (no glow, no pulse rings) */
+.fc-vf { --vf-dot: 7px; position: relative; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding-left: 16px; font-family: var(--dt-font-sans); }
+.fc-vf::before { content: ""; position: absolute; left: 4.5px; top: 11px; bottom: 11px; width: 1.5px; border-radius: 2px; background: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-vf-stage, .fc-vf-split { position: relative; min-width: 0; }
+.fc-vf-stage::before, .fc-vf-split::before { content: ""; position: absolute; left: -15.5px; top: 13px; width: var(--vf-dot); height: var(--vf-dot); box-sizing: border-box; border-radius: 999px; border: 1.5px solid var(--fc-tone, var(--ui-text-tertiary)); background: var(--fc-tone, var(--ui-bg-elevated, var(--ui-bg-sidebar))); transform: translateY(-50%); }
+.fc-vf-split::before { top: 50%; }
+.fc-vf-stage[data-tone="wait"]::before, .fc-vf-split[data-tone="wait"]::before { background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); }
+.fc-vf-stage[data-tone="run"]::before, .fc-vf-split[data-tone="run"]::before { animation: fc-sb-breath 1.9s ease-in-out infinite; }
+.fc-vf-stage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 0 6px 0 0; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: var(--ui-bg-card, transparent); }
+.fc-vf-stage[data-tone="wait"]:not(.fc-vf-checks) { border-style: dashed; background: transparent; }
+.fc-vf-stage:hover { border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-vf-btn { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 4px 0 4px 8px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
+.fc-vf-stage:has(> .fc-vf-btn[aria-pressed="true"]), .fc-vf-tile[aria-pressed="true"] { background: var(--ui-row-active-background); border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-vf-l { flex: none; font-size: 11.5px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
+.fc-vf-meta { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; }
+.fc-vf-sub { flex: 0 1 auto; min-width: 0; margin-left: auto; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-vf-retry { flex: none; margin-left: auto; display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--fc-sb-warn) 30%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); color: var(--fc-sb-warn-text) !important; font-family: var(--dt-font-mono); font-size: 10.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.fc-vf-retry:hover, .fc-vf-retry[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); }
+.fc-vf-retry[data-state="muted"] { border-color: var(--ui-stroke-secondary); background: transparent; color: var(--ui-text-secondary) !important; }
+.fc-vf-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.fc-vf-tile { position: relative; overflow: hidden; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 5px 8px 6px; border: 1px solid var(--ui-stroke-secondary); border-left: 2.5px solid var(--fc-tone, var(--ui-stroke-secondary)); border-radius: 6px; background: var(--ui-bg-card, transparent); text-align: left; cursor: pointer; }
+.fc-vf-tile[data-tone="wait"] { border-left-color: var(--ui-stroke-secondary); }
+.fc-vf-tile[data-tone="ok"] { border-left-color: color-mix(in srgb, var(--ui-success) 70%, transparent); }
+.fc-vf-tile:hover { background: var(--ui-row-hover-background); border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-left-color: var(--fc-tone, var(--ui-stroke-secondary)); }
+.fc-vf-tile-h { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.fc-vf-tile-m { min-width: 0; display: flex; flex-wrap: wrap; gap: 0 8px; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
+.fc-vf-mark { white-space: nowrap; }
+.fc-vf-mark b { font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
+.fc-vf-sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; overflow: hidden; background: color-mix(in srgb, var(--fc-sb-run) 16%, transparent); }
+.fc-vf-sweep::after { content: ""; position: absolute; inset: 0; width: 38%; background: var(--fc-sb-run); animation: fc-sb-sweep 1.8s ease-in-out infinite; }
+@container fc-sb (max-width: 270px) {
+  .fc-vf-split { grid-template-columns: minmax(0, 1fr); }
+  .fc-vf-split::before { display: none; }
+  .fc-vf-tile { overflow: visible; }
+  .fc-vf-tile::before { content: ""; position: absolute; left: -18px; top: 50%; width: var(--vf-dot); height: var(--vf-dot); box-sizing: border-box; border-radius: 999px; border: 1.5px solid var(--fc-tone, var(--ui-text-tertiary)); background: var(--fc-tone, var(--ui-bg-elevated, var(--ui-bg-sidebar))); transform: translateY(-50%); }
+  .fc-vf-tile[data-tone="wait"]::before { background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); }
+  .fc-vf-tile[data-tone="run"]::before { animation: fc-sb-breath 1.9s ease-in-out infinite; }
+  .fc-vf-sweep { left: 2px; right: 2px; }
+}
+.fc-vf-stage[data-node="gate"] .fc-sb-git { margin-right: -1px; }
+/* AI checks held by blocked Automated Checks: dashed tiles, the split dot tinted by why they wait */
+.fc-vf-tile[data-state="held"] { border-style: dashed; border-left-style: solid; }
+.fc-vf[data-held="fail"] .fc-vf-split::before { border-color: color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
+.fc-vf[data-held="pending"] .fc-vf-split::before { border-color: color-mix(in srgb, var(--fc-sb-warn) 70%, transparent); }
+
+/* Automated Checks: a compact Harness · Formal Check · CI stage on the spine */
+.fc-vf-checks { padding-bottom: 5px; }
+.fc-vf-ck-word { display: inline-flex; align-items: center; gap: 3px; font-weight: 600; color: var(--fc-tone, var(--ui-text-tertiary)); }
 .fc-vf-ck-word .fc-sb-i { width: 10px; height: 10px; }
-.fc-vf-ck-list { list-style: none; margin: 0; padding: 4px 0 0; display: grid; gap: 1px; border-top: 1px solid var(--ui-stroke-tertiary); }
-.fc-vf-ck { display: flex; align-items: center; gap: 6px; min-width: 0; height: 19px; font-size: 11px; box-sizing: border-box; }
-.fc-vf-ck > .fc-sb-i { width: 11px; height: 11px; }
-.fc-vf-ck > .t { flex: 1 1 auto; min-width: 0; white-space: nowrap; color: var(--ui-text-primary); }
-.fc-vf-ck > .v { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-vf-ck-list { flex: 1 1 100%; list-style: none; margin: 0; padding: 0 0 0 8px; display: flex; flex-wrap: wrap; gap: 2px 10px; min-width: 0; }
+.fc-vf-ck { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: 10.5px; white-space: nowrap; }
+.fc-vf-ck > .fc-sb-i { width: 10px; height: 10px; }
+.fc-vf-ck > .t { color: var(--ui-text-secondary); }
+.fc-vf-ck > .v { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; color: var(--ui-text-tertiary); }
 .fc-vf-ck[data-state="pass"] > .fc-sb-i, .fc-vf-ck[data-state="fast"] > .fc-sb-i { color: var(--ui-success); }
 .fc-vf-ck[data-state="fail"] > .fc-sb-i { color: var(--dt-destructive); }
 .fc-vf-ck[data-state="fail"] > .t, .fc-vf-ck[data-state="fail"] > .v { color: var(--fc-sb-danger-text); font-weight: 600; }
 .fc-vf-ck[data-state="pending"] > .fc-sb-i, .fc-vf-ck[data-state="pending"] > .t, .fc-vf-ck[data-state="pending"] > .v { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-ck[data-state="skipped"] > .fc-sb-i, .fc-vf-ck[data-state="skipped"] > .t { color: var(--ui-text-secondary); }
-.fc-vf-why { margin: 0; padding-top: 4px; border-top: 1px solid var(--ui-stroke-tertiary); font-size: 10.5px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
+.fc-vf-ck[data-state="skipped"] > .fc-sb-i { color: var(--ui-text-tertiary); }
+.fc-vf-why { margin: 0; font-size: 11px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-why b { font-weight: 600; color: var(--ui-text-primary); }
-.fc-vf-checks[data-status="fail"] .fc-vf-why b { color: var(--fc-sb-danger-text); }
-.fc-vf-checks[data-status="pending"] .fc-vf-why b { color: var(--fc-sb-warn-text); }
-.fc-vf-rail { grid-column: 1; position: relative; pointer-events: none; }
-.fc-vf-rail[data-from="checks"] { grid-row: 1 / 3; }
-.fc-vf-rail[data-from="verify"] { grid-row: 1 / 5; }
-.fc-vf-rail > svg { position: absolute; top: 13px; left: 1px; width: calc(100% - 1px); overflow: visible; }
-.fc-vf-rail[data-from="checks"] > svg { height: calc(100% - 13px + 15px); }
-.fc-vf-rail[data-from="verify"] > svg { height: calc(100% - 13px + 18px); }
-.fc-vf-rail path { fill: none; stroke-width: 1.3; vector-effect: non-scaling-stroke; }
-.fc-vf-rail > .fc-vf-rhead { position: absolute; top: 9.5px; right: -3px; width: 0; height: 0; border-top: 3.5px solid transparent; border-bottom: 3.5px solid transparent; border-left: 5px solid var(--rail-c); }
-.fc-vf-pill { grid-column: 1 / -1; grid-row: 2; justify-self: start; align-self: center; position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 3px; height: 16px; padding: 0 6px 0 4px; box-sizing: border-box; border: 1px solid; border-radius: 999px; font-size: 9.5px; font-weight: 600; white-space: nowrap; }
-.fc-vf-pill .fc-sb-i { width: 9px; height: 9px; stroke-width: 1.5; }
-.fc-vf[data-retry="active"] { --rail-c: var(--fc-sb-warn); }
-.fc-vf[data-retry="active"] .fc-vf-rail path { stroke: var(--rail-c); stroke-dasharray: 4 4; animation: fc-vf-up 1.2s linear infinite; }
-.fc-vf[data-retry="active"] .fc-vf-pill { color: var(--fc-sb-warn-text); border-color: color-mix(in srgb, var(--fc-sb-warn) 60%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 16%, var(--fc-sb-unit-bg, var(--ui-bg-sidebar, transparent))); }
-.fc-vf[data-retry="muted"] { --rail-c: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-vf[data-retry="muted"] .fc-vf-rail path { stroke: var(--rail-c); }
-.fc-vf[data-retry="muted"] .fc-vf-pill { color: var(--ui-text-secondary); border-color: var(--ui-stroke-secondary); background: var(--fc-sb-unit-bg, var(--ui-bg-sidebar, transparent)); }
-@keyframes fc-vf-up { to { stroke-dashoffset: 16; } }
-.fc-vf-spin { flex: none; display: inline-block; width: 10px; height: 10px; box-sizing: border-box; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: fc-sb-rot 0.9s linear infinite; }
-@container fc-unit (min-width: 400px) {
-  .fc-vf-ck-list { display: flex; gap: 6px; padding-top: 5px; }
-  .fc-vf-ck > .t { flex: none; }
-  .fc-vf-ck > .v { margin-left: auto; padding-left: 4px; }
-  .fc-vf-ck { flex: 1 1 auto; height: 22px; padding: 0 7px; gap: 5px; border: 1px solid var(--ui-stroke-secondary); border-radius: 5px; }
-  .fc-vf-ck[data-state="pass"], .fc-vf-ck[data-state="fast"] { border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); }
-  .fc-vf-ck[data-state="fail"] { border-color: var(--dt-destructive); background: color-mix(in srgb, var(--dt-destructive) 12%, transparent); }
-  .fc-vf-ck[data-state="pending"] { border-style: dashed; border-color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 10%, transparent); }
-  .fc-vf-ck[data-state="skipped"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 48%, var(--ui-stroke-secondary)); }
-}
-.fc-sb-unit[data-state="merged"] .fc-vf, .fc-sb-unit[data-state="done"] .fc-vf { opacity: 0.82; }
+.fc-sb-i[data-icon="ring"] path { stroke-dasharray: 2 1.7; }
 
-/* spotlight cards, publish CTA, fix-round pill */
-.fc-sb-spot { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+/* the one contextual detail strip beneath the spine */
+.fc-sb-detail { margin-left: 16px; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 7px 8px 7px 9px; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: var(--ui-bg-card, transparent); font-size: 11.5px; }
+.fc-sb-detail[data-tone="bad"], .fc-sb-detail[data-tone="warn"] { border-left: 2.5px solid var(--fc-tone); }
+.fc-sb-detail-h { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.fc-sb-detail-t { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-detail-h > .fc-sb-iconbtn { width: 20px; height: 20px; color: var(--ui-text-tertiary); }
+.fc-sb-detail-b { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fc-sb-detail-b > .fc-sb-card { padding: 4px 0; border-radius: 0; background: transparent; }
+.fc-sb-detail-b > .fc-sb-card + .fc-sb-card { border-top: 1px solid var(--ui-stroke-tertiary); padding-top: 6px; }
+.fc-sb-detail-b > .fc-sb-card[data-open="true"] { box-shadow: none; }
+.fc-sb-detail-b > .fc-sb-hist .fc-sb-hist-list { margin-left: 4px; }
+.fc-sb-detail-note { margin: 0; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
+.fc-sb-detail-f { display: flex; justify-content: flex-end; }
+.fc-sb-fulllog { font-size: 11px; text-decoration: none; }
+.fc-sb-quote-above { color: var(--ui-text-tertiary); }
+.fc-sb-spot-ph { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); }
+
+/* spotlight cards and the publish CTA */
 .fc-sb-dot[data-status="running"] { background: transparent; box-shadow: none; border: 1.5px solid var(--ui-accent); border-right-color: transparent; animation: fc-sb-rot 0.8s linear infinite; }
-.fc-sb-dot[data-status="running"][data-calm="true"], .fc-sb-unit[data-open="true"] .fc-sb-spot .fc-sb-dot[data-status="running"] { animation: none; border: 0; background: var(--ui-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 22%, transparent); }
+.fc-sb-dot[data-status="running"][data-calm="true"] { animation: fc-sb-breath 1.9s ease-in-out infinite; border: 0; background: var(--fc-sb-run); box-shadow: none; }
 .fc-sb-dot[data-status="superseded"] { background: transparent; box-shadow: inset 0 0 0 1.3px var(--ui-text-tertiary); }
 .fc-sb-tag[data-tone="run"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--fc-sb-accent-text); }
-.fc-sb .fc-sb-pub { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-bg-elevated, var(--ui-bg-sidebar)); font-weight: 600; }
-.fc-sb .fc-sb-pub:hover { background: color-mix(in srgb, var(--ui-accent) 86%, var(--ui-text-primary)); }
 .fc-sb-pub-note { flex: 0 1 auto; min-width: 0; margin-left: auto; font-family: var(--dt-font-mono); font-size: 10px; color: color-mix(in srgb, var(--ui-text-secondary) 72%, var(--ui-text-primary)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* round history */
@@ -1387,17 +1306,20 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 
 /* reduced motion: static fallbacks for every sidebar animation */
 @media (prefers-reduced-motion: reduce) {
-  .fc-sb .fc-sb-spin { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
-  .fc-sb .fc-vf-spin { animation: none; border-right-color: currentColor; border-style: dotted; }
-  .fc-sb .fc-vf[data-retry="active"] .fc-vf-rail path { animation: none; }
   .fc-sb .fc-sb-dot[data-status="running"] { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
   .fc-sb .fc-sb-chev { transition: none; }
+  .fc-sb .fc-vf-stage::before, .fc-sb .fc-vf-split::before, .fc-sb .fc-vf-tile::before, .fc-sb .fc-vf-dot, .fc-sb .fc-sb-sdot, .fc-sb .fc-vf-sweep::after { animation: none; }
 }
 /* Shared primary CTA (DESIGN.md): solid accent fill + on-accent text when enabled; muted neutral (no accent tint) when disabled. Last in the sheet so it outranks descendant .fc-btn colour resets. */
 .fc-btn.fc-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent, var(--ui-bg-chrome)); font-weight: 600; }
 .fc-btn.fc-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); border-color: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); }
 .fc-btn.fc-btn--primary:active:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 78%, var(--ui-bg-chrome)); }
 .fc-btn.fc-btn--primary:disabled { opacity: 1; cursor: default; background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent); border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent); color: var(--ui-text-tertiary); }
+/* Sidebar primary CTA (Publish PR): the same solid accent fill / accent-free disabled state as .fc-btn--primary. */
+.fc-sb .fc-sb-btn.fc-sb-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent, var(--ui-bg-chrome)); font-weight: 600; }
+.fc-sb .fc-sb-btn.fc-sb-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); border-color: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); }
+.fc-sb .fc-sb-btn.fc-sb-btn--primary:active:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 78%, var(--ui-bg-chrome)); }
+.fc-sb .fc-sb-btn.fc-sb-btn--primary:disabled { opacity: 1; cursor: default; background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent); border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent); color: var(--ui-text-tertiary); }
 `;
 
 // desktop-src/pure/formatters.ts
@@ -2763,13 +2685,42 @@ function SbIcon({ name, className = "", label }) {
     })
   });
 }
-var LoopIcon = () => /* @__PURE__ */ jsx(SbIcon, {
-  name: "loop"
-});
-var Spinner = () => /* @__PURE__ */ jsx("span", {
-  className: "fc-sb-spin",
-  "aria-hidden": "true"
-});
+var GIT_PATHS = {
+  pr: ["M4.5 5.25v5.5", "M9.5 3.5h.75a1.25 1.25 0 0 1 1.25 1.25v6"],
+  merge: ["M4.5 5.25v5.5", "M4.5 5.5c0 3 2 4.5 5.25 5.5"],
+  branch: ["M4.5 5.25v5.5", "M11.5 7.25c0 2.75-2 3.5-7 3.5"]
+};
+var GIT_NODES = {
+  pr: [[4.5, 3.5], [4.5, 12.5], [11.5, 12.5]],
+  merge: [[4.5, 3.5], [4.5, 12.5], [11.5, 11.5]],
+  branch: [[4.5, 3.5], [4.5, 12.5], [11.5, 5.5]]
+};
+function GitIcon({ kind, tone }) {
+  const k = Object.hasOwn(GIT_PATHS, kind) ? kind : "branch";
+  return /* @__PURE__ */ jsx("svg", {
+    className: "fc-sb-git",
+    "data-git": k,
+    "data-tone": tone,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.5,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      ...(GIT_NODES[k] || []).map(([cx, cy], i) => /* @__PURE__ */ jsx("circle", {
+        cx,
+        cy,
+        r: 1.75
+      }, `c${i}`)),
+      ...(GIT_PATHS[k] || []).map((d, i) => /* @__PURE__ */ jsx("path", {
+        d
+      }, `p${i}`))
+    ]
+  });
+}
 
 // desktop-src/components/Banner.tsx
 import { jsx as jsx2, jsxs as jsxs2 } from "react/jsx-runtime";
@@ -7792,6 +7743,94 @@ function FactonioSettingsPage({ ctx }) {
   });
 }
 
+// desktop-src/pure/sidebar.ts
+var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
+var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
+var TONE_RANK = { ok: 0, wait: 1, run: 2, warn: 3, bad: 4 };
+var own = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
+var stageTone = (state) => own(STAGE_TONE, state) ?? "wait";
+function splitTone(diff, bb) {
+  const a = stageTone(diff);
+  const b = stageTone(bb);
+  return TONE_RANK[a] >= TONE_RANK[b] ? a : b;
+}
+var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "warn" };
+var checksTone = (status, fastPath) => fastPath === true ? "ok" : own(CHECKS_TONE, status) ?? "wait";
+var gateTone = (gate) => gate?.state === "merged" ? "ok" : gate?.state === "ready" ? "warn" : "wait";
+var PHASE_STAGE = { implement: "build", "verify-diff": "code", "verify-blackbox": "behavior" };
+var stageOfPhase = (phase) => own(PHASE_STAGE, phase) ?? null;
+var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
+function defaultUnitStage(urgentPhases, checksStatus, publishReady) {
+  for (const phase of arrayOr(urgentPhases)) {
+    const stage = stageOfPhase(phase);
+    if (stage)
+      return stage;
+  }
+  if (checksStatus === "fail")
+    return "checks";
+  return publishReady === true ? "gate" : "";
+}
+var URGENT_FLOW = new Set(["attention", "needs_input"]);
+function flowUrgentPhases(flow) {
+  if (!flow)
+    return [];
+  const nodes = [["implement", flow.impl], ["verify-diff", flow.diff], ["verify-blackbox", flow.bb]];
+  return nodes.filter(([, state]) => typeof state === "string" && URGENT_FLOW.has(state)).map(([phase]) => phase);
+}
+function unitGitKind(unit) {
+  if (unit?.merged === true)
+    return "merge";
+  return unit?.kind === "pr" ? "pr" : "branch";
+}
+var GIT_TONE = { ok: "ok", bad: "bad", warn: "warn", info: "run" };
+var unitGitTone = (badgeTone) => own(GIT_TONE, badgeTone) ?? "muted";
+var retryChip = (r) => `↻ ${r.n}${r.max ? `/${r.max}` : ""}`;
+var LANE_MARK = { pass: ["✓", "ok"], reject: ["✕", "bad"], inconclusive: ["?", "warn"] };
+function laneMarks(lanes, phase) {
+  return arrayOr(lanes).filter((l) => fieldOf(l, "phase") === phase).map((l) => {
+    const decided = fieldOf(l, "status") === "done" ? own(LANE_MARK, fieldOf(l, "bucket")) : undefined;
+    const [mark, tone] = decided ?? ["…", "run"];
+    return { vendor: String(fieldOf(l, "vendor") || "unknown"), mark, tone };
+  });
+}
+var STEP_TONE = { done: "ok", running: "run", attention: "bad", awaiting: "warn" };
+var stepTone = (state) => own(STEP_TONE, state) ?? "wait";
+function reportItem(define, reportExists) {
+  const ready = reportExists === true;
+  return { key: "report", label: ready ? "Report ready" : "Report pending", tone: ready ? "ok" : stepTone(define) };
+}
+function framingItems(define, design) {
+  const items = [];
+  if (define)
+    items.push({ key: "define", label: "Define", tone: stepTone(define) });
+  if (design && design !== "skipped")
+    items.push({ key: "design", label: design === "awaiting" ? "Design · needs approval" : "Design", tone: stepTone(design) });
+  return items;
+}
+function phase1Strip(framing, mode) {
+  const define = framing?.define ?? null;
+  const design = framing?.design ?? null;
+  if (mode?.kind === "investigate")
+    return { items: [reportItem(define, mode.reportExists)], attn: false };
+  return { items: framingItems(define, design), attn: design === "awaiting" };
+}
+function workstreamFilterCounts(states) {
+  const all = arrayOr(states);
+  return { all: all.length, active: all.filter((s) => s !== "completed").length };
+}
+var isCount = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+var hotAttention = (backend, local) => isCount(backend) ? backend : isCount(local) ? local : 0;
+var norm = (v) => typeof v === "string" ? v.trim() : "";
+function shouldShowPanelQuote(panel, spotCards) {
+  const quote = norm(fieldOf(fieldOf(panel, "dissent"), "quote"));
+  if (!quote)
+    return false;
+  const id = String(fieldOf(panel, "id") ?? "");
+  if (!id)
+    return true;
+  return !arrayOr(spotCards).some((c) => String(fieldOf(c, "panel_id") ?? "") === id && REJECT_VERDICTS.has(norm(fieldOf(c, "verdict")).toLowerCase()) && norm(fieldOf(c, "summary")) === quote);
+}
+
 // desktop-src/pure/publish.ts
 function isLocalLaneFor(c, target, sha, repo) {
   if (!c)
@@ -8151,7 +8190,7 @@ function mergedVerifyFallback(rounds, phase, panels) {
 }
 function unitGate(unit, isMerged, panelHeld, ck) {
   if (unit?.kind === "local")
-    return { label: "Publish", state: unit.publishReady && !panelHeld && !ck?.blocked ? "ready" : "pending" };
+    return { label: "Publish PR", state: unit.publishReady && !panelHeld && !ck?.blocked ? "ready" : "pending" };
   return isMerged ? { label: "Merged", state: "merged" } : { label: "Merge Gate", state: "pending" };
 }
 function fixLoopOf(count, maxFixRounds, complete) {
@@ -8256,7 +8295,7 @@ function settledStatus(cards, f) {
 }
 function unitStatus(cards, wsCards, f) {
   if (f.human)
-    return { state: "human", tone: "info", badge: "Ready", word: "ready to publish" };
+    return { state: "human", tone: "warn", badge: "Ready to publish", word: "ready to publish" };
   if (cards.some(needsInput))
     return { state: "needs_input", tone: "warn", badge: "Needs reply", word: "needs your reply" };
   return attentionStatus(cards, wsCards) ?? settledStatus(cards, f);
@@ -8334,7 +8373,7 @@ function framingSteps(shared, wsCards, trailRows, hasUnits) {
   if (!designCards.length)
     design = hasUnits && define ? "skipped" : null;
   const busy = shared.some((c) => statusBucket(c, wsCards) !== "done");
-  return { define, design, defaultOpen: !hasUnits || busy || design === "awaiting" };
+  return { define, design, defaultOpen: busy || design === "awaiting" };
 }
 var defineTone = (define) => define === "done" ? "done" : define === "attention" ? "attention" : undefined;
 function framingSummary(framing) {
@@ -8436,6 +8475,8 @@ function statusBucket(c, wsCards) {
   return "active";
 }
 function matchStatus(c, f, wsCards) {
+  if (f === "open")
+    return statusBucket(c, wsCards) !== "done";
   return f === "all" || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards) === f;
 }
 function matchPhase(c, f) {
@@ -8552,8 +8593,6 @@ function cardAttn(c, attn, rej) {
     return "bad";
   return "warn";
 }
-var FLOW_NODE_KEYS = ["impl", "diff", "bb"];
-var flowHasRunningNode = (flow) => !!flow && FLOW_NODE_KEYS.some((k) => flow[k] === "running");
 function unitAria(unit) {
   const ref = unit.kind === "pr" ? `PR #${unit.number}` : unit.kind === "local" ? `Local branch ${unit.branch}` : unit.kind === "card" ? "Pre-PR unit" : "Unlinked verification";
   const loop = unit.fixRounds ? `, Retry ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ""}` : "";
@@ -8561,11 +8600,11 @@ function unitAria(unit) {
 }
 function wsBadge(ws, canPublish, awaitsDesign) {
   if (ws.wsCards.some(needsInput))
-    return { tone: "warn", text: "needs reply" };
+    return { tone: "warn", text: "Needs reply" };
   if (ws.wsCards.some(canPublish))
-    return { tone: "info", text: "ready to publish" };
+    return { tone: "warn", text: "Ready to publish" };
   if (ws.wsCards.some(awaitsDesign))
-    return { tone: "info", text: "approve design" };
+    return { tone: "warn", text: "Approve design" };
   return null;
 }
 function idleCards(cards) {
@@ -8603,104 +8642,61 @@ function initiativeState(state, units) {
 
 // desktop-src/views/sidebar/SidebarHeader.tsx
 import { jsx as jsx23, jsxs as jsxs23 } from "react/jsx-runtime";
-function Seg({ label, items, value, onSelect, fit }) {
-  return /* @__PURE__ */ jsx23("div", {
-    className: fit ? "fc-sb-seg fc-sb-seg--fit" : "fc-sb-seg",
-    role: "group",
-    "aria-label": label,
-    children: items.map(([v, l]) => /* @__PURE__ */ jsx23("button", {
-      type: "button",
-      "data-value": v,
-      "aria-pressed": value === v ? "true" : "false",
-      onClick: () => onSelect(v),
-      children: l
-    }, v))
-  });
+function pill(value, label, status, setStatus, n, hot = 0) {
+  const tip = hot ? `${hot} unresolved ${hot === 1 ? "item needs" : "items need"} attention` : undefined;
+  return /* @__PURE__ */ jsxs23("button", {
+    type: "button",
+    className: "fc-sb-pill",
+    "data-value": value,
+    "aria-pressed": status === value ? "true" : "false",
+    "data-hot": hot ? "true" : undefined,
+    title: tip,
+    onClick: () => setStatus(value),
+    children: [
+      label,
+      hot ? /* @__PURE__ */ jsx23("span", {
+        className: "fc-sb-hot",
+        role: "img",
+        "aria-label": tip
+      }, "h") : null,
+      /* @__PURE__ */ jsx23("span", {
+        className: "fc-sb-pill-n",
+        children: n == null ? "–" : String(n)
+      }, "n")
+    ]
+  }, value);
 }
-function SidebarHeader({ n, scope, setScope, status, setStatus, phase, setPhase }) {
-  const stat = ([v = "", l, tip]) => {
-    const hot = v === "attention" && !!n && Number(n.attention) > 0;
-    return /* @__PURE__ */ jsxs23("button", {
-      type: "button",
-      className: "fc-sb-stat",
-      "data-value": v,
-      "aria-pressed": status === v ? "true" : "false",
-      "data-hot": hot ? "true" : undefined,
-      title: tip,
-      onClick: () => setStatus(status === v ? "all" : v),
-      children: [
-        /* @__PURE__ */ jsx23("span", {
-          className: "fc-sb-stat-n",
-          children: n ? String(n[v]) : "–"
-        }, "n"),
-        /* @__PURE__ */ jsx23("span", {
-          className: "fc-sb-stat-l",
-          children: l
-        }, "l")
-      ]
-    }, v);
-  };
+function SidebarHeader({ n, status, setStatus }) {
   return /* @__PURE__ */ jsxs23("div", {
     className: "fc-sb-head",
     children: [
       /* @__PURE__ */ jsxs23("div", {
-        className: "fc-sb-titlebar",
-        children: [
-          /* @__PURE__ */ jsx23("h2", {
-            className: "fc-sb-title",
-            children: "Factonio"
-          }, "h"),
-          /* @__PURE__ */ jsx23("span", {
-            className: "fc-sb-spacer"
-          }, "sp"),
-          /* @__PURE__ */ jsxs23("button", {
-            type: "button",
-            className: "fc-sb-btn",
-            "data-action": "dashboard",
-            title: "Open the Factonio dashboard",
-            onClick: () => host.navigate(ROUTE_PATH),
-            children: [
-              /* @__PURE__ */ jsx23(Icon, {
-                name: "dash"
-              }, "i"),
-              "Dashboard"
-            ]
-          }, "dash")
-        ]
-      }, "title"),
-      /* @__PURE__ */ jsxs23("div", {
-        className: "fc-sb-row2 fc-sb-filters",
-        children: [
-          /* @__PURE__ */ jsx23(Seg, {
-            label: "Scope",
-            items: [["thread", "This thread"], ["all", "All sessions"]],
-            value: scope,
-            onSelect: setScope
-          }, "scope"),
-          /* @__PURE__ */ jsx23("select", {
-            className: "fc-sb-sel",
-            "data-filter": "phase",
-            "aria-label": "Filter by phase",
-            title: "Filter by phase",
-            value: phase,
-            onChange: (e) => {
-              const v = e?.target?.value;
-              if (PHASE_FILTERS.includes(v))
-                setPhase(v);
-            },
-            children: PHASE_OPTIONS.map(([v, l]) => /* @__PURE__ */ jsx23("option", {
-              value: v,
-              children: l
-            }, v))
-          }, "phase")
-        ]
-      }, "filters"),
-      /* @__PURE__ */ jsx23("div", {
-        className: "fc-sb-stats",
+        className: "fc-sb-filters",
         role: "group",
-        "aria-label": "Filter by status",
-        children: STATUS_TILES.map(stat)
-      }, "stats")
+        "aria-label": "Filter workstreams",
+        children: [
+          pill("all", "All", status, setStatus, n ? n.all : null),
+          pill("open", "Active", status, setStatus, n ? n.active : null, n ? n.hot : 0)
+        ]
+      }, "f"),
+      /* @__PURE__ */ jsxs23("button", {
+        type: "button",
+        className: "fc-sb-btn fc-sb-dash",
+        "data-action": "dashboard",
+        "aria-label": "Open the Factonio dashboard",
+        title: "Open the Factonio dashboard",
+        onClick: () => host.navigate(ROUTE_PATH),
+        children: [
+          /* @__PURE__ */ jsx23("span", {
+            className: "fc-sb-dash-l",
+            children: "Dashboard"
+          }, "l"),
+          /* @__PURE__ */ jsx23("span", {
+            "aria-hidden": "true",
+            children: "↗"
+          }, "a")
+        ]
+      }, "dash")
     ]
   });
 }
@@ -8772,11 +8768,10 @@ function VendorChip({ lane, mixed }) {
     ]
   });
 }
-function ModePill({ mode, suffix }) {
+function ModePill({ mode }) {
   const kind = mode?.kind;
   if (!kind || !BADGED_MODES.has(kind))
     return null;
-  const ro = suffix && kind === "investigate";
   return /* @__PURE__ */ jsxs24("span", {
     className: "fc-sb-mode",
     "data-mode": kind,
@@ -8786,51 +8781,7 @@ function ModePill({ mode, suffix }) {
         name: MODE_GLYPH[kind],
         size: 10
       }, "i"),
-      kind,
-      ro ? /* @__PURE__ */ jsx24("span", {
-        className: "fc-sb-mode-ro",
-        children: " · read-only"
-      }, "ro") : null
-    ]
-  });
-}
-function ReportIndicator({ mode, onOpen }) {
-  const ready = !!mode.reportExists;
-  if (ready && onOpen) {
-    return /* @__PURE__ */ jsxs24("button", {
-      type: "button",
-      className: "fc-sb-report fc-sb-report-btn",
-      "data-ready": "true",
-      "data-action": "open-report",
-      "aria-haspopup": "dialog",
-      title: "Open investigation.md (read-only)",
-      onClick: (e) => {
-        e?.stopPropagation?.();
-        onOpen();
-      },
-      children: [
-        /* @__PURE__ */ jsx24(Icon, {
-          name: "doc",
-          size: 10
-        }, "i"),
-        "report ready",
-        /* @__PURE__ */ jsx24(Icon, {
-          name: "chev",
-          size: 9
-        }, "c")
-      ]
-    });
-  }
-  return /* @__PURE__ */ jsxs24("span", {
-    className: "fc-sb-report",
-    "data-ready": String(ready),
-    title: ready ? "investigation.md ready" : "investigation.md not written yet",
-    children: [
-      /* @__PURE__ */ jsx24(Icon, {
-        name: ready ? "check" : "queued",
-        size: 10
-      }, "i"),
-      ready ? "report ready" : "report pending"
+      kind
     ]
   });
 }
@@ -8851,44 +8802,6 @@ function PrLink({ ctx, pr, className, title, data, children }) {
       e?.preventDefault?.();
       openExternalUrl(ctx, url);
     },
-    children
-  });
-}
-var sep = (k) => /* @__PURE__ */ jsx24("span", {
-  className: "fc-sb-sep",
-  "aria-hidden": "true",
-  children: "·"
-}, k);
-function PrChip({ ctx, pr }) {
-  const children = [
-    pr.state === "running" ? /* @__PURE__ */ jsx24(Spinner, {}, "s") : null,
-    /* @__PURE__ */ jsx24("span", {
-      children: `#${pr.number}`
-    }, "n"),
-    pr.state === "merged" ? /* @__PURE__ */ jsx24(SbIcon, {
-      name: "merge",
-      label: "merged"
-    }, "ok") : null,
-    pr.state === "reject" ? /* @__PURE__ */ jsx24(SbIcon, {
-      name: "x",
-      label: "rejected"
-    }, "x") : null
-  ];
-  const data = { "data-state": pr.state, "data-pr": String(pr.number) };
-  const title = `PR #${pr.number} · ${pr.words}`;
-  if (pr.url)
-    return /* @__PURE__ */ jsx24(PrLink, {
-      ctx,
-      pr: { url: pr.url },
-      className: "fc-sb-prchip",
-      title,
-      data,
-      children
-    });
-  return /* @__PURE__ */ jsx24("span", {
-    className: "fc-sb-prchip",
-    title,
-    ...data,
     children
   });
 }
@@ -8921,7 +8834,12 @@ function ReevalButton({ label, state, onRun }) {
       /* @__PURE__ */ jsx25("span", {
         className: "fc-sb-reeval-l",
         children: busy ? "Evaluating" : "Re-evaluate"
-      }, "l")
+      }, "l"),
+      /* @__PURE__ */ jsx25("span", {
+        className: "fc-sb-reeval-s",
+        "aria-hidden": "true",
+        children: busy ? "Checking" : "Re-check"
+      }, "s")
     ]
   });
 }
@@ -9921,10 +9839,16 @@ function cardStatusWord(c, f) {
   return f.ask ? "needs input" : f.rej ? "rejected" : f.inc ? "inconclusive" : c.status;
 }
 function cardPhaseTag(c, hidePhaseTag) {
-  return hidePhaseTag ? null : /* @__PURE__ */ jsx30("span", {
-    className: "fc-sb-tag",
-    "data-phase": barrierStr(c.phase) || undefined,
-    children: PHASE_LABEL[String(c.phase)] || barrierStr(c.phase) || "other"
+  const label = PHASE_LABEL[String(c.phase)] || barrierStr(c.phase) || "other";
+  if (!hidePhaseTag)
+    return /* @__PURE__ */ jsx30("span", {
+      className: "fc-sb-tag",
+      "data-phase": barrierStr(c.phase) || undefined,
+      children: label
+    });
+  return c.panel_vendor || c.arena_id || c.verdict ? null : /* @__PURE__ */ jsx30("span", {
+    className: "fc-sb-spot-ph",
+    children: label
   });
 }
 function cardVendorTag(c) {
@@ -10149,6 +10073,47 @@ function CardRow(props) {
   });
 }
 
+// desktop-src/pure/pipeline.ts
+var VF_WORD = { done: "passed", running: "running", queued: "queued", pending: "queued", held: "held", fast: "Covered by Harness", attention: "rejected", needs_input: "inconclusive" };
+var BUILD_WORD = { done: "done", running: "running", attention: "blocked", needs_input: "waiting for your reply", queued: "queued", pending: "queued" };
+var CK_WORD = { pass: "passed", fail: "blocked", pending: "waiting on CI", skipped: "skipped" };
+var CK_ICON = { pass: "check", fast: "bolt", fail: "x", pending: "ring", skipped: "dash" };
+var CK_SR = { pass: "passed", fast: "passed, fast-path", fail: "failed", pending: "waiting", skipped: "skipped" };
+var CI_WORD = { pass: "pass", fail: "fail", pending: "waiting" };
+function gateNodeView(gate) {
+  if (gate.state === "merged")
+    return { label: "Merged", icon: "merge", sub: null };
+  if (gate.state === "ready")
+    return { label: gate.label, icon: "publish", sub: "ready" };
+  return { label: gate.label, icon: "ring", sub: "waiting" };
+}
+var checksWord = (checks) => checks ? checks.fastPath ? "passed, fast-path" : CK_WORD[checks.status] : null;
+var retryWord = (r) => r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ""}` : null;
+function flowAria(flow, checks) {
+  const ck = checksWord(checks);
+  const g = gateNodeView(flow.gate);
+  return [
+    `Pipeline: Build ${BUILD_WORD[flow.impl] || flow.impl}`,
+    ck ? `Automated Checks ${ck}` : null,
+    `Code Check ${VF_WORD[flow.diff] || flow.diff}`,
+    `Behavior Check ${VF_WORD[flow.bb] || flow.bb}`,
+    g.sub ? `${g.label} ${g.sub}` : g.label,
+    retryWord(flow.retry)
+  ].filter(Boolean).join("; ");
+}
+function pipelineChecks(flow, checks) {
+  const ck = checks && flow.checks ? checks : null;
+  const aiHeld = flow.diff === "held" || flow.bb === "held";
+  return { ck, held: ck?.blocked && aiHeld ? ck.status : undefined };
+}
+function checkValues(c) {
+  const ciWord = CI_WORD[c.ci.state];
+  const ci = c.ci.state === "skipped" ? "skipped" : `${ciWord}${c.ci.n ? ` ${c.ci.n}` : ""}`;
+  const harness = c.harness.state === "skipped" ? "skipped" : c.harness.n || (c.harness.state === "fast" ? "pass" : c.harness.state);
+  return { ci, harness };
+}
+var retryTitle = (r) => `${retryWord(r)} · sent back by ${r.from === "checks" ? "Automated Checks" : "Code Check or Behavior Check"}`;
+
 // desktop-src/views/sidebar/PanelStrip.tsx
 import { jsx as jsx31, jsxs as jsxs31 } from "react/jsx-runtime";
 function panelStripLabel(p, total) {
@@ -10181,11 +10146,22 @@ function panelMissingCallout(p) {
     ]
   }, "miss") : null;
 }
-function panelDissentCallout(p, full) {
+function dissentQuote(quote, showQuote) {
+  if (!quote)
+    return null;
+  return showQuote ? [": ", /* @__PURE__ */ jsx31("q", {
+    children: quote
+  }, "q")] : /* @__PURE__ */ jsx31("span", {
+    className: "fc-sb-quote-above",
+    children: " · reason above"
+  }, "above");
+}
+function panelDissentCallout(p, full, showQuote) {
   return p.hasDisagreement && p.dissent ? /* @__PURE__ */ jsxs31("div", {
     className: "fc-sb-callout",
     "data-tone": "warn",
     "data-kind": "disagree",
+    "data-quote": showQuote ? undefined : "above",
     role: "note",
     children: [
       /* @__PURE__ */ jsx31(Icon, {
@@ -10200,15 +10176,13 @@ function panelDissentCallout(p, full) {
             children: "disagree"
           }, "k"),
           p.dissent.lead,
-          p.dissent.quote ? [": ", /* @__PURE__ */ jsx31("q", {
-            children: p.dissent.quote
-          }, "q")] : null
+          dissentQuote(p.dissent.quote, showQuote)
         ]
       }, "b")
     ]
   }, "dis") : null;
 }
-function PanelStrip({ ctx, panel: p, tenant }) {
+function PanelStrip({ ctx, panel: p, tenant, showQuote = true }) {
   const queryClient = useQueryClient();
   const [action, run] = useAction();
   const reeval = () => run(async () => {
@@ -10258,7 +10232,7 @@ function PanelStrip({ ctx, panel: p, tenant }) {
         }, l.cardId))
       }, "v"),
       panelMissingCallout(p),
-      panelDissentCallout(p, full),
+      panelDissentCallout(p, full, showQuote),
       stripActs(ctx ? /* @__PURE__ */ jsx31(ReevalButton, {
         label: "verification panel",
         state: action,
@@ -10385,77 +10359,69 @@ function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, car
   });
 }
 
-// desktop-src/pure/pipeline.ts
-var VF_WORD = { done: "passed", running: "running", queued: "queued", pending: "queued", held: "held", fast: "Covered by Harness", attention: "rejected", needs_input: "inconclusive" };
-var VF_ICON = { done: "check", queued: "ring", pending: "ring", held: "dash", fast: "bolt", attention: "x", needs_input: "ring" };
-var BUILD_WORD = { done: "done", running: "running", attention: "blocked", needs_input: "waiting for your reply", queued: "queued", pending: "queued" };
-var CK_WORD = { pass: "passed", fail: "blocked", pending: "waiting on CI", skipped: "skipped" };
-var CK_ICON = { pass: "check", fast: "bolt", fail: "x", pending: "ring", skipped: "dash" };
-var CK_SR = { pass: "passed", fast: "passed, fast-path", fail: "failed", pending: "waiting", skipped: "skipped" };
-var CK_SHIELD_MARK = { pass: "M4.2 6.1 5.5 7.4 7.9 4.8", fail: "M4.6 4.6l2.8 2.8M7.4 4.6 4.6 7.4", pending: "M6 4.2V6.3l1.3.8", skipped: "M4.4 6h3.2", fast: "M6.4 3.6 4.6 6.3h1.6L5.6 8.4l1.8-2.7H5.8z" };
-var CI_WORD = { pass: "pass", fail: "fail", pending: "waiting" };
-function gateNodeView(gate) {
-  if (gate.state === "merged")
-    return { label: "Merged", icon: "merge", sub: null };
-  if (gate.state === "ready")
-    return { label: gate.label, icon: "publish", sub: "ready" };
-  return { label: gate.label, icon: "ring", sub: "waiting" };
-}
-var checksWord = (checks) => checks ? checks.fastPath ? "passed, fast-path" : CK_WORD[checks.status] : null;
-var retryWord = (r) => r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ""}` : null;
-function flowAria(flow, checks) {
-  const ck = checksWord(checks);
-  const g = gateNodeView(flow.gate);
-  return [
-    `Pipeline: Build ${BUILD_WORD[flow.impl] || flow.impl}`,
-    ck ? `Automated Checks ${ck}` : null,
-    `Code Check ${VF_WORD[flow.diff] || flow.diff}`,
-    `Behavior Check ${VF_WORD[flow.bb] || flow.bb}`,
-    g.sub ? `${g.label} ${g.sub}` : g.label,
-    retryWord(flow.retry)
-  ].filter(Boolean).join("; ");
-}
-function pipelineChecks(flow, checks) {
-  const ck = checks && flow.checks ? checks : null;
-  const aiHeld = flow.diff === "held" || flow.bb === "held";
-  return { ck, held: ck?.blocked && aiHeld ? ck.status : undefined };
-}
-function checkValues(c) {
-  const ciWord = CI_WORD[c.ci.state];
-  const ci = c.ci.state === "skipped" ? "skipped" : `${ciWord}${c.ci.n ? ` ${c.ci.n}` : ""}`;
-  const harness = c.harness.state === "skipped" ? "skipped" : c.harness.n || (c.harness.state === "fast" ? "pass" : c.harness.state);
-  return { ci, harness };
-}
-var retryTitle = (r) => `${retryWord(r)} · sent back by ${r.from === "checks" ? "Automated Checks" : "Code Check or Behavior Check"}`;
-var retryPill = (r) => `Retry ${r.n}${r.max ? `/${r.max}` : ""}`;
-
 // desktop-src/views/sidebar/UnitPipeline.tsx
 import { jsx as jsx33, jsxs as jsxs33 } from "react/jsx-runtime";
-var vfNodeIcon = (state) => state === "running" ? /* @__PURE__ */ jsx33("span", {
-  className: "fc-vf-spin",
-  "aria-hidden": "true"
-}) : /* @__PURE__ */ jsx33(SbIcon, {
-  name: VF_ICON[state] || "check"
-});
-function AiNode({ node, label, state }) {
+var BUILD_WORD2 = { done: "done", running: "running", attention: "blocked", needs_input: "needs reply" };
+var pick = (e, run) => {
+  e?.stopPropagation?.();
+  run();
+};
+function stageBtn(p, stage, content, label) {
+  const on = p.sel === stage;
+  return /* @__PURE__ */ jsx33("button", {
+    type: "button",
+    className: "fc-vf-btn",
+    "data-action": "select-stage",
+    "data-stage": stage,
+    "aria-pressed": on ? "true" : "false",
+    "aria-controls": on ? p.detailId : undefined,
+    "aria-label": label,
+    onClick: (e) => pick(e, () => p.onSelect(stage)),
+    children: content
+  }, "b");
+}
+function retryButton(p, r) {
+  return /* @__PURE__ */ jsx33("button", {
+    type: "button",
+    className: "fc-vf-retry",
+    "data-action": "select-retry",
+    "data-state": r.state,
+    "aria-pressed": p.sel === "history" ? "true" : "false",
+    "aria-label": `${retryTitle(r)}. Show round history`,
+    title: retryTitle(r),
+    onClick: (e) => pick(e, () => p.onSelect("history")),
+    children: retryChip(r)
+  }, "r");
+}
+function buildStage(p) {
+  const { flow } = p;
+  const r = flow.retry;
+  const word = BUILD_WORD2[flow.impl] || "queued";
+  const dur = p.durations.build;
+  const content = [
+    /* @__PURE__ */ jsx33("span", {
+      className: "fc-vf-l",
+      children: "Build"
+    }, "l"),
+    dur ? /* @__PURE__ */ jsx33("span", {
+      className: "fc-vf-meta",
+      children: dur
+    }, "d") : null,
+    r ? null : /* @__PURE__ */ jsx33("span", {
+      className: "fc-vf-sub",
+      children: word
+    }, "w")
+  ];
   return /* @__PURE__ */ jsxs33("div", {
-    className: "fc-vf-node",
-    "data-node": node,
-    "data-state": state,
+    className: "fc-vf-stage",
+    "data-node": "build",
+    "data-state": flow.impl,
+    "data-tone": stageTone(flow.impl),
     children: [
-      /* @__PURE__ */ jsxs33("span", {
-        className: "fc-vf-l",
-        children: [
-          vfNodeIcon(state),
-          label
-        ]
-      }, "l"),
-      /* @__PURE__ */ jsx33("span", {
-        className: "fc-vf-sub",
-        children: VF_WORD[state] || state
-      }, "s")
+      stageBtn(p, "build", content, `Build ${word}${dur ? `, ${dur}` : ""}`),
+      r ? retryButton(p, r) : null
     ]
-  });
+  }, "build");
 }
 function CheckRow({ name, label, check, value }) {
   return /* @__PURE__ */ jsxs33("li", {
@@ -10481,60 +10447,29 @@ function CheckRow({ name, label, check, value }) {
     ]
   });
 }
-function checksHead(c) {
-  const word = c.fastPath ? [/* @__PURE__ */ jsx33(SbIcon, {
-    name: "bolt"
-  }, "b"), "fast-path"] : CK_WORD[c.status];
-  return /* @__PURE__ */ jsxs33("div", {
-    className: "fc-vf-ck-head",
-    children: [
-      /* @__PURE__ */ jsxs33("svg", {
-        className: "fc-vf-ck-ico",
-        viewBox: "0 0 12 12",
-        "aria-hidden": "true",
-        focusable: "false",
-        children: [
-          /* @__PURE__ */ jsx33("path", {
-            d: SB_ICON.shield
-          }, "s"),
-          /* @__PURE__ */ jsx33("path", {
-            d: CK_SHIELD_MARK[c.fastPath ? "fast" : c.status]
-          }, "m")
-        ]
-      }),
-      /* @__PURE__ */ jsx33("span", {
-        className: "fc-vf-ck-k",
-        children: "Automated Checks"
-      }, "k"),
-      /* @__PURE__ */ jsx33("span", {
-        className: "fc-vf-ck-word",
-        children: word
-      }, "w")
-    ]
-  }, "h");
-}
-function checksWhy(c) {
-  if (!c.lead)
-    return null;
-  return /* @__PURE__ */ jsxs33("p", {
-    className: "fc-vf-why",
-    role: c.blocked ? "status" : undefined,
-    children: [
-      /* @__PURE__ */ jsx33("b", {
-        children: c.lead
-      }, "b"),
-      c.reason ? ` · ${c.reason}` : null
-    ]
-  }, "y");
-}
-function AutomatedChecks({ checks: c }) {
+function checksStage(p, c) {
   const v = checkValues(c);
+  const word = c.fastPath ? "fast-path" : CK_WORD[c.status] || c.status;
+  const content = [
+    /* @__PURE__ */ jsx33("span", {
+      className: "fc-vf-l",
+      children: "Automated Checks"
+    }, "l"),
+    /* @__PURE__ */ jsx33("span", {
+      className: "fc-vf-sub fc-vf-ck-word",
+      children: c.fastPath ? [/* @__PURE__ */ jsx33(SbIcon, {
+        name: "bolt"
+      }, "b"), word] : word
+    }, "w")
+  ];
   return /* @__PURE__ */ jsxs33("div", {
-    className: "fc-vf-checks",
+    className: "fc-vf-stage fc-vf-checks",
+    "data-node": "checks",
     "data-status": c.status,
     "data-fast": c.fastPath ? "true" : undefined,
+    "data-tone": checksTone(c.status, c.fastPath),
     children: [
-      checksHead(c),
+      stageBtn(p, "checks", content, `Automated Checks ${word}`),
       /* @__PURE__ */ jsxs33("ul", {
         className: "fc-vf-ck-list",
         "aria-label": "Automated Checks",
@@ -10558,417 +10493,500 @@ function AutomatedChecks({ checks: c }) {
             value: v.ci
           }, "c")
         ]
-      }, "l"),
-      checksWhy(c)
+      }, "l")
     ]
-  });
+  }, "checks");
 }
-function retryRail(r) {
-  return [
-    /* @__PURE__ */ jsxs33("div", {
-      className: "fc-vf-rail",
-      "data-from": r.from,
-      "aria-hidden": "true",
-      children: [
-        /* @__PURE__ */ jsx33("svg", {
-          viewBox: "0 0 10 100",
-          preserveAspectRatio: "none",
-          focusable: "false",
-          children: /* @__PURE__ */ jsx33("path", {
-            d: "M10 0H5Q0 0 0 6V94Q0 100 5 100H10"
-          })
-        }, "s"),
-        /* @__PURE__ */ jsx33("span", {
-          className: "fc-vf-rhead"
-        }, "h")
-      ]
-    }, "rail"),
-    /* @__PURE__ */ jsxs33("span", {
-      className: "fc-vf-pill",
-      title: retryTitle(r),
-      children: [
-        /* @__PURE__ */ jsx33(LoopIcon, {}, "i"),
-        retryPill(r)
-      ]
-    }, "pill")
-  ];
+function tileMeta(marks, word, dur) {
+  if (!marks.length)
+    return dur ? `${word} · ${dur}` : word;
+  return marks.map((m, i) => /* @__PURE__ */ jsxs33("span", {
+    className: "fc-vf-mark",
+    "data-tone": m.tone,
+    children: [
+      `${m.vendor} `,
+      /* @__PURE__ */ jsx33("b", {
+        children: m.mark
+      })
+    ]
+  }, `m${i}`));
 }
-var VF_LINK = /* @__PURE__ */ jsx33("div", {
-  className: "fc-vf-link",
-  "aria-hidden": "true",
-  children: /* @__PURE__ */ jsx33("span", {
-    className: "fc-vf-head"
-  })
-}, "link");
-var VF_FORK = /* @__PURE__ */ jsxs33("div", {
-  className: "fc-vf-fork",
-  "aria-hidden": "true",
-  children: [
-    /* @__PURE__ */ jsx33("span", {
-      className: "fc-vf-bar"
-    }, "b"),
-    /* @__PURE__ */ jsx33("span", {
-      className: "fc-vf-head"
-    }, "h1"),
-    /* @__PURE__ */ jsx33("span", {
-      className: "fc-vf-head"
-    }, "h2")
-  ]
-}, "fork");
-var VF_JOIN = /* @__PURE__ */ jsxs33("div", {
-  className: "fc-vf-join",
-  "aria-hidden": "true",
-  children: [
-    /* @__PURE__ */ jsx33("span", {
-      className: "fc-vf-bar"
-    }, "b"),
-    /* @__PURE__ */ jsx33("span", {
-      className: "fc-vf-head"
-    }, "h")
-  ]
-}, "join");
-function gateNode(flow) {
-  const g = gateNodeView(flow.gate);
-  return /* @__PURE__ */ jsxs33("div", {
-    className: "fc-vf-node",
-    "data-node": "gate",
-    "data-state": flow.gate.state,
+function tile(p, stage, state, phase) {
+  const name = stage === "code" ? "Code" : "Behavior";
+  const word = VF_WORD[state] || state;
+  const on = p.sel === stage;
+  return /* @__PURE__ */ jsxs33("button", {
+    type: "button",
+    className: "fc-vf-tile",
+    "data-node": stage,
+    "data-state": state,
+    "data-tone": stageTone(state),
+    "data-action": "select-stage",
+    "data-stage": stage,
+    "aria-pressed": on ? "true" : "false",
+    "aria-controls": on ? p.detailId : undefined,
+    "aria-label": `${name} Check ${word}`,
+    onClick: (e) => pick(e, () => p.onSelect(stage)),
     children: [
       /* @__PURE__ */ jsxs33("span", {
-        className: "fc-vf-l",
+        className: "fc-vf-tile-h",
         children: [
-          /* @__PURE__ */ jsx33(SbIcon, {
-            name: g.icon
-          }, "i"),
-          g.label
+          /* @__PURE__ */ jsx33("span", {
+            className: "fc-vf-l",
+            children: name
+          }),
+          /* @__PURE__ */ jsx33("span", {
+            className: "fc-vf-dot",
+            "aria-hidden": "true"
+          })
         ]
-      }, "l"),
-      g.sub ? /* @__PURE__ */ jsx33("span", {
-        className: "fc-vf-sub",
-        children: g.sub
+      }, "h"),
+      /* @__PURE__ */ jsx33("span", {
+        className: "fc-vf-tile-m",
+        children: tileMeta(laneMarks(p.lanes, phase), word, p.durations[stage])
+      }, "m"),
+      state === "running" ? /* @__PURE__ */ jsx33("span", {
+        className: "fc-vf-sweep",
+        "aria-hidden": "true"
       }, "s") : null
     ]
+  }, stage);
+}
+function gateStage(p) {
+  const g = gateNodeView(p.flow.gate);
+  const tone = gateTone(p.flow.gate);
+  const content = [
+    /* @__PURE__ */ jsx33(GitIcon, {
+      kind: p.git,
+      tone: tone === "wait" ? "muted" : tone
+    }, "g"),
+    /* @__PURE__ */ jsx33("span", {
+      className: "fc-vf-l",
+      children: g.label
+    }, "l"),
+    g.sub ? /* @__PURE__ */ jsx33("span", {
+      className: "fc-vf-sub",
+      children: g.sub
+    }, "s") : null
+  ];
+  return /* @__PURE__ */ jsx33("div", {
+    className: "fc-vf-stage",
+    "data-node": "gate",
+    "data-state": p.flow.gate.state,
+    "data-tone": tone,
+    children: stageBtn(p, "gate", content, g.sub ? `${g.label} ${g.sub}` : g.label)
   }, "gate");
 }
-function UnitPipeline({ flow, checks }) {
-  const { ck, held } = pipelineChecks(flow, checks);
-  const r = flow.retry;
-  const children = [
-    ...r ? retryRail(r) : [],
-    /* @__PURE__ */ jsx33("div", {
-      className: "fc-vf-node",
-      "data-node": "build",
-      "data-state": flow.impl,
-      children: /* @__PURE__ */ jsxs33("span", {
-        className: "fc-vf-l",
-        children: [
-          vfNodeIcon(flow.impl),
-          "Build"
-        ]
-      })
-    }, "build"),
-    VF_LINK,
-    ck ? /* @__PURE__ */ jsx33(AutomatedChecks, {
-      checks: ck
-    }, "checks") : null,
-    VF_FORK,
-    /* @__PURE__ */ jsxs33("div", {
-      className: "fc-vf-ai",
-      children: [
-        /* @__PURE__ */ jsx33(AiNode, {
-          node: "code",
-          label: "Code Check",
-          state: flow.diff
-        }, "code"),
-        /* @__PURE__ */ jsx33(AiNode, {
-          node: "behavior",
-          label: "Behavior Check",
-          state: flow.bb
-        }, "behavior")
-      ]
-    }, "ai"),
-    VF_JOIN,
-    gateNode(flow)
-  ];
+function UnitPipeline(p) {
+  const { ck, held } = pipelineChecks(p.flow, p.checks);
+  const r = p.flow.retry;
   return /* @__PURE__ */ jsx33("div", {
     className: "fc-vf",
     role: "group",
     "data-retry": r ? r.state : undefined,
     "data-held": held,
-    "aria-label": flowAria(flow, ck),
-    children
+    "aria-label": flowAria(p.flow, ck),
+    children: [
+      buildStage(p),
+      ck ? checksStage(p, ck) : null,
+      /* @__PURE__ */ jsx33("div", {
+        className: "fc-vf-split",
+        "data-tone": splitTone(p.flow.diff, p.flow.bb),
+        children: [tile(p, "code", p.flow.diff, "verify-diff"), tile(p, "behavior", p.flow.bb, "verify-blackbox")]
+      }, "split"),
+      gateStage(p)
+    ]
+  });
+}
+
+// desktop-src/views/sidebar/UnitDetail.tsx
+import { jsx as jsx34, jsxs as jsxs34 } from "react/jsx-runtime";
+var PHASE = { build: "implement", code: "verify-diff", behavior: "verify-blackbox" };
+var note = (text) => /* @__PURE__ */ jsx34("p", {
+  className: "fc-sb-detail-note",
+  children: text
+}, "note");
+function spotCards(a, cards) {
+  return cards.map((c) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, titleOverride: spotlightCardTitle(c, a.unit, cards) }));
+}
+var phaseCards = (a, stage) => a.current.filter((c) => c.phase === PHASE[stage]);
+function buildView(a) {
+  const cards = phaseCards(a, "build");
+  const body = [
+    ...spotCards(a, cards),
+    a.arena ? /* @__PURE__ */ jsx34(ArenaStrip, {
+      ctx: a.ui.ctx,
+      arena: a.arena
+    }, `arena:${a.arena.arena_id}`) : null,
+    cards.length || a.arena ? null : note("No Build card in this round yet.")
+  ];
+  return { title: `Build · ${BUILD_WORD2[a.unit.flow.impl] || "queued"}`, tone: stageTone(a.unit.flow.impl), body };
+}
+var checksWord2 = (c) => c?.fastPath ? "passed, fast-path" : CK_WORD[String(c?.status)] || "not run";
+function checksView(a) {
+  const c = a.unit.checks;
+  const word = checksWord2(c);
+  const body = c?.lead ? /* @__PURE__ */ jsxs34("p", {
+    className: "fc-vf-why",
+    role: c.blocked ? "status" : undefined,
+    children: [
+      /* @__PURE__ */ jsx34("b", {
+        children: c.lead
+      }, "b"),
+      c.reason ? ` · ${c.reason}` : null
+    ]
+  }, "why") : note("Harness, Formal Check and CI ran on this exact commit.");
+  return { title: `Automated Checks · ${word}`, tone: checksTone(c?.status, c?.fastPath), body };
+}
+function verifyView(a, stage) {
+  const cards = phaseCards(a, stage);
+  const phase = PHASE[stage];
+  const state = stage === "code" ? a.unit.flow.diff : a.unit.flow.bb;
+  const panel = a.panel && a.panel.lanes.some((l) => l.phase === phase) ? a.panel : null;
+  const body = [
+    ...spotCards(a, cards),
+    panel ? /* @__PURE__ */ jsx34(PanelStrip, {
+      ctx: a.ui.ctx,
+      panel,
+      tenant: a.ui.tenant,
+      showQuote: shouldShowPanelQuote(panel, cards)
+    }, `panel:${panel.id}`) : null,
+    cards.length || panel ? null : note(state === "fast" ? "Covered by the Harness fast-path." : "Not started in this round yet.")
+  ];
+  return { title: `${stage === "code" ? "Code" : "Behavior"} Check · ${VF_WORD[state] || state}`, tone: stageTone(state), body };
+}
+function gateNote(u) {
+  if (u.flow.gate.state === "merged")
+    return "Squash-merged after the Merge Gate passed.";
+  if (u.kind === "local")
+    return "Publishes once Code Check and Behavior Check pass.";
+  return "Merges once Code Check, Behavior Check and CI pass on the exact head.";
+}
+function gateView(a) {
+  const u = a.unit;
+  const g = gateNodeView(u.flow.gate);
+  const pub = u.cards.filter((c) => u.publishIds.includes(c.id));
+  const body = [
+    pub.length ? spotCards(a, pub) : note(gateNote(u)),
+    u.url ? /* @__PURE__ */ jsxs34(PrLink, {
+      ctx: a.ui.ctx,
+      pr: { url: u.url },
+      className: "fc-sb-pr",
+      title: `Open PR #${u.number}`,
+      children: [
+        `#${u.number}`,
+        /* @__PURE__ */ jsx34(Icon, {
+          name: "ext",
+          size: 10
+        }, "ext")
+      ]
+    }, "pr") : null
+  ];
+  return { title: g.sub ? `${g.label} · ${g.sub}` : g.label, tone: gateTone(u.flow.gate), body };
+}
+function historyView(a) {
+  const r = a.unit.flow.retry;
+  const body = [
+    r ? note(`${retryTitle(r)}.`) : null,
+    a.hist.length ? /* @__PURE__ */ jsx34(RoundHistoryGroup, {
+      wsKey: a.wsKey,
+      unit: a.unit,
+      cards: a.hist,
+      open: a.histOpen,
+      onToggle: a.onHist,
+      renderCard: a.renderCard,
+      cardOpen: a.ui.cardOpen
+    }, "hist") : note("No earlier rounds.")
+  ];
+  return { title: r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ""}` : "Round history", tone: r?.state === "active" ? "warn" : "wait", body };
+}
+var VIEWS = {
+  build: buildView,
+  checks: checksView,
+  code: (a) => verifyView(a, "code"),
+  behavior: (a) => verifyView(a, "behavior"),
+  gate: gateView,
+  history: historyView
+};
+function UnitDetail({ id, stage, args, onSelect }) {
+  const v = VIEWS[stage](args);
+  const stop = (e, run) => {
+    e?.stopPropagation?.();
+    run();
+  };
+  return /* @__PURE__ */ jsxs34("div", {
+    className: "fc-sb-detail",
+    id,
+    "data-stage": stage,
+    "data-tone": v.tone,
+    role: "region",
+    "aria-label": v.title,
+    children: [
+      /* @__PURE__ */ jsxs34("div", {
+        className: "fc-sb-detail-h",
+        children: [
+          /* @__PURE__ */ jsx34("span", {
+            className: "fc-sb-detail-dot",
+            "aria-hidden": "true"
+          }, "d"),
+          /* @__PURE__ */ jsx34("span", {
+            className: "fc-sb-detail-t",
+            children: v.title
+          }, "t"),
+          /* @__PURE__ */ jsx34("button", {
+            type: "button",
+            className: "fc-sb-iconbtn",
+            "data-action": "close-detail",
+            "aria-label": "Close details",
+            onClick: (e) => stop(e, () => onSelect("")),
+            children: /* @__PURE__ */ jsx34(Icon, {
+              name: "x",
+              size: 11
+            })
+          }, "x")
+        ]
+      }, "h"),
+      /* @__PURE__ */ jsx34("div", {
+        className: "fc-sb-detail-b",
+        children: v.body
+      }, "b"),
+      stage !== "history" && args.hist.length ? /* @__PURE__ */ jsx34("div", {
+        className: "fc-sb-detail-f",
+        children: /* @__PURE__ */ jsx34("button", {
+          type: "button",
+          className: "fc-sb-linkbtn fc-sb-fulllog",
+          "data-action": "open-history",
+          onClick: (e) => stop(e, () => onSelect("history")),
+          children: "Full log ▸"
+        })
+      }, "f") : null
+    ]
   });
 }
 
 // desktop-src/views/sidebar/DeliveryUnit.tsx
-import { jsx as jsx34, jsxs as jsxs34 } from "react/jsx-runtime";
-function unitStatusIcon(unit, open = false) {
-  if (unit.state === "running")
-    return open && flowHasRunningNode(unit.flow) ? /* @__PURE__ */ jsx34("span", {
-      className: "fc-sb-rdot",
-      "aria-hidden": "true"
-    }) : /* @__PURE__ */ jsx34(Spinner, {});
-  if (unit.state === "merged")
-    return /* @__PURE__ */ jsx34(SbIcon, {
-      name: "merge",
-      className: "fc-sb-i--ok"
-    });
-  if (unit.state === "done")
-    return /* @__PURE__ */ jsx34(SbIcon, {
-      name: "check",
-      className: "fc-sb-i--ok"
-    });
-  if (unit.state === "attention")
-    return /* @__PURE__ */ jsx34(SbIcon, {
-      name: "x",
-      className: "fc-sb-i--bad"
-    });
-  if (unit.state === "needs_input")
-    return /* @__PURE__ */ jsx34("span", {
-      className: "fc-sb-adot",
-      "aria-hidden": "true"
-    });
-  if (unit.state === "human")
-    return /* @__PURE__ */ jsx34("span", {
-      className: "fc-sb-idot",
-      "aria-hidden": "true"
-    });
-  return null;
-}
-function unitRef(unit) {
+import { jsx as jsx35, jsxs as jsxs35 } from "react/jsx-runtime";
+function unitRefText(unit) {
   if (unit.kind === "pr")
-    return /* @__PURE__ */ jsx34("span", {
-      className: "fc-sb-unit-ref",
-      children: `#${unit.number}`
-    });
-  const text = unit.kind === "local" ? unit.branch : unit.kind === "card" ? "pre-PR" : "unlinked";
-  return /* @__PURE__ */ jsx34("span", {
-    className: "fc-sb-branch",
-    title: text ?? undefined,
-    children: text
-  });
+    return `#${unit.number}`;
+  if (unit.kind === "local")
+    return unit.branch || "local branch";
+  return unit.kind === "card" ? "pre-PR" : "unlinked";
 }
-function unitCardSplit(unit, current, wsCards, isHuman) {
-  const vis = new Set(unit.visible);
-  const currentCards = new Set(current?.cards || []);
-  const spot = unit.cards.filter((c) => vis.has(c) && currentCards.has(c) && (statusBucket(c, wsCards) !== "done" || isHuman(c)));
-  const spotIds = new Set(spot.map((c) => c.id));
-  const hist = unit.cards.filter((c) => vis.has(c) && !spotIds.has(c.id));
-  return { spot, hist };
-}
-function currentRoundPanel(panel, current) {
-  return panel && panel.lanes.some((l) => current?.cards.some((c) => c.id === l.cardId)) ? panel : null;
-}
-function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, renderCard, isHuman, panel, arena }) {
-  const bodyId = `fc-sb-unit-${domToken(wsKey)}-${domToken(unit.key)}`;
-  const current = unit.rounds[unit.rounds.length - 1];
-  const roundOf = new Map(unit.rounds.flatMap((r) => r.cards.map((c) => [c.id, r.index])));
-  const { spot, hist } = unitCardSplit(unit, current, ui.wsCards, isHuman);
-  const showPanel = currentRoundPanel(panel, current);
-  const head = /* @__PURE__ */ jsxs34("button", {
+function unitHead(unit, open, bodyId, onToggle) {
+  const ref = unitRefText(unit);
+  return /* @__PURE__ */ jsxs35("button", {
     type: "button",
     className: "fc-sb-unit-head",
     "data-action": "toggle-unit",
     "aria-expanded": open ? "true" : "false",
-    "aria-controls": bodyId,
+    "aria-controls": open ? bodyId : undefined,
     "aria-label": unitAria(unit),
     title: unitAria(unit),
     onClick: onToggle,
     children: [
-      /* @__PURE__ */ jsx34(Icon, {
+      /* @__PURE__ */ jsx35(Icon, {
         name: "chev",
         className: "fc-sb-chev"
       }, "c"),
-      /* @__PURE__ */ jsx34("span", {
-        className: "fc-sb-unit-ico",
-        children: unitStatusIcon(unit, open)
-      }, "i"),
-      /* @__PURE__ */ jsx34("span", {
-        className: "fc-sb-unit-refwrap",
-        children: unitRef(unit)
-      }, "r"),
-      !open ? sep("s") : null,
-      /* @__PURE__ */ jsx34("span", {
-        className: "fc-sb-unit-title",
-        children: unit.title
-      }, "t"),
-      /* @__PURE__ */ jsx34("span", {
+      /* @__PURE__ */ jsxs35("span", {
+        className: "fc-sb-unit-main",
+        children: [
+          unit.title ? /* @__PURE__ */ jsx35("span", {
+            className: "fc-sb-unit-title",
+            children: unit.title
+          }, "t") : null,
+          /* @__PURE__ */ jsxs35("span", {
+            className: "fc-sb-unit-refrow",
+            children: [
+              /* @__PURE__ */ jsx35(GitIcon, {
+                kind: unitGitKind(unit),
+                tone: unitGitTone(unit.tone)
+              }, "g"),
+              /* @__PURE__ */ jsx35("span", {
+                className: unit.kind === "pr" ? "fc-sb-unit-ref" : "fc-sb-unit-ref fc-sb-branch",
+                title: ref,
+                children: ref
+              }, "r")
+            ]
+          }, "r")
+        ]
+      }, "m"),
+      /* @__PURE__ */ jsx35("span", {
         className: "fc-sb-badge",
         "data-tone": unit.tone,
         children: unit.badge
       }, "b")
     ]
   });
-  return /* @__PURE__ */ jsxs34("div", {
+}
+function currentRoundPanel(panel, current) {
+  return panel && panel.lanes.some((l) => current?.cards.some((c) => c.id === l.cardId)) ? panel : null;
+}
+function latestDur(cards, phase) {
+  const of = cards.filter((x) => x.phase === phase);
+  const c = of[of.length - 1];
+  const s = c ? c.active_duration_seconds ?? c.elapsed_seconds : null;
+  return typeof s === "number" && Number.isFinite(s) ? fmtDur(s) : null;
+}
+function selectedStage(choice, unit, current, wsCards) {
+  if (choice !== undefined)
+    return isUnitStage(choice) ? choice : "";
+  const urgent = current.filter((c) => needsInput(c) || isAttention(c, wsCards)).map((c) => c.phase);
+  return defaultUnitStage([...urgent, ...flowUrgentPhases(unit.flow)], unit.checks ? unit.flow.checks : null, unit.publishReady);
+}
+function unitBody(p, bodyId) {
+  const { unit, ui } = p;
+  const current = unit.rounds[unit.rounds.length - 1];
+  const currentCards = current?.cards || [];
+  const currentIds = new Set(currentCards.map((c) => c.id));
+  const hist = unit.cards.filter((c) => !currentIds.has(c.id));
+  const panel = currentRoundPanel(p.panel, current);
+  const sel = selectedStage(p.stage, unit, currentCards, ui.wsCards);
+  const detailId = `${bodyId}-detail`;
+  const pick = (s) => p.onStage(sel === s ? "" : s);
+  const roundOf = new Map(unit.rounds.flatMap((r) => r.cards.map((c) => [c.id, r.index])));
+  const durations = { build: latestDur(currentCards, "implement"), code: latestDur(currentCards, "verify-diff"), behavior: latestDur(currentCards, "verify-blackbox") };
+  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist };
+  return /* @__PURE__ */ jsxs35("div", {
+    className: "fc-sb-unit-body",
+    id: bodyId,
+    children: [
+      /* @__PURE__ */ jsx35(UnitPipeline, {
+        flow: unit.flow,
+        checks: unit.checks,
+        lanes: panel?.lanes || [],
+        durations,
+        git: unitGitKind(unit),
+        sel,
+        detailId,
+        onSelect: pick
+      }, "spine"),
+      sel ? /* @__PURE__ */ jsx35(UnitDetail, {
+        id: detailId,
+        stage: sel,
+        args,
+        onSelect: p.onStage
+      }, "detail") : null
+    ]
+  }, "body");
+}
+function DeliveryUnit(p) {
+  const { unit, open } = p;
+  const bodyId = `fc-sb-unit-${domToken(p.wsKey)}-${domToken(unit.key)}`;
+  return /* @__PURE__ */ jsxs35("div", {
     className: "fc-sb-unit",
     "data-unit": unit.key,
     "data-kind": unit.kind,
     "data-state": unit.state,
     "data-open": String(open),
     children: [
-      head,
-      open ? /* @__PURE__ */ jsxs34("div", {
-        className: "fc-sb-unit-body",
-        id: bodyId,
-        children: [
-          /* @__PURE__ */ jsx34(UnitPipeline, {
-            flow: unit.flow,
-            checks: unit.checks
-          }, "flow"),
-          spot.length || showPanel || arena ? /* @__PURE__ */ jsx34("div", {
-            className: "fc-sb-spot",
-            children: [
-              ...spot.map((c) => renderCard(c, roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, titleOverride: spotlightCardTitle(c, unit, spot) })),
-              arena ? /* @__PURE__ */ jsx34(ArenaStrip, {
-                ctx: ui.ctx,
-                arena
-              }, `arena:${arena.arena_id}`) : null,
-              showPanel ? /* @__PURE__ */ jsx34(PanelStrip, {
-                ctx: ui.ctx,
-                panel: showPanel,
-                tenant: ui.tenant
-              }, `panel:${showPanel.id}`) : null
-            ]
-          }, "spot") : null,
-          hist.length ? /* @__PURE__ */ jsx34(RoundHistoryGroup, {
-            wsKey,
-            unit,
-            cards: hist,
-            open: histOpen,
-            onToggle: onHist,
-            renderCard,
-            cardOpen: ui.cardOpen
-          }, "hist") : null
-        ]
-      }, "body") : null
+      unitHead(unit, open, bodyId, p.onToggle),
+      open ? unitBody(p, bodyId) : null
     ]
   });
 }
 
 // desktop-src/views/sidebar/InitiativeFramingStrip.tsx
-import { jsx as jsx35, jsxs as jsxs35 } from "react/jsx-runtime";
-var FRAME_LINK = /* @__PURE__ */ jsxs35("svg", {
-  className: "fc-sb-link",
-  viewBox: "0 0 22 8",
-  preserveAspectRatio: "none",
-  "aria-hidden": "true",
-  children: [
-    /* @__PURE__ */ jsx35("path", {
-      d: "M0 4H18"
-    }, "l"),
-    /* @__PURE__ */ jsx35("path", {
-      className: "h",
-      d: "M17 1 22 4 17 7Z"
-    }, "h")
-  ]
-});
-function FrameStep({ label, state }) {
-  let lead = null;
-  if (state === "done")
-    lead = /* @__PURE__ */ jsx35(SbIcon, {
-      name: "check"
-    });
-  else if (state === "running")
-    lead = /* @__PURE__ */ jsx35(Spinner, {});
-  else if (state === "awaiting")
-    lead = /* @__PURE__ */ jsx35("span", {
-      className: "fc-sb-adot",
-      "aria-hidden": "true"
-    });
-  else if (state === "attention")
-    lead = /* @__PURE__ */ jsx35(SbIcon, {
-      name: "x"
-    });
-  const word = state === "awaiting" ? " awaiting" : "";
-  return /* @__PURE__ */ jsxs35("span", {
+import { jsx as jsx36, jsxs as jsxs36 } from "react/jsx-runtime";
+function stripSteps(p) {
+  const { items } = phase1Strip(p.part.framing, p.mode);
+  if (!items.length)
+    return [/* @__PURE__ */ jsx36("span", {
+      className: "fc-sb-step",
+      "data-tone": "wait",
+      children: plural(p.part.sharedCards.length, "shared card", "shared cards")
+    }, "n")];
+  return items.map((i) => /* @__PURE__ */ jsxs36("span", {
     className: "fc-sb-step",
-    "data-state": state,
-    title: `${label}: ${STEP_WORD[state] || state}`,
+    "data-step": i.key,
+    "data-tone": i.tone,
     children: [
-      lead,
-      label + word,
-      state === "skipped" ? /* @__PURE__ */ jsx35("em", {
-        children: " skipped"
-      }, "e") : null
+      /* @__PURE__ */ jsx36("span", {
+        className: "fc-sb-sdot",
+        "aria-hidden": "true"
+      }),
+      i.label
     ]
-  });
+  }, i.key));
 }
-function frameSteps(f, mode) {
-  const steps = [];
-  if (f.define)
-    steps.push(/* @__PURE__ */ jsx35(FrameStep, {
-      label: mode.kind === "investigate" ? "Investigate" : "Define",
-      state: f.define
-    }, "define"));
-  if (f.design) {
-    if (steps.length)
-      steps.push(/* @__PURE__ */ jsx35("span", {
-        className: "fc-sb-linkwrap",
-        children: FRAME_LINK
-      }, "link"));
-    steps.push(/* @__PURE__ */ jsx35(FrameStep, {
-      label: "Design",
-      state: f.design
-    }, "design"));
-  }
-  return steps;
+function reportButton(p) {
+  const open = p.onReport;
+  return p.mode.kind === "investigate" && p.mode.reportExists && open ? /* @__PURE__ */ jsx36("div", {
+    className: "fc-sb-frame-acts",
+    children: /* @__PURE__ */ jsxs36("button", {
+      type: "button",
+      className: "fc-sb-btn",
+      "data-action": "open-report",
+      "aria-haspopup": "dialog",
+      title: "Open investigation.md (read-only)",
+      onClick: (e) => {
+        e?.stopPropagation?.();
+        open();
+      },
+      children: [
+        /* @__PURE__ */ jsx36(Icon, {
+          name: "doc",
+          size: 11
+        }, "i"),
+        "Open report"
+      ]
+    })
+  }, "report") : null;
 }
-function InitiativeFramingStrip({ ws, part, mode, open, onToggle, cards, arena, ctx, designCard, designState }) {
-  const bodyId = `fc-sb-frame-${domToken(ws.tenant || "__ungrouped")}`;
-  const steps = frameSteps(part.framing, mode);
-  return /* @__PURE__ */ jsxs35("div", {
+function InitiativeFramingStrip(p) {
+  const bodyId = `fc-sb-frame-${domToken(p.ws.tenant || "__ungrouped")}`;
+  const { attn } = phase1Strip(p.part.framing, p.mode);
+  return /* @__PURE__ */ jsxs36("div", {
     className: "fc-sb-frame",
-    "data-open": String(open),
+    "data-open": String(p.open),
+    "data-attn": attn ? "true" : undefined,
     children: [
-      /* @__PURE__ */ jsxs35("button", {
+      /* @__PURE__ */ jsxs36("button", {
         type: "button",
         className: "fc-sb-frame-toggle",
         "data-action": "toggle-frame",
-        "aria-expanded": open ? "true" : "false",
-        "aria-controls": bodyId,
-        onClick: onToggle,
+        "aria-expanded": p.open ? "true" : "false",
+        "aria-controls": p.open ? bodyId : undefined,
+        onClick: p.onToggle,
         children: [
-          /* @__PURE__ */ jsx35(Icon, {
+          /* @__PURE__ */ jsx36("span", {
+            className: "fc-sb-frame-steps",
+            children: stripSteps(p)
+          }, "s"),
+          /* @__PURE__ */ jsx36(Icon, {
             name: "chev",
             className: "fc-sb-chev"
-          }, "c"),
-          /* @__PURE__ */ jsx35("span", {
-            className: "fc-sb-frame-k",
-            children: "Shared"
-          }, "k"),
-          /* @__PURE__ */ jsx35("span", {
-            className: "fc-sb-frame-steps",
-            children: steps.length ? steps : /* @__PURE__ */ jsx35("span", {
-              className: "fc-sb-step",
-              "data-state": "skipped",
-              children: plural(part.sharedCards.length, "card", "cards")
-            })
-          }, "s")
+          }, "c")
         ]
       }, "t"),
-      designCard ? /* @__PURE__ */ jsx35("div", {
-        className: "fc-sb-frame-acts",
-        "data-card": designCard.id,
-        children: /* @__PURE__ */ jsx35(DesignApproval, {
-          ctx,
-          card: designCard,
-          state: designState
-        })
-      }, "acts") : null,
-      open && (cards.length || arena) ? /* @__PURE__ */ jsx35("div", {
+      p.open ? /* @__PURE__ */ jsx36("div", {
         className: "fc-sb-frame-cards",
         id: bodyId,
-        children: [...cards, arena ? /* @__PURE__ */ jsx35(ArenaStrip, {
-          ctx,
-          arena
-        }, `arena:${arena.arena_id}`) : null]
+        children: [
+          p.designCard ? /* @__PURE__ */ jsx36("div", {
+            className: "fc-sb-frame-acts",
+            "data-card": p.designCard.id,
+            children: /* @__PURE__ */ jsx36(DesignApproval, {
+              ctx: p.ctx,
+              card: p.designCard,
+              state: p.designState
+            })
+          }, "acts") : null,
+          ...p.cards,
+          p.arena ? /* @__PURE__ */ jsx36(ArenaStrip, {
+            ctx: p.ctx,
+            arena: p.arena
+          }, `arena:${p.arena.arena_id}`) : null,
+          reportButton(p)
+        ]
       }, "cards") : null
     ]
   });
 }
 
 // desktop-src/views/sidebar/InitiativeHeader.tsx
-import { jsx as jsx36, jsxs as jsxs36 } from "react/jsx-runtime";
+import { jsx as jsx37, jsxs as jsxs37 } from "react/jsx-runtime";
 function ArchiveWorkstreamConfirm({ id, count, busy, err, canConfirm, onConfirm, onCancel }) {
   const cancelRef = useRef(null);
   useEffect(() => {
@@ -10993,7 +11011,7 @@ function ArchiveWorkstreamConfirm({ id, count, busy, err, canConfirm, onConfirm,
     cancel();
   };
   const cards = `${count} ${count === 1 ? "card" : "cards"}`;
-  return /* @__PURE__ */ jsxs36("div", {
+  return /* @__PURE__ */ jsxs37("div", {
     className: "fc-sb-confirm fc-sb-ws-archive-confirm",
     id,
     role: "group",
@@ -11003,50 +11021,50 @@ function ArchiveWorkstreamConfirm({ id, count, busy, err, canConfirm, onConfirm,
     onClick: (e) => e?.stopPropagation?.(),
     onKeyDown,
     children: [
-      err ? /* @__PURE__ */ jsx36(Banner, {
+      err ? /* @__PURE__ */ jsx37(Banner, {
         tone: "bad",
         title: "Not archived.",
         children: archiveErrorText(err)
       }, "e") : null,
-      /* @__PURE__ */ jsxs36("p", {
+      /* @__PURE__ */ jsxs37("p", {
         className: "fc-sb-confirm-q",
         children: [
-          /* @__PURE__ */ jsx36("b", {
+          /* @__PURE__ */ jsx37("b", {
             children: "Archive workstream?"
           }, "b"),
           ` Archives ${cards} in this workstream.`
         ]
       }, "q"),
-      /* @__PURE__ */ jsxs36("div", {
+      /* @__PURE__ */ jsxs37("div", {
         className: "fc-sb-confirm-note",
         children: [
-          /* @__PURE__ */ jsx36(Icon, {
+          /* @__PURE__ */ jsx37(Icon, {
             name: "archive",
             size: 11
           }),
-          /* @__PURE__ */ jsx36("span", {
+          /* @__PURE__ */ jsx37("span", {
             children: "Leaves the sidebar; PRs and branches are untouched."
           })
         ]
       }, "n"),
-      /* @__PURE__ */ jsxs36("div", {
+      /* @__PURE__ */ jsxs37("div", {
         className: "fc-sb-confirm-a",
         children: [
-          /* @__PURE__ */ jsxs36("button", {
+          /* @__PURE__ */ jsxs37("button", {
             type: "button",
             className: "fc-sb-btn fc-sb-btn--warn",
             "data-action": "archive-ws-confirm",
             disabled: busy || !canConfirm,
             onClick: confirm,
             children: [
-              busy ? /* @__PURE__ */ jsx36("span", {
+              busy ? /* @__PURE__ */ jsx37("span", {
                 className: "fc-spin",
                 "aria-hidden": "true"
               }, "s") : null,
               busy ? "Archiving…" : "Archive"
             ]
           }),
-          /* @__PURE__ */ jsx36("button", {
+          /* @__PURE__ */ jsx37("button", {
             type: "button",
             className: "fc-sb-btn",
             "data-action": "archive-ws-cancel",
@@ -11064,7 +11082,7 @@ function ArchiveWorkstreamConfirm({ id, count, busy, err, canConfirm, onConfirm,
   });
 }
 function archiveToggleButton(archive) {
-  return archive ? /* @__PURE__ */ jsx36("button", {
+  return archive ? /* @__PURE__ */ jsx37("button", {
     type: "button",
     className: "fc-sb-iconbtn fc-sb-ws-archive",
     "data-action": "archive-ws",
@@ -11079,104 +11097,60 @@ function archiveToggleButton(archive) {
       if (!archive.busy)
         archive.onToggle();
     },
-    children: /* @__PURE__ */ jsx36(Icon, {
+    children: /* @__PURE__ */ jsx37(Icon, {
       name: "archive"
     })
   }, "archive") : null;
 }
-function prChipsRow(ctx, prs) {
-  return prs.length ? /* @__PURE__ */ jsx36("div", {
-    className: "fc-sb-prs",
-    role: "group",
-    "aria-label": "Pull requests",
-    children: prs.map((pr) => /* @__PURE__ */ jsx36(PrChip, {
-      ctx,
-      pr
-    }, pr.key))
-  }, "prs") : null;
-}
-function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, onReport, archive }) {
+function InitiativeHeader({ ws, open, bodyId, badge, mode, unitCount, onToggle, archive }) {
   const badged = !!mode.kind && BADGED_MODES.has(mode.kind);
-  const meta = [
-    ws.name.repo ? /* @__PURE__ */ jsx36("span", {
-      className: "fc-sb-ws-repo",
-      children: ws.name.repo
-    }, "repo") : null,
-    ...part.summary.flatMap((s, i) => [
-      i || ws.name.repo ? sep(`s${i}`) : null,
-      /* @__PURE__ */ jsx36("span", {
-        className: s.tone ? `fc-sb-tone-${s.tone}` : undefined,
-        children: s.text
-      }, `p${i}`)
-    ])
-  ];
+  const title = [ws.tenant || "Ungrouped", ws.name.repo].filter(Boolean).join(" · ");
   return [
-    /* @__PURE__ */ jsxs36("div", {
+    /* @__PURE__ */ jsxs37("div", {
       className: "fc-sb-ws-head",
       children: [
-        /* @__PURE__ */ jsxs36("button", {
+        /* @__PURE__ */ jsxs37("button", {
           type: "button",
           className: "fc-sb-ws-toggle",
           "data-action": "toggle-ws",
           "aria-expanded": open ? "true" : "false",
           "aria-controls": bodyId,
-          title: ws.tenant || "Ungrouped",
+          title,
           onClick: onToggle,
           children: [
-            /* @__PURE__ */ jsx36(Icon, {
+            /* @__PURE__ */ jsx37(Icon, {
               name: "chev",
               className: "fc-sb-chev"
             }, "c"),
-            /* @__PURE__ */ jsx36("span", {
-              className: `fc-sb-tone-${WS_TONE[ws.state]}`,
-              children: /* @__PURE__ */ jsx36(Icon, {
-                name: WS_GLYPH[ws.state]
-              })
-            }, "g"),
-            /* @__PURE__ */ jsxs36("span", {
-              className: "fc-sb-ws-text",
-              children: [
-                /* @__PURE__ */ jsxs36("span", {
-                  className: "fc-sb-ws-labelrow",
-                  children: [
-                    /* @__PURE__ */ jsx36("span", {
-                      className: "fc-sb-ws-label",
-                      children: ws.name.slug
-                    }, "l"),
-                    badged ? /* @__PURE__ */ jsx36(ModePill, {
-                      mode,
-                      suffix: true
-                    }, "m") : null,
-                    badge ? /* @__PURE__ */ jsx36("span", {
-                      className: "fc-sb-badge",
-                      "data-tone": badge.tone,
-                      children: badge.text
-                    }, "b") : null
-                  ]
-                }, "lr"),
-                /* @__PURE__ */ jsx36("span", {
-                  className: "fc-sb-ws-meta",
-                  children: meta
-                }, "meta")
-              ]
-            }, "t")
+            /* @__PURE__ */ jsx37("span", {
+              className: "fc-sb-ws-label",
+              children: ws.name.slug
+            }, "l"),
+            badged ? /* @__PURE__ */ jsx37(ModePill, {
+              mode
+            }, "m") : null,
+            badge && !open ? /* @__PURE__ */ jsx37("span", {
+              className: "fc-sb-badge",
+              "data-tone": badge.tone,
+              children: badge.text
+            }, "b") : null,
+            unitCount ? /* @__PURE__ */ jsx37("span", {
+              className: "fc-sb-ws-count",
+              title: `${unitCount} ${unitCount === 1 ? "unit" : "units"}`,
+              children: `${unitCount}u`
+            }, "n") : null
           ]
         }, "tg"),
-        mode.kind === "investigate" ? /* @__PURE__ */ jsx36(ReportIndicator, {
-          mode,
-          onOpen: onReport
-        }, "report") : null,
         archiveToggleButton(archive)
       ]
-    }, "head"),
-    prChipsRow(ctx, part.prs)
+    }, "head")
   ];
 }
 
 // desktop-src/views/sidebar/PublishModal.tsx
-import { jsx as jsx37, jsxs as jsxs37 } from "react/jsx-runtime";
+import { jsx as jsx38, jsxs as jsxs38 } from "react/jsx-runtime";
 function copyShaButton(ctx, target, copied, setCopied) {
-  return /* @__PURE__ */ jsxs37("button", {
+  return /* @__PURE__ */ jsxs38("button", {
     type: "button",
     className: "fc-chip fc-copy-sha",
     "data-action": "copy-sha",
@@ -11190,7 +11164,7 @@ function copyShaButton(ctx, target, copied, setCopied) {
       }
     },
     children: [
-      /* @__PURE__ */ jsx37(Icon, {
+      /* @__PURE__ */ jsx38(Icon, {
         name: copied ? "check" : "copy",
         size: 10
       }, "i"),
@@ -11200,30 +11174,30 @@ function copyShaButton(ctx, target, copied, setCopied) {
 }
 function publishFacts(target, verification, sha, copyButton) {
   return [
-    ["Repository", /* @__PURE__ */ jsx37("code", {
+    ["Repository", /* @__PURE__ */ jsx38("code", {
       children: target.repo
     })],
-    ["Branch", [/* @__PURE__ */ jsx37("code", {
+    ["Branch", [/* @__PURE__ */ jsx38("code", {
       children: target.branch
-    }, "b"), " → ", /* @__PURE__ */ jsx37("code", {
+    }, "b"), " → ", /* @__PURE__ */ jsx38("code", {
       children: target.base_branch || "default branch"
     }, "base")]],
     ["Verified head", [
-      /* @__PURE__ */ jsx37("span", {
+      /* @__PURE__ */ jsx38("span", {
         className: "fc-chip",
         "data-field": "head",
         title: target.head_sha,
-        children: /* @__PURE__ */ jsx37("code", {
+        children: /* @__PURE__ */ jsx38("code", {
           children: sha
         })
       }, "sha"),
       copyButton
     ]],
-    ["Local verification", /* @__PURE__ */ jsxs37("span", {
+    ["Local verification", /* @__PURE__ */ jsxs38("span", {
       className: "fc-chip",
       "data-tone": "ok",
       children: [
-        /* @__PURE__ */ jsx37(Icon, {
+        /* @__PURE__ */ jsx38(Icon, {
           name: "check",
           size: 10
         }),
@@ -11236,16 +11210,16 @@ var publishedPrUrl = (done) => typeof done.url === "string" && /^https:\/\//i.te
 function publishedModal(v, done, onClose) {
   const { ctx, target, form, sha, titleRef } = v;
   const url = publishedPrUrl(done);
-  return /* @__PURE__ */ jsxs37(ConfirmModal, {
+  return /* @__PURE__ */ jsxs38(ConfirmModal, {
     id: "fc-publish",
     title: "PR published",
     sub: "Readback confirmed on GitHub.",
     onClose,
     initialFocusRef: titleRef,
     lastRef: titleRef,
-    foot: (close) => [/* @__PURE__ */ jsx37("span", {
+    foot: (close) => [/* @__PURE__ */ jsx38("span", {
       className: "fc-spacer"
-    }, "s"), /* @__PURE__ */ jsx37("button", {
+    }, "s"), /* @__PURE__ */ jsx38("button", {
       type: "button",
       className: "fc-btn fc-btn--primary",
       ref: titleRef,
@@ -11254,20 +11228,20 @@ function publishedModal(v, done, onClose) {
       children: "Done"
     }, "d")],
     children: [
-      /* @__PURE__ */ jsx37(Banner, {
+      /* @__PURE__ */ jsx38(Banner, {
         tone: "ok",
         icon: "check",
         title: `${target.repo} #${done.pr_number ?? "?"} is open${form.draft ? " as a draft" : ""}.`,
         children: form.title
       }, "ok"),
-      /* @__PURE__ */ jsxs37("dl", {
+      /* @__PURE__ */ jsxs38("dl", {
         className: "fc-m-facts",
         children: [
-          /* @__PURE__ */ jsx37("dt", {
+          /* @__PURE__ */ jsx38("dt", {
             children: "Pull request"
           }),
-          /* @__PURE__ */ jsx37("dd", {
-            children: url ? /* @__PURE__ */ jsxs37("a", {
+          /* @__PURE__ */ jsx38("dd", {
+            children: url ? /* @__PURE__ */ jsxs38("a", {
               className: "fc-chip",
               "data-tone": "ok",
               href: url,
@@ -11280,30 +11254,30 @@ function publishedModal(v, done, onClose) {
               },
               children: [
                 url.replace(/^https:\/\//, ""),
-                /* @__PURE__ */ jsx37(Icon, {
+                /* @__PURE__ */ jsx38(Icon, {
                   name: "ext",
                   size: 10
                 }, "e")
               ]
             }) : `#${done.pr_number ?? "?"}`
           }),
-          /* @__PURE__ */ jsx37("dt", {
+          /* @__PURE__ */ jsx38("dt", {
             children: "Head"
           }),
-          /* @__PURE__ */ jsxs37("dd", {
+          /* @__PURE__ */ jsxs38("dd", {
             children: [
-              /* @__PURE__ */ jsx37("code", {
+              /* @__PURE__ */ jsx38("code", {
                 children: sha
               }),
               " (unchanged)"
             ]
           }),
-          /* @__PURE__ */ jsx37("dt", {
+          /* @__PURE__ */ jsx38("dt", {
             children: "Trail"
           }),
-          /* @__PURE__ */ jsxs37("dd", {
+          /* @__PURE__ */ jsxs38("dd", {
             children: [
-              /* @__PURE__ */ jsx37("code", {
+              /* @__PURE__ */ jsx38("code", {
                 children: "publish_pr"
               }),
               " · actor human"
@@ -11317,15 +11291,15 @@ function publishedModal(v, done, onClose) {
 function publishFormFoot(v, close) {
   const { busy, err } = v;
   return [
-    /* @__PURE__ */ jsx37("span", {
+    /* @__PURE__ */ jsx38("span", {
       className: "fc-m-note",
       "aria-live": "polite",
       children: busy ? "Publishing… pushing branch and reading the PR back" : ""
     }, "n"),
-    /* @__PURE__ */ jsx37("span", {
+    /* @__PURE__ */ jsx38("span", {
       className: "fc-spacer"
     }, "s"),
-    /* @__PURE__ */ jsx37("button", {
+    /* @__PURE__ */ jsx38("button", {
       type: "button",
       className: "fc-btn",
       "data-action": "cancel-modal",
@@ -11333,7 +11307,7 @@ function publishFormFoot(v, close) {
       onClick: close,
       children: "Cancel"
     }, "c"),
-    /* @__PURE__ */ jsxs37("button", {
+    /* @__PURE__ */ jsxs38("button", {
       type: "button",
       className: "fc-btn fc-btn--primary",
       ref: v.goRef,
@@ -11341,10 +11315,10 @@ function publishFormFoot(v, close) {
       disabled: busy,
       onClick: v.submit,
       children: [
-        busy ? /* @__PURE__ */ jsx37("span", {
+        busy ? /* @__PURE__ */ jsx38("span", {
           className: "fc-spin",
           "aria-hidden": "true"
-        }, "sp") : /* @__PURE__ */ jsx37(Icon, {
+        }, "sp") : /* @__PURE__ */ jsx38(Icon, {
           name: "up",
           size: 12
         }, "i"),
@@ -11356,17 +11330,17 @@ function publishFormFoot(v, close) {
 var attrText = (v) => v == null ? undefined : String(v);
 function publishDriftDetail(drift, err, sha) {
   return [
-    drift.observed ? /* @__PURE__ */ jsxs37("span", {
+    drift.observed ? /* @__PURE__ */ jsxs38("span", {
       "data-field": "drift",
       children: [
         "The branch is now at ",
-        /* @__PURE__ */ jsx37("code", {
+        /* @__PURE__ */ jsx38("code", {
           "data-field": "observed-head",
           title: attrText(drift.observed),
           children: shortSha(drift.observed)
         }, "o"),
         ", not the verified ",
-        /* @__PURE__ */ jsx37("code", {
+        /* @__PURE__ */ jsx38("code", {
           "data-field": "verified-head",
           title: attrText(drift.expected),
           children: shortSha(drift.expected)
@@ -11375,7 +11349,7 @@ function publishDriftDetail(drift, err, sha) {
       ]
     }, "h") : publishErrorText(err, sha),
     " Your title and body are kept.",
-    drift.message ? /* @__PURE__ */ jsx37("span", {
+    drift.message ? /* @__PURE__ */ jsx38("span", {
       className: "fc-banner-detail",
       "data-field": "server-detail",
       children: drift.message
@@ -11383,22 +11357,22 @@ function publishDriftDetail(drift, err, sha) {
   ];
 }
 function publishErrorBanner(err, drift, sha) {
-  return /* @__PURE__ */ jsx37(Banner, {
+  return /* @__PURE__ */ jsx38(Banner, {
     tone: "bad",
     title: err.status ? `${err.status} · ${drift?.observed ? "Head drifted" : PUBLISH_ERROR_TITLES[err.status] || "Publish failed"}` : "Publish failed",
     children: drift ? publishDriftDetail(drift, err, sha) : `${publishErrorText(err, sha)} Your title and body are kept.`
   }, "err");
 }
 function publishTitleField(v) {
-  return /* @__PURE__ */ jsxs37("div", {
+  return /* @__PURE__ */ jsxs38("div", {
     className: "fc-field",
     "data-field": "title",
     children: [
-      /* @__PURE__ */ jsx37("label", {
+      /* @__PURE__ */ jsx38("label", {
         htmlFor: "fc-pp-title",
         children: "PR title"
       }),
-      /* @__PURE__ */ jsx37("input", {
+      /* @__PURE__ */ jsx38("input", {
         id: "fc-pp-title",
         ref: v.titleRef,
         className: "fc-input",
@@ -11409,7 +11383,7 @@ function publishTitleField(v) {
         "aria-describedby": v.titleErr ? "fc-pp-title-e" : undefined,
         onChange: (ev) => v.set("title", ev?.target?.value ?? "")
       }),
-      v.titleErr ? /* @__PURE__ */ jsx37("span", {
+      v.titleErr ? /* @__PURE__ */ jsx38("span", {
         className: "fc-field-err",
         id: "fc-pp-title-e",
         children: "A title is required."
@@ -11418,21 +11392,21 @@ function publishTitleField(v) {
   }, "title");
 }
 function publishBodyField(v) {
-  return /* @__PURE__ */ jsxs37("div", {
+  return /* @__PURE__ */ jsxs38("div", {
     className: "fc-field",
     "data-field": "body",
     children: [
-      /* @__PURE__ */ jsxs37("label", {
+      /* @__PURE__ */ jsxs38("label", {
         htmlFor: "fc-pp-body",
         children: [
           "PR body",
-          /* @__PURE__ */ jsx37("span", {
+          /* @__PURE__ */ jsx38("span", {
             className: "fc-field-hint",
             children: " (optional)"
           }, "o")
         ]
       }),
-      /* @__PURE__ */ jsx37("textarea", {
+      /* @__PURE__ */ jsx38("textarea", {
         id: "fc-pp-body",
         className: "fc-input",
         rows: 6,
@@ -11444,10 +11418,10 @@ function publishBodyField(v) {
   }, "body");
 }
 function publishDraftField(v) {
-  return /* @__PURE__ */ jsxs37("label", {
+  return /* @__PURE__ */ jsxs38("label", {
     className: "fc-chk",
     children: [
-      /* @__PURE__ */ jsx37("input", {
+      /* @__PURE__ */ jsx38("input", {
         type: "checkbox",
         "data-field": "draft",
         checked: !!v.form.draft,
@@ -11500,10 +11474,10 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
   const v = { ctx, target, form, sha, busy, err, titleErr, titleRef, goRef, set, submit };
   if (done)
     return publishedModal(v, done, onClose);
-  return /* @__PURE__ */ jsx37(ConfirmModal, {
+  return /* @__PURE__ */ jsx38(ConfirmModal, {
     id: "fc-publish",
     title: "Publish PR to GitHub",
-    sub: ["Pushes the verified branch to ", /* @__PURE__ */ jsx37("code", {
+    sub: ["Pushes the verified branch to ", /* @__PURE__ */ jsx38("code", {
       children: "origin"
     }, "o"), " and opens a pull request."],
     busy,
@@ -11511,34 +11485,34 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
     initialFocusRef: titleRef,
     lastRef: goRef,
     foot: (close) => publishFormFoot(v, close),
-    children: /* @__PURE__ */ jsxs37("form", {
+    children: /* @__PURE__ */ jsxs38("form", {
       className: "fc-m-form",
       noValidate: true,
       onSubmit: submit,
       children: [
         err ? publishErrorBanner(err, drift, sha) : null,
-        /* @__PURE__ */ jsx37("dl", {
+        /* @__PURE__ */ jsx38("dl", {
           className: "fc-m-facts",
-          children: facts.flatMap(([k, val]) => [/* @__PURE__ */ jsx37("dt", {
+          children: facts.flatMap(([k, val]) => [/* @__PURE__ */ jsx38("dt", {
             children: k
-          }, `${k}-t`), /* @__PURE__ */ jsx37("dd", {
+          }, `${k}-t`), /* @__PURE__ */ jsx38("dd", {
             children: val
           }, `${k}-d`)])
         }, "facts"),
         publishTitleField(v),
         publishBodyField(v),
         publishDraftField(v),
-        /* @__PURE__ */ jsxs37("p", {
+        /* @__PURE__ */ jsxs38("p", {
           className: "fc-m-shield",
           children: [
-            /* @__PURE__ */ jsx37(Icon, {
+            /* @__PURE__ */ jsx38(Icon, {
               name: "shield",
               size: 12
             }),
-            /* @__PURE__ */ jsxs37("span", {
+            /* @__PURE__ */ jsxs38("span", {
               children: [
                 "The server re-checks that ",
-                /* @__PURE__ */ jsx37("code", {
+                /* @__PURE__ */ jsx38("code", {
                   children: sha
                 }, "s"),
                 " is still the verified head. If the branch moved, nothing is pushed."
@@ -11706,24 +11680,24 @@ function reportView(data) {
 }
 
 // desktop-src/components/MarkdownView.tsx
-import { jsx as jsx38, jsxs as jsxs38 } from "react/jsx-runtime";
+import { jsx as jsx39, jsxs as jsxs39 } from "react/jsx-runtime";
 function renderInline(text, ctx) {
   return parseInlineMarkdown(text).map((t, i) => {
     if (t.type === "code")
-      return /* @__PURE__ */ jsx38("code", {
+      return /* @__PURE__ */ jsx39("code", {
         children: t.text
       }, i);
     if (t.type === "strong")
-      return /* @__PURE__ */ jsx38("strong", {
+      return /* @__PURE__ */ jsx39("strong", {
         children: t.text
       }, i);
     if (t.type === "em")
-      return /* @__PURE__ */ jsx38("em", {
+      return /* @__PURE__ */ jsx39("em", {
         children: t.text
       }, i);
     if (t.type === "link" && typeof t.href === "string") {
       const href = t.href;
-      return /* @__PURE__ */ jsx38("a", {
+      return /* @__PURE__ */ jsx39("a", {
         href,
         target: "_blank",
         rel: "noopener noreferrer",
@@ -11741,48 +11715,48 @@ function renderMarkdown(src, ctx) {
   return parseMarkdownBlocks(src).map((b, i) => {
     if (b.type === "heading") {
       const Heading = `h${b.level}`;
-      return /* @__PURE__ */ jsx38(Heading, {
+      return /* @__PURE__ */ jsx39(Heading, {
         children: renderInline(b.text, ctx)
       }, i);
     }
     if (b.type === "code")
-      return /* @__PURE__ */ jsx38("pre", {
+      return /* @__PURE__ */ jsx39("pre", {
         "data-lang": b.lang || undefined,
-        children: /* @__PURE__ */ jsx38("code", {
+        children: /* @__PURE__ */ jsx39("code", {
           children: b.text
         })
       }, i);
     if (b.type === "quote")
-      return /* @__PURE__ */ jsx38("blockquote", {
-        children: /* @__PURE__ */ jsx38("p", {
+      return /* @__PURE__ */ jsx39("blockquote", {
+        children: /* @__PURE__ */ jsx39("p", {
           children: renderInline(b.text, ctx)
         })
       }, i);
     if (b.type === "rule")
-      return /* @__PURE__ */ jsx38("hr", {}, i);
+      return /* @__PURE__ */ jsx39("hr", {}, i);
     if (b.type === "list") {
       const List = b.ordered ? "ol" : "ul";
-      return /* @__PURE__ */ jsx38(List, {
-        children: b.items.map((it, j) => /* @__PURE__ */ jsx38("li", {
+      return /* @__PURE__ */ jsx39(List, {
+        children: b.items.map((it, j) => /* @__PURE__ */ jsx39("li", {
           children: renderInline(it, ctx)
         }, j))
       }, i);
     }
     if (b.type === "table") {
-      return /* @__PURE__ */ jsx38("div", {
+      return /* @__PURE__ */ jsx39("div", {
         className: "fc-md-table",
-        children: /* @__PURE__ */ jsxs38("table", {
+        children: /* @__PURE__ */ jsxs39("table", {
           children: [
-            /* @__PURE__ */ jsx38("thead", {
-              children: /* @__PURE__ */ jsx38("tr", {
-                children: b.head.map((c, j) => /* @__PURE__ */ jsx38("th", {
+            /* @__PURE__ */ jsx39("thead", {
+              children: /* @__PURE__ */ jsx39("tr", {
+                children: b.head.map((c, j) => /* @__PURE__ */ jsx39("th", {
                   children: renderInline(c, ctx)
                 }, j))
               })
             }),
-            /* @__PURE__ */ jsx38("tbody", {
-              children: b.rows.map((r, k) => /* @__PURE__ */ jsx38("tr", {
-                children: r.map((c, j) => /* @__PURE__ */ jsx38("td", {
+            /* @__PURE__ */ jsx39("tbody", {
+              children: b.rows.map((r, k) => /* @__PURE__ */ jsx39("tr", {
+                children: r.map((c, j) => /* @__PURE__ */ jsx39("td", {
                   children: renderInline(c, ctx)
                 }, j))
               }, k))
@@ -11791,26 +11765,26 @@ function renderMarkdown(src, ctx) {
         })
       }, i);
     }
-    return /* @__PURE__ */ jsx38("p", {
+    return /* @__PURE__ */ jsx39("p", {
       children: renderInline(b.text, ctx)
     }, i);
   });
 }
 
 // desktop-src/views/sidebar/ReportModal.tsx
-import { jsx as jsx39, jsxs as jsxs39 } from "react/jsx-runtime";
+import { jsx as jsx40, jsxs as jsxs40 } from "react/jsx-runtime";
 function reportErrorBody(error, onRetry) {
   const e = describeSaveError(error);
-  return /* @__PURE__ */ jsx39(Banner, {
+  return /* @__PURE__ */ jsx40(Banner, {
     tone: "bad",
     title: e.status ? `Couldn’t load the report (${e.status}).` : "Couldn’t load the report.",
-    action: /* @__PURE__ */ jsxs39("button", {
+    action: /* @__PURE__ */ jsxs40("button", {
       type: "button",
       className: "fc-btn fc-btn--s",
       "data-action": "retry-report",
       onClick: onRetry,
       children: [
-        /* @__PURE__ */ jsx39(Icon, {
+        /* @__PURE__ */ jsx40(Icon, {
           name: "retry",
           size: 11
         }),
@@ -11821,35 +11795,35 @@ function reportErrorBody(error, onRetry) {
   });
 }
 function reportLoadingBody() {
-  return /* @__PURE__ */ jsxs39("div", {
+  return /* @__PURE__ */ jsxs40("div", {
     className: "fc-m-skel",
     "aria-busy": "true",
     children: [
-      /* @__PURE__ */ jsx39("span", {
+      /* @__PURE__ */ jsx40("span", {
         style: { width: "60%" }
       }),
-      /* @__PURE__ */ jsx39("span", {}),
-      /* @__PURE__ */ jsx39("span", {
+      /* @__PURE__ */ jsx40("span", {}),
+      /* @__PURE__ */ jsx40("span", {
         style: { width: "90%" }
       }),
-      /* @__PURE__ */ jsx39("span", {
+      /* @__PURE__ */ jsx40("span", {
         style: { width: "70%" }
       })
     ]
   });
 }
 function reportMissingBody() {
-  return /* @__PURE__ */ jsxs39("div", {
+  return /* @__PURE__ */ jsxs40("div", {
     className: "fc-trail-state",
     "data-state": "missing",
     children: [
-      /* @__PURE__ */ jsx39("h3", {
+      /* @__PURE__ */ jsx40("h3", {
         children: "Report not written yet"
       }),
-      /* @__PURE__ */ jsxs39("p", {
+      /* @__PURE__ */ jsxs40("p", {
         children: [
           "The investigation hasn’t produced ",
-          /* @__PURE__ */ jsx39("code", {
+          /* @__PURE__ */ jsx40("code", {
             children: "investigation.md"
           }),
           " yet. It appears here once the investigate card finishes."
@@ -11860,40 +11834,40 @@ function reportMissingBody() {
 }
 function reportPopulatedBody(view, ctx) {
   return [
-    /* @__PURE__ */ jsxs39("div", {
+    /* @__PURE__ */ jsxs40("div", {
       className: "fc-m-meta",
       children: [
-        /* @__PURE__ */ jsxs39("span", {
+        /* @__PURE__ */ jsxs40("span", {
           className: "fc-chip",
           "data-field": "filename",
           children: [
-            /* @__PURE__ */ jsx39(Icon, {
+            /* @__PURE__ */ jsx40(Icon, {
               name: "doc",
               size: 11
             }),
             "investigation.md"
           ]
         }),
-        /* @__PURE__ */ jsx39("span", {
+        /* @__PURE__ */ jsx40("span", {
           className: "fc-m-note",
           children: [view.updated ? `updated ${view.updated}` : null, view.truncated ? `${fmtKiB(view.shownBytes)} of ${fmtKiB(view.sizeBytes)}` : fmtKiB(view.sizeBytes)].filter(Boolean).join(" · ")
         })
       ]
     }, "meta"),
-    view.truncated ? /* @__PURE__ */ jsx39(Banner, {
+    view.truncated ? /* @__PURE__ */ jsx40(Banner, {
       tone: "warn",
       role: "note",
       title: "Truncated at the 256 KiB cap.",
       children: "The end of the report isn’t shown."
     }, "trunc") : null,
-    view.redacted ? /* @__PURE__ */ jsx39(Banner, {
+    view.redacted ? /* @__PURE__ */ jsx40(Banner, {
       tone: "info",
       icon: "shield",
       role: "note",
       title: "Redacted.",
       children: "Lines the information barrier restricts were withheld before display."
     }, "red") : null,
-    /* @__PURE__ */ jsx39("article", {
+    /* @__PURE__ */ jsx40("article", {
       className: "fc-md",
       "aria-label": "Investigation report",
       children: renderMarkdown(view.content, ctx)
@@ -11921,10 +11895,10 @@ function ReportModal({ ctx, tenant, label, onClose }) {
   });
   const view = q?.data != null ? reportView(q.data) : null;
   const { state, body } = reportContent(!!(q?.isError && q?.data == null), q?.error, view, ctx, () => retryQuery(q, queryClient, key));
-  return /* @__PURE__ */ jsx39(ConfirmModal, {
+  return /* @__PURE__ */ jsx40(ConfirmModal, {
     id: "fc-report",
     title: "Investigation report",
-    sub: [/* @__PURE__ */ jsx39("code", {
+    sub: [/* @__PURE__ */ jsx40("code", {
       children: label
     }, "c"), " · investigate · read-only"],
     size: "wide",
@@ -11932,20 +11906,20 @@ function ReportModal({ ctx, tenant, label, onClose }) {
     initialFocusRef: closeRef,
     lastRef: closeRef,
     foot: (close) => [
-      /* @__PURE__ */ jsxs39("span", {
+      /* @__PURE__ */ jsxs40("span", {
         className: "fc-m-note",
         children: [
-          /* @__PURE__ */ jsx39(Icon, {
+          /* @__PURE__ */ jsx40(Icon, {
             name: "shield",
             size: 12
           }),
           "Read-only. Rendered as plain elements; HTML in the file is shown as text."
         ]
       }, "n"),
-      /* @__PURE__ */ jsx39("span", {
+      /* @__PURE__ */ jsx40("span", {
         className: "fc-spacer"
       }, "s"),
-      /* @__PURE__ */ jsx39("button", {
+      /* @__PURE__ */ jsx40("button", {
         type: "button",
         className: "fc-btn",
         ref: closeRef,
@@ -11954,7 +11928,7 @@ function ReportModal({ ctx, tenant, label, onClose }) {
         children: "Close"
       }, "c")
     ],
-    children: /* @__PURE__ */ jsx39("div", {
+    children: /* @__PURE__ */ jsx40("div", {
       className: "fc-m-report",
       "data-state": state,
       children: body
@@ -11963,7 +11937,7 @@ function ReportModal({ ctx, tenant, label, onClose }) {
 }
 
 // desktop-src/views/sidebar/Workstream.tsx
-import { jsx as jsx40 } from "react/jsx-runtime";
+import { jsx as jsx41 } from "react/jsx-runtime";
 function workstreamTrail(trail, tenant) {
   const wsTrail = trail?.status === "ready" ? trail.byTenant.get(tenant || "") || [] : [];
   const trailRows = trail?.status === "ready" ? wsTrail : null;
@@ -11988,7 +11962,7 @@ function humanChecks(wsCards, panels, trailRows) {
   const needsHuman = (c) => canPublish(c) || awaitsDesign(c);
   return { canPublish, designOf, awaitsDesign, needsHuman };
 }
-var wsDefaultOpen = (state, humanTurn, done) => state !== "completed" || humanTurn || done;
+var wsDefaultOpen = (state, humanTurn) => state !== "completed" || humanTurn;
 function archiveVisibility(archiveOpen, canArchive, archivePinned) {
   const showArchive = archiveOpen && (canArchive || archivePinned);
   return { showArchive, closeStale: archiveOpen && !showArchive };
@@ -12011,12 +11985,12 @@ function wsSectionProps(ws, mode, humanTurn, open) {
   };
 }
 function wsModalEl(ctx, ws, modal, onClose) {
-  return !modal ? null : modal.kind === "report" ? /* @__PURE__ */ jsx40(ReportModal, {
+  return !modal ? null : modal.kind === "report" ? /* @__PURE__ */ jsx41(ReportModal, {
     ctx,
     tenant: ws.tenant,
     label: ws.name.slug,
     onClose
-  }, "modal") : /* @__PURE__ */ jsx40(PublishModal, {
+  }, "modal") : /* @__PURE__ */ jsx41(PublishModal, {
     ctx,
     card: modal.card,
     target: modal.publish.target,
@@ -12031,32 +12005,31 @@ function designAwaitingCard(part, trailRows, designOf) {
   return trailRows ? part.sharedCards.filter((c) => designOf(c) === "awaiting").sort(newestFirst)[0] || null : null;
 }
 function framingStrip(a, arenas, renderCard, designAwaiting, fo) {
-  const { ctx, ws, part, mode, filtering } = a;
-  const showFrame = part.sharedCards.length && (!filtering || part.sharedVisible.length);
-  return showFrame ? /* @__PURE__ */ jsx40(InitiativeFramingStrip, {
+  const { ctx, ws, part, mode } = a;
+  return part.sharedCards.length || mode.kind === "investigate" ? /* @__PURE__ */ jsx41(InitiativeFramingStrip, {
     ws,
     part,
     mode,
     ctx,
     open: fo.open,
     onToggle: fo.toggle,
-    cards: sortCards(part.sharedVisible, ws.wsCards).map((c) => renderCard(c, 0)),
+    cards: sortCards(part.sharedCards, ws.wsCards).map((c) => renderCard(c, 0)),
     arena: sharedArenaOf(arenas, part),
-    designCard: designAwaiting && (!filtering || part.sharedVisible.includes(designAwaiting)) ? designAwaiting : null,
-    designState: "awaiting"
+    designCard: designAwaiting,
+    designState: "awaiting",
+    onReport: a.onReport
   }, "frame") : null;
 }
 function workstreamBody(a) {
   const { ctx, ws, ui, wsKey: key, part, panels, mode, filtering, designOf, needsHuman } = a;
   const arenas = computeWorkstreamArenas(ws.tenant, ws.wsCards, ui.arenas);
   const toggleCard = (id) => ui.setCardOpen({ ...ui.cardOpen, [id]: !ui.cardOpen[id] });
-  const reveal = a.done || ui.phase !== "all";
   const disc = (k, dflt) => {
-    const isOpen = ui.discOpen[k] ?? (reveal || dflt);
+    const isOpen = ui.discOpen[k] ?? dflt;
     return { open: isOpen, toggle: () => ui.setDiscOpen({ ...ui.discOpen, [k]: !isOpen }) };
   };
   const designAwaiting = designAwaitingCard(part, a.trailRows, designOf);
-  const renderCard = (c, round, spot = {}) => /* @__PURE__ */ jsx40(CardRow, {
+  const renderCard = (c, round, spot = {}) => /* @__PURE__ */ jsx41(CardRow, {
     ctx,
     card: c,
     wsCards: ws.wsCards,
@@ -12081,8 +12054,10 @@ function workstreamBody(a) {
   const units = part.units.filter((u) => !filtering || u.visible.length).map((u) => {
     const ids = new Set(u.cards.map((c) => c.id));
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete);
-    const ho = disc(`hist:${key}:${u.key}`, false);
-    return /* @__PURE__ */ jsx40(DeliveryUnit, {
+    const ho = disc(`hist:${key}:${u.key}`, true);
+    const sk = `stage:${key}:${u.key}`;
+    const onStage = (stage) => ui.setStageOpen({ ...ui.stageOpen, [sk]: stage });
+    return /* @__PURE__ */ jsx41(DeliveryUnit, {
       wsKey: key,
       unit: u,
       ui: unitUi,
@@ -12091,23 +12066,20 @@ function workstreamBody(a) {
       histOpen: ho.open,
       onHist: ho.toggle,
       renderCard,
-      isHuman: needsHuman,
       panel: panelOfUnit(panels, u),
-      arena: arenaOfCards(arenas, ids)
+      arena: arenaOfCards(arenas, ids),
+      stage: ui.stageOpen[sk],
+      onStage
     }, `unit:${u.key}`);
   });
   const fo = disc(`frame:${key}`, part.framing.defaultOpen);
-  return /* @__PURE__ */ jsx40("div", {
+  return /* @__PURE__ */ jsx41("div", {
     className: "fc-sb-ws-body",
     id: a.bodyId,
     children: [
       framingStrip(a, arenas, renderCard, designAwaiting, fo),
-      units.length ? /* @__PURE__ */ jsx40("div", {
-        className: "fc-sb-units-h",
-        children: `Delivery units · ${units.length}`
-      }, "uh") : null,
       ...units,
-      filtering ? null : /* @__PURE__ */ jsx40(TrailStrip, {
+      filtering ? null : /* @__PURE__ */ jsx41(TrailStrip, {
         tenant: ws.tenant || "",
         trail: ui.trail,
         open: !!ui.trailOpen[key],
@@ -12133,9 +12105,8 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const ws = { ...wsIn, state: initiativeState(wsIn.state, part.units) };
   const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows);
   const humanTurn = ws.wsCards.some(needsHuman);
-  const done = ui.status === "done";
-  const filtering = ui.status !== "all" || ui.phase !== "all";
-  const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn, done);
+  const filtering = ui.status !== "all";
+  const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn);
   const mode = workstreamMode(ws.tenant, ui.workstreams, ws.wsCards, wsTrail);
   const onReport = reportOpener(mode, ws.tenant, () => setModal({ kind: "report" }));
   const canArchive = canArchiveWorkstream(ws);
@@ -12173,12 +12144,12 @@ function Workstream({ ctx, ws: wsIn, ui }) {
     }
   };
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => archiveOpen ? closeArchive() : setArchiveOpen(true) });
-  const head = InitiativeHeader({ ctx, ws, part, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, onReport, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
+  const head = InitiativeHeader({ ws, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, unitCount: part.units.length, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
   if (closeStale)
     setArchiveOpen(false);
   if (showArchive) {
-    head.splice(1, 0, /* @__PURE__ */ jsx40(ArchiveWorkstreamConfirm, {
+    head.splice(1, 0, /* @__PURE__ */ jsx41(ArchiveWorkstreamConfirm, {
       id: archiveId,
       count: ws.wsCards.length,
       busy: archiveBusy,
@@ -12191,83 +12162,55 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const sectionProps = wsSectionProps(ws, mode, humanTurn, open);
   const modalEl = wsModalEl(ctx, ws, modal, () => setModal(null));
   if (!open)
-    return /* @__PURE__ */ jsx40("section", {
+    return /* @__PURE__ */ jsx41("section", {
       ...sectionProps,
       children: [...head, modalEl]
     });
-  return /* @__PURE__ */ jsx40("section", {
+  return /* @__PURE__ */ jsx41("section", {
     ...sectionProps,
     children: [
       ...head,
-      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, done, filtering, designOf, needsHuman, onReport, setModal }),
+      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, onReport, setModal }),
       modalEl
     ]
   });
 }
 
 // desktop-src/views/sidebar/ThreadCardsPane.tsx
-import { jsx as jsx41, jsxs as jsxs40 } from "react/jsx-runtime";
-function paneScope(scopeChoice, sessionId) {
-  const scope = scopeChoice || (sessionId ? "thread" : "all");
-  const thread = scope === "thread";
-  return { scope, thread, enabled: !thread || !!sessionId };
-}
-var cardsQueryKey = (thread, sessionId) => ["factonio", "cards", thread ? sessionId || "__unfocused__" : "all"];
-function paneCards(enabled, query) {
-  const data = enabled ? query.data : undefined;
+import { jsx as jsx42, jsxs as jsxs41 } from "react/jsx-runtime";
+var cardsQueryKey = (sessionId) => ["factonio", "cards", sessionId || "all"];
+function paneCards(query) {
+  const data = query.data;
   const scoped = Array.isArray(data?.cards) ? data.cards : [];
-  const isError = enabled && !!query.isError;
-  const loading = enabled && data == null && !isError;
+  const isError = !!query.isError;
+  const loading = data == null && !isError;
   return { data, scoped, isError, loading };
 }
-function filterEmptyText(status, phase, count) {
-  const s = Object.fromEntries(STATUS_TILES.map(([v, l]) => [v, v === "all" ? "" : l]))[status] || "";
-  const p = phase === "all" ? "" : phase[0].toUpperCase() + phase.slice(1);
-  return `${[s, p].filter(Boolean).join(" · ")} hides all ${count} cards in this scope.`;
-}
 function paneWorkstreams(a) {
-  const { ctx, scoped, byTenant, status, phase, data } = a;
-  const visibleCards = filterCards(scoped, byTenant, status, phase);
+  const { ctx, scoped, byTenant, status, data } = a;
+  const visibleCards = filterCards(scoped, byTenant, status, "all");
   if (!visibleCards.length) {
-    return /* @__PURE__ */ jsx41(SidebarEmpty, {
+    return /* @__PURE__ */ jsx42(SidebarEmpty, {
       icon: "filter",
-      title: "No cards match these filters",
-      text: filterEmptyText(status, phase, scoped.length),
-      cta: "Clear filters",
-      onCta: a.clearFilters
+      title: "No active workstreams",
+      text: `Every workstream in this scope is complete (${scoped.length} cards).`,
+      cta: "Show all",
+      onCta: a.showAll
     });
   }
   const repos = [...new Set(scoped.filter((c) => c.pr?.repo).map((c) => c.pr.repo))];
   const ui = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas };
-  return groupWorkstreams(byTenant, visibleCards, repos).map((ws) => /* @__PURE__ */ jsx41(Workstream, {
+  return groupWorkstreams(byTenant, visibleCards, repos).map((ws) => /* @__PURE__ */ jsx42(Workstream, {
     ctx,
     ws,
     ui
   }, ws.tenant || "__ungrouped"));
 }
 function paneBody(a) {
-  if (a.thread && !a.sessionId) {
-    return /* @__PURE__ */ jsx41(SidebarEmpty, {
-      icon: "thread",
-      title: "No thread in focus",
-      text: "Open a chat thread to see its Factonio cards, or browse every session.",
-      cta: "Switch to All sessions",
-      onCta: () => a.setScope("all")
-    });
-  }
   if (a.loading)
-    return /* @__PURE__ */ jsx41(SidebarSkeleton, {});
-  if (!a.scoped.length && a.thread) {
-    return /* @__PURE__ */ jsx41(SidebarEmpty, {
-      icon: "inbox",
-      title: "No cards in this thread",
-      text: "Factonio hasn’t created cards for this thread yet.",
-      cta: "Show All sessions",
-      onCta: () => a.setScope("all")
-    });
-  }
+    return /* @__PURE__ */ jsx42(SidebarSkeleton, {});
   if (!a.scoped.length)
-    return /* @__PURE__ */ jsx41(SidebarEmpty, {
+    return /* @__PURE__ */ jsx42(SidebarEmpty, {
       icon: "inbox",
       title: "No Factonio cards yet",
       text: "Cards appear here once Factonio starts a workstream."
@@ -12280,85 +12223,80 @@ function staleCardsBanner(isError, dataUpdatedAt, hasData) {
   const updated = Number(dataUpdatedAt) || 0;
   const mins = updated ? Math.max(0, Math.round((Date.now() - updated) / 60000)) : null;
   const text = hasData ? `Couldn’t refresh cards. Showing results from ${mins == null ? "earlier" : `${mins} min ago`}; retrying every 15s.` : "Couldn’t refresh cards; retrying every 15s.";
-  return /* @__PURE__ */ jsxs40("div", {
+  return /* @__PURE__ */ jsxs41("div", {
     className: "fc-sb-banner",
     role: "status",
     children: [
-      /* @__PURE__ */ jsx41(Icon, {
+      /* @__PURE__ */ jsx42(Icon, {
         name: "attention"
       }),
-      /* @__PURE__ */ jsx41("span", {
+      /* @__PURE__ */ jsx42("span", {
         children: text
       })
     ]
   });
 }
-function ThreadCardsPane({ ctx, visible = true }) {
-  const sessionId = useValue(host.state.focusedStoredSessionId) || null;
-  const [scopeChoice, setScope] = usePersistedChoice(ctx, "sidebar.scope", SCOPES, null);
-  const [status, setStatusChoice] = usePersistedChoice(ctx, "sidebar.status", STATUS_FILTERS, "all");
-  const [phase, setPhase] = usePersistedChoice(ctx, "sidebar.phase", PHASE_FILTERS, "all");
-  const [wsOpenByMode, setWsOpenByMode] = useState({ other: {}, done: {} });
-  const [discOpenByMode, setDiscOpenByMode] = useState({ other: {}, done: {} });
-  const [cardOpen, setCardOpen] = useState({});
-  const doneMode = status === "done" ? "done" : "other";
-  const wsOpen = wsOpenByMode[doneMode] || {};
-  const setWsOpen = (next) => setWsOpenByMode({ ...wsOpenByMode, [doneMode]: next });
-  const discOpen = discOpenByMode[doneMode] || {};
-  const setDiscOpen = (next) => setDiscOpenByMode({ ...discOpenByMode, [doneMode]: next });
-  const setStatus = (next) => {
-    if (next === "done" && status !== "done") {
-      setWsOpenByMode({ ...wsOpenByMode, done: {} });
-      setDiscOpenByMode({ ...discOpenByMode, done: {} });
-    }
-    setStatusChoice(next);
-  };
-  const { scope, thread, enabled } = paneScope(scopeChoice, sessionId);
-  const poll = visible ? CARDS_POLL_MS : false;
-  const query = useQuery({
-    queryKey: cardsQueryKey(thread, sessionId),
-    queryFn: () => ctx.rest(thread ? `/cards?session_id=${encodeURIComponent(String(sessionId))}` : "/cards"),
-    enabled,
+function headerCounts(loading, scoped, byTenant, data) {
+  if (loading)
+    return null;
+  const ws = workstreamFilterCounts([...byTenant.values()].map((cs) => wsState(cs)));
+  return { ...ws, hot: hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) };
+}
+function useScopedCards(ctx, sessionId, poll) {
+  const threadQuery = useQuery({
+    queryKey: cardsQueryKey(sessionId),
+    queryFn: () => ctx.rest(`/cards?session_id=${encodeURIComponent(String(sessionId))}`),
+    enabled: !!sessionId,
     refetchInterval: poll
   });
+  const threadCards = threadQuery.data?.cards;
+  const thread = !!sessionId && !(Array.isArray(threadCards) && threadCards.length === 0);
+  const allQuery = useQuery({
+    queryKey: cardsQueryKey(null),
+    queryFn: () => ctx.rest("/cards"),
+    enabled: !thread,
+    refetchInterval: poll
+  });
+  return { query: thread ? threadQuery : allQuery, thread };
+}
+function ThreadCardsPane({ ctx, visible = true }) {
+  const sessionId = useValue(host.state.focusedStoredSessionId) || null;
+  const [status, setStatus] = usePersistedChoice(ctx, "sidebar.status", SIDEBAR_FILTERS, "all");
+  const [wsOpen, setWsOpen] = useState({});
+  const [discOpen, setDiscOpen] = useState({});
+  const [cardOpen, setCardOpen] = useState({});
+  const [stageOpen, setStageOpen] = useState({});
   const [trailOpen, setTrailOpen] = useState({});
+  const poll = visible ? CARDS_POLL_MS : false;
+  const { query, thread } = useScopedCards(ctx, sessionId, poll);
   const trailQuery = useQuery({
     queryKey: TRAIL_QUERY_KEY,
     queryFn: () => ctx.rest(`/trail?limit=${TRAIL_LIMIT}`),
     refetchInterval: poll
   });
   const trail = sidebarTrail(trailQuery, useQueryClient());
-  const { data, scoped, isError, loading } = paneCards(enabled, query);
+  const { data, scoped, isError, loading } = paneCards(query);
   const byTenant = groupBy(scoped, (c) => c.tenant || "");
-  const n = loading ? null : statusCounts(scoped, byTenant);
-  const clearFilters = () => {
-    setStatus("all");
-    setPhase("all");
-  };
-  const ui = { status, phase, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, trail, trailOpen, setTrailOpen };
-  const body = paneBody({ ctx, thread, sessionId, loading, scoped, byTenant, status, phase, data, setScope, clearFilters, ui });
+  const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen };
+  const body = paneBody({ ctx, loading, scoped, byTenant, status, data, showAll: () => setStatus("all"), ui });
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null);
-  return /* @__PURE__ */ jsxs40("div", {
+  return /* @__PURE__ */ jsxs41("div", {
     className: "fc-sb",
-    "data-scope": scope,
+    "data-scope": thread ? "thread" : "all",
     "data-visible": String(!!visible),
     children: [
-      /* @__PURE__ */ jsx41(SidebarHeader, {
-        n,
-        scope,
-        setScope,
+      /* @__PURE__ */ jsx42(SidebarHeader, {
+        n: headerCounts(loading, scoped, byTenant, data),
         status,
-        setStatus,
-        phase,
-        setPhase
+        setStatus
       }),
-      loading ? /* @__PURE__ */ jsx41("div", {
+      loading ? /* @__PURE__ */ jsx42("div", {
         className: "fc-sb-progress",
         role: "progressbar",
         "aria-label": "Loading cards"
       }) : null,
       banner,
-      /* @__PURE__ */ jsx41("div", {
+      /* @__PURE__ */ jsx42("div", {
         className: "fc-sb-body",
         "aria-busy": loading ? "true" : "false",
         children: body
@@ -12368,25 +12306,25 @@ function ThreadCardsPane({ ctx, visible = true }) {
 }
 
 // desktop-src/views/sidebar/FactonioSidebar.tsx
-import { jsx as jsx42 } from "react/jsx-runtime";
+import { jsx as jsx43 } from "react/jsx-runtime";
 function LiveVisibleThreadCardsPane({ ctx }) {
   const visible = useValue(host.paneVisibility(PANE_ID));
-  return /* @__PURE__ */ jsx42(ThreadCardsPane, {
+  return /* @__PURE__ */ jsx43(ThreadCardsPane, {
     ctx,
     visible: visible === true
   });
 }
 function FactonioSidebar({ ctx }) {
-  return typeof host.paneVisibility === "function" ? /* @__PURE__ */ jsx42(LiveVisibleThreadCardsPane, {
+  return typeof host.paneVisibility === "function" ? /* @__PURE__ */ jsx43(LiveVisibleThreadCardsPane, {
     ctx
-  }) : /* @__PURE__ */ jsx42(ThreadCardsPane, {
+  }) : /* @__PURE__ */ jsx43(ThreadCardsPane, {
     ctx,
     visible: true
   });
 }
 
 // desktop-src/index.tsx
-import { jsx as jsx43 } from "react/jsx-runtime";
+import { jsx as jsx44 } from "react/jsx-runtime";
 var desktop_src_default = {
   id: "factonio",
   name: "Factonio",
@@ -12400,7 +12338,7 @@ var desktop_src_default = {
         id: "page",
         area: ROUTES_AREA,
         data: { path: ROUTE_PATH },
-        render: () => /* @__PURE__ */ jsx43(FactonioPage, {
+        render: () => /* @__PURE__ */ jsx44(FactonioPage, {
           ctx
         })
       },
@@ -12441,7 +12379,7 @@ var desktop_src_default = {
           hideOnly: true,
           dock: { pane: "files", pos: "center", enforce: true }
         },
-        render: () => /* @__PURE__ */ jsx43(FactonioSidebar, {
+        render: () => /* @__PURE__ */ jsx44(FactonioSidebar, {
           ctx
         })
       },
@@ -12449,14 +12387,14 @@ var desktop_src_default = {
         id: "status-pill",
         area: STATUSBAR_AREAS.right,
         order: 72,
-        render: () => /* @__PURE__ */ jsx43(StatusPill, {
+        render: () => /* @__PURE__ */ jsx44(StatusPill, {
           ctx
         })
       },
       {
         id: "your-turn",
         area: TRANSCRIPT_DIRECTIVE_AREA,
-        data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx43(YourTurnCard, {
+        data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx44(YourTurnCard, {
           ...props
         }) }
       }
@@ -12465,7 +12403,7 @@ var desktop_src_default = {
       id: "settings",
       title: "Factonio",
       icon: "circuit-board",
-      render: () => /* @__PURE__ */ jsx43(FactonioSettingsPage, {
+      render: () => /* @__PURE__ */ jsx44(FactonioSettingsPage, {
         ctx
       })
     });
@@ -12521,6 +12459,7 @@ export {
   safeMarkdownHref,
   scanEvidence,
   seedRepoDraft,
+  shouldShowPanelQuote,
   sparkPath,
   sparkPoints,
   spotlightCardTitle,

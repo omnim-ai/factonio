@@ -36,8 +36,6 @@ describe('phase glossary and tabs', () => {
     expect(C.WS_RANK).toEqual({ attention: 0, active: 1, completed: 2 })
     expect(C.HIST_KIND).toEqual({ implement: 'BUILD', 'verify-diff': 'CODE', 'verify-blackbox': 'BEHAVIOR' })
     expect(C.HIST_NAME).toEqual({ implement: 'Build', 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' })
-    expect(C.WS_GLYPH).toEqual({ attention: 'attention', active: 'running', completed: 'check' })
-    expect(C.WS_TONE).toEqual({ attention: 'attention', active: 'running', completed: 'done' })
   })
   test('property: every duration row has a label and a strictly increasing rank', () => {
     fc.assert(fc.property(fc.integer({ min: 1, max: C.PHASE_DURATION_ROWS.length - 1 }), i => {
@@ -145,11 +143,8 @@ describe('metrics, filters and modes', () => {
   test('sets and filters', () => {
     expect([...C.QUEUED]).toEqual(['ready', 'todo', 'review'])
     expect([...C.REJECT_VERDICTS]).toEqual(['reject', 'fail', 'block', 'changes_requested'])
-    expect(C.SCOPES).toEqual(['thread', 'all'])
+    expect(C.SIDEBAR_FILTERS).toEqual(['all', 'open'])
     expect(C.STATUS_FILTERS).toEqual(['all', 'active', 'attention', 'done'])
-    expect(C.PHASE_FILTERS).toEqual(['all', 'define', 'design', 'implement', 'verify'])
-    expect(C.STATUS_TILES).toEqual([['all', 'All', 'All cards in scope'], ['active', 'Active', 'Running, queued and in review'], ['attention', 'Needs action', 'Active blockers and human actions'], ['done', 'Done', 'Cleanly completed']])
-    expect(C.PHASE_OPTIONS).toEqual([['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Build'], ['verify', 'Verify']])
   })
   test('workstream modes', () => {
     expect([...C.WORKSTREAM_KINDS]).toEqual(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])

@@ -274,7 +274,7 @@ export function mergedVerifyFallback(rounds: unknown, phase: VerifyPhase, panels
 }
 
 function unitGate(unit: UnitFlowInput | null | undefined, isMerged: unknown, panelHeld: boolean, ck: UnitChecks | null): UnitGate {
-  if (unit?.kind === 'local') return { label: 'Publish', state: unit.publishReady && !panelHeld && !ck?.blocked ? 'ready' : 'pending' }
+  if (unit?.kind === 'local') return { label: 'Publish PR', state: unit.publishReady && !panelHeld && !ck?.blocked ? 'ready' : 'pending' }
   return isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Merge Gate', state: 'pending' }
 }
 
@@ -407,7 +407,7 @@ function settledStatus(cards: readonly Card[], f: UnitFacts): UnitStatusView {
 }
 
 function unitStatus(cards: readonly Card[], wsCards: LooseCards, f: UnitFacts): UnitStatusView {
-  if (f.human) return { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish' }
+  if (f.human) return { state: 'human', tone: 'warn', badge: 'Ready to publish', word: 'ready to publish' }
   if (cards.some(needsInput)) return { state: 'needs_input', tone: 'warn', badge: 'Needs reply', word: 'needs your reply' }
   return attentionStatus(cards, wsCards) ?? settledStatus(cards, f)
 }
@@ -498,7 +498,7 @@ function framingSteps(shared: readonly Card[], wsCards: LooseCards, trailRows: T
   const define = sharedStep(shared.filter(c => c.phase === 'define'), wsCards)
   if (!designCards.length) design = hasUnits && define ? 'skipped' : null
   const busy = shared.some(c => statusBucket(c, wsCards) !== 'done')
-  return { define, design, defaultOpen: !hasUnits || busy || design === 'awaiting' }
+  return { define, design, defaultOpen: busy || design === 'awaiting' }
 }
 
 const defineTone = (define: string) => (define === 'done' ? 'done' : define === 'attention' ? 'attention' : undefined)
@@ -605,7 +605,9 @@ export function statusBucket(c: Card, wsCards: LooseCards): StatusBucket {
   return 'active'
 }
 
+// `open` (the sidebar's Active pill) keeps every card that is not cleanly done.
 export function matchStatus(c: Card, f: string, wsCards: LooseCards) {
+  if (f === 'open') return statusBucket(c, wsCards) !== 'done'
   return f === 'all' || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards) === f
 }
 
@@ -747,9 +749,9 @@ export function unitAria(unit: Unit) {
 }
 
 export function wsBadge(ws: { wsCards: Card[] }, canPublish: (c: Card) => boolean, awaitsDesign: (c: Card) => boolean) {
-  if (ws.wsCards.some(needsInput)) return { tone: 'warn', text: 'needs reply' }
-  if (ws.wsCards.some(canPublish)) return { tone: 'info', text: 'ready to publish' }
-  if (ws.wsCards.some(awaitsDesign)) return { tone: 'info', text: 'approve design' }
+  if (ws.wsCards.some(needsInput)) return { tone: 'warn', text: 'Needs reply' }
+  if (ws.wsCards.some(canPublish)) return { tone: 'warn', text: 'Ready to publish' }
+  if (ws.wsCards.some(awaitsDesign)) return { tone: 'warn', text: 'Approve design' }
   return null
 }
 

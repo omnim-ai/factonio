@@ -14,6 +14,7 @@ export function ReevalButton({ label, state, onRun }: { label: string; state: Ac
     }}>
     {busy ? <span key="s" className="fc-spin" aria-hidden="true" /> : <Icon key="i" name="retry" size={11} />}
     <span key="l" className="fc-sb-reeval-l">{busy ? 'Evaluating' : 'Re-evaluate'}</span>
+    <span key="s" className="fc-sb-reeval-s" aria-hidden="true">{busy ? 'Checking' : 'Re-check'}</span>
   </button>
 }
 

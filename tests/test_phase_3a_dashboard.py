@@ -364,7 +364,10 @@ const unit = (n, extra = {}) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}
   cardsState = { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates } } }, isLoading: false, isError: false }
   trailState = { data: { decisions: [] }, isLoading: false, isError: false }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
-  const tree = expandDisclosures(m, m.render())
+  let tree = expandDisclosures(m, m.render())
+  // The Automated Checks breakdown (`why`) lives in the stage's detail strip: select it on each unit.
+  const nUnits = findAll(tree, n => n.props.className === 'fc-sb-unit').length
+  for (let i = 0; i < nUnits; i++) tree = selectStage(m, tree, i, 'checks')
   const strings = (node, out = []) => {
     if (node == null || typeof node === 'boolean') return out
     if (typeof node !== 'object') { out.push(String(node)); return out }
@@ -379,7 +382,7 @@ const unit = (n, extra = {}) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}
   R.units = Object.fromEntries(findAll(tree, n => n.props.className === 'fc-sb-unit').map(h => {
     const u = h.node
     const f = find(u, n => n.props.className === 'fc-vf')?.node
-    const checks = f && find(f, n => n.props.className === 'fc-vf-checks')?.node
+    const checks = f && find(f, n => String(n.props.className || '').split(' ').includes('fc-vf-checks'))?.node
     return [u.props['data-unit'], {
       state: u.props['data-state'], open: u.props['data-open'],
       badge: norm(find(u, n => n.props.className === 'fc-sb-badge').node),
@@ -387,9 +390,10 @@ const unit = (n, extra = {}) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}
       nodes: f ? findAll(f, n => typeof n.props['data-node'] === 'string').map(x => [x.node.props['data-node'], x.node.props['data-state']]) : [],
       checks: checks ? { status: checks.props['data-status'], fast: checks.props['data-fast'] ?? null,
         rows: findAll(checks, n => n.props.className === 'fc-vf-ck').map(x => [x.node.props['data-check'], x.node.props['data-state'], norm(x.node)]),
-        why: (() => { const w = find(checks, n => n.props.className === 'fc-vf-why'); return w ? [norm(w.node), w.node.props.role ?? null] : null })(),
-        word: norm(find(checks, n => n.props.className === 'fc-vf-ck-word').node) } : null,
+        why: (() => { const w = find(u, n => n.props.className === 'fc-vf-why'); return w ? [norm(w.node), w.node.props.role ?? null] : null })(),
+        word: norm(find(checks, n => String(n.props.className || '').split(' ').includes('fc-vf-ck-word')).node) } : null,
       spinners: findAll(u, n => ['fc-vf-spin', 'fc-sb-spin'].includes(n.props.className)).length,
+      sweeps: findAll(u, n => n.props.className === 'fc-vf-sweep').length,
     }]
   }))
   const all = strings(tree)
@@ -565,7 +569,8 @@ class TestAutomatedChecksDesktop(unittest.TestCase):
         u = self.r["units"]
         blocked = u["pr:acme/api#85"]
         self.assertEqual((blocked["state"], blocked["badge"], blocked["open"], blocked["held"]), ("attention", "Blocked", "true", "fail"))
-        self.assertEqual(blocked["nodes"], [["build", "done"], ["code", "held"], ["behavior", "held"], ["gate", "pending"]])
+        # The A2 spine puts the Automated Checks stage (status in `data-status`) between Build and the split.
+        self.assertEqual(blocked["nodes"], [["build", "done"], ["checks", None], ["code", "held"], ["behavior", "held"], ["gate", "pending"]])
         self.assertEqual(blocked["checks"]["rows"], [["harness", "fail", "Harness 2/3 : failed"], ["formal", "pass", "Formal Check pass : passed"],
                                                      ["ci", "skipped", "CI skipped : skipped"]])
         self.assertEqual(blocked["checks"]["why"], ["AI checks held · Harness failed (2/3 checks passed)", "status"])
@@ -577,9 +582,10 @@ class TestAutomatedChecksDesktop(unittest.TestCase):
         self.assertEqual(wait["checks"]["why"], ["Waiting on GitHub CI · 2 checks pending", "status"])
         fast = u["pr:acme/api#84"]
         self.assertEqual((fast["state"], fast["held"], fast["checks"]["fast"], fast["checks"]["word"]), ("running", None, "true", "fast-path"))
-        self.assertEqual(fast["nodes"], [["build", "done"], ["code", "running"], ["behavior", "fast"], ["gate", "pending"]])
+        self.assertEqual(fast["nodes"], [["build", "done"], ["checks", None], ["code", "running"], ["behavior", "fast"], ["gate", "pending"]])
         self.assertEqual(fast["checks"]["why"], ["Behavior Check covered by Harness", None])
-        self.assertEqual(fast["spinners"], 1, "one live spinner per expanded unit")
+        # A2 calm spine: the running Code tile's 1px sweep is the unit's only live cue; nothing spins.
+        self.assertEqual((fast["spinners"], fast["sweeps"]), (0, 1))
 
     def test_rendered_copy_has_no_internal_jargon_or_raw_ids(self):
         self.assertEqual(self.r["jargon"], [])

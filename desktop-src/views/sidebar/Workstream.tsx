@@ -33,13 +33,15 @@ type WsModal = { kind: 'report' } | { kind: 'publish'; card: Card; publish: Elig
 /** Sidebar-wide filter, disclosure and data state shared by every workstream. */
 export interface SidebarUi {
   status: string
-  phase: string
   wsOpen: OpenMap
   setWsOpen: (next: OpenMap) => void
   discOpen: OpenMap
   setDiscOpen: (next: OpenMap) => void
   cardOpen: OpenMap
   setCardOpen: (next: OpenMap) => void
+  /** Each unit's selected spine stage (`''` closes its detail strip; absent opens the default). */
+  stageOpen: Readonly<Record<string, string>>
+  setStageOpen: (next: Readonly<Record<string, string>>) => void
   trail: ReturnType<typeof sidebarTrail>
   trailOpen: OpenMap
   setTrailOpen: (next: OpenMap) => void
@@ -79,7 +81,7 @@ function humanChecks(wsCards: Card[], panels: WsPanels, trailRows: TrailDecision
   return { canPublish, designOf, awaitsDesign, needsHuman }
 }
 
-const wsDefaultOpen = (state: string, humanTurn: boolean, done: boolean) => state !== 'completed' || humanTurn || done
+const wsDefaultOpen = (state: string, humanTurn: boolean) => state !== 'completed' || humanTurn
 
 // A card that starts running closes an untried confirmation; once Archive was attempted the
 // strip stays (Confirm disabled) so a 409 refusal survives the refetch until dismissed.
@@ -137,7 +139,6 @@ interface WorkstreamBodyArgs {
   panels: WsPanels
   mode: WsMode
   trailRows: TrailDecision[] | null
-  done: boolean
   filtering: boolean
   designOf: (c: Card) => DesignState
   needsHuman: (c: Card) => boolean
@@ -145,11 +146,11 @@ interface WorkstreamBodyArgs {
   setModal: (modal: WsModal | null) => void
 }
 
+// The shared Phase 1 / 1b strip shows whenever the workstream has framing cards or is an investigation.
 function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, renderCard: RenderCard, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
-  const { ctx, ws, part, mode, filtering } = a
-  const showFrame = part.sharedCards.length && (!filtering || part.sharedVisible.length)
-  return showFrame
-    ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} ctx={ctx} open={fo.open} onToggle={fo.toggle} cards={sortCards(part.sharedVisible, ws.wsCards).map((c: Card) => renderCard(c, 0))} arena={sharedArenaOf(arenas, part)} designCard={designAwaiting && (!filtering || part.sharedVisible.includes(designAwaiting)) ? designAwaiting : null} designState="awaiting" />
+  const { ctx, ws, part, mode } = a
+  return part.sharedCards.length || mode.kind === 'investigate'
+    ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} ctx={ctx} open={fo.open} onToggle={fo.toggle} cards={sortCards(part.sharedCards, ws.wsCards).map((c: Card) => renderCard(c, 0))} arena={sharedArenaOf(arenas, part)} designCard={designAwaiting} designState="awaiting" onReport={a.onReport} />
     : null
 }
 
@@ -157,10 +158,8 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   const { ctx, ws, ui, wsKey: key, part, panels, mode, filtering, designOf, needsHuman } = a
   const arenas = computeWorkstreamArenas(ws.tenant, ws.wsCards, ui.arenas)
   const toggleCard = (id: string) => ui.setCardOpen({ ...ui.cardOpen, [id]: !ui.cardOpen[id] })
-  // Done and any phase filter open every disclosure by default so each matching card renders.
-  const reveal = a.done || ui.phase !== 'all'
   const disc = (k: string, dflt: boolean) => {
-    const isOpen = ui.discOpen[k] ?? (reveal || dflt)
+    const isOpen = ui.discOpen[k] ?? dflt
     return { open: isOpen, toggle: () => ui.setDiscOpen({ ...ui.discOpen, [k]: !isOpen }) }
   }
   const designAwaiting = designAwaitingCard(part, a.trailRows, designOf)
@@ -172,14 +171,15 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   const units = part.units.filter((u: WsPart['units'][number]) => !filtering || u.visible.length).map((u: WsPart['units'][number]) => {
     const ids = new Set(u.cards.map((c: Card) => c.id))
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete)
-    const ho = disc(`hist:${key}:${u.key}`, false)
-    return <DeliveryUnit key={`unit:${u.key}`} wsKey={key} unit={u} ui={unitUi} open={uo.open} onToggle={uo.toggle} histOpen={ho.open} onHist={ho.toggle} renderCard={renderCard} isHuman={needsHuman} panel={panelOfUnit(panels, u)} arena={arenaOfCards(arenas, ids)} />
+    const ho = disc(`hist:${key}:${u.key}`, true)
+    const sk = `stage:${key}:${u.key}`
+    const onStage = (stage: string) => ui.setStageOpen({ ...ui.stageOpen, [sk]: stage })
+    return <DeliveryUnit key={`unit:${u.key}`} wsKey={key} unit={u} ui={unitUi} open={uo.open} onToggle={uo.toggle} histOpen={ho.open} onHist={ho.toggle} renderCard={renderCard} panel={panelOfUnit(panels, u)} arena={arenaOfCards(arenas, ids)} stage={ui.stageOpen[sk]} onStage={onStage} />
   })
   const fo = disc(`frame:${key}`, part.framing.defaultOpen)
   return <div key="body" className="fc-sb-ws-body" id={a.bodyId}>
     {[
       framingStrip(a, arenas, renderCard, designAwaiting, fo),
-      units.length ? <div key="uh" className="fc-sb-units-h">{`Delivery units · ${units.length}`}</div> : null,
       ...units,
       filtering ? null : <TrailStrip key="trail" tenant={ws.tenant || ''} trail={ui.trail} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
     ]}
@@ -203,9 +203,8 @@ export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: Work
   const ws: WorkstreamGroup = { ...wsIn, state: initiativeState(wsIn.state, part.units) }
   const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows)
   const humanTurn = ws.wsCards.some(needsHuman)
-  const done = ui.status === 'done'
-  const filtering = ui.status !== 'all' || ui.phase !== 'all'
-  const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn, done)
+  const filtering = ui.status !== 'all'
+  const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn)
   const mode = workstreamMode(ws.tenant, ui.workstreams, ws.wsCards, wsTrail)
   const onReport = reportOpener(mode, ws.tenant, () => setModal({ kind: 'report' }))
   const canArchive = canArchiveWorkstream(ws)
@@ -239,7 +238,7 @@ export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: Work
     }
   }
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) })
-  const head = InitiativeHeader({ ctx, ws, part, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, onReport, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  const head = InitiativeHeader({ ws, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, unitCount: part.units.length, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned)
   if (closeStale) setArchiveOpen(false)
   if (showArchive) {
@@ -251,7 +250,7 @@ export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: Work
   return <section {...sectionProps}>
     {[
       ...head,
-      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, done, filtering, designOf, needsHuman, onReport, setModal }),
+      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, onReport, setModal }),
       modalEl
     ]}
   </section>

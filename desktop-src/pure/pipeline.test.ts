@@ -32,7 +32,7 @@ describe('word tables', () => {
 describe('gateNodeView', () => {
   test('merged, ready and anything else', () => {
     expect(gateNodeView({ label: 'Publish', state: 'merged' })).toEqual({ label: 'Merged', icon: 'merge', sub: null })
-    expect(gateNodeView({ label: 'Publish', state: 'ready' })).toEqual({ label: 'Publish', icon: 'publish', sub: 'ready' })
+    expect(gateNodeView({ label: 'Publish PR', state: 'ready' })).toEqual({ label: 'Publish PR', icon: 'publish', sub: 'ready' })
     expect(gateNodeView({ label: 'Merge Gate', state: 'waiting' })).toEqual({ label: 'Merge Gate', icon: 'ring', sub: 'waiting' })
     expect(gateNodeView({ label: '', state: '' })).toEqual({ label: '', icon: 'ring', sub: 'waiting' })
   })

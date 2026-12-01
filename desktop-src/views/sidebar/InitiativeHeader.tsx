@@ -1,16 +1,14 @@
-import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react'
 import { useEffect, useRef } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { Icon } from '../../components/Icons'
-import { ModePill, PrChip, ReportIndicator, sep } from '../../components/PrLink'
-import { BADGED_MODES, WS_GLYPH, WS_TONE } from '../../pure/constants'
+import { ModePill } from '../../components/PrLink'
+import { BADGED_MODES } from '../../pure/constants'
 import type { workstreamMode } from '../../pure/panels'
 import { archiveErrorText } from '../../pure/workstreams'
-import type { partitionWorkstreamUnits, wsBadge } from '../../pure/workstreams'
+import type { wsBadge } from '../../pure/workstreams'
 import type { ApiError } from '../../types/domain'
 
-type HeaderPart = ReturnType<typeof partitionWorkstreamUnits>
 type HeaderMode = ReturnType<typeof workstreamMode>
 
 /** The workstream fields the header reads. */
@@ -82,40 +80,21 @@ function archiveToggleButton(archive: ArchiveTrigger | null) {
     : null
 }
 
-function prChipsRow(ctx: PluginContext, prs: HeaderPart['prs']) {
-  return prs.length
-    ? <div key="prs" className="fc-sb-prs" role="group" aria-label="Pull requests">
-      {prs.map((pr: HeaderPart['prs'][number]) => <PrChip key={pr.key} ctx={ctx} pr={pr} />)}
-    </div>
-    : null
-}
-
-export function InitiativeHeader({ ctx, ws, part, open, bodyId, badge, mode, onToggle, onReport, archive }: { ctx: PluginContext; ws: HeaderWorkstream; part: HeaderPart; open: boolean; bodyId: string; badge: ReturnType<typeof wsBadge>; mode: HeaderMode; onToggle: () => void; onReport: (() => void) | null; archive: ArchiveTrigger | null }) {
+// Chevron, title, a mode tag for non-feature workstreams, the unit count (`Nu`), the folded
+// attention badge and the Archive trigger (non-running workstreams only).
+export function InitiativeHeader({ ws, open, bodyId, badge, mode, unitCount, onToggle, archive }: { ws: HeaderWorkstream; open: boolean; bodyId: string; badge: ReturnType<typeof wsBadge>; mode: HeaderMode; unitCount: number; onToggle: () => void; archive: ArchiveTrigger | null }) {
   const badged = !!mode.kind && BADGED_MODES.has(mode.kind)
-  const meta = [
-    ws.name.repo ? <span key="repo" className="fc-sb-ws-repo">{ws.name.repo}</span> : null,
-    ...part.summary.flatMap((s: HeaderPart['summary'][number], i: number) => [
-      i || ws.name.repo ? sep(`s${i}`) : null,
-      <span key={`p${i}`} className={s.tone ? `fc-sb-tone-${s.tone}` : undefined}>{s.text}</span>
-    ])
-  ]
+  const title = [ws.tenant || 'Ungrouped', ws.name.repo].filter(Boolean).join(' · ')
   return [
     <div key="head" className="fc-sb-ws-head">
-      <button key="tg" type="button" className="fc-sb-ws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} aria-controls={bodyId} title={ws.tenant || 'Ungrouped'} onClick={onToggle}>
+      <button key="tg" type="button" className="fc-sb-ws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} aria-controls={bodyId} title={title} onClick={onToggle}>
         <Icon key="c" name="chev" className="fc-sb-chev" />
-        <span key="g" className={`fc-sb-tone-${WS_TONE[ws.state]}`}><Icon name={WS_GLYPH[ws.state]} /></span>
-        <span key="t" className="fc-sb-ws-text">
-          <span key="lr" className="fc-sb-ws-labelrow">
-            <span key="l" className="fc-sb-ws-label">{ws.name.slug}</span>
-            {badged ? <ModePill key="m" mode={mode} suffix={true} /> : null}
-            {badge ? <span key="b" className="fc-sb-badge" data-tone={badge.tone}>{badge.text}</span> : null}
-          </span>
-          <span key="meta" className="fc-sb-ws-meta">{meta}</span>
-        </span>
+        <span key="l" className="fc-sb-ws-label">{ws.name.slug}</span>
+        {badged ? <ModePill key="m" mode={mode} /> : null}
+        {badge && !open ? <span key="b" className="fc-sb-badge" data-tone={badge.tone}>{badge.text}</span> : null}
+        {unitCount ? <span key="n" className="fc-sb-ws-count" title={`${unitCount} ${unitCount === 1 ? 'unit' : 'units'}`}>{`${unitCount}u`}</span> : null}
       </button>
-      {mode.kind === 'investigate' ? <ReportIndicator key="report" mode={mode} onOpen={onReport} /> : null}
       {archiveToggleButton(archive)}
-    </div>,
-    prChipsRow(ctx, part.prs)
+    </div>
   ]
 }
