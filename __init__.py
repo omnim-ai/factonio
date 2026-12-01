@@ -10,8 +10,9 @@ from typing import Any
 from .commands import register_cli
 from .config import AUX_TASK_SPECS, PLUGIN_ID, WORKER_PROFILE
 from .agent_tools import register_tools
-from .arena import add_spawn_listener
+from .arena import add_evaluate_listener, add_spawn_listener
 from .summary_hooks import (
+    on_arena_evaluated,
     on_arena_spawned,
     on_dispatch_tick_drain,
     on_task_blocked,
@@ -225,6 +226,7 @@ def _register_summary_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", on_worker_exited)
     ctx.register_hook("on_kanban_dispatch_tick", on_dispatch_tick_drain)
     add_spawn_listener(on_arena_spawned)
+    add_evaluate_listener(on_arena_evaluated)
 
 
 def _register_blueprints(ctx: Any) -> None:

@@ -282,6 +282,83 @@ class TestArenaTriggers(unittest.TestCase):
             self.assertFalse(_db(home).exists())
 
 
+class TestArenaEvaluateTriggers(unittest.TestCase):
+    def setUp(self) -> None:
+        from factonio import arena
+        from factonio.summary_hooks import on_arena_evaluated
+
+        patcher = mock.patch.object(arena, "_EVALUATE_LISTENERS", [on_arena_evaluated])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _arena(self, home: Path) -> dict[str, Any]:
+        from tests.test_arena import _spawn
+
+        _register(home)
+        return _spawn()
+
+    def test_failed_candidate_queues_one_idempotent_attention_row_for_that_card(self):
+        from factonio.arena import evaluate_arena
+
+        with isolated_hermes_home() as home:
+            res = self._arena(home)
+            failed = res["candidate_task_ids"][0]
+            _set_status(failed, "failed")
+            with _enabled() as kick:
+                self.assertEqual(evaluate_arena(arena_id=res["arena_id"])["status"], "needs_attention")
+                evaluate_arena(arena_id=res["arena_id"])
+                kick.assert_not_called()
+            self.assertEqual([(r["kind"], r["entity_key"], r["status"]) for r in _rows(home)],
+                             [("card_attention", failed, "pending")])
+            fields = _input(home, "card_attention", failed)
+            self.assertEqual((fields["event"], fields["role"], fields["status"], fields["phase"]),
+                             ("arena_needs_attention", "arena candidate", "failed", "define"))
+            self.assertNotIn(str(home), json.dumps(fields))
+
+    def test_cancelled_judge_is_the_attention_card(self):
+        from factonio.arena import evaluate_arena
+        from tests.test_arena import _finish_candidates
+
+        with isolated_hermes_home() as home:
+            res = self._arena(home)
+            _finish_candidates(res)
+            _set_status(res["judge_task_id"], "cancelled")
+            with _enabled():
+                evaluate_arena(arena_id=res["arena_id"])
+            self.assertEqual(_keys(home), [("card_attention", res["judge_task_id"])])
+            self.assertEqual(_input(home, "card_attention", res["judge_task_id"])["role"], "arena judge")
+
+    def test_in_progress_dashboard_polling_and_off_are_silent(self):
+        from factonio.arena import evaluate_arena, evaluate_arena_public
+
+        with isolated_hermes_home() as home:
+            res = self._arena(home)
+            with _enabled():
+                self.assertEqual(evaluate_arena(arena_id=res["arena_id"])["status"], "candidates_in_progress")
+            self.assertFalse(_db(home).exists())
+            _set_status(res["candidate_task_ids"][0], "failed")
+            evaluate_arena(arena_id=res["arena_id"])
+            self.assertFalse(_db(home).exists())
+            with _enabled():
+                self.assertEqual(evaluate_arena_public(arena_id=res["arena_id"])["arena"]["status"], "needs_attention")
+            self.assertFalse(_db(home).exists())
+
+    def test_listener_errors_are_contained(self):
+        from factonio import arena
+
+        def _boom(event: dict) -> None:
+            raise RuntimeError("listener down")
+
+        seen: list[dict] = []
+        with isolated_hermes_home() as home, mock.patch.object(arena, "_EVALUATE_LISTENERS", [_boom, seen.append]):
+            res = self._arena(home)
+            ev = arena.evaluate_arena(arena_id=res["arena_id"])
+        self.assertTrue(ev["ok"])
+        self.assertEqual((seen[0]["arena_id"], seen[0]["repo_slug"], seen[0]["status"]),
+                         (res["arena_id"], "acme-svc", "candidates_in_progress"))
+        self.assertNotIn("manifest_path", seen[0])
+
+
 def _gate(**kw: Any) -> dict[str, Any]:
     return {"ok": True, "repo": "Acme/Svc", "pr_number": 12, "title": "Add limiter", "ready_to_merge": False,
             "blockers": ["Failed checks: ci"], "blocker_tier": 3, "head_sha": "a" * 40, **kw}
@@ -471,6 +548,10 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             "on_kanban_worker_exited": summary_hooks.on_worker_exited,
             "on_kanban_dispatch_tick": summary_hooks.on_dispatch_tick_drain,
         })
+        from factonio.arena import _EVALUATE_LISTENERS, _SPAWN_LISTENERS
+
+        self.assertIn(summary_hooks.on_arena_spawned, _SPAWN_LISTENERS)
+        self.assertIn(summary_hooks.on_arena_evaluated, _EVALUATE_LISTENERS)
 
 
 class TestHookParityCheck(unittest.TestCase):
@@ -485,6 +566,17 @@ class TestHookParityCheck(unittest.TestCase):
         errors: list[str] = []
         integrity.check_hook_parity(errors)
         self.assertEqual(errors, [])
+
+    def test_hook_parity_check_runs_without_pyyaml(self):
+        import subprocess
+
+        probe = ("import sys; sys.modules['yaml'] = None; sys.path.insert(0, sys.argv[1]); "
+                 "import check_repo_integrity as i; errors = []; i.check_hook_parity(errors); "
+                 "assert errors == [], errors; assert 'kanban_task_blocked' in i.registered_hook_names("
+                 "open(sys.argv[2], encoding='utf-8').read())")
+        proc = subprocess.run([sys.executable, "-c", probe, str(PLUGIN_ROOT / "tools"), str(PLUGIN_ROOT / "__init__.py")],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class TestWatchdogAlertSummaries(unittest.TestCase):

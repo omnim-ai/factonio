@@ -18,7 +18,10 @@ import re
 import sys
 from pathlib import Path
 
-import yaml
+try:
+    from yaml import safe_load
+except ImportError:  # the unit-test runtime ships the Hermes ruamel-backed loader instead of PyYAML
+    from hermes_yaml import safe_load
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -45,7 +48,7 @@ def check_plugin_manifest(errors: list[str]) -> None:
     if not path.is_file():
         errors.append("Missing plugin.yaml")
         return
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         errors.append("plugin.yaml did not parse as a YAML mapping")
         return
@@ -73,7 +76,7 @@ def check_hook_parity(errors: list[str]) -> None:
     """`provides_hooks` must list exactly the hooks `__init__.py` registers, each once."""
     if not (REPO_ROOT / "plugin.yaml").is_file():
         return  # reported by check_plugin_manifest
-    data = yaml.safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+    data = safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
     declared = data.get("provides_hooks") if isinstance(data, dict) else None
     if not isinstance(declared, list) or not all(isinstance(h, str) for h in declared):
         errors.append("plugin.yaml provides_hooks must be a list of hook names")
@@ -119,7 +122,7 @@ def _check_skill_file(skill_md: Path, expected_name: str, errors: list[str]) -> 
     if len(parts) < 3:
         errors.append(f"{skill_md.relative_to(REPO_ROOT)} has unterminated YAML frontmatter")
         return
-    fm = yaml.safe_load(parts[1]) or {}
+    fm = safe_load(parts[1]) or {}
     if not isinstance(fm, dict):
         errors.append(f"{skill_md.relative_to(REPO_ROOT)} frontmatter is not a mapping")
         return

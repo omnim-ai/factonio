@@ -2,8 +2,9 @@
 
 `kanban_task_blocked`, `kanban_task_completed` (only a `reject` / `inconclusive` Code Check or Behavior Check
 verdict) and `on_kanban_worker_exited` (crash, timeout or `triage`) enqueue one `card_attention` row keyed by
-the card id; `on_kanban_dispatch_tick` kicks the background drainer, and `on_arena_spawned` (an `arena` spawn listener)
-names new Arena cards. Every handler ignores non-``factonio``
+the card id; `on_kanban_dispatch_tick` kicks the background drainer, `on_arena_spawned` (an `arena` spawn listener)
+names new Arena cards, and `on_arena_evaluated` (an `arena` evaluate listener) queues `card_attention` for the
+cards of a `needs_attention` Arena. Every handler ignores non-``factonio``
 cards, returns before touching `kanban.db` while no `summary` model is configured anywhere, reads `kanban.db`
 read-only, and swallows every exception so a hook can never break Kanban.
 """
@@ -24,6 +25,7 @@ from .watchdog import repo_slug_for_tenant
 logger = logging.getLogger("factonio.summary_hooks")
 
 ATTENTION_VERDICTS = frozenset({"reject", "inconclusive"})
+ARENA_FAILED_STATUSES = frozenset({"failed", "cancelled"})
 # `exit_kind` values of a worker that exited without a failure.
 _CLEAN_EXIT_KINDS = frozenset({"clean_exit", "rate_limited"})
 _TASK_COLUMNS = ("id", "title", "status", "tenant", "assignee", "skills", "result", "block_kind",
@@ -132,6 +134,30 @@ def on_arena_spawned(event: Mapping[str, Any]) -> None:
         enqueue_best_effort("card_name", task_id,
                             {"title": title, "phase": event.get("target"), "role": role, "request": request},
                             repo_slug=slug)
+
+
+def _arena_attention_cards(arena: Mapping[str, Any]) -> list[tuple[Any, str, Any]]:
+    """``(task_id, role, status)`` of the cards a `needs_attention` Arena is about: its failed or cancelled
+    cards, else the judge (a done judge without a trusted synthesis), else every candidate."""
+    judge = arena.get("judge") or None
+    candidates = [(c.get("task_id"), "arena candidate", c.get("status")) for c in arena.get("candidates") or []]
+    judges = [(judge.get("task_id"), "arena judge", judge.get("status"))] if judge else []
+    failed = [card for card in candidates + judges if card[2] in ARENA_FAILED_STATUSES]
+    return failed or judges or candidates
+
+
+def on_arena_evaluated(event: Mapping[str, Any]) -> None:
+    """`arena.add_evaluate_listener` observer: one opt-in `card_attention` per actionable card of a
+    `needs_attention` Arena (failed / cancelled card, or an untrusted judge outcome)."""
+    if event.get("status") != "needs_attention":
+        return
+    advisories = [scrub_public(a) for a in event.get("advisories") or [] if isinstance(a, str)]
+    for task_id, role, status in _arena_attention_cards(event):
+        enqueue_best_effort("card_attention", task_id,
+                            {"event": "arena_needs_attention", "title": event.get("title"), "phase": event.get("target"),
+                             "role": role, "status": status, "arena_status": "needs_attention",
+                             "advisories": advisories},
+                            repo_slug=event.get("repo_slug"), kick=False)
 
 
 def on_dispatch_tick_drain(**kwargs: Any) -> None:
