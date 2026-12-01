@@ -20,14 +20,18 @@ import {
   groupWorkstreams,
   initiativeState,
   isAttention,
+  isCardInMergedUnit,
+  isSupersededBlock,
   isSupersededVerdict,
   isUnitMerged,
+  isUnresolvedBlock,
   isUnresolvedInconclusive,
   isUnresolvedReject,
   isUnresolvedVerdict,
   matchStatus,
   mergedVerifyFallback,
   partitionWorkstreamUnits,
+  scopedBucket,
   sortCards,
   spotlightCardTitle,
   statusBucket,
@@ -550,7 +554,7 @@ describe('partitionWorkstreamUnits', () => {
     const blocked = unitOf([i1, vd({ status: 'blocked', verdict: null }), vb()])
     expect(statusOf(blocked)).toEqual(['attention', 'bad', 'Blocked', 'blocked', false])
     const inc = unitOf([i1, vd({ verdict: 'inconclusive' }), vb()])
-    expect(statusOf(inc)).toEqual(['attention', 'bad', 'Blocked', 'blocked', false])
+    expect(statusOf(inc)).toEqual(['attention', 'warn', 'Inconclusive', 'inconclusive', false])
     const ni = partitionWorkstreamUnits([i1, vd({ status: 'blocked', block_kind: 'needs_input', verdict: 'reject' })], null, {}, [], null)
     expect(statusOf(ni.units[0] as Unit)).toEqual(['needs_input', 'warn', 'Needs reply', 'needs your reply', false])
     expect(ni.prs[0]?.state).toBe('open')
@@ -988,8 +992,8 @@ describe('edge cases pinned against mutation', () => {
     expect(held.panelHold).toBe('inconclusive')
     const ni = C({ id: 'n', phase: 'verify-diff', status: 'blocked', block_kind: 'needs_input', created_at: 3, parents: ['i'] })
     const merged = partitionWorkstreamUnits([i, ni], null, { merged_prs: [7] }, [], null)
-    expect([merged.units[0]?.state, merged.units[0]?.isComplete]).toEqual(['needs_input', false])
-    expect(merged.summaryText).toBe('1 PR · 1 merged · 1 need action')
+    expect([merged.units[0]?.state, merged.units[0]?.isComplete]).toEqual(['merged', true])
+    expect(merged.summaryText).toBe('1 PR · 1 merged')
     const def = C({ id: 'def', phase: 'define', status: 'done' })
     expect(partitionWorkstreamUnits([def, i], [], {}, [], null).sharedVisible).toEqual([])
     const blocked = partitionWorkstreamUnits([i, C({ id: 'b', phase: 'verify-diff', status: 'blocked', created_at: 3, parents: ['i'] })], null, {}, [], null)
@@ -1030,5 +1034,150 @@ describe('edge cases pinned against mutation', () => {
     expect(spotlightCardTitle(C({ id: 'v', phase: bad<string>(['implement']) }), prUnit, null)).toBe('task')
     const c = vd(`${S}!`)
     expect(spotlightCardTitle(c, null, [c, C({ id: 'b', phase: 'verify-blackbox', title: 'holdout' })])).toBe(`${S}!`)
+  })
+})
+
+describe('superseded hard blocks and merged PR settlement', () => {
+  const PR = { repo: 'Acme/API', number: 7 }
+  const i1 = C({ id: 'i1', phase: 'implement', status: 'done', created_at: 1, pr: PR })
+  const v = (id: string, o: Partial<Card> = {}) => C({ id, phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 2, parents: ['i1'], ...o })
+  const blk = v('blk', { status: 'blocked', block_kind: 'transient', verdict: null })
+  const tri = v('tri', { phase: 'verify-blackbox', status: 'triage', verdict: null, created_at: 3 })
+  const ask = v('ask', { status: 'blocked', block_kind: 'needs_input', verdict: null, created_at: 4 })
+  const i2 = C({ id: 'i2', phase: 'build', status: 'running', created_at: 5, pr: { repo: 'acme/api', number: 7 } })
+  const pass3 = v('p3', { phase: 'verify-code', created_at: 6, parents: ['i2'] })
+  const merged = { merged_prs: [{ repo: 'acme/api', number: 7 }] }
+  const statusOf = (cards: Card[], meta: unknown = {}, trail: TrailDecision[] | null = []) => {
+    const u = partitionWorkstreamUnits(cards, null, meta, trail, null).units[0] as Unit
+    return [u.state, u.tone, u.badge, u.word, u.isComplete]
+  }
+  test('a newer Build or same-phase card supersedes a hard block or triage card in its unit', () => {
+    expect(isSupersededBlock(blk, [i1, blk])).toBe(false)
+    expect(isSupersededBlock(blk, [i1, blk, i2])).toBe(true)
+    expect(isSupersededBlock(tri, [i1, tri, i2])).toBe(true)
+    expect(isSupersededBlock(blk, [i1, blk, pass3])).toBe(true) // canonical verify-code == verify-diff
+    expect(isSupersededBlock(tri, [i1, tri, pass3])).toBe(false)
+    expect(isSupersededBlock(ask, [i1, ask, i2])).toBe(false)
+    expect(isSupersededBlock(v('d'), [v('d'), i2])).toBe(false)
+    expect(isSupersededBlock(C({ id: 'def', phase: 'define', status: 'blocked', created_at: 1 }), [C({ id: 'def2', phase: 'define', status: 'done', created_at: 9 })])).toBe(false)
+    expect(isSupersededBlock(null, [i2])).toBe(false)
+    expect(isSupersededBlock(blk, null)).toBe(false)
+    const peer = v('peer', { panel_id: 'P', created_at: 9 })
+    expect(isSupersededBlock({ ...blk, panel_id: 'P' }, [blk, peer])).toBe(false)
+    expect(isSupersededBlock({ ...blk, panel_id: 'Q' }, [blk, peer])).toBe(true)
+  })
+  test('isUnresolvedBlock and isAttention are unit-scoped; needs_input stays open', () => {
+    const ws = [i1, blk, tri, ask, i2]
+    expect([isUnresolvedBlock(blk, ws), isUnresolvedBlock(tri, ws), isUnresolvedBlock(ask, ws)]).toEqual([false, false, true])
+    expect([isUnresolvedBlock(blk, [i1, blk]), isUnresolvedBlock(tri, [i1, tri])]).toEqual([true, true])
+    expect(isUnresolvedBlock(null, ws)).toBe(false)
+    expect(isUnresolvedBlock(v('d'), ws)).toBe(false)
+    expect([isAttention(blk, ws), isAttention(tri, ws), isAttention(ask, ws)]).toEqual([false, false, true])
+    // A Build on another PR, branch or tenant never supersedes.
+    const other = C({ id: 'o', phase: 'implement', status: 'running', created_at: 9, pr: { repo: 'acme/api', number: 8 } })
+    const branch = C({ id: 'b', phase: 'implement', status: 'running', created_at: 9, local_target: { branch: 'feat' } })
+    expect(isAttention(blk, [i1, blk, other, branch])).toBe(true)
+    expect(isAttention(blk, [i1, blk])).toBe(true)
+  })
+  test('hard-block supersession never crosses explicit unit boundaries (unlinked is a sentinel)', () => {
+    const t = (id: string, o: Partial<Card>) => C({ id, phase: 'verify-diff', status: 'done', verdict: 'pass', parents: [], created_at: 9, ...o })
+    const aBlk = t('ab', { unit: 'alpha', status: 'blocked', block_kind: 'transient', verdict: null, created_at: 1 })
+    const aTri = t('at', { unit: 'Alpha', status: 'triage', verdict: null, created_at: 1 })
+    const bPass = t('bp', { unit: 'beta' })
+    for (const old of [aBlk, aTri]) {
+      const ws = [old, bPass]
+      expect(deliveryUnitKey(old, null)).toBe('unlinked')
+      expect([isUnresolvedBlock(old, ws), isAttention(old, ws), statusBucket(old, ws), wsState(ws)]).toEqual([true, true, 'attention', 'attention'])
+      // Unstamped cards in `unlinked` share no Unit: neither side supersedes the other.
+      expect(isAttention(old, [old, t('up', {})])).toBe(true)
+      expect(isAttention({ ...old, unit: null }, [{ ...old, unit: null }, t('up', {})])).toBe(true)
+      expect(isAttention({ ...old, unit: '  ' }, [{ ...old, unit: '  ' }, bPass])).toBe(true)
+      // Same-Unit Retry still supersedes (slugs compare trimmed and case-insensitively).
+      expect([isAttention(old, [old, t('ap', { unit: ' ALPHA ' })]), wsState([old, t('ap', { unit: 'alpha' })])]).toEqual([false, 'completed'])
+      expect(isAttention(old, [old, t('ac', { unit: 'alpha', phase: 'verify-code' })])).toBe(false)
+    }
+    // Inside a PR unit distinct explicit slugs never supersede; a legacy unstamped peer still does.
+    const pBlk = { ...blk, unit: 'alpha' }
+    expect(isAttention(pBlk, [i1, pBlk, { ...i2, unit: 'beta' }])).toBe(true)
+    expect(isAttention(pBlk, [i1, pBlk, { ...i2, unit: 'alpha' }])).toBe(false)
+    expect(isAttention(pBlk, [i1, pBlk, i2])).toBe(false)
+    expect(isAttention(blk, [i1, blk, { ...i2, unit: 'beta' }])).toBe(false)
+  })
+  test('superseded hard blocks settle to done, so a later pass reads Passed', () => {
+    const ws = [i1, blk, tri, i2, pass3]
+    expect([statusBucket(blk, ws), statusBucket(tri, ws), statusBucket(ask, [i1, ask, i2])]).toEqual(['done', 'done', 'attention'])
+    expect(wsState(ws)).toBe('active')
+    const done2 = { ...i2, status: 'done' }
+    const settled = [i1, blk, tri, done2, { ...pass3, parents: ['i2'] }, v('b3', { phase: 'verify-behavior', created_at: 7, parents: ['i2'] })]
+    expect(wsState(settled)).toBe('completed')
+    expect(statusOf(settled)).toEqual(['done', 'ok', 'Passed', 'passed', true])
+  })
+  test('unmerged attention ranks Rejected > Blocked > Inconclusive', () => {
+    const inc = v('inc', { phase: 'verify-blackbox', verdict: 'inconclusive', created_at: 3 })
+    const rej = v('rej', { verdict: 'reject', created_at: 2 })
+    expect(statusOf([i1, inc])).toEqual(['attention', 'warn', 'Inconclusive', 'inconclusive', false])
+    expect(statusOf([i1, inc, blk])).toEqual(['attention', 'bad', 'Blocked', 'blocked', false])
+    expect(statusOf([i1, inc, tri])).toEqual(['attention', 'bad', 'Blocked', 'blocked', false])
+    expect(statusOf([i1, inc, rej])).toEqual(['attention', 'bad', 'Rejected', 'rejected', false])
+    expect(statusOf([i1, blk, rej])).toEqual(['attention', 'bad', 'Rejected', 'rejected', false])
+    expect(statusOf([i1, inc, ask])).toEqual(['needs_input', 'warn', 'Needs reply', 'needs your reply', false])
+  })
+  test('a confirmed merge settles the unit whatever earlier rounds left behind', () => {
+    const inc = v('inc', { phase: 'verify-behavior', verdict: 'inconclusive', created_at: 3 })
+    const rej = v('rej', { verdict: 'reject', created_at: 2 })
+    const ok = ['merged', 'ok', 'Merged', 'merged', true]
+    for (const cards of [[i1, blk, tri, ask, i2, pass3], [i1, inc], [i1, rej, ask]]) {
+      expect(statusOf(cards, merged)).toEqual(ok)
+      expect(statusOf(cards, {}, [row({ decision: 'merge_pr', result: 'merged', evidence: { pr_number: 7, repo: 'acme/api' } })])).toEqual(ok)
+      expect(wsState(cards, merged)).toBe('completed')
+      expect(effectiveWsState(cards, merged, [])).toBe('completed')
+      expect(statusCounts(cards, new Map([['', cards]]), { '': merged })).toEqual({ all: cards.length, active: 0, attention: 0, done: cards.length })
+      expect(statusOf(cards, { merged_prs: [{ repo: 'acme/web', number: 7 }] })[0]).not.toBe('merged')
+    }
+    expect(wsState([i1, inc])).toBe('attention')
+    const p = partitionWorkstreamUnits([i1, inc, ask], null, merged, [], null)
+    expect(p.summaryText).toBe('1 PR · 1 merged')
+  })
+  test('isCardInMergedUnit and scopedBucket read each tenant\'s own meta and trail', () => {
+    const def = C({ id: 'def', phase: 'define', status: 'blocked', created_at: 0 })
+    const ws = [def, i1, ask]
+    expect(isCardInMergedUnit(ask, ws, merged, null)).toBe(true)
+    expect(isCardInMergedUnit(i1, ws, merged)).toBe(true)
+    expect(isCardInMergedUnit(def, ws, merged, null)).toBe(false)
+    expect(isCardInMergedUnit(ask, ws, {}, null)).toBe(false)
+    expect(isCardInMergedUnit(ask, ws)).toBe(false)
+    expect(isCardInMergedUnit(ask, [], merged)).toBe(false) // not in wsCards: resolved without its parent
+    expect(isCardInMergedUnit({ ...ask, pr: PR }, [], merged)).toBe(true)
+    expect(isCardInMergedUnit(C({ id: 'l', phase: 'implement', local_target: { branch: 'x' } }), [], { merged_prs: [7] })).toBe(false)
+    expect(statusBucket(def, ws, merged)).toBe('attention')
+    const t = (c: Card) => ({ ...c, tenant: 't' })
+    const tc = [t(i1), t(ask)]
+    const byTenant = new Map<string, LooseCard[]>([['t', tc]])
+    expect(scopedBucket(tc[1] as Card, byTenant)).toBe('attention')
+    expect(scopedBucket(tc[1] as Card, byTenant, { t: merged })).toBe('done')
+    expect(scopedBucket(tc[1] as Card, byTenant, { other: merged })).toBe('attention')
+    const mergeRow = row({ decision: 'merge_pr', result: 'merged', evidence: { pr_number: 7 } })
+    expect(scopedBucket(tc[1] as Card, byTenant, null, new Map([['t', [mergeRow]]]))).toBe('done')
+    expect(scopedBucket(tc[1] as Card, byTenant, null, new Map([['x', [mergeRow]]]))).toBe('attention')
+    expect(scopedBucket(C({ id: 'n', status: 'running' }), new Map())).toBe('active')
+  })
+  test('wsBadge ignores a needs-input card inside a merged PR unit', () => {
+    const yes = () => true
+    const no = () => false
+    expect(wsBadge({ wsCards: [i1, ask] }, no, no)).toEqual({ tone: 'warn', text: 'needs reply' })
+    expect(wsBadge({ wsCards: [i1, ask] }, no, no, merged)).toBeNull()
+    expect(wsBadge({ wsCards: [i1, ask] }, yes, no, merged)).toEqual({ tone: 'info', text: 'ready to publish' })
+    expect(wsBadge({ wsCards: [i1, ask] }, no, no, {}, [row({ decision: 'merge_pr', result: 'merged', evidence: { pr_number: 7 } })])).toBeNull()
+  })
+  test('property: merged settlement keeps Active + Needs action + Done = All and leaves no attention', () => {
+    const arb = fc.array(fc.record({ status: fc.constantFrom('done', 'running', 'blocked', 'triage', 'todo'), kind: fc.constantFrom('needs_input', 'transient', null), verdict: fc.constantFrom('pass', 'reject', 'inconclusive', null), phase: fc.constantFrom('implement', 'build', 'verify-diff', 'verify-code', 'verify-behavior'), at: fc.nat(4) }), { maxLength: 8 })
+    fc.assert(fc.property(arb, specs => {
+      const cards = specs.map((s, i) => C({ id: `c${i}`, status: s.status, block_kind: s.kind, verdict: s.verdict, phase: s.phase, created_at: s.at, pr: { number: 1 } }))
+      const byTenant = new Map([['', cards]])
+      const n = statusCounts(cards, byTenant, { '': { merged_prs: [1] } })
+      expect(n).toEqual({ all: cards.length, active: 0, attention: 0, done: cards.length })
+      const open = statusCounts(cards, byTenant)
+      expect(open.active + open.attention + open.done).toBe(open.all)
+    }), FC)
   })
 })

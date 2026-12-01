@@ -2520,9 +2520,102 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
     def test_blocked_and_rejected_card_counts_once(self):
         card = _ua_card("t_x", "verify-diff", status="blocked", verdict="reject", pr=("a/b", 1))
         self.assertEqual(self._count([card]), 1)
-        # Blocked still counts even when a newer fix round supersedes its verdict.
+        # A newer fix round supersedes a hard (non-`needs_input`) block together with its verdict ...
         fix = _ua_card("t_f", "implement", pr=("a/b", 1), created=5)
-        self.assertEqual(self._count([card, fix]), 1)
+        self.assertEqual(self._count([card, fix]), 0)
+        # ... but a `needs_input` block stays open while the unit is unmerged.
+        ask = {**card, "block_kind": "needs_input"}
+        self.assertEqual(self._count([ask, fix]), 1)
+
+    def test_hard_block_and_triage_supersession_is_unit_scoped(self):
+        from factonio.metrics.cards import _is_superseded_block
+
+        blk = {**_ua_card("t_b", "verify-diff", status="blocked", pr=("a/b", 1), created=10), "block_kind": "transient"}
+        tri = _ua_card("t_t", "verify-blackbox", status="triage", pr=("a/b", 1), created=11)
+        self.assertEqual(self._count([blk, tri]), 2)
+        newer_build = _ua_card("t_i", "build", status="running", pr=("a/b", 1), created=20)
+        self.assertEqual(self._count([blk, tri, newer_build]), 0)  # canonical `build` folds onto implement
+        same_phase = _ua_card("t_d", "verify-code", verdict="pass", pr=("a/b", 1), created=20)
+        self.assertEqual(self._count([blk, tri, same_phase]), 1)  # only the Behavior Check triage stays open
+        older = _ua_card("t_o", "implement", pr=("a/b", 1), created=5)
+        self.assertEqual(self._count([blk, older]), 1)
+        for other in (
+            _ua_card("t_x", "implement", pr=("a/b", 2), created=20),
+            _ua_card("t_x", "implement", pr=("a/b", 1), created=20, tenant="ws-2"),
+            _ua_card("t_x", "implement", branch="feat", created=20),
+        ):
+            self.assertEqual(self._count([blk, other]), 1, other)
+        peer = {**_ua_card("t_p", "verify-diff", verdict="pass", pr=("a/b", 1), created=20), "panel_id": "vp"}
+        self.assertEqual(self._count([{**blk, "panel_id": "vp"}, peer]), 1)
+        for card in (_ua_card("t_n", "verify-diff", status="done", pr=("a/b", 1)),
+                     {**blk, "block_kind": "needs_input"}):
+            self.assertFalse(_is_superseded_block(card, [card, newer_build]))
+        self.assertTrue(_is_superseded_block(blk, [blk, newer_build]))
+
+    def test_hard_block_supersession_keeps_explicit_unit_boundaries(self):
+        def blocked(unit, status="blocked"):
+            return {**_ua_card("t_a", "verify-diff", status=status, unit=unit, created=1), "block_kind": "transient"}
+
+        def passed(unit, phase="verify-diff", cid="t_p"):
+            return _ua_card(cid, phase, verdict="pass", unit=unit, created=9)
+
+        for status in ("blocked", "triage"):
+            alpha = blocked("alpha", status)
+            self.assertEqual(self._key(alpha, [alpha]), "unlinked")
+            # Distinct explicit slugs never supersede inside the `unlinked` sentinel ...
+            self.assertEqual(self._count([alpha, passed("beta")]), 1, status)
+            # ... nor do unstamped cards, stamped or not on the other side.
+            self.assertEqual(self._count([alpha, passed(None)]), 1, status)
+            self.assertEqual(self._count([blocked(None, status), passed(None)]), 1, status)
+            self.assertEqual(self._count([blocked("  ", status), passed("beta")]), 1, status)
+            # Same-Unit Retry still supersedes (trimmed, case-insensitive slugs).
+            self.assertEqual(self._count([alpha, passed(" ALPHA ")]), 0, status)
+            self.assertEqual(self._count([alpha, passed("alpha", phase="verify-code")]), 0, status)
+        # Inside a PR unit distinct explicit slugs never supersede; a legacy unstamped peer still does.
+        pr_blk = {**_ua_card("t_b", "verify-diff", status="blocked", pr=("a/b", 1), unit="alpha", created=1),
+                  "block_kind": "transient"}
+
+        def build(unit):
+            return _ua_card("t_i", "implement", pr=("a/b", 1), unit=unit, created=9)
+
+        self.assertEqual(self._count([pr_blk, build("beta")]), 1)
+        self.assertEqual(self._count([pr_blk, build("alpha")]), 0)
+        self.assertEqual(self._count([pr_blk, build(None)]), 0)
+        self.assertEqual(self._count([{**pr_blk, "unit": None}, build("beta")]), 0)
+
+    def test_mixed_era_phases_normalize_identically(self):
+        rej = _ua_card("t_r", "verify-code", verdict="reject", pr=("a/b", 1), created=10)
+        legacy_pass = _ua_card("t_d", "verify-diff", verdict="pass", pr=("a/b", 1), created=20)
+        self.assertEqual(self._count([rej, legacy_pass]), 0)
+        impl = _ua_card("t_i", "build", created=1)
+        child = _ua_card("t_c", "verify-behavior", verdict="inconclusive", parents=["t_i"], created=2)
+        self.assertEqual(self._key(child, [impl, child]), "card:t_i")
+        self.assertEqual(self._key(_ua_card("t_z", "weird"), []), "other:weird")
+        self.assertEqual(self._key(_ua_card("t_z", None), []), "other:None")
+
+    def test_merged_pr_units_are_settled(self):
+        from factonio.metrics.cards import _key_is_merged, _unresolved_attention_count
+
+        ask = {**_ua_card("t_a", "verify-diff", status="blocked", pr=("Acme/API", 7)), "block_kind": "needs_input"}
+        inc = _ua_card("t_n", "verify-blackbox", verdict="inconclusive", pr=("acme/api", 7), created=2)
+        open_rej = _ua_card("t_r", "verify-diff", verdict="reject", pr=("acme/api", 8))
+        cards = [ask, inc, open_rej]
+
+        def count(merged, tenant="ws"):
+            return _unresolved_attention_count(cards, merged_prs_by_tenant={tenant: merged})
+
+        self.assertEqual(_unresolved_attention_count(cards), 3)
+        self.assertEqual(count([{"repo": "acme/api", "number": 7}]), 1)
+        self.assertEqual(count([{"repo": "ACME/Api", "number": 7}]), 1)
+        self.assertEqual(count([{"repo": "", "number": 7}]), 1)
+        self.assertEqual(count([{"number": 7}]), 1)
+        self.assertEqual(count([{"repo": "acme/api", "number": 7}], tenant="ws-2"), 3)  # other tenant
+        for bad in ([{"repo": "other/api", "number": 7}], [{"repo": "acme/api", "number": "7"}],
+                    [{"repo": "acme/api", "number": True}], [7], [None], [{"repo": "acme/api", "number": 0}], []):
+            self.assertEqual(count(bad), 3, bad)
+        self.assertTrue(_key_is_merged("pr:#7", [{"repo": "acme/api", "number": 7}]))
+        for key in ("local:feat", "card:t_1", "unlinked", "pr:acme/api#x", "pr:acme/api#0", "pr:acme/api"):
+            self.assertFalse(_key_is_merged(key, [{"repo": "acme/api", "number": 7}]), key)
 
     def test_newer_implement_or_same_phase_supersedes_within_unit(self):
         rej = _ua_card("t_r", "verify-diff", verdict="reject", pr=("a/b", 1), created=10)

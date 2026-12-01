@@ -5,7 +5,8 @@ import { arrayOr, fieldOf } from './barrier'
 import { posInt } from './cards'
 import { REJECT_VERDICTS } from './constants'
 import { normalizeWirePhase } from './formatters'
-import { statusBucket } from './workstreams'
+import { scopedBucket, statusBucket } from './workstreams'
+import type { TenantMeta, TrailByTenant } from './workstreams'
 
 /** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running. */
 export type StageTone = 'ok' | 'bad' | 'warn' | 'run' | 'wait'
@@ -186,10 +187,11 @@ export const SIDEBAR_FILTERS = ['all', 'open']
 /**
  * Cards the pane shows under a sidebar pill: `open` drops cleanly done cards, anything else keeps all.
  * `held` tenants (all cards done, yet a unit is still held by a panel or Automated Checks) stay whole.
+ * Each tenant's GET /cards `workstreams` meta and /trail rows settle cards of merged PR units.
  */
-export function sidebarCards(scoped: readonly Card[], byTenant: ReadonlyMap<string, LooseCard[]>, filter: string, held: ReadonlySet<string> = new Set()): Card[] {
+export function sidebarCards(scoped: readonly Card[], byTenant: ReadonlyMap<string, LooseCard[]>, filter: string, held: ReadonlySet<string> = new Set(), workstreams?: TenantMeta, trailByTenant?: TrailByTenant): Card[] {
   if (filter !== 'open') return [...scoped]
-  return scoped.filter(c => held.has(c.tenant || '') || statusBucket(c, byTenant.get(c.tenant || '') || []) !== 'done')
+  return scoped.filter(c => held.has(c.tenant || '') || scopedBucket(c, byTenant, workstreams, trailByTenant) !== 'done')
 }
 
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)

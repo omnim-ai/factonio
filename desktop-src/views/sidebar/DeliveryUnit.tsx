@@ -63,8 +63,10 @@ function latestDur(cards: readonly Card[], stage: UnitStage) {
 
 // An explicit choice (including '' for closed) wins; otherwise the stage that needs the user (a card
 // asking for input or rejected, or a rejected / blocked spine node such as a panel reject) opens.
+// A merged unit is settled: nothing auto-opens, though every stage stays inspectable on click.
 function selectedStage(choice: string | undefined, unit: UnitModel, current: readonly Card[], wsCards: Card[]): UnitStage | '' {
   if (choice !== undefined) return isUnitStage(choice) ? choice : ''
+  if (unit.merged) return ''
   const urgent = current.filter((c: Card) => needsInput(c) || isAttention(c, wsCards)).map((c: Card) => c.phase)
   return defaultUnitStage([...urgent, ...flowUrgentPhases(unit.flow)], unit.checks ? unit.flow.checks : null, unit.publishReady)
 }

@@ -29,9 +29,33 @@ export const isUnresolvedReject = (c: LooseCard, wsCards: LooseCards) => isUnres
 
 export const isUnresolvedInconclusive = (c: LooseCard, wsCards: LooseCards) => isUnresolvedVerdict(c, wsCards, 'warn')
 
-export const isAttention = (c: Card, wsCards: LooseCards) => c.status === 'blocked' || c.status === 'triage' || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards)
+// A hard block: a non-`needs_input` block or a triage card (a newer round can supersede it).
+const isHardBlock = (c: LooseCard): c is Card => isCardObj(c) && ((c.status === 'blocked' && !needsInput(c)) || c.status === 'triage')
 
-const isCollapsibleDone = (c: Card, wsCards: LooseCards) => c.status === 'done' && !isUnresolvedReject(c, wsCards) && !isUnresolvedInconclusive(c, wsCards)
+// A delivery-unit hard block is superseded exactly like a verdict (isSupersededVerdict); `needs_input`
+// and shared framing cards (Define / Design) never are.
+export function isSupersededBlock(card: LooseCard, unitCards: unknown) {
+  return isHardBlock(card) && isUnitCard(card) && arrayOr(unitCards).some(o => supersedes(o, card))
+}
+
+// May a card stamped `peer` supersede a hard block stamped `mine`? `unlinked` is a sentinel, not a
+// shared Unit: there only an equal explicit slug matches; elsewhere distinct explicit slugs never do.
+const isBlockPeerSlug = (peer: string | null, mine: string | null, unlinked: boolean) =>
+  unlinked ? mine !== null && peer === mine : peer === null || mine === null || peer === mine
+
+// The cards that may supersede hard block `c`: its delivery unit, within explicit `unit` boundaries.
+function blockPeersOf(c: Card, wsCards: LooseCards) {
+  const mine = unitSlug(c)
+  const unlinked = unitKeyOf(c, wsCards) === 'unlinked'
+  return unitCardsOf(c, wsCards).filter(o => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked))
+}
+
+// A block that still needs the user: any `needs_input`, or a hard block no newer round superseded.
+export function isUnresolvedBlock(c: LooseCard, wsCards: LooseCards) {
+  return needsInput(c) || (isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards)))
+}
+
+export const isAttention = (c: Card, wsCards: LooseCards) => isUnresolvedBlock(c, wsCards) || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards)
 
 function cardRank(c: Card, wsCards: LooseCards) {
   if (isAttention(c, wsCards)) return 0
@@ -137,10 +161,16 @@ function unitKeysOf(wsCards: LooseCards): UnitKeys {
   return keys
 }
 
+function unitKeyOf(c: LooseCard, wsCards: LooseCards) {
+  const list = Array.isArray(wsCards) ? wsCards : []
+  const keys = unitKeysOf(list)
+  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list))
+}
+
 function unitCardsOf(c: LooseCard, wsCards: LooseCards) {
   const list = Array.isArray(wsCards) ? wsCards : []
   const keys = unitKeysOf(list)
-  const k = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list))
+  const k = unitKeyOf(c, list)
   return list.filter(o => keys.get(o) === k)
 }
 
@@ -400,10 +430,12 @@ interface UnitFacts {
   checks: string | null
 }
 
+// Worst unresolved attention on an unmerged unit: Rejected > Blocked (both red) > Inconclusive (amber).
 function attentionStatus(cards: readonly Card[], wsCards: LooseCards): UnitStatusView | null {
-  if (!cards.some(c => isAttention(c, wsCards))) return null
-  const rej = cards.some(c => isUnresolvedReject(c, wsCards))
-  return { state: 'attention', tone: 'bad', badge: rej ? 'Rejected' : 'Blocked', word: rej ? 'rejected' : 'blocked' }
+  if (cards.some(c => isUnresolvedReject(c, wsCards))) return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'rejected' }
+  if (cards.some(c => isUnresolvedBlock(c, wsCards))) return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'blocked' }
+  if (cards.some(c => isUnresolvedInconclusive(c, wsCards))) return { state: 'attention', tone: 'warn', badge: 'Inconclusive', word: 'inconclusive' }
+  return null
 }
 
 function runningStatus(running: Card): UnitStatusView {
@@ -417,9 +449,8 @@ function checksHoldStatus(checks: string | null): UnitStatusView | null {
   return null
 }
 
-// Status once nothing needs the user: merged, Automated Checks / panel holds, running, passed or queued.
+// Status once nothing needs the user: Automated Checks / panel holds, running, passed or queued.
 function settledStatus(cards: readonly Card[], f: UnitFacts): UnitStatusView {
-  if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
   const held = checksHoldStatus(f.checks)
   if (held) return held
   if (f.panelHold === 'reject') return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'panel rejected' }
@@ -433,6 +464,8 @@ function settledStatus(cards: readonly Card[], f: UnitFacts): UnitStatusView {
 
 function unitStatus(cards: readonly Card[], wsCards: LooseCards, f: UnitFacts): UnitStatusView {
   if (f.human) return { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish' }
+  // A confirmed merge settles the unit: earlier-round blocks, triage and verdicts are history.
+  if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
   if (cards.some(needsInput)) return { state: 'needs_input', tone: 'warn', badge: 'Needs reply', word: 'needs your reply' }
   return attentionStatus(cards, wsCards) ?? settledStatus(cards, f)
 }
@@ -474,7 +507,7 @@ function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuild
   const merged = kind === 'pr' && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows)
   const publishIds = unitPublishIds(kind, cards, wsCards, o.panels)
   const human = publishIds.length > 0
-  const allDone = cards.every(c => statusBucket(c, wsCards) === 'done')
+  const allDone = cards.every(c => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === 'done')
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
   const branch = kind === 'local' ? key.slice('local:'.length) : null
   const checks = resolveUnitPhase3a({ kind, number: pr.number, repo: pr.repo, branch, cards }, wsGates(o.wsMeta), o.trailRows)
@@ -612,21 +645,38 @@ export function partitionWorkstreamUnits(wsCards: LooseCards, visibleCards: Loos
   }
 }
 
+type WsTrail = readonly (TrailDecision | null | undefined)[] | null | undefined
+
+// `{ number, repo }` of a `pr:<repo_lower>#<n>` unit key, else null.
+function prRefFromUnitKey(key: string | null | undefined) {
+  const m = typeof key === 'string' ? /^pr:(.*)#(\d+)$/.exec(key) : null
+  return m ? { number: Number(m[2]), repo: m[1] } : null
+}
+
+// The card belongs to a PR unit that GET /cards `merged_prs` or an unsuperseded `merge_pr` row confirms merged.
+export function isCardInMergedUnit(c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
+  const keys = unitKeysOf(wsCards)
+  const key = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(wsCards))
+  return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail)
+}
+
 // Derived from statusBucket so any card the Active tile counts keeps its workstream active
 // (and open by default); only an all-`done` workstream is completed.
-export function wsState(wsCards: Card[]) {
-  const buckets = wsCards.map(c => statusBucket(c, wsCards))
+export function wsState(wsCards: Card[], wsMeta?: unknown, wsTrail?: WsTrail) {
+  const buckets = wsCards.map(c => statusBucket(c, wsCards, wsMeta, wsTrail))
   if (buckets.includes('attention')) return 'attention'
   if (buckets.includes('active')) return 'active'
   return 'completed'
 }
 
-// Strict partition of every card into exactly one status tile: Needs action (`attention`)
-// wins, then a cleanly completed card (`done`), and everything else is `active`, so
-// Active + Needs action + Done always equals All.
-export function statusBucket(c: Card, wsCards: LooseCards): StatusBucket {
+// Strict partition of every card into exactly one status tile: a card of a merged PR unit is
+// settled (`done`), then Needs action (`attention`) wins, then a done or superseded hard-block card
+// (`done`), and everything else is `active`, so Active + Needs action + Done always equals All.
+export function statusBucket(c: Card, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail): StatusBucket {
+  if (isCardInMergedUnit(c, wsCards, wsMeta, wsTrail)) return 'done'
   if (isAttention(c, wsCards)) return 'attention'
-  if (isCollapsibleDone(c, wsCards)) return 'done'
+  // A hard block that needs no action here is one a newer round superseded.
+  if (c.status === 'done' || isHardBlock(c)) return 'done'
   return 'active'
 }
 
@@ -644,9 +694,19 @@ function matchPhase(c: Card, f: string) {
 /** Workstream cards by tenant (`''` for untenanted cards). */
 type CardsByTenant = ReadonlyMap<string, LooseCard[]>
 
-export function statusCounts(scoped: readonly Card[], byTenant: CardsByTenant) {
+/** GET /cards `workstreams` meta and /trail rows by tenant (both optional). */
+export type TenantMeta = Readonly<Record<string, unknown>> | null | undefined
+export type TrailByTenant = ReadonlyMap<string, readonly TrailDecision[]> | null | undefined
+
+/** `statusBucket` of a scoped card against its own workstream's cards, meta and trail rows. */
+export function scopedBucket(c: Card, byTenant: CardsByTenant, workstreams?: TenantMeta, trailByTenant?: TrailByTenant) {
+  const t = c.tenant || ''
+  return statusBucket(c, byTenant.get(t) || [], recordOr(workstreams)[t], trailByTenant?.get(t))
+}
+
+export function statusCounts(scoped: readonly Card[], byTenant: CardsByTenant, workstreams?: TenantMeta, trailByTenant?: TrailByTenant) {
   const n = { all: scoped.length, active: 0, attention: 0, done: 0 }
-  for (const c of scoped) n[statusBucket(c, byTenant.get(c.tenant || '') || [])]++
+  for (const c of scoped) n[scopedBucket(c, byTenant, workstreams, trailByTenant)]++
   return n
 }
 
@@ -776,8 +836,8 @@ export function unitAria(unit: Unit) {
   return `${ref}, ${unit.title || 'untitled'}, ${unit.word}${loop}`
 }
 
-export function wsBadge(ws: { wsCards: Card[] }, canPublish: (c: Card) => boolean, awaitsDesign: (c: Card) => boolean) {
-  if (ws.wsCards.some(needsInput)) return { tone: 'warn', text: 'needs reply' }
+export function wsBadge(ws: { wsCards: Card[] }, canPublish: (c: Card) => boolean, awaitsDesign: (c: Card) => boolean, wsMeta?: unknown, wsTrail?: WsTrail) {
+  if (ws.wsCards.some(c => needsInput(c) && !isCardInMergedUnit(c, ws.wsCards, wsMeta, wsTrail))) return { tone: 'warn', text: 'needs reply' }
   if (ws.wsCards.some(canPublish)) return { tone: 'info', text: 'ready to publish' }
   if (ws.wsCards.some(awaitsDesign)) return { tone: 'info', text: 'approve design' }
   return null
@@ -834,5 +894,5 @@ export function initiativeState(state: string, units: unknown) {
 /** The workstream state the sidebar shows, counts and filters by: `wsState` lifted by unit holds. */
 export function effectiveWsState(wsCards: Card[], wsMeta: unknown, wsTrail: TrailDecision[]): string {
   const units = partitionWorkstreamUnits(wsCards, wsCards, wsMeta, wsTrail, computeWorkstreamPanels(wsCards, wsTrail)).units
-  return initiativeState(wsState(wsCards), units)
+  return initiativeState(wsState(wsCards, wsMeta, wsTrail), units)
 }
