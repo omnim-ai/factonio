@@ -1,0 +1,448 @@
+// Minimal Bun render harness for desktop-src/ rendered tests (verification code; never bundled).
+//
+// `mock.module` replaces `react`, `react/jsx-runtime` and `@hermes/plugin-sdk` with in-memory
+// stubs before the plugin entry is imported, so components run as plain functions: `expand()`
+// renders an element tree into host nodes, hooks keep state per component path across renders
+// (setState in a handler shows up on the next `render()`), and queries answer from `queryData`.
+import { mock } from 'bun:test'
+import type { PluginContext, PluginContribution, PluginRestOptions, QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
+
+export type Props = Record<string, unknown>
+type Component = (props: Props) => unknown
+
+/** An expanded host element: `type` is a tag name (or `fragment`), children are expanded too. */
+export interface HostNode {
+  readonly type: string
+  readonly props: Props
+  readonly key: string | null
+}
+
+export interface Hit {
+  readonly node: HostNode
+  readonly anc: readonly HostNode[]
+}
+
+interface Element {
+  readonly type: string | Component
+  readonly props: Props
+  readonly key: string | null
+}
+
+// --- hooks ------------------------------------------------------------------------------------
+
+type Deps = readonly unknown[] | undefined
+interface DepsSlot { deps: Deps; value?: unknown }
+
+const sameDeps = (a: Deps, b: Deps): boolean =>
+  a !== undefined && b !== undefined && a.length === b.length && a.every((d, i) => Object.is(d, b[i]))
+
+/** Path-keyed hook slots persisted across renders of one mount, like React state identity. */
+export class Hooks {
+  readonly store = new Map<string, unknown>()
+  private readonly visited = new Set<string>()
+  private pending: (() => unknown)[] = []
+  private path = 'root'
+  private idx = 0
+
+  private slot(): string {
+    return `${this.path}#${this.idx++}`
+  }
+
+  useState<T>(init: T | (() => T)): [T, (v: T | ((prev: T) => T)) => void] {
+    const k = this.slot()
+    if (!this.store.has(k)) this.store.set(k, typeof init === 'function' ? (init as () => T)() : init)
+    const set = (v: T | ((prev: T) => T)) => {
+      this.store.set(k, typeof v === 'function' ? (v as (prev: T) => T)(this.store.get(k) as T) : v)
+    }
+    return [this.store.get(k) as T, set]
+  }
+
+  useRef<T>(init: T): { current: T } {
+    const k = this.slot()
+    if (!this.store.has(k)) this.store.set(k, { current: init })
+    return this.store.get(k) as { current: T }
+  }
+
+  useEffect(fn: () => unknown, deps?: Deps): void {
+    const k = this.slot()
+    const prev = this.store.get(k) as DepsSlot | undefined
+    this.store.set(k, { deps })
+    if (prev === undefined || !sameDeps(deps, prev.deps)) this.pending.push(fn)
+  }
+
+  useMemo<T>(fn: () => T, deps?: Deps): T {
+    const k = this.slot()
+    const prev = this.store.get(k) as DepsSlot | undefined
+    if (prev !== undefined && sameDeps(deps, prev.deps)) return prev.value as T
+    const value = fn()
+    this.store.set(k, { deps, value })
+    return value
+  }
+
+  /** Run queued effects after refs are attached (React's commit phase). */
+  flush(): void {
+    const queue = this.pending
+    this.pending = []
+    for (const fn of queue) fn()
+  }
+
+  /** Drop hook state of components not rendered this pass (unmount semantics). */
+  gc(): void {
+    for (const k of [...this.store.keys()]) if (!this.visited.has(k.slice(0, k.lastIndexOf('#')))) this.store.delete(k)
+    this.visited.clear()
+  }
+
+  enter(path: string): [string, number] {
+    const prev: [string, number] = [this.path, this.idx]
+    this.path = path
+    this.idx = 0
+    this.visited.add(path)
+    return prev
+  }
+
+  leave(prev: [string, number]): void {
+    [this.path, this.idx] = prev
+  }
+}
+
+// --- mocked host modules ------------------------------------------------------------------------
+
+export interface QueryResult {
+  data?: unknown
+  isLoading?: boolean
+  isError?: boolean
+  dataUpdatedAt?: number
+}
+export type QueryAnswer = QueryResult | ((opts: UseQueryOptions<unknown>) => QueryResult)
+
+export interface RecordedQuery {
+  readonly key: QueryKey
+  readonly enabled: boolean
+  readonly fn: UseQueryOptions<unknown>['queryFn']
+}
+
+export interface FakeQueryClient {
+  readonly invalidated: string[]
+  invalidateQueries(filters: { queryKey: QueryKey }): Promise<void>
+}
+
+const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
+
+/** Mutable per-test state the mocked modules read; `mountPane` resets the per-mount parts. */
+export const env = {
+  hooks: new Hooks(),
+  focused: null as string | null,
+  notifications: [] as unknown[],
+  navigations: [] as string[],
+  /** Answers by `queryKey[1]` (`cards`, `trail`, ...); anything else stays loading. */
+  queryData: {} as Record<string, QueryAnswer>,
+  queries: [] as RecordedQuery[],
+  client: makeClient(),
+}
+
+export function makeClient(): FakeQueryClient {
+  const invalidated: string[] = []
+  return { invalidated, invalidateQueries: ({ queryKey }) => { invalidated.push(queryKey.join('/')); return Promise.resolve() } }
+}
+
+const atom = <T>(get: () => T) => ({ get, subscribe: () => () => undefined })
+
+const host = {
+  navigate: (p: string) => { env.navigations.push(p) },
+  notify: (n: unknown) => { env.notifications.push(n); return 'n' },
+  composer: { submit: () => true },
+  revealPane: () => undefined,
+  paneVisibility: () => atom(() => true),
+  state: { focusedStoredSessionId: atom(() => env.focused), focusedSessionId: atom(() => env.focused) },
+}
+
+function useQuery(opts: UseQueryOptions<unknown>): QueryResult {
+  env.queries.push({ key: opts.queryKey, enabled: opts.enabled !== false, fn: opts.queryFn })
+  const answer = env.queryData[String(opts.queryKey[1])]
+  if (answer === undefined) return LOADING
+  return typeof answer === 'function' ? answer(opts) : answer
+}
+
+const isAtom = (v: unknown): v is { get: () => unknown } =>
+  typeof v === 'object' && v !== null && typeof (v as { get?: unknown }).get === 'function'
+
+const jsx = (type: string | Component, props: Props | null, key?: unknown): Element =>
+  ({ type, props: props ?? {}, key: key === undefined || key === null ? null : String(key) })
+
+mock.module('react', () => ({
+  useState: (init: unknown) => env.hooks.useState(init),
+  useRef: (init: unknown) => env.hooks.useRef(init),
+  useEffect: (fn: () => unknown, deps?: Deps) => { env.hooks.useEffect(fn, deps) },
+  useMemo: (fn: () => unknown, deps?: Deps) => env.hooks.useMemo(fn, deps),
+}))
+mock.module('react/jsx-runtime', () => ({ jsx, jsxs: jsx, Fragment: 'fragment' }))
+mock.module('react/jsx-dev-runtime', () => ({ jsxDEV: jsx, Fragment: 'fragment' }))
+mock.module('@hermes/plugin-sdk', () => ({
+  ROUTES_AREA: 'routes',
+  SIDEBAR_NAV_AREA: 'sidebar-nav',
+  PALETTE_AREA: 'palette',
+  PANES_AREA: 'panes',
+  STATUSBAR_AREAS: { left: 'statusbar-left', right: 'statusbar-right' },
+  TRANSCRIPT_DIRECTIVE_AREA: 'transcript-directive',
+  EmptyState: (p: Props) => jsx('div', { children: [p['title'], p['description']] }),
+  host,
+  useQuery,
+  useQueryClient: () => env.client,
+  useValue: (v: unknown) => (isAtom(v) ? v.get() : v),
+}))
+
+Object.defineProperty(globalThis, 'document', {
+  value: { createElement: () => ({ textContent: '', remove: () => undefined }), head: { appendChild: () => undefined } },
+  configurable: true,
+  writable: true,
+})
+
+interface Plugin { register(ctx: PluginContext): void }
+export const plugin: Plugin = ((await import('../index')) as { default: Plugin }).default
+
+// --- rendering ----------------------------------------------------------------------------------
+
+const isElement = (v: unknown): v is Element => typeof v === 'object' && v !== null && 'type' in v && 'props' in v
+
+function childPath(p: string, n: unknown, i: number): string {
+  const key = isElement(n) ? n.key ?? n.props['key'] : undefined
+  return `${p}[${key === undefined || key === null ? i : `k:${String(key)}`}]`
+}
+
+function renderComponent(el: Element & { type: Component }, p: string): unknown {
+  const path = `${p}/${el.type.name || 'anon'}`
+  const prev = env.hooks.enter(path)
+  let out: unknown
+  try { out = el.type(el.props) } finally { env.hooks.leave(prev) }
+  return expand(out, path)
+}
+
+/** Render an element tree into host nodes, running function components with the current hooks. */
+export function expand(node: unknown, p = 'root'): unknown {
+  if (node === null || node === undefined || typeof node === 'boolean') return null
+  if (Array.isArray(node)) return node.map((n: unknown, i) => expand(n, childPath(p, n, i)))
+  if (!isElement(node)) return node
+  if (typeof node.type === 'function') return renderComponent(node as Element & { type: Component }, p)
+  const props = { ...node.props, children: expand(node.props['children'], `${p}/${node.type}`) }
+  return { type: node.type, props, key: node.key }
+}
+
+const isHost = (v: unknown): v is HostNode => isElement(v) && typeof v.type === 'string'
+
+export function walk(node: unknown, visit: (n: HostNode, anc: readonly HostNode[]) => void, anc: readonly HostNode[] = []): void {
+  if (Array.isArray(node)) {
+    for (const n of node) walk(n, visit, anc)
+    return
+  }
+  if (!isHost(node)) return
+  visit(node, anc)
+  walk(node.props['children'], visit, [...anc, node])
+}
+
+export function findAll(tree: unknown, pred: (n: HostNode) => boolean): Hit[] {
+  const out: Hit[] = []
+  walk(tree, (node, anc) => { if (pred(node)) out.push({ node, anc }) })
+  return out
+}
+
+export const find = (tree: unknown, pred: (n: HostNode) => boolean): Hit | null => findAll(tree, pred)[0] ?? null
+
+/** Like `find`, but a missing node fails the test with `what`. */
+export function get(tree: unknown, pred: (n: HostNode) => boolean, what = 'node'): HostNode {
+  const hit = find(tree, pred)
+  if (hit === null) throw new Error(`${what} not found`)
+  return hit.node
+}
+
+export function text(node: unknown): string {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (Array.isArray(node)) return node.map(text).join(' ')
+  if (!isHost(node)) return String(node)
+  return text(node.props['children'])
+}
+
+export const normText = (node: unknown): string => text(node).replace(/\s+/g, ' ').trim()
+
+/** First class token of a node's className. */
+export const cls = (n: HostNode): string => String(n.props['className'] ?? '')
+export const hasCls = (name: string) => (n: HostNode): boolean => cls(n).split(' ').includes(name)
+export const byCls = (name: string) => (n: HostNode): boolean => n.props['className'] === name
+export const byAttr = (k: string, v: unknown) => (n: HostNode): boolean => n.props[k] === v
+
+// --- events -------------------------------------------------------------------------------------
+
+export interface FakeEvent {
+  key?: string
+  stopped: boolean
+  prevented: boolean
+  stopPropagation(): void
+  preventDefault(): void
+}
+
+export function makeEvent(key?: string): FakeEvent {
+  const ev: FakeEvent = {
+    stopped: false,
+    prevented: false,
+    stopPropagation() { ev.stopped = true },
+    preventDefault() { ev.prevented = true },
+  }
+  if (key !== undefined) ev.key = key
+  return ev
+}
+
+function call(node: HostNode, handler: string, ev: FakeEvent): unknown {
+  const fn = node.props[handler]
+  return typeof fn === 'function' ? (fn as (e: FakeEvent) => unknown)(ev) : undefined
+}
+
+/** Click `hit` and bubble to its ancestors until a handler stops propagation. */
+export function fire(hit: Hit | null): { stopped: boolean; prevented: boolean; results: unknown[] } {
+  if (hit === null) throw new Error('click target not found')
+  const ev = makeEvent()
+  const results = [call(hit.node, 'onClick', ev)]
+  for (const a of [...hit.anc].reverse()) {
+    if (ev.stopped) break
+    results.push(call(a, 'onClick', ev))
+  }
+  return { stopped: ev.stopped, prevented: ev.prevented, results }
+}
+
+export function keydown(node: HostNode, key: string): { stopped: boolean; prevented: boolean } {
+  const ev = makeEvent(key)
+  call(node, 'onKeyDown', ev)
+  return { stopped: ev.stopped, prevented: ev.prevented }
+}
+
+export const tick = (): Promise<void> => new Promise(r => setTimeout(r, 0))
+
+export function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } {
+  let resolve: (v: T) => void = () => undefined
+  let reject: (e: unknown) => void = () => undefined
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+/** Hand every `ref` a fake element whose `focus()` logs its accessible name. */
+export function attachRefs(tree: unknown, focusLog: string[]): void {
+  walk(tree, n => {
+    const ref = n.props['ref']
+    if (ref === undefined || ref === null) return
+    const name = n.props['role'] === 'dialog' ? 'dialog' : String(n.props['id'] ?? n.props['aria-label'] ?? text(n).trim())
+    const el = { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => undefined }
+    if (typeof ref === 'function') ref(el)
+    else (ref as { current: unknown }).current = el
+  })
+}
+
+// --- mounting -----------------------------------------------------------------------------------
+
+export interface Storage {
+  readonly data: Record<string, unknown>
+  get<T>(k: string, fallback: T): T
+  set(k: string, v: unknown): void
+}
+
+export function makeStorage(init: Record<string, unknown> = {}): Storage {
+  const data = { ...init }
+  return { data, get: <T>(k: string, fb: T) => (Object.hasOwn(data, k) ? data[k] as T : fb), set: (k, v) => { data[k] = v } }
+}
+
+export interface RestCall { readonly path: string; readonly opts: PluginRestOptions | null }
+export type RestHandler = (path: string, opts?: PluginRestOptions) => unknown
+
+export interface Mounted {
+  readonly rests: RestCall[]
+  readonly focusLog: string[]
+  readonly client: FakeQueryClient
+  render(): unknown
+  posts(): RestCall[]
+}
+
+export interface MountOptions {
+  focused?: string | null
+  storage?: Storage
+  rest?: RestHandler
+}
+
+function makeCtx(rests: RestCall[], regs: PluginContribution[], opts: MountOptions): PluginContext {
+  const rest = opts.rest ?? (() => ({ cards: [] }))
+  const ctx = {
+    source: 'test',
+    rest: async (path: string, o?: PluginRestOptions) => {
+      rests.push({ path, opts: o === undefined ? null : structuredClone(o) })
+      return rest(path, o)
+    },
+    onDispose: () => undefined,
+    register: () => () => undefined,
+    registerMany: (items: PluginContribution[]) => { regs.push(...items); return () => undefined },
+    storage: opts.storage ?? makeStorage(),
+  }
+  return ctx as unknown as PluginContext
+}
+
+/** Register the plugin and mount its right-sidebar pane with fresh hooks, queries and client. */
+export function mountPane(opts: MountOptions = {}): Mounted {
+  env.focused = opts.focused ?? null
+  env.notifications.length = 0
+  const rests: RestCall[] = []
+  const regs: PluginContribution[] = []
+  plugin.register(makeCtx(rests, regs, opts))
+  const pane = regs.find(r => r.id === 'pane')
+  if (pane?.render === undefined) throw new Error('pane not registered')
+  const paneRender = pane.render
+  const hooks = new Hooks()
+  const client = makeClient()
+  const focusLog: string[] = []
+  const render = () => {
+    env.hooks = hooks
+    env.client = client
+    env.queries.length = 0
+    const tree = expand(paneRender())
+    hooks.gc()
+    attachRefs(tree, focusLog)
+    hooks.flush()
+    return tree
+  }
+  const posts = () => rests.filter(r => r.opts?.method === 'POST')
+  return { rests, focusLog, client, render, posts }
+}
+
+// --- sidebar navigation -------------------------------------------------------------------------
+
+const DISCLOSURES = ['toggle-ws', 'toggle-frame', 'toggle-unit', 'toggle-history']
+const isCollapsedDisclosure = (n: HostNode) => DISCLOSURES.includes(String(n.props['data-action'])) && n.props['aria-expanded'] === 'false'
+
+/** Open every collapsed workstream, framing strip, delivery unit and round history. */
+export function expandDisclosures(m: Mounted, tree: unknown): unknown {
+  for (let i = 0; i < 200; i++) {
+    const hit = find(tree, isCollapsedDisclosure)
+    if (hit === null) return tree
+    fire(hit)
+    tree = m.render()
+  }
+  throw new Error('expandDisclosures did not settle')
+}
+
+export const unitByKey = (tree: unknown, key: string): HostNode =>
+  get(tree, n => n.props['className'] === 'fc-sb-unit' && n.props['data-unit'] === key, `unit ${key}`)
+
+function stageTrigger(unit: HostNode, stage: string): Hit | null {
+  if (stage !== 'history') return find(unit, n => n.props['data-action'] === 'select-stage' && n.props['data-stage'] === stage)
+  return find(unit, byAttr('data-action', 'select-retry'))
+    ?? find(unit, byAttr('data-action', 'open-history'))
+    ?? find(unit, n => n.props['data-action'] === 'select-stage' && n.props['aria-pressed'] === 'false')
+}
+
+/** Select one spine stage of a unit (`history` via the Retry chip or `Full log`); a no-op when selected. */
+export function selectStage(m: Mounted, tree: unknown, key: string, stage: string): unknown {
+  for (let i = 0; i < 3; i++) {
+    const unit = find(tree, n => n.props['className'] === 'fc-sb-unit' && n.props['data-unit'] === key)
+    if (unit === null) return tree
+    if (find(unit.node, byCls('fc-sb-detail'))?.node.props['data-stage'] === stage) return tree
+    const hit = stageTrigger(unit.node, stage)
+    if (hit === null) return tree
+    fire(hit)
+    tree = m.render()
+  }
+  return tree
+}

@@ -1,0 +1,266 @@
+// Rendered sidebar Calm Signal Spine v2: stage details open inline beneath their stage, running
+// stages wear a wrapped sweep, the Automated Checks stage is a 3-pillar grid with a structured
+// breakdown (the blocking pillar holds, validated head SHA), and popover card rows keep a chevron.
+import { describe, expect, test } from 'bun:test'
+import type { HostNode, Mounted } from './harness'
+import { byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, selectStage, unitByKey } from './harness'
+
+const T = 'acme-api-spine'
+const at = (s: number) => 1_800_000_000 + s
+const TS = '2027-03-01T00:00:00Z'
+const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
+const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
+const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const counts = (o: Record<string, number> = {}) => ({ harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o })
+const gate = (o: Record<string, unknown>) => ({
+  decision_id: 'd_aaaaaaaaaaaa', ts: TS, repo: 'acme-api', target_mode: 'pr', branch: null, base_branch: 'main',
+  head_sha: 'ABCDEF0123456789', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass',
+  ci_gate: { policy: 'auto', required: false, status: 'skipped' }, gate_loosening: false, formal_in_sync: true,
+  counts: counts(), blackbox_mode: null, ...o,
+})
+
+function mountWith(kind: string, cards: unknown[], gates: unknown[] = []): Mounted {
+  env.queryData = {
+    cards: { data: { cards, workstreams: { [T]: { kind, max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates } } }, isLoading: false, isError: false },
+    trail: { data: { decisions: [] }, isLoading: false, isError: false },
+  }
+  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+}
+
+const SPINE = ['fc-vf-stage', 'fc-vf-split', 'fc-sb-detail']
+const spineKind = (n: HostNode) => String(n.props['className'] ?? '').split(' ')[0] ?? ''
+function spineLabel(n: HostNode): unknown {
+  const k = spineKind(n)
+  if (k === 'fc-sb-detail') return `detail:${String(n.props['data-stage'])}`
+  return k === 'fc-vf-split' ? 'split' : n.props['data-node']
+}
+/** The spine's top-level children in render order: stages (by data-node), the split and the inline popover. */
+function spineOrder(unit: HostNode): unknown[] {
+  const flow = get(unit, byCls('fc-vf'), 'fc-vf')
+  return findAll(flow, n => SPINE.includes(spineKind(n)))
+    .filter(h => !h.anc.some(a => SPINE.includes(spineKind(a))))
+    .map(h => spineLabel(h.node))
+}
+
+function propStrings(props: Record<string, unknown>, out: string[]): string[] {
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'children') strings(v, out)
+    else if (typeof v === 'string' || typeof v === 'number') out.push(String(v))
+  }
+  return out
+}
+
+/** Every string a DOM serializer would emit: text nodes and string/number attributes. */
+function strings(node: unknown, out: string[] = []): string[] {
+  if (Array.isArray(node)) {
+    for (const n of node) strings(n, out)
+  } else if (typeof node === 'object' && node !== null) {
+    propStrings((node as HostNode).props, out)
+  } else if (node !== null && node !== undefined && typeof node !== 'boolean') {
+    out.push(String(node))
+  }
+  return out
+}
+
+const pillarToggle = (unit: HostNode, check: string) =>
+  find(unit, n => n.props['data-action'] === 'toggle-check-pillar' && n.props['data-check'] === check)
+
+function breakdown(unit: HostNode) {
+  return findAll(unit, byCls('fc-vf-ck-row')).map(h => {
+    const btn = get(h.node, n => n.props['data-action'] === 'toggle-check-pillar', 'pillar toggle')
+    const sub = find(h.node, byCls('fc-vf-ck-row-sub'))
+    return { check: h.node.props['data-check'], state: h.node.props['data-state'], expanded: btn.props['aria-expanded'], chev: find(btn, hasCls('fc-sb-chev')) !== null, text: normText(btn), sub: sub ? normText(sub.node) : null }
+  })
+}
+
+function held(unit: HostNode) {
+  return findAll(unit, hasCls('fc-vf-ck-held')).map(h => ({
+    kind: h.node.props['data-kind'], role: h.node.props['role'] ?? null, tone: h.node.props['data-tone'] ?? null,
+    prefix: normText(get(h.node, byCls('fc-sb-kind'))), text: normText(h.node),
+    pillar: h.anc.map(a => a.props['data-check']).filter(Boolean).pop() ?? null,
+  }))
+}
+
+describe('blocked and pending Automated Checks', () => {
+  const cards = [
+    c({ id: 'a1', phase: 'implement', title: '[implement] blocked', pr: pr(85), at: 1 }),
+    c({ id: 'b1', phase: 'implement', title: '[implement] waiting', pr: pr(88), at: 2 }),
+    c({ id: 'm1', phase: 'implement', title: '[implement] bad sha', pr: pr(86), at: 3 }),
+  ]
+  const gates = [
+    gate({ pr_number: 85, status: 'fail', local_layer_a: 'fail', counts: counts({ harness_passed: 2 }) }),
+    gate({ pr_number: 88, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }),
+    gate({ pr_number: 86, status: 'fail', local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'auto', status: 'skipped' }, head_sha: 'holdout/s3.md' }),
+  ]
+  const open = () => {
+    const m = mountWith('feature', cards, gates)
+    return { m, tree: expandDisclosures(m, m.render()) }
+  }
+
+  test('blocked checks open inline beneath their stage as a 3-pillar grid with a title-case pill', () => {
+    const { tree } = open()
+    const blocked = unitByKey(tree, 'pr:acme/api#85')
+    expect(spineOrder(blocked)).toEqual(['build', 'checks', 'detail:checks', 'split', 'gate'])
+    expect(find(blocked, byCls('fc-vf-ck-list'))).toBeNull()
+    const grid = get(blocked, byCls('fc-vf-ck-grid'))
+    expect(findAll(grid, byCls('fc-vf-ck')).map(h => [h.node.props['data-check'], h.node.props['data-state'], normText(h.node)]))
+      .toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed'], ['ci', 'skipped', 'CI Skipped : skipped']])
+    const stage = get(blocked, hasCls('fc-vf-checks'))
+    const pill = get(stage, byCls('fc-vf-ck-pill'))
+    expect(normText(pill)).toBe('Blocked')
+    expect([stage.props['data-tone'], pill.props['data-tone']]).toEqual(['bad', 'bad'])
+  })
+
+  test('breakdown rows have chevrons and the blocking pillar holds', () => {
+    const { m, tree } = open()
+    const blocked = unitByKey(tree, 'pr:acme/api#85')
+    const rows = breakdown(blocked)
+    expect(rows.map(r => [r.check, r.state, r.expanded, r.chev, r.text])).toEqual([
+      ['harness', 'fail', 'true', true, 'Harness 2/3'], ['formal', 'pass', 'false', true, 'Formal Check Passed'], ['ci', 'skipped', 'false', true, 'GitHub CI Skipped']])
+    // The blocking pillar's expanded content is its `Held` callout, not a second summary line.
+    expect(rows[0]?.sub).toBeNull()
+    expect(held(blocked)).toEqual([{ kind: 'held', role: 'status', tone: 'bad', prefix: 'Held', text: 'Held AI checks held · Harness failed (2/3 checks passed)', pillar: 'harness' }])
+    fire(pillarToggle(blocked, 'formal'))
+    const toggled = Object.fromEntries(breakdown(unitByKey(m.render(), 'pr:acme/api#85')).map(r => [r.check, [r.expanded, r.sub]]))
+    expect(toggled['formal']).toEqual(['true', 'Formal specs in sync with this commit'])
+    expect(toggled['harness']?.[0]).toBe('true')
+  })
+
+  test('collapsing the blocking pillar hides its Held callout until reopened', () => {
+    const { m, tree } = open()
+    fire(pillarToggle(unitByKey(tree, 'pr:acme/api#85'), 'harness'))
+    const collapsed = unitByKey(m.render(), 'pr:acme/api#85')
+    expect(breakdown(collapsed).find(r => r.check === 'harness')?.expanded).toBe('false')
+    expect(held(collapsed)).toEqual([])
+    expect(pillarToggle(collapsed, 'harness')?.node.props['aria-controls'] ?? null).toBeNull()
+    fire(pillarToggle(collapsed, 'harness'))
+    expect(held(unitByKey(m.render(), 'pr:acme/api#85')).map(h => h.pillar)).toEqual(['harness'])
+  })
+
+  test('the footer shows a validated short head SHA and one PR link', () => {
+    const { m, tree } = open()
+    const blocked = unitByKey(tree, 'pr:acme/api#85')
+    expect(normText(get(blocked, byCls('fc-sb-detail-sha')))).toBe('Head abcdef0')
+    expect(findAll(get(blocked, byCls('fc-sb-detail-f')), n => n.type === 'a').map(h => normText(h.node))).toEqual(['#85'])
+    // A malformed receipt head_sha never reaches the sidebar; blocked with no failing pillar -> one stage-level Held.
+    const bad = unitByKey(selectStage(m, tree, 'pr:acme/api#86', 'checks'), 'pr:acme/api#86')
+    expect(find(bad, byCls('fc-sb-detail-sha'))).toBeNull()
+    expect(strings(bad).filter(s => /holdout|s3\.md/i.test(s))).toEqual([])
+    expect(held(bad).map(h => [h.kind, h.role, h.prefix, h.pillar])).toEqual([['held', 'status', 'Held', null]])
+  })
+
+  test('pending CI runs the checks stage with a wrapped sweep and the CI pillar holds', () => {
+    const { m, tree } = open()
+    const wait = unitByKey(selectStage(m, tree, 'pr:acme/api#88', 'checks'), 'pr:acme/api#88')
+    const stage = get(wait, hasCls('fc-vf-checks'))
+    const pill = get(stage, byCls('fc-vf-ck-pill'))
+    expect(stage.props['data-running']).toBe('true')
+    expect(findAll(stage, byCls('fc-vf-sweep-wrap')).map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-vf-sweep')) !== null])).toEqual([['true', true]])
+    expect(normText(pill)).toBe('Running')
+    expect(breakdown(wait).filter(r => r.expanded === 'true').map(r => r.check)).toEqual(['ci'])
+    expect(held(wait).map(h => [h.pillar, h.tone, h.role])).toEqual([['ci', 'warn', 'status']])
+    // Running checks read blue (`run`) on the stage, its pill and its popover, like every running stage.
+    expect([stage.props['data-tone'], pill.props['data-tone'], get(wait, byCls('fc-sb-detail')).props['data-tone']]).toEqual(['run', 'run', 'run'])
+  })
+})
+
+describe('inline stage details, running sweeps and popover chevrons', () => {
+  const cards = [
+    c({ id: 'def', phase: 'define', status: 'running', title: '[define] spine', at: 0 }),
+    c({ id: 'i1', phase: 'implement', title: '[implement] one', pr: pr(7), at: 1 }),
+    c({ id: 'd1', phase: 'verify-diff', status: 'running', title: '[verify-diff] one', pr: pr(7), parents: ['i1'], at: 2 }),
+    c({ id: 'b1', phase: 'verify-blackbox', status: 'running', title: '[verify-blackbox] one', pr: pr(7), parents: ['i1'], at: 3 }),
+    c({ id: 'i2', phase: 'implement', status: 'running', title: '[implement] two', pr: pr(9), at: 4 }),
+    c({ id: 'r1', phase: 'implement', title: '[implement] three', pr: pr(11), at: 5 }),
+    c({ id: 'r2', phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] three', pr: pr(11), parents: ['r1'], at: 6 }),
+    c({ id: 'r3', phase: 'implement', title: '[implement] three again', pr: pr(11), at: 7 }),
+  ]
+  const open = () => {
+    const m = mountWith('feature', cards)
+    return { m, tree: expandDisclosures(m, m.render()) }
+  }
+
+  test('every stage detail opens inline directly beneath its stage', () => {
+    const { m } = open()
+    let tree = m.render()
+    const expected: Record<string, unknown[]> = {
+      build: ['build', 'detail:build', 'split', 'gate'],
+      code: ['build', 'split', 'detail:code', 'gate'],
+      behavior: ['build', 'split', 'detail:behavior', 'gate'],
+      gate: ['build', 'split', 'gate', 'detail:gate'],
+      history: ['build', 'detail:history', 'split', 'gate'],
+    }
+    for (const [stage, order] of Object.entries(expected)) {
+      const key = stage === 'history' ? 'pr:acme/api#11' : 'pr:acme/api#7'
+      tree = selectStage(m, expandDisclosures(m, tree), key, stage)
+      const unit = unitByKey(tree, key)
+      expect([stage, spineOrder(unit)]).toEqual([stage, order])
+      // The unit body holds only the spine: no detail strip beneath it.
+      const bodies = findAll(unit, byCls('fc-sb-unit-body')).map(h => [h.node.props['children']].flat().filter(Boolean).map(x => spineKind(x as HostNode)))
+      expect([stage, bodies]).toEqual([stage, [['fc-vf']]])
+    }
+  })
+
+  test('every running stage and the framing strip wear exactly one wrapped sweep', () => {
+    const { tree } = open()
+    const runOf = (unit: HostNode, node: string) => {
+      const h = get(unit, n => n.props['data-node'] === node, node)
+      return [h.props['data-running'] ?? null, findAll(h, byCls('fc-vf-sweep-wrap')).length]
+    }
+    const u7 = unitByKey(tree, 'pr:acme/api#7')
+    expect(runOf(u7, 'code')).toEqual(['true', 1])
+    expect(runOf(u7, 'behavior')).toEqual(['true', 1])
+    expect(runOf(u7, 'build')).toEqual([null, 0])
+    expect(runOf(u7, 'gate')).toEqual([null, 0])
+    expect(runOf(unitByKey(tree, 'pr:acme/api#9'), 'build')).toEqual(['true', 1])
+    const bare = findAll(tree, byCls('fc-vf-sweep')).filter(h => h.anc[h.anc.length - 1]?.props['className'] !== 'fc-vf-sweep-wrap')
+    expect(bare.length).toBe(0)
+    const frame = get(tree, byCls('fc-sb-frame'))
+    expect([frame.props['data-running'], findAll(frame, byCls('fc-vf-sweep-wrap')).length]).toEqual(['true', 1])
+  })
+
+  test('card rows in the Build, Code and Behavior popovers keep a toggling chevron', () => {
+    const { m } = open()
+    let tree = m.render()
+    for (const stage of ['build', 'code', 'behavior']) {
+      tree = selectStage(m, tree, 'pr:acme/api#7', stage)
+      const toggles = () => findAll(get(unitByKey(tree, 'pr:acme/api#7'), byCls('fc-sb-detail')), n => n.props['data-action'] === 'toggle-card')
+      const state = () => toggles().map(h => [h.node.props['aria-expanded'], find(h.node, hasCls('fc-sb-chev')) !== null])
+      const before = state()
+      expect(before.length).toBeGreaterThan(0)
+      expect(before.every(([, chev]) => chev)).toBe(true)
+      expect(before[0]?.[0]).toBe('false')
+      fire(toggles()[0] ?? null)
+      tree = m.render()
+      expect(state()[0]?.[0]).toBe('true')
+      fire(toggles()[0] ?? null)
+      tree = m.render()
+      expect(state()[0]?.[0]).toBe('false')
+    }
+  })
+
+  test('detail titles use title-case stage words', () => {
+    const { m, tree } = open()
+    const selected = selectStage(m, tree, 'pr:acme/api#9', 'build')
+    expect(normText(get(unitByKey(selected, 'pr:acme/api#9'), byCls('fc-sb-detail-t')))).toBe('Build · Running')
+  })
+})
+
+describe('framing strip', () => {
+  function frameOf(kind: string, cards: unknown[]) {
+    const m = mountWith(kind, cards)
+    const f = find(m.render(), byCls('fc-sb-frame'))
+    if (f === null) return null
+    return [f.node.props['data-running'] ?? null, findAll(f.node, byCls('fc-vf-sweep-wrap')).map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-vf-sweep')) !== null])]
+  }
+  const define = (status = 'done') => c({ id: 'fd', phase: 'define', status, title: '[define] x' })
+  const design = (status: string) => c({ id: 'fg', phase: 'design', status, title: '[design] x', at: 1 })
+
+  test('runs for a running Define, a running Design and a pending investigation report', () => {
+    const running = ['true', [['true', true]]]
+    expect(frameOf('feature', [define('running')])).toEqual(running)
+    expect(frameOf('feature', [define(), design('running')])).toEqual(running)
+    expect(frameOf('investigate', [define('running')])).toEqual(running)
+    expect(frameOf('feature', [define(), design('queued')])).toEqual([null, []])
+  })
+})
