@@ -57,7 +57,7 @@ bun run build:desktop -- --check     # read-only: fails if desktop/plugin.js is 
 bun run desktop:typecheck            # tsrs --noEmit, strict tsconfig.json
 bun run desktop:lint                 # oxlint: complexity <= 10, React hooks rules, no explicit any
 bun run desktop:arch                 # dependency-cruiser + SDK import AST check: acyclic layers, isolated pure core
-bun run desktop:test                 # seeded fast-check + bun test over desktop-src/pure/ and scripts/
+bun run desktop:test                 # seeded fast-check + bun test over desktop-src/pure/, desktop-src/test/ and scripts/
 bun run desktop:health               # jscpd: <= 5% duplicated code
 bun run desktop:mutation             # Stryker on changed desktop-src/pure/*.ts (>= 80% killed); -- --all for every module
 ```

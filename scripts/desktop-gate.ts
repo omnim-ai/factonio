@@ -50,7 +50,7 @@ export const GATES: Readonly<Record<string, Gate>> = {
     inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "desktop-src", "scripts/desktop-sdk-imports.ts"],
   },
   test: {
-    commands: [{ bin: "bun", args: ["test", "desktop-src/pure", "scripts"] }],
+    commands: [{ bin: "bun", args: ["test", "desktop-src/pure", "desktop-src/test", "scripts"] }],
     inputs: ["package.json", "tsconfig.json", "desktop-src", "scripts"],
   },
   health: {
@@ -58,7 +58,7 @@ export const GATES: Readonly<Record<string, Gate>> = {
       bin: "jscpd",
       args: [
         "desktop-src", "--threshold", "5", "--format", "typescript,tsx", "--formats-exts", "typescript:ts;tsx:tsx",
-        "--ignore", "**/*.test.ts", "--max-lines", "100000", "--max-size", "10mb", "--reporters", "console",
+        "--ignore", "**/*.test.ts,**/*.test.tsx,desktop-src/test/**", "--max-lines", "100000", "--max-size", "10mb", "--reporters", "console",
         "--output", "jscpd-report",
       ],
     }],

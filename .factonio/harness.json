@@ -328,7 +328,7 @@
       ],
       "commands": [
         "node --check desktop/plugin.js",
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_desktop_plugin tests.test_desktop_sidebar_ia_v2 tests.test_desktop_sidebar_archive -v'",
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_desktop_plugin tests.test_desktop_sidebar_ia_v2 -v'",
         "bun run desktop:lint",
         "bun run desktop:arch",
         "bun run desktop:test",
@@ -543,7 +543,7 @@
       "kind": "property_test",
       "command": "bun run desktop:test",
       "optional": false,
-      "description": "Deterministic seeded fast-check properties and boundary tests over every desktop-src/pure/ module plus the scripts/ gate tests (bun test desktop-src/pure scripts; test files never reach desktop/plugin.js)."
+      "description": "Deterministic seeded fast-check properties and boundary tests over every desktop-src/pure/ module, the rendered desktop-src/test/*.test.tsx suites (Bun render harness desktop-src/test/harness.ts) and the scripts/ gate tests (bun test desktop-src/pure desktop-src/test scripts; test files never reach desktop/plugin.js)."
     },
     {
       "name": "desktop-code-health",

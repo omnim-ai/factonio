@@ -8,10 +8,13 @@
 // ambient `declare module` depcruise cannot resolve, so scripts/desktop-sdk-imports.ts (run by the
 // same `desktop:arch` gate) enforces its rules on the AST. desktop-src/pure/*.test.ts are verification code:
 // they may import bun:test, fast-check and pure/ | types/, and nothing production imports them.
+// desktop-src/test/ is verification-only too: the Bun render harness and rendered suites may import
+// any desktop-src/ module (index.tsx included), bun:test and host-external types; nothing production imports it.
 /** @type {import('dependency-cruiser').IConfiguration} */
 
 const PURE = '^desktop-src/pure/';
 const TEST = '^desktop-src/pure/[^/]+\\.test\\.ts$';
+const UI_TEST = '^desktop-src/test/';
 const HOST_EXTERNAL = '^(react|react/jsx-runtime|@hermes/plugin-sdk)$|^node_modules/(@types/react|react)/';
 
 /** Production files of a layer may import only the listed desktop-src/ layers. */
@@ -51,6 +54,20 @@ module.exports = {
       to: { pathNot: ['^desktop-src/(pure|types)/', '^bun:test$', '^node_modules/fast-check/'] },
     },
     {
+      name: 'ui-tests-isolation',
+      severity: 'error',
+      comment: 'desktop-src/test/ imports only desktop-src/, bun:test and the host externals it mocks.',
+      from: { path: UI_TEST },
+      to: { pathNot: ['^desktop-src/', '^bun:test$', HOST_EXTERNAL] },
+    },
+    {
+      name: 'no-production-imports-of-ui-test',
+      severity: 'error',
+      comment: 'desktop-src/test/ never ships: no production module imports it.',
+      from: { pathNot: UI_TEST },
+      to: { path: UI_TEST },
+    },
+    {
       name: 'no-production-imports-of-tests',
       severity: 'error',
       comment: 'Tests never ship: nothing imports a *.test.ts module.',
@@ -65,8 +82,8 @@ module.exports = {
     {
       name: 'index-entry-only',
       severity: 'error',
-      comment: 'desktop-src/index.tsx is the only entry point; nothing imports it.',
-      from: {},
+      comment: 'desktop-src/index.tsx is the only entry point; nothing but desktop-src/test/ imports it.',
+      from: { pathNot: UI_TEST },
       to: { path: '^desktop-src/index\\.tsx$' },
     },
     {
@@ -75,14 +92,14 @@ module.exports = {
       name: 'react-runtime-only-in-api',
       severity: 'error',
       comment: 'React hooks enter only through desktop-src/api/; other layers import react as types only.',
-      from: { path: '^desktop-src/', pathNot: '^desktop-src/api/' },
+      from: { path: '^desktop-src/', pathNot: ['^desktop-src/api/', UI_TEST] },
       to: { path: '^react(/jsx-runtime)?$|^node_modules/(@types/react|react)/', dependencyTypesNot: ['type-only'] },
     },
     {
       name: 'stay-in-desktop-src',
       severity: 'error',
       comment: 'desktop-src/ imports nothing outside desktop-src/ except the host externals (and bun:test / fast-check in pure tests).',
-      from: { path: '^desktop-src/', pathNot: TEST },
+      from: { path: '^desktop-src/', pathNot: [TEST, UI_TEST] },
       to: { pathNot: ['^desktop-src/', HOST_EXTERNAL] },
     },
   ],
