@@ -29,7 +29,7 @@ export { verdictTone, sparkPoints, sparkPath, phaseDisplayLabel, resolvePageTab,
 export { safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView } from './pure/markdown'
 export { computeWorkstreamPanels, workstreamMode, computeWorkstreamArenas, isCompactArena, isCompactPanel } from './pure/panels'
 export { localVerification, publishEligibility, publishRequestBody } from './pure/publish'
-export { shouldShowPanelQuote } from './pure/sidebar'
+export { shouldShowPanelQuote, sidebarCardsRequest } from './pure/sidebar'
 export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint } from './pure/repos'
 export { isRoutineDecision, isAttentionDecision, trailTier, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState } from './pure/trail'
 export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision } from './pure/decisions'

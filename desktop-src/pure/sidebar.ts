@@ -153,6 +153,22 @@ export function shouldShowPanelQuote(panel: unknown, spotCards: unknown): boolea
     norm(fieldOf(c, 'summary')) === quote)
 }
 
+/** The sidebar's one `/cards` request: always scoped to a focused session, never unscoped. */
+export interface SidebarCardsRequest {
+  readonly enabled: boolean
+  readonly queryKey: readonly ['factonio', 'cards', string]
+  readonly path: `/cards?session_id=${string}` | null
+}
+
+const UNFOCUSED_CARDS: SidebarCardsRequest = { enabled: false, queryKey: ['factonio', 'cards', '__unfocused__'], path: null }
+
+/** A blank, missing or non-string session disables the query instead of widening it to every session. */
+export function sidebarCardsRequest(sessionId: unknown): SidebarCardsRequest {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!id) return UNFOCUSED_CARDS
+  return { enabled: true, queryKey: ['factonio', 'cards', id], path: `/cards?session_id=${encodeURIComponent(id)}` }
+}
+
 // The sidebar's `All` / `Active` pills: `open` keeps every card that is not cleanly done.
 export const SIDEBAR_FILTERS = ['all', 'open']
 

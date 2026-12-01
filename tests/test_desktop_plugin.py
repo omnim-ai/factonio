@@ -554,26 +554,34 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   host.paneVisibility = savedVis
   sb.visibility = vis
 
-  // Scope: the focused session's cards; no focused session (or one without cards) falls back to all.
+  // Scope: strictly the focused session's cards; never an unscoped `/cards` request.
   const scope = {}
   const scopeOf = tree => find(tree, n => n.props.className === 'fc-sb').node.props['data-scope']
   const restOf = async (mm) => { mm.rests.length = 0; for (const q of cardsQueries.filter(q => q.enabled)) await q.fn(); return [...mm.rests] }
+  const unscopedOf = (tree, mm, rests) => ({ scope: scopeOf(tree), query: lastCardsQuery(), rests, queries: cardsQueries.map(q => [q.key, q.enabled, q.interval]), trail: trailQueries.slice(-1).map(q => q.interval), sections: sectionsOf(tree).length, empty: emptyOf(tree), header: headerOf(tree), progress: !!find(tree, n => n.props.className === 'fc-sb-progress'), skeletons: findAll(tree, n => n.props.className === 'fc-sb-skel').length, banner: !!find(tree, n => n.props.className === 'fc-sb-banner') })
   let storage = makeStorage({ 'sidebar.scope': 'all' })
   m = mountPane({ storage, focused: 'sess_9c41e2' })
   let tree = m.render()
   scope.focused = { scope: scopeOf(tree), query: lastCardsQuery(), rests: await restOf(m), queries: cardsQueries.map(q => [q.key, q.enabled]) }
-  m = mountPane({ storage, focused: null })
-  tree = m.render()
-  scope.unfocused = { scope: scopeOf(tree), query: lastCardsQuery(), rests: await restOf(m), sections: sectionsOf(tree).length, empty: emptyOf(tree) }
-  cardsState = opts => (opts.queryKey[2] === 'all' ? { data: { cards: CARDS }, isLoading: false, isError: false } : { data: { cards: [], counts: {} }, isLoading: false, isError: false })
+  // A disabled query must not surface stale host-cached cards or errors.
+  cardsState = { data: { cards: CARDS }, isLoading: false, isError: true, error: new Error('boom'), dataUpdatedAt: Date.now() }
+  for (const [name, focused] of [['unfocused', null], ['blank', ''], ['whitespace', '  \t ']]) {
+    m = mountPane({ storage, focused })
+    tree = m.render()
+    scope[name] = unscopedOf(tree, m, await restOf(m))
+  }
+  cardsState = opts => (opts.queryKey[2] === 'sess_e0e0e0' ? { data: { cards: [], counts: {} }, isLoading: false, isError: false } : { data: { cards: CARDS }, isLoading: false, isError: false })
   m = mountPane({ storage, focused: 'sess_e0e0e0' })
   tree = m.render()
-  scope.threadWithoutCards = { scope: scopeOf(tree), query: lastCardsQuery(), rests: await restOf(m), sections: sectionsOf(tree).length }
+  scope.threadWithoutCards = unscopedOf(tree, m, await restOf(m))
+  m = mountPane({ storage, focused: 'sess a&b=c' })
+  tree = m.render()
+  scope.encoded = { query: lastCardsQuery(), rests: await restOf(m) }
   cardsState = { data: { cards: CARDS }, isLoading: false, isError: false }
   // invalid persisted values fall back safely
-  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'bogus', 'sidebar.status': 42, 'sidebar.phase': 'nope' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'bogus', 'sidebar.status': 42, 'sidebar.phase': 'nope' }), focused: 'sess_demo' })
   tree = m.render(); scope.invalid = headerOf(tree).pills
-  m = mountPane({ storage: makeStorage({ 'sidebar.status': 'attention' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.status': 'attention' }), focused: 'sess_demo' })
   tree = m.render(); scope.legacyStatus = headerOf(tree).pills
   sb.scope = scope
 
@@ -699,7 +707,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   filters.all = { header: headerOf(tree), sections: sectionsOf(tree).map(s => s.tenant), storage: storage.data['sidebar.status'] }
   // Every workstream complete: Active is empty and offers Show all.
   cardsState = { data: { cards: CARDS.filter(c => c.tenant === PILL) }, isLoading: false, isError: false }
-  m = mountPane({ storage: makeStorage({ 'sidebar.status': 'open' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.status': 'open' }), focused: 'sess_demo' })
   tree = m.render()
   filters.mismatch = { empty: emptyOf(tree), header: headerOf(tree), sections: sectionsOf(tree).length }
   fire(find(tree, byText('button', 'Show all'))); tree = m.render()
@@ -707,9 +715,9 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   cardsState = { data: { cards: CARDS }, isLoading: false, isError: false }
   // The amber dot follows counts.unresolved_attention, falling back to the local count.
   cardsState = { data: { cards: CARDS, counts: { unresolved_attention: 0 } }, isLoading: false, isError: false }
-  m = mountPane({ focused: null }); tree = m.render(); filters.hotBackendZero = headerOf(tree).pills.open
+  m = mountPane({ focused: 'sess_demo' }); tree = m.render(); filters.hotBackendZero = headerOf(tree).pills.open
   cardsState = { data: { cards: CARDS.filter(c => c.tenant === PILL), counts: { unresolved_attention: 4 } }, isLoading: false, isError: false }
-  m = mountPane({ focused: null }); tree = m.render(); filters.hotBackend = headerOf(tree).pills.open
+  m = mountPane({ focused: 'sess_demo' }); tree = m.render(); filters.hotBackend = headerOf(tree).pills.open
   cardsState = { data: { cards: CARDS }, isLoading: false, isError: false }
   sb.populated = pop
   sb.filters = filters
@@ -717,7 +725,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   // Fallbacks: no ctx.os -> window.open + navigator.clipboard; no ctx.storage -> in-memory state.
   const fb = {}
   windowOpens.length = 0; navClipboard.length = 0; notifications.length = 0
-  m = mountPane({ focused: null })
+  m = mountPane({ focused: 'sess_demo' })
   tree = revealCard(m, m.render(), 't_a1b2c3e0')
   const fbArt = id => find(tree, n => n.type === 'article' && n.props['data-id'] === id)
   fire(find(fbArt('t_a1b2c3e0').node, n => n.type === 'a'))
@@ -736,7 +744,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   const savedNav = globalThis.navigator
   globalThis.navigator = {}
   windowOpens.length = 0
-  m = mountPane({ os: failOs, focused: null })
+  m = mountPane({ os: failOs, focused: 'sess_demo' })
   tree = revealCard(m, m.render(), 't_a1b2c3e0')
   fire(find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_a1b2c3e0').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
   const fart = find(tree, n => n.type === 'article' && n.props['data-id'] === 't_a1b2c3e0')
@@ -772,19 +780,19 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   const banner = find(tree, n => n.props.className === 'fc-sb-banner')
   st.errorStale = { header: headerOf(tree), banner: banner ? { role: banner.node.props.role, text: text(banner.node).trim() } : null, sections: sectionsOf(tree).length, progress: !!find(tree, n => n.props.className === 'fc-sb-progress') }
   cardsState = { data: undefined, isLoading: false, isError: true, error: new Error('boom') }
-  m = mountPane({ focused: null })
+  m = mountPane({ focused: 'sess_demo' })
   tree = m.render()
   const banner2 = find(tree, n => n.props.className === 'fc-sb-banner')
   st.errorNoData = { header: headerOf(tree), banner: banner2 ? text(banner2.node).trim() : null, empty: emptyOf(tree) }
   cardsState = { data: { cards: [] }, isLoading: false, isError: false }
-  m = mountPane({ focused: null })
+  m = mountPane({ focused: 'sess_demo' })
   tree = m.render()
   st.allEmpty = { header: headerOf(tree), empty: emptyOf(tree) }
   sb.states = st
 
   // Multi-round recovery, Ungrouped bucket, unsafe PR URLs.
   cardsState = { data: { cards: RECOVERY }, isLoading: false, isError: false }
-  m = mountPane({ focused: null })
+  m = mountPane({ focused: 'sess_demo' })
   tree = m.render()
   const rec = { header: headerOf(tree), sections: sectionsOf(tree) }
   tree = revealCard(m, tree, 't_u1'); tree = revealCard(m, tree, 't_u2')
@@ -797,13 +805,13 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
 
   // Superseded phase cards: expand every workstream and read its pipeline stages.
   cardsState = { data: { cards: SUPERSEDED }, isLoading: false, isError: false }
-  m = mountPane({ focused: null })
+  m = mountPane({ focused: 'sess_demo' })
   tree = expandDisclosures(m, m.render())
   sb.superseded = Object.fromEntries(sectionsOf(tree).map(s => [s.tenant.slice(SUP.length), { state: s.state, units: s.units.map(u => ({ state: u.state, flow: u.flow })) }]))
 
   // Duration rendering on card rows (each pre-PR unit's Build stage).
   cardsState = { data: { cards: DURATION }, isLoading: false, isError: false }
-  m = mountPane({ focused: null })
+  m = mountPane({ focused: 'sess_demo' })
   tree = m.render()
   for (const id of ['t_dz', 't_dn', 't_dm', 't_dp']) tree = selectStage(m, tree, `card:${id}`, 'build')
   sb.durations = Object.fromEntries(findAll(tree, n => n.type === 'article').map(h => {
@@ -1858,7 +1866,7 @@ async function runTrailScenarios(report) {
   trailState = { data: undefined, isLoading: true, isError: false }
   trailQueries.length = 0
   paneVisible = true
-  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   tree = m.render()
   sb.query = lastTrailQuery()
   await trailQueries[trailQueries.length - 1].fn()
@@ -1872,7 +1880,7 @@ async function runTrailScenarios(report) {
   // Populated.
   trailState = { data: SB_DATA, isLoading: false, isError: false }
   navigations.length = 0
-  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   tree = m.render()
   sb.collapsed = { meta: stripOf(tree, META), sidebar: stripOf(tree, SIDEBAR), pillWsCollapsed: secNode(tree, PILL) ? stripOf(tree, PILL) : 'absent', units: sectionsOf(tree).find(x => x.tenant === META).units.length }
   fire(find(secNode(tree, META).node, byAttr('data-action', 'toggle-trail'))); tree = m.render()
@@ -1897,7 +1905,7 @@ async function runTrailScenarios(report) {
 
   // Empty trail: no strips; drawers say "None recorded".
   trailState = { data: { decisions: [], summary: { total: 0 }, filters: {} }, isLoading: false, isError: false }
-  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   tree = m.render()
   sb.emptyStrips = findAll(tree, n => n.props.className === 'fc-sb-trail').length
   tree = openCard(m, tree, 't_a1b2c3d4')
@@ -1906,7 +1914,7 @@ async function runTrailScenarios(report) {
   // API error: strip offers Retry (refetch), drawer reads "Unavailable".
   const sbRefetch = []
   trailState = { data: undefined, isLoading: false, isError: true, error: new Error('500: boom'), refetch: () => sbRefetch.push(1) }
-  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   tree = m.render()
   sb.error = { strip: stripOf(tree, META) }
   const retryHit = fire(find(secNode(tree, META).node, byAttr('data-action', 'retry-trail')))
@@ -2543,7 +2551,7 @@ async function runPolishScenarios(report) {
   }
   cardsState = { data: { cards: PANEL_CARDS }, isLoading: false, isError: false }
   trailState = { data: PANEL_TRAIL, isLoading: false, isError: false }
-  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   tree = m.render()
   tree = expandDisclosures(m, tree, { cards: true })
   // Panel strips live in a unit's Code / Behavior detail strip: open one where none shows yet.
@@ -2590,7 +2598,7 @@ async function runPolishScenarios(report) {
   S.nonPanelDrawer = findAll(find(find(tree, n => n.type === 'article' && n.props['data-id'] === 't_imp').node, n => n.type === 'dl').node, n => n.type === 'dd').map(h => h.node.props['data-field'])
   // trail still loading: panel strip renders from /cards alone (no extra requests)
   trailState = { data: undefined, isLoading: true, isError: false }
-  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   tree = m.render()
   tree = openPanels(expandDisclosures(m, tree))
   S.trailLoading = { rec: readStrip(tree, WS_REC) }
@@ -2819,7 +2827,7 @@ async function runWave5Scenarios(report) {
   const renderPane = async (data, trail, openIds = []) => {
     cardsState = { data, isLoading: false, isError: false }
     trailState = trail
-    const m = mountPane({ focused: null })
+    const m = mountPane({ focused: 'sess_demo' })
     m5Render = m.render
     let tree = expandDisclosures(m, m.render(), { cards: true })
     const stripKey = n => n.props['data-arena'] || n.props['data-panel']
@@ -3792,7 +3800,7 @@ await runTrailMemoScenarios(report)
   const TRI_COUNTS = { running: 0, blocked: 0, triage: 0, ready: 0, done: 3, todo: 0, review: 0, rejected: 0, inconclusive: 1, attention: 1, total: 3 }
   cardsState = { data: { cards: TRI_CARDS, counts: TRI_COUNTS }, isLoading: false, isError: false }
   try {
-    const m = mountPane({ focused: null })
+    const m = mountPane({ focused: 'sess_demo' })
     let tree = expandDisclosures(m, m.render(), { cards: true })
     tri.sections = sectionsOf(tree).map(x => ({ tenant: x.tenant, state: x.state, cards: x.cards }))
     const tagsOf = t => findAll(t, n => n.props && n.props['data-verdict']).map(h => ({ verdict: h.node.props['data-verdict'], tone: h.node.props['data-tone'] ?? null, text: text(h.node).trim() }))
@@ -3991,7 +3999,7 @@ async function runSidebarTriageScenarios(report) {
     const tenant = `acme-web-${label}-only`
     const id = `t_${label}_only`
     cardsState = { data: { cards: [{ id, tenant, phase: 'implement', status, title: `[implement] ${label} only`, created_at: 100 }] }, isLoading: false, isError: false }
-    const am = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+    const am = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
     let at = am.render()
     fire(pill(at, 'open')); at = revealCard(am, am.render(), id)
     const sec = sectionsOf(at).find(x => x.tenant === tenant) || null
@@ -4007,7 +4015,7 @@ async function runSidebarTriageScenarios(report) {
     { id: 't_ship_imp', tenant: shipped, phase: 'implement', status: 'done', title: '[implement] shipped', created_at: 110 },
     { id: 't_ship_vd', tenant: shipped, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify] shipped', created_at: 120 }
   ] }, isLoading: false, isError: false }
-  const dm = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  const dm = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   let dt = dm.render()
   const snap = () => ({ tiles: pillsOf(dt), shipped: sectionsOf(dt).find(x => x.tenant === shipped) || null, articles: findAll(dt, isCardNode).map(h => h.node.props['data-id']).sort() })
   const tile = v => { fire(pill(dt, v)); dt = dm.render() }
@@ -4434,22 +4442,38 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(vis["olderHost"]["enabled"])
 
     # --- scope & filters ----------------------------------------------------
-    def test_scope_follows_focused_session_and_falls_back_to_all(self):
+    def test_scope_is_strictly_the_focused_session(self):
         sc = self.report["sidebar"]["scope"]
-        # A focused session reads only its cards; the all-sessions query stays disabled.
+        # A focused session reads only its cards through one scoped query.
         self.assertEqual(sc["focused"]["scope"], "thread")
         self.assertEqual(sc["focused"]["query"]["key"], ["factonio", "cards", "sess_9c41e2"])
         self.assertEqual(sc["focused"]["rests"], ["/cards?session_id=sess_9c41e2"])
-        self.assertEqual(sc["focused"]["queries"], [[["factonio", "cards", "sess_9c41e2"], True], [["factonio", "cards", "all"], False]])
-        # No focused session: every session, never an empty "no thread" dead end.
-        self.assertEqual(sc["unfocused"]["scope"], "all")
-        self.assertEqual(sc["unfocused"]["rests"], ["/cards"])
-        self.assertEqual(sc["unfocused"]["sections"], 3)
-        self.assertIsNone(sc["unfocused"]["empty"])
-        # A focused session without cards falls back to every session.
-        self.assertEqual(sc["threadWithoutCards"]["scope"], "all")
-        self.assertEqual(sc["threadWithoutCards"]["rests"], ["/cards?session_id=sess_e0e0e0", "/cards"])
-        self.assertEqual(sc["threadWithoutCards"]["sections"], 3)
+        self.assertEqual(sc["focused"]["queries"], [[["factonio", "cards", "sess_9c41e2"], True]])
+        # No (or a blank) focused session: no request, no polling, no stale cards or banner; just the empty state.
+        for name in ("unfocused", "blank", "whitespace"):
+            with self.subTest(state=name):
+                u = sc[name]
+                self.assertEqual(u["scope"], "thread")
+                self.assertEqual(u["rests"], [])
+                self.assertEqual(u["queries"], [[["factonio", "cards", "__unfocused__"], False, False]])
+                self.assertEqual(u["trail"], [False])
+                self.assertEqual(u["sections"], 0)
+                self.assertEqual(u["empty"]["title"], "No Factonio cards yet")
+                self.assertIsNone(u["empty"]["cta"])
+                self.assertEqual((u["header"]["pills"]["all"]["n"], u["header"]["pills"]["open"]["n"]), ("0", "0"))
+                self.assertFalse(u["progress"])
+                self.assertEqual(u["skeletons"], 0)
+                self.assertFalse(u["banner"])
+        # A focused session without cards stays empty instead of widening to every session.
+        t = sc["threadWithoutCards"]
+        self.assertEqual(t["scope"], "thread")
+        self.assertEqual(t["rests"], ["/cards?session_id=sess_e0e0e0"])
+        self.assertEqual(t["sections"], 0)
+        self.assertEqual(t["empty"]["title"], "No Factonio cards yet")
+        self.assertIsNone(t["empty"]["cta"])
+        # Reserved characters in the session ID are URI-encoded.
+        self.assertEqual(sc["encoded"]["query"]["key"], ["factonio", "cards", "sess a&b=c"])
+        self.assertEqual(sc["encoded"]["rests"], ["/cards?session_id=sess%20a%26b%3Dc"])
         # Invalid or retired persisted filters (old Needs action / Done tiles) fall back to All.
         for name in ("invalid", "legacyStatus"):
             self.assertEqual(sc[name]["all"]["pressed"], "true", name)
@@ -4507,10 +4531,11 @@ class TestDesktopPlugin(unittest.TestCase):
                 self._assert_header(st[name]["header"])
         self._assert_header(self.report["sidebar"]["filters"]["mismatch"]["header"])
 
-    def test_thread_zero_cards_falls_back_to_all_sessions(self):
+    def test_thread_zero_cards_stays_scoped_to_the_session(self):
         st = self.report["sidebar"]["states"]
-        self.assertEqual(st["threadEmpty"]["query"]["key"], ["factonio", "cards", "all"])
+        self.assertEqual(st["threadEmpty"]["query"]["key"], ["factonio", "cards", "sess_e0e0e0"])
         self.assertEqual(st["threadEmpty"]["empty"]["title"], "No Factonio cards yet")
+        self.assertIn("Workstreams started in this session appear here.", st["threadEmpty"]["empty"]["text"])
         self.assertIsNone(st["threadEmpty"]["empty"]["cta"])
         self.assertEqual(st["allEmpty"]["empty"]["title"], "No Factonio cards yet")
         self.assertIsNone(st["allEmpty"]["empty"]["cta"])
@@ -6395,7 +6420,7 @@ class TestDesktopPlugin(unittest.TestCase):
         # A panel short of expected lanes reads inconclusive (amber), never a silent pass.
         self.assertIn("Code Check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
         # No new polling endpoints: the pane only queries /cards and /trail.
-        self.assertEqual(sb["paneQueries"]["cards"], ["factonio/cards/all"])
+        self.assertEqual(sb["paneQueries"]["cards"], ["factonio/cards/sess_demo"])
         self.assertEqual(sb["paneQueries"]["trail"], ["factonio/trail/200"])
         self.assertEqual(sb["paneQueries"]["other"], [])
 
@@ -6620,7 +6645,7 @@ class TestDesktopPlugin(unittest.TestCase):
         plain = sb["plain"]["section"]
         self.assertEqual((plain["mode"], plain["arena"], plain["label"]), (None, None, "acme-api-old workstream, active"))
         # No new polling: the pane still only queries /cards and /trail.
-        self.assertEqual(sb["queries"], {"cards": ["factonio/cards/all"], "trail": ["factonio/trail/200"], "other": []})
+        self.assertEqual(sb["queries"], {"cards": ["factonio/cards/sess_demo"], "trail": ["factonio/trail/200"], "other": []})
 
     def test_sidebar_arena_strip_anatomy_and_placement(self):
         perf = self.report["wave5"]["sidebar"]["sections"]["omnim-ai-factonio-wave-5-desktop-ui"]
@@ -7024,7 +7049,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(s["arenaDone"], {"msg": "Updated just now", "rests": [{"path": "/arenas/evaluate", "body": {"arena_id": "ar_7f2c9a10", "tenant": "omnim-ai-factonio-design-review"}}]})
         self.assertEqual(s["panelError"], {"text": "Evaluate failed (404: panel not found). Retry", "role": "alert", "retry": True, "rests": [{"path": "/panels/evaluate", "body": {"panel_id": "vp_9a1", "tenant": "omnim-ai-factonio-local-publish"}}]})
         self.assertEqual(s["queries"]["other"], [], "no new polled queries")
-        self.assertEqual(s["queries"]["polling"], ["factonio/cards/all"])
+        self.assertEqual(s["queries"]["polling"], ["factonio/cards/sess_demo"])
         self.assertEqual(s["barrier"], [])
 
     def test_cp_repo_harness_audit_drawer(self):

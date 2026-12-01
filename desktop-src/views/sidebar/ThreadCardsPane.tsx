@@ -6,7 +6,7 @@ import { host, useQuery, useQueryClient, useState, useValue } from '../../api/ru
 import { Icon } from '../../components/Icons'
 import { CARDS_POLL_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
-import { SIDEBAR_FILTERS, hotAttention, sidebarCards, workstreamFilterCounts } from '../../pure/sidebar'
+import { SIDEBAR_FILTERS, hotAttention, sidebarCards, sidebarCardsRequest, workstreamFilterCounts } from '../../pure/sidebar'
 import { groupWorkstreams, statusCounts, wsState } from '../../pure/workstreams'
 import type { Card, CardsPayload, TrailPayload } from '../../types/domain'
 import { SidebarEmpty, SidebarHeader, SidebarSkeleton } from './SidebarHeader'
@@ -28,9 +28,11 @@ interface PaneBodyArgs {
   ui: Omit<SidebarUi, 'workstreams' | 'arenas'>
 }
 
-const cardsQueryKey = (sessionId: string | null) => ['factonio', 'cards', sessionId || 'all']
+const DISABLED_CARDS = { data: undefined, scoped: [] as Card[], isError: false, loading: false }
 
-function paneCards(query: UseQueryResult<CardsPayload>) {
+// A disabled (unfocused) query renders the empty state: no skeleton, stale cards or error banner.
+function paneCards(enabled: boolean, query: UseQueryResult<CardsPayload>) {
+  if (!enabled) return DISABLED_CARDS
   const data = query.data
   const scoped: Card[] = Array.isArray(data?.cards) ? data.cards : []
   const isError = !!query.isError
@@ -53,7 +55,7 @@ function paneWorkstreams(a: PaneBodyArgs): ReactNode {
 
 function paneBody(a: PaneBodyArgs): ReactNode {
   if (a.loading) return <SidebarSkeleton />
-  if (!a.scoped.length) return <SidebarEmpty icon="inbox" title="No Factonio cards yet" text="Cards appear here once Factonio starts a workstream." />
+  if (!a.scoped.length) return <SidebarEmpty icon="inbox" title="No Factonio cards yet" text="Workstreams started in this session appear here." />
   return paneWorkstreams(a)
 }
 
@@ -73,28 +75,9 @@ function headerCounts(loading: boolean, scoped: Card[], byTenant: Map<string, Ca
   return { ...ws, hot: hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) }
 }
 
-// The focused session's cards; with no focused session, or none of its cards yet, every session's.
-function useScopedCards(ctx: PluginContext, sessionId: string | null, poll: number | false) {
-  const threadQuery = useQuery({
-    queryKey: cardsQueryKey(sessionId),
-    queryFn: () => ctx.rest<CardsPayload>(`/cards?session_id=${encodeURIComponent(String(sessionId))}`),
-    enabled: !!sessionId,
-    refetchInterval: poll
-  })
-  const threadCards = threadQuery.data?.cards
-  const thread = !!sessionId && !(Array.isArray(threadCards) && threadCards.length === 0)
-  const allQuery = useQuery({
-    queryKey: cardsQueryKey(null),
-    queryFn: () => ctx.rest<CardsPayload>('/cards'),
-    enabled: !thread,
-    refetchInterval: poll
-  })
-  return { query: thread ? threadQuery : allQuery, thread }
-}
-
-// Scoped to the focused session; with no focused session, or none of its cards, it falls back to every session.
+// Strictly scoped to the focused session; with none focused, no cards are requested at all.
 export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; visible?: boolean }) {
-  const sessionId = useValue(host.state.focusedStoredSessionId) || null
+  const sessionId = useValue(host.state.focusedStoredSessionId)
   const [status, setStatus] = usePersistedChoice(ctx, 'sidebar.status', SIDEBAR_FILTERS, 'all')
   const [wsOpen, setWsOpen] = useState<OpenMap>({})
   const [discOpen, setDiscOpen] = useState<OpenMap>({})
@@ -103,21 +86,28 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   const [trailOpen, setTrailOpen] = useState<OpenMap>({})
   const poll = visible ? CARDS_POLL_MS : false
 
-  const { query, thread } = useScopedCards(ctx, sessionId, poll)
+  const req = sidebarCardsRequest(sessionId)
+  const query = useQuery({
+    queryKey: [...req.queryKey],
+    queryFn: () => ctx.rest<CardsPayload>(req.path!),
+    enabled: req.enabled,
+    refetchInterval: req.enabled ? poll : false
+  })
   const trailQuery = useQuery({
     queryKey: TRAIL_QUERY_KEY,
     queryFn: () => ctx.rest<TrailPayload>(`/trail?limit=${TRAIL_LIMIT}`),
-    refetchInterval: poll
+    enabled: req.enabled,
+    refetchInterval: req.enabled ? poll : false
   })
   const trail = sidebarTrail(trailQuery, useQueryClient())
 
-  const { data, scoped, isError, loading } = paneCards(query)
+  const { data, scoped, isError, loading } = paneCards(req.enabled, query)
   const byTenant = groupBy(scoped, (c: Card) => c.tenant || '')
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen }
   const body = paneBody({ ctx, loading, scoped, byTenant, status, data, showAll: () => setStatus('all'), ui })
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null)
 
-  return <div className="fc-sb" data-scope={thread ? 'thread' : 'all'} data-visible={String(!!visible)}>
+  return <div className="fc-sb" data-scope="thread" data-visible={String(!!visible)}>
     <SidebarHeader n={headerCounts(loading, scoped, byTenant, data)} status={status} setStatus={setStatus} />
     {loading ? <div className="fc-sb-progress" role="progressbar" aria-label="Loading cards" /> : null}
     {banner}

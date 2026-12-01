@@ -9071,6 +9071,13 @@ function shouldShowPanelQuote(panel, spotCards) {
     return true;
   return !arrayOr(spotCards).some((c) => String(fieldOf(c, "panel_id") ?? "") === id && REJECT_VERDICTS.has(norm(fieldOf(c, "verdict")).toLowerCase()) && norm(fieldOf(c, "summary")) === quote);
 }
+var UNFOCUSED_CARDS = { enabled: false, queryKey: ["factonio", "cards", "__unfocused__"], path: null };
+function sidebarCardsRequest(sessionId) {
+  const id = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!id)
+    return UNFOCUSED_CARDS;
+  return { enabled: true, queryKey: ["factonio", "cards", id], path: `/cards?session_id=${encodeURIComponent(id)}` };
+}
 var SIDEBAR_FILTERS = ["all", "open"];
 function sidebarCards(scoped, byTenant, filter) {
   if (filter !== "open")
@@ -12665,8 +12672,10 @@ function Workstream({ ctx, ws: wsIn, ui }) {
 
 // desktop-src/views/sidebar/ThreadCardsPane.tsx
 import { jsx as jsx42, jsxs as jsxs41 } from "react/jsx-runtime";
-var cardsQueryKey = (sessionId) => ["factonio", "cards", sessionId || "all"];
-function paneCards(query) {
+var DISABLED_CARDS = { data: undefined, scoped: [], isError: false, loading: false };
+function paneCards(enabled, query) {
+  if (!enabled)
+    return DISABLED_CARDS;
   const data = query.data;
   const scoped = Array.isArray(data?.cards) ? data.cards : [];
   const isError = !!query.isError;
@@ -12700,7 +12709,7 @@ function paneBody(a) {
     return /* @__PURE__ */ jsx42(SidebarEmpty, {
       icon: "inbox",
       title: "No Factonio cards yet",
-      text: "Cards appear here once Factonio starts a workstream."
+      text: "Workstreams started in this session appear here."
     });
   return paneWorkstreams(a);
 }
@@ -12729,25 +12738,8 @@ function headerCounts(loading, scoped, byTenant, data) {
   const ws = workstreamFilterCounts([...byTenant.values()].map((cs) => wsState(cs)));
   return { ...ws, hot: hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) };
 }
-function useScopedCards(ctx, sessionId, poll) {
-  const threadQuery = useQuery({
-    queryKey: cardsQueryKey(sessionId),
-    queryFn: () => ctx.rest(`/cards?session_id=${encodeURIComponent(String(sessionId))}`),
-    enabled: !!sessionId,
-    refetchInterval: poll
-  });
-  const threadCards = threadQuery.data?.cards;
-  const thread = !!sessionId && !(Array.isArray(threadCards) && threadCards.length === 0);
-  const allQuery = useQuery({
-    queryKey: cardsQueryKey(null),
-    queryFn: () => ctx.rest("/cards"),
-    enabled: !thread,
-    refetchInterval: poll
-  });
-  return { query: thread ? threadQuery : allQuery, thread };
-}
 function ThreadCardsPane({ ctx, visible = true }) {
-  const sessionId = useValue(host.state.focusedStoredSessionId) || null;
+  const sessionId = useValue(host.state.focusedStoredSessionId);
   const [status, setStatus] = usePersistedChoice(ctx, "sidebar.status", SIDEBAR_FILTERS, "all");
   const [wsOpen, setWsOpen] = useState({});
   const [discOpen, setDiscOpen] = useState({});
@@ -12755,21 +12747,28 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const [stageOpen, setStageOpen] = useState({});
   const [trailOpen, setTrailOpen] = useState({});
   const poll = visible ? CARDS_POLL_MS : false;
-  const { query, thread } = useScopedCards(ctx, sessionId, poll);
+  const req = sidebarCardsRequest(sessionId);
+  const query = useQuery({
+    queryKey: [...req.queryKey],
+    queryFn: () => ctx.rest(req.path),
+    enabled: req.enabled,
+    refetchInterval: req.enabled ? poll : false
+  });
   const trailQuery = useQuery({
     queryKey: TRAIL_QUERY_KEY,
     queryFn: () => ctx.rest(`/trail?limit=${TRAIL_LIMIT}`),
-    refetchInterval: poll
+    enabled: req.enabled,
+    refetchInterval: req.enabled ? poll : false
   });
   const trail = sidebarTrail(trailQuery, useQueryClient());
-  const { data, scoped, isError, loading } = paneCards(query);
+  const { data, scoped, isError, loading } = paneCards(req.enabled, query);
   const byTenant = groupBy(scoped, (c) => c.tenant || "");
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen };
   const body = paneBody({ ctx, loading, scoped, byTenant, status, data, showAll: () => setStatus("all"), ui });
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null);
   return /* @__PURE__ */ jsxs41("div", {
     className: "fc-sb",
-    "data-scope": thread ? "thread" : "all",
+    "data-scope": "thread",
     "data-visible": String(!!visible),
     children: [
       /* @__PURE__ */ jsx42(SidebarHeader, {
@@ -12960,6 +12959,7 @@ export {
   trailScanEvidence as scanEvidence,
   seedRepoDraft,
   shouldShowPanelQuote,
+  sidebarCardsRequest,
   sparkPath,
   sparkPoints,
   splitVerificationBadges,
