@@ -207,6 +207,8 @@ class TestPhase3aSetup(unittest.TestCase):
             self.assertFalse(marker.exists(), "no hook runs after a failed setup")
             self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                              {"ran": True, "status": "fail", "ok": False, "exit_code": 3, "timed_out": False})
+            duration = res["local_layer_a"].pop("duration_s")  # additive Phase 3a wall-clock timing
+            self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
             self.assertEqual(res["local_layer_a"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
                                                     "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
                                                     "formal_specs_in_sync": False})
@@ -303,6 +305,8 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
         """``loosened``: the gate a read-only gate-loosening check must still name (else nothing loosened)."""
         self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                          {"ran": True, "status": "fail", "ok": False, "exit_code": 0, "timed_out": False})
+        duration = res["local_layer_a"].pop("duration_s")  # additive Phase 3a wall-clock timing
+        self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
         self.assertEqual(res["local_layer_a"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
                                                 "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
                                                 "formal_specs_in_sync": False})
