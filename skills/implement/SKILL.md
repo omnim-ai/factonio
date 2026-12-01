@@ -37,7 +37,7 @@ Working rules: **Idempotency** (every step safe to re-run; check before creating
 
 ### 2. Implement and Verify Locally
 
-Write failing tests (or a reproducing test) first; make minimal, surgical changes traced to the unit (no unrelated refactors); run the repo's build, lint/typecheck, and test commands until all pass.
+Write failing tests first; make minimal, surgical changes traced to the unit; iterate on targeted tests, then run the full/parallel test, build, and lint suite once before pushing.
 
 **Bug regression test:** when the card has `## Failing Bug Regression Test (from define)`, first commit the linked `repro/` test verbatim into the repo test suite (note any trivial import/path boilerplate), prove base-fail / PR-pass (`hermes factonio harness prove-red`), then fix the bug without weakening its assertions.
 
@@ -90,8 +90,8 @@ Skip push and PR for `publish_policy: ask` cards (§2d).
 
 1. Commit only intended files; `git push -u origin HEAD`.
 2. If no PR exists, `gh pr create --repo <owner/repo> --base <base> --title "<title>" --body-file <briefing.md>`; for a fix round push to the same branch and comment what changed.
-3. Capture PR number, URL, and `head_sha` via `factonio_pr_gate(repo, pr_number)`.
-4. On CI failure, read `gh run view <id> --log-failed`, fix, push, and re-check until green or `max_fix_rounds`.
+3. Capture PR number, URL, and `head_sha` once via `factonio_pr_gate(repo, pr_number)`.
+4. **Never sleep-poll pending CI:** complete once pushed (orchestrator tracks pending CI). On CI failure (or CI-fix round), read `gh run view <id> --log-failed`, fix, push, and complete.
 
 #### PR Briefing Template (<=40 lines)
 

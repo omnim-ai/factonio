@@ -107,8 +107,8 @@ When the card says `Publish policy: ask` (or carries a `## Local-Only Delivery (
    gh pr create --repo <owner/repo> --base <default_branch or Target base branch> --title "<concise title>" --body-file <briefing.md>
    ```
    If updating an existing PR for a fix round, push the fix commits to the same branch and leave a brief comment summarizing what changed.
-4. Capture the live PR number, URL, and `head_sha` via `factonio_pr_gate(repo, pr_number)`.
-5. If CI checks fail, inspect the failed logs (`gh run view <id> --log-failed`), fix the cause, push, and re-check `factonio_pr_gate` until checks pass or you hit `max_fix_rounds`.
+4. Capture the live PR number, URL, and `head_sha` once via `factonio_pr_gate(repo, pr_number)`.
+5. **Never sleep-poll pending CI:** once local tests and `.factonio/` pre-flight pass and the branch is pushed, complete the card immediately so the worker slot is freed (the orchestrator tracks pending GitHub CI via `factonio_pr_gate` and Phase 3a). Only inspect `gh run view <id> --log-failed`, fix, and push when CI has already failed or on a CI-fix round (up to `max_fix_rounds`).
 
 Keep the PR body a crisp briefing of at most 40 lines that a reviewer can read in one pass. Drop any heading that would be empty. Put verbose logs, full test output, or long traces in a PR comment or a linked file, not in the body.
 
@@ -200,6 +200,6 @@ Steps:
 1. Read spec.md and src/webhooks.py.
 2. Add test_retry_backoff in tests/test_webhooks.py (confirm it fails).
 3. Implement capped backoff in src/webhooks.py; run pytest (14 passed).
-4. Commit, push, run `gh pr create`, verify green checks with `factonio_pr_gate`.
+4. Commit, push, run `gh pr create`, and capture `pr_number` / `head_sha` once with `factonio_pr_gate` (do not sleep-poll pending CI).
 5. Call `kanban_complete` with pr_number, published_pr, head_sha, and changed_files.
 ```
