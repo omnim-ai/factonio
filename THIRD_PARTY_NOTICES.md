@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Factonio adapts engineering patterns and instruction text from the third-party project listed below. Its license notice is reproduced here as its license requires.
+Factonio adapts engineering patterns and instruction text from the third-party projects listed below. Their license notices are reproduced here as their licenses require.
 
 ## pstack
 
@@ -39,6 +39,44 @@ Factonio adapts engineering patterns and instruction text from the third-party p
 MIT License
 
 Copyright (c) 2026 Lauren Tan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## ponytail
+
+- Source: https://github.com/DietrichGebert/ponytail
+- Author: Dietrich Gebert
+- License: MIT
+- Used in: the bundled Build skill (`skills/build/SKILL.md` and `skills/build/references/workflow-reference.md`).
+- Adapted patterns:
+  - scope before writing: list every place a change must reach and what it could break, and skip unrequested features, options, and abstractions.
+  - the smallest-complete-change ladder: skip, reuse, stdlib/platform, installed dependency, one readable line, minimum working code.
+  - minimal diff and root-cause discipline: no speculative abstractions, deletion over addition, fix the root cause once in shared code, keep error handling and validation when moving code.
+  - explicit `shortcut: <the limit>, <when to upgrade>` comments for deliberate shortcuts.
+  - the never-cut safety floor: trust-boundary validation, data-loss error handling, security, accessibility, and tests for new non-trivial logic.
+  - residual risk and skipped checks stated in the PR briefing and completion summary.
+
+```text
+MIT License
+
+Copyright (c) 2026 DietrichGebert
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -9,6 +9,17 @@ Supporting detail for `skills/build/SKILL.md`. The skill is the operational cont
 3. Inspect existing code and tests before editing; match Repository conventions and reuse existing utilities.
 4. When an Approved Design directory is linked, treat `DESIGN.md` and its previews/tokens as binding UI acceptance criteria alongside `spec.md`.
 
+### Scope before writing
+
+Before the first edit, list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break for users; skip unrequested features, options, and abstractions. Check each of:
+
+- callers and call sites (grep the symbol, including string-based dispatch, CLI wiring, and docs that quote it);
+- tests and fixtures that pin the current behavior;
+- config, schemas, exports, and public entry points that expose it;
+- what a user of the current behavior would notice or lose.
+
+Skip anything the Unit did not ask for: no extra features, options, flags, or abstractions "while you are there". If the list reveals that the Unit cannot be done without a wider change, say so in a Card comment instead of silently widening scope.
+
 ## Crash pickup (long form)
 
 A Card may be a Retry of a crashed or reclaimed run. Before writing code, inspect what already exists:
@@ -33,6 +44,39 @@ Working rules:
 1. Write failing tests (or a reproducing test for bugs) first when the Repository has a test suite.
 2. Make minimal, surgical code changes traced directly to the Unit. Avoid unrelated refactors.
 3. Run the Repository's build, lint/typecheck, and test commands until every check passes cleanly.
+
+### Smallest-complete-change ladder (6 rungs)
+
+Walk the rungs in order and stop at the first one that fully meets the Unit, including its edge cases and tests:
+
+1. **Skip it:** skip if unnecessary (the behavior already exists, or the Unit is satisfied without code).
+2. **Reuse:** reuse existing Repository helper/component/pattern when one already does it; call or extend that.
+3. **Stdlib/platform:** a stdlib/platform feature does it, unless the Repository has its own (then use the Repository's wrapper).
+4. **Installed dependency:** a dependency already in the lockfile does it. Never add a dependency for a few lines of code.
+5. **One readable line:** a single clear expression does it.
+6. **Minimum working code:** write the least new code that is complete and correct.
+
+"Smallest" never means "incomplete": a rung only counts when the result is fully working.
+
+### Minimal diff & root-cause discipline
+
+- No unrequested abstractions, wrappers, options, config, or speculative boilerplate; a single caller does not need an interface.
+- Deletion beats addition: when removing dead code or a redundant branch fixes the problem, prefer that.
+- Keep Repository layers and conventions; do not introduce a new pattern beside an established one.
+- Bug fixes: grep callers before editing (every caller of the faulty code), then fix the root cause once in shared code instead of patching each caller.
+- Moved/merged code keeps error handling and validation (including input validation); a refactor that drops a check is a regression.
+- Between equal-size options pick the one correct on edge cases (empty input, missing files, concurrency, Unicode).
+
+### Never-cut safety floor
+
+Never cut trust-boundary validation, data-loss error handling, security, accessibility, tests for new non-trivial logic, or anything required by the Specification/Unit, even when a shorter diff is possible:
+
+- validation at trust boundaries (user input, network, files, subprocess output);
+- error handling that prevents data loss or corruption;
+- security controls (authn/authz, secret handling, injection safety);
+- accessibility of UI changes;
+- tests for new non-trivial logic;
+- anything the Specification or Unit explicitly requires.
 
 ### Bug regression test from Define
 
@@ -75,6 +119,7 @@ Self-audit points (reread the diff once per point):
 Before committing, reread your own diff (`git diff origin/<default_branch>...HEAD`) and clean it:
 
 - Strip comment bloat: delete comments that narrate what the next line does, describe your debugging journey, or explain a workaround that no longer exists. Keep comments that state a non-obvious *why* (invariant, external constraint, linked issue).
+- Explicit `shortcut:` comments: every deliberate shortcut with a known limit carries one comment in the form `shortcut: <the limit>, <when to upgrade>`, so the next reader sees the ceiling and the trigger to revisit it. Example: `# shortcut: linear scan over at most ~200 Cards, switch to an index if boards grow past 1k`. Unmarked shortcuts read as oversights; marked ones are decisions. Also list them under the PR briefing's Tradeoffs heading.
 - No unjustified suppressions: remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests, and widened `except`/`catch` blocks unless each carries a one-line justification tied to a real constraint.
 - Behavioral tests: tests assert observable behavior (return values, state transitions, CLI exit codes, API responses), not that an internal helper was merely called.
 - Small verifiable commits: each commit builds and passes tests on its own and does one thing; separate mechanical moves/renames from behavior changes.
@@ -111,6 +156,16 @@ When the Card says `Publish policy: ask` (or carries a `## Local-Only Delivery (
 5. **Never sleep-poll pending CI:** once local tests and `.factonio/` pre-flight pass and the branch is pushed, complete the Card immediately so the worker slot is freed (the orchestrator tracks pending GitHub CI via `factonio_pr_gate` and Automated Checks). Only inspect `gh run view <id> --log-failed`, fix, and push when CI has already failed or on a CI-fix Retry (up to `max_fix_rounds`).
 
 Keep the PR body a crisp briefing of at most 40 lines that a reviewer can read in one pass. Drop any heading that would be empty. Put verbose logs, full test output, or long traces in a PR comment or a linked file, not in the body.
+
+### Residual risk & skipped checks
+
+State what was skipped or not checked and any risk a reviewer must know in the `<= 40`-line PR briefing and Card completion summary:
+
+- under `## Tradeoffs`: residual risk, known limits, and any `shortcut:` comments added;
+- under `## Verification`: checks skipped or not run (and why), environments not exercised, and anything verified only partially;
+- in the `kanban_complete` `summary` (and optionally a `residual_risk` / `skipped_checks` metadata entry): the same items in one or two lines.
+
+"Nothing skipped" is a valid statement only when it is true; never imply a check ran when it did not.
 
 ## Review-thread triage (long form)
 
@@ -166,6 +221,8 @@ Published PR:
   "checks_run": ["pytest -q"]
 }
 ```
+
+Name residual risk and skipped or unchecked items in the `summary`; optional metadata keys such as `"residual_risk"` and `"skipped_checks"` carry the same facts in structured form.
 
 Local-only (`publish_policy: ask`): omit `pr_number` / `published_pr` and report the unpublished target instead:
 
