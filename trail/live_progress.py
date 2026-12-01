@@ -37,6 +37,8 @@ from ..vocabulary import (
     PHASE_3A_PILLARS,
     contains_holdout_reference,
     duration_or_none,
+    is_public_hook_name,
+    is_utf8_text,
     scrub_public,
     timeout_or_none,
 )
@@ -81,7 +83,7 @@ def iso_utc(dt: datetime) -> str:
 def parse_iso_utc(value: Any) -> Optional[datetime]:
     """An aware UTC datetime from an ISO-8601 string, else ``None`` (fail closed, never raises: an offset that pushes
     the instant outside ``datetime``'s range, e.g. ``0001-01-01T00:00:00+01:00``, is rejected too)."""
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+    if not is_utf8_text(value) or not value.strip() or "\x00" in value:
         return None
     text = value.strip()
     text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
@@ -93,7 +95,7 @@ def parse_iso_utc(value: Any) -> Optional[datetime]:
 
 
 def _clean_str(value: Any) -> bool:
-    return (isinstance(value, str) and bool(value.strip()) and value == value.strip()
+    return (is_utf8_text(value) and bool(value.strip()) and value == value.strip()
             and not any(ord(ch) < 32 or ord(ch) == 0x7F for ch in value) and not contains_holdout_reference(value))
 
 
@@ -122,7 +124,9 @@ def _norm_pillar(raw: Any) -> Optional[dict[str, Any]]:
 
 
 def _norm_hook(raw: Any) -> Optional[dict[str, Any]]:
-    if not isinstance(raw, Mapping) or not _clean_str(raw.get("name")) or raw.get("status") not in PHASE_3A_HOOK_STATUSES:
+    if not isinstance(raw, Mapping) or raw.get("status") not in PHASE_3A_HOOK_STATUSES:
+        return None
+    if not (_clean_str(raw.get("name")) and is_public_hook_name(raw["name"])):
         return None
     kind, optional = raw.get("kind"), raw.get("optional")
     if (kind is not None and kind not in HOOK_KINDS) or not isinstance(optional, bool):

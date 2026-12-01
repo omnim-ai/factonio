@@ -682,5 +682,163 @@ class TestOptionalHooksLiveToCompleted(unittest.TestCase):
         self.assertEqual((rec["status"], rec["ok"]), ("pass", True))
 
 
+PATH_NAMES = ("/etc/passwd", "/Users/alice/secret.py", "C:\\Windows\\System32\\cmd.exe", "src/secret.py", "a..b")
+SURROGATE = "\ud800"
+
+
+def _cards(name: str) -> Any:
+    from tests.test_phase_3a_dashboard import BASE
+    from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+
+    resp = _client(_load_plugin_api(name)).get(f"{BASE}/cards?tenant=t1")
+    resp.content.decode("utf-8")  # strictly valid UTF-8 JSON
+    return resp
+
+
+class TestUnicodeAndPathBarrier(unittest.TestCase):
+    """Unpaired surrogates and path-like hook names never crash `GET /cards` nor reach it, the Decision Trail or a
+    passing receipt: snapshots, completed receipts and receipt validation all fail closed."""
+
+    def test_live_snapshot_with_a_surrogate_or_path_is_ignored_and_cards_stay_200(self):
+        from factonio.trail.live_progress import normalize_live_snapshot, read_live_check_progress
+
+        mutations = (
+            lambda d: d["hooks"][0].update(name="lint" + SURROGATE),
+            lambda d: d.update(repo="acme" + SURROGATE),
+            lambda d: d.update(base_branch="main" + SURROGATE),
+            lambda d: d.update(tenant="t1" + SURROGATE),
+            lambda d: d.update(updated_at=d["updated_at"][:-1] + SURROGATE),
+            lambda d: d["pillars"]["ci"].update(started_at=SURROGATE),
+            *(lambda d, n=n: d["hooks"][0].update(name=n) for n in PATH_NAMES),
+        )
+        for i, mutate in enumerate(mutations):
+            with self.subTest(i=i), isolated_hermes_home():
+                TestOversizedNumbersFailClosed()._plant(mutate)
+                self.assertEqual(read_live_check_progress(["t1"]), {"t1": []})
+                resp = _cards(f"factonio_test_p3a_unicode_live_{i}")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["workstreams"]["t1"]["deterministic_gates"], [])
+        snap = _snap(branch=None)
+        self.assertIsNotNone(normalize_live_snapshot(snap))
+        self.assertIsNone(normalize_live_snapshot({**snap, "repo": "x" + SURROGATE}))
+
+    def test_tracker_never_publishes_surrogates_and_drops_path_like_planned_hooks(self):
+        from factonio.trail.live_progress import LiveCheckTracker, live_checks_dir
+
+        base = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
+                "pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA, "ci_policy": "auto",
+                "ci_required": False}
+        for i, over in enumerate(({"repo": "acme" + SURROGATE}, {"branch": "feat" + SURROGATE},
+                                  {"base_branch": "main" + SURROGATE})):
+            with self.subTest(over=over), isolated_hermes_home():
+                LiveCheckTracker.start(**{**base, **over})
+                self.assertFalse(live_checks_dir().exists() and any(live_checks_dir().iterdir()))
+                self.assertEqual(_cards(f"factonio_test_p3a_unicode_start_{i}").status_code, 200)
+        with isolated_hermes_home():
+            tracker = LiveCheckTracker.start(**base)
+            tracker.progress(_planned(("arch", "architecture", False, 60), *((n, "static_check", False, 60)
+                                                                           for n in (*PATH_NAMES, "x" + SURROGATE))))
+            tracker.progress({"event": "hook_started", "name": "/etc/passwd"})
+            resp = _cards("factonio_test_p3a_unicode_planned")
+            (gate,) = resp.json()["workstreams"]["t1"]["deterministic_gates"]
+            self.assertEqual([h["name"] for h in gate["hooks"]], ["arch"])
+            for leaked in ("passwd", "secret", "Windows", "a..b"):
+                self.assertNotIn(leaked, resp.text)
+            tracker.clear()
+
+    def test_completed_receipts_with_surrogates_or_paths_never_break_or_reach_cards(self):
+        from tests.test_phase_3a_dashboard import _log_receipt
+
+        from factonio import trail
+
+        good = _receipt(pr_number=7)
+        hooks = [{"name": n, "kind": "static_check", "ok": True} for n in PATH_NAMES]
+        with isolated_hermes_home():
+            _log_receipt(trail, {**good, "pr_number": 7, "branch": "feat" + SURROGATE,
+                                 "base_branch": "main" + SURROGATE})
+            _log_receipt(trail, {**good, "pr_number": 8, "hook_results": [*good["hook_results"], *hooks],
+                                 "optional_hook_results": [{"name": "lint" + SURROGATE, "ok": True}, *hooks],
+                                 "public_errors": ["x" + SURROGATE]})
+            _log_receipt(trail, {**good, "target_mode": "local", "pr_number": None, "branch": "f" + SURROGATE})
+            resp = _cards("factonio_test_p3a_unicode_receipts")
+            self.assertEqual(resp.status_code, 200)
+            gates = {g["pr_number"]: g for g in resp.json()["workstreams"]["t1"]["deterministic_gates"]}
+            self.assertEqual(set(gates), {7, 8})
+            self.assertEqual((gates[7]["branch"], gates[7]["base_branch"]), (None, None))
+            self.assertEqual([h["name"] for h in gates[8]["hooks"]], ["arch", "props"])
+            for leaked in ("passwd", "secret", "Windows", "a..b", "\\ud800"):
+                self.assertNotIn(leaked, resp.text)
+            from tests.test_phase_3a_dashboard import BASE
+            from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+
+            trail_resp = _client(_load_plugin_api("factonio_test_p3a_unicode_trail")).get(f"{BASE}/trail?tenant=t1")
+            self.assertEqual(trail_resp.status_code, 200)
+            trail_resp.content.decode("utf-8")
+
+    def test_receipts_with_path_like_names_or_unknown_kinds_fail_validation(self):
+        from factonio.formal_verification import validate_deterministic_verify_receipt
+
+        kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7}
+        good = _receipt()
+        self.assertEqual(validate_deterministic_verify_receipt(good, **kw), (True, []))
+        bad_entries = [{"name": n, "kind": "static_check", "ok": True} for n in (*PATH_NAMES, "x" + SURROGATE)]
+        bad_entries += [{"name": "lint", "kind": k, "ok": True} for k in ("not_a_valid_kind", None, 3)]
+        for entry in bad_entries:
+            for receipt in ({**good, "optional_hook_results": [entry]},
+                            {**good, "hook_results": [*good["hook_results"], entry]},
+                            {**good, "required_hooks": [*good["required_hooks"], {**entry, "optional": False}]}):
+                with self.subTest(entry=entry):
+                    ok, errors = validate_deterministic_verify_receipt(receipt, **kw)
+                    self.assertFalse(ok)
+                    self.assertTrue(errors)
+        for key in ("branch", "base_branch"):
+            ok, _ = validate_deterministic_verify_receipt({**good, key: "main" + SURROGATE}, **kw)
+            self.assertFalse(ok)
+
+    def test_builder_never_records_paths_or_surrogates(self):
+        hooks = [{"name": "arch", "kind": "architecture", "optional": False},
+                 {"name": "/etc/passwd", "kind": "static_check", "optional": False}]
+        results = [{"name": "arch", "kind": "architecture", "ok": True},
+                   {"name": "/etc/passwd", "kind": "static_check", "ok": True}]
+        rec = _receipt(required_hooks=hooks, hook_results=results,
+                       optional_hook_results=[{"name": "src/secret.py", "ok": True}, {"name": "lint", "ok": True}])
+        self.assertNotIn("passwd", json.dumps(rec))
+        self.assertNotIn("secret", json.dumps(rec))
+        self.assertEqual([h["name"] for h in rec["hook_results"]], ["arch", None])
+        self.assertEqual([h["name"] for h in rec["optional_hook_results"]], ["lint"])
+        self.assertEqual((rec["status"], rec["ok"]), ("fail", False))
+        for key in ("branch", "base_branch", "base_ref", "repo"):
+            with self.assertRaises(ValueError):
+                _receipt(**{key: "x" + SURROGATE})
+
+    def test_real_harness_hook_named_like_a_path_fails_closed_and_never_leaks(self):
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.orchestrator import run_deterministic_verify
+        from tests.test_verify_harness import _commit_all, _git, _write
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            res = bootstrap_verify_harness(str(repo), hooks=[
+                {"name": "arch", "kind": "architecture", "command": "true"},
+                {"name": "/etc/passwd", "kind": "static_check", "command": "true"}])
+            assert res["written"], res
+            _commit_all(repo, "harness")
+            _git(repo, "update-ref", "refs/remotes/origin/main", _git(repo, "rev-parse", "HEAD"))
+            _git(repo, "checkout", "-q", "-b", "feat")
+            _write(repo, "svc/core.py", "X = 1\n")
+            head = _commit_all(repo, "feature")
+            _git(repo, "checkout", "-q", "main")
+            _register(repo)
+            out = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+            self.assertEqual(out["status"], "fail")
+            self.assertNotIn("passwd", json.dumps(out["receipt"]))
+            from tests.test_phase_3a_dashboard import BASE
+            from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+
+            resp = _client(_load_plugin_api("factonio_test_p3a_path_hook")).get(f"{BASE}/cards?tenant={TENANT}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn("passwd", resp.text)
+
+
 if __name__ == "__main__":
     unittest.main()

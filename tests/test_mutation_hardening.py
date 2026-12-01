@@ -230,6 +230,28 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertEqual(scrub_public(7), 7)
         self.assertIsNone(scrub_public(None))
 
+    def test_utf8_text_and_public_hook_names(self):
+        from factonio.vocabulary import is_public_hook_name, is_utf8_text
+
+        for good in ("", "x", "é", "\U0001f600", "\ud83d\ude00".encode("utf-16", "surrogatepass").decode("utf-16")):
+            self.assertTrue(is_utf8_text(good), repr(good))
+        for bad in ("\ud800", "a\udfff", None, b"x", 3):
+            self.assertFalse(is_utf8_text(bad), repr(bad))
+        for good in ("lint", "a.b", "lint:js", "a b", "é-ok", "x" * 300, "a.", ".a"):
+            self.assertTrue(is_public_hook_name(good), good)
+        for bad in ("", " a", "a ", "a\tb", "a\x00", "a\u200b", "a\ud800", "/etc/passwd", "src/x", "a\\b", "C:\\W",
+                    "..", "a..b", None, 3, ["a"]):
+            self.assertFalse(is_public_hook_name(bad), repr(bad))
+
+    def test_scrub_public_never_emits_unencodable_text(self):
+        from factonio.vocabulary import HOLDOUT_REDACTED, scrub_public
+
+        self.assertEqual(scrub_public("a\ud800b"), "a?b")
+        self.assertEqual(scrub_public("holdout/\ud800"), HOLDOUT_REDACTED)
+        self.assertEqual(scrub_public("é\U0001f600"), "é\U0001f600")
+        self.assertEqual(scrub_public({"a\ud800": 1, "b": ["\udfff"], 3: "x", "holdout": 2}), {"b": ["?"], 3: "x"})
+        json.dumps(scrub_public({"k": "x\ud800"}), ensure_ascii=False).encode("utf-8")
+
     def test_duration_and_timeout_normalization(self):
         from factonio.vocabulary import duration_or_none, timeout_or_none
 

@@ -31,6 +31,8 @@ from ..vocabulary import (
     TRAIL_SIGNALS,
     contains_holdout_reference,
     duration_or_none,
+    is_public_hook_name,
+    is_utf8_text,
     layer_a_failed_flags,
     scrub_public,
     timeout_or_none,
@@ -755,9 +757,14 @@ def _gate_target(ev: Mapping[str, Any]) -> Optional[tuple[str, Any]]:
     mode, pr, branch = ev.get("target_mode"), ev.get("pr_number"), ev.get("branch")
     if mode == "pr" and type(pr) is int and pr > 0:
         return mode, pr
-    if mode == "local" and isinstance(branch, str) and branch.strip():
+    if mode == "local" and _display_text(branch):
         return mode, branch
     return None
+
+
+def _display_text(value: Any) -> bool:
+    """A non-blank string that encodes to UTF-8 and is printable (no control characters or unpaired surrogates)."""
+    return is_utf8_text(value) and bool(value.strip()) and value.isprintable()
 
 
 def _repo_key(raw: Any) -> str:
@@ -765,12 +772,8 @@ def _repo_key(raw: Any) -> str:
     return canonical_repo_key(raw)
 
 
-def _public_name(value: Any) -> bool:
-    return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
-
-
 def _public_hook(res: Any, required: Mapping[str, Any], *, optional: bool) -> Optional[dict[str, Any]]:
-    if not isinstance(res, Mapping) or not _public_name(res.get("name")):
+    if not isinstance(res, Mapping) or not is_public_hook_name(res.get("name")):
         return None
     req = required.get(res["name"], {})
     kind = next((k for k in (res.get("kind"), req.get("kind")) if isinstance(k, str) and k in HOOK_KINDS), None)
@@ -785,7 +788,7 @@ def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
     ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed: no commands, output or errors."""
     required_raw = ev.get("required_hooks")
     required = {h["name"]: h for h in (required_raw if isinstance(required_raw, list) else [])
-                if isinstance(h, Mapping) and _public_name(h.get("name"))}
+                if isinstance(h, Mapping) and is_public_hook_name(h.get("name"))}
     out: list[dict[str, Any]] = []
     for key, optional in (("hook_results", False), ("optional_hook_results", True)):
         results = ev.get(key)
@@ -815,8 +818,8 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "repo_slug": _repo_key(row["repo_slug"]) or None,
         "target_mode": ev["target_mode"],
         "pr_number": ev.get("pr_number") if ev["target_mode"] == "pr" else None,
-        "branch": ev["branch"] if isinstance(ev.get("branch"), str) else None,
-        "base_branch": ev["base_branch"] if isinstance(ev.get("base_branch"), str) else None,
+        "branch": ev["branch"] if _display_text(ev.get("branch")) else None,
+        "base_branch": ev["base_branch"] if _display_text(ev.get("base_branch")) else None,
         "head_sha": str(ev["head_sha"]).lower(),
         "status": status,
         "ok": status == "pass" and ev.get("ok") is True,

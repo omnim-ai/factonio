@@ -3330,5 +3330,62 @@ class TestPhase3aTimingHardening(unittest.TestCase):
                          (False, msg))
 
 
+class TestPhase3aPublicHookNameHardening(unittest.TestCase):
+    """Path-like or surrogate hook names and unknown hook kinds fail closed in Phase 3a receipts."""
+
+    KW: dict[str, Any] = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
+    ENTRY_MSG = ["{} must be a list of hook entries with a public, path-free `name` and a known `kind`"]
+
+    def test_hook_entry_validity(self):
+        self.assertTrue(fv._valid_hook_result({"name": "a", "ok": True}))
+        self.assertTrue(fv._valid_hook_result({"name": "a", "ok": False, "kind": "mutation"}))
+        for bad in ({"name": "/a", "ok": True}, {"name": "a\ud800", "ok": True}, {"name": "a", "ok": True, "kind": None},
+                    {"name": "a", "ok": True, "kind": "lint"}, {"name": "a", "ok": 1}, ["a"]):
+            self.assertFalse(fv._valid_hook_result(bad), bad)
+        self.assertTrue(fv._valid_required_hook({"name": "a", "kind": "mutation"}))
+        self.assertFalse(fv._valid_required_hook({"name": "a/b", "kind": "mutation"}))
+
+    def test_hook_entry_errors(self):
+        r = _p3a_receipt()
+        self.assertEqual(fv._hook_entry_errors(r), [])
+        self.assertEqual(fv._hook_entry_errors({**r, "required_hooks": [], "hook_results": []}), [])
+        req, res = (m.format(k) for m in self.ENTRY_MSG for k in ("required_hooks", "hook_results"))
+        self.assertEqual(fv._hook_entry_errors({}), [req, res])
+        self.assertEqual(fv._hook_entry_errors({**r, "required_hooks": ({"name": "a", "kind": "mutation"},)}), [req])
+        self.assertEqual(fv._hook_entry_errors({**r, "hook_results": [{"name": "x/y", "ok": True}]}), [res])
+        self.assertEqual(fv._hook_entry_errors({**r, "hook_results": [{"name": "y", "ok": True, "kind": "z"}]}),
+                         [res])
+        self.assertEqual(fv.phase_3a_blocking_reasons({**r, "hook_results": [None]}), ([res], []))
+        ok, errors = fv.validate_deterministic_verify_receipt({**r, "required_hooks": [None]}, **self.KW)
+        self.assertEqual((ok, errors), (False, [req]))
+        bad_kind = {**r, "optional_hook_results": [{"name": "o", "ok": True, "kind": "nope"}]}
+        self.assertEqual(fv.validate_deterministic_verify_receipt(bad_kind, **self.KW),
+                         (False, ["optional_hook_results must be a list of hook results (canonical `name`, bool `ok`)"]))
+
+    def test_public_named_and_builder(self):
+        self.assertEqual(fv._public_named({"name": "a", "ok": True}), {"name": "a", "ok": True})
+        self.assertEqual(fv._public_named({"name": "/a", "ok": True}), {"name": None, "ok": True})
+        self.assertEqual(fv._public_named({"ok": True}), {"ok": True})
+        self.assertEqual((fv._public_named(None), fv._public_named("a/b")), (None, "a/b"))
+        r = _p3a_receipt(required_hooks=[{"name": "C:\\x", "kind": "architecture", "optional": False}],
+                         hook_results=[{"name": "C:\\x", "kind": "architecture", "ok": True}],
+                         optional_hook_results=[{"name": "a/b", "ok": True}, {"name": "ok", "ok": True}])
+        self.assertEqual((r["required_hooks"][0]["name"], r["hook_results"][0]["name"]), (None, None))
+        self.assertEqual(r["optional_hook_results"], [{"name": "ok", "ok": True}])
+        self.assertEqual((r["status"], r["ok"]), ("fail", False))
+
+    def test_surrogates_are_never_clean(self):
+        self.assertTrue(fv._clean_str("main"))
+        for bad in ("m\ud800", "a\x00", " ", 3):
+            self.assertFalse(fv._clean_str(bad), repr(bad))
+        self.assertTrue(fv._barrier_clean({"a": "é"}))
+        self.assertFalse(fv._barrier_clean({"a": "\ud800"}))
+        self.assertFalse(fv._barrier_clean({"a": "holdout/x"}))
+        with self.assertRaises(ValueError):
+            _p3a_receipt(base_branch="main\ud800")
+        r = _p3a_receipt()
+        self.assertFalse(fv.validate_deterministic_verify_receipt({**r, "base_branch": "\ud800"}, **self.KW)[0])
+
+
 if __name__ == "__main__":
     unittest.main()
