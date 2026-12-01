@@ -782,6 +782,23 @@ def _gate_tier3(
         tiers[3].append(f"Merge blocked with head statusCheckRollup={head_rollup_state}")
 
 
+def _is_merge_blocked_by_gate(
+    merge_state_u: str,
+    failed: list[str],
+    pending: list[str],
+    contexts_truncated: bool,
+    head_rollup_state: Optional[str],
+) -> bool:
+    """``BLOCKED`` with green CI: branch protection, a ruleset or a required review holds the merge."""
+    return (
+        merge_state_u == "BLOCKED"
+        and not failed
+        and not pending
+        and not contexts_truncated
+        and head_rollup_state not in _ROLLUP_FAIL
+    )
+
+
 def _gate_tier4(
     tiers: dict[int, list[str]],
     state: Any,
@@ -789,15 +806,19 @@ def _gate_tier4(
     is_draft: bool,
     review_decision_u: str,
     approval_gates: list[str],
+    *,
+    merge_blocked_by_gate: bool = False,
 ) -> None:
     if state_u != "OPEN":
         tiers[4].append(f"PR state is {state}")
     if is_draft:
         tiers[4].append("PR is still a draft")
-    if review_decision_u == "CHANGES_REQUESTED":
-        tiers[4].append("Review decision is CHANGES_REQUESTED")
+    if review_decision_u in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
+        tiers[4].append(f"Review decision is {review_decision_u}")
     if approval_gates:
         tiers[4].append("Approval gate required: " + ", ".join(approval_gates))
+    if merge_blocked_by_gate:
+        tiers[4].append("Merge blocked by branch protection, ruleset, or required review (mergeStateStatus=BLOCKED)")
 
 
 def _inspect_pr_gate(
@@ -814,8 +835,8 @@ def _inspect_pr_gate(
     Uses ``gh api graphql`` with cursor pagination for review threads and head-commit
     check contexts (each capped at 20 pages of 100). Blockers are classified in strict
     priority tiers: 1 merge conflicts / rebase-required trunk drift, 2 unresolved review
-    threads, 3 failing/pending CI, 4 merge gates (closed/merged, draft, changes requested,
-    owner-approval gates).
+    threads, 3 failing/pending CI, 4 merge gates (closed/merged, draft, changes or review
+    required, owner-approval gates, ``BLOCKED`` by branch protection/rulesets while CI is green).
 
     ``trunk_drift`` is computed only when a registered local checkout resolves both
     ``<remote>/<base_branch>`` and the live head (``fetch=True`` fetches them first);
@@ -894,7 +915,12 @@ def _inspect_pr_gate(
         head_rollup_state=head_rollup_state,
         formal_spec_gate=formal_spec_gate,
     )
-    _gate_tier4(tiers, state, state_u, is_draft, review_decision_u, approval_gates)
+    _gate_tier4(
+        tiers, state, state_u, is_draft, review_decision_u, approval_gates,
+        merge_blocked_by_gate=_is_merge_blocked_by_gate(
+            merge_state_u, failed, pending, contexts_truncated, head_rollup_state,
+        ),
+    )
 
     blockers = [b for tier in (1, 2, 3, 4) for b in tiers[tier]]
     blocker_tier = next((tier for tier in (1, 2, 3, 4) if tiers[tier]), None)
