@@ -763,7 +763,7 @@ def detect_claude_design_support() -> dict[str, Any]:
 def _resolve_design_effective(configured: str) -> tuple[str, str, Optional[str]]:
     """(effective, reason, claude_bin); probes `claude` only for an explicit ``claude-design``."""
     if configured == "off":
-        return "off", "Phase 1b (Design) is disabled by design_provider=off.", None
+        return "off", "The Design Phase is disabled by design_provider=off.", None
     if configured == "claude-design":
         claude_bin = detect_claude_design_support()["claude_bin"]
         reason = (
@@ -849,7 +849,7 @@ def check_cross_model_warning(*, repo_slug: Optional[str] = None) -> Optional[st
     if same_exact or _bare_model_name(str(impl["model"])) == _bare_model_name(str(verify["model"])):
         label = _model_label(impl) if same_exact else f"{_model_label(impl)} vs {_model_label(verify)}"
         return (
-            f"Verification uses the same model as Implementation ({label}). "
+            f"Verify uses the same model as Build ({label}). "
             "Configure `factonio_verify` in `hermes model` (Auxiliary Models) with a model from a "
             "different vendor family for cross-model independence (multi-vendor routers such as "
             "`nous`, `openrouter`, `vertex`, or `bedrock` can supply both on a single provider)."
@@ -858,7 +858,7 @@ def check_cross_model_warning(*, repo_slug: Optional[str] = None) -> Optional[st
     verify_vendor = infer_model_vendor(verify.get("provider"), verify.get("model"))
     if impl_vendor and impl_vendor == verify_vendor:
         return (
-            f"Verification ({_model_label(verify)}) and Implementation ({_model_label(impl)}) use the same "
+            f"Verify ({_model_label(verify)}) and Build ({_model_label(impl)}) use the same "
             f"vendor/model family ({impl_vendor}). Configure `factonio_verify` in `hermes model` (Auxiliary Models) "
             "with a model from a different vendor family for cross-model independence (multi-vendor routers such as "
             "`nous`, `openrouter`, `vertex`, or `bedrock` can supply both on a single provider)."
@@ -1221,7 +1221,7 @@ def _panel_invalid_warning(
 ) -> str:
     if not entries:
         return (
-            "rigor=high requires a verification panel of at least 2 models from distinct vendor families, "
+            "rigor=high requires a Verification Panel of at least 2 models from distinct vendor families, "
             "but no verify_panel is configured (set repos.<slug>.models.verify_panel, "
             f"auxiliary.{VERIFY_PANEL_AUX_KEY}, or settings.verify_panel)."
         )
@@ -1238,7 +1238,7 @@ def _panel_invalid_warning(
             "(e.g. `nous/anthropic/...`, `nous/openai/...`, or `openrouter/google/...`)."
         )
     return (
-        f"rigor=high verify panel collapses to a single vendor family ({vendors[0]}): "
+        f"rigor=high Verification Panel collapses to a single vendor family ({vendors[0]}): "
         f"{', '.join(e['label'] for e in entries)}. Add a model from a different vendor ({source})."
     )
 

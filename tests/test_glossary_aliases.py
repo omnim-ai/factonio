@@ -191,7 +191,8 @@ class TestAgentToolAlias(unittest.TestCase):
             self.assertEqual(_entry(home)["max_fix_rounds"], 4)
             self.assertNotIn("max_retries", _entry(home))
             before = _store_bytes(home)
-            cases = [{"max_retries": bad} for bad in INVALID] + [{"max_fix_rounds": 2, "max_retries": 3}]
+            cases = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
+            cases += [{"max_fix_rounds": 2, "max_retries": 3}, {"max_fix_rounds": 4, "max_retries": None}]
             for extra in cases:
                 with self.subTest(extra=extra):
                     res = _call(tools, "factonio_update_repo", {"repo": "acme/sample", **extra})
@@ -330,6 +331,8 @@ class TestCliAlias(unittest.TestCase):
     def test_help_text_uses_glossary_terms(self):
         cli = _Cli()
         action = next(a for a in cli.parser._actions if isinstance(a, argparse._SubParsersAction))
+        for retired in RETIRED:
+            self.assertNotIn(retired, cli.parser.format_help(), f"root help: retired {retired!r}")
         for name, sub in action.choices.items():
             text = sub.format_help()
             for retired in RETIRED:
@@ -391,6 +394,22 @@ class TestModelsPhase(unittest.TestCase):
                 self.assertIn("coder-1", json.loads(out)["models"]["verify"]["model"])
             code, out, _ = cli("--json", "models", "--repo", "acme-sample", "--phase", "verify-behavior")
             self.assertIn("generic-1", json.loads(out)["models"]["verify"]["model"])
+
+    def test_models_warnings_use_glossary_terms(self):
+        cases = (
+            ({"factonio_implement": {"provider": "anthropic", "model": "claude-x"},
+              "factonio_verify": {"provider": "anthropic", "model": "claude-x"}}, "Verify uses the same model as Build"),
+            ({"factonio_implement": {"provider": "anthropic", "model": "claude-x"},
+              "factonio_verify": {"provider": "anthropic", "model": "claude-y"}}, "Build (anthropic/claude-x) use the same"),
+        )
+        for aux, expected in cases:
+            with self.subTest(expected=expected), isolated_hermes_home() as home:
+                (home / "config.yaml").write_text(json.dumps({"auxiliary": aux}), encoding="utf-8")
+                code, out, _ = _Cli()("models")
+                self.assertEqual(code, 0)
+                self.assertIn(expected, out)
+                for retired in RETIRED:
+                    self.assertNotIn(retired, out)
 
     def test_models_unknown_phase_fails_closed(self):
         cli = _Cli()
@@ -474,7 +493,8 @@ class TestDashboardPatchAlias(unittest.TestCase):
                 self.assertEqual(r.json()["repo"]["max_fix_rounds"], expected)
                 self.assertNotIn("max_retries", _entry(home))
             before = _store_bytes(home)
-            for body in [{"max_retries": bad} for bad in INVALID] + [{"max_fix_rounds": 2, "max_retries": 3}]:
+            bodies = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
+            for body in bodies + [{"max_fix_rounds": 2, "max_retries": 3}, {"max_fix_rounds": 5, "max_retries": None}]:
                 with self.subTest(body=body):
                     r = client.patch(url, json=body)
                     self.assertEqual(r.status_code, 422, r.text)

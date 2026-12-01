@@ -373,14 +373,15 @@ def _print_panel(res: dict[str, Any]) -> None:
     badge = _target_badge(res)
     pr_label = f" {badge}" if badge else ""
     merge = "merge allowed" if res.get("merge_allowed") else "merge blocked"
-    print(f"{str(res['consensus']).upper()}: panel {res['panel_id']}{pr_label} ({merge})")
+    print(f"{str(res['consensus']).upper()}: Verification Panel {res['panel_id']}{pr_label} ({merge})")
     print(f"  Vendors: {', '.join(res.get('vendors') or []) or '-'} | {res.get('reason')}")
     local = res.get("local_target") or {}
     if local:
         print(f"  Local target: {local.get('branch')} (base {local.get('base_branch') or '-'}) at {local.get('head_sha')}")
     for lane in res.get("lanes") or []:
         verdict = lane.get("verdict") or "-"
-        print(f"  {lane.get('task_id')} | {lane.get('status'):<8} | {lane.get('phase'):<15} | {lane.get('vendor')} ({lane.get('model')}) -> {verdict}")
+        phase = canonical_glossary_phase(str(lane.get("phase")))
+        print(f"  {lane.get('task_id')} | {lane.get('status'):<8} | {phase:<15} | {lane.get('vendor')} ({lane.get('model')}) -> {verdict}")
     if res.get("disagreement_summary"):
         print(f"  Disagreement: {res['disagreement_summary']}")
     for finding in (res.get("findings") or [])[:20]:
@@ -1037,10 +1038,10 @@ def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_panel(sub: Any) -> Any:
     p = sub.add_parser(
         "panel",
-        help="Evaluate a high-rigor verification panel's fail-closed consensus (read-only Kanban).",
+        help="Evaluate a high-rigor Verification Panel's fail-closed consensus (read-only Kanban).",
     )
     p.add_argument("panel_id", nargs="?", default=None, help="Panel id (vp_...); default: latest match.")
-    p.add_argument("--tenant", default=None, help="Workstream tenant (latest panel when panel_id is omitted).")
+    p.add_argument("--tenant", default=None, help="Workstream tenant (latest Verification Panel when panel_id is omitted).")
     p.add_argument("--pr", dest="pr_number", type=int, default=None, help="PR number filter.")
     p.add_argument("--branch", default=None, help="Unpublished local branch target filter (publish_policy: ask).")
     p.add_argument(
@@ -1130,7 +1131,7 @@ def _parser_status(sub: Any) -> Any:
 
 def _print_status(res: dict[str, Any]) -> None:
     c = res["counts"]
-    print(f"Factonio cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
+    print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
     if res.get("settings_publish_policy_error"):
         print(f"Warning: {res['settings_publish_policy_error']}")
     if res.get("settings_gate_verify_on_ci_error"):
@@ -1181,7 +1182,8 @@ def _parser_verify(sub: Any) -> Any:
     p.add_argument("--impl-card-id", default=None, help="Parent Build Card id.")
     p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Behavior Check Card.")
     p.add_argument("--unit", default=None,
-                   help="Unit slug: scope Phase 3a and the Behavior Check Card to holdout/<unit>/ and stamp `- Unit:`.")
+                   help="Unit slug: scope the deterministic gate and the Behavior Check Card to holdout/<unit>/ and stamp "
+                   "`- Unit:`.")
     return p
 
 
@@ -1200,7 +1202,7 @@ def _print_verify(res: dict[str, Any]) -> None:
     if isinstance(mode, dict) and not res.get("blocked_by"):
         print(f"Verification: diff_mode={mode.get('diff_mode')} blackbox_mode={res.get('blackbox_mode')}")
     if res.get("blocked_by"):
-        print("Blocked: no verification cards were spawned.")
+        print("Blocked: no Verify Cards were spawned.")
     elif res.get("spawned_cards"):
         print("Spawned: " + ", ".join(res["spawned_cards"]))
 
@@ -1456,7 +1458,7 @@ def _parser_close_pr(sub: Any) -> Any:
 def _print_close_pr(res: dict[str, Any]) -> None:
     if res.get("ok"):
         how = "already closed" if res.get("pr_already_closed") else "closed"
-        print(f"PR {res['repo']}#{res['pr_number']} {how} ({res['reason']}); archived {res['archived_count']} card(s)")
+        print(f"PR {res['repo']}#{res['pr_number']} {how} ({res['reason']}); archived {res['archived_count']} Card(s)")
         return
     label = "Refused" if res.get("refused") else "Error"
     print(f"{label}: {res.get('error')}", file=sys.stderr)
@@ -1500,7 +1502,7 @@ def _print_archive(res: dict[str, Any]) -> None:
         if res.get("already_archived"):
             print(f"Workstream {res['tenant']} is already archived.")
         else:
-            print(f"Archived {res['archived_count']} card(s) in workstream {res['tenant']}.")
+            print(f"Archived {res['archived_count']} Card(s) in Workstream {res['tenant']}.")
         return
     label = "Refused" if res.get("refused") else "Error"
     print(f"{label}: {res.get('error')}", file=sys.stderr)
@@ -1656,7 +1658,7 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, or run the deterministic Black-Box Layer A against a repo's .factonio/ harness.",
+        "formal JSONL trace, or run the deterministic Behavior Check Layer A against a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "run-layer-a"],

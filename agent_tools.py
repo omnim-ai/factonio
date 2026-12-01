@@ -304,7 +304,7 @@ def _present(args: dict[str, Any], *names: str) -> dict[str, Any]:
 
 _UNIT_SCHEMA: dict[str, Any] = {
     "type": "string",
-    "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the card(s) and recorded in trail.db.",
+    "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the Card(s) and recorded in trail.db.",
 }
 _ALLOW_CLOSED_SCHEMA: dict[str, Any] = {
     "type": "boolean",
@@ -346,7 +346,7 @@ _START_TOOL = ToolSpec(
             "issue_number": {"type": "integer", "description": "Optional GitHub issue number."},
             "skip_define": {"type": "boolean", "default": False, "description": "Skip the Define Phase."},
             "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
-            "unit": {**_UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build card (kind='quick' or "
+            "unit": {**_UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (kind='quick' or "
                      "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
         },
         "required": ["repo", "request"],
@@ -447,11 +447,11 @@ _SPAWN_IMPLEMENT_TOOL = ToolSpec(
                 "the run's repro/ directory is linked automatically when it holds files.",
             },
             "unit": {**_UNIT_SCHEMA, "description": _UNIT_SCHEMA["description"] + " Enforces the unified Retry "
-                     "budget (max_retries) for repeat Build cards on the same Unit."},
+                     "budget (max_retries) for repeat Build Cards on the same Unit."},
             "allow_retry_overflow": {
                 "type": "boolean",
                 "default": False,
-                "description": "Spawn another Build card for `unit` past its Retry budget (logged as retry_overflow_override).",
+                "description": "Spawn another Build Card for `unit` past its Retry budget (logged as retry_overflow_override).",
             },
             "allow_closed_workstream": _ALLOW_CLOSED_SCHEMA,
         },
@@ -532,7 +532,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
         "factonio_bootstrap_verify action=run-layer-a) can earn a fast_path Code Check and, at rigor=standard with a "
         "clean passing Layer A receipt, replace the Behavior Check Card with the deterministic Layer A "
         "(blackbox_mode: layer_a_deterministic). The zero-LLM deterministic gate always runs (or reuses a "
-        "passing head_sha-pinned deterministic_verify receipt) first: on fail or pending it spawns zero cards "
+        "passing head_sha-pinned deterministic_verify receipt) first: on fail or pending it spawns zero Cards "
         "(blocked_by: deterministic_gate); on pass it derives the earned fast path from the receipt and stamps it "
         "on every Card. deterministic_only=true runs the deterministic gate without spawning Cards."
     ),
@@ -580,7 +580,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
                         },
                     ]
                 },
-                "description": "rigor=high: explicit panel members overriding the configured verify_panel.",
+                "description": "rigor=high: explicit Verification Panel members overriding the configured verify_panel.",
             },
             "fast_path": _FAST_PATH_SCHEMA,
             "deterministic_only": {
@@ -628,11 +628,11 @@ _EVALUATE_PANEL_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "panel_id": {"type": "string", "description": "Panel id (vp_...) from factonio_spawn_verify."},
-            "tenant": {"type": "string", "description": "Workstream tenant (latest panel when panel_id is omitted)."},
-            "pr_number": {"type": "integer", "description": "PR number (latest panel when panel_id is omitted)."},
+            "tenant": {"type": "string", "description": "Workstream tenant (latest Verification Panel when panel_id is omitted)."},
+            "pr_number": {"type": "integer", "description": "PR number (latest Verification Panel when panel_id is omitted)."},
             "branch": {
                 "type": "string",
-                "description": "Local branch target filter (latest local-branch panel when panel_id is omitted).",
+                "description": "Local branch target filter (latest local-branch Verification Panel when panel_id is omitted).",
             },
             "record": {
                 "type": "boolean",
@@ -687,7 +687,7 @@ _SPAWN_ARENA_TOOL = ToolSpec(
                 **_MODEL_ENTRY_SCHEMA,
                 "description": "Judge model (default: the target/verify phase model, preferring a vendor no candidate uses).",
             },
-            "auto_judge": {"type": "boolean", "default": True, "description": "Spawn the dependent judge card now."},
+            "auto_judge": {"type": "boolean", "default": True, "description": "Spawn the dependent judge Card now."},
             "strict_cross_vendor": {
                 "type": "boolean",
                 "default": False,
@@ -715,16 +715,16 @@ def _tool_evaluate_arena(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _EVALUATE_ARENA_TOOL = ToolSpec(
     name="factonio_evaluate_arena",
     description=(
-        "Read-only arena progress from kanban.db and the candidate directories: per-candidate card status "
+        "Read-only arena progress from kanban.db and the candidate directories: per-candidate Card status "
         "and artifact size, judge status, status, ready_for_synthesis, synthesized and "
-        "canonical_artifact_exists. spawn_judge=true creates the dependent judge card when none exists."
+        "canonical_artifact_exists. spawn_judge=true creates the dependent judge Card when none exists."
     ),
     parameters={
         "type": "object",
         "properties": {
             "arena_id": {"type": "string", "description": "Arena id (ar_...) from factonio_spawn_arena."},
             "tenant": {"type": "string", "description": "Workstream tenant (latest arena when arena_id is omitted)."},
-            "spawn_judge": {"type": "boolean", "default": False, "description": "Create the judge card if missing."},
+            "spawn_judge": {"type": "boolean", "default": False, "description": "Create the judge Card if missing."},
             "judge_model": {**_MODEL_ENTRY_SCHEMA, "description": "spawn_judge: judge model override."},
             "strict_cross_vendor": {
                 "type": "boolean",
@@ -761,7 +761,7 @@ _STATUS_TOOL = ToolSpec(
         "properties": {
             "tenant": {"type": "string", "description": "Optional workstream tenant filter."},
             "repo": {"type": "string", "description": "Optional Repository slug to inspect per-Repository model overrides."},
-            "all": {"type": "boolean", "default": False, "description": "Include cards from all sessions."},
+            "all": {"type": "boolean", "default": False, "description": "Include Cards from all sessions."},
         },
     },
     handler=_tool_status,
@@ -816,7 +816,7 @@ _PR_GATE_TOOL = ToolSpec(
                 "description": "Fetch the base branch and PR head into the registered checkout before drift checks.",
             },
             "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's card)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo"],
     },
@@ -872,7 +872,7 @@ _MERGE_PR_TOOL = ToolSpec(
                 "description": "Fetch base/head into the registered checkout before drift and continuity checks.",
             },
             "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's card)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo", "pr_number"],
     },
@@ -921,7 +921,7 @@ _PUBLISH_PR_TOOL = ToolSpec(
             "draft": {"type": "boolean", "default": False, "description": "Open the PR as a draft."},
             "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
             "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's card)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo", "branch", "expected_head_sha", "title"],
     },
@@ -1165,7 +1165,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                         "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
                         "in seconds."},
             "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's card)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo"],
     },
@@ -1274,8 +1274,8 @@ _LOG_DECISION_TOOL = ToolSpec(
             },
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "tenant": {"type": "string", "description": "Workstream tenant (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban Card id (defaults to the worker's card)."},
-            "actor": {"type": "string", "description": "Who decided (defaults to 'worker' inside a card, else 'orchestrator')."},
+            "card_id": {"type": "string", "description": "Kanban Card id (defaults to the worker's Card)."},
+            "actor": {"type": "string", "description": "Who decided (defaults to 'worker' inside a Card, else 'orchestrator')."},
             "supersedes_id": {"type": "string", "description": "Id (d_...) of an earlier decision this row corrects."},
         },
         "required": ["decision", "why"],
