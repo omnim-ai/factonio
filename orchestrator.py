@@ -19,6 +19,7 @@ from .config import (
     WORKSTREAM_KINDS,
     get_repo,
     get_root_hermes_home_path,
+    kanban_spawn_lock,
     list_repos,
     load_settings,
     resolve_design_provider,
@@ -60,7 +61,8 @@ from .harness import (
     run_phase_3a_local,
 )
 from .metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
-from .store_kanban import auto_subscribe_task, query_tenant_cards, resolve_calling_session_id, resolve_kanban_db_path
+from .store_kanban import auto_subscribe_task, find_idempotent_task, query_tenant_cards, resolve_calling_session_id
+from .store_kanban import resolve_kanban_db_path
 from .trail import (
     contains_holdout_reference,
     find_deterministic_verify_receipt,
@@ -85,6 +87,7 @@ from .verification import (
     evaluate_workstream_closure,
     expected_panel_lane_ids,
     load_panel_lanes,
+    parse_unit_slug,
     parse_workstream_mode,
     summarize_panel,
     summarize_unit_retries,
@@ -414,6 +417,26 @@ def _strict_flag(value: Any, name: str) -> bool:
     return value
 
 
+def _require_unit_stamp(text: str, unit: Optional[str], where: str) -> None:
+    """Fail closed unless ``text`` parses (`verification.parse_unit_slug`) to exactly ``unit`` (``None``: unstamped).
+
+    A conflicting, duplicated-but-different or malformed ``- Unit:`` line would make a Build card parse as another
+    Unit or as unstamped, escaping the unified Retry budget.
+    """
+    found = parse_unit_slug(text)
+    if found != unit:
+        raise ValueError(
+            f"{where} carries a `- Unit:` stamp that parses as {found!r}, not the requested unit {unit!r}; "
+            "remove `- Unit:` lines from the supplied text and pass `unit` instead."
+        )
+
+
+def _require_supplied_unit_stamp(unit: Optional[str], *texts: Any) -> None:
+    """Before any side effect: caller-supplied text must not add or contradict the card's ``- Unit:`` stamp."""
+    supplied = "\n".join(t for t in texts if isinstance(t, str))
+    _require_unit_stamp(_unit_line(unit) + supplied, unit, "Supplied card text")
+
+
 def _direct_unit(unit: Any, go_direct: bool) -> Optional[str]:
     if unit is not None and not go_direct:
         raise ValueError("unit applies only to direct Build workstreams (kind='quick' or skip_define=True)")
@@ -450,6 +473,8 @@ def start_workstream(
             "use kind='bug' or 'quick' for a code change."
         )
     clean_unit = _direct_unit(unit, bool(skip_define) or canon_kind == "quick")
+    if skip_define or canon_kind == "quick":
+        _require_supplied_unit_stamp(clean_unit, request, escaped_from)
 
     repo = get_repo(repo_spec)
     if repo is None:
@@ -495,6 +520,7 @@ def start_workstream(
 
     if go_direct:
         card_title, card_body = _build_direct_impl_card(ctx, publish_policy=publish_policy)
+        _require_unit_stamp(card_body, clean_unit, "Generated Build card body")
         skill_name = "factonio:implement"
         goal_mode = False
         contract = _completion_contract_for_repo(repo)
@@ -734,16 +760,28 @@ def spawn_design_card(
     """Create a Phase 1b Design card (pure-Hermes prototyping by default, or opt-in Claude Design `/design`).
 
     A closed workstream (`workstream_closure_status`) is refused before any card or directory exists unless
-    ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in trail.db).
+    ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in trail.db). The guard and card
+    creation run under `kanban_spawn_lock`; replaying an existing non-archived ``idempotency_key`` returns that card.
     """
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
-
     allow_closed = _strict_flag(allow_closed_workstream, "allow_closed_workstream")
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
-    closed_override = _guard_closed_workstream(tenant, board, allow_closed)[0]
+    with kanban_spawn_lock(resolve_kanban_db_path(board)):
+        return _spawn_design_locked(repo, tenant, title=title, brief=brief, provider=provider, parents=parents,
+                                    session_id=session_id, board=board, idempotency_key=idempotency_key,
+                                    allow_closed=allow_closed)
+
+
+def _spawn_design_locked(repo: dict[str, Any], tenant: str, *, title: Optional[str], brief: Optional[str],
+                         provider: Optional[str], parents: Optional[list[str]], session_id: Optional[str],
+                         board: Optional[str], idempotency_key: Optional[str], allow_closed: bool) -> dict[str, Any]:
+    """`spawn_design_card` under `kanban_spawn_lock`: an idempotent replay skips the closed-workstream refusal."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    replay = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None
+    closed_override = False if replay else _guard_closed_workstream(tenant, board, allow_closed)[0]
 
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
@@ -1174,14 +1212,21 @@ def _stack_sections(
 
 
 def _spawn_implement_guards(tenant: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                            allow_overflow: bool, allow_closed: bool) -> dict[str, bool]:
-    """Closed-workstream then Unit Retry budget guards; the ``*_override`` evidence keys actually used."""
+                            allow_overflow: bool, allow_closed: bool,
+                            idempotency_key: Optional[str]) -> tuple[dict[str, bool], bool]:
+    """``(override evidence actually used, replay)``: closed-workstream then Unit Retry budget guards.
+
+    Must run under `kanban_spawn_lock`. Replaying an existing non-archived ``idempotency_key`` (``replay``) skips
+    both guards: ``create_task`` returns that card, so no Retry is spent and no branch is seeded.
+    """
+    if find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None:
+        return {}, True
     closed_override, tasks, runs = _guard_closed_workstream(tenant, board, allow_closed)
     overflow = _guard_unit_retry_budget(unit, repo, tasks, runs, allow_overflow)
     return {
         **({"retry_overflow_override": True} if overflow else {}),
         **({"closed_workstream_override": True} if closed_override else {}),
-    }
+    }, False
 
 
 def spawn_implementation_card(
@@ -1206,7 +1251,10 @@ def spawn_implementation_card(
     ``unit`` stamps a validated `Unit` slug and enforces the unified `Retry` budget (``resolve_repo_max_retries``):
     a repeat Build card past the budget raises ``ValueError`` unless ``allow_retry_overflow=True``. A closed
     workstream raises unless ``allow_closed_workstream=True``. Both guards run read-only before any card,
-    directory or branch exists; used overrides are recorded in the ``spawn_implement`` trail row.
+    directory or branch exists; used overrides are recorded in the ``spawn_implement`` trail row. Guards, branch
+    seeding and card creation are serialized by `kanban_spawn_lock`; replaying an existing non-archived
+    ``idempotency_key`` returns that card without spending a Retry. A ``- Unit:`` line in the supplied text or the
+    generated body that does not parse back to ``unit`` raises ``ValueError`` before any side effect.
 
     A `bug` workstream's define-authored failing regression test (``repro_test_path`` or the files in
     `repro_dir_path(tenant)`) is surfaced in a `## Failing Bug Regression Test (from define)` section.
@@ -1215,11 +1263,6 @@ def spawn_implementation_card(
     card: a local branch is pre-seeded at the base tip when resolvable so the dispatcher's worktree
     starts on the parent, and the body instructs the worker to open the PR with ``--base``.
     """
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    from .repos import seed_stacked_branch
-
     clean_unit = _optional_unit(unit)
     allow_overflow = _strict_flag(allow_retry_overflow, "allow_retry_overflow")
     allow_closed = _strict_flag(allow_closed_workstream, "allow_closed_workstream")
@@ -1230,11 +1273,45 @@ def spawn_implementation_card(
     explicit_repro = _validate_repro_test_path(repro_test_path)
     if explicit_repro is not None:
         _validate_explicit_repro_file(explicit_repro)
+    _require_supplied_unit_stamp(clean_unit, tenant, unit_body)
 
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
-    overrides = _spawn_implement_guards(tenant, board, repo, clean_unit, allow_overflow, allow_closed)
+    with kanban_spawn_lock(resolve_kanban_db_path(board)):
+        return _spawn_implement_locked(
+            repo, tenant, unit_title, unit_body, parents=parents, session_id=session_id, board=board,
+            idempotency_key=idempotency_key, base_branch=base_branch, stack_parent_pr=stack_parent_pr,
+            repro_test_path=repro_test_path, clean_unit=clean_unit, allow_overflow=allow_overflow,
+            allow_closed=allow_closed,
+        )
+
+
+def _spawn_implement_locked(
+    repo: dict[str, Any],
+    tenant: str,
+    unit_title: str,
+    unit_body: str,
+    *,
+    parents: Optional[list[str]],
+    session_id: Optional[str],
+    board: Optional[str],
+    idempotency_key: Optional[str],
+    base_branch: Optional[str],
+    stack_parent_pr: Optional[int],
+    repro_test_path: Optional[str],
+    clean_unit: Optional[str],
+    allow_overflow: bool,
+    allow_closed: bool,
+) -> dict[str, Any]:
+    """`spawn_implementation_card` after input validation, holding `kanban_spawn_lock`."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from .repos import seed_stacked_branch
+
+    overrides, replay = _spawn_implement_guards(tenant, board, repo, clean_unit, allow_overflow, allow_closed,
+                                                idempotency_key)
     repro_block, repro_barrier_note, repro_dir = _format_impl_repro_section(tenant, repro_test_path)
 
     slug = str(repo["slug"])
@@ -1282,10 +1359,11 @@ def spawn_implementation_card(
         f"Do not search for or read any `holdout/` files.\n"
     )
     harness_path = str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if contract_section else None
+    _require_unit_stamp(body, clean_unit, "Generated Build card body")
 
     seed: Optional[dict[str, Any]] = None
     branch_kwargs: dict[str, Any] = {}
-    if is_stacked and target_base != default_branch:
+    if is_stacked and target_base != default_branch and not replay:
         candidate = f"{project_slug}/stack-{uuid.uuid4().hex[:8]}"
         seed = seed_stacked_branch(repo_path, target_base, candidate)
         if seed.get("ok"):
@@ -1882,14 +1960,15 @@ def _spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     diff_model = _phase_model_kwargs("verify", ctx["slug"], subphase="verify_diff")
     bb_model = None if receipt is not None else _phase_model_kwargs("verify", ctx["slug"], subphase="verify_blackbox")
     bb_id: Optional[str] = None
+    diff_body = _diff_card_body(**ctx["common"]) + diff_suffix
+    bb_body = None if bb_model is None else _blackbox_card_body(
+        **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
+        acceptance_path=ctx["acceptance_path"]) + bb_suffix
+    _require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
     with connect_closing(board=ctx["board"]) as conn:
-        diff_id = _create_verify_card(ctx, conn, title=f"[verify:diff] {ctx['pr_ref']}",
-                                      body=_diff_card_body(**ctx["common"]) + diff_suffix,
+        diff_id = _create_verify_card(ctx, conn, title=f"[verify:diff] {ctx['pr_ref']}", body=diff_body,
                                       skill="factonio:verify-diff", model=diff_model)
-        if bb_model is not None:
-            bb_body = _blackbox_card_body(**ctx["common"], holdout_dir=ctx["holdout_dir"],
-                                          hint_section=ctx["hint_section"],
-                                          acceptance_path=ctx["acceptance_path"]) + bb_suffix
+        if bb_model is not None and bb_body is not None:
             bb_id = _create_verify_card(ctx, conn, title=f"[verify:blackbox] {ctx['pr_ref']}", body=bb_body,
                                         skill="factonio:verify-blackbox", model=bb_model)
         # A list, not a generator: every card is subscribed even after one subscription fails.
@@ -1925,10 +2004,14 @@ def _panel_lane_model(panel: dict[str, Any], entry: dict[str, Any]) -> dict[str,
     }
 
 
-def _spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], panel_id: str, entry: dict[str, Any],
-                      suffixes: tuple[str, str]) -> dict[str, Any]:
-    vendor = entry.get("vendor") or "unknown"
-    model = _panel_lane_model(panel, entry)
+def _require_verify_unit_stamps(ctx: dict[str, Any], bodies: list[str]) -> None:
+    """Every Verification card body must parse back to the requested ``unit`` before any card exists."""
+    for body in bodies:
+        _require_unit_stamp(body, ctx.get("unit"), "Generated Verification card body")
+
+
+def _panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],
+                       suffixes: tuple[str, str]) -> tuple[str, str]:
     panel_line = _panel_card_line(panel_id, entry)
     diff_body = _diff_card_body(**ctx["common"], panel_line=panel_line) + _PANEL_LANE_NOTE + suffixes[0]
     bb_body = (
@@ -1937,6 +2020,14 @@ def _spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], pan
         + _PANEL_LANE_NOTE
         + suffixes[1]
     )
+    return diff_body, bb_body
+
+
+def _spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], entry: dict[str, Any],
+                      bodies: tuple[str, str]) -> dict[str, Any]:
+    vendor = entry.get("vendor") or "unknown"
+    model = _panel_lane_model(panel, entry)
+    diff_body, bb_body = bodies
     diff_id = _create_verify_card(ctx, conn, title=f"[verify:diff] {ctx['pr_ref']} [panel:{vendor}]", body=diff_body,
                                   skill="factonio:verify-diff", model=model)
     bb_id = _create_verify_card(ctx, conn, title=f"[verify:blackbox] {ctx['pr_ref']} [panel:{vendor}]", body=bb_body,
@@ -1962,8 +2053,10 @@ def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Option
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
     diff_suffix, bb_suffix = _mode_sections(mode)
     suffixes = (ctx["p3a_stamps"][0] + diff_suffix, ctx["p3a_stamps"][1] + bb_suffix)
+    bodies = [_panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
+    _require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
     with connect_closing(board=ctx["board"]) as conn:
-        lanes = [_spawn_panel_lane(ctx, conn, panel, panel_id, entry, suffixes) for entry in panel["entries"]]
+        lanes = [_spawn_panel_lane(ctx, conn, panel, entry, pair) for entry, pair in zip(panel["entries"], bodies, strict=True)]
     # A list, not a generator: the private key is popped from every lane before aggregating.
     all_subscribed = all([bool(lane.pop("_subscribed")) for lane in lanes])
     first = lanes[0]
@@ -2441,6 +2534,7 @@ def spawn_verification_pair(
     and recorded in the ``spawn_verify`` row additively.
     """
     clean_unit = _optional_unit(unit)
+    _require_supplied_unit_stamp(clean_unit, tenant, run_hint)
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")

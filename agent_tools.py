@@ -267,6 +267,11 @@ def _passthrough(args: dict[str, Any], *names: str) -> dict[str, Any]:
     return {name: args[name] for name in names if args.get(name) is not None}
 
 
+def _present(args: dict[str, Any], *names: str) -> dict[str, Any]:
+    """Strict boolean flags forwarded whenever the key is present, so an explicit JSON ``null`` fails closed."""
+    return {name: args[name] for name in names if name in args}
+
+
 _UNIT_SCHEMA: dict[str, Any] = {
     "type": "string",
     "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the card(s) and recorded in trail.db.",
@@ -330,7 +335,7 @@ def _tool_spawn_design(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         parents=args.get("parents"),
         session_id=kwargs.get("session_id"),
         idempotency_key=args.get("idempotency_key"),
-        **_passthrough(args, "allow_closed_workstream"),
+        **_present(args, "allow_closed_workstream"),
     )
 
 
@@ -365,7 +370,8 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
 
 def _tool_spawn_implement(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # repro_test_path passes through raw so spawn_implementation_card fails closed on bad input.
-    extra = _passthrough(args, "repro_test_path", "unit", "allow_retry_overflow", "allow_closed_workstream")
+    extra = {**_passthrough(args, "repro_test_path", "unit"),
+             **_present(args, "allow_retry_overflow", "allow_closed_workstream")}
     return spawn_implementation_card(
         str(args["repo"]),
         str(args["tenant"]),

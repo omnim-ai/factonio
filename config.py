@@ -393,6 +393,32 @@ def repos_store_lock() -> Iterator[None]:
             os.close(fd)
 
 
+_SPAWN_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_SPAWN_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+@contextlib.contextmanager
+def kanban_spawn_lock(kanban_db: Path) -> Iterator[None]:
+    """Serialize guarded card spawns on one board across threads and processes (not re-entrant).
+
+    An in-process lock per board plus an exclusive ``fcntl.flock`` on the sibling
+    ``<kanban.db>.factonio-spawn.lock``; never creates or opens ``kanban.db`` itself.
+    """
+    lock_path = kanban_db.with_name(kanban_db.name + ".factonio-spawn.lock")
+    key = str(lock_path)
+    with _SPAWN_THREAD_LOCKS_GUARD:
+        thread_lock = _SPAWN_THREAD_LOCKS.setdefault(key, threading.Lock())
+    with thread_lock:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(key, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # closing the only descriptor releases the flock
+
+
 def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Persist registered repositories to durable plugin-data/factonio/repos.json.
 

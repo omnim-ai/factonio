@@ -473,5 +473,201 @@ class TestToolsAndCli(unittest.TestCase):
             self.assertIn("Max fix rounds: 2", out)
 
 
+def _call_tool(tools: dict[str, dict[str, Any]], name: str, **args: Any) -> dict[str, Any]:
+    return json.loads(tools[name]["handler"](args))
+
+
+class TestUnitStampConflicts(unittest.TestCase):
+    """A supplied `- Unit:` line must never make a generated card parse as another Unit or as unstamped."""
+
+    CONFLICTS = ("- Unit: `other`\n", "- Unit: `BAD!`\n", "- Unit: other\n", "x\n- Unit: `auth`\n- Unit: `other`\n")
+
+    def test_spawn_implement_tool_rejects_conflicting_body_stamps_before_any_card(self):
+        from factonio.config import get_root_hermes_home_path
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_fix_rounds=2)
+            for body in self.CONFLICTS:
+                with self.subTest(body=body):
+                    out = _call_tool(tools, "factonio_spawn_implement", repo=REPO, tenant=WS, title="A", body=body,
+                                     unit="auth")
+                    self.assertIs(out.get("ok"), False, out)
+            # Omitting `unit` cannot smuggle a valid stamp past the Retry guard either.
+            out = _call_tool(tools, "factonio_spawn_implement", repo=REPO, tenant=WS, title="A",
+                             body="- Unit: `other`\n")
+            self.assertIs(out.get("ok"), False, out)
+            self.assertEqual(_tasks(), {})
+            self.assertEqual(_rows("spawn_implement"), [])
+            self.assertFalse((get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS).exists())
+
+    def test_valid_cards_parse_back_and_enforce_max_retries(self):
+        from factonio.verification import parse_unit_slug
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_fix_rounds=2)
+            ids = []
+            for i in range(3):  # the initial Build plus max_retries=2 repeat Builds
+                out = _call_tool(tools, "factonio_spawn_implement", repo=REPO, tenant=WS, title=f"A{i}",
+                                 body="- Unit: `auth`\nDo A", unit="auth")
+                self.assertIs(out.get("ok"), True, out)
+                ids.append(out["task_id"])
+            self.assertEqual({parse_unit_slug(_tasks()[t]["body"]) for t in ids}, {"auth"})
+            for body in ("Do A", "- Unit: `other`\n"):
+                out = _call_tool(tools, "factonio_spawn_implement", repo=REPO, tenant=WS, title="A4", body=body,
+                                 unit="auth")
+                self.assertIs(out.get("ok"), False, out)
+            self.assertEqual(set(_tasks()), set(ids))
+
+    def test_start_and_verify_reject_conflicting_supplied_stamps(self):
+        from factonio.orchestrator import spawn_verification_pair, start_workstream
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            for text in self.CONFLICTS:
+                with self.subTest(text=text):
+                    with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
+                        start_workstream(REPO, "Fix it\n" + text, kind="quick", unit="auth")
+                    with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
+                        spawn_verification_pair(REPO, WS, 5, run_hint=text, unit="auth")
+            with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
+                start_workstream(REPO, "Fix it\n- Unit: `other`\n", kind="quick")
+            self.assertEqual(_tasks(), {})
+            self.assertEqual(_rows("start_workstream") + _rows("spawn_verify"), [])
+
+    def test_generated_body_conflict_fails_before_card_or_branch(self):
+        from factonio import orchestrator
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            with mock.patch.object(orchestrator, "_format_impl_verification_contract",
+                                   return_value="- Unit: `other`\n"), \
+                    mock.patch("factonio.repos.seed_stacked_branch") as seed:
+                with self.assertRaisesRegex(ValueError, "Generated Build card body"):
+                    orchestrator.spawn_implementation_card(REPO, WS, "A", "Do A", unit="auth", base_branch="feat/b")
+                seed.assert_not_called()
+            with mock.patch.object(orchestrator, "_format_harness_section", return_value="- Unit: `other`\n"):
+                with self.assertRaisesRegex(ValueError, "Generated Verification card body"):
+                    orchestrator.spawn_verification_pair(REPO, WS, 5, unit="auth")
+                with self.assertRaisesRegex(ValueError, "Generated Verification card body"):
+                    orchestrator.spawn_verification_pair(REPO, WS, 5, unit="auth", rigor="high",
+                                                         panel_models=TWO_VENDORS)
+            self.assertEqual(_tasks(), {})
+
+
+class TestSpawnSerialization(unittest.TestCase):
+    def test_concurrent_retries_cannot_exceed_budget(self):
+        import threading
+        import time
+
+        from factonio import orchestrator
+
+        with isolated_hermes_home() as home:
+            _register(home, max_fix_rounds=1)
+            initial = orchestrator.spawn_implementation_card(REPO, WS, "A", "Do A", unit="api-guards")
+            barrier = threading.Barrier(2, timeout=10)
+            real_get_repo, real_snapshot = orchestrator.get_repo, orchestrator._closure_snapshot
+
+            def get_repo(spec: str) -> Any:
+                barrier.wait()  # both callers enter the spawn together
+                return real_get_repo(spec)
+
+            def slow_snapshot(*a: Any, **kw: Any) -> Any:
+                snap = real_snapshot(*a, **kw)
+                time.sleep(0.3)  # without serialization both callers would read the same budget here
+                return snap
+
+            outcomes: list[Any] = []
+
+            def spawn(i: int) -> None:
+                try:
+                    outcomes.append(orchestrator.spawn_implementation_card(REPO, WS, f"Retry {i}", "Retry A",
+                                                                           unit="api-guards"))
+                except ValueError as exc:
+                    outcomes.append(exc)
+
+            with mock.patch.object(orchestrator, "get_repo", get_repo), \
+                    mock.patch.object(orchestrator, "_closure_snapshot", slow_snapshot):
+                threads = [threading.Thread(target=spawn, args=(i,)) for i in range(2)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(30)
+            ok = [o for o in outcomes if isinstance(o, dict)]
+            errors = [o for o in outcomes if isinstance(o, ValueError)]
+            self.assertEqual((len(ok), len(errors)), (1, 1), outcomes)
+            self.assertIn("Retry budget exhausted", str(errors[0]))
+            self.assertEqual(set(_tasks()), {initial["task_id"], ok[0]["task_id"]})
+            for row in _rows("spawn_implement"):
+                self.assertNotIn("retry_overflow_override", row["evidence"])
+
+    def test_spawn_lock_excludes_other_processes(self):
+        import subprocess
+
+        from factonio.config import kanban_spawn_lock
+
+        probe = ("import fcntl, os, sys\n"
+                 "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                 "try:\n    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept BlockingIOError:\n    sys.exit(3)\n"
+                 "sys.exit(0)\n")
+        with isolated_hermes_home():
+            lock_file = str(_board()) + ".factonio-spawn.lock"
+            with kanban_spawn_lock(_board()):
+                held = subprocess.run([sys.executable, "-c", probe, lock_file], check=False).returncode
+            self.assertEqual(held, 3)
+            self.assertEqual(subprocess.run([sys.executable, "-c", probe, lock_file], check=False).returncode, 0)
+            self.assertFalse(_board().exists())  # the lock never creates kanban.db
+
+    def test_idempotent_replay_after_budget_exhausted(self):
+        from factonio.orchestrator import spawn_implementation_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_fix_rounds=1)
+            spawn_implementation_card(REPO, WS, "A", "Do A", unit="api-guards")
+            retry = spawn_implementation_card(REPO, WS, "A again", "Retry A", unit="api-guards", idempotency_key="k1")
+            with mock.patch("factonio.repos.seed_stacked_branch") as seed:
+                replay = spawn_implementation_card(REPO, WS, "A again", "Retry A", unit="api-guards",
+                                                   idempotency_key="k1", base_branch="feat/base")
+                seed.assert_not_called()
+            self.assertEqual(replay["task_id"], retry["task_id"])
+            self.assertEqual(len(_tasks()), 2)
+            with self.assertRaisesRegex(ValueError, "Retry budget exhausted"):
+                spawn_implementation_card(REPO, WS, "A again", "Retry A", unit="api-guards", idempotency_key="k2")
+            self.assertEqual(len(_tasks()), 2)
+
+    def test_design_idempotent_replay_on_closed_workstream(self):
+        from factonio.orchestrator import spawn_design_card
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            first = spawn_design_card(REPO, WS, title="Design", idempotency_key="d1")
+            with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+                conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (first["task_id"],))
+            _closed_delivery_ws()
+            self.assertEqual(spawn_design_card(REPO, WS, title="Design", idempotency_key="d1")["task_id"],
+                             first["task_id"])
+            with self.assertRaisesRegex(ValueError, "is closed"):
+                spawn_design_card(REPO, WS, title="Design", idempotency_key="d2")
+            self.assertEqual(set(_tasks()), {first["task_id"], "t_done"})
+
+
+class TestToolNullFlags(unittest.TestCase):
+    def test_explicit_null_boolean_flags_fail_closed(self):
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home)
+            for flag in ("allow_retry_overflow", "allow_closed_workstream"):
+                out = _call_tool(tools, "factonio_spawn_implement", repo=REPO, tenant=WS, title="A", body="Do",
+                                 **{flag: None})
+                self.assertIs(out.get("ok"), False, out)
+                self.assertIn(f"{flag} must be a boolean", out.get("error", ""))
+            out = _call_tool(tools, "factonio_spawn_design", repo=REPO, tenant=WS, allow_closed_workstream=None)
+            self.assertIs(out.get("ok"), False, out)
+            self.assertEqual(_tasks(), {})
+            ok = _call_tool(tools, "factonio_spawn_implement", repo=REPO, tenant=WS, title="A", body="Do")
+            self.assertIs(ok.get("ok"), True, ok)  # an omitted flag keeps its False default
+
+
 if __name__ == "__main__":
     unittest.main()
