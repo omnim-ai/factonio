@@ -93,7 +93,6 @@ _PRIORITY_TARGETS: tuple[str, ...] = (
     "tests.test_metrics_history",
     "tests.test_watchdog_metrics_api.TestWorkstreamEnrichmentFailClosed",
     "tests.test_verification_stack_phase4.TestVerifyFormalTrace",
-    "tests.test_metrics_api_watchdog_compat",
     "tests.test_verify_harness.TestFrozenBaselinesAreRegularFiles",
     "tests.test_mutation_hardening_core",
     "tests.test_verification_stack_phase4.TestFormalTraceCheckTool",
