@@ -27,15 +27,32 @@ When the Card carries a `## Phase 3a Deterministic Gate` section naming a receip
 
 ## Isolated checkout (long form)
 
-PR mode:
+PR mode uses a default full clone (never `--depth`), so branches far behind base still check out:
 
 ```bash
-gh repo clone <owner/repo> app -- --depth 50
+gh repo clone <owner/repo> app
 cd app && gh pr checkout <pr_number>
 git rev-parse HEAD
 ```
 
-Verify `git rev-parse HEAD` matches the PR's `head_sha`.
+Fallback when `gh pr checkout` fails (a huge Repository cloned with `--filter=blob:none`, or a pre-existing shallow clone whose PR branch is more than 50 commits behind base): fetch the PR head ref directly and detach on it, or deepen history when the build needs it:
+
+```bash
+git fetch origin pull/<pr_number>/head && git checkout --detach FETCH_HEAD
+git fetch --unshallow   # only when the clone is shallow and full history is required
+git rev-parse HEAD
+```
+
+Verify `git rev-parse HEAD` matches the PR's `head_sha` (a mismatch is `inconclusive`, never `pass`).
+
+Submodules and Git LFS: after checkout, materialize nested content the build needs; none of these commands print diffs, so the barrier holds.
+
+```bash
+test -f .gitmodules && git submodule update --init --recursive
+grep -qs 'filter=lfs' .gitattributes && git lfs pull
+```
+
+If the Repository tracks Git LFS objects but `git-lfs` is unavailable and required assets remain pointer files, list each affected scenario under `disclosed_limits` (`verified-unreachable: <surface> — git lfs pull -> <observed output>`) and return `inconclusive` (or `reject` if anything runnable failed).
 
 Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
 
@@ -46,7 +63,7 @@ git rev-parse HEAD
 
 A missing commit or a `head_sha` mismatch is `inconclusive` with the exact output, never `pass`. Run the `.factonio/` Harness and acceptance criteria as usual. The barrier is unchanged: never run `git diff`, `git log -p`, or read source files in the clone, and never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`) in metadata.
 
-Isolated Hermes home: commands such as `hermes factonio init`, `doctor`, `add`, or `harness` read and write `HERMES_HOME` and the Kanban DB, so run them from the scratch checkout only with a throwaway home (recipe in the skill) so real profiles, `kanban.db`, and `plugins/` symlinks are never mutated. Export `HERMES_HOME` in its own statement so later exports expand the new home. Never run `hermes factonio init --force-link` against a real profile from a scratch checkout; the persistent worker link guard refuses ephemeral targets for exactly this reason. Remove the temporary home during cleanup.
+Isolated Hermes home (only when verifying Hermes Agent or a Hermes plugin): on any other Repository, skip the `HERMES_HOME` recipe and isolate state with that Repository's own temp directory, test DB, or env vars (e.g. a `mktemp -d` data dir, a throwaway database URL). For Hermes Agent or a Hermes plugin, commands such as `hermes factonio init`, `doctor`, `add`, or `harness` read and write `HERMES_HOME` and the Kanban DB, so run them from the scratch checkout only with a throwaway home (recipe in the skill) so real profiles, `kanban.db`, and `plugins/` symlinks are never mutated. Export `HERMES_HOME` in its own statement so later exports expand the new home. Never run `hermes factonio init --force-link` against a real profile from a scratch checkout; the persistent worker link guard refuses ephemeral targets for exactly this reason. Remove the temporary home during cleanup.
 
 ## `.factonio/` Harness stages
 
@@ -87,10 +104,10 @@ Never `pass` with these under `disclosed_limits`.
 
 Before each scenario, establish the preconditions a real user or caller would have, and avoid the gotchas that make a probe lie:
 
-- **Fresh state:** start from a clean checkout and an isolated `HERMES_HOME`, never from state left by a previous scenario, a cached build, or your own earlier probe.
+- **Fresh state:** start from a clean checkout and isolated state (an isolated `HERMES_HOME` only for Hermes Agent or a Hermes plugin; otherwise the Repository's own temp directory, test DB, or env vars), never from state left by a previous scenario, a cached build, or your own earlier probe.
 - **Real entrypoints only:** use the documented CLI, HTTP API, or UI a user would touch, with the documented flags; do not import internals or call private helpers to "reach" a behavior.
 - **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI yourself. A command that prints nothing is not a pass until you check its exit code and side effects.
-- **Common gotchas:** inherited env vars (`HERMES_HOME`, `HERMES_KANBAN_DB`, proxies), stale `PATH` entries, missing `--json`, relative paths resolved from the wrong directory, timezones/clocks, and pagination or truncation hiding later rows.
+- **Common gotchas:** inherited env vars (proxies, plus `HERMES_HOME` and `HERMES_KANBAN_DB` when verifying Hermes Agent or a Hermes plugin), stale `PATH` entries, missing `--json`, relative paths resolved from the wrong directory, timezones/clocks, and pagination or truncation hiding later rows.
 
 ## Prose Holdouts (long form)
 

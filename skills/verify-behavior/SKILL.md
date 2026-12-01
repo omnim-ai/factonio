@@ -6,20 +6,19 @@ license: MIT
 
 # Factonio Behavior Check
 
-Verify observable behavior end to end against the Acceptance Contract and Holdouts with zero knowledge of how the change was built.
+Verify observable behavior end to end against the Acceptance Contract and Holdouts, blind to how the change was built.
 
 ## When to Use
 
-- Preloaded on `[verify:behavior]` (legacy `[verify:blackbox]`) Kanban Cards running under the `factonio` worker profile.
-- Runs in parallel with `factonio:verify-code` so behavioral testing stays free of confirmation bias.
-- Read-only Verify: do not modify Repository source code, push commits, or merge the pull request.
+- Preloaded on `[verify:behavior]` (legacy `[verify:blackbox]`) Kanban Cards (`factonio` worker profile).
+- Runs parallel to `factonio:verify-code`, free of confirmation bias.
+- Read-only Verify: never modify Repository source, push commits, or merge the PR.
 - Long-form Harness rules, prose Holdout rules, Verdict detail, and the full metadata example live in [references/harness-and-verdict-reference.md](references/harness-and-verdict-reference.md) (`skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`).
 
 ## Strict Information Barrier
 
-This barrier is the entire reason Behavior Check runs in an isolated Card:
 - **Allowed:** The Card's Acceptance Contract: `acceptance.md` when linked (never open `spec.md` when `acceptance.md` is linked), otherwise only the Goals & Acceptance Criteria of `spec.md` (legacy/quick Cards); approved `design/` previews and `DESIGN.md` (if linked), every scenario file under the Card's `holdout/` directory, build/run/test entrypoints (`README.md`, `package.json`, `Makefile`, `pyproject.toml`), the Repository Harness `.factonio/verify.md` and `.factonio/harness.json` (Behavior Check playbooks, not source), and running the built binary, CLI, API, or web UI (`terminal` or `browser_exec`).
-- **Forbidden:** Never run `git diff`, `git show`, `gh pr diff`, or read source files under `src/`, `lib/`, `app/`, etc. Judge the software strictly by what a user or caller observes. The `.factonio/` Harness never lifts this ban: follow its commands, but do not open the source files its Feature Map globs point at.
+- **Forbidden:** Never run `git diff`, `git show`, `gh pr diff`, or read source files under `src/`, `lib/`, `app/`, etc. Judge only what a user or caller observes. The `.factonio/` Harness never lifts this ban: follow its commands, but do not open the source files its Feature Map globs point at.
 - **Panel lanes:** a Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` Verification Panel: same barrier and Harness; never read, wait for, or echo other lanes; return your own Verdict. Any lane's `reject` or `inconclusive` blocks consensus.
 
 ## Layer B Only When Phase 3a Receipt Present
@@ -31,14 +30,14 @@ When the Card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id
 ### 1. Prepare an Isolated Checkout of the PR
 
 1. Confirm live PR state and `head_sha` using `factonio_pr_gate(repo, pr_number)`.
-2. In your scratch workspace, `gh repo clone <owner/repo> app -- --depth 50`, then `cd app && gh pr checkout <pr_number>` (no diffs). Verify `git rev-parse HEAD` matches the PR's `head_sha`.
+2. In your scratch workspace, full clone (no `--depth`): `gh repo clone <owner/repo> app`, then `cd app && gh pr checkout <pr_number>` (no diffs). If it fails (shallow/partial clone, branch far behind base): `git fetch origin pull/<pr_number>/head && git checkout --detach FETCH_HEAD` (or `git fetch --unshallow`). Verify `git rev-parse HEAD` matches the PR's `head_sha`. With `.gitmodules`, run `git submodule update --init --recursive`; with `filter=lfs` in `.gitattributes`, run `git lfs pull` (no `git-lfs` and required pointer files remain: `inconclusive`).
    **Local unpublished branch mode (`publish_policy: ask`):** a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`; build a scratch checkout of the exact commit (no network, never the Build worker's Worktree):
    ```bash
    git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
    git rev-parse HEAD
    ```
-   Verify `git rev-parse HEAD` equals the Card's `head_sha` (missing commit or mismatch is `inconclusive`, never `pass`), then run the `.factonio/` Harness and acceptance criteria as usual. The barrier is unchanged: never run `git diff`, `git log -p`, or read source in the clone; never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`).
-3. **Pin an isolated Hermes home before probing CLI/API flows.** `hermes factonio init`, `doctor`, `add`, or `harness` read and write `HERMES_HOME` and the Kanban DB, so use a throwaway home:
+   Verify `git rev-parse HEAD` equals the Card's `head_sha` (missing commit or mismatch is `inconclusive`, never `pass`), then run the `.factonio/` Harness as usual; never run `git diff`, `git log -p`, or read source in the clone; never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`).
+3. **Pin an isolated Hermes home only when verifying Hermes Agent or a Hermes plugin** (`hermes ...` writes `HERMES_HOME` and the Kanban DB). On other Repositories skip it; isolate state with the target Repository's own temp directory, test DB, or env vars.
    ```bash
    export HERMES_HOME="$(mktemp -d)"   # own statement: later exports must expand the NEW home
    export HERMES_KANBAN_DB="$HERMES_HOME/kanban.db"
@@ -46,26 +45,26 @@ When the Card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id
    mkdir -p "$HERMES_HOME/plugins" && ln -s "$PWD" "$HERMES_HOME/plugins/factonio"   # only when probing Factonio itself
    printf 'plugins:\n  enabled: [factonio]\n' > "$HERMES_HOME/config.yaml"
    ```
-   Never run `hermes factonio init --force-link` against a real profile from a scratch checkout. Remove the temporary home during cleanup.
+   Never run `hermes factonio init --force-link` against a real profile from a scratch checkout; remove the temporary home at cleanup.
 
 ### 2. Run Acceptance and Holdout Scenarios
 
 1. Read the Card's Acceptance Contract: all of `acceptance.md` when the Card links it (do not open `spec.md` at all); otherwise the Goals and Acceptance Criteria section of `spec.md` (stop before Technical approach).
 2. Read every scenario file inside the Card's `holdout/` directory.
-   - **Per-Unit scoping:** when scenarios are tagged with DAG Units (`Unit: <unit-slug>`), run those for this Card's Unit plus untagged shared ones. Scenarios scoped only to other, not-yet-implemented Units are listed as `out-of-scope (unit <slug>)` under `disclosed_limits`; they never make this PR `reject` or `inconclusive`. Acceptance criteria owned by other Units are skipped the same way.
+   - **Per-Unit scoping:** when scenarios are tagged with DAG Units (`Unit: <unit-slug>`), run those for this Card's Unit plus untagged shared ones. Scenarios scoped only to other Units are listed as `out-of-scope (unit <slug>)` under `disclosed_limits`; they never make this PR `reject` or `inconclusive`. Acceptance criteria owned by other Units are skipped the same way.
 3. Build or start the application using the documented command or `run_hint`.
-   - **Repository Harness:** with a `## Repo Verification Harness` section (or `.factonio/verify.md`), run `Launch -> Doctor -> Drive -> Evidence -> Cleanup` in order. A failing Doctor is not ready (`inconclusive`, never `pass`). A failing required hook is a `reject`; a failing optional hook goes under `disclosed_limits`.
+   - **Repository Harness:** with a `## Repo Verification Harness` section (or `.factonio/verify.md`), run `Launch -> Doctor -> Drive -> Evidence -> Cleanup` in order. A failing Doctor is `inconclusive`, never `pass`. A failing required hook is a `reject`; a failing optional hook goes under `disclosed_limits`.
    - **Live Harness pass:** (already proven under a pinned Phase 3a receipt) run `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json` and `hermes factonio harness audit . --json`: a required hook that runs and fails is `reject`; a gate that cannot run is a Harness gap (`inconclusive`); `gate_loosening` findings are findings, never the bar to `pass`.
    - Frozen `visual_diff` baselines are never regenerated or loosened (mismatch is `reject`); a stale required `formal_spec` or dead `covers` glob is `reject`, an unresolved `sync_commit` or unrunnable formal spec `inconclusive`; a CQS side effect is `reject` (full rules in the reference).
-4. **Drive from the user's point of view.** Establish a real user's preconditions and avoid probes that lie:
-   - **Fresh state:** clean checkout and isolated `HERMES_HOME`; never state from a previous scenario, cached build, or earlier probe.
-   - **Real entrypoints only:** the documented CLI, HTTP API, or UI with documented flags; no internals or private helpers.
+4. **Drive from the user's point of view.** Real user preconditions; no probes that lie:
+   - **Fresh state:** clean checkout and isolated state; never reuse a previous scenario, cached build, or probe.
+   - **Real entrypoints only:** the documented CLI, HTTP API, or UI and flags; no internals.
    - **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI yourself.
-   - **Common gotchas:** inherited env vars (`HERMES_HOME`, `HERMES_KANBAN_DB`, proxies), stale `PATH`, missing `--json`, wrong working directory, clocks, pagination or truncation.
+   - **Common gotchas:** inherited env vars (proxies; `HERMES_HOME` on Hermes Repositories), stale `PATH`, missing `--json`, wrong directory, clocks, truncation.
 5. **Prose Holdouts only:** Holdouts are prose `.md` scenarios you drive through public entrypoints; never execute a file from `holdout/` (a stray script there is a Define defect: note it under `disclosed_limits`). Report only the observable behavioral failure, never scenario text or file names. For `rigor: high` lanes (and acceptance commands with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
-6. Drive every holdout scenario and run every acceptance check, capturing exact commands, exit codes, stdout/stderr, HTTP responses, or browser observations. With an Approved Design linked, render the built UI and compare hierarchy, states, and layout against the previews.
+6. Drive every holdout scenario and run every acceptance check, capturing exact commands, exit codes, and output. With an Approved Design, compare the rendered UI's hierarchy, states, and layout to the previews.
 7. **Layer A / Layer B split (`## Black-Box Execution Layers`):** Layer A (Repository Harness Drive/hooks and acceptance commands) always runs, in Phase 3a when a receipt is pinned. `Layer B ... skipped` (zero Holdouts) lets exploratory checks be skipped (say so under `disclosed_limits`); `Layer B ... required` (or no section) means run every scenario. A Layer A failure is a `reject` either way.
-8. Shut down any temporary server processes you started before finishing.
+8. Shut down temporary servers you started.
 
 ### 3. Record Verdict
 
@@ -75,12 +74,11 @@ Every Behavior Check Card ends in exactly one of three Verdicts:
 |---|---|---|
 | `pass` | Every acceptance criterion and holdout scenario was run against the PR head and succeeded. | Eligible for the Merge Gate. |
 | `reject` | Any scenario fails, crashes, or disagrees with expected observable behavior. | Triggers a Build Retry. |
-| `inconclusive` | Required scenarios or surfaces could not be run (missing credentials, unreachable service, unbuildable environment, no browser), and none of the runnable ones failed. | Blocks auto-merge; the Orchestrator must resolve the gap or ask the user. |
+| `inconclusive` | Required scenarios or surfaces could not be run (missing credentials, unreachable service), and none of the runnable ones failed. | Blocks auto-merge; the Orchestrator must resolve the gap or ask the user. |
 
-- `pass` only when every acceptance criterion and holdout scenario actually ran and succeeded; a skipped **required** scenario is never `pass`.
-- `reject` outranks unrunnable scenarios. Describe failures as **inputs, observed behavior, and expected behavior**; never quote hidden holdout filenames or scenario text.
+- A skipped **required** scenario is never `pass`; `reject` outranks unrunnable scenarios. Describe failures as **inputs, observed behavior, and expected behavior**; never quote hidden holdout filenames or scenario text.
 - `inconclusive` must never silently pass: never round it up, always mention it in `summary`, and list **every** skipped or unrunnable surface under `disclosed_limits` with the exact reason and command.
-- Any non-empty `disclosed_limits` must be mentioned in the Card `summary`.
+- Mention any non-empty `disclosed_limits` in `summary`.
 - **`verified-unreachable` reporting rule:** a required surface proven unreachable (concrete command + observed output) goes in `disclosed_limits` as `verified-unreachable: <scenario or surface> — <command> -> <observed output>` and makes the Verdict `verdict: "inconclusive"`, never `pass`. It is outranked by `reject`. "I did not try" is not `verified-unreachable`.
 
 ## Output Format
@@ -90,5 +88,5 @@ Complete the Card with `kanban_complete`, a concise `summary`, and `metadata` wi
 ## Error Handling
 
 - **Build or startup fails:** `verdict: "reject"` with the exact failing command and stderr.
-- **No Holdouts (e.g., quick task):** run acceptance criteria and Repository smoke/integration tests; record `scenarios_run` accurately.
+- **No Holdouts (quick task):** run acceptance criteria and Repository smoke/integration tests; record `scenarios_run` accurately.
 - **Missing credentials or unreachable deployment:** list each affected scenario under `disclosed_limits` and return `inconclusive` (or `reject` if anything runnable failed); block with `needs_input` only if zero meaningful verification could run.
