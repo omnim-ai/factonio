@@ -673,18 +673,25 @@ def evaluate_overlap_rebase_drift(
     Only ``conflicts_only`` + ``policy == "overlap_rebase_required"`` + GitHub ``MERGEABLE`` (and a merge
     state other than ``DIRTY`` / ``CONFLICTING``) waives the rebase: ``policy`` becomes ``overlap_allowed`` and
     ``rebase_required`` ``False`` while ``overlapping_files`` / ``has_overlap`` are preserved. Any other policy
-    value is treated as ``strict``; ``workflow_rebase_required`` and unknown mergeability are never waived.
+    value is treated as ``strict``; ``workflow_rebase_required``, ``generated_rebase_required`` and unknown
+    mergeability are never waived. Any ``generated_overlapping_files`` entry (mixed hand-authored + generated
+    overlap) or a ``generated_attr_checked`` other than ``True`` also keeps the rebase; a drift dict that omits
+    ``generated_attr_checked`` predates the attribute lookup and is judged on the other conditions.
     """
     if not isinstance(trunk_drift, dict):
         return trunk_drift
     effective = "conflicts_only" if overlap_rebase_policy == "conflicts_only" else "strict"
     out = dict(trunk_drift)
     github_mergeable = mergeable_u == "MERGEABLE" and merge_state_u not in {"DIRTY", "CONFLICTING"}
+    no_generated_overlap = (
+        not out.get("generated_overlapping_files") and out.get("generated_attr_checked", True) is True
+    )
     waive = (
         effective == "conflicts_only"
         and bool(out.get("ok"))
         and out.get("policy") == "overlap_rebase_required"
         and github_mergeable
+        and no_generated_overlap
     )
     if waive:
         out["policy"] = "overlap_allowed"

@@ -9,6 +9,7 @@ import re
 import stat
 import tempfile
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
@@ -1085,6 +1086,43 @@ def resolve_overlap_rebase_policy(
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.overlap_rebase_policy"
         return strict_overlap_rebase_policy(entry["overlap_rebase_policy"], source=field)
     return resolve_default_overlap_rebase_policy()
+
+
+def _clean_argv_element(arg: Any) -> bool:
+    return (
+        isinstance(arg, str) and bool(arg.strip())
+        and not any(unicodedata.category(ch) in ("Cc", "Cs") for ch in arg)
+    )
+
+
+def strict_generated_rebuild_command(value: Any, *, source: str) -> list[str]:
+    """Return a validated rebuild argv (run without a shell) or raise ``ValueError``.
+
+    Requires a non-empty list of non-blank strings free of control characters (NUL and newlines included) and
+    surrogates; ``argv[0]`` must have no leading or trailing whitespace and must not start with ``-``. A bare
+    string, ``None``, a bool, an empty list or any invalid element raises. An accepted argv is returned unchanged.
+    """
+    if not isinstance(value, list) or not value or not all(_clean_argv_element(a) for a in value):
+        raise ValueError(
+            f"{source} must be a non-empty list of non-blank strings without control characters; got {value!r}"
+        )
+    program = value[0]
+    if program != program.strip():
+        raise ValueError(f"{source}[0] must not have leading or trailing whitespace; got {program!r}")
+    if program.startswith("-"):
+        raise ValueError(f"{source}[0] must be a program, not an option; got {program!r}")
+    return list(value)
+
+
+def resolve_generated_rebuild_command(repo: Optional[Mapping[str, Any]]) -> Optional[list[str]]:
+    """The operator's per-repo ``generated_rebuild_command`` from trusted local config, or ``None`` when unset.
+
+    Only an entry that omits the key has no command; a persisted ``null`` or invalid value raises ``ValueError``.
+    """
+    if not isinstance(repo, Mapping) or "generated_rebuild_command" not in repo:
+        return None
+    field = f"repos.{repo.get('slug') or '?'}.generated_rebuild_command"
+    return strict_generated_rebuild_command(repo["generated_rebuild_command"], source=field)
 
 
 def normalize_panel_entry(raw: Any, *, source: str, index: int) -> Optional[dict[str, Any]]:

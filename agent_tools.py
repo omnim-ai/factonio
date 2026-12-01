@@ -134,7 +134,11 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # An omitted publish_policy / overlap_rebase_policy / gate_verify_on_ci inherits. An explicit publish_policy null
     # fails closed in add_repo; an explicit overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit"
     # clear only on update), checked here before add_repo touches gh or disk.
-    policy_kwargs = {k: args[k] for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci") if k in args}
+    policy_kwargs = {
+        k: args[k]
+        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "generated_rebuild_command")
+        if k in args
+    }
     if "overlap_rebase_policy" in policy_kwargs:
         strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
     return add_repo(
@@ -145,6 +149,13 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         clone=bool(args.get("clone", True)),
         **policy_kwargs,
     )
+
+
+_REBUILD_COMMAND_HELP = (
+    "Operator-owned argv (no shell) that rebuilds linguist-generated files when a restack hits a conflict "
+    "in generated files only; e.g. ['bun', 'run', 'build:desktop']. Never read from the PR branch."
+)
+_REBUILD_COMMAND_ITEMS: dict[str, Any] = {"type": "string", "minLength": 1}
 
 
 _ADD_REPO_TOOL = ToolSpec(
@@ -182,6 +193,12 @@ _ADD_REPO_TOOL = ToolSpec(
                 "enum": list(GATE_VERIFY_ON_CI_POLICIES),
                 "description": _GATE_VERIFY_ON_CI_HELP + " Omit to inherit the global default.",
             },
+            "generated_rebuild_command": {
+                "type": "array",
+                "items": _REBUILD_COMMAND_ITEMS,
+                "minItems": 1,
+                "description": _REBUILD_COMMAND_HELP + " Omit for none.",
+            },
         },
         "required": ["repo"],
     },
@@ -205,10 +222,10 @@ _UPDATE_REPO_TOOL = ToolSpec(
     description=(
         "Update settings of an already-registered Factonio repository. Only fields you pass are changed: "
         "merge_policy, publish_policy, max_fix_rounds, default_branch, design_provider, design_approval, "
-        "default_rigor, overlap_rebase_policy, gate_verify_on_ci. Pass "
+        "default_rigor, overlap_rebase_policy, gate_verify_on_ci, generated_rebuild_command. Pass "
         "'inherit' (or null) for design_provider/design_approval/default_rigor/overlap_rebase_policy/gate_verify_on_ci "
         "to clear the "
-        "per-repo override and use the global default."
+        "per-repo override and use the global default; null clears generated_rebuild_command."
     ),
     parameters={
         "type": "object",
@@ -254,6 +271,12 @@ _UPDATE_REPO_TOOL = ToolSpec(
                 "type": "string",
                 "enum": [*GATE_VERIFY_ON_CI_POLICIES, "inherit"],
                 "description": _GATE_VERIFY_ON_CI_HELP + " 'inherit' clears the override.",
+            },
+            "generated_rebuild_command": {
+                "type": ["array", "null"],
+                "items": _REBUILD_COMMAND_ITEMS,
+                "minItems": 1,
+                "description": _REBUILD_COMMAND_HELP + " null clears it.",
             },
         },
         "required": ["repo"],

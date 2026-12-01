@@ -446,6 +446,10 @@ class TestRestack(unittest.TestCase):
             row = _trail_rows("restack_pr")[0]
             self.assertEqual((row["result"], row["phase"], row["tenant"], row["card_id"]), ("continuous", "gate", "acme-sample-t1", "t_orch"))
             self.assertEqual(row["evidence"]["after_patch_id"], res["after_patch_id"])
+            generated = {"generated_conflict_files": [], "generated_only_conflict": False,
+                         "generated_overlapping_files": [], "generated_overlap_checked": True, "generated_rebuilt": False}
+            self.assertEqual({k: res[k] for k in generated}, generated)
+            self.assertEqual({k: row["evidence"][k] for k in generated}, generated)
 
     def test_semantic_context_change_requires_reverify(self):
         from factonio.repos import restack_pr
@@ -479,6 +483,9 @@ class TestRestack(unittest.TestCase):
             self.assertEqual((res["conflict"], res["verdict_continuous"], res["reverify_required"]), (True, False, True))
             self.assertEqual(res["conflict_files"], ["a.txt"])
             self.assertIn("conflict", res["error"])
+            self.assertEqual((res["generated_conflict_files"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                             ([], False, False))
+            self.assertEqual(_trail_rows("restack_pr")[0]["evidence"]["generated_only_conflict"], False)
             self.assertEqual((res["pushed"], res["retargeted"]), (False, False))
             self.assertEqual(fx.origin_ref("feat/child"), fx.child_sha)
             self.assertEqual(gh.edits(), [])
