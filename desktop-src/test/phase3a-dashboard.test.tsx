@@ -138,6 +138,40 @@ describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
     expect(views.trail.reason).toContain('Doctor failed')
     expect(views.legacy.reason).toContain('all 19 hooks passed')
   })
+
+  // Verbatim port of tests/test_harness_non_hook_failure_display.py: a card-less acme/sample#42 Unit and the
+  // full schema-v1 raw trail `local_layer_a` (scripts / repo_clean flags present and passing).
+  test('card-less PR Unit with full receipts: fromCards, fromLegacy and fromTrail', () => {
+    const prUnit = { kind: 'pr', number: 42, repo: 'acme/sample', cards: [] }
+    const gateSummary = gate({
+      repo: 'acme/sample', repo_slug: 'acme-sample', pr_number: 42, status: 'fail', ok: false, local_layer_a: 'fail',
+      local_layer_a_failed: ['cqs'], counts: allPass,
+    })
+    const { local_layer_a_failed: _gone, ...legacySummary } = gateSummary
+    const rawTrailRow = { id: 'd_raw000000001', decision: 'deterministic_verify', ts: TS, repo_slug: 'acme-sample', evidence: {
+      target_mode: 'pr', pr_number: 42, head_sha: SHA, status: 'fail', harness_present: true,
+      local_layer_a: { ...local, scripts_ok: true, repo_clean: true, scripts_run: 0, scripts_passed: 0 },
+      formal_spec: { status: 'pass', in_sync: true, hook_count: 1, stale_count: 0 }, ci_gate: { policy: 'auto', status: 'skipped' },
+      gate_loosening: { checked: true, loosened: false, findings: [] },
+      hook_results: Array.from({ length: 19 }, (_, i) => ({ name: `h${i}`, ok: true })) } }
+    const rendered = {
+      fromCards: must(resolveUnitPhase3a(prUnit as never, [gateSummary]), 'fromCards'),
+      fromLegacy: must(resolveUnitPhase3a(prUnit as never, [legacySummary]), 'fromLegacy'),
+      fromTrail: must(resolveUnitPhase3a(prUnit as never, null, [rawTrailRow]), 'fromTrail'),
+    }
+    for (const [label, checks] of Object.entries(rendered)) {
+      const harnessRow = must(checkPillarRows(checks)[0], `${label} Harness row`)
+      expect([label, checks.harness.state]).toEqual([label, 'fail'])
+      expect([label, checks.harness.n]).toEqual([label, null])
+      expect([label, checkValues(checks).harness]).toEqual([label, 'Failed'])
+      expect([label, harnessRow.value]).toEqual([label, 'Failed'])
+      expect(String(checks.reason ?? '')).not.toContain('19/19')
+      expect(harnessRow.detail).not.toContain('19 of 19 hooks passed')
+    }
+    expect(rendered.fromCards.reason).toContain('Code quality check failed')
+    expect(rendered.fromTrail.reason).toContain('Doctor failed')
+    expect(rendered.fromLegacy.reason).toContain('all 19 hooks passed')
+  })
 })
 
 describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workstream', () => {

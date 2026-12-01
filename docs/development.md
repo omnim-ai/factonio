@@ -109,7 +109,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_blackbox_layer_a.py   Deterministic Black-Box Layer A (`harness run-layer-a`, Repository checks only; hidden scenarios never executed), single-card fast path, local status / metrics consumers, Quint scaffold command, squash-merge provenance, hyphenated-checkout `uvx mypy`
   test_trail.py              trail.db store, transition hooks, CLI/API/tool, retro, cross-vendor warning
   test_metrics_history.py    trail.db v1 -> v2 migration (incl. concurrent cold start), append-only metric_snapshots, capture hooks, `/metrics/history`, `metrics` CLI, read-only `trail.db` GET paths, `metrics/` facade seams
-  test_desktop_plugin.py     Node ESM smoke tests + Desktop SDK surface lint
+  test_desktop_plugin.py     Desktop bundle contract (node --check, Desktop SDK surface lint, imports/theme tokens, manifest id) + README capture harness
 tools/
   check_repo_integrity.py    Manifest, skill frontmatter (runtime + contributor), and Markdown link verifier
   capture_readme_media.py    Offline Chromium harness & ffmpeg GIF encoder for docs/images/
@@ -132,7 +132,7 @@ docs/
 ### Prerequisites
 
 - **Hermes Agent** (with Python 3.14 runtime via `uv`, matching `.github/workflows/ci.yml`)
-- **Node.js 22.15+** (required by `tests/test_desktop_plugin.py`, which uses `node:module`'s `registerHooks`)
+- **Node.js 22.15+** (required by `tests/test_desktop_plugin.py`, whose README capture shim probe uses `node:module`'s `registerHooks`)
 - **Bun 1.4+** (Desktop contributors only: `bun install --frozen-lockfile` installs the dev-only TypeScript toolchain; end users installing the plugin never need it)
 - **`git`** and **`gh`** (authenticated via `gh auth login` for live GitHub workflows; unit tests do not make network calls)
 - Optional: **`uv`** / **`uvx`** (for `ruff`, `mypy` and syncing a local `hermes-agent` checkout) and **`ffmpeg`** + Chromium (only if regenerating README screenshots/GIFs)
@@ -177,7 +177,7 @@ On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bu
 | `desktop-code-health` | `bun run desktop:health` | `jscpd@4.0.5`: under 5% duplicated production code (tests excluded) |
 | `desktop-mutation` | `bun run desktop:mutation` (`-- --all`, `-- --base <ref>`) | Stryker (`stryker.config.mjs`): `>= 80%` of mutants killed in the `desktop-src/pure/*.ts` changes since `merge-base(<ref>, HEAD)` (`--base`, else `$FACTONIO_BASE_REF`, else `HEAD`: uncommitted changes), working tree included: only the changed line ranges (`path:start-end`; delete-only hunks anchor on the surviving neighbour lines) of modified files, and whole files that are added, renamed or untracked. Exits 0 with a `skipped` JSON summary when no such lines changed; changed lines holding 0 mutants pass only when Stryker's baseline test run passed and it exited 0. The JSON summary lists the `mutated` specs. `--all` mutates the whole pure core and fails on 0 mutants |
 
-**Tests.** Put pure-core tests next to the module as `desktop-src/pure/<module>.test.ts`, importing only `bun:test`, `fast-check`, `pure/` and `types/`. Pass a fixed `{ seed, numRuns }` to every `fc.assert`, never read the wall clock or `Math.random`, and keep each file fast: Stryker reruns the whole suite once per mutant. Test files are type-checked and linted but never bundled. Rendered component tests live in `desktop-src/test/*.test.tsx` and use the shared Bun render harness `desktop-src/test/harness.ts`, which `mock.module`s `react`, `react/jsx-runtime` and `@hermes/plugin-sdk` in memory (no extra npm packages) before importing `desktop-src/index.tsx`; `mountPane()` registers the plugin and renders the sidebar pane (`mountPage(tab)` the `/factonio` page routed to `tab`) with path-keyed hook state, so a handler's `setState` shows on the next `render()`. `desktop-src/test/` may import any `desktop-src/` module and `bun:test`, no production module may import it (`bun run desktop:arch`), and `desktop:health` ignores it. Stryker still runs only `bun test desktop-src/pure`. When `desktop:mutation` reports survivors, add assertions that pin the exact output rather than loosening `break: 80`.
+**Tests.** Put pure-core tests next to the module as `desktop-src/pure/<module>.test.ts`, importing only `bun:test`, `fast-check`, `pure/` and `types/`. Pass a fixed `{ seed, numRuns }` to every `fc.assert`, never read the wall clock or `Math.random`, and keep each file fast: Stryker reruns the whole suite once per mutant. Test files are type-checked and linted but never bundled. Rendered component tests live in `desktop-src/test/*.test.tsx` and use the shared Bun render harness `desktop-src/test/harness.ts`, which `mock.module`s `react`, `react/jsx-runtime` and `@hermes/plugin-sdk` in memory (no extra npm packages) before importing `desktop-src/index.tsx`; `mountPane()` registers the plugin and renders the sidebar pane (`mountPage(tab)` the `/factonio` page routed to `tab`, `mountArea(id)` any other registered area such as `settings` or `status-pill`; `patchHost()` overrides host members for one test) with path-keyed hook state, so a handler's `setState` shows on the next `render()`. `desktop-src/test/` may import any `desktop-src/` module and `bun:test`, no production module may import it (`bun run desktop:arch`), and `desktop:health` ignores it. Stryker still runs only `bun test desktop-src/pure`. When `desktop:mutation` reports survivors, add assertions that pin the exact output rather than loosening `break: 80`.
 
 ## Test suites and checks
 
@@ -234,14 +234,9 @@ Every Python test runs inside `tests._env.isolated_hermes_home()`, which creates
 
 ### How Desktop UI tests exercise the generated bundle
 
-`tests/test_desktop_plugin.py` executes the committed `desktop/plugin.js` directly in Node.js using `node:module` `registerHooks` to stub `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime` in memory. It verifies:
+Rendered Desktop behavior is tested from source by the Bun suites in `desktop-src/test/*.test.tsx` (`bun run desktop:test`, see [Desktop TypeScript source](#desktop-typescript-source-desktop-src)): Settings page registration and older hosts, the `/factonio` Overview / Decisions / Repositories tabs (ARIA keyboard navigation, deep links, governance alerts, KPI and trend strips, Decision History, the Registered Repositories editor), the docked right-sidebar tab (session scoping, triage tiles, workstream spine, drawers, Reply in chat, panels and arenas) and the control-plane flows (Publish PR, reports, design approval, harness audit).
 
-- Settings landing page registration and older-host compatibility
-- `/factonio` Overview / Decisions / Repositories tabs (ARIA keyboard navigation, `?tab=` / `?tenant=` deep links, governance alerts, model routing strip), dashboard metrics, Auxiliary Models deep-links, and the editable Registered Repositories table (dirty tracking, validation, background-refresh isolation, error preservation, `PATCH` payload filtering)
-- Docked right-sidebar Factonio tab (visibility-aware polling, workstream grouping, phase pipeline resolution across multi-round verification, compact All / Active header with the attention dot, A2 spine stages and the single detail strip, compact strips, Reply in chat prefill, card detail drawer, external URL sanitization)
-- Hermes's official Desktop SDK surface lint (`hermes_cli.plugin_validate_desktop`) and theme-token-only CSS checks
-
-The Python suites need no `bun install`: they test the committed bundle, while the `desktop:*` gates cover `desktop-src/`.
+`tests/test_desktop_plugin.py` keeps the checks that need the committed `desktop/plugin.js`: `node --check`, Hermes's official Desktop SDK surface and review lint (`hermes_cli.plugin_validate_desktop`), the zero-build import allowlist and colour-literal-free `STYLES`, the manifest `name` == bundle `id` with `config_schema` intact, and the README capture harness (`tools/capture_readme_media.py`) static targets and React shim parity. It needs no `bun install`.
 
 ## CI workflows
 
