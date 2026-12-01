@@ -139,7 +139,17 @@ Focus scenarios on edge cases, failure modes, and integration seams that unit te
 Guardrails that keep Black-Box verdicts decisive:
 
 - Strictly black-box executable: every scenario must be runnable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping implementation code; Black-Box Check cannot do that and would return `inconclusive`.
-- Per-unit scoping for multi-PR DAGs: tag each scenario with the DAG unit(s) it verifies (for example a first line `Unit: <unit-slug>`). Black-Box Check of an early PR runs only its unit's scenarios plus untagged shared ones, so unimplemented future units never fail or go `inconclusive` there.
+- Per-unit scoping for multi-PR DAGs: a Task DAG with more than one unit puts each unit's scenarios in its own directory, `holdout/<unit-slug>/`, named exactly as `units[].slug`. Phase 3a (`spawn_verification_pair(..., unit=...)`, `hermes factonio verify --unit`, `harness run-layer-a --unit`) then runs only that unit's scripts, and the unit's Behavior Check card is pointed at `holdout/<unit-slug>/`, so unimplemented future units never fail or go `inconclusive` there. A single-unit DAG keeps the flat layout. Inside a unit directory, prose scenarios may still carry a first line `Unit: <unit-slug>` for readers.
+
+  ```text
+  holdout/                      holdout/
+    01-happy-path.py              api-contract/01-happy-path.py
+    02-invalid-input.mjs          api-contract/02-invalid-input.mjs
+    03-visual-flow.md             cli-flags/01-help-text.py
+  (single unit: flat)           (multi-unit: one directory per units[].slug)
+  ```
+
+  Scoping is deterministic and fail-closed: with a unit, `holdout/<unit-slug>/` runs alone when it exists; a flat directory (no subdirectories other than hidden or `__pycache__` / `node_modules` caches) runs whole; a unit-partitioned directory without that unit's subdirectory runs zero scripts and fails with `unit_scenarios_missing`; any top-level symlink, special or unreadable entry fails closed. Without a unit every scenario in every subdirectory runs.
 
 ### Executable boundary scripts (default)
 
