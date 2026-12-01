@@ -9162,7 +9162,8 @@ function splitTone(diff, bb) {
 }
 var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "warn" };
 var checksTone = (status, fastPath) => fastPath === true ? "ok" : own(CHECKS_TONE, status) ?? "wait";
-var gateTone = (gate) => gate?.state === "merged" ? "ok" : gate?.state === "ready" ? "warn" : "wait";
+var GATE_TONE = { merged: "ok", ready: "warn", running: "run" };
+var gateTone = (gate) => own(GATE_TONE, gate?.state) ?? "wait";
 var PHASE_STAGE = { implement: "build", "verify-diff": "code", "verify-blackbox": "behavior" };
 var stageOfPhase = (phase) => own(PHASE_STAGE, phase) ?? null;
 var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
@@ -9220,6 +9221,7 @@ function phase1Strip(framing, mode) {
     return { items: [reportItem(define, mode.reportExists)], attn: false };
   return { items: framingItems(define, design), attn: design === "awaiting" };
 }
+var isFramingRunning = (items) => items.some((i) => i.tone === "run");
 function workstreamFilterCounts(states) {
   const all = arrayOr(states);
   return { all: all.length, active: all.filter((s) => s !== "completed").length };
@@ -9257,6 +9259,53 @@ function phase1Open(part, wsCards) {
 function spinePartition(part, wsCards) {
   return { ...part, framing: { ...part.framing, defaultOpen: phase1Open(part, wsCards) }, units: part.units.map(spineUnit) };
 }
+function shouldInlinePanelFooter(panel, renderedCards) {
+  if (!panel || !panel.lanes.length || panel.reason || panel.missingLaneIds?.length)
+    return false;
+  const ids = new Set(renderedCards.map((c) => c.id));
+  return panel.lanes.every((l) => ids.has(l.cardId));
+}
+var repoLow = (r) => typeof r === "string" ? r.trim().toLowerCase() : "";
+function shouldHideCardPrLink(cardPr, unit) {
+  if (unit?.kind !== "pr" || !posInt(unit.number))
+    return false;
+  const n = cardPr?.number;
+  if (!posInt(n) || n !== unit.number)
+    return false;
+  const a = repoLow(cardPr?.repo);
+  const b = repoLow(unit.repo);
+  return !a || !b || a === b;
+}
+var VERDICT_LABEL = {
+  pass: "Passed",
+  passed: "Passed",
+  reject: "Rejected",
+  rejected: "Rejected",
+  changes_requested: "Rejected",
+  inconclusive: "Inconclusive",
+  pending: "Pending",
+  blocked: "Blocked",
+  held: "Held",
+  queued: "Queued",
+  running: "Running",
+  waiting: "Waiting",
+  skipped: "Skipped",
+  done: "Done"
+};
+var firstUpper = (v) => typeof v === "string" ? capitalize2(v.trim()) : "";
+var verdictLabel = (verdict) => own(VERDICT_LABEL, typeof verdict === "string" ? verdict.trim().toLowerCase() : verdict) ?? firstUpper(verdict);
+var KIND_LABEL = {
+  rejected: "Rejected",
+  "needs input": "Needs reply",
+  needs_input: "Needs reply",
+  held: "Held",
+  error: "Error",
+  blocked: "Blocked",
+  triage: "Triage",
+  missing: "Missing",
+  disagree: "Disagree"
+};
+var calloutKindLabel = (kind) => own(KIND_LABEL, typeof kind === "string" ? kind.trim().toLowerCase() : kind) ?? firstUpper(kind);
 
 // desktop-src/views/sidebar/SidebarHeader.tsx
 import { jsx as jsx23, jsxs as jsxs23 } from "react/jsx-runtime";
@@ -9423,33 +9472,6 @@ function PrLink({ ctx, pr, className, title, data, children }) {
     children
   });
 }
-
-// desktop-src/pure/spine.ts
-var isFramingRunning = (items) => items.some((i) => i.tone === "run");
-var gateTone2 = (gate) => gate?.state === "running" ? "run" : gateTone(gate);
-function shouldInlinePanelFooter(panel, renderedCards) {
-  if (!panel || !panel.lanes.length || panel.reason || panel.missingLaneIds?.length)
-    return false;
-  const ids = new Set(renderedCards.map((c) => c.id));
-  return panel.lanes.every((l) => ids.has(l.cardId));
-}
-var lower = (v) => typeof v === "string" ? v.trim().toLowerCase() : "";
-function shouldHideCardPrLink(cardPr, unit) {
-  if (unit?.kind !== "pr" || !posInt(unit.number))
-    return false;
-  const n = cardPr?.number;
-  if (!posInt(n) || n !== unit.number)
-    return false;
-  const a = lower(cardPr?.repo);
-  const b = lower(unit.repo);
-  return !a || !b || a === b;
-}
-var own2 = (table, key) => Object.hasOwn(table, key) ? table[key] : undefined;
-var titleCase2 = (text) => text.charAt(0).toUpperCase() + text.slice(1);
-var VERDICT_LABEL = { pass: "Passed", reject: "Rejected", changes_requested: "Rejected" };
-var verdictLabel = (verdict) => own2(VERDICT_LABEL, lower(verdict)) ?? titleCase2(lower(verdict));
-var KIND_LABEL = { "needs input": "Needs reply", needs_input: "Needs reply" };
-var calloutKindLabel = (kind) => own2(KIND_LABEL, lower(kind)) ?? titleCase2(lower(kind));
 
 // desktop-src/components/DiagStrip.tsx
 import { jsx as jsx25, jsxs as jsxs25 } from "react/jsx-runtime";
@@ -11223,7 +11245,7 @@ function gateView(a) {
   const g = gateNodeView(u.flow.gate);
   const pub = u.cards.filter((c) => u.publishIds.includes(c.id));
   const body = [pub.length ? spotCards(a, pub) : note(gateNote(u)), unitPrLink(a)];
-  return { title: g.sub ? `${g.label} · ${g.sub}` : g.label, tone: gateTone2(u.flow.gate), body, prInBody: true };
+  return { title: g.sub ? `${g.label} · ${g.sub}` : g.label, tone: gateTone(u.flow.gate), body, prInBody: true };
 }
 function historyView(a) {
   const r = a.unit.flow.retry;
@@ -11537,7 +11559,7 @@ function tile(p, stage, state, phase) {
 }
 function gateStage(p) {
   const g = gateNodeView(p.flow.gate);
-  const tone = gateTone2(p.flow.gate);
+  const tone = gateTone(p.flow.gate);
   const run = isStageRunning("gate", p.flow, p.checks);
   const content = [
     /* @__PURE__ */ jsx34(GitIcon, {
@@ -13319,7 +13341,7 @@ export {
   formatHarnessAudit,
   formatReplyPrompt,
   gateNodeView,
-  gateTone2 as gateTone,
+  gateTone,
   groupRepoFilterOptions,
   groupTrailRows,
   hasCustomModelSource,

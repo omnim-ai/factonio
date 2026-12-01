@@ -6,7 +6,7 @@ import { Icon } from '../../components/Icons'
 import { domSafe } from '../../pure/barrier'
 import { TENANT_SLUG_RE } from '../../pure/constants'
 import { ARENA_RUN_ICON, arenaCallout, arenaCounts, arenaRunState, arenaStatusInfo, computeWorkstreamArenas, isCompactArena } from '../../pure/panels'
-import { calloutKindLabel } from '../../pure/spine'
+import { calloutKindLabel } from '../../pure/sidebar'
 
 /** One arena of a workstream, as derived by `computeWorkstreamArenas`. */
 type ArenaView = ReturnType<typeof computeWorkstreamArenas>[number]

@@ -9,7 +9,7 @@ import { domSafe } from '../../pure/barrier'
 import { TENANT_SLUG_RE } from '../../pure/constants'
 import { PANEL_TONE, isCompactPanel, mixedPhases, panelSummary } from '../../pure/panels'
 import type { computeWorkstreamPanels } from '../../pure/panels'
-import { calloutKindLabel, verdictLabel } from '../../pure/spine'
+import { calloutKindLabel, verdictLabel } from '../../pure/sidebar'
 
 type StripPanel = ReturnType<typeof computeWorkstreamPanels>[number]
 
