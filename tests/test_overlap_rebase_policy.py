@@ -471,6 +471,37 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             self.assertFalse(strict["ok"])
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh.calls))
 
+    def test_conflicts_only_retries_transient_unknown_mergeable_once(self):
+        from factonio.repos import inspect_pr_gate
+        from factonio.repos.pr_gate import GateQueryError
+
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._setup(home)
+            nodes = [
+                _pr_node(head_branch="feat/x", head_sha=repo.head, mergeable="UNKNOWN", merge_state="UNKNOWN"),
+                _pr_node(head_branch="feat/x", head_sha=repo.head, mergeable="MERGEABLE", merge_state="CLEAN"),
+            ]
+            sleeps: list[float] = []
+            with mock.patch("factonio.repos._graphql_sleep", sleeps.append), \
+                 mock.patch("factonio.repos.pr_gate.gate_graphql", side_effect=nodes):
+                gate = inspect_pr_gate("acme/sample", 12, record_trail=False)
+            self.assertEqual(len(sleeps), 1)
+            self.assertTrue(gate["ready_to_merge"])
+            self.assertEqual(gate["mergeable"], "MERGEABLE")
+            self.assertTrue(gate["trunk_drift"]["overlap_waived"])
+
+            # Retry error still fails closed to overlap_rebase_required.
+            err_nodes: list[Any] = [
+                _pr_node(head_branch="feat/x", head_sha=repo.head, mergeable="UNKNOWN", merge_state="UNKNOWN"),
+                GateQueryError("transient error"),
+            ]
+            with mock.patch("factonio.repos._graphql_sleep", lambda _s: None), \
+                 mock.patch("factonio.repos.pr_gate.gate_graphql", side_effect=err_nodes):
+                failed = inspect_pr_gate("acme/sample", 12, record_trail=False)
+            self.assertFalse(failed["ready_to_merge"])
+            self.assertFalse(failed["trunk_drift"]["overlap_waived"])
+            self.assertEqual(failed["trunk_drift"]["policy"], "overlap_rebase_required")
+
 
 def _cli() -> Any:
     from factonio.commands import register_cli

@@ -171,7 +171,7 @@ def run_scenario_script(scenario: dict[str, Any], top: Path, root: Path, timeout
     return f"{name} timed out after {timeout}s" if res["timed_out"] else f"{name} failed (exit {res['exit_code']})"
 
 
-MAX_LAYER_A_SCAN = 10_000
+MAX_LAYER_A_SCAN = 50_000
 
 
 def layer_a_scan_roots(root: Path, is_git: bool) -> Optional[list[tuple[Path, frozenset[str]]]]:

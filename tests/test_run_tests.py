@@ -97,12 +97,35 @@ class TestRunTestsTool(unittest.TestCase):
             # Read-only guarantee: no __pycache__ created inside the checkout.
             self.assertEqual(list(root.rglob("__pycache__")), [])
 
+    def test_parse_shard_and_snake_partition(self):
+        self.assertEqual(rt.parse_shard("1/4"), (1, 4))
+        self.assertEqual(rt.parse_shard("4/4"), (4, 4))
+        for bad in ("", "0/4", "5/4", "1/0", "a/b", "1/2/3", "-1/2"):
+            with self.assertRaises(ValueError, msg=bad):
+                rt.parse_shard(bad)
+        mods = [f"tests.test_{i}" for i in range(10)]
+        buckets = [rt.shard_modules(mods, i, 4) for i in range(1, 5)]
+        # Snake order balances heavy indices: shard 1 gets (0, 7, 8), shard 4 gets (3, 4).
+        self.assertEqual(buckets[0], ["tests.test_0", "tests.test_7", "tests.test_8"])
+        self.assertEqual(buckets[3], ["tests.test_3", "tests.test_4"])
+        flat = [m for b in buckets for m in b]
+        self.assertEqual(sorted(flat), sorted(mods))
+        self.assertEqual(len(flat), len(mods))
+
     def test_main_validation_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "coverage.shard-1").write_text("x", encoding="utf-8")
+            (root / "ignore.txt").write_text("x", encoding="utf-8")
+            self.assertEqual(rt._coverage_shard_files(root), [str(root / "coverage.shard-1")])
+            self.assertEqual(rt._coverage_shard_files(root, exclude=root / "coverage.shard-1"), [])
+            (root / "coverage.shard-1").unlink()
             self.assertEqual(rt.main(["--workers", "0", "--root", tmp]), 2)
             self.assertEqual(rt.main(["--root", tmp]), 2)
             self.assertEqual(rt.main(["--root", tmp, "bad/module"]), 2)
-            ok, msg = rt._finalize_coverage(sys.executable, Path(tmp), Path(tmp), dict(os.environ))
+            self.assertEqual(rt.main(["--root", tmp, "--shard", "5/4", "tests.test_a"]), 2)
+            self.assertEqual(rt.main(["--root", tmp, "--combine-coverage-dir", tmp]), 1)
+            ok, msg = rt._finalize_coverage(sys.executable, root, root, dict(os.environ))
             self.assertFalse(ok)
             self.assertIn("No coverage shards", msg)
 

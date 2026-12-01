@@ -702,6 +702,43 @@ def evaluate_overlap_rebase_drift(
     return out
 
 
+_MERGEABLE_RETRY_DELAY_S = 1.5
+
+
+def _should_retry_mergeable(
+    overlap_rebase_policy: str, trunk_drift: Optional[dict[str, Any]], mergeable_u: str,
+) -> bool:
+    return (
+        overlap_rebase_policy == "conflicts_only"
+        and mergeable_u == "UNKNOWN"
+        and isinstance(trunk_drift, dict)
+        and trunk_drift.get("policy") == "overlap_rebase_required"
+    )
+
+
+def _refresh_unknown_mergeable(
+    full_repo: str,
+    pr_number: int,
+    *,
+    overlap_rebase_policy: str,
+    trunk_drift: Optional[dict[str, Any]],
+    mergeable_u: str,
+    merge_state_u: str,
+    raw_mergeable: Any,
+    raw_merge_state: Any,
+) -> tuple[str, str, Any, Any]:
+    """Re-query GitHub once when `conflicts_only` hits transient `mergeable=UNKNOWN` on an overlap PR."""
+    if not _should_retry_mergeable(overlap_rebase_policy, trunk_drift, mergeable_u):
+        return mergeable_u, merge_state_u, raw_mergeable, raw_merge_state
+    _facade._graphql_sleep(_MERGEABLE_RETRY_DELAY_S)
+    try:
+        refreshed = gate_graphql(full_repo, pr_number)
+    except (GateQueryError, OSError, subprocess.SubprocessError):
+        return mergeable_u, merge_state_u, raw_mergeable, raw_merge_state
+    new_m, new_s = refreshed.get("mergeable"), refreshed.get("mergeStateStatus")
+    return str(new_m or "").upper(), str(new_s or "").upper(), new_m, new_s
+
+
 def _resolve_gate_overlap_policy(repo_entry: Optional[dict[str, Any]]) -> str:
     """Effective ``overlap_rebase_policy`` for the gate; invalid or unreadable config fails closed to ``strict``."""
     try:
@@ -830,6 +867,12 @@ def _inspect_pr_gate(
     )
 
     overlap_rebase_policy = _resolve_gate_overlap_policy(repo_entry)
+    mergeable_u, merge_state_u, raw_mergeable, raw_merge_state = _refresh_unknown_mergeable(
+        full_repo, int(pr_number),
+        overlap_rebase_policy=overlap_rebase_policy, trunk_drift=trunk_drift,
+        mergeable_u=mergeable_u, merge_state_u=merge_state_u,
+        raw_mergeable=data.get("mergeable"), raw_merge_state=data.get("mergeStateStatus"),
+    )
     trunk_drift = evaluate_overlap_rebase_drift(
         trunk_drift, overlap_rebase_policy=overlap_rebase_policy, mergeable_u=mergeable_u, merge_state_u=merge_state_u,
     )
@@ -872,8 +915,8 @@ def _inspect_pr_gate(
         "head_branch": data.get("headRefName"),
         "head_sha": head_sha,
         "base_branch": base_branch,
-        "mergeable": data.get("mergeable"),
-        "merge_state_status": data.get("mergeStateStatus"),
+        "mergeable": raw_mergeable,
+        "merge_state_status": raw_merge_state,
         "checks": {"passed": passed, "failed": failed, "pending": pending},
         "checks_green": checks_green,
         "contexts_truncated": contexts_truncated,

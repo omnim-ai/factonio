@@ -79,6 +79,29 @@ def _sort_key(root: Path, module: str) -> tuple[int, int, str]:
     return (rank, -size, module)
 
 
+def parse_shard(spec: str) -> tuple[int, int]:
+    """Parse a 1-based ``I/N`` shard spec; raise ValueError on malformed or out-of-range values."""
+    parts = spec.strip().split("/")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"Invalid --shard value {spec!r}; expected I/N (e.g. 1/4)")
+    index, count = int(parts[0]), int(parts[1])
+    if count < 1 or not (1 <= index <= count):
+        raise ValueError(f"Invalid --shard value {spec!r}; require 1 <= I <= N")
+    return index, count
+
+
+def shard_modules(modules: list[str], index: int, count: int) -> list[str]:
+    """Deterministically assign heaviest-first ``modules`` to shard ``index`` of ``count`` (snake order)."""
+    target = index - 1
+    selected: list[str] = []
+    for pos, mod in enumerate(modules):
+        row, col = divmod(pos, count)
+        bucket = col if row % 2 == 0 else (count - 1 - col)
+        if bucket == target:
+            selected.append(mod)
+    return selected
+
+
 def discover_modules(root: Path, requested: Optional[list[str]] = None) -> list[str]:
     """Return validated unittest module names ordered heaviest-first."""
     if requested:
@@ -144,23 +167,47 @@ def run_module(
     )
 
 
-def _finalize_coverage(python_exe: str, root: Path, coverage_dir: Path, env: dict[str, str]) -> tuple[bool, str]:
-    combined = coverage_dir / ".coverage"
-    json_out = coverage_dir / "coverage.json"
-    shards = sorted(str(p) for p in coverage_dir.glob(".coverage.*") if p.is_file())
-    if not shards:
-        return False, f"No coverage shards produced in {coverage_dir}"
-    for cmd in (
-        [python_exe, "-m", "coverage", "combine", f"--data-file={combined}", *shards],
-        [python_exe, "-m", "coverage", "json", f"--data-file={combined}", "-o", str(json_out)],
-    ):
+def _run_cov_cmds(python_exe: str, root: Path, env: dict[str, str], cmds: list[list[str]]) -> tuple[bool, str]:
+    for cmd in cmds:
         proc = subprocess.run(
             cmd, cwd=str(root), env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", check=False,
         )
         if proc.returncode != 0:
             return False, proc.stdout or f"coverage command failed (exit {proc.returncode})"
-    return True, str(json_out)
+    return True, "ok"
+
+
+def _is_shard_file(path: Path, skip: Optional[Path]) -> bool:
+    if not path.is_file() or (skip is not None and path.resolve() == skip):
+        return False
+    return path.name.startswith(".coverage.") or path.name.startswith("coverage.shard-")
+
+
+def _coverage_shard_files(coverage_dir: Path, exclude: Optional[Path] = None) -> list[str]:
+    skip = exclude.resolve() if exclude is not None else None
+    return [str(p) for p in sorted(coverage_dir.iterdir()) if _is_shard_file(p, skip)]
+
+
+def _finalize_coverage(
+    python_exe: str,
+    root: Path,
+    coverage_dir: Path,
+    env: dict[str, str],
+    *,
+    coverage_shard: Optional[Path] = None,
+    json_out: Optional[Path] = None,
+) -> tuple[bool, str]:
+    target = coverage_shard or (coverage_dir / ".coverage")
+    shards = _coverage_shard_files(coverage_dir, exclude=target)
+    if not shards:
+        return False, f"No coverage shards produced in {coverage_dir}"
+    cmds: list[list[str]] = [[python_exe, "-m", "coverage", "combine", "--keep", f"--data-file={target}", *shards]]
+    if coverage_shard is None:
+        out_path = json_out or (coverage_dir / "coverage.json")
+        cmds.append([python_exe, "-m", "coverage", "json", f"--data-file={target}", "-o", str(out_path)])
+    ok, msg = _run_cov_cmds(python_exe, root, env, cmds)
+    return ok, (str(target if coverage_shard is not None else (json_out or (coverage_dir / "coverage.json"))) if ok else msg)
 
 
 def _format_progress(res: ModuleResult) -> str:
@@ -218,10 +265,12 @@ def _export_coverage_if_needed(
     coverage_dir: Optional[Path],
     env: dict[str, str],
     results: list[ModuleResult],
+    *,
+    coverage_shard: Optional[Path] = None,
 ) -> bool:
     if coverage_dir is None or any(r.returncode != 0 for r in results):
         return True
-    cov_ok, cov_msg = _finalize_coverage(python_exe, root, coverage_dir, env)
+    cov_ok, cov_msg = _finalize_coverage(python_exe, root, coverage_dir, env, coverage_shard=coverage_shard)
     if not cov_ok:
         print(f"Coverage export failed: {cov_msg}", file=sys.stderr)
     return cov_ok
@@ -234,6 +283,7 @@ def run_suite(
     workers: int,
     python_exe: str = sys.executable,
     coverage_dir: Optional[Path] = None,
+    coverage_shard: Optional[Path] = None,
     failfast: bool = False,
     verbose: bool = False,
 ) -> tuple[int, list[ModuleResult], float]:
@@ -253,7 +303,9 @@ def run_suite(
             python_exe, root, modules, env,
             workers=workers, coverage_dir=coverage_dir, failfast=failfast, verbose=verbose,
         )
-        cov_ok = _export_coverage_if_needed(python_exe, root, coverage_dir, env, results)
+        cov_ok = _export_coverage_if_needed(
+            python_exe, root, coverage_dir, env, results, coverage_shard=coverage_shard,
+        )
     wall = round(time.monotonic() - started, 3)
     ok = cov_ok and all(r.returncode == 0 for r in results)
     return (0 if ok else 1), results, wall
@@ -276,19 +328,39 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("modules", nargs="*", help="Optional dotted test modules (default: all tests/test_*.py).")
     parser.add_argument("-j", "--workers", type=int, default=default_workers(), help="Parallel worker count.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root.")
+    parser.add_argument("--shard", type=str, default=None, help="Run 1-based shard I/N (e.g. 1/4).")
     parser.add_argument("--coverage-dir", type=Path, default=None, help="Directory for parallel coverage + coverage.json.")
+    parser.add_argument("--coverage-shard", type=Path, default=None, help="Write combined shard .coverage here (skip JSON).")
+    parser.add_argument("--combine-coverage-dir", type=Path, default=None, help="Combine shard files in DIR to JSON and exit.")
+    parser.add_argument("--coverage-json", type=Path, default=None, help="Output JSON path for --combine-coverage-dir.")
     parser.add_argument("--failfast", action="store_true", help="Stop starting new modules after the first failure.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print each module as it finishes.")
     return parser
 
 
+def _resolve_target_modules(args: argparse.Namespace) -> list[str]:
+    modules = discover_modules(args.root, args.modules or None)
+    if args.shard is not None:
+        idx, count = parse_shard(args.shard)
+        modules = shard_modules(modules, idx, count)
+    return modules
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.combine_coverage_dir is not None:
+        env = dict(os.environ)
+        ok, msg = _finalize_coverage(sys.executable, args.root, args.combine_coverage_dir, env, json_out=args.coverage_json)
+        if not ok:
+            print(f"Coverage combine failed: {msg}", file=sys.stderr)
+            return 1
+        print(f"Combined coverage written to {msg}")
+        return 0
     if args.workers < 1:
         print("--workers must be >= 1", file=sys.stderr)
         return 2
     try:
-        modules = discover_modules(args.root, args.modules or None)
+        modules = _resolve_target_modules(args)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -300,6 +372,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         modules,
         workers=args.workers,
         coverage_dir=args.coverage_dir,
+        coverage_shard=args.coverage_shard,
         failfast=args.failfast,
         verbose=args.verbose,
     )
