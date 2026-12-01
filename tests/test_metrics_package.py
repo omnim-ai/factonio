@@ -14,13 +14,13 @@ from unittest import mock
 from tests._env import isolated_hermes_home
 
 ROOT = Path(__file__).resolve().parent.parent
-SUBMODULES = ("kpi", "cards")
+SUBMODULES = ("kpi", "cards", "card_summaries")
 SEAMS = {
     "record_metric_snapshot", "compute_metrics", "default_kanban_db_path", "query_decisions", "summarize_trail",
     "summarize_metric_snapshots", "best_effort", "list_repos", "resolve_default_max_fix_rounds",
     "get_root_hermes_home_path", "list_arena_summaries", "workstream_modes_from_trail",
     "workstream_repos_from_trail", "merged_prs_from_trail", "deterministic_verify_from_trail", "_open_ro",
-    "_table_columns", "logger",
+    "_table_columns", "logger", "read_summary_details",
 }
 OWNED = {
     "kpi": ("RANGE_SECONDS", "capture_metrics_snapshot", "card_expected_head", "compute_metrics",

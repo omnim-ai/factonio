@@ -139,7 +139,8 @@ _KEY_CHUNK = 500
 
 def _ready_rows(conn: sqlite3.Connection, kind: str, keys: Optional[list[str]]) -> list[sqlite3.Row]:
     """`ready` rows of ``kind`` (all, or those in ``keys`` in chunks of `_KEY_CHUNK`), oldest first."""
-    sql = "SELECT entity_key, output_json, updated_at FROM summaries WHERE kind = ? AND status = 'ready'"
+    sql = ("SELECT entity_key, output_json, input_json, created_at, updated_at FROM summaries "
+           "WHERE kind = ? AND status = 'ready'")
     if keys is None:
         return conn.execute(sql + " ORDER BY updated_at ASC", (kind,)).fetchall()
     rows: list[sqlite3.Row] = []
@@ -156,19 +157,38 @@ def read_ready(kind: str, entity_keys: Optional[Iterable[str]] = None, *,
     Name kinds map to the name string, attention kinds to ``{"headline", "detail"}``; rows failing the
     read-time re-check are omitted. Never creates `summaries.db`.
     """
+    return {key: entry["payload"] for key, entry in read_ready_details(kind, entity_keys, db_path=db_path).items()}
+
+
+def read_ready_details(kind: str, entity_keys: Optional[Iterable[str]] = None, *,
+                       db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """`read_ready` plus row context: ``{entity_key: {"payload", "fields", "created_at", "updated_at"}}``.
+
+    ``fields`` are the row's stored (already scrubbed) input fields with any barrier-tainted key or value
+    dropped. Same fail-closed, read-only contract as `read_ready`.
+    """
     core.normalize_kind(kind)
     keys = None if entity_keys is None else sorted({k for k in entity_keys if isinstance(k, str)})
     return {} if keys == [] else _read_ready_rows(kind, keys, db_path)
 
 
+def _public_fields(input_json: Any) -> dict[str, Any]:
+    prepared = _load_persisted(input_json)
+    fields = prepared.get("fields") if isinstance(prepared, dict) else None
+    if not isinstance(fields, dict):
+        return {}
+    return {k: v for k, v in fields.items() if not core.references_holdout([k, v])}
+
+
 @fail_closed({})
-def _read_ready_rows(kind: str, keys: Optional[list[str]], db_path: Optional[Path]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
+def _read_ready_rows(kind: str, keys: Optional[list[str]], db_path: Optional[Path]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
     with _reading(db_path) as conn:
         for row in [] if conn is None else _ready_rows(conn, kind, keys):
             value = _decode(kind, row["output_json"])
             if value is not None:
-                out[row["entity_key"]] = value
+                out[row["entity_key"]] = {"payload": value, "fields": _public_fields(row["input_json"]),
+                                          "created_at": row["created_at"], "updated_at": row["updated_at"]}
     return out
 
 
