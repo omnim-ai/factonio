@@ -98,6 +98,28 @@ class TestRunTestsTool(unittest.TestCase):
             # Read-only guarantee: no __pycache__ created inside the checkout.
             self.assertEqual(list(root.rglob("__pycache__")), [])
 
+    def test_each_target_gets_a_private_tmpdir_that_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out = Path(tmp) / "seen"
+            (root / "tests").mkdir(parents=True)
+            out.mkdir()
+            (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            body = ("import os, tempfile, unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_tmp(self):\n"
+                    "        d = tempfile.gettempdir()\n"
+                    "        self.assertEqual(os.listdir(d), [])\n"
+                    "        os.mkdir(os.path.join(d, 'leak'))\n"
+                    f"        open(os.path.join({str(out)!r}, __name__), 'w').write(d)\n")
+            for name in ("test_a", "test_b", "test_c"):
+                (root / "tests" / f"{name}.py").write_text(body, encoding="utf-8")
+            code, res, _ = rt.run_suite(root, ["tests.test_a", "tests.test_b", "tests.test_c"], workers=3)
+            self.assertEqual(code, 0, [r.output for r in res])
+            seen = {p.read_text(encoding="utf-8") for p in out.iterdir()}
+            self.assertEqual(len(seen), 3)
+            self.assertFalse(any(os.path.lexists(d) for d in seen))
+
     def test_parse_shard_and_snake_partition(self):
         self.assertEqual(rt.parse_shard("1/4"), (1, 4))
         self.assertEqual(rt.parse_shard("4/4"), (4, 4))

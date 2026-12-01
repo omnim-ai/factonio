@@ -8,9 +8,10 @@ split into one ``tests.<mod>.<TestCase>`` target per class (via ``unittest.TestL
 clean-room subprocess), falling back to the whole module whenever the split cannot be proven to
 cover exactly the same tests.
 
-Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, and puts a
-temporary ``factonio`` package symlink on ``PYTHONPATH`` so the suite runs cleanly from any git
-worktree or checkout directory name without mutating the repository tree.
+Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, gives every
+target a private ``TMPDIR`` (removed afterwards), and puts a temporary ``factonio`` package symlink
+on ``PYTHONPATH`` so the suite runs cleanly from any git worktree or checkout directory name without
+mutating the repository tree.
 
 With ``--coverage-dir DIR``, every worker runs under ``coverage run --parallel-mode`` writing into
 ``DIR`` (outside the checkout), then combines the shards and exports ``DIR/coverage.json`` for
@@ -395,9 +396,14 @@ def _run_one(
     coverage_dir: Optional[Path],
     failfast: bool,
     stop_event: threading.Event,
+    tmp_root: Optional[Path] = None,
 ) -> Optional[ModuleResult]:
     if failfast and stop_event.is_set():
         return None
+    if tmp_root is not None:
+        # A private TMPDIR per target: tests asserting "no leaked <prefix>-* dirs in gettempdir()" must
+        # not observe the temp dirs of targets running concurrently in other workers.
+        env = {**env, "TMPDIR": tempfile.mkdtemp(prefix="t-", dir=tmp_root)}
     res = run_module(python_exe, root, module, env, coverage_dir)
     if res.returncode != 0:
         stop_event.set()
@@ -414,12 +420,13 @@ def _run_pool(
     coverage_dir: Optional[Path],
     failfast: bool,
     verbose: bool,
+    tmp_root: Optional[Path] = None,
 ) -> list[ModuleResult]:
     stop_event = threading.Event()
     results: list[ModuleResult] = []
     with ThreadPoolExecutor(max_workers=min(workers, len(modules))) as pool:
         futures = [
-            pool.submit(_run_one, python_exe, root, mod, env, coverage_dir, failfast, stop_event)
+            pool.submit(_run_one, python_exe, root, mod, env, coverage_dir, failfast, stop_event, tmp_root)
             for mod in modules
         ]
         for fut in as_completed(futures):
@@ -467,13 +474,14 @@ def run_suite(
     if coverage_dir is not None:
         coverage_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="factonio-test-alias-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="factonio-test-alias-") as tmp, \
+            tempfile.TemporaryDirectory(prefix="factonio-test-tmp-", ignore_cleanup_errors=True) as tmp_root:
         alias_dir = Path(tmp)
         (alias_dir / "factonio").symlink_to(root.resolve(), target_is_directory=True)
         env = _build_env(alias_dir)
         results = _run_pool(
             python_exe, root, modules, env,
-            workers=workers, coverage_dir=coverage_dir, failfast=failfast, verbose=verbose,
+            workers=workers, coverage_dir=coverage_dir, failfast=failfast, verbose=verbose, tmp_root=Path(tmp_root),
         )
         cov_ok = _export_coverage_if_needed(
             python_exe, root, coverage_dir, env, results, coverage_shard=coverage_shard,
