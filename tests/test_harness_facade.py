@@ -29,7 +29,7 @@ PUBLIC = (
     "VISUAL_META_KEYS", "audit_harness", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
     "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
-    "render_verify_md", "run_blackbox_layer_a", "run_cqs_checks", "run_harness_hooks", "run_phase_3a_local", "show_harness",
+    "render_verify_md", "resolve_holdout_scope", "run_blackbox_layer_a", "run_cqs_checks", "run_harness_hooks", "run_phase_3a_local", "show_harness",
     "split_sections", "summarize_harness_readonly", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace",
 )

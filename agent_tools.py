@@ -977,7 +977,14 @@ def _harness_run_layer_a(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     if not args.get("holdout_dir"):
         raise ValueError("action=run-layer-a requires holdout_dir")
     return run_blackbox_layer_a(repo, holdout_dir=args["holdout_dir"], base_ref=args.get("base_ref") or None,
-                                timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
+                                timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT), **_unit_arg(args))
+
+
+def _unit_arg(args: dict[str, Any]) -> dict[str, Any]:
+    """A present ``unit`` key is forwarded raw (an explicit ``null`` is refused), so the domain fails closed on it."""
+    if "unit" in args and args["unit"] is None:
+        raise ValueError("unit must be a Unit slug string when given; omit it to run every scenario")
+    return _present(args, "unit")
 
 
 def _harness_show(repo: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1144,6 +1151,9 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                           "description": "verify-trace: override the config's repo-relative `.qnt` spec_path."},
             "holdout_dir": {"type": "string", "description": "run-layer-a (required): hidden scenario directory; "
                             "executable scripts run, prose scenarios are classified only."},
+            "unit": {"type": "string", "description": "run-layer-a: Unit slug (lowercase kebab-case); run only "
+                     "holdout_dir/<unit>/ (a flat holdout_dir runs whole; a unit-partitioned one without it fails "
+                     "closed)."},
             "timeout": {"type": "integer", "minimum": 1,
                         "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
                         "in seconds."},

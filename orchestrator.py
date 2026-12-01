@@ -58,6 +58,7 @@ from .harness import (
     REQUIRED_SECTIONS,
     VERIFY_MD_NAME,
     discover_harness,
+    resolve_holdout_scope,
     run_phase_3a_local,
 )
 from .metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
@@ -387,6 +388,8 @@ def _build_define_card(
         f"Follow the preloaded `factonio:define` skill. Inspect the repository at `{ctx['repo_path']}`, "
         f"write `{spec_path}` (goals, acceptance criteria, technical approach, and parallel task DAG), "
         f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
+        f"A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `{holdout_dir}/<unit-slug>/` (matching "
+        f"`units[].slug`) so Phase 3a runs only that unit's scripts; a single-unit DAG keeps them flat.\n"
         + _EXECUTABLE_SCENARIO_INSTRUCTION
         + _acceptance_instructions(acceptance_path)
     )
@@ -1859,6 +1862,19 @@ def _verify_harness_hint(repo_path: str, local: Optional[dict[str, str]], run_hi
     return hint_section, harness_section
 
 
+def _scoped_holdout_dir(tenant: str, unit: Optional[str]) -> Path:
+    """The Black-Box card's hidden scenario directory: ``holdout/<unit>`` when that unit directory exists, else
+    ``holdout/`` (`harness.resolve_holdout_scope`; an absent or malformed root stays ``holdout/``)."""
+    root = holdout_dir_path(tenant)
+    if unit is None:
+        return root
+    try:
+        subdir = resolve_holdout_scope(root, unit=unit)["subdir"]
+    except ValueError:
+        return root
+    return root / subdir if subdir else root
+
+
 def _verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: Optional[dict[str, str]], *,
                     head_sha: Optional[str], impl_card_id: Optional[str], run_hint: Optional[str],
                     session_id: Optional[str], board: Optional[str],
@@ -1884,7 +1900,7 @@ def _verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local:
         "parents": [impl_card_id] if impl_card_id else [],
         "session_id": resolve_calling_session_id(session_id),
         "board": board,
-        "holdout_dir": holdout_dir_path(tenant),
+        "holdout_dir": _scoped_holdout_dir(tenant, unit),
         "acceptance_path": _has_acceptance_file(tenant),
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
@@ -2142,8 +2158,9 @@ def _safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
 
 
 def _p3a_target(repo: dict[str, Any], tenant: Any, pr_number: Any, branch: Any, base_branch: Any, head_sha: Any,
-                rigor: Any, gate_verify_on_ci: Any) -> dict[str, Any]:
+                rigor: Any, gate_verify_on_ci: Any, unit: Any = None) -> dict[str, Any]:
     """Validated Phase 3a target and policy; ``ValueError`` (fail closed) before anything runs."""
+    clean_unit = _optional_unit(unit)
     require_clean_str(tenant, "tenant", non_empty=True)
     pr, local = _resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
     slug = str(repo["slug"])
@@ -2156,7 +2173,7 @@ def _p3a_target(repo: dict[str, Any], tenant: Any, pr_number: Any, branch: Any, 
         "tenant": str(tenant).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
         "pr": pr, "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
         "base_branch": base, "branch": local["branch"] if local else None,
-        "ci_required": ci_pre_gate_required(policy=policy, rigor=eff_rigor, target_mode=mode),
+        "ci_required": ci_pre_gate_required(policy=policy, rigor=eff_rigor, target_mode=mode), "unit": clean_unit,
     }
 
 
@@ -2185,6 +2202,7 @@ def _p3a_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, A
         "rigor": t["rigor"],
         "gate_verify_on_ci": t["policy"],
         "ci_required": t["ci_required"],
+        **_unit_field(t["unit"]),
     }
 
 
@@ -2197,6 +2215,8 @@ def _p3a_mode(t: dict[str, Any], receipt: dict[str, Any], has_ui: Any, globs: An
 
 def _p3a_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional[str], actor: str) -> str:
     target = f"local branch {t['branch']}" if t["local"] else f"PR #{t['pr']}"
+    if t["unit"] is not None:
+        target += f" (unit {t['unit']})"
     row = log_decision(
         DETERMINISTIC_VERIFY_DECISION, tenant=t["tenant"], repo_slug=t["slug"], phase="verify",
         card_id=impl_card_id or "", actor=actor, evidence=receipt, result=receipt["status"],
@@ -2206,12 +2226,15 @@ def _p3a_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Option
 
 
 def _p3a_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
-    return build_deterministic_verify_evidence(
+    """The Phase 3a receipt, stamped with its validated ``unit`` (``None`` when unscoped) for unit-scoped reuse."""
+    receipt = build_deterministic_verify_evidence(
         target_mode=t["target_mode"], repo=t["full_repo"], head_sha=t["head_sha"], ci_gate=ci,
         pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
         base_ref=_p3a_base_ref(t) if t["base_branch"] else None,
         **{k: fields[k] for k in _P3A_RECEIPT_FIELDS if k in fields},
     )
+    receipt["unit"] = t["unit"]
+    return receipt
 
 
 def _p3a_base_ref(t: dict[str, Any]) -> str:
@@ -2225,11 +2248,11 @@ def _p3a_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tupl
     live CI result (``fresh``: a new receipt row must be logged) instead of re-running the local checks."""
     row = find_deterministic_verify_receipt(
         tenant=t["tenant"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
-        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
+        pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"], unit=t["unit"],
     )
-    if row is None:
-        return None
-    receipt = row["evidence"]
+    receipt: dict[str, Any] = row["evidence"] if row is not None else {}
+    if row is None or _mapping_or_empty(receipt).get("unit") != t["unit"]:
+        return None  # defense in depth: never reuse another unit's (or an unscoped) receipt
     kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
           "base_branch": t["base_branch"]}
     if validate_deterministic_verify_receipt(receipt, **kw, require_ci_pass=t["ci_required"])[0]:
@@ -2258,7 +2281,7 @@ def _p3a_local(t: dict[str, Any], *, run_layer_a_fn: Any, timeout: int, head_dri
     runner = run_layer_a_fn or run_phase_3a_local
     try:
         return runner(t["path"] or t["slug"], head_sha=t["head_sha"], base_ref=_p3a_base_ref(t),
-                      holdout_dir=holdout_dir_path(t["tenant"]), timeout=timeout)
+                      holdout_dir=holdout_dir_path(t["tenant"]), timeout=timeout, **_unit_field(t["unit"]))
     except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
         return {"local_layer_a": {**_P3A_SKIPPED_LOCAL, "status": "fail", "ok": False},
                 "public_errors": [f"Phase 3a local checks could not run: {scrub_public(str(exc))}"]}
@@ -2329,6 +2352,7 @@ def run_deterministic_verify(
     actor: str = "orchestrator",
     run_layer_a_fn: Any = None,
     pr_gate_fn: Any = None,
+    unit: Optional[str] = None,
 ) -> dict[str, Any]:
     """Phase 3a: the synchronous, zero-LLM, fail-closed deterministic gate before any Phase 3b card.
 
@@ -2341,12 +2365,15 @@ def run_deterministic_verify(
     checks the exact commit in a throwaway detached worktree. The barrier-safe receipt is logged to `trail.db`
     (``decision="deterministic_verify"``) and, on ``pass``, the earned fast path is returned as
     ``verification_mode``. ``status`` is ``pass``, ``fail``, ``pending`` or (nothing to pin and nothing to check)
-    ``skipped``. ``ValueError`` on an unregistered repo or invalid target / rigor / policy.
+    ``skipped``. ``unit`` (validated before anything runs) scopes the hidden scenarios to ``holdout/<unit>/``
+    (`harness.resolve_holdout_scope`), is stamped on the receipt and returned additively, and a receipt is only reused
+    for the same unit. ``ValueError`` on an unregistered repo or invalid target / rigor / policy / unit.
     """
+    clean_unit = _optional_unit(unit)
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
-    t = _p3a_target(repo, tenant, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci)
+    t = _p3a_target(repo, tenant, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit)
     gate, base_error = _p3a_pr_metadata(t, pr_gate_fn)  # before receipt reuse and local checks, for every policy
     ci = evaluate_ci_pre_gate(policy=t["policy"], rigor=t["rigor"], target_mode=t["target_mode"],
                               pr_gate_result=gate if t["ci_required"] else None,
@@ -2454,6 +2481,7 @@ def _p3a_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
         "local_layer_a": _mapping_or_empty(receipt.get("local_layer_a")).get("status"),
         "formal_spec": _mapping_or_empty(receipt.get("formal_spec")).get("status"),
         "harness_present": receipt.get("harness_present"),
+        **_unit_field(gate.get("unit")),
     })
 
 
@@ -2531,7 +2559,8 @@ def spawn_verification_pair(
     ``layer_a_and_b``.
 
     ``unit`` (validated before any side effect) stamps ``- Unit:`` on every Diff and Black-Box card and is returned
-    and recorded in the ``spawn_verify`` row additively.
+    and recorded in the ``spawn_verify`` row additively. It also scopes Phase 3a and points every Black-Box card's
+    hidden scenario directory at ``holdout/<unit>`` when that directory exists (Diff cards stay holdout-blind).
     """
     clean_unit = _optional_unit(unit)
     _require_supplied_unit_stamp(clean_unit, tenant, run_hint)
@@ -2553,7 +2582,7 @@ def spawn_verification_pair(
     gate = run_deterministic_verify(
         repo_spec, tenant, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
         rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_layer_a_fn=run_layer_a_fn,
-        pr_gate_fn=pr_gate_fn,
+        pr_gate_fn=pr_gate_fn, unit=clean_unit,
     )
     if deterministic_only:
         extra = {} if gate["ok"] else {"blocked_by": "deterministic_gate"}

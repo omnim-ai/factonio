@@ -47,7 +47,7 @@ When Definition reports `has_ui: true` (or the user asks) and `design_provider` 
 
 ### 4. Isolated Parallel Verification
 
-1. For a finished PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha)`. Verification has two stages:
+1. For a finished PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha, unit)`. Verification has two stages:
    - **Phase 3a (Deterministic Gate, zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `deterministic_verify` receipt in `trail.db`. `fail` / `pending` fails fast with zero cards: route `public_errors` (or opaque `scenario_symptom_errors`) to a fix round.
    - **Phase 3b (AI Verification):** `factonio:verify-diff` (Code Check: `spec.md` + diff, never `holdout/`) and `factonio:verify-blackbox` (Behavior Check, Layer B only: artifact + acceptance + `holdout/`, never source); neither repeats Phase 3a checks.
 2. `.factonio/verify.md` goes to Black-Box as the playbook and to Implementation as the contract, never to Diff Check. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh on `severity: stale`.

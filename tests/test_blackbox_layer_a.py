@@ -273,6 +273,196 @@ class TestRunBlackboxLayerA(unittest.TestCase):
                 _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo)})
 
 
+_MISSING_API = ("unit_scenarios_missing: no scenario directory for unit 'api' in the unit-partitioned scenario "
+                "directory")
+_LEGACY_LAYER_A_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
+                        "executable_holdouts_ok", "required_hooks", "hook_results", "layer_a_result",
+                        "holdout_scenarios", "errors"}
+_PASS = "print('ok')\n"
+_FAIL = "raise SystemExit(4)\n"
+
+
+class TestUnitScopedHoldoutDirs(unittest.TestCase):
+    """`holdout/<unit-slug>/`: `harness.resolve_holdout_scope`, cache-dir pruning and `run_blackbox_layer_a(unit=...)`."""
+
+    def test_resolve_holdout_scope_modes(self):
+        from factonio.harness import resolve_holdout_scope
+
+        with isolated_hermes_home() as home:
+            top = _scenarios(home, {"api/check_api.py": _PASS, "web/check_web.py": _FAIL, "shared.md": "x"})
+            root = top.resolve()
+            self.assertEqual(resolve_holdout_scope(top), {"root": root, "scoped_dir": root, "unit": None,
+                                                          "mode": "all", "subdir": None, "errors": []})
+            self.assertEqual(resolve_holdout_scope(top, unit=" API "),
+                             {"root": root, "scoped_dir": root / "api", "unit": "api", "mode": "unit",
+                              "subdir": "api", "errors": []})
+            self.assertEqual(resolve_holdout_scope(top, unit="cli"),
+                             {"root": root, "scoped_dir": None, "unit": "cli", "mode": "missing", "subdir": None,
+                              "errors": [_MISSING_API.replace("'api'", "'cli'")]})
+        with isolated_hermes_home() as home:
+            top = _scenarios(home, {"check_flat.py": _PASS, ".pytest_cache/x": "", "__pycache__/y.pyc": "",
+                                    "node_modules/z.js": ""})
+            scope = resolve_holdout_scope(top, unit="api")
+            self.assertEqual((scope["mode"], scope["scoped_dir"], scope["errors"]), ("flat", top.resolve(), []))
+
+    def test_symlinks_and_special_entries_fail_closed_without_following(self):
+        from factonio.harness import resolve_holdout_scope
+
+        with isolated_hermes_home() as home:
+            top = _scenarios(home, {"web/check_web.py": _PASS})
+            elsewhere = home / "elsewhere"
+            elsewhere.mkdir()
+            os.symlink(elsewhere, top / "api")
+            scope = resolve_holdout_scope(top, unit="api")
+            self.assertEqual((scope["mode"], scope["scoped_dir"], scope["subdir"]), ("bad", None, None))
+            self.assertEqual(scope["errors"], ["1 scenario entry(ies) are symlinks, special files or unreadable"])
+        with isolated_hermes_home() as home:
+            top = _scenarios(home, {"api/check_api.py": _PASS})
+            os.symlink(home, top / "__pycache__")
+            os.mkfifo(top / "pipe")
+            scope = resolve_holdout_scope(top, unit="api")
+            self.assertEqual((scope["mode"], scope["scoped_dir"]), ("bad", None))
+            self.assertEqual(scope["errors"], ["2 scenario entry(ies) are symlinks, special files or unreadable"])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses mode-000 permissions")
+    def test_unreadable_top_level_entry_fails_closed_with_zero_scripts(self):
+        from factonio.harness import resolve_holdout_scope, run_blackbox_layer_a
+        from factonio.vocabulary import contains_holdout_reference
+
+        bad = ["1 scenario entry(ies) are symlinks, special files or unreadable"]
+        for locked_rel, files in (("web", {"web/check_web_secret.py": _PASS}),
+                                  (".pytest_cache", {".pytest_cache/v_secret": "x"}),
+                                  ("__pycache__", {"__pycache__/x_secret.pyc": "x"}),
+                                  ("notes_secret.md", {"notes_secret.md": "x"})):
+            with self.subTest(locked=locked_rel), isolated_hermes_home() as home:
+                repo = _harnessed_repo(home)
+                marker = home / "ran.txt"
+                top = _scenarios(home, {"api/check_api.py": f"open({str(marker)!r}, 'w').write('x')\n", **files})
+                locked = top / locked_rel
+                locked.chmod(0)
+                try:
+                    scope = resolve_holdout_scope(top, unit="api")
+                    res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+                finally:
+                    locked.chmod(0o755)
+                self.assertEqual((scope["mode"], scope["scoped_dir"], scope["subdir"], scope["errors"]),
+                                 ("bad", None, None, bad))
+                self.assertEqual((res["ok"], res["executable_holdouts_ok"], res["layer_a_result"]["scripts_ok"],
+                                  res["layer_a_result"]["scripts_run"], res["holdout_scenarios"], res["errors"]),
+                                 (False, False, False, 0, [], bad))
+                self.assertFalse(marker.exists(), "no script may run when a top-level entry is unreadable")
+                dump = json.dumps(res)
+                for leak in (str(top), "secret", "web", "cache", "notes"):
+                    self.assertNotIn(leak, dump)
+                for public in (res["layer_a_result"], res["errors"], res["unit"], res["holdout_scenarios"]):
+                    self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
+
+    def test_invalid_unit_raises_before_touching_disk(self):
+        from factonio.harness import resolve_holdout_scope, run_blackbox_layer_a
+
+        with isolated_hermes_home() as home:
+            missing = home / "no-such-dir"
+            for bad in ("../api", "a/b", "", "  ", "a\x00b", "holdout", "a_b", 5, True, ["api"]):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
+                    resolve_holdout_scope(missing, unit=bad)
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
+                    run_blackbox_layer_a(str(missing), holdout_dir=missing, unit=bad)
+
+    def test_walk_prunes_real_cache_dirs_but_not_symlinked_ones(self):
+        from factonio.harness.layer_a import walk_scenarios
+
+        with isolated_hermes_home() as home:
+            top = _scenarios(home, {"a.py": "", "api/b.py": "", "api/__pycache__/b.pyc": "", ".pytest_cache/v": "",
+                                    "node_modules/m.js": "", "api/.hidden/c.py": ""})
+            self.assertEqual(walk_scenarios(top), (["a.py", "api/b.py"], []))
+            os.symlink(home, top / "api" / ".cache")
+            self.assertEqual(walk_scenarios(top), (["a.py", "api/b.py"],
+                                                   ["1 scenario entry(ies) are symlinks, special files or unreadable"]))
+
+    def test_unit_runs_only_its_own_scripts(self):
+        from factonio.harness import run_blackbox_layer_a
+        from factonio.vocabulary import contains_holdout_reference
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            top = _scenarios(home, {"api/check_api_secret.py": _PASS, "api/story.md": "x",
+                                    "web/check_web_secret.py": _FAIL, "top_secret.py": _FAIL})
+            res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(set(res), _LEGACY_LAYER_A_KEYS | {"unit"})
+            self.assertEqual(res["unit"], "api")
+            self.assertEqual((res["layer_a_result"]["scripts_run"], res["layer_a_result"]["scripts_passed"]), (1, 1))
+            self.assertEqual(res["holdout_scenarios"], [{"name": "scenario-01", "executable": True},
+                                                       {"name": "scenario-02", "executable": False}])
+            dump = json.dumps(res)
+            for leak in (str(top), "secret", "web", "story"):
+                self.assertNotIn(leak, dump)
+            for public in (res["layer_a_result"], res["errors"], res["unit"], res["holdout_scenarios"]):
+                self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
+            unscoped = run_blackbox_layer_a(str(repo), holdout_dir=top)
+            self.assertEqual(set(unscoped), _LEGACY_LAYER_A_KEYS)
+            self.assertFalse(unscoped["ok"])
+            self.assertEqual((unscoped["layer_a_result"]["scripts_run"], unscoped["layer_a_result"]["scripts_passed"]),
+                             (3, 1))
+
+    def test_missing_unit_in_partitioned_dir_runs_zero_scripts_and_fails_closed(self):
+        from factonio.harness import run_blackbox_layer_a
+        from factonio.vocabulary import contains_holdout_reference, scrub_public
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            marker = home / "ran.txt"
+            top = _scenarios(home, {"web/check_web.py": f"open({str(marker)!r}, 'w').write('x')\n"})
+            res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+            self.assertEqual((res["ok"], res["executable_holdouts_ok"], res["unit"]), (False, False, "api"))
+            self.assertEqual(res["layer_a_result"]["scripts_run"], 0)
+            self.assertEqual(res["holdout_scenarios"], [])
+            self.assertEqual(res["errors"], [_MISSING_API])
+            self.assertFalse(marker.exists(), "no other unit's script may run")
+            self.assertFalse(contains_holdout_reference(_MISSING_API))
+            self.assertEqual(scrub_public(_MISSING_API), _MISSING_API)
+            self.assertNotIn("web", json.dumps(res))
+
+    def test_flat_dir_with_unit_falls_back_to_every_scenario(self):
+        from factonio.harness import run_blackbox_layer_a
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            top = _scenarios(home, {"check_one.py": _PASS, "check_two.py": _PASS, "__pycache__/x.pyc": "",
+                                    ".pytest_cache/README.md": "x"})
+            res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual((res["unit"], res["layer_a_result"]["scripts_run"], len(res["holdout_scenarios"])),
+                             ("api", 2, 2))
+
+    def test_cli_and_tool_forward_unit(self):
+        from factonio.agent_tools import _tool_bootstrap_verify
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            top = _scenarios(home, {"api/check_api.py": _PASS, "web/check_web.py": _FAIL})
+            base = ("harness", "run-layer-a", str(repo), "--holdout-dir", str(top))
+            code, out, _ = _run_cli(*base, "--unit", "api", "--json")
+            self.assertEqual((code, json.loads(out)["ok"], json.loads(out)["unit"]), (0, True, "api"))
+            code, out, _ = _run_cli(*base, "--unit", "api")
+            self.assertEqual(code, 0)
+            self.assertIn("  unit: api", out)
+            code, out, _ = _run_cli(*base, "--unit", "cli", "--json")
+            self.assertEqual((code, json.loads(out)["errors"]), (1, [_MISSING_API.replace("'api'", "'cli'")]))
+            code, out, _ = _run_cli(*base, "--unit", "../web", "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertIn("unit", json.loads(out)["error"])
+            code, out, _ = _run_cli(*base, "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertNotIn("unit", json.loads(out))
+            args = {"action": "run-layer-a", "repo": str(repo), "holdout_dir": str(top)}
+            res = _tool_bootstrap_verify({**args, "unit": "api"})
+            self.assertEqual((res["ok"], res["unit"]), (True, "api"))
+            for bad in (None, "", "Web/x", 3):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    _tool_bootstrap_verify({**args, "unit": bad})
+
+
 _MUTATED = "the repository changed while scenario scripts ran, or its state could not be verified"
 
 

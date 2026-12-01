@@ -302,6 +302,8 @@ def _print_harness_run_layer_a(res: dict[str, Any]) -> None:
     print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Black-Box Layer A "
           f"({la.get('scripts_passed', 0)}/{la.get('scripts_run', 0)} script(s) passed, "
           f"{sum(1 for s in scenarios if s.get('executable'))}/{len(scenarios)} scenario(s) executable)")
+    if res.get("unit"):
+        print(f"  unit: {res['unit']}")
     for key in ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean"):
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
@@ -1131,6 +1133,8 @@ def _parser_verify(sub: Any) -> Any:
                     help="The change touches no UI: a passing pure-core Phase 3a receipt may earn the fast path.")
     p.add_argument("--impl-card-id", default=None, help="Parent Implementation card id.")
     p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Black-Box card.")
+    p.add_argument("--unit", default=None,
+                   help="Unit slug: scope Phase 3a and the Black-Box card to holdout/<unit>/ and stamp `- Unit:`.")
     return p
 
 
@@ -1139,6 +1143,8 @@ def _print_verify(res: dict[str, Any]) -> None:
     sha = (res.get("head_sha") or "")[:12] or "unpinned"
     print(f"Phase 3a: {res.get('phase_3a_status')} for {res.get('repo')} {target} at {sha}"
           f" (receipt {res.get('phase_3a_decision_id') or 'none'}, CI pre-gate {res.get('gate_verify_on_ci')})")
+    if res.get("unit"):
+        print(f"  unit: {res['unit']}")
     for reason in res.get("phase_3a_reasons") or res.get("reasons") or []:
         print(f"  - {reason}")
     for err in [*(res.get("public_errors") or []), *(res.get("scenario_symptom_errors") or [])]:
@@ -1158,7 +1164,7 @@ def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
             args.repo, args.tenant, args.pr_number, branch=args.branch, base_branch=args.base_branch,
             head_sha=args.head_sha, impl_card_id=args.impl_card_id, run_hint=args.run_hint, rigor=args.rigor,
             gate_verify_on_ci=args.gate_verify_on_ci, deterministic_only=bool(args.deterministic_only),
-            has_ui=args.has_ui,
+            has_ui=args.has_ui, unit=getattr(args, "unit", None),
         )
     except ValueError as exc:
         _emit_error_and_exit(exc, as_json)
@@ -1637,6 +1643,9 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--holdout-dir", dest="holdout_dir", default=None,
                    help="run-layer-a: hidden scenario directory; executable .py/.js/.mjs/.cjs scripts run, prose "
                    "scenarios are classified only.")
+    p.add_argument("--unit", default=None,
+                   help="run-layer-a: Unit slug; run only <holdout-dir>/<unit>/ (flat dirs run whole; a unit-partitioned "
+                   "dir without it fails closed).")
     p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
                    help="prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout in seconds.")
     return p
@@ -1670,7 +1679,7 @@ def _run_harness_run_layer_a(args: Any) -> dict[str, Any]:
     if not getattr(args, "holdout_dir", None):
         raise ValueError("harness run-layer-a requires --holdout-dir <dir>")
     return run_blackbox_layer_a(args.repo, holdout_dir=args.holdout_dir, base_ref=args.base_ref,
-                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
+                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT), unit=getattr(args, "unit", None))
 
 
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
