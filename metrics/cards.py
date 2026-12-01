@@ -86,13 +86,46 @@ def _target_unit_key(card: Mapping[str, Any]) -> Optional[str]:
     return f"local:{branch}" if branch else None
 
 
+def _unit_slug(card: Mapping[str, Any]) -> Optional[str]:
+    """Barrier-safe, trimmed, lower-cased ``unit`` slug (desktop ``unitSlug``)."""
+    raw = _barrier_str(card.get("unit"))
+    return raw.strip().lower() if raw else None
+
+
+def _can_inherit_parent(
+    node: Mapping[str, Any], parent: Mapping[str, Any], active_unit: Optional[str]
+) -> bool:
+    """May targetless ``node`` inherit ``parent``'s unit (desktop ``canInheritParent``)?
+
+    Distinct slugs never fold; implement -> implement needs equal slugs, or (both unstamped) a
+    parent that owns no PR / local branch yet.
+    """
+    parent_unit = _unit_slug(parent)
+    if active_unit and parent_unit and active_unit != parent_unit:
+        return False
+    if node.get("phase") != "implement" or parent.get("phase") != "implement":
+        return True
+    if active_unit or parent_unit:
+        return active_unit == parent_unit
+    return _target_unit_key(parent) is None
+
+
 def _next_unit_parent(
-    parents: Iterable[Any], cards_by_id: Mapping[str, Mapping[str, Any]], seen: set[str]
+    node: Mapping[str, Any],
+    parents: Iterable[Any],
+    cards_by_id: Mapping[str, Mapping[str, Any]],
+    seen: set[str],
+    active_unit: Optional[str],
 ) -> Optional[Mapping[str, Any]]:
-    """The next unvisited delivery-unit parent card, consuming ``parents`` lazily."""
+    """The next unvisited, inheritable delivery-unit parent of ``node``, consuming ``parents`` lazily."""
     for pid in parents:
         parent = cards_by_id.get(str(pid))
-        if parent is not None and parent.get("phase") in _UNIT_PHASES and str(parent.get("id")) not in seen:
+        if (
+            parent is not None
+            and parent.get("phase") in _UNIT_PHASES
+            and str(parent.get("id")) not in seen
+            and _can_inherit_parent(node, parent, active_unit)
+        ):
             return parent
     return None
 
@@ -101,15 +134,18 @@ def _card_unit_key(card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[st
     """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (implement) -> ``unlinked``.
 
     Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit); the
-    first card with a target, or the first exhausted implement card, names the unit. Non-unit phases
-    get ``other:<phase>`` so they never share a unit with delivery cards.
+    first card with a target, or the first exhausted implement card, names the unit. Each hop must pass
+    ``_can_inherit_parent`` against the first ``unit`` slug on the walk. Non-unit phases get
+    ``other:<phase>`` so they never share a unit with delivery cards.
     """
     if card.get("phase") not in _UNIT_PHASES:
         return f"other:{card.get('phase')}"
     seen: set[str] = set()
-    stack: list[tuple[Mapping[str, Any], Optional[Iterable[Any]]]] = [(card, None)]
+    stack: list[tuple[Mapping[str, Any], Optional[Iterable[Any]], Optional[str]]] = [
+        (card, None, _unit_slug(card))
+    ]
     while stack:
-        node, parents = stack[-1]
+        node, parents, active_unit = stack[-1]
         if parents is None:
             key = _target_unit_key(node)
             if key:
@@ -117,10 +153,10 @@ def _card_unit_key(card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[st
             seen.add(str(node.get("id")))
             raw = node.get("parents")
             parents = iter(raw if isinstance(raw, list) else ())
-            stack[-1] = (node, parents)
-        parent = _next_unit_parent(parents, cards_by_id, seen)
+            stack[-1] = (node, parents, active_unit)
+        parent = _next_unit_parent(node, parents, cards_by_id, seen, active_unit)
         if parent is not None:
-            stack.append((parent, None))
+            stack.append((parent, None, active_unit or _unit_slug(parent)))
             continue
         stack.pop()
         if node.get("phase") == "implement":

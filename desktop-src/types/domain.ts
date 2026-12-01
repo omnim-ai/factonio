@@ -49,6 +49,7 @@ export interface Card {
   block_reason?: string | null
   pr?: PrRef | null
   local_target?: LocalTarget | null
+  unit?: string | null
   runs?: number | null
   elapsed_seconds?: number | null
   created_at?: number | null

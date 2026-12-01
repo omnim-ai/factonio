@@ -73,27 +73,49 @@ function targetUnitKey(card: Card) {
 
 const asCardIndex = (cardsById: CardsById) => (cardsById instanceof Map ? cardsById : cardIndex(Object.values(cardsById || {})))
 
+// Barrier-safe, trimmed, lower-cased `unit` slug (blank / non-string / withheld → null).
+function unitSlug(card: Card) {
+  const s = barrierStr(card.unit)
+  return s ? low(s) : null
+}
+
+// May targetless `node` inherit `parent`'s unit? `active` is the first unit slug on the walk.
+// Distinct slugs never fold; implement → implement needs equal slugs, or (both unstamped)
+// a parent that owns no PR / local branch yet.
+function canInheritParent(node: Card, parent: Card, active: string | null) {
+  const parentUnit = unitSlug(parent)
+  if (active && parentUnit && active !== parentUnit) return false
+  if (node.phase !== 'implement' || parent.phase !== 'implement') return true
+  if (active || parentUnit) return active === parentUnit
+  return targetUnitKey(parent) === null
+}
+
 // The first linked parent's unit key (a parent already on the path is skipped).
-function parentUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>) {
+function parentUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, active: string | null) {
   for (const p of Array.isArray(card.parents) ? card.parents : []) {
     const parent = byId.get(String(p))
-    if (!parent || seen.has(String(parent.id))) continue
-    const k = deliveryUnitKey(parent, byId, seen)
-    if (k && k !== 'unlinked') return k
+    if (!isUnitCard(parent) || seen.has(String(parent.id)) || !canInheritParent(card, parent, active)) continue
+    const k = resolveUnitKey(parent, byId, seen, active ?? unitSlug(parent))
+    if (k !== 'unlinked') return k
   }
   return null
 }
 
-// `pr:<repo_lower>#<n>` → `local:<branch>` → (a targetless card inherits its parent unit card's
-// key) → `card:<id>` for a pre-PR implement card → `unlinked`. Non-unit phases return null.
-export function deliveryUnitKey(card: LooseCard, cardsById: CardsById, seen = new Set<string>()): string | null {
-  if (!isUnitCard(card)) return null
+function resolveUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, active: string | null): string {
   const target = targetUnitKey(card)
   if (target) return target
   seen.add(String(card.id))
-  const inherited = parentUnitKey(card, asCardIndex(cardsById), seen)
+  const inherited = parentUnitKey(card, byId, seen, active)
   if (inherited) return inherited
   return card.phase === 'implement' ? `card:${card.id}` : 'unlinked'
+}
+
+// `pr:<repo_lower>#<n>` → `local:<branch>` → (a targetless card inherits a parent unit card's
+// key across the `unit` boundary of canInheritParent) → `card:<id>` for a pre-PR implement
+// card → `unlinked`. Non-unit phases return null.
+export function deliveryUnitKey(card: LooseCard, cardsById: CardsById, seen = new Set<string>()): string | null {
+  if (!isUnitCard(card)) return null
+  return resolveUnitKey(card, asCardIndex(cardsById), seen, unitSlug(card))
 }
 
 type UnitKeys = Map<LooseCard, string | null>
