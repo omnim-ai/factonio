@@ -1150,6 +1150,16 @@ def _overlap_waived_suffix(drift: dict[str, Any]) -> str:
     return " overlap_waived=True" if drift.get("overlap_waived") else ""
 
 
+def _generated_overlap_note(drift: dict[str, Any]) -> Optional[str]:
+    generated = drift.get("generated_overlapping_files") or []
+    if generated:
+        only = "generated only" if drift.get("generated_only_overlap") else "mixed with hand-authored files"
+        return f"  Generated overlap ({only}; rebuild after rebase): " + ", ".join(str(f) for f in generated[:10])
+    if drift.get("has_overlap") and drift.get("generated_attr_checked") is False:
+        return "  Generated overlap: linguist-generated lookup failed; overlap is not waived"
+    return None
+
+
 def _print_pr_gate_signals(res: dict[str, Any]) -> None:
     if res.get("approval_gates"):
         print(f"  Approval gates: {', '.join(res['approval_gates'])}")
@@ -1163,6 +1173,9 @@ def _print_pr_gate_signals(res: dict[str, Any]) -> None:
             f"  Trunk drift: policy={drift.get('policy')} rebase_required={bool(drift.get('rebase_required'))}"
             f" ahead={drift.get('trunk_commits_ahead')}" + _overlap_waived_suffix(drift)
         )
+        note = _generated_overlap_note(drift)
+        if note:
+            print(note)
     cont = res.get("patch_continuity")
     if isinstance(cont, dict):
         print(f"  Patch continuity: continuous={bool(cont.get('continuous'))} ({cont.get('reason') or cont.get('error')})")

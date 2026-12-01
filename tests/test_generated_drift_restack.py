@@ -1,0 +1,373 @@
+"""`linguist-generated` trunk-drift classification (Unit 1): the pure `parse_check_attr_z` parser, the
+`classify_generated_paths` shell reading `.gitattributes` strictly from the target base ref, the additive
+`assess_trunk_drift` fields and `generated_rebase_required` policy, and the `conflicts_only` non-waiver."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_pr_gate_hardening import _git, _git_env
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+ATTR = b"linguist-generated"
+
+
+def _triplets(*rows: tuple[bytes, bytes]) -> bytes:
+    return b"".join(path + b"\0" + ATTR + b"\0" + value + b"\0" for path, value in rows)
+
+
+def _write(root: Path, files: dict[Any, str]) -> None:
+    for name, content in files.items():
+        raw = name if isinstance(name, bytes) else name.encode("utf-8")
+        path = Path(os.fsdecode(os.path.join(os.fsencode(root), raw)))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def _commit(repo: Path, files: dict[Any, str], msg: str) -> str:
+    _write(repo, files)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+GITATTRIBUTES = "\n".join([
+    "dist/** linguist-generated=true",
+    "upper.js linguist-generated=TRUE",
+    "bare.js linguist-generated",
+    "unset.js -linguist-generated",
+    "false.js linguist-generated=false",
+    ".github/** linguist-generated=true",
+    "",
+])
+
+
+class DriftRepo:
+    """Bare origin + `seed` clone (main and `feat`) + operator clone that fetched both."""
+
+    def __init__(self, home: Path, base: dict[Any, str], pr: dict[Any, str], trunk: dict[Any, str]) -> None:
+        origin = home / "origin.git"
+        _git(home, "init", "-q", "--bare", "-b", "main", str(origin))
+        self.seed = home / "seed"
+        _git(home, "clone", "-q", str(origin), str(self.seed))
+        _git(self.seed, "symbolic-ref", "HEAD", "refs/heads/main")
+        _commit(self.seed, {".gitattributes": GITATTRIBUTES, **base}, "init")
+        _git(self.seed, "push", "-q", "origin", "main")
+        _git(self.seed, "checkout", "-q", "-b", "feat")
+        _commit(self.seed, pr, "feature")
+        _git(self.seed, "push", "-q", "origin", "feat")
+        _git(self.seed, "checkout", "-q", "main")
+        if trunk:
+            _commit(self.seed, trunk, "trunk")
+            _git(self.seed, "push", "-q", "origin", "main")
+        self.local = home / "local"
+        _git(home, "clone", "-q", str(origin), str(self.local))
+
+    def drift(self) -> dict[str, Any]:
+        from factonio.repos import assess_trunk_drift
+
+        return assess_trunk_drift(self.local, "origin/feat")
+
+
+BASE = {"a.txt": "a\n", "b.txt": "b\n", "dist/bundle.js": "v1\n", ".github/workflows/ci.yml": "on: push\n"}
+
+
+def _eval(drift: dict[str, Any], policy: str = "conflicts_only") -> dict[str, Any]:
+    from factonio.repos.pr_gate import evaluate_overlap_rebase_drift
+
+    out = evaluate_overlap_rebase_drift(drift, overlap_rebase_policy=policy, mergeable_u="MERGEABLE",
+                                        merge_state_u="CLEAN")
+    assert out is not None
+    return out
+
+
+class TestParseCheckAttrZ(unittest.TestCase):
+    def test_values_classify_generated_and_non_generated(self):
+        from factonio.repos.git_ops import parse_check_attr_z
+
+        rows = [(b"t", b"true"), (b"T", b"TRUE"), (b"m", b"True"), (b"s", b"set"), (b"u", b"unset"),
+                (b"f", b"false"), (b"x", b"unspecified"), (b"o", b"other"), (b"S", b"SET")]
+        self.assertEqual(parse_check_attr_z(_triplets(*rows)), {b"t", b"T", b"m", b"s"})
+        self.assertEqual(parse_check_attr_z(b""), set())
+        self.assertEqual(parse_check_attr_z(_triplets((b"we\xffird \n\"x\"", b"true"))), {b"we\xffird \n\"x\""})
+
+    def test_malformed_output_fails_closed(self):
+        from factonio.repos.git_ops import parse_check_attr_z
+
+        good = _triplets((b"a", b"true"), (b"b", b"unset"))
+        for bad in (
+            good[:-1],  # missing final NUL
+            good[:-6],  # truncated mid-value
+            b"a\0linguist-generated\0",  # two fields
+            b"a\0linguist-generated\0true\0b\0",  # dangling path
+            _triplets((b"", b"true")),  # empty path
+            b"a\0diff\0true\0",  # another attribute
+            b"\0",
+            "a\0linguist-generated\0true\0",  # text, not bytes
+            None,
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(parse_check_attr_z(bad))
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestClassifyGeneratedPaths(unittest.TestCase):
+    def _repo(self, home: Path) -> Path:
+        repo = home / "r"
+        _git(home, "init", "-q", "-b", "main", str(repo))
+        _commit(repo, {".gitattributes": GITATTRIBUTES, "README.md": "r\n"}, "init")
+        return repo
+
+    def test_reads_attributes_from_the_source_ref_only(self):
+        from factonio.repos.git_ops import classify_generated_paths
+
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._repo(home)
+            paths = [b"dist/a.js", b"upper.js", b"bare.js", b"unset.js", b"false.js", b"README.md",
+                     b"dist/we\xffird name.js", b"dist/tab\there\"q\".js"]
+            expected = {b"dist/a.js", b"upper.js", b"bare.js", b"dist/we\xffird name.js", b"dist/tab\there\"q\".js"}
+            self.assertEqual(classify_generated_paths(repo, "HEAD", paths), (expected, True))
+
+            (repo / ".gitattributes").write_text("README.md linguist-generated\ndist/** -linguist-generated\n")
+            self.assertEqual(classify_generated_paths(repo, "HEAD", paths), (expected, True))
+            _git(repo, "checkout", "-q", "-b", "pr")
+            _commit(repo, {}, "spoof attributes on the PR branch")
+            self.assertEqual(classify_generated_paths(repo, "main", paths), (expected, True))
+            self.assertEqual(_git(repo, "status", "--porcelain"), "")
+
+    def test_no_paths_makes_zero_git_calls(self):
+        from factonio.repos import git_ops
+
+        with mock.patch.object(git_ops, "run_git", side_effect=AssertionError("git called")):
+            self.assertEqual(git_ops.classify_generated_paths(Path("/nonexistent"), "origin/main", []), (set(), True))
+            self.assertEqual(git_ops.classify_generated_paths(Path("/nonexistent"), "-x", iter(())), (set(), True))
+
+    def test_git_failure_and_malformed_output_fail_closed(self):
+        from factonio.repos import git_ops
+
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._repo(home)
+            self.assertEqual(git_ops.classify_generated_paths(repo, "no/such/ref", [b"dist/a.js"]), (set(), False))
+            self.assertEqual(git_ops.classify_generated_paths(home / "missing", "HEAD", [b"dist/a.js"]),
+                             (set(), False))
+
+        def fake(stdout: Any, rc: int = 0) -> Any:
+            return mock.Mock(return_value=subprocess.CompletedProcess([], rc, stdout, b""))
+
+        cases = [
+            (_triplets((b"a", b"true")), 1),  # non-zero exit
+            (_triplets((b"a", b"true"))[:-1], 0),  # truncated
+            (_triplets((b"a", b"true")), 0),  # does not cover b
+            (_triplets((b"a", b"true"), (b"zz", b"true")), 0),  # foreign path
+            ("a\0linguist-generated\0true\0b\0linguist-generated\0true\0", 0),  # text output
+        ]
+        for stdout, rc in cases:
+            with self.subTest(stdout=stdout, rc=rc), mock.patch.object(git_ops, "run_git", fake(stdout, rc)):
+                self.assertEqual(git_ops.classify_generated_paths(Path("."), "HEAD", [b"a", b"b"]), (set(), False))
+        for paths, ref in (([b"a\0b"], "HEAD"), ([b""], "HEAD"), (["a"], "HEAD"), ([b"a"], "-x"), ([b"a"], " ")):
+            with self.subTest(paths=paths, ref=ref), mock.patch.object(git_ops, "run_git",
+                                                                     side_effect=AssertionError("git called")):
+                self.assertEqual(git_ops.classify_generated_paths(Path("."), ref, paths), (set(), False))
+
+    def test_feeds_nul_terminated_bytes_through_the_git_seam(self):
+        from factonio.repos import git_ops
+
+        seen: dict[str, Any] = {}
+
+        def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            seen.update(argv=argv, **kwargs)
+            return subprocess.CompletedProcess(argv, 0, _triplets((b"a", b"set"), (b"b\xff", b"unset")), b"")
+
+        from factonio import git_cli
+
+        with git_cli.use_runner(runner):
+            self.assertEqual(git_ops.classify_generated_paths(Path("."), "origin/main", [b"b\xff", b"a", b"a"]),
+                             ({b"a"}, True))
+        self.assertEqual(seen["argv"], ["git", "--no-optional-locks", "check-attr", "--source=origin/main",
+                                        "--stdin", "-z", "linguist-generated", "--"])
+        self.assertEqual(seen["input"], b"a\0b\xff\0")
+        self.assertNotIn("text", seen)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestAssessTrunkDriftGenerated(unittest.TestCase):
+    def _drift(self, pr: dict[Any, str], trunk: dict[Any, str], base: Optional[dict[Any, str]] = None) -> Any:
+        self._home_cm = isolated_hermes_home()
+        home = self._home_cm.__enter__()
+        self.addCleanup(self._home_cm.__exit__, None, None, None)
+        env = _git_env()
+        env.__enter__()
+        self.addCleanup(env.__exit__, None, None, None)
+        self.repo = DriftRepo(home, {**BASE, **(base or {})}, pr, trunk)
+        return self.repo.drift()
+
+    def test_generated_only_overlap_requires_rebase_and_is_never_waived(self):
+        drift = self._drift({"dist/bundle.js": "pr\n", "a.txt": "pr\n"}, {"dist/bundle.js": "trunk\n"})
+        self.assertTrue(drift["ok"], drift)
+        self.assertEqual((drift["policy"], drift["rebase_required"]), ("generated_rebase_required", True))
+        self.assertEqual((drift["overlapping_files"], drift["has_overlap"]), (["dist/bundle.js"], True))
+        self.assertEqual(drift["generated_overlapping_files"], ["dist/bundle.js"])
+        self.assertEqual(drift["non_generated_overlapping_files"], [])
+        self.assertIs(drift["generated_only_overlap"], True)
+        self.assertIs(drift["generated_attr_checked"], True)
+        out = _eval(drift)
+        self.assertEqual((out["policy"], out["rebase_required"], out["overlap_waived"]),
+                         ("generated_rebase_required", True, False))
+
+    def test_each_attribute_value(self):
+        files = ("upper.js", "bare.js", "unset.js", "false.js", "plain.js")
+        base = {f: "v1\n" for f in files}
+        for name, generated in zip(files, (True, True, False, False, False), strict=True):
+            with self.subTest(name=name):
+                drift = self._drift({name: "pr\n"}, {name: "trunk\n"}, base)
+                expected = "generated_rebase_required" if generated else "overlap_rebase_required"
+                self.assertEqual(drift["policy"], expected)
+                self.assertEqual(drift["generated_overlapping_files"], [name] if generated else [])
+                self.assertEqual(drift["non_generated_overlapping_files"], [] if generated else [name])
+                self.assertEqual(_eval(drift)["overlap_waived"], not generated)
+
+    def test_mixed_overlap_stays_overlap_and_is_not_waived(self):
+        drift = self._drift({"dist/bundle.js": "pr\n", "a.txt": "pr\n"},
+                            {"dist/bundle.js": "trunk\n", "a.txt": "trunk\n"})
+        self.assertEqual((drift["policy"], drift["rebase_required"]), ("overlap_rebase_required", True))
+        self.assertEqual(drift["overlapping_files"], ["a.txt", "dist/bundle.js"])
+        self.assertEqual(drift["generated_overlapping_files"], ["dist/bundle.js"])
+        self.assertEqual(drift["non_generated_overlapping_files"], ["a.txt"])
+        self.assertIs(drift["generated_only_overlap"], False)
+        out = _eval(drift)
+        self.assertEqual((out["policy"], out["rebase_required"], out["overlap_waived"]),
+                         ("overlap_rebase_required", True, False))
+
+    def test_pure_hand_authored_overlap_still_waives(self):
+        drift = self._drift({"a.txt": "pr\n"}, {"a.txt": "trunk\n", "dist/bundle.js": "trunk\n"})
+        self.assertEqual(drift["policy"], "overlap_rebase_required")
+        self.assertEqual((drift["generated_overlapping_files"], drift["generated_attr_checked"]), ([], True))
+        out = _eval(drift)
+        self.assertEqual((out["policy"], out["rebase_required"], out["overlap_waived"]),
+                         ("overlap_allowed", False, True))
+        self.assertEqual(_eval(drift, "strict")["policy"], "overlap_rebase_required")
+
+    def test_pr_branch_and_working_tree_cannot_spoof_or_strip_the_attribute(self):
+        spoof = ".gitattributes"
+        drift = self._drift({spoof: "a.txt linguist-generated\n", "a.txt": "pr\n"}, {"a.txt": "trunk\n"})
+        self.assertEqual(drift["policy"], "overlap_rebase_required")
+        self.assertEqual(drift["generated_overlapping_files"], [])
+        (self.repo.local / ".gitattributes").write_text("a.txt linguist-generated\n")
+        self.assertEqual(self.repo.drift()["generated_overlapping_files"], [])
+        self.assertTrue(_eval(self.repo.drift())["overlap_waived"])
+
+        drift = self._drift({spoof: "dist/** -linguist-generated\n", "dist/bundle.js": "pr\n"},
+                            {"dist/bundle.js": "trunk\n"})
+        self.assertEqual(drift["policy"], "generated_rebase_required")
+        (self.repo.local / ".gitattributes").write_text("dist/** -linguist-generated\n")
+        self.assertEqual(self.repo.drift()["policy"], "generated_rebase_required")
+
+    def test_trunk_ref_attributes_apply_to_newly_generated_paths(self):
+        drift = self._drift({"a.txt": "pr\n"}, {".gitattributes": "a.txt linguist-generated\n", "a.txt": "trunk\n"})
+        self.assertEqual(drift["policy"], "generated_rebase_required")
+
+    def test_workflow_drift_takes_precedence(self):
+        drift = self._drift({".github/workflows/ci.yml": "pr\n"}, {".github/workflows/ci.yml": "trunk\n"})
+        self.assertEqual((drift["policy"], drift["rebase_required"]), ("workflow_rebase_required", True))
+        self.assertEqual(drift["generated_overlapping_files"], [".github/workflows/ci.yml"])
+        self.assertIs(drift["generated_only_overlap"], True)
+        self.assertFalse(_eval(drift)["overlap_waived"])
+
+    def test_non_utf8_and_special_character_paths(self):
+        weird = b"dist/we\xffird \"q\"\tname.js"
+        drift = self._drift({weird: "pr\n", "dist/sp ace.js": "pr\n"}, {weird: "trunk\n", "dist/sp ace.js": "t\n"},
+                            {weird: "v1\n", "dist/sp ace.js": "v1\n"})
+        self.assertEqual(drift["policy"], "generated_rebase_required")
+        shown = weird.decode("utf-8", "replace")
+        self.assertEqual(drift["generated_overlapping_files"], sorted([shown, "dist/sp ace.js"]))
+        self.assertEqual(json.loads(json.dumps(drift))["generated_overlapping_files"],
+                         drift["generated_overlapping_files"])
+        self.assertNotIn("\\", "".join(drift["overlapping_files"]))
+
+    def test_attribute_lookup_failure_fails_closed(self):
+        from factonio import git_cli
+        from factonio.repos import git_ops
+
+        real = git_cli.run_git
+
+        def broken(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            if "check-attr" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: boom")
+            return real(args, **kwargs)
+
+        def malformed(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            if "check-attr" in args:
+                return subprocess.CompletedProcess(args, 0, b"dist/bundle.js\0linguist-generated\0", b"")
+            return real(args, **kwargs)
+
+        self._drift({"dist/bundle.js": "pr\n"}, {"dist/bundle.js": "trunk\n"})
+        for stub in (broken, malformed):
+            with self.subTest(stub=stub.__name__), mock.patch.object(git_ops, "run_git", side_effect=stub):
+                drift = self.repo.drift()
+            self.assertTrue(drift["ok"], drift)
+            self.assertEqual((drift["policy"], drift["rebase_required"]), ("overlap_rebase_required", True))
+            self.assertIs(drift["generated_attr_checked"], False)
+            self.assertIs(drift["generated_only_overlap"], False)
+            self.assertEqual(drift["generated_overlapping_files"], [])
+            self.assertEqual(drift["non_generated_overlapping_files"], ["dist/bundle.js"])
+            out = _eval(drift)
+            self.assertEqual((out["policy"], out["overlap_waived"]), ("overlap_rebase_required", False))
+
+    def test_disjoint_drift_runs_no_attribute_lookup(self):
+        from factonio.repos import git_ops
+
+        self._drift({"a.txt": "pr\n"}, {"b.txt": "trunk\n"})
+        with mock.patch.object(git_ops, "classify_generated_paths", wraps=git_ops.classify_generated_paths) as spy, \
+                mock.patch.object(git_ops, "parse_check_attr_z", side_effect=AssertionError("parsed")):
+            drift = self.repo.drift()
+        self.assertEqual(drift["policy"], "disjoint")
+        self.assertEqual(spy.call_args.args[2], set())
+        self.assertEqual((drift["generated_attr_checked"], drift["generated_only_overlap"]), (True, False))
+
+
+class TestPrGateSignalsGenerated(unittest.TestCase):
+    def _lines(self, drift: dict[str, Any]) -> list[str]:
+        from factonio.commands import _print_pr_gate_signals
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _print_pr_gate_signals({"trunk_drift": drift})
+        return out.getvalue().splitlines()
+
+    def test_generated_overlap_note(self):
+        base = {"policy": "generated_rebase_required", "rebase_required": True, "trunk_commits_ahead": 1,
+                "has_overlap": True, "overlapping_files": ["dist/a.js"], "generated_overlapping_files": ["dist/a.js"],
+                "generated_only_overlap": True, "generated_attr_checked": True}
+        lines = self._lines(base)
+        self.assertEqual(lines[0], "  Trunk drift: policy=generated_rebase_required rebase_required=True ahead=1")
+        self.assertEqual(lines[1], "  Generated overlap (generated only; rebuild after rebase): dist/a.js")
+
+        mixed = {**base, "policy": "overlap_rebase_required", "generated_only_overlap": False}
+        self.assertIn("mixed with hand-authored files", self._lines(mixed)[1])
+
+        failed = {**base, "policy": "overlap_rebase_required", "generated_overlapping_files": [],
+                  "generated_only_overlap": False, "generated_attr_checked": False}
+        self.assertIn("lookup failed", self._lines(failed)[1])
+
+        waived = {**base, "policy": "overlap_allowed", "rebase_required": False, "overlap_waived": True,
+                  "generated_overlapping_files": [], "generated_only_overlap": False}
+        lines = self._lines(waived)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith(" overlap_waived=True"), lines[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -204,7 +204,65 @@ _LOCKFILE_NAMES_B = frozenset(n.encode("ascii") for n in {
     "poetry.lock", "pipfile.lock", "uv.lock", "pdm.lock", "cargo.lock", "gemfile.lock", "composer.lock",
     "go.sum", "flake.lock", "mix.lock", "pubspec.lock", "podfile.lock", "packages.lock.json", "gradle.lockfile",
 })
-_REBASE_REQUIRED_POLICIES = frozenset({"overlap_rebase_required", "workflow_rebase_required"})
+_REBASE_REQUIRED_POLICIES = frozenset(
+    {"overlap_rebase_required", "workflow_rebase_required", "generated_rebase_required"}
+)
+_GENERATED_ATTR_B = b"linguist-generated"
+
+
+def parse_check_attr_z(stdout: bytes) -> Optional[set[bytes]]:
+    """Paths `git check-attr -z linguist-generated` marks generated (``true`` any case, or bare ``set``).
+
+    Output is NUL-terminated ``(path, attr, value)`` triplets; ``unset``, ``false``, ``unspecified`` and any
+    other value are non-generated. Truncated or malformed output (wrong arity, another attribute, an empty
+    path, non-bytes) returns ``None`` so callers fail closed; empty output is an empty set.
+    """
+    if not isinstance(stdout, bytes):
+        return None
+    if not stdout:
+        return set()
+    if not stdout.endswith(b"\0"):
+        return None
+    fields = stdout[:-1].split(b"\0")
+    if len(fields) % 3:
+        return None
+    generated: set[bytes] = set()
+    for i in range(0, len(fields), 3):
+        path, attr, value = fields[i], fields[i + 1], fields[i + 2]
+        if not path or attr != _GENERATED_ATTR_B:
+            return None
+        if value.lower() == b"true" or value == b"set":
+            generated.add(path)
+    return generated
+
+
+def classify_generated_paths(cwd: Path, source_ref: str, paths: Iterable[bytes]) -> tuple[set[bytes], bool]:
+    """Split raw byte ``paths`` by ``linguist-generated`` read from ``source_ref``'s ``.gitattributes``.
+
+    Uses ``git check-attr --source=<source_ref>`` so the working tree and any PR branch cannot add or strip
+    the attribute. Returns ``(generated, checked)``; zero git calls for no paths, and ``(set(), False)``
+    whenever git fails or its output does not cover exactly the requested paths.
+    """
+    unique = set(paths)
+    if not unique:
+        return set(), True
+    if any(not isinstance(p, bytes) or not p or b"\0" in p for p in unique):
+        return set(), False
+    try:
+        ref = validate_git_ref(source_ref, "source_ref")
+    except ValueError:
+        return set(), False
+    proc = run_git(
+        ["--no-optional-locks", "check-attr", f"--source={ref}", "--stdin", "-z", "linguist-generated", "--"],
+        cwd=cwd, input_text=b"".join(p + b"\0" for p in sorted(unique)), timeout=60, text=False,
+        capture_errors=True,
+    )
+    if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
+        return set(), False
+    generated = parse_check_attr_z(proc.stdout)
+    if generated is None or proc.stdout.count(b"\0") != 3 * len(unique) or not generated <= unique:
+        return set(), False
+    return generated, True
 
 
 def _is_lockfile(path: bytes) -> bool:
@@ -224,11 +282,15 @@ def _display_paths(paths: Iterable[bytes]) -> list[str]:
     return sorted({p.decode("utf-8", "replace") for p in paths})
 
 
-def _classify_drift_policy(ahead: int, trunk_raw: set[bytes], overlap_raw: set[bytes], workflow_raw: set[bytes]) -> str:
+def _classify_drift_policy(
+    ahead: int, trunk_raw: set[bytes], overlap_raw: set[bytes], workflow_raw: set[bytes], generated_only: bool = False,
+) -> str:
     if ahead == 0:
         return "clean"
     if workflow_raw:
         return "workflow_rebase_required"
+    if overlap_raw and generated_only:
+        return "generated_rebase_required"
     if overlap_raw:
         return "overlap_rebase_required"
     if trunk_raw and all(_is_lockfile(p) for p in trunk_raw):
@@ -269,9 +331,11 @@ def assess_trunk_drift(
 
     ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``.
     ``policy`` tiers the drift: ``clean`` (trunk not ahead), ``workflow_rebase_required`` (trunk touched
-    ``.github/workflows/``), ``overlap_rebase_required`` (trunk and PR touched the same file),
+    ``.github/workflows/``), ``generated_rebase_required`` (every overlapping file is ``linguist-generated``
+    per the trunk ref's ``.gitattributes``), ``overlap_rebase_required`` (trunk and PR touched the same file),
     ``lockfile_only`` (trunk only touched lockfiles), ``disjoint`` (anything else), or ``unavailable`` on
-    error; ``rebase_required`` is True only for the two ``*_rebase_required`` policies.
+    error; ``rebase_required`` is True only for the ``*_rebase_required`` policies. A failed attribute lookup
+    reports ``generated_attr_checked: False`` and keeps ``overlap_rebase_required``.
     """
     try:
         cwd = Path(repo_path)
@@ -284,11 +348,15 @@ def assess_trunk_drift(
         return {
             "ok": False, "has_drift": False, "has_overlap": False, "overlapping_files": [],
             "policy": "unavailable", "rebase_required": False, "workflow_files": [], "error": str(exc),
+            "generated_overlapping_files": [], "non_generated_overlapping_files": [],
+            "generated_only_overlap": False, "generated_attr_checked": False,
         }
     overlap_raw = trunk_raw & pr_raw
     workflow_raw = {p for p in trunk_raw if p.startswith(_WORKFLOW_DIR_B)}
     overlapping = _display_paths(overlap_raw)
-    policy = _classify_drift_policy(ahead, trunk_raw, overlap_raw, workflow_raw)
+    gen_raw, gen_checked = classify_generated_paths(cwd, trunk_ref, overlap_raw)
+    generated_only = bool(overlap_raw) and gen_checked and len(gen_raw) == len(overlap_raw)
+    policy = _classify_drift_policy(ahead, trunk_raw, overlap_raw, workflow_raw, generated_only)
     return {
         "ok": True,
         "trunk_ref": trunk_ref,
@@ -303,6 +371,10 @@ def assess_trunk_drift(
         "policy": policy,
         "rebase_required": policy in _REBASE_REQUIRED_POLICIES,
         "workflow_files": _display_paths(workflow_raw),
+        "generated_overlapping_files": _display_paths(gen_raw),
+        "non_generated_overlapping_files": _display_paths(overlap_raw - gen_raw),
+        "generated_only_overlap": generated_only,
+        "generated_attr_checked": gen_checked,
     }
 
 

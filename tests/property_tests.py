@@ -618,8 +618,14 @@ class TestPhase3aProperties(unittest.TestCase):
 
 pr_gate = _load("repos.pr_gate")
 DRIFT_POLICIES = st.sampled_from(
-    ["clean", "disjoint", "lockfile_only", "overlap_rebase_required", "workflow_rebase_required", "unavailable"]
+    ["clean", "disjoint", "lockfile_only", "overlap_rebase_required", "workflow_rebase_required",
+     "generated_rebase_required", "unavailable"]
 )
+REBASE_POLICIES = {"overlap_rebase_required", "workflow_rebase_required", "generated_rebase_required"}
+ATTR_CHECKED = st.sampled_from([True, False, None, "true", 1, "<omitted>"])
+ATTR_PATH = st.binary(min_size=1, max_size=12).filter(lambda b: b"\0" not in b)
+ATTR_VALUE = st.sampled_from([b"true", b"TRUE", b"True", b"set", b"unset", b"false", b"unspecified", b"SET", b"1"])
+git_ops = _load("repos.git_ops")
 MERGEABLE = st.sampled_from(["MERGEABLE", "CONFLICTING", "UNKNOWN", ""])
 MERGE_STATES = st.sampled_from(["CLEAN", "DIRTY", "CONFLICTING", "BLOCKED", "UNSTABLE", "BEHIND", "UNKNOWN", ""])
 
@@ -645,20 +651,25 @@ class TestOverlapRebasePolicyProperties(unittest.TestCase):
         mergeable=MERGEABLE,
         state=MERGE_STATES,
         files=st.lists(REL_PATH, max_size=3),
+        generated=st.lists(REL_PATH, max_size=2),
+        checked=ATTR_CHECKED,
     )
     def test_waiver_truth_table(self, policy: str, drift_policy: str, ok: bool, mergeable: str, state: str,
-                                files: list[str]) -> None:
-        drift = {
+                                files: list[str], generated: list[str], checked: Any) -> None:
+        drift: dict[str, Any] = {
             "ok": ok, "policy": drift_policy, "has_overlap": bool(files), "overlapping_files": list(files),
-            "rebase_required": drift_policy in {"overlap_rebase_required", "workflow_rebase_required"},
+            "rebase_required": drift_policy in REBASE_POLICIES, "generated_overlapping_files": list(generated),
         }
+        if checked != "<omitted>":
+            drift["generated_attr_checked"] = checked
         snapshot = json.loads(json.dumps(drift))
         out = pr_gate.evaluate_overlap_rebase_drift(
             drift, overlap_rebase_policy=policy, mergeable_u=mergeable, merge_state_u=state
         )
         self.assertEqual(drift, snapshot)
         waive = (policy == "conflicts_only" and ok and drift_policy == "overlap_rebase_required"
-                 and mergeable == "MERGEABLE" and state not in {"DIRTY", "CONFLICTING"})
+                 and mergeable == "MERGEABLE" and state not in {"DIRTY", "CONFLICTING"}
+                 and not generated and (checked is True or checked == "<omitted>"))
         self.assertIs(out["overlap_waived"], waive)
         self.assertEqual(out["overlap_rebase_policy"], "conflicts_only" if policy == "conflicts_only" else "strict")
         self.assertEqual((out["overlapping_files"], out["has_overlap"]), (snapshot["overlapping_files"],
@@ -670,8 +681,27 @@ class TestOverlapRebasePolicyProperties(unittest.TestCase):
         else:
             self.assertEqual((out["policy"], out["rebase_required"]), (drift_policy, snapshot["rebase_required"]))
             self.assertIsNone(out["waiver_reason"])
-        if drift_policy == "workflow_rebase_required":
-            self.assertTrue(out["rebase_required"])
+        if drift_policy in {"workflow_rebase_required", "generated_rebase_required"} or generated:
+            self.assertEqual(out["rebase_required"], snapshot["rebase_required"])
+            self.assertFalse(out["overlap_waived"])
+
+    @BOUNDED
+    @given(rows=st.lists(st.tuples(ATTR_PATH, ATTR_VALUE), max_size=6))
+    def test_check_attr_parser_classifies_exactly_true_and_set(self, rows: list[tuple[bytes, bytes]]) -> None:
+        stdout = b"".join(p + b"\0linguist-generated\0" + v + b"\0" for p, v in rows)
+        expected = {p for p, v in rows if v.lower() == b"true" or v == b"set"}
+        self.assertEqual(git_ops.parse_check_attr_z(stdout), expected)
+        for cut in range(1, len(stdout)):
+            if stdout[:cut].count(b"\0") % 3 or not stdout[:cut].endswith(b"\0"):
+                self.assertIsNone(git_ops.parse_check_attr_z(stdout[:cut]))
+
+    @BOUNDED
+    @given(rows=st.lists(st.tuples(ATTR_PATH, ATTR_VALUE), min_size=1, max_size=4), attr=st.binary(max_size=20))
+    def test_check_attr_parser_rejects_foreign_attributes(self, rows: list[tuple[bytes, bytes]], attr: bytes) -> None:
+        if attr == b"linguist-generated" or b"\0" in attr:
+            return
+        stdout = b"".join(p + b"\0" + attr + b"\0" + v + b"\0" for p, v in rows)
+        self.assertIsNone(git_ops.parse_check_attr_z(stdout))
 
 
 UNIT_SLUG = st.from_regex(r"\A[a-z0-9](?:[a-z0-9-]{0,10}[a-z0-9])?\Z", fullmatch=True).filter(

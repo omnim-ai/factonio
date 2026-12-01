@@ -262,6 +262,33 @@ class TestEvaluateOverlapRebaseDrift(unittest.TestCase):
                 expected = "conflicts_only" if policy == "conflicts_only" else "strict"
                 self.assertEqual(out["overlap_rebase_policy"], expected)
 
+    def test_generated_overlap_and_failed_attribute_lookup_are_never_waived(self):
+        gen = {"generated_overlapping_files": ["dist/a.js"], "generated_attr_checked": True}
+        cases = [
+            _drift("generated_rebase_required", rebase_required=True, has_overlap=True,
+                   overlapping_files=["dist/a.js"], generated_only_overlap=True, **gen),
+            _drift(overlapping_files=["a.py", "dist/a.js"], non_generated_overlapping_files=["a.py"],
+                   generated_only_overlap=False, **gen),
+            _drift(generated_overlapping_files=[], generated_attr_checked=False),
+            _drift(generated_attr_checked=None),
+            _drift(generated_attr_checked="true"),
+            _drift(generated_attr_checked=1),
+        ]
+        for drift in cases:
+            with self.subTest(drift=drift):
+                out = self._eval(drift)
+                self.assertEqual((out["policy"], out["rebase_required"]), (drift["policy"], True))
+                self.assertFalse(out["overlap_waived"])
+                self.assertIsNone(out["waiver_reason"])
+
+    def test_hand_authored_overlap_still_waives_with_or_without_attribute_fields(self):
+        for drift in (_drift(), _drift(generated_overlapping_files=[], non_generated_overlapping_files=["CHANGELOG.md"],
+                                       generated_only_overlap=False, generated_attr_checked=True)):
+            with self.subTest(drift=drift):
+                out = self._eval(drift)
+                self.assertEqual((out["policy"], out["rebase_required"], out["overlap_waived"]),
+                                 ("overlap_allowed", False, True))
+
     def test_non_rebase_policies_pass_through_and_none_is_none(self):
         self.assertIsNone(self._eval(None))
         for policy in ("clean", "disjoint", "lockfile_only", "unavailable"):
@@ -377,6 +404,20 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             self.assertEqual(gate["trunk_drift"]["policy"], "workflow_rebase_required")
             self.assertEqual(gate["blocker_tier"], 1)
             self.assertFalse(gate["trunk_drift"]["overlap_waived"])
+
+    def test_conflicts_only_blocks_generated_only_overlap_on_clean_mergeable_pr(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._setup(home, trunk={".gitattributes": "a.txt linguist-generated=true\n", "a.txt": "trunk\n"})
+            gate = self._gate(repo)
+            self.assertFalse(gate["ready_to_merge"])
+            self.assertEqual(gate["blocker_tier"], 1)
+            self.assertEqual(gate["blockers"], ["Trunk drift requires rebase (generated_rebase_required): a.txt"])
+            drift = gate["trunk_drift"]
+            self.assertEqual(
+                (drift["policy"], drift["rebase_required"], drift["overlap_waived"], drift["generated_only_overlap"]),
+                ("generated_rebase_required", True, False, True),
+            )
+            self.assertEqual(drift["generated_overlapping_files"], ["a.txt"])
 
     def test_waiver_keeps_tiers_2_to_4(self):
         thread = {"isResolved": False, "isOutdated": False, "path": "a.txt", "line": 1,
