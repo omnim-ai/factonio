@@ -6,7 +6,8 @@ import { Icon } from '../../components/Icons'
 import { WITHHELD, barrierStr, cardText, domSafe } from '../../pure/barrier'
 import { ROUTE_PATH, TRAIL_SB_TONE } from '../../pure/constants'
 import { fmtTrailClock, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { evidencePills, humanDecision, resultTone } from '../../pure/trail'
+import { decisionTitle } from '../../pure/labels'
+import { evidencePills, resultTone } from '../../pure/trail'
 import type { Card, TrailDecision } from '../../types/domain'
 
 type TrailEvidencePill = ReturnType<typeof evidencePills>[number]
@@ -55,7 +56,7 @@ function TrailItem({ d, why, hideCard }: { d: TrailDecision; why?: boolean; hide
   return <li className="fc-sb-trail-item" data-id={d.id} data-superseded={String(sup)}>
     {trailItemTop(d, sup)}
     <p className="fc-sb-trail-title" title={decision ?? undefined}>
-      {cardText(d.decision, '') === WITHHELD ? WITHHELD : humanDecision(decision)}
+      {cardText(d.decision, '') === WITHHELD ? WITHHELD : decisionTitle(decision)}
     </p>
     {whyText ? <p className="fc-sb-trail-why">{whyText}</p> : null}
     {pills.length ? <div className="fc-sb-trail-ev">{chips}</div> : null}

@@ -7,9 +7,10 @@ import { Icon } from '../../components/Icons'
 import { mentionsHoldout } from '../../pure/barrier'
 import { DH_MAX_LIMIT, DH_PAGE, SIGNAL_PRESETS, TRAIL_LIMIT, TRAIL_PHASE_ORDER } from '../../pure/constants'
 import { fmtTrailClock, groupBy, phaseDisplayLabel, plural } from '../../pure/formatters'
+import { trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
 import { describeSaveError } from '../../pure/repos'
-import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailGithubRepo, trailPath, trailTier, trailWsLabel } from '../../pure/trail'
+import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailPath, trailTier, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
 import { LogDecisionModal } from './LogDecisionModal'
@@ -75,7 +76,7 @@ function trailFilterChips(f: TrailViewFilters, wsLabel: (t: string) => string, m
   const chips: Array<TrailLedgerChip | null> = [
     f.preset !== 'all' ? ['preset', `preset: ${SIGNAL_PRESETS.find(x => x[0] === f.preset)?.[1]}`] : null,
     f.q ? ['q', `“${mentionsHoldout(f.q) ? '[redacted]' : f.q}”`] : null,
-    f.repo ? ['repo', `repo ${f.repo}`] : null,
+    f.repo ? ['repo', `repository ${f.repo}`] : null,
     f.tenant ? ['ws', [`workstream ${wsLabel(f.tenant)}`, isBadgedMode(modeKind(f.tenant)) ? <span key="m" className="fc-dh-mode">{modeKind(f.tenant)}</span> : null]] : null,
     f.phase ? ['phase', `phase ${phaseDisplayLabel(f.phase)}`] : null
   ]
@@ -219,7 +220,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     if (!isBadgedMode(k)) return slug
     return k === 'investigate' ? `${slug} · investigate · read-only` : `${slug} · ${k}`
   }
-  const passes = useMemo(() => trailFilterPredicate(supersededIds, audit.ids), [supersededIds, audit])
+  const passes = useMemo(() => trailRowPredicate(supersededIds, audit.ids), [supersededIds, audit])
   const filters: TrailViewFilters = { repo, tenant, phase, showSup, preset, q }
   const visible = useMemo(() => all.filter(d => passes(d, { repo, tenant, phase, showSup, preset, q })), [all, passes, repo, tenant, phase, showSup, preset, q])
   const scope = useMemo(() => {

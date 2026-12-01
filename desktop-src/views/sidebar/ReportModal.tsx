@@ -1,7 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { retryQuery } from '../../api/queries'
-import { useQuery, useQueryClient, useRef } from '../../api/runtime'
+import { copyText } from '../../api/host'
+import { useQuery, useQueryClient, useRef, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { ConfirmModal } from '../../components/ConfirmModal'
 import { Icon } from '../../components/Icons'
@@ -71,6 +72,20 @@ function reportContent(failed: boolean, error: unknown, view: ReportView | null,
   return { state: view.truncated ? 'truncated' : 'populated', body: reportPopulatedBody(view, ctx) }
 }
 
+// Copies the shown (barrier-scrubbed) Markdown source; disabled until a report is loaded.
+function ReportCopyButton({ ctx, text }: { ctx: PluginContext; text: string | null }) {
+  const [copied, setCopied] = useState(false)
+  return <button type="button" className="fc-btn" data-action="copy-report" data-tone={copied ? 'ok' : undefined} disabled={text == null} title="Copy the report as Markdown" onClick={async () => {
+      if (text != null && await copyText(ctx, text, 'report')) {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1200)
+      }
+    }}>
+    <Icon name={copied ? 'check' : 'copy'} size={11} />
+    {copied ? 'Copied' : 'Copy'}
+  </button>
+}
+
 export function ReportModal({ ctx, tenant, label, onClose }: { ctx: PluginContext; tenant: string; label: string; onClose: () => void }) {
   const queryClient = useQueryClient()
   const closeRef = useRef<HTMLButtonElement>(null)
@@ -83,12 +98,14 @@ export function ReportModal({ ctx, tenant, label, onClose }: { ctx: PluginContex
   })
   const view = q?.data != null ? reportView(q.data) : null
   const { state, body } = reportContent(!!(q?.isError && q?.data == null), q?.error, view, ctx, () => retryQuery(q, queryClient, key))
-  return <ConfirmModal id="fc-report" title="Investigation report" sub={[<code key="c">{label}</code>, ' · investigate · read-only']} size="wide" onClose={onClose} initialFocusRef={closeRef} lastRef={closeRef} foot={(close: () => void) => [
+  const markdown = view?.exists ? view.content : null
+  return <ConfirmModal id="fc-report" title="Investigation report" sub={[<code key="c">{label}</code>, ' · investigation']} size="wide" onClose={onClose} initialFocusRef={closeRef} lastRef={closeRef} foot={(close: () => void) => [
       <span key="n" className="fc-m-note">
         <Icon name="shield" size={12} />
-        {'Read-only. Rendered as plain elements; HTML in the file is shown as text.'}
+        {'Read-only snapshot of investigation.md.'}
       </span>,
       <span key="s" className="fc-spacer" />,
+      <ReportCopyButton key="cp" ctx={ctx} text={markdown} />,
       <button key="c" type="button" className="fc-btn" ref={closeRef} data-action="close-report" onClick={close}>
         {'Close'}
       </button>

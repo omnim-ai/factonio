@@ -8,6 +8,7 @@ import { Banner } from '../../components/Banner'
 import { ConfirmModal } from '../../components/ConfirmModal'
 import { Icon } from '../../components/Icons'
 import { shortSha } from '../../pure/formatters'
+import { splitVerificationBadges } from '../../pure/labels'
 import { PUBLISH_ERROR_TITLES, errorDetailObject, publishDefaults, publishDrift, publishErrorText, publishRequestBody } from '../../pure/publish'
 import type { PublishPrResponse } from '../../types/domain'
 
@@ -34,7 +35,7 @@ interface PublishFormView {
 }
 
 function copyShaButton(ctx: PluginContext, target: PublishTarget, copied: boolean, setCopied: (v: boolean) => void) {
-  return <button key="copy" type="button" className="fc-chip fc-copy-sha" data-action="copy-sha" data-tone={copied ? 'ok' : undefined} aria-label={`Copy verified head SHA ${target.head_sha}`} title="Copy the full verified head SHA" onClick={async () => {
+  return <button key="copy" type="button" className="fc-sha-copy" data-action="copy-sha" data-tone={copied ? 'ok' : undefined} aria-label={`Copy verified head SHA ${target.head_sha}`} title="Copy the full verified head SHA" onClick={async () => {
       if (await copyText(ctx, target.head_sha, 'head SHA')) {
         setCopied(true)
         setTimeout(() => setCopied(false), 1200)
@@ -45,15 +46,20 @@ function copyShaButton(ctx: PluginContext, target: PublishTarget, copied: boolea
   </button>
 }
 
+// Passing checks as separate pills (Code Check, Behavior Check[, Verification Panel]).
+function verificationPills(verification: PublishVerification) {
+  return splitVerificationBadges(verification).map(b => <span key={b.key} className="fc-chip" data-tone="ok" data-check={b.key} title={verification.label}>
+    <Icon name="check" size={10} />
+    {b.text}
+  </span>)
+}
+
 function publishFacts(target: PublishTarget, verification: PublishVerification, sha: string, copyButton: ReactNode): [string, ReactNode][] {
   return [
     ['Repository', <code>{target.repo}</code>],
     ['Branch', [<code key="b">{target.branch}</code>, ' → ', <code key="base">{target.base_branch || 'default branch'}</code>]],
-    ['Verified head', [
-      <span key="sha" className="fc-chip" data-field="head" title={target.head_sha}><code>{sha}</code></span>,
-      copyButton
-    ]],
-    ['Local verification', <span className="fc-chip" data-tone="ok"><Icon name="check" size={10} />{verification.label}</span>]
+    ['Verified head', <span className="fc-sha" data-field="head" title={target.head_sha}><code>{sha}</code>{copyButton}</span>],
+    ['Local verification', verificationPills(verification)]
   ]
 }
 
@@ -80,7 +86,7 @@ function publishedModal(v: PublishFormView, done: PublishPrResponse, onClose: ()
       </dd>
       <dt>{'Head'}</dt>
       <dd><code>{sha}</code>{' (unchanged)'}</dd>
-      <dt>{'Trail'}</dt>
+      <dt>{'Decision Trail'}</dt>
       <dd><code>{'publish_pr'}</code>{' · actor human'}</dd>
     </dl>
   </ConfirmModal>
@@ -207,9 +213,9 @@ export function PublishModal({ ctx, card, target, verification, onClose }: { ctx
       <p key="note" className="fc-m-shield">
         <Icon name="shield" size={12} />
         <span>
-          {'The server re-checks that '}
+          {'Nothing is pushed unless '}
           <code key="s">{sha}</code>
-          {' is still the verified head. If the branch moved, nothing is pushed.'}
+          {' is still the verified head.'}
         </span>
       </p>
     </form>

@@ -699,7 +699,7 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 @container (max-width: 700px) { .fc-trend-grid { grid-template-columns: minmax(0, 1fr); } }
 .fc-trend[data-stale="true"] .fc-trend-grid { opacity: 0.62; }
 .fc-trend > .fc-alert { margin-bottom: 8px; }
-.fc-spark { min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 9px; }
+.fc-spark { min-width: 0; display: grid; grid-template-rows: auto auto 56px 16px minmax(18px, auto); align-content: start; gap: 4px; padding: 10px 12px 9px; }
 .fc-spark-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
 .fc-spark-v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
 .fc-spark-v small { font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); margin-left: 6px; }
@@ -717,10 +717,12 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-spark-end { fill: var(--ui-bg-elevated); stroke: currentColor; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .fc-spark-cursor { stroke: var(--ui-stroke-primary, var(--ui-stroke-secondary)); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .fc-spark-hot { fill: currentColor; stroke: var(--ui-bg-elevated); stroke-width: 2; vector-effect: non-scaling-stroke; }
-.fc-spark-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 10.5px; color: var(--ui-text-secondary); }
+.fc-spark-legend { display: flex; flex-wrap: nowrap; align-items: center; gap: 2px 10px; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 10.5px; color: var(--ui-text-secondary); }
 .fc-spark-legend i { display: inline-block; width: 12px; height: 0; margin-right: 4px; vertical-align: middle; border-top: 2px solid var(--ui-accent); }
+.fc-spark-legend i[data-s="warn"] { border-top-color: var(--fc-warn); }
 .fc-spark-legend i[data-s="2"] { border-top: 1.5px dashed color-mix(in srgb, var(--ui-text-primary) 50%, var(--ui-text-secondary)); }
-.fc-spark-read { margin-top: auto; min-height: 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 11px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
+.fc-spark-hint { color: var(--ui-text-tertiary); }
+.fc-spark-read { min-height: 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 11px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
 .fc-spark-read b { font-family: var(--dt-font-mono); font-weight: 600; color: var(--ui-text-primary); }
 .fc-spark-read .fc-trail-pill { height: 18px; font-size: 10.5px; padding: 0 6px; }
 .fc-trend-skel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
@@ -734,7 +736,9 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-vp-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .fc-vp-title { font-size: 12px; font-weight: 600; margin-right: 2px; }
 .fc-vp-lbl { font-size: 11px; color: var(--ui-text-secondary); }
-.fc-vp-src { margin-left: auto; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.fc-vp-scope { margin: 0; font-size: 11.5px; color: var(--ui-text-secondary); }
+.fc-src-label { border-bottom: 1px dotted var(--ui-text-tertiary); cursor: help; }
+.fc-vp-src { margin-left: auto; font-size: 11px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .fc-rigor { font-weight: 600; }
 .fc-rigor[data-rigor="standard"] { border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
 .fc-rigor[data-rigor="high"] { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 15%, transparent); color: var(--fc-info-text); }
@@ -978,14 +982,14 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-m-skel { display: grid; gap: 10px; }
 .fc-m-skel span { display: block; height: 10px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-secondary) 18%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
 .fc-md { font-size: 13px; line-height: 1.6; color: var(--ui-text-primary); overflow-wrap: anywhere; }
-.fc-md h1 { font-size: 18px; margin: 0 0 8px; }
-.fc-md h2 { font-size: 15px; margin: 18px 0 6px; }
-.fc-md h3 { font-size: 13.5px; margin: 14px 0 4px; }
-.fc-md h4 { font-size: 12.5px; margin: 12px 0 4px; color: var(--ui-text-secondary); }
+.fc-md h1 { font-size: 16px; line-height: 1.3; margin: 0 0 6px; }
+.fc-md h2 { font-size: 13px; margin: 14px 0 4px; }
+.fc-md h3 { font-size: 12.5px; margin: 12px 0 4px; }
+.fc-md h4 { font-size: 12px; margin: 10px 0 4px; color: var(--ui-text-secondary); }
 .fc-md > :first-child { margin-top: 0; }
 .fc-md p { margin: 0 0 10px; }
 .fc-md ul, .fc-md ol { margin: 0 0 10px; padding-left: 20px; }
-.fc-md code { font-family: var(--dt-font-mono); font-size: 0.92em; padding: 1px 4px; border-radius: 4px; background: var(--ui-row-hover-background); }
+.fc-md code { font-family: var(--dt-font-mono); font-size: 0.92em; padding: 1px 3px; margin: 0; border-radius: 4px; background: var(--ui-row-hover-background); overflow-wrap: normal; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .fc-md pre { margin: 0 0 10px; padding: 10px; border-radius: 6px; background: var(--ui-chat-surface-background); border: 1px solid var(--ui-stroke-tertiary); overflow: auto; white-space: pre; }
 .fc-md pre code { padding: 0; background: transparent; }
 .fc-md blockquote { margin: 0 0 10px; padding: 4px 12px; border-left: 3px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-secondary); }
@@ -1094,7 +1098,7 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-route-k { color: var(--ui-text-secondary); }
 .fc-route-title { color: var(--ui-text-primary); font-weight: 500; }
 .fc-route b.fc-mono { font-size: 11.5px; font-weight: 600; }
-.fc-route-sep { width: 1px; height: 14px; background: var(--ui-stroke-secondary); }
+.fc-route-sep { flex: none; align-self: center; width: 1px; height: 14px; background: var(--ui-stroke-secondary); }
 .fc-route-acts { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px; }
 .fc-btn--ghost { border-color: transparent; color: var(--ui-text-secondary); display: inline-flex; align-items: center; gap: 5px; }
 .fc-btn--ghost:hover:not(:disabled) { color: var(--ui-text-primary); }
@@ -1326,6 +1330,24 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb .fc-sb-btn.fc-sb-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); border-color: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); }
 .fc-sb .fc-sb-btn.fc-sb-btn--primary:active:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 78%, var(--ui-bg-chrome)); }
 .fc-sb .fc-sb-btn.fc-sb-btn--primary:disabled { opacity: 1; cursor: default; background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent); border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent); color: var(--ui-text-tertiary); }
+/* Unit 5 (DESIGN.md Overview, Settings, Modals): host tokens, transparent, currentColor and color-mix only. */
+.fc-dur-sec { max-width: 680px; }
+.fc-dur-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; margin-bottom: 10px; }
+.fc-dur-head h2 { margin: 0; }
+.fc-sec-meta { font-size: 11.5px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
+.fc-durations th:first-child, .fc-durations td:first-child { width: 36%; }
+.fc-link { display: inline-flex; align-items: baseline; gap: 2px; border: 0; background: transparent; padding: 0; margin: 0; font: inherit; font-weight: 600; color: var(--fc-info-text); cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 2px; }
+.fc-link:hover { text-decoration-color: currentColor; }
+.fc-link:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; border-radius: 2px; }
+.fc-ext-cue { margin-left: 3px; font-size: 0.95em; }
+.fc-link .fc-ext-cue { margin-left: 1px; }
+.fc-sha { display: inline-flex; align-items: stretch; height: 22px; box-sizing: border-box; max-width: 100%; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; overflow: hidden; background: var(--ui-chat-surface-background); }
+.fc-sha code { display: inline-flex; align-items: center; padding: 0 8px; font-family: var(--dt-font-mono); font-size: 11.5px; color: var(--ui-text-primary); }
+.fc-sha-copy { display: inline-flex; align-items: center; gap: 4px; margin: 0; padding: 0 8px; border: 0; border-left: 1px solid var(--ui-stroke-secondary); border-radius: 0; background: transparent; color: var(--ui-text-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.fc-sha-copy:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
+.fc-sha-copy:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+.fc-sha-copy[data-tone="ok"] { color: var(--fc-ok-text); }
+.fc-m-shield span { text-wrap: pretty; }
 `;
 
 // desktop-src/pure/formatters.ts
@@ -3127,6 +3149,42 @@ function arenaCallout(a) {
 var panelOfUnit = (panels, unit) => panels.find((p) => (unit.activePanelIds || []).includes(p.id)) || null;
 var arenaOfCards = (arenas, ids) => arenas.find((a) => [...a.candidates.map((c) => c.task_id), a.judge?.task_id].some((id) => id && ids.has(id))) || null;
 
+// desktop-src/pure/labels.ts
+function humanizeSnapshotSource(source) {
+  if (typeof source !== "string")
+    return "unknown";
+  return source.replace(/[_\s]+/g, " ").trim() || "unknown";
+}
+var CHECK_BADGES = [{ key: "code", text: "Code Check" }, { key: "behavior", text: "Behavior Check" }];
+function splitVerificationBadges(v) {
+  if (!v || v.verified !== true)
+    return [];
+  const badges = CHECK_BADGES.map((b) => ({ ...b }));
+  return v.mode === "panel" ? [...badges, { key: "panel", text: "Verification Panel" }] : badges;
+}
+var GLOSSARY_TITLES = { pr_gate: "Merge Gate check" };
+function decisionTitle(code) {
+  const key = String(code);
+  return Object.hasOwn(GLOSSARY_TITLES, key) ? GLOSSARY_TITLES[key] : humanDecision(code);
+}
+var routineFoldLabel = (code) => decisionTitle(code).replace(/ check$/, "");
+function routineFoldText(f) {
+  return { ...foldText(f), lead: `${f.count} routine ${routineFoldLabel(f.decision)} checks` };
+}
+function matchesTrailQuery(d, q) {
+  if (decisionMatchesQuery(d, q))
+    return true;
+  const needle = String(q).trim().toLowerCase();
+  if (!d || mentionsHoldout(needle))
+    return false;
+  const title = decisionTitle(d.decision);
+  return !mentionsHoldout(title) && title.toLowerCase().includes(needle);
+}
+function trailRowPredicate(supersededIds, auditIds) {
+  const base = trailFilterPredicate(supersededIds, auditIds);
+  return (d, f) => base(d, { ...f, q: "" }) && matchesTrailQuery(d, f.q);
+}
+
 // desktop-src/views/dashboard/SparkCard.tsx
 import { jsx as jsx3, jsxs as jsxs3 } from "react/jsx-runtime";
 var SPARK_STEP = { ArrowLeft: -1, ArrowRight: 1 };
@@ -3261,48 +3319,44 @@ function sparkKeyIndex(key, hover, n) {
     return n - 1;
   return null;
 }
-function sparkLegend(cfg, last) {
-  if (cfg.legend) {
-    return /* @__PURE__ */ jsxs3("div", {
-      className: "fc-spark-legend",
-      "aria-hidden": "true",
-      children: [
-        /* @__PURE__ */ jsxs3("span", {
-          children: [
-            /* @__PURE__ */ jsx3("i", {}),
-            cfg.legend[0]
-          ]
-        }, "a"),
-        /* @__PURE__ */ jsxs3("span", {
-          children: [
-            /* @__PURE__ */ jsx3("i", {
-              "data-s": "2"
-            }),
-            cfg.legend[1]
-          ]
-        }, "b")
-      ]
-    });
-  }
-  return cfg.legendText ? /* @__PURE__ */ jsx3("div", {
+function sparkLegend(cfg) {
+  const [primary, secondary] = cfg.legend;
+  return /* @__PURE__ */ jsxs3("div", {
     className: "fc-spark-legend",
     "aria-hidden": "true",
-    children: /* @__PURE__ */ jsxs3("span", {
-      children: [
-        /* @__PURE__ */ jsx3("i", {}),
-        cfg.legendText(last)
-      ]
-    })
-  }) : null;
+    children: [
+      /* @__PURE__ */ jsxs3("span", {
+        children: [
+          /* @__PURE__ */ jsx3("i", {
+            "data-s": cfg.metric === "escape" ? "warn" : undefined
+          }),
+          primary
+        ]
+      }, "a"),
+      secondary ? /* @__PURE__ */ jsxs3("span", {
+        children: [
+          /* @__PURE__ */ jsx3("i", {
+            "data-s": "2"
+          }),
+          secondary
+        ]
+      }, "b") : null
+    ]
+  });
 }
-function sparkReadout(cfg, r, readIdx, n) {
+function sparkReadout(cfg, r, scrubbing) {
+  if (!scrubbing)
+    return [/* @__PURE__ */ jsx3("span", {
+      className: "fc-spark-hint",
+      children: "Hover or use ← → to read a snapshot"
+    }, "hint")];
   return [
     /* @__PURE__ */ jsx3("span", {
-      children: `${readIdx === n - 1 ? "Latest · " : ""}${fmtShortDate(r.ts)}`
+      children: fmtShortDate(r.ts)
     }, "d"),
     r.source ? /* @__PURE__ */ jsx3("span", {
       className: "fc-trail-pill",
-      children: String(r.source)
+      children: humanizeSnapshotSource(r.source)
     }, "s") : null,
     ...cfg.read(r).map(([k, v, unit], i) => /* @__PURE__ */ jsxs3("span", {
       children: [
@@ -3398,11 +3452,11 @@ function SparkCard({ cfg, snaps }) {
           children: body
         })
       }),
-      sparkLegend(cfg, last),
+      sparkLegend(cfg),
       /* @__PURE__ */ jsx3("div", {
         className: "fc-spark-read",
         "aria-live": "polite",
-        children: sparkReadout(cfg, snapAt(snaps, readIdx), readIdx, n)
+        children: sparkReadout(cfg, snapAt(snaps, readIdx), hover != null)
       })
     ]
   });
@@ -3426,7 +3480,7 @@ var TREND_METRICS = [
     delta: ptsDelta,
     flat: (d) => Math.round(d * 100) === 0,
     sub: (s) => `Behavior ${fmtPct(finiteOrNull(s.blackbox_pass_rate))}`,
-    legend: ["Code check", "Behavior check"],
+    legend: ["Code Check", "Behavior Check"],
     read: (s) => [["Code", fmtPct(finiteOrNull(s.diff_pass_rate))], ["Behavior", fmtPct(finiteOrNull(s.blackbox_pass_rate))]]
   },
   {
@@ -3439,6 +3493,7 @@ var TREND_METRICS = [
     fmt: fmtPct,
     delta: ptsDelta,
     flat: (d) => Math.round(d * 100) === 0,
+    legend: ["Escaped regressions"],
     read: (s) => [["Escape", fmtPct(finiteOrNull(s.escape_rate))]]
   },
   {
@@ -3451,8 +3506,8 @@ var TREND_METRICS = [
     delta: (d) => String(Math.abs(d)),
     flat: (d) => d === 0,
     sub: (s) => `${fmtCount(finiteOrNull(s.cards_done))} cards done`,
-    legendText: (s) => `Workstreams · ${fmtCount(finiteOrNull(s.cards_done))} cards done`,
-    read: (s) => [["", fmtCount(finiteOrNull(s.workstreams_total)), "workstreams"], ["", fmtCount(finiteOrNull(s.cards_done)), "cards done"]]
+    legend: ["Workstreams"],
+    read: (s) => [["", fmtCount(finiteOrNull(s.workstreams_total)), "workstreams"], ["", fmtCount(finiteOrNull(s.cards_done)), "done"]]
   }
 ];
 function TrendSkeleton() {
@@ -3491,10 +3546,13 @@ function trendState(hasData, isError, count) {
 function trendSubtitle(summary, snaps) {
   const reported = summary.snapshot_count;
   const total = typeof reported === "number" && Number.isFinite(reported) ? reported : snaps.length;
+  const count = total > snaps.length ? `${snaps.length} of ${total} snapshots` : plural(snaps.length, "snapshot", "snapshots");
+  return `${count} · Latest · ${fmtShortDate(snaps[snaps.length - 1]?.ts)}`;
+}
+function trendWindow(snaps) {
   const first = fmtShortDate(snaps[0]?.ts);
   const lastD = fmtShortDate(snaps[snaps.length - 1]?.ts);
-  const count = total > snaps.length ? `${snaps.length} of ${total} snapshots` : plural(snaps.length, "snapshot", "snapshots");
-  return `${count} · ${first}${snaps.length > 1 && lastD !== first ? ` – ${lastD}` : ""}`;
+  return lastD === first ? first : `${first} – ${lastD}`;
 }
 function countBySource(snaps) {
   return snaps.reduce((acc, s) => ({ ...acc, [s.source || "unknown"]: (acc[s.source || "unknown"] || 0) + 1 }), {});
@@ -3506,10 +3564,11 @@ function trendSources(summary, snaps) {
     "aria-label": "Snapshots by source",
     children: Object.entries(bySrc).map(([k, v]) => /* @__PURE__ */ jsxs4("span", {
       className: "fc-trail-pill",
+      title: k,
       children: [
         /* @__PURE__ */ jsx4("span", {
           className: "fc-trail-k",
-          children: k
+          children: humanizeSnapshotSource(k)
         }),
         ` ${v}`
       ]
@@ -3631,6 +3690,8 @@ function MetricsTrendSection({ ctx, range }) {
               }),
               sub ? /* @__PURE__ */ jsx4("p", {
                 className: "fc-sec-sub",
+                "data-field": "trend-meta",
+                title: populated ? trendWindow(snaps) : undefined,
                 children: sub
               }) : null
             ]
@@ -3690,7 +3751,7 @@ function VerificationPanelsKpi({ m }) {
         }),
         /* @__PURE__ */ jsx5("div", {
           className: "fc-hint",
-          children: "No panels yet · repos with rigor high run one"
+          children: "No panels yet · repositories with high rigor run one"
         })
       ]
     });
@@ -3782,15 +3843,15 @@ function behaviorCheckKpi(m) {
 function escapeKpi(m) {
   return { value: fmtPct(m?.escapes?.escape_rate), hint: m ? `${plural(m.escapes.count, "escape", "escapes")} / ${m.escapes.verified_total} verified` : "—" };
 }
-function reworkKpi(m) {
-  return { value: m?.rework?.avg_runs_per_implement_card ?? "—", hint: m ? `avg runs/card (${m.rework.cards_with_rework} reworked)` : "—" };
+function retriesKpi(m) {
+  return { value: m?.rework?.avg_runs_per_implement_card ?? "—", hint: m ? `avg Build runs · ${m.rework.cards_with_rework} retried` : "—" };
 }
 function KpiGrid({ m }) {
   const ws = workstreamsKpi(m);
   const diff = codeCheckKpi(m);
   const bb = behaviorCheckKpi(m);
   const esc = escapeKpi(m);
-  const rw = reworkKpi(m);
+  const rw = retriesKpi(m);
   return /* @__PURE__ */ jsxs5("div", {
     className: "fc-grid fc-grid--6",
     children: [
@@ -3815,7 +3876,7 @@ function KpiGrid({ m }) {
         hint: esc.hint
       }, "esc"),
       /* @__PURE__ */ jsx5(KpiCard, {
-        label: "Rework",
+        label: "Retries",
         value: rw.value,
         hint: rw.hint
       }, "rw"),
@@ -3828,10 +3889,19 @@ function KpiGrid({ m }) {
 function PhaseDurations({ m }) {
   const num = (children) => ({ className: "fc-num", children });
   return /* @__PURE__ */ jsxs5("div", {
-    className: "fc-sec",
+    className: "fc-sec fc-dur-sec",
     children: [
-      /* @__PURE__ */ jsx5("h2", {
-        children: "Phase Durations"
+      /* @__PURE__ */ jsxs5("div", {
+        className: "fc-dur-head",
+        children: [
+          /* @__PURE__ */ jsx5("h2", {
+            children: "Phase Durations"
+          }),
+          /* @__PURE__ */ jsx5("span", {
+            className: "fc-sec-meta",
+            children: "median & P90 per card"
+          })
+        ]
       }, "h"),
       /* @__PURE__ */ jsx5("div", {
         className: "fc-tbox",
@@ -3948,7 +4018,7 @@ function routingReadyBody(data) {
       }, "sep"),
       /* @__PURE__ */ jsx5("span", {
         className: "fc-route-k",
-        children: "Verification panel"
+        children: "Verification Panel"
       }, "vk"),
       /* @__PURE__ */ jsx5("span", {
         className: "fc-pillx",
@@ -3995,7 +4065,10 @@ function ModelRoutingStatusChip({ modelsQ }) {
     children: [/* @__PURE__ */ jsx5("span", {
       className: "fc-route-k fc-route-title",
       children: "Model routing"
-    }, "k"), ...body, links]
+    }, "k"), /* @__PURE__ */ jsx5("span", {
+      className: "fc-route-sep",
+      "aria-hidden": "true"
+    }, "tsep"), ...body, links]
   });
 }
 function OverviewTab({ ctx, range, setRange, modelsQ }) {
@@ -5149,7 +5222,7 @@ function ReposSection({ ctx, reposQ }) {
         }),
         /* @__PURE__ */ jsx8(EmptyState, {
           title: "No repositories registered",
-          description: "Run `hermes factonio add owner/repo` or ask in chat to register a GitHub repo."
+          description: "Run `hermes factonio add owner/repo` or ask in chat to register a GitHub repository."
         })
       ]
     });
@@ -5532,7 +5605,7 @@ function SupersessionChain({ d, chain, open, loading, failed, onToggle }) {
               }),
               " · ",
               /* @__PURE__ */ jsx9("s", {
-                children: `${humanDecision(p.decision)} — ${p.result || "—"}`
+                children: `${decisionTitle(p.decision)} — ${p.result || "—"}`
               }),
               /* @__PURE__ */ jsx9("span", {
                 className: "fc-trail-sr",
@@ -5766,7 +5839,7 @@ function DecisionRow(props) {
   const { ctx, d, gh, tier, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
   const human = low(d.actor) === "human";
   const accent = decisionAccent(d, tier, findings);
-  const title = humanDecision(d.decision);
+  const title = decisionTitle(d.decision);
   const supBy = supersededByOf(d, superseded);
   const scan = rowEvidenceScan(d, gh, tier, findings.length, supBy);
   const why = barrierStr(d.why);
@@ -5986,7 +6059,7 @@ function renderSupersedeQuote(target) {
     "data-target": target.id,
     children: [
       /* @__PURE__ */ jsx11("b", {
-        children: humanDecision(target.decision)
+        children: decisionTitle(target.decision)
       }),
       ` · ${target.phase ? phaseDisplayLabel(target.phase) : "—"} · ${target.result || "—"} · `,
       /* @__PURE__ */ jsx11("code", {
@@ -6641,7 +6714,7 @@ function dayKeyNoonMs(dayKey) {
   return new Date(Number(y), Number(m) - 1, Number(d), 12).getTime();
 }
 function FoldChip({ fold, open, onToggle, children }) {
-  const t = foldText(fold);
+  const t = routineFoldText(fold);
   const id = `fold-${domSafe(fold.key)}`;
   return /* @__PURE__ */ jsxs15("li", {
     className: "fc-dh-foldwrap",
@@ -7009,7 +7082,7 @@ function trailFilterChips(f, wsLabel, modeKind) {
   const chips = [
     f.preset !== "all" ? ["preset", `preset: ${SIGNAL_PRESETS.find((x) => x[0] === f.preset)?.[1]}`] : null,
     f.q ? ["q", `“${mentionsHoldout(f.q) ? "[redacted]" : f.q}”`] : null,
-    f.repo ? ["repo", `repo ${f.repo}`] : null,
+    f.repo ? ["repo", `repository ${f.repo}`] : null,
     f.tenant ? ["ws", [`workstream ${wsLabel(f.tenant)}`, isBadgedMode(modeKind(f.tenant)) ? /* @__PURE__ */ jsx16("span", {
       className: "fc-dh-mode",
       children: modeKind(f.tenant)
@@ -7167,7 +7240,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
       return slug;
     return k === "investigate" ? `${slug} · investigate · read-only` : `${slug} · ${k}`;
   };
-  const passes = useMemo(() => trailFilterPredicate(supersededIds, audit.ids), [supersededIds, audit]);
+  const passes = useMemo(() => trailRowPredicate(supersededIds, audit.ids), [supersededIds, audit]);
   const filters = { repo, tenant, phase, showSup, preset, q };
   const visible = useMemo(() => all.filter((d) => passes(d, { repo, tenant, phase, showSup, preset, q })), [all, passes, repo, tenant, phase, showSup, preset, q]);
   const scope = useMemo(() => {
@@ -7781,13 +7854,20 @@ function PhaseModelsTable({ models }) {
               }, "s") : null,
               /* @__PURE__ */ jsx20("td", {
                 className: "fc-act",
-                children: /* @__PURE__ */ jsx20("button", {
+                children: /* @__PURE__ */ jsxs20("button", {
                   type: "button",
                   className: "fc-btn fc-btn--s",
                   title: `Configure the ${phaseDisplayLabel(phase)} phase model in Auxiliary Models`,
                   "aria-label": `Configure ${phaseDisplayLabel(phase)} model`,
                   onClick: () => host.navigate(auxModelRoute(phase)),
-                  children: "Configure"
+                  children: [
+                    "Configure",
+                    /* @__PURE__ */ jsx20("span", {
+                      className: "fc-ext-cue",
+                      "aria-hidden": "true",
+                      children: "↗"
+                    })
+                  ]
                 })
               }, "c")
             ]
@@ -7875,10 +7955,11 @@ function vpMembers(entries, dups) {
   return /* @__PURE__ */ jsxs21("p", {
     className: "fc-vp-empty",
     children: [
-      "No panel members. Add ≥2 models from different vendors under ",
+      "No panel members. Add ≥2 models from different vendors to the ",
       /* @__PURE__ */ jsx21("span", {
-        className: "fc-mono",
-        children: "settings.verify_panel"
+        className: "fc-src-label",
+        title: "settings.verify_panel",
+        children: "panel config"
       }),
       "."
     ]
@@ -7910,15 +7991,17 @@ function vpWarning(p, advisories) {
 }
 function vpSource(p) {
   return p.source && p.source !== "unset" ? /* @__PURE__ */ jsx21("span", {
-    className: "fc-vp-src",
-    title: "Config source",
-    children: String(p.source)
+    className: "fc-vp-src fc-src-label",
+    "data-source": String(p.source),
+    title: `Config source: ${String(p.source)}`,
+    children: "Panel config"
   }) : null;
 }
+var VP_SCOPE = "Standard rigor uses the Verify phase model below; high rigor runs this multi-vendor Verification Panel.";
 function vpCard(p, defaultRigor) {
   const title = /* @__PURE__ */ jsx21("span", {
     className: "fc-vp-title",
-    children: "Verification panel"
+    children: "Verification Panel"
   });
   const entries = Array.isArray(p.entries) ? p.entries : [];
   const dups = Array.isArray(p.duplicate_vendors) ? p.duplicate_vendors : [];
@@ -7948,14 +8031,18 @@ function vpCard(p, defaultRigor) {
         ]
       }),
       vpMembers(entries, dups),
-      vpWarning(p, advisories)
+      vpWarning(p, advisories),
+      /* @__PURE__ */ jsx21("p", {
+        className: "fc-vp-scope",
+        children: VP_SCOPE
+      })
     ]
   });
 }
 function VerifyPanelStatus({ query }) {
   const title = /* @__PURE__ */ jsx21("span", {
     className: "fc-vp-title",
-    children: "Verification panel"
+    children: "Verification Panel"
   });
   if (query?.isError && query?.data == null)
     return null;
@@ -7987,11 +8074,23 @@ function AuxModelsNote() {
   return /* @__PURE__ */ jsxs22("p", {
     className: "fc-aux-note",
     children: [
-      "Each phase uses an auxiliary model slot. Change models in ",
-      /* @__PURE__ */ jsx22("strong", {
-        children: "Auxiliary Models"
+      "Phase models for Define, Design, Build, Verify, and Watchdog are configured in ",
+      /* @__PURE__ */ jsxs22("button", {
+        type: "button",
+        className: "fc-link",
+        "data-action": "open-aux-models",
+        title: "Settings → Model → Auxiliary",
+        onClick: () => host.navigate(DEFAULT_AUX_MODEL_ROUTE),
+        children: [
+          "Auxiliary Models",
+          /* @__PURE__ */ jsx22("span", {
+            className: "fc-ext-cue",
+            "aria-hidden": "true",
+            children: "↗"
+          })
+        ]
       }),
-      " (Settings → Model → Auxiliary); Factonio reads them here."
+      "."
     ]
   });
 }
@@ -9495,7 +9594,7 @@ function TrailItem({ d, why, hideCard }) {
       /* @__PURE__ */ jsx27("p", {
         className: "fc-sb-trail-title",
         title: decision ?? undefined,
-        children: cardText(d.decision, "") === WITHHELD ? WITHHELD : humanDecision(decision)
+        children: cardText(d.decision, "") === WITHHELD ? WITHHELD : decisionTitle(decision)
       }),
       whyText ? /* @__PURE__ */ jsx27("p", {
         className: "fc-sb-trail-why",
@@ -9912,7 +10011,7 @@ function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onRe
         rework ? /* @__PURE__ */ jsx28("span", {
           className: "fc-sb-tag",
           "data-tone": "warn",
-          children: `Rework · ${c.runs} runs`
+          children: `Retried · ${c.runs} runs`
         }, "rw") : null
       ]),
       ...row("active", "Active", fmtDur(c.active_duration_seconds), { className: "fc-sb-mono" }),
@@ -10233,8 +10332,8 @@ function cardTop(c, f, { open, round, calmRunning, hidePhaseTag }) {
       rework && !open ? /* @__PURE__ */ jsx30("span", {
         className: "fc-sb-tag",
         "data-tone": "warn",
-        title: `${c.runs} runs`,
-        children: "rework"
+        title: "Retried after a crash, timeout or rejection",
+        children: `${c.runs} runs`
       }) : null,
       /* @__PURE__ */ jsx30("span", {
         className: "fc-sb-dur",
@@ -11483,7 +11582,7 @@ import { jsx as jsx38, jsxs as jsxs38 } from "react/jsx-runtime";
 function copyShaButton(ctx, target, copied, setCopied) {
   return /* @__PURE__ */ jsxs38("button", {
     type: "button",
-    className: "fc-chip fc-copy-sha",
+    className: "fc-sha-copy",
     "data-action": "copy-sha",
     "data-tone": copied ? "ok" : undefined,
     "aria-label": `Copy verified head SHA ${target.head_sha}`,
@@ -11503,6 +11602,21 @@ function copyShaButton(ctx, target, copied, setCopied) {
     ]
   }, "copy");
 }
+function verificationPills(verification) {
+  return splitVerificationBadges(verification).map((b) => /* @__PURE__ */ jsxs38("span", {
+    className: "fc-chip",
+    "data-tone": "ok",
+    "data-check": b.key,
+    title: verification.label,
+    children: [
+      /* @__PURE__ */ jsx38(Icon, {
+        name: "check",
+        size: 10
+      }),
+      b.text
+    ]
+  }, b.key));
+}
 function publishFacts(target, verification, sha, copyButton) {
   return [
     ["Repository", /* @__PURE__ */ jsx38("code", {
@@ -11513,28 +11627,18 @@ function publishFacts(target, verification, sha, copyButton) {
     }, "b"), " → ", /* @__PURE__ */ jsx38("code", {
       children: target.base_branch || "default branch"
     }, "base")]],
-    ["Verified head", [
-      /* @__PURE__ */ jsx38("span", {
-        className: "fc-chip",
-        "data-field": "head",
-        title: target.head_sha,
-        children: /* @__PURE__ */ jsx38("code", {
-          children: sha
-        })
-      }, "sha"),
-      copyButton
-    ]],
-    ["Local verification", /* @__PURE__ */ jsxs38("span", {
-      className: "fc-chip",
-      "data-tone": "ok",
+    ["Verified head", /* @__PURE__ */ jsxs38("span", {
+      className: "fc-sha",
+      "data-field": "head",
+      title: target.head_sha,
       children: [
-        /* @__PURE__ */ jsx38(Icon, {
-          name: "check",
-          size: 10
+        /* @__PURE__ */ jsx38("code", {
+          children: sha
         }),
-        verification.label
+        copyButton
       ]
-    })]
+    })],
+    ["Local verification", verificationPills(verification)]
   ];
 }
 var publishedPrUrl = (done) => typeof done.url === "string" && /^https:\/\//i.test(done.url) ? done.url : null;
@@ -11604,7 +11708,7 @@ function publishedModal(v, done, onClose) {
             ]
           }),
           /* @__PURE__ */ jsx38("dt", {
-            children: "Trail"
+            children: "Decision Trail"
           }),
           /* @__PURE__ */ jsxs38("dd", {
             children: [
@@ -11842,11 +11946,11 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
             }),
             /* @__PURE__ */ jsxs38("span", {
               children: [
-                "The server re-checks that ",
+                "Nothing is pushed unless ",
                 /* @__PURE__ */ jsx38("code", {
                   children: sha
                 }, "s"),
-                " is still the verified head. If the branch moved, nothing is pushed."
+                " is still the verified head."
               ]
             })
           ]
@@ -12214,6 +12318,30 @@ function reportContent(failed, error, view, ctx, onRetry) {
     return { state: "missing", body: reportMissingBody() };
   return { state: view.truncated ? "truncated" : "populated", body: reportPopulatedBody(view, ctx) };
 }
+function ReportCopyButton({ ctx, text }) {
+  const [copied, setCopied] = useState(false);
+  return /* @__PURE__ */ jsxs40("button", {
+    type: "button",
+    className: "fc-btn",
+    "data-action": "copy-report",
+    "data-tone": copied ? "ok" : undefined,
+    disabled: text == null,
+    title: "Copy the report as Markdown",
+    onClick: async () => {
+      if (text != null && await copyText(ctx, text, "report")) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1200);
+      }
+    },
+    children: [
+      /* @__PURE__ */ jsx40(Icon, {
+        name: copied ? "check" : "copy",
+        size: 11
+      }),
+      copied ? "Copied" : "Copy"
+    ]
+  });
+}
 function ReportModal({ ctx, tenant, label, onClose }) {
   const queryClient = useQueryClient();
   const closeRef = useRef(null);
@@ -12226,12 +12354,13 @@ function ReportModal({ ctx, tenant, label, onClose }) {
   });
   const view = q?.data != null ? reportView(q.data) : null;
   const { state, body } = reportContent(!!(q?.isError && q?.data == null), q?.error, view, ctx, () => retryQuery(q, queryClient, key));
+  const markdown = view?.exists ? view.content : null;
   return /* @__PURE__ */ jsx40(ConfirmModal, {
     id: "fc-report",
     title: "Investigation report",
     sub: [/* @__PURE__ */ jsx40("code", {
       children: label
-    }, "c"), " · investigate · read-only"],
+    }, "c"), " · investigation"],
     size: "wide",
     onClose,
     initialFocusRef: closeRef,
@@ -12244,12 +12373,16 @@ function ReportModal({ ctx, tenant, label, onClose }) {
             name: "shield",
             size: 12
           }),
-          "Read-only. Rendered as plain elements; HTML in the file is shown as text."
+          "Read-only snapshot of investigation.md."
         ]
       }, "n"),
       /* @__PURE__ */ jsx40("span", {
         className: "fc-spacer"
       }, "s"),
+      /* @__PURE__ */ jsx40(ReportCopyButton, {
+        ctx,
+        text: markdown
+      }, "cp"),
       /* @__PURE__ */ jsx40("button", {
         type: "button",
         className: "fc-btn",
@@ -12752,8 +12885,9 @@ export {
   computeWorkstreamArenas,
   computeWorkstreamPanels,
   decisionAttribution,
-  decisionMatchesQuery,
+  matchesTrailQuery as decisionMatchesQuery,
   decisionPresetOptions,
+  decisionTitle,
   desktop_src_default as default,
   deliveryUnitKey,
   describeSaveError,
@@ -12770,6 +12904,7 @@ export {
   hasCustomModelSource,
   humanDecisionBody,
   humanizeAuditCode,
+  humanizeSnapshotSource,
   inspectorRows,
   isAttentionDecision,
   isCompactArena,
@@ -12797,12 +12932,14 @@ export {
   resolvePageTab,
   resolveUnitPhase3a,
   retriesView,
+  routineFoldText,
   safeMarkdownHref,
   scanEvidence,
   seedRepoDraft,
   shouldShowPanelQuote,
   sparkPath,
   sparkPoints,
+  splitVerificationBadges,
   spotlightCardTitle,
   statusBucket,
   statusCounts,

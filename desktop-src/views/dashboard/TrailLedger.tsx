@@ -4,7 +4,8 @@ import { Icon } from '../../components/Icons'
 import { domSafe } from '../../pure/barrier'
 import { DH_MAX_LIMIT } from '../../pure/constants'
 import { dayKeyOfMs, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { foldText, groupTrailRows } from '../../pure/trail'
+import { routineFoldText } from '../../pure/labels'
+import { groupTrailRows } from '../../pure/trail'
 import type { TrailDecision } from '../../types/domain'
 import { type DecisionRowProps, DecisionRow } from './DecisionRow'
 
@@ -27,7 +28,7 @@ function dayKeyNoonMs(dayKey: string) {
 }
 
 function FoldChip({ fold, open, onToggle, children }: { fold: TrailFoldItem; open: boolean; onToggle: () => void; children: ReactNode }) {
-  const t = foldText(fold)
+  const t = routineFoldText(fold)
   const id = `fold-${domSafe(fold.key)}`
   return <li className="fc-dh-foldwrap" data-fold={fold.key}>
     <button key="b" type="button" className="fc-dh-fold" data-action="toggle-fold" aria-expanded={`${!!open}`} aria-controls={id} onClick={onToggle}>

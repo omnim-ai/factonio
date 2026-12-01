@@ -30,6 +30,7 @@ export function PhaseModelsTable({ models }: { models: Dict<PhaseModel> | null |
             <td key="c" className="fc-act">
               <button type="button" className="fc-btn fc-btn--s" title={`Configure the ${phaseDisplayLabel(phase)} phase model in Auxiliary Models`} aria-label={`Configure ${phaseDisplayLabel(phase)} model`} onClick={() => host.navigate(auxModelRoute(phase))}>
                 {'Configure'}
+                <span className="fc-ext-cue" aria-hidden="true">{'↗'}</span>
               </button>
             </td>
           </tr>

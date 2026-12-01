@@ -7,7 +7,8 @@ import { ConfirmModal } from '../../components/ConfirmModal'
 import { Icon } from '../../components/Icons'
 import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, isDecisionPreset, isRiskyDecision, logDecisionDraft } from '../../pure/decisions'
 import { phaseDisplayLabel } from '../../pure/formatters'
-import { OPTIONAL_DECISION_FIELDS, humanDecision, humanDecisionBody, validateDecisionDraft } from '../../pure/trail'
+import { decisionTitle } from '../../pure/labels'
+import { OPTIONAL_DECISION_FIELDS, humanDecisionBody, validateDecisionDraft } from '../../pure/trail'
 import type { ApiError, TrailDecision } from '../../types/domain'
 
 /** The Log / Supersede decision form: every field is the text the user typed, plus the confirm box. */
@@ -55,7 +56,7 @@ function renderDecisionError(err: ApiError | null) {
 function renderSupersedeQuote(target: TrailDecision | null) {
   if (!target) return null
   return <blockquote key="q" className="fc-m-quote" data-target={target.id}>
-    <b>{humanDecision(target.decision)}</b>
+    <b>{decisionTitle(target.decision)}</b>
     {` · ${target.phase ? phaseDisplayLabel(target.phase) : '—'} · ${target.result || '—'} · `}
     <code>{target.id}</code>
     {target.why ? [<br key="br" />, target.why] : null}

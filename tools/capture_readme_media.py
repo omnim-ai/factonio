@@ -1066,10 +1066,10 @@ SIDEBAR_HTML = f"""<!doctype html>
         <div class="hd-msg">
           <div class="hd-msg-role">Hermes · factonio:orchestrator</div>
           <div class="hd-msg-bot">
-            <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 2 delivery units</div>
-            <div>Definition and the approved Phase 1b design are shared by both units. <strong>PR #63</strong> merged after two bounded fix rounds, so its lane folds to one line.</div>
-            <div class="hd-tool-chip"><span class="dot run"></span>PR #65 · Fix round 2 of 3 · Code Check PASS · Behavior Check running</div>
-            <div>Each lane draws <code>Build → Checks (Code | Behavior) → Gate</code> with the fix loop underneath, filling the pane at any width. Superseded round-1 rejects fold into the round history.</div>
+            <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 2 units</div>
+            <div>Definition and the approved Phase 1b design are shared by both units. <strong>PR #63</strong> merged after two bounded retries, so its lane folds to one line.</div>
+            <div class="hd-tool-chip"><span class="dot run"></span>PR #65 · Retry 2 of 3 · Code Check PASS · Behavior Check running</div>
+            <div>Each lane draws <code>Build → Checks (Code | Behavior) → Gate</code> with the retry loop underneath, filling the pane at any width. Superseded round-1 rejects fold into the round history.</div>
             <div style="border:1px solid var(--ui-stroke-secondary);border-radius:8px;padding:10px 12px;background:var(--ui-bg-elevated);font-size:12px;">
               <div style="font-weight:600;margin-bottom:4px;">Your turn · checkout-retry</div>
               <div style="color:var(--ui-text-primary);">PR #68's Code Check panel disagrees, and <code>feat/idempotency-key</code> is waiting on a storage question. <code>feat/cards-enrichment</code> is verified locally and ready to publish.</div>
@@ -1261,9 +1261,9 @@ SETTINGS_HTML = f"""<!doctype html>
             <div class="hd-kv-grid">
               <div class="hd-kv"><span>Repositories directory</span><code>~/dev</code></div>
               <div class="hd-kv"><span>Max concurrent workers</span><code>4</code></div>
-              <div class="hd-kv"><span>Default PR merge policy</span><code>auto</code></div>
-              <div class="hd-kv"><span>Default max fix rounds</span><code>3</code></div>
-              <div class="hd-kv"><span>Design subphase provider</span><code>auto</code></div>
+              <div class="hd-kv"><span>Default Merge Gate policy</span><code>auto</code></div>
+              <div class="hd-kv"><span>Default max retries</span><code>3</code></div>
+              <div class="hd-kv"><span>Design provider</span><code>auto</code></div>
               <div class="hd-kv"><span>Design approval policy</span><code>ask</code></div>
             </div>
           </div>
@@ -1448,7 +1448,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
           c({{ id: 't_imp42a', phase: 'implement', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1400), active_duration_seconds: 512 }}),
           c({{ id: 't_vd42', phase: 'verify-diff', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(800), active_duration_seconds: 128 }}),
           c({{ id: 't_vb42', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(800), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
-          c({{ id: 't_imp42fix', phase: 'implement', status: 'running', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Fix round 1: atomic debit & Retry-After clamp', created_at: T(300), started_at: T(295), active_duration_seconds: 145 }}),
+          c({{ id: 't_imp42fix', phase: 'implement', status: 'running', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(300), started_at: T(295), active_duration_seconds: 145 }}),
         ],
       }},
       {{
@@ -1469,7 +1469,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
           c({{ id: 't_imp42a', phase: 'implement', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1900), active_duration_seconds: 512 }}),
           c({{ id: 't_vd42', phase: 'verify-diff', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(1300), active_duration_seconds: 128 }}),
           c({{ id: 't_vb42', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(1300), active_duration_seconds: 214 }}),
-          c({{ id: 't_imp42fix', phase: 'implement', status: 'done', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Fix round 1: atomic debit & Retry-After clamp', created_at: T(800), active_duration_seconds: 192, summary: 'Serialized bucket debit + added concurrency test.' }}),
+          c({{ id: 't_imp42fix', phase: 'implement', status: 'done', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(800), active_duration_seconds: 192, summary: 'Serialized bucket debit + added concurrency test.' }}),
           c({{ id: 't_vd42r2', phase: 'verify-diff', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-diff] Re-check PR #42 (head f8b30d9)', created_at: T(400), active_duration_seconds: 94, summary: 'Clean minimal diff; lock scope and headers match spec.md.' }}),
           c({{ id: 't_vb42r2', phase: 'verify-blackbox', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 2)', created_at: T(400), started_at: T(392), completed_at: T(206), elapsed_seconds: 186, active_duration_seconds: 186, summary: 'All 4 holdout checks pass, including 32-way concurrent burst.' }}),
         ],

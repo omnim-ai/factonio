@@ -2212,7 +2212,9 @@ function readVp(tree) {
   if (!v) return null
   const tag = find(v.node, clsStarts('fc-tag fc-rigor'))
   const ready = find(v.node, cls('fc-ready'))
-  const src = find(v.node, cls('fc-vp-src'))
+  const src = find(v.node, clsStarts('fc-vp-src'))
+  const tip = find(v.node, cls('fc-src-label'))
+  const scope = find(v.node, cls('fc-vp-scope'))
   const warn = find(v.node, cls('fc-vp-warn'))
   const empty = find(v.node, cls('fc-vp-empty'))
   return {
@@ -2222,7 +2224,10 @@ function readVp(tree) {
     skel: !!find(v.node, cls('fc-vp-skel')),
     rigor: tag ? { rigor: tag.node.props['data-rigor'], text: norm(tag.node) } : null,
     ready: ready ? { tone: ready.node.props['data-tone'], text: norm(ready.node) } : null,
-    src: src ? norm(src.node) : null,
+    src: src ? { text: norm(src.node), source: src.node.props['data-source'], title: src.node.props.title } : null,
+    text: norm(v.node),
+    scope: scope ? norm(scope.node) : null,
+    emptyTip: tip ? tip.node.props.title : null,
     members: findAll(v.node, cls('fc-vp-member')).map(h => ({ idx: norm(find(h.node, cls('fc-vp-idx')).node), label: norm(find(h.node, cls('fc-mono')).node), vendor: (() => { const v = find(h.node, cls('fc-vendor')); return v ? norm(v.node) : null })(), dup: find(h.node, cls('fc-vendor'))?.node.props['data-dup'] ?? null })),
     warn: warn ? { role: warn.node.props.role, text: norm(warn.node), advisories: findAll(warn.node, n => n.type === 'li').map(h => norm(h.node)) } : null,
     empty: empty ? norm(empty.node) : null
@@ -2268,6 +2273,7 @@ function readTrend(tree) {
     labelledBy: sec.props['aria-labelledby'],
     heading: norm(find(sec, n => n.type === 'h2').node),
     sub: sub ? norm(sub.node) : null,
+    subTitle: sub ? sub.node.props.title ?? null : null,
     srcs: findAll(sec, n => n.props.className === 'fc-trail-pill' && !!find(n, cls('fc-trail-k'))).map(h => norm(h.node)),
     alert: alert ? { text: norm(alert.node), retry: !!find(alert.node, byAttr('data-action', 'retry-history')) } : null,
     empty: box ? { kind: box.node.props['data-state'], title: norm(find(box.node, n => n.type === 'h3').node), cmd: norm(find(box.node, cls('fc-trend-cmd')).node), text: norm(box.node) } : null,
@@ -3017,7 +3023,7 @@ async function runControlPlaneScenarios(report) {
   ]
   C.chains = Object.fromEntries(Object.entries(mod.buildSupersessionChains(chainRows)).map(([k, v]) => [k, { priors: v.priors.map(p => p.id), missing: v.missing }]))
   const qd = { id: 'd_1', decision: 'pr_gate', why: 'Flaky E2E', result: 'pass', card_id: 't_9', tenant: 'ws-a', repo_slug: 'acme', evidence: { head_sha: 'abc1234', note: 'see holdout/x.md' } }
-  C.query = ['flaky', 'ABC1234', 't_9', 'PR gate check', 'holdout', 'nothing', '', 'see holdout'].map(q => mod.decisionMatchesQuery(qd, q))
+  C.query = ['flaky', 'ABC1234', 't_9', 'Merge Gate check', 'holdout', 'nothing', '', 'see holdout'].map(q => mod.decisionMatchesQuery(qd, q))
   C.strip = J(mod.stripHoldout({ a: 1, holdout_files: 2, b: ['ok', 'holdout/x'], c: { d: 'HOLDOUT', e: 'fine' } }))
   C.audit = {
     unavailable404: J(mod.summarizeTrailAudit(undefined, true)),
@@ -3156,6 +3162,7 @@ async function runControlPlaneScenarios(report) {
       title: norm(find(md.node, n => n.type === 'h2').node),
       state: (() => { const s = find(md.node, hasCls('fc-m-report')); return s ? s.node.props['data-state'] : null })(),
       facts: (() => { const f = find(md.node, hasCls('fc-m-facts')); return f ? findAll(f.node, n => n.type === 'dd').map(h => norm(h.node)) : null })(),
+      checkPills: findAll(md.node, n => n.props && n.props['data-check'] != null).map(h => [h.node.props['data-check'], norm(h.node)]),
       banners: findAll(md.node, hasCls('fc-banner')).map(h => ({ tone: h.node.props['data-tone'], role: h.node.props.role, text: norm(h.node) })),
       title_input: (() => { const i = find(md.node, n => n.props.id === 'fc-pp-title'); return i ? i.node.props.value : null })(),
       body_input: (() => { const i = find(md.node, n => n.props.id === 'fc-pp-body'); return i ? i.node.props.value : null })(),
@@ -3293,6 +3300,7 @@ async function runControlPlaneScenarios(report) {
   fire(repBtn); tree = m.render()
   otherQueries.length = 0
   S.reportQueryLoading = readModal(tree)
+  S.reportCopyLoadingDisabled = !!find(modalOf(tree).node, byAttr('data-action', 'copy-report')).node.props.disabled
   // The report query goes through the stubbed useQuery (other bucket): resolve it via the queryFn.
   const reportQ = []
   const prevUseQuery = globalThis.__fcUseQuery
@@ -3306,6 +3314,16 @@ async function runControlPlaneScenarios(report) {
   globalThis.__fcReportState = { data: reportData, isLoading: false, isError: false }
   tree = m.render()
   S.report = { query: { key: rq.key, interval: rq.interval }, rests: m.rests.map(x => x.path), modal: readModal(tree) }
+  const copyRep = t => find(modalOf(t).node, byAttr('data-action', 'copy-report'))
+  const repCopyBefore = { text: norm(copyRep(tree).node), disabled: !!copyRep(tree).node.props.disabled }
+  m.ctx.os.clipboard.length = 0
+  await Promise.all(fire(copyRep(tree)).results); tree = m.render()
+  S.reportCopy = {
+    before: repCopyBefore, after: { text: norm(copyRep(tree).node), tone: copyRep(tree).node.props['data-tone'] ?? null },
+    clipboard: [...m.ctx.os.clipboard], shown: mod.reportView(reportData).content,
+    foot: norm(find(modalOf(tree).node, hasCls('fc-m-f')).node),
+    sub: norm(find(find(modalOf(tree).node, hasCls('fc-m-ht')).node, n => n.type === 'p').node)
+  }
   const mdLink = find(find(modalOf(tree).node, hasCls('fc-md')).node, n => n.type === 'a')
   fire(mdLink); await tick()
   S.reportLinkOpened = [...m.ctx.os.opened].slice(-1)
@@ -3450,11 +3468,12 @@ function readPage(t) {
     panels: findAll(t, n => n.props.role === 'tabpanel').map(h => ({ tab: h.node.props['data-tab'], id: h.node.props.id, labelledBy: h.node.props['aria-labelledby'] })),
     order: wrap ? wrap.node.props.children.filter(Boolean).map(c => c.props.role || classOf(c)) : null,
     gov: gov ? findAll(gov.node, hasCls('fc-gov-row')).map(h => ({ kind: h.node.props['data-kind'], text: norm(h.node), chips: findAll(h.node, hasCls('fc-gov-chip')).map(c => norm(c.node)), chipTones: findAll(h.node, hasCls('fc-gov-chip')).map(c => [c.node.props['data-kind'], c.node.props['data-tone']]), action: (() => { const b = find(h.node, n => n.type === 'button'); return b ? b.node.props['data-action'] : null })() })) : null,
-    route: route ? { state: route.node.props['data-state'], text: norm(route.node), pill: (() => { const p = find(route.node, hasCls('fc-pillx')); return p ? { tone: p.node.props['data-tone'], text: norm(p.node) } : null })(), actions: findAll(route.node, n => n.type === 'button').map(b => b.node.props['data-action']) } : null,
+    route: route ? { head: [].concat(route.node.props.children).flat().filter(Boolean).slice(0, 2).map(c => classOf(c)), state: route.node.props['data-state'], text: norm(route.node), pill: (() => { const p = find(route.node, hasCls('fc-pillx')); return p ? { tone: p.node.props['data-tone'], text: norm(p.node) } : null })(), actions: findAll(route.node, n => n.type === 'button').map(b => b.node.props['data-action']) } : null,
     tabhead: tabhead ? { title: norm(find(tabhead.node, n => n.type === 'h2').node), ranges: findAll(tabhead.node, n => n.props['data-range']).map(h => [h.node.props['data-range'], h.node.props['aria-pressed']]) } : null,
     modelsTable: !!find(t, hasCls('fc-models')),
     phaseModelHeading: allStrings(t).some(s => /Phase Model Configuration/.test(s)),
     vp: !!find(t, clsStarts('fc-card fc-vp')),
+    durHead: (() => { const h = find(t, hasCls('fc-dur-head')); return h ? norm(h.node) : null })(),
     durations: durations ? { rows: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => [h.node.key ?? h.node.props.key ?? null, ...h.node.props.children.map(td => norm(td))]), th: findAll(durations.node, n => n.type === 'th').map(h => [norm(h.node), h.node.props.className ?? null]), td: findAll(find(durations.node, n => n.type === 'tbody').node, n => n.type === 'tr')[0].node.props.children.map(td => td.props.className ?? null) } : null,
     kpi: (() => { const g = find(t, hasCls('fc-grid--6')); return g ? norm(g.node) : null })(),
     trail: !!dhSection(t),
@@ -4158,8 +4177,8 @@ class TestDesktopPlugin(unittest.TestCase):
     # --- settings page rendering ----------------------------------------
     def test_settings_page_renders_note_models_and_warning(self):
         t = self.report["settings"]["full"]["text"]
-        self.assertIn("Auxiliary Models", t)
-        self.assertIn("Settings → Model → Auxiliary", t)
+        self.assertIn("Auxiliary Models ↗", t)
+        self.assertIn("Phase models for Define, Design, Build, Verify, and Watchdog are configured in", t)
         for phase in PHASES:
             self.assertIn(DISPLAY.get(phase, phase), t)
         self.assertIn("anthropic/claude-x", t)
@@ -4200,8 +4219,12 @@ class TestDesktopPlugin(unittest.TestCase):
                 clicks = self.report["settings"][state]["clicks"]
                 # No duplicate top "Configure phase models" button; one per-phase Configure each.
                 self.assertEqual([c for c in clicks if c["label"] == "Configure phase models"], [])
-                flat = [n for c in clicks for n in c["navigated"]]
-                self.assertEqual(flat, [aux_route(phase) for phase in PHASES])
+                # The Auxiliary Models note link opens the Auxiliary tab, then one route per phase row.
+                self.assertEqual(clicks[0]["label"], "Auxiliary Models ↗")
+                self.assertEqual(clicks[0]["navigated"], [aux_route("define")])
+                configure = [c for c in clicks[1:] if c["label"] != "Retry"]
+                self.assertEqual([n for c in configure for n in c["navigated"]], [aux_route(phase) for phase in PHASES])
+                self.assertEqual({c["label"] for c in configure}, {"Configure ↗"})
 
     def test_dashboard_deep_links(self):
         for state in ("full", "noWarn", "loading", "error"):
@@ -4227,7 +4250,7 @@ class TestDesktopPlugin(unittest.TestCase):
         expected = {"full": "Model routing Rigor invalid", "noWarn": "Model routing Rigor invalid", "loading": "Checking model routing…", "error": "Couldn’t read /models."}
         for state, needle in expected.items():
             with self.subTest(state=state):
-                t = self.report["dashboard"][state]["text"]
+                t = " ".join(self.report["dashboard"][state]["text"].split())
                 self.assertIn(needle, t)
                 self.assertIn("Factonio settings", t)
                 self.assertIn("Auxiliary models", t)
@@ -4312,7 +4335,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_overview_model_routing_chip_states(self):
         c = self.report["page"]["chip"]
-        self.assertEqual(c["ready"]["text"], "Model routing Rigor standard Verification panel Ready · 2 vendors Factonio settings Auxiliary models")
+        self.assertEqual(c["ready"]["text"], "Model routing Rigor standard Verification Panel Ready · 2 vendors Factonio settings Auxiliary models")
         self.assertEqual(c["ready"]["pill"], {"tone": "ok", "text": "Ready · 2 vendors"})
         self.assertEqual(c["ready"]["actions"], ["open-settings", "open-aux-models"])
         self.assertEqual((c["incomplete"]["pill"], c["incomplete"]["state"]), ({"tone": "warn", "text": "Incomplete"}, "incomplete"))
@@ -4340,7 +4363,7 @@ class TestDesktopPlugin(unittest.TestCase):
         s = self.report["page"]["settings"]
         std = s["standard"]
         self.assertEqual(std["order"], ["fc-aux-note", "fc-gov-row", "fc-card fc-vp", "fc-table fc-models"])
-        self.assertEqual(std["buttons"], ["Configure"] * 5)
+        self.assertEqual(std["buttons"], ["Auxiliary Models ↗"] + ["Configure ↗"] * 5)
         self.assertEqual(std["gov"], [{"text": "Same vendor Verification uses the same model as Implementation!", "buttons": 0}])
         self.assertEqual((std["headers"], std["sourceCol"]), (["Phase", "Provider / Model", "Configure"], "false"))
         self.assertEqual([m[2] for m in std["modelTitles"]], ["auxiliary.factonio_define", "auxiliary.factonio_design", "auxiliary.factonio_implement", "auxiliary.factonio_verify", "profile default"])
@@ -4351,7 +4374,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((custom["headers"], custom["sourceCol"]), (["Phase", "Provider / Model", "Source", "Configure"], "true"))
         self.assertIn("repo:omnim-ai/factonio", custom["text"])
         self.assertEqual(s["error"]["order"], ["fc-aux-note", "fc-alert", "fc-table fc-models"])
-        self.assertEqual(s["error"]["buttons"][0], "Retry")
+        self.assertEqual(s["error"]["buttons"][:2], ["Auxiliary Models ↗", "Retry"])
 
     def test_page_pure_helpers(self):
         h = self.report["page"]["helpers"]
@@ -4640,7 +4663,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(d["ariaControls"], d["id"])
         f = d["fields"]
         self.assertEqual(f["model"], "anthropic/claude-sonnet-4-5")
-        self.assertIn("Rework · 2 runs", f["runs"])
+        self.assertIn("Retried · 2 runs", f["runs"])
         self.assertEqual(f["active"], "3m 5s")
         self.assertEqual(f["wall"], "6m 52s")
         self.assertEqual(f["completed"], "—")
@@ -4693,7 +4716,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(tops["t_4ab36a14"]["fullTitle"], "[implement] Fix round 1: focus order and callout contrast")
         # Detail rows drop the phase pill; a quiet phase label keeps the dot from sitting alone.
         self.assertEqual(tops["t_4ab36a14"]["top"], "build Retry 1 3m 32s")
-        self.assertIn("rework", tops["t_a1b2c3d4"]["top"])
+        self.assertIn("2 runs", tops["t_a1b2c3d4"]["top"])
+        self.assertNotIn("rework", tops["t_a1b2c3d4"]["top"])
         self.assertIn("Retry 1", tops["t_a1b2c3d4"]["top"])
         co = pop["calloutsByCard"]
         self.assertEqual(co["t_4ab36a14"][0]["tone"], "warn")
@@ -4832,12 +4856,31 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_publish_modal_copy_sha_and_draft_cta(self):
         s = self.report["cp"]["sidebar"]
         c = s["copySha"]
-        self.assertEqual(c["before"], {"text": "Copy", "label": "Copy verified head SHA " + "a" * 40, "cls": "fc-chip fc-copy-sha", "tone": None})
+        self.assertEqual(c["before"], {"text": "Copy", "label": "Copy verified head SHA " + "a" * 40, "cls": "fc-sha-copy", "tone": None})
         self.assertEqual(c["after"], {"text": "Copied", "tone": "ok"})
         self.assertEqual(c["clipboard"], ["a" * 40])
         self.assertTrue(c["modalOpen"])
         self.assertEqual(s["draftCta"]["draft"], {"text": "Publish Draft PR", "disabled": False, "action": "publish-go"})
         self.assertEqual(s["draftCta"]["plain"]["text"], "Publish to GitHub")
+
+    def test_unit5_overview_settings_modal_polish(self):
+        # Model routing is divided from Rigor; Phase Durations carries its own compact header.
+        c = self.report["page"]["chip"]
+        for state in ("ready", "loading", "error"):
+            with self.subTest(state=state):
+                self.assertEqual(c[state]["head"][:2], ["fc-route-k fc-route-title", "fc-route-sep"])
+        self.assertEqual(self.report["page"]["overview"]["durHead"], "Phase Durations median & P90 per card")
+        styles = _styles_sheet(PLUGIN_JS.read_text(encoding="utf-8"))
+        for needed in (
+            ".fc-spark { min-width: 0; display: grid; grid-template-rows: auto auto 56px 16px minmax(18px, auto);",
+            '.fc-spark-legend i[data-s="warn"] { border-top-color: var(--fc-warn); }',
+            ".fc-dur-sec { max-width: 680px; }",
+            ".fc-md h1 { font-size: 16px; line-height: 1.3; margin: 0 0 6px; }",
+            ".fc-sha { display: inline-flex; align-items: stretch;",
+            ".fc-sha-copy { display: inline-flex;",
+            ".fc-link { display: inline-flex;",
+        ):
+            self.assertIn(needed, styles)
 
     def test_sidebar_triage_styles(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
@@ -5056,7 +5099,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((nm["state"], nm["rows"]), ("filtered", []))
         self.assertIsNotNone(nm["bar"])
         self.assertEqual(nm["box"]["title"], "No decisions match")
-        self.assertEqual(nm["box"]["chips"], ["repo acme-api", "phase merge"])
+        self.assertEqual(nm["box"]["chips"], ["repository acme-api", "phase merge"])
         self.assertIn("8 decisions are loaded outside this view.", nm["box"]["text"])
         self.assertEqual(nm["box"]["clear"], {"cls": "fc-btn fc-btn--primary", "text": "Clear filters"})
         c = d["cleared"]
@@ -5142,13 +5185,14 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(k["folds"], [])
         self.assertEqual(self._row(k, "d_rk02")["title"], "Human gate override")
         a = d["routineAll"]
-        self.assertEqual(a["folds"], [{"key": "fold:d_rt01", "expanded": "false", "text": "gate 4 routine pr_gate checks · 3 passed, 1 blocked · 17:34–17:52 Expand", "phase": "gate", "rows": []}])
+        self.assertEqual(a["folds"], [{"key": "fold:d_rt01", "expanded": "false", "text": "gate 4 routine Merge Gate checks · 3 passed, 1 blocked · 17:34–17:52 Expand", "phase": "gate", "rows": []}])
         self.assertEqual(self._rows(a), ["d_rk01", "d_rk02", "d_rt07", "d_rt08"])
         self.assertEqual(self._row(a, "d_rt07")["tier"], "3")
         u = d["routineUnfolded"]
         self.assertEqual(u["folds"][0]["expanded"], "true")
         self.assertEqual(u["folds"][0]["rows"], ["d_rt01", "d_rt02", "d_rt03", "d_rt04"])
         self.assertTrue(all(self._row(u, rid)["inFold"] for rid in u["folds"][0]["rows"]))
+        self.assertEqual({self._row(u, rid)["title"] for rid in u["folds"][0]["rows"]}, {"Merge Gate check"}, "pr_gate rows use Merge Gate terminology")
         self.assertTrue(all(self._row(u, rid)["pills"] == [] for rid in u["folds"][0]["rows"]), "tier-3 rows carry no scan pills")
 
     def test_trail_dashboard_log_human_decision_modal(self):
@@ -6097,7 +6141,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(d["errorStale"]["kpi"]["text"], "Verification Panels 1 panel 0 pass 0 reject 0 inconcl. 1 pending")
         for state in ("empty", "errorNoData", "partial"):
             with self.subTest(state=state):
-                self.assertEqual(d[state]["kpi"]["text"], "Verification Panels 0 No panels yet · repos with rigor high run one")
+                self.assertEqual(d[state]["kpi"]["text"], "Verification Panels 0 No panels yet · repositories with high rigor run one")
                 self.assertIsNone(d[state]["kpi"]["bar"])
         self.assertEqual(d["loading"]["kpi"]["text"], "Verification Panels — Loading")
 
@@ -6105,10 +6149,13 @@ class TestDesktopPlugin(unittest.TestCase):
         d = self.report["polish"]["dash"]
         ok = d["populated"]["vp"]
         self.assertEqual(ok["label"], "Verification panel and rigor status")
+        self.assertEqual(ok["scope"], "Standard rigor uses the Verify phase model below; high rigor runs this multi-vendor Verification Panel.")
         self.assertEqual(ok["state"], "ready")
         self.assertEqual(ok["rigor"], {"rigor": "standard", "text": "standard"})
         self.assertEqual(ok["ready"], {"tone": "ok", "text": "Ready · 2 vendors"})
-        self.assertEqual(ok["src"], "settings.verify_panel")
+        # The raw config key lives only in the tooltip; visible copy says `Panel config`.
+        self.assertEqual(ok["src"], {"text": "Panel config", "source": "settings.verify_panel", "title": "Config source: settings.verify_panel"})
+        self.assertNotIn("settings.verify_panel", ok["text"])
         # `openai/…` already names its vendor, so the redundant vendor pill is stripped.
         self.assertEqual(ok["members"], [
             {"idx": "1", "label": "openai/gpt-5.4", "vendor": None, "dup": None},
@@ -6129,6 +6176,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(none["ready"], {"tone": "muted", "text": "Unconfigured"})
         self.assertIsNone(none["src"])  # "unset" source is not shown
         self.assertIn("No panel members", none["empty"])
+        self.assertNotIn("settings.verify_panel", none["empty"])
+        self.assertEqual(none["emptyTip"], "settings.verify_panel")
         self.assertIn("no verify_panel is configured", none["warn"]["text"])
         lo = d["loading"]["vp"]
         self.assertEqual((lo["busy"], lo["skel"], lo["state"]), ("true", True, "loading"))
@@ -6149,8 +6198,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((t["state"], t["labelledBy"], t["heading"]), ("populated", "fc-trend-h", "Trends"))
         self.assertIsNone(t["busy"])
         self.assertIsNone(t["alert"])
-        self.assertRegex(t["sub"], r"^14 snapshots · \w+ \d+ – \w+ \d+$")
-        self.assertEqual(t["srcs"], ["merge 9", "retro 2", "panel_consensus 3"])
+        # The latest date lives once in the header; the window is its tooltip.
+        self.assertRegex(t["sub"], r"^14 snapshots · Latest · \w+ \d+$")
+        self.assertRegex(t["subTitle"], r"^\w+ \d+ – \w+ \d+$")
+        self.assertEqual(t["srcs"], ["merge 9", "retro 2", "panel consensus 3"])
         cards = {c["metric"]: c for c in t["cards"]}
         self.assertEqual(list(cards), ["pass", "escape", "throughput"])
         p = cards["pass"]
@@ -6167,9 +6218,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(p["svg"]["circles"], [["fc-spark-end", 236, 19.2, 2.75]])
         self.assertEqual(p["svg"]["lines"][0], ["fc-spark-base", 50, None])  # baseline at H - PB
         self.assertEqual(p["plot"], {"tabIndex": 0, "role": "group", "label": "Verification Pass Rate: 14 snapshots, latest 88%. Use left and right arrow keys to read each snapshot."})
-        self.assertEqual(p["legend"], "Code check Behavior check")
+        self.assertEqual(p["legend"], "Code Check Behavior Check")
         self.assertEqual(p["read"]["live"], "polite")
-        self.assertRegex(p["read"]["text"], r"^Latest · \w+ \d+ merge Code 88% Behavior 82%$")
+        self.assertEqual(p["read"]["text"], "Hover or use ← → to read a snapshot")
+        self.assertEqual(cards["escape"]["legend"], "Escaped regressions")
         e = cards["escape"]
         self.assertEqual(e["delta"], {"tone": "ok", "text": "−7 pts", "arrow": True})  # escape going down is good
         self.assertEqual([c for c, _ in e["svg"]["paths"]], ["fc-spark-area", "fc-spark-line"])
@@ -6177,10 +6229,14 @@ class TestDesktopPlugin(unittest.TestCase):
         w = cards["throughput"]
         self.assertEqual(w["value"], "12 61 cards done")
         self.assertEqual(w["delta"], {"tone": "ok", "text": "+8", "arrow": True})
-        # One primary series; cards done lives in the legend and readout, never a second line.
+        # One primary series; `cards done` appears once (headline), never a second line.
         self.assertEqual([c for c, _ in w["svg"]["paths"]], ["fc-spark-line"])
-        self.assertEqual(w["legend"], "Workstreams · 61 cards done")
-        self.assertRegex(w["read"]["text"], r"^Latest · \w+ \d+ merge 12 workstreams 61 cards done$")
+        self.assertEqual(w["legend"], "Workstreams")
+        self.assertEqual(w["read"]["text"], "Hover or use ← → to read a snapshot")
+        for c in t["cards"]:
+            with self.subTest(metric=c["metric"]):
+                self.assertNotIn("Latest", c["read"]["text"])
+                self.assertTrue(c["legend"])
 
     def test_trend_strip_keyboard_pointer_readout(self):
         k = self.report["polish"]["dash"]["keys"]
@@ -6190,15 +6246,15 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertRegex(k["home"]["read"]["text"], r"^\w+ \d+ merge Code 78% Behavior 70%$")
         self.assertRegex(k["right"], r"^\w+ \d+ merge Code 80% Behavior 72%$")
         self.assertRegex(k["leftClamped"], r"Code 78% Behavior 70%$")
-        self.assertRegex(k["end"], r"^Latest · .* Code 88% Behavior 82%$")
+        self.assertRegex(k["end"], r"^\w+ \d+ merge Code 88% Behavior 82%$")
         self.assertFalse(k["otherKeyPrevented"])
         self.assertEqual((k["focusEscape"], k["blurEscape"]), ("visible", "hidden"))
-        self.assertRegex(k["pointer"], r"4 workstreams 12 cards done$")
-        self.assertRegex(k["pointerLeave"], r"^Latest · .* 12 workstreams 61 cards done$")
+        self.assertRegex(k["pointer"], r"4 workstreams 12 done$")
+        self.assertEqual(k["pointerLeave"], "Hover or use ← → to read a snapshot")
 
     def test_trend_strip_single_snapshot(self):
         t = self.report["polish"]["dash"]["single"]["trend"]
-        self.assertRegex(t["sub"], r"^1 snapshot · \w+ \d+$")
+        self.assertRegex(t["sub"], r"^1 snapshot · Latest · \w+ \d+$")
         for c in t["cards"]:
             with self.subTest(metric=c["metric"]):
                 self.assertEqual(c["delta"], {"tone": "flat", "text": "first snapshot", "arrow": False})
@@ -6245,7 +6301,7 @@ class TestDesktopPlugin(unittest.TestCase):
                     self.assertNotIn("NaN", path)
                     self.assertNotIn("undefined", path)
         # Snapshots are re-sorted oldest -> newest before plotting.
-        self.assertRegex(cards["pass"]["read"]["text"], r"^Latest · \w+ 20 retro")
+        self.assertRegex(t["sub"], r"Latest · \w+ 20$")
 
     def test_sparkline_math_and_verdict_tone_helpers(self):
         p = self.report["polish"]
@@ -6865,10 +6921,11 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(o["stopped"])
         m = o["modal"]
         self.assertEqual((m["id"], m["role"], m["modal"], m["title"]), ("fc-publish", "dialog", "true", "Publish PR to GitHub"))
-        self.assertEqual(m["facts"], ["omnim-ai/factonio", "feat/x → main", "aaaaaaaaaaaa Copy", "Panel PASS · 2 vendors"])
+        self.assertEqual(m["facts"], ["omnim-ai/factonio", "feat/x → main", "aaaaaaaaaaaa Copy", "Code Check Behavior Check Verification Panel"])
+        self.assertEqual(m["checkPills"], [["code", "Code Check"], ["behavior", "Behavior Check"], ["panel", "Verification Panel"]])
         self.assertEqual((m["title_input"], m["body_input"], m["draft"]), ("feat(desktop): control-plane actions", "Verified locally.", False))
         # The same 12-character SHA everywhere it is shown.
-        self.assertEqual(m["shield"], "The server re-checks that aaaaaaaaaaaa is still the verified head. If the branch moved, nothing is pushed.")
+        self.assertEqual(m["shield"], "Nothing is pushed unless aaaaaaaaaaaa is still the verified head.")
         self.assertEqual(m["go"], {"text": "Publish to GitHub", "disabled": False, "action": "publish-go"})
         self.assertEqual(o["focus"], ["fc-pp-title"])
         e = s["publish409"]
@@ -6923,6 +6980,16 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertIn("investigation.md", m["text"])
         self.assertNotIn("/home/u/", m["text"])
         self.assertEqual(s["reportLinkOpened"], ["https://github.com/omnim-ai/factonio/actions/runs/1"])
+        # One jargon-free read-only notice (footer), and Copy copies the shown Markdown source.
+        rc = s["reportCopy"]
+        self.assertTrue(s["reportCopyLoadingDisabled"])
+        self.assertEqual(rc["before"], {"text": "Copy", "disabled": False})
+        self.assertEqual(rc["after"], {"text": "Copied", "tone": "ok"})
+        self.assertEqual(rc["clipboard"], [rc["shown"]])
+        self.assertIn("# ", rc["shown"])
+        self.assertEqual(rc["foot"], "Read-only snapshot of investigation.md. Copied Close")
+        self.assertNotIn("read-only", rc["sub"])
+        self.assertNotIn("Rendered as plain elements", rc["foot"])
         self.assertEqual(s["reportBarrier"], [])
         self.assertEqual(s["reportMissing"]["state"], "missing")
         self.assertIn("Report not written yet", s["reportMissing"]["text"])

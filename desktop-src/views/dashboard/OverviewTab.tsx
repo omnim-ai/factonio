@@ -40,7 +40,7 @@ function VerificationPanelsKpi({ m }: { m: KpiMetrics | undefined }) {
     return <div className="fc-card fc-kpi-vp" data-state="empty">
       {head}
       <div className="fc-v">{'0'}</div>
-      <div className="fc-hint">{'No panels yet · repos with rigor high run one'}</div>
+      <div className="fc-hint">{'No panels yet · repositories with high rigor run one'}</div>
     </div>
   }
   const dis = n('disagreements')
@@ -89,8 +89,9 @@ function escapeKpi(m: KpiMetrics | undefined) {
   return { value: fmtPct(m?.escapes?.escape_rate), hint: m ? `${plural(m.escapes.count, 'escape', 'escapes')} / ${m.escapes.verified_total} verified` : '—' }
 }
 
-function reworkKpi(m: KpiMetrics | undefined) {
-  return { value: m?.rework?.avg_runs_per_implement_card ?? '—', hint: m ? `avg runs/card (${m.rework.cards_with_rework} reworked)` : '—' }
+// Wire `rework` counters, shown in Retry language (GLOSSARY.md).
+function retriesKpi(m: KpiMetrics | undefined) {
+  return { value: m?.rework?.avg_runs_per_implement_card ?? '—', hint: m ? `avg Build runs · ${m.rework.cards_with_rework} retried` : '—' }
 }
 
 function KpiGrid({ m }: { m: KpiMetrics | undefined }) {
@@ -98,21 +99,21 @@ function KpiGrid({ m }: { m: KpiMetrics | undefined }) {
   const diff = codeCheckKpi(m)
   const bb = behaviorCheckKpi(m)
   const esc = escapeKpi(m)
-  const rw = reworkKpi(m)
+  const rw = retriesKpi(m)
   return <div className="fc-grid fc-grid--6">
     <KpiCard key="ws" label="Workstreams" value={ws.value} hint={ws.hint} />
     <KpiCard key="diff" label="Code Check Pass" value={diff.value} hint={diff.hint} />
     <KpiCard key="bb" label="Behavior Check Pass" value={bb.value} hint={bb.hint} />
     <KpiCard key="esc" label="Escape Rate" value={esc.value} hint={esc.hint} />
-    <KpiCard key="rw" label="Rework" value={rw.value} hint={rw.hint} />
+    <KpiCard key="rw" label="Retries" value={rw.value} hint={rw.hint} />
     <VerificationPanelsKpi key="vp" m={m} />
   </div>
 }
 
 function PhaseDurations({ m }: { m: KpiMetrics | undefined }) {
   const num = (children: ReactNode) => ({ className: 'fc-num', children })
-  return <div className="fc-sec">
-    <h2 key="h">{'Phase Durations'}</h2>
+  return <div className="fc-sec fc-dur-sec">
+    <div key="h" className="fc-dur-head"><h2>{'Phase Durations'}</h2><span className="fc-sec-meta">{'median & P90 per card'}</span></div>
     <div key="t" className="fc-tbox">
       <table className="fc-table fc-durations">
         <thead>
@@ -167,7 +168,7 @@ function routingReadyBody(data: ModelsStatusPayload) {
       <span key="rk" className="fc-route-k">{'Rigor'}</span>,
       <b key="rv" className="fc-mono" data-field="rigor">{rigor || 'invalid'}</b>,
       <span key="sep" className="fc-route-sep" aria-hidden="true" />,
-      <span key="vk" className="fc-route-k">{'Verification panel'}</span>,
+      <span key="vk" className="fc-route-k">{'Verification Panel'}</span>,
       <span key="vp" className="fc-pillx" data-tone={ready?.tone || 'muted'} data-field="readiness">
         {ready?.text || 'Unknown'}
       </span>
@@ -195,7 +196,7 @@ function ModelRoutingStatusChip({ modelsQ }: { modelsQ: UseQueryResult<ModelsSta
     ({ state, body } = routingReadyBody(data))
   }
   return <div className="fc-route" role="group" aria-label="Model routing" aria-busy={state === 'loading' ? 'true' : undefined} data-state={state}>
-    {[<span key="k" className="fc-route-k fc-route-title">{'Model routing'}</span>, ...body, links]}
+    {[<span key="k" className="fc-route-k fc-route-title">{'Model routing'}</span>, <span key="tsep" className="fc-route-sep" aria-hidden="true" />, ...body, links]}
   </div>
 }
 

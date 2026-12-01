@@ -6,7 +6,8 @@ import { barrierStr, domSafe, stripHoldout } from '../../pure/barrier'
 import { BADGED_MODES, TIER1_RESULTS } from '../../pure/constants'
 import { type InspectorRow, inspectorRows } from '../../pure/decisions'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { ROW_TONE, type buildSupersessionChains, humanDecision, scanEvidence } from '../../pure/trail'
+import { decisionTitle } from '../../pure/labels'
+import { ROW_TONE, type buildSupersessionChains, scanEvidence } from '../../pure/trail'
 import type { TrailDecision } from '../../types/domain'
 import type { TrailAuditFindingView } from './TrailAuditBanner'
 
@@ -102,7 +103,7 @@ function SupersessionChain({ d, chain, open, loading, failed, onToggle }: { d: T
               ...chain.priors.map((p: TrailDecision) => <li key={p.id} className="fc-dh-chain-item" data-id={p.id}>
                 <span className="fc-mono">{fmtTrailClock(p.ts)}</span>
                 {' · '}
-                <s>{`${humanDecision(p.decision)} — ${p.result || '—'}`}</s>
+                <s>{`${decisionTitle(p.decision)} — ${p.result || '—'}`}</s>
                 <span className="fc-trail-sr">{' (superseded)'}</span>
                 {barrierStr(p.why) ? <span className="fc-dh-chain-why">{p.why}</span> : null}
                 <span className="fc-dh-chain-fix">
@@ -269,7 +270,7 @@ export function DecisionRow(props: DecisionRowProps) {
   const { ctx, d, gh, tier, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props
   const human = low(d.actor) === 'human'
   const accent = decisionAccent(d, tier, findings)
-  const title = humanDecision(d.decision)
+  const title = decisionTitle(d.decision)
   const supBy = supersededByOf(d, superseded)
   const scan = rowEvidenceScan(d, gh, tier, findings.length, supBy)
   const why = barrierStr(d.why)
