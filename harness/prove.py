@@ -58,6 +58,7 @@ from .schema import (
     validate_hooks,
     validate_ref,
     validate_repo_file_path,
+    setup_command_errors,
     validate_sensitivity_probes,
     validate_timeout,
 )
@@ -299,6 +300,18 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
                          "sensitivity_probes") from exc
 
 
+def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any]:
+    """The committed harness's opt-in `setup_command` / `setup_timeout` (kept on ``--force``); an invalid value
+    fails closed instead of being silently dropped."""
+    if not existing or not harness_json.is_file():
+        return {}
+    prior = load_json(harness_json)
+    errors = setup_command_errors(prior)
+    if errors:
+        raise ValueError(f"Refusing to regenerate over invalid setup fields: {'; '.join(errors)}")
+    return {key: prior[key] for key in ("setup_command", "setup_timeout") if key in prior}
+
+
 def dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
                             scratch: Path) -> dict[str, Any]:
     """``manifest`` with the planned files materialized under ``scratch`` (never the repo): the scaffolded
@@ -490,7 +503,8 @@ def bootstrap_verify_harness(
         return refused(base, clobbered)
     probes = (validate_sensitivity_probes(sensitivity_probes) if sensitivity_probes is not None
               else prior_sensitivity_probes(harness_json, existing))
-    manifest = bootstrap_manifest(target, repo_path, profile, hook_list, probes)
+    manifest = {**bootstrap_manifest(target, repo_path, profile, hook_list, probes),
+                **prior_setup_fields(harness_json, existing)}
     if hooks is None and not preserved_hooks:
         manifest["phases"] = runnable_doctor(manifest["phases"], runs)
     result = {

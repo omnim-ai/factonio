@@ -20,14 +20,29 @@ from .loosening import existed_at
 from .runtime import discover_harness, facade, resolve_repo
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
+    DEFAULT_SETUP_TIMEOUT,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     VERIFY_MD_NAME,
+    normalize_setup_receipt,
     optional_unit_slug,
+    validate_manifest,
+    validate_setup_command,
+    validate_setup_timeout,
     validate_timeout,
 )
 
 _SKIPPED_LAYER_A: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
+_HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
+_SETUP_DETAIL_CHARS = 200
+_STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
+                       *(("-c", "core.filemode=true") if os.name == "posix" else ()))
+_INDEX_LISTING = ["ls-files", "-v", "-z"]
+_SETUP_PROBES: tuple[tuple[str, ...], ...] = (
+    ("diff", "--name-only", "-z", "HEAD", "--"),
+    ("diff", "--cached", "--name-only", "-z", "HEAD", "--"),
+    ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--", HARNESS_DIR_NAME),
+)
 
 
 def _git_toplevel(root: Path) -> bool:
@@ -100,6 +115,7 @@ def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, An
         "changed_files": [],
         "pure_core_globs": [],
         "public_errors": [],
+        "setup": normalize_setup_receipt(None),
     }
 
 
@@ -201,12 +217,122 @@ def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -
     return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else []}
 
 
+def _setup_plan(info: dict[str, Any]) -> Optional[tuple[list[str], int | float]]:
+    """``(argv, timeout)`` of the opt-in ``setup_command`` of a valid schema-v2 manifest, else ``None`` (zero-install;
+    an invalid manifest is left to fail `check_harness`)."""
+    manifest = info.get("manifest")
+    if (not info.get("present") or info.get("manifest_error") or not isinstance(manifest, dict)
+            or "setup_command" not in manifest or validate_manifest(manifest)):
+        return None
+    timeout = validate_setup_timeout(manifest["setup_timeout"]) if "setup_timeout" in manifest \
+        else DEFAULT_SETUP_TIMEOUT
+    return validate_setup_command(manifest["setup_command"]), timeout
+
+
+def _first_output_line(res: dict[str, Any]) -> str:
+    for stream in (res.get("stderr"), res.get("stdout")):
+        line = next((ln.strip() for ln in str(stream or "").splitlines() if ln.strip()), "")
+        if line:
+            return f" (first output line: {line[:_SETUP_DETAIL_CHARS]})"
+    return ""
+
+
+def _git_probe(work: Path, args: list[str]) -> Optional[str]:
+    """Read-only git stdout in ``work`` with stat checks pinned strict (setup may rewrite the shared git config to
+    hide content changes behind a lax stat), or ``None`` when git fails."""
+    proc = facade()._git_ro(work, [*_STRICT_STAT_CONFIG, *args], timeout=120)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _z_paths(out: str, *, status: bool) -> list[str]:
+    entries = [e for e in out.split("\0") if e]
+    return [e[3:] if status and len(e) > 3 and e[2] == " " else e for e in entries]
+
+
+def _setup_mutation(work: Path, sha: str, index_before: Optional[str]) -> Optional[str]:
+    """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
+    entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed).
+
+    shortcut: git attributes / clean filters injected via the shared git dir are not neutralised; a content hash of
+    every tracked file would close that if setup is ever treated as hostile rather than as a careless installer."""
+    head = _git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+    if head is None or head.strip() != sha:
+        return f"setup_command moved HEAD away from {sha[:12]}"
+    if index_before is None or _git_probe(work, _INDEX_LISTING) != index_before:
+        return "setup_command changed the git index (staged, removed or flagged tracked files)"
+    changed: list[str] = []
+    for args in _SETUP_PROBES:
+        out = _git_probe(work, list(args))
+        if out is None:
+            return f"could not verify that setup_command left tracked files and {HARNESS_DIR_NAME}/ unchanged"
+        changed += _z_paths(out, status=args[0] == "status")
+    if not changed:
+        return None
+    paths = sorted(set(changed))
+    more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+    return (f"setup_command modified tracked files or {HARNESS_DIR_NAME}/ (setup must only add untracked or ignored "
+            f"files such as dependencies): {', '.join(paths[:5])}{more}")
+
+
+def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float]) -> tuple[dict[str, Any], Optional[str]]:
+    """``(setup receipt, public error or None)``: runs ``setup_command`` once in ``work`` with ``shell=False``, then
+    fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``) is untouched."""
+    argv, timeout = plan
+    index_before = _git_probe(work, _INDEX_LISTING)
+    res = facade()._run_command(argv, work, timeout)
+    setup = normalize_setup_receipt({**res, "ran": True, "status": "pass" if res.get("ok") is True else "fail"})
+    if not setup["ok"]:
+        why = f"timed out after {timeout:g}s" if setup["timed_out"] else f"exited with code {setup['exit_code']}"
+        return setup, (f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
+                       f"{_first_output_line(res)}")
+    mutation = _setup_mutation(work, sha, index_before)
+    if mutation is None:
+        return setup, None
+    return (normalize_setup_receipt({**setup, "status": "fail"}),
+            f"{mutation}; Phase 3a failed closed before Doctor, hooks and CQS")
+
+
+def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+    """Gate loosening of ``work`` against ``ref``; loosened (fail closed) when setup broke ``work``'s git metadata
+    (e.g. deleted or re-initialised ``.git``) so ``ref`` can no longer be compared. The `ValueError` text names the
+    temp worktree path, so it is never surfaced."""
+    try:
+        loosening = facade().detect_harness_gate_loosening(work, ref)
+    except ValueError:
+        why = (f"Gate loosening: could not compare {HARNESS_DIR_NAME}/ against {ref} after setup_command broke git "
+               "metadata")
+        return {"checked": False, "loosened": True, "findings": [public_error(why, hidden)]}
+    return _gate(loosening, _removed_harness_files(work, ref), hidden)
+
+
+def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> dict[str, Any]:
+    """Strictly read-only gate loosening of the setup-tampered ``work`` against each of ``refs`` (the base, and the
+    target commit so setup-only removals of gates the target added are named too), merged without duplicates."""
+    gates = [_ref_tamper_gate(work, ref, hidden) for ref in dict.fromkeys(refs)]
+    return {"checked": any(g["checked"] for g in gates), "loosened": any(g["loosened"] for g in gates),
+            "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
+
+
+def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gate: dict[str, Any]) -> dict[str, Any]:
+    """Fail closed before Doctor, hooks and CQS, still reporting what setup loosened (read-only)."""
+    result["local_layer_a"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
+    result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
+    result["gate_loosening"] = gate
+    result["public_errors"] = [public_error(why, hidden), *(gate["findings"] if gate["loosened"] else [])]
+    return result
+
+
 def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str,
                      scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]) -> dict[str, Any]:
     scenarios, hidden = scenario_info
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
     result.update(ran=True, changed_files=_changed_files(root, base_ref, sha), pure_core_globs=_pure_core_globs(info))
+    plan = _setup_plan(info)
+    if plan is not None:  # before Doctor, hooks, CQS and gate loosening, so they all see the prepared worktree
+        result["setup"], why = _run_setup(work, sha, plan)
+        if why is not None:
+            return _setup_failed(result, why, hidden, _tamper_gate(work, (base_ref, sha), hidden))
     flags: dict[str, bool] = {}
     if info.get("mode") != "absent":
         harness = _harness_result(work, base_ref, hidden)

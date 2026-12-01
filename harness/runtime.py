@@ -52,6 +52,7 @@ from .schema import (
     resolve_dead_globs,
     validate_ref,
     validate_sensitivity_probes,
+    setup_command_errors,
 )
 
 
@@ -432,7 +433,8 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
 
     Runs no subprocess, git command, Doctor check or hook. A missing or non-directory path reads as
     absent; malformed `harness.json` (invalid JSON, non-object, a schema_version other than 2, non-list
-    or non-object hooks) or a deprecated/unknown hook kind sets ``has_manifest_error`` instead of raising.
+    or non-object hooks, an invalid ``setup_command`` / ``setup_timeout``) or a deprecated/unknown hook kind sets
+    ``has_manifest_error`` instead of raising. ``setup_command`` is never executed here.
     """
     summary: dict[str, Any] = {
         "present": False,
@@ -468,6 +470,7 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
     )
     hooks = [h for h in info.get("hooks") or [] if isinstance(h, dict)]
     error = error or any("kind" in h and h["kind"] not in HOOK_KINDS for h in hooks)
+    error = error or (isinstance(manifest, dict) and bool(setup_command_errors(manifest)))
     formal = sum(1 for h in hooks if h.get("kind") == "formal_spec")
     visual = [h for h in hooks if h.get("kind") == "visual_diff"]
     summary.update({
@@ -521,7 +524,8 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
         time.sleep(0.02)
 
 
-def run_command_default(command: Any, cwd: Path, timeout: int, env: Optional[dict[str, str]] = None) -> dict[str, Any]:
+def run_command_default(command: Any, cwd: Path, timeout: int | float,
+                        env: Optional[dict[str, str]] = None) -> dict[str, Any]:
     started = time.monotonic()
     shell = isinstance(command, str)
     # A dedicated session/process group lets a timeout kill every descendant, not just `/bin/sh`.

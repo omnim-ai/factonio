@@ -49,9 +49,14 @@ from .schema import (
     SOURCE_EXTS as SOURCE_EXTS,
     VERIFY_MD_NAME as VERIFY_MD_NAME,
     VISUAL_META_KEYS as VISUAL_META_KEYS,
+    DEFAULT_SETUP_TIMEOUT as DEFAULT_SETUP_TIMEOUT,
+    MAX_SETUP_TIMEOUT as MAX_SETUP_TIMEOUT,
     glob_matches as glob_matches,
+    normalize_setup_receipt as normalize_setup_receipt,
     validate_hooks as validate_hooks,
     validate_sensitivity_probes as validate_sensitivity_probes,
+    validate_setup_command as validate_setup_command,
+    validate_setup_timeout as validate_setup_timeout,
 )
 from .markdown import (
     effective_hooks_and_phases as effective_hooks_and_phases,
@@ -147,6 +152,7 @@ _walk_files = _runtime.walk_files
 __all__ = [
     "CODE_HEALTH_META_KEYS",
     "DEFAULT_HOOK_TIMEOUT",
+    "DEFAULT_SETUP_TIMEOUT",
     "EXTRA_SECTIONS",
     "FORMAL_SPEC_META_KEYS",
     "FORMAL_SPEC_OPTIONAL_META_KEYS",
@@ -160,6 +166,7 @@ __all__ = [
     "MAX_FILE_BYTES",
     "MAX_OUTPUT_CHARS",
     "MAX_SCAN_FILES",
+    "MAX_SETUP_TIMEOUT",
     "MUTATION_META_KEYS",
     "MUTATION_PROOF_KEYS",
     "PHASE_KEYS",
@@ -181,6 +188,7 @@ __all__ = [
     "discover_harness",
     "effective_hooks_and_phases",
     "glob_matches",
+    "normalize_setup_receipt",
     "prove_probe_sensitivity",
     "prove_red_before_green",
     "render_verify_md",
@@ -194,5 +202,7 @@ __all__ = [
     "summarize_harness_readonly",
     "validate_hooks",
     "validate_sensitivity_probes",
+    "validate_setup_command",
+    "validate_setup_timeout",
     "verify_formal_trace",
 ]

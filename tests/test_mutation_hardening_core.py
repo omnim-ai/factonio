@@ -2552,6 +2552,75 @@ class TestHarnessSchemaUnitScopeHardening(_HsBase):
         self.assertEqual(hs._scope("a", "flat", error=""), {"unit": "a", "mode": "flat", "subdir": None, "errors": []})
 
 
+class TestHarnessSchemaSetupCommandHardening(_HsBase):
+    """`harness.schema` opt-in `setup_command` / `setup_timeout` and `normalize_setup_receipt`."""
+
+    SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0}
+    PASSED = {"ran": True, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False, "duration_s": 2.5}
+
+    def test_constants(self) -> None:
+        self.assertEqual((hs.DEFAULT_SETUP_TIMEOUT, hs.MAX_SETUP_TIMEOUT), (300, 1800))
+        self.assertEqual(hs.SETUP_STATUSES, ("skipped", "pass", "fail"))
+
+    def test_command_messages(self) -> None:
+        for bad in ([], "make", None, ("make",)):
+            self.assertValueError(lambda b=bad: hs.validate_setup_command(b),
+                                  f"setup_command must be a non-empty list of strings (an argv); got {bad!r}")
+        for argv, idx, item in ((["a", ""], 1, ""), ([" "], 0, " "), (["a", "b", "c\x00"], 2, "c\x00"),
+                                ([1], 0, 1), (["\t"], 0, "\t")):
+            self.assertValueError(lambda a=argv: hs.validate_setup_command(a),
+                                  f"setup_command[{idx}] must be a non-blank string without NUL bytes; got {item!r}")
+        self.assertValueError(lambda: hs.validate_setup_command(["a", "b\udfff"]),
+                              "setup_command[1] must be valid UTF-8 text (no lone surrogates); got 'b\\udfff'")
+        argv = [" x ", "Y", "\x01", "\U0001f600"]
+        out = hs.validate_setup_command(argv)
+        self.assertEqual(out, argv)
+        self.assertIsNot(out, argv)
+
+    def test_timeout_messages(self) -> None:
+        for good in (1800, 1800.0, 1, 0.001):
+            self.assertEqual(hs.validate_setup_timeout(good), good)
+        for bad in (1800.5, 1801, 0, -1, None, True, "5"):
+            self.assertValueError(lambda b=bad: hs.validate_setup_timeout(b),
+                                  f"setup_timeout must be a finite positive number of seconds <= 1800; got {bad!r}")
+
+    def test_setup_command_errors(self) -> None:
+        self.assertEqual(hs.setup_command_errors({"setup_command": ["a"], "setup_timeout": 1}), [])
+        self.assertEqual(hs.setup_command_errors({"setup_command": None, "setup_timeout": 0}), [
+            "harness.json setup_command must be a non-empty list of strings (an argv); got None",
+            "harness.json setup_timeout must be a finite positive number of seconds <= 1800; got 0",
+        ])
+        self.assertEqual(hs.setup_command_errors({"setup_timeout": None}), [
+            "harness.json setup_timeout must be a finite positive number of seconds <= 1800; got None"])
+        self.assertIn("harness.json setup_command must be a non-empty list of strings (an argv); got []",
+                      hs.manifest_metadata_errors({"setup_command": []}))
+
+    def test_receipt_skipped(self) -> None:
+        for raw in (None, [], "x", {}, {"ran": False, "ok": False, "status": "fail", "exit_code": 1}):
+            self.assertEqual(hs.normalize_setup_receipt(raw), self.SKIPPED)
+
+    def test_receipt_pass_and_each_fail_condition(self) -> None:
+        self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "stdout": "x"}), self.PASSED)
+        self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "duration_s": 0}),
+                         {**self.PASSED, "duration_s": 0.0})
+        for over in ({"ran": 1}, {"ok": None}, {"ok": 1}, {"status": "skipped"}, {"exit_code": 1},
+                     {"exit_code": 0.0}, {"exit_code": True}, {"timed_out": 0}, {"timed_out": True}):
+            out = hs.normalize_setup_receipt({**self.PASSED, **over})
+            self.assertEqual((out["ran"], out["status"], out["ok"]), (True, "fail", False), over)
+        out = hs.normalize_setup_receipt({**self.PASSED, "exit_code": -9, "timed_out": True, "duration_s": -1})
+        self.assertEqual(out, {"ran": True, "status": "fail", "ok": False, "exit_code": -9, "timed_out": True,
+                               "duration_s": 0.0})
+        self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "exit_code": "0"})["exit_code"], None)
+        self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "timed_out": 1})["timed_out"], False)
+
+    def test_receipt_duration_never_overflows(self) -> None:
+        for huge in (10**400, 2**1024, -(10**400)):
+            self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "duration_s": huge}), {**self.PASSED,
+                                                                                            "duration_s": 0.0})
+        out = hs.normalize_setup_receipt({**self.PASSED, "duration_s": 2**1023})["duration_s"]
+        self.assertEqual((type(out), out), (float, float(2**1023)))
+
+
 class TestHarnessMarkdownMetadataHardening(unittest.TestCase):
     def test_hook_metadata_md_empty(self) -> None:
         self.assertEqual(hm.hook_metadata_md({}), "")
