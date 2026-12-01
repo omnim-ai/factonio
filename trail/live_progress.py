@@ -276,9 +276,6 @@ def apply_progress_event(snapshot: Mapping[str, Any], event: Any, now_iso: str) 
         _formal_rollup(snap, now_iso)
     elif kind in ("hook_started", "hook_finished"):
         _on_hook_event(snap, event, now_iso)
-    elif kind == "scenarios_started":
-        count, timeout = event.get("count"), timeout_or_none(event.get("timeout_s"))
-        snap["active_timeout_s"] = timeout * count if timeout and type(count) is int and count > 0 else timeout
     return snap
 
 

@@ -195,6 +195,8 @@ class TestRunPhase3aLocal(unittest.TestCase):
             self.assertEqual(before, after)
             self.assertFalse((repo / "svc" / "core.py").exists(), "the registered checkout stays on main")
             self.assertTrue(res["harness_present"])
+            duration = res["local_layer_a"].pop("duration_s")  # additive Phase 3a wall-clock timing
+            self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
             self.assertEqual(res["local_layer_a"], {"status": "pass", "ran": True, "ok": True, "harness_valid": True,
                                                     "doctor_ok": True, "hooks_ok": True, "cqs_ok": True,
                                                     "formal_specs_in_sync": True})
