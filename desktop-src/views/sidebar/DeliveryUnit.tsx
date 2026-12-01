@@ -4,7 +4,7 @@ import { fmtDur } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
 import type { UnitStage } from '../../pure/sidebar'
-import { collapsedUnitAttentionSubtitle, summaryAt, unitDisplayTitle, unitGateSummary } from '../../pure/summaries'
+import { collapsedUnitAttentionSubtitle, panelAttentionSummary, unitDisplayTitle, unitGateSummary } from '../../pure/summaries'
 import type { AttentionSubtitle } from '../../pure/summaries'
 import { isAttention, unitAria } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -112,7 +112,7 @@ function unitSubtitle(p: DeliveryUnitProps): AttentionSubtitle | null {
     open: p.open,
     unit: p.unit,
     wsCards: p.ui.wsCards,
-    panelSummary: summaryAt(meta?.panel_summaries, p.panel?.id),
+    panelSummary: panelAttentionSummary(meta?.panel_summaries, p.panel),
     gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
     fallbacks: [p.panel?.dissent?.lead, p.unit.checks?.lead]
   })

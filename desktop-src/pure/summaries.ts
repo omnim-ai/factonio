@@ -108,6 +108,20 @@ export function rawDiagnostics(c: Card): RawDiagnostics {
 /** The ready summary stored under `key` of a `panel_summaries` / `gate_summaries` map. */
 export const summaryAt = (map: unknown, key: string | null | undefined): AttentionLine | null => (key ? attentionSummaryOf(own(map, key)) : null)
 
+const OPEN_PANEL_CONSENSUS: ReadonlySet<unknown> = new Set(['reject', 'inconclusive'])
+
+interface SummaryPanel { id: string; consensus: unknown; hasDisagreement?: boolean }
+
+/** A panel summary shows only while the panel currently disagrees or rejects / is inconclusive; never once it passes. */
+export function currentPanelSummary(panel: SummaryPanel, summary: AttentionLine | null | undefined): AttentionLine | null {
+  return summary && (panel.hasDisagreement || OPEN_PANEL_CONSENSUS.has(panel.consensus)) ? summary : null
+}
+
+/** The panel's ready `panel_summaries` entry, gated by `currentPanelSummary`. */
+export function panelAttentionSummary(panelSummaries: unknown, panel: SummaryPanel | null | undefined): AttentionLine | null {
+  return panel ? currentPanelSummary(panel, summaryAt(panelSummaries, panel.id)) : null
+}
+
 /** The Merge Gate hold summary of an unmerged PR unit (`<repo_lower>#<number>`). */
 export function unitGateSummary(gateSummaries: unknown, unit: { kind?: unknown; repo?: unknown; number?: unknown; merged?: unknown }): AttentionLine | null {
   const repo = token(unit.repo)
@@ -115,10 +129,16 @@ export function unitGateSummary(gateSummaries: unknown, unit: { kind?: unknown; 
   return summaryAt(gateSummaries, `${repo.toLowerCase()}#${unit.number}`)
 }
 
-// A ready summary replaces the card's deterministic callouts with one plain-English callout (the raw
-// text stays in the Card Drawer); a Watchdog summary is tagged `watchdog`.
-export function enhanceCardCallouts(card: Card, callouts: readonly CardCallout[]): SummaryCallout[] {
-  const s = attentionSummaryOf(card.attention_summary)
+// A card summary shows only while the card currently needs the user (a live callout, an unresolved
+// reject / inconclusive, or a live Watchdog alert): a verdict superseded on its unit keeps its `[]`.
+function summaryIsCurrent(card: Card, callouts: readonly CardCallout[], wsCards: Card[]): boolean {
+  return callouts.length > 0 || isAttention(card, wsCards) || fieldOf(card.attention_summary, 'kind') === 'watchdog_alert'
+}
+
+// A current ready summary replaces the card's deterministic callouts with one plain-English callout (the
+// raw text stays in the Card Drawer); a Watchdog summary is tagged `watchdog`.
+export function enhanceCardCallouts(card: Card, callouts: readonly CardCallout[], wsCards: Card[]): SummaryCallout[] {
+  const s = summaryIsCurrent(card, callouts, wsCards) ? attentionSummaryOf(card.attention_summary) : null
   if (!s) return callouts.map(co => ({ ...co, headline: null, detail: null }))
   const watchdog = fieldOf(card.attention_summary, 'kind') === 'watchdog_alert'
   const first = callouts[0] ?? { tone: watchdog ? 'danger' : 'warn', kind: 'attention', text: null }

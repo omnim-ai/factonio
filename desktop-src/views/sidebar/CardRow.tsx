@@ -195,7 +195,7 @@ export function CardRow(props: CardRowProps) {
     {[
       cardTop(c, f, { open, round, calmRunning, hidePhaseTag }),
       <h4 className="fc-sb-card-title" title={barrierStr(c.title) || title}>{title}</h4>,
-      ...enhanceCardCallouts(c, cardCallouts(c, wsCards)).map(cardCallout),
+      ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map(cardCallout),
       design ? <DesignApproval key={`design:${c.id}`} ctx={ctx} card={c} state={design} /> : null,
       open ? <CardDrawer key="drawer" ctx={ctx} card={c} id={drawerId} trail={trail} panel={panel} mode={mode} arena={arena} publish={publish} onReport={onReport} /> : null,
       cardFoot(props, f.ask, title, drawerId)

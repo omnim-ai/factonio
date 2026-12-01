@@ -7030,14 +7030,24 @@ function rawDiagnostics(c) {
   return { failure, fields: all.filter((f) => typeof f[2] === "string" && f[2].trim() !== "") };
 }
 var summaryAt = (map, key) => key ? attentionSummaryOf(own(map, key)) : null;
+var OPEN_PANEL_CONSENSUS = new Set(["reject", "inconclusive"]);
+function currentPanelSummary(panel, summary) {
+  return summary && (panel.hasDisagreement || OPEN_PANEL_CONSENSUS.has(panel.consensus)) ? summary : null;
+}
+function panelAttentionSummary(panelSummaries, panel) {
+  return panel ? currentPanelSummary(panel, summaryAt(panelSummaries, panel.id)) : null;
+}
 function unitGateSummary(gateSummaries, unit) {
   const repo = token(unit.repo);
   if (unit.kind !== "pr" || unit.merged || !repo || !posInt(unit.number))
     return null;
   return summaryAt(gateSummaries, `${repo.toLowerCase()}#${unit.number}`);
 }
-function enhanceCardCallouts(card, callouts) {
-  const s = attentionSummaryOf(card.attention_summary);
+function summaryIsCurrent(card, callouts, wsCards) {
+  return callouts.length > 0 || isAttention(card, wsCards) || fieldOf(card.attention_summary, "kind") === "watchdog_alert";
+}
+function enhanceCardCallouts(card, callouts, wsCards) {
+  const s = summaryIsCurrent(card, callouts, wsCards) ? attentionSummaryOf(card.attention_summary) : null;
   if (!s)
     return callouts.map((co) => ({ ...co, headline: null, detail: null }));
   const watchdog = fieldOf(card.attention_summary, "kind") === "watchdog_alert";
@@ -11511,7 +11521,7 @@ function CardRow(props) {
         title: barrierStr(c.title) || title,
         children: title
       }),
-      ...enhanceCardCallouts(c, cardCallouts(c, wsCards)).map(cardCallout),
+      ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map(cardCallout),
       design ? /* @__PURE__ */ jsx33(DesignApproval, {
         ctx,
         card: c,
@@ -11866,7 +11876,8 @@ function InlinePanelFoot({ ctx, panel: p, label, summary, plain, unitPr, action,
     ]
   });
 }
-function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, unitPr = null, summary }) {
+function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, unitPr = null, summary: served }) {
+  const summary = currentPanelSummary(p, served);
   const queryClient = useQueryClient();
   const [action, run] = useAction();
   const reeval = () => run(async () => {
@@ -12226,7 +12237,7 @@ function verifyView(a, stage) {
       showQuote: shouldShowPanelQuote(panel, cards),
       inline,
       unitPr,
-      summary: summaryAt(a.ui.meta?.panel_summaries, panel.id)
+      summary: panelAttentionSummary(a.ui.meta?.panel_summaries, panel)
     }, `panel:${panel.id}`) : null,
     cards.length || panel ? null : emptyVerifyNote(state)
   ];
@@ -12757,7 +12768,7 @@ function unitSubtitle(p) {
     open: p.open,
     unit: p.unit,
     wsCards: p.ui.wsCards,
-    panelSummary: summaryAt(meta?.panel_summaries, p.panel?.id),
+    panelSummary: panelAttentionSummary(meta?.panel_summaries, p.panel),
     gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
     fallbacks: [p.panel?.dissent?.lead, p.unit.checks?.lead]
   });

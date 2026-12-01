@@ -3,7 +3,7 @@ import fc from 'fast-check'
 import type { Card, TrailDecision, TrailFilters } from '../types/domain'
 import {
   MAX_DETAIL_CHARS, MAX_HEADLINE_CHARS, MAX_NAME_CHARS, SUMMARY_OFF_LABEL, attentionSummaryOf, cardDisplayTitle, clipLine,
-  collapsedUnitAttentionSubtitle, collapsedWorkstreamAttentionSubtitle, enhanceCardCallouts, formatSlotModelLabel,
+  collapsedUnitAttentionSubtitle, collapsedWorkstreamAttentionSubtitle, currentPanelSummary, enhanceCardCallouts, formatSlotModelLabel, panelAttentionSummary,
   matchesTrailQueryWithNames, rawDiagnostics, servedLine, summaryAt, trailWorkstreamLabel, unitGateSummary, workstreamNamesOf, unitDisplayTitle, unitStableKey, withNameSearch, workstreamDisplayName,
 } from './summaries'
 
@@ -178,23 +178,64 @@ describe('summaryAt / unitGateSummary', () => {
   })
 })
 
+describe('currentPanelSummary / panelAttentionSummary', () => {
+  const s = att('Vendors disagree on the fix')
+  const panel = (consensus: string, hasDisagreement = false) => ({ id: 'vp_1', consensus, hasDisagreement })
+  test('a summary shows while the panel disagrees or rejects / is inconclusive', () => {
+    for (const p of [panel('reject'), panel('inconclusive'), panel('pending', true), panel('pass', true)]) {
+      expect(currentPanelSummary(p, s)).toBe(s)
+      expect(panelAttentionSummary({ vp_1: s }, p)).toEqual(s)
+    }
+  })
+  test('a passing (or pending, agreeing) panel never shows its retained summary', () => {
+    for (const p of [panel('pass'), panel('pending'), { id: 'vp_1', consensus: 'pass' }]) {
+      expect(currentPanelSummary(p, s)).toBeNull()
+      expect(panelAttentionSummary({ vp_1: s }, p)).toBeNull()
+    }
+  })
+  test('no summary or no panel is null', () => {
+    expect(currentPanelSummary(panel('reject'), null)).toBeNull()
+    expect(currentPanelSummary(panel('reject'), undefined)).toBeNull()
+    expect(panelAttentionSummary({ vp_2: s }, panel('reject'))).toBeNull()
+    expect(panelAttentionSummary({ vp_1: s }, null)).toBeNull()
+    expect(panelAttentionSummary({ vp_1: s }, undefined)).toBeNull()
+  })
+})
+
 describe('enhanceCardCallouts', () => {
   const blocked = { tone: 'danger', kind: 'blocked', text: 'raw reason' }
   const error = { tone: 'danger', kind: 'error', text: 'raw error' }
+  const summarized = { ...att('Missing expiry check', 'Add an expiry guard.'), kind: 'card_attention' }
+  const pr = { repo: 'acme/api', number: 7, url: 'https://github.com/acme/api/pull/7' }
+  const impl = (id: string, at: number) => card({ id, phase: 'implement', status: 'done', pr, created_at: at })
+  const verdict = (o: Partial<Card>) => card({ id: 't_v', phase: 'verify-diff', status: 'done', pr, created_at: 2, parents: ['t_i'], attention_summary: summarized, ...o })
   test('without a summary the deterministic callouts pass through', () => {
-    expect(enhanceCardCallouts(card(), [blocked, error])).toEqual([{ ...blocked, headline: null, detail: null }, { ...error, headline: null, detail: null }])
-    expect(enhanceCardCallouts(card({ attention_summary: att('h'.repeat(81)) }), [blocked])).toEqual([{ ...blocked, headline: null, detail: null }])
-    expect(enhanceCardCallouts(card(), [])).toEqual([])
+    expect(enhanceCardCallouts(card(), [blocked, error], [])).toEqual([{ ...blocked, headline: null, detail: null }, { ...error, headline: null, detail: null }])
+    expect(enhanceCardCallouts(card({ attention_summary: att('h'.repeat(81)) }), [blocked], [])).toEqual([{ ...blocked, headline: null, detail: null }])
+    expect(enhanceCardCallouts(card(), [], [])).toEqual([])
   })
   test('a card summary replaces every callout with one plain-English callout', () => {
-    const c = card({ attention_summary: { ...att('Missing expiry check', 'Add an expiry guard.'), kind: 'card_attention' } })
-    expect(enhanceCardCallouts(c, [blocked, error])).toEqual([{ tone: 'danger', kind: 'blocked', text: 'raw reason', headline: 'Missing expiry check', detail: 'Add an expiry guard.' }])
-    expect(enhanceCardCallouts(c, [])).toEqual([{ tone: 'warn', kind: 'attention', text: null, headline: 'Missing expiry check', detail: 'Add an expiry guard.' }])
+    const c = card({ attention_summary: summarized })
+    expect(enhanceCardCallouts(c, [blocked, error], [c])).toEqual([{ tone: 'danger', kind: 'blocked', text: 'raw reason', headline: 'Missing expiry check', detail: 'Add an expiry guard.' }])
+  })
+  test('an unresolved inconclusive (no deterministic callout) gets an attention callout', () => {
+    const v = verdict({ verdict: 'inconclusive' })
+    expect(enhanceCardCallouts(v, [], [impl('t_i', 1), v])).toEqual([{ tone: 'warn', kind: 'attention', text: null, headline: 'Missing expiry check', detail: 'Add an expiry guard.' }])
+  })
+  test('a summarized verdict superseded by a newer Build or same-phase pass stays empty', () => {
+    for (const verdictWord of ['reject', 'inconclusive']) {
+      const v = verdict({ verdict: verdictWord })
+      expect(enhanceCardCallouts(v, [], [impl('t_i', 1), v, impl('t_i2', 3)])).toEqual([])
+      const pass = card({ id: 't_v2', phase: 'verify-diff', status: 'done', pr, verdict: 'pass', created_at: 3, parents: ['t_i'] })
+      expect(enhanceCardCallouts(v, [], [impl('t_i', 1), v, pass])).toEqual([])
+    }
+    // A settled card with no verdict and no callout keeps its summary out too.
+    expect(enhanceCardCallouts(card({ status: 'done', attention_summary: summarized }), [], [])).toEqual([])
   })
   test('a Watchdog summary is tagged watchdog', () => {
     const c = card({ status: 'running', attention_summary: { ...att('Worker stalled for 18m'), kind: 'watchdog_alert' } })
-    expect(enhanceCardCallouts(c, [])).toEqual([{ tone: 'danger', kind: 'watchdog', text: null, headline: 'Worker stalled for 18m', detail: 'Fix it and re-run the build.' }])
-    expect(enhanceCardCallouts(c, [{ tone: 'warn', kind: 'needs input', text: 'q' }])[0]).toMatchObject({ tone: 'warn', kind: 'watchdog', text: 'q' })
+    expect(enhanceCardCallouts(c, [], [c])).toEqual([{ tone: 'danger', kind: 'watchdog', text: null, headline: 'Worker stalled for 18m', detail: 'Fix it and re-run the build.' }])
+    expect(enhanceCardCallouts(c, [{ tone: 'warn', kind: 'needs input', text: 'q' }], [c])[0]).toMatchObject({ tone: 'warn', kind: 'watchdog', text: 'q' })
   })
 })
 

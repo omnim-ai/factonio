@@ -12,7 +12,7 @@ import { BUILD_WORD, CK_ICON, VF_WORD, checksWord, gateNodeView, retryTitle, wor
 import { calloutKindLabel, cardsOfStage, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageOfPhase, stageTone } from '../../pure/sidebar'
 import type { StageTone, UnitStage } from '../../pure/sidebar'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
-import { summaryAt, unitGateSummary } from '../../pure/summaries'
+import { panelAttentionSummary, unitGateSummary } from '../../pure/summaries'
 import { spotlightCardTitle } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card, CheckPillarRow, UnitChecks, WorkstreamMeta } from '../../types/domain'
@@ -153,7 +153,7 @@ function verifyView(a: DetailArgs, stage: 'code' | 'behavior'): DetailView {
   const unitPr = unitPrOf(a.unit)
   const body = [
     ...spotCards(a, cards),
-    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} tenant={a.ui.tenant} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} summary={summaryAt(a.ui.meta?.panel_summaries, panel.id)} /> : null,
+    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} tenant={a.ui.tenant} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} summary={panelAttentionSummary(a.ui.meta?.panel_summaries, panel)} /> : null,
     cards.length || panel ? null : emptyVerifyNote(state)
   ]
   return { title: `${stage === 'code' ? 'Code' : 'Behavior'} Check · ${wordOf(VF_WORD, state) ?? state}`, tone: stageTone(state), body, prInBody: inline && !!unitPr }

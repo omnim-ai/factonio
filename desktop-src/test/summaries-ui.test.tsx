@@ -28,10 +28,10 @@ const WS = {
   [CALM]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], display_name: 'Docs sweep', unit_names: { 'card:t_c1': 'Calm docs unit' } },
 }
 
-function mountSidebar(cards: unknown[], workstreams: unknown = WS): Mounted {
+function mountSidebar(cards: unknown[], workstreams: unknown = WS, decisions: unknown[] = []): Mounted {
   env.queryData = {
     cards: { data: { cards, workstreams }, isLoading: false, isError: false },
-    trail: { data: { decisions: [] }, isLoading: false, isError: false },
+    trail: { data: { decisions }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
@@ -45,6 +45,7 @@ const toggleWs = (m: Mounted, tree: unknown, tenant: string) => {
 
 // Imported after the harness has mocked the host modules.
 const { PhaseModelsTable } = await import('../views/settings/PhaseModelsTable')
+const { PanelStrip } = await import('../views/sidebar/PanelStrip')
 
 describe('Settings Summary row', () => {
   const row = (models: unknown) => {
@@ -187,6 +188,26 @@ describe('Cards, callouts and Raw details & diagnostics', () => {
     const raws = findAll(get(art, n => n.type === 'details'), n => n.type === 'dd').map(h => h.node.props['data-raw'])
     expect(raws).toEqual(['title', 'watchdog'])
   })
+
+  test('a summarized reject superseded by a newer Build or same-phase pass renders no callout in retry history', () => {
+    const rejectSummary = { ...att('Vendors disagree on the fix', 'OpenAI rejected the retry loop. Address it and re-run the Build.'), kind: 'card_attention' }
+    const impl = c({ id: 't_90i', phase: 'implement', title: '[implement] Capture retries', pr: pr(90), at: 1 })
+    const rej = c({ id: 't_90r', phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Code Check', pr: pr(90), parents: ['t_90i'], at: 2, summary: 'Retry loop re-captures.', attention_summary: rejectSummary })
+    const rebuild = c({ id: 't_90i2', phase: 'implement', title: '[implement] Fix round 1', pr: pr(90), parents: ['t_90r'], at: 3 })
+    const pass = c({ id: 't_90p', phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check', pr: pr(90), parents: ['t_90i2'], at: 4 })
+    for (const later of [[rebuild], [pass], [rebuild, pass]]) {
+      const m = mountSidebar([impl, rej, ...later], { [T]: { kind: 'feature', max_fix_rounds: 3 } })
+      const tree = openDrawer(m, selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#90', 'code'), 't_90r')
+      const art = get(tree, n => n.type === 'article' && n.props['data-id'] === 't_90r')
+      expect(findAll(art, hasCls('fc-sb-callout'))).toEqual([])
+      expect(normText(art)).not.toContain('Vendors disagree on the fix')
+    }
+    // The same reject while still unresolved keeps its plain-English callout.
+    const m = mountSidebar([impl, rej], { [T]: { kind: 'feature', max_fix_rounds: 3 } })
+    const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#90', 'code')
+    const co = get(get(tree, n => n.type === 'article' && n.props['data-id'] === 't_90r'), hasCls('fc-sb-callout'))
+    expect([co.props['data-kind'], normText(get(co, byCls('fc-sb-co-head')))]).toEqual(['rejected', 'Vendors disagree on the fix'])
+  })
 })
 
 describe('Panel disagreement and Merge Gate hold summaries', () => {
@@ -208,6 +229,30 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
     const off = mountSidebar(cards, meta({}))
     const plainTree = selectStage(off, expandDisclosures(off, off.render()), 'pr:acme/api#68', 'code')
     expect(find(get(plainTree, byCls('fc-sb-panel-foot')), hasCls('fc-sb-callout'))).toBeNull()
+  })
+
+  test('a passing panel never renders its retained disagreement summary (inline and strip modes)', () => {
+    const passLane = (id: string, vendor: string) => lane(id, vendor, 'pass')
+    const passCards = [impl, passLane('t_68da', 'anthropic'), passLane('t_68do', 'openai')]
+    const recorded = { id: 'd_pc68', tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result: 'pass', why: 'Panel', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: 'vp_3c19e0', lanes: ['t_68da', 't_68do'] } }
+    const cached = att('Vendors disagree on the fix', 'Anthropic passed while OpenAI rejected. Address the objection and re-evaluate.')
+    const m = mountSidebar(passCards, meta({ panel_summaries: { vp_3c19e0: cached } }), [recorded])
+    const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#68', 'code')
+    const foot = get(tree, byCls('fc-sb-panel-foot'))
+    expect([foot.props['data-consensus'], foot.props['data-disagree']]).toEqual(['pass', 'false'])
+    expect(find(foot, hasCls('fc-sb-callout'))).toBeNull()
+    expect(normText(foot)).not.toContain('Vendors disagree')
+    // The non-inline strip (a lane card not rendered above) gates the same summary.
+    const panel = { id: 'vp_3c19e0', consensus: 'pass', recorded: 'pass', lanes: [], decided: 2, vendors: ['anthropic', 'openai'], hasDisagreement: false, dissent: null, missingLaneIds: [], expectedLaneCount: 2, reason: null, createdAt: 0 }
+    const renderStrip = (props: Record<string, unknown>) => expand({ type: PanelStrip, props: { ctx: null, tenant: T, summary: cached, ...props }, key: null })
+    for (const inline of [false, true]) {
+      const strip = renderStrip({ panel, inline })
+      expect(findAll(strip, hasCls('fc-sb-callout'))).toEqual([])
+      expect(normText(strip)).not.toContain('Vendors disagree')
+      // The same summary still explains a rejected panel.
+      const rejected = renderStrip({ panel: { ...panel, consensus: 'reject' }, inline })
+      expect(normText(get(rejected, byCls('fc-sb-co-head')))).toBe('Vendors disagree on the fix')
+    }
   })
 
   test('the Merge Gate view shows a ready hold summary only for an unmerged PR unit', () => {
