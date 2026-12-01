@@ -35,6 +35,7 @@ export { evidencePills, isRoutineDecision, isAttentionDecision, trailTier, decis
 export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision } from './pure/decisions'
 export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
 export { retriesView, designOffSource } from './pure/repoCells'
+export { humanizeSnapshotSource, splitVerificationBadges } from './pure/labels'
 export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'
 
 export default {

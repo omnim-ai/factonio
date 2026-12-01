@@ -2,6 +2,7 @@ import type { KeyboardEvent, PointerEvent, ReactNode } from 'react'
 import { useState } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
 import { SPARK, fmtShortDate, plural, sparkPath, sparkPoints, sparkX } from '../../pure/formatters'
+import { humanizeSnapshotSource } from '../../pure/labels'
 import type { TrendSnapshot } from '../../types/domain'
 
 /** A `[lo, hi]` value domain for one sparkline series. */
@@ -23,8 +24,8 @@ export interface TrendMetric {
   delta: (d: number) => string
   flat: (d: number) => boolean
   sub?: (s: TrendSnapshot) => string
-  legend?: readonly [string, string]
-  legendText?: (s: TrendSnapshot) => string
+  /** One legend label per drawn series (primary first); every card has one so the rows align. */
+  legend: readonly [string, string?]
   read: (s: TrendSnapshot) => readonly SparkReadItem[]
 }
 
@@ -115,22 +116,21 @@ function sparkKeyIndex(key: string, hover: number | null, n: number) {
   return null
 }
 
-function sparkLegend(cfg: TrendMetric, last: TrendSnapshot) {
-  if (cfg.legend) {
-    return <div className="fc-spark-legend" aria-hidden="true">
-      <span key="a"><i />{cfg.legend[0]}</span>
-      <span key="b"><i data-s="2" />{cfg.legend[1]}</span>
-    </div>
-  }
-  return cfg.legendText
-    ? <div className="fc-spark-legend" aria-hidden="true"><span><i />{cfg.legendText(last)}</span></div>
-    : null
+function sparkLegend(cfg: TrendMetric) {
+  const [primary, secondary] = cfg.legend
+  return <div className="fc-spark-legend" aria-hidden="true">
+    <span key="a"><i data-s={cfg.metric === 'escape' ? 'warn' : undefined} />{primary}</span>
+    {secondary ? <span key="b"><i data-s="2" />{secondary}</span> : null}
+  </div>
 }
 
-function sparkReadout(cfg: TrendMetric, r: TrendSnapshot, readIdx: number, n: number): ReactNode[] {
+// Idle: a scrub hint (the Trends header already names the latest date). Scrubbing: that
+// snapshot's date, humanized source and values.
+function sparkReadout(cfg: TrendMetric, r: TrendSnapshot, scrubbing: boolean): ReactNode[] {
+  if (!scrubbing) return [<span key="hint" className="fc-spark-hint">{'Hover or use ← → to read a snapshot'}</span>]
   return [
-    <span key="d">{`${readIdx === n - 1 ? 'Latest · ' : ''}${fmtShortDate(r.ts)}`}</span>,
-    r.source ? <span key="s" className="fc-trail-pill">{String(r.source)}</span> : null,
+    <span key="d">{fmtShortDate(r.ts)}</span>,
+    r.source ? <span key="s" className="fc-trail-pill">{humanizeSnapshotSource(r.source)}</span> : null,
     ...cfg.read(r).map(([k, v, unit], i) => <span key={k || unit || i}>{k ? `${k} ` : null}<b key="v">{v}</b>{unit ? ` ${unit}` : null}</span>)
   ]
 }
@@ -176,9 +176,9 @@ export function SparkCard({ cfg, snaps }: { cfg: TrendMetric; snaps: readonly Tr
         {body}
       </svg>
     </div>
-    {sparkLegend(cfg, last)}
+    {sparkLegend(cfg)}
     <div className="fc-spark-read" aria-live="polite">
-      {sparkReadout(cfg, snapAt(snaps, readIdx), readIdx, n)}
+      {sparkReadout(cfg, snapAt(snaps, readIdx), hover != null)}
     </div>
   </div>
 }

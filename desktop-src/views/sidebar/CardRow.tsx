@@ -93,7 +93,7 @@ function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag
     {cardVendorTag(c)}
     {cardVerdictTag(c)}
     {round > 0 ? <span className="fc-sb-tag fc-sb-fixtag" data-tone="warn" title={`Retry ${round}`}>{`Retry ${round}`}</span> : null}
-    {rework && !open ? <span className="fc-sb-tag" data-tone="warn" title={`${c.runs} runs`}>{'rework'}</span> : null}
+    {rework && !open ? <span className="fc-sb-tag" data-tone="warn" title="Retried after a crash, timeout or rejection">{`${c.runs} runs`}</span> : null}
     <span className="fc-sb-dur" title={`Active ${fmtDur(c.active_duration_seconds)} · Wall ${fmtDur(c.elapsed_seconds)}`}>
       {fmtDur(dur)}
     </span>

@@ -1,17 +1,22 @@
 import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
 import { MODELS_QUERY_KEY, retryQuery } from '../../api/queries'
-import { useQuery, useQueryClient } from '../../api/runtime'
+import { host, useQuery, useQueryClient } from '../../api/runtime'
 import { GovRow } from '../../components/Banner'
 import { AlertIcon } from '../../components/Icons'
+import { DEFAULT_AUX_MODEL_ROUTE } from '../../pure/formatters'
 import type { ModelsStatusPayload } from '../../types/domain'
 import { PhaseModelsTable } from './PhaseModelsTable'
 import { VerifyPanelStatus } from './VerifyPanelStatus'
 
+// Deep link to Settings → Model → Auxiliary, where all five phase slots are configured.
 function AuxModelsNote() {
   return <p className="fc-aux-note">
-    {'Each phase uses an auxiliary model slot. Change models in '}
-    <strong>{'Auxiliary Models'}</strong>
-    {' (Settings → Model → Auxiliary); Factonio reads them here.'}
+    {'Phase models for Define, Design, Build, Verify, and Watchdog are configured in '}
+    <button type="button" className="fc-link" data-action="open-aux-models" title="Settings → Model → Auxiliary" onClick={() => host.navigate(DEFAULT_AUX_MODEL_ROUTE)}>
+      {'Auxiliary Models'}
+      <span className="fc-ext-cue" aria-hidden="true">{'↗'}</span>
+    </button>
+    {'.'}
   </p>
 }
 

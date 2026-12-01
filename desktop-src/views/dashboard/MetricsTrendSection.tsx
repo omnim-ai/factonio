@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
 import { HISTORY_LIMIT } from '../../pure/constants'
 import { finiteOrNull, fmtCount, fmtPct, fmtShortDate, maxOf, passDomain, plural, ptsDelta, trailMs } from '../../pure/formatters'
+import { humanizeSnapshotSource } from '../../pure/labels'
 import { describeSaveError } from '../../pure/repos'
 import type { Dict, TrendHistoryPayload, TrendSnapshot, TrendSummary } from '../../types/domain'
 import { SparkCard } from './SparkCard'
@@ -25,7 +26,7 @@ const TREND_METRICS: readonly TrendMetric[] = [
     delta: ptsDelta,
     flat: d => Math.round(d * 100) === 0,
     sub: s => `Behavior ${fmtPct(finiteOrNull(s.blackbox_pass_rate))}`,
-    legend: ['Code check', 'Behavior check'],
+    legend: ['Code Check', 'Behavior Check'],
     read: s => [['Code', fmtPct(finiteOrNull(s.diff_pass_rate))], ['Behavior', fmtPct(finiteOrNull(s.blackbox_pass_rate))]]
   },
   {
@@ -38,12 +39,13 @@ const TREND_METRICS: readonly TrendMetric[] = [
     fmt: fmtPct,
     delta: ptsDelta,
     flat: d => Math.round(d * 100) === 0,
+    legend: ['Escaped regressions'],
     read: s => [['Escape', fmtPct(finiteOrNull(s.escape_rate))]]
   },
   {
     metric: 'throughput',
     title: 'Workstreams / Throughput',
-    // One primary series: cards done (a different scale) lives in the legend and readout only.
+    // One primary series (workstreams); cards done (a different scale) is the headline aside only.
     a: s => finiteOrNull(s.workstreams_total),
     domains: as => [[0, maxOf(as) * 1.15 || 1]],
     upGood: true,
@@ -51,8 +53,8 @@ const TREND_METRICS: readonly TrendMetric[] = [
     delta: d => String(Math.abs(d)),
     flat: d => d === 0,
     sub: s => `${fmtCount(finiteOrNull(s.cards_done))} cards done`,
-    legendText: s => `Workstreams · ${fmtCount(finiteOrNull(s.cards_done))} cards done`,
-    read: s => [['', fmtCount(finiteOrNull(s.workstreams_total)), 'workstreams'], ['', fmtCount(finiteOrNull(s.cards_done)), 'cards done']]
+    legend: ['Workstreams'],
+    read: s => [['', fmtCount(finiteOrNull(s.workstreams_total)), 'workstreams'], ['', fmtCount(finiteOrNull(s.cards_done)), 'done']]
   }
 ]
 
@@ -85,14 +87,20 @@ function trendState(hasData: boolean, isError: boolean, count: number): TrendSta
   return count ? 'populated' : 'empty'
 }
 
-// `N snapshots · Mar 1 – Mar 9` (or `N of M snapshots` when the server capped the window).
+// `N snapshots · Latest · Mar 9` (or `N of M snapshots` when the server capped the window): the
+// one home of the latest date; the cards repeat a date only while a point is scrubbed.
 function trendSubtitle(summary: TrendSummary, snaps: readonly TrendSnapshot[]) {
   const reported = summary.snapshot_count
   const total = typeof reported === 'number' && Number.isFinite(reported) ? reported : snaps.length
+  const count = total > snaps.length ? `${snaps.length} of ${total} snapshots` : plural(snaps.length, 'snapshot', 'snapshots')
+  return `${count} · Latest · ${fmtShortDate(snaps[snaps.length - 1]?.ts)}`
+}
+
+// `Mar 1 – Mar 9` window tooltip for the header subtitle.
+function trendWindow(snaps: readonly TrendSnapshot[]) {
   const first = fmtShortDate(snaps[0]?.ts)
   const lastD = fmtShortDate(snaps[snaps.length - 1]?.ts)
-  const count = total > snaps.length ? `${snaps.length} of ${total} snapshots` : plural(snaps.length, 'snapshot', 'snapshots')
-  return `${count} · ${first}${snaps.length > 1 && lastD !== first ? ` – ${lastD}` : ''}`
+  return lastD === first ? first : `${first} – ${lastD}`
 }
 
 function countBySource(snaps: readonly TrendSnapshot[]) {
@@ -102,7 +110,7 @@ function countBySource(snaps: readonly TrendSnapshot[]) {
 function trendSources(summary: TrendSummary, snaps: readonly TrendSnapshot[]) {
   const bySrc = summary.by_source && typeof summary.by_source === 'object' ? summary.by_source : countBySource(snaps)
   return <div className="fc-trend-srcs" aria-label="Snapshots by source">
-    {Object.entries(bySrc).map(([k, v]) => <span key={k} className="fc-trail-pill"><span className="fc-trail-k">{k}</span>{` ${v}`}</span>)}
+    {Object.entries(bySrc).map(([k, v]) => <span key={k} className="fc-trail-pill" title={k}><span className="fc-trail-k">{humanizeSnapshotSource(k)}</span>{` ${v}`}</span>)}
   </div>
 }
 
@@ -167,7 +175,7 @@ export function MetricsTrendSection({ ctx, range }: { ctx: PluginContext; range:
 
   return <section className="fc-trend" aria-labelledby="fc-trend-h" aria-busy={state === 'loading' ? 'true' : undefined} data-state={state} data-stale={isError && hasData ? 'true' : undefined}>
     <div className="fc-trend-head">
-      <div><h2 id="fc-trend-h">{'Trends'}</h2>{sub ? <p className="fc-sec-sub">{sub}</p> : null}</div>
+      <div><h2 id="fc-trend-h">{'Trends'}</h2>{sub ? <p className="fc-sec-sub" data-field="trend-meta" title={populated ? trendWindow(snaps) : undefined}>{sub}</p> : null}</div>
       {populated ? trendSources(summary, snaps) : null}
     </div>
     {alert}

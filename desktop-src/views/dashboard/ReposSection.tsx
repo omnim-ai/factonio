@@ -267,7 +267,7 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
   if (repos.length === 0) {
     return <div className="fc-sec">
       <h2>{'Registered repositories'}</h2>
-      <EmptyState title="No repositories registered" description="Run `hermes factonio add owner/repo` or ask in chat to register a GitHub repo." />
+      <EmptyState title="No repositories registered" description="Run `hermes factonio add owner/repo` or ask in chat to register a GitHub repository." />
     </div>
   }
 

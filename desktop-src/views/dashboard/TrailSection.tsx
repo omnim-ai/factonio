@@ -75,7 +75,7 @@ function trailFilterChips(f: TrailViewFilters, wsLabel: (t: string) => string, m
   const chips: Array<TrailLedgerChip | null> = [
     f.preset !== 'all' ? ['preset', `preset: ${SIGNAL_PRESETS.find(x => x[0] === f.preset)?.[1]}`] : null,
     f.q ? ['q', `“${mentionsHoldout(f.q) ? '[redacted]' : f.q}”`] : null,
-    f.repo ? ['repo', `repo ${f.repo}`] : null,
+    f.repo ? ['repo', `repository ${f.repo}`] : null,
     f.tenant ? ['ws', [`workstream ${wsLabel(f.tenant)}`, isBadgedMode(modeKind(f.tenant)) ? <span key="m" className="fc-dh-mode">{modeKind(f.tenant)}</span> : null]] : null,
     f.phase ? ['phase', `phase ${phaseDisplayLabel(f.phase)}`] : null
   ]

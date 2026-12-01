@@ -157,7 +157,7 @@ export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publis
       ...(panel ? panelRows(c, panel, row) : []),
       ...row('runs', 'Runs', [
         <span key="n" className="fc-sb-mono">{String(c.runs ?? 1)}</span>,
-        rework ? <span key="rw" className="fc-sb-tag" data-tone="warn">{`Rework · ${c.runs} runs`}</span> : null
+        rework ? <span key="rw" className="fc-sb-tag" data-tone="warn">{`Retried · ${c.runs} runs`}</span> : null
       ]),
       ...row('active', 'Active', fmtDur(c.active_duration_seconds), { className: 'fc-sb-mono' }),
       ...row('wall', 'Wall', fmtDur(c.elapsed_seconds), { className: 'fc-sb-mono' }),

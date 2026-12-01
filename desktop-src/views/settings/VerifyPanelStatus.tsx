@@ -38,8 +38,8 @@ function vpMembers(entries: readonly (VerifyPanelStatusEntry | null)[], dups: re
     </ul>
   }
   return <p className="fc-vp-empty">
-    {'No panel members. Add ≥2 models from different vendors under '}
-    <span className="fc-mono">{'settings.verify_panel'}</span>
+    {'No panel members. Add ≥2 models from different vendors to the '}
+    <span className="fc-src-label" title="settings.verify_panel">{'panel config'}</span>
     {'.'}
   </p>
 }
@@ -55,12 +55,17 @@ function vpWarning(p: VerifyPanelStatusConfig, advisories: readonly string[]) {
   </div>
 }
 
+// The raw config key stays in the tooltip; visible copy says `Panel config`.
 function vpSource(p: VerifyPanelStatusConfig) {
-  return p.source && p.source !== 'unset' ? <span className="fc-vp-src" title="Config source">{String(p.source)}</span> : null
+  return p.source && p.source !== 'unset'
+    ? <span className="fc-vp-src fc-src-label" data-source={String(p.source)} title={`Config source: ${String(p.source)}`}>{'Panel config'}</span>
+    : null
 }
 
+const VP_SCOPE = 'Standard rigor uses the Verify phase model below; high rigor runs this multi-vendor Verification Panel.'
+
 function vpCard(p: VerifyPanelStatusConfig, defaultRigor: string | null | undefined) {
-  const title = <span className="fc-vp-title">{'Verification panel'}</span>
+  const title = <span className="fc-vp-title">{'Verification Panel'}</span>
   const entries = Array.isArray(p.entries) ? p.entries : []
   const dups = Array.isArray(p.duplicate_vendors) ? p.duplicate_vendors : []
   const advisories = Array.isArray(p.advisories) ? p.advisories : []
@@ -76,12 +81,13 @@ function vpCard(p: VerifyPanelStatusConfig, defaultRigor: string | null | undefi
     </div>
     {vpMembers(entries, dups)}
     {vpWarning(p, advisories)}
+    <p className="fc-vp-scope">{VP_SCOPE}</p>
   </div>
 }
 
 // GET /models `verify_panel` (config.validate_verify_panel) + `default_rigor`.
 export function VerifyPanelStatus({ query }: { query: UseQueryResult<ModelsStatusPayload> }) {
-  const title = <span className="fc-vp-title">{'Verification panel'}</span>
+  const title = <span className="fc-vp-title">{'Verification Panel'}</span>
   if (query?.isError && query?.data == null) return null
   if (query?.data == null) {
     return <div className="fc-card fc-vp" aria-busy="true" data-state="loading">
