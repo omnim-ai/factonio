@@ -5,14 +5,14 @@ import type { TrailAuditView } from './TrailAuditBanner'
 export function TrailHeader({ headingRef, hasData, loading, audit, total, onLog }: { headingRef: RefObject<HTMLHeadingElement | null>; hasData: boolean; loading: boolean; audit: TrailAuditView; total: number; onLog: () => void }) {
   return <div className="fc-sec-head">
     <div className="fc-trail-head-l">
-      <h2 id="fc-trail-h" ref={headingRef}>{'Decision History'}</h2>
+      <h2 id="fc-trail-h" ref={headingRef}>{'Decision Trail'}</h2>
       <p className="fc-sec-sub">
         {'Append-only decision ledger. Key decisions by default; routine gate ticks are folded.'}
       </p>
     </div>
     <div className="fc-dh-status">
       {hasData && audit.available && audit.clean
-            ? <span key="clean" className="fc-chip" data-tone="ok" data-field="audit-clean" title="trail --audit: 0 findings">
+            ? <span key="clean" className="fc-chip" data-tone="ok" data-field="audit-clean" title="Decision Trail audit: 0 findings">
               <Icon name="shieldOk" size={12} />
               {'Audit clean'}
             </span>

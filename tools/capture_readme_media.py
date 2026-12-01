@@ -1676,7 +1676,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
         await new Promise(r => setTimeout(r, 40));
         if (i === 0) {{
           document.getElementById('toast-root').innerHTML = '';
-          setCaption(1, 'Inspect per-repository settings — dashed pills inherit global defaults, solid pills are repo overrides');
+          setCaption(1, 'Inspect per-repository settings — quiet text inherits global defaults, solid pills are repository overrides');
           scrollToRepos();
         }} else if (i === 1) {{
           setCaption(2, 'Click Edit on omnim-ai/factonio to open the inline editor beneath the row');

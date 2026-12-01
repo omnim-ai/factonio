@@ -885,7 +885,7 @@ function readRepos(tree) {
   const rows = findAll(tbl.node, n => n.type === 'tr' && n.props['data-slug'] && n.props.className !== 'fc-repo-ed' && n.props.className !== 'fc-au-row').map(h => {
     const tr = h.node
     const tds = tr.props.children.filter(Boolean)
-    const tag = td => { const t = td && find(td, n => String(n.props.className || '').startsWith('fc-tag fc-tag--')); return t ? { cls: t.node.props.className, text: text(t.node).replace(/\s+/g, ' ').trim(), title: t.node.props.title } : null }
+    const tag = td => { const t = td && find(td, n => /^(fc-tag fc-tag--|fc-inh$)/.test(String(n.props.className || ''))); return t ? { cls: t.node.props.className, text: text(t.node).replace(/\s+/g, ' ').trim(), title: t.node.props.title } : null }
     const btn = find(tr, n => n.type === 'button' && n.props['data-action'] === 'edit-repo').node
     const byField = (td, f) => find(td, n => n.props['data-field'] === f)?.node || null
     // PR gates cell: `merge <v>` / `publish <v>` pills; `text` is the value only (`—` when unknown).
@@ -903,8 +903,11 @@ function readRepos(tree) {
       merge: pol(tds[2], 'merge_policy').text,
       mergeCell: pol(tds[2], 'merge_policy'),
       publish: pol(tds[2], 'publish_policy'),
-      rounds: text(roundsNode).trim(),
+      rounds: text(roundsNode).replace(/\s+/g, ' ').trim(),
       roundsClass: roundsNode ? roundsNode.props.className : null,
+      roundsSrc: roundsNode ? roundsNode.props['data-src'] ?? null : null,
+      gateLabels: findAll(tds[2], n => n.props.className === 'fc-gate-k').map(h => text(h.node).trim()),
+      harness: (() => { const h = find(tds[5], n => n.type === 'button' && n.props['data-action'] === 'audit-repo'); return h ? text(h.node).replace(/\s+/g, ' ').trim() : null })(),
       designField: tds[3].props['data-field'],
       provider: tag(byField(tds[3], 'design_provider')),
       approval: tag(byField(tds[3], 'design_approval')),
@@ -961,7 +964,8 @@ function readEditor(tree) {
     formLabel: form.props['aria-label'],
     busy: form.props['aria-busy'] || null,
     noValidate: form.props.noValidate,
-    identity: text(find(form, n => n.props.className === 'fc-ed-id').node).replace(/\s+/g, ' ').trim(),
+    identity: find(form, n => n.props.className === 'fc-ed-id') ? 'present' : null,
+    reset: text(btn('reset-edit')).trim(),
     fieldsetClass: fs.props.className,
     fieldsetDisabled: !!fs.props.disabled,
     fieldOrder: findAll(fs, n => n.props.className === 'fc-field').map(h => h.node.props['data-field']),
@@ -1031,7 +1035,7 @@ async function runReposScenarios(report) {
     sub: text(find(head.node, n => n.props.className === 'fc-sec-sub').node).replace(/\s+/g, ' ').trim(),
     subs: findAll(head.node, n => n.props.className === 'fc-sec-sub').map(h => text(h.node).replace(/\s+/g, ' ').trim()),
     legend: text(find(head.node, n => n.props.className === 'fc-legend').node).replace(/\s+/g, ' ').trim(),
-    legendTags: findAll(find(head.node, n => n.props.className === 'fc-legend').node, n => String(n.props.className || '').startsWith('fc-tag ')).map(h => h.node.props.className),
+    legendTags: findAll(find(head.node, n => n.props.className === 'fc-legend').node, n => /^(fc-tag |fc-inh$)/.test(String(n.props.className || ''))).map(h => h.node.props.className),
     buttons: allButtonLabels(head.node),
     editor: readEditor(tree)
   }
@@ -1370,6 +1374,9 @@ function readDhRow(h) {
       tabs: findAll(insp.node, n => n.type === 'button' && n.props['data-tab']).map(b => [b.node.props['data-tab'], b.node.props['aria-pressed']]),
       kv: (() => { const dl = find(insp.node, hasCls('fc-dh-kv')); if (!dl) return null; const out = {}; for (const dd of findAll(dl.node, n => n.type === 'dd')) out[dd.node.props['data-k']] = norm(dd.node); return out })(),
       json: (() => { const j = find(insp.node, hasCls('fc-dh-json')); return j ? text(j.node) : null })(),
+      order: (() => { const dl = find(insp.node, hasCls('fc-dh-kv')); return dl ? findAll(dl.node, n => n.type === 'dd').flatMap(h => hasCls('fc-dh-kv-sep')(h.node) ? ['|', h.node.props['data-k']] : [h.node.props['data-k']]) : null })(),
+      labels: (() => { const dl = find(insp.node, hasCls('fc-dh-kv')); return dl ? findAll(dl.node, n => n.type === 'dt').map(h => norm(h.node)) : null })(),
+      copy: (() => { const b = find(insp.node, byAttr('data-action', 'copy-decision-id')); return b ? norm(b.node) : null })(),
       supersede: !!find(insp.node, byAttr('data-action', 'supersede'))
     } : null
   }
@@ -1422,7 +1429,7 @@ function readTrail(tree) {
     }),
     rows: findAll(s, hasCls('fc-dh-row')).map(readDhRow),
     skeletons: findAll(s, hasCls('fc-dh-skel')).length,
-    srLoading: !!q(n => n.props.className === 'fc-trail-sr' && norm(n) === 'Loading decision history…'),
+    srLoading: !!q(n => n.props.className === 'fc-trail-sr' && norm(n) === 'Loading the Decision Trail…'),
     alert: alert ? { text: norm(alert.node), retry: !!find(alert.node, byAttr('data-action', 'retry')) } : null,
     box: stateBox ? {
       kind: stateBox.node.props['data-state'],
@@ -1617,7 +1624,7 @@ async function runTrailScenarios(report) {
       id: md.node.props['data-modal'], role: md.node.props.role, modal: md.node.props['aria-modal'], labelledBy: md.node.props['aria-labelledby'],
       title: norm(find(md.node, n => n.type === 'h2').node), busy: md.node.props['aria-busy'] ?? null,
       fields: Object.fromEntries(findAll(md.node, n => n.props['data-field'] && (n.type === 'div')).map(h => {
-        const ctl = find(h.node, n => ['input', 'select', 'textarea'].includes(n.type)).node
+        const ctl = (find(h.node, n => n.props.name === h.node.props['data-field']) || find(h.node, n => ['input', 'select', 'textarea'].includes(n.type))).node
         const err = find(h.node, hasCls('fc-field-err'))
         return [h.node.props['data-field'], { value: ctl.props.value, invalid: ctl.props['aria-invalid'] ?? null, err: err ? norm(err.node) : null, label: norm(find(h.node, n => n.type === 'label').node) }]
       })),
@@ -1628,6 +1635,10 @@ async function runTrailScenarios(report) {
       disc: (() => { const d = find(md.node, n => n.type === 'details'); return d ? { open: !!d.node.props.open, summary: norm(find(d.node, n => n.type === 'summary').node), expanded: find(d.node, n => n.type === 'summary').node.props['aria-expanded'], fields: findAll(d.node, n => n.type === 'div' && n.props['data-field']).map(h => h.node.props['data-field']) } : null })(),
       datalist: (() => { const d = find(md.node, n => n.type === 'datalist'); return d ? { id: d.node.props.id, options: findAll(d.node, n => n.type === 'option').map(o => o.node.props.value) } : null })(),
       decisionList: find(md.node, n => n.type === 'input' && n.props.name === 'decision')?.node.props.list ?? null,
+      presets: (() => { const p = find(md.node, n => n.type === 'select' && n.props.name === 'decision_preset'); return p ? { value: p.node.props.value, options: findAll(p.node, n => n.type === 'option').map(o => [o.node.props.value, norm(o.node)]) } : null })(),
+      decisionHint: (() => { const f = find(md.node, n => n.type === 'div' && n.props['data-field'] === 'decision'); const h = f && find(f.node, hasCls('fc-field-hint')); return h ? norm(h.node) : null })(),
+      attribution: (() => { const a = find(md.node, n => n.props['data-field'] === 'attribution'); return a ? norm(a.node) : null })(),
+      confirmTone: (() => { const c = find(md.node, hasCls('fc-confirm')); return c ? c.node.props['data-tone'] ?? null : null })(),
       selects: Object.fromEntries(['repo', 'tenant'].map(k => { const s = find(md.node, n => n.type === 'select' && n.props.name === k); return [k, s ? findAll(s.node, n => n.type === 'option').map(o => o.node.props.value) : null] })),
       note: (() => { const f = find(md.node, hasCls('fc-m-f')); return f ? norm(f.node) : null })(),
       text: norm(md.node)
@@ -1674,7 +1685,12 @@ async function runTrailScenarios(report) {
   await Promise.all(modalAction(tree, 'append-decision').results); tree = m.render()
   lg.invalid = readModal(tree)
   lg.restsInvalid = m.rests.filter(r => r.path === '/trail/decisions').length
-  setField(tree, 'decision', 'override_gate'); setField(tree, 'why', 'Flaky e2e accepted by owner.'); setField(tree, 'evidence', '{"pr_number": 12}'); setField(tree, 'card_id', 't_bcf5502a'); tree = m.render()
+  lg.invalidPhase = readModal(tree).fields.phase
+  setField(tree, 'phase', 'gate'); setField(tree, 'decision_preset', 'override_gate'); setField(tree, 'why', 'Flaky e2e accepted by owner.'); setField(tree, 'evidence', '{"pr_number": 12}'); setField(tree, 'card_id', 't_bcf5502a'); tree = m.render()
+  lg.preset = readModal(tree)
+  setField(tree, 'repo', 'acme-api'); tree = m.render()
+  lg.scoped = readModal(tree)
+  setField(tree, 'repo', ''); tree = m.render()
   let release
   m.setRest(async (p, opts) => {
     if (p === '/trail/decisions') {
@@ -1699,7 +1715,8 @@ async function runTrailScenarios(report) {
   // Error keeps entries; Escape closes and restores focus.
   m = mountDash(); tree = m.render()
   trailAction(tree, 'log-decision'); tree = m.render()
-  setField(tree, 'decision', 'note'); setField(tree, 'why', 'Context.'); setField(tree, 'confirm', true); tree = m.render()
+  setField(tree, 'decision_preset', '__custom'); tree = m.render()
+  setField(tree, 'phase', 'gate'); setField(tree, 'decision', 'note'); setField(tree, 'why', 'Context.'); setField(tree, 'confirm', true); tree = m.render()
   m.setRest(async p => { if (p === '/trail/decisions') throw new Error('422: {"detail":"phase is not allowed"}'); return {} })
   await Promise.all(modalAction(tree, 'append-decision').results); tree = m.render()
   lg.error = readModal(tree)
@@ -1719,6 +1736,7 @@ async function runTrailScenarios(report) {
   m = mountDash(); tree = m.render()
   trailAction(tree, 'log-decision'); tree = m.render()
   lg.buildOptions = findAll(find(modalOf(tree).node, n => n.type === 'select' && n.props.name === 'phase').node, n => n.type === 'option').map(o => [o.node.props.value, norm(o.node)])
+  setField(tree, 'decision_preset', '__custom'); tree = m.render()
   setField(tree, 'phase', 'implement'); setField(tree, 'decision', 'note'); setField(tree, 'why', 'Build context.'); setField(tree, 'confirm', true); tree = m.render()
   m.setRest(async (p, opts) => (p === '/trail/decisions' ? { ok: true, decision: dec({ id: 'd_human00003', ts: '2026-11-25T18:02:00.000000Z', phase: opts.body.phase, actor: 'human', decision: opts.body.decision, why: opts.body.why, result: 'noted' }) } : {}))
   await Promise.all(modalAction(tree, 'append-decision').results); tree = m.render()
@@ -2169,7 +2187,7 @@ const RIGOR_REPOS = [
 ]
 const readRigorCells = tree => Object.fromEntries(findAll(reposSec(tree).node, n => n.type === 'td' && n.props['data-field'] === 'default_rigor').map(h => {
   const tr = findAll(reposSec(tree).node, n => n.type === 'tr' && n.props['data-slug'] && n.props.className !== 'fc-repo-ed').find(r => find(r.node, x => x === h.node))
-  const t = find(h.node, n => String(n.props.className || '').startsWith('fc-tag fc-tag--')).node
+  const t = find(h.node, n => /^(fc-tag fc-tag--|fc-inh$)/.test(String(n.props.className || ''))).node
   return [tr.node.props['data-slug'], { cls: t.props.className, text: norm(t), title: t.props.title, rigor: t.props['data-rigor'] ?? null, glyph: !!find(t, n => n.type === 'svg') }]
 }))
 const cls = c => n => n.props && n.props.className === c
@@ -3381,7 +3399,10 @@ async function runControlPlaneScenarios(report) {
     const box = find(td, hasCls('fc-au')).node
     return {
       colSpan: td.props.colSpan, status: box.props['data-status'], id: box.props.id, label: box.props['aria-label'],
-      chips: findAll(box, n => n.props['data-field'] && n.props['data-field'] !== 'audit-note').map(h => [h.node.props['data-field'], norm(h.node), h.node.props['data-tone'] ?? null]),
+      chips: findAll(box, n => n.props['data-field'] && !['audit-note', 'audit-pass'].includes(n.props['data-field'])).map(h => [h.node.props['data-field'], norm(h.node), h.node.props['data-tone'] ?? null]),
+      pass: (() => { const p = find(box, byAttr('data-field', 'audit-pass')); return p ? norm(p.node) : null })(),
+      codes: findAll(box, n => n.type === 'li').flatMap(li => findAll(li.node, n => n.type === 'code').map(c => norm(c.node))),
+      copies: findAll(box, byAttr('data-action', 'copy-command')).map(b => [b.node.props['aria-label'], norm(b.node)]),
       sections: Object.fromEntries(findAll(box, n => n.type === 'section').map(h => [h.node.props['data-section'], { title: norm(find(h.node, n => n.type === 'h4').node), items: findAll(h.node, n => n.type === 'li').map(x => norm(x.node)) }])),
       banner: (() => { const b = find(box, hasCls('fc-banner')); return b ? norm(b.node) : null })(),
       text: norm(box)
@@ -4344,7 +4365,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(h["pillDup"], {"text": "openai · dup", "warn": True})
         self.assertEqual(h["pillUnknown"], {"text": "unknown", "warn": True})
         self.assertEqual(h["pillPrefixOnly"], {"text": "openai", "warn": False})
-        self.assertEqual(h["meta"], ["14 shown · 10 routine · 2 superseded hidden", "14 shown · 10 routine hidden", "14 shown", "3 shown · 1 superseded hidden", "0 shown", "0 shown"])
+        self.assertEqual(h["meta"], ["14 shown · 10 routine, 2 superseded hidden", "14 shown · 10 routine hidden", "14 shown", "3 shown · 1 superseded hidden", "0 shown", "0 shown"])
 
     # --- right-sidebar tab (beside Files): registration & reveal ----------
     def test_pane_registers_as_hideable_right_sidebar_tab_beside_files(self):
@@ -4887,14 +4908,14 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(d["queries"]["audit"], {"key": ["factonio", "trail", "audit", "all"], "interval": None})
         self.assertEqual(d["queries"]["polling"], ["factonio/trail/200"])
         self.assertEqual(d["restPaths"], ["/trail?limit=200", "/trail?limit=200&signal=key", "/trail/audit"])
-        # The Decisions tab mounts only Decision History (no KPIs, models or repos around it).
-        self.assertEqual(d["sectionOrder"], ["Decision History"])
+        # The Decisions tab mounts only the Decision Trail (no KPIs, models or repos around it).
+        self.assertEqual(d["sectionOrder"], ["Decision Trail"])
 
     def test_trail_dashboard_loading_state(self):
         t = self.report["trail"]["dashboard"]["loading"]
         self.assertEqual((t["state"], t["busy"], t["preset"]), ("loading", "true", "key"))
         self.assertEqual(t["labelledBy"], "fc-trail-h")
-        self.assertEqual(t["heading"], {"text": "Decision History", "id": "fc-trail-h"})
+        self.assertEqual(t["heading"], {"text": "Decision Trail", "id": "fc-trail-h"})
         self.assertEqual(t["sub"], "Append-only decision ledger. Key decisions by default; routine gate ticks are folded.")
         self.assertEqual(t["skeletons"], 5)
         self.assertTrue(t["srLoading"])
@@ -4998,9 +5019,19 @@ class TestDesktopPlugin(unittest.TestCase):
         insp = e["insp"]
         self.assertEqual(insp["id"], "insp-d_f012c8a47b99")
         self.assertEqual(insp["tabs"], [["fields", "true"], ["json", "false"]])
-        self.assertEqual(insp["kv"]["why"], "Squash-merged PR #12 after GraphQL readback confirmed all four gate tiers green.")
+        # Evidence first, a hairline, then labelled record fields; `why` stays on the row, empty rows are omitted.
+        self.assertNotIn("why", insp["kv"])
         self.assertEqual(insp["kv"]["evidence.tests_passed"], "114")
         self.assertEqual(insp["kv"]["decision"], "pr_merged")
+        sep = insp["order"].index("|")
+        self.assertTrue(all(k.startswith("evidence.") for k in insp["order"][:sep]))
+        self.assertTrue(sep > 0 and not any(k.startswith("evidence.") for k in insp["order"][sep + 1:]))
+        self.assertEqual(insp["order"][sep + 1], "id")
+        self.assertNotIn("—", insp["kv"].values())
+        self.assertIn("Decision ID", insp["labels"])
+        self.assertIn("Timestamp", insp["labels"])
+        self.assertNotIn("ts", insp["labels"])
+        self.assertEqual(insp["copy"], "Copy ID")
         self.assertTrue(insp["supersede"])
         self.assertEqual(d["expandedJson"]["tabs"], [["fields", "false"], ["json", "true"]])
         self.assertIn('"id": "d_f012c8a47b99"', d["expandedJson"]["json"])
@@ -5046,7 +5077,10 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(pv["pill"], {"text": "build", "title": "build", "phase": "implement"})
         self.assertEqual(bv["noMatch"]["chips"], ["workstream wave-2-watchdog-liveness", "phase build"])
         lg = self.report["trail"]["dashboard"]["logModal"]
-        self.assertIn(["implement", "build"], lg["buildOptions"])
+        # Title Case labels over canonical lowercase wire values; the Phase starts empty.
+        self.assertEqual(lg["buildOptions"][0], ["", "Select phase…"])
+        self.assertIn(["implement", "Build"], lg["buildOptions"])
+        self.assertIn(["gate", "Gate"], lg["buildOptions"])
         self.assertNotIn("implement", [label for _, label in lg["buildOptions"]])
         self.assertEqual(lg["buildBody"], ["implement"])
         self.assertEqual(lg["buildQuote"]["target"], "d_11aa82b90c3e")
@@ -5068,7 +5102,8 @@ class TestDesktopPlugin(unittest.TestCase):
         a = c["audit"]
         self.assertEqual(a["expanded"], "false")
         self.assertTrue(a["head"].startswith("Audit findings · 3"))
-        self.assertTrue(a["head"].endswith("trail --audit · 8 inspected"))
+        self.assertTrue(a["head"].endswith(" 8 inspected"))
+        self.assertNotIn("trail --audit", a["head"])
         self.assertEqual(a["cats"], [["gate_loosening", "gate loosening 1", "bad"], ["weak_evidence", "weak evidence 1", "warn"], ["missing_evidence", "missing evidence 1", "warn"]])
         self.assertEqual(a["items"], [])
         flagged = self._row(c, "d_f012c8a47b99")
@@ -5121,17 +5156,26 @@ class TestDesktopPlugin(unittest.TestCase):
         o = lg["open"]
         self.assertEqual((o["id"], o["role"], o["modal"], o["labelledBy"], o["title"]), ("fc-hd", "dialog", "true", "fc-hd-t", "Log decision"))
         self.assertEqual(list(o["fields"]), ["phase", "decision", "why", "result", "card_id", "repo", "tenant", "evidence"])
-        self.assertEqual(o["fields"]["phase"]["value"], "gate")
-        self.assertIn("retro", o["text"])
+        self.assertEqual(o["fields"]["phase"]["value"], "", "Phase starts empty: an explicit choice is required")
+        self.assertEqual(lg["invalidPhase"]["err"], "Choose a phase.")
+        self.assertIn("Retro", o["text"])
         self.assertFalse(o["confirm"])
         self.assertEqual(o["go"], {"text": "Log decision", "disabled": True, "action": "append-decision"})
         # Three required fields upfront; optional context collapsed behind one disclosure.
         self.assertEqual(o["disc"], {"open": False, "summary": "Context & evidence (optional)", "expanded": "false", "fields": ["result", "card_id", "repo", "tenant", "evidence"]})
-        self.assertEqual(o["datalist"], {"id": "fc-hd-decision-presets", "options": ["approve_design", "request_design_revision", "override_gate", "accept_risk", "start_workstream"]})
-        self.assertEqual(o["decisionList"], "fc-hd-decision-presets")
+        # Human-readable presets mapped to canonical codes; Custom code… keeps free-text codes possible.
+        self.assertIsNone(o["datalist"])
+        self.assertIsNone(o["decisionList"], "the free-text code input appears only for Custom code…")
+        self.assertEqual(o["presets"], {"value": "", "options": [["", "Choose a decision…"], ["approve_design", "Approve design"], ["request_design_revision", "Request design revision"], ["override_gate", "Override merge gate"], ["accept_risk", "Accept risk"], ["start_workstream", "Start workstream"], ["__custom", "Custom code…"]]})
+        self.assertEqual(lg["preset"]["presets"]["value"], "override_gate")
+        self.assertEqual(lg["preset"]["decisionHint"], "Recorded as override_gate")
+        self.assertEqual(lg["preset"]["confirmTone"], "warn", "risky overrides get the amber confirmation surface")
+        self.assertIsNone(o["confirmTone"], "the default confirmation surface is neutral, never a success tint")
+        self.assertEqual(o["attribution"], "Logging as human · no repository or workstream")
+        self.assertEqual(lg["scoped"]["attribution"], "Logging as human · acme-api")
         self.assertEqual(o["selects"], {"repo": ["", "acme-api", "omnim-ai-factonio"], "tenant": ["", "acme-api-i42", "omnim-ai-factonio-wave-2-watchdog-liveness"]})
-        self.assertIn("I confirm this logs a permanent decision attributed to me.", o["text"])
-        for jargon in ("trail.db", "actor: human", "immutable"):
+        self.assertIn("I confirm this decision is attributed to me in the Decision Trail (append-only; can be superseded later).", o["text"])
+        for jargon in ("trail.db", "trail --audit", "actor: human", "immutable"):
             self.assertNotIn(jargon, o["text"])
         self.assertEqual(o["note"], "Cancel Log decision")
         self.assertEqual((lg["discToggled"]["open"], lg["discToggled"]["expanded"]), (True, "true"))
@@ -5515,12 +5559,13 @@ class TestDesktopPlugin(unittest.TestCase):
         # One concise global-defaults line replaces the 3-line prose block.
         self.assertEqual(r["sub"], "Global defaults: merge auto · publish ask · 3 retries · design hermes (ask) · rigor standard")
         self.assertEqual(r["subs"], [r["sub"]])
-        self.assertTrue(r["wrapped"])  # .fc-repos-wrap scrolls the 720px table on narrow containers
+        self.assertTrue(r["wrapped"])  # .fc-repos-wrap scrolls the 900px table on narrow containers
         self.assertEqual(r["legend"], "override inherited")
-        self.assertEqual(r["legendTags"], ["fc-tag fc-tag--set", "fc-tag fc-tag--inherit"])
+        # Inherited defaults are quiet borderless text; overrides are solid pills.
+        self.assertEqual(r["legendTags"], ["fc-tag fc-tag--set", "fc-inh"])
         self.assertEqual(r["tableClass"], "fc-table fc-repos")
         self.assertEqual(r["cols"], ["fc-col-repo", "fc-col-branch", "fc-col-gates", "fc-col-design", "fc-col-rigor", "fc-col-act"])
-        self.assertEqual([h["text"] for h in r["headers"]], ["Repository", "Branch", "PR gates merge · publish · retries · CI", "Design", "Rigor", "Harness & actions"])
+        self.assertEqual([h["text"] for h in r["headers"]], ["Repository", "Branch", "Merge Gate", "Design", "Rigor", "Harness and actions"])
         self.assertEqual(r["headers"][5]["className"], "fc-act")
         self.assertEqual(r["order"], ["row:tozes-factonio", "row:acme-web-dashboard", "row:acme-cli-tools"])
         self.assertIsNone(r["editor"])
@@ -5530,25 +5575,28 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_repos_rows_show_all_parameters_and_inherited_vs_override(self):
         rows = {row["slug"]: row for row in self.report["repos"]["read"]["rows"]}
         a = rows["tozes-factonio"]
-        self.assertEqual((a["repo"], a["path"], a["branch"], a["merge"], a["rounds"]), ("tozes/factonio", "/home/tozes/dev/factonio", "main", "auto", "3 retries"))
-        self.assertEqual((a["gatesField"], a["designField"], a["roundsClass"]), ("gates", "design", "fc-pol fc-pol--n"))
+        self.assertEqual((a["repo"], a["path"], a["branch"], a["merge"], a["rounds"]), ("tozes/factonio", "/home/tozes/dev/factonio", "main", "auto", "3 (inherited)"))
+        # A retry limit equal to the global default reads as inherited quiet text.
+        self.assertEqual((a["gatesField"], a["designField"], a["roundsClass"], a["roundsSrc"]), ("gates", "design", "fc-inh", "inherit"))
+        self.assertEqual(a["gateLabels"], ["Merge", "Publish", "Retries"])
         self.assertEqual(a["branchTitle"], "main")
-        self.assertEqual(a["provider"], {"cls": "fc-tag fc-tag--inherit", "text": "hermes (inherited)", "title": "Inherited from global default; resolves to hermes"})
-        self.assertEqual(a["approval"], {"cls": "fc-tag fc-tag--inherit", "text": "ask (inherited)", "title": "Inherited from global default"})
+        self.assertEqual(a["provider"], {"cls": "fc-inh", "text": "hermes (inherited)", "title": "Inherited from global default; resolves to hermes"})
+        self.assertEqual(a["approval"], {"cls": "fc-inh", "text": "ask (inherited)", "title": "Inherited from global default"})
         self.assertEqual(a["cells"], 6)
         self.assertEqual(a["mergeCell"], {"field": "merge_policy", "text": "auto", "pol": "auto", "title": "auto: merges automatically", "tag": False})
         self.assertEqual(a["publish"], {"field": "publish_policy", "text": "auto", "pol": "auto", "title": "auto: publishes automatically", "tag": False})
         b = rows["acme-web-dashboard"]
         self.assertEqual(b["mergeCell"], {"field": "merge_policy", "text": "ask", "pol": "ask", "title": "ask: waits for your approval to merge", "tag": False})
         self.assertEqual(b["publish"], {"field": "publish_policy", "text": "ask", "pol": "ask", "title": "ask: waits for your approval to publish", "tag": False})
-        self.assertEqual(b["rounds"], "5 retries")
+        self.assertEqual((b["rounds"], b["roundsClass"], b["roundsSrc"]), ("5", "fc-tag fc-tag--set", "set"))
         self.assertEqual(b["provider"], {"cls": "fc-tag fc-tag--set", "text": "hermes", "title": "Repository override"})
         self.assertEqual(b["approval"], {"cls": "fc-tag fc-tag--set", "text": "auto", "title": "Repository override"})
-        # Design off collapses to one compact `off` tag (approval is moot).
+        # An explicit Design off collapses to one solid `Design: off` override pill (approval is moot).
         c = rows["acme-cli-tools"]
-        self.assertEqual(c["provider"], {"cls": "fc-tag fc-tag--off", "text": "off", "title": "Design phase skipped (repository override)"})
+        self.assertEqual(c["provider"], {"cls": "fc-tag fc-tag--set", "text": "Design: off", "title": "Design phase skipped (repository override)"})
         self.assertIsNone(c["approval"])
-        self.assertEqual(c["designText"], "off")
+        self.assertEqual(c["designText"], "Design: off")
+        self.assertEqual((c["rounds"], c["roundsSrc"]), ("2", "set"))
         for slug, row in rows.items():
             with self.subTest(slug=slug):
                 self.assertEqual(row["edit"]["label"], "Edit")
@@ -5702,7 +5750,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(ed["colSpan"], 6)
         self.assertEqual(ed["formLabel"], "Edit settings for tozes/factonio")
         self.assertTrue(ed["noValidate"])
-        self.assertEqual(ed["identity"], "Editing tozes/factonio /home/tozes/dev/factonio")
+        self.assertIsNone(ed["identity"], "the redundant `Editing <repo>` bar is gone")
+        self.assertEqual(ed["reset"], "Discard edits")
         # Two semantic rows: policy (4) then design + rigor (3); Default rigor is never orphaned.
         self.assertEqual(ed["rows"], [["fc-ed-row fc-ed-row--4", ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds"]], ["fc-ed-row fc-ed-row--3", ["design_provider", "design_approval", "default_rigor"]]])
         self.assertEqual(ed["fieldsetClass"], "fc-ed-grid")
@@ -5940,13 +5989,14 @@ class TestDesktopPlugin(unittest.TestCase):
         styles = _styles_sheet(source)
         self.assertNotRegex(styles, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(")
         for needed in (
-            ".fc-repos-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--ui-stroke-secondary);",
-            ".fc-repos { table-layout: fixed; min-width: 720px; }",
-            ".fc-col-act { width: 23%; }",  # harness pill + Edit/Close share one line without clipping
-            ".fc-col-gates { width: 21%; }",  # merge · publish · retries · CI pre-gate pills
+            ".fc-repos-wrap { position: relative; max-width: 100%; border: 1px solid var(--ui-stroke-secondary);",
+            ".fc-repos-scroll { overflow-x: auto; max-width: 100%; }",
+            '.fc-repos-wrap[data-more="true"]::after { opacity: 1; }',
+            ".fc-repos { table-layout: fixed; min-width: 900px; }",
+            ".fc-col-gates { width: 17%; }",  # Merge Gate label / value stack
             "position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box;",
-            ".fc-ed-row--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }",
-            ".fc-ed-row--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }",
+            # One balanced track set for both editor rows: wide branch / provider, narrow retries / CI.
+            ".fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }",
             '@container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }',
             ".fc-pol::before",
             ".fc-pol:not([data-pol])::before { display: none; }",
@@ -5955,11 +6005,10 @@ class TestDesktopPlugin(unittest.TestCase):
             "color-mix(in srgb, var(--ui-text-secondary) 58%, transparent)",
         ):
             self.assertIn(needed, styles)
-        widths = dict(re.findall(r"\.fc-col-([a-z]+) \{ width: (\d+)%; \}", styles))
-        self.assertEqual(
-            widths,
-            {"repo": "22", "branch": "9", "gates": "21", "design": "15", "rigor": "10", "act": "23"},
-        )
+        # Explicit minimums keep `standard` (Rigor) and long branch names unclipped at an 840px window;
+        # the Harness / actions column takes the remainder.
+        widths = dict(re.findall(r"\.fc-col-([a-z]+) \{ width: (\d+(?:%|px)); \}", styles))
+        self.assertEqual(widths, {"repo": "18%", "branch": "128px", "gates": "17%", "design": "150px", "rigor": "96px"})
         q = r"['\"]"
         tone_head = r"\s*,\s*".join(rf"{k}:\s*{q}ok{q}" for k in ("merged", "pass", "approved", "ready", "published"))
         self.assertRegex(source, rf"(?:const|var) TRAIL_TONE = \{{\s*{tone_head},")
@@ -5976,7 +6025,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertGreater(len(rules), 30)
         for line in rules:
             self.assertNotRegex(line, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", line)
-        for needed in (".fc-tag--inherit", ".fc-tag--set", "border: 1px dashed", ".fc-ed-grid", "@container (max-width: 640px)", '.fc-input[aria-invalid="true"]', ".fc-spin", ".fc-alert"):
+        self.assertNotIn(".fc-tag--inherit", styles, "no dashed inherited pills")
+        for needed in (".fc-inh {", ".fc-tag--set", ".fc-ed-grid", "@container (max-width: 640px)", '.fc-input[aria-invalid="true"]', ".fc-spin", ".fc-alert"):
             self.assertIn(needed, styles)
 
     # --- v0.2.0 polish: default_rigor ------------------------------------------
@@ -5985,13 +6035,13 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(r["sub"].startswith("Global defaults: merge auto · "))
         self.assertTrue(r["sub"].endswith(" · rigor standard"))
         cells = r["cells"]
-        self.assertEqual(cells["tozes-factonio"], {"cls": "fc-tag fc-tag--inherit", "text": "standard (inherited)", "title": "Inherited from global default", "rigor": None, "glyph": False})
+        self.assertEqual(cells["tozes-factonio"], {"cls": "fc-inh", "text": "standard (inherited)", "title": "Inherited from global default", "rigor": None, "glyph": False})
         self.assertEqual(cells["acme-web-dashboard"], {"cls": "fc-tag fc-tag--set", "text": "high", "title": "Repository override · multi-vendor panel", "rigor": "high", "glyph": True})
         self.assertEqual(cells["acme-cli-tools"], {"cls": "fc-tag fc-tag--set", "text": "standard", "title": "Repository override", "rigor": "standard", "glyph": False})
         # Older backends without default_rigor still render an inherited badge.
         for slug, cell in r["legacyCells"].items():
             with self.subTest(slug=slug):
-                self.assertEqual(cell["cls"], "fc-tag fc-tag--inherit")
+                self.assertEqual(cell["cls"], "fc-inh")
                 self.assertEqual(cell["text"], "standard (inherited)")
 
     def test_repo_editor_default_rigor_field_dirty_tracking_and_hints(self):
@@ -6003,7 +6053,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(f["describedBy"], f["hint"]["id"])
         self.assertEqual(f["value"], "")
         self.assertEqual(f["options"], [["", "Inherit (standard)"], ["standard", "Standard"], ["high", "High (multi-vendor panel)"]])
-        self.assertEqual(f["hint"]["text"], "Single cross-model code check + behavior check. (inherited)")
+        self.assertEqual(f["hint"]["text"], "Single cross-model code check + behavior check.", "no redundant (inherited) suffix")
         h = r["high"]
         self.assertEqual(h["field"]["value"], "high")
         self.assertEqual(h["field"]["hint"]["text"], "Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.")
@@ -6014,7 +6064,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(r["revert"]["save"]["disabled"])
         self.assertEqual(r["standardHint"]["text"], "Single cross-model code check + behavior check.")
         self.assertEqual(r["openedHigh"]["value"], "high")
-        self.assertEqual(r["inheritHint"]["text"], "Single cross-model code check + behavior check. (inherited)")
+        self.assertEqual(r["inheritHint"]["text"], "Single cross-model code check + behavior check.")
         self.assertEqual(r["twoDirty"], "2 unsaved changes · merge policy, rigor")
 
     def test_repo_editor_default_rigor_patch_bodies(self):
@@ -6383,11 +6433,12 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertIn("--fc-sb-warn: var(--fc-warn);", styles)
         self.assertNotIn("#f59e0b", styles)
         for needed in (".fc-grid--6", ".fc-kpi-bar", ".fc-trend-grid", ".fc-spark-line", "vector-effect: non-scaling-stroke", ".fc-vp-warn",
-                       ".fc-col-rigor { width: 10%; }", ".fc-sb-panel", '.fc-sb-dot[data-status="inconclusive"]', '.fc-sb-card[data-attn="warn"]',
+                       ".fc-col-rigor { width: 96px; }", ".fc-sb-panel", '.fc-sb-dot[data-status="inconclusive"]', '.fc-sb-card[data-attn="warn"]',
                        "@container (max-width: 700px)", ".fc-trend-skel span, .fc-vp-skel { animation: none !important; }"):
             self.assertIn(needed, styles)
+        # Percentage columns leave the remainder (beyond the fixed Branch / Rigor minimums) to Harness.
         cols = re.findall(r"\.fc-col-[a-z]+ \{ width: (\d+)%; \}", styles)
-        self.assertEqual(sum(int(c) for c in cols), 100)
+        self.assertEqual(sum(int(c) for c in cols), 35)
         imports = _bundle_imports(source)
         self.assertTrue(imports, "expected the bundle's static imports")
         for imp in imports:
@@ -6689,7 +6740,7 @@ class TestDesktopPlugin(unittest.TestCase):
             '.fc-sb-arena .fc-sb-callout[data-kind="blocked"] { color: color-mix(in srgb, var(--dt-destructive) 48%, var(--ui-text-primary)); }',
             '.fc-sb-drawer dd[data-field="arena"] { flex-wrap: wrap;',
             '.fc-harness[data-state="error"]',
-            '.fc-harness[data-state="absent"] { border-style: dashed;',
+            '.fc-harness[data-state="absent"] { border-color: var(--ui-stroke-tertiary);',
         ):
             self.assertIn(needed, block)
         # The full STYLES sheet stays free of colour literals too.
@@ -6888,7 +6939,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(s["approveNote"], "Anything the builder should know")
         a = s["approved"]
         self.assertEqual(a["state"], "approved")
-        self.assertEqual(a["text"], "approved Design approved by you · just now · d_appr0001 appended to trail.db")
+        self.assertEqual(a["text"], "approved Design approved by you · just now · d_appr0001 logged to the Decision Trail")
         self.assertEqual(a["rests"], [{"decision": "approve_design", "phase": "design", "why": "Ship it.", "confirmed": True, "tenant": "omnim-ai-factonio-design-review", "card_id": "t_dsg"}])
         self.assertEqual(a["invalidated"], ["factonio/trail"])
 
@@ -6904,25 +6955,38 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_cp_repo_harness_audit_drawer(self):
         a = self.report["cp"]["repoAudit"]
-        self.assertEqual(a["headers"], ["Harness & actions"])
+        self.assertEqual(a["headers"], ["Harness and actions"])
         self.assertEqual(a["actions"], [["audit-repo", "edit-repo"]])
-        # The read-only `.git/index` note moved from the table header into the drawer.
+        # The read-only note describes the committed-state comparison, never `.git/index`.
         self.assertFalse(a["noteBeforeOpen"])
-        self.assertEqual(a["note"], "Read-only. The audit reads committed files through .git/index and never changes the working tree.")
-        self.assertEqual(a["drawerButtons"], ["re-audit", "close-audit"])
+        self.assertEqual(a["note"], "Read-only. Compares .factonio/ against the committed repository state without modifying any files.")
+        self.assertNotIn(".git/index", a["note"])
+        self.assertEqual(a["drawerButtons"], ["re-audit", "close-audit", "copy-command"])
         b = a["busy"]
         self.assertEqual(b["drawer"]["colSpan"], 6)
         self.assertEqual(b["drawer"]["status"], "busy")
-        self.assertIn("read-only, no repo files touched", b["drawer"]["text"])
+        self.assertIn("read-only, no repository files touched", b["drawer"]["text"])
         self.assertEqual(b["btn"], {"disabled": True, "expanded": "true", "controls": "fc-repo-au-tozes-factonio"})
         self.assertEqual(b["rowAudit"], "true")
         st = a["stale"]
         self.assertEqual((st["status"], st["id"], st["label"]), ("done", "fc-repo-au-tozes-factonio", "Harness audit result for tozes/factonio"))
-        self.assertEqual(st["chips"], [["severity", "stale", "warn"], ["mode", "mode advisory", None], ["drift", "drift harness_gap", "bad"]])
+        # Humanized codes: no raw snake_case tokens in the chips.
+        self.assertEqual(st["chips"], [["severity", "Stale", "warn"], ["mode", "Mode Advisory", None], ["drift", "Drift Harness gap", "bad"]])
+        self.assertNotIn("harness_gap", st["text"])
+        self.assertNotIn("harness_audit", st["text"])
+        self.assertIn("Audited just now · logged to the Decision Trail", st["text"])
         self.assertEqual(st["sections"]["drifted"], {"title": "Drifted files · 1", "items": ["desktop/plugin.js"]})
         self.assertEqual(st["sections"]["stale"]["items"], ["skill-bloat"])
-        self.assertEqual(st["sections"]["gate"]["items"], [])
-        self.assertEqual(st["sections"]["recs"], {"title": "Recommendations", "items": ["Run `hermes factonio harness sync`."]})
+        # Zero-count categories collapse into one pass strip instead of `None` cards.
+        self.assertNotIn("gate", st["sections"])
+        self.assertNotIn("manifest", st["sections"])
+        self.assertEqual(st["pass"], "No gate loosening · No manifest errors")
+        self.assertNotIn("None", st["text"])
+        # Inline backtick commands render as <code> + Copy, never literal backticks.
+        self.assertEqual(st["sections"]["recs"], {"title": "Recommendations · 1", "items": ["Run hermes factonio harness sync Copy ."]})
+        self.assertEqual(st["codes"], ["hermes factonio harness sync"])
+        self.assertEqual(st["copies"], [["Copy hermes factonio harness sync", "Copy"]])
+        self.assertNotIn("`", st["text"])
         self.assertEqual(a["rests"], [{"path": "/repos/tozes-factonio/harness/audit", "method": "POST", "body": {}}])
         self.assertIn("factonio/repos", a["invalidated"])
         self.assertIn("factonio/trail", a["invalidated"])

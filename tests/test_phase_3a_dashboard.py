@@ -595,7 +595,8 @@ class TestAutomatedChecksDesktop(unittest.TestCase):
         repos = self.r["repos"]
         self.assertTrue(repos["defaults"].endswith(" · rigor standard · CI pre-gate auto"), repos["defaults"])
         self.assertEqual([p[:3] for p in repos["pills"]], [
-            ["inherit", "auto", "CI auto (inherited)"], ["set", "always", "CI always"], ["set", "never", "CI never"], ["inherit", None, "CI — (inherited)"],
+            # The `CI` label sits in the Merge Gate label column; the value cell carries the policy only.
+            ["inherit", "auto", "auto (inherited)"], ["set", "always", "always"], ["set", "never", "never"], ["inherit", None, "— (inherited)"],
         ])
         self.assertEqual(repos["pills"][1][3], "CI pre-gate always: every PR waits for GitHub CI (repository override)")
         ed = self.r["editor"]

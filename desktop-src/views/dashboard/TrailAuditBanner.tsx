@@ -9,7 +9,7 @@ export type TrailAuditFindingView = TrailAuditView['findings'][number]
 // Attention banner for GET /trail/audit findings; each "Show decision ›" deep-jumps to its row.
 export function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }: { audit: TrailAuditView; hasData: boolean; open: boolean; onToggle: () => void; onShow: (id: string) => unknown }) {
   if (!hasData || !audit.available || audit.clean) return null
-  return <div className="fc-dh-audit" role="region" aria-label="Trail audit findings">
+  return <div className="fc-dh-audit" role="region" aria-label="Decision Trail audit findings">
     <button key="h" type="button" className="fc-dh-audit-head" data-action="toggle-audit" aria-expanded={`${open}`} aria-controls="fc-dh-audit-list" onClick={onToggle}>
       <Icon key="i" name="attention" size={13} />
       <b key="t">{`Audit findings · ${audit.findings.length}`}</b>
@@ -19,7 +19,7 @@ export function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }: { a
             </span>)}
       </span>
       <span key="m" className="fc-m-note">
-        {`trail --audit${audit.inspected != null ? ` · ${audit.inspected.toLocaleString('en-US')} inspected` : ''}`}
+        {audit.inspected != null ? `${audit.inspected.toLocaleString('en-US')} inspected` : ''}
       </span>
       <Icon key="chev" name="chev" size={12} className="fc-dh-audit-chev" />
     </button>

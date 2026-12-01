@@ -1,6 +1,9 @@
+import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
+import { copyText } from '../../api/host'
 import { Banner } from '../../components/Banner'
 import { Icon } from '../../components/Icons'
+import { type AuditSection, auditSections, humanizeAuditCode, parseInlineCodeSpans } from '../../pure/audit'
 import { REPO_COLS } from '../../pure/constants'
 import { formatHarnessAudit } from '../../pure/repos'
 import type { ApiError, Repo } from '../../types/domain'
@@ -20,7 +23,7 @@ function auditBusyInner(repo: Repo) {
       <code>{'.factonio/'}</code>
       {' against '}
       <code>{repo.default_branch || 'HEAD'}</code>
-      {' — read-only, no repo files touched…'}
+      {' — read-only, no repository files touched…'}
     </span>
   </div>
 }
@@ -39,54 +42,80 @@ function auditErrorInner(error: Partial<ApiError>, label: string, btns: ReactNod
   ]
 }
 
-function auditCard(key: string, title: string, items: string[], full?: boolean) {
-  return <section key={key} data-section={key} className={full ? 'fc-au-full' : undefined}>
-    <h4>{full ? title : `${title} · ${items.length}`}</h4>
-    {items.length ? <ul>{items.map((x, i) => <li key={i}>{x}</li>)}</ul> : <p className="fc-au-none">{'None'}</p>}
+// Inline `` `cmd` `` spans render as <code> with a one-click Copy; prose stays plain text.
+function AuditItemText({ ctx, text }: { ctx: PluginContext; text: string }) {
+  return parseInlineCodeSpans(text).map((span, i) => (span.code
+    ? <span key={i} className="fc-au-cmd">
+      <code>{span.text}</code>
+      <button type="button" className="fc-btn fc-btn--s" data-action="copy-command" aria-label={`Copy ${span.text}`} onClick={() => copyText(ctx, span.text, 'command')}>
+        <Icon name="copy" size={11} />
+        {'Copy'}
+      </button>
+    </span>
+    : span.text))
+}
+
+function auditCard(ctx: PluginContext, section: AuditSection) {
+  return <section key={section.key} data-section={section.key} className={section.key === 'recs' ? 'fc-au-full' : undefined}>
+    <h4>{`${section.title} · ${section.items.length}`}</h4>
+    <ul>{section.items.map((x, i) => <li key={i}><AuditItemText ctx={ctx} text={x} /></li>)}</ul>
   </section>
 }
 
-function auditResultInner(result: unknown, btns: ReactNode[]) {
+function auditPassStrip(passed: string[]) {
+  if (!passed.length) return null
+  return <p key="pass" className="fc-au-pass" data-field="audit-pass">
+    {passed.map((p, i) => <span key={p} className="fc-au-pass-i">
+      {i ? ' · ' : null}
+      <Icon name="check" size={10} />
+      {p}
+    </span>)}
+  </p>
+}
+
+function auditFindings(ctx: PluginContext, v: ReturnType<typeof formatHarnessAudit>) {
+  if (v.severity === 'clean' && !v.recommendations.length) {
+    return <p key="ok" className="fc-m-note">
+      <Icon name="check" size={11} />
+      {v.head ? ['Feature map, hooks and invariants match the tree at ', <code key="h">{v.head}</code>, '.'] : 'Feature map, hooks and invariants match the tree.'}
+    </p>
+  }
+  const { passed, sections } = auditSections(v)
+  return [
+    auditPassStrip(passed),
+    sections.length ? <div key="grid" className="fc-au-grid">{sections.map(s => auditCard(ctx, s))}</div> : null
+  ]
+}
+
+function auditResultInner(ctx: PluginContext, result: unknown, btns: ReactNode[]) {
   const v = formatHarnessAudit(result)
   return [
     <div key="h" className="fc-au-h">
       {[
         <span className="fc-chip" data-tone={v.tone} data-field="severity">
           <Icon name={v.severity === 'clean' ? 'check' : 'attention'} size={10} />
-          {v.severity}
+          {humanizeAuditCode(v.severity)}
         </span>,
-        <span className="fc-chip" data-field="mode">{'mode '}<code>{v.mode}</code></span>,
+        <span className="fc-chip" data-field="mode">{`Mode ${humanizeAuditCode(v.mode)}`}</span>,
         <span className="fc-chip" data-tone={v.classification === 'clean' ? undefined : v.classTone} data-field="drift">
-          {'drift '}
-          <code>{v.classification}</code>
+          {`Drift ${humanizeAuditCode(v.classification)}`}
         </span>,
-        <span className="fc-m-note">{'audited just now · logged '}<code>{'harness_audit'}</code>{' to trail'}</span>,
+        <span className="fc-m-note">{'Audited just now · logged to the Decision Trail'}</span>,
         <span className="fc-spacer" />,
         ...btns
       ]}
     </div>,
-    v.severity === 'clean' && !v.recommendations.length
-      ? <p key="ok" className="fc-m-note">
-        <Icon name="check" size={11} />
-        {v.head ? ['feature_map, hooks and invariants match the tree at ', <code key="h">{v.head}</code>, '.'] : 'feature_map, hooks and invariants match the tree.'}
-      </p>
-      : <div key="grid" className="fc-au-grid">
-        {auditCard('drifted', 'Drifted files', v.driftedFiles)}
-        {auditCard('stale', 'Stale invariants', v.staleInvariants)}
-        {auditCard('gate', 'Gate loosening', v.gateLoosening)}
-        {auditCard('manifest', 'Manifest errors', v.manifestErrors)}
-        {auditCard('recs', 'Recommendations', v.recommendations, true)}
-      </div>
+    auditFindings(ctx, v)
   ]
 }
 
-function auditInner(repo: Repo, audit: HarnessAuditRun, label: string, btns: ReactNode[]): ReactNode {
+function auditInner(ctx: PluginContext, repo: Repo, audit: HarnessAuditRun, label: string, btns: ReactNode[]): ReactNode {
   if (audit.status === 'busy') return auditBusyInner(repo)
   if (audit.status === 'error') return auditErrorInner(audit.error || {}, label, btns)
-  return auditResultInner(audit.result, btns)
+  return auditResultInner(ctx, audit.result, btns)
 }
 
-export function AuditDrawer({ repo, audit, onRun, onClose, id }: { repo: Repo; audit: HarnessAuditRun; onRun: () => unknown; onClose: () => void; id: string }) {
+export function AuditDrawer({ ctx, repo, audit, onRun, onClose, id }: { ctx: PluginContext; repo: Repo; audit: HarnessAuditRun; onRun: () => unknown; onClose: () => void; id: string }) {
   const label = repo.repo || repo.slug
   const btns = [
     <button key="r" type="button" className="fc-btn fc-btn--s" data-action="re-audit" disabled={audit.status === 'busy'} onClick={onRun}>
@@ -97,17 +126,15 @@ export function AuditDrawer({ repo, audit, onRun, onClose, id }: { repo: Repo; a
       {'Close'}
     </button>
   ]
-  const inner = auditInner(repo, audit, label, btns)
-  const parts: ReactNode[] = []
   return <tr className="fc-au-row" data-slug={repo.slug}>
     <td colSpan={REPO_COLS}>
       <div className="fc-au" id={id} role="region" aria-label={`Harness audit result for ${label}`} data-status={audit.status}>
         {[
-          ...parts.concat(inner),
+          auditInner(ctx, repo, audit, label, btns),
           <p key="note" className="fc-au-note" data-field="audit-note">
-            {'Read-only. The audit reads committed files through '}
-            <code key="c">{'.git/index'}</code>
-            {' and never changes the working tree.'}
+            {'Read-only. Compares '}
+            <code key="c">{'.factonio/'}</code>
+            {' against the committed repository state without modifying any files.'}
           </p>
         ]}
       </div>

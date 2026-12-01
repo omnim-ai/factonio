@@ -50,7 +50,7 @@ function DhSkeleton() {
     <span style={{ width: '100%' }} />
     <div><span style={{ width: `${a}%` }} /><span style={{ width: `${b}%` }} /></div>
   </div>
-  return [row(0, 40, 82), row(1, 34, 70), row(2, 46, 88), row(3, 30, 64), row(4, 38, 76), <span key="sr" className="fc-trail-sr">{'Loading decision history…'}</span>]
+  return [row(0, 40, 82), row(1, 34, 70), row(2, 46, 88), row(3, 30, 64), row(4, 38, 76), <span key="sr" className="fc-trail-sr">{'Loading the Decision Trail…'}</span>]
 }
 
 interface TrailLedgerProps {
@@ -83,7 +83,7 @@ export function TrailLedger({ state, visible, shown, limit, total, loadedN, allN
       <span className="fc-trail-state-ico"><Icon name="trail" size={16} /></span>
       <h3>{'No decisions yet'}</h3>
       <p>
-        {'Gates, pivots and overrides are appended to trail.db as workstreams run. You can log a human decision now, or inspect the ledger from a terminal:'}
+        {'Gates, pivots and overrides are appended to the Decision Trail as workstreams run. You can log a human decision now, or inspect it from a terminal:'}
       </p>
       <div className="fc-step-cmd">{'hermes factonio trail --limit 20'}</div>
     </div>

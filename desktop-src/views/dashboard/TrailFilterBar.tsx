@@ -2,9 +2,9 @@ import type { ChangeEvent, ReactNode } from 'react'
 import { Icon } from '../../components/Icons'
 import { SIGNAL_PRESETS, TRAIL_PHASE_OPTGROUPS } from '../../pure/constants'
 import { phaseDisplayLabel } from '../../pure/formatters'
-import { formatDecisionCountMeta } from '../../pure/trail'
+import { formatDecisionCountMeta, groupRepoFilterOptions } from '../../pure/decisions'
 
-/** Decision History filters (repository / workstream / phase selects, preset, keyword, superseded). */
+/** Decision Trail filters (repository / workstream / phase selects, preset, keyword, superseded). */
 export interface TrailViewFilters {
   repo: string
   tenant: string
@@ -27,6 +27,8 @@ export interface TrailFilterCounts {
 
 export interface TrailFacets {
   repoOpts: string[]
+  /** Registered repository slugs: listed first in the Repository filter. */
+  registeredRepos: string[]
   tenantOpts: string[]
   extraPhases: string[]
 }
@@ -45,7 +47,10 @@ interface TrailFilterBarProps {
   onShowSup: (show: boolean) => void
 }
 
-// Signal presets, keyword search, repo / workstream / phase selects and the Show superseded toggle.
+const optionGroup = (label: string, opts: ReactNode[]) => (opts.length ? <optgroup key={label} label={label}>{opts}</optgroup> : null)
+
+// Signal presets, keyword search and the inline count meta; then repository / workstream / phase
+// selects and the Show superseded toggle.
 export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets, wsOptionLabel, onPreset, onQuery, onFilter, onShowSup }: TrailFilterBarProps) {
   const { preset, q, repo, tenant, phase, showSup } = filters
   const { visible, routineHidden, supersededHidden, attnN, scopeN, phaseN } = counts
@@ -56,6 +61,8 @@ export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts,
     </select>
   </span>
   const opt = (v: string, l: string, extra?: { disabled: boolean }) => <option key={v || '__all'} value={v} {...extra}>{l}</option>
+  const repoGroups = groupRepoFilterOptions(facets.repoOpts, facets.registeredRepos)
+  const meta = loading ? 'Loading…' : hasData ? formatDecisionCountMeta({ shown: visible, routineHidden: preset === 'key' ? routineHidden : 0, supersededHidden: showSup ? 0 : supersededHidden }) : ''
   const phaseGroups: Array<readonly [string, readonly string[]]> = [...TRAIL_PHASE_OPTGROUPS, ...(facets.extraPhases.length ? [['Other', facets.extraPhases] as const] : [])]
   return <div className="fc-dh-bar fc-trail-bar" role="search" aria-label="Filter decisions" data-disabled={String(controlsOff)}>
     <div key="r1" className="fc-dh-row1">
@@ -73,9 +80,14 @@ export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts,
                 <Icon name="x" size={11} />
               </button> : null}
       </div>
+      <span key="meta" className="fc-dh-meta" aria-live="polite" data-field="shown">{meta}</span>
     </div>
     <div key="r2" className="fc-dh-row2">
-      {select('fc-trail-repo', 'repo', 'Repository', [opt('', 'All repos'), ...facets.repoOpts.map(r => opt(r, r))], repo)}
+      {select('fc-trail-repo', 'repo', 'Repository', [
+            opt('', 'All repositories'),
+            optionGroup('Registered', repoGroups.registered.map(r => opt(r, r))),
+            optionGroup('Other in trail', repoGroups.other.map(r => opt(r, r)))
+          ], repo)}
       {select('fc-trail-ws', 'tenant', 'Workstream', [opt('', 'All workstreams'), ...facets.tenantOpts.map(t => opt(t, wsOptionLabel(t)))], tenant)}
       {select('fc-trail-phase', 'phase', 'Phase', [
             opt('', `All phases (${scopeN})`),
@@ -90,9 +102,6 @@ export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts,
         <input type="checkbox" data-filter="sup" checked={showSup} disabled={controlsOff} onChange={(ev: ChangeEvent<HTMLInputElement>) => onShowSup(!!ev?.target?.checked)} />
         {'Show superseded'}
       </label>
-      <span key="meta" className="fc-dh-meta" aria-live="polite" data-field="shown">
-        {loading ? 'Loading…' : hasData ? formatDecisionCountMeta({ shown: visible, routineHidden: preset === 'key' ? routineHidden : 0, supersededHidden: showSup ? 0 : supersededHidden }) : ''}
-      </span>
     </div>
   </div>
 }

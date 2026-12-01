@@ -6,7 +6,8 @@ import { AlertIcon } from '../../components/Icons'
 import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
 import { CI_PREGATE_OPTIONS, DESIGN_APPROVAL_OPTIONS, DESIGN_PROVIDER_OPTIONS, MERGE_POLICY_OPTIONS, PUBLISH_POLICY_OPTIONS, REPO_COLS, REPO_FIELD_LABELS, RIGOR_OPTIONS } from '../../pure/constants'
 import { plural } from '../../pure/formatters'
-import { ciPreGateHint, describeSaveError, repoDraftChanges, rigorHint, seedRepoDraft, validateRepoDraft } from '../../pure/repos'
+import { rigorFieldHint } from '../../pure/repoCells'
+import { ciPreGateHint, describeSaveError, repoDraftChanges, seedRepoDraft, validateRepoDraft } from '../../pure/repos'
 import type { Repo, RepoDefaults, RepoDraft, RepoField, ReposPayload } from '../../types/domain'
 
 type RepoSaveError = ReturnType<typeof describeSaveError>
@@ -182,7 +183,7 @@ function repoEdFoot({ saving, count, errorCount, apiError, status, onCancel, onR
       {'Cancel'}
     </button>
     <button type="button" className="fc-btn" data-action="reset-edit" disabled={saving || (count === 0 && errorCount === 0)} onClick={onReset}>
-      {'Reset'}
+      {'Discard edits'}
     </button>
     <button type="submit" className="fc-btn fc-btn--primary" data-action="save-repo" disabled={saving || count === 0}>
       {saving
@@ -315,7 +316,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
   const status = repoEdMessage(saving, apiError, errorCount, Object.keys(changes))
   const hints: RepoEdHints = {
     provider: providerHint(draft, defaults),
-    rigor: rigorHint(draft, defaults),
+    rigor: rigorFieldHint(draft, defaults),
     ci: hasCiPreGate(repo, defaults) ? ciPreGateHint(draft, repo, defaults) : null
   }
   const label = repo.repo || repo.slug
@@ -328,10 +329,6 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
             cancel()
           }
         }}>
-        <div className="fc-ed-id">
-          <b key="h" className="fc-ed-h">{`Editing ${label}`}</b>
-          <span key="p" className="fc-mono" title={repo.path || ''}>{repo.path || '—'}</span>
-        </div>
         <fieldset className="fc-ed-grid" disabled={saving}>
           {repoEdPolicyRow(field, select, branchRef, roundsRef)}
           {repoEdDesignRow(field, select, hints, defaults)}

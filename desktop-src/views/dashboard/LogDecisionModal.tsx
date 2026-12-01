@@ -5,9 +5,9 @@ import { useRef, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { ConfirmModal } from '../../components/ConfirmModal'
 import { Icon } from '../../components/Icons'
-import { DECISION_PRESETS, HUMAN_DECISION_PHASES } from '../../pure/constants'
+import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, isDecisionPreset, isRiskyDecision, logDecisionDraft } from '../../pure/decisions'
 import { phaseDisplayLabel } from '../../pure/formatters'
-import { OPTIONAL_DECISION_FIELDS, decisionDraftFor, humanDecision, humanDecisionBody, validateDecisionDraft } from '../../pure/trail'
+import { OPTIONAL_DECISION_FIELDS, humanDecision, humanDecisionBody, validateDecisionDraft } from '../../pure/trail'
 import type { ApiError, TrailDecision } from '../../types/domain'
 
 /** The Log / Supersede decision form: every field is the text the user typed, plus the confirm box. */
@@ -39,7 +39,6 @@ type DecisionControl = (props: DecisionControlProps) => ReactNode
 interface ControlExtra {
   mono?: boolean
   placeholder?: string
-  list?: string
   ref?: (el: FormControlEl | null) => void
 }
 
@@ -70,15 +69,53 @@ function appendedDecisionOf(result: unknown): TrailDecision | null {
 }
 
 const decisionModalCopy = (target: TrailDecision | null) => (target
-  ? { title: 'Supersede decision', sub: 'Record a correction. The original stays in the trail, shown struck through beneath yours.' }
-  : { title: 'Log decision', sub: 'Record a human decision in the trail.' })
+  ? { title: 'Supersede decision', sub: 'Record a correction. The original stays in the Decision Trail, shown struck through beneath yours.' }
+  : { title: 'Log decision', sub: 'Record a human decision in the Decision Trail.' })
+
+const CUSTOM_DECISION = '__custom'
+
+interface DecisionPickerProps {
+  value: string
+  custom: boolean
+  disabled: boolean
+  error: string | undefined
+  onPick: (choice: string) => void
+  onCode: (code: string) => void
+}
+
+function decisionPickerHint(value: string, custom: boolean): ReactNode {
+  if (custom) return 'A short code without spaces, e.g. override_gate.'
+  return value ? ['Recorded as ', <code key="c">{value}</code>] : 'Pick a preset, or Custom code… for anything else.'
+}
+
+// Human-readable presets mapped to canonical wire codes; `Custom code…` reveals a free-text code.
+function DecisionPicker({ value, custom, disabled, error, onPick, onCode }: DecisionPickerProps) {
+  const describedBy = error ? 'fc-hd-decision-e' : 'fc-hd-decision-h'
+  return <div className="fc-field" data-field="decision">
+    <label htmlFor="fc-hd-decision_preset">{'Decision'}</label>
+    <select id="fc-hd-decision_preset" name="decision_preset" className="fc-input" disabled={disabled} value={custom ? CUSTOM_DECISION : isDecisionPreset(value) ? value : ''} aria-invalid={error && !custom ? 'true' : undefined} aria-describedby={describedBy} onChange={(ev: ChangeEvent<HTMLSelectElement>) => onPick(ev?.target?.value ?? '')}>
+      {[
+          <option key="__none" value="">{'Choose a decision…'}</option>,
+          ...decisionPresetOptions().map(o => <option key={o.code} value={o.code}>{o.label}</option>),
+          <option key={CUSTOM_DECISION} value={CUSTOM_DECISION}>{'Custom code…'}</option>
+        ]}
+    </select>
+    {custom
+        ? <input id="fc-hd-decision" name="decision" className="fc-input fc-mono" type="text" spellCheck={false} autoComplete="off" placeholder="override_gate" aria-label="Decision code" disabled={disabled} aria-invalid={error ? 'true' : undefined} aria-describedby={describedBy} value={value} onChange={(ev: ChangeEvent<HTMLInputElement>) => onCode(ev?.target?.value ?? '')} />
+        : null}
+    {error
+        ? <span className="fc-field-err" id="fc-hd-decision-e">{error}</span>
+        : <span className="fc-field-hint" id="fc-hd-decision-h">{decisionPickerHint(value, custom)}</span>}
+  </div>
+}
 
 const hasDecisionContext = (target: TrailDecision | null) => !!(target && (target.repo_slug || target.tenant || target.card_id))
 
 export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, onAppended }: { ctx: PluginContext; target: TrailDecision | null; tenant: string; repoOpts: string[]; tenantOpts: string[]; onClose: () => void; onAppended: (row: TrailDecision | null, target: TrailDecision | null) => void }) {
-  const [form, setForm] = useState<DecisionFormDraft>(() => decisionDraftFor(target, tenant))
+  const [form, setForm] = useState<DecisionFormDraft>(() => logDecisionDraft(target, tenant))
   const [tried, setTried] = useState(false)
   const [moreOpen, setMoreOpen] = useState(() => hasDecisionContext(target))
+  const [custom, setCustom] = useState(() => !!form.decision && !isDecisionPreset(form.decision))
   const [state, run] = useAction()
   const phaseRef = useRef<HTMLSelectElement | null>(null)
   const goRef = useRef<HTMLButtonElement | null>(null)
@@ -88,6 +125,11 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
   const errors: Record<string, string | undefined> = tried ? validateDecisionDraft(form) : {}
   const set = <K extends keyof DecisionFormDraft>(k: K, v: DecisionFormDraft[K]) => setForm(prev => ({ ...prev, [k]: v }))
   const ready = isDecisionReady(form)
+  const pickDecision = (choice: string) => {
+    const toCustom = choice === CUSTOM_DECISION
+    setCustom(toCustom)
+    set('decision', toCustom ? '' : choice)
+  }
   // An invalid optional field is hidden in the disclosure: open it and focus the field.
   const revealOptionalError = (found: Record<string, unknown>) => {
     const optionalErr = OPTIONAL_DECISION_FIELDS.find(k => found[k])
@@ -120,7 +162,7 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
     {errors[name] ? <span className="fc-field-err" id={`fc-hd-${name}-e`}>{errors[name]}</span> : hint ? <span className="fc-field-hint">{hint}</span> : null}
   </div>
   const refFor = (name: string) => (el: FormControlEl | null) => { optionalRefs.current[name] = el }
-  const input = (extra: ControlExtra = {}): DecisionControl => props => <input {...props} ref={extra.ref} list={extra.list} className={`fc-input${extra.mono ? ' fc-mono' : ''}`} type="text" spellCheck={false} autoComplete="off" placeholder={extra.placeholder} />
+  const input = (extra: ControlExtra = {}): DecisionControl => props => <input {...props} ref={extra.ref} className={`fc-input${extra.mono ? ' fc-mono' : ''}`} type="text" spellCheck={false} autoComplete="off" placeholder={extra.placeholder} />
   const textarea = (rows: number, extra: ControlExtra = {}): DecisionControl => props => <textarea {...props} ref={extra.ref} className={`fc-input${extra.mono ? ' fc-mono' : ''}`} rows={rows} placeholder={extra.placeholder} />
   // Known options first; a value outside them (e.g. prefilled from a superseded row) stays selectable.
   const choice = (opts: string[], current: string, label: (o: string) => string, none: string): DecisionControl => props => <select {...props} ref={refFor(props.name)} className="fc-input fc-mono">
@@ -148,13 +190,13 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
       {renderSupersedeQuote(target)}
       <div key="g1" className="fc-m-grid2">
         {field('phase', 'Phase', props => <select {...props} ref={phaseRef} className="fc-input">
-              {HUMAN_DECISION_PHASES.map(p => <option key={p} value={p}>{phaseDisplayLabel(p)}</option>)}
+              {[
+                  <option key="__none" value="">{'Select phase…'}</option>,
+                  ...HUMAN_PHASE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)
+                ]}
             </select>)}
-        {field('decision', 'Decision', input({ mono: true, placeholder: 'override_gate', list: 'fc-hd-decision-presets' }))}
+        <DecisionPicker key="decision" value={form.decision} custom={custom} disabled={busy} error={errors.decision} onPick={pickDecision} onCode={(code: string) => set('decision', code)} />
       </div>
-      <datalist key="dl" id="fc-hd-decision-presets">
-        {DECISION_PRESETS.map(v => <option key={v} value={v} />)}
-      </datalist>
       {field('why', 'Why', textarea(3, { placeholder: 'The reason a future reader needs' }))}
       <details key="more" className="fc-disc" data-field="context" open={moreOpen} onToggle={(ev: SyntheticEvent<HTMLDetailsElement>) => { if (typeof ev?.currentTarget?.open === 'boolean' && ev.currentTarget.open !== moreOpen) setMoreOpen(ev.currentTarget.open) }}>
         <summary key="s" data-action="toggle-context" aria-expanded={`${moreOpen}`} onClick={(ev?: SyntheticEvent) => { ev?.preventDefault?.(); setMoreOpen(!moreOpen) }}>
@@ -165,14 +207,18 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
         <div key="b" className="fc-disc-body">
           {field('result', 'Result', input({ placeholder: 'approved', ref: refFor('result') }))}
           {field('card_id', 'Card ID', input({ mono: true, placeholder: 't_…', ref: refFor('card_id') }))}
-          {field('repo', 'Repo', choice(repoOpts, form.repo, (o: string) => o, 'None'))}
+          {field('repo', 'Repository', choice(repoOpts, form.repo, (o: string) => o, 'None'))}
           {field('tenant', 'Workstream', choice(tenantOpts, form.tenant, (o: string) => o, 'None'))}
           {field('evidence', 'Evidence JSON', textarea(3, { mono: true, placeholder: '{"pr_number": 44}', ref: refFor('evidence') }), { hint: 'A JSON object, up to 16 KB.', full: true })}
         </div>
       </details>
-      <label key="ok" className="fc-chk fc-chk--wrap fc-confirm">
+      <p key="attr" className="fc-hd-attr" data-field="attribution">
+        <Icon name="person" size={11} />
+        {decisionAttribution(form)}
+      </p>
+      <label key="ok" className="fc-chk fc-chk--wrap fc-confirm" data-tone={isRiskyDecision(form.decision) ? 'warn' : undefined}>
         <input type="checkbox" data-field="confirm" checked={!!form.confirm} disabled={busy} onChange={(ev: ChangeEvent<HTMLInputElement>) => set('confirm', !!ev?.target?.checked)} />
-        <span>{'I confirm this logs a permanent decision attributed to me.'}</span>
+        <span>{'I confirm this decision is attributed to me in the Decision Trail (append-only; can be superseded later).'}</span>
       </label>
     </form>
   </ConfirmModal>
