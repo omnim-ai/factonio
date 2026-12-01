@@ -1437,6 +1437,104 @@ async function runReposScenarios(report) {
   m = mountRepos({ data: { repos: legacyRepos, defaults: REPO_DEFAULTS }, client })
   O.cellsAskDefault = readRepos(m.render()).rows.map(x => x.publish.text)
 
+  // Merge method: table Method row, editor select (inherit / override / fail-closed), dirty tracking,
+  // clearing via "inherit", background refresh reconciliation and error retry.
+  const MM = r.mergeMethod = {}
+  const MM_DEFAULTS = { ...REPO_DEFAULTS, merge_method: 'squash' }
+  const mmRepo = (i, own, effective) => ({ ...REPOS[i], merge_method: own, effective_merge_method: effective })
+  const MM_REPOS = [mmRepo(0, null, 'squash'), mmRepo(1, 'rebase', 'rebase'), mmRepo(2, null, 'squash')]
+  const mmCell = (t, slug) => {
+    const tr = find(t, n => n.type === 'tr' && n.props['data-slug'] === slug).node
+    const c = find(tr, n => n.type === 'span' && n.props['data-field'] === 'merge_method')
+    return c ? { cls: c.node.props.className, src: c.node.props['data-src'], title: c.node.props.title, text: text(c.node).replace(/\s+/g, ' ').trim() } : null
+  }
+  const mmLabels = (t, slug) => readRepos(t).rows.find(x => x.slug === slug).gateLabels
+  const mmField = t => { const f = readEditor(t).fields.merge_method; return { value: f.value, options: f.options, hint: f.hint.text, label: f.label } }
+  const mmState = t => { const ed = readEditor(t); return { ...mmField(t), msg: ed.msg.text, save: ed.save, alert: ed.alert } }
+  const mmOpen = (slug, repos, defaults) => {
+    m = mountRepos({ data: { repos: repos || MM_REPOS, defaults: defaults || MM_DEFAULTS }, client })
+    tree = m.render()
+    fire(editBtnHit(tree, slug)); tree = m.render()
+  }
+  const mmRefresh = (i, patch) => {
+    m.setData({ repos: MM_REPOS.map((x, j) => (j === i ? { ...x, ...patch } : x)), defaults: MM_DEFAULTS })
+    tree = m.render()
+  }
+  const mmSave = async () => { m.setRest(async () => ({ ok: true })); await submitForm(tree); tree = m.render(); return { rests: [...m.rests], closed: readEditor(tree) === null } }
+  m = mountRepos({ data: { repos: MM_REPOS, defaults: MM_DEFAULTS }, client })
+  tree = m.render()
+  MM.read = { sub: subsOf(tree)[0], labels: mmLabels(tree, 'tozes-factonio'), cells: Object.fromEntries(MM_REPOS.map(x => [x.slug, mmCell(tree, x.slug)])) }
+  MM.exports = [typeof mod.resolveMergeMethod, typeof mod.mergeMethodHint, typeof mod.inheritedMergeMethod]
+  // Inherited repo: Inherit (squash), clean, then set merge.
+  mmOpen('tozes-factonio')
+  MM.opened = { ...mmState(tree), rows: readEditor(tree).rows, fieldOrder: readEditor(tree).fieldOrder }
+  change(tree, 'merge_method', 'merge'); tree = m.render()
+  MM.setMerge = mmState(tree)
+  MM.setMergeSaved = await mmSave()
+  // Explicit override: clearing via Inherit sends "inherit".
+  mmOpen('acme-web-dashboard')
+  MM.override = mmState(tree)
+  change(tree, 'merge_method', ''); tree = m.render()
+  MM.cleared = mmState(tree)
+  MM.clearedSaved = await mmSave()
+  // Reverting to the live value drops the edit; the field then follows refreshes.
+  mmOpen('tozes-factonio')
+  change(tree, 'merge_method', 'rebase'); change(tree, 'merge_method', ''); tree = m.render()
+  MM.reverted = mmState(tree)
+  mmRefresh(0, { merge_method: 'merge', effective_merge_method: 'merge' })
+  MM.revertedFollows = mmState(tree)
+  // Background refresh: untouched reconciles and is omitted; edited stays pinned; Inherit after an added override is dirty.
+  mmOpen('tozes-factonio')
+  change(tree, 'default_branch', 'user-feature'); tree = m.render()
+  mmRefresh(0, { merge_method: 'rebase', effective_merge_method: 'rebase' })
+  MM.untouched = mmState(tree)
+  MM.untouchedSaved = await mmSave()
+  mmOpen('tozes-factonio')
+  change(tree, 'merge_method', 'merge'); tree = m.render()
+  mmRefresh(0, { merge_method: 'rebase', effective_merge_method: 'rebase' })
+  MM.pinned = mmState(tree)
+  MM.pinnedSaved = await mmSave()
+  mmOpen('tozes-factonio')
+  mmRefresh(0, { merge_method: 'rebase', effective_merge_method: 'rebase' })
+  MM.refreshedOverride = mmState(tree)
+  change(tree, 'merge_method', ''); tree = m.render()
+  MM.inheritAfterRefresh = mmState(tree)
+  MM.inheritAfterRefreshSaved = await mmSave()
+  // Save errors keep the editor open with the selection; no toast / invalidation until a retry succeeds.
+  MM.errors = {}
+  for (const [k, err] of [['422', new Error('422: {"detail":"merge_method must be one of inherit, squash, merge, rebase"}')], ['404', new Error('404: {"detail":"Repository \'tozes-factonio\' is not registered."}')], ['500', Object.assign(new Error('boom'), { statusCode: 500 })], ['network', new Error('fetch failed')]]) {
+    mmOpen('tozes-factonio')
+    change(tree, 'merge_method', 'rebase'); tree = m.render()
+    notifications.length = 0
+    const inv = invalidations.length
+    m.setRest(async () => { throw err })
+    await submitForm(tree); tree = m.render()
+    MM.errors[k] = { ...mmState(tree), open: readEditor(tree) !== null, notifications: notified(), invalidated: invalidations.length - inv, rests: [...m.rests] }
+  }
+  { const inv = invalidations.length
+    MM.retry = await mmSave()
+    MM.retry.notifications = notified()
+    MM.retry.invalidated = invalidations.length - inv }
+  // Custom global default, then the fail-closed invalid global default.
+  mmOpen('tozes-factonio', MM_REPOS.map(x => ({ ...x, effective_merge_method: x.merge_method || 'rebase' })), { ...REPO_DEFAULTS, merge_method: 'rebase' })
+  MM.customDefault = { ...mmState(tree), sub: subsOf(tree)[0], cell: mmCell(tree, 'tozes-factonio') }
+  mmOpen('tozes-factonio', MM_REPOS.map(x => ({ ...x, effective_merge_method: x.merge_method })), { ...REPO_DEFAULTS, merge_method: null })
+  MM.invalid = { ...mmState(tree), sub: subsOf(tree)[0], cell: mmCell(tree, 'tozes-factonio'), overrideCell: mmCell(tree, 'acme-web-dashboard'), labels: mmLabels(tree, 'tozes-factonio') }
+  change(tree, 'merge_method', 'squash'); tree = m.render()
+  MM.invalidPicked = mmState(tree)
+  MM.invalidSaved = await mmSave()
+  // Only the repository's effective_merge_method is null (valid or omitted global default): still fails closed.
+  MM.effectiveNull = {}
+  for (const [k, defaults] of [['validDefault', MM_DEFAULTS], ['omittedDefault', REPO_DEFAULTS]]) {
+    mmOpen('tozes-factonio', MM_REPOS.map((x, j) => (j === 0 ? { ...x, merge_method: null, effective_merge_method: null } : x)), defaults)
+    const opened = { ...mmState(tree), cell: mmCell(tree, 'tozes-factonio') }
+    change(tree, 'merge_method', 'merge'); tree = m.render()
+    MM.effectiveNull[k] = { opened, picked: mmState(tree), saved: await mmSave() }
+  }
+  // Older backend (no merge method keys): no Method row or defaults fragment; the editor inherits squash.
+  mmOpen('tozes-factonio', REPOS, REPO_DEFAULTS)
+  MM.legacy = { ...mmState(tree), sub: subsOf(tree)[0], labels: mmLabels(tree, 'tozes-factonio'), cell: mmCell(tree, 'tozes-factonio') }
+
   globalThis.__fcReposState = undefined
   globalThis.__fcQueryClient = undefined
 }
@@ -6161,7 +6259,7 @@ class TestDesktopPlugin(unittest.TestCase):
         # Untouched fields reconcile to refreshed values; the user's edit is preserved.
         self.assertEqual(
             self._ed_vals(b["after"]),
-            {"default_branch": "user-feature", "merge_policy": "ask", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "hermes", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""},
+            {"default_branch": "user-feature", "merge_policy": "ask", "merge_method": "", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "hermes", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""},
         )
         self.assertEqual(
             b["rests"],
@@ -6207,11 +6305,11 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(ed["noValidate"])
         self.assertIsNone(ed["identity"], "the redundant `Editing <repo>` bar is gone")
         self.assertEqual(ed["reset"], "Discard edits")
-        # Semantic rows: policy (4), design + rigor (3; Default rigor is never orphaned), then the full-width rebuild command.
-        self.assertEqual(ed["rows"], [["fc-ed-row fc-ed-row--4", ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds"]], ["fc-ed-row fc-ed-row--3", ["design_provider", "design_approval", "default_rigor"]], ["fc-ed-row fc-ed-row--1", ["generated_rebuild_command"]]])
+        # Semantic rows: policy (5), design + rigor (3; Default rigor is never orphaned), then the full-width rebuild command.
+        self.assertEqual(ed["rows"], [["fc-ed-row fc-ed-row--5", ["default_branch", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds"]], ["fc-ed-row fc-ed-row--3", ["design_provider", "design_approval", "default_rigor"]], ["fc-ed-row fc-ed-row--1", ["generated_rebuild_command"]]])
         self.assertEqual(ed["fieldsetClass"], "fc-ed-grid")
-        self.assertEqual(ed["fieldOrder"], ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "generated_rebuild_command"])
-        self.assertEqual(self._ed_vals(ed), {"default_branch": "main", "merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""})
+        self.assertEqual(ed["fieldOrder"], ["default_branch", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "generated_rebuild_command"])
+        self.assertEqual(self._ed_vals(ed), {"default_branch": "main", "merge_policy": "auto", "merge_method": "", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""})
         for name, f in ed["fields"].items():
             with self.subTest(field=name):
                 self.assertEqual(f["labelFor"], f["id"])
@@ -6368,7 +6466,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertFalse(ed["save"]["disabled"])
         self.assertIsNone(ed["busy"])
         self.assertFalse(ed["fieldsetDisabled"])
-        self.assertEqual(self._ed_vals(ed), {"default_branch": " develop ", "merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": "4", "design_provider": "hermes", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""})
+        self.assertEqual(self._ed_vals(ed), {"default_branch": " develop ", "merge_policy": "auto", "merge_method": "", "publish_policy": "auto", "max_fix_rounds": "4", "design_provider": "hermes", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""})
         self.assertEqual(ae["notifications"], [])
         self.assertEqual(ae["invalidations"], [])
         self.assertFalse(ae["table"]["rows"][0]["edit"]["disabled"])
@@ -6532,6 +6630,9 @@ class TestDesktopPlugin(unittest.TestCase):
             # One balanced track set for both editor rows: wide branch / provider, narrow retries / CI.
             ".fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }",
             '@container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }',
+            # Five-field policy row (merge method beside merge policy); narrow panes: full-width branch, then a 2x2 grid.
+            ".fc-ed-row--5 { grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.9fr) minmax(0, 1.15fr) minmax(0, 0.9fr) minmax(0, 0.75fr); }",
+            '@container (max-width: 640px) { .fc-ed-row--5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fc-ed-row--5 > .fc-field[data-field="default_branch"] { grid-column: 1 / -1; } }',
             ".fc-pol::before",
             ".fc-pol:not([data-pol])::before { display: none; }",
             '.fc-pol[data-pol="ask"] { color: var(--ui-text-primary); font-weight: 600; }',
@@ -6547,10 +6648,116 @@ class TestDesktopPlugin(unittest.TestCase):
         q = r"['\"]"
         tone_head = r"\s*,\s*".join(rf"{k}:\s*{q}ok{q}" for k in ("merged", "pass", "approved", "ready", "published"))
         self.assertRegex(source, rf"(?:const|var) TRAIL_TONE = \{{\s*{tone_head},")
-        fields = ("default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor",
+        fields = ("default_branch", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor",
                   "gate_verify_on_ci", "generated_rebuild_command")
         field_list = r",\s*".join(rf"{q}{f}{q}" for f in fields)
         self.assertRegex(source, rf"(?:const|var) REPO_FIELD_ORDER = \[{field_list}\]")
+
+    # --- merge_method (per-repository merge strategy) --------------------------
+    _MM_OPTIONS = [["squash", "squash"], ["merge", "merge"], ["rebase", "rebase"]]
+    _MM_SQUASH = "Squash combines the PR into one commit on the base branch."
+    _MM_MERGE = "Merge keeps every PR commit behind a merge commit."
+    _MM_REBASE = "Rebase replays each PR commit onto the base branch."
+
+    def _mm_patch(self, slug, body):
+        return [{"path": f"/repos/{slug}", "opts": {"method": "PATCH", "body": body}}]
+
+    def test_repos_table_merge_method_override_vs_inherited(self):
+        mm = self.report["repos"]["mergeMethod"]
+        self.assertEqual(mm["exports"], ["function", "function", "function"])
+        r = mm["read"]
+        self.assertEqual(r["sub"], "Global defaults: merge auto · method squash · publish ask · 3 retries · design hermes (ask) · rigor standard")
+        self.assertEqual(r["labels"], ["Merge", "Method", "Publish", "Retries"])
+        inherited = {"cls": "fc-inh", "src": "inherit", "title": "Merge method · inherited from global default", "text": "squash (inherited)"}
+        self.assertEqual(r["cells"]["tozes-factonio"], inherited)
+        self.assertEqual(r["cells"]["acme-cli-tools"], inherited)
+        self.assertEqual(r["cells"]["acme-web-dashboard"], {"cls": "fc-tag fc-tag--set", "src": "set", "title": "Merge method · repository override", "text": "rebase"})
+        # Older payloads without merge method keys: no Method row, no defaults fragment.
+        legacy = mm["legacy"]
+        self.assertEqual(legacy["labels"], ["Merge", "Publish", "Retries"])
+        self.assertIsNone(legacy["cell"])
+        self.assertEqual(legacy["sub"], "Global defaults: merge auto · publish ask · 3 retries · design hermes (ask) · rigor standard")
+        self.assertEqual((legacy["value"], legacy["options"][0], legacy["hint"]), ("", ["", "Inherit (squash)"], f"{self._MM_SQUASH} (inherited)"))
+
+    def test_repo_editor_merge_method_select_beside_merge_policy(self):
+        o = self.report["repos"]["mergeMethod"]["opened"]
+        self.assertEqual(o["rows"][0], ["fc-ed-row fc-ed-row--5", ["default_branch", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds"]])
+        self.assertEqual(o["fieldOrder"][:3], ["default_branch", "merge_policy", "merge_method"])
+        self.assertEqual(o["label"], "Merge method")
+        self.assertEqual(o["options"], [["", "Inherit (squash)"], *self._MM_OPTIONS])
+        self.assertEqual((o["value"], o["hint"], o["msg"], o["save"]["disabled"]), ("", f"{self._MM_SQUASH} (inherited)", "", True))
+        c = self.report["repos"]["mergeMethod"]["customDefault"]
+        self.assertEqual(c["options"][0], ["", "Inherit (rebase)"])
+        self.assertEqual((c["hint"], c["sub"], c["cell"]["text"]), (f"{self._MM_REBASE} (inherited)", "Global defaults: merge auto · method rebase · publish ask · 3 retries · design hermes (ask) · rigor standard", "rebase (inherited)"))
+
+    def test_repo_editor_merge_method_set_and_clear_via_inherit(self):
+        mm = self.report["repos"]["mergeMethod"]
+        s = mm["setMerge"]
+        self.assertEqual((s["value"], s["hint"], s["msg"], s["save"]["disabled"]), ("merge", self._MM_MERGE, "1 unsaved change · merge method", False))
+        self.assertEqual(mm["setMergeSaved"], {"rests": self._mm_patch("tozes-factonio", {"merge_method": "merge"}), "closed": True})
+        self.assertEqual((mm["override"]["value"], mm["override"]["hint"], mm["override"]["save"]["disabled"]), ("rebase", self._MM_REBASE, True))
+        c = mm["cleared"]
+        self.assertEqual((c["value"], c["hint"], c["msg"], c["save"]["disabled"]), ("", f"{self._MM_SQUASH} (inherited)", "1 unsaved change · merge method", False))
+        # Clearing sends "inherit" (never "", which the backend rejects with 422).
+        self.assertEqual(mm["clearedSaved"], {"rests": self._mm_patch("acme-web-dashboard", {"merge_method": "inherit"}), "closed": True})
+
+    def test_repo_editor_merge_method_revert_and_background_refresh(self):
+        mm = self.report["repos"]["mergeMethod"]
+        self.assertEqual((mm["reverted"]["msg"], mm["reverted"]["save"]["disabled"]), ("", True))
+        self.assertEqual((mm["revertedFollows"]["value"], mm["revertedFollows"]["save"]["disabled"]), ("merge", True))
+        u = mm["untouched"]
+        self.assertEqual((u["value"], u["msg"]), ("rebase", "1 unsaved change · default branch"))
+        self.assertEqual(mm["untouchedSaved"]["rests"], self._mm_patch("tozes-factonio", {"default_branch": "user-feature"}))
+        self.assertEqual((mm["pinned"]["value"], mm["pinned"]["msg"]), ("merge", "1 unsaved change · merge method"))
+        self.assertEqual(mm["pinnedSaved"]["rests"], self._mm_patch("tozes-factonio", {"merge_method": "merge"}))
+        self.assertEqual((mm["refreshedOverride"]["value"], mm["refreshedOverride"]["save"]["disabled"]), ("rebase", True))
+        i = mm["inheritAfterRefresh"]
+        self.assertEqual((i["value"], i["msg"], i["save"]["disabled"]), ("", "1 unsaved change · merge method", False))
+        self.assertEqual(mm["inheritAfterRefreshSaved"]["rests"], self._mm_patch("tozes-factonio", {"merge_method": "inherit"}))
+
+    def test_repo_editor_merge_method_save_errors_keep_selection(self):
+        mm = self.report["repos"]["mergeMethod"]
+        alerts = {
+            "422": "Couldn’t save (422). merge_method must be one of inherit, squash, merge, rebase Your changes are still here.",
+            "404": "Couldn’t save (404). Repository 'tozes-factonio' is not registered. Your changes are still here.",
+            "500": "Couldn’t save (500). HTTP 500 Your changes are still here.",
+            "network": "Couldn’t save. Network error. Your changes are still here.",
+        }
+        for k, alert in alerts.items():
+            with self.subTest(error=k):
+                e = mm["errors"][k]
+                self.assertTrue(e["open"])
+                self.assertEqual((e["value"], e["alert"], e["save"]["label"], e["save"]["disabled"]), ("rebase", alert, "Retry save", False))
+                self.assertEqual((e["notifications"], e["invalidated"]), ([], 0))
+                self.assertEqual(e["rests"], self._mm_patch("tozes-factonio", {"merge_method": "rebase"}))
+        r = mm["retry"]
+        self.assertEqual(r["rests"], self._mm_patch("tozes-factonio", {"merge_method": "rebase"}) * 2)
+        self.assertEqual((r["closed"], r["notifications"], r["invalidated"]), (True, [{"kind": "info", "message": "Saved settings for tozes/factonio"}], 1))
+
+    def test_repo_editor_merge_method_invalid_global_default_fails_closed(self):
+        mm = self.report["repos"]["mergeMethod"]
+        inv = mm["invalid"]
+        self.assertEqual(inv["options"], [["", "Inherit (unknown)"], *self._MM_OPTIONS])
+        self.assertEqual(inv["hint"], "The global merge method is invalid; pick a method for this repository.")
+        self.assertEqual(inv["sub"], "Global defaults: merge auto · method unknown · publish ask · 3 retries · design hermes (ask) · rigor standard")
+        self.assertEqual(inv["cell"], {"cls": "fc-inh", "src": "inherit", "title": "Merge method · global default is invalid", "text": "— (inherited)"})
+        self.assertEqual(inv["overrideCell"]["text"], "rebase")
+        self.assertEqual(inv["labels"], ["Merge", "Method", "Publish", "Retries"])
+        p = mm["invalidPicked"]
+        self.assertEqual((p["value"], p["hint"], p["msg"]), ("squash", self._MM_SQUASH, "1 unsaved change · merge method"))
+        self.assertEqual(mm["invalidSaved"]["rests"], self._mm_patch("tozes-factonio", {"merge_method": "squash"}))
+
+    def test_repo_editor_merge_method_effective_null_fails_closed(self):
+        # effective_merge_method: null alone (global default valid or omitted) must not read as squash.
+        for k, en in self.report["repos"]["mergeMethod"]["effectiveNull"].items():
+            with self.subTest(defaults=k):
+                o = en["opened"]
+                self.assertEqual(o["options"], [["", "Inherit (unknown)"], *self._MM_OPTIONS])
+                self.assertEqual((o["value"], o["hint"], o["save"]["disabled"]), ("", "The global merge method is invalid; pick a method for this repository.", True))
+                self.assertEqual(o["cell"]["text"], "— (inherited)")
+                p = en["picked"]
+                self.assertEqual((p["value"], p["hint"], p["msg"]), ("merge", self._MM_MERGE, "1 unsaved change · merge method"))
+                self.assertEqual(en["saved"]["rests"], self._mm_patch("tozes-factonio", {"merge_method": "merge"}))
 
     def test_repos_editor_styles_use_theme_tokens_only(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")

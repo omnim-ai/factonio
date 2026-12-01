@@ -66,13 +66,19 @@ describe('repository editor', () => {
       standard: 'Single cross-model code check + behavior check.',
       high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
     })
-    expect(C.REPO_FIELD_ORDER).toEqual(['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command'])
+    expect(C.REPO_FIELD_ORDER).toEqual(['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command'])
     expect(C.REPO_FIELD_LABELS).toEqual({
-      default_branch: 'default branch', merge_policy: 'merge policy', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
+      default_branch: 'default branch', merge_policy: 'merge policy', merge_method: 'merge method', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
       design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate',
       generated_rebuild_command: 'rebuild command'
     })
     expect(C.CI_PREGATE_OPTIONS).toEqual(['auto', 'always', 'never'])
+    expect(C.MERGE_METHOD_OPTIONS).toEqual(['squash', 'merge', 'rebase'])
+    expect(C.MERGE_METHOD_HINT).toEqual({
+      squash: 'Squash combines the PR into one commit on the base branch.',
+      merge: 'Merge keeps every PR commit behind a merge commit.',
+      rebase: 'Rebase replays each PR commit onto the base branch.'
+    })
     expect(C.CI_PREGATE_TITLES).toEqual({
       auto: 'auto: high-rigor PRs wait for GitHub CI',
       always: 'always: every PR waits for GitHub CI',

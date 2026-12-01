@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { HarnessAuditView, HarnessBadgeView, LooseRepoDraft, Repo, RepoDefaults } from '../types/domain'
-import { HARNESS_ICON, ciPreGateHint, describeSaveError, formatHarnessAudit, repoDraftChanges, resolvePublishPolicy, rigorHint, seedRepoDraft, summarizeHarnessBadge, validateRepoDraft } from './repos'
+import { HARNESS_ICON, ciPreGateHint, describeSaveError, formatHarnessAudit, hasMergeMethod, inheritedMergeMethod, isMergeMethod, mergeMethodHint, repoDraftChanges, resolveMergeMethod, resolvePublishPolicy, rigorHint, seedRepoDraft, summarizeHarnessBadge, validateRepoDraft } from './repos'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1109, numRuns: 100 } as const
@@ -111,18 +111,18 @@ describe('resolvePublishPolicy', () => {
 describe('seedRepoDraft', () => {
   test('empty repo seeds defaults', () => {
     expect(seedRepoDraft({}, null)).toEqual({
-      default_branch: '', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: '',
+      default_branch: '', merge_policy: 'auto', merge_method: '', publish_policy: 'auto', max_fix_rounds: '',
       design_provider: '', design_approval: '', default_rigor: '', gate_verify_on_ci: '', generated_rebuild_command: ''
     })
   })
   test('full repo seeds string values', () => {
     const repo: Partial<Repo> = {
-      default_branch: 'dev', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 0,
+      default_branch: 'dev', merge_policy: 'ask', merge_method: 'rebase', publish_policy: 'ask', max_fix_rounds: 0,
       design_provider: 'figma', design_approval: 'required', default_rigor: 'high', gate_verify_on_ci: 'never',
       generated_rebuild_command: ['bun', 'run', 'build:desktop', 'a b']
     }
     expect(seedRepoDraft(repo, { publish_policy: 'auto' })).toEqual({
-      default_branch: 'dev', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: '0',
+      default_branch: 'dev', merge_policy: 'ask', merge_method: 'rebase', publish_policy: 'ask', max_fix_rounds: '0',
       design_provider: 'figma', design_approval: 'required', default_rigor: 'high', gate_verify_on_ci: 'never',
       generated_rebuild_command: "bun run build:desktop 'a b'"
     })
@@ -130,7 +130,7 @@ describe('seedRepoDraft', () => {
   test('null / empty fields', () => {
     const repo: Partial<Repo> = { default_branch: null, merge_policy: null, max_fix_rounds: null, design_provider: '', default_rigor: null }
     expect(seedRepoDraft(repo, { publish_policy: 'ask' })).toEqual({
-      default_branch: '', merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: '',
+      default_branch: '', merge_policy: 'auto', merge_method: '', publish_policy: 'ask', max_fix_rounds: '',
       design_provider: '', design_approval: '', default_rigor: '', gate_verify_on_ci: '', generated_rebuild_command: ''
     })
     expect(seedRepoDraft({ max_fix_rounds: 12 }, null).max_fix_rounds).toBe('12')
@@ -205,6 +205,7 @@ describe('repoDraftChanges', () => {
       default_branch: opt(fc.constantFrom('main', 'dev', ' x ')), merge_policy: opt(fc.constantFrom('auto', 'ask')),
       publish_policy: opt(fc.constantFrom('auto', 'ask', 'bad')), max_fix_rounds: opt(fc.integer({ min: 0, max: 50 })),
       default_rigor: opt(fc.constantFrom('standard', 'high', '')), gate_verify_on_ci: opt(fc.constantFrom('auto', 'never')),
+      merge_method: opt(fc.constantFrom('squash', 'merge', 'rebase', 'inherit', ' Inherit ', '', 'bogus')),
       generated_rebuild_command: opt(fc.array(fc.constantFrom('bun', 'a b', "it's", '-x', ''), { maxLength: 3 }))
     }, { requiredKeys: [] })
     const defArb = fc.option(fc.record({ publish_policy: opt(fc.constantFrom('auto', 'ask')) }, { requiredKeys: [] }), { nil: null })
@@ -212,6 +213,105 @@ describe('repoDraftChanges', () => {
       const defaults = d as RepoDefaults | null
       expect(repoDraftChanges(seedRepoDraft(r as Partial<Repo>, defaults), r as Partial<Repo>, defaults)).toEqual({})
     }), FC)
+  })
+})
+
+const MM_INVALID = 'The global merge method is invalid; pick a method for this repository.'
+
+describe('merge method', () => {
+  test('isMergeMethod accepts only the three exact methods', () => {
+    for (const m of ['squash', 'merge', 'rebase']) expect(isMergeMethod(m)).toBe(true)
+    for (const m of ['', 'inherit', 'Squash', ' squash', 'default', null, undefined, 1, {}]) expect(isMergeMethod(m)).toBe(false)
+  })
+  test('resolveMergeMethod: own override wins', () => {
+    expect(resolveMergeMethod({ merge_method: 'rebase', effective_merge_method: 'rebase' }, { merge_method: 'merge' })).toEqual({ value: 'rebase', inherited: false, effective: 'rebase' })
+    expect(resolveMergeMethod({ merge_method: 'merge' }, null)).toEqual({ value: 'merge', inherited: false, effective: 'merge' })
+  })
+  test('resolveMergeMethod: inherited from effective, then defaults, then squash when omitted', () => {
+    expect(resolveMergeMethod({ merge_method: null, effective_merge_method: 'merge' }, { merge_method: 'rebase' })).toEqual({ value: null, inherited: true, effective: 'merge' })
+    expect(resolveMergeMethod({}, { merge_method: 'rebase' })).toEqual({ value: null, inherited: true, effective: 'rebase' })
+    expect(resolveMergeMethod({}, {})).toEqual({ value: null, inherited: true, effective: 'squash' })
+    expect(resolveMergeMethod(null, undefined)).toEqual({ value: null, inherited: true, effective: 'squash' })
+    expect(resolveMergeMethod('x', 7)).toEqual({ value: null, inherited: true, effective: 'squash' })
+  })
+  test('resolveMergeMethod: explicit null / invalid fails closed to unknown', () => {
+    expect(resolveMergeMethod({ effective_merge_method: null }, { merge_method: 'squash' })).toEqual({ value: null, inherited: true, effective: null })
+    expect(resolveMergeMethod({}, { merge_method: null })).toEqual({ value: null, inherited: true, effective: null })
+    expect(resolveMergeMethod({ merge_method: 'bogus' }, { merge_method: 'fast-forward' })).toEqual({ value: null, inherited: true, effective: null })
+    expect(resolveMergeMethod({ effective_merge_method: 'Squash' }, {})).toEqual({ value: null, inherited: true, effective: null })
+  })
+  test('hasMergeMethod: only when the backend sends a merge method key', () => {
+    expect(hasMergeMethod({}, {})).toBe(false)
+    expect(hasMergeMethod(null, null)).toBe(false)
+    expect(hasMergeMethod({ merge_method: null }, {})).toBe(true)
+    expect(hasMergeMethod({ effective_merge_method: null }, {})).toBe(true)
+    expect(hasMergeMethod({}, { merge_method: null })).toBe(true)
+    expect(hasMergeMethod({ merge_policy: 'auto' }, { merge_policy: 'auto' })).toBe(false)
+  })
+  test('mergeMethodHint: own, inherited and invalid', () => {
+    expect(mergeMethodHint({ merge_method: 'merge' }, null, null)).toBe('Merge keeps every PR commit behind a merge commit.')
+    expect(mergeMethodHint({ merge_method: 'rebase' }, null, { merge_method: null })).toBe('Rebase replays each PR commit onto the base branch.')
+    expect(mergeMethodHint({ merge_method: '' }, null, null)).toBe('Squash combines the PR into one commit on the base branch. (inherited)')
+    expect(mergeMethodHint({}, null, { merge_method: 'rebase' })).toBe('Rebase replays each PR commit onto the base branch. (inherited)')
+    expect(mergeMethodHint({ merge_method: 'bogus' }, null, { merge_method: 'merge' })).toBe('Merge keeps every PR commit behind a merge commit. (inherited)')
+    expect(mergeMethodHint({ merge_method: '' }, null, { merge_method: null })).toBe(MM_INVALID)
+    expect(mergeMethodHint({}, null, { merge_method: 'bogus' })).toBe(MM_INVALID)
+  })
+  test('inheritedMergeMethod: inheriting repo uses its effective method; an override falls back to the global default', () => {
+    expect(inheritedMergeMethod({ merge_method: null, effective_merge_method: null }, { merge_method: 'squash' })).toBeNull()
+    expect(inheritedMergeMethod({ effective_merge_method: null }, {})).toBeNull()
+    expect(inheritedMergeMethod({ merge_method: null, effective_merge_method: 'merge' }, { merge_method: 'squash' })).toBe('merge')
+    expect(inheritedMergeMethod({ merge_method: 'rebase', effective_merge_method: 'rebase' }, { merge_method: 'merge' })).toBe('merge')
+    expect(inheritedMergeMethod({ merge_method: 'rebase', effective_merge_method: 'rebase' }, {})).toBe('squash')
+    expect(inheritedMergeMethod({ merge_method: 'rebase' }, { merge_method: null })).toBeNull()
+    expect(inheritedMergeMethod({}, {})).toBe('squash')
+    expect(inheritedMergeMethod(null, { merge_method: 'rebase' })).toBe('rebase')
+  })
+  test('mergeMethodHint: an explicit effective_merge_method null fails closed unless the draft picks a method', () => {
+    const repo = { merge_method: null, effective_merge_method: null }
+    for (const defaults of [{ merge_method: 'squash' }, {}]) {
+      expect(mergeMethodHint({ merge_method: '' }, repo, defaults)).toBe(MM_INVALID)
+      expect(mergeMethodHint({ merge_method: 'merge' }, repo, defaults)).toBe('Merge keeps every PR commit behind a merge commit.')
+    }
+    expect(mergeMethodHint({ merge_method: '' }, { merge_method: 'rebase', effective_merge_method: 'rebase' }, { merge_method: 'merge' })).toBe('Merge keeps every PR commit behind a merge commit. (inherited)')
+    expect(mergeMethodHint({}, { effective_merge_method: 'rebase' }, { merge_method: 'squash' })).toBe('Rebase replays each PR commit onto the base branch. (inherited)')
+  })
+  test('seedRepoDraft: inherit tokens seed empty, overrides verbatim', () => {
+    for (const v of [null, '', 'inherit', ' INHERIT ']) expect(seedRepoDraft({ merge_method: v }, null).merge_method).toBe('')
+    expect(seedRepoDraft({}, null).merge_method).toBe('')
+    expect(seedRepoDraft({ merge_method: 'squash' }, null).merge_method).toBe('squash')
+    expect(seedRepoDraft({ merge_method: 'odd' }, null).merge_method).toBe('odd')
+  })
+  test('repoDraftChanges: set, clear via inherit, untouched omitted', () => {
+    for (const m of ['squash', 'merge', 'rebase']) expect(repoDraftChanges({ merge_method: m }, { merge_method: null }, null)).toEqual({ merge_method: m })
+    expect(repoDraftChanges({ merge_method: '' }, { merge_method: 'rebase' }, null)).toEqual({ merge_method: 'inherit' })
+    expect(repoDraftChanges({ merge_method: 'inherit' }, { merge_method: 'rebase' }, null)).toEqual({ merge_method: 'inherit' })
+    expect(repoDraftChanges({ merge_method: ' Inherit ' }, { merge_method: 'merge' }, null)).toEqual({ merge_method: 'inherit' })
+    expect(repoDraftChanges({ merge_method: null }, { merge_method: 'merge' }, null)).toEqual({ merge_method: 'inherit' })
+    expect(repoDraftChanges({ merge_method: '' }, { merge_method: null }, null)).toEqual({})
+    expect(repoDraftChanges({ merge_method: 'inherit' }, {}, null)).toEqual({})
+    expect(repoDraftChanges({ merge_method: 'merge' }, { merge_method: 'merge' }, null)).toEqual({})
+    expect(repoDraftChanges({ merge_method: 'rebase' }, { merge_method: 'merge' }, null)).toEqual({ merge_method: 'rebase' })
+    expect(repoDraftChanges({}, { merge_method: 'merge' }, null)).toEqual({})
+    expect(repoDraftChanges({ default_branch: 'dev' }, { default_branch: 'main', merge_method: 'rebase' }, null)).toEqual({ default_branch: 'dev' })
+  })
+  test('repoDraftChanges: merge method follows merge_policy in REPO_FIELD_ORDER', () => {
+    const body = repoDraftChanges({ publish_policy: 'ask', merge_method: 'merge', merge_policy: 'ask' }, {}, null)
+    expect(Object.keys(body)).toEqual(['merge_policy', 'merge_method', 'publish_policy'])
+  })
+  test('property: a pinned merge method edit survives any refreshed live value', () => {
+    const method = fc.constantFrom('squash', 'merge', 'rebase')
+    const live = fc.option(method, { nil: null })
+    fc.assert(fc.property(method, live, live, (picked, before, after) => {
+      const edits = picked === before ? {} : { merge_method: picked }
+      const expected = picked === after ? {} : { merge_method: picked }
+      expect(repoDraftChanges(edits, { merge_method: after }, null)).toEqual(picked === before ? {} : expected)
+      expect(repoDraftChanges({ merge_method: '' }, { merge_method: after }, null)).toEqual(after ? { merge_method: 'inherit' } : {})
+    }), FC)
+  })
+  test('describeSaveError surfaces a 422 merge_method refusal', () => {
+    expect(describeSaveError(new Error('422: {"detail":"merge_method must be one of inherit, squash, merge, rebase"}')))
+      .toEqual({ status: 422, detail: 'merge_method must be one of inherit, squash, merge, rebase' })
   })
 })
 

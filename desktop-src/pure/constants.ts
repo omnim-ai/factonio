@@ -30,6 +30,14 @@ export const MERGE_POLICY_OPTIONS = ['auto', 'ask']
 
 export const PUBLISH_POLICY_OPTIONS = ['auto', 'ask']
 
+export const MERGE_METHOD_OPTIONS: readonly string[] = ['squash', 'merge', 'rebase']
+
+export const MERGE_METHOD_HINT: Readonly<Record<string, string>> = {
+  squash: 'Squash combines the PR into one commit on the base branch.',
+  merge: 'Merge keeps every PR commit behind a merge commit.',
+  rebase: 'Rebase replays each PR commit onto the base branch.'
+}
+
 export const POLICY_TITLES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   merge_policy: { ask: 'ask: waits for your approval to merge', auto: 'auto: merges automatically' },
   publish_policy: { ask: 'ask: waits for your approval to publish', auto: 'auto: publishes automatically' }
@@ -46,10 +54,10 @@ export const RIGOR_HINT: Readonly<Record<string, string>> = {
   high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
 }
 
-export const REPO_FIELD_ORDER: RepoField[] = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command']
+export const REPO_FIELD_ORDER: RepoField[] = ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command']
 
 export const REPO_FIELD_LABELS: Readonly<Record<string, string>> = {
-  default_branch: 'default branch', merge_policy: 'merge policy', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
+  default_branch: 'default branch', merge_policy: 'merge policy', merge_method: 'merge method', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
   design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate',
   generated_rebuild_command: 'rebuild command'
 }

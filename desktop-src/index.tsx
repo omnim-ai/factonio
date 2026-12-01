@@ -31,7 +31,7 @@ export { computeWorkstreamPanels, workstreamMode, computeWorkstreamArenas, isCom
 export { localVerification, publishEligibility, publishRequestBody } from './pure/publish'
 export { shouldShowPanelQuote, sidebarCardsRequest, shouldInlinePanelFooter, shouldHideCardPrLink, verdictLabel, calloutKindLabel, isFramingRunning, gateTone, checksTone } from './pure/sidebar'
 export { BUILD_WORD, VF_WORD, CK_WORD, PILLAR_WORD, checkValues, checksWord, gateNodeView, isStageRunning, detailAnchor } from './pure/pipeline'
-export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint } from './pure/repos'
+export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint, resolveMergeMethod, mergeMethodHint, inheritedMergeMethod } from './pure/repos'
 export { isRoutineDecision, isAttentionDecision, trailTier, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, validateDecisionDraft, humanDecisionBody, designApprovalState } from './pure/trail'
 export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision, trailFilterPath, trailFilterPath as trailPath, trailQueryPlan } from './pure/decisions'
 export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
