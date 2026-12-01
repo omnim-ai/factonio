@@ -353,7 +353,7 @@ class TestLocalVerifyCards(unittest.TestCase):
                 self.assertNotIn("acme/svc#", task.body)
                 self.assertEqual(task.workspace_kind, "scratch")
 
-            self.assertEqual(diff.skills, ["factonio:verify-diff"])
+            self.assertEqual(diff.skills, ["factonio:verify-code"])
             self.assertIn(f"```sh\ngit -C {repo} rev-parse refs/heads/feat/x\n```", diff.body)
             self.assertIn(f"git -C {repo} fetch origin develop\ngit -C {repo} diff origin/develop...{SHA256}\n", diff.body)
             self.assertIn(f"git -C {repo} diff refs/heads/develop...{SHA256}\n", diff.body)
@@ -365,7 +365,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertNotIn(".factonio", diff.body)
             self.assertIn("Do not inspect any `holdout/` directory", diff.body)
 
-            self.assertEqual(bb.skills, ["factonio:verify-blackbox"])
+            self.assertEqual(bb.skills, ["factonio:verify-behavior"])
             self.assertIn(
                 f"```sh\ngit clone --no-hardlinks {repo} app && cd app && git checkout --detach {SHA256}\n```", bb.body
             )

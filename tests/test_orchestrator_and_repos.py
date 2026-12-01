@@ -96,9 +96,9 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             assert def_task and impl_task and diff_task and bb_task
             self.assertTrue(def_task.goal_mode)
             self.assertEqual(def_task.skills, ["factonio:define"])
-            self.assertEqual(impl_task.skills, ["factonio:implement"])
-            self.assertEqual(diff_task.skills, ["factonio:verify-diff"])
-            self.assertEqual(bb_task.skills, ["factonio:verify-blackbox"])
+            self.assertEqual(impl_task.skills, ["factonio:build"])
+            self.assertEqual(diff_task.skills, ["factonio:verify-code"])
+            self.assertEqual(bb_task.skills, ["factonio:verify-behavior"])
 
             # Strict information barrier assertions:
             # - Diff Check body MUST NOT contain the holdout directory path

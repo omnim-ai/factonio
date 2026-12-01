@@ -1076,6 +1076,15 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             text = (PLUGIN_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn(f'skill_view(name="factonio:{skill}", file_path="references/{ref}")', text)
 
+    def test_orchestrator_and_arena_only_reference_registered_skills(self):
+        registered = {f"factonio:{name}" for name in self.CANONICAL}
+        for rel in ("orchestrator.py", "arena.py"):
+            text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+            found = sorted(set(re.findall(r"factonio:[a-z][a-z0-9-]*", text)))
+            with self.subTest(file=rel):
+                self.assertTrue(found, f"expected at least one factonio:<skill> reference in {rel}")
+                self.assertEqual(sorted(set(found) - registered), [])
+
     def test_orchestrator_prompt_uses_glossary_terms_and_keeps_tool_names(self):
         import factonio
 
