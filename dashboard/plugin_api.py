@@ -328,6 +328,16 @@ def repos(profile: Optional[str] = Query(None)):
     return {"repos": items, "defaults": _repo_defaults(settings)}
 
 
+@router.get("/repos/{slug}")
+def repo_detail(slug: str, profile: Optional[str] = Query(None)):
+    """One registered repository with explicit/effective settings (same shape as a `GET /repos` item)."""
+    entry = _config.get_repo(slug)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Repository not registered: {slug}")
+    settings = _config.load_settings(use_root=True)
+    return {"ok": True, "repo": _serialize_repo(str(entry["slug"]), entry, settings)}
+
+
 @router.patch("/repos/{slug}")
 def patch_repo(
     slug: str,

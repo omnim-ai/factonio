@@ -48,9 +48,38 @@ def parse_ls_files_stage_z(stdout: Any) -> Optional[tuple[IndexEntries, set[byte
     return stage0, unmerged
 
 
+def parse_ls_files_v_z(stdout: Any) -> Optional[dict[bytes, bytes]]:
+    """Parse `git ls-files -v -z` into ``{path: tag}`` (``H`` normal, ``h`` assume-unchanged, ``S`` skip-worktree).
+
+    Malformed or non-bytes output returns ``None`` so callers fail closed; empty output is an empty index.
+    """
+    if not isinstance(stdout, bytes):
+        return None
+    if not stdout:
+        return {}
+    if not stdout.endswith(b"\0"):
+        return None
+    tags: dict[bytes, bytes] = {}
+    for record in stdout[:-1].split(b"\0"):
+        if len(record) < 3 or record[1:2] != b" " or record[0:1] == b" ":
+            return None
+        tags[record[2:]] = record[0:1]
+    return tags
+
+
 def index_unchanged_outside(before: IndexEntries, after: IndexEntries, allowed: set[bytes]) -> bool:
     """True when every stage-0 entry outside ``allowed`` is identical (none added, removed or changed)."""
     return {p: e for p, e in before.items() if p not in allowed} == {p: e for p, e in after.items() if p not in allowed}
+
+
+def index_delta(before: IndexEntries, after: IndexEntries) -> set[bytes]:
+    """Paths whose stage-0 entry was added, removed or changed between two index snapshots."""
+    return {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
+
+
+def flags_changed(before: dict[bytes, bytes], after: dict[bytes, bytes]) -> set[bytes]:
+    """Paths that newly carry a non-normal `ls-files -v` tag (e.g. assume-unchanged ``h``, skip-worktree ``S``)."""
+    return {p for p, tag in after.items() if tag != b"H" and before.get(p) != tag}
 
 
 def restack_continuity(
@@ -132,20 +161,64 @@ def _tail(proc: subprocess.CompletedProcess) -> str:
     return (text.strip().splitlines() or [f"exit {proc.returncode}"])[-1][:300]
 
 
+@dataclass(frozen=True)
+class WorktreeSnapshot:
+    """Pre-rebuild state: stage-0 index, ``HEAD``, `ls-files -v` tags and every untracked path (ignored too)."""
+
+    stage0: IndexEntries
+    head: str
+    tags: dict[bytes, bytes]
+    others: set[bytes]
+
+
+def _visibility_tags(wt: Path) -> Optional[dict[bytes, bytes]]:
+    return parse_ls_files_v_z(_git_z(wt, "--no-optional-locks", "ls-files", "-v", "-z"))
+
+
+def _untracked_including_ignored(wt: Path) -> Optional[set[bytes]]:
+    return _paths_z(wt, "--no-optional-locks", "ls-files", "--others", "-z")
+
+
+def snapshot_worktree(wt: Path) -> Optional[WorktreeSnapshot]:
+    """Capture the state the rebuild guard compares against; ``None`` when any git read fails."""
+    index, head, tags, others = _index_entries(wt), _head(wt), _visibility_tags(wt), _untracked_including_ignored(wt)
+    if index is None or head is None or tags is None or others is None:
+        return None
+    return WorktreeSnapshot(index[0], head, tags, others)
+
+
+def _hidden_change_error(wt: Path, before: WorktreeSnapshot) -> Optional[str]:
+    """Refuse a moved ``HEAD``, new assume-unchanged/skip-worktree flags or any new (even ignored) untracked file."""
+    if _head(wt) != before.head:
+        return "rebuild changed HEAD"
+    tags = _visibility_tags(wt)
+    if tags is None:
+        return "cannot list index visibility flags after the rebuild"
+    flagged = flags_changed(before.tags, tags)
+    if flagged:
+        return f"rebuild set assume-unchanged/skip-worktree flags on: {display_paths(flagged)}"
+    others = _untracked_including_ignored(wt)
+    if others is None:
+        return "cannot list untracked files after the rebuild"
+    if others - before.others:
+        return f"rebuild left untracked files: {display_paths(others - before.others)}"
+    return None
+
+
 def _stage_generated_output(
-    wt: Path, target_ref: str, generated: set[bytes], resolve: set[bytes]
+    wt: Path, target_ref: str, before: WorktreeSnapshot, generated: set[bytes], resolve: set[bytes]
 ) -> tuple[Optional[str], set[bytes]]:
-    """Refuse untracked or non-generated output, then stage only generated paths; ``(error, staged)``.
+    """Refuse any non-generated index or worktree delta, then stage generated output; ``(error, allowed)``.
 
     ``generated`` paths are already known to be generated; ``resolve`` (unmerged generated paths) is always staged.
+    Paths the rebuild staged itself count as changed too, so self-staging generators are classified, not refused.
     """
-    untracked = _paths_z(wt, "ls-files", "--others", "--exclude-standard", "-z")
-    if untracked is None or untracked:
-        return f"rebuild left untracked files: {display_paths(untracked or set())}", set()
+    index = _index_entries(wt)
     modified = _paths_z(wt, "diff", "--name-only", "-z")
-    if modified is None:
-        return "cannot list files modified by the rebuild", set()
-    extra = modified - generated
+    if index is None or modified is None:
+        return "cannot list files changed by the rebuild", set()
+    changed = modified | index_delta(before.stage0, index[0])
+    extra = changed - generated
     extra_generated, checked = classify_generated_paths(wt, target_ref, extra)
     if not checked or extra_generated != extra:
         return f"rebuild modified non-generated files: {display_paths(extra - extra_generated)}", set()
@@ -155,7 +228,7 @@ def _stage_generated_output(
     remaining = unmerged_paths(wt)
     if remaining is None or remaining:
         return f"unmerged paths remain after the rebuild: {display_paths(remaining or set())}", set()
-    return None, staged
+    return None, staged | changed
 
 
 def run_guarded_rebuild(
@@ -166,22 +239,28 @@ def run_guarded_rebuild(
     ``generated`` holds paths already classified generated at ``target_ref``; ``resolve`` holds unmerged
     generated paths the rebuild must resolve (they are staged even when the rebuild left them untouched).
 
-    Fails closed on a non-zero exit or timeout, untracked files, a modified non-generated file, a remaining
-    unmerged path, a moved ``HEAD``, or any non-generated index entry that differs from the pre-rebuild snapshot.
+    Fails closed on a non-zero exit or timeout, a moved ``HEAD``, a new assume-unchanged/skip-worktree flag,
+    any new untracked file (ignored ones included), a staged or unstaged non-generated change, or a remaining
+    unmerged path. Output is captured as raw bytes and replacement-decoded only for diagnostics.
     """
-    snapshot, head = _index_entries(wt), _head(wt)
-    if snapshot is None or head is None:
+    before = snapshot_worktree(wt)
+    if before is None:
         return "cannot snapshot the index before the rebuild", False
-    proc = run_command(list(command), cwd=wt, timeout=REBUILD_TIMEOUT, capture_errors=True)
+    proc = run_command(list(command), cwd=wt, timeout=REBUILD_TIMEOUT, text=False, capture_errors=True)
     if proc.returncode != 0:
         return f"generated_rebuild_command exited {proc.returncode}: {_tail(proc)}", False
-    error, staged = _stage_generated_output(wt, target_ref, generated | resolve, set(resolve))
+    error = _hidden_change_error(wt, before)
+    if error is not None:
+        return error, False
+    error, allowed = _stage_generated_output(wt, target_ref, before, generated | resolve, set(resolve))
     if error is not None:
         return error, False
     after = _index_entries(wt)
-    if _head(wt) != head or after is None or after[1] or not index_unchanged_outside(snapshot[0], after[0], staged):
+    if _head(wt) != before.head or after is None or after[1] or not index_unchanged_outside(
+        before.stage0, after[0], allowed
+    ):
         return "rebuild changed HEAD or non-generated index entries", False
-    return None, after[0] != snapshot[0]
+    return None, after[0] != before.stage0
 
 
 def _continue_rebase(wt: Path) -> subprocess.CompletedProcess:

@@ -488,15 +488,30 @@ body = f"{a}|{b}\\n" if mode == "single" else f"{a}\\n.\\n.\\n.\\n.\\n{b}\\n"
 if mode == "multi-v2":
     body += "// rebuilt\\n"
 pathlib.Path("dist/bundle.js").write_text(body, encoding="utf-8")
+if "noisy" in extra:
+    sys.stdout.buffer.write(b"build dist/weird-\\xff.js\\n")
+    sys.stderr.buffer.write(b"warn \\xfe\\xff bytes\\n")
+    sys.stdout.flush()
+    sys.stderr.flush()
 if "fail" in extra:
     sys.exit(3)
 if "stray" in extra:
     pathlib.Path("stray.txt").write_text("x\\n", encoding="utf-8")
+if "ignored" in extra:
+    pathlib.Path("cache.junk").write_text("x\\n", encoding="utf-8")
 if "touch-src" in extra:
     pathlib.Path("src/a.txt").write_text("hacked\\n", encoding="utf-8")
 if "stage-src" in extra:
     pathlib.Path("src/c.txt").write_text("hacked\\n", encoding="utf-8")
     subprocess.run(["git", "add", "src/c.txt"], check=True)
+if "stage-rm" in extra:
+    subprocess.run(["git", "rm", "-q", "src/b.txt"], check=True)
+if "stage-gen" in extra:
+    subprocess.run(["git", "add", "dist/bundle.js"], check=True)
+for flag in ("assume-unchanged", "skip-worktree"):
+    if flag in extra:
+        subprocess.run(["git", "update-index", "--" + flag, "src/b.txt"], check=True)
+        pathlib.Path("src/b.txt").write_text("hacked\\n", encoding="utf-8")
 if "commit" in extra:
     subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "sneaky"], check=True)
 """
@@ -659,12 +674,17 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
         cases = {
             "fail": "exited 3",
             "stray": "untracked files: ['stray.txt']",
+            "ignored": "untracked files: ['cache.junk']",
             "touch-src": "non-generated files: ['src/a.txt']",
-            "stage-src": "non-generated index entries",
+            "stage-src": "non-generated files: ['src/c.txt']",
+            "stage-rm": "non-generated files: ['src/b.txt']",
+            "assume-unchanged": "skip-worktree flags on: ['src/b.txt']",
+            "skip-worktree": "skip-worktree flags on: ['src/b.txt']",
         }
         for behavior, message in cases.items():
             with self.subTest(behavior=behavior), isolated_hermes_home() as home, _git_env():
-                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"})
+                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"},
+                                      trunk_extra={".gitignore": "*.junk\n"})
                 repo.register(repo.command(None, behavior))
                 snap = self._snapshot(repo)
                 res, gh = repo.restack()
@@ -672,8 +692,44 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
                 self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
                                  (True, True, False))
                 self.assertIn(message, res["error"])
-                self.assertEqual(repo.runs(), 1)
+                self.assertEqual((res["pushed"], repo.runs()), (False, 1))
                 self._assert_untouched(repo, snap, gh)
+
+    def test_self_staging_generator_recovers_conflicts_and_rebuilds_tip(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}, {"a": "A2"}], trunk={"b": "B2"})
+            repo.register(repo.command(None, "stage-gen"))
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["generated_rebuilt"], res["reverify_required"], res["pushed"]), (True, True, True))
+            self.assertEqual(repo.show(res["new_head_sha"], "dist/bundle.js"), "A2|B2")
+            self.assertEqual(repo.origin_ref("feat"), res["new_head_sha"])
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi")
+            repo.register(repo.command("multi-v2", "stage-gen"))
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["generated_rebuilt"], res["reverify_required"], res["pushed"]), (True, True, True))
+            head = res["new_head_sha"]
+            self.assertEqual(repo.show(head, "dist/bundle.js"), "A1\n.\n.\n.\n.\nB2\n// rebuilt")
+            self.assertEqual(_git(repo.origin, "rev-list", "--count", f"{repo.main_head}..{head}"), "1")
+
+    def test_non_utf8_rebuild_output_is_captured_as_bytes(self):
+        from tests.test_stacked_prs import _restack_dirs, _worktree_count
+
+        for extra, ok in ((("noisy",), True), (("noisy", "fail"), False)):
+            with self.subTest(extra=extra), isolated_hermes_home() as home, _git_env():
+                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"})
+                repo.register(repo.command(None, *extra))
+                dirs = _restack_dirs()
+                res, _ = repo.restack()
+                json.dumps(res)
+                self.assertEqual((res["ok"], res["pushed"], res["generated_rebuilt"]), (ok, ok, ok), res)
+                if not ok:
+                    self.assertIn("exited 3: warn \ufffd\ufffd bytes", res["error"])
+                    self.assertEqual(repo.origin_ref("feat"), repo.pr_head)
+                self.assertEqual((_worktree_count(repo.local), _restack_dirs() - dirs), (1, set()))
+                self.assertEqual(self._trail()["result"], "reverify_required" if ok else "conflict")
 
     def test_clean_rebase_with_generated_overlap_forces_reverify_without_command(self):
         with isolated_hermes_home() as home, _git_env():
@@ -736,9 +792,11 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
             self._assert_untouched(repo, snap, gh)
 
     def test_tip_rebuild_failure_fails_closed_without_push(self):
-        for behavior in ("fail", "touch-src", "stray", "stage-src", "commit"):
+        for behavior in ("fail", "touch-src", "stray", "stage-src", "commit", "ignored", "stage-rm",
+                         "assume-unchanged", "skip-worktree"):
             with self.subTest(behavior=behavior), isolated_hermes_home() as home, _git_env():
-                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi")
+                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi",
+                                      trunk_extra={".gitignore": "*.junk\n"})
                 repo.register(repo.command(None, behavior))
                 snap = self._snapshot(repo)
                 res, gh = repo.restack()

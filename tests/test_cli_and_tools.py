@@ -361,6 +361,31 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": None}, profile=None)
             self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
 
+    def test_dashboard_get_single_repo_route(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client = TestClient(app)
+            base = "/api/plugins/factonio/repos"
+            self.assertEqual(client.patch(f"{base}/acme-sample", json={"generated_rebuild_command": ["make", "gen"]})
+                             .status_code, 200)
+            listed = {r["slug"]: r for r in client.get(base).json()["repos"]}
+            resp = client.get(f"{base}/acme-sample")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["repo"]["generated_rebuild_command"], ["make", "gen"])
+            self.assertEqual(body["repo"], listed["acme-sample"])
+            missing = client.get(f"{base}/nope-missing")
+            self.assertEqual(missing.status_code, 404)
+            self.assertIn("nope-missing", missing.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

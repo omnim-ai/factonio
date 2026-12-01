@@ -771,6 +771,24 @@ class TestGeneratedRebuildProperties(unittest.TestCase):
         self.assertIs(generated.index_unchanged_outside(before, changed, allowed), target in allowed)
         self.assertIs(generated.index_unchanged_outside(before, dropped, allowed), target in allowed)
         self.assertIs(generated.index_unchanged_outside(dropped, before, allowed), target in allowed)
+        self.assertEqual(generated.index_delta(before, before), set())
+        self.assertEqual(generated.index_delta(before, changed), {target})
+        self.assertEqual(generated.index_delta(before, dropped), {target})
+        self.assertEqual(generated.index_delta(dropped, before), {target})
+
+    @BOUNDED
+    @given(tags=st.dictionaries(INDEX_PATH, st.sampled_from([b"H", b"h", b"S", b"s", b"M", b"R"]), max_size=5))
+    def test_ls_files_v_parser_round_trips_and_flags_new_visibility_tags(self, tags: dict[bytes, bytes]) -> None:
+        stdout = b"".join(b"%s %s\0" % (t, p) for p, t in tags.items())
+        self.assertEqual(generated.parse_ls_files_v_z(stdout), tags)
+        for cut in range(1, len(stdout)):
+            if not stdout[:cut].endswith(b"\0"):
+                self.assertIsNone(generated.parse_ls_files_v_z(stdout[:cut]))
+        self.assertIsNone(generated.parse_ls_files_v_z(stdout.decode("latin-1")))
+        normal = {p: b"H" for p in tags}
+        self.assertEqual(generated.flags_changed(normal, tags), {p for p, t in tags.items() if t != b"H"})
+        self.assertEqual(generated.flags_changed(tags, tags), set())
+        self.assertEqual(generated.flags_changed(tags, normal), set())
 
 
 UNIT_SLUG = st.from_regex(r"\A[a-z0-9](?:[a-z0-9-]{0,10}[a-z0-9])?\Z", fullmatch=True).filter(
