@@ -211,6 +211,9 @@ globalThis.__fcUseQuery = opts => {
   if (key === 'factonio/repos' && globalThis.__fcReposState) {
     return globalThis.__fcReposState
   }
+  if (key === 'factonio/status' && globalThis.__fcStatusState) {
+    return globalThis.__fcStatusState
+  }
   if (opts.queryKey[1] === 'trail') {
     trailQueries.push({ key: opts.queryKey, interval: opts.refetchInterval, fn: opts.queryFn })
     return typeof trailState === 'function' ? trailState(opts) : trailState
@@ -3384,7 +3387,7 @@ function readPage(t) {
     tablistInHead: !!(head && tablist && find(head.node, n => n === tablist.node)),
     panels: findAll(t, n => n.props.role === 'tabpanel').map(h => ({ tab: h.node.props['data-tab'], id: h.node.props.id, labelledBy: h.node.props['aria-labelledby'] })),
     order: wrap ? wrap.node.props.children.filter(Boolean).map(c => c.props.role || classOf(c)) : null,
-    gov: gov ? findAll(gov.node, hasCls('fc-gov-row')).map(h => ({ kind: h.node.props['data-kind'], text: norm(h.node), chips: findAll(h.node, hasCls('fc-gov-chip')).map(c => norm(c.node)), action: (() => { const b = find(h.node, n => n.type === 'button'); return b ? b.node.props['data-action'] : null })() })) : null,
+    gov: gov ? findAll(gov.node, hasCls('fc-gov-row')).map(h => ({ kind: h.node.props['data-kind'], text: norm(h.node), chips: findAll(h.node, hasCls('fc-gov-chip')).map(c => norm(c.node)), chipTones: findAll(h.node, hasCls('fc-gov-chip')).map(c => [c.node.props['data-kind'], c.node.props['data-tone']]), action: (() => { const b = find(h.node, n => n.type === 'button'); return b ? b.node.props['data-action'] : null })() })) : null,
     route: route ? { state: route.node.props['data-state'], text: norm(route.node), pill: (() => { const p = find(route.node, hasCls('fc-pillx')); return p ? { tone: p.node.props['data-tone'], text: norm(p.node) } : null })(), actions: findAll(route.node, n => n.type === 'button').map(b => b.node.props['data-action']) } : null,
     tabhead: tabhead ? { title: norm(find(tabhead.node, n => n.type === 'h2').node), ranges: findAll(tabhead.node, n => n.props['data-range']).map(h => [h.node.props['data-range'], h.node.props['aria-pressed']]) } : null,
     modelsTable: !!find(t, hasCls('fc-models')),
@@ -3509,6 +3512,108 @@ async function runPageScenarios(report) {
   } finally {
     queryState = savedModels
     globalThis.__fcMetricsState = undefined
+    trailState = { data: undefined, isLoading: true, isError: false }
+    globalThis.__fcReposState = undefined
+    globalThis.__fcQueryClient = undefined
+  }
+}
+
+// --- Unit 2 (desktop-tokens-grammar-and-status): StatusPill, Mark Done prefill, governance dedup ---
+async function runTokensGrammarScenarios(report) {
+  const U = report.tokens = {}
+  U.summary = Object.fromEntries([
+    ['unresolved', { running: 2, blocked: 0, triage: 0, unresolved_attention: 2 }],
+    ['unresolvedIdle', { running: 0, blocked: 0, triage: 0, unresolved_attention: 3 }],
+    ['zeroUnresolved', { running: 1, blocked: 0, triage: 0, unresolved_attention: 0 }],
+    ['legacy', { running: 1, blocked: 2, triage: 1 }],
+    ['legacyNull', { running: 0, blocked: 1, triage: 0, unresolved_attention: null }],
+    ['badNegative', { running: 0, blocked: 1, triage: 1, unresolved_attention: -1 }],
+    ['badFloat', { running: 0, blocked: 1, triage: 0, unresolved_attention: 1.5 }],
+    ['badString', { running: 0, blocked: 1, triage: 0, unresolved_attention: '4' }],
+    ['badNaN', { running: NaN, blocked: Infinity, triage: 0, unresolved_attention: NaN }],
+    ['idle', { running: 0, blocked: 0, triage: 0 }],
+    ['empty', {}],
+    ['null', null],
+    ['nonObject', 7]
+  ].map(([k, c]) => [k, mod.statusPillSummary(c)]))
+
+  const pill = registered.find(r => r.id === 'status-pill')
+  const renderPill = counts => {
+    globalThis.__fcStatusState = { data: counts === undefined ? undefined : { ok: true, counts }, isLoading: counts === undefined, isError: false }
+    globalThis.__fcHooks = makeHooks()
+    try {
+      const tree = expand(pill.render())
+      const b = find(tree, n => n.type === 'button')
+      return { dot: find(b.node, n => n.type === 'span' && String(n.props.className).startsWith('fc-dot')).node.props.className, text: norm(b.node) }
+    } finally { globalThis.__fcStatusState = undefined }
+  }
+  U.pill = {
+    unresolved: renderPill({ running: 2, blocked: 0, triage: 0, unresolved_attention: 2 }),
+    unresolvedOnly: renderPill({ running: 0, blocked: 0, triage: 0, unresolved_attention: 1 }),
+    legacy: renderPill({ running: 1, blocked: 1, triage: 1 }),
+    running: renderPill({ running: 3, blocked: 0, triage: 0, unresolved_attention: 0 }),
+    idle: renderPill({ running: 0, blocked: 0, triage: 0, unresolved_attention: 0 }),
+    loading: renderPill(undefined)
+  }
+
+  // ::your-turn Mark Done: prefill + focus on modern hosts, submit only on older hosts.
+  const yt = registered.find(r => r.id === 'your-turn')
+  const savedComposer = host.composer
+  const savedNav = globalThis.navigator
+  const run = async (composer, { clipOk = true, sessionId = 'sess_7' } = {}) => {
+    const log = []
+    const clip = []
+    host.composer = composer ? Object.fromEntries(Object.entries(composer).map(([k, fn]) => [k, (...a) => { log.push([k, ...a]); return fn(...a) }])) : undefined
+    Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async t => { if (!clipOk) throw new Error('denied'); clip.push(t) } } }, configurable: true, writable: true })
+    notifications.length = 0
+    globalThis.__fcHooks = makeHooks()
+    const props = { attrs: { do: 'Rotate staging signing key', where: 'terminal', cmd: 'vault rotate --env staging' }, sessionId }
+    const render = () => expand(yt.data.render(props))
+    const btn = tree => find(tree, byAttr('data-action', 'mark-done'))
+    const read = tree => { const b = btn(tree).node; return { text: norm(b), disabled: !!b.props.disabled, state: b.props['data-state'] } }
+    let tree = render()
+    const before = read(tree)
+    const out = fire(btn(tree))
+    const pending = read(render())
+    await Promise.all(out.results)
+    await tick()
+    tree = render()
+    return { before, pending, after: read(tree), log, clip, notes: [...notifications] }
+  }
+  const neverSubmit = () => { throw new Error('Mark Done must not submit on prefill hosts') }
+  try {
+    U.markDone = {
+      insert: await run({ insertText: async () => true, setDraft: async () => true, focus: () => {}, submit: neverSubmit }),
+      setDraft: await run({ setDraft: async () => true, focus: () => {}, submit: neverSubmit }),
+      insertFalseDraftOk: await run({ insertText: async () => false, setDraft: async () => true, focus: () => {}, submit: neverSubmit }),
+      unmounted: await run({ insertText: async () => false, setDraft: async () => false, focus: () => {}, submit: neverSubmit }),
+      unmountedNoClip: await run({ insertText: async () => false, focus: () => {}, submit: neverSubmit }, { clipOk: false }),
+      throws: await run({ insertText: async () => { throw new Error('boom') }, focus: () => {}, submit: neverSubmit }),
+      olderHost: await run({ submit: () => true }),
+      olderHostNullSession: await run({ submit: () => true }, { sessionId: null }),
+      olderHostSubmitThrows: await run({ submit: () => { throw new Error('no') } })
+    }
+  } finally {
+    host.composer = savedComposer
+    Object.defineProperty(globalThis, 'navigator', { value: savedNav, configurable: true, writable: true })
+    notifications.length = 0
+  }
+
+  // GovernanceAlertBar on Decisions: audit row suppressed, cross-model row kept; no warning -> no bar.
+  const client = { invalidated: [], invalidateQueries(o) { this.invalidated.push(o.queryKey.join('/')); return Promise.resolve() } }
+  const savedModels = queryState
+  const ok = data => ({ data, isLoading: false, isError: false })
+  try {
+    trailState = routeTrail(TRAIL_DATA, AUDIT_FINDINGS)
+    queryState = ok({ ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' })
+    const page = tab => readPage(mountRepos({ data: { repos: TRAIL_REPOS, defaults: REPO_DEFAULTS }, client, tab }).render())
+    const dec = page('decisions')
+    U.gov = { decisions: dec.gov, decisionsAuditBanner: !!find(mountRepos({ data: { repos: TRAIL_REPOS, defaults: REPO_DEFAULTS }, client, tab: 'decisions' }).render(), hasCls('fc-dh-audit')), overview: page('overview').gov, repositories: page('repositories').gov, decisionsTabCount: dec.tabs.find(x => x.tab === 'decisions').text }
+    queryState = ok({ ...MODELS, cross_model_warning: null, verify_panel: PANEL_OK, default_rigor: 'standard' })
+    U.gov.decisionsNoWarning = page('decisions').gov
+    U.gov.overviewNoWarning = page('overview').gov
+  } finally {
+    queryState = savedModels
     trailState = { data: undefined, isLoading: true, isError: false }
     globalThis.__fcReposState = undefined
     globalThis.__fcQueryClient = undefined
@@ -3658,8 +3763,10 @@ async function runAuditScopeAndChainCountScenarios(report) {
     globalThis.location = { hash: `#/factonio?tenant=${CLEAN_T}`, search: '' }
     m = mount(); tree = m.render(); tree = m.render()
     R.deepLink = await snapTrail(m, tree)
+    R.deepLinkGov = readPage(tree).gov
     fire(find(find(tree, hasCls('fc-gov')).node, byAttr('data-action', 'inspect-audit'))); tree = m.render(); tree = m.render()
     R.deepLinkInspect = await snapTrail(m, tree)
+    R.deepLinkInspectGov = readPage(tree).gov
     globalThis.location = { hash: `#/factonio?tenant=${encodeURIComponent(ACME_T)}`, search: '' }
     tree = m.render(); tree = m.render()
     R.routeChanged = await snapTrail(m, tree)
@@ -3832,6 +3939,7 @@ await runWave5Scenarios(report)
 await runControlPlaneScenarios(report)
 await runPageScenarios(report)
 await runAuditScopeAndChainCountScenarios(report)
+await runTokensGrammarScenarios(report)
 
 process.stdout.write(JSON.stringify(report))
 """
@@ -6825,6 +6933,140 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(imports, "expected the bundle's static imports")
         self.assertEqual(sorted(set(imports)), ["@hermes/plugin-sdk", "react", "react/jsx-runtime"])
 
+
+    # --- Unit 2 (desktop-tokens-grammar-and-status) -------------------------------------------
+    def test_status_pill_summary_prefers_unresolved_attention_with_legacy_fallback(self):
+        s = self.report["tokens"]["summary"]
+        self.assertEqual(s["unresolved"], {"running": 2, "attention": 2, "dot": "red", "label": "Factonio 2 run · 2 attn"})
+        self.assertEqual(s["unresolvedIdle"], {"running": 0, "attention": 3, "dot": "red", "label": "Factonio 0 run · 3 attn"})
+        self.assertEqual(s["zeroUnresolved"], {"running": 1, "attention": 0, "dot": "green", "label": "Factonio 1 run · 0 attn"})
+        # Older backends omit the additive count: blocked + triage.
+        self.assertEqual((s["legacy"]["attention"], s["legacy"]["dot"]), (3, "red"))
+        self.assertEqual(s["legacyNull"]["attention"], 1)
+        # A malformed count (negative, fractional, string, NaN) is never trusted; fall back instead.
+        self.assertEqual(s["badNegative"]["attention"], 2)
+        self.assertEqual(s["badFloat"]["attention"], 1)
+        self.assertEqual(s["badString"]["attention"], 1)
+        idle = {"running": 0, "attention": 0, "dot": "muted", "label": "Factonio idle"}
+        for name in ("badNaN", "idle", "empty", "null", "nonObject"):
+            self.assertEqual(s[name], idle, name)
+
+    def test_status_pill_renders_unresolved_attention(self):
+        p = self.report["tokens"]["pill"]
+        self.assertEqual(p["unresolved"], {"dot": "fc-dot fc-dot-red", "text": "Factonio 2 run · 2 attn"})
+        # Unresolved rejections alone (no blocked/triage, nothing running) are not "idle".
+        self.assertEqual(p["unresolvedOnly"], {"dot": "fc-dot fc-dot-red", "text": "Factonio 0 run · 1 attn"})
+        self.assertEqual(p["legacy"], {"dot": "fc-dot fc-dot-red", "text": "Factonio 1 run · 2 attn"})
+        self.assertEqual(p["running"], {"dot": "fc-dot fc-dot-green", "text": "Factonio 3 run · 0 attn"})
+        self.assertEqual(p["idle"], {"dot": "fc-dot fc-dot-muted", "text": "Factonio idle"})
+        self.assertEqual(p["loading"], p["idle"])
+
+    def test_mark_done_prefills_and_focuses_without_submitting(self):
+        md = self.report["tokens"]["markDone"]
+        msg = "Done: Rotate staging signing key."
+        for name in ("insert", "setDraft", "insertFalseDraftOk", "unmounted", "unmountedNoClip", "throws"):
+            self.assertNotIn("submit", [c[0] for c in md[name]["log"]], name)
+            self.assertEqual(md[name]["before"], {"text": "Mark Done", "disabled": False, "state": "idle"}, name)
+            self.assertEqual(md[name]["pending"]["disabled"], True, name)
+        self.assertEqual(md["insert"]["log"], [["insertText", None, msg, {"mode": "block"}], ["focus", None]])
+        self.assertEqual(md["setDraft"]["log"], [["setDraft", None, msg], ["focus", None]])
+        self.assertEqual([c[0] for c in md["insertFalseDraftOk"]["log"]], ["insertText", "setDraft", "focus"])
+        for name in ("insert", "setDraft", "insertFalseDraftOk"):
+            self.assertEqual(md[name]["after"], {"text": "Prefilled", "disabled": True, "state": "composer"}, name)
+            self.assertEqual((md[name]["clip"], md[name]["notes"]), ([], []), name)
+        # Prefill host with no mounted composer: clipboard + notice, still never submits.
+        for name in ("unmounted", "throws"):
+            self.assertEqual(md[name]["after"], {"text": "Copied", "disabled": True, "state": "clipboard"}, name)
+            self.assertEqual(md[name]["clip"], [msg], name)
+            self.assertEqual(md[name]["notes"], [{"kind": "info", "message": "No chat composer is open; copied the reply. Paste it into the thread."}], name)
+        self.assertEqual(md["unmountedNoClip"]["after"], {"text": "Mark Done", "disabled": False, "state": "idle"})
+        self.assertEqual(md["unmountedNoClip"]["notes"][0]["kind"], "error")
+
+    def test_mark_done_submits_only_on_older_hosts_without_prefill(self):
+        md = self.report["tokens"]["markDone"]
+        msg = "Done: Rotate staging signing key."
+        self.assertEqual(md["olderHost"]["log"], [["submit", "sess_7", msg]])
+        self.assertEqual(md["olderHost"]["after"], {"text": "Done", "disabled": True, "state": "submitted"})
+        self.assertEqual(md["olderHostNullSession"]["log"], [["submit", None, msg]])
+        self.assertEqual(md["olderHostSubmitThrows"]["after"], {"text": "Mark Done", "disabled": False, "state": "idle"})
+        self.assertEqual(md["olderHostSubmitThrows"]["notes"], [{"kind": "error", "message": "Could not send the reply to the chat."}])
+
+    def test_governance_bar_dedups_audit_on_decisions_and_tones_gate_loosening(self):
+        g = self.report["tokens"]["gov"]
+        # Decisions: the audit banner owns findings; the bar keeps only the cross-model warning.
+        self.assertEqual([r["kind"] for r in g["decisions"]], ["model"])
+        self.assertTrue(g["decisionsAuditBanner"])
+        self.assertEqual(g["decisionsTabCount"], "Decisions 3")
+        self.assertIsNone(g["decisionsNoWarning"])
+        for tab in ("overview", "repositories"):
+            self.assertEqual([r["kind"] for r in g[tab]], ["audit", "model"], tab)
+            self.assertEqual(g[tab][0]["chipTones"], [["gate_loosening", "bad"], ["weak_evidence", "warn"], ["missing_evidence", "warn"]], tab)
+        self.assertEqual([r["kind"] for r in g["overviewNoWarning"]], ["audit"])
+        # A `?tenant=`-scoped Decisions banner shows a different (scoped) audit, so the global row stays
+        # as the way in; once inspected, Decisions is unscoped and the row is a duplicate again.
+        s = self.report["scopeFix"]
+        self.assertEqual([r["kind"] for r in s["deepLinkGov"]], ["audit"])
+        self.assertIsNone(s["deepLinkInspectGov"])
+
+    def test_tokens_grammar_styles(self):
+        styles = _styles_sheet(PLUGIN_JS.read_text(encoding="utf-8"))
+
+        def rule(sel):
+            return re.search(re.escape(sel) + r" \{([^}]*)\}", styles)
+
+        # Rejected / Blocked sidebar badges are destructive, not muted gray.
+        bad = rule('.fc-sb-badge[data-tone="bad"]')
+        self.assertIsNotNone(bad)
+        self.assertIn("var(--dt-destructive)", bad.group(1))
+        self.assertIn("color: var(--fc-sb-danger-text)", bad.group(1))
+        # KPI pending stripes are neutral, never accent (which collides with pass).
+        pending = rule('.fc-kpi-bar > [data-tone="pending"]').group(1)
+        self.assertIn("var(--ui-text-secondary)", pending)
+        self.assertNotIn("--ui-accent", pending)
+        # Primary CTA: solid accent + on-accent text; disabled is neutral with zero accent tint.
+        primary = rule(".fc-btn.fc-btn--primary").group(1)
+        self.assertIn("background: var(--ui-accent);", primary)
+        self.assertIn("color: var(--ui-on-accent, var(--ui-bg-chrome));", primary)
+        disabled = rule(".fc-btn.fc-btn--primary:disabled").group(1)
+        self.assertNotIn("accent", disabled)
+        # Host row/stroke/surface tokens mix in --ui-accent, so only base-derived text tokens are allowed here.
+        self.assertEqual(sorted(set(re.findall(r"var\((--[\w-]+)", disabled))), ["--ui-text-primary", "--ui-text-tertiary"])
+        self.assertIn("background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent)", disabled)
+        self.assertIn("border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent)", disabled)
+        self.assertIn("color: var(--ui-text-tertiary)", disabled)
+        self.assertIsNone(re.search(r"(?m)^\.fc-btn--primary\b", styles), "no lower-specificity primary rules left behind")
+        # Primary wins over descendant .fc-btn colour resets of equal specificity by coming later.
+        last_reset = max(styles.index(".fc-trail-alert .fc-btn {"), styles.index(".fc-gov-row .fc-btn {"))
+        self.assertGreater(styles.index(".fc-btn.fc-btn--primary {"), last_reset)
+        # Every disclosure chevron: 0deg closed -> 90deg open, 120ms.
+        self.assertNotIn("rotate(-90deg)", styles)
+        self.assertIn(".fc-dh-audit-chev { margin-left: auto; transform: rotate(0deg); transition: transform 120ms ease; }", styles)
+        self.assertIn('.fc-dh-audit-head[aria-expanded="true"] .fc-dh-audit-chev { transform: rotate(90deg); }', styles)
+        for m in re.finditer(r"([^{}\n]*chev[^{}\n]*) \{([^}]*transform[^}]*)\}", styles):
+            sel, body = m.group(1), m.group(2)
+            if "transition" in body:
+                self.assertIn("120ms", body, sel)
+            if "rotate(" in body:
+                expected = "rotate(90deg)" if ("expanded" in sel or "[open]" in sel) else "rotate(0deg)"
+                self.assertIn(expected, body, sel)
+        # Governance finding chips wrap instead of clipping; gate_loosening is destructive.
+        msg = rule(".fc-gov-msg").group(1)
+        self.assertIn("flex-wrap: wrap", msg)
+        self.assertNotIn("nowrap", msg)
+        self.assertNotIn("overflow: hidden", msg)
+        gl = rule('.fc-gov-chip[data-tone="bad"]').group(1)
+        self.assertIn("var(--dt-destructive)", gl)
+        self.assertIn("var(--fc-bad-text)", gl)
+        # YourTurnCard commands wrap on token boundaries.
+        self.assertIn("overflow-wrap: anywhere", rule(".fc-step-cmd").group(1))
+        # Host theme tokens only in the touched rules.
+        for sel in ('.fc-sb-badge[data-tone="bad"]', '.fc-kpi-bar > [data-tone="pending"]', ".fc-btn.fc-btn--primary", ".fc-btn.fc-btn--primary:disabled",
+                    '.fc-gov-chip[data-tone="bad"]', ".fc-gov-msg", ".fc-step-cmd"):
+            self.assertNotRegex(rule(sel).group(1), r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", sel)
+
+    def test_status_pill_summary_exported(self):
+        source = PLUGIN_JS.read_text(encoding="utf-8")
+        self.assertRegex(source, r"export\s*\{[^}]*\bstatusPillSummary\b")
 
 CAPTURE_SHIM_SCRIPT = r"""
 import { registerHooks } from 'node:module'

@@ -1010,7 +1010,7 @@ DASHBOARD_HTML = f"""<!doctype html>
       }}
       if (path === '/models') return MODELS_DATA;
       if (path === '/repos') return reposState;
-      if (path === '/status') return {{ ok: true, repos_count: 3, counts: {{ running: 2, blocked: 0, triage: 0 }} }};
+      if (path === '/status') return {{ ok: true, repos_count: 3, counts: {{ running: 2, blocked: 0, triage: 0, unresolved_attention: 0 }} }};
       if (path.startsWith('/trail')) return trailPayload(DASHBOARD_TRAIL, path, DASHBOARD_AUDIT);
       if (path.startsWith('/repos/') && path.endsWith('/harness/audit')) return {{
         ok: true, severity: 'stale', drifted: true, mode: 'advisory', present: true, head_commit: '9c4e1a27d3',
@@ -1435,7 +1435,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       {{
         badge: 'STEP 6 / 8',
         caption: 'Bounded Fix Round 1 fixes the atomic token debit on PR #42 and pushes a new HEAD',
-        pill: {{ dot: 'fc-dot-green', text: 'Factonio 1 run · 1 attn' }},
+        pill: {{ dot: 'fc-dot-green', text: 'Factonio 1 run · 0 attn' }},
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">

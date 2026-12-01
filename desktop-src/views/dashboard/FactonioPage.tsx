@@ -16,12 +16,14 @@ import { TrailSection } from './TrailSection'
 type TrailAuditSummary = ReturnType<typeof summarizeTrailAudit>
 
 // Above-the-fold amber rows for confirmed audit findings and cross-model routing warnings.
-function GovernanceAlertBar({ audit, warning, onInspect }: { audit: TrailAuditSummary; warning: string | null | undefined; onInspect: () => void }) {
-  const findings = audit?.available && !audit.clean ? audit.findings.length : 0
+// `hideAudit` drops the audit row where the unscoped Decisions audit banner already shows the same
+// global findings; a `?tenant=`-scoped Decisions view keeps it as the way into the global audit.
+function GovernanceAlertBar({ audit, warning, hideAudit, onInspect }: { audit: TrailAuditSummary; warning: string | null | undefined; hideAudit: boolean; onInspect: () => void }) {
+  const findings = !hideAudit && audit?.available && !audit.clean ? audit.findings.length : 0
   if (!findings && !warning) return null
   return <div className="fc-gov" aria-label="Governance alerts" role="region">
     {findings
-        ? <GovRow key="audit" kind="audit" title={plural(findings, 'audit finding', 'audit findings')} chips={audit.counts.map(([k, n]) => <span key={k} className="fc-gov-chip" data-kind={k}>{`${AUDIT_KIND_LABEL[k]} ${n}`}</span>)} action={<button type="button" className="fc-btn fc-btn--s" data-action="inspect-audit" onClick={onInspect}>
+        ? <GovRow key="audit" kind="audit" title={plural(findings, 'audit finding', 'audit findings')} chips={audit.counts.map(([k, n]) => <span key={k} className="fc-gov-chip" data-kind={k} data-tone={k === 'gate_loosening' ? 'bad' : 'warn'}>{`${AUDIT_KIND_LABEL[k]} ${n}`}</span>)} action={<button type="button" className="fc-btn fc-btn--s" data-action="inspect-audit" onClick={onInspect}>
               {'Inspect in Decisions'}
               <Icon key="i" name="chev" size={10} />
             </button>} />
@@ -108,7 +110,7 @@ export function FactonioPage({ ctx }: { ctx: PluginContext }) {
         </div>
         <PageTabs key="tabs" tab={tab} onSelect={setTab} findings={findings} />
       </header>
-      <GovernanceAlertBar key="gov" audit={audit} warning={modelsQ.data?.cross_model_warning} onInspect={() => {
+      <GovernanceAlertBar key="gov" audit={audit} warning={modelsQ.data?.cross_model_warning} hideAudit={tab === 'decisions' && !routeTenant} onInspect={() => {
             setInspectedRoute(tenantParam)
             setTab('decisions')
             setOpenAuditTick(n => n + 1)
