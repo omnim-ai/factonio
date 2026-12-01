@@ -1122,6 +1122,20 @@ class TestSummariesCoreMutants(unittest.TestCase):
             with self.subTest(dup=dup), self.assertRaisesRegex(ValueError, "duplicate JSON object member"):
                 sc.loads_strict(dup)
 
+    def test_loads_strict_and_parsers_reject_non_standard_constants_at_any_depth(self):
+        self.assertEqual(sc.loads_strict('{"a": [1.5, -2, 1e3, "NaN", "Infinity"]}'),
+                         {"a": [1.5, -2, 1000.0, "NaN", "Infinity"]})
+        for const in ("NaN", "Infinity", "-Infinity"):
+            for text in (const, f'{{"x": {const}}}', f'[{{"y": [1, {const}]}}]'):
+                with self.subTest(text=text), self.assertRaisesRegex(ValueError, f"non-standard JSON constant {const}$"):
+                    sc.loads_strict(text)
+            for extra in (const, f'{{"n": [{const}]}}'):
+                with self.subTest(const=const, extra=extra):
+                    self.assertIsNone(sc.parse_name_output(f'{{"name":"Good name","extra":{extra}}}'))
+                    self.assertIsNone(sc.parse_attention_output(f'{{"headline":"H","detail":"D.","extra":{extra}}}'))
+                    self.assertIsNone(sc.parse_name_output(f'```json\n{{"name":"Good name","x":{extra}}}\n```'))
+        self.assertEqual(sc.parse_name_output('{"name":"Good name","extra":"NaN"}'), "Good name")
+
     def test_parsers_reject_escaped_restricted_values_hidden_by_duplicate_members(self):
         name_dup = '{"name":"Accepted label","extra":"\\u0068oldout/synthetic.md","extra":"safe"}'
         attn_dup = '{"headline":"H","detail":"D.","extra":"\\u0068oldout/synthetic.md","extra":"safe"}'

@@ -198,12 +198,17 @@ def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
 def loads_strict(text: Any) -> Any:
-    """``json.loads`` that rejects duplicate object members at any depth (``ValueError``).
+    """RFC 8259 ``json.loads``: rejects duplicate object members and ``NaN``/``Infinity``/``-Infinity``
+    at any depth (``ValueError``).
 
     Duplicates would let an overwritten member escape the barrier walk of the decoded value.
     """
-    return json.loads(text, object_pairs_hook=_unique_members)
+    return json.loads(text, object_pairs_hook=_unique_members, parse_constant=_reject_constant)
 
 
 def _json_object(text: Any) -> Optional[dict[str, Any]]:

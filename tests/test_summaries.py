@@ -305,6 +305,24 @@ class TestSummaryStore(unittest.TestCase):
             self.assertEqual(summaries.lookup_digest("card_name", "t_3", digests["t_3"] or ""),
                              {"status": "ready", "payload": "Kept name"})
 
+    def test_non_standard_constant_stored_output_reads_fail_closed(self):
+        outputs = {"t_1": '{"name":"Bad name","extra":NaN}', "t_2": '{"name":"Bad name","x":{"y":[Infinity]}}',
+                   "t_3": '{"name":"Bad name","extra":-Infinity}', "t_4": json.dumps({"name": "Kept name"})}
+        with isolated_hermes_home() as home:
+            digests = {key: summaries.enqueue_summary("card_name", key, {"title": key}) for key in outputs}
+            with contextlib.closing(sqlite3.connect(_db(home))) as conn:
+                for key, output in outputs.items():
+                    conn.execute("UPDATE summaries SET status = 'ready', output_json = ? WHERE entity_key = ?",
+                                 (output, key))
+                conn.commit()
+            self.assertEqual(summaries.read_ready("card_name"), {"t_4": "Kept name"})
+            self.assertEqual(summaries.read_ready("card_name", ["t_1", "t_2", "t_3"]), {})
+            for key in ("t_1", "t_2", "t_3"):
+                self.assertEqual(summaries.lookup_digest("card_name", key, digests[key] or ""),
+                                 {"status": "ready", "payload": None})
+            self.assertEqual(summaries.lookup_digest("card_name", "t_4", digests["t_4"] or ""),
+                             {"status": "ready", "payload": "Kept name"})
+
     def test_persisted_json_decoder_fails_closed_on_recursion_error(self):
         with mock.patch.object(core, "loads_strict", side_effect=RecursionError("too deep")):
             self.assertIsNone(store._load_persisted("[]"))
@@ -451,6 +469,32 @@ class TestSummaryWorker(_WaitsForIdleSlots):
             self.assertEqual(summaries.read_ready("card_attention"), {})
             self.assertEqual({r["status"] for r in _rows(home)}, {"pending"})
             self.assertTrue(all(r["output_json"] is None for r in _rows(home)))
+
+    def test_responses_with_non_standard_json_constants_never_become_ready(self):
+        replies = {
+            "t_1": '{"name":"Accepted label","extra":NaN}',
+            "t_2": '{"name":"Accepted label","x":{"y":[1,Infinity]}}',
+            "t_3": '{"name":"Accepted label","extra":-Infinity}',
+            "t_4": '{"headline":"H","detail":"D.","extra":NaN}',
+            "t_5": '{"headline":"H","detail":"D.","x":{"y":[Infinity]}}',
+            "t_6": '{"headline":"H","detail":"D.","x":[{"z":-Infinity}]}',
+        }
+        with isolated_hermes_home() as home, _enabled():
+            for entity in ("t_1", "t_2", "t_3"):
+                summaries.enqueue_summary("card_name", entity, {"title": entity}, now=0.0)
+            for entity in ("t_4", "t_5", "t_6"):
+                summaries.enqueue_summary("card_attention", entity, {"error": entity}, now=0.0)
+
+            def reply(messages: list[dict[str, str]]) -> str:
+                return next(v for k, v in replies.items() if f'"{k}"' in messages[1]["content"])
+
+            counts = summaries.drain_pending_once(call_fn=_Recorder(reply=reply), now=1.0)
+            self.assertEqual((counts["claimed"], counts["ready"], counts["pending"]), (6, 0, 6))
+            self.assertEqual(summaries.read_ready("card_name"), {})
+            self.assertEqual(summaries.read_ready("card_attention"), {})
+            self.assertEqual({r["status"] for r in _rows(home)}, {"pending"})
+            self.assertTrue(all(r["output_json"] is None for r in _rows(home)))
+            self.assertEqual({r["last_error"] for r in _rows(home)}, {"invalid summary output"})
 
     def test_restricted_reference_past_the_truncation_cap_never_reaches_the_model(self):
         secret = "PRIVATE-PREFIX " + "x" * core.MAX_INPUT_FIELD_CHARS + " see holdout/s1.md"
