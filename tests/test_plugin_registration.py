@@ -764,12 +764,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "<expected_head_sha>:refs/heads/<branch>",
         ), "SECURITY.md")
         self.assertLess(security.index("**Repository merge policy"), security.index("**Repository publish policy"))
-        arch = self._read("docs/architecture.md")
+        arch_parts = [self._read("docs/architecture.md")]
+        arch_dir = PLUGIN_ROOT / "docs" / "architecture"
+        if arch_dir.is_dir():
+            arch_parts.extend(p.read_text(encoding="utf-8") for p in sorted(arch_dir.glob("*.md")))
+        arch = "\n\n".join(arch_parts)
         self._assert_all_in(arch, (
             "`publish_policy`", "**Local-target verification (`publish_policy: ask`):**",
             "### Remote PR publish gate (`publish_pr`)", "`factonio_publish_pr`", "hermes factonio publish-pr",
             "`defaults.publish_policy`", "`PATCH /repos/{slug}` — validated partial updates (`merge_policy`, `publish_policy`",
-        ), "docs/architecture.md")
+        ), "docs/architecture")
         audit = arch.split("- **Pre-handoff audit (`trail --audit`):**", 1)[1].split("\n- **", 1)[0]
         self._assert_all_in(audit, ("/ `publish` row (the high-stakes phases)", "/ `published` row"), "trail audit docs")
 

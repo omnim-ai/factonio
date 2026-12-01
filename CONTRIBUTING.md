@@ -88,13 +88,17 @@ Every contribution must preserve these invariants:
 
 | Change area | Documentation to review | Required verification |
 |---|---|---|
-| Orchestrator, repos, config, watchdog, metrics | [docs/architecture.md](docs/architecture.md), [README.md](README.md) | Full `unittest` suite (`test_orchestrator_and_repos.py`, `test_profile_and_models.py`, `test_watchdog_metrics_api.py`), including concurrency and `holdout/` barrier tests |
-| Bundled phase skills (`skills/*/SKILL.md`) | [docs/architecture.md](docs/architecture.md) | `tools/check_repo_integrity.py` and `tests/test_plugin_registration.py`; verify skill instructions do not leak `holdout/` or bypass merge gates |
-| CLI commands, agent tools, `plugin.yaml` | [README.md](README.md), [docs/architecture.md](docs/architecture.md) | `tests/test_cli_and_tools.py`, `tests/test_plugin_registration.py`, `tools/check_repo_integrity.py` |
+| Orchestrator, define, design, arena, implement | [docs/architecture/workflow.md](docs/architecture/workflow.md), [README.md](README.md) | Full `unittest` suite (`test_orchestrator_and_repos.py`, `test_arena.py`, `test_profile_and_models.py`), including `holdout/` barrier tests |
+| Verification, harness, formal checks | [docs/architecture/verification-harness.md](docs/architecture/verification-harness.md) | `tests/test_verify_harness.py`, `tests/test_verify_panel.py`, `tests/test_verification_stack_phase4.py` |
+| PR gate, merge, publish, close/archive, repos | [docs/architecture/pr-gate-and-repos.md](docs/architecture/pr-gate-and-repos.md), [README.md](README.md) | `tests/test_pr_gate_and_git.py`, `tests/test_publish_pr.py`, `tests/test_close_archive.py` |
+| Layering, quality floor, config & model resolution | [docs/architecture/layering-and-models.md](docs/architecture/layering-and-models.md) | `tests/test_architecture_invariants.py`, `tests/test_profile_and_models.py` |
+| Watchdog, metrics, trail, issues, Dashboard API | [docs/architecture/observability-and-dashboard.md](docs/architecture/observability-and-dashboard.md), [README.md](README.md) | `tests/test_watchdog_metrics_api.py`, `tests/test_trail.py`, `tests/test_issue_intake.py` |
+| Bundled phase skills & eval (`skills/`, `eval_skills.py`) | [docs/architecture/eval.md](docs/architecture/eval.md) | `tools/check_repo_integrity.py`, `tests/test_plugin_registration.py`, `tests/test_eval_skills.py` |
+| CLI commands, agent tools, `plugin.yaml` | [README.md](README.md) + the matching topic under [docs/architecture/](docs/architecture.md) | `tests/test_cli_and_tools.py`, `tests/test_plugin_registration.py`, `tools/check_repo_integrity.py` |
 | Dashboard API & Desktop UI (`dashboard/`, `desktop-src/`, generated `desktop/plugin.js`) | [README.md](README.md), [docs/development.md](docs/development.md); follow [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) to refresh `docs/images/` | `bun run build:desktop -- --check`, all `bun run desktop:*` gates, `node --check desktop/plugin.js`, `tests/test_desktop_plugin.py` (including Desktop SDK surface lint), `tests/test_watchdog_metrics_api.py`, and `python3 tools/capture_readme_media.py --capture` (or `no-visual-change` label if non-visual) |
 | Docs, templates, or CI workflows | [docs/development.md](docs/development.md), [CONTRIBUTING.md](CONTRIBUTING.md) | `python3 tools/check_repo_integrity.py` |
 
-Keep `README.md` concise and scannable; put deep architectural or development reference material under `docs/`.
+Keep `README.md` concise and scannable; document contracts and invariants (not per-PR micro-diffs) in the matching topic file under `docs/architecture/`.
 
 ## Licensing
 
