@@ -1,6 +1,6 @@
 # Factonio Behavior Check Harness and Verdict Reference
 
-Supporting detail for `skills/verify-behavior/SKILL.md`. The skill is the operational contract; this file holds the long-form `.factonio/` Harness rules, user-POV gotchas, hidden-script runner rules, the full metadata example, and extended error handling. Load it with `skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`. The Strict Information Barrier in the skill applies unchanged to everything here.
+Supporting detail for `skills/verify-behavior/SKILL.md`. The skill is the operational contract; this file holds the long-form `.factonio/` Harness rules, user-POV gotchas, prose Holdout rules, the full metadata example, and extended error handling. Load it with `skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`. The Strict Information Barrier in the skill applies unchanged to everything here.
 
 ## Panel lanes
 
@@ -8,7 +8,7 @@ A Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `
 
 ## Layer B only when a Phase 3a receipt is present (long form)
 
-Verify runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before this Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree, executes the executable hidden scripts (Layer A), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `deterministic_verify` receipt in `trail.db` (opaque `scenario-NN` labels only). **Phase 3b (AI Verification)** is this Card and the Code Check Card; they are spawned only after Phase 3a passed.
+Verify runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before this Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (Layer A: Repository checks only; nothing under `holdout/` is ever executed), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `deterministic_verify` receipt in `trail.db` (opaque `scenario-NN` Holdout counts only). **Phase 3b (AI Verification)** is this Card and the Code Check Card; they are spawned only after Phase 3a passed.
 
 When the Card carries a `## Phase 3a Deterministic Gate` section naming a receipt `d_<id>` and the same `head_sha` you checked out:
 
@@ -19,10 +19,9 @@ When the Card carries a `## Phase 3a Deterministic Gate` section naming a receip
 | unit tests, lint, type checks | interactive and exploratory flows from the user's point of view |
 | formal specs (model check, trace replay, `sync_commit` freshness) | UI/visual fidelity against approved `design/` previews |
 | CQS read-only checks and `gate_loosening` | anything the receipt does not list as proven |
-| executable hidden scripts (Layer A) | |
 
-- Scenarios the receipt proved count toward `scenarios_run` / `scenarios_passed`; cite the receipt id instead of re-running them.
-- **Earned fast path:** when every prerequisite holds (`blackbox_mode: layer_a_deterministic`), no Behavior Check Card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a Card, Layer B is required.
+- The receipt proves Repository checks only; every prose Holdout still runs here. Cite the receipt id instead of re-running the checks it proved.
+- **Earned fast path:** when zero Holdouts exist and every prerequisite holds (`blackbox_mode: layer_a_deterministic`), no Behavior Check Card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a Card, Layer B is required.
 - The receipt proves nothing when its `head_sha` differs from your checkout, when the section is absent, or when it reports anything other than a pass: run the full procedure (Layer A and Layer B).
 - Report `phase_3a_receipt` as the `d_<id>` you relied on, or `null`.
 
@@ -93,26 +92,24 @@ Before each scenario, establish the preconditions a real user or caller would ha
 - **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI yourself. A command that prints nothing is not a pass until you check its exit code and side effects.
 - **Common gotchas:** inherited env vars (`HERMES_HOME`, `HERMES_KANBAN_DB`, proxies), stale `PATH` entries, missing `--json`, relative paths resolved from the wrong directory, timezones/clocks, and pagination or truncation hiding later rows.
 
-## Executable hidden scripts (long form)
+## Prose Holdouts (long form)
 
-- Allowed script types: `.py`, `.js`, `.mjs`, `.cjs`, shipped in the Card's hidden scenario directory. Run each exactly as the scenario says, from the checkout.
-- Allowed runners only: `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` (other `--with <pkg>` specifiers as stated) or `node <script>.mjs`.
-- Forbidden: `-c` / `-m` / `-e` / `--eval` / `--require` / `--import` flags, wildcards, `..` or `@argfile` operands.
-- Exit `0` is a pass; any nonzero exit (or a crash/timeout of the product it drives) is `verdict: "reject"`.
-- Findings summarize only the observable behavioral failure (input, observed vs expected behavior) from the script output; never paste the script source, its path or filename, or its full output.
-- Probe sensitivity: for `rigor: high` lanes (and any acceptance script with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true` first. A `vacuous` probe (fault still exits `0`) or an `unrunnable` probe (`126`/`127`/timeout) proves nothing: never count it green or pad it with assertions; report it `inconclusive` and flag it for removal.
+- Holdouts are prose `.md` scenarios (Setup, Action, Expected result, Failure signal). Drive each through the documented CLI, HTTP API, or UI exactly as described, from the checkout.
+- Never execute any file from the Card's `holdout/` directory. A stray `.py` / `.js` / `.mjs` / `.cjs` / `.sh` file there is a Define defect: read it as prose if it describes a scenario, never run it, and note it under `disclosed_limits`.
+- Findings summarize only the observable behavioral failure (input, observed vs expected behavior); never paste scenario text, file names, or paths.
+- Probe sensitivity: for `rigor: high` lanes (and any acceptance command with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true` first. A `vacuous` probe (fault still exits `0`) or an `unrunnable` probe (`126`/`127`/timeout) proves nothing: never count it green or pad it with assertions; report it `inconclusive` and flag it for removal.
 
 ## Layer A / Layer B
 
-- Layer A (executable hidden scripts, acceptance commands and the Harness Drive/hooks) always runs: in Phase 3a when a receipt is pinned to `head_sha`, otherwise on this Card.
-- `Layer B ... skipped`: every scenario was classified executable and no escalation boundary was touched, so prose/exploratory scenarios may be skipped; say so under `disclosed_limits`.
+- Layer A (Repository Harness Drive/hooks and acceptance commands) always runs: in Phase 3a when a receipt is pinned to `head_sha`, otherwise on this Card.
+- `Layer B ... skipped`: zero Holdouts exist and no escalation boundary was touched, so exploratory checks may be skipped; say so under `disclosed_limits`.
 - `Layer B ... required` (or no section): run every scenario.
 - A Layer A failure is a `reject` either way.
 
 ## Verdict detail
 
 - `pass`: only when every acceptance criterion and hidden scenario was actually executed and succeeded. Optional environment checks you could not reach may still be listed under `disclosed_limits`, but a skipped **required** scenario means the Verdict is not `pass`.
-- `reject`: any scenario fails, crashes, or disagrees with expected observable behavior. A failure outranks unrunnable scenarios. Describe failures purely in terms of inputs, observed behavior, and expected behavior; never quote hidden scenario filenames or full scripts if they would let a Build worker hardcode answers; summarize the failing behavioral contract instead.
+- `reject`: any scenario fails, crashes, or disagrees with expected observable behavior. A failure outranks unrunnable scenarios. Describe failures purely in terms of inputs, observed behavior, and expected behavior; never quote hidden scenario filenames or scenario text if it would let a Build worker hardcode answers; summarize the failing behavioral contract instead.
 - `inconclusive`: required scenarios could not run. Do not round it up to `pass`, do not omit it from `summary`, and list every skipped or unrunnable surface, scenario, or check under `disclosed_limits` with the exact reason and the command or step that failed to run.
 - Any Verdict with a non-empty `disclosed_limits` must mention those limits in the Card `summary`.
 - `verified-unreachable`: prove with a concrete command and its observed output that a required surface or scenario cannot be reached from the user's point of view in this environment (service down, credential absent, platform unsupported, no browser), and record it as `verified-unreachable: <scenario or surface> — <command> -> <observed output>`. A `verified-unreachable` required scenario makes the Verdict `inconclusive`, never `pass`. It is outranked by `reject`: if any runnable scenario failed, the Verdict is `reject` and the `verified-unreachable` entries stay listed under `disclosed_limits`. "I did not try" is not `verified-unreachable`; run the probe first.

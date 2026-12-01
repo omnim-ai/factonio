@@ -1,4 +1,4 @@
-"""Executable public-boundary holdouts and the `bug` regression test handoff (define -> implement -> verify-diff)."""
+"""Prose-only holdouts and the executable `bug` regression test handoff (define -> implement -> verify-diff)."""
 
 from __future__ import annotations
 
@@ -159,7 +159,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
             self.assertIn("- Mode: `bug`", task.body)
             self.assertLess(task.body.index("## Instructions"), task.body.index("## Bug Regression Contract"))
 
-    def test_non_bug_kinds_prefer_executable_scripts_without_repro(self):
+    def test_non_bug_kinds_get_prose_only_holdouts_without_repro(self):
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home() as home:
@@ -170,13 +170,14 @@ class TestStartWorkstreamBug(unittest.TestCase):
                     self.assertIsNone(res["repro_dir"])
                     body = _task(res["task_id"]).body
                     instructions = body.split("## Instructions", 1)[1]
-                    self.assertIn("executable public-boundary scripts (`.py`, `.mjs`, `.js`, `.cjs`)", instructions)
-                    self.assertIn("prose-only `.md` scenarios", instructions)
+                    self.assertIn("Hidden scenarios are prose `.md` files only, never executable scripts "
+                                  "(`.py`, `.js`, `.mjs`, `.cjs`, `.sh`)", instructions)
+                    self.assertNotIn("prefers executable", instructions)
                     self.assertNotIn("Regression test artifact directory", body)
                     self.assertNotIn("Bug Regression Contract", body)
             inv = start_workstream("acme/sample", "Why slow", kind="investigate", issue_number=7)
             self.assertIsNone(inv["repro_dir"])
-            self.assertNotIn("executable public-boundary scripts", _task(inv["task_id"]).body)
+            self.assertNotIn("Hidden scenarios are prose `.md` files only", _task(inv["task_id"]).body)
 
     def test_skip_define_bug_omits_define_only_contract(self):
         from factonio.orchestrator import start_workstream
@@ -477,23 +478,28 @@ class TestSkillContracts(unittest.TestCase):
     def _section(text: str, heading: str) -> str:
         return text.split(heading, 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
 
-    def test_define_executable_first_and_bug_repro(self):
+    def test_define_prose_only_holdouts_and_bug_repro(self):
         text = self._read("skills/define/SKILL.md")
         self.assertIn("`repro/`", self._section(text, "## Inputs"))
         bug = self._section(text, "### 1. Ground in the Live Repository")
         for needle in ("`runs/<tenant>/repro/`", "`## Failing Regression Test`"):
             self.assertIn(needle, bug)
         holdout = self._section(text, "### 3. Author Hidden Holdout Checks")
-        for needle in ("`.py`", "`.mjs`", "`.js`", "`.cjs`", "public", "py_compile", "node --check",
-                       "fail", "prose"):
+        for needle in ("prose `.md`", "never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh`", "nothing there is ever executed",
+                       "public", "`repro/`"):
             self.assertIn(needle, holdout)
+        for gone in ("py_compile", "node --check", "exits `0`"):
+            self.assertNotIn(gone, holdout)
         complete = self._section(text, "### 4. Complete the Card")
-        for needle in ('"executable_holdout_count"', '"prose_holdout_count"', '"repro_test_path"',
-                       '"repro_command"', '"repro_base_exit_code"'):
+        for needle in ('"holdout_count"', '"repro_test_path"', '"repro_command"', '"repro_base_exit_code"'):
             self.assertIn(needle, complete)
+        for gone in ("executable_holdout_count", "prose_holdout_count"):
+            self.assertNotIn(gone, text)
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
-        for needle in ("## Failing Regression Test", "executable_holdout_count", "repro_base_exit_code", ".cjs"):
+        for needle in ("## Failing Regression Test", "repro_base_exit_code", "Prose only, never executable"):
             self.assertIn(needle, ref)
+        for gone in ("executable_holdout_count", "prose_holdout_count", "Executable boundary scripts"):
+            self.assertNotIn(gone, ref)
 
     def test_implement_commits_repro_verbatim(self):
         text = self._read("skills/build/SKILL.md")
@@ -547,17 +553,6 @@ _REPRO_TEST = (
     "if __name__ == '__main__':\n"
     "    unittest.main()\n"
 )
-_BOUNDARY_SCRIPT = (
-    "import os, subprocess, sys, tempfile\n"
-    "cases = {'': '0', 'a b': '2', 'a  b ': '2'}\n"
-    "with tempfile.TemporaryDirectory() as tmp:\n"
-    "    for text, want in cases.items():\n"
-    "        got = subprocess.run([sys.executable, 'wc.py', text], capture_output=True, text=True, cwd=os.getcwd())\n"
-    "        if got.stdout.strip() != want:\n"
-    "            raise SystemExit(1)\n"
-)
-
-
 class TestEndToEndBugRepro(unittest.TestCase):
     def _repo(self, root: Path) -> tuple[Path, str]:
         repo = root / "wc"
@@ -572,8 +567,8 @@ class TestEndToEndBugRepro(unittest.TestCase):
         return subprocess.run([sys.executable, str(script)], cwd=str(cwd), capture_output=True, env=env,
                               timeout=60).returncode
 
-    def test_repro_and_boundary_script_fail_on_base_and_pass_on_fix(self):
-        from factonio.config import holdout_dir_path, repro_dir_path
+    def test_repro_fails_on_base_and_passes_on_fix(self):
+        from factonio.config import repro_dir_path
         from factonio.eval_skills import audit_barrier_leaks
         from factonio.harness import prove_red_before_green
         from factonio.vocabulary import contains_holdout_reference
@@ -582,12 +577,10 @@ class TestEndToEndBugRepro(unittest.TestCase):
             repo, base = self._repo(home)
             repro = _seed_repro(())
             (repro / "test_wc_empty.py").write_text(_REPRO_TEST, encoding="utf-8")
-            boundary = holdout_dir_path(TENANT) / "01-wc-boundary.py"
-            boundary.write_text(_BOUNDARY_SCRIPT, encoding="utf-8")
-            for script in (repro / "test_wc_empty.py", boundary):
-                subprocess.run([sys.executable, "-m", "py_compile", str(script)], check=True,
-                               env={**os.environ, "PYTHONPYCACHEPREFIX": scratch})
-                self.assertNotEqual(self._run(script, repo), 0)
+            script = repro / "test_wc_empty.py"
+            subprocess.run([sys.executable, "-m", "py_compile", str(script)], check=True,
+                           env={**os.environ, "PYTHONPYCACHEPREFIX": scratch})
+            self.assertNotEqual(self._run(script, repo), 0)
             self.assertEqual(_git(repo, "status", "--porcelain"), "")
 
             _write(repo, "tests/test_wc_empty.py", (repro / "test_wc_empty.py").read_text(encoding="utf-8"))
@@ -597,7 +590,7 @@ class TestEndToEndBugRepro(unittest.TestCase):
             proof = prove_red_before_green(str(repo), base_ref=base, command=command,
                                            test_files=["tests/test_wc_empty.py"])
             self.assertTrue(proof["red_proven"], proof["errors"])
-            self.assertEqual(self._run(boundary, repo), 0)
+            self.assertEqual(self._run(script, repo), 0)
 
             for value in (str(repro), (repro / "test_wc_empty.py").read_text(encoding="utf-8")):
                 self.assertFalse(contains_holdout_reference(value))

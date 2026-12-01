@@ -512,8 +512,9 @@ _FAST_PATH_SCHEMA: dict[str, Any] = {
     "description": (
         "Optional earned fast-path evidence for formal_verification.evaluate_verification_fast_path (omit for full "
         "verification). The harness fields come from factonio_bootstrap_verify(action='run-layer-a'). At "
-        "rigor=standard, a fast_path Code Check mode with Layer B skipped, no escalation and a clean passing "
-        "layer_a_result spawns only the Code Check Card (blackbox_mode: layer_a_deterministic)."
+        "rigor=standard, a fast_path Code Check mode with Layer B skipped (zero hidden scenarios: holdout_scenarios "
+        "is []), no escalation and a clean passing layer_a_result spawns only the Code Check Card "
+        "(blackbox_mode: layer_a_deterministic)."
     ),
     "properties": {
         "enabled": {"type": "boolean", "description": "Opt in to the fast path (anything but true escalates)."},
@@ -528,7 +529,8 @@ _FAST_PATH_SCHEMA: dict[str, Any] = {
         "layer_a_result": {"type": "object", "description": "run-layer-a layer_a_result receipt (ran, ok, ...)."},
         "holdout_scenarios": {"type": "array", "items": {"type": "object", "properties": {
             "name": {"type": "string"}, "executable": {"type": "boolean"}}},
-            "description": "Opaque scenario classification from run-layer-a ({name, executable})."},
+            "description": "Opaque read-only prose inventory from run-layer-a ({name, executable: false}); any "
+                           "entry, or omitting it (unclassified), requires Behavior Check."},
         "has_ui": {"type": "boolean", "description": "True when the change touches UI (forces full verification)."},
         "formal_specs_in_sync": {"type": "boolean", "description": "Every formal_spec hook is in sync."},
     },
@@ -546,7 +548,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
         "member of a multi-vendor Verification Panel under a shared panel_id, failing closed unless it spans >= 2 vendor "
         "families; aggregate the lanes with factonio_evaluate_panel. Optional fast_path evidence (from "
         "factonio_bootstrap_verify action=run-layer-a) can earn a fast_path Code Check and, at rigor=standard with a "
-        "clean passing Layer A receipt, replace the Behavior Check Card with the deterministic Layer A "
+        "clean passing Layer A receipt and zero Holdouts, replace the Behavior Check Card with the deterministic Layer A "
         "(blackbox_mode: layer_a_deterministic). The zero-LLM deterministic gate always runs (or reuses a "
         "passing head_sha-pinned deterministic_verify receipt) first: on fail or pending it spawns zero Cards "
         "(blocked_by: deterministic_gate); on pass it derives the earned fast path from the receipt and stamps it "
@@ -1004,9 +1006,7 @@ def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _harness_run_layer_a(repo: str, args: dict[str, Any]) -> dict[str, Any]:
-    if not args.get("holdout_dir"):
-        raise ValueError("action=run-layer-a requires holdout_dir")
-    return run_blackbox_layer_a(repo, holdout_dir=args["holdout_dir"], base_ref=args.get("base_ref") or None,
+    return run_blackbox_layer_a(repo, holdout_dir=args.get("holdout_dir") or None, base_ref=args.get("base_ref") or None,
                                 timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT), **_unit_arg(args))
 
 
@@ -1065,8 +1065,8 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "is vacuous, 126/127/timeout unrunnable) in place without writing to the Repository; verify-trace validates a "
         "schema-v1 JSONL boundary trace (trace_path) against a formal trace config (config_path) and replays it "
         "with pinned Quint `--backend typescript` in a temp dir; run-layer-a runs the deterministic zero-LLM "
-        "Behavior Check Layer A (check with Doctor, hooks and CQS plus every executable .py/.js/.mjs/.cjs Holdout in "
-        "holdout_dir, shell-free with zero Repository mutations) and returns barrier-safe fast_path evidence "
+        "Layer A Repository checks (check with Doctor, hooks, CQS, formal specs and gate loosening; nothing in the "
+        "optional holdout_dir is ever executed, only listed read-only) and returns barrier-safe fast_path evidence "
         "(layer_a_result, holdout_scenarios with opaque names, required_hooks, hook_results). Behavior Check "
         "Cards receive the Harness automatically."
     ),
@@ -1179,11 +1179,11 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                            "(relative paths resolve against the Repository)."},
             "spec_path": {"type": "string",
                           "description": "verify-trace: override the config's Repository-relative `.qnt` spec_path."},
-            "holdout_dir": {"type": "string", "description": "run-layer-a (required): hidden scenario directory; "
-                            "executable scripts run, prose scenarios are classified only."},
-            "unit": {"type": "string", "description": "run-layer-a: Unit slug (lowercase kebab-case); run only "
-                     "holdout_dir/<unit>/ (a flat holdout_dir runs whole; a unit-partitioned one without it fails "
-                     "closed)."},
+            "holdout_dir": {"type": "string", "description": "run-layer-a (optional): hidden scenario directory, only "
+                            "listed read-only (never executed) into an opaque prose inventory."},
+            "unit": {"type": "string", "description": "run-layer-a: Unit slug (lowercase kebab-case); list only "
+                     "holdout_dir/<unit>/ (a flat holdout_dir whole; an unresolvable scope leaves the inventory "
+                     "unclassified)."},
             "timeout": {"type": "integer", "minimum": 1,
                         "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
                         "in seconds."},

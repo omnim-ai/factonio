@@ -13,7 +13,7 @@ This package is the public facade over `schema` and `markdown` (pure core: const
 matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `cqs`,
 `loosening`, `check`, `layer_a`, `phase_3a`, `prove` and `audit`. It is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
-`_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `_MAX_LAYER_A_SCAN`, `run_git`, `shutil` and `subprocess` up here at
+`_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `run_git`, `shutil` and `subprocess` up here at
 call time (`runtime.facade()`), so `mock.patch("factonio.harness.<name>")` reaches them.
 """
 
@@ -114,7 +114,6 @@ from . import (
 _ARCHITECTURE_TEMPLATE = _prove.ARCHITECTURE_TEMPLATE
 _GATE_LIST_KEYS = _schema.GATE_LIST_KEYS
 _HOOK_LINE_RE = _markdown.HOOK_LINE_RE
-_MAX_LAYER_A_SCAN = _layer_a.MAX_LAYER_A_SCAN
 _MAX_LIVE_SCAN = _schema.MAX_LIVE_SCAN
 _TEST_DIRS = _schema.TEST_DIRS
 _any_match = _schema.any_match

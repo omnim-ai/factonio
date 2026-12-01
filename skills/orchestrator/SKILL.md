@@ -48,7 +48,7 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
 ### 4. Isolated Parallel Verify
 
 1. For a finished PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha, unit)`. Verify has two stages:
-   - **Phase 3a (Deterministic Gate, zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `deterministic_verify` receipt in `trail.db`. `fail` / `pending` fails fast with zero cards: route `public_errors` (or opaque `scenario_symptom_errors`) to a Retry.
+   - **Phase 3a (Deterministic Gate, zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `deterministic_verify` receipt in `trail.db`. `fail` / `pending` fails fast with zero cards: route `public_errors` to a Retry. Nothing under `holdout/` is ever executed.
    - **Phase 3b (AI Verification):** `factonio:verify-code` (Code Check: `spec.md` + diff, never `holdout/`) and `factonio:verify-behavior` (Behavior Check, Layer B only: artifact + acceptance + `holdout/`, never source); neither repeats Phase 3a checks.
 2. `.factonio/verify.md` goes to Behavior Check as the playbook and to Build as the contract, never to Code Check. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh on `severity: stale`.
    - **Formal upkeep:** on `stale_formal_specs`, run a `factonio:verify-formal` upkeep pass before trusting that Specification.

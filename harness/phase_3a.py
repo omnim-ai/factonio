@@ -15,7 +15,6 @@ from .layer_a import (
     public_error,
     remove_temp_dir,
     resolve_holdout_scope,
-    run_scenario_scripts,
 )
 from .loosening import existed_at
 from .runtime import discover_harness, facade, resolve_repo
@@ -28,10 +27,7 @@ from .schema import (
     validate_timeout,
 )
 
-_SKIPPED_LAYER_A: dict[str, Any] = {
-    "status": "skipped", "ran": False, "ok": True, "scripts_ok": True, "repo_clean": True,
-    "scripts_run": 0, "scripts_passed": 0,
-}
+_SKIPPED_LAYER_A: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 
 
 def _git_toplevel(root: Path) -> bool:
@@ -50,53 +46,47 @@ def _commit_available(root: Path, sha: str) -> bool:
 
 
 def _scenarios(holdout_dir: Any, *, unit: Optional[str] = None
-               ) -> tuple[Optional[Path], list[dict[str, Any]], list[str], tuple[str, ...]]:
-    """``(top, scenarios, errors, hidden)``; an absent directory has no scenarios, a malformed one fails closed, and a
-    ``unit`` scope that cannot be resolved (`resolve_holdout_scope`) fails closed with zero scenarios."""
+               ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
+    """``(scenarios, hidden)`` from a read-only listing (nothing is executed): an absent directory has no
+    scenarios (``[]``); an invalid directory, an unresolvable ``unit`` scope (`resolve_holdout_scope`) or a walk error
+    is unclassified (``None``, so Behavior Check is required) and never fails Phase 3a itself."""
     if holdout_dir is None or not os.path.lexists(os.path.expanduser(str(holdout_dir))):
-        return None, [], [], ()
+        return [], ()
     hidden = tuple(dict.fromkeys([str(holdout_dir), str(Path(holdout_dir).expanduser())]))
     try:
         scope = resolve_holdout_scope(holdout_dir, unit=unit)
     except ValueError:
-        return None, [], ["the scenario directory is not a real directory"], hidden
+        return None, hidden
     top: Optional[Path] = scope["scoped_dir"]
     hidden = tuple(dict.fromkeys([*hidden, str(scope["root"]), *([str(top)] if top else [])]))
     if top is None:
-        return None, [], list(scope["errors"]), hidden
+        return None, hidden
     scenarios, errors = classify_scenarios(top)
-    return top, scenarios, errors, hidden
+    return (None if errors else scenarios), hidden
 
 
-def _opaque(scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{"name": s["name"], "executable": s["executable"]} for s in scenarios]
-
-
-def _unpinned_result(root: Path, scenarios: list[dict[str, Any]], errors: list[str], why: str) -> dict[str, Any]:
-    """No exact commit to check out: ``skipped`` only when there is nothing deterministic to run, else ``fail``."""
+def _unpinned_result(root: Path, scenarios: Optional[list[dict[str, Any]]], why: str) -> dict[str, Any]:
+    """No exact commit to check out: ``skipped`` when there is no harness to run, else ``fail``."""
     harness_present = bool(discover_harness(root).get("present"))
-    executable = any(s["executable"] for s in scenarios)
     result = _base_result(harness_present=False, scenarios=scenarios)
-    if harness_present or executable or errors:
+    if harness_present:
         result["local_layer_a"] = {**_SKIPPED_LAYER_A, "status": "fail", "ok": False}
         result["public_errors"] = [why]
-        result["scenario_symptom_errors"] = list(errors)
-        result["harness_present"] = harness_present
+        result["harness_present"] = True
         result["formal_spec"] = {"status": "fail", "in_sync": False, "checked": False, "errors": []}
     return result
 
 
-def _pin_failure(root: Path, scenarios: list[dict[str, Any]], errors: list[str], why: str) -> dict[str, Any]:
+def _pin_failure(root: Path, scenarios: Optional[list[dict[str, Any]]], why: str) -> dict[str, Any]:
     """A real git checkout whose exact commit could not be checked out: always ``fail``, harness or not."""
     result = _base_result(harness_present=bool(discover_harness(root).get("present")), scenarios=scenarios)
     result["local_layer_a"] = {**_SKIPPED_LAYER_A, "status": "fail", "ok": False}
     result["public_errors"] = [why]
-    result["scenario_symptom_errors"] = list(errors)
     result["formal_spec"] = {"status": "fail", "in_sync": False, "checked": False, "errors": []}
     return result
 
 
-def _base_result(*, harness_present: bool, scenarios: list[dict[str, Any]]) -> dict[str, Any]:
+def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, Any]]]) -> dict[str, Any]:
     return {
         "ran": False,
         "harness_present": harness_present,
@@ -106,11 +96,10 @@ def _base_result(*, harness_present: bool, scenarios: list[dict[str, Any]]) -> d
         "gate_loosening": {"checked": False, "loosened": False, "findings": []},
         "required_hooks": [],
         "hook_results": [],
-        "scenarios": _opaque(scenarios),
+        "scenarios": None if scenarios is None else [dict(s) for s in scenarios],
         "changed_files": [],
         "pure_core_globs": [],
         "public_errors": [],
-        "scenario_symptom_errors": [],
     }
 
 
@@ -212,9 +201,9 @@ def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -
     return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else []}
 
 
-def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str, scenario_info: tuple[Any, ...],
-                     timeout: int) -> dict[str, Any]:
-    top, scenarios, discovery_errors, hidden = scenario_info
+def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str,
+                     scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]) -> dict[str, Any]:
+    scenarios, hidden = scenario_info
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
     result.update(ran=True, changed_files=_changed_files(root, base_ref, sha), pure_core_globs=_pure_core_globs(info))
@@ -225,20 +214,9 @@ def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str, scenario_i
         result.update(harness)
     else:
         result.update(_absent_harness_result(work, base_ref, hidden))
-    scripts = [s for s in scenarios if s["executable"]]
-    run: dict[str, Any] = {"run": 0, "passed": 0, "repo_clean": True, "errors": []}
-    if top is not None and scripts:
-        run = run_scenario_scripts(work, top, scripts, timeout)
-    symptoms = [*discovery_errors, *run["errors"]]
-    scripts_ok = not symptoms
-    ok = all(flags.values()) and scripts_ok and not result["public_errors"]
-    status = "pass" if ok else "fail"
-    if not flags and not scripts and not symptoms and not result["public_errors"]:
-        status = "skipped"
-    result["local_layer_a"] = {"status": status, "ran": True, "ok": ok, **flags, "scripts_ok": scripts_ok,
-                               "repo_clean": run["repo_clean"], "scripts_run": run["run"],
-                               "scripts_passed": run["passed"]}
-    result["scenario_symptom_errors"] = symptoms
+    ok = all(flags.values()) and not result["public_errors"]
+    status = "skipped" if not flags and not result["public_errors"] else "pass" if ok else "fail"
+    result["local_layer_a"] = {"status": status, "ran": True, "ok": ok, **flags}
     return result
 
 
@@ -257,43 +235,42 @@ def run_phase_3a_local(
     touched. With a `.factonio/` harness: `check_harness` with Doctor, every hook, CQS, formal specs and gate
     loosening against ``base_ref``; without one, only gate loosening against ``base_ref`` (so a harness removed since
     the base fails closed). In a git checkout an unset or unresolvable ``base_ref`` always fails closed, before any
-    harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Every executable scenario in
-    ``holdout_dir`` runs between full-tree snapshots. Returns `formal_verification.build_deterministic_verify_evidence`
-    keyword fields; ``public_errors`` never name hidden scenarios and ``scenario_symptom_errors`` only use opaque
-    ``scenario-NN`` labels. In a git checkout a missing ``head_sha``, an unavailable commit or a failed
-    ``git worktree add`` always fails closed. Only a non-git checkout cannot be pinned: ``skipped`` when there is
-    nothing to check, else ``fail``. ``unit`` (validated first, before any repo, git or disk access) scopes the
-    scenarios to ``holdout_dir/<unit>/`` via `resolve_holdout_scope`; an unresolvable scope runs zero scripts and fails
-    closed with its barrier-safe error in ``scenario_symptom_errors``.
+    harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Nothing in
+    ``holdout_dir`` is ever executed: it is only listed read-only into opaque ``scenario-NN`` prose labels (``None``
+    when unclassifiable, which requires Behavior Check). Returns `formal_verification.build_deterministic_verify_evidence`
+    keyword fields; ``public_errors`` never name hidden scenarios. In a git checkout a missing ``head_sha``, an
+    unavailable commit or a failed ``git worktree add`` always fails closed. Only a non-git checkout cannot be pinned:
+    ``skipped`` without a harness, else ``fail``. ``unit`` (validated first, before any repo, git or disk access) scopes
+    the inventory to ``holdout_dir/<unit>/`` via `resolve_holdout_scope`.
     """
     clean_unit = optional_unit_slug(unit)
-    timeout = validate_timeout(timeout)
+    validate_timeout(timeout)
     root: Path = resolve_repo(repo_spec)["path"]
     scenario_info = _scenarios(holdout_dir, unit=clean_unit)
-    _top, scenarios, errors, _hidden = scenario_info
+    scenarios = scenario_info[0]
     is_git = _git_toplevel(root)
     if head_sha is None:
         why = "head_sha is required to pin Phase 3a to an exact commit"
-        return (_pin_failure if is_git else _unpinned_result)(root, scenarios, errors, why)
+        return (_pin_failure if is_git else _unpinned_result)(root, scenarios, why)
     sha = validate_full_sha(head_sha, "head_sha")
     if not is_git:
-        return _unpinned_result(root, scenarios, errors, "the registered checkout is not a git repository")
+        return _unpinned_result(root, scenarios, "the registered checkout is not a git repository")
     if not _commit_available(root, sha):
-        return _pin_failure(root, scenarios, errors, f"commit {sha[:12]} is not available in the checkout")
+        return _pin_failure(root, scenarios, f"commit {sha[:12]} is not available in the checkout")
     if base_ref is None or not _ref_resolves(root, base_ref):
         why = (f"base_unresolved: base ref {base_ref or '(none)'!r} cannot be resolved in the checkout, so gate "
                f"loosening cannot be checked against the base; Phase 3a fails closed")
-        return _pin_failure(root, scenarios, errors, why)
+        return _pin_failure(root, scenarios, why)
     tmp, wt, added = _add_worktree(root, sha)
     if not added:
         rolled_back = _remove_worktree(root, tmp, wt)
         why = f"could not check out {sha[:12]} in a detached worktree"
-        return _pin_failure(root, scenarios, errors, why if rolled_back else f"{why}; partial worktree cleanup failed")
+        return _pin_failure(root, scenarios, why if rolled_back else f"{why}; partial worktree cleanup failed")
     try:
-        result = _run_in_worktree(root, wt, sha, base_ref, scenario_info, timeout)
+        result = _run_in_worktree(root, wt, sha, base_ref, scenario_info)
     finally:
         cleaned = _remove_worktree(root, tmp, wt)
     if not cleaned:
-        result["scenario_symptom_errors"].append("Phase 3a worktree cleanup failed.")
-        result["local_layer_a"].update(status="fail", ok=False, repo_clean=False)
+        result["public_errors"].append("Phase 3a worktree cleanup failed.")
+        result["local_layer_a"].update(status="fail", ok=False)
     return result

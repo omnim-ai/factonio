@@ -1039,8 +1039,9 @@ class TestPhase2SkillContracts(unittest.TestCase):
         text = self._skill("define")
         for needle in ("Core vs. Shell (Humble Object)", "Deep-module guardrail", "Verification Rung",
                        "`DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> "
-                       "Formal Spec`", "Executable boundary scripts", "public CLI / HTTP / use-case boundaries"):
+                       "Formal Spec`", "**Prose only, never executable:**", "public CLI / HTTP / UI entrypoints"):
             self.assertIn(needle, text)
+        self.assertNotIn("Executable boundary scripts", text)
 
     def test_verify_diff_adds_phase2_checks_and_keeps_contracts(self):
         text = self._skill("verify-code")
@@ -1048,11 +1049,13 @@ class TestPhase2SkillContracts(unittest.TestCase):
                        "Gate & ratchet integrity", "Gate-Integrity Audit", "MUST KILL", "Certainty Ladder", "dropped"):
             self.assertIn(needle, text)
 
-    def test_verify_blackbox_runs_hidden_scripts_and_reports_only_behavior(self):
+    def test_verify_blackbox_never_executes_holdouts_and_reports_only_behavior(self):
         text = self._skill("verify-behavior")
-        for needle in ("python3 <script>.py", "uv run --with hypothesis python3 <script>.py", "node <script>.mjs",
-                       "any nonzero exit", "never paste the script source"):
+        for needle in ("**Prose Holdouts only:**", "never execute a file from `holdout/`",
+                       "Report only the observable behavioral failure, never scenario text or file names"):
             self.assertIn(needle, text)
+        for gone in ("python3 <script>.py", "node <script>.mjs", "executable hidden scripts"):
+            self.assertNotIn(gone, text)
 
 
 if __name__ == "__main__":

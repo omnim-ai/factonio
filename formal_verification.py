@@ -636,34 +636,15 @@ def _gate_reasons(enabled: Any, rigor: Any, has_ui: Any, formal_specs_in_sync: A
     return reasons
 
 
-HOLDOUT_SCRIPT_RUNNERS: dict[str, str] = {".py": "python", ".js": "node", ".mjs": "node", ".cjs": "node"}
-_SCRIPT_FORBIDDEN_CHARS = frozenset("\\*?[]{}()<>;&|$`'\"!#@")
-
-
-def classify_holdout_script(rel_path: Any) -> Optional[str]:
-    """``"python"`` (``.py``) or ``"node"`` (``.js`` / ``.mjs`` / ``.cjs``) for an executable Black-Box boundary
-    script, else ``None`` (prose such as ``.md`` and every other file).
-
-    Only a canonical POSIX relative path qualifies: no leading ``/`` / ``~`` / ``@``, no empty, ``.`` or ``..``
-    segment, no backslash, wildcard, shell metacharacter, quote, whitespace or control character."""
-    if not isinstance(rel_path, str) or not rel_path or rel_path[0] in "/~@":
-        return None
-    if any(ch in _SCRIPT_FORBIDDEN_CHARS or ch.isspace() for ch in rel_path) or _has_control_chars(rel_path):
-        return None
-    if any(seg in ("", ".", "..") for seg in rel_path.split("/")):
-        return None
-    name = rel_path.rsplit("/", 1)[-1]
-    dot = name.rfind(".")
-    return HOLDOUT_SCRIPT_RUNNERS.get(name[dot:]) if dot > 0 else None
-
-
 def _blackbox_reasons(holdout_scenarios: Optional[Sequence[Mapping[str, Any]]]) -> list[str]:
-    if holdout_scenarios is None or not isinstance(holdout_scenarios, (list, tuple)):
-        return ["holdout scenarios were not classified as executable"]
-    if not all(isinstance(s, Mapping) and isinstance(s.get("executable"), bool) for s in holdout_scenarios):
-        return ["malformed holdout scenario entry (needs a bool `executable`)"]
-    prose = sum(1 for s in holdout_scenarios if s["executable"] is not True)
-    return [f"{prose} holdout scenario(s) are not executable and need Layer B"] if prose else []
+    """Layer B is skipped only for an empty list: any hidden scenario (whatever its ``executable`` flag), an
+    unclassified (``None``) inventory or a malformed entry needs Behavior Check."""
+    if not isinstance(holdout_scenarios, (list, tuple)):
+        return ["holdout scenarios were not checked"]
+    if not all(isinstance(s, Mapping) for s in holdout_scenarios):
+        return ["malformed holdout scenario entry"]
+    count = len(holdout_scenarios)
+    return [f"{count} holdout scenario(s) require Layer B"] if count else []
 
 
 def evaluate_verification_fast_path(
@@ -708,8 +689,9 @@ def evaluate_verification_fast_path(
 PHASE_3A_SCHEMA_VERSION = 1
 PHASE_3A_TARGET_MODES: tuple[str, ...] = ("pr", "local")
 LOCAL_LAYER_A_FLAGS: tuple[str, ...] = (
-    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
+    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
 )
+_LEGACY_LOCAL_LAYER_A_FLAGS: tuple[str, ...] = ("scripts_ok", "repo_clean")
 _ROLLUP_FAIL_STATES = frozenset({"ERROR", "FAILURE"})
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
@@ -823,14 +805,14 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _norm_local_layer_a(raw: Any) -> dict[str, Any]:
-    """Canonical Layer A projection. Failing sub-checks outside `LOCAL_LAYER_A_FLAGS` (e.g. vocabulary or custom
-    ``*_ok`` flags) are judged on the RAW input and kept in ``failed_sub_checks`` so projection never drops them."""
+    """Canonical Layer A projection. Failing sub-checks outside `LOCAL_LAYER_A_FLAGS` (e.g. legacy ``scripts_ok`` /
+    ``repo_clean`` or custom ``*_ok`` flags) are judged on the RAW input and kept in ``failed_sub_checks`` so
+    projection never drops them."""
     src = _mapping(raw)
     flags = {k: _strict_bool(src.get(k)) for k in LOCAL_LAYER_A_FLAGS}
     extra = [k for k in layer_a_failed_flags(src) if k not in LOCAL_LAYER_A_FLAGS]
     status = "fail" if extra else _status_or(src.get("status"), "pass" if all(flags.values()) else "fail")
-    return {"status": status, **flags, "failed_sub_checks": extra, "scripts_run": _count(src.get("scripts_run")),
-            "scripts_passed": _count(src.get("scripts_passed"))}
+    return {"status": status, **flags, "failed_sub_checks": extra}
 
 
 def _norm_formal_spec(raw: Any) -> dict[str, Any]:
@@ -867,10 +849,11 @@ def _project(entries: Any, keys: tuple[str, ...]) -> list[Any]:
     return [{k: e[k] for k in keys if k in e} if isinstance(e, Mapping) else None for e in entries]
 
 
-def _opaque_scenarios(raw: Any) -> list[dict[str, Any]]:
-    entries = raw if isinstance(raw, (list, tuple)) else []
-    return [{"name": f"scenario-{idx:02d}", "executable": isinstance(e, Mapping) and e.get("executable") is True}
-            for idx, e in enumerate(entries, 1)]
+def _opaque_scenarios(raw: Any) -> Optional[list[dict[str, Any]]]:
+    """Opaque ``scenario-NN`` prose labels; ``None`` (unclassified, so Layer B is required) unless ``raw`` is a list."""
+    if not isinstance(raw, (list, tuple)):
+        return None
+    return [{"name": f"scenario-{idx:02d}", "executable": False} for idx, _ in enumerate(raw, 1)]
 
 
 def _clean_str(value: Any) -> bool:
@@ -912,11 +895,13 @@ def _sub_status_reasons(sub: Mapping[str, Any], label: str) -> tuple[list[str], 
 
 def _local_layer_a_flag_failures(local: Mapping[str, Any], harness_present: Any) -> set[str]:
     """A harnessed repo needs EVERY canonical flag present and exactly ``True`` (absent counts as failed) plus no
-    other failing ``*_ok`` flag; ``scripts_ok`` and ``repo_clean`` are always required."""
-    required = LOCAL_LAYER_A_FLAGS if harness_present is True else ("scripts_ok", "repo_clean")
-    flags = {k for k in required if local.get(k) is not True}
+    other failing Layer A flag. Without a harness only ``ok`` must not be ``False`` and a historical receipt's legacy
+    ``scripts_ok`` / ``repo_clean`` must be ``True`` when present."""
     if harness_present is True:
-        flags.update(layer_a_failed_flags(local))
+        return {k for k in LOCAL_LAYER_A_FLAGS if local.get(k) is not True} | set(layer_a_failed_flags(local))
+    flags = {k for k in _LEGACY_LOCAL_LAYER_A_FLAGS if k in local and local[k] is not True}
+    if local.get("ok") is False:
+        flags.add("ok")
     return flags
 
 
@@ -952,8 +937,10 @@ def _formal_reasons(formal: Mapping[str, Any]) -> tuple[list[str], list[str]]:
 
 
 def _error_list_reasons(receipt: Mapping[str, Any]) -> list[str]:
+    """``public_errors`` must be an empty list; a historical receipt's legacy ``scenario_symptom_errors`` must be an
+    empty list when present."""
     reasons = []
-    for key in ("public_errors", "scenario_symptom_errors"):
+    for key in ("public_errors", *(("scenario_symptom_errors",) if "scenario_symptom_errors" in receipt else ())):
         value = receipt.get(key)
         if not isinstance(value, list):
             reasons.append(f"{key} must be a list")
@@ -966,7 +953,8 @@ def phase_3a_blocking_reasons(receipt: Mapping[str, Any]) -> tuple[list[str], li
     """``(fail_reasons, pending_reasons)`` of a Phase 3a receipt; both empty means it passes.
 
     A failing or pending remote CI pre-gate short-circuits the local checks (Layer A never ran). Otherwise
-    Layer A, the formal spec, gate loosening and the public / opaque scenario error lists must all be clean.
+    Layer A, the formal spec, gate loosening and the public error list (plus a historical receipt's legacy
+    ``scenario_symptom_errors``) must all be clean.
     """
     ci = _mapping(receipt.get("ci_gate"))
     fail, waiting = _sub_status_reasons(ci, "remote CI pre-gate")
@@ -1010,7 +998,6 @@ def build_deterministic_verify_evidence(
     pure_core_globs: Sequence[str] = (),
     has_ui: Optional[bool] = None,
     public_errors: Sequence[Any] = (),
-    scenario_symptom_errors: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """The canonical schema-v1 ``deterministic_verify`` receipt (the `trail.db` row's evidence).
 
@@ -1036,7 +1023,6 @@ def build_deterministic_verify_evidence(
         "pure_core_globs": _str_list(pure_core_globs),
         "has_ui": has_ui if isinstance(has_ui, bool) else None,
         "public_errors": _str_list(public_errors),
-        "scenario_symptom_errors": _str_list(scenario_symptom_errors),
     }
     out = scrub_public(out)
     fail, waiting = phase_3a_blocking_reasons(out)

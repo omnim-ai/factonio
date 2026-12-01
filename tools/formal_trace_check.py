@@ -81,23 +81,23 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "property_test", "outcome": "pass"}),
         ("set_layer_a", {"status": "passed"}),
-        ("set_holdouts", {"status": "all_executable"}),
+        ("set_holdouts", {"status": "none"}),
     )),
-    ("prose_holdout_keeps_diff_fast_path_requires_layer_b", (
+    ("holdout_keeps_diff_fast_path_requires_layer_b", (
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "pure_core"}),
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "formal_spec", "outcome": "pass"}),
         ("set_layer_a", {"status": "passed"}),
-        ("set_holdouts", {"status": "all_executable"}),
-        ("set_holdouts", {"status": "has_prose"}),
+        ("set_holdouts", {"status": "none"}),
+        ("set_holdouts", {"status": "has_holdouts"}),
     )),
     ("subflag_bad_and_high_rigor_escalate_to_full", (
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "pure_core"}),
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "mutation", "outcome": "pass"}),
-        ("set_holdouts", {"status": "all_executable"}),
+        ("set_holdouts", {"status": "none"}),
         ("set_layer_a", {"status": "not_clean"}),
         ("set_layer_a", {"status": "subflag_bad"}),
         ("set_layer_a", {"status": "passed"}),
@@ -109,7 +109,7 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "pure_core"}),
         ("set_layer_a", {"status": "passed"}),
-        ("set_holdouts", {"status": "all_executable"}),
+        ("set_holdouts", {"status": "none"}),
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "property_test", "outcome": "missing"}),
         ("record_hook", {"kind": "mutation", "outcome": "pass"}),
@@ -120,7 +120,7 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "mutation", "outcome": "pass"}),
         ("set_layer_a", {"status": "passed"}),
-        ("set_holdouts", {"status": "all_executable"}),
+        ("set_holdouts", {"status": "none"}),
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "high_risk"}),
         ("set_files", {"scope": "pure_core"}),
@@ -138,12 +138,12 @@ FAST_PATH_FILES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 FAST_PATH_LAYER_A: dict[str, Optional[dict[str, bool]]] = {
     "not_run": None,
     "not_clean": {"ran": True, "ok": False},
-    "subflag_bad": {"ran": True, "ok": True, "scripts_ok": False},
-    "passed": {"ran": True, "ok": True, "scripts_ok": True},
+    "subflag_bad": {"ran": True, "ok": True, "hooks_ok": False},
+    "passed": {"ran": True, "ok": True, "hooks_ok": True},
 }
-# Model holdout status -> the `executable` flag of each holdout scenario (None: never classified).
-FAST_PATH_HOLDOUTS: dict[str, Optional[tuple[bool, ...]]] = {
-    "unclassified": None, "has_prose": (True, False), "all_executable": (True, True),
+# Model holdout status -> the opaque hidden scenario inventory (None: never classified).
+FAST_PATH_HOLDOUTS: dict[str, Optional[tuple[dict[str, str], ...]]] = {
+    "unclassified": None, "has_holdouts": ({"name": "scenario-01"},), "none": (),
 }
 _HOOK_RESULTS: dict[str, tuple[bool, ...]] = {"pass": (True,), "fail": (False,), "missing": (), "duplicate": (True, True)}
 _GATE_INPUTS = {"enable": "gate_enabled", "level": "rigor", "ui_change": "has_ui", "specs_in_sync": "formal_sync"}
@@ -246,7 +246,7 @@ def _evaluate_fast_path(fv: types.ModuleType, inputs: dict[str, Any]) -> dict[st
         enabled=inputs["gate_enabled"], rigor=inputs["rigor"], changed_files=list(changed),
         pure_core_globs=list(globs), required_hooks=[dict(h) for h in inputs["hooks"]],
         hook_results=[dict(r) for r in inputs["results"]], layer_a_result=None if layer_a is None else dict(layer_a),
-        holdout_scenarios=None if holdouts is None else [{"executable": e} for e in holdouts],
+        holdout_scenarios=None if holdouts is None else [dict(h) for h in holdouts],
         has_ui=inputs["has_ui"], formal_specs_in_sync=inputs["formal_sync"])
     return result
 

@@ -30,7 +30,7 @@ ARTIFACTS = ("fast_path.qnt", "fast_path_broken.qnt", "fast_path_trace.json", "f
 CLEAN_ENV = {"FACTONIO_FORMAL_TRACE_JSONL": "", "FACTONIO_FAST_PATH_TRACE_JSONL": ""}
 FINAL_MODES = {
     "earned_fast_path_skips_layer_b": ("fast_path", False),
-    "prose_holdout_keeps_diff_fast_path_requires_layer_b": ("fast_path", True),
+    "holdout_keeps_diff_fast_path_requires_layer_b": ("fast_path", True),
     "subflag_bad_and_high_rigor_escalate_to_full": ("full", True),
     "duplicate_hook_clears_rungs_and_escalates": ("full", True),
     "high_risk_file_escalates_even_when_glob_covered": ("full", True),
@@ -85,8 +85,8 @@ class TestFastPathTraceEmission(unittest.TestCase):
             required_hooks=[{"name": "h1", "kind": "architecture", "optional": False},
                             {"name": "h2", "kind": "property_test", "optional": False}],
             hook_results=[{"name": "h1", "ok": True}, {"name": "h2", "ok": True}],
-            layer_a_result={"ran": True, "ok": True, "scripts_ok": True},
-            holdout_scenarios=[{"executable": True}, {"executable": True}])
+            layer_a_result={"ran": True, "ok": True, "hooks_ok": True},
+            holdout_scenarios=[])
         self.assertEqual({k: earned[k] for k in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",
                                                  "blackbox_layer_b_required", "active_rungs")},
                          {k: real[k] for k in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",

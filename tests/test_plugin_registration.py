@@ -369,8 +369,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(section, ("ONLY", "## Goals and acceptance criteria", "## Non-goals",
                                       "## Verification commands", "Zero Technical approach"), "define 2b")
         holdout = text.split("### 3. Author Hidden Holdout Checks", 1)[1].split("\n### ", 1)[0]
-        self._assert_all_in(holdout, ("**Strictly public-surface executable:**", "AST inspection",
-                                      "**Per-Unit scoping for multi-PR DAGs:**", "`inconclusive`"), "define 3")
+        self._assert_all_in(holdout, ("**Prose only, never executable:**", "**Strictly public-surface observable:**",
+                                      "AST inspection", "**Per-Unit scoping for multi-PR DAGs:**", "`inconclusive`"),
+                            "define 3")
         complete = text.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
         self.assertIn('"acceptance_path"', complete)
 
@@ -483,7 +484,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         rule = text.split("**`verified-unreachable` reporting rule:**", 1)[1].split("\n", 1)[0]
         self.assertIn("`disclosed_limits`", rule)
         # The user-POV step precedes scenario execution, and the rule sits in the verdict section.
-        self.assertLess(text.index("**Drive from the user's point of view.**"), text.index("Execute every holdout scenario"))
+        self.assertLess(text.index("**Drive from the user's point of view.**"), text.index("Drive every holdout scenario"))
         self.assertLess(text.index("### 3. Record Verdict"), text.index("**`verified-unreachable` reporting rule:**"))
 
     def test_harness_audit_blueprint_live_pass_rubric(self):
@@ -617,7 +618,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                                    "escalates to the full checklist"), "verify-diff fast path")
         bb = self._read("skills/verify-behavior/SKILL.md")
         self._assert_all_in(bb, ("**Layer A / Layer B split (`## Black-Box Execution Layers`):**",
-                                 "Layer A (executable holdout scripts", "always runs", "`disclosed_limits`"),
+                                 "Layer A (Repository Harness Drive/hooks", "always runs", "`disclosed_limits`"),
                             "verify-blackbox layers")
 
     def test_orchestrator_merge_gate_rigor(self):

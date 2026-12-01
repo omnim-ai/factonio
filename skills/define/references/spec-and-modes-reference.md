@@ -127,7 +127,7 @@ No Technical approach, file/function names beyond public entrypoints, Task DAG, 
 
 ## Hidden scenario authoring (long form)
 
-Write 2 to 5 concrete Holdout scenarios under the `holdout/` directory (for example `holdout/01-happy-path.py`, `holdout/02-edge-case.mjs`). Each scenario states (in the script's docstring/header comment, or in the `.md` file for a prose scenario):
+Write 2 to 5 concrete Holdout scenarios under the `holdout/` directory as prose `.md` files (for example `holdout/01-happy-path.md`, `holdout/02-edge-case.md`). Each scenario states:
 
 - **Setup:** exact precondition or input payload.
 - **Action:** exact user-visible command, HTTP request, or UI interaction.
@@ -138,35 +138,21 @@ Focus scenarios on edge cases, failure modes, and integration seams that unit te
 
 Guardrails that keep Behavior Check Verdicts decisive:
 
-- Strictly public-surface executable: every scenario must be runnable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping source code; Behavior Check cannot do that and would return `inconclusive`.
-- Per-Unit scoping for multi-PR DAGs: a Task DAG with more than one Unit puts each Unit's scenarios in its own directory, `holdout/<unit-slug>/`, named exactly as `units[].slug`. Phase 3a (`spawn_verification_pair(..., unit=...)`, `hermes factonio verify --unit`, `harness run-layer-a --unit`) then runs only that Unit's scripts, and the Unit's Behavior Check card is pointed at `holdout/<unit-slug>/`, so unimplemented future Units never fail or go `inconclusive` there. A single-Unit DAG keeps the flat layout. Inside a unit directory, prose scenarios may still carry a first line `Unit: <unit-slug>` for readers.
+- Prose only, never executable: Holdouts are `.md` files. Never write `.py`, `.js`, `.mjs`, `.cjs` or `.sh` scripts under `holdout/`: nothing there is ever executed, and Phase 3a runs only deterministic Repository checks. A Unit with any Holdout always needs Behavior Check (the earned fast path skips it only when zero Holdouts exist). Executable regression proof for `mode: bug` belongs in `repro/`, never `holdout/`.
+- Strictly public-surface observable: every scenario must be exercisable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping source code; Behavior Check cannot do that and would return `inconclusive`.
+- Per-Unit scoping for multi-PR DAGs: a Task DAG with more than one Unit puts each Unit's scenarios in its own directory, `holdout/<unit-slug>/`, named exactly as `units[].slug`. The Unit's Behavior Check card (`spawn_verification_pair(..., unit=...)`, `hermes factonio verify --unit`) is then pointed at `holdout/<unit-slug>/`, so unimplemented future Units never fail or go `inconclusive` there. A single-Unit DAG keeps the flat layout. Inside a unit directory, scenarios may still carry a first line `Unit: <unit-slug>` for readers.
 
   ```text
   holdout/                      holdout/
-    01-happy-path.py              api-contract/01-happy-path.py
-    02-invalid-input.mjs          api-contract/02-invalid-input.mjs
-    03-visual-flow.md             cli-flags/01-help-text.py
+    01-happy-path.md              api-contract/01-happy-path.md
+    02-invalid-input.md           api-contract/02-invalid-input.md
+    03-visual-flow.md             cli-flags/01-help-text.md
   (single unit: flat)           (multi-unit: one directory per units[].slug)
   ```
 
-  Scoping is deterministic and fail-closed: with a unit, `holdout/<unit-slug>/` runs alone when it exists; a flat directory (no subdirectories other than hidden or `__pycache__` / `node_modules` caches) runs whole; a unit-partitioned directory without that unit's subdirectory runs zero scripts and fails with `unit_scenarios_missing`; any top-level symlink, special or unreadable entry fails closed. Without a unit every scenario in every subdirectory runs.
+  Scoping is deterministic: with a unit, `holdout/<unit-slug>/` is used alone when it exists and a flat directory (no subdirectories other than hidden or `__pycache__` / `node_modules` caches) is used whole. Phase 3a only lists the directory read-only to count Holdouts; a missing unit directory or any top-level symlink, special or unreadable entry leaves the inventory unclassified, which always requires Behavior Check.
 
-### Executable boundary scripts (default)
-
-For `feature`, `bug`, `refactor`, and `perf` Workstreams, every scenario whose behavior is observable through a public CLI, HTTP API, or documented public entrypoint is a self-contained script under `holdout/` (`.py`, `.mjs`, `.js`, or `.cjs`, the hidden-script types Behavior Check accepts). Behavior Check runs it from the checkout with one of:
-
-- `python3 <script>.py`
-- `uv run --with hypothesis python3 <script>.py`
-- `node <script>.mjs` (or `.js` / `.cjs`)
-
-The script exits `0` on pass and nonzero on any violated property. Before completing the Card:
-
-- Syntax-check every script (`python3 -m py_compile <script>.py` / `node --check <script>.mjs`) with bytecode written outside the checkout.
-- For `mode: bug` or a change to existing behavior, run it read-only against the base checkout and confirm it fails (zero writes to `repo_path`).
-
-Prose-only `.md` scenarios are reserved for genuinely non-scriptable visual, UX, or external-service flows; state why it is not scriptable inside that `.md` file only (never in `spec.md`).
-
-Anchor every script strictly to public CLI / HTTP / use-case boundaries (subprocess the CLI, call the HTTP API, import only the documented public entrypoint), never private helpers or file layout, so `refactor` mode keeps it green. Keep runs bounded and deterministic (fixed seed, `database=None`), and write temp files outside the checkout.
+Write each scenario precisely enough that Behavior Check can drive it through the public CLI, HTTP API, or UI without guessing: exact commands, payloads, and expected observable output. Anchor scenarios strictly to public boundaries (never private helpers or file layout) so `refactor` mode keeps them valid.
 
 ## Verification Gap Analysis walkthrough
 
@@ -189,8 +175,6 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
   "acceptance_path": "<absolute path to acceptance.md, when written>",
   "has_ui": false,
   "holdout_count": 3,
-  "executable_holdout_count": 2,
-  "prose_holdout_count": 1,
   "units": [
     {"slug": "unit-1", "title": "...", "depends_on": []}
   ],
@@ -198,7 +182,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
 }
 ```
 
-The holdout counts are integers only: never put scenario paths or names in metadata. For `mode: bug`, add:
+`holdout_count` is an integer only: never put scenario paths or names in metadata. For `mode: bug`, add:
 
 ```json
 {

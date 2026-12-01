@@ -36,7 +36,7 @@ PUBLIC = (
 # Legacy private name on the facade -> (submodule, public name it aliases).
 LEGACY_PRIVATE = {
     "_ARCHITECTURE_TEMPLATE": ("prove", "ARCHITECTURE_TEMPLATE"), "_GATE_LIST_KEYS": ("schema", "GATE_LIST_KEYS"),
-    "_HOOK_LINE_RE": ("markdown", "HOOK_LINE_RE"), "_MAX_LAYER_A_SCAN": ("layer_a", "MAX_LAYER_A_SCAN"),
+    "_HOOK_LINE_RE": ("markdown", "HOOK_LINE_RE"),
     "_MAX_LIVE_SCAN": ("schema", "MAX_LIVE_SCAN"), "_TEST_DIRS": ("schema", "TEST_DIRS"),
     "_any_match": ("schema", "any_match"), "_changed_files": ("runtime", "changed_files"),
     "_committed_blob_mismatches": ("loosening", "committed_blob_mismatches"),
@@ -57,7 +57,7 @@ LEGACY_PRIVATE = {
 }
 # Seams the submodules must read from the facade at call time (never through a direct import or global).
 SEAMS = ("_git_ro", "_run_command", "_run_doctor", "_toolchain_prober", "_phases_for", "_ARCHITECTURE_TEMPLATE",
-         "_MAX_LIVE_SCAN", "_MAX_LAYER_A_SCAN", "run_git", "shutil", "subprocess")
+         "_MAX_LIVE_SCAN", "run_git", "shutil", "subprocess")
 SEAM_TARGETS = {LEGACY_PRIVATE[s][1] for s in SEAMS if s in LEGACY_PRIVATE}
 
 
@@ -76,7 +76,7 @@ class TestFacadeParity(unittest.TestCase):
     def test_legacy_private_names_alias_their_submodule_definitions(self):
         from factonio import harness
 
-        self.assertEqual(len(LEGACY_PRIVATE), 33)
+        self.assertEqual(len(LEGACY_PRIVATE), 32)
         for name, (sub, target) in LEGACY_PRIVATE.items():
             module = importlib.import_module(f"factonio.harness.{sub}")
             self.assertIs(getattr(harness, name), getattr(module, target), name)
