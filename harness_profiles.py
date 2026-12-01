@@ -342,43 +342,97 @@ def parse_cargo_workspaces(cargo: Any) -> tuple[list[str], list[str]]:
     return _clean_patterns(_dig(cargo, "workspace", "members")), _clean_patterns(_dig(cargo, "workspace", "exclude"))
 
 
+# A plain YAML scalar that resolves to null / bool / number, never a string (YAML 1.1 bools included, fail-closed).
+_YAML_NON_STRING_RE = re.compile(
+    r"(?i)~|null|true|false|yes|no|on|off"
+    r"|[-+]?(?:\.inf|\.nan|0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|(?=[0-9._]*[0-9])[0-9_]*\.?[0-9_]*(?:e[-+]?[0-9]+)?)")
+# Plain scalars cannot start with these YAML indicators; ``!`` stays allowed as the pnpm exclusion prefix.
+_YAML_PLAIN_INDICATORS = "[]{},&*|>'\"%@`#"
+# One flow-sequence item: a double-quoted, single-quoted or plain (no ``,[]{}``, no `` #`` comment, no trailing
+# whitespace) scalar. Every alternative starts on a distinct character class, so matching never backtracks
+# exponentially on long unclosed lines.
+_YAML_FLOW_ITEM = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s,\[\]{}#'"](?:[^\s,\[\]{}#]|#|\s+[^\s,\[\]{}#])*)"""
+_YAML_FLOW_RE = re.compile(rf"\[\s*(?:{_YAML_FLOW_ITEM}\s*(?:,\s*{_YAML_FLOW_ITEM}\s*)*(?:,\s*)?)?\]")
+
+
+def _yaml_comment_only(rest: str) -> bool:
+    """True when ``rest`` (text after a complete YAML node) is blank or a whitespace-separated ``#`` comment."""
+    return not rest.strip() or (rest[0] in " \t" and rest.strip().startswith("#"))
+
+
+def _yaml_quoted(value: str) -> Optional[tuple[str, str]]:
+    """``(inner, rest)`` of a leading quoted scalar (``''`` escapes a single quote), or None when unterminated or
+    using double-quote backslash escapes (unsupported, fail-closed)."""
+    quote, out, index = value[0], [], 1
+    while index < len(value):
+        ch = value[index]
+        if ch == quote and quote == "'" and value[index + 1:index + 2] == "'":
+            out.append("'")
+            index += 2
+            continue
+        if ch == quote:
+            return "".join(out), value[index + 1:]
+        if ch == "\\" and quote == '"':
+            return None
+        out.append(ch)
+        index += 1
+    return None
+
+
 def _yaml_scalar(text: str) -> Optional[str]:
-    """One YAML flow / block scalar: matching quotes stripped, else an unquoted ``#`` comment dropped."""
+    """One YAML string scalar, or None for non-strings (null / bool / number), unterminated quotes, trailing
+    non-comment text after a quoted scalar, nested collections, mappings and other unsupported plain scalars."""
     value = text.strip()
     if value[:1] in ("'", '"'):
-        inner, quote, _ = value[1:].partition(value[0])
-        return inner if quote else None
-    return "" if value.startswith("#") else re.split(r"\s#", value, maxsplit=1)[0].strip()
+        quoted = _yaml_quoted(value)
+        return quoted[0] if quoted is not None and _yaml_comment_only(quoted[1]) else None
+    plain = re.split(r"\s#", value, maxsplit=1)[0].strip()
+    if not plain or plain[0] in _YAML_PLAIN_INDICATORS or re.match(r"[-?:](?:\s|$)", plain):
+        return None
+    if re.search(r":(?:\s|$)", plain) or _YAML_NON_STRING_RE.fullmatch(plain):
+        return None
+    return plain
 
 
-def _yaml_block_items(lines: list[str]) -> list[str]:
-    """``- item`` entries up to the next column-0 key."""
-    items: list[str] = []
+def _yaml_flow_items(rest: str) -> Optional[list[Optional[str]]]:
+    """Scalars of a one-line ``[...]`` flow sequence split outside quotes, or None when it is unclosed, nested
+    or followed by non-comment text."""
+    match = _YAML_FLOW_RE.match(rest)
+    if match is None or not _yaml_comment_only(rest[match.end():]):
+        return None
+    return [_yaml_scalar(token) for token in re.findall(_YAML_FLOW_ITEM, match.group()[1:-1])]
+
+
+def _yaml_block_items(lines: list[str]) -> Optional[list[Optional[str]]]:
+    """``- item`` scalars up to the next column-0 key, or None when an indented non-item line (a continuation,
+    nested mapping or other unsupported construct) makes the block ambiguous."""
+    items: list[Optional[str]] = []
     for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        is_item = stripped[0] == "-" and stripped[1:2] in ("", " ", "\t")
-        if not is_item and not line[0].isspace():
+        if stripped[0] == "-" and stripped[1:2] in ("", " ", "\t"):
+            items.append(_yaml_scalar(stripped[1:]))
+        elif line[0].isspace():
+            return None
+        else:
             break
-        value = _yaml_scalar(stripped[1:]) if is_item else None
-        if value is not None:
-            items.append(value)
     return items
 
 
 def parse_pnpm_workspace_yaml(text: Any) -> tuple[list[str], list[str]]:
-    """The ``packages:`` block or flow list of ``pnpm-workspace.yaml`` (no YAML dependency, bounded lines)."""
+    """The ``packages:`` block or one-line flow list of ``pnpm-workspace.yaml`` (no YAML dependency, bounded
+    lines). Non-string or malformed items are dropped; an ambiguous block or malformed flow list yields nothing."""
     lines = text.splitlines()[:MAX_WORKSPACE_LINES] if isinstance(text, str) else []
     for index, line in enumerate(lines):
         if not line.startswith("packages:") or line[9:10] not in ("", " ", "\t"):
             continue
-        rest = re.split(r"\s#", line[9:], maxsplit=1)[0].strip()
-        if not rest:
-            return _partition_patterns(_yaml_block_items(lines[index + 1:]))
-        if rest[0] == "[" and rest[-1] == "]":
-            return _partition_patterns([_yaml_scalar(item) for item in rest[1:-1].split(",")])
-        return [], []
+        rest = line[9:].strip()
+        if not rest or rest.startswith("#"):
+            items = _yaml_block_items(lines[index + 1:])
+        else:
+            items = _yaml_flow_items(rest) if rest.startswith("[") else None
+        return _partition_patterns(items)
     return [], []
 
 

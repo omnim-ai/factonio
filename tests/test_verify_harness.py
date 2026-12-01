@@ -291,6 +291,28 @@ class TestDetectRepoProfile(unittest.TestCase):
                 "packages": ["packages/**"], "packages-api": ["packages/api/**"], "packages-ui": ["packages/ui/**"],
                 "scripts": ["scripts/**"], "services-svc": ["services/svc/**"]})
 
+    def test_feature_map_keeps_manifest_only_workspaces_and_rejects_non_string_yaml(self):
+        from factonio.harness import detect_repo_profile
+        from factonio.harness.detect import build_feature_map
+
+        with isolated_hermes_home() as home:
+            repo = home / "data-mono"
+            _write(repo, "pnpm-workspace.yaml",
+                   "packages:\n  - 'packages/*'\n  - 123\n  - true\n  - null\n  - \"apps/a,b\"\n"
+                   "  - \"packages/skip\" garbage\n")
+            for pkg in ("packages/web", "packages/data", "packages/skip", "apps/a,b", "123", "true", "null"):
+                _write(repo, f"{pkg}/package.json", json.dumps({"name": pkg.replace("/", "-")}))
+            _write(repo, "packages/web/main.ts", "export const x = 1\n")
+            _write(repo, "packages/data/fixtures.json", "{}\n")
+            profile = detect_repo_profile(repo)
+            self.assertEqual(profile["workspaces"], ["apps/a,b", "packages/data", "packages/skip", "packages/web"])
+            features = {f["id"]: f for f in build_feature_map(profile)}
+            self.assertEqual({fid: f["paths"] for fid, f in features.items()}, {
+                "apps-a-b": ["apps/a,b/**"], "packages-data": ["packages/data/**"],
+                "packages-skip": ["packages/skip/**"], "packages-web": ["packages/web/**"]})
+            self.assertEqual(features["packages-data"]["surface"], "Module")
+            self.assertEqual(build_feature_map(profile), build_feature_map(profile))
+
     def test_workspace_discovery_without_root_package_json_or_go_mod(self):
         from factonio.harness import detect_repo_profile
 

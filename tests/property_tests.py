@@ -423,6 +423,15 @@ class TestWorkspaceDetectionProperties(unittest.TestCase):
         self.assertEqual(harness_profiles.discover_workspace_packages(files, "package.json", patterns, patterns), [])
 
     @BOUNDED
+    @given(items=st.lists(st.text(alphabet="ab/*!#,'\" []{}:-", max_size=12), max_size=8), flow=st.booleans())
+    def test_quoted_pnpm_items_round_trip_like_package_json(self, items: list[str], flow: bool) -> None:
+        quoted = ["'" + item.replace("'", "''") + "'" for item in items]
+        text = (f"packages: [{', '.join(quoted)}]  # c\n" if flow
+                else "packages:\n" + "".join(f"  - {q}  # c\n" for q in quoted))
+        self.assertEqual(harness_profiles.parse_pnpm_workspace_yaml(text),
+                         harness_profiles.parse_package_json_workspaces({"workspaces": items}))
+
+    @BOUNDED
     @given(files=st.sets(st.sampled_from(LOCKFILES), max_size=6), field=st.one_of(
         st.none(), st.integers(), st.text(max_size=12), st.sampled_from(["pnpm@9", "yarn@4+sha", "bun", "npm@10"])))
     def test_package_manager_selection_is_total_and_deterministic(self, files: set[str], field: Any) -> None:

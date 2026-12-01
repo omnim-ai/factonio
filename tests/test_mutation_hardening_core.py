@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -1085,18 +1086,70 @@ class TestHarnessProfilesWorkspaceHardening(unittest.TestCase):
         self.assertEqual(hp.parse_cargo_workspaces(None), ([], []))
 
     def test_yaml_scalar(self) -> None:
-        cases = {" 'a/*' ": "a/*", '"b" # c': "b", "c # note": "c", "c#frag": "c#frag", "# only": "",
-                 "'open": None, '"x\'': None, "plain": "plain", "": "", "''": "", "d\t# t": "d"}
+        cases = {" 'a/*' ": "a/*", '"b" # c': "b", "c # note": "c", "c#frag": "c#frag", "# only": None,
+                 "'open": None, '"x\'': None, "plain": "plain", "": None, "''": "", "d\t# t": "d",
+                 "'it''s'": "it's", "'a''": None, '"a\\"b"': None, '"x"y': None, '"x"#y': None, '"x"\t#y': "x",
+                 '"packages/web" garbage': None, "'a' 'b'": None, "!x": "!x", "a b": "a b", "a:b": "a:b",
+                 "a: b": None, "a:": None, "- a": None, "-": None, "? a": None, ": a": None, "-a": "-a",
+                 "[a]": None, "{a}": None, ",a": None, "&x a": None, "*x": None, "|": None, ">": None,
+                 "%a": None, "@a": None, "`a": None, '"123"': "123", "'null'": "null"}
         for raw, expected in cases.items():
             with self.subTest(raw=raw):
                 self.assertEqual(hp._yaml_scalar(raw), expected)
+        for raw in ("123", "-1", "+1", "1_000", "1.5", ".5", "5.", "1e3", "1.5E-3", "0x1F", "0o17", "0b101", ".inf",
+                    "-.INF", ".NaN", "~", "null", "Null", "NULL", "true", "True", "FALSE", "yes", "No", "on", "OFF"):
+            with self.subTest(non_string=raw):
+                self.assertIsNone(hp._yaml_scalar(raw))
+                self.assertEqual(hp._yaml_scalar(f"'{raw}'"), raw)
+        for raw in ("e5", "nulls", "trueish", "v1", "1a", "0x", "_", ".", "1.2.3", "a1e3", "1e", "x0x1"):
+            with self.subTest(string=raw):
+                self.assertEqual(hp._yaml_scalar(raw), raw)
+
+    def test_yaml_quoted_and_comment(self) -> None:
+        self.assertEqual(hp._yaml_quoted("'a''b' c"), ("a'b", " c"))
+        self.assertEqual(hp._yaml_quoted('"a\'b"'), ("a'b", ""))
+        self.assertEqual(hp._yaml_quoted("'a\"b'"), ('a"b', ""))
+        self.assertEqual(hp._yaml_quoted("'" * 4), ("'", ""))
+        self.assertIsNone(hp._yaml_quoted('"a\\n"'))
+        self.assertIsNone(hp._yaml_quoted("'"))
+        self.assertIsNone(hp._yaml_quoted('"ab'))
+        for rest, ok in (("", True), ("  ", True), (" # c", True), ("\t#c", True), ("#c", False), (" x", False),
+                         (" x # c", False)):
+            with self.subTest(rest=rest):
+                self.assertIs(hp._yaml_comment_only(rest), ok)
+
+    def test_yaml_flow_items(self) -> None:
+        cases = {
+            "[]": [], "[ ]": [], "[a]": ["a"], "[a, b,]": ["a", "b"], "[ a b , c#d ]": ["a b", "c#d"],
+            '["packages/a,b", c]': ["packages/a,b", "c"], "['x, y' , \"z]\"]": ["x, y", "z]"],
+            "[a] # c": ["a"], '["a #b"]': ["a #b"], "[123, true, null, '7']": [None, None, None, "7"],
+            "['it''s']": ["it's"], "[!x, '!y']": ["!x", "!y"], "[a: b]": [None],
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(hp._yaml_flow_items(raw), expected)
+        for raw in ("[a", "[a, b", "[a] junk", "[a]#c", "[a, [b]]", "[{a: b}]", "[a,,b]", "[,a]", "[a # c]",
+                    "['open]", "[a]]", "a]", '["a" b]'):
+            with self.subTest(bad=raw):
+                self.assertIsNone(hp._yaml_flow_items(raw))
+
+    def test_yaml_flow_items_are_linear_on_unclosed_lines(self) -> None:
+        for raw in ("[" + "a  ," * 20000, "[a" + " " * 100000 + "b", "[" + '"x",' * 20000, "[" + "'a''" * 20000):
+            started = time.monotonic()
+            self.assertIsNone(hp._yaml_flow_items(raw))
+            self.assertLess(time.monotonic() - started, 2.0)
 
     def test_yaml_block_items(self) -> None:
-        lines = ["  - 'packages/*'", "", "  # comment", "- apps/*", "  -  \"!**/test/**\"  # why", "  nested: x",
-                 "  -no-space", "\t- tabbed", "-", "catalog:", "  - after"]
-        self.assertEqual(hp._yaml_block_items(lines), ["packages/*", "apps/*", "!**/test/**", "tabbed", ""])
-        self.assertEqual(hp._yaml_block_items(["  - 'unterminated", "  - ok"]), ["ok"])
+        lines = ["  - 'packages/*'", "", "  # comment", "- apps/*", "  -  \"!**/test/**\"  # why", "\t- tabbed", "-",
+                 "  - 123", "  - '123'", '  - "web" garbage', "catalog:", "  - after"]
+        self.assertEqual(hp._yaml_block_items(lines),
+                         ["packages/*", "apps/*", "!**/test/**", "tabbed", None, None, "123", None])
+        self.assertEqual(hp._yaml_block_items(["  - 'unterminated", "  - ok"]), [None, "ok"])
         self.assertEqual(hp._yaml_block_items(["-x", "  - y"]), [])
+        self.assertEqual(hp._yaml_block_items([]), [])
+        for bad in (["  - a", "    b"], ["  - a", "  nested: x"], ["  -no-space"], ["  - a", "\tb"]):
+            with self.subTest(bad=bad):
+                self.assertIsNone(hp._yaml_block_items(bad))
 
     def test_pnpm_workspace_yaml(self) -> None:
         block = "# top\npackages:   # list\n  - 'packages/*'\n  - apps/**\n  - '!**/test/**'\ncatalog:\n  - x\n"
@@ -1105,8 +1158,14 @@ class TestHarnessProfilesWorkspaceHardening(unittest.TestCase):
         self.assertEqual(hp.parse_pnpm_workspace_yaml(flow), (["packages/*", "tools"], ["packages/old"]))
         self.assertEqual(hp.parse_pnpm_workspace_yaml("packages:\t[a]\n"), (["a"], []))
         self.assertEqual(hp.parse_pnpm_workspace_yaml("packages:\n- a\n"), (["a"], []))
+        self.assertEqual(hp.parse_pnpm_workspace_yaml('packages: ["packages/a,b"]\n'), (["packages/a,b"], []))
+        self.assertEqual(hp.parse_pnpm_workspace_yaml('packages: ["a #b", c] # d\n'), (["a #b", "c"], []))
+        mixed = "packages:\n  - 123\n  - true\n  - ~\n  - 1.5\n  - '7'\n  - \"packages/web\" garbage\n  - ok\n"
+        self.assertEqual(hp.parse_pnpm_workspace_yaml(mixed), (["7", "ok"], []))
         for bad in ("packages: a/*\n", "packages: [a, b\n", "packages: a, b]\n", "packagesx:\n  - a\n",
-                    "  packages:\n  - a\n", "packages:x\n  - a\n", "", None, 5, "packages: []\n"):
+                    "  packages:\n  - a\n", "packages:x\n  - a\n", "", None, 5, "packages: []\n",
+                    "packages: [123, true, null]\n", "packages: [a] junk\n", "packages: [a, [b]]\n",
+                    "packages:\n  - a\n    b\n", "packages:\n  - key: v\n", "packages: 'a'\n", "packages: # c\n"):
             with self.subTest(bad=bad):
                 self.assertEqual(hp.parse_pnpm_workspace_yaml(bad), ([], []))
         self.assertEqual(hp.parse_pnpm_workspace_yaml("other: 1\npackages:\n  - '../x'\n  - ok\n"), (["ok"], []))

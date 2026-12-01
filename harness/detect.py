@@ -370,7 +370,8 @@ def feature_group(rel: str, workspaces: list[str]) -> str:
 def build_feature_map(profile: dict[str, Any]) -> list[dict[str, Any]]:
     test_cmds = list(profile["commands"]["test"])
     workspaces = sorted((str(w) for w in profile.get("workspaces") or ()), key=len, reverse=True)
-    groups: dict[str, list[str]] = {}
+    # Every discovered workspace package gets its own entry, even manifest/data-only ones without source files.
+    groups: dict[str, list[str]] = {ws: [] for ws in workspaces}
     for rel in profile["source_files"]:
         groups.setdefault(feature_group(rel, workspaces), []).append(rel)
     features: list[dict[str, Any]] = []
