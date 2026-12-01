@@ -13,6 +13,10 @@ Factonio cleanly separates interactive coordination from autonomous execution:
 
 Every card spawned by Factonio automatically subscribes the calling chat session (`notify+wake`) so the orchestrator can end its turn immediately after dispatching cards and wake automatically when a card completes or blocks.
 
+## Bundled skills
+
+Each `factonio:*` skill lives in one directory under `skills/`: `factonio:orchestrator` ([`skills/orchestrator/`](../skills/orchestrator/SKILL.md)), `factonio:define` ([`skills/define/`](../skills/define/SKILL.md)), `factonio:design` ([`skills/design/`](../skills/design/SKILL.md)), `factonio:build` ([`skills/build/`](../skills/build/SKILL.md)), `factonio:verify-code` ([`skills/verify-code/`](../skills/verify-code/SKILL.md)), `factonio:verify-behavior` ([`skills/verify-behavior/`](../skills/verify-behavior/SKILL.md)) and `factonio:verify-formal` ([`skills/verify-formal/`](../skills/verify-formal/SKILL.md)).
+
 ## Topic guides
 
 Architecture reference material is split by subsystem to keep changes scoped and avoid cross-PR merge conflicts:

@@ -1208,6 +1208,10 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                 self.assertEqual(self.RETIRED_PROSE.findall(prose), [])
                 for retired in ("skills/implement/", "skills/verify-diff/", "skills/verify-blackbox/"):
                     self.assertNotIn(retired, text)
+        for rel in ("README.md", "AGENTS.md", "docs/architecture.md", "docs/architecture/workflow.md"):
+            for path in ("skills/build/", "skills/verify-code/", "skills/verify-behavior/"):
+                with self.subTest(doc=rel, path=path):
+                    self.assertIn(path, docs[rel])
         layout = docs["docs/development.md"]
         for skill in ("build", "verify-code", "verify-behavior"):
             self.assertRegex(layout, rf"\n  {re.escape(skill)}/SKILL\.md ")

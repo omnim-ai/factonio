@@ -2,6 +2,8 @@
 
 Back to [Architecture Overview](../architecture.md).
 
+Phase skills: Define [`skills/define/`](../../skills/define/SKILL.md), Design [`skills/design/`](../../skills/design/SKILL.md), Build [`skills/build/`](../../skills/build/SKILL.md); the Verify Cards it hands off to run Code Check [`skills/verify-code/`](../../skills/verify-code/SKILL.md), Behavior Check [`skills/verify-behavior/`](../../skills/verify-behavior/SKILL.md) and Formal Check [`skills/verify-formal/`](../../skills/verify-formal/SKILL.md); the Orchestrator follows [`skills/orchestrator/`](../../skills/orchestrator/SKILL.md).
+
 ### Phase 1 — Define (`factonio:define`)
 
 - Runs in `goal_mode: true` on the `factonio_define` model slot.
