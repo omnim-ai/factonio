@@ -7,7 +7,20 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..harness_profiles import LOCAL_INSTALL_PATHS, detect_capabilities, detect_stack_profiles
+from ..harness_profiles import (
+    LOCAL_INSTALL_PATHS,
+    detect_capabilities,
+    detect_node_package_manager,
+    detect_python_setup_command,
+    detect_stack_profiles,
+    discover_workspace_packages,
+    node_script_command,
+    node_setup_command,
+    parse_cargo_workspaces,
+    parse_go_work_uses,
+    parse_package_json_workspaces,
+    parse_pnpm_workspace_yaml,
+)
 from .runtime import facade, list_repo_files, load_json, load_toml, read_text
 from .schema import LANG_BY_EXT, SCAN_EXTS, SOURCE_EXTS, TEST_DIRS, as_dict, slug_id, unique_id
 
@@ -48,7 +61,7 @@ CI_VERIFY_RE = re.compile(
     re.IGNORECASE,
 )
 CI_SETUP_SUBCMD_RE = re.compile(
-    r"(?:\A|\s)(?:pip\s+install|npm\s+(?:ci|install)|uv\s+sync)\b",
+    r"(?:\A|\s)(?:pip\s+install|npm\s+(?:ci|install)|uv\s+sync|(?:pnpm|yarn|bun|poetry|pipenv)\s+install)\b",
     re.IGNORECASE,
 )
 
@@ -102,18 +115,23 @@ def profile_python_manifests(root: Path, file_set: set[str], manifests: list[str
         poetry = as_dict(as_dict(pyproject.get("tool")).get("poetry"))
         for name in as_dict(poetry.get("scripts")):
             cli_commands.setdefault(str(name), "pyproject.toml")
-        add_cmd("setup", "python3 -m pip install -e .")
-    for name in ("setup.py", "setup.cfg", "requirements.txt"):
+    for name in ("setup.py", "setup.cfg", "requirements.txt", "Pipfile"):
         if name in file_set:
             manifests.append(name)
             add_stack("python")
+    if "Pipfile.lock" in file_set:
+        add_stack("python")
+    add_cmd("setup", detect_python_setup_command(file_set) or "")
     return pyproject
 
 
 def profile_package_json(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
-                          cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> None:
+                          cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> dict[str, Any]:
+    if "pnpm-workspace.yaml" in file_set:
+        manifests.append("pnpm-workspace.yaml")
+        add_stack("node")
     if "package.json" not in file_set:
-        return
+        return {}
     pkg = load_json(root / "package.json")
     manifests.append("package.json")
     entrypoints.append("package.json")
@@ -125,18 +143,20 @@ def profile_package_json(root: Path, file_set: set[str], manifests: list[str], e
         for name in bin_field:
             cli_commands.setdefault(str(name), "package.json")
     scripts = as_dict(pkg.get("scripts"))
-    add_cmd("setup", "npm ci" if "package-lock.json" in file_set else "npm install")
+    manager, locked = detect_node_package_manager(file_set, pkg)
+    add_cmd("setup", node_setup_command(manager, locked))
     for script, kind in (("build", "build"), ("test", "test"), ("lint", "lint"), ("start", "start"), ("dev", "start")):
         if script in scripts:
-            add_cmd(kind, "npm test" if script == "test" else ("npm start" if script == "start" else f"npm run {script}"))
+            add_cmd(kind, node_script_command(manager, script))
     if isinstance(pkg.get("main"), str):
         entrypoints.append(str(pkg["main"]))
+    return pkg
 
 
 def profile_cargo(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
-                   cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> None:
+                   cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> dict[str, Any]:
     if "Cargo.toml" not in file_set:
-        return
+        return {}
     manifests.append("Cargo.toml")
     entrypoints.append("Cargo.toml")
     add_stack("rust")
@@ -152,6 +172,7 @@ def profile_cargo(root: Path, file_set: set[str], manifests: list[str], entrypoi
             cli_commands.setdefault(str(name), "Cargo.toml")
     add_cmd("build", "cargo build")
     add_cmd("test", "cargo test")
+    return cargo
 
 
 def profile_other_manifests(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
@@ -159,6 +180,13 @@ def profile_other_manifests(root: Path, file_set: set[str], manifests: list[str]
     if "go.mod" in file_set:
         manifests.append("go.mod")
         entrypoints.append("go.mod")
+        add_stack("go")
+        add_cmd("build", "go build ./...")
+        add_cmd("test", "go test ./...")
+
+    if "go.work" in file_set:
+        manifests.append("go.work")
+        entrypoints.append("go.work")
         add_stack("go")
         add_cmd("build", "go build ./...")
         add_cmd("test", "go test ./...")
@@ -180,6 +208,26 @@ def profile_other_manifests(root: Path, file_set: set[str], manifests: list[str]
         manifests.append("plugin.yaml")
         entrypoints.append("plugin.yaml")
         add_stack("hermes-plugin")
+
+
+def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], cargo: dict[str, Any],
+                       manifests: list[str]) -> list[str]:
+    """Nested workspace package directories (pure discovery over the inventory); their manifests join `manifests`."""
+    pnpm = read_text(root / "pnpm-workspace.yaml") if "pnpm-workspace.yaml" in file_set else ""
+    go_work = read_text(root / "go.work") if "go.work" in file_set else ""
+    sources = [
+        ("package.json", *parse_pnpm_workspace_yaml(pnpm), False),
+        ("package.json", *parse_package_json_workspaces(pkg), False),
+        ("Cargo.toml", *parse_cargo_workspaces(cargo), False),
+        ("go.mod", parse_go_work_uses(go_work), [], True),
+    ]
+    workspaces: set[str] = set()
+    for manifest, includes, excludes, literal in sources:
+        for ws in discover_workspace_packages(file_set, manifest, includes, excludes, literal=literal):
+            workspaces.add(ws)
+            if f"{ws}/{manifest}" not in manifests:
+                manifests.append(f"{ws}/{manifest}")
+    return sorted(workspaces)
 
 
 def profile_ci_commands(root: Path, workflows: list[str]) -> list[str]:
@@ -271,9 +319,10 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
             commands[kind].append(cmd)
 
     pyproject = profile_python_manifests(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
-    profile_package_json(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
-    profile_cargo(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
+    pkg = profile_package_json(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
+    cargo = profile_cargo(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
     profile_other_manifests(root, file_set, manifests, entrypoints, add_stack, add_cmd)
+    workspaces = profile_workspaces(root, file_set, pkg, cargo, manifests)
 
     workflows = sorted(f for f in files if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", f))
     ci_commands = profile_ci_commands(root, workflows)
@@ -306,15 +355,25 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         "truncated": truncated,
         "stack_profiles": stack_profiles,
         "capabilities": capabilities,
+        "workspaces": workspaces,
     }
+
+
+def feature_group(rel: str, workspaces: list[str]) -> str:
+    """The longest workspace package directory containing ``rel``, else its top-level directory ("" at root)."""
+    for ws in workspaces:
+        if rel.startswith(ws + "/"):
+            return ws
+    return rel.split("/", 1)[0] if "/" in rel else ""
 
 
 def build_feature_map(profile: dict[str, Any]) -> list[dict[str, Any]]:
     test_cmds = list(profile["commands"]["test"])
-    groups: dict[str, list[str]] = {}
+    workspaces = sorted((str(w) for w in profile.get("workspaces") or ()), key=len, reverse=True)
+    # Every discovered workspace package gets its own entry, even manifest/data-only ones without source files.
+    groups: dict[str, list[str]] = {ws: [] for ws in workspaces}
     for rel in profile["source_files"]:
-        top = rel.split("/", 1)[0] if "/" in rel else ""
-        groups.setdefault(top, []).append(rel)
+        groups.setdefault(feature_group(rel, workspaces), []).append(rel)
     features: list[dict[str, Any]] = []
     # Root files claim "root" first; normalized directory-slug collisions get deterministic -2, -3 suffixes.
     taken: set[str] = set()

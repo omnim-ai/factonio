@@ -171,6 +171,182 @@ class TestDetectRepoProfile(unittest.TestCase):
             self.assertIn("make test", profile["commands"]["test"])
             self.assertIn("cargo test", profile["commands"]["test"])
 
+    def test_node_package_manager_setup_and_scripts(self):
+        from factonio.harness import detect_repo_profile
+
+        scripts = {"build": "tsc", "test": "vitest", "lint": "eslint .", "start": "node s.js", "dev": "vite"}
+        cases = [
+            ({"pnpm-lock.yaml": "", "yarn.lock": "", "package-lock.json": "{}"}, {},
+             "pnpm install --frozen-lockfile", ["pnpm run build"], ["pnpm test"], ["pnpm run lint"],
+             ["pnpm run start", "pnpm run dev"]),
+            ({"yarn.lock": "", "bun.lockb": ""}, {}, "yarn install --frozen-lockfile", ["yarn build"], ["yarn test"],
+             ["yarn lint"], ["yarn start", "yarn dev"]),
+            ({"bun.lock": "", "package-lock.json": "{}"}, {}, "bun install --frozen-lockfile", ["bun run build"],
+             ["bun test"], ["bun run lint"], ["bun run start", "bun run dev"]),
+            ({"package-lock.json": "{}"}, {"packageManager": "pnpm@9"}, "npm ci", ["npm run build"], ["npm test"],
+             ["npm run lint"], ["npm start", "npm run dev"]),
+            ({}, {"packageManager": "yarn@4.1.0+sha256.abc"}, "yarn install", ["yarn build"], ["yarn test"],
+             ["yarn lint"], ["yarn start", "yarn dev"]),
+            ({}, {"packageManager": "bun@1.1"}, "bun install", ["bun run build"], ["bun test"], ["bun run lint"],
+             ["bun run start", "bun run dev"]),
+            ({}, {"packageManager": "deno@2"}, "npm install", ["npm run build"], ["npm test"], ["npm run lint"],
+             ["npm start", "npm run dev"]),
+            ({}, {"packageManager": 3}, "npm install", ["npm run build"], ["npm test"], ["npm run lint"],
+             ["npm start", "npm run dev"]),
+        ]
+        with isolated_hermes_home() as home:
+            for i, (lockfiles, extra, setup, build, test, lint, start) in enumerate(cases):
+                with self.subTest(case=i):
+                    repo = home / f"node{i}"
+                    _write(repo, "package.json", json.dumps({"name": "n", "scripts": scripts, **extra}))
+                    for name, text in lockfiles.items():
+                        _write(repo, name, text)
+                    commands = detect_repo_profile(repo)["commands"]
+                    self.assertEqual(commands, {"setup": [setup], "build": build, "test": test, "lint": lint,
+                                                "start": start})
+
+    def test_python_setup_from_lockfiles_and_pipfile(self):
+        from factonio.harness import detect_repo_profile
+
+        cases = [
+            ({"pyproject.toml": "[project]\nname='p'\n", "uv.lock": "", "poetry.lock": ""}, "uv sync"),
+            ({"pyproject.toml": "[project]\nname='p'\n", "poetry.lock": "", "Pipfile": ""}, "poetry install"),
+            ({"pyproject.toml": "[project]\nname='p'\n", "Pipfile.lock": "{}"}, "pipenv install"),
+            ({"pyproject.toml": "[project]\nname='p'\n"}, "python3 -m pip install -e ."),
+        ]
+        with isolated_hermes_home() as home:
+            for i, (files, setup) in enumerate(cases):
+                with self.subTest(setup=setup):
+                    repo = home / f"py{i}"
+                    for name, text in files.items():
+                        _write(repo, name, text)
+                    self.assertEqual(detect_repo_profile(repo)["commands"]["setup"], [setup])
+            pip = home / "pipenv-only"
+            _write(pip, "Pipfile", "[packages]\n")
+            _write(pip, "app/main.py", "x = 1\n")
+            profile = detect_repo_profile(pip)
+            self.assertIn("python", profile["stack"])
+            self.assertEqual(profile["manifests"], ["Pipfile"])
+            self.assertEqual(profile["commands"]["setup"], ["pipenv install"])
+            self.assertEqual(profile["stack_profiles"], ["python"])
+
+    def test_ci_setup_commands_never_drive(self):
+        from factonio.harness import _is_ci_verification_command
+
+        for cmd in ("pnpm install --frozen-lockfile", "yarn install", "bun install", "poetry install --no-root",
+                    "pipenv install --dev", "npm ci", "npm install", "uv sync", "pip install -e .",
+                    "uv run pnpm install", "npx yarn install"):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(_is_ci_verification_command(cmd))
+        for cmd in ("pnpm test", "yarn test", "bun test", "pnpm run lint", "uv run poetry check"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(_is_ci_verification_command(cmd))
+
+    def test_monorepo_workspaces_manifests_and_feature_map(self):
+        from factonio.harness import detect_repo_profile
+        from factonio.harness.detect import build_feature_map
+
+        with isolated_hermes_home() as home:
+            repo = home / "mono"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            _write(repo, "package.json", json.dumps({"name": "root", "private": True,
+                                                     "workspaces": {"packages": ["libs/*", "!libs/skip"]}}))
+            _write(repo, "pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - apps/**\n  - '!apps/old'\n"
+                                                "  - ../outside\ncatalog:\n  react: ^18\n")
+            _write(repo, "pnpm-lock.yaml", "")
+            for pkg in ("packages/ui", "packages/api", "apps/web", "apps/old", "libs/core", "libs/skip"):
+                _write(repo, f"{pkg}/package.json", json.dumps({"name": pkg}))
+                _write(repo, f"{pkg}/src/index.ts", "export const x = 1\n")
+            _write(repo, "packages/notapkg/src/index.ts", "export {}\n")
+            _write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/*", "/etc"]\nexclude = ["crates/gone"]\n')
+            for crate in ("crates/core", "crates/gone"):
+                _write(repo, f"{crate}/Cargo.toml", f'[package]\nname = "{crate.split("/")[-1]}"\n')
+                _write(repo, f"{crate}/src/lib.rs", "pub fn f() {}\n")
+            _write(repo, "go.work", "go 1.22\n\nuse (\n\t./services/svc // main\n\t../escape\n)\nuse ./services/none\n")
+            _write(repo, "services/svc/go.mod", "module example.com/svc\n")
+            _write(repo, "services/svc/main.go", "package main\n")
+            _write(repo, "scripts/build.py", "print(1)\n")
+            _commit_all(repo, "mono")
+            before = _git(repo, "status", "--porcelain")
+            profile = detect_repo_profile(repo)
+            self.assertEqual(profile, detect_repo_profile(repo))
+            self.assertEqual(before, _git(repo, "status", "--porcelain"))
+            self.assertEqual(profile["workspaces"], ["apps/web", "crates/core", "libs/core", "packages/api",
+                                                     "packages/ui", "services/svc"])
+            self.assertEqual(profile["manifests"], [
+                "pnpm-workspace.yaml", "package.json", "Cargo.toml", "go.work", "apps/web/package.json",
+                "packages/api/package.json", "packages/ui/package.json", "libs/core/package.json",
+                "crates/core/Cargo.toml", "services/svc/go.mod"])
+            for lang in ("node", "rust", "go"):
+                self.assertIn(lang, profile["stack"])
+            self.assertEqual(profile["commands"]["setup"], ["pnpm install --frozen-lockfile"])
+            self.assertIn("go test ./...", profile["commands"]["test"])
+            self.assertIn("go.work", profile["entrypoints"])
+            self.assertEqual(set(profile["stack_profiles"]), {"js_ts", "go", "rust", "python"})
+            features = {f["id"]: f["paths"] for f in build_feature_map(profile)}
+            self.assertEqual(features, {
+                "apps": ["apps/**"], "apps-web": ["apps/web/**"], "crates": ["crates/**"],
+                "crates-core": ["crates/core/**"], "libs": ["libs/**"], "libs-core": ["libs/core/**"],
+                "packages": ["packages/**"], "packages-api": ["packages/api/**"], "packages-ui": ["packages/ui/**"],
+                "scripts": ["scripts/**"], "services-svc": ["services/svc/**"]})
+
+    def test_feature_map_keeps_manifest_only_workspaces_and_rejects_non_string_yaml(self):
+        from factonio.harness import detect_repo_profile
+        from factonio.harness.detect import build_feature_map
+
+        with isolated_hermes_home() as home:
+            repo = home / "data-mono"
+            _write(repo, "pnpm-workspace.yaml",
+                   "packages:\n  - 'packages/*'\n  - 123\n  - true\n  - null\n  - \"apps/a,b\"\n"
+                   "  - \"packages/skip\" garbage\n")
+            for pkg in ("packages/web", "packages/data", "packages/skip", "apps/a,b", "123", "true", "null"):
+                _write(repo, f"{pkg}/package.json", json.dumps({"name": pkg.replace("/", "-")}))
+            _write(repo, "packages/web/main.ts", "export const x = 1\n")
+            _write(repo, "packages/data/fixtures.json", "{}\n")
+            profile = detect_repo_profile(repo)
+            self.assertEqual(profile["workspaces"], ["apps/a,b", "packages/data", "packages/skip", "packages/web"])
+            features = {f["id"]: f for f in build_feature_map(profile)}
+            self.assertEqual({fid: f["paths"] for fid, f in features.items()}, {
+                "apps-a-b": ["apps/a,b/**"], "packages-data": ["packages/data/**"],
+                "packages-skip": ["packages/skip/**"], "packages-web": ["packages/web/**"]})
+            self.assertEqual(features["packages-data"]["surface"], "Module")
+            self.assertEqual(build_feature_map(profile), build_feature_map(profile))
+
+    def test_workspace_discovery_without_root_package_json_or_go_mod(self):
+        from factonio.harness import detect_repo_profile
+
+        with isolated_hermes_home() as home:
+            repo = home / "bare"
+            _write(repo, "pnpm-workspace.yaml", "packages: ['pkgs/*']\n")
+            _write(repo, "pkgs/a/package.json", "{}")
+            _write(repo, "go.work", "use (\n  ./mod\n")
+            _write(repo, "mod/go.mod", "module m\n")
+            profile = detect_repo_profile(repo)
+            self.assertEqual(profile["workspaces"], ["pkgs/a"])
+            self.assertEqual(profile["manifests"], ["pnpm-workspace.yaml", "go.work", "pkgs/a/package.json"])
+            self.assertEqual(profile["commands"]["setup"], [])
+            self.assertEqual(profile["commands"]["build"], ["go build ./..."])
+            self.assertEqual(profile["commands"]["test"], ["go test ./..."])
+            self.assertEqual(profile["stack"][:2], ["node", "go"])
+
+    def test_scaffolded_js_property_hook_uses_detected_manager(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            repo = home / "pnpm-app"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            _write(repo, "package.json", json.dumps({"name": "a", "scripts": {"test": "vitest"},
+                                                     "devDependencies": {"fast-check": "3"}}))
+            _write(repo, "pnpm-lock.yaml", "")
+            _write(repo, "src/index.ts", "export {}\n")
+            _commit_all(repo, "init")
+            res = harness.bootstrap_verify_harness(str(repo), dry_run=True)
+            hooks = {h["name"]: h for h in res["manifest"]["hooks"]}
+            self.assertEqual(hooks["property-tests-js"]["command"], "pnpm test")
+            self.assertTrue(hooks["property-tests-js"]["optional"])
+
     def test_git_probes_use_no_optional_locks(self):
         from factonio import harness
 

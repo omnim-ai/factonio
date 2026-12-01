@@ -12,6 +12,7 @@ import ast
 import json
 import re
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from .vocabulary import HOOK_KINDS, QUINT_RUN_COMMAND
@@ -46,9 +47,10 @@ class StackProfile:
 
 
 STACK_PROFILES: tuple[StackProfile, ...] = (
-    StackProfile("python", "Python", ("python",), ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")),
-    StackProfile("js_ts", "JavaScript / TypeScript", ("node",), ("package.json", "tsconfig.json")),
-    StackProfile("go", "Go", ("go",), ("go.mod",)),
+    StackProfile("python", "Python", ("python",),
+                 ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile")),
+    StackProfile("js_ts", "JavaScript / TypeScript", ("node",), ("package.json", "tsconfig.json", "pnpm-workspace.yaml")),
+    StackProfile("go", "Go", ("go",), ("go.mod", "go.work")),
     StackProfile("rust", "Rust", ("rust",), ("Cargo.toml",)),
     StackProfile("generic", "Generic fallback", (), ()),
 )
@@ -96,7 +98,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    ("pyright",), _has_key("pyproject", "tool", "pyright")),
     CapabilitySpec("typecheckers", "tsc", "js_ts", "tsc", "npx --no-install tsc --noEmit", ("tsconfig.json",),
                    ("typescript",), installs=_node_installs("typescript", "tsc")),
-    CapabilitySpec("typecheckers", "go-vet", "go", "go", "go vet ./...", ("go.mod",)),
+    CapabilitySpec("typecheckers", "go-vet", "go", "go", "go vet ./...", ("go.mod", "go.work")),
     CapabilitySpec("typecheckers", "cargo-clippy", "rust", "cargo", "cargo clippy --all-targets -- -D warnings",
                    ("clippy.toml", ".clippy.toml"), probe=_has_key("cargo_toml", "lints", "clippy")),
     CapabilitySpec("typecheckers", "cargo-check", "rust", "cargo", "cargo check --all-targets", ("Cargo.toml",)),
@@ -229,6 +231,280 @@ def detect_capabilities(
         if entry is not None:
             out[spec.category].append(entry)
     return {c: sorted(entries, key=lambda e: e["name"]) for c, entries in out.items()}
+
+
+# ---------------------------------------------------------------------------
+# Package managers and monorepo workspaces, pure over the pre-scanned inventory and pre-read manifests
+# ---------------------------------------------------------------------------
+
+NODE_LOCKFILES: tuple[tuple[str, str], ...] = (
+    ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"), ("bun.lockb", "bun"),
+    ("package-lock.json", "npm"),
+)
+NODE_MANAGERS: frozenset[str] = frozenset({"pnpm", "yarn", "bun", "npm"})
+NODE_TEST_COMMANDS: tuple[str, ...] = ("pnpm test", "yarn test", "bun test", "npm test")
+PYTHON_SETUP_LOCKFILES: tuple[tuple[str, str], ...] = (
+    ("uv.lock", "uv sync"), ("poetry.lock", "poetry install"), ("Pipfile.lock", "pipenv install"),
+    ("Pipfile", "pipenv install"),
+)
+MAX_WORKSPACE_LINES = 2000
+MAX_WORKSPACE_PATTERNS = 128
+MAX_WORKSPACE_PACKAGES = 200
+MAX_PATTERN_LEN = 256
+MAX_PATTERN_WILDCARDS = 8
+_GLOB_CHARS = "*?[]"
+
+
+def detect_node_package_manager(file_set: set[str], package_json: Any) -> tuple[str, bool]:
+    """``(manager, locked)``: the first root lockfile in `NODE_LOCKFILES` order, else a known
+    ``packageManager`` name (``pnpm@9.1.0+sha...``), else ``npm`` (unknown or malformed values fail closed)."""
+    for name, manager in NODE_LOCKFILES:
+        if name in file_set:
+            return manager, True
+    field = package_json.get("packageManager") if isinstance(package_json, dict) else None
+    if isinstance(field, str):
+        name = field.strip().split("@", 1)[0].split("+", 1)[0].lower()
+        if name in NODE_MANAGERS:
+            return name, False
+    return "npm", False
+
+
+def node_setup_command(manager: str, locked: bool) -> str:
+    if manager == "npm":
+        return "npm ci" if locked else "npm install"
+    return f"{manager} install --frozen-lockfile" if locked else f"{manager} install"
+
+
+def node_script_command(manager: str, script: str) -> str:
+    if script == "test":
+        return f"{manager} test"
+    if manager == "yarn":
+        return f"yarn {script}"
+    if manager == "npm" and script == "start":
+        return "npm start"
+    return f"{manager} run {script}"
+
+
+def detect_python_setup_command(file_set: set[str]) -> Optional[str]:
+    """Setup command from the first root Python lockfile / Pipfile, else ``pip install -e .`` for a pyproject."""
+    for name, command in PYTHON_SETUP_LOCKFILES:
+        if name in file_set:
+            return command
+    return "python3 -m pip install -e ." if "pyproject.toml" in file_set else None
+
+
+def _sanitize_pattern(raw: Any, *, literal: bool = False) -> Optional[str]:
+    """A repo-relative workspace pattern, or None for anything that could escape or blow up the match."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.rstrip("/")
+    if not text or len(text) > MAX_PATTERN_LEN or text[0] == "/" or "\\" in text:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    if any(seg in ("", ".", "..") for seg in text.split("/")):
+        return None
+    wildcards = sum(text.count(ch) for ch in _GLOB_CHARS)
+    if wildcards > (0 if literal else MAX_PATTERN_WILDCARDS):
+        return None
+    return text
+
+
+def _clean_patterns(items: Any, *, literal: bool = False) -> list[str]:
+    out: list[str] = []
+    for raw in items[:MAX_WORKSPACE_PATTERNS] if isinstance(items, list) else []:
+        pattern = _sanitize_pattern(raw, literal=literal)
+        if pattern is not None and pattern not in out:
+            out.append(pattern)
+    return out
+
+
+def _partition_patterns(items: Any) -> tuple[list[str], list[str]]:
+    """``(includes, excludes)`` of a workspace list; ``!pattern`` entries are exclusions."""
+    texts = [i.strip() for i in items[:MAX_WORKSPACE_PATTERNS] if isinstance(i, str)] if isinstance(items, list) else []
+    return (_clean_patterns([t for t in texts if not t.startswith("!")]),
+            _clean_patterns([t[1:] for t in texts if t.startswith("!")]))
+
+
+def parse_package_json_workspaces(package_json: Any) -> tuple[list[str], list[str]]:
+    """``package.json`` ``workspaces`` as an array or ``{"packages": [...]}``."""
+    workspaces = package_json.get("workspaces") if isinstance(package_json, dict) else None
+    if isinstance(workspaces, dict):
+        workspaces = workspaces.get("packages")
+    return _partition_patterns(workspaces)
+
+
+def parse_cargo_workspaces(cargo: Any) -> tuple[list[str], list[str]]:
+    """``Cargo.toml`` ``[workspace]`` ``members`` and ``exclude``."""
+    return _clean_patterns(_dig(cargo, "workspace", "members")), _clean_patterns(_dig(cargo, "workspace", "exclude"))
+
+
+# A plain YAML scalar that resolves to null / bool / number, never a string (YAML 1.1 bools included, fail-closed).
+_YAML_NON_STRING_RE = re.compile(
+    r"(?i)~|null|true|false|yes|no|on|off"
+    r"|[-+]?(?:\.inf|\.nan|0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|(?=[0-9._]*[0-9])[0-9_]*\.?[0-9_]*(?:e[-+]?[0-9]+)?)")
+# Plain scalars cannot start with these YAML indicators; ``!`` stays allowed as the pnpm exclusion prefix.
+_YAML_PLAIN_INDICATORS = "[]{},&*|>'\"%@`#"
+# One flow-sequence item: a double-quoted, single-quoted or plain (no ``,[]{}``, no `` #`` comment, no trailing
+# whitespace) scalar. Every alternative starts on a distinct character class, so matching never backtracks
+# exponentially on long unclosed lines.
+_YAML_FLOW_ITEM = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s,\[\]{}#'"](?:[^\s,\[\]{}#]|#|\s+[^\s,\[\]{}#])*)"""
+_YAML_FLOW_RE = re.compile(rf"\[\s*(?:{_YAML_FLOW_ITEM}\s*(?:,\s*{_YAML_FLOW_ITEM}\s*)*(?:,\s*)?)?\]")
+
+
+def _yaml_comment_only(rest: str) -> bool:
+    """True when ``rest`` (text after a complete YAML node) is blank or a whitespace-separated ``#`` comment."""
+    return not rest.strip() or (rest[0] in " \t" and rest.strip().startswith("#"))
+
+
+def _yaml_quoted(value: str) -> Optional[tuple[str, str]]:
+    """``(inner, rest)`` of a leading quoted scalar (``''`` escapes a single quote), or None when unterminated or
+    using double-quote backslash escapes (unsupported, fail-closed)."""
+    quote, out, index = value[0], [], 1
+    while index < len(value):
+        ch = value[index]
+        if ch == quote and quote == "'" and value[index + 1:index + 2] == "'":
+            out.append("'")
+            index += 2
+            continue
+        if ch == quote:
+            return "".join(out), value[index + 1:]
+        if ch == "\\" and quote == '"':
+            return None
+        out.append(ch)
+        index += 1
+    return None
+
+
+def _yaml_scalar(text: str) -> Optional[str]:
+    """One YAML string scalar, or None for non-strings (null / bool / number), unterminated quotes, trailing
+    non-comment text after a quoted scalar, nested collections, mappings and other unsupported plain scalars."""
+    value = text.strip()
+    if value[:1] in ("'", '"'):
+        quoted = _yaml_quoted(value)
+        return quoted[0] if quoted is not None and _yaml_comment_only(quoted[1]) else None
+    plain = re.split(r"\s#", value, maxsplit=1)[0].strip()
+    if not plain or plain[0] in _YAML_PLAIN_INDICATORS or re.match(r"[-?:](?:\s|$)", plain):
+        return None
+    if re.search(r":(?:\s|$)", plain) or _YAML_NON_STRING_RE.fullmatch(plain):
+        return None
+    return plain
+
+
+def _yaml_flow_items(rest: str) -> Optional[list[Optional[str]]]:
+    """Scalars of a one-line ``[...]`` flow sequence split outside quotes, or None when it is unclosed, nested
+    or followed by non-comment text."""
+    match = _YAML_FLOW_RE.match(rest)
+    if match is None or not _yaml_comment_only(rest[match.end():]):
+        return None
+    return [_yaml_scalar(token) for token in re.findall(_YAML_FLOW_ITEM, match.group()[1:-1])]
+
+
+def _yaml_block_items(lines: list[str]) -> Optional[list[Optional[str]]]:
+    """``- item`` scalars up to the next column-0 key, or None when an indented non-item line (a continuation,
+    nested mapping or other unsupported construct) makes the block ambiguous."""
+    items: list[Optional[str]] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped[0] == "-" and stripped[1:2] in ("", " ", "\t"):
+            items.append(_yaml_scalar(stripped[1:]))
+        elif line[0].isspace():
+            return None
+        else:
+            break
+    return items
+
+
+def parse_pnpm_workspace_yaml(text: Any) -> tuple[list[str], list[str]]:
+    """The ``packages:`` block or one-line flow list of ``pnpm-workspace.yaml`` (no YAML dependency, bounded
+    lines). Non-string or malformed items are dropped; an ambiguous block or malformed flow list yields nothing."""
+    lines = text.splitlines()[:MAX_WORKSPACE_LINES] if isinstance(text, str) else []
+    for index, line in enumerate(lines):
+        if not line.startswith("packages:") or line[9:10] not in ("", " ", "\t"):
+            continue
+        rest = line[9:].strip()
+        if not rest or rest.startswith("#"):
+            items = _yaml_block_items(lines[index + 1:])
+        else:
+            items = _yaml_flow_items(rest) if rest.startswith("[") else None
+        return _partition_patterns(items)
+    return [], []
+
+
+def _strip_go_comment(line: str) -> str:
+    quote = ""
+    for index, ch in enumerate(line):
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"`":
+            quote = ch
+        elif line.startswith("//", index):
+            return line[:index]
+    return line
+
+
+def _go_path(token: str) -> Optional[str]:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"`":
+        return token[1:-1]
+    return None if any(ch.isspace() or ch in "\"`" for ch in token) else token
+
+
+def parse_go_work_uses(text: Any) -> list[str]:
+    """Literal directories of ``go.work`` ``use`` directives; an unclosed ``use (`` block is dropped."""
+    lines = text.splitlines()[:MAX_WORKSPACE_LINES] if isinstance(text, str) else []
+    paths: list[Optional[str]] = []
+    block: Optional[list[Optional[str]]] = None
+    for raw in lines:
+        line = _strip_go_comment(raw).strip()
+        if block is not None:
+            if line == ")":
+                paths, block = paths + block, None
+            elif line:
+                block.append(_go_path(line))
+            continue
+        single = re.fullmatch(r"use\s+([^(\s].*)", line)
+        if single:
+            paths.append(_go_path(single.group(1)))
+        elif re.fullmatch(r"use\s*\(", line):
+            block = []
+    return _clean_patterns(paths, literal=True)
+
+
+def _glob_match(parts: list[str], pattern: list[str]) -> bool:
+    """Segment-wise glob (``**`` = zero or more segments) as a set-of-positions scan: no backtracking."""
+    reach = {0}
+    for seg in pattern:
+        if seg == "**":
+            reach = set(range(min(reach), len(parts) + 1))
+        else:
+            reach = {i + 1 for i in reach if i < len(parts) and fnmatchcase(parts[i], seg)}
+        if not reach:
+            return False
+    return len(parts) in reach
+
+
+def _matches_any(directory: str, patterns: Iterable[str], literal: bool) -> bool:
+    parts = directory.split("/")
+    return any(directory == p if literal else _glob_match(parts, p.split("/")) for p in patterns)
+
+
+def discover_workspace_packages(
+    file_set: Iterable[str], manifest_name: str, includes: Iterable[str], excludes: Iterable[str] = (), *,
+    literal: bool = False, max_packages: int = MAX_WORKSPACE_PACKAGES,
+) -> list[str]:
+    """Sorted nested directories holding ``manifest_name`` in the inventory that match an include pattern and no
+    exclude pattern (exact paths when ``literal``), capped at ``max_packages``."""
+    suffix = "/" + manifest_name
+    includes, excludes = list(includes), list(excludes)
+    candidates = sorted({rel[: -len(suffix)] for rel in file_set if rel.endswith(suffix)})
+    found = [d for d in candidates
+             if _matches_any(d, includes, literal) and not _matches_any(d, excludes, literal)]
+    return found[:max(0, max_packages)]
 
 
 # ---------------------------------------------------------------------------
@@ -486,8 +762,9 @@ def _js_hooks(profile: Mapping[str, Any], files: set[str]) -> list[dict[str, Any
     arch = _native("architecture-js", "architecture", f"npx --no-install depcruise --config {config}{known} {target}",
                    _ready(cruiser) and has_rules, "dependency-cruiser rules (ratcheted by the known-violations baseline).")
     fast_check = _caps(profile, "property_frameworks", "fast-check")
-    has_test_script = "npm test" in (profile.get("commands") or {}).get("test", [])
-    prop = _native("property-tests-js", "property_test", "npm test", _ready(fast_check) and has_test_script,
+    tests = (profile.get("commands") or {}).get("test") or []
+    test_cmd = next((c for c in tests if c in NODE_TEST_COMMANDS), None)
+    prop = _native("property-tests-js", "property_test", test_cmd or "npm test", _ready(fast_check) and bool(test_cmd),
                    "fast-check properties run by the package test script.")
     return [arch, prop]
 

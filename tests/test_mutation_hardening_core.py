@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -941,6 +942,301 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         self.assertEqual(json.loads(planned[hp.ARCHITECTURE_BASELINE])["pure_core_io"], {"a.core": ["ssl"]})
         _, planned2 = hp.scaffold_hooks_for_profile({"stack_profiles": ["python"]}, template_text="T")
         self.assertEqual(json.loads(planned2[hp.ARCHITECTURE_BASELINE])["cycles"], [])
+
+
+
+class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
+    def test_node_lockfile_precedence(self) -> None:
+        self.assertEqual(hp.NODE_LOCKFILES, (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"),
+                                             ("bun.lockb", "bun"), ("package-lock.json", "npm")))
+        names = [name for name, _ in hp.NODE_LOCKFILES]
+        for i, (name, manager) in enumerate(hp.NODE_LOCKFILES):
+            with self.subTest(name=name):
+                files = set(names[i:])
+                self.assertEqual(hp.detect_node_package_manager(files, {"packageManager": "yarn@4"}), (manager, True))
+                self.assertEqual(hp.detect_node_package_manager({name}, None), (manager, True))
+
+    def test_node_package_manager_field(self) -> None:
+        cases: list[tuple[Any, tuple[str, bool]]] = [
+            ({"packageManager": "pnpm@9.1.0+sha512.abc"}, ("pnpm", False)),
+            ({"packageManager": " Yarn@4.1.0 "}, ("yarn", False)),
+            ({"packageManager": "bun+sha1.x"}, ("bun", False)),
+            ({"packageManager": "npm"}, ("npm", False)),
+            ({"packageManager": "deno@1"}, ("npm", False)),
+            ({"packageManager": "@pnpm/x"}, ("npm", False)),
+            ({"packageManager": "pnpmx@1"}, ("npm", False)),
+            ({"packageManager": ""}, ("npm", False)),
+            ({"packageManager": 7}, ("npm", False)),
+            ({"packageManager": ["pnpm"]}, ("npm", False)),
+            ({}, ("npm", False)),
+            (["packageManager"], ("npm", False)),
+            (None, ("npm", False)),
+        ]
+        for pkg, expected in cases:
+            with self.subTest(pkg=pkg):
+                self.assertEqual(hp.detect_node_package_manager({"package.json", "bun.lock.bak"}, pkg), expected)
+        self.assertEqual(hp.NODE_MANAGERS, frozenset({"pnpm", "yarn", "bun", "npm"}))
+
+    def test_node_commands(self) -> None:
+        setup = {(m, locked): hp.node_setup_command(m, locked) for m in ("pnpm", "yarn", "bun", "npm")
+                 for locked in (True, False)}
+        self.assertEqual(setup, {
+            ("pnpm", True): "pnpm install --frozen-lockfile", ("pnpm", False): "pnpm install",
+            ("yarn", True): "yarn install --frozen-lockfile", ("yarn", False): "yarn install",
+            ("bun", True): "bun install --frozen-lockfile", ("bun", False): "bun install",
+            ("npm", True): "npm ci", ("npm", False): "npm install",
+        })
+        expected = {
+            "pnpm": ["pnpm test", "pnpm run build", "pnpm run lint", "pnpm run start", "pnpm run dev"],
+            "yarn": ["yarn test", "yarn build", "yarn lint", "yarn start", "yarn dev"],
+            "bun": ["bun test", "bun run build", "bun run lint", "bun run start", "bun run dev"],
+            "npm": ["npm test", "npm run build", "npm run lint", "npm start", "npm run dev"],
+        }
+        for manager, cmds in expected.items():
+            with self.subTest(manager=manager):
+                self.assertEqual([hp.node_script_command(manager, s) for s in ("test", "build", "lint", "start", "dev")],
+                                 cmds)
+        self.assertEqual(hp.NODE_TEST_COMMANDS, ("pnpm test", "yarn test", "bun test", "npm test"))
+
+    def test_python_setup_precedence(self) -> None:
+        names = ["uv.lock", "poetry.lock", "Pipfile.lock", "Pipfile", "pyproject.toml"]
+        expected = ["uv sync", "poetry install", "pipenv install", "pipenv install", "python3 -m pip install -e ."]
+        for i, cmd in enumerate(expected):
+            with self.subTest(name=names[i]):
+                self.assertEqual(hp.detect_python_setup_command(set(names[i:])), cmd)
+                self.assertEqual(hp.detect_python_setup_command({names[i]}), cmd)
+        self.assertIsNone(hp.detect_python_setup_command(set()))
+        self.assertIsNone(hp.detect_python_setup_command({"setup.py", "requirements.txt", "uv.lock.bak"}))
+
+    def test_js_hooks_use_detected_test_command(self) -> None:
+        caps = {"property_frameworks": [{"name": "fast-check", "configured": True, "installed": True}]}
+        for tests, cmd, ready in ((["cargo test", "pnpm test"], "pnpm test", True), (["yarn test"], "yarn test", True),
+                                  (["bun test", "npm test"], "bun test", True), (["npm test"], "npm test", True),
+                                  (["make test"], "npm test", False), ([], "npm test", False)):
+            with self.subTest(tests=tests):
+                prop = hp._js_hooks({"capabilities": caps, "commands": {"test": tests}}, set())[1]
+                self.assertEqual(prop["command"], cmd)
+                self.assertEqual(prop["description"].endswith("on this repository."), ready)
+        self.assertEqual(hp._js_hooks({}, set())[1]["command"], "npm test")
+
+    def test_stack_profile_manifests(self) -> None:
+        for name, profile in (("Pipfile", "python"), ("pnpm-workspace.yaml", "js_ts"), ("go.work", "go")):
+            with self.subTest(name=name):
+                self.assertEqual(hp.detect_stack_profiles([], {name}), [profile])
+        vet = hp.detect_capabilities({"go.work"}, manifests={}, stack_profiles=["go"], which=_which_none)
+        self.assertEqual([e["paths"] for e in vet["typecheckers"]], [["go.work"]])
+
+
+class TestHarnessProfilesWorkspaceHardening(unittest.TestCase):
+    def test_sanitize_pattern(self) -> None:
+        ok = {"packages/*": "packages/*", " ./apps/web/ ": "apps/web", "././a//": "a", "a/**/b": "a/**/b",
+              "x" * hp.MAX_PATTERN_LEN: "x" * hp.MAX_PATTERN_LEN, "*" * hp.MAX_PATTERN_WILDCARDS: "*" * 8,
+              "a[bc]?": "a[bc]?", "my pkg": "my pkg"}
+        for raw, expected in ok.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(hp._sanitize_pattern(raw), expected)
+        bad = ["", "  ", ".", "./", "/abs", "..", "../x", "a/../b", "a/./b", "a//b", "a\\b", "a\x00b", "a\x1fb",
+               "a\x7fb", "x" * (hp.MAX_PATTERN_LEN + 1), "*" * (hp.MAX_PATTERN_WILDCARDS + 1), "a]" * 9, None, 3,
+               ["a"]]
+        for raw in bad:
+            with self.subTest(raw=raw):
+                self.assertIsNone(hp._sanitize_pattern(raw))
+        self.assertEqual(hp._sanitize_pattern("go/svc", literal=True), "go/svc")
+        for raw in ("svc/*", "svc?", "svc[1]", "svc]"):
+            with self.subTest(literal=raw):
+                self.assertIsNone(hp._sanitize_pattern(raw, literal=True))
+                self.assertEqual(hp._sanitize_pattern(raw), raw)
+        self.assertEqual(hp.MAX_PATTERN_LEN, 256)
+        self.assertEqual(hp.MAX_PATTERN_WILDCARDS, 8)
+
+    def test_clean_and_partition(self) -> None:
+        self.assertEqual(hp._clean_patterns(["a", "./a", "b", 1, "..", "b/"]), ["a", "b"])
+        self.assertEqual(hp._clean_patterns(("a",)), [])
+        self.assertEqual(hp._clean_patterns("a"), [])
+        many = [f"p{i}" for i in range(hp.MAX_WORKSPACE_PATTERNS + 5)]
+        self.assertEqual(hp._clean_patterns(many), many[:hp.MAX_WORKSPACE_PATTERNS])
+        self.assertEqual(hp._partition_patterns(many), (many[:hp.MAX_WORKSPACE_PATTERNS], []))
+        self.assertEqual(hp.MAX_WORKSPACE_PATTERNS, 128)
+        self.assertEqual(hp._partition_patterns([" apps/* ", "!apps/old", " !**/test", "!", 5, "!../x"]),
+                         (["apps/*"], ["apps/old", "**/test"]))
+        self.assertEqual(hp._partition_patterns({"packages": ["a"]}), ([], []))
+        self.assertEqual(hp._partition_patterns(None), ([], []))
+
+    def test_package_json_workspaces(self) -> None:
+        cases: list[tuple[Any, tuple[list[str], list[str]]]] = [
+            ({"workspaces": ["packages/*", "!packages/legacy"]}, (["packages/*"], ["packages/legacy"])),
+            ({"workspaces": {"packages": ["apps/*"], "nohoist": ["x"]}}, (["apps/*"], [])),
+            ({"workspaces": {"nohoist": ["x"]}}, ([], [])),
+            ({"workspaces": "packages/*"}, ([], [])),
+            ({"workspaces": ["../escape", "/abs"]}, ([], [])),
+            ({}, ([], [])), (None, ([], [])), (["workspaces"], ([], [])),
+        ]
+        for pkg, expected in cases:
+            with self.subTest(pkg=pkg):
+                self.assertEqual(hp.parse_package_json_workspaces(pkg), expected)
+
+    def test_cargo_workspaces(self) -> None:
+        cargo = {"workspace": {"members": ["crates/*", "tools/cli", 3, "../x"], "exclude": ["crates/old", "!y"]}}
+        self.assertEqual(hp.parse_cargo_workspaces(cargo), (["crates/*", "tools/cli"], ["crates/old", "!y"]))
+        self.assertEqual(hp.parse_cargo_workspaces({"workspace": {"members": "crates/*"}}), ([], []))
+        self.assertEqual(hp.parse_cargo_workspaces({"package": {"name": "x"}}), ([], []))
+        self.assertEqual(hp.parse_cargo_workspaces(None), ([], []))
+
+    def test_yaml_scalar(self) -> None:
+        cases = {" 'a/*' ": "a/*", '"b" # c': "b", "c # note": "c", "c#frag": "c#frag", "# only": None,
+                 "'open": None, '"x\'': None, "plain": "plain", "": None, "''": "", "d\t# t": "d",
+                 "'it''s'": "it's", "'a''": None, '"a\\"b"': None, '"x"y': None, '"x"#y': None, '"x"\t#y': "x",
+                 '"packages/web" garbage': None, "'a' 'b'": None, "!x": "!x", "a b": "a b", "a:b": "a:b",
+                 "a: b": None, "a:": None, "- a": None, "-": None, "? a": None, ": a": None, "-a": "-a",
+                 "[a]": None, "{a}": None, ",a": None, "&x a": None, "*x": None, "|": None, ">": None,
+                 "%a": None, "@a": None, "`a": None, '"123"': "123", "'null'": "null"}
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(hp._yaml_scalar(raw), expected)
+        for raw in ("123", "-1", "+1", "1_000", "1.5", ".5", "5.", "1e3", "1.5E-3", "0x1F", "0o17", "0b101", ".inf",
+                    "-.INF", ".NaN", "~", "null", "Null", "NULL", "true", "True", "FALSE", "yes", "No", "on", "OFF"):
+            with self.subTest(non_string=raw):
+                self.assertIsNone(hp._yaml_scalar(raw))
+                self.assertEqual(hp._yaml_scalar(f"'{raw}'"), raw)
+        for raw in ("e5", "nulls", "trueish", "v1", "1a", "0x", "_", ".", "1.2.3", "a1e3", "1e", "x0x1"):
+            with self.subTest(string=raw):
+                self.assertEqual(hp._yaml_scalar(raw), raw)
+
+    def test_yaml_quoted_and_comment(self) -> None:
+        self.assertEqual(hp._yaml_quoted("'a''b' c"), ("a'b", " c"))
+        self.assertEqual(hp._yaml_quoted('"a\'b"'), ("a'b", ""))
+        self.assertEqual(hp._yaml_quoted("'a\"b'"), ('a"b', ""))
+        self.assertEqual(hp._yaml_quoted("'" * 4), ("'", ""))
+        self.assertIsNone(hp._yaml_quoted('"a\\n"'))
+        self.assertIsNone(hp._yaml_quoted("'"))
+        self.assertIsNone(hp._yaml_quoted('"ab'))
+        for rest, ok in (("", True), ("  ", True), (" # c", True), ("\t#c", True), ("#c", False), (" x", False),
+                         (" x # c", False)):
+            with self.subTest(rest=rest):
+                self.assertIs(hp._yaml_comment_only(rest), ok)
+
+    def test_yaml_flow_items(self) -> None:
+        cases = {
+            "[]": [], "[ ]": [], "[a]": ["a"], "[a, b,]": ["a", "b"], "[ a b , c#d ]": ["a b", "c#d"],
+            '["packages/a,b", c]': ["packages/a,b", "c"], "['x, y' , \"z]\"]": ["x, y", "z]"],
+            "[a] # c": ["a"], '["a #b"]': ["a #b"], "[123, true, null, '7']": [None, None, None, "7"],
+            "['it''s']": ["it's"], "[!x, '!y']": ["!x", "!y"], "[a: b]": [None],
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(hp._yaml_flow_items(raw), expected)
+        for raw in ("[a", "[a, b", "[a] junk", "[a]#c", "[a, [b]]", "[{a: b}]", "[a,,b]", "[,a]", "[a # c]",
+                    "['open]", "[a]]", "a]", '["a" b]'):
+            with self.subTest(bad=raw):
+                self.assertIsNone(hp._yaml_flow_items(raw))
+
+    def test_yaml_flow_items_are_linear_on_unclosed_lines(self) -> None:
+        for raw in ("[" + "a  ," * 20000, "[a" + " " * 100000 + "b", "[" + '"x",' * 20000, "[" + "'a''" * 20000):
+            started = time.monotonic()
+            self.assertIsNone(hp._yaml_flow_items(raw))
+            self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_yaml_block_items(self) -> None:
+        lines = ["  - 'packages/*'", "", "  # comment", "- apps/*", "  -  \"!**/test/**\"  # why", "\t- tabbed", "-",
+                 "  - 123", "  - '123'", '  - "web" garbage', "catalog:", "  - after"]
+        self.assertEqual(hp._yaml_block_items(lines),
+                         ["packages/*", "apps/*", "!**/test/**", "tabbed", None, None, "123", None])
+        self.assertEqual(hp._yaml_block_items(["  - 'unterminated", "  - ok"]), [None, "ok"])
+        self.assertEqual(hp._yaml_block_items(["-x", "  - y"]), [])
+        self.assertEqual(hp._yaml_block_items([]), [])
+        for bad in (["  - a", "    b"], ["  - a", "  nested: x"], ["  -no-space"], ["  - a", "\tb"]):
+            with self.subTest(bad=bad):
+                self.assertIsNone(hp._yaml_block_items(bad))
+
+    def test_pnpm_workspace_yaml(self) -> None:
+        block = "# top\npackages:   # list\n  - 'packages/*'\n  - apps/**\n  - '!**/test/**'\ncatalog:\n  - x\n"
+        self.assertEqual(hp.parse_pnpm_workspace_yaml(block), (["packages/*", "apps/**"], ["**/test/**"]))
+        flow = "packages: ['packages/*', \"!packages/old\" , tools ]  # c\n"
+        self.assertEqual(hp.parse_pnpm_workspace_yaml(flow), (["packages/*", "tools"], ["packages/old"]))
+        self.assertEqual(hp.parse_pnpm_workspace_yaml("packages:\t[a]\n"), (["a"], []))
+        self.assertEqual(hp.parse_pnpm_workspace_yaml("packages:\n- a\n"), (["a"], []))
+        self.assertEqual(hp.parse_pnpm_workspace_yaml('packages: ["packages/a,b"]\n'), (["packages/a,b"], []))
+        self.assertEqual(hp.parse_pnpm_workspace_yaml('packages: ["a #b", c] # d\n'), (["a #b", "c"], []))
+        mixed = "packages:\n  - 123\n  - true\n  - ~\n  - 1.5\n  - '7'\n  - \"packages/web\" garbage\n  - ok\n"
+        self.assertEqual(hp.parse_pnpm_workspace_yaml(mixed), (["7", "ok"], []))
+        for bad in ("packages: a/*\n", "packages: [a, b\n", "packages: a, b]\n", "packagesx:\n  - a\n",
+                    "  packages:\n  - a\n", "packages:x\n  - a\n", "", None, 5, "packages: []\n",
+                    "packages: [123, true, null]\n", "packages: [a] junk\n", "packages: [a, [b]]\n",
+                    "packages:\n  - a\n    b\n", "packages:\n  - key: v\n", "packages: 'a'\n", "packages: # c\n"):
+            with self.subTest(bad=bad):
+                self.assertEqual(hp.parse_pnpm_workspace_yaml(bad), ([], []))
+        self.assertEqual(hp.parse_pnpm_workspace_yaml("other: 1\npackages:\n  - '../x'\n  - ok\n"), (["ok"], []))
+        late = "\n" * hp.MAX_WORKSPACE_LINES + "packages:\n  - a\n"
+        self.assertEqual(hp.parse_pnpm_workspace_yaml(late), ([], []))
+        edge = "\n" * (hp.MAX_WORKSPACE_LINES - 2) + "packages:\n  - a\n  - b\n"
+        self.assertEqual(hp.parse_pnpm_workspace_yaml(edge), (["a"], []))
+        self.assertEqual(hp.MAX_WORKSPACE_LINES, 2000)
+
+    def test_go_comment_and_path(self) -> None:
+        self.assertEqual(hp._strip_go_comment("use ./a // c"), "use ./a ")
+        self.assertEqual(hp._strip_go_comment('use "./a//b" // c'), 'use "./a//b" ')
+        self.assertEqual(hp._strip_go_comment("use `./a//b`//c"), "use `./a//b`")
+        self.assertEqual(hp._strip_go_comment('"a`//"//x'), '"a`//"')
+        self.assertEqual(hp._strip_go_comment("a/b"), "a/b")
+        self.assertEqual(hp._strip_go_comment("//"), "")
+        self.assertEqual(hp._go_path('"./my svc"'), "./my svc")
+        self.assertEqual(hp._go_path("`./b`"), "./b")
+        self.assertEqual(hp._go_path("./c"), "./c")
+        self.assertEqual(hp._go_path('""'), "")
+        for bad in ('"./x`', '"', "a b", "a\tb", '"a"b', "a`"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(hp._go_path(bad))
+
+    def test_go_work_uses(self) -> None:
+        text = ("go 1.22\n\nuse ./api // root svc\nuse (\n  ./svc/a\n  \"./svc/b\" // q\n\n  ../escape\n  ./g/*\n)\n"
+                "use\t`./tools`\nuse .\nuse(\n ./late\n)\nreplace x => ../y\n")
+        self.assertEqual(hp.parse_go_work_uses(text), ["api", "svc/a", "svc/b", "tools", "late"])
+        self.assertEqual(hp.parse_go_work_uses("use ./a\nuse (\n  ./b\n"), ["a"])
+        self.assertEqual(hp.parse_go_work_uses("use ./a ./b\nuse (./c)\nusex ./d\n  use ./e\n"), ["e"])
+        self.assertEqual(hp.parse_go_work_uses("use (\n ./a ./b\n ./c\n)\n"), ["c"])
+        self.assertEqual(hp.parse_go_work_uses(None), [])
+        late = "\n" * hp.MAX_WORKSPACE_LINES + "use ./a\n"
+        self.assertEqual(hp.parse_go_work_uses(late), [])
+
+    def test_glob_match(self) -> None:
+        def m(path: str, pattern: str) -> bool:
+            return hp._glob_match(path.split("/"), pattern.split("/"))
+
+        for path, pattern in (("packages/web", "packages/*"), ("a/b/c", "a/**"), ("a", "a/**"), ("a/x/y/b", "a/**/b"),
+                              ("a/b", "a/**/b"), ("x/y", "**"), ("x/y", "**/y"), ("p1", "p?"), ("pb", "p[ab]"),
+                              ("a/b/c", "**/**/c")):
+            with self.subTest(path=path, pattern=pattern):
+                self.assertTrue(m(path, pattern))
+        for path, pattern in (("packages/web/x", "packages/*"), ("packages", "packages/*"), ("b/a", "a/**"),
+                              ("a/b/c", "a/**/b"), ("p12", "p?"), ("pc", "p[ab]"), ("Web", "web"), ("a/b", "a"),
+                              ("a", "a/b"), ("x/y", "**/z")):
+            with self.subTest(path=path, pattern=pattern):
+                self.assertFalse(m(path, pattern))
+
+    def test_discover_workspace_packages(self) -> None:
+        files = {"package.json", "packages/a/package.json", "packages/b/package.json", "packages/b/src/index.ts",
+                 "packages/legacy/package.json", "apps/web/package.json", "apps/web/sub/package.json",
+                 "docs/package.json.bak", "tools/x/Cargo.toml", "toolspackage.json"}
+        self.assertEqual(hp.discover_workspace_packages(files, "package.json", ["packages/*", "apps/**"],
+                                                        ["packages/legacy", "apps/*/sub"]),
+                         ["apps/web", "packages/a", "packages/b"])
+        self.assertEqual(hp.discover_workspace_packages(files, "package.json", ["packages/*"], max_packages=2),
+                         ["packages/a", "packages/b"])
+        self.assertEqual(hp.discover_workspace_packages(files, "package.json", ["packages/*"], max_packages=-1), [])
+        self.assertEqual(hp.discover_workspace_packages(files, "package.json", []), [])
+        self.assertEqual(hp.discover_workspace_packages(files, "Cargo.toml", ["tools/*"]), ["tools/x"])
+        self.assertEqual(hp.discover_workspace_packages(files, "package.json", ["packages/*"], literal=True), [])
+        self.assertEqual(hp.discover_workspace_packages(files, "package.json", ["packages/a", "apps"], ["packages/a"],
+                                                        literal=True), [])
+        self.assertEqual(hp.discover_workspace_packages(files, "package.json", ["apps/web"], literal=True),
+                         ["apps/web"])
+        self.assertEqual(hp.discover_workspace_packages(iter(sorted(files)), "package.json", iter(["packages/*"]),
+                                                        iter(["packages/b"])), ["packages/a", "packages/legacy"])
+        big = {f"p/{i:03d}/go.mod" for i in range(hp.MAX_WORKSPACE_PACKAGES + 1)}
+        found = hp.discover_workspace_packages(big, "go.mod", ["p/*"])
+        self.assertEqual(len(found), hp.MAX_WORKSPACE_PACKAGES)
+        self.assertEqual(found[-1], f"p/{hp.MAX_WORKSPACE_PACKAGES - 1:03d}")
+        self.assertEqual(hp.MAX_WORKSPACE_PACKAGES, 200)
 
 
 class TestSummariesCoreMutants(unittest.TestCase):
