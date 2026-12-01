@@ -298,13 +298,13 @@ def _build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tupl
     )
     if publish_policy == "ask":
         body += (
-            "Follow the preloaded `factonio:implement` skill, except that publication is replaced by the "
+            "Follow the preloaded `factonio:build` skill, except that publication is replaced by the "
             "Local-Only Delivery rules below.\n\n"
             + local_only_delivery_section(str(repo.get("default_branch") or "main"))
         )
     else:
         body += (
-            f"Follow the preloaded `factonio:implement` skill. Implement the scoped change in this worktree, "
+            f"Follow the preloaded `factonio:build` skill. Implement the scoped change in this worktree, "
             f"run repository tests, push the branch, open a PR against `{repo.get('default_branch', 'main')}`, "
             f"and record `pr_number`, `published_pr`, `head_sha`, and `repo` in completion metadata.\n"
         )
@@ -524,7 +524,7 @@ def start_workstream(
     if go_direct:
         card_title, card_body = _build_direct_impl_card(ctx, publish_policy=publish_policy)
         _require_unit_stamp(card_body, clean_unit, "Generated Build card body")
-        skill_name = "factonio:implement"
+        skill_name = "factonio:build"
         goal_mode = False
         contract = _completion_contract_for_repo(repo)
     else:
@@ -1387,7 +1387,7 @@ def _spawn_implement_locked(
             tenant=tenant,
             parents=parents or [],
             idempotency_key=idempotency_key,
-            skills=["factonio:implement"],
+            skills=["factonio:build"],
             model_override=model_info["model_override"],
             provider_override=model_info["provider_override"],
             goal_mode=False,
@@ -1784,7 +1784,7 @@ def _mode_sections(mode: Optional[dict[str, Any]]) -> tuple[str, str]:
     fast = mode["diff_mode"] == "fast_path"
     diff = ("\n## Verification Mode\n"
             f"- Diff mode: `{mode['diff_mode']}`"
-            + (" (earned fast path: run the Gate-Integrity + Intent pass from `factonio:verify-diff`)\n" if fast
+            + (" (earned fast path: run the Gate-Integrity + Intent pass from `factonio:verify-code`)\n" if fast
                else " (run the full Diff Check)\n")
             + _bullets([f"Escalation: {r}" for r in mode["diff_escalation_reasons"]]))
     layer_b = "required" if mode["blackbox_layer_b_required"] else "skipped (every prerequisite holds)"
@@ -1983,10 +1983,10 @@ def _spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     _require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
     with connect_closing(board=ctx["board"]) as conn:
         diff_id = _create_verify_card(ctx, conn, title=f"[verify:diff] {ctx['pr_ref']}", body=diff_body,
-                                      skill="factonio:verify-diff", model=diff_model)
+                                      skill="factonio:verify-code", model=diff_model)
         if bb_model is not None and bb_body is not None:
             bb_id = _create_verify_card(ctx, conn, title=f"[verify:blackbox] {ctx['pr_ref']}", body=bb_body,
-                                        skill="factonio:verify-blackbox", model=bb_model)
+                                        skill="factonio:verify-behavior", model=bb_model)
         # A list, not a generator: every card is subscribed even after one subscription fails.
         subscribed = all([auto_subscribe_task(conn, tid, session_id=ctx["session_id"]) for tid in (diff_id, bb_id) if tid])
     fields = _blackbox_fields(bb_id, receipt)
@@ -2045,9 +2045,9 @@ def _spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], ent
     model = _panel_lane_model(panel, entry)
     diff_body, bb_body = bodies
     diff_id = _create_verify_card(ctx, conn, title=f"[verify:diff] {ctx['pr_ref']} [panel:{vendor}]", body=diff_body,
-                                  skill="factonio:verify-diff", model=model)
+                                  skill="factonio:verify-code", model=model)
     bb_id = _create_verify_card(ctx, conn, title=f"[verify:blackbox] {ctx['pr_ref']} [panel:{vendor}]", body=bb_body,
-                                skill="factonio:verify-blackbox", model=model)
+                                skill="factonio:verify-behavior", model=model)
     subscribed = auto_subscribe_task(conn, diff_id, session_id=ctx["session_id"])
     subscribed = auto_subscribe_task(conn, bb_id, session_id=ctx["session_id"]) and subscribed
     return {

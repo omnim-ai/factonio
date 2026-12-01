@@ -104,7 +104,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
             self.assertIn("## Factonio Definition Card (bug diagnosis)", bug_task.body)
             quick_task = _task(quick["task_id"])
             self.assertEqual(quick_task.title, "[implement] Fix typo")
-            self.assertEqual(quick_task.skills, ["factonio:implement"])
+            self.assertEqual(quick_task.skills, ["factonio:build"])
 
     def test_unknown_kind_rejected_before_any_card(self):
         from factonio.orchestrator import start_workstream
