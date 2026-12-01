@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from typing import Any, Iterable, Optional, Sequence, TypeGuard
+from typing import Any, Iterable, Mapping, Optional, Sequence, TypeGuard
 
 from ..validators import validate_full_sha, validate_unit_slug
 from ..vocabulary import DEPRECATED_HOOK_KINDS, HOOK_KINDS as HOOK_KINDS
@@ -128,6 +128,38 @@ def any_match(patterns: Iterable[str], rel_path: str) -> bool:
 # Formal invariants may cover the harness's own files (e.g. `.factonio/model.cfg`), so their inventory keeps
 # `.factonio/` while every other skipped directory (`.git/`, venvs, build output) stays excluded.
 INVARIANT_SKIP_DIRS = SKIP_DIRS - {HARNESS_DIR_NAME}
+
+MAX_WARNED_GLOBS = 5
+
+
+def unverified_globs_warning(globs: Sequence[str]) -> str:
+    shown = ", ".join(f"`{g}`" for g in globs[:MAX_WARNED_GLOBS])
+    more = f" (+{len(globs) - MAX_WARNED_GLOBS} more)" if len(globs) > MAX_WARNED_GLOBS else ""
+    return (
+        f"Repository file scan truncated (MAX_SCAN_FILES={MAX_SCAN_FILES} / MAX_DEPTH={MAX_DEPTH}): skipped the dead "
+        f"feature_map glob check (dead_globs / orphaned_globs) for {len(globs)} unverified glob(s): {shown}{more}"
+    )
+
+
+def resolve_dead_globs(
+    candidates: Sequence[Mapping[str, str]], *, scan_truncated: bool, verified_complete: bool,
+    matched_globs: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Verdict on feature_map globs that matched nothing in the (possibly truncated) bounded scan.
+
+    ``matched_globs`` were found by a complete secondary inventory and are never dead. A complete inventory
+    (``not scan_truncated or verified_complete``) keeps every remaining candidate dead (fail closed); a truncated,
+    unverified one reports them as ``unverified`` with a warning instead of a false-positive error.
+    """
+    matched = set(matched_globs)
+    remaining = [dict(c) for c in candidates if c["glob"] not in matched]
+    if not scan_truncated or verified_complete:
+        return {"dead": remaining, "unverified": [], "scan_truncated": bool(scan_truncated), "warnings": []}
+    globs = sorted({c["glob"] for c in remaining})
+    return {
+        "dead": [], "unverified": remaining, "scan_truncated": True,
+        "warnings": [unverified_globs_warning(globs)] if globs else [],
+    }
 
 
 def validate_command(command: Any, label: str) -> Any:

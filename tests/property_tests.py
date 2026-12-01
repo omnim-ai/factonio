@@ -55,6 +55,7 @@ validators = _load("validators")
 vocabulary = _load("vocabulary")
 render = _load("trail.render")
 harness = _load("harness")
+harness_schema = _load("harness.schema")
 harness_profiles = _load("harness_profiles")
 verification = _load("verification")
 formal = _load("formal_verification")
@@ -294,6 +295,31 @@ class TestHarnessProperties(unittest.TestCase):
         if valid:
             with self.assertRaises(ValueError):
                 harness.validate_sensitivity_probes([*valid, valid[0]])
+
+
+DEAD_CANDIDATES = st.lists(st.fixed_dictionaries({"feature": SEGMENT, "glob": REL_PATH}), max_size=8)
+
+
+class TestResolveDeadGlobsProperties(unittest.TestCase):
+    @BOUNDED
+    @given(candidates=DEAD_CANDIDATES, truncated=st.booleans(), verified=st.booleans(),
+           matched=st.lists(REL_PATH, max_size=4))
+    def test_unmatched_candidates_are_exactly_dead_or_unverified_never_both(
+        self, candidates: list[dict[str, str]], truncated: bool, verified: bool, matched: list[str],
+    ) -> None:
+        out = harness_schema.resolve_dead_globs(candidates, scan_truncated=truncated, verified_complete=verified,
+                                                matched_globs=matched)
+        remaining = [c for c in candidates if c["glob"] not in matched]
+        self.assertEqual(out["dead"] + out["unverified"], remaining)
+        self.assertEqual(out["scan_truncated"], truncated)
+        complete = not truncated or verified
+        self.assertEqual(out["unverified"], [] if complete else remaining)
+        self.assertEqual(out["dead"], remaining if complete else [])
+        self.assertEqual(bool(out["warnings"]), bool(out["unverified"]))
+        for warning in out["warnings"]:
+            self.assertIn("dead_globs / orphaned_globs", warning)
+            for glob in sorted({c["glob"] for c in remaining})[:5]:
+                self.assertIn(f"`{glob}`", warning)
 
 
 VENDORS = st.sampled_from(["anthropic", "openai", "google", "mistral", "unknown-lab", None])
