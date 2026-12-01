@@ -87,8 +87,8 @@ function buildView(a: DetailArgs): DetailView {
 }
 
 // The inline left-accented `Held` callout: red while checks fail, amber while they wait on CI.
-function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | null) {
-  return <div key={key} className="fc-sb-callout fc-vf-ck-held" data-tone={c.status === 'fail' ? undefined : 'warn'} data-kind="held" role={c.blocked ? 'status' : undefined}>
+function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | null, id?: string) {
+  return <div key={key} id={id} className="fc-sb-callout fc-vf-ck-held" data-tone={c.status === 'fail' ? undefined : 'warn'} data-kind="held" role={c.blocked ? 'status' : undefined}>
     <Icon key="i" name="attention" />
     <span key="b" className="fc-sb-callout-body"><span key="k" className="fc-sb-kind">{calloutKindLabel('held')}</span>{reason ? `${lead} · ${reason}` : lead}</span>
   </div>
@@ -97,14 +97,14 @@ function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | 
 function PillarRow({ id, row, c, open, onToggle }: { id: string; row: CheckPillarRow; c: UnitChecks; open: boolean; onToggle: () => void }) {
   const subId = `${id}-${row.key}`
   return <li className="fc-vf-ck-row" data-check={row.key} data-state={row.state} data-tone={row.tone}>
-    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-pillar" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
+    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-pillar" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open || row.heldLead ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
       <SbIcon key="i" name={wordOf(CK_ICON, row.state) ?? 'dash'} />
       <span key="n" className="fc-vf-ck-row-name">{row.label}</span>
       <span key="v" className="fc-vf-ck-row-val">{row.value}</span>
       <Icon key="c" name="chev" className="fc-sb-chev" />
     </button>
-    {row.heldLead ? heldCallout('held', c, row.heldLead, row.heldReason) : null}
-    {open ? <p key="s" className="fc-vf-ck-row-sub" id={subId}>{row.detail}</p> : null}
+    {row.heldLead ? heldCallout('held', c, row.heldLead, row.heldReason, subId) : null}
+    {open && !row.heldLead ? <p key="s" className="fc-vf-ck-row-sub" id={subId}>{row.detail}</p> : null}
   </li>
 }
 

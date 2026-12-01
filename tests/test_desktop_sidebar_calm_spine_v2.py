@@ -183,7 +183,8 @@ class TestCalmSpineV2Rendered(unittest.TestCase):
         b = self.r["blocked"]
         self.assertEqual([(r["check"], r["state"], r["expanded"], r["chev"], r["text"]) for r in b["breakdown"]], [
             ("harness", "fail", "true", True, "Harness 2/3"), ("formal", "pass", "false", True, "Formal Check Passed"), ("ci", "skipped", "false", True, "GitHub CI Skipped")])
-        self.assertEqual(b["breakdown"][0]["sub"], "2 of 3 hooks passed")
+        # The blocking pillar's expanded content is its `Held` callout, not a second summary line.
+        self.assertIsNone(b["breakdown"][0]["sub"])
         self.assertEqual(b["held"], [{"kind": "held", "role": "status", "tone": None, "prefix": "Held", "text": "Held AI checks held · Harness failed (2/3 checks passed)", "pillar": "harness"}])
         toggled = {r["check"]: (r["expanded"], r["sub"]) for r in b["afterToggle"]}
         self.assertEqual(toggled["formal"], ("true", "Formal specs in sync with this commit"))

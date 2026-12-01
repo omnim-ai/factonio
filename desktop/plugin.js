@@ -11100,8 +11100,9 @@ function buildView(a) {
   ];
   return { title: `Build · ${wordOf(BUILD_WORD, a.unit.flow.impl) ?? "Queued"}`, tone: stageTone(a.unit.flow.impl), body };
 }
-function heldCallout(key, c, lead, reason) {
+function heldCallout(key, c, lead, reason, id) {
   return /* @__PURE__ */ jsxs33("div", {
+    id,
     className: "fc-sb-callout fc-vf-ck-held",
     "data-tone": c.status === "fail" ? undefined : "warn",
     "data-kind": "held",
@@ -11137,7 +11138,7 @@ function PillarRow({ id, row, c, open, onToggle }) {
         "data-action": "toggle-check-pillar",
         "data-check": row.key,
         "aria-expanded": ariaBool(open),
-        "aria-controls": open ? subId : undefined,
+        "aria-controls": open || row.heldLead ? subId : undefined,
         onClick: (e) => stop(e, onToggle),
         children: [
           /* @__PURE__ */ jsx33(SbIcon, {
@@ -11157,8 +11158,8 @@ function PillarRow({ id, row, c, open, onToggle }) {
           }, "c")
         ]
       }, "b"),
-      row.heldLead ? heldCallout("held", c, row.heldLead, row.heldReason) : null,
-      open ? /* @__PURE__ */ jsx33("p", {
+      row.heldLead ? heldCallout("held", c, row.heldLead, row.heldReason, subId) : null,
+      open && !row.heldLead ? /* @__PURE__ */ jsx33("p", {
         className: "fc-vf-ck-row-sub",
         id: subId,
         children: row.detail
