@@ -164,42 +164,118 @@ class TestClassifyGeneratedPaths(unittest.TestCase):
             self.assertEqual(git_ops.classify_generated_paths(home / "missing", "HEAD", [b"dist/a.js"]),
                              (set(), False))
 
-        def fake(stdout: Any, rc: int = 0) -> Any:
-            return mock.Mock(return_value=subprocess.CompletedProcess([], rc, stdout, b""))
+            real = git_ops.run_git
 
-        cases = [
-            (_triplets((b"a", b"true")), 1),  # non-zero exit
-            (_triplets((b"a", b"true"))[:-1], 0),  # truncated
-            (_triplets((b"a", b"true")), 0),  # does not cover b
-            (_triplets((b"a", b"true"), (b"zz", b"true")), 0),  # foreign path
-            ("a\0linguist-generated\0true\0b\0linguist-generated\0true\0", 0),  # text output
-        ]
-        for stdout, rc in cases:
-            with self.subTest(stdout=stdout, rc=rc), mock.patch.object(git_ops, "run_git", fake(stdout, rc)):
-                self.assertEqual(git_ops.classify_generated_paths(Path("."), "HEAD", [b"a", b"b"]), (set(), False))
+            def fake(stdout: Any, rc: int = 0) -> Any:
+                def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+                    if "check-attr" in args:
+                        return subprocess.CompletedProcess(args, rc, stdout, b"")
+                    return real(args, **kwargs)
+                return run
+
+            cases = [
+                (_triplets((b"a", b"true")), 1),  # non-zero exit
+                (_triplets((b"a", b"true"))[:-1], 0),  # truncated
+                (_triplets((b"a", b"true")), 0),  # does not cover b
+                (_triplets((b"a", b"true"), (b"zz", b"true")), 0),  # foreign path
+                ("a\0linguist-generated\0true\0b\0linguist-generated\0true\0", 0),  # text output
+            ]
+            for stdout, rc in cases:
+                with self.subTest(stdout=stdout, rc=rc), mock.patch.object(git_ops, "run_git", fake(stdout, rc)):
+                    self.assertEqual(git_ops.classify_generated_paths(repo, "HEAD", [b"a", b"b"]), (set(), False))
+            for name in ("rev-parse", "check-attr"):
+                with self.subTest(fail=name), mock.patch.object(
+                        git_ops, "run_git", side_effect=lambda args, n=name, **kw: subprocess.CompletedProcess(
+                            args, 128, "", "boom") if n in args else real(args, **kw)):
+                    self.assertEqual(git_ops.classify_generated_paths(repo, "HEAD", [b"dist/a.js"]), (set(), False))
+            tree = _git(repo, "rev-parse", "HEAD^{tree}")
+            self.assertEqual(git_ops.classify_generated_paths(repo, tree, [b"dist/a.js"]), (set(), False))
         for paths, ref in (([b"a\0b"], "HEAD"), ([b""], "HEAD"), (["a"], "HEAD"), ([b"a"], "-x"), ([b"a"], " ")):
             with self.subTest(paths=paths, ref=ref), mock.patch.object(git_ops, "run_git",
                                                                      side_effect=AssertionError("git called")):
                 self.assertEqual(git_ops.classify_generated_paths(Path("."), ref, paths), (set(), False))
 
-    def test_feeds_nul_terminated_bytes_through_the_git_seam(self):
+    def test_runs_check_attr_in_an_isolated_config_less_git_dir(self):
+        from factonio import git_cli
         from factonio.repos import git_ops
 
-        seen: dict[str, Any] = {}
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._repo(home)
+            sha = _git(repo, "rev-parse", "HEAD")
+            seen: dict[str, Any] = {}
+            real = git_cli.subprocess.run
 
-        def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
-            seen.update(argv=argv, **kwargs)
-            return subprocess.CompletedProcess(argv, 0, _triplets((b"a", b"set"), (b"b\xff", b"unset")), b"")
+            def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+                if "check-attr" in argv:
+                    git_dir = Path(argv[1].split("=", 1)[1])
+                    seen.update(argv=argv, git_dir_entries=sorted(os.listdir(git_dir)), **kwargs)
+                return real(argv, **kwargs)
 
-        from factonio import git_cli
+            with git_cli.use_runner(runner):
+                self.assertEqual(git_ops.classify_generated_paths(repo, "main", [b"README.md", b"dist/a", b"dist/a"]),
+                                 ({b"dist/a"}, True))
+            self.assertEqual(seen["argv"][2:], ["--no-optional-locks", "-c", "core.bare=true", "-c",
+                                                f"core.attributesFile={os.devnull}", "check-attr", f"--source={sha}",
+                                                "--stdin", "-z", "linguist-generated", "--"])
+            self.assertEqual(seen["git_dir_entries"], ["HEAD", "refs"])
+            self.assertEqual(seen["input"], b"README.md\0dist/a\0")
+            self.assertNotIn("text", seen)
+            env = seen["env"]
+            self.assertEqual((env["GIT_CONFIG_NOSYSTEM"], env["GIT_ATTR_NOSYSTEM"], env["GIT_CONFIG_GLOBAL"]),
+                             ("1", "1", os.devnull))
+            self.assertEqual(Path(env["GIT_OBJECT_DIRECTORY"]), (repo / ".git" / "objects").resolve())
+            self.assertNotIn("XDG_CONFIG_HOME", env)
+            self.assertEqual(env["HOME"], seen["cwd"])
+            self.assertFalse(Path(seen["cwd"]).exists(), "temporary GIT_DIR must be removed")
+            self.assertFalse(str(repo) in seen["cwd"])
 
-        with git_cli.use_runner(runner):
-            self.assertEqual(git_ops.classify_generated_paths(Path("."), "origin/main", [b"b\xff", b"a", b"a"]),
-                             ({b"a"}, True))
-        self.assertEqual(seen["argv"], ["git", "--no-optional-locks", "check-attr", "--source=origin/main",
-                                        "--stdin", "-z", "linguist-generated", "--"])
-        self.assertEqual(seen["input"], b"a\0b\xff\0")
-        self.assertNotIn("text", seen)
+    def test_local_global_and_system_attribute_sources_are_ignored(self):
+        from factonio.repos.git_ops import classify_generated_paths
+
+        paths = [b"dist/a.js", b"README.md", b"sub/x.js", b"sub/y.js"]
+        expected = ({b"dist/a.js", b"sub/y.js"}, True)
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._repo(home)
+            _commit(repo, {"sub/.gitattributes": "*.js linguist-generated\nx.js -linguist-generated\n"}, "nested")
+            self.assertEqual(classify_generated_paths(repo, "HEAD", paths), expected)
+            (repo / ".git" / "info").mkdir(exist_ok=True)
+            (repo / ".git" / "info" / "attributes").write_text(
+                "dist/** -linguist-generated\nREADME.md linguist-generated=true\nsub/x.js linguist-generated\n")
+            self.assertEqual(classify_generated_paths(repo, "HEAD", paths), expected)
+            for name, body in (("strip", "dist/** -linguist-generated\nsub/** -linguist-generated\n"),
+                               ("add", "README.md linguist-generated=true\nsub/x.js linguist-generated\n")):
+                attrs = home / f"attrs-{name}"
+                attrs.write_text(body)
+                xdg = home / f"xdg-{name}"
+                (xdg / "git").mkdir(parents=True)
+                (xdg / "git" / "attributes").write_text(body)
+                fake_home = home / f"home-{name}"
+                (fake_home / ".config" / "git").mkdir(parents=True)
+                (fake_home / ".config" / "git" / "attributes").write_text(body)
+                gcfg = home / f"gitconfig-{name}"
+                gcfg.write_text(f"[core]\n\tattributesFile = {attrs}\n")
+                _git(repo, "config", "core.attributesFile", str(attrs))
+                env = {"GIT_CONFIG_GLOBAL": str(gcfg), "XDG_CONFIG_HOME": str(xdg), "HOME": str(fake_home),
+                       "GIT_ATTR_SOURCE": "HEAD"}
+                with self.subTest(source=name), mock.patch.dict(os.environ, env):
+                    self.assertEqual(classify_generated_paths(repo, "HEAD", paths), expected)
+                _git(repo, "config", "--unset", "core.attributesFile")
+            self.assertEqual(_git(repo, "status", "--porcelain"), "")
+
+    def test_linked_worktree_classifies_identically(self):
+        from factonio.repos.git_ops import classify_generated_paths
+
+        paths = [b"dist/a.js", b"README.md", b"bare.js", b"unset.js"]
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._repo(home)
+            wt = home / "wt"
+            _git(repo, "worktree", "add", "-q", "-b", "other", str(wt))
+            self.assertTrue((wt / ".git").is_file())
+            (wt / ".gitattributes").write_text("* -linguist-generated\n")
+            (repo / ".git" / "info").mkdir(exist_ok=True)
+            (repo / ".git" / "info" / "attributes").write_text("* -linguist-generated\n")
+            self.assertEqual(classify_generated_paths(wt, "main", paths), ({b"dist/a.js", b"bare.js"}, True))
+            self.assertEqual(classify_generated_paths(wt, "main", paths), classify_generated_paths(repo, "main", paths))
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -274,6 +350,36 @@ class TestAssessTrunkDriftGenerated(unittest.TestCase):
         self.assertEqual(drift["policy"], "generated_rebase_required")
         (self.repo.local / ".gitattributes").write_text("dist/** -linguist-generated\n")
         self.assertEqual(self.repo.drift()["policy"], "generated_rebase_required")
+
+    def test_local_info_and_global_attributes_cannot_strip_or_add_the_marker(self):
+        drift = self._drift({"dist/bundle.js": "pr\n", "plain.py": "pr\n"},
+                            {"dist/bundle.js": "trunk\n"}, {"plain.py": "v1\n"})
+        self.assertEqual(drift["policy"], "generated_rebase_required")
+        info = self.repo.local / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("dist/bundle.js -linguist-generated\n")
+        global_attrs = self.repo.local.parent / "global-attrs"
+        global_attrs.write_text("dist/** -linguist-generated\n")
+        _git(self.repo.local, "config", "core.attributesFile", str(global_attrs))
+        drift = self.repo.drift()
+        self.assertEqual((drift["policy"], drift["rebase_required"]), ("generated_rebase_required", True))
+        self.assertEqual(drift["generated_overlapping_files"], ["dist/bundle.js"])
+        self.assertIs(drift["generated_attr_checked"], True)
+        out = _eval(drift)
+        self.assertEqual((out["policy"], out["rebase_required"], out["overlap_waived"]),
+                         ("generated_rebase_required", True, False))
+
+        drift = self._drift({"plain.py": "pr\n"}, {"plain.py": "trunk\n"}, {"plain.py": "v1\n"})
+        info = self.repo.local / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("plain.py linguist-generated=true\n")
+        global_attrs = self.repo.local.parent / "global-attrs"
+        global_attrs.write_text("plain.py linguist-generated\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_attrs.parent / "gcfg")}):
+            (global_attrs.parent / "gcfg").write_text(f"[core]\n\tattributesFile = {global_attrs}\n")
+            drift = self.repo.drift()
+        self.assertEqual((drift["policy"], drift["generated_overlapping_files"]), ("overlap_rebase_required", []))
+        self.assertEqual(drift["non_generated_overlapping_files"], ["plain.py"])
 
     def test_trunk_ref_attributes_apply_to_newly_generated_paths(self):
         drift = self._drift({"a.txt": "pr\n"}, {".gitattributes": "a.txt linguist-generated\n", "a.txt": "trunk\n"})

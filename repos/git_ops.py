@@ -5,13 +5,14 @@ Also owns the default `git` / `gh` seam implementations the package facade binds
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ..git_cli import git_err, run_gh, run_git
-from ..validators import validate_default_branch
+from ..validators import FULL_SHA_RE, validate_default_branch
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -236,12 +237,66 @@ def parse_check_attr_z(stdout: bytes) -> Optional[set[bytes]]:
     return generated
 
 
-def classify_generated_paths(cwd: Path, source_ref: str, paths: Iterable[bytes]) -> tuple[set[bytes], bool]:
-    """Split raw byte ``paths`` by ``linguist-generated`` read from ``source_ref``'s ``.gitattributes``.
+def _isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
+    """Environment for a `git check-attr` that reads no config or attribute file outside the source tree.
 
-    Uses ``git check-attr --source=<source_ref>`` so the working tree and any PR branch cannot add or strip
-    the attribute. Returns ``(generated, checked)``; zero git calls for no paths, and ``(set(), False)``
-    whenever git fails or its output does not cover exactly the requested paths.
+    Drops every inherited ``GIT_*`` variable and ``XDG_CONFIG_HOME``, points ``HOME`` at an empty directory,
+    disables system/global config and system attributes, and serves objects from the real object store.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "XDG_CONFIG_HOME"}
+    env.update(
+        HOME=home, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
+        GIT_OBJECT_DIRECTORY=objects_dir,
+    )
+    return env
+
+
+def _resolve_attr_source(cwd: Path, ref: str) -> Optional[tuple[str, str]]:
+    """``(commit_sha, absolute_objects_dir)`` for ``ref`` in the repo at ``cwd``, or ``None``."""
+    sha = run_git(["--no-optional-locks", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+                  cwd=cwd, capture_errors=True)
+    objs = run_git(["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-path", "objects"],
+                   cwd=cwd, capture_errors=True)
+    if sha.returncode != 0 or objs.returncode != 0:
+        return None
+    commit, objects_dir = str(sha.stdout).strip(), str(objs.stdout).rstrip("\n")
+    if not FULL_SHA_RE.fullmatch(commit) or not os.path.isabs(objects_dir) or not os.path.isdir(objects_dir):
+        return None
+    return commit, objects_dir
+
+
+def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optional[bytes]:
+    """Run `check-attr` against ``commit``'s tree in a throwaway config-less ``GIT_DIR``; stdout or ``None``.
+
+    The temporary ``GIT_DIR`` holds only ``HEAD`` and ``refs/`` (no ``config``, no ``info/attributes``) so
+    neither the registered checkout's ``.git/info/attributes`` nor its working tree, repo, global or system
+    configuration can add or strip an attribute; the checkout itself is never touched.
+    """
+    with _facade.tempfile.TemporaryDirectory(prefix="factonio-attr-") as tmp:
+        git_dir = os.path.join(tmp, "git")
+        os.makedirs(os.path.join(git_dir, "refs"))
+        with open(os.path.join(git_dir, "HEAD"), "w", encoding="ascii") as fh:
+            fh.write("ref: refs/heads/main\n")
+        proc = run_git(
+            [f"--git-dir={git_dir}", "--no-optional-locks", "-c", "core.bare=true",
+             "-c", f"core.attributesFile={os.devnull}", "check-attr", f"--source={commit}", "--stdin", "-z",
+             "linguist-generated", "--"],
+            cwd=tmp, input_text=stdin, timeout=60, text=False, capture_errors=True,
+            env=_isolated_attr_env(tmp, objects_dir),
+        )
+    if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
+        return None
+    return proc.stdout
+
+
+def classify_generated_paths(cwd: Path, source_ref: str, paths: Iterable[bytes]) -> tuple[set[bytes], bool]:
+    """Split raw byte ``paths`` by ``linguist-generated`` read strictly from ``source_ref``'s ``.gitattributes``.
+
+    ``source_ref`` is pinned to a commit and `git check-attr --source=<sha>` runs in an isolated, config-less
+    ``GIT_DIR`` (see `_check_attr_isolated`), so the working tree, a PR branch, ``.git/info/attributes`` and
+    global/system ``core.attributesFile`` cannot add or strip the attribute. Returns ``(generated, checked)``;
+    zero git calls for no paths, and ``(set(), False)`` whenever any step fails or the output does not cover
+    exactly the requested paths.
     """
     unique = set(paths)
     if not unique:
@@ -252,15 +307,15 @@ def classify_generated_paths(cwd: Path, source_ref: str, paths: Iterable[bytes])
         ref = validate_git_ref(source_ref, "source_ref")
     except ValueError:
         return set(), False
-    proc = run_git(
-        ["--no-optional-locks", "check-attr", f"--source={ref}", "--stdin", "-z", "linguist-generated", "--"],
-        cwd=cwd, input_text=b"".join(p + b"\0" for p in sorted(unique)), timeout=60, text=False,
-        capture_errors=True,
-    )
-    if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
+    source = _resolve_attr_source(cwd, ref)
+    if source is None:
         return set(), False
-    generated = parse_check_attr_z(proc.stdout)
-    if generated is None or proc.stdout.count(b"\0") != 3 * len(unique) or not generated <= unique:
+    try:
+        stdout = _check_attr_isolated(*source, b"".join(p + b"\0" for p in sorted(unique)))
+    except OSError:
+        return set(), False
+    generated = parse_check_attr_z(stdout) if stdout is not None else None
+    if generated is None or stdout is None or stdout.count(b"\0") != 3 * len(unique) or not generated <= unique:
         return set(), False
     return generated, True
 

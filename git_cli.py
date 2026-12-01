@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, Union
+from typing import Any, Callable, Iterator, Mapping, Optional, Union
 
 Runner = Callable[..., Any]
 PathLike = Union[str, Path]
@@ -40,11 +40,13 @@ def run_command(
     text: bool = True,
     capture_errors: bool = False,
     runner: Optional[Runner] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     """Run ``argv`` with captured output and ``check=False``.
 
     ``capture_errors`` turns a spawn failure or timeout into a ``returncode=128`` result whose
-    ``stderr`` carries the error, for read-only probes that must never raise.
+    ``stderr`` carries the error, for read-only probes that must never raise. ``env`` replaces the
+    child environment wholesale when given (otherwise it is inherited).
     """
     run = runner or _RUNNER_OVERRIDE or subprocess.run
     kwargs: dict[str, Any] = {"cwd": str(cwd) if cwd else None, "capture_output": True, "timeout": timeout, "check": False}
@@ -52,6 +54,8 @@ def run_command(
         kwargs["text"] = True
     if input_text is not None:
         kwargs["input"] = input_text
+    if env is not None:
+        kwargs["env"] = dict(env)
     try:
         return run(list(argv), **kwargs)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -71,10 +75,11 @@ def run_git(
     text: bool = True,
     capture_errors: bool = False,
     runner: Optional[Runner] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     return run_command(
         ["git", *args], cwd=cwd, input_text=input_text, timeout=timeout, text=text,
-        capture_errors=capture_errors, runner=runner,
+        capture_errors=capture_errors, runner=runner, env=env,
     )
 
 
