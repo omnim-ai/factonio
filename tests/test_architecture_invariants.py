@@ -290,7 +290,7 @@ LAYERS: dict[str, int] = {
     "vocabulary": 0, "validators": 0, "git_cli": 0, "store_kanban": 0,
     "config": 1, "trail": 1, "summaries": 1,
     "verification": 2, "formal_verification": 2, "harness": 2, "harness_profiles": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
-    "repos": 3, "watchdog": 3, "issues": 3, "orchestrator": 3,
+    "repos": 3, "watchdog": 3, "issues": 3, "orchestrator": 3, "summary_hooks": 3,
     "commands": 4, "agent_tools": 4, "dashboard": 4, "": 4,
 }
 

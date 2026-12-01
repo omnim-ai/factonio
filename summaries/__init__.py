@@ -50,6 +50,7 @@ from .worker import (
     WATCHDOG_TIMEOUT_S as WATCHDOG_TIMEOUT_S,
     call_summary_llm as call_summary_llm,
     drain_pending_once as drain_pending_once,
+    enqueue_best_effort as enqueue_best_effort,
     enqueue_if_enabled as enqueue_if_enabled,
     kick_drainer as kick_drainer,
     kick_drainer_if_pending as kick_drainer_if_pending,

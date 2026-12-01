@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from ..config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
+from ..summaries import enqueue_best_effort
 from ..validators import normalize_repo, validate_default_branch, validate_pr_number
 from ..vocabulary import scrub_loosening_hints
 from .git_ops import (
@@ -135,6 +136,9 @@ class GateQueryError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+_PENDING_CHECKS_PREFIX = "Pending checks: "
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -532,6 +536,27 @@ def record_gate_row(
         )
 
 
+def _only_waiting_on_ci(gate: dict[str, Any]) -> bool:
+    """A healthy gate whose sole blocker is still-pending CI: a wait, not a hold that needs attention."""
+    blockers = list(gate.get("blockers") or [])
+    return bool(gate.get("ok")) and len(blockers) == 1 and str(blockers[0]).startswith(_PENDING_CHECKS_PREFIX)
+
+
+def enqueue_gate_hold(repo_spec: str, gate: dict[str, Any], *, decision: str, result: str, reason: str) -> None:
+    """Opt-in `gate_hold` summary keyed ``<repo_lower>#<pr_number>`` for a blocked / errored / refused gate."""
+    full_repo = str(gate.get("repo") or "").strip()
+    pr_number = gate.get("pr_number")
+    if not full_repo or isinstance(pr_number, bool) or not isinstance(pr_number, int):
+        return
+    enqueue_best_effort(
+        "gate_hold", f"{full_repo.lower()}#{pr_number}",
+        {"decision": decision, "result": result, "reason": scrub_loosening_hints(reason, f"{decision} {result}"),
+         "blockers": [scrub_loosening_hints(str(b), "merge gate blocker") for b in gate.get("blockers") or []],
+         "blocker_tier": gate.get("blocker_tier"), "pr_title": gate.get("title")},
+        repo_slug=repo_spec,
+    )
+
+
 def _record_pr_gate(
     repo_spec: str, pr_number: Any, gate: dict[str, Any], *,
     tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
@@ -556,6 +581,8 @@ def _record_pr_gate(
         },
         result=result, tenant=tenant, card_id=card_id, actor=actor,
     )
+    if result != "ready" and not _only_waiting_on_ci(gate):
+        enqueue_gate_hold(repo_spec, gate, decision="pr_gate", result=result, reason=why)
 
 
 def _local_formal_spec_gate(cwd: Optional[Path], *, head_sha: Optional[str]) -> Optional[dict[str, Any]]:
@@ -775,7 +802,7 @@ def _gate_tier3(
     if failed:
         tiers[3].append("Failed checks: " + ", ".join(failed))
     if pending:
-        tiers[3].append("Pending checks: " + ", ".join(pending))
+        tiers[3].append(_PENDING_CHECKS_PREFIX + ", ".join(pending))
     if contexts_truncated:
         tiers[3].append(f"Check contexts exceed {_PR_GATE_MAX_PAGES} pages; check status is incomplete")
     if merge_blocked_by_rollup:

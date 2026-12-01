@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -19,7 +20,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .config import (
     PLUGIN_ID,
@@ -41,6 +42,8 @@ from .trail import contains_holdout_reference, record_transition
 from .validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from .validators import SLUG_RE, make_tenant, safe_tenant_dirname, stamp_token
 from .vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
+
+logger = logging.getLogger("factonio.arena")
 
 MANIFEST_NAME = "manifest.json"
 _DONE = "done"
@@ -615,6 +618,57 @@ def _subscribe_arena_tasks(conn: Any, task_ids: list[str], session_id: Optional[
     return all_subscribed
 
 
+# Observers of newly created Arena cards (e.g. the opt-in `factonio_summary` hooks). Each receives
+# ``{"repo_slug", "tenant", "new_tenant", "target", "title", "request", "cards": [(task_id, role), ...]}``
+# after the cards are committed; an observer failure never affects the Arena.
+SpawnListener = Callable[[dict[str, Any]], None]  # also the `add_evaluate_listener` observer type
+_SPAWN_LISTENERS: list[SpawnListener] = []
+
+
+def add_spawn_listener(listener: SpawnListener) -> None:
+    """Register ``listener`` once for every committed Arena candidate / judge card spawn."""
+    if listener not in _SPAWN_LISTENERS:
+        _SPAWN_LISTENERS.append(listener)
+
+
+def _notify_spawned(event: dict[str, Any]) -> None:
+    _notify(_SPAWN_LISTENERS, event)
+
+
+def _notify(listeners: list[SpawnListener], event: dict[str, Any]) -> None:
+    for listener in list(listeners):
+        try:
+            listener(event)
+        except Exception as exc:
+            logger.debug("arena listener %r failed: %s", listener, exc)
+
+
+# Observers of every `evaluate_arena` outcome (e.g. the opt-in `factonio_summary` hooks). Each receives the
+# path-free, holdout-scrubbed Dashboard projection (`_public_summary`) plus ``repo_slug``; read-only
+# Dashboard polling (`evaluate_arena_public`) never notifies, and an observer failure never affects the Arena.
+_EVALUATE_LISTENERS: list[SpawnListener] = []
+
+
+def add_evaluate_listener(listener: SpawnListener) -> None:
+    """Register ``listener`` once for every `evaluate_arena` result."""
+    if listener not in _EVALUATE_LISTENERS:
+        _EVALUATE_LISTENERS.append(listener)
+
+
+def _notify_evaluated(
+    manifest: dict[str, Any], tasks: dict[str, dict[str, Any]], judge_rows: list[dict[str, Any]], db_error: Optional[str]
+) -> None:
+    if not _EVALUATE_LISTENERS:
+        return
+    try:
+        state = _evaluate_manifest_state(manifest, tasks, judge_rows, db_error, include_paths=False)
+        event = {**_public_summary(manifest, state), "repo_slug": _scrub(manifest.get("repo_slug"))}
+    except _MANIFEST_ERRORS as exc:
+        logger.debug("arena evaluate listeners skipped: %s", exc)
+        return
+    _notify(_EVALUATE_LISTENERS, event)
+
+
 def spawn_arena(
     repo_spec: str,
     tenant: Optional[str],
@@ -651,6 +705,7 @@ def spawn_arena(
     panel, judge = spec["panel"], spec["judge"]
 
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
+    tenant_arg = tenant
     tenant = str(tenant or "").strip() or make_tenant(slug, label=short_title)
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = _arena_dir(tenant, arena_id)
@@ -733,6 +788,12 @@ def spawn_arena(
         },
         result="spawned",
     )
+    _notify_spawned({
+        "repo_slug": slug, "tenant": tenant, "new_tenant": not str(tenant_arg or "").strip(),
+        "target": canon_target, "title": short_title, "request": request_text,
+        "cards": [(c["task_id"], f"arena candidate ({c.get('vendor') or 'unknown'})") for c in candidates]
+        + ([(judge_task_id, "arena judge")] if judge_task_id else []),
+    })
 
     return {
         "ok": True,
@@ -1208,6 +1269,11 @@ def _maybe_spawn_deferred_judge(
         },
         result="spawned",
     )
+    _notify_spawned({
+        "repo_slug": str(repo["slug"]), "tenant": arena_tenant, "new_tenant": False, "target": target,
+        "title": str(manifest.get("title") or "arena"), "request": str(manifest.get("request") or ""),
+        "cards": [(judge_id, "arena judge")],
+    })
     return {
         "manifest": updated_manifest,
         "judge_rows": judge_rows,
@@ -1225,11 +1291,13 @@ def evaluate_arena(
     strict_cross_vendor: bool = False,
     session_id: Optional[str] = None,
     board: Optional[str] = None,
+    notify: bool = True,
 ) -> dict[str, Any]:
     """Report an arena's progress from read-only `kanban.db` plus on-disk candidate artifacts.
 
     With ``spawn_judge`` (and no live judge card yet) it also creates the dependent judge card,
-    which is the only write this function performs.
+    which is the only `kanban.db` / manifest write this function performs. With ``notify`` (default) the
+    outcome is passed to every `add_evaluate_listener` observer.
     """
     aid = str(arena_id or "").strip() or None
     manifest_path, error = _find_manifest(aid, str(tenant or "").strip() or None)
@@ -1279,9 +1347,12 @@ def evaluate_arena(
             manifest = spawn["manifest"]
             spawned_judge = spawn["spawned"]
             extra_advisories.extend(spawn["advisories"])
-            state = _evaluate_manifest_state(manifest, tasks, spawn["judge_rows"], db_error, include_paths=True)
+            judge_rows = spawn["judge_rows"]
+            state = _evaluate_manifest_state(manifest, tasks, judge_rows, db_error, include_paths=True)
     elif spawn_judge:
         extra_advisories.append(f"Judge card {state['judge']['task_id']} already exists; not spawning another.")
+    if notify:
+        _notify_evaluated(manifest, tasks, judge_rows, db_error)
 
     return {
         "ok": True,
@@ -1496,7 +1567,7 @@ def evaluate_arena_public(
     """
     not_found = {"ok": False, "error": "No readable arena found for the given selector."}
     try:
-        res = evaluate_arena(arena_id=arena_id, tenant=tenant, spawn_judge=False, board=board)
+        res = evaluate_arena(arena_id=arena_id, tenant=tenant, spawn_judge=False, board=board, notify=False)
         if not res.get("ok") or not res.get("manifest_path"):
             return not_found
         path = Path(str(res["manifest_path"]))

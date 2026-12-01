@@ -10,6 +10,15 @@ from typing import Any
 from .commands import register_cli
 from .config import AUX_TASK_SPECS, PLUGIN_ID, WORKER_PROFILE
 from .agent_tools import register_tools
+from .arena import add_evaluate_listener, add_spawn_listener
+from .summary_hooks import (
+    on_arena_evaluated,
+    on_arena_spawned,
+    on_dispatch_tick_drain,
+    on_task_blocked,
+    on_task_completed,
+    on_worker_exited,
+)
 from .watchdog import run_watchdog_tick
 
 logger = logging.getLogger("factonio")
@@ -210,6 +219,16 @@ def _register_watchdog(ctx: Any) -> None:
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 
 
+def _register_summary_hooks(ctx: Any) -> None:
+    """Opt-in `factonio_summary` Kanban observers (silent while the `summary` slot is unset)."""
+    ctx.register_hook("kanban_task_blocked", on_task_blocked)
+    ctx.register_hook("kanban_task_completed", on_task_completed)
+    ctx.register_hook("on_kanban_worker_exited", on_worker_exited)
+    ctx.register_hook("on_kanban_dispatch_tick", on_dispatch_tick_drain)
+    add_spawn_listener(on_arena_spawned)
+    add_evaluate_listener(on_arena_evaluated)
+
+
 def _register_blueprints(ctx: Any) -> None:
     """Automation Blueprints; a host without blueprint support skips them individually."""
     for spec in _BLUEPRINT_SPECS:
@@ -230,11 +249,12 @@ def _register_blueprints(ctx: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register Factonio's auxiliary model slots, skills, tools, CLI, watchdog, and blueprint."""
+    """Register Factonio's auxiliary model slots, skills, tools, CLI, watchdog, summary hooks, and blueprints."""
     _register_auxiliary_tasks(ctx)
     _register_skills(ctx)
     _register_prompt_section(ctx)
     register_tools(ctx)
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)
+    _register_summary_hooks(ctx)
     _register_blueprints(ctx)

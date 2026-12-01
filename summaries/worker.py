@@ -253,6 +253,18 @@ def enqueue_if_enabled(kind: str, entity_key: str, fields: Mapping[str, Any], *,
     return digest
 
 
+def enqueue_best_effort(kind: str, entity_key: Any, fields: Mapping[str, Any], *, repo_slug: Optional[str] = None,
+                        kick: bool = True) -> Optional[str]:
+    """`enqueue_if_enabled` for lifecycle trigger sites: never raises, so a summary can never break a tool,
+    hook or gate. Returns the digest, or ``None`` when off, invalid (e.g. a blank ``entity_key``) or unwritable.
+    """
+    try:
+        return facade().enqueue_if_enabled(kind, entity_key, fields, repo_slug=repo_slug or None, kick=kick)
+    except Exception as exc:
+        logger.debug("factonio summary enqueue skipped (%s %r): %s", kind, entity_key, exc)
+        return None
+
+
 def _cached_alert(entity_key: str, digest: str, db_path: Optional[Path]) -> tuple[bool, Optional[dict[str, str]]]:
     """``(final, payload)``: a `ready` row's payload or a `failed` row's permanent fallback end the lookup."""
     found = store.lookup_digest("watchdog_alert", entity_key, digest, db_path=db_path)

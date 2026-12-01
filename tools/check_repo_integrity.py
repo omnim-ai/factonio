@@ -3,6 +3,7 @@
 
 Validates:
 - plugin.yaml manifest structure, required keys, and declared skills/tools
+- plugin.yaml `provides_hooks` in exact parity with the hooks `__init__.py` registers
 - dashboard/manifest.json structure
 - All bundled skills/*/SKILL.md YAML frontmatter
 - Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, AGENTS.md, and docs/*.md
@@ -17,7 +18,10 @@ import re
 import sys
 from pathlib import Path
 
-import yaml
+try:
+    from yaml import safe_load
+except ImportError:  # the unit-test runtime ships the Hermes ruamel-backed loader instead of PyYAML
+    from hermes_yaml import safe_load
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -44,7 +48,7 @@ def check_plugin_manifest(errors: list[str]) -> None:
     if not path.is_file():
         errors.append("Missing plugin.yaml")
         return
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         errors.append("plugin.yaml did not parse as a YAML mapping")
         return
@@ -53,6 +57,40 @@ def check_plugin_manifest(errors: list[str]) -> None:
             errors.append(f"plugin.yaml missing required field: {key}")
     if data.get("name") != "factonio":
         errors.append(f"plugin.yaml name must be 'factonio', got {data.get('name')!r}")
+
+
+def registered_hook_names(source: str) -> list[str]:
+    """Literal hook names of every ``<x>.register_hook("<name>", ...)`` call in ``source``."""
+    names = []
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if node.func.attr == "register_hook" and node.args:
+            first = node.args[0]
+            literal = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+            names.append(literal or "<dynamic>")
+    return names
+
+
+def check_hook_parity(errors: list[str]) -> None:
+    """`provides_hooks` must list exactly the hooks `__init__.py` registers, each once."""
+    if not (REPO_ROOT / "plugin.yaml").is_file():
+        return  # reported by check_plugin_manifest
+    data = safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+    declared = data.get("provides_hooks") if isinstance(data, dict) else None
+    if not isinstance(declared, list) or not all(isinstance(h, str) for h in declared):
+        errors.append("plugin.yaml provides_hooks must be a list of hook names")
+        return
+    if len(set(declared)) != len(declared):
+        errors.append(f"plugin.yaml provides_hooks has duplicates: {declared}")
+    registered = registered_hook_names((REPO_ROOT / "__init__.py").read_text(encoding="utf-8"))
+    if "<dynamic>" in registered:
+        errors.append("__init__.py registers a hook with a non-literal name; use a string literal")
+    if set(declared) != set(registered):
+        errors.append(
+            f"plugin.yaml provides_hooks {sorted(set(declared))} != hooks registered in __init__.py "
+            f"{sorted(set(registered))}"
+        )
 
 
 def check_dashboard_manifest(errors: list[str]) -> None:
@@ -84,7 +122,7 @@ def _check_skill_file(skill_md: Path, expected_name: str, errors: list[str]) -> 
     if len(parts) < 3:
         errors.append(f"{skill_md.relative_to(REPO_ROOT)} has unterminated YAML frontmatter")
         return
-    fm = yaml.safe_load(parts[1]) or {}
+    fm = safe_load(parts[1]) or {}
     if not isinstance(fm, dict):
         errors.append(f"{skill_md.relative_to(REPO_ROOT)} frontmatter is not a mapping")
         return
@@ -154,6 +192,7 @@ def check_templates(errors: list[str]) -> None:
 def main() -> int:
     errors: list[str] = []
     check_plugin_manifest(errors)
+    check_hook_parity(errors)
     check_dashboard_manifest(errors)
     check_skills(errors)
     check_markdown_links(errors)
@@ -163,7 +202,7 @@ def main() -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print("OK: plugin manifest, dashboard manifest, 7 skills, templates, and all local documentation links verified.")
+    print("OK: plugin manifest, hook parity, dashboard manifest, 7 skills, templates, and all local documentation links verified.")
     return 0
 
 

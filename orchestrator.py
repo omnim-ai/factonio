@@ -65,6 +65,7 @@ from .harness import (
 from .metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
 from .store_kanban import auto_subscribe_task, find_idempotent_task, query_tenant_cards, resolve_calling_session_id
 from .store_kanban import resolve_kanban_db_path
+from .summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from .trail import (
     contains_holdout_reference,
     find_deterministic_verify_receipt,
@@ -447,6 +448,28 @@ def _direct_unit(unit: Any, go_direct: bool) -> Optional[str]:
     return _optional_unit(unit)
 
 
+def _enqueue_unit_name(repo_slug: str, tenant: str, *, unit: Optional[str], card_id: str, title: str,
+                       work: str) -> None:
+    """Opt-in `unit_name` keyed by the Build card's `stable_unit_key` (``unit:<slug>``, else ``card:<id>``)."""
+    key = stable_unit_key(unit_slug=unit, earliest_impl_card_id=card_id)
+    if key is not None:
+        enqueue_best_effort("unit_name", unit_entity_key(tenant, key), {"title": title, "unit": unit, "work": work},
+                            repo_slug=repo_slug)
+
+
+def _enqueue_start_summaries(ctx: Mapping[str, Any], task_id: str, card_title: str, *, phase: str,
+                             go_direct: bool) -> None:
+    """Opt-in names for a new workstream, its first card and (direct Build only) its delivery unit."""
+    slug, tenant, request = str(ctx["repo"]["slug"]), str(ctx["tenant"]), str(ctx["request"])
+    enqueue_best_effort("workstream_name", tenant,
+                        {"title": ctx["short_title"], "request": request, "repository": ctx["full_repo"]},
+                        repo_slug=slug)
+    enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": phase, "request": request},
+                        repo_slug=slug)
+    if go_direct:
+        _enqueue_unit_name(slug, tenant, unit=ctx.get("unit"), card_id=task_id, title=card_title, work=request)
+
+
 def start_workstream(
     repo_spec: str,
     request: str,
@@ -595,6 +618,7 @@ def start_workstream(
             evidence={"escaped_from": str(escaped_from), "fix_card_id": task_id},
             result="recorded",
         )
+    _enqueue_start_summaries(ctx, task_id, card_title, phase=phase, go_direct=go_direct)
 
     return {
         "ok": True,
@@ -845,11 +869,12 @@ def _spawn_design_locked(repo: dict[str, Any], tenant: str, *, title: Optional[s
         f"Do not edit repository production code or open a PR from this card.\n"
     )
 
+    card_title = f"[design] {short_title}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
     with connect_closing(board=board) as conn:
         task_id = kb.create_task(
             conn,
-            title=f"[design] {short_title}"[:120],
+            title=card_title,
             body=body,
             assignee=WORKER_PROFILE,
             created_by=PLUGIN_ID,
@@ -884,6 +909,8 @@ def _spawn_design_locked(repo: dict[str, Any], tenant: str, *, title: Optional[s
         },
         result="spawned",
     )
+    enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "design", "brief": brief or ""},
+                        repo_slug=slug)
 
     return {
         "ok": True,
@@ -1374,11 +1401,12 @@ def _spawn_implement_locked(
             branch_kwargs["branch_name"] = candidate
     branch_seeded = bool(branch_kwargs)
 
+    card_title = f"[implement] {unit_title.strip()}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
     with connect_closing(board=board) as conn:
         task_id = kb.create_task(
             conn,
-            title=f"[implement] {unit_title.strip()}"[:120],
+            title=card_title,
             body=body,
             assignee=WORKER_PROFILE,
             created_by=PLUGIN_ID,
@@ -1424,6 +1452,9 @@ def _spawn_implement_locked(
         },
         result="spawned",
     )
+    enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "implement", "work": unit_body},
+                        repo_slug=slug)
+    _enqueue_unit_name(slug, tenant, unit=clean_unit, card_id=task_id, title=unit_title.strip(), work=unit_body)
 
     return {
         "ok": True,
@@ -2616,6 +2647,25 @@ def _already_recorded(panel_id: str, tenant: Optional[str], consensus: str, fing
     return None
 
 
+def _enqueue_panel_attention(summary: Mapping[str, Any], *, enabled: bool) -> None:
+    """Opt-in `panel_disagreement` (keyed by ``panel_id``) for a reject / inconclusive or split panel.
+
+    ``enabled`` is the caller's ``record_trail``: read-only evaluations never write `summaries.db`.
+    """
+    attention = summary.get("consensus") in ("reject", "inconclusive") or bool(summary.get("has_disagreement"))
+    if not (enabled and attention):
+        return
+    pr = summary.get("pr") or {}
+    local = summary.get("local_target") or {}
+    enqueue_best_effort(
+        "panel_disagreement", summary.get("panel_id"),
+        {"consensus": summary.get("consensus"), "reason": summary.get("reason"),
+         "disagreement": summary.get("disagreement_summary"), "vendors": list(summary.get("vendors") or []),
+         "pr_number": pr.get("number"), "branch": local.get("branch")},
+        repo_slug=str(pr.get("repo") or local.get("repo") or ""),
+    )
+
+
 def evaluate_verification_panel(
     *,
     panel_id: Optional[str] = None,
@@ -2725,6 +2775,7 @@ def evaluate_verification_panel(
             },
         )
         snapshot_id = (snapshot or {}).get("id")
+    _enqueue_panel_attention(summary, enabled=record_trail)
 
     return {
         "ok": True,

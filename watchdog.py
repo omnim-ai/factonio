@@ -36,6 +36,7 @@ from .store_kanban import (
     select_list,
     table_columns,
 )
+from .summaries import WATCHDOG_TIMEOUT_S, summarize_watchdog_alert_sync
 from .verification import classify_phase, parse_unit_slug, summarize_unit_retries
 
 logger = logging.getLogger("factonio.watchdog")
@@ -316,7 +317,7 @@ def _explicit_watchdog_model(repo_slug: Optional[str]) -> Optional[dict[str, Any
     return None
 
 
-def _repo_slug_for_tenant(tenant: Any, slugs: list[str]) -> Optional[str]:
+def repo_slug_for_tenant(tenant: Any, slugs: list[str]) -> Optional[str]:
     text = str(tenant or "").strip().lower()
     if not text:
         return None
@@ -945,12 +946,7 @@ def _apply_triage(
 
 def _resolve_triage_fn(finding: dict[str, Any], cache: dict[str, Any], timeout_s: float) -> Optional[TriageFn]:
     """Per-repo explicit watchdog model triage fn, memoized in ``cache`` (repo slugs listed lazily once)."""
-    if cache["slugs"] is None:
-        try:
-            cache["slugs"] = sorted(list_repos().keys())
-        except Exception:
-            cache["slugs"] = []
-    slug = _repo_slug_for_tenant(finding.get("tenant"), cache["slugs"])
+    slug = repo_slug_for_tenant(finding.get("tenant"), _registered_slugs(cache))
     resolvers: dict[Optional[str], Optional[TriageFn]] = cache["resolvers"]
     if slug not in resolvers:
         model = _explicit_watchdog_model(slug)
@@ -976,6 +972,43 @@ def _prune_cooldowns(cooldowns: dict[str, Any], now_ts: float, cooldown_s: float
     horizon = max(cooldown_s, 60) * 4
     for tid in [t for t, v in cooldowns.items() if not isinstance(v, dict) or now_ts - float(v.get("ts") or 0) > horizon]:
         cooldowns.pop(tid, None)
+
+
+_ALERT_SUMMARY_FIELDS = ("kind", "reason", "title", "phase", "status")
+
+
+def _registered_slugs(cache: dict[str, Any]) -> list[str]:
+    if cache.get("slugs") is None:
+        try:
+            cache["slugs"] = sorted(list_repos().keys())
+        except Exception:
+            cache["slugs"] = []
+    return list(cache["slugs"])
+
+
+def _summarize_alert(item: dict[str, Any], cache: dict[str, Any], deadline: float) -> None:
+    """Rewrite a new alert's ``reason`` with the opt-in plain-English summary, keeping ``raw_reason``.
+
+    One bounded synchronous call per alert, all within ``deadline`` (monotonic; the tick's shared
+    `WATCHDOG_TIMEOUT_S` budget). Unset slot, timeout, error or invalid output leave ``item`` unchanged.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    try:
+        slug = repo_slug_for_tenant(item.get("tenant"), _registered_slugs(cache))
+        fields = {key: item.get(key) for key in _ALERT_SUMMARY_FIELDS}
+        summary = summarize_watchdog_alert_sync(str(item.get("task_id") or ""), fields, repo_slug=slug,
+                                                timeout_s=min(WATCHDOG_TIMEOUT_S, remaining))
+    except Exception as exc:
+        logger.debug("watchdog alert summary skipped: %s", exc)
+        return
+    if not summary:
+        return
+    headline, detail = summary["headline"], summary["detail"]
+    item["raw_reason"] = item.get("reason")
+    item["summary"] = {"headline": headline, "detail": detail}
+    item["reason"] = f"{headline} — {detail}"
 
 
 def run_watchdog_tick(
@@ -1034,12 +1067,15 @@ def run_watchdog_tick(
     # Prune resolved tasks from deduplication map so future stalls re-alert cleanly.
     reported = {tid: dig for tid, dig in reported.items() if tid in active_ids}
 
+    summary_cache: dict[str, Any] = {"slugs": None}
+    summary_deadline = time.monotonic() + WATCHDOG_TIMEOUT_S
     for item in findings:
         tid = item["task_id"]
         key = _alert_dedup_key(item)
         if reported.get(tid) == key:
             continue
         reported[tid] = key
+        _summarize_alert(item, summary_cache, summary_deadline)
         emitted.append(item)
         try:
             ctx.emit("watchdog_alert", item)

@@ -37,6 +37,9 @@ provides_tools:
   - factonio_triage_issues
 provides_hooks:
   - on_kanban_dispatch_tick
+  - kanban_task_blocked
+  - kanban_task_completed
+  - on_kanban_worker_exited
 config_schema:
   repos_root:
     type: str
