@@ -1231,5 +1231,53 @@ class TestSummariesCoreProperties(unittest.TestCase):
         self.assertEqual(self.sc.status_after_failure(attempts) == "failed", attempts >= self.sc.MAX_SUMMARY_ATTEMPTS)
 
 
+ARGV_ITEM = st.text(min_size=1, max_size=12).filter(lambda s: s.strip() and "\x00" not in s)
+BAD_ARGV_ITEM = st.one_of(st.just(""), st.text(alphabet=" \t\n\r", min_size=1, max_size=4),
+                          st.text(max_size=6).map(lambda s: s + "\x00"), st.integers(), st.none(), st.booleans())
+
+
+class TestSetupCommandProperties(unittest.TestCase):
+    """`harness.schema` opt-in Phase 3a `setup_command` / `setup_timeout` validation and the `setup` receipt."""
+
+    schema = _load("harness.schema")
+
+    @BOUNDED
+    @given(argv=st.lists(ARGV_ITEM, min_size=1, max_size=5))
+    def test_valid_argv_is_preserved_verbatim(self, argv: list[str]) -> None:
+        self.assertEqual(self.schema.validate_setup_command(argv), argv)
+        self.assertEqual(self.schema.setup_command_errors({"setup_command": argv}), [])
+
+    @BOUNDED
+    @given(argv=st.lists(ARGV_ITEM, max_size=4), bad=BAD_ARGV_ITEM, pos=st.integers(0, 4))
+    def test_any_bad_element_fails_closed(self, argv: list[Any], bad: Any, pos: int) -> None:
+        argv.insert(min(pos, len(argv)), bad)
+        with self.assertRaises(ValueError):
+            self.schema.validate_setup_command(argv)
+        self.assertEqual(len(self.schema.setup_command_errors({"setup_command": argv})), 1)
+
+    @BOUNDED
+    @given(value=st.one_of(st.integers(), st.floats(allow_nan=True, allow_infinity=True), st.booleans(), st.none(),
+                           st.text(max_size=5)))
+    def test_timeout_accepted_iff_finite_in_range(self, value: Any) -> None:
+        ok = (not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+              and 0 < value <= self.schema.MAX_SETUP_TIMEOUT)
+        self.assertEqual(not self.schema.setup_command_errors({"setup_timeout": value}), ok)
+
+    @BOUNDED
+    @given(raw=st.one_of(st.none(), st.dictionaries(st.sampled_from(["ran", "status", "ok", "exit_code", "timed_out",
+                                                                     "duration_s", "stderr"]),
+                                                    FIELD_VALUE, max_size=7)))
+    def test_receipt_is_fixed_key_and_fails_closed(self, raw: Any) -> None:
+        out = self.schema.normalize_setup_receipt(raw)
+        self.assertEqual(sorted(out), ["duration_s", "exit_code", "ok", "ran", "status", "timed_out"])
+        self.assertIn(out["status"], self.schema.SETUP_STATUSES)
+        self.assertEqual(out["ok"], out["status"] != "fail")
+        self.assertTrue(isinstance(out["duration_s"], float) and math.isfinite(out["duration_s"])
+                        and out["duration_s"] >= 0)
+        self.assertEqual(out["status"] == "skipped", not out["ran"])
+        if out["status"] == "pass":
+            self.assertTrue(raw["ok"] is True and raw["exit_code"] == 0 and raw["timed_out"] is False)
+
+
 if __name__ == "__main__":
     unittest.main()

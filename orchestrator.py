@@ -59,6 +59,7 @@ from .harness import (
     REQUIRED_SECTIONS,
     VERIFY_MD_NAME,
     discover_harness,
+    normalize_setup_receipt,
     resolve_holdout_scope,
     run_phase_3a_local,
 )
@@ -2254,7 +2255,8 @@ def _p3a_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Option
 
 
 def _p3a_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
-    """The Phase 3a receipt, stamped with its validated ``unit`` (``None`` when unscoped) for unit-scoped reuse."""
+    """The Phase 3a receipt, stamped with its validated ``unit`` (``None`` when unscoped) for unit-scoped reuse and
+    the fixed-key opt-in ``setup_command`` outcome (``skipped`` when none ran)."""
     receipt = build_deterministic_verify_evidence(
         target_mode=t["target_mode"], repo=t["full_repo"], head_sha=t["head_sha"], ci_gate=ci,
         pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
@@ -2262,6 +2264,7 @@ def _p3a_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any
         **{k: fields[k] for k in _P3A_RECEIPT_FIELDS if k in fields},
     )
     receipt["unit"] = t["unit"]
+    receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     return receipt
 
 

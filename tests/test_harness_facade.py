@@ -31,7 +31,8 @@ PUBLIC = (
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
     "render_verify_md", "resolve_holdout_scope", "run_blackbox_layer_a", "run_cqs_checks", "run_harness_hooks", "run_phase_3a_local", "show_harness",
     "split_sections", "summarize_harness_readonly", "validate_hooks", "validate_sensitivity_probes",
-    "verify_formal_trace",
+    "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
+    "validate_setup_command", "validate_setup_timeout",
 )
 # Legacy private name on the facade -> (submodule, public name it aliases).
 LEGACY_PRIVATE = {

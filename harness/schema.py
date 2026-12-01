@@ -497,6 +497,58 @@ def validate_timeout(timeout: Any) -> int:
     return timeout
 
 
+DEFAULT_SETUP_TIMEOUT = 300
+MAX_SETUP_TIMEOUT = 1800
+SETUP_STATUSES: tuple[str, ...] = ("skipped", "pass", "fail")
+
+
+def validate_setup_command(value: Any) -> list[str]:
+    """The opt-in Phase 3a ``setup_command`` argv, kept verbatim (never stripped or lowercased); run with
+    ``shell=False``, so it is never parsed as shell grammar."""
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"setup_command must be a non-empty list of strings (an argv); got {value!r}")
+    for idx, item in enumerate(value):
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            raise ValueError(f"setup_command[{idx}] must be a non-blank string without NUL bytes; got {item!r}")
+    return list(value)
+
+
+def validate_setup_timeout(value: Any) -> int | float:
+    if not valid_positive_number(value) or value > MAX_SETUP_TIMEOUT:
+        raise ValueError(f"setup_timeout must be a finite positive number of seconds <= {MAX_SETUP_TIMEOUT}; "
+                         f"got {value!r}")
+    return value
+
+
+def setup_command_errors(manifest: dict[str, Any]) -> list[str]:
+    """Schema errors of the optional top-level ``setup_command`` / ``setup_timeout`` (an explicit null fails)."""
+    errors: list[str] = []
+    for key, validate in (("setup_command", validate_setup_command), ("setup_timeout", validate_setup_timeout)):
+        if key in manifest:
+            try:
+                validate(manifest[key])
+            except ValueError as exc:
+                errors.append(f"harness.json {exc}")
+    return errors
+
+
+def normalize_setup_receipt(raw: Any) -> dict[str, Any]:
+    """The barrier-safe fixed-key ``setup`` receipt (no free-form strings). Anything but a mapping with
+    ``ran: False`` that did not run reads as ``skipped``; a run passes only with ``ok: True``, ``status: "pass"``,
+    ``exit_code: 0`` and ``timed_out: False``, else it is ``fail``."""
+    if not isinstance(raw, Mapping) or raw.get("ran", False) is False:
+        return {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False,
+                "duration_s": 0.0}
+    code = raw.get("exit_code")
+    exit_code = code if type(code) is int else None
+    duration = raw.get("duration_s")
+    passed = (raw.get("ran") is True and raw.get("ok") is True and raw.get("status") == "pass" and exit_code == 0
+              and raw.get("timed_out") is False)
+    return {"ran": True, "status": "pass" if passed else "fail", "ok": passed, "exit_code": exit_code,
+            "timed_out": raw.get("timed_out") is True,
+            "duration_s": float(duration) if valid_max_diff(duration) else 0.0}
+
+
 SENSITIVITY_PROBE_KEYS: tuple[str, ...] = (
     "name", "command", "negative_command", "timeout", "description", "verified_commit", "verified_at", "exit_code",
 )
@@ -657,8 +709,9 @@ def surfaces_errors(surfaces: Any) -> list[str]:
 
 
 def manifest_metadata_errors(manifest: dict[str, Any]) -> list[str]:
-    """Schema errors of the optional manifest fields: surfaces, base_commit, stack, hooks, sensitivity_probes."""
-    errors = surfaces_errors(manifest.get("discovered_surfaces"))
+    """Schema errors of the optional manifest fields: surfaces, base_commit, stack, hooks, sensitivity_probes,
+    setup_command / setup_timeout."""
+    errors = surfaces_errors(manifest.get("discovered_surfaces")) + setup_command_errors(manifest)
     base_commit = manifest.get("base_commit")
     if base_commit is not None and not isinstance(base_commit, str):
         errors.append("harness.json `base_commit` must be a string or null")
