@@ -24,7 +24,7 @@ from factonio import formal_verification as fv
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 CONFIG_REL = ".factonio/formal/fast_path_trace.json"
 PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
-SYNC_COMMIT = "5ef86260c39878486705e2420e8196bbf316beef"
+SYNC_COMMIT = "e322eff53dfcb3ec6765fd912e4e888c42ffe526"
 ARTIFACTS = ("fast_path.qnt", "fast_path_broken.qnt", "fast_path_trace.json", "fast_path_invalid_trace.jsonl")
 # The env a CI step exports for the panel hook; it must never leak into the fast-path replay.
 CLEAN_ENV = {"FACTONIO_FORMAL_TRACE_JSONL": "", "FACTONIO_FAST_PATH_TRACE_JSONL": ""}
