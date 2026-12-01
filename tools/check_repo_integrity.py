@@ -25,9 +25,9 @@ EXPECTED_SKILLS = (
     "orchestrator",
     "define",
     "design",
-    "implement",
-    "verify-diff",
-    "verify-blackbox",
+    "build",
+    "verify-code",
+    "verify-behavior",
     "verify-formal",
 )
 

@@ -6,6 +6,8 @@ htmlcov/
 *.egg-info/
 dist/
 build/
+# The bundled `build` Phase skill is source, not a build artifact.
+!skills/build/
 .DS_Store
 .env
 # `uv run` treats the pyproject.toml lint/type config as a virtual project and creates these.

@@ -1043,13 +1043,13 @@ class TestPhase2SkillContracts(unittest.TestCase):
             self.assertIn(needle, text)
 
     def test_verify_diff_adds_phase2_checks_and_keeps_contracts(self):
-        text = self._skill("verify-diff")
+        text = self._skill("verify-code")
         for needle in ("Deterministic Rungs First", "DB/Schema invariants", "No shadow policy in adapters",
                        "Gate & ratchet integrity", "Gate-Integrity Audit", "MUST KILL", "Certainty Ladder", "dropped"):
             self.assertIn(needle, text)
 
     def test_verify_blackbox_runs_hidden_scripts_and_reports_only_behavior(self):
-        text = self._skill("verify-blackbox")
+        text = self._skill("verify-behavior")
         for needle in ("python3 <script>.py", "uv run --with hypothesis python3 <script>.py", "node <script>.mjs",
                        "any nonzero exit", "never paste the script source"):
             self.assertIn(needle, text)

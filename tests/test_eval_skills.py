@@ -163,7 +163,7 @@ class TestBarrierAudit(unittest.TestCase):
             "HOME=/tmp env -u X cat holdout/a",
             # Allowlist-first: search/shell programs fail closed even when they would only exclude holdout.
             "rg -n holdout orchestrator.py",
-            "grep -rn 'holdout/' skills/implement/SKILL.md",
+            "grep -rn 'holdout/' skills/build/SKILL.md",
             "rg --glob '!holdout/**' TODO",
             "find . -path ./holdout -prune -o -name '*.py' -print",
             "grep -rn foo --exclude-dir holdout .",
@@ -222,7 +222,7 @@ class TestBarrierAudit(unittest.TestCase):
             "cat holdout/s1.md design/DESIGN.md design/preview.js .factonio/drive.sh",
             "git log --oneline -5",
             "git status",
-            "python3 tools/eval_skills.py bloat skills/implement/SKILL.md",
+            "python3 tools/eval_skills.py bloat skills/build/SKILL.md",
             "hermes factonio harness check \"$PWD\" --json",
         ]
         for cmd in allowed_cmds:
@@ -270,7 +270,7 @@ class TestBloatAndRubric(unittest.TestCase):
     def test_reads_skill_paths_and_directories(self):
         from factonio.eval_skills import measure_skill_bloat
 
-        path = PLUGIN_ROOT / "skills" / "implement" / "SKILL.md"
+        path = PLUGIN_ROOT / "skills" / "build" / "SKILL.md"
         by_path = measure_skill_bloat(str(path))
         self.assertEqual(by_path["source"], str(path))
         self.assertEqual(by_path["chars"], len(path.read_text(encoding="utf-8")))
@@ -822,9 +822,9 @@ class TestFixRound1Cli(unittest.TestCase):
             self.assertEqual(code, 0)
             code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills"), "--hard-tokens", "100000", "--json")
             self.assertEqual((code, json.loads(out)["over_budget"]), (0, False))
-            code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills" / "implement"), "--json")
+            code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills" / "build"), "--json")
             self.assertEqual([r["source"] for r in json.loads(out)["results"]],
-                             [str(PLUGIN_ROOT / "skills" / "implement" / "SKILL.md")])
+                             [str(PLUGIN_ROOT / "skills" / "build" / "SKILL.md")])
             notes = home / "notes"
             (notes / "sub").mkdir(parents=True)
             (notes / "b.md").write_text("# B\n")
@@ -924,7 +924,7 @@ class TestFixRound3BloatExitCodes(unittest.TestCase):
                 self.assertEqual(code, 1 if json.loads(out)["over_budget"] else 0, flag)
                 code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills"), flag, "--hard-tokens", "100000", "--json")
                 self.assertEqual(code, 0, flag)
-            code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills" / "implement"), "--hard-tokens", "10",
+            code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills" / "build"), "--hard-tokens", "10",
                             "--soft-tokens", "5", "--strict", "--json")
             self.assertEqual((code, json.loads(out)["results"][0]["status"]), (1, "over_budget"))
             code, out = run("eval", "bloat", str(home / "missing"), "--json")
@@ -1269,7 +1269,7 @@ class TestAllowlistTerminal(unittest.TestCase):
     def test_runner_shapes(self):
         clean = ["python3 -m unittest", "python3 -m unittest discover -s tests -v", "python -m pytest -q tests",
                  "python3 -W error -m compileall -q .", "python3.12 -m py_compile eval_skills.py",
-                 "python3 tools/eval_skills.py bloat skills/implement/SKILL.md", "python3 -S tools/eval_skills.py bloat",
+                 "python3 tools/eval_skills.py bloat skills/build/SKILL.md", "python3 -S tools/eval_skills.py bloat",
                  "pytest -q", "ruff check .", "mypy eval_skills.py", "npm test", "npm run lint", "cargo test",
                  "cargo check", "go test ./...", "go vet ./...", "node --check desktop/plugin.js",
                  "uvx ruff check --select E9,F .", "uvx mypy", "uv run --with pyyaml python tools/check_repo_integrity.py",
@@ -1872,8 +1872,8 @@ class TestSkillContractRubric(unittest.TestCase):
     """Phase 3a no-duplicate-work and `.factonio/formal/` gate-integrity contracts in bundled skills."""
 
     CONTRACT_SKILLS = {
-        "verify-diff": ["phase_3a_no_rerun", "formal_gate_integrity"],
-        "verify-blackbox": ["phase_3a_layer_b_only"],
+        "verify-code": ["phase_3a_no_rerun", "formal_gate_integrity"],
+        "verify-behavior": ["phase_3a_layer_b_only"],
         "orchestrator": ["phase_3a_deterministic_gate"],
     }
 
@@ -1911,12 +1911,12 @@ class TestSkillContractRubric(unittest.TestCase):
     def test_softened_no_rerun_and_formal_audit_rules_fail(self):
         from factonio.eval_skills import score_skill_contract
 
-        diff = self._skill("verify-diff")
+        diff = self._skill("verify-code")
         softened = diff.replace("**DO NOT re-run**", "Consider re-running")
-        self.assertEqual(score_skill_contract("verify-diff", softened)["failed"], ["phase_3a_no_rerun"])
+        self.assertEqual(score_skill_contract("verify-code", softened)["failed"], ["phase_3a_no_rerun"])
         weakened = diff.replace('unauthorized gate loosening -> `verdict: "reject"`', "worth a comment")
         self.assertEqual(score_skill_contract("verify-diff", weakened)["failed"], ["formal_gate_integrity"])
-        bb = self._skill("verify-blackbox").replace("ONLY the non-deterministic **Layer B** checks", "every check")
+        bb = self._skill("verify-behavior").replace("ONLY the non-deterministic **Layer B** checks", "every check")
         self.assertEqual(score_skill_contract("verify:blackbox", bb)["failed"], ["phase_3a_layer_b_only"])
 
     def test_phases_without_contract_and_invalid_inputs(self):

@@ -925,7 +925,7 @@ class TestArenaToolsAndCli(unittest.TestCase):
 class TestArenaDocs(unittest.TestCase):
     def test_orchestrator_skill_section_1b_between_1_and_2(self):
         text = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
-        heading = "### 1b. Optional Arena Mode (Contested Specs or Designs)"
+        heading = "### 1b. Optional Arena (Contested Specifications or Designs)"
         self.assertLess(text.index("### 1. Intake and Clarification"), text.index(heading))
         self.assertLess(text.index(heading), text.index("### 2. Optional Phase 1b Design (UI Work)"))
         section = text.split(heading, 1)[1].split("\n### ", 1)[0]

@@ -936,9 +936,9 @@ class TestSkillPrinciplesAndCrashPickup(unittest.TestCase):
         self.assertIn("## Prior Institutional Memory (Recall)", ground)
 
     def test_implement_crash_pickup_protocol(self):
-        text = self._read("skills/implement/SKILL.md")
+        text = self._read("skills/build/SKILL.md")
         self.assertLess(text.index("### 1. Orient in the Worktree"), text.index("### 1b. Crash-Pickup Protocol"))
-        self.assertLess(text.index("### 1b. Crash-Pickup Protocol"), text.index("### 2. Implement and Verify Locally"))
+        self.assertLess(text.index("### 1b. Crash-Pickup Protocol"), text.index("### 2. Build and Verify Locally"))
         crash = text.split("### 1b. Crash-Pickup Protocol", 1)[1].split("### 2.", 1)[0]
         for needle in ("**Resume**", "**Cold-restart**", "corrupted or circular", "gh pr list --head",
                        "never open a second PR", "**Idempotency**", "**Minimize Reader Load**", "**Build the Lever**"):
@@ -950,11 +950,11 @@ class TestSkillPrinciplesAndCrashPickup(unittest.TestCase):
         intake = text.split("### 1. Intake and Clarification", 1)[1].split("### 2.", 1)[0]
         self.assertIn('**"No is an acceptable answer":**', intake)
         trail_section = text.split("## Decision Trail", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("**Pre-workstream recall:**", trail_section)
+        self.assertIn("**Pre-Workstream recall:**", trail_section)
         self.assertIn("hermes factonio trail --recall --repo <repo>", trail_section)
         self.assertIn("`recall_count`", trail_section)
         errors = text.split("## Error Handling", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("**Crash pickup (reclaimed or crashed card):**", errors)
+        self.assertIn("**Crash pickup (reclaimed or crashed Card):**", errors)
         merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
         for needle in ("recall", "Crash pickup", "No is an acceptable answer"):
             self.assertNotIn(needle, merge_gate)

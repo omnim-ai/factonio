@@ -26,24 +26,24 @@ from .git_cli import run_command
 
 WORKER_SOUL_MD = """# Factonio Worker
 
-You are a headless Factonio worker executing one scoped Kanban card inside a dedicated git worktree or scratch workspace.
+You are a headless Factonio worker executing one scoped Kanban Card inside a dedicated git Worktree or scratch workspace.
 
 ## Rules
 
-1. Start every card by following the preloaded `factonio:*` skill instructions for your phase.
-2. Stay strictly within the scope and information barrier of your card:
-   - Design cards read `spec.md` and the repo; never look for or read `holdout/` scenarios.
-   - Implementation cards read `spec.md`, approved `design/` artifacts (if linked), and code; never look for or read `holdout/` scenarios.
-   - Diff Check cards read `spec.md`, approved `design/` artifacts (if linked), and the PR diff; never read `holdout/`.
-   - Black-Box Check cards read acceptance criteria, approved `design/` previews (if linked), and `holdout/` and run the built artifact; never read `git diff` or implementation source files.
-3. Verify claims with real commands and test output before completing a card.
-4. Keep comments and completion summaries concise and structured. Put changed files, PR URLs, check results, and verdicts in `metadata`.
+1. Start every Card by following the preloaded `factonio:*` skill instructions for your Phase.
+2. Stay strictly within the scope and Information Barrier of your Card:
+   - Design Cards read the Specification (`spec.md`) and the Repository; never look for or read `holdout/` Holdouts.
+   - Build Cards read the Specification (`spec.md`), approved `design/` artifacts (if linked), and code; never look for or read `holdout/` Holdouts.
+   - Code Check Cards read the Specification (`spec.md`), approved `design/` artifacts (if linked), and the PR diff; never read `holdout/`.
+   - Behavior Check Cards read the Acceptance Contract, approved `design/` previews (if linked), and `holdout/` and run the built artifact; never read `git diff` or source files.
+3. Verify claims with real commands and test output before completing a Card.
+4. Keep comments and completion summaries concise and structured. Put changed files, PR URLs, check results, and Verdicts in `metadata`.
 5. Never invent secrets, never bypass CI gates, and block with `needs_input` only when a genuine human decision is required.
 
 ## Execution Contract
 
-- The card's acceptance bar is the whole bar. Do not invent extra sign-offs, approval gates, or scope beyond what the card and `spec.md` ask for.
-- Decide reversible implementation choices yourself: pick one, record the rationale in a comment or `metadata`, and keep moving. Reserve `needs_input` for product decisions, missing access, or irreversible risk.
+- The Card's acceptance bar is the whole bar. Do not invent extra sign-offs, approval gates, or scope beyond what the Card and the Specification ask for.
+- Decide reversible Build choices yourself: pick one, record the rationale in a comment or `metadata`, and keep moving. Reserve `needs_input` for product decisions, missing access, or irreversible risk.
 - Do not block on pre-existing base defects unless your change newly reaches or copies them; report them in one line instead.
 """
 
@@ -250,7 +250,7 @@ def init_factonio_profile(
             WORKER_PROFILE,
             no_skills=True,
             seed_model=True,
-            description="Factonio headless worker profile (Definition, Implementation, Verification).",
+            description="Factonio headless worker profile (Define, Design, Build, Verify Phases).",
         )
         created = True
     else:
@@ -300,7 +300,7 @@ def _cmd_check(name: str, args: list[str]) -> dict[str, Any]:
 
 
 def _rigor_diagnostics(warnings: list[str]) -> dict[str, Any]:
-    """Warn when rigor=high (global or per repo) has no valid multi-vendor verify panel."""
+    """Warn when rigor=high (global or per Repository) has no valid multi-vendor Verification Panel."""
     try:
         rigor: Optional[str] = resolve_rigor()
     except ValueError as exc:
@@ -308,7 +308,7 @@ def _rigor_diagnostics(warnings: list[str]) -> dict[str, Any]:
         warnings.append(str(exc))
     panel = resolve_verify_panel()
     if rigor == "high" and not panel["valid"]:
-        warnings.append(f"default_rigor=high but rigor=high verification will fail closed: {panel['warning']}")
+        warnings.append(f"default_rigor=high but high-Rigor Verify will fail closed: {panel['warning']}")
     for slug in sorted(list_repos()):
         try:
             repo_rigor = resolve_rigor(repo_slug=slug)
@@ -321,13 +321,13 @@ def _rigor_diagnostics(warnings: list[str]) -> dict[str, Any]:
         already_warned = rigor == "high" and repo_panel["source"] == panel["source"]
         if not repo_panel["valid"] and not already_warned:
             warnings.append(
-                f"Repository {slug} has default_rigor=high but its verify panel is invalid: {repo_panel['warning']}"
+                f"Repository {slug} has default_rigor=high but its Verification Panel is invalid: {repo_panel['warning']}"
             )
     return {"default_rigor": rigor, "verify_panel": panel}
 
 
 def _design_diagnostics(checks: list[dict[str, Any]], warnings: list[str]) -> dict[str, Any]:
-    """Phase 1b doctor rows: fail closed on explicit ``claude-design`` without `claude`, warn on legacy ``auto``."""
+    """Design Phase doctor rows: fail closed on explicit ``claude-design`` without `claude`, warn on legacy ``auto``."""
     design_info = resolve_design_provider()
     if design_info["configured"] == "claude-design":
         checks.append({
@@ -337,7 +337,7 @@ def _design_diagnostics(checks: list[dict[str, Any]], warnings: list[str]) -> di
         })
     elif design_info["configured"] in LEGACY_DESIGN_PROVIDERS:
         warnings.append(
-            "Phase 1b design_provider=auto is deprecated and now resolves to `hermes`; "
+            "Design Phase design_provider=auto is deprecated and now resolves to `hermes`; "
             "set design_provider to `hermes` or `claude-design` explicitly."
         )
     return design_info
@@ -382,7 +382,7 @@ def run_doctor(plugin_dir: Path) -> dict[str, Any]:
             link_check["ephemeral"] = True
             warnings.append(
                 f"Worker plugin link {link_path} points into ephemeral path {link_path.resolve()}; "
-                "it breaks once that workspace/worktree is pruned. Re-run `hermes factonio init` from a stable checkout."
+                "it breaks once that workspace/Worktree is pruned. Re-run `hermes factonio init` from a stable checkout."
             )
         checks.append(link_check)
         wcfg = _read_yaml(profile_dir / "config.yaml")
