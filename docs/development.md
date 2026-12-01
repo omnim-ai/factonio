@@ -1,6 +1,6 @@
 # Developing Factonio
 
-This guide covers repository layout, local development against Hermes Agent, running every test suite and static check, how CI works, and regenerating README media.
+This guide covers Repository layout, local development against Hermes Agent, running every test suite and static check, how CI works, and regenerating README media.
 
 ## Repository layout
 
@@ -9,16 +9,16 @@ __init__.py                  Plugin entrypoint: registers aux models, skills, to
 plugin.yaml                  Hermes plugin manifest (v2) and config_schema
 agent_tools.py               17 agent-callable tools (`factonio_*`) as a declarative `ToolSpec` registry (`TOOL_SPECS`), including `factonio_log_decision`, `factonio_bootstrap_verify`, `factonio_restack_pr`, `factonio_evaluate_panel` and `factonio_spawn_arena` / `factonio_evaluate_arena`
 commands.py                  CLI subcommands as a declarative `CommandSpec` registry (`COMMAND_SPECS`: `hermes factonio init|add|update|remove|list|models|start|status|panel|pr-gate|restack|publish-pr|worktrees|trail|metrics|harness|issues|eval|doctor|arena`)
-vocabulary.py                Layer 0 canonical vocabularies + holdout barrier / gate-loosening text helpers (stdlib only)
-validators.py                Layer 0 validators: single `FULL_SHA_RE`, repo/tenant/branch/PR checks, `normalize_repo`, `make_tenant`
+vocabulary.py                Layer 0 canonical vocabularies (canonical + legacy phase aliases) + Holdout barrier / Gate Loosening text helpers (stdlib only)
+validators.py                Layer 0 validators: single `FULL_SHA_RE`, Repository/tenant/branch/PR checks, `normalize_repo`, `make_tenant`
 git_cli.py                   Layer 0 `git` / `gh` subprocess seam (`run_git`, `run_git_ro`, `run_gh`, injectable runner)
 store_kanban.py              Layer 0 read-only `kanban.db` access: path resolution, `mode=ro` opener, chunked `IN (...)` queries, card/run loaders
 verification.py              Layer 2 pure core (zero I/O imports): phase classification, panel/arena/mode stamps, card targets, panel consensus, local-branch verification
 config.py                    Layer 1 settings (atomic, locked `save_settings`), durable repos.json store (atomic writes + flock), phase model & design resolution
 orchestrator.py              Workstream lifecycle, Kanban DAG creation, holdout/ isolation, session notify+wake subscriptions
-arena.py                     Opt-in arena: cross-vendor define/design candidate fan-out, dependent judge, read-only progress
+arena.py                     Opt-in Arena: cross-vendor Define/Design candidate fan-out, dependent judge, read-only progress
 profile_setup.py             Dedicated headless `factonio` profile initializer and `doctor` diagnostics
-harness/                     Repo-local `.factonio/` verification harness (facade `__init__.py` re-exports the public API and owns every patch seam)
+harness/                     Repository-local `.factonio/` Harness (facade `__init__.py` re-exports the public API and owns every patch seam)
   schema.py                  Pure core: constants, glob matching, hook / probe / manifest validation
   markdown.py                Pure core: `verify.md` rendering and Markdown section / hook parsing
   runtime.py                 Read-only git, walks, discovery, hook execution, tree snapshots, `facade()` seam lookup
@@ -26,19 +26,19 @@ harness/                     Repo-local `.factonio/` verification harness (facad
   cqs.py                     `read_only` feature-command CQS probes
   loosening.py               Stale `formal_spec`, frozen-baseline and gate-loosening detection
   check.py                   `harness check`
-  layer_a.py                 Deterministic Black-Box Layer A scenario runner
+  layer_a.py                 Deterministic Behavior Check Layer A scenario runner
   prove.py                   `init` / `--prove`, `prove-red`, probe sensitivity, `verify-trace`
   audit.py                   Read-only drift audit and drift classification
-repos/                       GitHub repo operations; `__init__.py` is the public facade and patch-seam owner
-  registry.py                Repo registration, validation, `gh` inspection, registry CRUD
+repos/                       GitHub Repository operations; `__init__.py` is the public facade and patch-seam owner
+  registry.py                Repository registration, validation, `gh` inspection, registry CRUD, `max_retries` / `max_fix_rounds` alias reconciliation
   git_ops.py                 Pure git helpers: patch-id continuity, trunk drift, default-branch sync, stacked-branch seeding
-  pr_gate.py                 Exact-HEAD GraphQL PR gate and stack gate (pagination, retry, tiers, trail rows)
+  pr_gate.py                 Exact-HEAD GraphQL Merge Gate (`pr_gate`) and stack gate (pagination, retry, tiers, trail rows)
   publish_merge.py           Exact-HEAD `merge_pr` and exact-SHA `publish_pr`
   restack.py                 True-base patch-ids and clean-worktree restacks
   worktrees.py               Worktree audit and safety-gated pruning
 trail/                       Append-only SQLite `trail.db` package; `__init__.py` is the facade and seam home
   store.py                   WAL setup, init lock + `flock`, schema_meta v1 -> v2 migration, bounded retry budget, row shape
-  decisions.py               Append-only `decisions`: log/query/summary, `/trail` payload, workstream modes
+  decisions.py               Append-only Decision Trail `decisions`: log/query/summary, `/trail` payload, Workstream Modes
   audit.py                   Read-only `trail --audit` evidence findings
   snapshots.py               Append-only `metric_snapshots` KPI time series
   recall.py                  Read-only cross-workstream `trail --recall`
@@ -68,12 +68,12 @@ tsconfig.json                Strict TypeScript config (`strict`, `noUncheckedInd
 stryker.config.mjs           Stryker mutation config for desktop-src/pure/ (`break: 80`)
 skills/
   orchestrator/SKILL.md      Interactive coordinator workflow
-  define/SKILL.md            Phase 1: repo exploration, spec.md + task DAG, private holdout/ checks
-  design/SKILL.md            Phase 1b: flow-first, repo-grounded design (binding `DESIGN.md`, rendered desktop + narrow self-audit) via Claude Design `/design` PTY or pure-Hermes HTML/CSS previews
-  implement/SKILL.md         Phase 2: scoped worktree coding, tests, PR creation, fix rounds
-  verify-diff/SKILL.md       Phase 3b Code Check: diff & spec review, no re-run of Phase 3a checks (blind to holdout/)
-  verify-blackbox/SKILL.md   Phase 3b Behavior Check: Layer B artifact & holdout/ execution (blind to git diff)
-  verify-formal/SKILL.md     Formal Quint/TLA+ models, real-trace replay & drift upkeep (blind to holdout/)
+  define/SKILL.md            Phase 1 Define: Repository exploration, Specification (spec.md) + Unit DAG, Acceptance Contract, hidden holdout/ Holdouts
+  design/SKILL.md            Phase 1b Design: flow-first, Repository-grounded design (binding `DESIGN.md`, rendered desktop + narrow self-audit) via Claude Design `/design` PTY or pure-Hermes HTML/CSS previews
+  build/SKILL.md             Phase 2 Build: scoped Worktree coding, tests, PR creation, Retries
+  verify-code/SKILL.md       Phase 3b Code Check: diff & Specification review, no re-run of Phase 3a checks (blind to holdout/)
+  verify-behavior/SKILL.md   Phase 3b Behavior Check: Layer B artifact & Holdout execution (blind to git diff)
+  verify-formal/SKILL.md     Formal Check: Quint/TLA+ models, real-trace replay & drift upkeep (blind to holdout/)
   <skill>/references/*.md    Progressive-disclosure detail (templates, long-form walkthroughs, full JSON examples) loaded via `skill_view(name="factonio:<skill>", file_path="references/<file>.md")`; not counted as skills, so every `SKILL.md` stays under the 3,000-token soft budget (`status: "ok"`)
 tests/                       29 `test_*.py` modules (992 tests), all inside `isolated_hermes_home()`
   _env.py                    Clean-room `isolated_hermes_home()` context manager
@@ -86,7 +86,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_harness_facade.py     `harness/` facade: public / legacy-private names, call-time seam forwarding, alternate package roots
   test_unified_trail_recording.py  Domain-owned `pr_gate` / `merge_pr` / `harness_audit` rows: CLI / tool / API parity, zero duplicates
   test_dashboard_identity_and_settings.py  Canonical Dashboard package identity, `_kanban_db()`, atomic `save_settings`
-  test_plugin_registration.py  Manifest, prompts, skills, AGENTS.md Rule-to-Enforcer Ledger
+  test_plugin_registration.py  Manifest, prompts, canonical skills, GLOSSARY.md doc sweep, AGENTS.md Rule-to-Enforcer Ledger
   test_profile_and_models.py
   test_orchestrator_and_repos.py
   test_cli_and_tools.py
@@ -103,11 +103,11 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage, Unit Retry caps
   test_summary_triggers.py   Opt-in summary enqueue triggers, Kanban summary hooks + hook parity, Watchdog alert rewriting
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
-  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Black-Box harness + Implementation contract injection
+  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Behavior Check Harness + Build Card contract injection
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool
-  test_verify_panel.py       rigor/verify_panel config + vendor diversity, per-repo default_rigor (tool/CLI/API/doctor), high-rigor fan-out, fail-closed consensus, panel CLI/tool, additive metrics
-  test_blackbox_layer_a.py   Deterministic Black-Box Layer A (`harness run-layer-a`, Repository checks only; hidden scenarios never executed), single-card fast path, local status / metrics consumers, Quint scaffold command, squash-merge provenance, hyphenated-checkout `uvx mypy`
-  test_trail.py              trail.db store, transition hooks, CLI/API/tool, retro, cross-vendor warning
+  test_verify_panel.py       Rigor / `verify_panel` config + vendor diversity, per-Repository default_rigor (tool/CLI/API/doctor), high-Rigor Verification Panel fan-out, fail-closed consensus, panel CLI/tool, additive metrics
+  test_blackbox_layer_a.py   Deterministic Behavior Check Layer A (`harness run-layer-a`, Repository checks only; hidden scenarios never executed), single-card fast path, local status / metrics consumers, Quint scaffold command, squash-merge provenance, hyphenated-checkout `uvx mypy`
+  test_trail.py              Decision Trail trail.db store, transition hooks, CLI/API/tool, retro, cross-vendor warning
   test_metrics_history.py    trail.db v1 -> v2 migration (incl. concurrent cold start), append-only metric_snapshots, capture hooks, `/metrics/history`, `metrics` CLI, read-only `trail.db` GET paths, `metrics/` facade seams
   test_desktop_plugin.py     Desktop bundle contract (node --check, Desktop SDK surface lint, imports/theme tokens, manifest id) + README capture harness
 tools/
@@ -120,9 +120,9 @@ pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 10`) and myp
 .github/workflows/
   ci.yml                     Lint & manifest (compileall, ruff, mypy, node --check, Desktop bundle + `desktop:*` gates, integrity), media freshness, pinned test suite
 .factonio/
-  verify.md, harness.json    Dogfooded black-box harness: Launch/Doctor/Drive/Evidence/Cleanup, feature map, required hooks
+  verify.md, harness.json    Dogfooded Behavior Check Harness: Launch/Doctor/Drive/Evidence/Cleanup, feature map, required hooks
 docs/
-  architecture.md            Deep dive on phases, information barrier, storage, and APIs
+  architecture.md            Deep dive on Phases, Information Barrier, storage, and APIs
   development.md             This file
   images/                    Brand logos/banners, 2:1 marketplace/social cover, screenshots, architecture SVG, and GIFs
 ```
@@ -163,7 +163,7 @@ bun run build:desktop -- --check     # read-only freshness check (CI / desktop-b
 
 On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bundle, resolve the conflicting `desktop-src/**` files, and run `bun run build:desktop` again.
 
-**Layers.** `index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/`, strictly downward and acyclic. `pure/` holds every decision (formatters, barrier redaction, repo drafts, trail folding, Markdown parsing, publish eligibility, panels, workstream units) and imports only `pure/` and `types/`: no React, DOM, `@hermes/plugin-sdk`, Node builtins or I/O. `api/` is the only layer that touches React hooks and SDK runtime values; `components/` and `views/` render TSX and delegate decisions to `pure/`.
+**Layers.** `index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/`, strictly downward and acyclic. `pure/` holds every decision (formatters, barrier redaction, Repository drafts, trail folding, Markdown parsing, publish eligibility, panels, Workstream units) and imports only `pure/` and `types/`: no React, DOM, `@hermes/plugin-sdk`, Node builtins or I/O. `api/` is the only layer that touches React hooks and SDK runtime values; `components/` and `views/` render TSX and delegate decisions to `pure/`.
 
 **Gates.** Each `bun run desktop:<gate>` goes through `scripts/desktop-gate.ts`, which never writes to the checkout: with a local `node_modules/` the read-only tools run in place, otherwise it installs `bun.lock` once into an out-of-tree cache under the system temp dir (keyed by the lockfile hash) and runs the gate in a temp staging copy. jscpd and Stryker always run in a staging copy, so `.stryker-tmp/` and reports never reach the checkout.
 
@@ -189,7 +189,7 @@ On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bu
 | Static lint (syntax, pyflakes, bugbear, complexity <= 15) | `uvx ruff check .` | `uv` or `ruff` |
 | Type check (every production module + every script under `tools/`) | `uvx mypy` | `uv` or `mypy` |
 | Skill bloat budget | `python3 tools/eval_skills.py bloat skills --fail-on-over-budget` | Python 3.12+ |
-| Standalone eval (no site-packages) | `python3 -S tools/eval_skills.py bloat skills/implement --json` | Python 3.12+ |
+| Standalone eval (no site-packages) | `python3 -S tools/eval_skills.py bloat skills/build --json` | Python 3.12+ |
 | Harness self-check and read-only audit | `hermes factonio harness check "$PWD" --run-doctor --run-hooks --json` and `hermes factonio harness audit "$PWD" --json` (in a throwaway `HERMES_HOME`, see `.factonio/verify.md`) | Hermes Agent |
 | Desktop JS syntax check | `node --check desktop/plugin.js` | Node 22+ |
 | Desktop bundle freshness and TypeScript gates | `bun run build:desktop -- --check`, `bun run desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` (see [Desktop TypeScript source](#desktop-typescript-source-desktop-src)) | Bun 1.4+ |
@@ -199,7 +199,7 @@ On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bu
 
 ### Phase 3a Deterministic Verification Gate
 
-Verification runs in two stages (see [docs/architecture.md](architecture.md)): the zero-LLM **Phase 3a Deterministic Verification Gate** (Harness + Formal Check on the exact `head_sha`, plus the remote CI pre-gate chosen by `gate_verify_on_ci`: `auto` | `always` | `never`, default `auto`) records a `deterministic_verify` receipt in `trail.db`, and only then **Phase 3b AI Verification** spawns Code Check and Behavior Check cards that never repeat its checks. The same local checks are what you run before opening a PR (`harness check . --run-doctor --run-hooks --run-cqs` and `harness audit .`, plus the table above), so a green local pre-flight means Phase 3a should pass. When editing the verification skills, keep their Phase 3a contracts intact: `python3 -m unittest tests.test_eval_skills.TestSkillContractRubric` checks every bundled `SKILL.md` against `eval_skills.score_skill_contract` and the 3,000-token soft budget.
+Verify runs in two stages (see [docs/architecture.md](architecture.md)): the zero-LLM **Phase 3a Deterministic Verification Gate** (Harness + Formal Check on the exact `head_sha`, plus the remote CI pre-gate chosen by `gate_verify_on_ci`: `auto` | `always` | `never`, default `auto`) records a `deterministic_verify` receipt in `trail.db`, and only then **Phase 3b AI Verify** spawns Code Check and Behavior Check Cards that never repeat its checks. The same local checks are what you run before opening a PR (`harness check . --run-doctor --run-hooks --run-cqs` and `harness audit .`, plus the table above), so a green local pre-flight means Phase 3a should pass. When editing the Verify skills (`skills/verify-code/`, `skills/verify-behavior/`, `skills/verify-formal/`), keep their Phase 3a contracts intact: `python3 -m unittest tests.test_eval_skills.TestSkillContractRubric` checks every bundled `SKILL.md` against `eval_skills.score_skill_contract` and the 3,000-token soft budget.
 
 ### Mutation and formal gates
 
@@ -235,7 +235,7 @@ Every Python test runs inside `tests._env.isolated_hermes_home()`, which creates
 
 ### How Desktop UI tests exercise the generated bundle
 
-Rendered Desktop behavior is tested from source by the Bun suites in `desktop-src/test/*.test.tsx` (`bun run desktop:test`, see [Desktop TypeScript source](#desktop-typescript-source-desktop-src)): Settings page registration and older hosts, the `/factonio` Overview / Decisions / Repositories tabs (ARIA keyboard navigation, deep links, governance alerts, KPI and trend strips, Decision History, the Registered Repositories editor), the docked right-sidebar tab (session scoping, triage tiles, workstream spine, drawers, Reply in chat, panels and arenas) and the control-plane flows (Publish PR, reports, design approval, harness audit).
+Rendered Desktop behavior is tested from source by the Bun suites in `desktop-src/test/*.test.tsx` (`bun run desktop:test`, see [Desktop TypeScript source](#desktop-typescript-source-desktop-src)): Settings page registration and older hosts, the `/factonio` Overview / Decisions / Repositories tabs (ARIA keyboard navigation, deep links, governance alerts, KPI and trend strips, Decision History, the Registered Repositories editor), the docked right-sidebar tab (session scoping, triage tiles, Workstream spine, drawers, Reply in chat, panels and Arenas) and the control-plane flows (Publish PR, reports, design approval, harness audit).
 
 `tests/test_desktop_plugin.py` keeps the checks that need the committed `desktop/plugin.js`: `node --check`, Hermes's official Desktop SDK surface and review lint (`hermes_cli.plugin_validate_desktop`), the zero-build import allowlist and colour-literal-free `STYLES`, the manifest `name` == bundle `id` with `config_schema` intact, and the README capture harness (`tools/capture_readme_media.py`) static targets and React shim parity. It needs no `bun install`.
 
@@ -256,7 +256,7 @@ Factonio runs two GitHub Actions workflows:
 
 The screenshots and animated GIFs in `docs/images/` are rendered directly from the unmodified `desktop/plugin.js` inside headless Chromium via `tools/capture_readme_media.py`.
 
-Contributors using AI coding agents (Hermes Agent, Codex, Claude Code, etc.) can let their agent handle this automatically via the project-local skill at [`.agents/skills/update-readme-media/SKILL.md`](../.agents/skills/update-readme-media/SKILL.md) (in Hermes, run `hermes skills trust` once inside this repository to auto-load `.agents/skills/`).
+Contributors using AI coding agents (Hermes Agent, Codex, Claude Code, etc.) can let their agent handle this automatically via the project-local skill at [`.agents/skills/update-readme-media/SKILL.md`](../.agents/skills/update-readme-media/SKILL.md) (in Hermes, run `hermes skills trust` once inside this Repository to auto-load `.agents/skills/`).
 
 ```bash
 # Check local Chrome/Chromium and ffmpeg availability (override with CHROME_BIN=/path/to/chrome)

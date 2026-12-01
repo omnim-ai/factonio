@@ -31,7 +31,7 @@ ln -sfn "$PWD" "${HERMES_HOME:-$HOME/.hermes}/plugins/factonio"
 hermes plugins enable factonio
 hermes factonio init --apply-config
 hermes factonio doctor
-hermes skills trust   # optional: auto-loads repo contributor skills in .agents/skills/
+hermes skills trust   # optional: auto-loads Repository contributor skills in .agents/skills/
 ```
 
 Run the test suite and static checks:
@@ -68,8 +68,8 @@ See [docs/development.md](docs/development.md) for full environment details, run
 
 Every contribution must preserve these invariants:
 
-1. **The `holdout/` information barrier.** Implementation workers (`factonio:implement`), Design workers (`factonio:design`), and Diff Verification (`factonio:verify-diff`) must never receive or read `holdout/` paths or contents. Black-Box Verification (`factonio:verify-blackbox`) must never inspect source files or `git diff`.
-2. **Exact-HEAD verification and merge gate.** Pull requests are only merged when live GitHub CI is green, both isolated verification checks passed, and the live PR `head_sha` matches the verified commit SHA.
+1. **The `holdout/` Information Barrier.** Build workers (`factonio:build`), Design workers (`factonio:design`), and Code Check (`factonio:verify-code`) must never receive or read `holdout/` paths or contents. Behavior Check (`factonio:verify-behavior`) must never inspect source files or `git diff`.
+2. **Exact-HEAD Verify and Merge Gate.** Pull requests are only merged when live GitHub CI is green, both isolated Verify passes (Code Check and Behavior Check) passed, and the live PR `head_sha` matches the verified commit SHA.
 3. **Zero-build Desktop UI on public SDK surfaces.** `desktop/plugin.js` must remain a standalone ES module importing only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`, using host CSS theme tokens only (no private host imports, no install or build step for end users, no hardcoded light/dark palette surfaces).
 4. **Isolated tests.** Every test must use `tests._env.isolated_hermes_home()` and never read or mutate the operator's real `~/.hermes` or `kanban.db`.
 5. **`desktop/plugin.js` is generated: never hand-edit or hand-resolve it.** It is committed and marked `linguist-generated=true` in `.gitattributes` (collapsed in GitHub reviews). Edit `desktop-src/**`, then run `bun run build:desktop`; on a merge or rebase conflict in `desktop/plugin.js`, resolve the conflicting `desktop-src/**` files and regenerate the bundle instead of editing it. CI and the `desktop-bundle-freshness` hook fail on a stale bundle.
@@ -88,11 +88,11 @@ Every contribution must preserve these invariants:
 
 | Change area | Documentation to review | Required verification |
 |---|---|---|
-| Orchestrator, define, design, arena, implement | [docs/architecture/workflow.md](docs/architecture/workflow.md), [README.md](README.md) | Full `unittest` suite (`test_orchestrator_and_repos.py`, `test_arena.py`, `test_profile_and_models.py`), including `holdout/` barrier tests |
-| Verification, harness, formal checks | [docs/architecture/verification-harness.md](docs/architecture/verification-harness.md) | `tests/test_verify_harness.py`, `tests/test_verify_panel.py`, `tests/test_code_health_and_profiles.py`, `tests/test_mutation_and_sensitivity.py`, `tests/test_formal_verification.py` |
-| PR gate, merge, publish, close/archive, repos | [docs/architecture/pr-gate-and-repos.md](docs/architecture/pr-gate-and-repos.md), [README.md](README.md) | `tests/test_pr_gate_and_git.py`, `tests/test_publish_pr.py`, `tests/test_close_archive.py` |
+| Orchestrator, Define, Design, Arena, Build | [docs/architecture/workflow.md](docs/architecture/workflow.md), [README.md](README.md) | Full `unittest` suite (`test_orchestrator_and_repos.py`, `test_arena.py`, `test_profile_and_models.py`), including `holdout/` barrier tests |
+| Verify, Harness, Formal Check | [docs/architecture/verification-harness.md](docs/architecture/verification-harness.md) | `tests/test_verify_harness.py`, `tests/test_verify_panel.py`, `tests/test_code_health_and_profiles.py`, `tests/test_mutation_and_sensitivity.py`, `tests/test_formal_verification.py` |
+| Merge Gate, merge, publish, close/archive, Repositories | [docs/architecture/pr-gate-and-Repositories.md](docs/architecture/pr-gate-and-repos.md), [README.md](README.md) | `tests/test_pr_gate_and_git.py`, `tests/test_publish_pr.py`, `tests/test_close_archive.py` |
 | Layering, quality floor, config & model resolution | [docs/architecture/layering-and-models.md](docs/architecture/layering-and-models.md) | `tests/test_architecture_invariants.py`, `tests/test_profile_and_models.py` |
-| Watchdog, metrics, trail, issues, Dashboard API | [docs/architecture/observability-and-dashboard.md](docs/architecture/observability-and-dashboard.md), [README.md](README.md) | `tests/test_watchdog_metrics_api.py`, `tests/test_trail.py`, `tests/test_issue_intake.py` |
+| Watchdog, metrics, Decision Trail, issues, Dashboard API | [docs/architecture/observability-and-dashboard.md](docs/architecture/observability-and-dashboard.md), [README.md](README.md) | `tests/test_watchdog_metrics_api.py`, `tests/test_trail.py`, `tests/test_issue_intake.py` |
 | Bundled phase skills & eval (`skills/`, `eval_skills.py`) | [docs/architecture/eval.md](docs/architecture/eval.md) | `tools/check_repo_integrity.py`, `tests/test_plugin_registration.py`, `tests/test_eval_skills.py` |
 | CLI commands, agent tools, `plugin.yaml` | [README.md](README.md) + the matching topic under [docs/architecture/](docs/architecture.md) | `tests/test_cli_and_tools.py`, `tests/test_plugin_registration.py`, `tools/check_repo_integrity.py` |
 | Dashboard API & Desktop UI (`dashboard/`, `desktop-src/`, generated `desktop/plugin.js`) | [README.md](README.md), [docs/development.md](docs/development.md); follow [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) to refresh `docs/images/` | `bun run build:desktop -- --check`, all `bun run desktop:*` gates, `node --check desktop/plugin.js`, `tests/test_desktop_plugin.py` (including Desktop SDK surface lint), `tests/test_watchdog_metrics_api.py`, and `python3 tools/capture_readme_media.py --capture` (or `no-visual-change` label if non-visual) |
