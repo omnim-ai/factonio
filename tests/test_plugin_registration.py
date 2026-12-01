@@ -869,6 +869,111 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
         ), "THIRD_PARTY_NOTICES.md")
 
+    _PONYTAIL_MARKERS = ("Scope before writing", "Smallest-complete-change ladder", "Minimal diff & root-cause discipline",
+                         "`shortcut:", "Never-cut safety floor")
+
+    def test_build_skill_folds_ponytail_rules_into_matching_steps(self):
+        from factonio.eval_skills import measure_skill_bloat
+
+        text = self._read("skills/build/SKILL.md")
+
+        def step(heading: str, end: str = "\n### ") -> str:
+            return text.split(heading, 1)[1].split(end, 1)[0]
+
+        self._assert_all_in(step("### 1. Orient in the Worktree"), (
+            "**Scope before writing:**", "(callers, tests, fixtures, config, exports)", "could break for users",
+            "skip unrequested features, options, and abstractions",
+        ), "build 1")
+        build = step("### 2. Build and Verify Locally")
+        self._assert_all_in(build, (
+            "**Smallest-complete-change ladder**", "first rung that fully works", "1 skip", "2 reuse a Repository",
+            "3 stdlib/platform", "4 an installed dependency (never add one for a few lines)", "5 one readable line",
+            "6 minimum working code", "**Minimal diff & root-cause discipline:**", "deletion beats addition",
+            "grep callers", "root cause once in shared code", "error handling and validation", "edge cases",
+            "**Never-cut safety floor:**", "trust-boundary validation", "data-loss error handling", "security",
+            "accessibility", "tests for new non-trivial logic", "Specification/Unit requirements",
+            "repro/", "verbatim", "prove-red", "weaken",
+        ), "build 2")
+        rungs = [build.index(n) for n in ("1 skip", "2 reuse", "3 stdlib", "4 an installed", "5 one", "6 minimum")]
+        self.assertEqual(rungs, sorted(rungs), "ladder rungs out of order")
+        hygiene = step("### 2b. Pre-PR Code and Comment Hygiene")
+        self.assertIn("**Explicit `shortcut:` comments:**", hygiene)
+        self.assertIn("`shortcut: <the limit>, <when to upgrade>`", hygiene)
+        self.assertLess(hygiene.index("**Strip comment bloat:**"), hygiene.index("**Explicit `shortcut:` comments:**"))
+        template = text.split("#### PR Briefing Template", 1)[1].split("### 3b.", 1)[0]
+        self.assertIn("residual risk", template.split("## Tradeoffs", 1)[1].split("## Blast Radius", 1)[0])
+        self.assertIn("Skipped / not checked", template.split("## Verification", 1)[1])
+        complete = step("### 4. Complete the Card", "\n## ")
+        self._assert_all_in(complete, ("residual risk", "skipped or not checked"), "build 4")
+
+        res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "build" / "SKILL.md")
+        self.assertEqual(res["status"], "ok", res)
+        self.assertLessEqual(res["estimated_tokens"], 2850)
+        self.assertLessEqual(res["chars"], 11400)
+
+    def test_build_reference_expands_ponytail_rules_in_long_form_sections(self):
+        ref = self._read("skills/build/references/workflow-reference.md")
+
+        def section(heading: str) -> str:
+            return ref.split(f"\n## {heading}", 1)[1].split("\n## ", 1)[0]
+
+        self._assert_all_in(section("Orient (long form)"), (
+            "### Scope before writing", "callers", "fixtures", "exports", "Skip anything the Unit did not ask for",
+        ), "reference Orient")
+        build = section("Build and Verify locally (long form)")
+        self._assert_all_in(build, (
+            "### Smallest-complete-change ladder (6 rungs)", "**Skip it:**", "**Reuse:**", "**Stdlib/platform:**",
+            "**Installed dependency:**", "Never add a new dependency for a few lines", "**One readable line:**",
+            "**Minimum working code:**", "### Minimal diff & root-cause discipline", "Deletion beats addition",
+            "grep every caller", "root cause once in the shared code", "keeps its error handling and input validation",
+            "correct on edge cases", "### Never-cut safety floor", "trust boundaries", "data loss", "security controls",
+            "accessibility", "tests for new non-trivial logic", "Specification or Unit explicitly requires",
+            "Failing Bug Regression Test (from define)", "prove-red",
+        ), "reference Build")
+        self.assertIn("`shortcut: <the limit>, <when to upgrade>`", section("Code and comment hygiene (long form)"))
+        publish = section("Publish or update the PR (long form)")
+        self._assert_all_in(publish, ("### Residual risk & skipped checks", "`## Tradeoffs`", "`## Verification`",
+                                      "`kanban_complete` `summary`"), "reference Publish")
+        self.assertIn("residual risk and skipped or unchecked items", section("Completion metadata payloads"))
+
+    def test_build_skill_ponytail_prose_follows_glossary_and_stays_out_of_other_skills(self):
+        retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
+        prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN
+        for rel in ("skills/build/SKILL.md", "skills/build/references/workflow-reference.md"):
+            self.assertEqual(retired.findall(prose.sub("", self._read(rel))), [], rel)
+        for path in sorted((PLUGIN_ROOT / "skills").rglob("*.md")):
+            if path.relative_to(PLUGIN_ROOT / "skills").parts[0] == "build":
+                continue
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=str(path.relative_to(PLUGIN_ROOT))):
+                self.assertNotIn("ponytail", text.lower())
+                for marker in self._PONYTAIL_MARKERS:
+                    self.assertNotIn(marker, text)
+
+    def test_third_party_notices_attribute_ponytail_and_keep_pstack(self):
+        notices = self._read("THIRD_PARTY_NOTICES.md")
+        self.assertIn("third-party projects listed below. Their license notices", notices)
+        self.assertLess(notices.index("\n## pstack\n"), notices.index("\n## ponytail\n"))
+        pstack = notices.split("\n## pstack\n", 1)[1].split("\n## ", 1)[0]
+        ponytail = notices.split("\n## ponytail\n", 1)[1]
+        self.assertIn("https://github.com/cursor/plugins/tree/main/pstack", pstack)
+        self.assertIn("Copyright (c) 2026 Lauren Tan", pstack)
+        self._assert_all_in(ponytail, (
+            "- Source: https://github.com/DietrichGebert/ponytail", "- Author: Dietrich Gebert", "- License: MIT",
+            "`skills/build/SKILL.md`", "`skills/build/references/workflow-reference.md`", "MIT License",
+            "Copyright (c) 2026 DietrichGebert",
+        ), "ponytail notice")
+        pstack_license, ponytail_license = (s.split("```text\n", 1)[1].split("```", 1)[0] for s in (pstack, ponytail))
+        self.assertEqual(ponytail_license, pstack_license.replace("Lauren Tan", "DietrichGebert"))
+        for license_text in (pstack_license, ponytail_license):
+            self._assert_all_in(license_text, (
+                "Permission is hereby granted, free of charge, to any person obtaining a copy",
+                "The above copyright notice and this permission notice shall be included in all\n"
+                "copies or substantial portions of the Software.",
+                'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
+                "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
+            ), "MIT license block")
+
     def test_agents_md_rule_to_enforcer_ledger(self):
         from factonio import RETRO_BLUEPRINT_PROMPT
 
