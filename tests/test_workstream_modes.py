@@ -370,7 +370,7 @@ class TestModeSkillProse(unittest.TestCase):
             self.assertIn(needle, section)
 
     def test_verify_diff_mode_checks_inside_checklist(self):
-        text = self._read("skills/verify-diff/SKILL.md")
+        text = self._read("skills/verify-code/SKILL.md")
         checklist = text.split("## Review Checklist", 1)[1].split("\n## ", 1)[0]
         self.assertIn("11. **Mode-specific checks", checklist)
         self.assertLess(checklist.index("10. **Gate-Integrity Audit"), checklist.index("11. **Mode-specific checks"))

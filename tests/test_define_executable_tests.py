@@ -496,23 +496,23 @@ class TestSkillContracts(unittest.TestCase):
             self.assertIn(needle, ref)
 
     def test_implement_commits_repro_verbatim(self):
-        text = self._read("skills/implement/SKILL.md")
+        text = self._read("skills/build/SKILL.md")
         self.assertIn("repro/", self._section(text, "## Information Barrier"))
-        step2 = self._section(text, "### 2. Implement and Verify Locally")
+        step2 = self._section(text, "### 2. Build and Verify Locally")
         for needle in ("repro/", "verbatim", "prove-red", "weaken"):
             self.assertIn(needle, step2)
         self.assertNotIn("holdout", self._section(text, "### 2a. Pre-PR Verification Contract"))
-        ref = self._read("skills/implement/references/workflow-reference.md")
+        ref = self._read("skills/build/references/workflow-reference.md")
         self.assertIn("Failing Bug Regression Test (from define)", ref)
         self.assertIn("prove-red", ref)
 
     def test_verify_diff_checks_failing_regression_test(self):
-        text = self._read("skills/verify-diff/SKILL.md")
+        text = self._read("skills/verify-code/SKILL.md")
         self.assertIn("repro/", self._section(text, "## Information Barrier"))
         mode = text.split("11. **Mode-specific checks", 1)[1].split("\n12. ", 1)[0]
         for needle in ("`bug`", "`## Failing Regression Test`", "assertions", "base", "prove-red"):
             self.assertIn(needle, mode)
-        ref = self._read("skills/verify-diff/references/review-reference.md")
+        ref = self._read("skills/verify-code/references/review-reference.md")
         self.assertIn("## Failing Regression Test", ref)
 
     def test_skills_within_budget(self):
@@ -524,7 +524,7 @@ class TestSkillContracts(unittest.TestCase):
                 res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
                 self.assertEqual(res["status"], "ok")
                 self.assertLessEqual(res["estimated_tokens"], 3000)
-                if skill in ("define", "implement", "verify-diff"):  # the skills this handoff edits keep headroom
+                if skill in ("define", "build", "verify-code"):  # the skills this handoff edits keep headroom
                     self.assertLessEqual(res["estimated_tokens"], 2850)
                     self.assertLessEqual(res["chars"], 11400)
 

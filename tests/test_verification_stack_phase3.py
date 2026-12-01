@@ -855,12 +855,12 @@ class TestPhase3SkillContracts(unittest.TestCase):
         return (PLUGIN_ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
 
     def test_implement_separates_mutation_hardening_tests(self):
-        section = self._skill("implement").split("### 2b. Pre-PR Code and Comment Hygiene", 1)[1].split("### 2c.", 1)[0]
+        section = self._skill("build").split("### 2b. Pre-PR Code and Comment Hygiene", 1)[1].split("### 2c.", 1)[0]
         for needle in ("**Mutation-hardening tests:**", "`mutation` hook", "dedicated test file"):
             self.assertIn(needle, section)
 
     def test_verify_blackbox_proves_probe_sensitivity(self):
-        text = self._skill("verify-blackbox")
+        text = self._skill("verify-behavior")
         for needle in ("hermes factonio harness prove-sensitivity", "rigor: high", "vacuous", "unrunnable",
                        "flag it for removal"):
             self.assertIn(needle, text)

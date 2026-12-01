@@ -1,16 +1,16 @@
-# Factonio Black-Box Harness and Verdict Reference
+# Factonio Behavior Check Harness and Verdict Reference
 
-Supporting detail for `skills/verify-blackbox/SKILL.md`. The skill is the operational contract; this file holds the long-form `.factonio/` harness rules, user-POV gotchas, hidden-script runner rules, the full metadata example, and extended error handling. Load it with `skill_view(name="factonio:verify-blackbox", file_path="references/harness-and-verdict-reference.md")`. The Strict Information Barrier in the skill applies unchanged to everything here.
+Supporting detail for `skills/verify-behavior/SKILL.md`. The skill is the operational contract; this file holds the long-form `.factonio/` Harness rules, user-POV gotchas, hidden-script runner rules, the full metadata example, and extended error handling. Load it with `skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`. The Strict Information Barrier in the skill applies unchanged to everything here.
 
 ## Panel lanes
 
-A card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` multi-vendor panel. The barrier and harness instructions apply unchanged to every lane. Do not read, wait for, or echo other lanes' cards or verdicts; return your own `pass`/`reject`/`inconclusive`. Any lane's `reject` or `inconclusive` blocks the panel consensus.
+A Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` multi-vendor Verification Panel. The barrier and Harness instructions apply unchanged to every lane. Do not read, wait for, or echo other lanes' Cards or Verdicts; return your own `pass`/`reject`/`inconclusive`. Any lane's `reject` or `inconclusive` blocks the panel consensus.
 
 ## Layer B only when a Phase 3a receipt is present (long form)
 
-Verification runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before this card exists, the orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached worktree, executes the executable hidden scripts (Layer A), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `deterministic_verify` receipt in `trail.db` (opaque `scenario-NN` labels only). **Phase 3b (AI Verification)** is this card and the Code Check card; they are spawned only after Phase 3a passed.
+Verify runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before this Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree, executes the executable hidden scripts (Layer A), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `deterministic_verify` receipt in `trail.db` (opaque `scenario-NN` labels only). **Phase 3b (AI Verification)** is this Card and the Code Check Card; they are spawned only after Phase 3a passed.
 
-When the card carries a `## Phase 3a Deterministic Gate` section naming a receipt `d_<id>` and the same `head_sha` you checked out:
+When the Card carries a `## Phase 3a Deterministic Gate` section naming a receipt `d_<id>` and the same `head_sha` you checked out:
 
 | Already proven by Phase 3a (DO NOT re-run) | Still your job (Layer B) |
 | --- | --- |
@@ -22,7 +22,7 @@ When the card carries a `## Phase 3a Deterministic Gate` section naming a receip
 | executable hidden scripts (Layer A) | |
 
 - Scenarios the receipt proved count toward `scenarios_run` / `scenarios_passed`; cite the receipt id instead of re-running them.
-- **Earned fast path:** when every prerequisite holds (`blackbox_mode: layer_a_deterministic`), no Behavior Check card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a card, Layer B is required.
+- **Earned fast path:** when every prerequisite holds (`blackbox_mode: layer_a_deterministic`), no Behavior Check Card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a Card, Layer B is required.
 - The receipt proves nothing when its `head_sha` differs from your checkout, when the section is absent, or when it reports anything other than a pass: run the full procedure (Layer A and Layer B).
 - Report `phase_3a_receipt` as the `d_<id>` you relied on, or `null`.
 
@@ -38,33 +38,33 @@ git rev-parse HEAD
 
 Verify `git rev-parse HEAD` matches the PR's `head_sha`.
 
-Local unpublished branch mode (`publish_policy: ask`): a card titled `[verify:blackbox] <owner/repo>@<branch>` has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local repository (no network, never inside the implementer's worktree):
+Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:blackbox] <owner/repo>@<branch>` has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
 
 ```bash
 git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
 git rev-parse HEAD
 ```
 
-A missing commit or a `head_sha` mismatch is `inconclusive` with the exact output, never `pass`. Run the `.factonio/` harness and acceptance criteria as usual. The barrier is unchanged: never run `git diff`, `git log -p`, or read implementation source files in the clone, and never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`) in metadata.
+A missing commit or a `head_sha` mismatch is `inconclusive` with the exact output, never `pass`. Run the `.factonio/` Harness and acceptance criteria as usual. The barrier is unchanged: never run `git diff`, `git log -p`, or read source files in the clone, and never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`) in metadata.
 
 Isolated Hermes home: commands such as `hermes factonio init`, `doctor`, `add`, or `harness` read and write `HERMES_HOME` and the Kanban DB, so run them from the scratch checkout only with a throwaway home (recipe in the skill) so real profiles, `kanban.db`, and `plugins/` symlinks are never mutated. Export `HERMES_HOME` in its own statement so later exports expand the new home. Never run `hermes factonio init --force-link` against a real profile from a scratch checkout; the persistent worker link guard refuses ephemeral targets for exactly this reason. Remove the temporary home during cleanup.
 
-## `.factonio/` harness stages
+## `.factonio/` Harness stages
 
-When the card has a `## Repo Verification Harness` section (or the checkout contains `.factonio/verify.md`), run its stages in order: `Launch -> Doctor -> Drive -> Evidence -> Cleanup`.
+When the Card has a `## Repo Verification Harness` section (or the checkout contains `.factonio/verify.md`), run its stages in order: `Launch -> Doctor -> Drive -> Evidence -> Cleanup`.
 
 - **Doctor:** a failing Doctor command means the environment is not ready: fix it or report `inconclusive`, never `pass`.
 - **Hooks:** run every declared hook (schema v2 kinds: `static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`, `custom`) from the checkout, or `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json`. A failing required hook is a `reject`; a failing or unrunnable optional hook goes under `disclosed_limits`.
-- **Live harness pass classification** (`harness check ... --run-cqs --json` plus `harness audit . --json`):
+- **Live Harness pass classification** (`harness check ... --run-cqs --json` plus `harness audit . --json`):
   - a required hook that runs and fails is a product failure (`reject`);
-  - a gate that cannot run (Doctor failure, hook timeout, command not found) is a harness gap: fix the environment or report `inconclusive`;
-  - `gate_loosening` findings (required hooks removed or downgraded to optional, Doctor commands dropped) mean the PR weakened its own gates: report them as findings and never treat the loosened harness as the bar to `pass`.
+  - a gate that cannot run (Doctor failure, hook timeout, command not found) is a Harness gap: fix the environment or report `inconclusive`;
+  - `gate_loosening` findings (required hooks removed or downgraded to optional, Doctor commands dropped) mean the PR weakened its own gates: report them as findings and never treat the loosened Harness as the bar to `pass`.
 
 ### Frozen baselines (anti-shortcut)
 
 - Never regenerate a `visual_diff` baseline (`--update-snapshots`, `-u`, `UPDATE_SNAPSHOTS=1`) or raise a visual threshold to turn a failing visual check green. Run the hook exactly as committed; a pixel mismatch against a frozen baseline is a `reject`.
 - `gate_loosening.loosened_visual_hooks` or `visual_baseline_changes` means the PR regenerated, loosened, or tampered with a frozen baseline: report it as a finding and judge against the committed baseline.
-- Frozen `visual_diff` baselines must be regular tracked files, not symlinks. Committed or live symlinks matching `baseline_paths`, at a concrete prefix of `baseline_paths`, escaping the repository, or exposing matching baseline files fail closed, while unrelated non-baseline symlinks stay clean.
+- Frozen `visual_diff` baselines must be regular tracked files, not symlinks. Committed or live symlinks matching `baseline_paths`, at a concrete prefix of `baseline_paths`, escaping the Repository, or exposing matching baseline files fail closed, while unrelated non-baseline symlinks stay clean.
 
 ### Formal specs (`formal_spec`, fail closed)
 
@@ -76,7 +76,7 @@ Each `formal_spec` declares `covers`, a full-SHA `sync_commit`, `bounds` and a `
 | dead `covers` glob | `reject` |
 | unresolved `sync_commit` | `inconclusive` |
 | `formal_spec` that cannot run | `inconclusive` |
-| live schema v1 manifest or `invariant` hook | harness gap, never `pass` |
+| live schema v1 manifest or `invariant` hook | Harness gap, never `pass` |
 
 Never `pass` with these under `disclosed_limits`.
 
@@ -95,7 +95,7 @@ Before each scenario, establish the preconditions a real user or caller would ha
 
 ## Executable hidden scripts (long form)
 
-- Allowed script types: `.py`, `.js`, `.mjs`, `.cjs`, shipped in the card's hidden scenario directory. Run each exactly as the scenario says, from the checkout.
+- Allowed script types: `.py`, `.js`, `.mjs`, `.cjs`, shipped in the Card's hidden scenario directory. Run each exactly as the scenario says, from the checkout.
 - Allowed runners only: `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` (other `--with <pkg>` specifiers as stated) or `node <script>.mjs`.
 - Forbidden: `-c` / `-m` / `-e` / `--eval` / `--require` / `--import` flags, wildcards, `..` or `@argfile` operands.
 - Exit `0` is a pass; any nonzero exit (or a crash/timeout of the product it drives) is `verdict: "reject"`.
@@ -104,18 +104,18 @@ Before each scenario, establish the preconditions a real user or caller would ha
 
 ## Layer A / Layer B
 
-- Layer A (executable hidden scripts, acceptance commands and the harness Drive/hooks) always runs: in Phase 3a when a receipt is pinned to `head_sha`, otherwise on this card.
+- Layer A (executable hidden scripts, acceptance commands and the Harness Drive/hooks) always runs: in Phase 3a when a receipt is pinned to `head_sha`, otherwise on this Card.
 - `Layer B ... skipped`: every scenario was classified executable and no escalation boundary was touched, so prose/exploratory scenarios may be skipped; say so under `disclosed_limits`.
 - `Layer B ... required` (or no section): run every scenario.
 - A Layer A failure is a `reject` either way.
 
 ## Verdict detail
 
-- `pass`: only when every acceptance criterion and hidden scenario was actually executed and succeeded. Optional environment checks you could not reach may still be listed under `disclosed_limits`, but a skipped **required** scenario means the verdict is not `pass`.
-- `reject`: any scenario fails, crashes, or disagrees with expected observable behavior. A failure outranks unrunnable scenarios. Describe failures purely in terms of inputs, observed behavior, and expected behavior; never quote hidden scenario filenames or full scripts if they would let an implementer hardcode answers; summarize the failing behavioral contract instead.
+- `pass`: only when every acceptance criterion and hidden scenario was actually executed and succeeded. Optional environment checks you could not reach may still be listed under `disclosed_limits`, but a skipped **required** scenario means the Verdict is not `pass`.
+- `reject`: any scenario fails, crashes, or disagrees with expected observable behavior. A failure outranks unrunnable scenarios. Describe failures purely in terms of inputs, observed behavior, and expected behavior; never quote hidden scenario filenames or full scripts if they would let a Build worker hardcode answers; summarize the failing behavioral contract instead.
 - `inconclusive`: required scenarios could not run. Do not round it up to `pass`, do not omit it from `summary`, and list every skipped or unrunnable surface, scenario, or check under `disclosed_limits` with the exact reason and the command or step that failed to run.
-- Any verdict with a non-empty `disclosed_limits` must mention those limits in the card `summary`.
-- `verified-unreachable`: prove with a concrete command and its observed output that a required surface or scenario cannot be reached from the user's point of view in this environment (service down, credential absent, platform unsupported, no browser), and record it as `verified-unreachable: <scenario or surface> — <command> -> <observed output>`. A `verified-unreachable` required scenario makes the verdict `inconclusive`, never `pass`. It is outranked by `reject`: if any runnable scenario failed, the verdict is `reject` and the `verified-unreachable` entries stay listed under `disclosed_limits`. "I did not try" is not `verified-unreachable`; run the probe first.
+- Any Verdict with a non-empty `disclosed_limits` must mention those limits in the Card `summary`.
+- `verified-unreachable`: prove with a concrete command and its observed output that a required surface or scenario cannot be reached from the user's point of view in this environment (service down, credential absent, platform unsupported, no browser), and record it as `verified-unreachable: <scenario or surface> — <command> -> <observed output>`. A `verified-unreachable` required scenario makes the Verdict `inconclusive`, never `pass`. It is outranked by `reject`: if any runnable scenario failed, the Verdict is `reject` and the `verified-unreachable` entries stay listed under `disclosed_limits`. "I did not try" is not `verified-unreachable`; run the probe first.
 
 ## Full metadata example
 
@@ -139,5 +139,5 @@ Before each scenario, establish the preconditions a real user or caller would ha
 ## Error handling (long form)
 
 - **Build or startup fails:** return `verdict: "reject"` with the exact failing build/startup command and stderr output.
-- **No hidden scenarios exist (e.g., quick task):** execute the acceptance criteria and repository smoke/integration tests against the checked-out PR commit, then record `scenarios_run` accurately.
-- **Missing external credentials or unreachable deployment:** list each affected scenario under `disclosed_limits` and return `verdict: "inconclusive"` (or `reject` if anything runnable failed); block with `needs_input` only if zero meaningful verification could run.
+- **No hidden scenarios exist (e.g., quick task):** execute the acceptance criteria and Repository smoke/integration tests against the checked-out PR commit, then record `scenarios_run` accurately.
+- **Missing external credentials or unreachable deployment:** list each affected scenario under `disclosed_limits` and return `verdict: "inconclusive"` (or `reject` if anything runnable failed); block with `needs_input` only if zero meaningful Verify could run.

@@ -107,24 +107,24 @@ class TestProfileAndModels(unittest.TestCase):
 
         # The original five rules stay intact and in order.
         for rule in (
-            "1. Start every card by following the preloaded `factonio:*` skill instructions for your phase.",
-            "2. Stay strictly within the scope and information barrier of your card:",
-            "3. Verify claims with real commands and test output before completing a card.",
+            "1. Start every Card by following the preloaded `factonio:*` skill instructions for your Phase.",
+            "2. Stay strictly within the scope and Information Barrier of your Card:",
+            "3. Verify claims with real commands and test output before completing a Card.",
             "4. Keep comments and completion summaries concise and structured.",
             "5. Never invent secrets, never bypass CI gates,",
         ):
             self.assertIn(rule, soul)
 
         # Information barriers per phase are unchanged.
-        self.assertIn("Design cards read `spec.md` and the repo; never look for or read `holdout/` scenarios.", soul)
-        self.assertIn("Implementation cards read `spec.md`, approved `design/` artifacts (if linked), and code; never look for or read `holdout/` scenarios.", soul)
-        self.assertIn("Diff Check cards read `spec.md`, approved `design/` artifacts (if linked), and the PR diff; never read `holdout/`.", soul)
-        self.assertIn("never read `git diff` or implementation source files.", soul)
+        self.assertIn("Design Cards read the Specification (`spec.md`) and the Repository; never look for or read `holdout/` Holdouts.", soul)
+        self.assertIn("Build Cards read the Specification (`spec.md`), approved `design/` artifacts (if linked), and code; never look for or read `holdout/` Holdouts.", soul)
+        self.assertIn("Code Check Cards read the Specification (`spec.md`), approved `design/` artifacts (if linked), and the PR diff; never read `holdout/`.", soul)
+        self.assertIn("never read `git diff` or source files.", soul)
 
         # New execution contract adapted from pstack's worker.md.
         self.assertIn("## Execution Contract", soul)
         self.assertIn("acceptance bar is the whole bar", soul)
-        self.assertIn("reversible implementation choices", soul)
+        self.assertIn("reversible Build choices", soul)
         self.assertIn("record the rationale", soul)
         self.assertIn("product decisions, missing access, or irreversible risk", soul)
         self.assertIn("pre-existing base defects", soul)

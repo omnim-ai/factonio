@@ -915,7 +915,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         globs = [g for feat in manifest["feature_map"] for g in feat["paths"]]
         uncovered = [rel for rel in profile["source_files"] if not _any_match(globs, rel)]
         self.assertEqual(uncovered, [])
-        for rel in ("plugin.yaml", "dashboard/manifest.json", "skills/verify-blackbox/SKILL.md",
+        for rel in ("plugin.yaml", "dashboard/manifest.json", "skills/verify-behavior/SKILL.md",
                     ".agents/skills/update-readme-media/SKILL.md", "GLOSSARY.md"):
             self.assertTrue(_any_match(globs, rel), rel)
         surfaces_by_id = {f["id"]: f["surface"] for f in manifest["feature_map"]}
@@ -978,7 +978,7 @@ class TestBlackboxIsolationRecipe(unittest.TestCase):
     PROBE = 'printf "%s\\n%s\\n%s\\n" "$HERMES_HOME" "$HERMES_KANBAN_DB" "$HERMES_KANBAN_WORKSPACES_ROOT"'
 
     def _recipe(self) -> str:
-        text = (PLUGIN_ROOT / "skills" / "verify-blackbox" / "SKILL.md").read_text(encoding="utf-8")
+        text = (PLUGIN_ROOT / "skills" / "verify-behavior" / "SKILL.md").read_text(encoding="utf-8")
         return _fenced_block_after(text, "Pin an isolated Hermes home")
 
     def test_recipe_resolves_kanban_paths_inside_new_home(self):

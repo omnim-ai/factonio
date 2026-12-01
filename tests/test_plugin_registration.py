@@ -52,12 +52,16 @@ class TestPluginRegistration(unittest.TestCase):
                 "factonio:orchestrator",
                 "factonio:define",
                 "factonio:design",
-                "factonio:implement",
-                "factonio:verify-diff",
-                "factonio:verify-blackbox",
+                "factonio:build",
+                "factonio:verify-code",
+                "factonio:verify-behavior",
                 "factonio:verify-formal",
             }
-            self.assertTrue(expected_skills <= set(mgr._plugin_skills.keys()))
+            factonio_skills = {name for name in mgr._plugin_skills if name.startswith("factonio:")}
+            self.assertEqual(factonio_skills, expected_skills)
+            for retired in ("factonio:implement", "factonio:verify-diff", "factonio:verify-blackbox"):
+                self.assertNotIn(retired, mgr._plugin_skills)
+                self.assertIsNone(mgr.find_plugin_skill(retired))
             for qname in expected_skills:
                 p = mgr.find_plugin_skill(qname)
                 self.assertIsNotNone(p, f"Could not resolve {qname}")
@@ -206,7 +210,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**Empirical prototype rule:**",
             "**Throughput Checkpoint**",
             "**Blocking first steps:**",
-            "**Independent disjoint workstreams:**",
+            "**Independent disjoint Workstreams:**",
             "**Shared mutable state:**",
             "**Smallest safe decomposition:**",
             "**Binary-search hypothesis elimination:**",
@@ -232,8 +236,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         text = self._read("skills/design/SKILL.md")
         self._assert_all_in(text, (
             "## Core Principles",
-            "**Code holds facts (target repo first):**",
-            "discover and obey the repo's own design system, tokens, shared components, nearby screens",
+            "**Code holds facts (target Repository first):**",
+            "discover and obey the Repository's own design system, tokens, shared components, nearby screens",
             "fall back to the universal defaults",
             # 1. Flow-First Gate
             "**Flow-First Gate:**", "**Job:**", "**Who acts:**", "**One home per entity:**", "**Text path:**",
@@ -244,7 +248,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**Reuse-First Component Decision Tree:**", "state what the content is first",
             "**Use as-is**", "**Extend**", "**Extract into shared**", "2nd copy", "**Compose new in feature**",
             "product nouns out of generic primitives", "**Respect deliberate limits**", "**Stop Conditions:**",
-            "no raw hardcoded colors/radii/spacing/fonts when repo tokens exist",
+            "no raw hardcoded colors/radii/spacing/fonts when Repository tokens exist",
             "no local tweaked copies of shared components", "no wrapper boxes solely for padding, borders, or shadows",
             # 3. Universal Interaction, Layout & Copy Rules
             "**Universal Interaction, Layout & Copy Rules:**", "**Action emphasis:**",
@@ -290,7 +294,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "## Acceptance Criteria -> Behavior Map", "## Non-Goals", "## Pre-Completion Drift & Slop Self-Audit Checklist",
             "**Rendered = checked:**", "**Screenshot observations:**", "**CSS hypotheses:**",
             "## `kanban_complete` Metadata Schema", '"self_audit"', "## Error Handling (Long Form)",
-            "## Worked Example (Repo-Agnostic)", "discover and obey the target repository's own design system",
+            "## Worked Example (Repo-Agnostic)", "discover and obey the target Repository's own design system",
         ), "design reference")
         for state in self._DESIGN_STATES:
             self.assertIn(f"| {state.strip('`')} |", ref, f"design reference State Matrix is missing {state}")
@@ -300,10 +304,10 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                 self.assertNotIn(needle, body, f"{doc} leaks repo-specific {needle!r}")
 
     def test_implement_skill_rigor_sections_and_barrier(self):
-        text = self._read("skills/implement/SKILL.md")
+        text = self._read("skills/build/SKILL.md")
         self._assert_all_in(text, (
             "### 3c. Attack the Premise (Fix-Round Circuit Breaker)",
-            "**2 failed fix rounds against the same gate**",
+            "**2 failed Retries against the same gate**",
             "**2 consecutive rejections in the same module/subsystem**",
             "shared assumption",
             "### 3b. Triage PR Review Threads Skeptically",
@@ -328,16 +332,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("Never search for, open, or reference any `holdout/` directory", text)
 
     def test_implement_skill_pre_pr_verification_contract_and_spiral_breaker(self):
-        text = self._read("skills/implement/SKILL.md")
+        text = self._read("skills/build/SKILL.md")
         heading = "### 2a. Pre-PR Verification Contract"
-        self.assertLess(text.index("### 2. Implement and Verify Locally"), text.index(heading))
+        self.assertLess(text.index("### 2. Build and Verify Locally"), text.index(heading))
         self.assertLess(text.index(heading), text.index("### 2b. Pre-PR Code and Comment Hygiene"))
         contract = text.split(heading, 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(contract, (
             "**Pure Core vs Thin Shell:**", "No shadow policy in adapters", "**DB/Schema invariants:**",
             "**Gate & ratchet integrity:**", "**`MUST KILL` surprise comments:**",
             "hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json",
-            "hermes factonio harness audit . --json", "**Formal-spec awareness:**", "`covers`",
+            "hermes factonio harness audit . --json", "**Formal Check awareness:**", "`covers`",
             "**5-point fail-closed self-audit**", "NUL", "`-z`", "filemode", "symlink", "roll back",
             "CQS", "`sync_commit`",
         ), "implement 2a")
@@ -345,7 +349,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertNotIn("holdout", contract)
         premise = text.split("### 3c. Attack the Premise (Fix-Round Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(premise, (
-            "After **2 failed fix rounds against the same gate** or **2 consecutive rejections in the same "
+            "After **2 failed Retries against the same gate** or **2 consecutive rejections in the same "
             "module/subsystem**",
             "**Fix the defect class, not the reproducer:**", "sibling inputs and code paths",
         ), "implement 3c")
@@ -362,29 +366,29 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                                       "## Verification commands", "Zero Technical approach"), "define 2b")
         holdout = text.split("### 3. Author Hidden Holdout Checks", 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(holdout, ("**Strictly black-box executable:**", "AST inspection",
-                                      "**Per-unit scoping for multi-PR DAGs:**", "`inconclusive`"), "define 3")
+                                      "**Per-Unit scoping for multi-PR DAGs:**", "`inconclusive`"), "define 3")
         complete = text.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
         self.assertIn('"acceptance_path"', complete)
 
     def test_verify_blackbox_prefers_acceptance_md_and_scopes_units(self):
-        text = self._read("skills/verify-blackbox/SKILL.md")
+        text = self._read("skills/verify-behavior/SKILL.md")
         barrier = text.split("## Strict Information Barrier", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(barrier, ("`acceptance.md` when linked",
                                       "never open `spec.md` when `acceptance.md` is linked",
                                       "Goals & Acceptance Criteria of `spec.md`"), "verify-blackbox barrier")
         run = text.split("### 2. Run Acceptance and Holdout Scenarios", 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(run, ("`acceptance.md`", "do not open `spec.md` at all",
-                                  "stop before Technical approach", "**Per-unit scoping:**",
+                                  "stop before Technical approach", "**Per-Unit scoping:**",
                                   "never make this PR `reject` or `inconclusive`"), "verify-blackbox 2")
         self.assertLess(run.index("`acceptance.md`"), run.index("Goals and Acceptance Criteria section of `spec.md`"))
 
     def test_orchestrator_wires_verification_stack_phases_outside_merge_gate(self):
         text = self._read("skills/orchestrator/SKILL.md")
-        section3 = text.split("### 3. Fan-Out Implementation", 1)[1].split("### 4. Isolated Parallel Verification", 1)[0]
+        section3 = text.split("### 3. Fan-Out Build", 1)[1].split("### 4. Isolated Parallel Verify", 1)[0]
         self._assert_all_in(section3, ("**Verification-contract disclosure boundary:**",
                                        "`## Repo Verification Contract`", "`## Repo Verification Harness`",
-                                       "`acceptance.md`", "Diff Check gets `spec.md` only"), "orchestrator 3")
-        section4 = text.split("### 4. Isolated Parallel Verification", 1)[1].split("### 4b.", 1)[0]
+                                       "`acceptance.md`", "Code Check gets `spec.md` only"), "orchestrator 3")
+        section4 = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 4b.", 1)[0]
         self._assert_all_in(section4, (
             "**Formal upkeep:**", "`stale_formal_specs`", "`factonio:verify-formal`", "**Earned fast path:**",
             "`fast_path`", "`evaluate_verification_fast_path`", "Layer A always runs",
@@ -395,7 +399,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertNotIn(needle, merge_gate)
         ref = self._read("skills/orchestrator/references/workflow-reference.md")
         self._assert_all_in(ref, ("### Verification-contract disclosure boundary", "### Earned fast path",
-                                  "### Formal upkeep (`stale_formal_specs`", "### Fix-round spiral breaker",
+                                  "### Formal upkeep (`stale_formal_specs`", "### Retry spiral breaker",
                                   "`sync_commit`", "`pure_core_globs`"), "orchestrator reference")
 
     def test_all_bundled_skills_strictly_under_hard_token_budget(self):
@@ -409,7 +413,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                              ["estimated_tokens"], 4200)
 
     def test_implement_skill_bot_triage_and_safe_replies(self):
-        text = self._read("skills/implement/SKILL.md")
+        text = self._read("skills/build/SKILL.md")
         triage = text.split("### 3b. Triage PR Review Threads Skeptically", 1)[1].split("### 3c.", 1)[0]
         self._assert_all_in(triage, (
             "**Ask-by-default risk boundary:**",
@@ -428,7 +432,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "implement skill 3b")
 
     def test_verify_diff_skill_rigor_and_barrier(self):
-        text = self._read("skills/verify-diff/SKILL.md")
+        text = self._read("skills/verify-code/SKILL.md")
         self._assert_all_in(text, (
             "## Run-Proven Findings",
             "executable repro or test command and its observed output",
@@ -446,7 +450,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("Never search for, open, or read any `holdout/` directory.", text)
 
     def test_verify_blackbox_tri_state_verdicts_and_barrier(self):
-        text = self._read("skills/verify-blackbox/SKILL.md")
+        text = self._read("skills/verify-behavior/SKILL.md")
         self._assert_all_in(text, (
             "| `pass` |",
             "| `reject` |",
@@ -456,17 +460,17 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "Blocks auto-merge",
             "one of `pass`, `reject`, or `inconclusive`",
         ), "verify-blackbox skill")
-        self.assertIn("Never run `git diff`, `git show`, `gh pr diff`, or read implementation source files", text)
+        self.assertIn("Never run `git diff`, `git show`, `gh pr diff`, or read source files", text)
 
     def test_verify_blackbox_user_pov_and_verified_unreachable_rule(self):
-        text = self._read("skills/verify-blackbox/SKILL.md")
+        text = self._read("skills/verify-behavior/SKILL.md")
         self._assert_all_in(text, (
             "**Drive from the user's point of view.**",
             "**Fresh state:**",
             "**Real entrypoints only:**",
             "**Observe, don't assume:**",
             "**Common gotchas:**",
-            "**Live harness pass:**",
+            "**Live Harness pass:**",
             "`gate_loosening`",
             "**`verified-unreachable` reporting rule:**",
             '`verdict: "inconclusive"`, never `pass`',
@@ -544,8 +548,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
     def test_verify_diff_phase_3a_receipt_and_formal_gate_integrity(self):
         from factonio.eval_skills import score_skill_contract
 
-        text = self._read("skills/verify-diff/SKILL.md")
-        self.assertEqual(score_skill_contract("verify-diff", text)["failed"], [])
+        text = self._read("skills/verify-code/SKILL.md")
+        self.assertEqual(score_skill_contract("verify-code", text)["failed"], [])
         # The no-rerun contract precedes the checklist; the formal audit lives inside item 10.
         self.assertLess(text.index("### Phase 3a Receipt: No Duplicate Deterministic Work"),
                         text.index("## Review Checklist"))
@@ -553,7 +557,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         item10 = checklist.split("10. **Gate-Integrity Audit (mandatory):**", 1)[1].split("11. **Mode-specific", 1)[0]
         self.assertIn("**`.factonio/formal/` audit:**", item10)
         self.assertIn('"phase_3a_receipt"', text.split("## Output Format", 1)[1])
-        ref = self._read("skills/verify-diff/references/review-reference.md")
+        ref = self._read("skills/verify-code/references/review-reference.md")
         self._assert_all_in(ref, (
             "## Phase 3a receipt: no duplicate deterministic work (long form)",
             "### `.factonio/formal/` Gate-Integrity Audit", "`sensitivity_probes`", "`sync_commit` bump without matching proof",
@@ -564,13 +568,13 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
     def test_verify_blackbox_layer_b_only_under_phase_3a_receipt(self):
         from factonio.eval_skills import score_skill_contract
 
-        text = self._read("skills/verify-blackbox/SKILL.md")
-        self.assertEqual(score_skill_contract("verify-blackbox", text)["failed"], [])
+        text = self._read("skills/verify-behavior/SKILL.md")
+        self.assertEqual(score_skill_contract("verify-behavior", text)["failed"], [])
         heading = "## Layer B Only When Phase 3a Receipt Present"
         self.assertLess(text.index("## Strict Information Barrier"), text.index(heading))
         self.assertLess(text.index(heading), text.index("## Procedure"))
         self.assertIn("`phase_3a_receipt`", text.split("## Output Format", 1)[1])
-        ref = self._read("skills/verify-blackbox/references/harness-and-verdict-reference.md")
+        ref = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md")
         self._assert_all_in(ref, (
             "## Layer B only when a Phase 3a receipt is present (long form)", "DO NOT re-run",
             "`blackbox_mode: layer_a_deterministic`", "`scenario-NN`", "`phase_3a_receipt`",
@@ -582,7 +586,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
         text = self._read("skills/orchestrator/SKILL.md")
         self.assertEqual(score_skill_contract("orchestrator", text)["failed"], [])
-        section4 = text.split("### 4. Isolated Parallel Verification", 1)[1].split("### 4b.", 1)[0]
+        section4 = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 4b.", 1)[0]
         self.assertLess(section4.index("**Phase 3a (Deterministic Gate, zero-LLM):**"),
                         section4.index("**Phase 3b (AI Verification):**"))
         local = text.split("### 4b.", 1)[1].split("### 5.", 1)[0]
@@ -592,7 +596,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertNotIn(needle, merge_gate)
         ref = self._read("skills/orchestrator/references/workflow-reference.md")
         self._assert_all_in(ref, (
-            "### Two-stage Verification: Phase 3a Deterministic Gate, then Phase 3b AI Verification",
+            "### Two-stage Verify: Phase 3a Deterministic Gate, then Phase 3b AI Verification",
             "| `gate_verify_on_ci` | `rigor: standard` PR | `rigor: high` PR | Local branch (`publish_policy: ask`) |",
             "| `auto` (default) |", "| `always` |", "| `never` |", "`formal_verification.evaluate_ci_pre_gate`",
             "`derive_fast_path_from_receipt`", "`scenario_symptom_errors`", "`deterministic_verify` rows",
@@ -604,10 +608,10 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                                      "never repeat its checks"), "orchestrator prompt Phase 3a")
 
     def test_verify_diff_and_blackbox_fast_path_layer_sections(self):
-        diff = self._read("skills/verify-diff/SKILL.md")
+        diff = self._read("skills/verify-code/SKILL.md")
         self._assert_all_in(diff, ("## Earned Fast Path (`## Verification Mode`)", "**Gate-Integrity + Intent**",
                                    "escalates to the full checklist"), "verify-diff fast path")
-        bb = self._read("skills/verify-blackbox/SKILL.md")
+        bb = self._read("skills/verify-behavior/SKILL.md")
         self._assert_all_in(bb, ("**Layer A / Layer B split (`## Black-Box Execution Layers`):**",
                                  "Layer A (executable holdout scripts", "always runs", "`disclosed_limits`"),
                             "verify-blackbox layers")
@@ -625,7 +629,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`MERGED`",
             "`local_synced`",
             "**Fresh worker by default:**",
-            "**Attack the Premise on fix round 3:**",
+            "**Attack the Premise on Retry 3:**",
             "**Verdict continuity on mechanical rebases:**",
             "git patch-id --stable",
             "`verdict: inconclusive`",
@@ -634,12 +638,12 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         gate = text.split("### 5. Merge Gate", 1)[1]
         tiers = [gate.index(t) for t in ("**Merge conflicts**", "**Unresolved review threads:**", "**CI / status rollup:**", "**Merge gates:**")]
         self.assertEqual(tiers, sorted(tiers), "PR gate tiers out of priority order")
-        self.assertIn("Never open or quote `holdout/` files in Implementation briefs", text)
+        self.assertIn("Never open or quote `holdout/` files in Build briefs", text)
         self._assert_all_in(gate.split("## Decision Trail", 1)[0], (
             "`review_automation_running`",
             "`had_previous_passing_ci`",
             "gh run rerun <run_id> --failed",
-            "Never spawn a fix round for Tier 4 `approval_gates`",
+            "Never spawn a Retry for Tier 4 `approval_gates`",
             "`trunk_drift.policy`",
             "`overlap_rebase_required`",
             "`workflow_rebase_required`",
@@ -657,7 +661,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("**Rebase escalation cap:**", drift, "rebase cap must live under Tiered trunk drift")
 
     def test_verify_diff_gate_integrity_must_kill_ladder_and_dropped(self):
-        text = self._read("skills/verify-diff/SKILL.md")
+        text = self._read("skills/verify-code/SKILL.md")
         checklist = text.split("## Review Checklist", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(checklist, (
             "**Gate-Integrity Audit (mandatory):**",
@@ -679,18 +683,18 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "5. `reproduced in running app`",
         )]
         self.assertEqual(ladder, sorted(ladder), "certainty ladder rungs out of order")
-        self.assertIn("unauthorized gate loosening found by the Gate-Integrity Audit", text)
+        self.assertIn("unauthorized Gate Loosening found by the Gate-Integrity Audit", text)
         schema = text.split("## Output Format", 1)[1]
         self._assert_all_in(schema, ('"level": 4', '"dropped": [', '"hypothesis"', '"cleared_because"',
                                      '"gate_integrity"'), "verify-diff output schema")
 
     def test_orchestrator_reverify_tiering_and_trail_audit_live_outside_merge_gate(self):
         text = self._read("skills/orchestrator/SKILL.md")
-        section4 = text.split("### 4. Isolated Parallel Verification", 1)[1].split("### 5. Merge Gate", 1)[0]
+        section4 = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 5. Merge Gate", 1)[0]
         self._assert_all_in(section4, (
-            "**Smart fix-round re-verification (`rigor: \"high\"`):**",
+            "**Smart Retry re-Verify (`rigor: \"high\"`):**",
             "**Identical `git patch-id --stable`**",
-            "carry the panel verdict over",
+            "carry the panel Verdict over",
             "**Minor non-behavioral fix or mechanical conflict resolution**",
             "single cross-vendor re-check",
             "**New behavior, redesign, contract change, or large diff**",
@@ -699,7 +703,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "orchestrator section 4")
         trail_section = text.split("## Decision Trail", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(trail_section, (
-            "**Pre-handoff trail audit (multi-PR and `rigor: \"high\"` runs):**",
+            "**Pre-handoff Decision Trail audit (multi-PR and `rigor: \"high\"` runs):**",
             "hermes factonio trail --audit --tenant <t> --json",
             "different vendor family",
             "**Attention**",
@@ -710,7 +714,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("**Attention** list", handoffs)
         merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
         self.assertNotIn("trail --audit", merge_gate)
-        self.assertNotIn("Smart fix-round re-verification", merge_gate)
+        self.assertNotIn("Smart Retry re-Verify", merge_gate)
 
     def test_retro_prompt_maintains_rule_to_enforcer_ledger(self):
         from factonio import HARNESS_AUDIT_BLUEPRINT_PROMPT, RETRO_BLUEPRINT_PROMPT as prompt
@@ -731,7 +735,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertNotIn("Rule-to-Enforcer", HARNESS_AUDIT_BLUEPRINT_PROMPT)
         # The ladder is applied before ledger maintenance, and hardening cards precede the trail log.
         self.assertLess(prompt.index("Skill text last"), prompt.index("Ledger maintenance"))
-        self.assertLess(prompt.index("Hardening cards"), prompt.index("Record the outcome with `factonio_log_decision`"))
+        self.assertLess(prompt.index("Hardening Cards"), prompt.index("Record the outcome with `factonio_log_decision`"))
 
     def test_prompt_and_manifest_document_publish_policy(self):
         import factonio
@@ -754,12 +758,12 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         text = self._read("skills/orchestrator/SKILL.md")
         intake = text.split("### 1. Intake and Clarification", 1)[1].split("### 1b.", 1)[0]
         self._assert_all_in(intake, ("`publish_policy`", "`auto`", "`ask`", "--publish-policy ask"), "orchestrator intake")
-        local = text.split("### 4b. Local-First Verification and Publish (`publish_policy: ask`)", 1)[1].split("### 5.", 1)[0]
+        local = text.split("### 4b. Local-First Verify and Publish (`publish_policy: ask`)", 1)[1].split("### 5.", 1)[0]
         self._assert_all_in(local, (
             "factonio_spawn_verify(repo, tenant, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>",
             'rigor="high"',
             "factonio_evaluate_panel(panel_id=..., branch=<branch>)",
-            "bounded local fix rounds",
+            "bounded local Retries",
             "Human Handoff (Ketchup)",
             "`pr_title`",
             "`pr_body`",
@@ -778,14 +782,14 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("`publish_policy: ask`", handoffs)
 
     def test_implement_skill_local_only_delivery(self):
-        text = self._read("skills/implement/SKILL.md")
+        text = self._read("skills/build/SKILL.md")
         local = text.split("### 2d. Local-Only Delivery (`publish_policy: ask`)", 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(local, (
             "**NEVER run `git push` or `gh pr create`**",
             "`<= 40`-line briefing",
             "`branch`, `base_branch`, `head_sha`",
             "`pr_title`, and `pr_body`",
-            "**Local-only fix rounds:**",
+            "**Local-only Retries:**",
         ), "implement 2d")
         self.assertLess(text.index("### 2d."), text.index("### 3. Publish or Update the Pull Request"))
         complete = text.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
@@ -793,7 +797,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertIn(key, complete)
 
     def test_verify_skills_local_branch_mode_keeps_barriers(self):
-        diff = self._read("skills/verify-diff/SKILL.md")
+        diff = self._read("skills/verify-code/SKILL.md")
         local = diff.split("## Local Unpublished Branch Mode (`publish_policy: ask`)", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(local, (
             "`expected_head_sha`",
@@ -804,15 +808,15 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "never search for, open, or read any `holdout/` directory",
         ), "verify-diff local mode")
         self.assertIn("Never search for, open, or read any `holdout/` directory.", diff)
-        bb = self._read("skills/verify-blackbox/SKILL.md")
+        bb = self._read("skills/verify-behavior/SKILL.md")
         self._assert_all_in(bb, (
             "**Local unpublished branch mode (`publish_policy: ask`):**",
             "git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>",
-            "Verify `git rev-parse HEAD` equals the card's `head_sha`",
-            "`.factonio/` harness",
+            "Verify `git rev-parse HEAD` equals the Card's `head_sha`",
+            "`.factonio/` Harness",
             "never run `git diff`",
         ), "verify-blackbox local mode")
-        self.assertIn("Never run `git diff`, `git show`, `gh pr diff`, or read implementation source files", bb)
+        self.assertIn("Never run `git diff`, `git show`, `gh pr diff`, or read source files", bb)
 
     def test_docs_cover_publish_policy_and_gate(self):
         readme = self._read("README.md")
@@ -999,7 +1003,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         from factonio import SKILL_NAMES
         from factonio.eval_skills import measure_skill_bloat
 
-        disclosed = {"define", "design", "implement", "orchestrator", "verify-blackbox", "verify-diff"}
+        disclosed = {"define", "design", "build", "orchestrator", "verify-behavior", "verify-code"}
         self.assertLessEqual(disclosed, set(SKILL_NAMES))
         for skill in SKILL_NAMES:
             with self.subTest(skill=skill):
@@ -1016,6 +1020,79 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                     self._assert_reference_file(skill, rel)
                 if skill in disclosed:
                     self.assertTrue(viewed & linked, f"{skill} must link a reference via skill_view and markdown")
+
+
+class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
+    """Bundled skills, worker SOUL and prompts use GLOSSARY.md names; retired skill dirs stay gone."""
+
+    CANONICAL = ("orchestrator", "define", "design", "build", "verify-code", "verify-behavior", "verify-formal")
+    RETIRED_SKILLS = ("implement", "verify-diff", "verify-blackbox")
+    # Retired prose outside code spans; wire values such as `[verify:blackbox]` stay legal in backticks.
+    RETIRED_PROSE = re.compile(
+        r"Black-Box|Diff Check|Diff Verification|[Ff]ix[- ]rounds?|\bImplementation\b|\bDefinition\b|"
+        r"\bwork units?\b|verify panel"
+    )
+    CODE_SPAN = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
+
+    def _prose(self, text: str) -> str:
+        return self.CODE_SPAN.sub("", text)
+
+    def test_skill_dirs_and_frontmatter_names_are_canonical(self):
+        from factonio import SKILL_NAMES
+
+        self.assertEqual(SKILL_NAMES, self.CANONICAL)
+        on_disk = sorted(p.parent.name for p in (PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
+        self.assertEqual(on_disk, sorted(self.CANONICAL))
+        for retired in self.RETIRED_SKILLS:
+            self.assertFalse((PLUGIN_ROOT / "skills" / retired).exists(), retired)
+        for skill in self.CANONICAL:
+            head = (PLUGIN_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[1]
+            self.assertIn(f"\nname: {skill}\n", head)
+
+    def test_skills_and_references_use_glossary_terms(self):
+        retired_refs = ("factonio:implement", "factonio:verify-diff", "factonio:verify-blackbox",
+                        "skills/implement/", "skills/verify-diff/", "skills/verify-blackbox/")
+        for path in sorted((PLUGIN_ROOT / "skills").rglob("*.md")):
+            with self.subTest(path=str(path.relative_to(PLUGIN_ROOT))):
+                text = path.read_text(encoding="utf-8")
+                for ref in retired_refs:
+                    self.assertNotIn(ref, text)
+                self.assertEqual(self.RETIRED_PROSE.findall(self._prose(text)), [])
+        for skill, ref in (("build", "workflow-reference.md"), ("verify-code", "review-reference.md"),
+                           ("verify-behavior", "harness-and-verdict-reference.md")):
+            text = (PLUGIN_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn(f'skill_view(name="factonio:{skill}", file_path="references/{ref}")', text)
+
+    def test_orchestrator_prompt_uses_glossary_terms_and_keeps_tool_names(self):
+        import factonio
+
+        prompt = factonio.ORCHESTRATOR_PROMPT_SECTION
+        self.assertLess(len(prompt), 2900)
+        for term in ("Define", "Design", "Build", "Verify", "Code Check", "Behavior Check", "Merge Gate",
+                     "Decision Trail", "Retry", "Repository", "Workstream", "Unit"):
+            self.assertIn(term, prompt)
+        for tool in ("factonio_add_repo", "factonio_update_repo", "factonio_start", "factonio_spawn_design",
+                     "factonio_spawn_implement", "factonio_spawn_verify", "factonio_pr_gate", "factonio_merge_pr",
+                     "factonio_publish_pr", "factonio_restack_pr", "factonio_evaluate_panel", "factonio_spawn_arena",
+                     "factonio_evaluate_arena", "factonio_bootstrap_verify", "factonio_triage_issues",
+                     "factonio_log_decision"):
+            self.assertIn(tool, prompt)
+        self.assertEqual(self.RETIRED_PROSE.findall(self._prose(prompt)), [])
+
+    def test_blueprints_and_worker_soul_use_glossary_terms(self):
+        import factonio
+        from factonio.profile_setup import WORKER_SOUL_MD
+
+        for name in ("RETRO_BLUEPRINT_PROMPT", "HARNESS_AUDIT_BLUEPRINT_PROMPT", "ISSUE_INTAKE_BLUEPRINT_PROMPT"):
+            text = self._prose(getattr(factonio, name))
+            with self.subTest(prompt=name):
+                self.assertEqual(self.RETIRED_PROSE.findall(text), [])
+                self.assertNotRegex(text, r"\brepo\b|\bworkstream\b|decision trail|\[implement\]")
+        soul = self._prose(WORKER_SOUL_MD)
+        self.assertEqual(self.RETIRED_PROSE.findall(soul), [])
+        for term in ("Build Cards", "Code Check Cards", "Behavior Check Cards", "Information Barrier", "Worktree",
+                     "Acceptance Contract", "Holdouts"):
+            self.assertIn(term, soul)
 
 
 class TestMarketplaceCatalogReadiness(unittest.TestCase):

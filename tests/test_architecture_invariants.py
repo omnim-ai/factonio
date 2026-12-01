@@ -312,7 +312,7 @@ class TestLayeredDag(unittest.TestCase):
     def test_eval_skills_standalone_import_closure_is_stdlib_only(self):
         # `python3 -S` drops site-packages, so any non-stdlib import in eval_skills' closure fails here.
         proc = subprocess.run(
-            [sys.executable, "-S", str(ROOT / "tools" / "eval_skills.py"), "bloat", "skills/implement", "--json"],
+            [sys.executable, "-S", str(ROOT / "tools" / "eval_skills.py"), "bloat", "skills/build", "--json"],
             cwd=ROOT, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
