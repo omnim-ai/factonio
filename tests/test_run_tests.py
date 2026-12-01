@@ -320,3 +320,55 @@ class TestOrderingShardingAndCoverageNames(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_FAKE_NPX = """#!/bin/sh
+# Fails if another fake npx is mid-install: proves the warm-up never runs two installs at once.
+mkdir "$LOG_DIR/busy" || exit 9
+echo "$*" >> "$LOG_DIR/calls"
+sleep 0.2
+rmdir "$LOG_DIR/busy"
+exit "${NPX_EXIT:-0}"
+"""
+
+
+class TestNpxCacheWarmUp(unittest.TestCase):
+    def _fake_npx(self, tmp: str, exit_code: int = 0) -> dict[str, str]:
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        npx = bin_dir / "npx"
+        npx.write_text(_FAKE_NPX, encoding="utf-8")
+        npx.chmod(0o755)
+        return {**os.environ, "PATH": os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]), "LOG_DIR": tmp, "NPX_EXIT": str(exit_code)}
+
+    def test_pinned_packages_match_the_repository_pins(self):
+        from factonio.formal_verification import QUINT_PACKAGE
+        from factonio.harness_profiles import JSCPD
+
+        self.assertEqual(rt._NPX_PACKAGES, (QUINT_PACKAGE, JSCPD.split()[-1]))
+
+    def test_warm_up_installs_each_package_once_serially_and_tolerates_failures(self):
+        for exit_code in (0, 1):
+            with tempfile.TemporaryDirectory() as tmp:
+                rt.warm_npx_cache(Path(tmp), self._fake_npx(tmp, exit_code))
+                calls = (Path(tmp) / "calls").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(calls, [f"--yes {pkg} --version" for pkg in rt._NPX_PACKAGES])
+
+    def test_warm_up_is_a_no_op_without_npx(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt.subprocess, "run") as run:
+            rt.warm_npx_cache(Path(tmp), {"PATH": tmp})
+            run.assert_not_called()
+
+    def test_main_warms_only_before_a_parallel_multi_target_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = Path(tmp) / "tests"
+            tests.mkdir()
+            for name in ("test_a", "test_b"):
+                (tests / f"{name}.py").write_text("x = 1\n", encoding="utf-8")
+            cases = [(["-j", "2"], True), (["-j", "1"], False), (["-j", "2", "tests.test_a"], False)]
+            for argv, warmed in cases:
+                with mock.patch.object(rt, "warm_npx_cache") as warm, \
+                        mock.patch.object(rt, "run_suite", return_value=(0, [], 0.0)) as suite:
+                    self.assertEqual(rt.main(["--root", tmp, *argv]), 0)
+                self.assertEqual(warm.called, warmed, argv)
+                suite.assert_called_once()

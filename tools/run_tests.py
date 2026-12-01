@@ -11,7 +11,8 @@ cover exactly the same tests.
 Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, gives every
 target a private ``TMPDIR`` (removed afterwards), and puts a temporary ``factonio`` package symlink
 on ``PYTHONPATH`` so the suite runs cleanly from any git worktree or checkout directory name without
-mutating the repository tree.
+mutating the repository tree. Before a parallel multi-target run it installs the pinned ``npx``
+packages once, serially, so concurrent workers never race a cold ``~/.npm/_npx`` install.
 
 With ``--coverage-dir DIR``, every worker runs under ``coverage run --parallel-mode`` writing into
 ``DIR`` (outside the checkout), then combines the shards and exports ``DIR/coverage.json`` for
@@ -25,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,27 +63,45 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_watchdog_metrics_api",
 })
 
-# Measured heaviest targets (classes of expanded modules and whole modules) start first; the rest
-# follow by estimated weight in order_targets.
+# Heaviest targets first, in descending order of measured uncontended CI seconds (4-vCPU runner), so
+# the snake split of --shard I/N spreads them evenly; the rest follow by estimated weight in order_targets.
 _PRIORITY_TARGETS: tuple[str, ...] = (
     "tests.test_verification_stack_phase3.TestPhase3Dogfood",
     "tests.test_blackbox_layer_a",
-    "tests.test_phase_3a_gate",
-    "tests.test_generated_drift_restack",
-    "tests.test_recall_and_principles",
+    "tests.test_watchdog_metrics_api.TestInvestigationReportApi",
+    "tests.test_verify_harness.TestRepoDogfoodHarness",
     "tests.test_fast_path_formal",
+    "tests.test_verification_stack_phase4.TestSpawnVerificationFastPath",
+    "tests.test_recall_and_principles",
+    "tests.test_phase_3a_gate",
+    "tests.test_worktree_audit",
     "tests.test_verification_stack_phase2",
     "tests.test_arena",
-    "tests.test_verification_stack_phase4.TestSpawnVerificationFastPath",
-    "tests.test_orchestrator_unit_guards",
-    "tests.test_verify_harness.TestRepoDogfoodHarness",
+    "tests.test_local_publish_gate",
     "tests.test_verification_stack_phase1",
-    "tests.test_verify_harness.TestFrozenBaselinesAreRegularFiles",
-    "tests.test_verification_stack_phase4.TestFormalTraceCheckTool",
+    "tests.test_generated_drift_restack",
+    "tests.test_define_executable_tests",
+    "tests.test_orchestrator_unit_guards",
+    "tests.test_watchdog_liveness",
+    "tests.test_verify_panel",
+    "tests.test_workstream_modes",
     "tests.test_verification_stack_phase4.TestPanelConsensusDogfood",
+    "tests.test_phase_3a_core",
+    "tests.test_metrics_history",
+    "tests.test_watchdog_metrics_api.TestWorkstreamEnrichmentFailClosed",
+    "tests.test_verification_stack_phase4.TestVerifyFormalTrace",
+    "tests.test_metrics_api_watchdog_compat",
+    "tests.test_verify_harness.TestFrozenBaselinesAreRegularFiles",
+    "tests.test_mutation_hardening_core",
+    "tests.test_verification_stack_phase4.TestFormalTraceCheckTool",
 )
 _PRIORITY_TARGET_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_TARGETS)}
 _EXPAND_TIMEOUT_S = 120
+
+# Pinned packages tests run via `npx --yes`. Concurrent cold installs of one package race on the same
+# ~/.npm/_npx/<hash> directory (npm ENOTEMPTY), so main() installs each once before workers start.
+_NPX_PACKAGES: tuple[str, ...] = ("@informalsystems/quint@0.35.0", "jscpd@4.0.5")
+_NPX_WARM_TIMEOUT_S = 600
 
 # Runs inside the clean-room subprocess: argv = [out_json_path, json_module_list]. A module maps to
 # its per-class targets, or to null (run whole) when it defines load_tests, has no classes, fails to
@@ -288,6 +308,23 @@ def _module_sizes(root: Path, modules: list[str]) -> dict[str, int]:
         except OSError:
             sizes[module] = 0
     return sizes
+
+
+def warm_npx_cache(root: Path, env: dict[str, str]) -> None:
+    """Install each ``_NPX_PACKAGES`` entry into the npx cache, one at a time (no-op without ``npx``).
+
+    Best effort: a failed or offline install is left for the tests that need the package to report.
+    """
+    if shutil.which("npx", path=env.get("PATH")) is None:
+        return
+    for package in _NPX_PACKAGES:
+        try:
+            subprocess.run(
+                ["npx", "--yes", package, "--version"], cwd=str(root), env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_NPX_WARM_TIMEOUT_S, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
 
 
 def _build_env(alias_dir: Path) -> dict[str, str]:
@@ -547,6 +584,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not modules:
         print(f"No test modules found under {args.root / 'tests'}", file=sys.stderr)
         return 2
+    if args.workers > 1 and len(modules) > 1:
+        warm_npx_cache(args.root, dict(os.environ))
     code, results, wall = run_suite(
         args.root,
         modules,
