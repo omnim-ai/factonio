@@ -1,7 +1,7 @@
 import type { DecisionDraft, TrailDecision } from '../types/domain'
 import { barrierStr, isPlainRecord, mentionsHoldout, safeEvidence } from './barrier'
 import { DECISION_PRESETS, HUMAN_DECISION_PHASES, TRAIL_LIMIT } from './constants'
-import { phaseDisplayLabel } from './formatters'
+import { normalizeWirePhase, phaseDisplayLabel } from './formatters'
 import { decisionDraftFor, trailDecisions, trailPath } from './trail'
 
 // --- Log decision form -----------------------------------------------------------------------
@@ -40,7 +40,7 @@ export function decisionAttribution(form: { repo?: unknown; tenant?: unknown }) 
 // only when a human may log it.
 export function logDecisionDraft(target: TrailDecision | null, tenant: string | null | undefined): DecisionDraft {
   const draft = decisionDraftFor(target, tenant)
-  const keep = !!target && typeof target.phase === 'string' && HUMAN_DECISION_PHASES.includes(target.phase)
+  const keep = !!target && HUMAN_DECISION_PHASES.includes(normalizeWirePhase(target.phase))
   return { ...draft, phase: keep ? draft.phase : '' }
 }
 

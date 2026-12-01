@@ -2,7 +2,7 @@ import type { AuditFindingView, Card, AuditSummary, DecisionDraft, DecisionDraft
 import { GH_SLUG, barrierStr, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout } from './barrier'
 import { isCheckStatus, isCiPreGate, statusOf } from './checks'
 import { ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, TENANT_SLUG_RE, TIER1_RESULTS, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
-import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
+import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, normalizeWirePhase, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
 
 type Decision = TrailDecision | null | undefined
 
@@ -600,7 +600,7 @@ export function humanDecisionBody(f: LooseDecisionDraft | null | undefined, targ
 export function decisionDraftFor(target: Decision, tenant: string | null | undefined): DecisionDraft {
   if (!target) return { phase: 'gate', decision: '', why: '', result: '', repo: '', tenant: tenant || '', card_id: '', evidence: '', confirm: false }
   return {
-    phase: isHumanDecisionPhase(target.phase) ? target.phase : 'gate',
+    phase: isHumanDecisionPhase(normalizeWirePhase(target.phase)) ? normalizeWirePhase(target.phase) : 'gate',
     decision: `override_${String(target.decision || 'decision').replace(/^override_/, '')}`,
     why: '',
     result: '',
@@ -620,7 +620,7 @@ const presetMatches = (d: TrailDecision, preset: unknown, superseded: boolean, a
 // (decision, filters) -> shown? for one superseded-id set and audit-flagged id set.
 export function trailFilterPredicate(supersededIds: ReadonlySet<unknown>, auditIds: AuditIds): (d: TrailDecision, f: TrailFilters) => boolean {
   const isSup = (d: TrailDecision) => supersededIds.has(d.id)
-  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.tenant || d.tenant === f.tenant) && (!f.phase || d.phase === f.phase) &&
+  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.tenant || d.tenant === f.tenant) && (!f.phase || normalizeWirePhase(d.phase) === normalizeWirePhase(f.phase)) &&
     (f.showSup || !isSup(d)) && presetMatches(d, f.preset, isSup(d), auditIds) && decisionMatchesQuery(d, f.q)
 }
 
@@ -642,12 +642,12 @@ const isAwaitableDesign = (card: Card | null | undefined): card is Card =>
 
 // 'awaiting' | 'approved' | 'revising' | null for a finished design card. The newest active approval /
 // revision row for the card (or an unscoped design row in its workstream) decides; once a newer
-// Implementation card exists the design is taken as approved and no strip is shown.
+// Build card exists the design is taken as approved and no strip is shown.
 export function designApprovalState(card: Card | null | undefined, wsCards: readonly (Card | null | undefined)[] | null | undefined, trailRows: readonly Decision[] | null | undefined): 'awaiting' | 'approved' | 'revising' | null {
   if (!isAwaitableDesign(card)) return null
   const newest = designDecisionRows(card, trailRows).sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0]
   if (newest) return APPROVE_DESIGN_CODES.has(low(newest.decision)) ? 'approved' : 'revising'
-  if ((Array.isArray(wsCards) ? wsCards : []).some(c => c && c.phase === 'implement' && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id)) return null
+  if ((Array.isArray(wsCards) ? wsCards : []).some(c => c && normalizeWirePhase(c.phase) === 'implement' && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id)) return null
   return 'awaiting'
 }
 

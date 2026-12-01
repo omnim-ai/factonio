@@ -97,7 +97,8 @@ const laneIdList = (v: unknown): string[] => (Array.isArray(v) ? v.map(laneIdOf)
 
 const laneCount = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0)
 
-const SPAWN_LANE_KEYS = ['verify_diff_task_id', 'verify_blackbox_task_id', 'task_id']
+// Canonical Code Check / Behavior Check lane ids first, then the legacy keys older rows carry.
+const SPAWN_LANE_KEYS = ['verify_code_task_id', 'verify_behavior_task_id', 'verify_diff_task_id', 'verify_blackbox_task_id', 'task_id']
 
 // Adds the lanes one spawn_verify row recorded to `ids`; returns its expected lane count.
 function addSpawnLanes(ev: Evidence, ids: Set<string>) {

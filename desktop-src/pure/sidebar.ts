@@ -4,6 +4,7 @@ import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, Wo
 import { arrayOr, fieldOf } from './barrier'
 import { posInt } from './cards'
 import { REJECT_VERDICTS } from './constants'
+import { normalizeWirePhase } from './formatters'
 import { statusBucket } from './workstreams'
 
 /** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running. */
@@ -41,7 +42,7 @@ export const gateTone = (gate: Pick<UnitGate, 'state'> | null | undefined): Stag
 
 const PHASE_STAGE: Readonly<Record<string, UnitStage>> = { implement: 'build', 'verify-diff': 'code', 'verify-blackbox': 'behavior' }
 
-export const stageOfPhase = (phase: unknown): UnitStage | null => own(PHASE_STAGE, phase) ?? null
+export const stageOfPhase = (phase: unknown): UnitStage | null => own(PHASE_STAGE, normalizeWirePhase(phase)) ?? null
 
 export const isUnitStage = (v: unknown): v is UnitStage => typeof v === 'string' && (UNIT_STAGES as readonly string[]).includes(v)
 

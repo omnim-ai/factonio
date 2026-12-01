@@ -6,7 +6,7 @@ import type { Card, CheckPillar, CheckPillarKey, CheckPillarRow, CiPreGateView, 
 import { HEX_SHA, arrayOr, isPlainRecord, recordOr } from './barrier'
 import { latestCard, posInt } from './cards'
 import { CI_PREGATE_OPTIONS } from './constants'
-import { low, plural, trailMs } from './formatters'
+import { low, normalizeWirePhase, plural, trailMs } from './formatters'
 import { checkValues, parseRatio } from './pipeline'
 
 type Wire = Readonly<Record<string, unknown>>
@@ -256,7 +256,7 @@ function ciPillar(n: NormalizedGate, state: string): UnitChecks['ci'] {
 // A Unit whose newest Build started after the receipt is a Retry whose checks have not run yet.
 function buildAfterGate(unit: UnitCheckTarget, n: NormalizedGate) {
   const gateAt = trailMs(n.ts)
-  const impl = latestCard(arrayOr(unit.cards).filter((c): c is Card => isPlainRecord(c) && c.phase === 'implement'))
+  const impl = latestCard(arrayOr(unit.cards).filter((c): c is Card => isPlainRecord(c) && normalizeWirePhase(c.phase) === 'implement'))
   return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt
 }
 

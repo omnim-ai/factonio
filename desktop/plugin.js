@@ -6,6 +6,7 @@ var PANE_ID = "factonio:pane";
 var CARDS_POLL_MS = 15000;
 var PHASE_ORDER = ["define", "design", "implement", "verify", "watchdog"];
 var PHASE_DISPLAY = { implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check" };
+var WIRE_PHASE_ALIASES = { build: "implement", "verify-code": "verify-diff", "verify-behavior": "verify-blackbox" };
 var PLUGIN_SETTINGS_ROUTE = "/settings?tab=plugins&plugin=factonio";
 var PAGE_TABS = ["overview", "decisions", "repositories"];
 var PAGE_TAB_LABELS = { overview: "Overview", decisions: "Decisions", repositories: "Repositories" };
@@ -113,7 +114,7 @@ var RANGES = ["1d", "3d", "7d", "30d", "90d", "all"];
 var RANGE_LABEL = { "1d": "Last 24 hours", "3d": "Last 3 days", "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days", all: "All time" };
 var PHASE_DURATION_ROWS = ["define", "design", "implement", "verify-diff", "verify-blackbox"];
 var QUEUED = new Set(["ready", "todo", "review"]);
-var PHASE_LABEL = { define: "define", design: "design", implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check", other: "other" };
+var PHASE_LABEL = { define: "define", design: "design", implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check", other: "other", build: "build", "verify-code": "code check", "verify-behavior": "behavior check" };
 var PHASE_RANK = { define: 0, design: 1, implement: 2, "verify-diff": 3, "verify-blackbox": 4, other: 5 };
 var WS_RANK = { attention: 0, active: 1, completed: 2 };
 var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
@@ -1426,8 +1427,12 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 function auxModelRoute(phase) {
   return `/settings?tab=config:model&aux=factonio_${phase}`;
 }
-function phaseDisplayLabel(phase) {
+function normalizeWirePhase(phase) {
   const s = typeof phase === "string" ? phase : "";
+  return Object.hasOwn(WIRE_PHASE_ALIASES, s) ? WIRE_PHASE_ALIASES[s] : s;
+}
+function phaseDisplayLabel(phase) {
+  const s = normalizeWirePhase(phase);
   return Object.hasOwn(PHASE_DISPLAY, s) ? PHASE_DISPLAY[s] : s;
 }
 var DEFAULT_AUX_MODEL_ROUTE = auxModelRoute("define");
@@ -1893,7 +1898,7 @@ function ciPillar(n, state) {
 }
 function buildAfterGate(unit, n) {
   const gateAt = trailMs(n.ts);
-  const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && c.phase === "implement"));
+  const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "implement"));
   return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt;
 }
 function checksLead(n, status, fastPath, pillars) {
@@ -2913,7 +2918,7 @@ function decisionDraftFor(target, tenant) {
   if (!target)
     return { phase: "gate", decision: "", why: "", result: "", repo: "", tenant: tenant || "", card_id: "", evidence: "", confirm: false };
   return {
-    phase: isHumanDecisionPhase(target.phase) ? target.phase : "gate",
+    phase: isHumanDecisionPhase(normalizeWirePhase(target.phase)) ? normalizeWirePhase(target.phase) : "gate",
     decision: `override_${String(target.decision || "decision").replace(/^override_/, "")}`,
     why: "",
     result: "",
@@ -2928,7 +2933,7 @@ var OPTIONAL_DECISION_FIELDS = ["result", "repo", "tenant", "card_id", "evidence
 var presetMatches = (d, preset, superseded, auditIds) => preset === "all" ? true : preset === "key" ? !isRoutineDecision(d) : isAttentionDecision({ ...d, is_superseded: superseded }, auditIds);
 function trailFilterPredicate(supersededIds, auditIds) {
   const isSup = (d) => supersededIds.has(d.id);
-  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.tenant || d.tenant === f.tenant) && (!f.phase || d.phase === f.phase) && (f.showSup || !isSup(d)) && presetMatches(d, f.preset, isSup(d), auditIds) && decisionMatchesQuery(d, f.q);
+  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.tenant || d.tenant === f.tenant) && (!f.phase || normalizeWirePhase(d.phase) === normalizeWirePhase(f.phase)) && (f.showSup || !isSup(d)) && presetMatches(d, f.preset, isSup(d), auditIds) && decisionMatchesQuery(d, f.q);
 }
 var APPROVE_DESIGN_CODES = new Set(["approve_design", "design_approved"]);
 var REVISE_DESIGN_CODES = new Set(["request_design_revision", "design_revision_requested"]);
@@ -2942,7 +2947,7 @@ function designApprovalState(card, wsCards, trailRows) {
   const newest = designDecisionRows(card, trailRows).sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0];
   if (newest)
     return APPROVE_DESIGN_CODES.has(low(newest.decision)) ? "approved" : "revising";
-  if ((Array.isArray(wsCards) ? wsCards : []).some((c) => c && c.phase === "implement" && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id))
+  if ((Array.isArray(wsCards) ? wsCards : []).some((c) => c && normalizeWirePhase(c.phase) === "implement" && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id))
     return null;
   return "awaiting";
 }
@@ -3280,7 +3285,7 @@ var laneIdOf = (l) => {
 };
 var laneIdList = (v) => Array.isArray(v) ? v.map(laneIdOf).filter((id) => Boolean(id)) : [];
 var laneCount = (v) => typeof v === "number" && Number.isInteger(v) && v > 0 ? v : 0;
-var SPAWN_LANE_KEYS = ["verify_diff_task_id", "verify_blackbox_task_id", "task_id"];
+var SPAWN_LANE_KEYS = ["verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id", "verify_blackbox_task_id", "task_id"];
 function addSpawnLanes(ev, ids) {
   for (const l of arrayOr(ev.panel_lanes)) {
     if (!l || typeof l !== "object")
@@ -6029,7 +6034,7 @@ function decisionAttribution(form) {
 }
 function logDecisionDraft(target, tenant) {
   const draft = decisionDraftFor(target, tenant);
-  const keep = !!target && typeof target.phase === "string" && HUMAN_DECISION_PHASES.includes(target.phase);
+  const keep = !!target && HUMAN_DECISION_PHASES.includes(normalizeWirePhase(target.phase));
   return { ...draft, phase: keep ? draft.phase : "" };
 }
 function groupRepoFilterOptions(options, registered) {
@@ -7920,7 +7925,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
       ...tenant ? [tenant] : []
     ])].filter((t) => !mentionsHoldout(t)).sort();
     const knownPhases = new Set(TRAIL_PHASE_ORDER);
-    const extraPhases = [...new Set([...all.map((d) => d.phase).filter(isTruthyText), ...phase ? [phase] : []])].filter((p) => !knownPhases.has(p) && !mentionsHoldout(p)).sort();
+    const extraPhases = [...new Set([...all.map((d) => normalizeWirePhase(d.phase)).filter(isTruthyText), ...phase ? [normalizeWirePhase(phase)] : []])].filter((p) => !knownPhases.has(p) && !mentionsHoldout(p)).sort();
     return { repoOpts, registeredRepos: registered.map((r) => r?.slug).filter(isTruthyText), tenantOpts, extraPhases };
   }, [all, registered, summary.by_tenant, repo, tenant, phase]);
   const byTenantRows = useMemo(() => groupBy(all.filter((d) => d.tenant), (d) => d.tenant), [all]);
@@ -7945,8 +7950,10 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
   const scope = useMemo(() => {
     const rows = all.filter((d) => (!repo || d.repo_slug === repo) && (!tenant || d.tenant === tenant));
     const phases = new Map;
-    for (const d of rows)
-      phases.set(d.phase, (phases.get(d.phase) || 0) + 1);
+    for (const d of rows) {
+      const p = normalizeWirePhase(d.phase);
+      phases.set(p, (phases.get(p) || 0) + 1);
+    }
     return {
       n: rows.length,
       phases,
@@ -8857,11 +8864,15 @@ function FactonioSettingsPage({ ctx }) {
 }
 
 // desktop-src/pure/publish.ts
+var isVerifyPhase = (phase) => {
+  const p = normalizeWirePhase(phase);
+  return p === "verify-diff" || p === "verify-blackbox";
+};
 function isLocalLaneFor(c, target, sha, repo) {
   if (!c)
     return false;
   const lt = c.local_target;
-  if (!lt || c.phase !== "verify-diff" && c.phase !== "verify-blackbox")
+  if (!lt || !isVerifyPhase(c.phase))
     return false;
   return lt.branch === target.branch && low(lt.head_sha) === sha && (!repo || !lt.repo || low(lt.repo) === repo);
 }
@@ -8873,7 +8884,7 @@ function panelVerification(panelIds, panels, lanes) {
   return { verified: false, mode: "panel", label: `Panel ${p?.consensus || "pending"}`, reason: "The verification panel has not reached a pass consensus.", lanes };
 }
 function standardVerification(standard, lanes) {
-  const passed = (ph) => standard.some((c) => c.phase === ph && c.status === "done" && verdictTone(c.verdict) === "pass");
+  const passed = (ph) => standard.some((c) => normalizeWirePhase(c.phase) === ph && c.status === "done" && verdictTone(c.verdict) === "pass");
   const allDone = standard.every((c) => c.status === "done" && verdictTone(c.verdict) === "pass");
   if (passed("verify-diff") && passed("verify-blackbox") && allDone)
     return { verified: true, mode: "standard", label: "Code Check PASS · Behavior Check PASS", reason: "", lanes };
@@ -8914,7 +8925,7 @@ function publishEligibility(card, wsCards, panels) {
     return { eligible: false, reason: "no-local-target" };
   if (card.pr)
     return { eligible: false, reason: "has-pr" };
-  if (card.phase === "verify-diff" || card.phase === "verify-blackbox")
+  if (isVerifyPhase(card.phase))
     return { eligible: false, reason: "verify-card" };
   const target = publishTargetOf(card.local_target);
   if (!target)
@@ -9022,6 +9033,7 @@ function cardRank(c, wsCards) {
   return 3;
 }
 var UNIT_PHASES = new Set(["implement", "verify-diff", "verify-blackbox"]);
+var phaseOf = (c) => normalizeWirePhase(c?.phase);
 var byChrono = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? "").localeCompare(String(b.id ?? ""));
 function cardIndex(cards) {
   const m = new Map;
@@ -9035,7 +9047,7 @@ function prUnitKey(pr) {
     return null;
   return `pr:${low(barrierStr(pr.repo) || "")}#${pr.number}`;
 }
-var isUnitCard = (card) => !!card && typeof card === "object" && UNIT_PHASES.has(card.phase);
+var isUnitCard = (card) => !!card && typeof card === "object" && UNIT_PHASES.has(phaseOf(card));
 function targetUnitKey(card) {
   const pr = prUnitKey(card.pr);
   if (pr)
@@ -9078,7 +9090,7 @@ function resolveUnitKey(card, byId, seen, active) {
   const inherited = parentUnitKey(card, byId, seen, active);
   if (inherited)
     return inherited;
-  return card.phase === "implement" ? `card:${card.id}` : "unlinked";
+  return phaseOf(card) === "implement" ? `card:${card.id}` : "unlinked";
 }
 function deliveryUnitKey(card, cardsById, seen = new Set) {
   if (!isUnitCard(card))
@@ -9104,7 +9116,7 @@ function unitCardsOf(c, wsCards) {
   return list.filter((o) => keys.get(o) === k);
 }
 function supersedes(o, card) {
-  return isCardObj(o) && o !== card && o.id !== card.id && (o.phase === "implement" || o.phase === card.phase) && byChrono(o, card) > 0 && !(card.panel_id && o.panel_id === card.panel_id);
+  return isCardObj(o) && o !== card && o.id !== card.id && (phaseOf(o) === "implement" || phaseOf(o) === phaseOf(card)) && byChrono(o, card) > 0 && !(card.panel_id && o.panel_id === card.panel_id);
 }
 function isSupersededVerdict(card, unitCards) {
   if (!card)
@@ -9160,13 +9172,13 @@ function roundIndexOf(c, roundOf, impls) {
 }
 function computeUnitRounds(unitCards) {
   const cards = (Array.isArray(unitCards) ? unitCards : []).filter(isCardObj).sort(byChrono);
-  const impls = cards.filter((c) => c.phase === "implement");
+  const impls = cards.filter((c) => phaseOf(c) === "implement");
   if (!impls.length)
     return cards.length ? [{ index: 0, label: "Round 1", implCard: null, verifyCards: cards, cards }] : [];
   const rounds = impls.map((implCard, index) => ({ index, label: index === 0 ? "Round 1" : `Retry ${index}`, implCard, verifyCards: [], cards: [implCard] }));
   const roundOf = new Map(impls.map((c, i) => [String(c.id), i]));
   for (const c of cards) {
-    if (c.phase === "implement")
+    if (phaseOf(c) === "implement")
       continue;
     const i = roundIndexOf(c, roundOf, impls);
     rounds[i].verifyCards.push(c);
@@ -9182,7 +9194,7 @@ function phaseLanes(cs) {
 }
 function activeVerifyLanes(round) {
   const vc = arrayOr(fieldOf(round, "verifyCards")).filter(isCardObj);
-  const lanesOf = (ph) => phaseLanes(vc.filter((c) => c.phase === ph));
+  const lanesOf = (ph) => phaseLanes(vc.filter((c) => phaseOf(c) === ph));
   return { "verify-diff": lanesOf("verify-diff"), "verify-blackbox": lanesOf("verify-blackbox") };
 }
 var lanesPanelId = (lanes) => lanes.length && lanes[0].panel_id ? String(lanes[0].panel_id) : null;
@@ -9265,7 +9277,7 @@ function buildNodeState(impls, cards, panels) {
 function computeUnitFlow(unit, panels, isMerged, maxFixRounds, checks = null) {
   const { cards, rounds } = flowCards(unit);
   const active = activeVerifyLanes(rounds[rounds.length - 1]);
-  const impls = cards.filter((c) => !!c && c.phase === "implement");
+  const impls = cards.filter((c) => !!c && phaseOf(c) === "implement");
   const ck = checks && typeof checks === "object" ? checks : null;
   const x = { active, cards, rounds, panels, isMerged, ck };
   const diff = verifyNodeState("verify-diff", x);
@@ -9306,7 +9318,7 @@ function attentionStatus(cards, wsCards) {
   return { state: "attention", tone: "bad", badge: rej ? "Rejected" : "Blocked", word: rej ? "rejected" : "blocked" };
 }
 function runningStatus(running) {
-  const impl = running.phase === "implement";
+  const impl = phaseOf(running) === "implement";
   return { state: "running", tone: "info", badge: impl ? "Building" : "Verifying", word: impl ? "building" : "verifying" };
 }
 function checksHoldStatus(checks) {
@@ -9358,7 +9370,7 @@ var wsGates = (wsMeta) => fieldOf(recordOr(wsMeta), "deterministic_gates");
 function buildUnit(key, cards, wsCards, o) {
   const kind = unitKindOf(key);
   const pr = unitPr(key, cards);
-  const impls = cards.filter((c) => c.phase === "implement");
+  const impls = cards.filter((c) => phaseOf(c) === "implement");
   const titleCard = impls[0] || cards[0];
   const rounds = computeUnitRounds(cards);
   const merged = kind === "pr" && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows);
@@ -9522,9 +9534,10 @@ function matchStatus(c, f, wsCards) {
 function matchPhase(c, f) {
   if (f === "all")
     return true;
+  const p = phaseOf(c);
   if (f === "verify")
-    return c.phase === "verify-diff" || c.phase === "verify-blackbox";
-  return c.phase === f;
+    return p === "verify-diff" || p === "verify-blackbox";
+  return p === f;
 }
 function statusCounts(scoped, byTenant) {
   const n = { all: scoped.length, active: 0, attention: 0, done: 0 };
@@ -9544,12 +9557,15 @@ function groupWorkstreams(byTenant, visible, repos) {
   }).sort((a, b) => WS_RANK[a.state] - WS_RANK[b.state] || latest(b.wsCards) - latest(a.wsCards));
 }
 function sortCards(list, wsCards) {
-  return [...list].sort((a, b) => cardRank(a, wsCards) - cardRank(b, wsCards) || (PHASE_RANK[String(a.phase)] ?? 5) - (PHASE_RANK[String(b.phase)] ?? 5) || (a.created_at || 0) - (b.created_at || 0));
+  return [...list].sort((a, b) => cardRank(a, wsCards) - cardRank(b, wsCards) || (PHASE_RANK[phaseOf(a)] ?? 5) - (PHASE_RANK[phaseOf(b)] ?? 5) || (a.created_at || 0) - (b.created_at || 0));
 }
 var cardTitle = (c) => barrierStr(stripTag(c.title)) || PHASE_LABEL[String(c.phase)] || "task";
 var VERIFY_SPOTLIGHT_LABEL = { "verify-diff": "Code Check", "verify-blackbox": "Behavior Check" };
 var PANEL_SUFFIX = /\s*\[panel:[^\]]+\]\s*$/i;
-var verifySpotLabel = (phase) => typeof phase === "string" && Object.hasOwn(VERIFY_SPOTLIGHT_LABEL, phase) ? VERIFY_SPOTLIGHT_LABEL[phase] : null;
+var verifySpotLabel = (phase) => {
+  const p = normalizeWirePhase(phase);
+  return Object.hasOwn(VERIFY_SPOTLIGHT_LABEL, p) ? VERIFY_SPOTLIGHT_LABEL[p] ?? null : null;
+};
 var phaseSpotLabel = (phase) => (typeof phase === "string" && Object.hasOwn(PHASE_LABEL, phase) ? PHASE_LABEL[phase] : null) || "task";
 function addPrRefs(refs, repo, n) {
   if (!posInt(n))
@@ -9585,7 +9601,7 @@ function unitTargetRefs(unit, card) {
 }
 function hasVerifyTwin(c, cleaned, spotCards) {
   const same = low(cleaned);
-  return arrayOr(spotCards).some((o) => isCardObj(o) && o !== c && !!verifySpotLabel(o.phase) && o.phase !== c.phase && low(barrierStr(stripTag(o.title)) || "") === same);
+  return arrayOr(spotCards).some((o) => isCardObj(o) && o !== c && !!verifySpotLabel(o.phase) && phaseOf(o) !== phaseOf(c) && low(barrierStr(stripTag(o.title)) || "") === same);
 }
 function spotlightCardTitle(card, unit, spotCards) {
   const c = card && typeof card === "object" ? card : {};
@@ -9696,7 +9712,7 @@ var checksTone = (status, fastPath) => fastPath === true ? "ok" : own(CHECKS_TON
 var GATE_TONE = { merged: "ok", ready: "warn", running: "run" };
 var gateTone = (gate) => own(GATE_TONE, gate?.state) ?? "wait";
 var PHASE_STAGE = { implement: "build", "verify-diff": "code", "verify-blackbox": "behavior" };
-var stageOfPhase = (phase) => own(PHASE_STAGE, phase) ?? null;
+var stageOfPhase = (phase) => own(PHASE_STAGE, normalizeWirePhase(phase)) ?? null;
 var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
 function defaultUnitStage(urgentPhases, checksStatus, publishReady) {
   for (const phase of arrayOr(urgentPhases)) {
@@ -13903,6 +13919,7 @@ export {
   matchStatus,
   mergeMethodHint,
   mergedVerifyFallback,
+  normalizeWirePhase,
   panelMemberVendorPill,
   parseInlineCodeSpans,
   parseInlineMarkdown,

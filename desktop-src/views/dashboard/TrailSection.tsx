@@ -6,7 +6,7 @@ import { host, useEffect, useMemo, useQuery, useQueryClient, useRef } from '../.
 import { Icon } from '../../components/Icons'
 import { mentionsHoldout } from '../../pure/barrier'
 import { DH_MAX_LIMIT, DH_PAGE, SIGNAL_PRESETS, TRAIL_LIMIT, TRAIL_PHASE_ORDER } from '../../pure/constants'
-import { fmtTrailClock, groupBy, phaseDisplayLabel, plural } from '../../pure/formatters'
+import { fmtTrailClock, groupBy, normalizeWirePhase, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { decisionTitle, trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
 import { mergeDecisionPages, trailQueryPlan, withFilteredPage } from '../../pure/decisions'
@@ -223,7 +223,8 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
       ...(tenant ? [tenant] : [])
     ])].filter(t => !mentionsHoldout(t)).sort()
     const knownPhases = new Set<unknown>(TRAIL_PHASE_ORDER)
-    const extraPhases = [...new Set([...all.map(d => d.phase).filter(isTruthyText), ...(phase ? [phase] : [])])].filter(p => !knownPhases.has(p) && !mentionsHoldout(p)).sort()
+    // Canonical wire phases (`build`, ...) fold into their legacy option instead of a duplicate "Other" entry.
+    const extraPhases = [...new Set([...all.map(d => normalizeWirePhase(d.phase)).filter(isTruthyText), ...(phase ? [normalizeWirePhase(phase)] : [])])].filter(p => !knownPhases.has(p) && !mentionsHoldout(p)).sort()
     return { repoOpts, registeredRepos: registered.map(r => r?.slug).filter(isTruthyText), tenantOpts, extraPhases }
   }, [all, registered, summary.by_tenant, repo, tenant, phase])
   const byTenantRows = useMemo(() => groupBy(all.filter(d => d.tenant), (d: TrailDecision) => d.tenant), [all])
@@ -246,7 +247,10 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   const scope = useMemo(() => {
     const rows = all.filter(d => (!repo || d.repo_slug === repo) && (!tenant || d.tenant === tenant))
     const phases = new Map<unknown, number>()
-    for (const d of rows) phases.set(d.phase, (phases.get(d.phase) || 0) + 1)
+    for (const d of rows) {
+      const p = normalizeWirePhase(d.phase)
+      phases.set(p, (phases.get(p) || 0) + 1)
+    }
     return {
       n: rows.length,
       phases,

@@ -26,18 +26,25 @@ describe('phase glossary and tabs', () => {
   test('phase order and display words', () => {
     expect(C.PHASE_ORDER).toEqual(['define', 'design', 'implement', 'verify', 'watchdog'])
     expect(C.PHASE_DISPLAY).toEqual({ implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' })
+    expect(C.WIRE_PHASE_ALIASES).toEqual({ build: 'implement', 'verify-code': 'verify-diff', 'verify-behavior': 'verify-blackbox' })
     expect(C.PAGE_TABS).toEqual(['overview', 'decisions', 'repositories'])
     expect(C.PAGE_TAB_LABELS).toEqual({ overview: 'Overview', decisions: 'Decisions', repositories: 'Repositories' })
   })
   test('phase labels, ranks and duration rows', () => {
     expect(C.PHASE_DURATION_ROWS).toEqual(['define', 'design', 'implement', 'verify-diff', 'verify-blackbox'])
-    expect(C.PHASE_LABEL).toEqual({ define: 'define', design: 'design', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check', other: 'other' })
+    expect(C.PHASE_LABEL).toEqual({
+      define: 'define', design: 'design', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check', other: 'other',
+      build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check'
+    })
     expect(C.PHASE_RANK).toEqual({ define: 0, design: 1, implement: 2, 'verify-diff': 3, 'verify-blackbox': 4, other: 5 })
     expect(C.WS_RANK).toEqual({ attention: 0, active: 1, completed: 2 })
     expect(C.HIST_KIND).toEqual({ implement: 'BUILD', 'verify-diff': 'CODE', 'verify-blackbox': 'BEHAVIOR' })
     expect(C.HIST_NAME).toEqual({ implement: 'Build', 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' })
     expect(C.WS_GLYPH).toEqual({ attention: 'attention', active: 'running', completed: 'check' })
     expect(C.WS_TONE).toEqual({ attention: 'attention', active: 'running', completed: 'done' })
+  })
+  test('every canonical wire phase labels like its legacy phase', () => {
+    for (const [canon, legacy] of Object.entries(C.WIRE_PHASE_ALIASES)) expect(C.PHASE_LABEL[canon]).toBe(C.PHASE_LABEL[legacy]!)
   })
   test('property: every duration row has a label and a strictly increasing rank', () => {
     fc.assert(fc.property(fc.integer({ min: 1, max: C.PHASE_DURATION_ROWS.length - 1 }), i => {

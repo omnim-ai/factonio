@@ -14,6 +14,9 @@ export const PHASE_ORDER = ['define', 'design', 'implement', 'verify', 'watchdog
 // Display-only phase glossary: wire slugs stay `implement` / `verify-diff` / `verify-blackbox`.
 export const PHASE_DISPLAY: Readonly<Record<string, string>> = { implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' }
 
+// Canonical GLOSSARY.md wire phases (new cards and `trail.db` rows) -> the legacy internal phase both eras share.
+export const WIRE_PHASE_ALIASES: Readonly<Record<string, string>> = { build: 'implement', 'verify-code': 'verify-diff', 'verify-behavior': 'verify-blackbox' }
+
 // Hermes `pluginSettingsHref('factonio')`: Settings → Plugins → Factonio.
 export const PLUGIN_SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
 
@@ -156,7 +159,7 @@ export const PHASE_DURATION_ROWS = ['define', 'design', 'implement', 'verify-dif
 
 export const QUEUED = new Set(['ready', 'todo', 'review'])
 
-export const PHASE_LABEL: Readonly<Record<string, string>> = { define: 'define', design: 'design', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check', other: 'other' }
+export const PHASE_LABEL: Readonly<Record<string, string>> = { define: 'define', design: 'design', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check', other: 'other', build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check' }
 
 export const PHASE_RANK: Readonly<Record<string, number>> = { define: 0, design: 1, implement: 2, 'verify-diff': 3, 'verify-blackbox': 4, other: 5 }
 
