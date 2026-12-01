@@ -21,7 +21,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 from factonio import summaries
-from factonio.summaries import store
+from factonio.summaries import store, worker
 
 MODEL = {"phase": "summary", "provider": "openrouter", "model": "cheap-1", "source": "auxiliary.factonio_summary"}
 NAME_OK = json.dumps({"name": "Plain names for factory work"})
@@ -335,7 +335,51 @@ class _Recorder:
                 self.active -= 1
 
 
-class TestSummaryWorker(unittest.TestCase):
+def _wait_until(predicate: Any, timeout_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+class _WaitsForIdleSlots(unittest.TestCase):
+    """Slots are process-wide: never let a test start or end with a still-running fake call."""
+
+    def setUp(self) -> None:
+        self._assert_idle()
+
+    def tearDown(self) -> None:
+        self._assert_idle()
+
+    def _assert_idle(self) -> None:
+        self.assertTrue(_wait_until(lambda: worker.DRAIN_SLOTS.live == 0 and worker.ALERT_SLOTS.live == 0))
+
+
+class _Gate:
+    """Fake `call_fn` that blocks on an `Event` and records how many calls are live right now."""
+
+    def __init__(self, reply: Any = ATTN_OK) -> None:
+        self.reply = reply
+        self.release = threading.Event()
+        self.lock = threading.Lock()
+        self.calls = self.live = self.peak = 0
+
+    def __call__(self, model: Any, messages: list[dict[str, str]], timeout_s: float) -> Any:
+        with self.lock:
+            self.calls += 1
+            self.live += 1
+            self.peak = max(self.peak, self.live)
+        try:
+            self.release.wait(30)
+            return self.reply
+        finally:
+            with self.lock:
+                self.live -= 1
+
+
+class TestSummaryWorker(_WaitsForIdleSlots):
     def test_drain_marks_valid_output_ready_and_bad_output_for_retry(self):
         with isolated_hermes_home() as home, _enabled():
             summaries.enqueue_summary("card_name", "t_1", {"title": "a"}, now=0.0)
@@ -350,7 +394,8 @@ class TestSummaryWorker(unittest.TestCase):
 
             fake = _Recorder(reply=reply)
             counts = summaries.drain_pending_once(call_fn=fake, now=1.0)
-            self.assertEqual(counts, {"claimed": 3, "ready": 2, "pending": 1, "failed": 0, "skipped": 0})
+            self.assertEqual(counts, {"claimed": 3, "ready": 2, "pending": 1, "failed": 0, "skipped": 0,
+                                      "deferred": 0})
             self.assertEqual(fake.calls[0][0], MODEL)
             self.assertLessEqual(max(c[2] for c in fake.calls), summaries.CALL_TIMEOUT_S)
             self.assertEqual(summaries.read_ready("card_name"), {"t_1": "Plain names for factory work"})
@@ -379,6 +424,48 @@ class TestSummaryWorker(unittest.TestCase):
             self.assertEqual(counts["claimed"], summaries.BATCH_LIMIT)
             self.assertLessEqual(fake.peak, summaries.MAX_WORKERS)
             self.assertEqual(summaries.drain_pending_once(call_fn=fake, batch_limit=3, now=1.0)["claimed"], 3)
+
+    def test_timed_out_calls_keep_their_slots_until_they_exit(self):
+        with isolated_hermes_home() as home, _enabled():
+            for i in range(10):
+                summaries.enqueue_summary("card_attention", f"t_{i:02d}", {"error": str(i)}, now=0.0)
+            gate = _Gate()
+            try:
+                started = time.monotonic()
+                counts = summaries.drain_pending_once(call_fn=gate, timeout_s=0.1, now=1.0)
+                self.assertLess(time.monotonic() - started, 2.0)
+                self.assertEqual(counts, {"claimed": 8, "ready": 0, "pending": 2, "failed": 0, "skipped": 0,
+                                          "deferred": 6})
+                self.assertEqual((gate.calls, gate.live, worker.DRAIN_SLOTS.live), (2, 2, 2))
+                for _ in range(3):
+                    self.assertEqual(summaries.drain_pending_once(call_fn=gate, timeout_s=0.1, now=1.0)["claimed"], 0)
+                    thread = summaries.kick_drainer(call_fn=gate)
+                    assert thread is not None
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual((gate.calls, gate.peak), (2, summaries.MAX_WORKERS))
+                rows = _rows(home)
+                self.assertEqual(sorted(r["attempts"] for r in rows), [0] * 8 + [1, 1])
+                self.assertTrue(all(r["status"] == "pending" and r["claimed_until"] == 0 for r in rows))
+            finally:
+                gate.release.set()
+            self.assertTrue(_wait_until(lambda: worker.DRAIN_SLOTS.live == 0))
+            fast = _Recorder()
+            counts = summaries.drain_pending_once(call_fn=fast, now=1.0)
+            self.assertEqual((counts["ready"], counts["deferred"]), (8, 0))
+            self.assertEqual(summaries.drain_pending_once(call_fn=fast, now=10_000.0)["ready"], 2)
+            self.assertLessEqual(max(gate.peak, fast.peak), summaries.MAX_WORKERS)
+            self.assertEqual({r["status"] for r in _rows(home)}, {"ready"})
+
+    def test_in_flight_slots_reject_over_release(self):
+        slots = worker.InFlightSlots(1)
+        self.assertTrue(slots.try_acquire())
+        self.assertFalse(slots.try_acquire())
+        self.assertEqual(slots.available(), 0)
+        slots.release()
+        with self.assertRaises(RuntimeError):
+            slots.release()
+        self.assertEqual((slots.live, slots.available()), (0, 1))
 
     def test_drain_skips_rows_when_the_model_is_unset(self):
         with isolated_hermes_home() as home:
@@ -432,7 +519,7 @@ class TestSummaryWorker(unittest.TestCase):
         self.assertEqual((kwargs["provider"], kwargs["model"], kwargs["timeout"]), ("openrouter", "cheap-1", 15.0))
 
 
-class TestWatchdogAlertSync(unittest.TestCase):
+class TestWatchdogAlertSync(_WaitsForIdleSlots):
     def test_unset_slot_makes_no_call_and_no_db(self):
         with isolated_hermes_home() as home:
             _aux_config(home, summary=False)
@@ -461,6 +548,22 @@ class TestWatchdogAlertSync(unittest.TestCase):
                                                                           timeout_s=0.2))
                 self.assertLess(time.monotonic() - started, 0.9)
             self.assertFalse(_db(home).exists())
+
+    def test_wedged_alert_calls_cap_live_threads_and_fall_back(self):
+        with isolated_hermes_home(), _enabled():
+            gate = _Gate()
+            try:
+                for i in range(5):
+                    started = time.monotonic()
+                    self.assertIsNone(summaries.summarize_watchdog_alert_sync(f"t_{i}", ALERT_FIELDS, call_fn=gate,
+                                                                              timeout_s=0.1))
+                    self.assertLess(time.monotonic() - started, 1.0)
+                self.assertEqual((gate.calls, gate.peak), (summaries.MAX_WORKERS, summaries.MAX_WORKERS))
+            finally:
+                gate.release.set()
+            self.assertTrue(_wait_until(lambda: worker.ALERT_SLOTS.live == 0))
+            self.assertEqual(summaries.summarize_watchdog_alert_sync("t_9", ALERT_FIELDS, call_fn=_Recorder()),
+                             json.loads(ATTN_OK))
 
     def test_timeout_is_capped_at_ten_seconds(self):
         with isolated_hermes_home(), _enabled():

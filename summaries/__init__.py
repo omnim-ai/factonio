@@ -38,6 +38,7 @@ from .store import (
     mark_retry_or_failed as mark_retry_or_failed,
     put_ready_sync as put_ready_sync,
     read_ready as read_ready,
+    release_claim as release_claim,
     summaries_db_path as summaries_db_path,
 )
 from .worker import (

@@ -2,6 +2,9 @@
 
 `kick_drainer` starts at most one in-process daemon drain thread; each round leases up to `BATCH_LIMIT`
 due `pending` rows and summarizes them on `MAX_WORKERS` threads with a `CALL_TIMEOUT_S` per-call bound.
+Live model calls are capped by `InFlightSlots` held until the call thread itself exits, so a call that
+outlives its timeout keeps its slot: later rows are handed back to `pending` (no attempt counted) and
+no replacement call starts until it finishes.
 `summarize_watchdog_alert_sync` makes one bounded (<= `WATCHDOG_TIMEOUT_S`) call at alert emission,
 reusing and writing back cached `ready` rows. Both stay silent (zero calls, zero DB writes) while the
 opt-in `summary` slot is unset. Seams (`resolve_explicit_summary_model`, `call_summary_llm`,
@@ -35,6 +38,45 @@ MAX_DRAIN_ROUNDS = 4
 # ``call_fn(model_info, messages, timeout_s) -> response text``.
 CallFn = Callable[[Mapping[str, Any], list[dict[str, str]], float], Any]
 
+class SlotsExhausted(RuntimeError):
+    """Every in-flight call slot is held by a still-running model call."""
+
+
+class InFlightSlots:
+    """Counter of live model-call threads, capped at ``capacity``."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self._live = 0
+        self._lock = threading.Lock()
+
+    @property
+    def live(self) -> int:
+        with self._lock:
+            return self._live
+
+    def available(self) -> int:
+        with self._lock:
+            return self.capacity - self._live
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._live >= self.capacity:
+                return False
+            self._live += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._live <= 0:
+                raise RuntimeError("in-flight slot released more times than acquired")
+            self._live -= 1
+
+
+# Separate pools so a drainer backlog never starves synchronous Watchdog alert summaries.
+DRAIN_SLOTS = InFlightSlots(MAX_WORKERS)
+ALERT_SLOTS = InFlightSlots(MAX_WORKERS)
+
 _KICK_LOCK = threading.Lock()
 _DRAINER: dict[str, Optional[threading.Thread]] = {"thread": None}
 
@@ -65,8 +107,14 @@ def bounded_timeout(timeout_s: Any, cap: float) -> float:
     return min(cap, max(0.1, float(timeout_s)))
 
 
-def call_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
-    """Run ``fn`` in a daemon thread; ``TimeoutError`` if it does not finish within ``timeout_s``."""
+def call_with_timeout(fn: Callable[[], Any], timeout_s: float, slots: InFlightSlots) -> Any:
+    """Run ``fn`` in a daemon thread holding one of ``slots`` until ``fn`` returns.
+
+    ``SlotsExhausted`` (no thread started) when every slot is held; ``TimeoutError`` if ``fn`` does not finish
+    within ``timeout_s`` (its slot stays held until it actually exits).
+    """
+    if not slots.try_acquire():
+        raise SlotsExhausted(f"all {slots.capacity} summary call slots are busy")
     box: dict[str, Any] = {}
 
     def _target() -> None:
@@ -74,9 +122,15 @@ def call_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
             box["value"] = fn()
         except Exception as exc:
             box["error"] = exc
+        finally:
+            slots.release()
 
     worker = threading.Thread(target=_target, name="factonio-summary-call", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        slots.release()
+        raise
     worker.join(timeout_s)
     if worker.is_alive():
         raise TimeoutError(f"summary call exceeded {timeout_s:.1f}s")
@@ -86,10 +140,10 @@ def call_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
 
 
 def _generate(kind: str, prepared: Mapping[str, Any], model_info: Mapping[str, Any], call_fn: CallFn,
-              timeout_s: float) -> Optional[dict[str, str]]:
+              timeout_s: float, slots: InFlightSlots) -> Optional[dict[str, str]]:
     """Validated payload from one bounded model call; raises on call errors, ``None`` on invalid output."""
     messages = core.build_summary_messages(prepared)
-    text = call_with_timeout(lambda: call_fn(model_info, messages, timeout_s), timeout_s)
+    text = call_with_timeout(lambda: call_fn(model_info, messages, timeout_s), timeout_s, slots)
     return core.parse_summary_output(kind, text)
 
 
@@ -101,11 +155,18 @@ def _model_for(repo_slug: str, cache: dict[str, Optional[dict[str, Any]]]) -> Op
 
 def _summarize_row(row: Mapping[str, Any], model_info: Mapping[str, Any], call_fn: CallFn, timeout_s: float,
                    now: Optional[float], db_path: Optional[Path]) -> str:
-    """Summarize one leased row and record the outcome; returns ``ready``, ``pending`` (retry) or ``failed``."""
+    """Summarize one leased row and record the outcome.
+
+    Returns ``ready``, ``pending`` (retry), ``failed``, or ``deferred`` (no free call slot: lease released,
+    no attempt counted).
+    """
     key = (row["kind"], row["entity_key"], row["input_digest"])
     try:
-        payload = _generate(row["kind"], row["input"], model_info, call_fn, timeout_s)
+        payload = _generate(row["kind"], row["input"], model_info, call_fn, timeout_s, DRAIN_SLOTS)
         error: Any = "invalid summary output"
+    except SlotsExhausted:
+        store.release_claim(*key, db_path=db_path)
+        return "deferred"
     except Exception as exc:
         payload, error = None, f"{type(exc).__name__}: {exc}"
     if payload is not None and store.mark_ready(*key, payload, now=now, db_path=db_path):
@@ -118,10 +179,15 @@ def drain_pending_once(*, call_fn: Optional[CallFn] = None, batch_limit: int = B
                        now: Optional[float] = None, db_path: Optional[Path] = None) -> dict[str, int]:
     """Lease and summarize one batch of due rows; returns outcome counts (``claimed`` plus per-status).
 
-    Rows whose repo has no explicit `summary` model are left untouched (their lease simply expires).
+    Claims nothing while every `DRAIN_SLOTS` slot is held by a live call. Rows whose repo has no explicit
+    `summary` model are left untouched (their lease simply expires); rows that find no free slot are
+    ``deferred`` back to `pending` without counting an attempt.
     """
+    counts = {"claimed": 0, "ready": 0, "pending": 0, "failed": 0, "skipped": 0, "deferred": 0}
+    if DRAIN_SLOTS.available() <= 0:
+        return counts
     rows = store.claim_due_pending(limit=batch_limit, now=now, db_path=db_path)
-    counts = {"claimed": len(rows), "ready": 0, "pending": 0, "failed": 0, "skipped": 0}
+    counts["claimed"] = len(rows)
     cache: dict[str, Optional[dict[str, Any]]] = {}
     jobs = [(row, _model_for(str(row.get("repo_slug") or ""), cache)) for row in rows]
     runnable = [(row, model) for row, model in jobs if model is not None]
@@ -141,7 +207,7 @@ def _drain_loop(call_fn: Optional[CallFn], db_path: Optional[Path]) -> None:
     try:
         for _ in range(MAX_DRAIN_ROUNDS):
             counts = drain_pending_once(call_fn=call_fn, db_path=db_path)
-            if counts["claimed"] == 0 or counts["claimed"] == counts["skipped"]:
+            if counts["ready"] + counts["pending"] + counts["failed"] == 0:
                 return
     except Exception as exc:
         logger.debug("factonio summary drainer stopped: %s", exc)
@@ -200,8 +266,8 @@ def summarize_watchdog_alert_sync(entity_key: str, fields: Mapping[str, Any], *,
                                   db_path: Optional[Path] = None) -> Optional[dict[str, str]]:
     """``{"headline", "detail"}`` for a Watchdog alert within ``timeout_s`` (<= 10s), else ``None``.
 
-    ``None`` (deterministic fallback) when the slot is unset, the inputs are invalid, the call errors or times
-    out, or the output fails validation. A cached `ready` row for the same digest is reused without a call;
+    ``None`` (deterministic fallback) when the slot is unset, the inputs are invalid, every `ALERT_SLOTS` slot
+    is held by a still-running call, the call errors or times out, or the output fails validation. A cached `ready` row for the same digest is reused without a call;
     a fresh valid result is cached back best-effort.
     """
     model_info = facade().resolve_explicit_summary_model(repo_slug)
@@ -213,7 +279,8 @@ def summarize_watchdog_alert_sync(entity_key: str, fields: Mapping[str, Any], *,
         if final:
             return cached
         bound = bounded_timeout(timeout_s, WATCHDOG_TIMEOUT_S)
-        payload = _generate("watchdog_alert", prepared, model_info, call_fn or facade().call_summary_llm, bound)
+        payload = _generate("watchdog_alert", prepared, model_info, call_fn or facade().call_summary_llm, bound,
+                            ALERT_SLOTS)
     except Exception as exc:
         logger.debug("watchdog alert summary skipped: %s", exc)
         return None

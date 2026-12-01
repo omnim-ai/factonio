@@ -276,6 +276,16 @@ def claim_due_pending(*, limit: int = 8, now: Optional[float] = None, lease_s: f
     return [_claimed(row) for row in rows]
 
 
+def release_claim(kind: str, entity_key: str, input_digest: str, *, db_path: Optional[Path] = None) -> bool:
+    """Drop the lease on a `pending` row without counting an attempt (due again immediately)."""
+    with _writing(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE summaries SET claimed_until = 0 WHERE kind = ? AND entity_key = ? AND input_digest = ? "
+            "AND status = 'pending'", (kind, entity_key, input_digest),
+        )
+        return cur.rowcount == 1
+
+
 def _checked_payload(kind: str, payload: Any) -> str:
     """Canonical JSON of a payload that passes the served-entry re-check, else ``ValueError``."""
     if core.sanitize_served_entry(kind, payload) is None:
