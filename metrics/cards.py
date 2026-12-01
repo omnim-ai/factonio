@@ -464,7 +464,9 @@ def thread_cards(
     ``tenant``) and ``arenas`` (Dashboard-safe `/arena` summaries for the same tenants, newest first).
     """
     result, card_modes = _thread_card_rows(db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
-    tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | ({tenant} if tenant else set()))
+    # A session-scoped query never surfaces context for a tenant outside its own cards.
+    queried = {tenant} if tenant and session_id is None else set()
+    tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | queried)
     workstreams = _resolve_workstreams(
         tenants, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee
     )
@@ -497,7 +499,7 @@ def _session_scope(
         (session_id, assignee),
     ).fetchall():
         matched_ids.add(r["id"])
-        if r["tenant"]:
+        if str(r["tenant"] or "").strip():
             seed_tenants_set.add(r["tenant"])
     try:
         for r in conn.execute(
@@ -510,7 +512,7 @@ def _session_scope(
             (session_id, assignee),
         ).fetchall():
             matched_ids.add(r["id"])
-            if r["tenant"]:
+            if str(r["tenant"] or "").strip():
                 seed_tenants_set.add(r["tenant"])
     except sqlite3.Error:
         pass
@@ -619,8 +621,8 @@ def _query_thread_task_rows(
     if tenant:
         where.append("tenant = ?")
         params.append(tenant)
-    elif session_id is not None:
-        # An explicit but blank session_id fails closed instead of widening to every session.
+    if session_id is not None:
+        # An explicit session_id always applies (ANDed with any tenant); a blank one fails closed.
         session_id = session_id.strip()
         if not session_id:
             return []

@@ -2676,3 +2676,56 @@ class TestCardsStrictSessionScope(unittest.TestCase):
             )
             # A padded session ID scopes to the trimmed ID.
             self.assertEqual(self._scoped_ids(client, "  sess_new "), (["t_new"], 1))
+
+
+class TestCardsSessionAndTenantEdges(unittest.TestCase):
+    """`session_id` stays enforced next to `tenant`, and blank tenants never seed a session scope."""
+
+    CARDS = [
+        ("t_a", "factonio", "running", "ws-a", "sess_a"),
+        ("t_b", "factonio", "running", "ws-b", "sess_b"),
+        # Live cards with a whitespace-only tenant in two different sessions.
+        ("t_blank_q", "factonio", "running", "   ", "sess_q"),
+        ("t_blank_r", "factonio", "running", "   ", "sess_r"),
+    ]
+
+    def _get(self, client, **params):
+        r = client.get("/api/plugins/factonio/cards", params=params)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        return sorted(c["id"] for c in body["cards"]), body
+
+    def test_session_id_and_tenant_are_both_enforced(self):
+        with isolated_hermes_home() as home:
+            _seed_session_scope_cards(home / "kanban.db", self.CARDS, [])
+            client = _client(_load_plugin_api("factonio_test_session_and_tenant"))
+            ids, body = self._get(client, session_id="sess_a", tenant="ws-b")
+            self.assertEqual(ids, [])
+            self.assertEqual(body["counts"]["total"], 0)
+            self.assertEqual(body["workstreams"], {}, "a foreign tenant's context must not ride along")
+            self.assertEqual(body["arenas"], [])
+            self.assertEqual(self._get(client, session_id="sess_a", tenant="ws-a")[0], ["t_a"])
+            # A blank session_id fails closed even next to a tenant.
+            ids, body = self._get(client, session_id="  ", tenant="ws-a")
+            self.assertEqual((ids, body["workstreams"], body["arenas"]), ([], {}, []))
+            # Without session_id, tenant alone keeps its Dashboard contract.
+            ids, body = self._get(client, tenant="ws-b")
+            self.assertEqual(ids, ["t_b"])
+            self.assertIn("ws-b", body["workstreams"])
+
+    def test_blank_tenant_never_seeds_cross_session_siblings(self):
+        with isolated_hermes_home() as home:
+            _seed_session_scope_cards(home / "kanban.db", self.CARDS, [])
+            client = _client(_load_plugin_api("factonio_test_blank_tenant_seed"))
+            self.assertEqual(self._get(client, session_id="sess_q")[0], ["t_blank_q"])
+            self.assertEqual(self._get(client, session_id="sess_r")[0], ["t_blank_r"])
+
+    def test_status_tool_with_explicit_tenant_ignores_the_calling_session(self):
+        with isolated_hermes_home() as home:
+            _seed_session_scope_cards(home / "kanban.db", self.CARDS, [])
+            from factonio import agent_tools
+
+            res = agent_tools._tool_status({"tenant": "ws-b"}, session_id="sess_a")
+            self.assertEqual([c["id"] for c in res["cards"]], ["t_b"])
+            res = agent_tools._tool_status({}, session_id="sess_a")
+            self.assertEqual([c["id"] for c in res["cards"]], ["t_a"])
