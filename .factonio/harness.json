@@ -76,7 +76,7 @@
         "Plugin loads in an isolated HERMES_HOME and `hermes factonio --help` lists every subcommand.",
         "`plugin.yaml` declares every `factonio_*` tool, hook, and bundled skill with matching config_schema defaults.",
         "`ORCHESTRATOR_PROMPT_SECTION` stays under 2,900 characters.",
-        "`ORCHESTRATOR_PROMPT_SECTION` (still < 2,900 chars) names the zero-LLM Phase 3a Deterministic Gate before parallel Diff Check and Black-Box Check and the `gate_verify_on_ci` `auto|always|never` CI pre-gate, editable like `default_rigor` (tests.test_plugin_registration)"
+        "`ORCHESTRATOR_PROMPT_SECTION` (still < 2,900 chars) names the zero-LLM Phase 3a Deterministic Gate before parallel Code Check and Behavior Check and the `gate_verify_on_ci` `auto|always|never` CI pre-gate, editable like `default_rigor` (tests.test_plugin_registration)"
       ]
     },
     {
@@ -156,7 +156,7 @@
         "Information barrier holds across all phases: `define` handoffs (`spec.md` / `acceptance.md`), `design`, `build`, and `verify-code` never leak `holdout/`; `verify-behavior` receives `acceptance.md` (when valid), `holdout/`, and `.factonio/` without source code.",
         "`rigor=\"high\"` panels require >= 2 distinct known vendors and fail closed unless every expected lane passes.",
         "Workstream modes (`feature`, `bug`, `quick`, `refactor`, `perf`, `investigate`) and `publish_policy: ask` preserve their contracts.",
-        "Optional `unit` slugs are validated and stamped on direct Build, Implementation and every Verification card; a repeat Build past the unified Retry budget or a spawn onto a closed workstream fails closed with zero cards unless explicitly overridden (logged in trail.db)."
+        "Optional `unit` slugs are validated and stamped on direct and spawned Build Cards and every Verify Card; a repeat Build past the unified Retry budget or a spawn onto a closed workstream fails closed with zero cards unless explicitly overridden (logged in trail.db)."
       ]
     },
     {
