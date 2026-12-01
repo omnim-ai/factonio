@@ -172,9 +172,8 @@ export function matchesTrailQuery(d: TrailDecision | null | undefined, q: unknow
   // Nullish / blank queries already matched above.
   const needle = String(q).trim().toLowerCase()
   if (!d || mentionsHoldout(needle)) return false
-  // A withheld title is a constant, never a searchable stand-in for the holdout code.
-  const title = mentionsHoldout(d.decision) ? '' : decisionTitle(d.decision)
-  return [title, ...retryPillPhrases(d)].some(v => !mentionsHoldout(v) && v.toLowerCase().includes(needle))
+  // Rows with a withheld title returned above, so the stand-in is never a search oracle.
+  return [decisionTitle(d.decision), ...retryPillPhrases(d)].some(v => !mentionsHoldout(v) && v.toLowerCase().includes(needle))
 }
 
 /** `trailFilterPredicate` whose free-text query also matches glossary titles (`matchesTrailQuery`). */

@@ -3598,8 +3598,7 @@ function matchesTrailQuery(d, q) {
   const needle = String(q).trim().toLowerCase();
   if (!d || mentionsHoldout(needle))
     return false;
-  const title = mentionsHoldout(d.decision) ? "" : decisionTitle(d.decision);
-  return [title, ...retryPillPhrases(d)].some((v) => !mentionsHoldout(v) && v.toLowerCase().includes(needle));
+  return [decisionTitle(d.decision), ...retryPillPhrases(d)].some((v) => !mentionsHoldout(v) && v.toLowerCase().includes(needle));
 }
 function trailRowPredicate(supersededIds, auditIds) {
   const base = trailFilterPredicate(supersededIds, auditIds);
