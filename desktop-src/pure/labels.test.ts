@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import type { LocalVerification, TrailDecision, TrailFold } from '../types/domain'
-import { decisionTitle, humanizeSnapshotSource, matchesTrailQuery, routineFoldLabel, routineFoldText, splitVerificationBadges, trailRowPredicate } from './labels'
-import { humanDecision } from './trail'
+import type { EvidencePill, LocalVerification, TrailDecision, TrailFold } from '../types/domain'
+import { decisionTitle, humanizeEvidencePill, humanizeSnapshotSource, matchesTrailQuery, rewriteFixRound, routineFoldLabel, routineFoldText, splitVerificationBadges, trailEvidencePills, trailRowPredicate, trailScanEvidence } from './labels'
+import { evidencePills, humanDecision, scanEvidence } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 5501, numRuns: 150 } as const
@@ -37,6 +37,7 @@ describe('splitVerificationBadges', () => {
   })
   test('panel pass adds the Verification Panel pill', () => {
     expect(splitVerificationBadges(verification({ mode: 'panel', label: 'Panel PASS · 2 vendors' })).map(b => b.text)).toEqual(['Code Check', 'Behavior Check', 'Verification Panel'])
+    expect(splitVerificationBadges(verification({ mode: 'panel' }))[2]).toEqual({ key: 'panel', text: 'Verification Panel' })
   })
   test('anything not verified yields no pills', () => {
     expect(splitVerificationBadges(null)).toEqual([])
@@ -116,5 +117,145 @@ describe('trailRowPredicate', () => {
     expect(shown({ preset: 'all', q: 'merge gate', phase: 'merge' })).toEqual([])
     expect(shown({ preset: 'all' })).toEqual(['k', 'g'])
     expect(shown({ preset: 'all', q: 'holdout' })).toEqual([])
+  })
+})
+
+const LEGACY = /\bfix[\s_]+rounds?\b/i
+
+describe('rewriteFixRound', () => {
+  test('rewrites whole-word fix round(s), preserving the leading case', () => {
+    expect(rewriteFixRound('fix round')).toBe('retry')
+    expect(rewriteFixRound('Fix round')).toBe('Retry')
+    expect(rewriteFixRound('fix rounds')).toBe('retries')
+    expect(rewriteFixRound('Fix rounds')).toBe('Retries')
+    expect(rewriteFixRound('Spawn fix round')).toBe('Spawn retry')
+    expect(rewriteFixRound('Max fix rounds reached')).toBe('Max retries reached')
+    expect(rewriteFixRound('fix round 2 and fix rounds 3')).toBe('retry 2 and retries 3')
+  })
+  test('leaves non-word-boundary and other-case text untouched', () => {
+    for (const t of ['prefix round', 'fix rounding', 'round fix', 'FIX ROUND', 'fIx round', 'fix_round', 'fixround', 'affix rounds', 'fix roundsx', '', 'PR GATE']) expect(rewriteFixRound(t)).toBe(t)
+  })
+  test('property: text without the phrase is unchanged; rewritten text never says fix round', () => {
+    fc.assert(fc.property(fc.string(), s => {
+      const r = rewriteFixRound(s)
+      return /\b[Ff]ix round/.test(s) || r === s
+    }), FC)
+    fc.assert(fc.property(fc.array(fc.constantFrom('fix round', 'Fix rounds', 'fix rounds', 'Fix round', ' ', 'x', '2'), { maxLength: 8 }), parts => {
+      return !/\b[Ff]ix rounds?\b/.test(rewriteFixRound(parts.join(' ')))
+    }), FC)
+  })
+})
+
+describe('decisionTitle Retry terminology', () => {
+  test('fix_round codes read as Retry / Retries', () => {
+    expect(decisionTitle('spawn_fix_round')).toBe('Spawn retry')
+    expect(decisionTitle('fix_round')).toBe('Retry')
+    expect(decisionTitle('fix_rounds')).toBe('Retries')
+    expect(decisionTitle('fix_round_check')).toBe('Retry check')
+    expect(decisionTitle('max_fix_rounds_reached')).toBe('Max retries reached')
+  })
+  test('word boundaries and exact-case codes are preserved', () => {
+    expect(decisionTitle('prefix_round')).toBe('Prefix round')
+    expect(decisionTitle('fix_rounding')).toBe('Fix rounding')
+    expect(decisionTitle('round_fix')).toBe('Round fix')
+    expect(decisionTitle('PR_GATE')).toBe('PR GATE')
+    expect(decisionTitle('toString')).toBe('ToString')
+  })
+  test('property: any *_fix_round(s)_* code title never reads fix round', () => {
+    const word = fc.stringMatching(/^[a-z]{1,6}$/)
+    fc.assert(fc.property(fc.array(word, { maxLength: 2 }), fc.constantFrom('fix_round', 'fix_rounds'), fc.array(word, { maxLength: 2 }), (pre, mid, post) => {
+      const t = decisionTitle([...pre, mid, ...post].join('_'))
+      return !LEGACY.test(t) && /retr(y|ies)/i.test(t)
+    }), FC)
+  })
+  test('fold captions use Retry terms and keep the other routine captions', () => {
+    const f = { kind: 'fold', key: 'fold:r', passed: 2, blocked: 0, other: 0, count: 2, decision: 'fix_round', from: '10:00', to: '10:05', rows: [] } as unknown as TrailFold
+    expect(routineFoldLabel('fix_round_check')).toBe('Retry')
+    expect(routineFoldText(f).lead).toBe('2 routine Retry checks')
+    expect(routineFoldText({ ...f, decision: 'spawn_fix_round' }).lead).toBe('2 routine Spawn retry checks')
+    expect(routineFoldText({ ...f, decision: 'pr_gate' }).lead).toBe('2 routine Merge Gate checks')
+    expect(routineFoldText({ ...f, decision: 'bootstrap_verify' }).lead).toBe('2 routine Bootstrap verify checks')
+  })
+})
+
+describe('Retry evidence pills', () => {
+  const spawn = row('d_1', { decision: 'spawn_fix_round', evidence: { pr_number: 65, fix_round: 2 } })
+  const evOnly = row('d_2', { decision: 'pr_gate', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3, prefix_round: 4, note: 'x' } })
+  test('humanizeEvidencePill rewrites only the label and returns a copy', () => {
+    const p: EvidencePill = { key: 'fix_round', label: 'fix round', text: '2', title: 'fix_round 2', tone: 'warn', href: 'h' }
+    const h = humanizeEvidencePill(p)
+    expect(h).toEqual({ key: 'fix_round', label: 'retry', text: '2', title: 'fix_round 2', tone: 'warn', href: 'h' })
+    expect(h).not.toBe(p)
+    expect(p.label).toBe('fix round')
+    const bare: EvidencePill = { key: 'k', text: 't', title: 'fix round' }
+    expect(humanizeEvidencePill(bare)).toEqual(bare)
+    expect(humanizeEvidencePill(bare)).not.toBe(bare)
+    expect('label' in humanizeEvidencePill(bare)).toBe(false)
+  })
+  test('trailEvidencePills relabels fix_round pills and keeps every other field', () => {
+    const snap = JSON.stringify(evOnly.evidence)
+    const raw = evidencePills(evOnly, 'o/r')
+    const got = trailEvidencePills(evOnly, 'o/r')
+    expect(got.map(p => p.key)).toEqual(raw.map(p => p.key))
+    expect(got.find(p => p.key === 'fix_round')).toMatchObject({ label: 'retry', text: '2', title: 'fix_round 2' })
+    expect(got.find(p => p.key === 'max_fix_rounds')).toMatchObject({ label: 'max retries', text: '3' })
+    expect(got.find(p => p.key === 'prefix_round')?.label).toBe('prefix round')
+    got.forEach((p, i) => {
+      const { label: _a, ...rest } = p
+      const { label: _b, ...rawRest } = raw[i]!
+      expect(rest).toEqual(rawRest)
+    })
+    expect(JSON.stringify(evOnly.evidence)).toBe(snap)
+    expect(trailEvidencePills(null, null)).toEqual(evidencePills(null, null))
+  })
+  test('trailScanEvidence relabels the top pills and keeps more', () => {
+    for (const max of [1, 2, 3, 5]) {
+      const raw = scanEvidence(evOnly, 'o/r', max)
+      const got = trailScanEvidence(evOnly, 'o/r', max)
+      expect(got.more).toBe(raw.more)
+      expect(got.top.map(p => p.key)).toEqual(raw.top.map(p => p.key))
+      expect(got.top.map(p => p.label ?? '').join('|')).not.toMatch(LEGACY)
+    }
+    expect(trailScanEvidence(spawn, null).top.find(p => p.key === 'fix_round')?.label).toBe('retry')
+    expect(trailScanEvidence(spawn, null)).toEqual({ top: scanEvidence(spawn, null).top.map(humanizeEvidencePill), more: scanEvidence(spawn, null).more })
+    expect(trailScanEvidence(evOnly, null, 1).top).toHaveLength(1)
+  })
+  test('property: arbitrary *_fix_round(s)* scalar keys never render a fix round label', () => {
+    fc.assert(fc.property(fc.constantFrom('fix_round', 'fix_rounds', 'max_fix_rounds', 'fix_round_limit', 'last_fix_round'), fc.integer({ min: 0, max: 99 }), (k, v) => {
+      const d = row('p', { decision: 'spawn_fix_round', evidence: { [k]: v } })
+      const pill = trailEvidencePills(d, null).find(p => p.key === k)
+      return !!pill && !LEGACY.test(`${pill.label} ${pill.text}`) && pill.text === String(v)
+    }), FC)
+  })
+})
+
+describe('matchesTrailQuery Retry and legacy queries', () => {
+  const spawn = row('d_1', { decision: 'spawn_fix_round', why: 'Token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 } })
+  const evOnly = row('d_2', { decision: 'pr_gate', why: 'All clear.', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3 } })
+  const plain = row('d_3', { decision: 'merge_pr', why: 'Merged.', evidence: { pr_number: 7, prefix_round: 2 } })
+  test('title-bearing rows match Retry and legacy queries', () => {
+    for (const q of ['retry', 'spawn retry', 'Spawn Retry', 'retry 2', 'fix round', 'fix round 2', 'spawn_fix_round', 'fix_round']) expect(matchesTrailQuery(spawn, q)).toBe(true)
+  })
+  test('evidence-only rows match Retry and legacy pill phrases', () => {
+    for (const q of ['retry', 'retry 2', 'max retries', 'max retries 3', 'retries 3', 'fix round 2', 'max fix rounds 3', 'fix_round']) expect(matchesTrailQuery(evOnly, q)).toBe(true)
+    for (const q of ['retry 3', 'max retries 2', 'spawn retry']) expect(matchesTrailQuery(evOnly, q)).toBe(false)
+  })
+  test('unrelated rows never match Retry queries', () => {
+    for (const q of ['retry', 'retry 2', 'max retries', 'spawn retry', 'stryker was here']) expect(matchesTrailQuery(plain, q)).toBe(false)
+  })
+  test('holdout stays fail-closed', () => {
+    expect(matchesTrailQuery(spawn, 'holdout')).toBe(false)
+    expect(matchesTrailQuery(spawn, 'retry holdout')).toBe(false)
+    const leaky = row('d_4', { decision: 'merge_pr', evidence: { fix_round: 'holdout/x' } })
+    expect(matchesTrailQuery(leaky, 'retry')).toBe(false)
+    expect(matchesTrailQuery(leaky, 'retry holdout')).toBe(false)
+  })
+  test('trailRowPredicate finds fix_round rows by either wording', () => {
+    const pred = trailRowPredicate(new Set(), null)
+    const shown = (q: string) => [spawn, evOnly, plain].filter(d => pred(d, { preset: 'all', q } as never)).map(d => d.id)
+    expect(shown('retry 2')).toEqual(['d_1', 'd_2'])
+    expect(shown('fix round 2')).toEqual(['d_1', 'd_2'])
+    expect(shown('max retries')).toEqual(['d_2'])
+    expect(shown('spawn retry')).toEqual(['d_1'])
   })
 })

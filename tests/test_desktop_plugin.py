@@ -3039,6 +3039,9 @@ async function runControlPlaneScenarios(report) {
   }
   C.scan = J(mod.scanEvidence({ decision: 'publish_pr', evidence: { tests_passed: 4, head_sha: '8f2c1a9e77', pr_number: 42, branch: 'feat/x', base_branch: 'main', patch_id: '91e4f0a2c7', note: 'n' } }, 'omnim-ai/factonio')).top.map(p => p.key)
   C.scanMore = mod.scanEvidence({ decision: 'publish_pr', evidence: { tests_passed: 4, head_sha: '8f2c1a9e77', pr_number: 42, branch: 'feat/x', base_branch: 'main', patch_id: '91e4f0a2c7', note: 'n', holdout_x: 1 } }, 'omnim-ai/factonio').more
+  const retryRow = { id: 'd_r', decision: 'spawn_fix_round', why: 'w', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3 } }
+  C.retryScan = J(mod.scanEvidence(retryRow, 'omnim-ai/factonio', 5)).top.map(p => [p.key, p.label || null, p.text, p.title])
+  C.retryQuery = ['retry 2', 'fix round 2', 'max retries 3', 'spawn retry', 'retries 2'].map(q => mod.decisionMatchesQuery(retryRow, q))
   C.draft = {
     empty: mod.validateDecisionDraft({}),
     spaces: mod.validateDecisionDraft({ decision: 'two words', why: 'w', phase: 'gate' }),
@@ -5426,6 +5429,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(items["d_m6"]["chips"][3]["title"], "tests_passed 88, card_id t_a1b2c3d4")
         self.assertIsNone(items["d_m6"]["why"])  # no why text in the workstream list
         self.assertEqual(items["d_m5"]["tags"][1]["tone"], "info")
+        self.assertEqual(items["d_m5"]["title"], "Retry")  # fix_round in GLOSSARY.md Retry terms
         self.assertEqual(sb["openTrailNav"], ["/factonio?tenant=tozes-factonio-enrich-cards-metadata"])
         self.assertEqual(sb["sidebarExpanded"]["list"]["more"], "Full ledger Open in Decision Trail ›")
         self.assertEqual(sb["recollapsed"], "false")
@@ -6844,6 +6848,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(f["ids"], ["d_1", "d_2"])
         self.assertEqual(c["scan"], ["pr_number", "branch", "head_sha"])
         self.assertEqual(c["scanMore"], 3)
+        # fix_round evidence reads in Retry terms; keys and raw titles stay canonical.
+        self.assertEqual(c["retryScan"], [["pr_number", None, "PR #65", "Open omnim-ai/factonio#65"], ["fix_round", "retry", "2", "fix_round 2"], ["max_fix_rounds", "max retries", "3", "max_fix_rounds 3"]])
+        self.assertEqual(c["retryQuery"], [True, True, True, True, False])
         self.assertEqual(c["paths"], ["/trail?limit=200", "/trail?tenant=a%20b&limit=250&signal=key&q=x%26y", "/trail?limit=200"])
 
     def test_cp_human_decision_validation_and_body(self):
