@@ -29,7 +29,7 @@ Confirm `git status` and `git branch --show-current`; read the Unit, `spec.md`, 
 
 ### 1b. Crash-Pickup Protocol
 
-Before writing code on a Retry, inspect prior Retries/comments (`kanban_show`), `git status`, `git log origin/<base>..HEAD`, the remote branch, and any open PR (`gh pr list --head <branch>`).
+On a Retry, before coding, inspect prior Retries/comments (`kanban_show`), `git status`, `git log origin/<base>..HEAD`, the remote branch, and any open PR (`gh pr list --head <branch>`).
 
 - **Resume** when the state is coherent (builds, tests run, PR matches the Unit); continue from it and never open a second PR for the same branch.
 - **Cold-restart** when the state is corrupted or circular (non-building, self-reverting, diverged): comment why, reset to `origin/<base>`, redo the Unit, reuse the PR with `--force-with-lease`.
@@ -49,8 +49,6 @@ Write failing tests first; iterate on targeted tests, then the full test, build,
 **Bug regression test:** when the Card has `## Failing Bug Regression Test (from define)`, first commit the linked `repro/` test verbatim into the Repository test suite (note trivial import/path boilerplate), prove base-fail / PR-pass (`hermes factonio harness prove-red`), then fix the bug without weakening its assertions.
 
 ### 2a. Pre-PR Verification Contract
-
-Code Check enforces:
 
 - **Pure Core vs Thin Shell:** decisions (validation, policy, state transitions) live in the pure core; adapters (CLI, HTTP, UI, DB, filesystem, subprocess) only gather inputs, call the core, and render. No shadow policy in adapters.
 - **DB/Schema invariants:** constraints, types, or one canonical validator; idempotent migrations.
@@ -80,7 +78,7 @@ Reread `git diff origin/<default_branch>...HEAD` and clean it:
 
 ### 2c. Stacked Units
 
-When the Card lists `Target base branch` (usually with `Stack parent PR`), use it as `<base>`: `git fetch origin <base>`, diff/rebase against `origin/<base>...HEAD`, and open the PR with `gh pr create --base <base>`. Never target the default branch; the Orchestrator restacks via `factonio_restack_pr`.
+When the Card lists `Target base branch` (usually with `Stack parent PR`), use it as `<base>`: `git fetch origin <base>`, diff/rebase against `origin/<base>...HEAD`, and pass `--base <base>` to §3's `gh pr create`. Never target the default branch; the Orchestrator restacks via `factonio_restack_pr`.
 
 ### 2d. Local-Only Delivery (`publish_policy: ask`)
 
@@ -95,7 +93,7 @@ With `Publish policy: ask`, nothing leaves this machine until a human approves:
 Skip for `publish_policy: ask` (§2d).
 
 1. Commit intended files; `git push -u origin HEAD`.
-2. If no PR exists, `gh pr create --base <base> --body-file <briefing.md>`; on a Retry push to the same branch, comment what changed.
+2. If no PR exists, `gh pr create --repo <owner/repo> --base <base> --title "<title>" --body-file <briefing.md>`; on a Retry push to the same branch, comment what changed.
 3. Capture PR number, URL, and `head_sha` once via `factonio_pr_gate(repo, pr_number)`.
 4. **Never sleep-poll pending CI:** complete once pushed (orchestrator tracks pending CI). On CI failure (or CI-fix Retry), read `gh run view <id> --log-failed`, fix, push, complete.
 
@@ -144,11 +142,11 @@ Bucket every unresolved thread and reply:
 
 **Fix the defect class, not the reproducer:** each Retry repairs the whole defect class, sweeping sibling inputs and code paths with tests.
 
-After **2 failed Retries against the same gate** or **2 consecutive rejections in the same module/subsystem**, stop patching symptoms. Before a 3rd fix: write the shared assumption behind both failed fixes in a Card comment, test it with a minimal probe, and push only a fix grounded in the probe; if outside your control, block with `needs_input` and the evidence.
+After **2 failed Retries against the same gate** or **2 consecutive rejections in the same module/subsystem**, stop patching symptoms: before a 3rd fix, Card-comment the shared assumption behind both failed fixes, test it with a minimal probe, and push only a fix grounded in the probe; if outside your control, block with `needs_input` and the evidence.
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a concise `summary` stating what was skipped or not checked and any risk a reviewer must know, plus `metadata` (full payloads in the reference):
+Call `kanban_complete` with a concise `summary` stating what was skipped or not checked and any risk a reviewer must know, plus `metadata`:
 
 - Published: `"phase": "implement"`, `"repo"`, `"pr_number"`, `"published_pr"`, `"head_sha"`, `"changed_files"`, `"checks_run"`.
 - Local-only: `"publish_policy": "ask"` plus `"branch"`, `"base_branch"`, `"head_sha"`, `"pr_title"`, `"pr_body"`, `"changed_files"`, `"checks_run"` (no PR fields).
@@ -156,6 +154,6 @@ Call `kanban_complete` with a concise `summary` stating what was skipped or not 
 ## Error Handling
 
 - **Merge conflicts:** rebase on `origin/<default_branch>`, re-run tests, push `--force-with-lease`.
-- **Missing secrets/services:** never fabricate output; block with `needs_input` and the exact blocker.
-- **Exceeded Retries:** run §3c, then block with `needs_input`.
+- **Missing secrets/services:** never fabricate output; `kanban_block(kind="needs_input", ...)` with the exact blocker.
+- **Exceeded Retries** or **same gate fails twice:** run §3c, then block with `needs_input` if still failing.
 - **Base-branch defects:** do not block on defects your change did not reach or copy; note them.

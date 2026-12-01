@@ -941,6 +941,20 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             with self.subTest(step=heading):
                 self._assert_all_in(step(heading), needles, heading)
 
+    def test_build_skill_publish_and_block_commands_stay_noninteractive(self):
+        text = self._read("skills/build/SKILL.md")
+        publish = text.split("### 3. Publish or Update the Pull Request", 1)[1].split("\n### ", 1)[0]
+        create = re.search(r"`(gh pr create [^`]*)`", publish)
+        self.assertIsNotNone(create, "build 3 lacks a gh pr create command")
+        assert create is not None
+        for flag in ("--repo <owner/repo>", "--base <base>", '--title "<title>"', "--body-file <briefing.md>"):
+            self.assertIn(flag, create.group(1))
+        ref = self._read("skills/build/references/workflow-reference.md")
+        self.assertIn('--title "<concise title>" --body-file <briefing.md>', ref)
+        errors = text.split("\n## Error Handling", 1)[1]
+        self.assertIn('`kanban_block(kind="needs_input", ...)` with the exact blocker', errors)
+        self.assertIn("**same gate fails twice:**", errors)
+
     def test_build_reference_expands_ponytail_rules_in_long_form_sections(self):
         ref = self._read("skills/build/references/workflow-reference.md")
 
