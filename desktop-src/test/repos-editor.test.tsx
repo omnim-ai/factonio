@@ -33,7 +33,7 @@ const WHOLE = 'Must be a whole number, 1 or more.'
 const RANGE = 'Must be 9007199254740991 or less.'
 const STD_HINT = 'Single cross-model code check + behavior check.'
 const NET_ALERT = 'Couldn’t save. Network error. Your changes are still here.'
-const ALL_FIELDS = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'generated_rebuild_command']
+const ALL_FIELDS = ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'generated_rebuild_command']
 
 const patch = (slug: string, body: Rec) => [{ path: `/repos/${slug}`, opts: { method: 'PATCH', body } }]
 const asRepo = (r: Rec) => r as Partial<Repo>
@@ -524,14 +524,14 @@ describe('repository editor lifecycle', () => {
     expect(ed.formLabel).toBe('Edit settings for tozes/factonio')
     expect(ed.formHead).toEqual({ repo: 'tozes/factonio', kind: 'Edit settings' })
     expect([ed.noValidate, ed.identity, ed.reset]).toEqual([true, false, 'Discard edits'])
-    // Semantic rows: policy (4), design + rigor (3), then the full-width rebuild command.
+    // Semantic rows: policy (5), design + rigor (3), then the full-width rebuild command.
     expect(ed.rows).toEqual([
-      ['fc-ed-row fc-ed-row--4', ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds']],
+      ['fc-ed-row fc-ed-row--5', ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds']],
       ['fc-ed-row fc-ed-row--3', ['design_provider', 'design_approval', 'default_rigor']],
       ['fc-ed-row fc-ed-row--1', ['generated_rebuild_command']],
     ])
     expect([ed.fieldsetClass, ed.fieldOrder]).toEqual(['fc-ed-grid', ALL_FIELDS])
-    expect(vals(ed)).toEqual({ default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: '3', design_provider: '', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
+    expect(vals(ed)).toEqual({ default_branch: 'main', merge_policy: 'auto', merge_method: '', publish_policy: 'auto', max_fix_rounds: '3', design_provider: '', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
     for (const f of Object.values(ed.fields)) {
       expect(f.labelFor).toBe(f.id)
       expect(f.describedBy).toBe(must(f.hint).id)
@@ -594,7 +594,7 @@ describe('repository editor lifecycle', () => {
     const ed = S.apiError.editor
     expect(ed.alert).toBe('Couldn’t save (422). Invalid default_branch \'develop\'. Your changes are still here.')
     expect([ed.save.label, ed.save.disabled, ed.busy, ed.fieldsetDisabled]).toEqual(['Retry save', false, null, false])
-    expect(vals(ed)).toEqual({ default_branch: ' develop ', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: '4', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
+    expect(vals(ed)).toEqual({ default_branch: ' develop ', merge_policy: 'auto', merge_method: '', publish_policy: 'auto', max_fix_rounds: '4', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
     expect([S.apiError.notifications, S.apiError.invalidations]).toEqual([[], []])
     expect(S.apiError.table.rows[0]?.edit.disabled).toBe(false)
     expect(S.networkError.alert).toBe(NET_ALERT)
@@ -696,7 +696,7 @@ describe('repository editor background refresh', () => {
     ui.refresh(withR0(REFRESHED_PROVIDER))
     const after = ui.ed()
     expect(after.msg.text).toBe('1 unsaved change · default branch')
-    expect(vals(after)).toEqual({ default_branch: 'user-feature', merge_policy: 'ask', publish_policy: 'auto', max_fix_rounds: '3', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
+    expect(vals(after)).toEqual({ default_branch: 'user-feature', merge_policy: 'ask', merge_method: '', publish_policy: 'auto', max_fix_rounds: '3', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
     expect(await saveOk(ui)).toEqual(patch('tozes-factonio', { default_branch: 'user-feature' }))
     expect(ui.editor()).toBeNull()
     // Editing a field, then a refresh changing that same field: the user's edit wins.
@@ -761,6 +761,171 @@ describe('repository editor background refresh', () => {
     expect(ui.ed().save.disabled).toBe(true)
     ui.refresh(withR0({ merge_policy: 'ask' }))
     expect([vals(ui.ed())['merge_policy'], ui.ed().save.disabled]).toEqual(['ask', true])
+  })
+})
+
+// --- merge method --------------------------------------------------------------------------------
+
+const MM_OPTIONS = [['squash', 'squash'], ['merge', 'merge'], ['rebase', 'rebase']]
+const MM_SQUASH = 'Squash combines the PR into one commit on the base branch.'
+const MM_MERGE = 'Merge keeps every PR commit behind a merge commit.'
+const MM_REBASE = 'Rebase replays each PR commit onto the base branch.'
+const MM_INVALID = 'The global merge method is invalid; pick a method for this repository.'
+const MM_ONE = '1 unsaved change · merge method'
+const MM_DEFAULTS: Rec = { ...REPO_DEFAULTS, merge_method: 'squash' }
+const mmRepo = (r: Rec, own: string | null, effective: string | null): Rec => ({ ...r, merge_method: own, effective_merge_method: effective })
+const MM_REPOS = [mmRepo(R0, null, 'squash'), mmRepo(R1, 'rebase', 'rebase'), mmRepo(R2, null, 'squash')]
+const MM_DATA: Rec = { repos: MM_REPOS, defaults: MM_DEFAULTS }
+const mmWithR0 = (p: Rec): Rec => ({ repos: MM_REPOS.map((x, i) => (i === 0 ? { ...x, ...p } : x)), defaults: MM_DEFAULTS })
+const MM_REBASED: Rec = { merge_method: 'rebase', effective_merge_method: 'rebase' }
+
+function mmCell(tree: unknown, slug: string) {
+  const tr = get(tree, n => n.type === 'tr' && n.props['data-slug'] === slug, `row ${slug}`)
+  const c = find(tr, n => n.type === 'span' && n.props['data-field'] === 'merge_method')
+  return c === null ? null : { cls: c.node.props['className'], src: c.node.props['data-src'], title: c.node.props['title'], text: normText(c.node) }
+}
+
+const mmLabels = (ui: ReposUi, slug: string): string[] => rowOf(rowsBySlug(ui.table().rows), slug).gateLabels
+
+function mmState(ui: ReposUi) {
+  const ed = ui.ed()
+  const f = fieldOf(ed, 'merge_method')
+  return { value: f.value, options: f.options, hint: f.hint?.text, label: f.label, msg: ed.msg.text, save: ed.save, alert: ed.alert }
+}
+
+describe('repository editor: merge method', () => {
+  test('table Method row: override vs inherited, and an older backend without merge method keys', () => {
+    const ui = new ReposUi(MM_DATA)
+    expect(subsOf(ui.tree)).toEqual(['Global defaults: merge auto · method squash · publish ask · 3 retries · design hermes (ask) · rigor standard'])
+    expect(mmLabels(ui, 'tozes-factonio')).toEqual(['Merge', 'Method', 'Publish', 'Retries'])
+    const inherited = { cls: 'fc-inh', src: 'inherit', title: 'Merge method · inherited from global default', text: 'squash (inherited)' }
+    expect(mmCell(ui.tree, 'tozes-factonio')).toEqual(inherited)
+    expect(mmCell(ui.tree, 'acme-cli-tools')).toEqual(inherited)
+    expect(mmCell(ui.tree, 'acme-web-dashboard')).toEqual({ cls: 'fc-tag fc-tag--set', src: 'set', title: 'Merge method · repository override', text: 'rebase' })
+    // Older payloads without merge method keys: no Method row, no defaults fragment; the editor inherits squash.
+    const legacy = openOn('tozes/factonio')
+    expect(mmLabels(legacy, 'tozes-factonio')).toEqual(['Merge', 'Publish', 'Retries'])
+    expect(mmCell(legacy.tree, 'tozes-factonio')).toBeNull()
+    expect(subsOf(legacy.tree)).toEqual(['Global defaults: merge auto · publish ask · 3 retries · design hermes (ask) · rigor standard'])
+    const s = mmState(legacy)
+    expect([s.value, s.options?.[0], s.hint]).toEqual(['', ['', 'Inherit (squash)'], `${MM_SQUASH} (inherited)`])
+  })
+
+  test('select sits beside merge policy and follows a custom global default', () => {
+    const ui = openOn('tozes/factonio', MM_DATA)
+    const ed = ui.ed()
+    expect(ed.rows[0]).toEqual(['fc-ed-row fc-ed-row--5', ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds']])
+    expect(ed.fieldOrder.slice(0, 3)).toEqual(['default_branch', 'merge_policy', 'merge_method'])
+    const o = mmState(ui)
+    expect(o.label).toBe('Merge method')
+    expect(o.options).toEqual([['', 'Inherit (squash)'], ...MM_OPTIONS])
+    expect([o.value, o.hint, o.msg, o.save.disabled]).toEqual(['', `${MM_SQUASH} (inherited)`, '', true])
+    const custom = openOn('tozes/factonio', { repos: MM_REPOS.map(x => ({ ...x, effective_merge_method: x['merge_method'] ?? 'rebase' })), defaults: { ...REPO_DEFAULTS, merge_method: 'rebase' } })
+    const c = mmState(custom)
+    expect(c.options?.[0]).toEqual(['', 'Inherit (rebase)'])
+    expect([c.hint, subsOf(custom.tree)[0], mmCell(custom.tree, 'tozes-factonio')?.text])
+      .toEqual([`${MM_REBASE} (inherited)`, 'Global defaults: merge auto · method rebase · publish ask · 3 retries · design hermes (ask) · rigor standard', 'rebase (inherited)'])
+  })
+
+  test('setting an override PATCHes it; clearing via Inherit PATCHes "inherit"', async () => {
+    const ui = openOn('tozes/factonio', MM_DATA)
+    ui.set(['merge_method', 'merge'])
+    const s = mmState(ui)
+    expect([s.value, s.hint, s.msg, s.save.disabled]).toEqual(['merge', MM_MERGE, MM_ONE, false])
+    expect(await saveOk(ui)).toEqual(patch('tozes-factonio', { merge_method: 'merge' }))
+    expect(ui.editor()).toBeNull()
+    const ov = openOn('acme/web-dashboard', MM_DATA)
+    const o = mmState(ov)
+    expect([o.value, o.hint, o.save.disabled]).toEqual(['rebase', MM_REBASE, true])
+    ov.set(['merge_method', ''])
+    const c = mmState(ov)
+    expect([c.value, c.hint, c.msg, c.save.disabled]).toEqual(['', `${MM_SQUASH} (inherited)`, MM_ONE, false])
+    // Clearing sends "inherit" (never "", which the backend rejects with 422).
+    expect(await saveOk(ov)).toEqual(patch('acme-web-dashboard', { merge_method: 'inherit' }))
+    expect(ov.editor()).toBeNull()
+  })
+
+  test('revert drops the edit; background refresh reconciles untouched, pins edits, and Inherit after a refresh is dirty', async () => {
+    const rev = openOn('tozes/factonio', MM_DATA)
+    rev.set(['merge_method', 'rebase'], ['merge_method', ''])
+    expect([mmState(rev).msg, mmState(rev).save.disabled]).toEqual(['', true])
+    rev.refresh(mmWithR0({ merge_method: 'merge', effective_merge_method: 'merge' }))
+    expect([mmState(rev).value, mmState(rev).save.disabled]).toEqual(['merge', true])
+    // Untouched: follows the refresh and is omitted from the PATCH.
+    const un = openOn('tozes/factonio', MM_DATA)
+    un.set(['default_branch', 'user-feature'])
+    un.refresh(mmWithR0(MM_REBASED))
+    expect([mmState(un).value, mmState(un).msg]).toEqual(['rebase', '1 unsaved change · default branch'])
+    expect(await saveOk(un)).toEqual(patch('tozes-factonio', { default_branch: 'user-feature' }))
+    // Edited: the user's choice stays pinned across the refresh.
+    const pin = openOn('tozes/factonio', MM_DATA)
+    pin.set(['merge_method', 'merge'])
+    pin.refresh(mmWithR0(MM_REBASED))
+    expect([mmState(pin).value, mmState(pin).msg]).toEqual(['merge', MM_ONE])
+    expect(await saveOk(pin)).toEqual(patch('tozes-factonio', { merge_method: 'merge' }))
+    // A refresh adds an override; choosing Inherit afterwards is an edit sent as "inherit".
+    const inh = openOn('tozes/factonio', MM_DATA)
+    inh.refresh(mmWithR0(MM_REBASED))
+    expect([mmState(inh).value, mmState(inh).save.disabled]).toEqual(['rebase', true])
+    inh.set(['merge_method', ''])
+    const i = mmState(inh)
+    expect([i.value, i.msg, i.save.disabled]).toEqual(['', MM_ONE, false])
+    expect(await saveOk(inh)).toEqual(patch('tozes-factonio', { merge_method: 'inherit' }))
+  })
+
+  test('save errors (422 / 404 / 500 / network) keep the selection open for retry', async () => {
+    const errors: [string, Error, string][] = [
+      ['422', new Error('422: {"detail":"merge_method must be one of inherit, squash, merge, rebase"}'), 'Couldn’t save (422). merge_method must be one of inherit, squash, merge, rebase Your changes are still here.'],
+      ['404', new Error('404: {"detail":"Repository \'tozes-factonio\' is not registered."}'), 'Couldn’t save (404). Repository \'tozes-factonio\' is not registered. Your changes are still here.'],
+      ['500', Object.assign(new Error('boom'), { statusCode: 500 }), 'Couldn’t save (500). HTTP 500 Your changes are still here.'],
+      ['network', new Error('fetch failed'), NET_ALERT],
+    ]
+    const body = patch('tozes-factonio', { merge_method: 'rebase' })
+    let ui: ReposUi | null = null
+    for (const [k, err, alert] of errors) {
+      ui = openOn('tozes/factonio', MM_DATA)
+      ui.set(['merge_method', 'rebase'])
+      env.notifications.length = 0
+      ui.setRest(() => Promise.reject(err))
+      await ui.submit()
+      const e = mmState(ui)
+      expect([k, ui.editor() !== null, e.value, e.alert, e.save.label, e.save.disabled]).toEqual([k, true, 'rebase', alert, 'Retry save', false])
+      expect([k, [...env.notifications], [...ui.m.client.invalidated], ui.rests()]).toEqual([k, [], [], body])
+    }
+    const last = must(ui)
+    expect(await saveOk(last)).toEqual([...body, ...body])
+    expect([last.editor(), [...env.notifications], [...last.m.client.invalidated]])
+      .toEqual([null, [{ kind: 'info', message: 'Saved settings for tozes/factonio' }], ['factonio/repos']])
+  })
+
+  test('an invalid global default fails closed to unknown until a method is picked', async () => {
+    const ui = openOn('tozes/factonio', { repos: MM_REPOS.map(x => ({ ...x, effective_merge_method: x['merge_method'] })), defaults: { ...REPO_DEFAULTS, merge_method: null } })
+    const inv = mmState(ui)
+    expect(inv.options).toEqual([['', 'Inherit (unknown)'], ...MM_OPTIONS])
+    expect(inv.hint).toBe(MM_INVALID)
+    expect(subsOf(ui.tree)).toEqual(['Global defaults: merge auto · method unknown · publish ask · 3 retries · design hermes (ask) · rigor standard'])
+    expect(mmCell(ui.tree, 'tozes-factonio')).toEqual({ cls: 'fc-inh', src: 'inherit', title: 'Merge method · global default is invalid', text: '— (inherited)' })
+    expect(mmCell(ui.tree, 'acme-web-dashboard')?.text).toBe('rebase')
+    expect(mmLabels(ui, 'tozes-factonio')).toEqual(['Merge', 'Method', 'Publish', 'Retries'])
+    ui.set(['merge_method', 'squash'])
+    const p = mmState(ui)
+    expect([p.value, p.hint, p.msg]).toEqual(['squash', MM_SQUASH, MM_ONE])
+    expect(await saveOk(ui)).toEqual(patch('tozes-factonio', { merge_method: 'squash' }))
+  })
+
+  test('a repository effective_merge_method of null fails closed with a valid or omitted global default', async () => {
+    // effective_merge_method: null alone must never read as squash.
+    for (const [k, defaults] of [['validDefault', MM_DEFAULTS], ['omittedDefault', REPO_DEFAULTS]] as const) {
+      const ui = openOn('tozes/factonio', { repos: MM_REPOS.map((x, j) => (j === 0 ? { ...x, merge_method: null, effective_merge_method: null } : x)), defaults })
+      const o = mmState(ui)
+      expect([k, o.options]).toEqual([k, [['', 'Inherit (unknown)'], ...MM_OPTIONS]])
+      expect([k, o.value, o.hint, o.save.disabled]).toEqual([k, '', MM_INVALID, true])
+      expect([k, mmCell(ui.tree, 'tozes-factonio')?.text]).toEqual([k, '— (inherited)'])
+      ui.set(['merge_method', 'merge'])
+      const p = mmState(ui)
+      expect([k, p.value, p.hint, p.msg]).toEqual([k, 'merge', MM_MERGE, MM_ONE])
+      expect([k, await saveOk(ui)]).toEqual([k, patch('tozes-factonio', { merge_method: 'merge' })])
+    }
   })
 })
 
