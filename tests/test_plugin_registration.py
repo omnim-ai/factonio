@@ -39,10 +39,11 @@ class TestPluginRegistration(unittest.TestCase):
             mgr = PluginManager()
             mgr.discover_and_load(force=True)
 
-            # 1. All 5 phase auxiliary tasks registered
+            # 1. All 6 phase auxiliary tasks registered
             aux_keys = set(mgr._aux_tasks.keys())
             self.assertTrue(
-                {"factonio_define", "factonio_design", "factonio_implement", "factonio_verify", "factonio_watchdog"}
+                {"factonio_define", "factonio_design", "factonio_implement", "factonio_verify", "factonio_watchdog",
+                 "factonio_summary"}
                 <= aux_keys,
                 f"Missing aux tasks: {aux_keys}",
             )

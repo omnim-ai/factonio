@@ -154,6 +154,7 @@ MODEL_PHASE_SELECTORS: dict[str, tuple[str, Optional[str]]] = {
     "verify-behavior": ("verify", "verify-behavior"),
     "verify-blackbox": ("verify", "verify-behavior"),
     "watchdog": ("watchdog", None),
+    "summary": ("summary", None),
 }
 
 

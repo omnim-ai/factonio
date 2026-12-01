@@ -13,6 +13,7 @@
     {"path": "harness_profiles.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "trail/render.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "harness/schema.py", "tests": ["tests.test_mutation_hardening_core"]},
-    {"path": "harness/markdown.py", "tests": ["tests.test_mutation_hardening_core"]}
+    {"path": "harness/markdown.py", "tests": ["tests.test_mutation_hardening_core"]},
+    {"path": "summaries/core.py", "tests": ["tests.test_mutation_hardening_core"]}
   ]
 }

@@ -28,6 +28,7 @@ from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabul
     GATE_VERIFY_ON_CI_POLICIES as GATE_VERIFY_ON_CI_POLICIES,
     LEGACY_DESIGN_PROVIDERS as LEGACY_DESIGN_PROVIDERS,
     MERGE_POLICIES as MERGE_POLICIES,
+    OPT_IN_PHASES as OPT_IN_PHASES,
     OVERLAP_REBASE_POLICIES as OVERLAP_REBASE_POLICIES,
     PHASES as PHASES,
     PLUGIN_ID as PLUGIN_ID,
@@ -72,6 +73,12 @@ AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
         "phase": "watchdog",
         "display_name": "Factonio: Watchdog",
         "description": "Optional low-cost Watchdog model for ambiguous stall triage when deterministic tick checks flag a stuck Card.",
+    },
+    {
+        "key": "factonio_summary",
+        "phase": "summary",
+        "display_name": "Factonio: Summary",
+        "description": "Optional, off until configured: low-cost model for human-readable Workstream, Unit and Card names and plain-English attention summaries.",
     },
 )
 
@@ -725,7 +732,8 @@ def resolve_phase_model(
        before legacy ``verify_diff`` / ``verify_blackbox``) then ``<phase>`` (``build`` before ``implement``))
     2. Hermes auxiliary task slot (``auxiliary.factonio_<phase>``, ``factonio_build`` before
        ``factonio_implement``) when not ``auto``
-    3. Fallback to the ``factonio`` worker profile default model (then root profile)
+    3. Fallback to the ``factonio`` worker profile default model (then root profile); an opt-in phase
+       (`OPT_IN_PHASES`, i.e. ``summary``) never falls back and resolves to ``source: "off"`` instead
 
     Unknown phases and unknown subphases raise ``ValueError``.
     """
@@ -737,6 +745,8 @@ def resolve_phase_model(
     found = found or _aux_phase_override(canon_phase)
     if found is not None:
         return found
+    if canon_phase in OPT_IN_PHASES:
+        return {"phase": canon_phase, "provider": None, "model": None, "source": "off"}
 
     default_provider, default_model = _profile_default_model(WORKER_PROFILE)
     return {
@@ -750,6 +760,18 @@ def resolve_phase_model(
 def resolve_all_phase_models(*, repo_slug: Optional[str] = None) -> dict[str, dict[str, Any]]:
     """Return resolved model metadata for every Factonio phase."""
     return {phase: resolve_phase_model(phase, repo_slug=repo_slug) for phase in PHASES}
+
+
+def resolve_explicit_summary_model(repo_slug: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """The opt-in ``summary`` model when explicitly configured (``repo:`` or ``auxiliary.``), else ``None``."""
+    try:
+        info = resolve_phase_model("summary", repo_slug=repo_slug)
+    except Exception:
+        return None
+    source = str(info.get("source") or "")
+    if info.get("model") and source.startswith(("repo:", "auxiliary.")):
+        return info
+    return None
 
 
 def detect_claude_design_support() -> dict[str, Any]:

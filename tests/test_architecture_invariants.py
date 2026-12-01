@@ -237,6 +237,8 @@ class TestImportGraph(unittest.TestCase):
         forbidden = {
             "config": {"trail", "metrics", "verification", "arena", "harness", "repos", "orchestrator", "issues"},
             "trail": {"repos", "metrics", "verification", "arena", "harness", "orchestrator", "issues", "watchdog"},
+            "summaries": {"trail", "repos", "metrics", "verification", "arena", "harness", "orchestrator", "issues",
+                          "watchdog", "store_kanban"},
             "verification": {"metrics", "arena", "harness", "repos", "orchestrator", "issues", "watchdog"},
             "formal_verification": {"verification", "metrics", "arena", "harness", "repos", "orchestrator", "issues",
                                     "watchdog", "config", "trail", "git_cli", "store_kanban", "validators"},
@@ -252,9 +254,10 @@ class TestImportGraph(unittest.TestCase):
 
 class TestSingleSources(unittest.TestCase):
     def test_single_kanban_read_only_opener(self):
-        # `trail/store.py` opens its own `trail.db` read-only; every `kanban.db` opener is `store_kanban.py`.
+        # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only; every
+        # `kanban.db` opener is `store_kanban.py`.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["store_kanban", "trail.store"])
+        self.assertEqual(holders, ["store_kanban", "summaries.store", "trail.store"])
         self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
@@ -285,7 +288,7 @@ class TestSingleSources(unittest.TestCase):
 # Strict 5-layer DAG (spec "Shape A"): a module may import only from its own layer or below.
 LAYERS: dict[str, int] = {
     "vocabulary": 0, "validators": 0, "git_cli": 0, "store_kanban": 0,
-    "config": 1, "trail": 1,
+    "config": 1, "trail": 1, "summaries": 1,
     "verification": 2, "formal_verification": 2, "harness": 2, "harness_profiles": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
     "repos": 3, "watchdog": 3, "issues": 3, "orchestrator": 3,
     "commands": 4, "agent_tools": 4, "dashboard": 4, "": 4,
@@ -333,6 +336,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "formal_verification": frozenset(),
     "harness.schema": frozenset(),
     "harness.markdown": frozenset(),
+    "summaries.core": frozenset(),
 }
 
 
@@ -353,6 +357,9 @@ class TestPureCore(unittest.TestCase):
             found = _io_imports(_source(mod))
             self.assertEqual(found - allowed, set(), f"{mod}: new I/O import")
             self.assertEqual(allowed - found, set(), f"{mod}: stale ratchet entry, tighten PURE_CORE_RATCHET")
+
+    def test_summaries_core_imports_only_vocabulary(self):
+        self.assertEqual(set(SCANS["summaries.core"].top) | set(SCANS["summaries.core"].lazy), {"vocabulary"})
 
     def test_io_scanner_sees_lazy_and_dotted_imports(self):
         src = "import os\nfrom urllib import parse\n\ndef f():\n    import subprocess.x\n    from .sqlite3 import y\n"

@@ -185,6 +185,7 @@ class TestValidatorsHardening(unittest.TestCase):
             "implement": ("implement", None), "verify": ("verify", None), "verify-code": ("verify", "verify-code"),
             "verify-diff": ("verify", "verify-code"), "verify-behavior": ("verify", "verify-behavior"),
             "verify-blackbox": ("verify", "verify-behavior"), "watchdog": ("watchdog", None),
+            "summary": ("summary", None),
         }
         self.assertEqual(MODEL_PHASE_SELECTORS, expected)
         self.assertEqual(list(MODEL_PHASE_SELECTORS), list(expected))
@@ -193,7 +194,7 @@ class TestValidatorsHardening(unittest.TestCase):
         for bad in ("", "gate", "verify-formal", "implementation", None, 3):
             with self.assertRaisesRegex(ValueError, rf"^Unknown phase {re.escape(repr(bad))} \(expected one of define, design, build, "
                                         r"implement, verify, verify-code, verify-diff, verify-behavior, "
-                                        r"verify-blackbox, watchdog\)$", msg=bad):
+                                        r"verify-blackbox, watchdog, summary\)$", msg=bad):
                 resolve_model_phase_selector(bad)
 
 

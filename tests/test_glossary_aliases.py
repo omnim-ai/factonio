@@ -360,7 +360,7 @@ class TestModelsPhase(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(out)
             self.assertEqual(set(payload), {"models", "warning", "verify_panel", "default_rigor"})
-            self.assertEqual(list(payload["models"]), ["define", "design", "implement", "verify", "watchdog"])
+            self.assertEqual(list(payload["models"]), ["define", "design", "implement", "verify", "watchdog", "summary"])
 
     def test_models_phase_accepts_canonical_and_legacy(self):
         cli = _Cli()
@@ -430,11 +430,12 @@ class TestConfigAndEvalCopy(unittest.TestCase):
 
         self.assertEqual([s["key"] for s in AUX_TASK_SPECS],
                          ["factonio_define", "factonio_design", "factonio_implement", "factonio_verify",
-                          "factonio_watchdog"])
-        self.assertEqual([s["phase"] for s in AUX_TASK_SPECS], ["define", "design", "implement", "verify", "watchdog"])
+                          "factonio_watchdog", "factonio_summary"])
+        self.assertEqual([s["phase"] for s in AUX_TASK_SPECS],
+                         ["define", "design", "implement", "verify", "watchdog", "summary"])
         self.assertEqual([s["display_name"] for s in AUX_TASK_SPECS],
                          ["Factonio: Define", "Factonio: Design", "Factonio: Build", "Factonio: Verify",
-                          "Factonio: Watchdog"])
+                          "Factonio: Watchdog", "Factonio: Summary"])
         for spec in AUX_TASK_SPECS:
             for retired in RETIRED:
                 self.assertNotIn(retired, spec["description"])

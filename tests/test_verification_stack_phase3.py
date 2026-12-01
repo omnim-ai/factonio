@@ -49,7 +49,8 @@ FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80
 # Manifest order: the 3 SQLite-fixture targets (tests.test_mutation_hardening), then the 5 zero-I/O ones
 # (tests.test_mutation_hardening_core).
 PURE_CORE_TARGETS = ["validators.py", "vocabulary.py", "verification.py", "formal_verification.py",
-                     "harness_profiles.py", "trail/render.py", "harness/schema.py", "harness/markdown.py"]
+                     "harness_profiles.py", "trail/render.py", "harness/schema.py", "harness/markdown.py",
+                     "summaries/core.py"]
 
 
 class TestMutationHookContract(unittest.TestCase):
