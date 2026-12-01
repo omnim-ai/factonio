@@ -406,6 +406,12 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   const filterAlert = signalAlert(signalOn, signalQ, () => retryQuery(signalQ, queryClient, signalKey))
   const ledgerLoading = isLedgerLoading(loading, hasData, visible.length, signalOn, signalQ)
 
+  // A row with a ready human Workstream name always shows it; slug-only chips stay behind the filters.
+  const rowWsProps = (d: TrailDecision) => {
+    const wsLabel = wsLabelOf(d.tenant)
+    const wsHuman = wsLabel !== trailWsLabel(d.tenant, ghRepos)
+    return { showWs: wsHuman || (!tenant && (!!repo || !!phase || !!q)), wsLabel, wsHuman, wsKind: d.tenant ? modeKind(d.tenant) : null }
+  }
   const rowProps = (d: TrailDecision): DecisionRowProps => ({
     ctx,
     d,
@@ -420,10 +426,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     chainOpen: s.chains[d.id] ?? showSup,
     chainLoading: !!s.chainLoading[d.id],
     chainFailed: !!s.chainFailed[d.id],
-    showWs: !tenant && (!!repo || !!phase || !!q),
-    wsLabel: wsLabelOf(d.tenant),
-    wsHuman: wsLabelOf(d.tenant) !== trailWsLabel(d.tenant, ghRepos),
-    wsKind: d.tenant ? modeKind(d.tenant) : null,
+    ...rowWsProps(d),
     onToggle: (id: string) => s.setOpen(cur => ({ ...cur, [id]: !cur[id] })),
     onTab: (id: string, v: string) => s.setTabs(cur => ({ ...cur, [id]: v })),
     onSupersede: (t: TrailDecision) => s.setModal({ target: t }),

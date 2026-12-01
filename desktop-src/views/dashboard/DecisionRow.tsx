@@ -52,15 +52,19 @@ const kvRows = (rows: InspectorRow[], sep: boolean) => rows.flatMap((r, i) => {
   ]
 })
 
+// A ready human Workstream name leads the `Workstream` field; the raw slug stays beside it.
+const withWsName = (rows: InspectorRow[], wsName: string | null): InspectorRow[] =>
+  wsName ? rows.map(r => (r.key === 'tenant' ? { ...r, value: `${wsName} · ${r.value}` } : r)) : rows
+
 // Fields view: evidence first, a hairline, then the labelled record fields.
-function inspectorKv(d: TrailDecision) {
+function inspectorKv(d: TrailDecision, wsName: string | null) {
   const { evidence, meta } = inspectorRows(d)
   return <dl key="kv" className="fc-dh-kv">
-    {[...kvRows(evidence, false), ...kvRows(meta, evidence.length > 0)]}
+    {[...kvRows(evidence, false), ...kvRows(withWsName(meta, wsName), evidence.length > 0)]}
   </dl>
 }
 
-function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }: { ctx: PluginContext; d: TrailDecision; tab: string; onTab: (tab: string) => void; onSupersede: (d: TrailDecision) => void; superseded: boolean }) {
+function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded, wsName }: { ctx: PluginContext; d: TrailDecision; tab: string; onTab: (tab: string) => void; onSupersede: (d: TrailDecision) => void; superseded: boolean; wsName: string | null }) {
   const json = JSON.stringify(stripHoldout({ ...d }), null, 2)
   return <div className="fc-dh-insp" id={`insp-${domSafe(d.id)}`} role="region" aria-label="Evidence inspector" onClick={stopClick}>
     <div key="tabs" className="fc-dh-insp-tabs">
@@ -83,7 +87,7 @@ function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }: { ct
     </div>
     {tab === 'json'
         ? <pre key="json" className="fc-dh-json">{json}</pre>
-        : inspectorKv(d)}
+        : inspectorKv(d, wsName)}
   </div>
 }
 
@@ -241,6 +245,8 @@ interface RowEvidenceArgs {
 
 function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, wsHuman, inspId, onJump, onOpen }: RowEvidenceArgs) {
   if (!(findings.length || supBy || scan.top.length || showWs)) return null
+  // The ws chip already names this row's Workstream, so an evidence `tenant` pill would repeat it.
+  const wsShown = showWs && !!d.tenant
   return <div className="fc-dh-ev">
     {[
         ...findings.map(f => <span key={`a:${f.kind}`} className="fc-chip" data-tone={f.kind === 'gate_loosening' ? 'bad' : 'warn'} data-ev="audit">
@@ -248,7 +254,7 @@ function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsK
           {`audit · ${f.label}`}
         </span>),
         renderSupersededByChip(supBy, onJump),
-        ...scan.top.map((p: EvidencePill) => <DhPill key={p.key} ctx={ctx} pill={p} />),
+        ...scan.top.filter(p => !(wsShown && p.key === 'tenant')).map((p: EvidencePill) => <DhPill key={p.key} ctx={ctx} pill={p} />),
         renderMoreEvidenceChip(scan.more, inspId, onOpen),
         renderWorkstreamChip(d, showWs, wsLabel, wsKind, wsHuman)
       ]}
@@ -309,6 +315,6 @@ export function DecisionRow(props: DecisionRowProps) {
       {renderRowEnd(d, open, inspId, title, chevRef, toggle)}
     </div>
     {renderRowChain(props)}
-    {open ? <EvidenceInspector key="insp" ctx={ctx} d={d} tab={tab} onTab={(v: string) => onTab(d.id, v)} onSupersede={onSupersede} superseded={superseded} /> : null}
+    {open ? <EvidenceInspector key="insp" ctx={ctx} d={d} tab={tab} onTab={(v: string) => onTab(d.id, v)} onSupersede={onSupersede} superseded={superseded} wsName={wsHuman ? wsLabel : null} /> : null}
   </li>
 }

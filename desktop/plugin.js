@@ -7198,14 +7198,15 @@ var kvRows = (rows, sep) => rows.flatMap((r, i) => {
     }, `${r.key}-d`)
   ];
 });
-function inspectorKv(d) {
+var withWsName = (rows, wsName) => wsName ? rows.map((r) => r.key === "tenant" ? { ...r, value: `${wsName} · ${r.value}` } : r) : rows;
+function inspectorKv(d, wsName) {
   const { evidence, meta } = inspectorRows(d);
   return /* @__PURE__ */ jsx11("dl", {
     className: "fc-dh-kv",
-    children: [...kvRows(evidence, false), ...kvRows(meta, evidence.length > 0)]
+    children: [...kvRows(evidence, false), ...kvRows(withWsName(meta, wsName), evidence.length > 0)]
   }, "kv");
 }
-function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }) {
+function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded, wsName }) {
   const json = JSON.stringify(stripHoldout({ ...d }), null, 2);
   return /* @__PURE__ */ jsxs10("div", {
     className: "fc-dh-insp",
@@ -7263,7 +7264,7 @@ function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }) {
       tab === "json" ? /* @__PURE__ */ jsx11("pre", {
         className: "fc-dh-json",
         children: json
-      }, "json") : inspectorKv(d)
+      }, "json") : inspectorKv(d, wsName)
     ]
   });
 }
@@ -7478,6 +7479,7 @@ function renderWorkstreamChip(d, showWs, wsLabel, wsKind, wsHuman) {
 function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, wsHuman, inspId, onJump, onOpen }) {
   if (!(findings.length || supBy || scan.top.length || showWs))
     return null;
+  const wsShown = showWs && !!d.tenant;
   return /* @__PURE__ */ jsx11("div", {
     className: "fc-dh-ev",
     children: [
@@ -7494,7 +7496,7 @@ function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsK
         ]
       }, `a:${f.kind}`)),
       renderSupersededByChip(supBy, onJump),
-      ...scan.top.map((p) => /* @__PURE__ */ jsx11(DhPill, {
+      ...scan.top.filter((p) => !(wsShown && p.key === "tenant")).map((p) => /* @__PURE__ */ jsx11(DhPill, {
         ctx,
         pill: p
       }, p.key)),
@@ -7623,7 +7625,8 @@ function DecisionRow(props) {
         tab,
         onTab: (v) => onTab(d.id, v),
         onSupersede,
-        superseded
+        superseded,
+        wsName: wsHuman ? wsLabel : null
       }, "insp") : null
     ]
   });
@@ -9149,6 +9152,11 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
   const alert = trailAlert(query, hasData, () => retryQuery(query, queryClient, queryKey));
   const filterAlert = signalAlert(signalOn, signalQ, () => retryQuery(signalQ, queryClient, signalKey));
   const ledgerLoading = isLedgerLoading(loading, hasData, visible.length, signalOn, signalQ);
+  const rowWsProps = (d) => {
+    const wsLabel = wsLabelOf(d.tenant);
+    const wsHuman = wsLabel !== trailWsLabel(d.tenant, ghRepos);
+    return { showWs: wsHuman || !tenant && (!!repo || !!phase || !!q), wsLabel, wsHuman, wsKind: d.tenant ? modeKind(d.tenant) : null };
+  };
   const rowProps = (d) => ({
     ctx,
     d,
@@ -9163,10 +9171,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     chainOpen: s.chains[d.id] ?? showSup,
     chainLoading: !!s.chainLoading[d.id],
     chainFailed: !!s.chainFailed[d.id],
-    showWs: !tenant && (!!repo || !!phase || !!q),
-    wsLabel: wsLabelOf(d.tenant),
-    wsHuman: wsLabelOf(d.tenant) !== trailWsLabel(d.tenant, ghRepos),
-    wsKind: d.tenant ? modeKind(d.tenant) : null,
+    ...rowWsProps(d),
     onToggle: (id) => s.setOpen((cur) => ({ ...cur, [id]: !cur[id] })),
     onTab: (id, v) => s.setTabs((cur) => ({ ...cur, [id]: v })),
     onSupersede: (t) => s.setModal({ target: t }),

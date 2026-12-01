@@ -471,3 +471,42 @@ describe('Decisions tab workstream names', () => {
     expect(findAll(wsSelect(tree), n => n.type === 'option').map(h => normText(h.node))).toEqual(['All workstreams', T, 'legacy-cleanup'])
   })
 })
+
+describe('Decision rows name their Workstream', () => {
+  const SLUG = 'acme-demo-oauth-refresh'
+  const NAMES = { [SLUG]: 'OAuth Token Refresh' }
+  const D = { id: 'd_00000000000a', ts: '2027-03-01T00:00:00Z', tenant: SLUG, repo_slug: 'acme-demo', phase: 'verify', card_id: 't_x', actor: 'orchestrator', decision: 'panel_consensus', why: 'Panel rejected the refresh guard.', evidence: { tenant: SLUG, verdict: 'reject' }, result: 'reject', supersedes_id: null, superseded_by: [], is_superseded: false }
+  function mount(names: unknown): Mounted {
+    env.queryData = { trail: { data: { decisions: [D], summary: { total: 1, by_tenant: { [SLUG]: 1 } }, workstream_names: names }, isLoading: false, isError: false } }
+    return mountPage('decisions')
+  }
+  const rowNode = (tree: unknown) => get(tree, n => n.type === 'li' && n.props['data-id'] === D.id, 'decision row')
+  const tenantChips = (tree: unknown) => findAll(get(rowNode(tree), byCls('fc-dh-main')), n => n.props['data-ev'] === 'tenant')
+  const expandRow = (m: Mounted, tree: unknown) => {
+    fire(find(rowNode(tree), byAttr('data-action', 'toggle-row')))
+    return m.render()
+  }
+  const inspectorTenant = (tree: unknown) => normText(get(rowNode(tree), n => n.type === 'dd' && n.props['data-k'] === 'tenant'))
+
+  test('the collapsed row shows the human name with the raw slug tooltip, once; the inspector keeps both', () => {
+    const m = mount(NAMES)
+    let tree = m.render()
+    const chips = tenantChips(tree)
+    expect(chips.map(h => [h.node.props['data-human-name'], h.node.props['title'], normText(get(h.node, byCls('fc-chip-t')))])).toEqual([['true', SLUG, 'OAuth Token Refresh']])
+    tree = expandRow(m, tree)
+    expect(rowNode(tree).props['aria-expanded']).toBe('true')
+    expect(inspectorTenant(tree)).toBe(`OAuth Token Refresh · ${SLUG}`)
+  })
+
+  for (const [label, names] of [['absent', null], ['control characters', { [SLUG]: 'OAuth\nToken' }], ['over-long', { [SLUG]: 'N'.repeat(56) }], ['barrier', { [SLUG]: `${H} OAuth` }], ['non-string', { [SLUG]: 42 }]] as const) {
+    test(`${label} names fall back to the raw slug and render nothing restricted`, () => {
+      const m = mount(names)
+      let tree = m.render()
+      expect(findAll(tree, n => n.props['data-human-name'] === 'true')).toEqual([])
+      const text = normText(rowNode(tree))
+      for (const bad of ['OAuth Token Refresh', 'OAuth', 'NNNN', H]) expect(text).not.toContain(bad)
+      tree = expandRow(m, tree)
+      expect(inspectorTenant(tree)).toBe(SLUG)
+    })
+  }
+})
