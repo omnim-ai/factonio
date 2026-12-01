@@ -195,6 +195,8 @@ export interface Repo {
   has_required_checks?: boolean | null
   models?: Dict<PhaseModel> | null
   harness?: HarnessSummary | null
+  /** Per-repository generated-file rebuild argv (run without a shell); null or omitted when unset. */
+  generated_rebuild_command?: string[] | null
 }
 
 export interface ReposPayload {
@@ -212,6 +214,7 @@ export interface RepoDraft {
   design_approval: string
   default_rigor: string
   gate_verify_on_ci: string
+  generated_rebuild_command: string
 }
 
 export type RepoField = keyof RepoDraft
@@ -296,6 +299,16 @@ export type RepoDraftErrors = Partial<Record<RepoField, string>>
 
 /** A repository draft as typed or edited (values are untrusted until validated). */
 export type LooseRepoDraft = { readonly [K in RepoField]?: unknown }
+
+/** `parseRebuildCommand`: the argv (null clears the command) or why the text is invalid. */
+export type RebuildCommandParse = { ok: true; argv: string[] | null } | { ok: false; error: string }
+
+/** `rebuildCommandView`: the Registered Repositories `Rebuild` cell. */
+export interface RebuildCellView {
+  configured: boolean
+  text: string
+  title: string
+}
 
 /** `repoDraftChanges`: the PATCH body (changed fields only; `max_fix_rounds` as a number). */
 export type RepoPatchBody = Partial<Record<RepoField, unknown>>

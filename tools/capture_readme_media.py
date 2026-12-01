@@ -752,6 +752,7 @@ export function initialReposState() {
         effective_gate_verify_on_ci: 'auto',
         has_required_checks: true,
         models: {},
+        generated_rebuild_command: ['bun', 'run', 'build:desktop'],
         harness: { present: true, mode: 'full', required_hooks: 4, optional_hooks: 0, invariant_hooks: 1, visual_diff_hooks: 0, frozen_visual_hooks: 0, has_manifest_error: false },
       },
       {
@@ -774,6 +775,7 @@ export function initialReposState() {
         effective_gate_verify_on_ci: 'always',
         has_required_checks: true,
         models: {},
+        generated_rebuild_command: null,
         harness: { present: false, mode: 'absent', required_hooks: 0, optional_hooks: 0, invariant_hooks: 0, visual_diff_hooks: 0, frozen_visual_hooks: 0, has_manifest_error: false },
       },
       {
@@ -796,6 +798,7 @@ export function initialReposState() {
         effective_gate_verify_on_ci: 'never',
         has_required_checks: true,
         models: {},
+        generated_rebuild_command: null,
         harness: { present: true, mode: 'full', required_hooks: 4, optional_hooks: 1, invariant_hooks: 1, visual_diff_hooks: 2, frozen_visual_hooks: 2, has_manifest_error: false },
       },
     ],

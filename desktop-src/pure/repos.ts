@@ -3,11 +3,12 @@ import { arrayOr, barrierStr, fieldOf, isPlainRecord, mentionsHoldout, recordOr 
 import { isCiPreGate, resolveGateVerifyOnCi } from './checks'
 import { REPO_FIELD_ORDER, RIGOR_HINT } from './constants'
 import { plural } from './formatters'
+import { formatRebuildCommand, parseRebuildCommand, sameDraftValue } from './rebuildCmd'
 
 const controlChars = (s: string) => [...s].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
 
 // Pure client-side validator (mirrors repos.py `_validate_default_branch` /
-// `_validate_max_fix_rounds`). Returns `{ field: message }`; empty when valid.
+// `_validate_max_fix_rounds` and config.py `strict_generated_rebuild_command`). Returns `{ field: message }`; empty when valid.
 export function validateRepoDraft(draft: LooseRepoDraft | null | undefined): RepoDraftErrors {
   const d: LooseRepoDraft = draft || {}
   const errors: RepoDraftErrors = {}
@@ -20,6 +21,8 @@ export function validateRepoDraft(draft: LooseRepoDraft | null | undefined): Rep
 
   const roundsErr = validateRounds(d.max_fix_rounds)
   if (roundsErr) errors.max_fix_rounds = roundsErr
+  const cmd = parseRebuildCommand(d.generated_rebuild_command)
+  if (!cmd.ok) errors.generated_rebuild_command = cmd.error
   return errors
 }
 
@@ -67,17 +70,20 @@ export function seedRepoDraft(repo: Partial<Repo>, defaults: RepoDefaults | null
     design_provider: repo.design_provider ? String(repo.design_provider) : '',
     design_approval: repo.design_approval ? String(repo.design_approval) : '',
     default_rigor: repo.default_rigor ? String(repo.default_rigor) : '',
-    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : ''
+    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : '',
+    generated_rebuild_command: formatRebuildCommand(repo.generated_rebuild_command)
   }
 }
 
 const orNull = (v: unknown) => v || null
 
 // Normalized draft values used for change detection (trimmed text, '' overrides -> null,
-// safe-integer rounds compared numerically so '007' equals 7).
+// safe-integer rounds compared numerically so '007' equals 7, the rebuild command as its parsed
+// argv so re-spacing is no change; invalid command text stays text so it reads as changed).
 function normalizeRepoDraft(d: LooseRepoDraft): Record<keyof RepoDraft, unknown> {
   const rounds = String(d.max_fix_rounds ?? '').trim()
   const n = /^[0-9]+$/.test(rounds) ? Number(rounds) : NaN
+  const cmd = parseRebuildCommand(d.generated_rebuild_command)
   return {
     default_branch: String(d.default_branch ?? '').trim(),
     merge_policy: String(d.merge_policy ?? ''),
@@ -86,7 +92,8 @@ function normalizeRepoDraft(d: LooseRepoDraft): Record<keyof RepoDraft, unknown>
     design_provider: orNull(d.design_provider),
     design_approval: orNull(d.design_approval),
     default_rigor: orNull(d.default_rigor),
-    gate_verify_on_ci: orNull(d.gate_verify_on_ci)
+    gate_verify_on_ci: orNull(d.gate_verify_on_ci),
+    generated_rebuild_command: cmd.ok ? cmd.argv : String(d.generated_rebuild_command)
   }
 }
 
@@ -100,7 +107,7 @@ export function repoDraftChanges(edits: LooseRepoDraft | null | undefined, repo:
   const base = normalizeRepoDraft(seedRepoDraft(repo || {}, defaults))
   const body: RepoPatchBody = {}
   for (const k of REPO_FIELD_ORDER) {
-    if (!Object.prototype.hasOwnProperty.call(own, k) || next[k] === base[k]) continue
+    if (!Object.prototype.hasOwnProperty.call(own, k) || sameDraftValue(next[k], base[k])) continue
     body[k] = k === 'max_fix_rounds' ? Number(next[k]) : next[k]
   }
   return body

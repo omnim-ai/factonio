@@ -1,6 +1,7 @@
-import type { Repo, RepoDefaults } from '../types/domain'
+import type { RebuildCellView, Repo, RepoDefaults } from '../types/domain'
 import { posInt } from './cards'
 import { RIGOR_HINT } from './constants'
+import { formatRebuildCommand } from './rebuildCmd'
 
 /** Repositories table grammar: `set` renders a solid override pill, `inherit` quiet borderless text. */
 export type InheritSource = 'set' | 'inherit'
@@ -27,6 +28,13 @@ export function designOffSource(repo: Pick<Repo, 'design_provider' | 'effective_
   const provider = repo.effective_design_provider ?? defaults?.design_provider
   if (provider !== 'off') return null
   return repo.design_provider ? 'set' : 'inherit'
+}
+
+// `Rebuild` cell: the shell-quoted command, or a quiet `—` when unset, omitted or malformed.
+export function rebuildCommandView(repo: Pick<Repo, 'generated_rebuild_command'>): RebuildCellView {
+  const text = formatRebuildCommand(repo.generated_rebuild_command)
+  if (!text) return { configured: false, text: '—', title: 'No generated rebuild command configured' }
+  return { configured: true, text, title: `Generated rebuild command (run without a shell): ${text}` }
 }
 
 // Rigor field hint for the effective rigor; the select's `Inherit (…)` option already says where

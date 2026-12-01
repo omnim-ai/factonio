@@ -856,8 +856,8 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
 // ---------------------------------------------------------------------------
 const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'hermes', design_approval: 'ask' }
 const REPOS = [
-  { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {} },
-  { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {} },
+  { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null },
+  { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] },
   { slug: 'acme-cli-tools', repo: 'acme/cli-tools', url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} }
 ]
 function deferred() {
@@ -945,11 +945,12 @@ function readRepos(tree) {
       roundsClass: roundsNode ? roundsNode.props.className : null,
       roundsSrc: roundsNode ? roundsNode.props['data-src'] ?? null : null,
       gateLabels: findAll(tds[2], n => n.props.className === 'fc-gate-k').map(h => text(h.node).trim()),
-      harness: (() => { const h = find(tds[5], n => n.type === 'button' && n.props['data-action'] === 'audit-repo'); return h ? text(h.node).replace(/\s+/g, ' ').trim() : null })(),
+      harness: (() => { const h = find(tds[6], n => n.type === 'button' && n.props['data-action'] === 'audit-repo'); return h ? text(h.node).replace(/\s+/g, ' ').trim() : null })(),
       designField: tds[3].props['data-field'],
       provider: tag(byField(tds[3], 'design_provider')),
       approval: tag(byField(tds[3], 'design_approval')),
       designText: text(tds[3]).replace(/\s+/g, ' ').trim(),
+      rebuild: (() => { const c = find(tds[5], n => n.type === 'span' && n.props['data-field'] === 'generated_rebuild_command').node; return { tdField: tds[5].props['data-field'], cls: c.props.className, src: c.props['data-src'], title: c.props.title, text: text(c).replace(/\s+/g, ' ').trim() } })(),
       edit: { label: text(btn).trim(), ariaLabel: btn.props['aria-label'], expanded: btn.props['aria-expanded'], controls: btn.props['aria-controls'], active: btn.props['data-active'] || null, disabled: !!btn.props.disabled }
     }
   })
@@ -983,6 +984,10 @@ function readEditor(tree) {
       tag: ctl.type,
       type: ctl.props.type || null,
       value: ctl.props.value,
+      className: ctl.props.className,
+      placeholder: ctl.props.placeholder ?? null,
+      spellCheck: ctl.props.spellCheck ?? null,
+      autoComplete: ctl.props.autoComplete ?? null,
       invalid: ctl.props['aria-invalid'] || null,
       describedBy: ctl.props['aria-describedby'],
       err: err ? { id: err.node.props.id, text: text(err.node).trim() } : null,
@@ -1273,6 +1278,66 @@ async function runReposScenarios(report) {
   change(tree, 'max_fix_rounds', 9007199254740992); tree = m.render()
   await submitForm(tree); tree = m.render()
   { const ed = readEditor(tree); U.pow53Num = { rests: [...m.rests], value: ed.fields.max_fix_rounds.value, expected: 9007199254740992, invalid: ed.fields.max_fix_rounds.invalid, err: ed.fields.max_fix_rounds.err && ed.fields.max_fix_rounds.err.text } }
+
+  // Generated rebuild command: argv codec exports, edit / clear / validation / reconcile / discard.
+  const RB = r.rebuild = {}
+  RB.exports = [typeof mod.parseRebuildCommand, typeof mod.formatRebuildCommand, typeof mod.rebuildCommandView]
+  RB.parse = ['bun run build:desktop', 'make --flag="a b"', "echo 'it'\\''s'", '   ', 'make "x', 'make \\', 'make ""', '-x', 'make a\u0001b'].map(t => mod.parseRebuildCommand(t))
+  RB.format = [['bun', 'run', 'build:desktop'], ['make', 'a b'], ['echo', "it's"], null, [], ['-x'], 'bun'].map(a => mod.formatRebuildCommand(a))
+  RB.view = [REPOS[1], REPOS[0], REPOS[2]].map(x => mod.rebuildCommandView(x))
+  const rbOpen = (slug, data) => {
+    m = mountRepos({ data: { repos: data || REPOS, defaults: REPO_DEFAULTS }, client })
+    tree = m.render()
+    fire(editBtnHit(tree, slug)); tree = m.render()
+  }
+  const rbSave = async () => { m.setRest(async () => ({ ok: true })); await submitForm(tree); tree = m.render(); return [...m.rests] }
+  rbOpen('acme-web-dashboard')
+  RB.opened = readEditor(tree)
+  change(tree, 'generated_rebuild_command', '  bun  run\tbuild:desktop '); tree = m.render()
+  RB.respaced = readEditor(tree)
+  change(tree, 'generated_rebuild_command', 'make "x'); tree = m.render()
+  RB.invalidDirty = readEditor(tree)
+  m.focusLog.length = 0
+  await submitForm(tree); tree = m.render()
+  RB.invalidSubmit = { editor: readEditor(tree), rests: [...m.rests], focus: [...m.focusLog] }
+  change(tree, 'generated_rebuild_command', "make 'a b'"); tree = m.render()
+  RB.liveFixed = readEditor(tree)
+  RB.savedRests = await rbSave()
+  RB.closedAfterSave = readEditor(tree) === null
+  rbOpen('acme-web-dashboard')
+  change(tree, 'generated_rebuild_command', '   '); tree = m.render()
+  RB.clearMsg = readEditor(tree).msg.text
+  RB.clearRests = await rbSave()
+  rbOpen('acme-cli-tools')
+  change(tree, 'generated_rebuild_command', ''); tree = m.render()
+  RB.emptyOnUnset = { msg: readEditor(tree).msg.text, save: readEditor(tree).save }
+  // Background refresh: an untouched command follows the live value; a typed one wins.
+  rbOpen('tozes-factonio')
+  change(tree, 'default_branch', 'user-feature'); tree = m.render()
+  m.setData({ repos: [{ ...REPOS[0], generated_rebuild_command: ['npm', 'run', 'gen'] }, REPOS[1], REPOS[2]], defaults: REPO_DEFAULTS })
+  tree = m.render()
+  RB.reconciled = readEditor(tree)
+  RB.reconciledRests = await rbSave()
+  rbOpen('tozes-factonio')
+  change(tree, 'generated_rebuild_command', 'make gen'); tree = m.render()
+  m.setData({ repos: [{ ...REPOS[0], generated_rebuild_command: ['npm', 'run', 'gen'] }, REPOS[1], REPOS[2]], defaults: REPO_DEFAULTS })
+  tree = m.render()
+  RB.keptEdit = readEditor(tree)
+  // API failure keeps the typed draft for retry.
+  m.setRest(async () => { throw new Error('fetch failed') })
+  await submitForm(tree); tree = m.render()
+  RB.apiError = { editor: readEditor(tree), rests: [...m.rests] }
+  // Discard edits resets; Escape closes; neither PATCHes.
+  rbOpen('acme-web-dashboard')
+  change(tree, 'generated_rebuild_command', 'make "x'); tree = m.render()
+  await submitForm(tree); tree = m.render()
+  fire(find(formOf(tree), n => n.type === 'button' && n.props['data-action'] === 'reset-edit')); tree = m.render()
+  RB.discarded = readEditor(tree)
+  change(tree, 'generated_rebuild_command', 'make other'); tree = m.render()
+  keyDown(tree, 'Escape'); tree = m.render()
+  RB.escaped = { closed: readEditor(tree) === null, rests: [...m.rests] }
+  fire(editBtnHit(tree, 'acme-web-dashboard')); tree = m.render()
+  RB.reopened = readEditor(tree).fields.generated_rebuild_command.value
 
   // Publish policy: one-field partial diff, revert drops it, PATCH holds only publish_policy.
   const P = r.publish = {}
@@ -5686,14 +5751,15 @@ class TestDesktopPlugin(unittest.TestCase):
         # One concise global-defaults line replaces the 3-line prose block.
         self.assertEqual(r["sub"], "Global defaults: merge auto · publish ask · 3 retries · design hermes (ask) · rigor standard")
         self.assertEqual(r["subs"], [r["sub"]])
-        self.assertTrue(r["wrapped"])  # .fc-repos-wrap scrolls the 900px table on narrow containers
+        self.assertTrue(r["wrapped"])  # .fc-repos-wrap scrolls the 990px table on narrow containers
         self.assertEqual(r["legend"], "override inherited")
         # Inherited defaults are quiet borderless text; overrides are solid pills.
         self.assertEqual(r["legendTags"], ["fc-tag fc-tag--set", "fc-inh"])
         self.assertEqual(r["tableClass"], "fc-table fc-repos")
-        self.assertEqual(r["cols"], ["fc-col-repo", "fc-col-branch", "fc-col-gates", "fc-col-design", "fc-col-rigor", "fc-col-act"])
-        self.assertEqual([h["text"] for h in r["headers"]], ["Repository", "Branch", "Merge Gate", "Design", "Rigor", "Harness and actions"])
-        self.assertEqual(r["headers"][5]["className"], "fc-act")
+        self.assertEqual(r["cols"], ["fc-col-repo", "fc-col-branch", "fc-col-gates", "fc-col-design", "fc-col-rigor", "fc-col-rebuild", "fc-col-act"])
+        self.assertEqual([h["text"] for h in r["headers"]], ["Repository", "Branch", "Merge Gate", "Design", "Rigor", "Rebuild", "Harness and actions"])
+        self.assertEqual(r["headers"][5]["className"], None)
+        self.assertEqual(r["headers"][6]["className"], "fc-act")
         self.assertEqual(r["order"], ["row:tozes-factonio", "row:acme-web-dashboard", "row:acme-cli-tools"])
         self.assertIsNone(r["editor"])
         # No Add / Remove repository controls: an older backend without `harness` keeps Audit + Edit per row.
@@ -5709,7 +5775,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(a["branchTitle"], "main")
         self.assertEqual(a["provider"], {"cls": "fc-inh", "text": "hermes (inherited)", "title": "Inherited from global default; resolves to hermes"})
         self.assertEqual(a["approval"], {"cls": "fc-inh", "text": "ask (inherited)", "title": "Inherited from global default"})
-        self.assertEqual(a["cells"], 6)
+        self.assertEqual(a["cells"], 7)
         self.assertEqual(a["mergeCell"], {"field": "merge_policy", "text": "auto", "pol": "auto", "title": "auto: merges automatically", "tag": False})
         self.assertEqual(a["publish"], {"field": "publish_policy", "text": "auto", "pol": "auto", "title": "auto: publishes automatically", "tag": False})
         b = rows["acme-web-dashboard"]
@@ -5836,7 +5902,7 @@ class TestDesktopPlugin(unittest.TestCase):
         # Untouched fields reconcile to refreshed values; the user's edit is preserved.
         self.assertEqual(
             self._ed_vals(b["after"]),
-            {"default_branch": "user-feature", "merge_policy": "ask", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "hermes", "design_approval": "", "default_rigor": ""},
+            {"default_branch": "user-feature", "merge_policy": "ask", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "hermes", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""},
         )
         self.assertEqual(
             b["rests"],
@@ -5874,16 +5940,16 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(row["edit"]["controls"], ed["formId"])
         self.assertEqual(row["edit"]["label"], "Close", "the row's Edit button reads Close while its editor is open")
         self.assertEqual(ed["editing"], "true")
-        self.assertEqual(ed["colSpan"], 6)
+        self.assertEqual(ed["colSpan"], 7)
         self.assertEqual(ed["formLabel"], "Edit settings for tozes/factonio")
         self.assertTrue(ed["noValidate"])
         self.assertIsNone(ed["identity"], "the redundant `Editing <repo>` bar is gone")
         self.assertEqual(ed["reset"], "Discard edits")
-        # Two semantic rows: policy (4) then design + rigor (3); Default rigor is never orphaned.
-        self.assertEqual(ed["rows"], [["fc-ed-row fc-ed-row--4", ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds"]], ["fc-ed-row fc-ed-row--3", ["design_provider", "design_approval", "default_rigor"]]])
+        # Semantic rows: policy (4), design + rigor (3; Default rigor is never orphaned), then the full-width rebuild command.
+        self.assertEqual(ed["rows"], [["fc-ed-row fc-ed-row--4", ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds"]], ["fc-ed-row fc-ed-row--3", ["design_provider", "design_approval", "default_rigor"]], ["fc-ed-row fc-ed-row--1", ["generated_rebuild_command"]]])
         self.assertEqual(ed["fieldsetClass"], "fc-ed-grid")
-        self.assertEqual(ed["fieldOrder"], ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor"])
-        self.assertEqual(self._ed_vals(ed), {"default_branch": "main", "merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "", "design_approval": "", "default_rigor": ""})
+        self.assertEqual(ed["fieldOrder"], ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "generated_rebuild_command"])
+        self.assertEqual(self._ed_vals(ed), {"default_branch": "main", "merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": "3", "design_provider": "", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""})
         for name, f in ed["fields"].items():
             with self.subTest(field=name):
                 self.assertEqual(f["labelFor"], f["id"])
@@ -5953,6 +6019,83 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual([r["edit"]["disabled"] for r in sv["table"]["rows"]], [True, True, True])
         self.assertTrue(self.report["repos"]["lifecycle"]["escapeWhileSaving"])  # Escape ignored while saving
 
+    def test_repos_rebuild_column_cells(self):
+        rows = {row["slug"]: row for row in self.report["repos"]["read"]["rows"]}
+        self.assertEqual(rows["acme-web-dashboard"]["rebuild"], {
+            "tdField": "generated_rebuild_command", "cls": "fc-tag fc-tag--set", "src": "set",
+            "title": "Generated rebuild command (run without a shell): bun run build:desktop", "text": "bun run build:desktop",
+        })
+        off = {"tdField": "generated_rebuild_command", "cls": "fc-inh", "src": "off", "title": "No generated rebuild command configured", "text": "— (not configured)"}
+        # Unset (null) and omitted by an older backend both read as a quiet `—`.
+        self.assertEqual(rows["tozes-factonio"]["rebuild"], off)
+        self.assertEqual(rows["acme-cli-tools"]["rebuild"], off)
+
+    def test_rebuild_command_pure_exports(self):
+        rb = self.report["repos"]["rebuild"]
+        self.assertEqual(rb["exports"], ["function"] * 3)
+        self.assertEqual(rb["parse"], [
+            {"ok": True, "argv": ["bun", "run", "build:desktop"]},
+            {"ok": True, "argv": ["make", "--flag=a b"]},
+            {"ok": True, "argv": ["echo", "it's"]},
+            {"ok": True, "argv": None},
+            {"ok": False, "error": "Unclosed double quote."},
+            {"ok": False, "error": "Trailing backslash."},
+            {"ok": False, "error": "Arguments can’t be blank."},
+            {"ok": False, "error": "The program can’t start with “-”."},
+            {"ok": False, "error": "Command has invalid characters."},
+        ])
+        self.assertEqual(rb["format"], ["bun run build:desktop", "make 'a b'", "echo 'it'\\''s'", "", "", "", ""])
+        self.assertEqual([v["configured"] for v in rb["view"]], [True, False, False])
+        self.assertEqual(rb["view"][0]["text"], "bun run build:desktop")
+
+    def test_repo_editor_rebuild_command_field(self):
+        rb = self.report["repos"]["rebuild"]
+        f = rb["opened"]["fields"]["generated_rebuild_command"]
+        self.assertEqual((f["label"], f["tag"], f["type"], f["value"]), ("Generated rebuild command", "input", "text", "bun run build:desktop"))
+        self.assertEqual((f["className"], f["placeholder"], f["spellCheck"], f["autoComplete"]), ("fc-input fc-mono", "bun run build:desktop", False, "off"))
+        self.assertEqual(f["describedBy"], f["hint"]["id"])
+        self.assertIn("without a shell", f["hint"]["text"])
+        self.assertIn("empty to clear", f["hint"]["text"])
+        # Equivalent re-spacing of the live argv is not a change.
+        self.assertEqual(rb["respaced"]["msg"]["text"], "")
+        self.assertTrue(rb["respaced"]["save"]["disabled"])
+        # Invalid text is dirty, so Save runs validation and blocks the PATCH.
+        self.assertEqual(rb["invalidDirty"]["msg"]["text"], "1 unsaved change · rebuild command")
+        self.assertFalse(rb["invalidDirty"]["save"]["disabled"])
+        inv = rb["invalidSubmit"]
+        self.assertEqual(inv["rests"], [])
+        g = inv["editor"]["fields"]["generated_rebuild_command"]
+        self.assertEqual((g["invalid"], g["err"]["text"], g["describedBy"], g["value"]), ("true", "Unclosed double quote.", g["err"]["id"], 'make "x'))
+        self.assertEqual(inv["focus"], [g["id"]])
+        self.assertEqual(inv["editor"]["msg"]["text"], "Fix 1 field to save.")
+        self.assertIsNone(rb["liveFixed"]["fields"]["generated_rebuild_command"]["invalid"])
+        self.assertEqual(rb["savedRests"], [{"path": "/repos/acme-web-dashboard", "opts": {"method": "PATCH", "body": {"generated_rebuild_command": ["make", "a b"]}}}])
+        self.assertTrue(rb["closedAfterSave"])
+
+    def test_repo_editor_rebuild_command_clear(self):
+        rb = self.report["repos"]["rebuild"]
+        self.assertEqual(rb["clearMsg"], "1 unsaved change · rebuild command")
+        self.assertEqual(rb["clearRests"], [{"path": "/repos/acme-web-dashboard", "opts": {"method": "PATCH", "body": {"generated_rebuild_command": None}}}])
+        self.assertEqual(rb["emptyOnUnset"]["msg"], "")
+        self.assertTrue(rb["emptyOnUnset"]["save"]["disabled"])
+
+    def test_repo_editor_rebuild_command_refresh_error_and_discard(self):
+        rb = self.report["repos"]["rebuild"]
+        self.assertEqual(self._ed_vals(rb["reconciled"])["generated_rebuild_command"], "npm run gen")
+        self.assertEqual(rb["reconciled"]["msg"]["text"], "1 unsaved change · default branch")
+        self.assertEqual(rb["reconciledRests"], self._patch({"default_branch": "user-feature"}))
+        self.assertEqual(self._ed_vals(rb["keptEdit"])["generated_rebuild_command"], "make gen")
+        self.assertEqual(rb["keptEdit"]["msg"]["text"], "1 unsaved change · rebuild command")
+        ae = rb["apiError"]
+        self.assertEqual(ae["rests"], self._patch({"generated_rebuild_command": ["make", "gen"]}))
+        self.assertEqual(ae["editor"]["alert"], "Couldn’t save. Network error. Your changes are still here.")
+        self.assertEqual(self._ed_vals(ae["editor"])["generated_rebuild_command"], "make gen")
+        d = rb["discarded"]["fields"]["generated_rebuild_command"]
+        self.assertEqual((d["value"], d["invalid"]), ("bun run build:desktop", None))
+        self.assertTrue(rb["discarded"]["save"]["disabled"])
+        self.assertEqual(rb["escaped"], {"closed": True, "rests": []})
+        self.assertEqual(rb["reopened"], "bun run build:desktop")
+
     def test_repo_editor_api_and_network_errors_preserve_draft(self):
         L = self.report["repos"]["lifecycle"]
         ae = L["apiError"]
@@ -5963,7 +6106,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertFalse(ed["save"]["disabled"])
         self.assertIsNone(ed["busy"])
         self.assertFalse(ed["fieldsetDisabled"])
-        self.assertEqual(self._ed_vals(ed), {"default_branch": " develop ", "merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": "4", "design_provider": "hermes", "design_approval": "", "default_rigor": ""})
+        self.assertEqual(self._ed_vals(ed), {"default_branch": " develop ", "merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": "4", "design_provider": "hermes", "design_approval": "", "default_rigor": "", "generated_rebuild_command": ""})
         self.assertEqual(ae["notifications"], [])
         self.assertEqual(ae["invalidations"], [])
         self.assertFalse(ae["table"]["rows"][0]["edit"]["disabled"])
@@ -6119,8 +6262,8 @@ class TestDesktopPlugin(unittest.TestCase):
             ".fc-repos-wrap { position: relative; max-width: 100%; border: 1px solid var(--ui-stroke-secondary);",
             ".fc-repos-scroll { overflow-x: auto; max-width: 100%; }",
             '.fc-repos-wrap[data-more="true"]::after { opacity: 1; }',
-            ".fc-repos { table-layout: fixed; min-width: 900px; }",
-            ".fc-col-gates { width: 17%; }",  # Merge Gate label / value stack
+            ".fc-repos { table-layout: fixed; min-width: 990px; }",
+            ".fc-col-gates { width: 13%; }",  # Merge Gate label / value stack
             "position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box;",
             # One balanced track set for both editor rows: wide branch / provider, narrow retries / CI.
             ".fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }",
@@ -6132,15 +6275,16 @@ class TestDesktopPlugin(unittest.TestCase):
             "color-mix(in srgb, var(--ui-text-secondary) 58%, transparent)",
         ):
             self.assertIn(needed, styles)
-        # Explicit minimums keep `standard` (Rigor) and long branch names unclipped at an 840px window;
-        # the Harness / actions column takes the remainder.
+        # Explicit minimums keep `standard` (Rigor), branch names and the Rebuild pill readable; the 7 columns
+        # fit the 990px page width and the Harness / actions column takes the remainder.
         widths = dict(re.findall(r"\.fc-col-([a-z]+) \{ width: (\d+(?:%|px)); \}", styles))
-        self.assertEqual(widths, {"repo": "18%", "branch": "128px", "gates": "17%", "design": "150px", "rigor": "96px"})
+        self.assertIn(".fc-ed-row--1 { grid-template-columns: minmax(0, 1fr); }", styles)
+        self.assertEqual(widths, {"repo": "15%", "branch": "110px", "gates": "13%", "design": "140px", "rigor": "96px", "rebuild": "144px"})
         q = r"['\"]"
         tone_head = r"\s*,\s*".join(rf"{k}:\s*{q}ok{q}" for k in ("merged", "pass", "approved", "ready", "published"))
         self.assertRegex(source, rf"(?:const|var) TRAIL_TONE = \{{\s*{tone_head},")
         fields = ("default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor",
-                  "gate_verify_on_ci")
+                  "gate_verify_on_ci", "generated_rebuild_command")
         field_list = r",\s*".join(rf"{q}{f}{q}" for f in fields)
         self.assertRegex(source, rf"(?:const|var) REPO_FIELD_ORDER = \[{field_list}\]")
 
@@ -6575,9 +6719,10 @@ class TestDesktopPlugin(unittest.TestCase):
                        ".fc-col-rigor { width: 96px; }", ".fc-sb-panel", '.fc-sb-dot[data-status="inconclusive"]', '.fc-sb-card[data-attn="warn"]',
                        "@container (max-width: 700px)", ".fc-trend-skel span, .fc-vp-skel { animation: none !important; }"):
             self.assertIn(needed, styles)
-        # Percentage columns leave the remainder (beyond the fixed Branch / Rigor minimums) to Harness.
+        # Percentage columns leave the remainder (beyond the fixed Branch / Design / Rigor / Rebuild minimums)
+        # to Harness: at the 990px page width the Harness badge and Edit button stay fully visible.
         cols = re.findall(r"\.fc-col-[a-z]+ \{ width: (\d+)%; \}", styles)
-        self.assertEqual(sum(int(c) for c in cols), 35)
+        self.assertEqual(sum(int(c) for c in cols), 28)
         imports = _bundle_imports(source)
         self.assertTrue(imports, "expected the bundle's static imports")
         for imp in imports:
@@ -6820,10 +6965,10 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_dashboard_repo_harness_badge_in_actions_cell(self):
         d = self.report["wave5"]["dashboard"]
         self.assertNotIn("error", d)
-        self.assertEqual((d["colgroup"], d["headers"]), (6, 6))
+        self.assertEqual((d["colgroup"], d["headers"]), (7, 7))
         r = d["repos"]
         for slug, row in r.items():
-            self.assertEqual(row["cells"], 6, slug)
+            self.assertEqual(row["cells"], 7, slug)
         # The harness pill itself is the Audit toggle, paired with Edit / Close.
         self.assertEqual(r["omnim-ai-factonio"]["firstCell"], ["fc-trunc fc-repo-name", "fc-trunc fc-repo-path"])
         self.assertEqual(r["omnim-ai-factonio"]["actions"], ["fc-harness", "fc-btn fc-btn--s"])
@@ -7116,7 +7261,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn(".git/index", a["note"])
         self.assertEqual(a["drawerButtons"], ["re-audit", "close-audit", "copy-command"])
         b = a["busy"]
-        self.assertEqual(b["drawer"]["colSpan"], 6)
+        self.assertEqual(b["drawer"]["colSpan"], 7)
         self.assertEqual(b["drawer"]["status"], "busy")
         self.assertIn("read-only, no repository files touched", b["drawer"]["text"])
         self.assertEqual(b["btn"], {"disabled": True, "expanded": "true", "controls": "fc-repo-au-tozes-factonio"})

@@ -1,9 +1,25 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import { designOffSource, hasMoreRight, retriesView, rigorFieldHint } from './repoCells'
+import { designOffSource, hasMoreRight, rebuildCommandView, retriesView, rigorFieldHint } from './repoCells'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 4403, numRuns: 150 } as const
+
+describe('rebuildCommandView', () => {
+  const OFF = { configured: false, text: '—', title: 'No generated rebuild command configured' }
+  test('a configured argv shows the shell-quoted command with the full command as title', () => {
+    expect(rebuildCommandView({ generated_rebuild_command: ['bun', 'run', 'build:desktop'] })).toEqual({
+      configured: true, text: 'bun run build:desktop', title: 'Generated rebuild command (run without a shell): bun run build:desktop'
+    })
+    expect(rebuildCommandView({ generated_rebuild_command: ['make', 'a b'] }).text).toBe("make 'a b'")
+    expect(rebuildCommandView({ generated_rebuild_command: ['printf', '\ufeff'] })).toMatchObject({ configured: true, text: "printf '\ufeff'" })
+  })
+  test('unset, omitted or malformed reads as not configured', () => {
+    for (const v of [null, [], ['-x'], [''], ['bun', 'a\u0000']]) expect(rebuildCommandView({ generated_rebuild_command: v })).toEqual(OFF)
+    expect(rebuildCommandView({})).toEqual(OFF)
+    expect(rebuildCommandView({ generated_rebuild_command: 'bun run' as unknown as string[] })).toEqual(OFF)
+  })
+})
 
 describe('retriesView', () => {
   test('a limit equal to the global default reads as inherited; any other as an override', () => {

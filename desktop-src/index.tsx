@@ -34,7 +34,8 @@ export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, 
 export { isRoutineDecision, isAttentionDecision, trailTier, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState } from './pure/trail'
 export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision } from './pure/decisions'
 export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
-export { retriesView, designOffSource } from './pure/repoCells'
+export { retriesView, designOffSource, rebuildCommandView } from './pure/repoCells'
+export { parseRebuildCommand, formatRebuildCommand } from './pure/rebuildCmd'
 export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, routineFoldText, matchesTrailQuery as decisionMatchesQuery, trailEvidencePills as evidencePills, trailScanEvidence as scanEvidence } from './pure/labels'
 export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'
 
