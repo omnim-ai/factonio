@@ -8881,28 +8881,45 @@ function targetUnitKey(card) {
   return branch ? `local:${branch}` : null;
 }
 var asCardIndex = (cardsById) => cardsById instanceof Map ? cardsById : cardIndex(Object.values(cardsById || {}));
-function parentUnitKey(card, byId, seen) {
+function unitSlug(card) {
+  const s = barrierStr(card.unit);
+  return s ? low(s) : null;
+}
+function canInheritParent(node, parent, active) {
+  const parentUnit = unitSlug(parent);
+  if (active && parentUnit && active !== parentUnit)
+    return false;
+  if (node.phase !== "implement" || parent.phase !== "implement")
+    return true;
+  if (active || parentUnit)
+    return active === parentUnit;
+  return targetUnitKey(parent) === null;
+}
+function parentUnitKey(card, byId, seen, active) {
   for (const p of Array.isArray(card.parents) ? card.parents : []) {
     const parent = byId.get(String(p));
-    if (!parent || seen.has(String(parent.id)))
+    if (!isUnitCard(parent) || seen.has(String(parent.id)) || !canInheritParent(card, parent, active))
       continue;
-    const k = deliveryUnitKey(parent, byId, seen);
-    if (k && k !== "unlinked")
+    const k = resolveUnitKey(parent, byId, seen, active ?? unitSlug(parent));
+    if (k !== "unlinked")
       return k;
   }
   return null;
 }
-function deliveryUnitKey(card, cardsById, seen = new Set) {
-  if (!isUnitCard(card))
-    return null;
+function resolveUnitKey(card, byId, seen, active) {
   const target = targetUnitKey(card);
   if (target)
     return target;
   seen.add(String(card.id));
-  const inherited = parentUnitKey(card, asCardIndex(cardsById), seen);
+  const inherited = parentUnitKey(card, byId, seen, active);
   if (inherited)
     return inherited;
   return card.phase === "implement" ? `card:${card.id}` : "unlinked";
+}
+function deliveryUnitKey(card, cardsById, seen = new Set) {
+  if (!isUnitCard(card))
+    return null;
+  return resolveUnitKey(card, asCardIndex(cardsById), seen, unitSlug(card));
 }
 var UNIT_KEYS = new WeakMap;
 function unitKeysOf(wsCards) {

@@ -57,6 +57,18 @@ const out = {}
   }
 }
 
+// --- unit boundary: a pre-PR next unit never folds into the previous unit's PR ---------------
+{
+  const prev = card('u2', 'implement', { unit: 'unit-2', pr: pr(123), at: 1 })
+  const next = card('u3', 'implement', { unit: 'unit-3', status: 'running', parents: ['u2'], at: 2 })
+  const retry = card('r2', 'implement', { unit: ' Unit-2 ', status: 'running', parents: ['u2'], at: 3 })
+  const legacy = card('l3', 'implement', { status: 'running', parents: ['l2'], at: 4 })
+  const legacyPrev = card('l2', 'implement', { local_target: { branch: 'feat/2' }, at: 0 })
+  const cards = [prev, next, retry, legacy, legacyPrev]
+  const byId = new Map(cards.map(c => [c.id, c]))
+  out.unitBoundary = Object.fromEntries(cards.map(c => [c.id, P.deliveryUnitKey(c, byId)]))
+}
+
 // --- unit-scoped supersession ----------------------------------------------------------
 {
   const rej = card('r', 'verify-blackbox', { pr: pr(1), verdict: 'reject', at: 10 })
@@ -364,6 +376,12 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual(k["orph"], "unlinked")
         self.assertEqual((k["cyc1"], k["cyc2"]), ("unlinked", "unlinked"))  # parent cycles terminate
         self.assertEqual(self.r["keysObjIndex"], "pr:acme/api#7")
+
+    def test_unit_slug_boundary_keeps_sequential_pre_pr_units_apart(self):
+        self.assertEqual(
+            self.r["unitBoundary"],
+            {"u2": "pr:acme/api#123", "u3": "card:u3", "r2": "pr:acme/api#123", "l3": "card:l3", "l2": "local:feat/2"},
+        )
 
     def test_partition_groups_units_chronologically(self):
         p = self.r["part"]

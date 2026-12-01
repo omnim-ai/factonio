@@ -100,6 +100,84 @@ describe('deliveryUnitKey', () => {
     expect(deliveryUnitKey(C({ id: 'v', phase: 'verify-diff', parents: ['i'] }), { i: impl }, new Set(['i']))).toBe('unlinked')
     expect(deliveryUnitKey(C({ id: 'v', phase: 'verify-diff', parents: ['i'] }), { i: impl }, new Set(['z']))).toBe('local:x')
   })
+  test('distinct barrier-safe unit slugs never fold, across phases and hops', () => {
+    const prev = C({ id: 'p', phase: 'implement', unit: 'unit-2', pr: { repo: 'a/b', number: 123 } })
+    const next = C({ id: 'n', phase: 'implement', unit: 'unit-3', parents: ['p'] })
+    expect(deliveryUnitKey(next, { p: prev })).toBe('card:n')
+    expect(deliveryUnitKey(C({ id: 'v', phase: 'verify-diff', unit: 'unit-3', parents: ['p'] }), { p: prev })).toBe('unlinked')
+    // Slugs are trimmed and case-insensitive.
+    expect(deliveryUnitKey(C({ id: 'r', phase: 'implement', unit: ' UNIT-2 ', parents: ['p'] }), { p: prev })).toBe('pr:a/b#123')
+    // An unstamped verify bridge carries the first slug: unit-3 never reaches unit-2's PR.
+    const bridge = C({ id: 'b', phase: 'verify-diff', parents: ['p'] })
+    expect(deliveryUnitKey(C({ id: 'm', phase: 'implement', unit: 'unit-3', parents: ['b'] }), { b: bridge, p: prev })).toBe('card:m')
+    expect(deliveryUnitKey(C({ id: 'm', phase: 'implement', unit: 'unit-2', parents: ['b'] }), { b: bridge, p: prev })).toBe('pr:a/b#123')
+    // The first slug is picked up mid-walk from a stamped intermediate card.
+    const stamped = C({ id: 's', phase: 'verify-diff', unit: 'unit-3', parents: ['p'] })
+    expect(deliveryUnitKey(C({ id: 'u', phase: 'implement', parents: ['s'] }), { s: stamped, p: prev })).toBe('card:u')
+    expect(deliveryUnitKey(C({ id: 'u', phase: 'verify-blackbox', parents: ['s'] }), { s: stamped, p: prev })).toBe('unlinked')
+    // A rejected parent does not stop a later inheritable one.
+    const same = C({ id: 'q', phase: 'implement', unit: 'unit-3', local_target: { branch: 'feat/3' } })
+    expect(deliveryUnitKey(C({ id: 'x', phase: 'implement', unit: 'unit-3', parents: ['p', 'q'] }), { p: prev, q: same })).toBe('local:feat/3')
+  })
+  test('implement → implement folds only for a same-unit Retry or an unstamped pre-PR parent', () => {
+    const prU = C({ id: 'p', phase: 'implement', unit: 'u1', pr: { repo: 'a/b', number: 9 } })
+    const ltU = C({ id: 'l', phase: 'implement', unit: 'u1', local_target: { branch: 'feat' } })
+    const preU = C({ id: 'e', phase: 'implement', unit: 'u1' })
+    const retry = (parent: string, unit: string | null = 'u1') => C({ id: 'r', phase: 'implement', unit, parents: [parent] })
+    const byId = { p: prU, l: ltU, e: preU }
+    expect(deliveryUnitKey(retry('p'), byId)).toBe('pr:a/b#9')
+    expect(deliveryUnitKey(retry('l'), byId)).toBe('local:feat')
+    expect(deliveryUnitKey(retry('e'), byId)).toBe('card:e')
+    // Half-stamped never folds, in either direction.
+    expect(deliveryUnitKey(retry('p', null), byId)).toBe('card:r')
+    expect(deliveryUnitKey(retry('e', null), byId)).toBe('card:r')
+    const bare = { p: C({ id: 'p', phase: 'implement', pr: { repo: 'a/b', number: 9 } }), l: C({ id: 'l', phase: 'implement', local_target: { branch: 'feat' } }), e: C({ id: 'e', phase: 'implement' }) }
+    expect(deliveryUnitKey(retry('p'), bare)).toBe('card:r')
+    expect(deliveryUnitKey(retry('e'), bare)).toBe('card:r')
+    // Both unstamped: a targeted parent Build is a finished earlier unit; a pre-PR one is not.
+    expect(deliveryUnitKey(retry('p', null), bare)).toBe('card:r')
+    expect(deliveryUnitKey(retry('l', null), bare)).toBe('card:r')
+    expect(deliveryUnitKey(retry('e', null), bare)).toBe('card:e')
+  })
+  test('verify links keep inheriting without a conflicting unit slug', () => {
+    const impl = C({ id: 'i', phase: 'implement', unit: 'u1', pr: { repo: 'a/b', number: 4 } })
+    const rej = C({ id: 'v', phase: 'verify-diff', unit: 'u1', pr: { repo: 'a/b', number: 4 } })
+    expect(deliveryUnitKey(C({ id: 'r', phase: 'implement', parents: ['v'] }), { v: rej })).toBe('pr:a/b#4')
+    expect(deliveryUnitKey(C({ id: 'r', phase: 'implement', unit: 'U1', parents: ['v'] }), { v: rej })).toBe('pr:a/b#4')
+    expect(deliveryUnitKey(C({ id: 'w', phase: 'verify-blackbox', parents: ['i'] }), { i: impl })).toBe('pr:a/b#4')
+    expect(deliveryUnitKey(C({ id: 'w', phase: 'verify-blackbox', unit: 'u1', parents: ['i'] }), { i: impl })).toBe('pr:a/b#4')
+    const bareImpl = C({ id: 'i', phase: 'implement', local_target: { branch: 'x' } })
+    expect(deliveryUnitKey(C({ id: 'w', phase: 'verify-diff', unit: 'u9', parents: ['i'] }), { i: bareImpl })).toBe('local:x')
+  })
+  test('barrier-withheld, blank or non-string unit slugs read as unstamped and never match', () => {
+    const parent = (unit: unknown) => C({ id: 'p', phase: 'implement', unit: bad<string>(unit), pr: { repo: 'a/b', number: 5 } })
+    const child = (unit: unknown) => C({ id: 'c', phase: 'implement', unit: bad<string>(unit), parents: ['p'] })
+    for (const u of ['holdout/x', 'HOLDOUT', '  ', '', 7, null, undefined]) {
+      expect(deliveryUnitKey(child(u), { p: parent(u) })).toBe('card:c')
+      expect(deliveryUnitKey(child('u1'), { p: parent(u) })).toBe('card:c')
+    }
+    expect(deliveryUnitKey(child('u1'), { p: parent('u1') })).toBe('pr:a/b#5')
+  })
+  test('a pre-PR next unit stays separate from the merged parent unit (3u, 2/5, no running sweep)', () => {
+    const pr = (n: number) => ({ repo: 'o/f', number: n })
+    const k = (id: string, phase: string, o: Partial<Card>, at: number) => C({ id, phase, status: 'done', created_at: at, parents: [], ...o })
+    const cards = [
+      k('a1', 'implement', { unit: 'u1', pr: pr(121) }, 1),
+      k('b0', 'implement', { unit: 'u2', pr: pr(123) }, 10),
+      k('b1', 'implement', { unit: 'u2', pr: pr(123), parents: ['b0'] }, 20),
+      k('b2', 'implement', { unit: 'u2', pr: pr(123), parents: ['b1'] }, 30),
+      k('bd', 'verify-diff', { unit: 'u2', pr: pr(123), verdict: 'pass', parents: ['b2'] }, 31),
+      k('bb', 'verify-blackbox', { unit: 'u2', pr: pr(123), verdict: 'pass', parents: ['b2'] }, 32),
+      k('c0', 'implement', { unit: 'u3', status: 'running', pr: null, local_target: null, parents: ['b2'] }, 40),
+    ]
+    const meta = { max_fix_rounds: 5, merged_prs: [pr(121), pr(123)] }
+    const part = partitionWorkstreamUnits(cards, cards, meta, [], [])
+    expect(part.units.map(u => u.key)).toEqual(['pr:o/f#121', 'pr:o/f#123', 'card:c0'])
+    const u2 = part.units[1]
+    expect([u2?.fixRounds, u2?.state, u2?.isComplete, flowHasRunningNode(u2?.flow)]).toEqual([2, 'merged', true, false])
+    const u3 = part.units[2]
+    expect([u3?.fixRounds, u3?.state, u3?.flow.impl]).toEqual([0, 'running', 'running'])
+  })
   test('property: the key is stable under card order and only reads structure', () => {
     const arb = fc.array(fc.record({ phase: fc.constantFrom('implement', 'verify-diff', 'verify-blackbox', 'define'), pr: fc.option(fc.integer({ min: 0, max: 3 })), parent: fc.option(fc.nat(5)) }), { maxLength: 6 })
     fc.assert(fc.property(arb, specs => {

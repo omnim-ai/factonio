@@ -2356,12 +2356,12 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
 
 
 def _ua_card(cid, phase, *, status="done", verdict=None, created: object = 0, tenant: object = "ws", pr=None,
-             branch=None, parents=(), panel_id=None):
+             branch=None, parents=(), panel_id=None, unit=None):
     return {
         "id": cid, "phase": phase, "status": status, "verdict": verdict, "created_at": created, "tenant": tenant,
         "pr": {"repo": pr[0], "number": pr[1]} if pr else None,
         "local_target": {"branch": branch} if branch else None,
-        "parents": list(parents), "panel_id": panel_id,
+        "parents": list(parents), "panel_id": panel_id, "unit": unit,
     }
 
 
@@ -2487,6 +2487,65 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
         self.assertEqual(self._count([impl, rej, fix]), 0)
         unrelated = _ua_card("t_u", "implement", created=3)
         self.assertEqual(self._count([impl, rej, unrelated]), 1)
+
+    def test_unit_slug_boundary_mirrors_desktop(self):
+        prev = _ua_card("t_p", "implement", unit="unit-2", pr=("a/b", 123))
+        bridge = _ua_card("t_b", "verify-diff", parents=["t_p"])
+        stamped = _ua_card("t_s", "verify-diff", unit="unit-3", parents=["t_p"])
+        same = _ua_card("t_q", "implement", unit="unit-3", branch="feat/3")
+        cards = [prev, bridge, stamped, same]
+        cases = [
+            (_ua_card("t_n", "implement", unit="unit-3", parents=["t_p"]), "card:t_n"),
+            (_ua_card("t_v", "verify-diff", unit="unit-3", parents=["t_p"]), "unlinked"),
+            (_ua_card("t_r", "implement", unit=" UNIT-2 ", parents=["t_p"]), "pr:a/b#123"),
+            (_ua_card("t_m", "implement", unit="unit-3", parents=["t_b"]), "card:t_m"),
+            (_ua_card("t_m", "implement", unit="unit-2", parents=["t_b"]), "pr:a/b#123"),
+            (_ua_card("t_u", "implement", parents=["t_s"]), "card:t_u"),
+            (_ua_card("t_u", "verify-blackbox", parents=["t_s"]), "unlinked"),
+            (_ua_card("t_x", "implement", unit="unit-3", parents=["t_p", "t_q"]), "local:feat/3"),
+        ]
+        for card, want in cases:
+            self.assertEqual(self._key(card, [*cards, card]), want, card)
+
+    def test_implement_to_implement_folds_only_for_same_unit_or_unstamped_pre_pr(self):
+        def key(child_unit, parent_unit, **target):
+            parent = _ua_card("t_p", "implement", unit=parent_unit, **target)
+            child = _ua_card("t_c", "implement", unit=child_unit, parents=["t_p"])
+            return self._key(child, [parent, child])
+
+        self.assertEqual(key("u1", "u1", pr=("a/b", 9)), "pr:a/b#9")
+        self.assertEqual(key("u1", "U1", branch="feat"), "local:feat")
+        self.assertEqual(key("u1", "u1"), "card:t_p")
+        for child_unit, parent_unit in (("u1", None), (None, "u1")):
+            self.assertEqual(key(child_unit, parent_unit, pr=("a/b", 9)), "card:t_c")
+            self.assertEqual(key(child_unit, parent_unit), "card:t_c")
+        self.assertEqual(key(None, None, pr=("a/b", 9)), "card:t_c")
+        self.assertEqual(key(None, None, branch="feat"), "card:t_c")
+        self.assertEqual(key(None, None), "card:t_p")
+        for withheld in ("holdout/x", "HOLDOUT", "  ", "", 7):
+            self.assertEqual(key(withheld, withheld, pr=("a/b", 9)), "card:t_c", withheld)
+            self.assertEqual(key("u1", withheld, pr=("a/b", 9)), "card:t_c", withheld)
+
+    def test_verify_links_keep_inheriting_without_conflicting_unit(self):
+        impl = _ua_card("t_i", "implement", unit="u1", pr=("a/b", 4))
+        rej = _ua_card("t_v", "verify-diff", unit="u1", pr=("a/b", 4))
+        bare = _ua_card("t_j", "implement", branch="x")
+        cards = [impl, rej, bare]
+        for card, want in (
+            (_ua_card("t_r", "implement", parents=["t_v"]), "pr:a/b#4"),
+            (_ua_card("t_r", "implement", unit="U1", parents=["t_v"]), "pr:a/b#4"),
+            (_ua_card("t_w", "verify-blackbox", parents=["t_i"]), "pr:a/b#4"),
+            (_ua_card("t_w", "verify-diff", unit="u9", parents=["t_j"]), "local:x"),
+        ):
+            self.assertEqual(self._key(card, [*cards, card]), want, card)
+
+    def test_cross_unit_pre_pr_build_never_supersedes_parent_reject(self):
+        impl = _ua_card("t_i", "implement", unit="u2", pr=("a/b", 123), created=1)
+        rej = _ua_card("t_r", "verify-diff", unit="u2", verdict="reject", parents=["t_i"], created=2)
+        nxt = _ua_card("t_n", "implement", status="running", unit="u3", parents=["t_i"], created=3)
+        self.assertEqual(self._count([impl, rej, nxt]), 1)
+        retry = _ua_card("t_n", "implement", status="running", unit="u2", parents=["t_i"], created=3)
+        self.assertEqual(self._count([impl, rej, retry]), 0)
 
     def test_superseded_helper_ignores_non_open_verdicts(self):
         from factonio.metrics.cards import _is_superseded_verdict
