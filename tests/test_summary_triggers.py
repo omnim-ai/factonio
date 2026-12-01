@@ -49,6 +49,7 @@ def _input(home: Path, kind: str, entity_key: str) -> dict[str, Any]:
 def _enabled(model: Any = MODEL) -> Iterator[mock.MagicMock]:
     """Summary slot configured, background drainer stubbed (rows stay `pending` for inspection)."""
     with mock.patch("factonio.summaries.resolve_explicit_summary_model", return_value=model), \
+            mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", return_value=model), \
             mock.patch("factonio.summaries.worker.kick_drainer") as kick:
         yield kick
 
@@ -386,9 +387,9 @@ class TestKanbanSummaryHooks(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            with mock.patch("factonio.summaries.resolve_explicit_summary_model", side_effect=_resolve):
+            with mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", side_effect=_resolve):
                 self.assertTrue(_summary_enabled_anywhere())
-            with mock.patch("factonio.summaries.resolve_explicit_summary_model", return_value=None):
+            with mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", return_value=None):
                 self.assertFalse(_summary_enabled_anywhere())
 
     def test_only_reject_or_inconclusive_verify_verdicts_are_queued(self):
@@ -446,7 +447,7 @@ class TestKanbanSummaryHooks(unittest.TestCase):
     def test_dispatch_tick_kicks_the_drainer_only_when_rows_are_due(self):
         from factonio.summary_hooks import on_dispatch_tick_drain
 
-        with isolated_hermes_home(), mock.patch("factonio.summaries.kick_drainer_if_pending") as kick:
+        with isolated_hermes_home(), mock.patch("factonio.summary_hooks.kick_drainer_if_pending") as kick:
             on_dispatch_tick_drain(dry_run=True)
             kick.assert_not_called()
             on_dispatch_tick_drain(board=None, dry_run=False)
