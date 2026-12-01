@@ -67,8 +67,24 @@ export function pipelineChecks(flow: UnitFlow, checks: UnitChecks | null | undef
 
 const pillarWord = (state: string) => wordOf(PILLAR_WORD, state) ?? state
 
+const RATIO = /^(\d+)\/(\d+)$/
+
+/** A `passed/total` pillar ratio as two integers; null when absent or malformed. */
+export function parseRatio(n: unknown): [number, number] | null {
+  const m = typeof n === 'string' ? RATIO.exec(n) : null
+  return m ? [Number(m[1]), Number(m[2])] : null
+}
+
+/** True only for a well-formed ratio with fewer passed than total (`2/3`, never `19/19`). */
+export function isFailingRatio(n: unknown): n is string {
+  const r = parseRatio(n)
+  return r !== null && r[0] < r[1]
+}
+
+// A failing Harness shows its ratio only when hooks actually failed: an all-passed `N/N` reads `Failed`.
 function harnessValue(h: UnitChecks['harness']) {
   if (h.state === 'skipped') return 'Skipped'
+  if (h.state === 'fail') return isFailingRatio(h.n) ? h.n : 'Failed'
   return h.n || (h.state === 'fast' ? 'Passed' : pillarWord(h.state))
 }
 
