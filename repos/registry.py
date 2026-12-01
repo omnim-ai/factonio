@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -347,8 +348,14 @@ def _origin_matches(origin: Optional[str], full_repo: str) -> bool:
     return isinstance(origin, str) and origin.lower() == full_repo.lower()
 
 
+def _canonical_path(path: Any) -> Path:
+    """Absolute path with every symlinked component resolved; never raises on loops or missing targets."""
+    return Path(os.path.realpath(Path(path).expanduser()))
+
+
 def _claimed(path: Path, other_registered_paths: Any) -> bool:
-    return path in other_registered_paths
+    """Whether ``path`` *or any symlink alias of it* is the canonical checkout of another Repository."""
+    return _canonical_path(path) in other_registered_paths
 
 
 def _split_checkout_name(full_repo: str) -> tuple[str, str]:
@@ -363,7 +370,7 @@ def _saved_checkout(existing_entry: Any, other_registered_paths: Any) -> Optiona
     saved = existing_entry.get("path") if isinstance(existing_entry, dict) else None
     if not isinstance(saved, str) or not saved.strip():
         return None
-    resolved = Path(saved).expanduser().resolve()
+    resolved = _canonical_path(saved)
     return None if _claimed(resolved, other_registered_paths) else resolved
 
 
@@ -382,13 +389,13 @@ def choose_default_checkout_path(
     """Decide the local checkout for ``full_repo``; raise ``ValueError`` instead of colliding.
 
     Order: explicit ``local_path`` > the entry's saved ``path`` > an existing ``<repos_root>/<name>`` whose
-    ``origin`` is this repository > ``<repos_root>/<owner>/<name>``. A path claimed by another registered
-    Repository is never returned, and the qualified default fails closed when occupied by an unrelated
-    checkout, directory or file.
+    ``origin`` is this repository > ``<repos_root>/<owner>/<name>``. A path whose canonical (symlink-resolved)
+    form is claimed by another registered Repository is never returned, and the qualified default fails closed
+    when occupied by an unrelated checkout, directory, file or dangling symlink.
     """
     owner, name = _split_checkout_name(full_repo)
     if explicit_local_path:
-        target = Path(explicit_local_path).expanduser().resolve()
+        target = _canonical_path(explicit_local_path)
         if _claimed(target, other_registered_paths):
             raise ValueError(f"Checkout path {target} is already registered to another Repository")
         return target
@@ -411,7 +418,7 @@ def _other_registered_paths(repos: dict[str, Any], slug: str) -> frozenset[Path]
     for other_slug, entry in repos.items():
         raw = entry.get("path") if isinstance(entry, dict) else None
         if other_slug != slug and isinstance(raw, str) and raw.strip():
-            paths.add(Path(raw).expanduser().resolve())
+            paths.add(_canonical_path(raw))
     return frozenset(paths)
 
 
@@ -424,7 +431,7 @@ def _resolve_checkout(
     full_repo: str, local_path: Optional[str], settings: dict[str, Any], repos: dict[str, Any], slug: str
 ) -> Path:
     """Probe the filesystem/``origin`` remotes and delegate to :func:`choose_default_checkout_path`."""
-    repos_root = Path(str(settings.get("repos_root") or "~/dev")).expanduser().resolve()
+    repos_root = _canonical_path(str(settings.get("repos_root") or "~/dev"))
     owner, name = _split_checkout_name(full_repo)
     probes: dict[str, Any] = {}
     if not local_path:
@@ -447,7 +454,7 @@ def _resolve_checkout(
 
 def _assert_checkout_unclaimed(checkout: Path, repos: dict[str, Any], slug: str) -> None:
     """Re-check under ``repos_store_lock()`` that no other Repository claimed ``checkout`` meanwhile."""
-    if checkout.resolve() in _other_registered_paths(repos, slug):
+    if _claimed(checkout, _other_registered_paths(repos, slug)):
         raise ValueError(f"Checkout path {checkout} is already registered to another Repository")
 
 

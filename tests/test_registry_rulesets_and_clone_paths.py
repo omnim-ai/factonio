@@ -300,5 +300,125 @@ class TestAddRepoCloneSafety(unittest.TestCase):
             self.assertEqual(sorted(_store(home)), ["intruder"])
 
 
+class TestAddRepoSymlinkAliases(unittest.TestCase):
+    """Symlinked owner directories / legacy paths must not alias around another Repository's claim."""
+
+    def _register_other(self, target: Path) -> None:
+        from factonio.config import list_repos, repos_store_lock, save_settings
+
+        with repos_store_lock():
+            repos = list_repos()
+            repos["other-app"] = {"slug": "other-app", "repo": "other/app", "path": str(target)}
+            save_settings({"repos": repos})
+
+    def _assert_refused_without_side_effects(self, home: Path, full_repo: str, watched: list[Path], **kw: Any):
+        from factonio.repos import add_repo
+
+        before_store = _store(home)
+        before_fs = [(p, p.exists(), p.is_symlink()) for p in watched]
+        with mock.patch("factonio.repos._run_gh") as gh, mock.patch(
+            "factonio.repos.inspect_github_repo"
+        ) as inspect, mock.patch("factonio.repos.registry._ensure_hermes_project") as project, \
+                self.assertRaisesRegex(ValueError, "already registered"):
+            add_repo(full_repo, **kw)
+        gh.assert_not_called()
+        inspect.assert_not_called()
+        project.assert_not_called()
+        self.assertEqual(_store(home), before_store)
+        self.assertEqual([(p, p.exists(), p.is_symlink()) for p in watched], before_fs)
+
+    def test_symlinked_owner_dir_to_absent_registered_target_is_refused_before_clone(self):
+        with isolated_hermes_home() as home:
+            root = (home.parent / "dev").resolve()
+            real = root / "real"
+            real.mkdir(parents=True)
+            (root / "org-a").symlink_to(real, target_is_directory=True)
+            claimed = real / "app"
+            self._register_other(claimed)
+            self._assert_refused_without_side_effects(home, "org-a/app", [claimed, root / "app"])
+            self.assertEqual(sorted(_store(home)), ["other-app"])
+
+    def test_dangling_owner_symlink_to_registered_target_is_refused_before_clone(self):
+        with isolated_hermes_home() as home:
+            root = (home.parent / "dev").resolve()
+            root.mkdir(parents=True)
+            real = root / "not-yet"
+            (root / "org-a").symlink_to(real, target_is_directory=True)
+            self._register_other(real / "app")
+            self._assert_refused_without_side_effects(home, "org-a/app", [real, real / "app"])
+
+    def test_symlinked_repos_root_alias_cannot_bypass_claim(self):
+        from factonio.config import save_settings
+
+        with isolated_hermes_home() as home:
+            real_root = (home.parent / "real-dev").resolve()
+            real_root.mkdir(parents=True)
+            alias_root = home.parent / "alias-dev"
+            alias_root.symlink_to(real_root, target_is_directory=True)
+            save_settings({"repos_root": str(alias_root)})
+            claimed = real_root / "org-a" / "app"
+            self._register_other(claimed)
+            self._assert_refused_without_side_effects(home, "org-a/app", [claimed, real_root / "app"])
+
+    def test_symlinked_legacy_alias_of_claimed_checkout_is_not_reused(self):
+        with isolated_hermes_home() as home:
+            root = (home.parent / "dev").resolve()
+            claimed = root / "real" / "app"
+            _git_checkout(claimed, "https://github.com/org-a/app.git")
+            self._register_other(claimed)
+            (root / "app").symlink_to(claimed, target_is_directory=True)
+            (root / "org-a").symlink_to(root / "real", target_is_directory=True)
+            self._assert_refused_without_side_effects(home, "org-a/app", [claimed / "README", root / "org-a" / "app"])
+
+    def test_symlinked_legacy_alias_falls_back_to_unclaimed_qualified_path(self):
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            root = (home.parent / "dev").resolve()
+            claimed = root / "real" / "app"
+            _git_checkout(claimed, "https://github.com/org-a/app.git")
+            self._register_other(claimed)
+            (root / "app").symlink_to(claimed, target_is_directory=True)
+            gh_calls: list[list[str]] = []
+            with mock.patch("factonio.repos._run_gh", side_effect=TestAddRepoCloneSafety()._fake_gh(gh_calls)):
+                out = add_repo("org-a/app", inspect_remote=False)
+            self.assertEqual(out["repo"]["path"], str(root / "org-a" / "app"))
+            self.assertEqual([c[3] for c in gh_calls if c[:2] == ["repo", "clone"]], [str(root / "org-a" / "app")])
+
+    def test_explicit_and_saved_alias_paths_are_refused(self):
+        from factonio.config import list_repos, repos_store_lock, save_settings
+
+        with isolated_hermes_home() as home:
+            root = (home.parent / "dev").resolve()
+            claimed = root / "real" / "app"
+            claimed.parent.mkdir(parents=True)
+            self._register_other(claimed)
+            alias = root / "alias"
+            alias.symlink_to(root / "real", target_is_directory=True)
+            self._assert_refused_without_side_effects(
+                home, "org-a/app", [claimed], local_path=str(alias / "app"), inspect_remote=False
+            )
+            (root / "org-a").symlink_to(root / "real", target_is_directory=True)
+            with repos_store_lock():
+                repos = list_repos()
+                repos["org-a-app"] = {"slug": "org-a-app", "repo": "org-a/app", "path": str(alias / "app")}
+                save_settings({"repos": repos})
+            self._assert_refused_without_side_effects(home, "org-a/app", [claimed])
+
+    def test_symlink_loop_in_candidate_fails_closed_without_clone(self):
+        from factonio.repos.registry import _canonical_path, choose_default_checkout_path
+
+        with isolated_hermes_home() as home:
+            root = (home.parent / "dev").resolve()
+            root.mkdir(parents=True)
+            (root / "org-a").symlink_to(root / "loop-b")
+            (root / "loop-b").symlink_to(root / "org-a")
+            self.assertIsInstance(_canonical_path(root / "org-a" / "app"), Path)
+            with self.assertRaisesRegex(ValueError, "already registered"):
+                choose_default_checkout_path(
+                    "org-a/app", root, other_registered_paths={_canonical_path(root / "org-a" / "app")}
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
