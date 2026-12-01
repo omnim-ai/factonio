@@ -11,9 +11,11 @@ const flow = (over: Partial<UnitFlow> = {}): UnitFlow => ({
   fixLoop: { count: 0, max: null, state: 'hidden' }, checks: null, retry: null, ...over
 })
 
+const T0 = { startedAt: null, durationS: null }
+
 const checks = (over: Partial<UnitChecks> = {}): UnitChecks => ({
-  status: 'pass', fastPath: false, blocked: false, harness: { state: 'pass', n: null }, formal: { state: 'pass' },
-  ci: { state: 'pass', n: null, policy: null }, lead: null, reason: null, decisionId: null, headSha: null, ...over
+  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, harness: { state: 'pass', n: null, ...T0 }, formal: { state: 'pass', ...T0 },
+  ci: { state: 'pass', n: null, policy: null, ...T0 }, lead: null, reason: null, decisionId: null, headSha: null, ...over
 })
 
 const retry = (n: number, max: number | null, from: UnitRetry['from'] = 'verify'): UnitRetry => ({ n, max, state: 'active', from })
@@ -22,11 +24,11 @@ describe('word tables', () => {
   test('are pinned exactly', () => {
     expect(VF_WORD).toEqual({ done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive' })
     expect(BUILD_WORD).toEqual({ done: 'Done', running: 'Running', attention: 'Blocked', needs_input: 'Needs reply', queued: 'Queued', pending: 'Queued' })
-    expect(PILLAR_WORD).toEqual({ pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped' })
+    expect(PILLAR_WORD).toEqual({ pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
     expect(VF_ICON).toEqual({ done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring' })
-    expect(CK_WORD).toEqual({ pass: 'Passed', fail: 'Blocked', pending: 'Running', skipped: 'Skipped' })
-    expect(CK_ICON).toEqual({ pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash' })
-    expect(CK_SR).toEqual({ pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped' })
+    expect(CK_WORD).toEqual({ pass: 'Passed', fail: 'Blocked', pending: 'Running', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
+    expect(CK_ICON).toEqual({ pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring' })
+    expect(CK_SR).toEqual({ pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped', queued: 'queued', running: 'running' })
     expect(CK_SHIELD_MARK).toEqual({ pass: 'M4.2 6.1 5.5 7.4 7.9 4.8', fail: 'M4.6 4.6l2.8 2.8M7.4 4.6 4.6 7.4', pending: 'M6 4.2V6.3l1.3.8', skipped: 'M4.4 6h3.2', fast: 'M6.4 3.6 4.6 6.3h1.6L5.6 8.4l1.8-2.7H5.8z' })
   })
 })
@@ -46,13 +48,13 @@ describe('flowAria', () => {
   test('all build words and no checks / no retry', () => {
     const cases: [string, string][] = [['done', 'Done'], ['running', 'Running'], ['attention', 'Blocked'], ['needs_input', 'Needs reply'], ['queued', 'Queued'], ['pending', 'Queued'], ['weird', 'weird']]
     for (const [impl, word] of cases) {
-      expect(flowAria(flow({ impl }), null)).toBe(`Pipeline: Build ${word}; Code Check Passed; Behavior Check Passed; Merge Gate Waiting`)
+      expect(flowAria(flow({ impl }), null)).toBe(`Pipeline: Build ${word}; Automated Checks Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting`)
     }
   })
   test('VF words for code and behavior checks, unknown passes through', () => {
-    expect(flowAria(flow({ diff: 'fast', bb: 'attention' }), null)).toBe('Pipeline: Build Done; Code Check Covered by Harness; Behavior Check Rejected; Merge Gate Waiting')
-    expect(flowAria(flow({ diff: 'needs_input', bb: 'held' }), null)).toBe('Pipeline: Build Done; Code Check Inconclusive; Behavior Check Held; Merge Gate Waiting')
-    expect(flowAria(flow({ diff: 'pending', bb: 'zzz' }), null)).toBe('Pipeline: Build Done; Code Check Queued; Behavior Check zzz; Merge Gate Waiting')
+    expect(flowAria(flow({ diff: 'fast', bb: 'attention' }), null)).toBe('Pipeline: Build Done; Automated Checks Queued; Code Check Covered by Harness; Behavior Check Rejected; Merge Gate Waiting')
+    expect(flowAria(flow({ diff: 'needs_input', bb: 'held' }), null)).toBe('Pipeline: Build Done; Automated Checks Queued; Code Check Inconclusive; Behavior Check Held; Merge Gate Waiting')
+    expect(flowAria(flow({ diff: 'pending', bb: 'zzz' }), null)).toBe('Pipeline: Build Done; Automated Checks Queued; Code Check Queued; Behavior Check zzz; Merge Gate Waiting')
   })
   test('automated checks words', () => {
     const base = '; Code Check Passed; Behavior Check Passed; Merge Gate Waiting'
@@ -61,19 +63,22 @@ describe('flowAria', () => {
     expect(flowAria(flow(), checks({ status: 'fail' }))).toBe(`Pipeline: Build Done; Automated Checks Blocked${base}`)
     expect(flowAria(flow(), checks({ status: 'pending' }))).toBe(`Pipeline: Build Done; Automated Checks Running${base}`)
     expect(flowAria(flow(), checks({ status: 'skipped' }))).toBe(`Pipeline: Build Done; Automated Checks Skipped${base}`)
-    expect(flowAria(flow(), checks({ status: 'unknown' }))).toBe(`Pipeline: Build Done${base}`)
+    expect(flowAria(flow(), checks({ status: 'unknown' }))).toBe(`Pipeline: Build Done; Automated Checks Queued${base}`)
+    expect(flowAria(flow(), checks({ status: 'queued' }))).toBe(`Pipeline: Build Done; Automated Checks Queued${base}`)
+    expect(flowAria(flow(), checks({ status: 'running', live: true }))).toBe(`Pipeline: Build Done; Automated Checks Running${base}`)
   })
   test('gate variants and retry', () => {
-    expect(flowAria(flow({ gate: { label: 'Publish', state: 'merged' } }), null)).toBe('Pipeline: Build Done; Code Check Passed; Behavior Check Passed; Merged')
-    expect(flowAria(flow({ gate: { label: 'Publish', state: 'ready' }, retry: retry(2, 3) }), null)).toBe('Pipeline: Build Done; Code Check Passed; Behavior Check Passed; Publish Ready; Retry 2 of 3')
-    expect(flowAria(flow({ retry: retry(1, null) }), null)).toBe('Pipeline: Build Done; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
-    expect(flowAria(flow({ retry: retry(1, 0) }), null)).toBe('Pipeline: Build Done; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
+    expect(flowAria(flow({ gate: { label: 'Publish', state: 'merged' } }), null)).toBe('Pipeline: Build Done; Automated Checks Queued; Code Check Passed; Behavior Check Passed; Merged')
+    expect(flowAria(flow({ gate: { label: 'Publish', state: 'ready' }, retry: retry(2, 3) }), null)).toBe('Pipeline: Build Done; Automated Checks Queued; Code Check Passed; Behavior Check Passed; Publish Ready; Retry 2 of 3')
+    expect(flowAria(flow({ retry: retry(1, null) }), null)).toBe('Pipeline: Build Done; Automated Checks Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
+    expect(flowAria(flow({ retry: retry(1, 0) }), null)).toBe('Pipeline: Build Done; Automated Checks Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
   })
   test('property: segments start with the fixed prefix and contain no empty parts', () => {
     const word = fc.constantFrom('done', 'running', 'held', 'fast', 'x')
     fc.assert(fc.property(word, word, word, fc.boolean(), (impl, diff, bb, withChecks) => {
       const parts = flowAria(flow({ impl, diff, bb }), withChecks ? checks() : null).split('; ')
-      expect(parts.length).toBe(withChecks ? 5 : 4)
+      expect(parts.length).toBe(5)
+      expect(parts[1]).toBe(withChecks ? 'Automated Checks Passed' : 'Automated Checks Queued')
       expect(parts[0]?.startsWith('Pipeline: Build ')).toBe(true)
       expect(parts.every(p => p.length > 0)).toBe(true)
     }), FC)
@@ -109,7 +114,7 @@ describe('pipelineChecks', () => {
 
 describe('checkValues', () => {
   const cv = (ci: [string, string | null], harness: [string, string | null], formal = 'pass') =>
-    checkValues(checks({ ci: { state: ci[0], n: ci[1], policy: null }, harness: { state: harness[0], n: harness[1] }, formal: { state: formal } }))
+    checkValues(checks({ ci: { state: ci[0], n: ci[1], policy: null, ...T0 }, harness: { state: harness[0], n: harness[1], ...T0 }, formal: { state: formal, ...T0 } }))
   test('CI Title Case word plus optional ratio', () => {
     expect(cv(['pass', null], ['pass', null])).toEqual({ ci: 'Passed', harness: 'Passed', formal: 'Passed' })
     expect(cv(['pass', '6/6'], ['pass', null]).ci).toBe('Passed 6/6')
@@ -120,6 +125,8 @@ describe('checkValues', () => {
     expect(cv(['skipped', '2/2'], ['pass', null]).ci).toBe('Skipped')
     expect(cv(['fast', null], ['pass', null]).ci).toBe('fast')
     expect(cv(['toString', '1/2'], ['pass', null]).ci).toBe('toString 1/2')
+    expect(cv(['queued', null], ['pass', null]).ci).toBe('Queued')
+    expect(cv(['running', '1/3'], ['pass', null]).ci).toBe('Running 1/3')
   })
   test('harness ratio, fast reads Passed, otherwise its Title Case state', () => {
     expect(cv(['pass', null], ['pass', '4/4']).harness).toBe('4/4')
@@ -129,6 +136,9 @@ describe('checkValues', () => {
     expect(cv(['pass', null], ['pending', '']).harness).toBe('Waiting')
     expect(cv(['pass', null], ['skipped', '1/1']).harness).toBe('Skipped')
     expect(cv(['pass', null], ['odd', null]).harness).toBe('odd')
+    expect(cv(['pass', null], ['queued', '0/7']).harness).toBe('Queued')
+    expect(cv(['pass', null], ['running', '3/7']).harness).toBe('3/7')
+    expect(cv(['pass', null], ['running', null]).harness).toBe('Running')
   })
   test('a failing Harness shows its ratio only when hooks failed, never a red N/N', () => {
     expect(cv(['pass', null], ['fail', '2/3']).harness).toBe('2/3')
@@ -136,7 +146,7 @@ describe('checkValues', () => {
     for (const n of ['19/19', '0/0', '4/3', '', 'x/y', '1/2 ', ' 1/2', '1/2/3', '-1/2', '1.5/2']) expect(cv(['pass', null], ['fail', n]).harness).toBe('Failed')
   })
   test('formal reads its Title Case state', () => {
-    const cases: [string, string][] = [['pass', 'Passed'], ['fail', 'Failed'], ['pending', 'Waiting'], ['skipped', 'Skipped'], ['odd', 'odd'], ['toString', 'toString']]
+    const cases: [string, string][] = [['pass', 'Passed'], ['fail', 'Failed'], ['pending', 'Waiting'], ['skipped', 'Skipped'], ['queued', 'Queued'], ['running', 'Running'], ['odd', 'odd'], ['toString', 'toString']]
     for (const [s, w] of cases) expect(cv(['pass', null], ['pass', null], s).formal).toBe(w)
   })
 })
@@ -164,13 +174,14 @@ describe('checksWord', () => {
     expect(checksWord(undefined)).toBeNull()
     expect(checksWord(checks({ status: 'fail', fastPath: true }))).toBe('Fast-path')
     expect([checksWord(checks({ status: 'pass' })), checksWord(checks({ status: 'fail' })), checksWord(checks({ status: 'pending' })), checksWord(checks({ status: 'skipped' }))]).toEqual(['Passed', 'Blocked', 'Running', 'Skipped'])
+    expect([checksWord(checks({ status: 'queued' })), checksWord(checks({ status: 'running' }))]).toEqual(['Queued', 'Running'])
     expect(checksWord(checks({ status: 'odd' }))).toBeNull()
     expect(checksWord(checks({ status: 'toString' }))).toBeNull()
   })
   test('wordOf reads own keys only', () => {
     expect(wordOf(VF_WORD, 'done')).toBe('Passed')
     for (const k of ['toString', 'constructor', '', null, 1]) expect(wordOf(VF_WORD, k)).toBeUndefined()
-    expect(flowAria(flow({ impl: 'toString', diff: 'constructor' }), null)).toBe('Pipeline: Build toString; Code Check constructor; Behavior Check Passed; Merge Gate Waiting')
+    expect(flowAria(flow({ impl: 'toString', diff: 'constructor' }), null)).toBe('Pipeline: Build toString; Automated Checks Queued; Code Check constructor; Behavior Check Passed; Merge Gate Waiting')
   })
 })
 
@@ -186,8 +197,12 @@ describe('isStageRunning', () => {
     expect(isStageRunning('gate', flow(), null)).toBe(false)
     expect(isStageRunning('history', flow({ impl: 'running', gate: { label: 'Merge Gate', state: 'running' } }), null)).toBe(false)
   })
-  test('checks run only while pending and not fast-path', () => {
+  test('checks run only while running / pending and not fast-path', () => {
     expect(isStageRunning('checks', flow(), checks({ status: 'pending' }))).toBe(true)
+    expect(isStageRunning('checks', flow(), checks({ status: 'running', live: true }))).toBe(true)
+    expect(isStageRunning('checks', flow(), checks({ status: 'running', fastPath: true }))).toBe(false)
+    expect(isStageRunning('checks', flow(), checks({ status: 'queued' }))).toBe(false)
+    expect(isStageRunning('checks', flow(), checks({ status: 'pass' }))).toBe(false)
     expect(isStageRunning('checks', flow(), checks({ status: 'pending', fastPath: true }))).toBe(false)
     expect(isStageRunning('checks', flow(), checks({ status: 'fail' }))).toBe(false)
     expect(isStageRunning('checks', flow(), null)).toBe(false)

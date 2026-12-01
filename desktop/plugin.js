@@ -4,6 +4,8 @@
 var ROUTE_PATH = "/factonio";
 var PANE_ID = "factonio:pane";
 var CARDS_POLL_MS = 15000;
+var LIVE_CHECKS_POLL_MS = 3000;
+var LIVE_TICK_MS = 1000;
 var PHASE_ORDER = ["define", "design", "implement", "verify", "watchdog", "summary"];
 var PHASE_DISPLAY = { implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check" };
 var WIRE_PHASE_ALIASES = { build: "implement", "verify-code": "verify-diff", "verify-behavior": "verify-blackbox" };
@@ -533,7 +535,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-badge[data-tone="ok"] { background: color-mix(in srgb, var(--ui-success) 16%, transparent); color: var(--fc-sb-success-text); }
 .fc-sb-badge[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
 .fc-sb-badge[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 15%, transparent); color: var(--fc-sb-danger-text); }
-.fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
+.fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary)); }
 .fc-sb-ws-head { display: flex; align-items: center; gap: 4px; min-width: 0; padding: 4px 8px 2px 4px; }
 .fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 4px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
 .fc-sb-ws-toggle:hover { background: var(--ui-row-hover-background); }
@@ -1296,7 +1298,27 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck[data-state="pending"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
 .fc-vf-ck[data-state="pending"] .fc-sb-i, .fc-vf-ck[data-state="pending"] > .v { color: var(--fc-sb-accent-text); }
 .fc-vf-ck[data-state="skipped"] .fc-sb-i, .fc-vf-ck[data-state="skipped"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
+.fc-vf-ck[data-state="running"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
+.fc-vf-ck[data-state="running"] .fc-sb-i, .fc-vf-ck[data-state="running"] > .v { color: var(--fc-sb-accent-text); }
+.fc-vf-ck[data-state="queued"] .fc-sb-i, .fc-vf-ck[data-state="queued"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
+.fc-vf-ck-dur { padding-left: 14px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 9.5px; color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-vf-ck[data-state="fail"] .fc-vf-ck-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
+/* slow-running: a calm amber wash on the running pillar, never on finished or queued ones */
+.fc-vf-ck[data-slow="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
+.fc-vf-ck[data-slow="true"] .fc-sb-i, .fc-vf-ck[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-vf-ck[data-slow="true"] .t { color: var(--ui-text-primary); }
+.fc-sb .fc-vf-checks[data-slow="true"] { --fc-tone: var(--fc-sb-warn); }
+.fc-sb .fc-vf-checks[data-slow="true"] .fc-vf-ck-pill { --fc-tone: var(--fc-sb-run); }
+.fc-vf-checks[data-slow="true"] .fc-vf-meta { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-vf-checks[data-slow="true"] .fc-vf-sweep { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); }
+.fc-vf-checks[data-slow="true"] .fc-vf-sweep::after { background: var(--fc-sb-warn); }
+@container fc-sb (max-width: 280px) {
+  .fc-vf-checks > .fc-vf-btn { flex-wrap: wrap; row-gap: 3px; }
+  .fc-vf-checks .fc-vf-meta { font-size: 10px; }
+}
 @container fc-sb (max-width: 265px) {
+  .fc-vf-ck-k { margin-right: auto; }
+  .fc-vf-ck-dur { padding-left: 0; }
   .fc-vf-ck-grid { grid-template-columns: minmax(0, 1fr); }
   .fc-vf-ck { flex-direction: row; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; }
   .fc-vf-ck + .fc-vf-ck { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }
@@ -1309,14 +1331,38 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck-row + .fc-vf-ck-row { border-top: 1px solid var(--ui-stroke-tertiary); padding-top: 5px; }
 .fc-vf-ck-row-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; padding: 1px 2px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
 .fc-vf-ck-row-btn:hover { background: var(--ui-row-hover-background); }
-.fc-vf-ck-row-name { flex: 0 1 auto; min-width: 0; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Name, Slow cue and value wrap as a group: on a narrow pane the timing reflows to a second line, never squeezing the pillar name. */
+.fc-vf-ck-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 5px; row-gap: 2px; }
+.fc-vf-ck-row-name { flex: 0 0 auto; max-width: 100%; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-vf-ck-row-val { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-vf-ck-row-sub { margin: 0; padding-left: 17px; font-size: 10.5px; line-height: 1.35; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-ck-row[data-state="pass"] .fc-sb-i, .fc-vf-ck-row[data-state="fast"] .fc-sb-i { color: var(--ui-success); }
 .fc-vf-ck-row[data-state="fail"] .fc-sb-i { color: var(--dt-destructive); }
 .fc-vf-ck-row[data-state="fail"] .fc-vf-ck-row-val { color: var(--fc-sb-danger-text); font-weight: 600; }
 .fc-vf-ck-row[data-state="pending"] .fc-sb-i, .fc-vf-ck-row[data-state="pending"] .fc-vf-ck-row-val { color: var(--fc-sb-accent-text); font-weight: 600; }
-.fc-vf-ck-row[data-state="skipped"] .fc-sb-i { color: var(--ui-text-tertiary); }
+.fc-vf-ck-row[data-state="skipped"] .fc-sb-i, .fc-vf-ck-row[data-state="queued"] .fc-sb-i { color: var(--ui-text-tertiary); }
+.fc-vf-ck-row[data-state="running"] .fc-sb-i, .fc-vf-ck-row[data-state="running"] .fc-vf-ck-row-val { color: var(--fc-sb-accent-text); font-weight: 600; }
+.fc-vf-ck-row .fc-vf-ck-dur { padding-left: 0; font-size: 10px; }
+.fc-vf-ck-sep { color: var(--ui-text-tertiary); }
+.fc-vf-ck-row[data-slow="true"] > .fc-vf-ck-row-btn { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
+.fc-vf-ck-row[data-slow="true"] .fc-sb-i, .fc-vf-ck-row[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-vf-slow-cue { flex: none; display: inline-flex; align-items: center; height: 15px; padding: 0 5px; border-radius: 999px; font-size: 9.5px; font-weight: 600; background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); color: var(--fc-sb-warn-text); white-space: nowrap; }
+/* per-hook breakdown: a compact, read-only, scrollable list beneath the pillar rows */
+.fc-vf-hooks-sec { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 6px 0 3px; border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-vf-hooks-h { margin: 0; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ui-text-tertiary); }
+.fc-vf-hooks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; min-width: 0; max-height: 180px; overflow-y: auto; scrollbar-width: thin; }
+.fc-vf-hook { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; padding: 1px 4px; border-radius: 4px; }
+.fc-vf-hook:hover { background: var(--ui-row-hover-background); }
+.fc-vf-hook .fc-sb-i { flex: none; width: 10px; height: 10px; color: var(--ui-text-tertiary); }
+.fc-vf-hook-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }
+.fc-vf-hook-dur { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-vf-hook[data-state="pending"] .fc-vf-hook-name { color: var(--ui-text-tertiary); }
+.fc-vf-hook[data-state="running"] .fc-vf-hook-name, .fc-vf-hook[data-state="fail"] .fc-vf-hook-name { color: var(--ui-text-primary); }
+.fc-vf-hook[data-state="running"] .fc-sb-i, .fc-vf-hook[data-state="running"] .fc-vf-hook-dur { color: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary)); }
+.fc-vf-hook[data-state="pass"] .fc-sb-i { color: var(--ui-success); }
+.fc-vf-hook[data-state="fail"] .fc-sb-i, .fc-vf-hook[data-state="fail"] .fc-vf-hook-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
+.fc-vf-hook[data-slow="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 9%, transparent); }
+.fc-vf-hook[data-slow="true"] .fc-sb-i, .fc-vf-hook[data-slow="true"] .fc-vf-hook-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-ck-held { margin-left: 17px; }
 /* calm callouts inside a detail popover: borderless with a 2px left accent (red, amber when warn) */
 .fc-sb-detail .fc-sb-callout { border: 0; border-left: 2px solid var(--dt-destructive); border-radius: 0 4px 4px 0; padding: 4px 7px; }
@@ -1646,15 +1692,61 @@ function latestCard(cs) {
   return best;
 }
 
+// desktop-src/pure/checkTimers.ts
+var SLOW_DEFAULT_S = 60;
+var SLOW_CAP_S = 120;
+var finite = (v) => typeof v === "number" && Number.isFinite(v);
+var durationOrNull = (v) => finite(v) && v >= 0 ? v : null;
+var timeoutOrNull = (v) => finite(v) && Number.isInteger(v) && v > 0 ? v : null;
+var ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+var isoOrNull = (v) => typeof v === "string" && ISO_DATE_TIME.test(v) && trailMs(v) !== null ? v : null;
+function elapsedSeconds(startedAt, durationS, running, nowMs) {
+  if (!running)
+    return durationOrNull(durationS);
+  const start = trailMs(isoOrNull(startedAt));
+  return start === null || !finite(nowMs) ? null : Math.max(0, (nowMs - start) / 1000);
+}
+var slowThresholdS = (timeoutS) => finite(timeoutS) && timeoutS > 0 ? Math.min(SLOW_CAP_S, timeoutS * 0.5) : SLOW_DEFAULT_S;
+var isSlowCheck = (running, elapsedS, timeoutS) => running === true && finite(elapsedS) && elapsedS >= slowThresholdS(timeoutS);
+var isLiveGate = (g) => isPlainRecord(g) && g.live === true && g.status === "running";
+var repoSlug = (r) => low(r).replace(/[^a-z0-9]+/g, "-");
+var sameRepo = (a, b) => !a || !b || typeof a !== "string" || typeof b !== "string" || repoSlug(a) === repoSlug(b);
+function isMergedGate(g, mergedPrs) {
+  const n = g.pr_number;
+  if (!posInt(n))
+    return false;
+  return arrayOr(mergedPrs).some((e) => e === n || isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo));
+}
+function hasLiveChecks(workstreams) {
+  if (!isPlainRecord(workstreams))
+    return false;
+  for (const ws of Object.values(workstreams)) {
+    const meta = recordOr(ws);
+    for (const g of arrayOr(fieldOf(meta, "deterministic_gates"))) {
+      if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs))
+        return true;
+    }
+  }
+  return false;
+}
+var NO_TIMER = new Set(["queued", "skipped"]);
+function checkTimer(t, state, nowMs, timeoutS = null) {
+  if (NO_TIMER.has(state))
+    return { text: null, slow: false };
+  const running = state === "running";
+  const s = elapsedSeconds(t.startedAt, t.durationS, running, nowMs);
+  return { text: s === null ? null : fmtDur(s), slow: isSlowCheck(running, s, timeoutS) };
+}
+
 // desktop-src/pure/pipeline.ts
 var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive" };
 var BUILD_WORD = { done: "Done", running: "Running", attention: "Blocked", needs_input: "Needs reply", queued: "Queued", pending: "Queued" };
-var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped" };
-var PILLAR_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped" };
-var CK_ICON = { pass: "check", fast: "bolt", fail: "x", pending: "ring", skipped: "dash" };
-var CK_SR = { pass: "passed", fast: "passed, fast-path", fail: "failed", pending: "waiting", skipped: "skipped" };
+var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped", queued: "Queued", running: "Running" };
+var PILLAR_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
+var CK_ICON = { pass: "check", fast: "bolt", fail: "x", pending: "ring", skipped: "dash", queued: "ring", running: "ring" };
+var CK_SR = { pass: "passed", fast: "passed, fast-path", fail: "failed", pending: "waiting", skipped: "skipped", queued: "queued", running: "running" };
 var wordOf = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
-var CI_WORD = { pass: "Passed", fail: "Failed", pending: "Waiting" };
+var CI_WORD = { pass: "Passed", fail: "Failed", pending: "Waiting", queued: "Queued", running: "Running" };
 var GATE_SUB = { ready: "Ready", running: "Running" };
 function gateNodeView(gate) {
   if (gate.state === "merged")
@@ -1666,11 +1758,11 @@ function gateNodeView(gate) {
 var checksWord = (checks) => checks ? checks.fastPath ? "Fast-path" : wordOf(CK_WORD, checks.status) ?? null : null;
 var retryWord = (r) => r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ""}` : null;
 function flowAria(flow, checks) {
-  const ck = checksWord(checks);
+  const ck = checksWord(checks) ?? "Queued";
   const g = gateNodeView(flow.gate);
   return [
     `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
-    ck ? `Automated Checks ${ck}` : null,
+    `Automated Checks ${ck}`,
     `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
     `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
     g.sub ? `${g.label} ${g.sub}` : g.label,
@@ -1693,8 +1785,8 @@ function isFailingRatio(n) {
   return r !== null && r[0] < r[1];
 }
 function harnessValue(h) {
-  if (h.state === "skipped")
-    return "Skipped";
+  if (h.state === "skipped" || h.state === "queued")
+    return pillarWord(h.state);
   if (h.state === "fail")
     return isFailingRatio(h.n) ? h.n : "Failed";
   return h.n || (h.state === "fast" ? "Passed" : pillarWord(h.state));
@@ -1712,7 +1804,7 @@ function isStageRunning(stage, flow, checks) {
   if (stage === "build")
     return flow.impl === "running";
   if (stage === "checks")
-    return checks?.status === "pending" && !checks.fastPath;
+    return (checks?.status === "running" || checks?.status === "pending") && !checks.fastPath;
   if (stage === "code")
     return flow.diff === "running";
   if (stage === "behavior")
@@ -1730,6 +1822,9 @@ var retryTitle = (r) => `${retryWord(r)} · sent back by ${r.from === "checks" ?
 var CHECK_STATUSES = new Set(["pass", "fail", "pending", "skipped"]);
 var isCheckStatus = (s) => typeof s === "string" && CHECK_STATUSES.has(s);
 var checkStatus = (s, dflt) => isCheckStatus(s) ? s : dflt;
+var LIVE_PILLAR_STATES = new Set(["queued", "running"]);
+var pillarStatus = (s, dflt, live) => live && LIVE_PILLAR_STATES.has(s) ? s : checkStatus(s, dflt);
+var HOOK_STATUSES = new Set(["pending", "running", "pass", "fail"]);
 var statusOf = (v) => typeof v === "string" ? v : v && typeof v === "object" ? recordOr(v).status : undefined;
 var countOf = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
 var ratio = (a, b) => b > 0 ? `${a}/${b}` : null;
@@ -1833,10 +1928,53 @@ function layerAFields(g, counts) {
   const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run);
   return { harnessFailed: layerAFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) };
 }
+function pillarTiming(g, key) {
+  const p = recordOr(recordOr(g.pillars)[key]);
+  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.pillar_durations)[key]) };
+}
+function hasControlChar(s) {
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
+    if (code < 32 || code === 127)
+      return true;
+  }
+  return false;
+}
+var publicName = (v) => {
+  const s = barrierStr(v);
+  return s && s === s.trim() && !hasControlChar(s) ? s : null;
+};
+function hookOf(h) {
+  const r = recordOr(h);
+  const name = publicName(r.name);
+  if (!isPlainRecord(h) || !name || !HOOK_STATUSES.has(r.status))
+    return null;
+  const kind = barrierStr(r.kind);
+  return { name, kind, optional: r.optional === true, status: r.status, startedAt: isoOrNull(r.started_at), durationS: durationOrNull(r.duration_s), timeoutS: timeoutOrNull(r.timeout_s) };
+}
+function hooksOf(raw) {
+  const out = [];
+  for (const h of arrayOr(raw)) {
+    const hook = hookOf(h);
+    if (hook)
+      out.push(hook);
+  }
+  return out;
+}
+function timingFields(g) {
+  return {
+    live: g.live === true && g.status === "running",
+    startedAt: isoOrNull(g.started_at),
+    durationS: durationOrNull(g.duration_s),
+    timings: { harness: pillarTiming(g, "harness"), formal: pillarTiming(g, "formal"), ci: pillarTiming(g, "ci") },
+    hooks: hooksOf(g.hooks)
+  };
+}
 function normalizeGate(g, decisionId) {
   const counts = isPlainRecord(g.counts) ? g.counts : {};
   return {
     status: g.status,
+    ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
     harness: statusOf(g.local_layer_a),
@@ -1903,18 +2041,23 @@ function noHarnessStatus(status, ciState) {
   return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
 }
 function unitCheckStatus(n, ciState) {
+  if (n.live)
+    return "running";
   const status = checkStatus(n.status, "pending");
   return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status;
 }
 var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "fail" && n.harnessPassed >= n.harnessTotal;
 function harnessPillar(n, fastPath) {
-  let state = n.harnessPresent === false ? "skipped" : n.loosened ? "fail" : checkStatus(n.harness, "pending");
+  const noHarness = !n.live && n.harnessPresent === false;
+  let state = noHarness ? "skipped" : n.loosened ? "fail" : pillarStatus(n.harness, "pending", n.live);
   if (fastPath && state === "pass")
     state = "fast";
-  return { state, n: hideHarnessRatio(n, state) ? null : ratio(n.harnessPassed, n.harnessTotal) };
+  const hidden = state === "queued" || hideHarnessRatio(n, state);
+  return { state, n: hidden ? null : ratio(n.harnessPassed, n.harnessTotal), ...n.timings.harness };
 }
 function ciPillar(n, state) {
-  return { state, n: state === "skipped" ? null : ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending), policy: n.ciPolicy };
+  const counted = state !== "skipped" && state !== "queued";
+  return { state, n: counted ? ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending) : null, policy: n.ciPolicy, ...n.timings.ci };
 }
 function buildAfterGate(unit, n) {
   const gateAt = trailMs(n.ts);
@@ -1934,15 +2077,33 @@ function resolveUnitPhase3a(unit, gates, trailRows = null) {
   const n = findUnitGate(u, gates, trailRows);
   if (!n || buildAfterGate(u, n))
     return null;
-  const ciState = checkStatus(n.ci, "pending");
+  const ciState = pillarStatus(n.ci, "pending", n.live);
   const status = unitCheckStatus(n, ciState);
   const fastPath = n.fastMode && status === "pass";
   const harness = harnessPillar(n, fastPath);
-  const formal = { state: checkStatus(n.formal, "skipped") };
+  const formal = { state: pillarStatus(n.formal, "skipped", n.live), ...n.timings.formal };
   const ci = ciPillar(n, ciState);
   const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci]);
-  return { status, fastPath, blocked: status === "fail" || status === "pending", harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
+  const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks };
+  return { status, ...timing, fastPath, blocked: status === "fail" || status === "pending", harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
 }
+var QUEUED_TIMING = { startedAt: null, durationS: null };
+var QUEUED_CHECKS = Object.freeze({
+  status: "queued",
+  live: false,
+  fastPath: false,
+  blocked: false,
+  ...QUEUED_TIMING,
+  harness: { state: "queued", n: null, ...QUEUED_TIMING },
+  formal: { state: "queued", ...QUEUED_TIMING },
+  ci: { state: "queued", n: null, policy: null, ...QUEUED_TIMING },
+  hooks: [],
+  lead: null,
+  reason: null,
+  decisionId: null,
+  headSha: null
+});
+var displayUnitChecks = (checks) => checks ?? QUEUED_CHECKS;
 var PILLAR_KEYS = ["harness", "formal", "ci"];
 var PENDING_ORDER = ["ci", "harness", "formal"];
 var pillarState = (c, k) => c[k].state;
@@ -1952,15 +2113,15 @@ function blockingCheckPillar(c) {
   return PILLAR_KEYS.find((k) => pillarState(c, k) === "fail") ?? PENDING_ORDER.find((k) => pillarState(c, k) === "pending") ?? null;
 }
 var PILLAR_LABEL = { harness: "Harness", formal: "Formal Check", ci: "GitHub CI" };
-var PILLAR_TONE = { pass: "ok", fast: "ok", fail: "bad", pending: "run" };
+var PILLAR_TONE = { pass: "ok", fast: "ok", fail: "bad", pending: "run", running: "run" };
 var pillarTone = (state) => Object.hasOwn(PILLAR_TONE, state) ? PILLAR_TONE[state] : "wait";
 var ofTotal = (n, what) => {
   const [a, b] = (n || "").split("/");
   return a && b ? `${a} of ${b} ${what} passed` : null;
 };
-var HARNESS_DETAIL = { pass: "All required hooks passed", fast: "Fast-path: Behavior Check covered by Harness", fail: "Harness failed", pending: "Waiting for the Harness", skipped: "No Harness in this repository" };
-var FORMAL_DETAIL = { pass: "Formal specs in sync with this commit", fail: "Formal Check failed or out of sync", pending: "Waiting for the Formal Check", skipped: "No formal specs declared" };
-var CI_DETAIL = { pass: "GitHub CI passed", fail: "GitHub CI failed", pending: "Waiting on GitHub CI", skipped: "GitHub CI skipped" };
+var HARNESS_DETAIL = { pass: "All required hooks passed", fast: "Fast-path: Behavior Check covered by Harness", fail: "Harness failed", pending: "Waiting for the Harness", skipped: "No Harness in this repository", queued: "Waiting to start", running: "Running required hooks" };
+var FORMAL_DETAIL = { pass: "Formal specs in sync with this commit", fail: "Formal Check failed or out of sync", pending: "Waiting for the Formal Check", skipped: "No formal specs declared", queued: "Waiting to start", running: "Checking formal specs" };
+var CI_DETAIL = { pass: "GitHub CI passed", fail: "GitHub CI failed", pending: "Waiting on GitHub CI", skipped: "GitHub CI skipped", queued: "Waiting to start", running: "Checking GitHub CI" };
 var fixed = (table, state) => Object.hasOwn(table, state) ? table[state] : "Status unknown";
 function failingHarnessDetail(c) {
   const r = parseRatio(c.harness.n);
@@ -6606,6 +6767,7 @@ function checksHoldStatus(checks) {
     return { state: "gate_wait", tone: "warn", badge: "Waiting on CI", word: "waiting on GitHub CI" };
   return null;
 }
+var VERIFYING = { state: "running", tone: "info", badge: "Verifying", word: "running automated checks" };
 function settledStatus(cards, f) {
   const held = checksHoldStatus(f.checks);
   if (held)
@@ -6615,13 +6777,16 @@ function settledStatus(cards, f) {
   if (f.panelHold === "inconclusive")
     return { state: "attention", tone: "warn", badge: "Inconclusive", word: "panel inconclusive" };
   const running = latestCard(cards.filter((c) => c.status === "running"));
-  if (running)
-    return runningStatus(running);
+  return running ? runningStatus(running) : idleStatus(f);
+}
+function idleStatus(f) {
+  if (f.checksRunning)
+    return VERIFYING;
   if (f.panelHold)
     return { state: "queued", tone: undefined, badge: "Pending", word: "panel consensus pending" };
-  if (f.allDone)
+  if (f.allDone && f.verified)
     return { state: "done", tone: "ok", badge: "Passed", word: "passed" };
-  return { state: "queued", tone: undefined, badge: "Queued", word: "queued" };
+  return { state: "queued", tone: undefined, badge: "Queued", word: f.allDone ? "awaiting verify" : "queued" };
 }
 function unitStatus(cards, wsCards, f) {
   if (f.human)
@@ -6643,7 +6808,14 @@ function unitPr(key, cards) {
   };
 }
 var unitPublishIds = (kind, cards, wsCards, panels) => kind === "local" ? cards.filter((c) => publishEligibility(c, wsCards, panels).eligible).map((c) => c.id) : [];
-var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && (f.merged || f.allDone && !f.panelHold && !f.checks);
+var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
+function checkFacts(rounds, merged, checks) {
+  return {
+    checks: !merged && checks?.blocked ? checks.status : null,
+    verified: (rounds[rounds.length - 1]?.verifyCards.length ?? 0) > 0,
+    checksRunning: !merged && checks?.live === true && checks.status === "running"
+  };
+}
 var wsGates = (wsMeta) => fieldOf(recordOr(wsMeta), "deterministic_gates");
 function buildUnit(key, cards, wsCards, o) {
   const kind = unitKindOf(key);
@@ -6658,7 +6830,7 @@ function buildUnit(key, cards, wsCards, o) {
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels);
   const branch = kind === "local" ? key.slice("local:".length) : null;
   const checks = resolveUnitPhase3a({ kind, number: pr.number, repo: pr.repo, branch, cards }, wsGates(o.wsMeta), o.trailRows);
-  const facts = { human, merged, allDone, panelHold, checks: !merged && checks?.blocked ? checks.status : null };
+  const facts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) };
   const status = unitStatus(cards, wsCards, facts);
   const unit = {
     key,
@@ -6808,6 +6980,7 @@ function wsState(wsCards, wsMeta, wsTrail) {
     return "active";
   return "completed";
 }
+var isActiveUnit = (u, wsCards) => !u.isComplete || u.merged !== true && u.cards.some((c) => statusBucket(c, wsCards) !== "done");
 function statusBucket(c, wsCards, wsMeta, wsTrail) {
   if (isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
     return "done";
@@ -6986,13 +7159,17 @@ function unitHold(u) {
   const checks = fieldOf(u, "checks");
   return fieldOf(u, "panelHold") || (fieldOf(checks, "blocked") === true ? fieldOf(checks, "status") : null);
 }
+var hasLiveRun = (u) => fieldOf(u, "merged") !== true && fieldOf(fieldOf(u, "checks"), "live") === true;
+var isAttentionUnit = (u) => fieldOf(u, "state") === "attention" || fieldOf(u, "state") === "needs_input";
+var isOpenUnit = (u) => fieldOf(u, "isComplete") === false && fieldOf(u, "state") !== "human";
 function initiativeState(state, units) {
   if (state !== "completed")
     return state;
-  const holds = arrayOr(units).map(unitHold).filter(Boolean);
-  if (!holds.length)
-    return state;
-  return holds.some((h) => h !== "pending") ? "attention" : "active";
+  const all = arrayOr(units);
+  const holds = all.map(unitHold).filter(Boolean);
+  if (holds.some((h) => h !== "pending") || all.some(isAttentionUnit))
+    return "attention";
+  return holds.length || all.some(hasLiveRun) || all.some(isOpenUnit) ? "active" : state;
 }
 function effectiveWsState(wsCards, wsMeta, wsTrail) {
   const units = partitionWorkstreamUnits(wsCards, wsCards, wsMeta, wsTrail, computeWorkstreamPanels(wsCards, wsTrail)).units;
@@ -9963,7 +10140,7 @@ function splitTone(diff, bb) {
   const b = stageTone(bb);
   return TONE_RANK[a] >= TONE_RANK[b] ? a : b;
 }
-var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "run" };
+var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "run", running: "run", queued: "wait" };
 var checksTone = (status, fastPath) => fastPath === true ? "ok" : own2(CHECKS_TONE, status) ?? "wait";
 var GATE_TONE = { merged: "ok", ready: "warn", running: "run" };
 var gateTone = (gate) => own2(GATE_TONE, gate?.state) ?? "wait";
@@ -12209,13 +12386,36 @@ var pillarBody = (row, c, id) => row.heldLead ? heldCallout("held", c, row.heldL
   id,
   children: row.detail
 }, "s");
-function PillarRow({ id, row, c, open, onToggle }) {
+var slowAttr = (t) => t.slow ? "true" : undefined;
+var slowCue = (t) => t.slow ? /* @__PURE__ */ jsx37("span", {
+  className: "fc-vf-slow-cue",
+  children: "Slow"
+}, "slow") : null;
+function rowValue(row, t) {
+  return /* @__PURE__ */ jsxs35("span", {
+    className: "fc-vf-ck-row-val",
+    children: [
+      row.value,
+      t.text ? [/* @__PURE__ */ jsx37("span", {
+        className: "fc-vf-ck-sep",
+        "aria-hidden": "true",
+        children: " · "
+      }, "sep"), /* @__PURE__ */ jsx37("span", {
+        className: "fc-vf-ck-dur",
+        children: t.text
+      }, "d")] : null
+    ]
+  }, "v");
+}
+function PillarRow({ id, row, c, open, onToggle, nowMs }) {
   const subId = `${id}-${row.key}`;
+  const t = checkTimer(c[row.key], row.state, nowMs);
   return /* @__PURE__ */ jsxs35("li", {
     className: "fc-vf-ck-row",
     "data-check": row.key,
     "data-state": row.state,
     "data-tone": row.tone,
+    "data-slow": slowAttr(t),
     children: [
       /* @__PURE__ */ jsxs35("button", {
         type: "button",
@@ -12229,14 +12429,17 @@ function PillarRow({ id, row, c, open, onToggle }) {
           /* @__PURE__ */ jsx37(SbIcon, {
             name: wordOf(CK_ICON, row.state) ?? "dash"
           }, "i"),
-          /* @__PURE__ */ jsx37("span", {
-            className: "fc-vf-ck-row-name",
-            children: row.label
-          }, "n"),
-          /* @__PURE__ */ jsx37("span", {
-            className: "fc-vf-ck-row-val",
-            children: row.value
-          }, "v"),
+          /* @__PURE__ */ jsxs35("span", {
+            className: "fc-vf-ck-row-main",
+            children: [
+              /* @__PURE__ */ jsx37("span", {
+                className: "fc-vf-ck-row-name",
+                children: row.label
+              }, "n"),
+              slowCue(t),
+              rowValue(row, t)
+            ]
+          }, "m"),
           /* @__PURE__ */ jsx37(Icon, {
             name: "chev",
             className: "fc-sb-chev"
@@ -12247,7 +12450,55 @@ function PillarRow({ id, row, c, open, onToggle }) {
     ]
   });
 }
-function ChecksBreakdown({ id, c }) {
+function HookRow({ h, nowMs }) {
+  const t = checkTimer(h, h.status, nowMs, h.timeoutS);
+  return /* @__PURE__ */ jsxs35("li", {
+    className: "fc-vf-hook",
+    "data-state": h.status,
+    "data-slow": slowAttr(t),
+    children: [
+      /* @__PURE__ */ jsx37(SbIcon, {
+        name: wordOf(CK_ICON, h.status) ?? "dash"
+      }, "i"),
+      /* @__PURE__ */ jsx37("span", {
+        className: "fc-vf-hook-name",
+        title: h.name,
+        children: h.name
+      }, "n"),
+      slowCue(t),
+      t.text ? /* @__PURE__ */ jsx37("span", {
+        className: "fc-vf-hook-dur",
+        children: t.text
+      }, "d") : null,
+      /* @__PURE__ */ jsx37("span", {
+        className: "fc-sr",
+        children: `: ${wordOf(CK_SR, h.status) ?? h.status}`
+      }, "sr")
+    ]
+  });
+}
+function hookList(c, nowMs) {
+  if (!c.hooks.length)
+    return null;
+  return /* @__PURE__ */ jsxs35("div", {
+    className: "fc-vf-hooks-sec",
+    children: [
+      /* @__PURE__ */ jsx37("h4", {
+        className: "fc-vf-hooks-h",
+        children: "Hooks"
+      }, "h"),
+      /* @__PURE__ */ jsx37("ul", {
+        className: "fc-vf-hooks",
+        "aria-label": "Automated Checks hooks",
+        children: c.hooks.map((h, i) => /* @__PURE__ */ jsx37(HookRow, {
+          h,
+          nowMs
+        }, `${i}:${h.name}`))
+      }, "l")
+    ]
+  }, "hooks");
+}
+function ChecksBreakdown({ id, c, nowMs }) {
   const [choice, setChoice] = useState({});
   const blocking = blockingCheckPillar(c);
   const rows = checkPillarRows(c);
@@ -12274,22 +12525,25 @@ function ChecksBreakdown({ id, c }) {
             row,
             c,
             open,
-            onToggle: () => setChoice({ ...choice, [row.key]: !open })
+            onToggle: () => setChoice({ ...choice, [row.key]: !open }),
+            nowMs
           }, row.key);
         })
       }, "rows"),
       stageHeld,
-      why
+      why,
+      hookList(c, nowMs)
     ]
   }, "ck");
 }
 function checksView(a) {
-  const c = a.unit.checks;
-  const body = c ? /* @__PURE__ */ jsx37(ChecksBreakdown, {
+  const c = displayUnitChecks(a.unit.checks);
+  const body = /* @__PURE__ */ jsx37(ChecksBreakdown, {
     id: `fc-sb-ck-${domToken(a.wsKey)}-${domToken(a.unit.key)}`,
-    c
-  }, `ck:${domToken(a.unit.key)}`) : note("Harness, Formal Check and CI have not reported on this commit yet.");
-  return { title: `Automated Checks · ${checksWord(c) || "Not run"}`, tone: checksTone(c?.status, c?.fastPath), body };
+    c,
+    nowMs: a.ui.nowMs
+  }, `ck:${domToken(a.unit.key)}`);
+  return { title: `Automated Checks · ${checksWord(c) || c.status}`, tone: checksTone(c.status, c.fastPath), body };
 }
 var stagePanel = (a, stage) => a.panel && a.panel.lanes.some((l) => stageOfPhase(l.phase) === stage) ? a.panel : null;
 var emptyVerifyNote = (state) => note(state === "fast" ? "Covered by the Harness fast-path." : "Not started in this round yet.");
@@ -12467,6 +12721,7 @@ var sweep = (on) => on ? /* @__PURE__ */ jsx38("span", {
   })
 }, "sw") : null;
 var running = (on) => on ? "true" : undefined;
+var slowAttr2 = (t) => t.slow ? "true" : undefined;
 function stageBtn(p, stage, content, label) {
   const on = p.sel === stage;
   return /* @__PURE__ */ jsx38("button", {
@@ -12527,11 +12782,13 @@ function buildStage(p) {
     ]
   }, "build");
 }
-function CheckCell({ name, label, check, value }) {
+function CheckCell({ name, label, check, value, nowMs }) {
+  const t = checkTimer(check, check.state, nowMs);
   return /* @__PURE__ */ jsxs36("li", {
     className: "fc-vf-ck",
     "data-check": name,
     "data-state": check.state,
+    "data-slow": slowAttr2(t),
     children: [
       /* @__PURE__ */ jsxs36("span", {
         className: "fc-vf-ck-k",
@@ -12549,9 +12806,13 @@ function CheckCell({ name, label, check, value }) {
         className: "v",
         children: value
       }, "v"),
+      t.text ? /* @__PURE__ */ jsx38("span", {
+        className: "fc-vf-ck-dur",
+        children: t.text
+      }, "d") : null,
       /* @__PURE__ */ jsx38("span", {
         className: "fc-sr",
-        children: `: ${wordOf(CK_SR, check.state) ?? check.state}`
+        children: `: ${wordOf(CK_SR, check.state) ?? check.state}${t.slow ? ", slow" : ""}`
       }, "sr")
     ]
   });
@@ -12561,11 +12822,16 @@ function checksStage(p, c) {
   const word = checksWord(c) || c.status;
   const tone = checksTone(c.status, c.fastPath);
   const run = isStageRunning("checks", p.flow, c);
+  const t = checkTimer(c, c.status, p.nowMs);
   const content = [
     /* @__PURE__ */ jsx38("span", {
       className: "fc-vf-l",
       children: "Automated Checks"
     }, "l"),
+    t.text ? /* @__PURE__ */ jsx38("span", {
+      className: "fc-vf-meta",
+      children: t.text
+    }, "d") : null,
     /* @__PURE__ */ jsx38("span", {
       className: "fc-vf-ck-pill",
       "data-tone": tone,
@@ -12581,8 +12847,9 @@ function checksStage(p, c) {
     "data-fast": c.fastPath ? "true" : undefined,
     "data-tone": tone,
     "data-running": running(run),
+    "data-slow": slowAttr2(t),
     children: [
-      stageBtn(p, "checks", content, `Automated Checks ${word}`),
+      stageBtn(p, "checks", content, `Automated Checks ${word}${t.text ? `, ${t.text}` : ""}${t.slow ? ", slow" : ""}`),
       /* @__PURE__ */ jsxs36("ul", {
         className: "fc-vf-ck-grid",
         "aria-label": "Automated Checks",
@@ -12591,19 +12858,22 @@ function checksStage(p, c) {
             name: "harness",
             label: "Harness",
             check: c.harness,
-            value: v.harness
+            value: v.harness,
+            nowMs: p.nowMs
           }, "h"),
           /* @__PURE__ */ jsx38(CheckCell, {
             name: "formal",
             label: "Formal",
             check: c.formal,
-            value: v.formal
+            value: v.formal,
+            nowMs: p.nowMs
           }, "f"),
           /* @__PURE__ */ jsx38(CheckCell, {
             name: "ci",
             label: "CI",
             check: c.ci,
-            value: v.ci
+            value: v.ci,
+            nowMs: p.nowMs
           }, "c")
         ]
       }, "g"),
@@ -12698,7 +12968,7 @@ function gateStage(p) {
 function UnitPipeline(p) {
   const { ck, held } = pipelineChecks(p.flow, p.checks);
   const r = p.flow.retry;
-  const anchor = p.detail ? detailAnchor(p.sel, !!ck) : null;
+  const anchor = p.detail ? detailAnchor(p.sel, true) : null;
   const after = (a) => anchor === a ? p.detail : null;
   return /* @__PURE__ */ jsx38("div", {
     className: "fc-vf",
@@ -12709,7 +12979,7 @@ function UnitPipeline(p) {
     children: [
       buildStage(p),
       after("build"),
-      ck ? checksStage(p, ck) : null,
+      checksStage(p, displayUnitChecks(ck)),
       after("checks"),
       /* @__PURE__ */ jsx38("div", {
         className: "fc-vf-split",
@@ -12831,7 +13101,8 @@ function unitBody(p, bodyId) {
       sel,
       detailId,
       onSelect: pick,
-      detail
+      detail,
+      nowMs: ui.nowMs
     }, "spine")
   }, "body");
 }
@@ -13915,7 +14186,7 @@ function workstreamBody(a) {
   }, c.id);
   renderCard.toggle = toggleCard;
   const unitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) || null };
-  const units = part.units.filter((u) => !filtering || u.visible.length).map((u) => {
+  const units = part.units.filter((u) => !filtering || isActiveUnit(u, ws.wsCards)).map((u) => {
     const ids = new Set(u.cards.map((c) => c.id));
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete);
     const ho = disc(`hist:${key}:${u.key}`, true);
@@ -14058,6 +14329,18 @@ function workstreamStates(byTenant, data, trail) {
   return states;
 }
 var readyTrail = (trail) => trail?.status === "ready" ? trail.byTenant : undefined;
+var cardsPoll = (visible, live) => visible ? live ? LIVE_CHECKS_POLL_MS : CARDS_POLL_MS : false;
+function useLiveClock(live) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!live)
+      return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), LIVE_TICK_MS);
+    return () => clearInterval(id);
+  }, [live]);
+  return nowMs;
+}
 var DISABLED_CARDS = { data: undefined, scoped: [], isError: false, loading: false };
 function paneCards(enabled, query) {
   if (!enabled)
@@ -14134,7 +14417,9 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const [cardOpen, setCardOpen] = useState({});
   const [stageOpen, setStageOpen] = useState({});
   const [trailOpen, setTrailOpen] = useState({});
-  const poll = visible ? CARDS_POLL_MS : false;
+  const [live, setLive] = useState(false);
+  const poll = cardsPoll(!!visible, live);
+  const nowMs = useLiveClock(live);
   const req = sidebarCardsRequest(sessionId);
   const query = useQuery({
     queryKey: [...req.queryKey],
@@ -14150,9 +14435,12 @@ function ThreadCardsPane({ ctx, visible = true }) {
   });
   const trail = sidebarTrail(trailQuery, useQueryClient());
   const { data, scoped, isError, loading } = paneCards(req.enabled, query);
+  const isLive = !!visible && hasLiveChecks(data?.workstreams);
+  if (isLive !== live)
+    setLive(isLive);
   const byTenant = groupBy(scoped, (c) => c.tenant || "");
   const states = workstreamStates(byTenant, data, trail);
-  const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen };
+  const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs };
   const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus("all"), ui });
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null);
   return /* @__PURE__ */ jsxs42("div", {
@@ -14297,6 +14585,7 @@ export {
   calloutKindLabel,
   canArchiveWorkstream,
   checkPillarRows,
+  checkTimer,
   checkValues,
   checksTone,
   checksWord,
@@ -14317,8 +14606,11 @@ export {
   designApprovalState,
   designOffSource,
   detailAnchor,
+  displayUnitChecks,
+  elapsedSeconds,
   trailEvidencePills as evidencePills,
   filterCards,
+  flowAria,
   foldRoutineDecisions,
   formatDecisionCountMeta,
   formatHarnessAudit,
@@ -14329,11 +14621,13 @@ export {
   groupRepoFilterOptions,
   groupTrailRows,
   hasCustomModelSource,
+  hasLiveChecks,
   headShaOf,
   humanDecisionBody,
   humanizeAuditCode,
   humanizeSnapshotSource,
   inheritedMergeMethod,
+  initiativeState,
   inlineTextSpans,
   inspectorRows,
   isAttentionDecision,
@@ -14342,6 +14636,7 @@ export {
   isFramingRunning,
   isRiskyDecision,
   isRoutineDecision,
+  isSlowCheck,
   isStageRunning,
   isSupersededVerdict,
   isUnitMerged,
@@ -14377,6 +14672,7 @@ export {
   shouldInlinePanelFooter,
   shouldShowPanelQuote,
   sidebarCardsRequest,
+  slowThresholdS,
   sparkPath,
   sparkPoints,
   splitVerificationBadges,

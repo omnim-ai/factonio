@@ -1227,11 +1227,14 @@ SIDEBAR_HTML = f"""<!doctype html>
     // GET /cards `deterministic_gates`: newest Automated Checks summary per PR / local branch (counts only).
     const iso = secsAgo => new Date((NOW - secsAgo) * 1000).toISOString();
     const counts = o => ({{ harness_passed: 4, harness_total: 4, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o }});
-    const gate = o => ({{ decision_id: 'd_0a1b2c3d4e5f', ts: iso(60), repo: 'omnim-ai-factonio', target_mode: 'pr', branch: null, base_branch: 'main', head_sha: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: {{ policy: 'auto', required: false, status: 'skipped' }}, gate_loosening: false, formal_in_sync: true, counts: counts({{}}), blackbox_mode: null, ...o }});
+    const gate = o => ({{ decision_id: 'd_0a1b2c3d4e5f', ts: iso(60), repo: 'omnim-ai-factonio', target_mode: 'pr', branch: null, base_branch: 'main', head_sha: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: {{ policy: 'auto', required: false, status: 'skipped' }}, gate_loosening: false, formal_in_sync: true, counts: counts({{}}), blackbox_mode: null, live: false, duration_s: 138.4, pillar_durations: {{ harness: 96.2, formal: 42.1, ci: null }}, hooks: [], ...o }});
+    // Public per-hook timings (names, kinds, statuses, durations only) as GET /cards exposes them.
+    const hook = (name, kind, status, duration_s, timeout_s = 600) => ({{ name, kind, optional: false, status, duration_s, timeout_s }});
+    const HOOKS70 = [hook('compileall', 'static_check', 'pass', 4.2), hook('ruff-static', 'static_check', 'pass', 6.8), hook('mypy-core', 'static_check', 'pass', 38.5), hook('architecture-invariants', 'architecture', 'pass', 11.3), hook('fast-path-formal', 'formal_spec', 'fail', 42.1)];
     const GATES = {{
       [IA]: [gate({{ pr_number: 65, ts: iso(4000), ci_gate: {{ policy: 'always', required: true, status: 'pass' }}, counts: counts({{ ci_passed: 6 }}) }}), gate({{ pr_number: 63, ts: iso(16000) }})],
       [META]: [gate({{ target_mode: 'local', pr_number: null, branch: 'feat/cards-enrichment', ts: iso(4800), formal_spec: 'skipped', counts: counts({{ formal_hooks: 0 }}) }})],
-      [CHK]: [gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}) }})],
+      [CHK]: [gate({{ pr_number: 68, ts: iso(3000), duration_s: 96.7, pillar_durations: {{ harness: 71.4, formal: 25.3, ci: null }} }}), gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}), hooks: HOOKS70 }})],
     }};
     // GET /cards additive context: modes, max_fix_rounds, merged_prs and deterministic_gates per workstream.
     // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
@@ -1563,7 +1566,10 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
     const {{ regs }} = await bootPlugin((path) => {{
       // Additive IA v2 context: the fix-round budget, and PR #42 merged from step 7 on.
       const merged = currentStep >= 6 ? [{{ repo: 'acme/payments-api', number: 42 }}] : [];
-      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [TENANT]: {{ kind: 'feature', read_only: false, max_fix_rounds: 3, merged_prs: merged }} }} }};
+      // Automated Checks receipt for PR #42 per step (seconds ago); step 6's Retry Build is newer, so it resets to Queued.
+      const gateAgo = {{ 3: 280, 4: 900, 5: 1100, 6: 600, 7: 600 }}[currentStep];
+      const gates = gateAgo == null ? [] : [{{ decision_id: 'd_42c0ffee0001', live: false, ts: new Date(T(gateAgo) * 1000).toISOString(), repo: 'acme/payments-api', repo_slug: 'acme-payments-api', target_mode: 'pr', pr_number: 42, branch: null, base_branch: 'main', head_sha: 'f8b30d9a1c2e', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'skipped', ci_gate: {{ policy: 'auto', required: false, status: 'pass' }}, gate_loosening: false, formal_in_sync: true, counts: {{ harness_passed: 5, harness_total: 5, formal_hooks: 0, formal_stale: 0, ci_passed: 4, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0 }}, blackbox_mode: null, duration_s: 84.6, pillar_durations: {{ harness: 52.3, formal: null, ci: 31.9 }}, hooks: [] }}];
+      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [TENANT]: {{ kind: 'feature', read_only: false, max_fix_rounds: 3, merged_prs: merged, deterministic_gates: gates }} }} }};
       if (path.startsWith('/trail')) return trailPayload(workflowTrail(currentStep), path);
       return {{}};
     }});

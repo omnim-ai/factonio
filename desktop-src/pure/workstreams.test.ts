@@ -19,6 +19,7 @@ import {
   flowHasRunningNode,
   groupWorkstreams,
   initiativeState,
+  isActiveUnit,
   isAttention,
   isCardInMergedUnit,
   isSupersededBlock,
@@ -539,6 +540,36 @@ describe('partitionWorkstreamUnits', () => {
     // Every card is visible when no visible list is given.
     expect(ids(partitionWorkstreamUnits(cards, null, {}, [], null).units[0]?.visible ?? [])).toEqual(['i1', 'vd', 'vb'])
   })
+  test('pre-verify: a finished Build alone reads Queued, Verifying while live checks run, never Passed', () => {
+    const LIVE = { target_mode: 'pr', pr_number: 7, repo_slug: 'acme-api', live: true, status: 'running', ok: false, harness_present: true, ts: '2027-01-01T00:00:00Z', started_at: '2027-01-01T00:00:00Z', local_layer_a: 'running', formal_spec: 'queued', ci_gate: { status: 'queued' }, gate_loosening: false }
+    const pre = unitOf([i1])
+    expect(statusOf(pre)).toEqual(['queued', undefined, 'Queued', 'awaiting verify', false])
+    expect(pre.checks).toBeNull()
+    const live = unitOf([i1], { deterministic_gates: [LIVE] })
+    expect(statusOf(live)).toEqual(['running', 'info', 'Verifying', 'running automated checks', false])
+    expect([live.checks?.live, live.checks?.status, live.checks?.blocked, live.flow.diff, live.flow.bb]).toEqual([true, 'running', false, 'pending', 'pending'])
+    // a merged unit stays Merged even with a stale live entry; verified units still pass
+    expect(statusOf(unitOf([i1], { merged_prs: [7], deterministic_gates: [LIVE] }))).toEqual(['merged', 'ok', 'Merged', 'merged', true])
+    // ...and its workstream stays completed (never reopened as active by the stale live gate)
+    expect(effectiveWsState([i1], { merged_prs: [7], deterministic_gates: [LIVE] }, [])).toBe('completed')
+    expect(effectiveWsState([i1], { merged_prs: [8], deterministic_gates: [LIVE] }, [])).toBe('active')
+    expect(statusOf(unitOf([i1, vd(), vb()]))).toEqual(['done', 'ok', 'Passed', 'passed', true])
+    expect(statusOf(unitOf([i1, vd()]))).toEqual(['done', 'ok', 'Passed', 'passed', true])
+    // a non-live `running` status fails closed to a held pending receipt, never Verifying
+    const notLive = unitOf([i1], { deterministic_gates: [{ ...LIVE, live: false }] })
+    expect([notLive.checks?.live, notLive.checks?.status, notLive.badge]).toEqual([false, 'pending', 'Waiting on CI'])
+    // verify cards of an older round do not verify the new Retry round; its Retry rail stays active
+    const i2 = C({ id: 'i2', phase: 'implement', status: 'done', created_at: 9, pr: PR, parents: ['i1'] })
+    const retry = unitOf([i1, vd({ verdict: 'reject' }), i2])
+    expect(statusOf(retry)).toEqual(['queued', undefined, 'Queued', 'awaiting verify', false])
+    expect([retry.flow.fixLoop.state, retry.flow.retry?.state]).toEqual(['active', 'active'])
+    // a running live check on an otherwise passing unit keeps it incomplete; a pending panel reads Verifying
+    expect(statusOf(unitOf([i1, vd(), vb()], { deterministic_gates: [LIVE] }))).toEqual(['running', 'info', 'Verifying', 'running automated checks', false])
+    expect(unitOf([i1, vd({ panel_id: 'P' })], { deterministic_gates: [LIVE] }, [panel('P', 'pending')]).badge).toBe('Verifying')
+    expect(unitOf([i1, vd({ panel_id: 'P' })], {}, [panel('P', 'pending')]).badge).toBe('Pending')
+    // a running card still wins over a live check
+    expect(unitOf([C({ ...i1, status: 'running' })], { deterministic_gates: [LIVE] }).badge).toBe('Building')
+  })
   test('merged, rejected, retried and running PR units', () => {
     const merged = partitionWorkstreamUnits([i1, vd(), vb()], null, { merged_prs: [7], max_fix_rounds: 3 }, [], null)
     expect(statusOf(merged.units[0] as Unit)).toEqual(['merged', 'ok', 'Merged', 'merged', true])
@@ -598,9 +629,12 @@ describe('partitionWorkstreamUnits', () => {
     expect(wsState(only)).toBe('completed')
     expect(lifted({ deterministic_gates: [gate({ status: 'fail' })] })).toBe('attention')
     expect(lifted({ deterministic_gates: [gate({ status: 'pending' })] })).toBe('active')
-    for (const meta of [{}, { deterministic_gates: [gate({ status: 'pass' })] }, { merged_prs: [7], deterministic_gates: [gate({ status: 'fail' })] }]) {
-      expect(lifted(meta)).toBe('completed')
+    // A Build-only round awaits verification (pre-verify `Queued`): it stays active until verified or merged.
+    for (const meta of [{}, { deterministic_gates: [gate({ status: 'pass' })] }]) {
+      expect(lifted(meta)).toBe('active')
+      expect(effectiveWsState([i1, vd(), vb()], meta, [])).toBe('completed')
     }
+    expect(lifted({ merged_prs: [7], deterministic_gates: [gate({ status: 'fail' })] })).toBe('completed')
     // A workstream that is not all done keeps its card-derived state.
     const running = [C({ ...i1, status: 'running' })]
     expect(effectiveWsState(running, { deterministic_gates: [gate({ status: 'fail' })] }, [])).toBe('active')
@@ -659,10 +693,10 @@ describe('partitionWorkstreamUnits', () => {
     const p = partitionWorkstreamUnits([b, a, z, l2, un, pre, il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], null, {}, [], null)
     expect(p.units.map(u => [u.key, u.kind, u.state])).toEqual([
       ['local:feat/x', 'local', 'human'], ['card:pre', 'card', 'running'], ['unlinked', 'unlinked', 'queued'], ['local:b2', 'local', 'attention'],
-      ['pr:z/z#3', 'pr', 'done'], ['pr:a/a#3', 'pr', 'done'], ['pr:b/b#1', 'pr', 'done']
+      ['pr:z/z#3', 'pr', 'queued'], ['pr:a/a#3', 'pr', 'queued'], ['pr:b/b#1', 'pr', 'queued']
     ])
     expect(p.prs.map(c => c.key)).toEqual(['pr:b/b#1', 'pr:a/a#3', 'pr:z/z#3'])
-    expect(p.summaryText).toBe('3 PRs · 2 local · 2 pre-PR · 2 active · 1 need action · 1 ready')
+    expect(p.summaryText).toBe('3 PRs · 2 local · 2 pre-PR · 5 active · 1 need action · 1 ready')
     expect(p.framing).toEqual({ define: null, design: null, defaultOpen: false })
     expect(unitAria(p.units[1] as Unit)).toBe('Pre-PR unit, untitled, building')
   })
@@ -759,6 +793,9 @@ describe('groupWorkstreams / sortCards / cardTitle', () => {
     expect(groups[2]?.visible).toEqual(c)
     expect(groups[5]?.wsCards).toEqual([])
     expect(groupWorkstreams(new Map(), [], [])).toEqual([])
+    // Effective (unit-aware) states override the card-level state and re-sort.
+    const eff = groupWorkstreams(byTenant, all, ['acme/api'], new Map([['b', 'attention'], ['acme-api-a', 'active']]))
+    expect(eff.map(g => [g.tenant, g.state])).toEqual([['b', 'attention'], ['d', 'attention'], ['e', 'active'], ['c', 'active'], ['acme-api-a', 'active'], ['', 'completed']])
   })
   test('sortCards: attention, running, queued, rest; then phase, then age', () => {
     const cs = [
@@ -919,6 +956,21 @@ describe('archiving', () => {
     expect(archiveErrorText({ status: 500, detail: 'holdout x' })).toBe('500: Request failed.')
     expect(archiveErrorText({ status: 500, detail: 'x'.repeat(200) })).toBe(`500: ${'x'.repeat(160)}`)
   })
+  test('isActiveUnit: unfinished, or holding a card that is not cleanly done', () => {
+    const done = C({ id: 'd', status: 'done', verdict: 'pass' })
+    const run = C({ id: 'r', status: 'running' })
+    const blk = C({ id: 'b', status: 'blocked' })
+    expect(isActiveUnit({ isComplete: false, cards: [done] }, [done])).toBe(true)
+    expect(isActiveUnit({ isComplete: false, cards: [] }, [])).toBe(true)
+    expect(isActiveUnit({ isComplete: true, cards: [done] }, [done])).toBe(false)
+    expect(isActiveUnit({ isComplete: true, cards: [] }, [])).toBe(false)
+    expect(isActiveUnit({ isComplete: true, cards: [done, run] }, [done, run])).toBe(true)
+    expect(isActiveUnit({ isComplete: true, cards: [blk] }, [blk])).toBe(true)
+    // a merged Unit is settled: its leftover cards never keep it under Active
+    expect(isActiveUnit({ isComplete: true, merged: true, cards: [blk, run] }, [blk, run])).toBe(false)
+    expect(isActiveUnit({ isComplete: false, merged: true, cards: [done] }, [done])).toBe(true)
+    expect(isActiveUnit({ isComplete: true, merged: false, cards: [blk] }, [blk])).toBe(true)
+  })
   test('initiativeState', () => {
     expect(initiativeState('active', [{ panelHold: 'reject' }])).toBe('active')
     expect(initiativeState('completed', [])).toBe('completed')
@@ -936,6 +988,28 @@ describe('archiving', () => {
     for (const u of [checks('fail', false), checks('fail', 'true'), checks('pass', false), { ...checks('fail'), merged: true }, { ...checks('fail'), checks: null }, { panelHold: 'reject', merged: true }]) {
       expect(initiativeState('completed', [u])).toBe('completed')
     }
+    expect(initiativeState('completed', [{ panelHold: null, checks: { live: true } }])).toBe('active')
+    expect(initiativeState('completed', [{ panelHold: null, checks: { live: 'true' } }, { checks: null }])).toBe('completed')
+    expect(initiativeState('completed', [{ panelHold: 'reject', checks: { live: true } }])).toBe('attention')
+    expect(initiativeState('active', [{ checks: { live: true } }])).toBe('active')
+    // a merged Unit's stale live gate never reopens a completed workstream
+    expect(initiativeState('completed', [{ merged: true, checks: { live: true } }])).toBe('completed')
+    expect(initiativeState('completed', [{ merged: false, checks: { live: true } }])).toBe('active')
+    expect(initiativeState('completed', [{ merged: 'true', checks: { live: true } }])).toBe('active')
+  })
+  test('initiativeState: unfinished or blocked Delivery Units keep a done workstream open', () => {
+    const u = (state: string, isComplete: unknown) => ({ panelHold: null, checks: null, state, isComplete })
+    expect(initiativeState('completed', [u('queued', false)])).toBe('active')
+    expect(initiativeState('completed', [u('running', false)])).toBe('active')
+    expect(initiativeState('completed', [u('gate_wait', false)])).toBe('active')
+    expect(initiativeState('completed', [u('done', true), u('attention', false)])).toBe('attention')
+    expect(initiativeState('completed', [u('needs_input', false)])).toBe('attention')
+    expect(initiativeState('completed', [u('queued', false), u('attention', false)])).toBe('attention')
+    // A human's turn (`Ready`), finished units and malformed completion flags never reopen it.
+    expect(initiativeState('completed', [u('human', false)])).toBe('completed')
+    expect(initiativeState('completed', [u('done', true), u('merged', true)])).toBe('completed')
+    expect(initiativeState('completed', [u('queued', 'false'), u('queued', undefined)])).toBe('completed')
+    expect(initiativeState('active', [u('attention', false)])).toBe('active')
   })
 })
 
@@ -999,7 +1073,7 @@ describe('edge cases pinned against mutation', () => {
     const blocked = partitionWorkstreamUnits([i, C({ id: 'b', phase: 'verify-diff', status: 'blocked', created_at: 3, parents: ['i'] })], null, {}, [], null)
     expect([blocked.units[0]?.badge, blocked.prs[0]?.state]).toEqual(['Blocked', 'open'])
     const lt = C({ id: 'l', phase: 'implement', status: 'done', created_at: 9, local_target: { branch: 'x' } })
-    expect(partitionWorkstreamUnits([i, lt], null, {}, [], null).summaryText).toBe('1 PR · 1 local')
+    expect(partitionWorkstreamUnits([i, lt], null, {}, [], null).summaryText).toBe('1 PR · 1 local · 2 active')
   })
   test('one awaiting design among several keeps the strip awaiting', () => {
     const d1 = C({ id: 'd1', phase: 'design', status: 'done', created_at: 1 })

@@ -1,11 +1,17 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { UnitCheckTarget, UnitChecks } from '../types/domain'
-import { CHECK_STATUSES, blockingCheckPillar, checkPillarRows, hasCiPreGate, headShaOf, isCheckStatus, isCiPreGate, layerAFailedTokens, resolveGateVerifyOnCi, resolveUnitPhase3a, statusOf } from './checks'
+import { CHECK_STATUSES, QUEUED_CHECKS, blockingCheckPillar, checkPillarRows, displayUnitChecks, hasCiPreGate, headShaOf, isCheckStatus, isCiPreGate, layerAFailedTokens, resolveGateVerifyOnCi, resolveUnitPhase3a, statusOf } from './checks'
+import { checkTimer } from './checkTimers'
 import { checkValues } from './pipeline'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1102, numRuns: 100 } as const
+
+// A pillar without live/final timings (legacy receipts).
+const H = (state: string, n: string | null) => ({ state, n, startedAt: null, durationS: null })
+
+const T0 = { startedAt: null, durationS: null }
 
 type G = Record<string, unknown>
 const PR: UnitCheckTarget = { kind: 'pr', number: 7 }
@@ -21,11 +27,14 @@ const R = (extra: G = {}) => ok(run(extra))
 
 const BASE = {
   status: 'pass',
+  live: false,
+  ...T0,
+  hooks: [],
   fastPath: false,
   blocked: false,
-  harness: { state: 'pass', n: null },
-  formal: { state: 'skipped' },
-  ci: { state: 'pending', n: null, policy: null },
+  harness: { state: 'pass', n: null, ...T0 },
+  formal: { state: 'skipped', ...T0 },
+  ci: { state: 'pending', n: null, policy: null, ...T0 },
   lead: null,
   reason: null,
   decisionId: null,
@@ -108,25 +117,25 @@ describe('resolveUnitPhase3a matching', () => {
 describe('resolveUnitPhase3a status & pillars', () => {
   test('unknown statuses fail closed to pending', () => {
     expect(run({ status: 'weird', local_layer_a: 'odd' })).toEqual({
-      ...BASE, status: 'pending', blocked: true, harness: { state: 'pending', n: null },
+      ...BASE, status: 'pending', blocked: true, harness: { state: 'pending', n: null, ...T0 },
       lead: 'Waiting on GitHub CI', reason: '0 checks pending'
     })
   })
   test('harness counts from hook_results or counts', () => {
-    expect(R({ hook_results: [{ ok: true }, { ok: 'true' }, null, [], { ok: true }] }).harness).toEqual({ state: 'pass', n: '2/5' })
-    expect(R({ hook_results: [], counts: { harness_passed: 3, harness_total: 4 } }).harness).toEqual({ state: 'pass', n: null })
-    expect(R({ counts: { harness_passed: 3, harness_total: 4 } }).harness).toEqual({ state: 'pass', n: '3/4' })
-    expect(R({ counts: { harness_passed: 1, harness_total: 1 } }).harness).toEqual({ state: 'pass', n: '1/1' })
-    expect(R({ counts: { harness_passed: 3, harness_total: -1 } }).harness).toEqual({ state: 'pass', n: null })
-    expect(R({ counts: { harness_passed: 1.5, harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2' })
-    expect(R({ counts: { harness_passed: '1', harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2' })
-    expect(R({ counts: { harness_passed: 0, harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2' })
-    expect(R({ counts: [3], hook_results: 'x' }).harness).toEqual({ state: 'pass', n: null })
-    expect(R({ local_layer_a: { status: 'fail' } }).harness).toEqual({ state: 'fail', n: null })
+    expect(R({ hook_results: [{ ok: true }, { ok: 'true' }, null, [], { ok: true }] }).harness).toEqual({ state: 'pass', n: '2/5', ...T0 })
+    expect(R({ hook_results: [], counts: { harness_passed: 3, harness_total: 4 } }).harness).toEqual({ state: 'pass', n: null, ...T0 })
+    expect(R({ counts: { harness_passed: 3, harness_total: 4 } }).harness).toEqual({ state: 'pass', n: '3/4', ...T0 })
+    expect(R({ counts: { harness_passed: 1, harness_total: 1 } }).harness).toEqual({ state: 'pass', n: '1/1', ...T0 })
+    expect(R({ counts: { harness_passed: 3, harness_total: -1 } }).harness).toEqual({ state: 'pass', n: null, ...T0 })
+    expect(R({ counts: { harness_passed: 1.5, harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2', ...T0 })
+    expect(R({ counts: { harness_passed: '1', harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2', ...T0 })
+    expect(R({ counts: { harness_passed: 0, harness_total: 2 } }).harness).toEqual({ state: 'pass', n: '0/2', ...T0 })
+    expect(R({ counts: [3], hook_results: 'x' }).harness).toEqual({ state: 'pass', n: null, ...T0 })
+    expect(R({ local_layer_a: { status: 'fail' } }).harness).toEqual({ state: 'fail', n: null, ...T0 })
   })
   test('fast path', () => {
     expect(run({ blackbox_mode: 'layer_a_deterministic', counts: { harness_passed: 2, harness_total: 2 } })).toEqual({
-      ...BASE, fastPath: true, harness: { state: 'fast', n: '2/2' }, lead: 'Behavior Check covered by Harness', reason: null
+      ...BASE, fastPath: true, harness: { state: 'fast', n: '2/2', ...T0 }, lead: 'Behavior Check covered by Harness', reason: null
     })
     expect(ok(resolveUnitPhase3a(LOCAL, [lgate({ blackbox_mode: 'layer_a_deterministic' })])).lead).toBe('Behavior Check covered by Harness')
     expect(R({ blackbox_mode: 'other' }).fastPath).toBe(false)
@@ -134,14 +143,14 @@ describe('resolveUnitPhase3a status & pillars', () => {
     expect(f?.fastPath).toBe(false)
     expect(f?.harness.state).toBe('pass')
     // fast path with harness pillar not pass keeps its state
-    expect(R({ blackbox_mode: 'layer_a_deterministic', local_layer_a: 'pending' }).harness).toEqual({ state: 'pending', n: null })
+    expect(R({ blackbox_mode: 'layer_a_deterministic', local_layer_a: 'pending' }).harness).toEqual({ state: 'pending', n: null, ...T0 })
   })
   test('no harness: overall skipped unless CI holds', () => {
-    const sk = { ...BASE, status: 'skipped', harness: { state: 'skipped', n: null }, lead: 'No Harness in this repository', reason: 'AI checks run directly' }
-    expect(run({ harness_present: false, ci_gate: { status: 'pass' }, counts: { harness_passed: 1, harness_total: 1 } })).toEqual({ ...sk, ci: { state: 'pass', n: null, policy: null } })
-    expect(run({ harness_present: false, status: 'skipped', ci_gate: { status: 'skipped', checks_passed: 3 } })).toEqual({ ...sk, ci: { state: 'skipped', n: null, policy: null } })
+    const sk = { ...BASE, status: 'skipped', harness: { state: 'skipped', n: null, ...T0 }, lead: 'No Harness in this repository', reason: 'AI checks run directly' }
+    expect(run({ harness_present: false, ci_gate: { status: 'pass' }, counts: { harness_passed: 1, harness_total: 1 } })).toEqual({ ...sk, ci: { state: 'pass', n: null, policy: null, ...T0 } })
+    expect(run({ harness_present: false, status: 'skipped', ci_gate: { status: 'skipped', checks_passed: 3 } })).toEqual({ ...sk, ci: { state: 'skipped', n: null, policy: null, ...T0 } })
     expect(run({ harness_present: false, ci_gate: { status: 'fail', checks_passed: 1, checks_failed: 1 } })).toEqual({
-      ...sk, status: 'fail', blocked: true, ci: { state: 'fail', n: '1/2', policy: null }, lead: 'AI checks held', reason: 'GitHub CI failed (1/2 checks passed)'
+      ...sk, status: 'fail', blocked: true, ci: { state: 'fail', n: '1/2', policy: null, ...T0 }, lead: 'AI checks held', reason: 'GitHub CI failed (1/2 checks passed)'
     })
     expect(run({ harness_present: false })).toEqual({ ...sk, status: 'pending', blocked: true, lead: 'Waiting on GitHub CI', reason: '0 checks pending' })
     expect(R({ harness_present: false, status: 'fail', ci_gate: { status: 'pass' } }).status).toBe('fail')
@@ -151,12 +160,12 @@ describe('resolveUnitPhase3a status & pillars', () => {
     expect(R({ harness_present: 0 }).status).toBe('pass')
   })
   test('ci pillar', () => {
-    expect(R({ ci_gate: { status: 'pass', policy: 'always', checks_passed: 2, checks_failed: 1, checks_pending: 1 } }).ci).toEqual({ state: 'pass', n: '2/4', policy: 'always' })
-    expect(R({ ci_gate: { status: 'pass', policy: 'bogus', checks_passed: 2 }, counts: { ci_passed: 5, ci_failed: 0, ci_pending: 1 } }).ci).toEqual({ state: 'pass', n: '5/6', policy: null })
-    expect(R({ ci_gate: { status: 'pass', checks_failed: 3 } }).ci).toEqual({ state: 'pass', n: '0/3', policy: null })
-    expect(R({ ci_gate: { status: 'pass', checks_pending: 1 } }).ci).toEqual({ state: 'pass', n: '0/1', policy: null })
-    expect(R({ ci_gate: { status: 'skipped', checks_passed: 2 } }).ci).toEqual({ state: 'skipped', n: null, policy: null })
-    expect(R({ ci_gate: ['pass'] }).ci).toEqual({ state: 'pending', n: null, policy: null })
+    expect(R({ ci_gate: { status: 'pass', policy: 'always', checks_passed: 2, checks_failed: 1, checks_pending: 1 } }).ci).toEqual({ state: 'pass', n: '2/4', policy: 'always', ...T0 })
+    expect(R({ ci_gate: { status: 'pass', policy: 'bogus', checks_passed: 2 }, counts: { ci_passed: 5, ci_failed: 0, ci_pending: 1 } }).ci).toEqual({ state: 'pass', n: '5/6', policy: null, ...T0 })
+    expect(R({ ci_gate: { status: 'pass', checks_failed: 3 } }).ci).toEqual({ state: 'pass', n: '0/3', policy: null, ...T0 })
+    expect(R({ ci_gate: { status: 'pass', checks_pending: 1 } }).ci).toEqual({ state: 'pass', n: '0/1', policy: null, ...T0 })
+    expect(R({ ci_gate: { status: 'skipped', checks_passed: 2 } }).ci).toEqual({ state: 'skipped', n: null, policy: null, ...T0 })
+    expect(R({ ci_gate: ['pass'] }).ci).toEqual({ state: 'pending', n: null, policy: null, ...T0 })
     expect(R({ ci_gate: { status: 'pass' }, counts: { ci_passed: null } }).ci.n).toBeNull()
   })
   test('pending reason counts pending checks', () => {
@@ -164,9 +173,9 @@ describe('resolveUnitPhase3a status & pillars', () => {
     expect(R({ status: 'pending', ci_gate: { status: 'pending', checks_pending: 3 } }).reason).toBe('3 checks pending')
   })
   test('formal pillar', () => {
-    expect(R({ formal_spec: 'pass' }).formal).toEqual({ state: 'pass' })
-    expect(R({ formal_spec: { status: 'fail' } }).formal).toEqual({ state: 'fail' })
-    expect(R({ formal_spec: 'nope' }).formal).toEqual({ state: 'skipped' })
+    expect(R({ formal_spec: 'pass' }).formal).toEqual({ state: 'pass', ...T0 })
+    expect(R({ formal_spec: { status: 'fail' } }).formal).toEqual({ state: 'fail', ...T0 })
+    expect(R({ formal_spec: 'nope' }).formal).toEqual({ state: 'skipped', ...T0 })
   })
 })
 
@@ -174,7 +183,7 @@ describe('resolveUnitPhase3a fail reasons', () => {
   const fail = (extra: G) => ok(run({ status: 'fail', ...extra }))
   test('loosening verdicts', () => {
     const r = fail({ gate_loosening: true, counts: { harness_passed: 1, harness_total: 2 } })
-    expect(r).toEqual({ ...BASE, status: 'fail', blocked: true, harness: { state: 'fail', n: null }, lead: 'AI checks held', reason: 'Gate Loosening detected (1 finding)' })
+    expect(r).toEqual({ ...BASE, status: 'fail', blocked: true, harness: { state: 'fail', n: null, ...T0 }, lead: 'AI checks held', reason: 'Gate Loosening detected (1 finding)' })
     expect(fail({ gate_loosening: undefined }).reason).toBe('Gate Loosening detected (1 finding)')
     expect(fail({ gate_loosening: {} }).reason).toBe('Gate Loosening detected (1 finding)')
     expect(fail({ gate_loosening: { loosened: 0 } }).reason).toBe('Gate Loosening detected (1 finding)')
@@ -185,7 +194,7 @@ describe('resolveUnitPhase3a fail reasons', () => {
     expect(fail({ gate_loosening: { loosened: false, findings: [1] } }).reason).toBe('Automated Checks failed')
     expect(fail({ gate_loosening: [] }).reason).toBe('Gate Loosening detected (1 finding)')
     // loosened makes harness fail even on a passing receipt status
-    expect(R({ gate_loosening: true }).harness).toEqual({ state: 'fail', n: null })
+    expect(R({ gate_loosening: true }).harness).toEqual({ state: 'fail', n: null, ...T0 })
   })
   test('harness / formal / CI fail texts in precedence order', () => {
     expect(fail({ local_layer_a: 'fail', counts: { harness_passed: 1, harness_total: 3 }, formal_spec: 'fail' }).reason).toBe('Harness failed (1/3 checks passed)')
@@ -273,7 +282,7 @@ describe('non-hook Harness failures', () => {
   })
   test('older backends degrade to a non-contradictory phrase', () => {
     const r = fail({})
-    expect(r.harness).toEqual({ state: 'fail', n: null })
+    expect(r.harness).toEqual(H('fail', null))
     expect(r.reason).toBe('Harness check failed (all 19 hooks passed)')
     expect(checkPillarRows(r)[0]).toMatchObject({ value: 'Failed', detail: 'Harness check failed (all 19 hooks passed)' })
     expect(fail({ counts: { harness_passed: 0, harness_total: 0 } }).reason).toBe('Harness failed')
@@ -282,14 +291,14 @@ describe('non-hook Harness failures', () => {
   })
   test('real hook failures keep the ratio even with non-hook causes', () => {
     const r = fail({ counts: { harness_passed: 18, harness_total: 19 }, local_layer_a_failed: ['cqs'] })
-    expect(r.harness).toEqual({ state: 'fail', n: '18/19' })
+    expect(r.harness).toEqual(H('fail', '18/19'))
     expect(r.reason).toBe('Harness failed (18/19 checks passed)')
     expect(checkPillarRows(r)[0]).toMatchObject({ value: '18/19', detail: '18 of 19 hooks passed' })
   })
   test('raw /trail fallback reads the full Layer A object', () => {
     const ev = { ...gate(raw({ doctor_ok: false })), status: 'fail', hook_results: Array.from({ length: 3 }, () => ({ ok: true })) }
     const r = ok(resolveUnitPhase3a(PR, null, [trailRow(ev)]))
-    expect([r.harness, r.reason, checkValues(r).harness]).toEqual([{ state: 'fail', n: null }, 'Doctor failed', 'Failed'])
+    expect([r.harness, r.reason, checkValues(r).harness]).toEqual([H('fail', null), 'Doctor failed', 'Failed'])
   })
   test('without a Harness, failing non-hook checks name the cause after Formal / CI', () => {
     const nh = (extra: G) => ok(run({ status: 'fail', harness_present: false, local_layer_a: 'fail', local_layer_a_failed: ['scripts'], counts: { scripts_passed: 1, scripts_run: 2 }, ...extra }))
@@ -299,7 +308,7 @@ describe('non-hook Harness failures', () => {
     expect(nh({ local_layer_a_failed: [] }).reason).toBe('Automated Checks failed')
   })
   test('direct callers with an all-passed ratio degrade safely', () => {
-    const c = (n: string | null, reason: string | null = null) => checkPillarRows(C({ status: 'fail', blocked: true, harness: { state: 'fail', n }, reason }))[0]
+    const c = (n: string | null, reason: string | null = null) => checkPillarRows(C({ status: 'fail', blocked: true, harness: H('fail', n), reason }))[0]
     expect(c('19/19')).toMatchObject({ value: 'Failed', detail: 'Harness check failed (all 19 hooks passed)' })
     expect(c('19/19', 'Doctor failed')).toMatchObject({ value: 'Failed', detail: 'Doctor failed', heldReason: 'Doctor failed' })
     expect(c('0/0')).toMatchObject({ value: 'Failed', detail: 'Harness failed' })
@@ -314,7 +323,7 @@ describe('non-hook Harness failures', () => {
       const r = fail({ counts: { harness_passed: a, harness_total: b, scripts_passed: sp, scripts_run: sr }, local_layer_a_failed: f })
       const row = checkPillarRows(r)[0]
       const hooksFailed = b > 0 && a < b
-      expect(r.harness).toEqual({ state: 'fail', n: hooksFailed ? `${a}/${b}` : null })
+      expect(r.harness).toEqual(H('fail', hooksFailed ? `${a}/${b}` : null))
       expect(row?.value).toBe(hooksFailed ? `${a}/${b}` : 'Failed')
       expect(String(r.reason)).not.toMatch(/\((\d+)\/\1 checks passed\)|\b(\d+)\/\2 passed/)
       expect(String(row?.detail)).not.toMatch(/^(\d+) of \1 hooks passed$/)
@@ -449,31 +458,31 @@ describe('head commit SHA', () => {
 })
 
 const C = (over: Partial<UnitChecks> = {}): UnitChecks => ({
-  status: 'pass', fastPath: false, blocked: false, harness: { state: 'pass', n: '4/4' }, formal: { state: 'pass' },
-  ci: { state: 'pass', n: '6/6', policy: null }, lead: null, reason: null, decisionId: null, headSha: null, ...over
+  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, harness: { state: 'pass', n: '4/4', ...T0 }, formal: { state: 'pass', ...T0 },
+  ci: { state: 'pass', n: '6/6', policy: null, ...T0 }, lead: null, reason: null, decisionId: null, headSha: null, ...over
 })
 
 describe('blockingCheckPillar', () => {
   test('unblocked checks hold nothing, even with a failing pillar', () => {
     expect(blockingCheckPillar(C())).toBeNull()
-    expect(blockingCheckPillar(C({ harness: { state: 'fail', n: null } }))).toBeNull()
+    expect(blockingCheckPillar(C({ harness: { state: 'fail', n: null, ...T0 } }))).toBeNull()
   })
   test('first failing pillar in Harness → Formal → CI order', () => {
-    const fail = { state: 'fail', n: null }
-    expect(blockingCheckPillar(C({ blocked: true, harness: fail, formal: { state: 'fail' }, ci: { ...fail, policy: null } }))).toBe('harness')
-    expect(blockingCheckPillar(C({ blocked: true, formal: { state: 'fail' }, ci: { ...fail, policy: null } }))).toBe('formal')
+    const fail = { state: 'fail', n: null, ...T0 }
+    expect(blockingCheckPillar(C({ blocked: true, harness: fail, formal: { state: 'fail', ...T0 }, ci: { ...fail, policy: null } }))).toBe('harness')
+    expect(blockingCheckPillar(C({ blocked: true, formal: { state: 'fail', ...T0 }, ci: { ...fail, policy: null } }))).toBe('formal')
     expect(blockingCheckPillar(C({ blocked: true, ci: { ...fail, policy: null } }))).toBe('ci')
-    expect(blockingCheckPillar(C({ blocked: true, ci: { state: 'pending', n: null, policy: null }, formal: { state: 'fail' } }))).toBe('formal')
+    expect(blockingCheckPillar(C({ blocked: true, ci: { state: 'pending', n: null, policy: null, ...T0 }, formal: { state: 'fail', ...T0 } }))).toBe('formal')
   })
   test('else the first pending pillar in CI → Harness → Formal order', () => {
-    const pend = { state: 'pending', n: null }
-    expect(blockingCheckPillar(C({ blocked: true, harness: pend, formal: { state: 'pending' }, ci: { ...pend, policy: null } }))).toBe('ci')
-    expect(blockingCheckPillar(C({ blocked: true, harness: pend, formal: { state: 'pending' } }))).toBe('harness')
-    expect(blockingCheckPillar(C({ blocked: true, formal: { state: 'pending' } }))).toBe('formal')
+    const pend = { state: 'pending', n: null, ...T0 }
+    expect(blockingCheckPillar(C({ blocked: true, harness: pend, formal: { state: 'pending', ...T0 }, ci: { ...pend, policy: null } }))).toBe('ci')
+    expect(blockingCheckPillar(C({ blocked: true, harness: pend, formal: { state: 'pending', ...T0 } }))).toBe('harness')
+    expect(blockingCheckPillar(C({ blocked: true, formal: { state: 'pending', ...T0 } }))).toBe('formal')
     expect(blockingCheckPillar(C({ blocked: true }))).toBeNull()
   })
   test('unknown, fast-path and skipped pillar states never block', () => {
-    expect(blockingCheckPillar(C({ blocked: true, harness: { state: 'fast', n: null }, formal: { state: 'skipped' }, ci: { state: 'bogus', n: null, policy: null } }))).toBeNull()
+    expect(blockingCheckPillar(C({ blocked: true, harness: { state: 'fast', n: null, ...T0 }, formal: { state: 'skipped', ...T0 }, ci: { state: 'bogus', n: null, policy: null, ...T0 } }))).toBeNull()
   })
 })
 
@@ -486,32 +495,173 @@ describe('checkPillarRows', () => {
     ])
   })
   test('the blocking pillar carries the Held lead and reason', () => {
-    const rows = checkPillarRows(C({ status: 'fail', blocked: true, formal: { state: 'fail' }, lead: 'AI checks held', reason: 'Formal Check out of sync (1 of 1 stale)' }))
+    const rows = checkPillarRows(C({ status: 'fail', blocked: true, formal: { state: 'fail', ...T0 }, lead: 'AI checks held', reason: 'Formal Check out of sync (1 of 1 stale)' }))
     expect(rows.map(r => [r.key, r.heldLead, r.heldReason])).toEqual([['harness', null, null], ['formal', 'AI checks held', 'Formal Check out of sync (1 of 1 stale)'], ['ci', null, null]])
     expect(rows[1]).toMatchObject({ value: 'Failed', tone: 'bad', detail: 'Formal Check failed or out of sync' })
-    const noLead = checkPillarRows(C({ status: 'fail', blocked: true, harness: { state: 'fail', n: null } }))
+    const noLead = checkPillarRows(C({ status: 'fail', blocked: true, harness: { state: 'fail', n: null, ...T0 } }))
     expect([noLead[0]?.heldLead, noLead[0]?.heldReason]).toEqual(['AI checks held', null])
   })
   test('pending CI: counts, policy and the CI wait lead', () => {
-    const rows = checkPillarRows(C({ status: 'pending', blocked: true, ci: { state: 'pending', n: '4/6', policy: 'always' }, lead: 'Waiting on GitHub CI', reason: '2 checks pending' }))
+    const rows = checkPillarRows(C({ status: 'pending', blocked: true, ci: { state: 'pending', n: '4/6', policy: 'always', ...T0 }, lead: 'Waiting on GitHub CI', reason: '2 checks pending' }))
     expect(rows[2]).toEqual({ key: 'ci', label: 'GitHub CI', state: 'pending', value: 'Waiting 4/6', tone: 'run', detail: '4 of 6 checks passed · CI pre-gate always', heldLead: 'Waiting on GitHub CI', heldReason: '2 checks pending' })
   })
   test('fixed phrases for every pillar state, never raw input', () => {
     const row = (over: Partial<UnitChecks>, i: number) => checkPillarRows(C(over))[i]
-    expect(row({ harness: { state: 'fast', n: '3/3' } }, 0)).toMatchObject({ value: '3/3', tone: 'ok', detail: 'Fast-path: Behavior Check covered by Harness' })
-    expect(row({ harness: { state: 'pass', n: null } }, 0)?.detail).toBe('All required hooks passed')
-    expect(row({ harness: { state: 'fail', n: '2/3' } }, 0)).toMatchObject({ value: '2/3', tone: 'bad', detail: '2 of 3 hooks passed' })
-    expect(row({ harness: { state: 'fail', n: null } }, 0)?.detail).toBe('Harness failed')
-    expect(row({ harness: { state: 'pending', n: null } }, 0)).toMatchObject({ value: 'Waiting', tone: 'run', detail: 'Waiting for the Harness' })
-    expect(row({ harness: { state: 'skipped', n: null } }, 0)).toMatchObject({ value: 'Skipped', tone: 'wait', detail: 'No Harness in this repository' })
-    expect(row({ harness: { state: 'odd', n: 'x' } }, 0)).toMatchObject({ tone: 'wait', detail: 'Status unknown' })
-    expect(row({ harness: { state: 'toString', n: null } }, 0)).toMatchObject({ tone: 'wait', detail: 'Status unknown' })
-    expect(row({ formal: { state: 'pending' } }, 1)?.detail).toBe('Waiting for the Formal Check')
-    expect(row({ formal: { state: 'skipped' } }, 1)).toMatchObject({ value: 'Skipped', detail: 'No formal specs declared' })
-    expect(row({ ci: { state: 'pass', n: null, policy: null } }, 2)?.detail).toBe('GitHub CI passed')
-    expect(row({ ci: { state: 'fail', n: '1/4', policy: null } }, 2)).toMatchObject({ value: 'Failed 1/4', tone: 'bad', detail: '1 of 4 checks passed' })
-    expect(row({ ci: { state: 'fail', n: null, policy: 'never' } }, 2)?.detail).toBe('GitHub CI failed · CI pre-gate never')
-    expect(row({ ci: { state: 'pending', n: null, policy: null } }, 2)?.detail).toBe('Waiting on GitHub CI')
-    expect(row({ ci: { state: 'skipped', n: '2/2', policy: null } }, 2)).toMatchObject({ value: 'Skipped', detail: 'GitHub CI skipped' })
+    expect(row({ harness: { state: 'fast', n: '3/3', ...T0 } }, 0)).toMatchObject({ value: '3/3', tone: 'ok', detail: 'Fast-path: Behavior Check covered by Harness' })
+    expect(row({ harness: { state: 'pass', n: null, ...T0 } }, 0)?.detail).toBe('All required hooks passed')
+    expect(row({ harness: { state: 'fail', n: '2/3', ...T0 } }, 0)).toMatchObject({ value: '2/3', tone: 'bad', detail: '2 of 3 hooks passed' })
+    expect(row({ harness: { state: 'fail', n: null, ...T0 } }, 0)?.detail).toBe('Harness failed')
+    expect(row({ harness: { state: 'pending', n: null, ...T0 } }, 0)).toMatchObject({ value: 'Waiting', tone: 'run', detail: 'Waiting for the Harness' })
+    expect(row({ harness: { state: 'skipped', n: null, ...T0 } }, 0)).toMatchObject({ value: 'Skipped', tone: 'wait', detail: 'No Harness in this repository' })
+    expect(row({ harness: { state: 'odd', n: 'x', ...T0 } }, 0)).toMatchObject({ tone: 'wait', detail: 'Status unknown' })
+    expect(row({ harness: { state: 'toString', n: null, ...T0 } }, 0)).toMatchObject({ tone: 'wait', detail: 'Status unknown' })
+    expect(row({ formal: { state: 'pending', ...T0 } }, 1)?.detail).toBe('Waiting for the Formal Check')
+    expect(row({ formal: { state: 'skipped', ...T0 } }, 1)).toMatchObject({ value: 'Skipped', detail: 'No formal specs declared' })
+    expect(row({ ci: { state: 'pass', n: null, policy: null, ...T0 } }, 2)?.detail).toBe('GitHub CI passed')
+    expect(row({ ci: { state: 'fail', n: '1/4', policy: null, ...T0 } }, 2)).toMatchObject({ value: 'Failed 1/4', tone: 'bad', detail: '1 of 4 checks passed' })
+    expect(row({ ci: { state: 'fail', n: null, policy: 'never', ...T0 } }, 2)?.detail).toBe('GitHub CI failed · CI pre-gate never')
+    expect(row({ ci: { state: 'pending', n: null, policy: null, ...T0 } }, 2)?.detail).toBe('Waiting on GitHub CI')
+    expect(row({ ci: { state: 'skipped', n: '2/2', policy: null, ...T0 } }, 2)).toMatchObject({ value: 'Skipped', detail: 'GitHub CI skipped' })
+  })
+})
+
+describe('live runs, timings and hooks', () => {
+  const S0 = '2027-01-01T00:00:00Z'
+  const hook = (extra: G = {}): G => ({ name: 'ruff-static', kind: 'static_check', optional: false, status: 'pass', started_at: null, duration_s: 1.5, timeout_s: 60, ...extra })
+  const live = (extra: G = {}): G => gate({
+    live: true, status: 'running', ok: false, ts: S0, started_at: S0, updated_at: S0, decision_id: null,
+    local_layer_a: 'running', formal_spec: 'queued', ci_gate: { policy: 'auto', required: false, status: 'queued' },
+    counts: { harness_passed: 2, harness_total: 5 },
+    pillars: { harness: { state: 'running', started_at: S0, duration_s: null }, formal: { state: 'queued', started_at: null, duration_s: null }, ci: { state: 'queued', started_at: null, duration_s: null } },
+    pillar_durations: { harness: null, formal: null, ci: null },
+    hooks: [hook(), hook({ name: 'mypy-core', status: 'running', started_at: S0, duration_s: null, timeout_s: 120 }), hook({ name: 'compileall', status: 'pending', duration_s: null })],
+    ...extra
+  })
+  test('a live entry reads running, unblocked, with live pillar states and counts', () => {
+    const r = R(live())
+    expect([r.status, r.live, r.blocked, r.fastPath, r.lead, r.reason, r.startedAt, r.durationS, r.decisionId]).toEqual(['running', true, false, false, null, null, S0, null, null])
+    expect(r.harness).toEqual({ state: 'running', n: '2/5', startedAt: S0, durationS: null })
+    expect(r.formal).toEqual({ state: 'queued', startedAt: null, durationS: null })
+    expect(r.ci).toEqual({ state: 'queued', n: null, policy: 'auto', startedAt: null, durationS: null })
+    expect(r.hooks.map(h => [h.name, h.status, h.durationS, h.timeoutS, h.startedAt])).toEqual([['ruff-static', 'pass', 1.5, 60, null], ['mypy-core', 'running', null, 120, S0], ['compileall', 'pending', null, 60, null]])
+    expect(blockingCheckPillar(r)).toBeNull()
+  })
+  test('queued harness shows no count; a queued / running pillar never comes from a completed receipt', () => {
+    expect(R(live({ local_layer_a: 'queued' })).harness.n).toBeNull()
+    const done = R({ local_layer_a: 'running', formal_spec: 'queued', ci_gate: { status: 'running' } })
+    expect([done.status, done.live, done.harness.state, done.formal.state, done.ci.state]).toEqual(['pass', false, 'pending', 'skipped', 'pending'])
+    // `live: true` without a running status is not a live run
+    const odd = R(live({ status: 'pass' }))
+    expect([odd.live, odd.status, odd.harness.state]).toEqual([false, 'pass', 'pending'])
+    expect(R(live({ live: 'true' })).live).toBe(false)
+  })
+  test('live runs report harness_present: false until hooks are planned: Harness keeps its live state', () => {
+    const at = (state: string) => R(live({ harness_present: false, local_layer_a: state, counts: {}, hooks: [] }))
+    expect([at('queued').status, at('queued').harness.state, at('queued').harness.n]).toEqual(['running', 'queued', null])
+    expect([at('running').status, at('running').harness.state, at('running').harness.startedAt]).toEqual(['running', 'running', S0])
+    const slow = checkTimer(at('running').harness, 'running', Date.parse(S0) + 90_000)
+    expect(slow).toEqual({ text: '1m 30s', slow: true })
+    // A live run that genuinely finds no Harness reports `local_layer_a: 'skipped'`.
+    expect([at('skipped').status, at('skipped').harness.state]).toEqual(['running', 'skipped'])
+    // A completed receipt without a Harness still reads skipped.
+    expect(R({ harness_present: false, local_layer_a: 'pending' }).harness.state).toBe('skipped')
+  })
+  test('end to end: trail.live_progress.live_gate_entry snapshots before hooks_planned', () => {
+    // Shaped exactly like `live_gate_entry(new_live_snapshot(...))` after `set_pillar` steps.
+    const entry = (harness: G, ci: G, updated: string): G => ({
+      decision_id: null, live: true, ts: S0, started_at: S0, updated_at: updated, repo: 'acme/app', repo_slug: 'acme-app',
+      target_mode: 'pr', pr_number: 7, branch: 'feat', base_branch: 'main', head_sha: 'a'.repeat(40), status: 'running', ok: false,
+      harness_present: false, local_layer_a: harness.state, formal_spec: 'queued', ci_gate: { policy: 'auto', required: false, status: ci.state },
+      gate_loosening: false, formal_in_sync: false,
+      counts: { harness_passed: 0, harness_total: 0, formal_hooks: 0, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0 },
+      blackbox_mode: null, scenario_count: 0, public_error_count: 0, scenario_symptom_error_count: 0, duration_s: null,
+      pillars: { harness, formal: { state: 'queued', started_at: null, duration_s: null }, ci },
+      pillar_durations: { harness: harness.duration_s, formal: null, ci: ci.duration_s }, hooks: []
+    })
+    const S1 = '2027-01-01T00:00:30Z'
+    const view = (g: G, nowMs: number) => {
+      const c = ok(resolveUnitPhase3a(PR, [g]))
+      const row = checkPillarRows(c)[0]
+      return [c.status, row?.state, row?.value, row?.detail, checkTimer(c.harness, c.harness.state, nowMs)]
+    }
+    const ciPreGate = entry({ state: 'queued', started_at: null, duration_s: null }, { state: 'running', started_at: S0, duration_s: null }, S0)
+    expect(view(ciPreGate, Date.parse(S0) + 10_000).slice(0, 2)).toEqual(['running', 'queued'])
+    expect(view(ciPreGate, Date.parse(S0) + 10_000)[4]).toEqual({ text: null, slow: false })
+    const harnessRunning = entry({ state: 'running', started_at: S1, duration_s: null }, { state: 'pass', started_at: S0, duration_s: 30 }, S1)
+    const v = view(harnessRunning, Date.parse(S1) + 90_000)
+    expect([v[0], v[1], v[4]]).toEqual(['running', 'running', { text: '1m 30s', slow: true }])
+    expect(v[3]).not.toBe('No Harness in this repository')
+    const skipped = entry({ state: 'skipped', started_at: S1, duration_s: null }, { state: 'pass', started_at: S0, duration_s: 30 }, S1)
+    expect(view(skipped, Date.parse(S1) + 90_000).slice(0, 4)).toEqual(['running', 'skipped', 'Skipped', 'No Harness in this repository'])
+  })
+  test('completed receipt timings: overall, pillar_durations and hooks; legacy receipts omit them', () => {
+    const r = R({ duration_s: 42.5, pillar_durations: { harness: 30, formal: 10.25, ci: null }, hooks: [hook({ status: 'fail', duration_s: 0 })] })
+    expect([r.live, r.startedAt, r.durationS]).toEqual([false, null, 42.5])
+    expect([r.harness.durationS, r.formal.durationS, r.ci.durationS]).toEqual([30, 10.25, null])
+    expect(r.hooks).toEqual([{ name: 'ruff-static', kind: 'static_check', optional: false, status: 'fail', startedAt: null, durationS: 0, timeoutS: 60 }])
+    expect(R()).toEqual(BASE)
+  })
+  test('malformed timings and hooks fail closed', () => {
+    const bad = [Number.NaN, Number.POSITIVE_INFINITY, -1, '5', true, null, {}]
+    for (const v of bad) {
+      const r = R({ duration_s: v, started_at: v, pillar_durations: { harness: v, formal: v, ci: v }, pillars: { harness: { started_at: v, duration_s: v } } })
+      expect([r.durationS, r.startedAt, r.harness.durationS, r.harness.startedAt, r.formal.durationS, r.ci.durationS]).toEqual([null, null, null, null, null, null])
+    }
+    expect(R({ started_at: 'not a date' }).startedAt).toBeNull()
+    // pillars[k].duration_s wins over pillar_durations[k]
+    expect(R({ pillars: { harness: { duration_s: 3 } }, pillar_durations: { harness: 9 } }).harness.durationS).toBe(3)
+    expect(R({ pillars: [], pillar_durations: 'x' }).harness).toEqual({ state: 'pass', n: null, ...T0 })
+    const hooks = R({ hooks: [
+      null, 'x', [], hook({ name: '' }), hook({ name: '   ' }), hook({ name: 7 }), hook({ name: ' lead' }), hook({ name: 'trail ' }), hook({ name: 'nul\u0000x' }), hook({ name: 'ansi\u001b[31m' }), hook({ name: 'del\u007f' }), hook({ name: 'holdout/scenario.md' }), hook({ status: 'ok' }), hook({ status: 'toString' }),
+      hook({ name: 'kept', kind: 5, optional: 'yes', started_at: 'garbage', duration_s: -2, timeout_s: 1.5 }),
+      hook({ name: 'kept2', timeout_s: 0 }), hook({ name: 'kept3', timeout_s: true })
+    ] }).hooks
+    expect(hooks).toEqual([
+      { name: 'kept', kind: null, optional: false, status: 'pass', startedAt: null, durationS: null, timeoutS: null },
+      { name: 'kept2', kind: 'static_check', optional: false, status: 'pass', startedAt: null, durationS: 1.5, timeoutS: null },
+      { name: 'kept3', kind: 'static_check', optional: false, status: 'pass', startedAt: null, durationS: 1.5, timeoutS: null }
+    ])
+    expect(R({ hooks: hook() }).hooks).toEqual([])
+    expect(R({ hooks: [hook({ name: 'a b' }), hook({ name: 'a\u001fb' }), hook({ name: 'a~b' })] }).hooks.map(h => h.name)).toEqual(['a b', 'a~b'])
+    expect(R({ hooks: [hook({ optional: true, kind: 'holdout-ish/holdout' })] }).hooks[0]).toMatchObject({ optional: true, kind: null })
+  })
+  test('a Build newer than a live run resets to null (Retry), an older one keeps it', () => {
+    const at = Date.parse(S0) / 1000
+    expect(resolveUnitPhase3a({ ...PR, cards: [{ id: 'a', phase: 'implement', created_at: at + 1 }] }, [live()])).toBeNull()
+    expect(ok(resolveUnitPhase3a({ ...PR, cards: [{ id: 'a', phase: 'implement', created_at: at - 1 }] }, [live()])).status).toBe('running')
+  })
+  test('running / queued pillar rows: tones and fixed phrases', () => {
+    const rows = checkPillarRows(R(live({ local_layer_a: 'running', formal_spec: 'running', ci_gate: { status: 'running' }, counts: {} })))
+    expect(rows.map(r => [r.state, r.value, r.tone, r.detail])).toEqual([
+      ['running', 'Running', 'run', 'Running required hooks'], ['running', 'Running', 'run', 'Checking formal specs'], ['running', 'Running', 'run', 'Checking GitHub CI']
+    ])
+  })
+  test('property: never throws; live iff live:true and status running; durations finite and >= 0', () => {
+    const v = fc.oneof(fc.double(), fc.integer(), fc.constant(null), fc.string(), fc.boolean())
+    const st = fc.constantFrom('running', 'pass', 'fail', 'queued', 'x')
+    fc.assert(fc.property(fc.boolean(), st, v, v, (isLive, status, d, t) => {
+      const r = R(live({ live: isLive, status, duration_s: d, hooks: [hook({ duration_s: d, timeout_s: t })] }))
+      const h = r.hooks[0]
+      expect(r.live).toBe(isLive && status === 'running')
+      expect(r.live ? r.status : 'running').toBe('running')
+      for (const x of [r.durationS, h?.durationS]) expect(x == null || (Number.isFinite(x) && x >= 0)).toBe(true)
+      expect(h?.timeoutS == null || (Number.isInteger(h.timeoutS) && h.timeoutS > 0)).toBe(true)
+    }), FC)
+  })
+})
+
+describe('displayUnitChecks', () => {
+  test('null / undefined read the canonical queued view; anything else passes through', () => {
+    const q = { status: 'queued', live: false, fastPath: false, blocked: false, ...T0, harness: { state: 'queued', n: null, ...T0 }, formal: { state: 'queued', ...T0 }, ci: { state: 'queued', n: null, policy: null, ...T0 }, hooks: [], lead: null, reason: null, decisionId: null, headSha: null }
+    expect(displayUnitChecks(null)).toEqual(q)
+    expect(displayUnitChecks(undefined)).toEqual(q)
+    expect(QUEUED_CHECKS).toEqual(q)
+    expect(Object.isFrozen(QUEUED_CHECKS)).toBe(true)
+    const c = C()
+    expect(displayUnitChecks(c)).toBe(c)
+    expect(blockingCheckPillar(displayUnitChecks(null))).toBeNull()
+    expect(checkPillarRows(displayUnitChecks(null)).map(r => [r.value, r.tone, r.detail, r.heldLead])).toEqual([
+      ['Queued', 'wait', 'Waiting to start', null], ['Queued', 'wait', 'Waiting to start', null], ['Queued', 'wait', 'Waiting to start', null]
+    ])
   })
 })

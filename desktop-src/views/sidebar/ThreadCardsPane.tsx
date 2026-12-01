@@ -2,9 +2,10 @@ import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { focusedSessionAtom, usePersistedChoice } from '../../api/host'
 import { TRAIL_QUERY_KEY, sidebarTrail } from '../../api/queries'
-import { useQuery, useQueryClient, useState, useValue } from '../../api/runtime'
+import { useEffect, useQuery, useQueryClient, useState, useValue } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
-import { CARDS_POLL_MS, TRAIL_LIMIT } from '../../pure/constants'
+import { hasLiveChecks } from '../../pure/checkTimers'
+import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
 import { SIDEBAR_FILTERS, hotAttention, sidebarCards, sidebarCardsRequest, workstreamFilterCounts } from '../../pure/sidebar'
 import { effectiveWsState, groupWorkstreams, statusCounts, wsState } from '../../pure/workstreams'
@@ -45,6 +46,21 @@ interface PaneBodyArgs {
   data: CardsPayload | undefined
   showAll: () => void
   ui: Omit<SidebarUi, 'workstreams' | 'arenas'>
+}
+
+// The GET /cards poll: faster while a live Automated Checks run is visible, off while hidden.
+const cardsPoll = (visible: boolean, live: boolean) => (visible ? (live ? LIVE_CHECKS_POLL_MS : CARDS_POLL_MS) : false)
+
+// The 1s Automated Checks clock: ticks only while `live` (a visible live run), stopping at once otherwise.
+function useLiveClock(live: boolean): number {
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    if (!live) return undefined
+    setNowMs(Date.now())
+    const id = setInterval(() => setNowMs(Date.now()), LIVE_TICK_MS)
+    return () => clearInterval(id)
+  }, [live])
+  return nowMs
 }
 
 const DISABLED_CARDS = { data: undefined, scoped: [] as Card[], isError: false, loading: false }
@@ -108,7 +124,9 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   const [cardOpen, setCardOpen] = useState<OpenMap>({})
   const [stageOpen, setStageOpen] = useState<Readonly<Record<string, string>>>({})
   const [trailOpen, setTrailOpen] = useState<OpenMap>({})
-  const poll = visible ? CARDS_POLL_MS : false
+  const [live, setLive] = useState(false)
+  const poll = cardsPoll(!!visible, live)
+  const nowMs = useLiveClock(live)
 
   const req = sidebarCardsRequest(sessionId)
   const query = useQuery({
@@ -127,9 +145,13 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   const trail = sidebarTrail(trailQuery, useQueryClient())
 
   const { data, scoped, isError, loading } = paneCards(req.enabled, query)
+  // Derived from the latest payload: switches the poll / clock on the next render (React's
+  // "adjust state while rendering" pattern, guarded so it settles in one pass).
+  const isLive = !!visible && hasLiveChecks(data?.workstreams)
+  if (isLive !== live) setLive(isLive)
   const byTenant = groupBy(scoped, (c: Card) => c.tenant || '')
   const states = workstreamStates(byTenant, data, trail)
-  const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen }
+  const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs }
   const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui })
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null)
 

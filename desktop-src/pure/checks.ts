@@ -2,9 +2,10 @@
 // GET /cards `workstreams[tenant].deterministic_gates` (newest per target) or, on older backends, the
 // newest active `deterministic_verify` /trail row → one Unit's scrubbed view. Only enums, counts and the
 // fixed phrases below ever reach the sidebar: never errors, paths, filenames or raw output.
-import type { Card, CheckPillar, CheckPillarKey, CheckPillarRow, CiPreGateView, TrailDecision, UnitChecks, UnitCheckTarget } from '../types/domain'
-import { HEX_SHA, arrayOr, isPlainRecord, recordOr } from './barrier'
+import type { Card, CheckHook, CheckPillar, CheckPillarKey, CheckPillarRow, CheckTiming, CiPreGateView, TrailDecision, UnitChecks, UnitCheckTarget } from '../types/domain'
+import { HEX_SHA, arrayOr, barrierStr, isPlainRecord, recordOr } from './barrier'
 import { latestCard, posInt } from './cards'
+import { durationOrNull, isoOrNull, timeoutOrNull } from './checkTimers'
 import { CI_PREGATE_OPTIONS } from './constants'
 import { low, normalizeWirePhase, plural, trailMs } from './formatters'
 import { checkValues, parseRatio } from './pipeline'
@@ -16,6 +17,13 @@ export const CHECK_STATUSES: ReadonlySet<unknown> = new Set(['pass', 'fail', 'pe
 export const isCheckStatus = (s: unknown): s is string => typeof s === 'string' && CHECK_STATUSES.has(s)
 
 const checkStatus = (s: unknown, dflt: string) => (isCheckStatus(s) ? s : dflt)
+
+// A live run's pillars may also be `queued` / `running`; a completed receipt never is (fail closed).
+const LIVE_PILLAR_STATES: ReadonlySet<unknown> = new Set(['queued', 'running'])
+
+const pillarStatus = (s: unknown, dflt: string, live: boolean) => (live && LIVE_PILLAR_STATES.has(s) ? (s as string) : checkStatus(s, dflt))
+
+const HOOK_STATUSES: ReadonlySet<unknown> = new Set(['pending', 'running', 'pass', 'fail'])
 
 export const statusOf = (v: unknown) => (typeof v === 'string' ? v : v && typeof v === 'object' ? recordOr(v).status : undefined)
 
@@ -153,11 +161,60 @@ function layerAFields(g: Wire, counts: Wire) {
   return { harnessFailed: layerAFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) }
 }
 
+// Live entries carry `pillars[k].started_at / duration_s`; completed summaries `pillar_durations[k]`.
+function pillarTiming(g: Wire, key: CheckPillarKey): CheckTiming {
+  const p = recordOr(recordOr(g.pillars)[key])
+  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.pillar_durations)[key]) }
+}
+
+function hasControlChar(s: string) {
+  for (const ch of s) {
+    const code = ch.charCodeAt(0)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+// A public hook name: barrier-clean, untrimmed-whitespace-free and without control characters (NUL, ANSI).
+const publicName = (v: unknown) => {
+  const s = barrierStr(v)
+  return s && s === s.trim() && !hasControlChar(s) ? s : null
+}
+
+// One public hook: a public name and a known status, else dropped; malformed timings read null.
+function hookOf(h: unknown): CheckHook | null {
+  const r = recordOr(h)
+  const name = publicName(r.name)
+  if (!isPlainRecord(h) || !name || !HOOK_STATUSES.has(r.status)) return null
+  const kind = barrierStr(r.kind)
+  return { name, kind, optional: r.optional === true, status: r.status as string, startedAt: isoOrNull(r.started_at), durationS: durationOrNull(r.duration_s), timeoutS: timeoutOrNull(r.timeout_s) }
+}
+
+function hooksOf(raw: unknown): CheckHook[] {
+  const out: CheckHook[] = []
+  for (const h of arrayOr(raw)) {
+    const hook = hookOf(h)
+    if (hook) out.push(hook)
+  }
+  return out
+}
+
+function timingFields(g: Wire) {
+  return {
+    live: g.live === true && g.status === 'running',
+    startedAt: isoOrNull(g.started_at),
+    durationS: durationOrNull(g.duration_s),
+    timings: { harness: pillarTiming(g, 'harness'), formal: pillarTiming(g, 'formal'), ci: pillarTiming(g, 'ci') },
+    hooks: hooksOf(g.hooks)
+  }
+}
+
 // One GET /cards summary or raw trail receipt → the same flat shape (both wire forms, fail closed).
 function normalizeGate(g: Wire, decisionId: unknown) {
   const counts = isPlainRecord(g.counts) ? g.counts : {}
   return {
     status: g.status,
+    ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
     harness: statusOf(g.local_layer_a),
@@ -236,6 +293,7 @@ function noHarnessStatus(status: string, ciState: string) {
 }
 
 function unitCheckStatus(n: NormalizedGate, ciState: string) {
+  if (n.live) return 'running'
   const status = checkStatus(n.status, 'pending')
   return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status
 }
@@ -244,13 +302,18 @@ function unitCheckStatus(n: NormalizedGate, ciState: string) {
 const hideHarnessRatio = (n: NormalizedGate, state: string) => n.loosened || n.harnessPresent === false || (state === 'fail' && n.harnessPassed >= n.harnessTotal)
 
 function harnessPillar(n: NormalizedGate, fastPath: boolean): CheckPillar {
-  let state = n.harnessPresent === false ? 'skipped' : n.loosened ? 'fail' : checkStatus(n.harness, 'pending')
+  // A live run reports `harness_present: false` until its hooks are planned: only a finished run (or a live
+  // `local_layer_a: 'skipped'`) reads `Skipped`.
+  const noHarness = !n.live && n.harnessPresent === false
+  let state = noHarness ? 'skipped' : n.loosened ? 'fail' : pillarStatus(n.harness, 'pending', n.live)
   if (fastPath && state === 'pass') state = 'fast'
-  return { state, n: hideHarnessRatio(n, state) ? null : ratio(n.harnessPassed, n.harnessTotal) }
+  const hidden = state === 'queued' || hideHarnessRatio(n, state)
+  return { state, n: hidden ? null : ratio(n.harnessPassed, n.harnessTotal), ...n.timings.harness }
 }
 
 function ciPillar(n: NormalizedGate, state: string): UnitChecks['ci'] {
-  return { state, n: state === 'skipped' ? null : ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending), policy: n.ciPolicy }
+  const counted = state !== 'skipped' && state !== 'queued'
+  return { state, n: counted ? ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending) : null, policy: n.ciPolicy, ...n.timings.ci }
 }
 
 // A Unit whose newest Build started after the receipt is a Retry whose checks have not run yet.
@@ -273,15 +336,30 @@ export function resolveUnitPhase3a(unit: UnitCheckTarget | null | undefined, gat
   const u = unit || {}
   const n = findUnitGate(u, gates, trailRows)
   if (!n || buildAfterGate(u, n)) return null
-  const ciState = checkStatus(n.ci, 'pending')
+  const ciState = pillarStatus(n.ci, 'pending', n.live)
   const status = unitCheckStatus(n, ciState)
   const fastPath = n.fastMode && status === 'pass'
   const harness = harnessPillar(n, fastPath)
-  const formal = { state: checkStatus(n.formal, 'skipped') }
+  const formal = { state: pillarStatus(n.formal, 'skipped', n.live), ...n.timings.formal }
   const ci = ciPillar(n, ciState)
   const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci])
-  return { status, fastPath, blocked: status === 'fail' || status === 'pending', harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha }
+  const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks }
+  return { status, ...timing, fastPath, blocked: status === 'fail' || status === 'pending', harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha }
 }
+
+const QUEUED_TIMING: CheckTiming = { startedAt: null, durationS: null }
+
+/** The Automated Checks of a Unit before any run or receipt applies (pre-verify, or after a Retry reset). */
+export const QUEUED_CHECKS: UnitChecks = Object.freeze({
+  status: 'queued', live: false, fastPath: false, blocked: false, ...QUEUED_TIMING,
+  harness: { state: 'queued', n: null, ...QUEUED_TIMING },
+  formal: { state: 'queued', ...QUEUED_TIMING },
+  ci: { state: 'queued', n: null, policy: null, ...QUEUED_TIMING },
+  hooks: [], lead: null, reason: null, decisionId: null, headSha: null
+})
+
+// The always-visible stage: the resolved checks, else the canonical `queued` view.
+export const displayUnitChecks = (checks: UnitChecks | null | undefined): UnitChecks => checks ?? QUEUED_CHECKS
 
 const PILLAR_KEYS: readonly CheckPillarKey[] = ['harness', 'formal', 'ci']
 
@@ -298,7 +376,7 @@ export function blockingCheckPillar(c: UnitChecks): CheckPillarKey | null {
 
 const PILLAR_LABEL: Readonly<Record<CheckPillarKey, string>> = { harness: 'Harness', formal: 'Formal Check', ci: 'GitHub CI' }
 
-const PILLAR_TONE: Readonly<Record<string, string>> = { pass: 'ok', fast: 'ok', fail: 'bad', pending: 'run' }
+const PILLAR_TONE: Readonly<Record<string, string>> = { pass: 'ok', fast: 'ok', fail: 'bad', pending: 'run', running: 'run' }
 
 const pillarTone = (state: string) => (Object.hasOwn(PILLAR_TONE, state) ? PILLAR_TONE[state]! : 'wait')
 
@@ -307,11 +385,11 @@ const ofTotal = (n: string | null, what: string) => {
   return a && b ? `${a} of ${b} ${what} passed` : null
 }
 
-const HARNESS_DETAIL: Readonly<Record<string, string>> = { pass: 'All required hooks passed', fast: 'Fast-path: Behavior Check covered by Harness', fail: 'Harness failed', pending: 'Waiting for the Harness', skipped: 'No Harness in this repository' }
+const HARNESS_DETAIL: Readonly<Record<string, string>> = { pass: 'All required hooks passed', fast: 'Fast-path: Behavior Check covered by Harness', fail: 'Harness failed', pending: 'Waiting for the Harness', skipped: 'No Harness in this repository', queued: 'Waiting to start', running: 'Running required hooks' }
 
-const FORMAL_DETAIL: Readonly<Record<string, string>> = { pass: 'Formal specs in sync with this commit', fail: 'Formal Check failed or out of sync', pending: 'Waiting for the Formal Check', skipped: 'No formal specs declared' }
+const FORMAL_DETAIL: Readonly<Record<string, string>> = { pass: 'Formal specs in sync with this commit', fail: 'Formal Check failed or out of sync', pending: 'Waiting for the Formal Check', skipped: 'No formal specs declared', queued: 'Waiting to start', running: 'Checking formal specs' }
 
-const CI_DETAIL: Readonly<Record<string, string>> = { pass: 'GitHub CI passed', fail: 'GitHub CI failed', pending: 'Waiting on GitHub CI', skipped: 'GitHub CI skipped' }
+const CI_DETAIL: Readonly<Record<string, string>> = { pass: 'GitHub CI passed', fail: 'GitHub CI failed', pending: 'Waiting on GitHub CI', skipped: 'GitHub CI skipped', queued: 'Waiting to start', running: 'Checking GitHub CI' }
 
 const fixed = (table: Readonly<Record<string, string>>, state: string) => (Object.hasOwn(table, state) ? table[state]! : 'Status unknown')
 

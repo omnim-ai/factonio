@@ -104,7 +104,7 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   // The detail popover renders inline on the spine, directly beneath its selected stage.
   const detail = sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null
   return <div key="body" className="fc-sb-unit-body" id={bodyId}>
-    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} detail={detail} />
+    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} detail={detail} nowMs={ui.nowMs} />
   </div>
 }
 

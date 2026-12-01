@@ -428,6 +428,10 @@ interface UnitFacts {
   panelHold: string | null
   /** Automated Checks status while they hold the Unit (`fail` / `pending`), else null. */
   checks: string | null
+  /** The current round has verification cards (Code / Behavior Check): Build alone never passes. */
+  verified: boolean
+  /** A live Automated Checks run is executing on this (unmerged) Unit. */
+  checksRunning: boolean
 }
 
 // Worst unresolved attention on an unmerged unit: Rejected > Blocked (both red) > Inconclusive (amber).
@@ -449,17 +453,25 @@ function checksHoldStatus(checks: string | null): UnitStatusView | null {
   return null
 }
 
+const VERIFYING: UnitStatusView = { state: 'running', tone: 'info', badge: 'Verifying', word: 'running automated checks' }
+
 // Status once nothing needs the user: Automated Checks / panel holds, running, passed or queued.
+// A Unit with only a finished Build reads `Queued` (awaiting verify), never `Passed`.
 function settledStatus(cards: readonly Card[], f: UnitFacts): UnitStatusView {
   const held = checksHoldStatus(f.checks)
   if (held) return held
   if (f.panelHold === 'reject') return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'panel rejected' }
   if (f.panelHold === 'inconclusive') return { state: 'attention', tone: 'warn', badge: 'Inconclusive', word: 'panel inconclusive' }
   const running = latestCard(cards.filter(c => c.status === 'running'))
-  if (running) return runningStatus(running)
+  return running ? runningStatus(running) : idleStatus(f)
+}
+
+// No card runs: live Automated Checks, a pending panel, a verified pass, or queued (awaiting verify).
+function idleStatus(f: UnitFacts): UnitStatusView {
+  if (f.checksRunning) return VERIFYING
   if (f.panelHold) return { state: 'queued', tone: undefined, badge: 'Pending', word: 'panel consensus pending' }
-  if (f.allDone) return { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed' }
-  return { state: 'queued', tone: undefined, badge: 'Queued', word: 'queued' }
+  if (f.allDone && f.verified) return { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed' }
+  return { state: 'queued', tone: undefined, badge: 'Queued', word: f.allDone ? 'awaiting verify' : 'queued' }
 }
 
 function unitStatus(cards: readonly Card[], wsCards: LooseCards, f: UnitFacts): UnitStatusView {
@@ -494,7 +506,17 @@ function unitPr(key: string, cards: readonly Card[]) {
 const unitPublishIds = (kind: string, cards: readonly Card[], wsCards: LooseCards, panels: UnitPanels) =>
   (kind === 'local' ? cards.filter(c => publishEligibility(c, wsCards, panels).eligible).map(c => c.id) : [])
 
-const unitIsComplete = (status: UnitStatusView, f: UnitFacts) => !f.human && status.state !== 'needs_input' && (f.merged || (f.allDone && !f.panelHold && !f.checks))
+const unitIsComplete = (status: UnitStatusView, f: UnitFacts) =>
+  !f.human && status.state !== 'needs_input' && (f.merged || (f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning))
+
+// The Unit's Automated Checks hold, whether its current round has verification cards, and a live run.
+function checkFacts(rounds: readonly UnitRound[], merged: boolean, checks: UnitChecks | null) {
+  return {
+    checks: !merged && checks?.blocked ? checks.status : null,
+    verified: (rounds[rounds.length - 1]?.verifyCards.length ?? 0) > 0,
+    checksRunning: !merged && checks?.live === true && checks.status === 'running'
+  }
+}
 
 const wsGates = (wsMeta: unknown) => fieldOf(recordOr(wsMeta), 'deterministic_gates')
 
@@ -511,7 +533,7 @@ function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuild
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
   const branch = kind === 'local' ? key.slice('local:'.length) : null
   const checks = resolveUnitPhase3a({ kind, number: pr.number, repo: pr.repo, branch, cards }, wsGates(o.wsMeta), o.trailRows)
-  const facts: UnitFacts = { human, merged, allDone, panelHold, checks: !merged && checks?.blocked ? checks.status : null }
+  const facts: UnitFacts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) }
   const status = unitStatus(cards, wsCards, facts)
   const unit: UnitCore = {
     key,
@@ -668,6 +690,12 @@ export function wsState(wsCards: Card[], wsMeta?: unknown, wsTrail?: WsTrail) {
   if (buckets.includes('active')) return 'active'
   return 'completed'
 }
+
+/** A Unit the sidebar `Active` filter keeps, whatever its siblings do: unfinished (Building,
+ *  Verifying, Blocked, Queued, Ready, Needs reply) or, unless merged (settled), with a card that
+ *  is not cleanly done. */
+export const isActiveUnit = (u: Pick<Unit, 'isComplete' | 'cards'> & { merged?: boolean }, wsCards: LooseCards): boolean =>
+  !u.isComplete || (u.merged !== true && u.cards.some(c => statusBucket(c, wsCards) !== 'done'))
 
 // Strict partition of every card into exactly one status tile: a card of a merged PR unit is
 // settled (`done`), then Needs action (`attention`) wins, then a done or superseded hard-block card
@@ -881,14 +909,24 @@ function unitHold(u: unknown): unknown {
   return fieldOf(u, 'panelHold') || (fieldOf(checks, 'blocked') === true ? fieldOf(checks, 'status') : null)
 }
 
-// A workstream whose cards are all done is still not completed while a unit is held by an
-// unresolved panel consensus or blocking Automated Checks: a reject / inconclusive / failing
-// hold needs action, a pending one is active.
+// A stale live gate on a merged (settled) Unit never reopens its workstream.
+const hasLiveRun = (u: unknown) => fieldOf(u, 'merged') !== true && fieldOf(fieldOf(u, 'checks'), 'live') === true
+
+// A Unit that needs the user (Automated Checks `Blocked`, a rejected / inconclusive panel).
+const isAttentionUnit = (u: unknown) => fieldOf(u, 'state') === 'attention' || fieldOf(u, 'state') === 'needs_input'
+
+// An unfinished Unit (pre-verify `Queued`, live `Verifying`, `Waiting on CI`); a human's turn reads `Ready`.
+const isOpenUnit = (u: unknown) => fieldOf(u, 'isComplete') === false && fieldOf(u, 'state') !== 'human'
+
+// A workstream whose cards are all done is still not completed while a unit needs action (a
+// reject / inconclusive panel or failing / blocked Automated Checks) or is unfinished (a pending
+// hold, pre-verify Queued, live Verifying or Waiting on CI: active).
 export function initiativeState(state: string, units: unknown) {
   if (state !== 'completed') return state
-  const holds = arrayOr(units).map(unitHold).filter(Boolean)
-  if (!holds.length) return state
-  return holds.some(h => h !== 'pending') ? 'attention' : 'active'
+  const all = arrayOr(units)
+  const holds = all.map(unitHold).filter(Boolean)
+  if (holds.some(h => h !== 'pending') || all.some(isAttentionUnit)) return 'attention'
+  return holds.length || all.some(hasLiveRun) || all.some(isOpenUnit) ? 'active' : state
 }
 
 /** The workstream state the sidebar shows, counts and filters by: `wsState` lifted by unit holds. */

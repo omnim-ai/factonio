@@ -225,7 +225,7 @@ describe('completed workstreams under All and Active', () => {
     { id: 't_live_def', tenant: LIVE, phase: 'define', status: 'done', title: '[define] live', created_at: 200 },
     { id: 't_ship_def', tenant: SHIPPED, phase: 'define', status: 'done', title: '[define] shipped', created_at: 100 },
     { id: 't_ship_imp', tenant: SHIPPED, phase: 'implement', status: 'done', title: '[implement] shipped', created_at: 110 },
-    { id: 't_ship_vd', tenant: SHIPPED, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify] shipped', created_at: 120 },
+    { id: 't_ship_vd', tenant: SHIPPED, phase: 'verify-diff', status: 'done', verdict: 'pass', parents: ['t_ship_imp'], title: '[verify] shipped', created_at: 120 },
   ]
 
   test('All keeps it collapsed until opened; Active hides it; All restores the opened one', () => {
@@ -238,7 +238,8 @@ describe('completed workstreams under All and Active', () => {
     // Opening it shows the folded done units (green branch icon), never a stray card.
     const opened = must(sectionState(tree, SHIPPED))
     expect(opened.expanded).toBe('true')
-    expect(opened.units).toEqual([['card:t_ship_imp', 'false', ['branch', 'ok']], ['unlinked', 'false', ['branch', 'ok']]])
+    // The verified unit stays folded green (a Build-only unit would be Queued and keep it active).
+    expect(opened.units).toEqual([['card:t_ship_imp', 'false', ['branch', 'ok']]])
     fire(tile(tree, 'open'))
     tree = m.render()
     expect(tilesOf(tree)['open']?.pressed).toBe('true')

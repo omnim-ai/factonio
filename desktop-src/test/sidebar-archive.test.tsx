@@ -22,6 +22,8 @@ const CARDS = [
   mk({ id: 't_u1', tenant: null, phase: 'other', status: 'done', title: 'Loose card', created_at: 90 }),
   mk({ id: 't_c1', tenant: CLEAN_T, phase: 'define', status: 'done', title: '[define] c', created_at: 10 }),
   mk({ id: 't_c2', tenant: CLEAN_T, phase: 'implement', status: 'done', title: '[implement] c', created_at: 20 }),
+  // Verified: a Build alone is pre-verify `Queued` and keeps its workstream open.
+  mk({ id: 't_c3', tenant: CLEAN_T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] c', parents: ['t_c2'], created_at: 30 }),
 ]
 const withA3Running = () => CARDS.map(c => (c.id === 't_a3' ? { ...c, status: 'running' } : c))
 const conflict = () => new Error(`409: ${JSON.stringify({ detail: { refused: true, running_card_ids: ['t_a3'] } })}`)
@@ -162,7 +164,7 @@ describe('archive trigger', () => {
     let tree = m.render()
     fire(archBtn(tree, CLEAN_T))
     tree = m.render()
-    expect(readStrip(tree, CLEAN_T).text).toContain('2 cards')
+    expect(readStrip(tree, CLEAN_T).text).toContain('3 cards')
     expect(toggleExpanded(tree, CLEAN_T)).toBe('false')
   })
 })

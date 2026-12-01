@@ -598,12 +598,12 @@ describe('workstreams and delivery units', () => {
     expect(u44.head).toBe('Tabbed sidebar pane with scope, status and phase filters #44 Needs reply')
     expect(u44.git).toEqual(['pr', 'warn'])
     // The fix-round card joins PR #44 through its parent link; Code / Behavior reset to pending.
-    expect(u44.flow).toBe('Pipeline: Build Needs reply; Code Check Queued; Behavior Check Queued; Merge Gate Waiting; Retry 1')
+    expect(u44.flow).toBe('Pipeline: Build Needs reply; Automated Checks Queued; Code Check Queued; Behavior Check Queued; Merge Gate Waiting; Retry 1')
     // The stage that needs the user opens its detail strip by itself.
     expect([u44.stage, u44.cards]).toEqual(['build', ['t_4ab36a14']])
     const u42 = must(s1.units[0])
     expect([u42.key, u42.state, u42.git]).toEqual([U42, 'running', ['pr', 'run']])
-    expect(u42.flow).toBe('Pipeline: Build Queued; Code Check Running; Behavior Check Queued; Merge Gate Waiting; Retry 1')
+    expect(u42.flow).toBe('Pipeline: Build Queued; Automated Checks Queued; Code Check Running; Behavior Check Queued; Merge Gate Waiting; Retry 1')
     // A running unit stays calm: no detail strip until a stage is clicked.
     expect([u42.stage, u42.cards]).toEqual([null, []])
     expect(s0.text).not.toContain('/6 done')
@@ -674,7 +674,8 @@ describe('workstreams and delivery units', () => {
   test('multi-round recovery partitions structurally; Ungrouped cards never link non-https PRs', () => {
     const m = mountCards(cardsOk(RECOVERY))
     let tree = m.render()
-    expect(sectionsOf(tree).map(s => s.label)).toEqual(['Ungrouped workstream, attention', 'recover workstream, completed'])
+    // Its Build-only (pre-verify Queued) units keep the all-done recovery workstream active.
+    expect(sectionsOf(tree).map(s => s.label)).toEqual(['Ungrouped workstream, attention', 'recover workstream, active'])
     expect(pillOf(tree, 'open').hot).toBe('true')
     tree = revealCard(m, revealCard(m, tree, 't_u1'), 't_u2')
     const ungrouped = section(tree, '')
@@ -684,7 +685,8 @@ describe('workstreams and delivery units', () => {
     // Targetless legacy cards: PR #42, the unlinked verify lanes and a pre-PR fix-round card; the
     // round-1 reject is superseded by the newer behavior pass.
     const rec = sectionOf(tree, REC)
-    expect(rec.units.map(u => [u.key, u.state])).toEqual([['pr:tozes/factonio#42', 'done'], ['unlinked', 'done'], ['card:t_r5', 'done']])
+    // Build-only units (no verification cards in their round) await verify: Queued, never Passed.
+    expect(rec.units.map(u => [u.key, u.state])).toEqual([['pr:tozes/factonio#42', 'queued'], ['unlinked', 'done'], ['card:t_r5', 'queued']])
     expect(rec.count).toBe('3u')
   })
 
@@ -698,9 +700,10 @@ describe('workstreams and delivery units', () => {
 
     test('each verify stage resolves from its newest card; only an unresolved latest reject needs attention', () => {
       const sup = read()
-      const flow = (bb: string) => `Pipeline: Build Queued; Code Check Passed; Behavior Check ${bb}; Merge Gate Waiting`
+      const flow = (bb: string) => `Pipeline: Build Queued; Automated Checks Queued; Code Check Passed; Behavior Check ${bb}; Merge Gate Waiting`
       expect(['rq', 'rr', 'rp', 'rj'].map(k => flowOf(sup, k, 1))).toEqual([flow('Queued'), flow('Running'), flow('Passed'), flow('Rejected')])
-      expect(['rq', 'rr', 'rp', 'rj'].map(k => sup[k]?.state)).toEqual(['active', 'active', 'completed', 'attention'])
+      // rp's resolved reject is not attention; its targetless Build-only unit (Queued) keeps it active.
+      expect(['rq', 'rr', 'rp', 'rj'].map(k => sup[k]?.state)).toEqual(['active', 'active', 'active', 'attention'])
       expect(flowOf(sup, 'tie', 0)).toContain('Code Check Running')
     })
 

@@ -184,11 +184,11 @@ describe('inline stage details, running sweeps and popover chevrons', () => {
     const { m } = open()
     let tree = m.render()
     const expected: Record<string, unknown[]> = {
-      build: ['build', 'detail:build', 'split', 'gate'],
-      code: ['build', 'split', 'detail:code', 'gate'],
-      behavior: ['build', 'split', 'detail:behavior', 'gate'],
-      gate: ['build', 'split', 'gate', 'detail:gate'],
-      history: ['build', 'detail:history', 'split', 'gate'],
+      build: ['build', 'detail:build', 'checks', 'split', 'gate'],
+      code: ['build', 'checks', 'split', 'detail:code', 'gate'],
+      behavior: ['build', 'checks', 'split', 'detail:behavior', 'gate'],
+      gate: ['build', 'checks', 'split', 'gate', 'detail:gate'],
+      history: ['build', 'detail:history', 'checks', 'split', 'gate'],
     }
     for (const [stage, order] of Object.entries(expected)) {
       const key = stage === 'history' ? 'pr:acme/api#11' : 'pr:acme/api#7'
