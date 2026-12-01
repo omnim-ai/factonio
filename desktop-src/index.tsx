@@ -31,11 +31,11 @@ export { computeWorkstreamPanels, workstreamMode, computeWorkstreamArenas, isCom
 export { localVerification, publishEligibility, publishRequestBody } from './pure/publish'
 export { shouldShowPanelQuote } from './pure/sidebar'
 export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint } from './pure/repos'
-export { evidencePills, isRoutineDecision, isAttentionDecision, trailTier, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState } from './pure/trail'
+export { isRoutineDecision, isAttentionDecision, trailTier, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState } from './pure/trail'
 export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision } from './pure/decisions'
 export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
 export { retriesView, designOffSource } from './pure/repoCells'
-export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, routineFoldText, matchesTrailQuery as decisionMatchesQuery } from './pure/labels'
+export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, routineFoldText, matchesTrailQuery as decisionMatchesQuery, trailEvidencePills as evidencePills, trailScanEvidence as scanEvidence } from './pure/labels'
 export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'
 
 export default {

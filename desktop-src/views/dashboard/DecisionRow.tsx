@@ -6,13 +6,13 @@ import { barrierStr, domSafe, stripHoldout } from '../../pure/barrier'
 import { BADGED_MODES, TIER1_RESULTS } from '../../pure/constants'
 import { type InspectorRow, inspectorRows } from '../../pure/decisions'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { decisionTitle } from '../../pure/labels'
-import { ROW_TONE, type buildSupersessionChains, scanEvidence } from '../../pure/trail'
+import { decisionTitle, trailScanEvidence } from '../../pure/labels'
+import { ROW_TONE, type buildSupersessionChains } from '../../pure/trail'
 import type { TrailDecision } from '../../types/domain'
 import type { TrailAuditFindingView } from './TrailAuditBanner'
 
-type EvidencePill = ReturnType<typeof scanEvidence>['top'][number]
-type EvidenceScan = ReturnType<typeof scanEvidence>
+type EvidencePill = ReturnType<typeof trailScanEvidence>['top'][number]
+type EvidenceScan = ReturnType<typeof trailScanEvidence>
 /** `{ priors, missing }` supersession chain of one correction (`buildSupersessionChains`). */
 export type SupersessionChainView = ReturnType<typeof buildSupersessionChains>[string]
 type ClickEvent = ReactMouseEvent<HTMLElement>
@@ -168,7 +168,7 @@ function supersededByOf(d: TrailDecision, superseded: boolean) {
 
 // Collapsed rows stay scannable: 2 evidence pills after an audit / superseded badge, else 3.
 function rowEvidenceScan(d: TrailDecision, gh: string | null, tier: number, findingsN: number, supBy: string | null): EvidenceScan {
-  return tier === 3 ? { top: [], more: 0 } : scanEvidence(d, gh, findingsN || supBy ? 2 : 3)
+  return tier === 3 ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3)
 }
 
 function renderRowTitle(d: TrailDecision, title: string, superseded: boolean, human: boolean) {

@@ -3163,9 +3163,33 @@ function splitVerificationBadges(v) {
   return v.mode === "panel" ? [...badges, { key: "panel", text: "Verification Panel" }] : badges;
 }
 var GLOSSARY_TITLES = { pr_gate: "Merge Gate check" };
+function rewriteFixRound(text) {
+  return text.replace(/\b([Ff])ix rounds\b/g, (_m, f) => f === "F" ? "Retries" : "retries").replace(/\b([Ff])ix round\b/g, (_m, f) => f === "F" ? "Retry" : "retry");
+}
 function decisionTitle(code) {
   const key = String(code);
-  return Object.hasOwn(GLOSSARY_TITLES, key) ? GLOSSARY_TITLES[key] : humanDecision(code);
+  return rewriteFixRound(Object.hasOwn(GLOSSARY_TITLES, key) ? GLOSSARY_TITLES[key] : humanDecision(code));
+}
+function humanizeEvidencePill(p) {
+  return p.label === undefined ? { ...p } : { ...p, label: rewriteFixRound(p.label) };
+}
+function trailEvidencePills(d, gh) {
+  return evidencePills(d, gh).map(humanizeEvidencePill);
+}
+function trailScanEvidence(d, gh, max = 3) {
+  const scan = scanEvidence(d, gh, max);
+  return { top: scan.top.map(humanizeEvidencePill), more: scan.more };
+}
+function retryPillPhrases(d) {
+  const out = [];
+  for (const p of evidencePills(d, null)) {
+    if (p.label === undefined)
+      continue;
+    const label = rewriteFixRound(p.label);
+    if (label !== p.label)
+      out.push(`${p.label} ${p.text}`, `${label} ${p.text}`);
+  }
+  return out;
 }
 var routineFoldLabel = (code) => decisionTitle(code).replace(/ check$/, "");
 function routineFoldText(f) {
@@ -3177,8 +3201,7 @@ function matchesTrailQuery(d, q) {
   const needle = String(q).trim().toLowerCase();
   if (!d || mentionsHoldout(needle))
     return false;
-  const title = decisionTitle(d.decision);
-  return !mentionsHoldout(title) && title.toLowerCase().includes(needle);
+  return [decisionTitle(d.decision), ...retryPillPhrases(d)].some((v) => !mentionsHoldout(v) && v.toLowerCase().includes(needle));
 }
 function trailRowPredicate(supersededIds, auditIds) {
   const base = trailFilterPredicate(supersededIds, auditIds);
@@ -5662,7 +5685,7 @@ function supersededByOf(d, superseded) {
   return superseded && Array.isArray(by) && by.length ? String(by[0]) : null;
 }
 function rowEvidenceScan(d, gh, tier, findingsN, supBy) {
-  return tier === 3 ? { top: [], more: 0 } : scanEvidence(d, gh, findingsN || supBy ? 2 : 3);
+  return tier === 3 ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3);
 }
 function renderRowTitle(d, title, superseded, human) {
   return /* @__PURE__ */ jsxs9("h3", {
@@ -9583,7 +9606,7 @@ function TrailItem({ d, why, hideCard }) {
   const decision = barrierStr(d.decision);
   const whyText = why ? barrierStr(d.why) : null;
   const sup = !!d.is_superseded;
-  const pills = evidencePills(d, null).filter((p) => !(hideCard && p.key === "card_id"));
+  const pills = trailEvidencePills(d, null).filter((p) => !(hideCard && p.key === "card_id"));
   const chips = trailEvidenceChips(pills, d.decision === "deterministic_verify" ? 4 : 3);
   return /* @__PURE__ */ jsxs27("li", {
     className: "fc-sb-trail-item",
@@ -12893,7 +12916,7 @@ export {
   describeSaveError,
   designApprovalState,
   designOffSource,
-  evidencePills,
+  trailEvidencePills as evidencePills,
   filterCards,
   foldRoutineDecisions,
   formatDecisionCountMeta,
@@ -12934,7 +12957,7 @@ export {
   retriesView,
   routineFoldText,
   safeMarkdownHref,
-  scanEvidence,
+  trailScanEvidence as scanEvidence,
   seedRepoDraft,
   shouldShowPanelQuote,
   sparkPath,

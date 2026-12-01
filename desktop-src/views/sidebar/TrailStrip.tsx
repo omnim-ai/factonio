@@ -6,11 +6,11 @@ import { Icon } from '../../components/Icons'
 import { WITHHELD, barrierStr, cardText, domSafe } from '../../pure/barrier'
 import { ROUTE_PATH, TRAIL_SB_TONE } from '../../pure/constants'
 import { fmtTrailClock, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { decisionTitle } from '../../pure/labels'
-import { evidencePills, resultTone } from '../../pure/trail'
+import { decisionTitle, trailEvidencePills } from '../../pure/labels'
+import { resultTone } from '../../pure/trail'
 import type { Card, TrailDecision } from '../../types/domain'
 
-type TrailEvidencePill = ReturnType<typeof evidencePills>[number]
+type TrailEvidencePill = ReturnType<typeof trailEvidencePills>[number]
 
 // `superseded_by` is the list of superseding decision IDs (`trail.store`).
 const supersededByText = (v: unknown) => (Array.isArray(v) ? v : []).join(', ')
@@ -51,7 +51,7 @@ function TrailItem({ d, why, hideCard }: { d: TrailDecision; why?: boolean; hide
   const decision = barrierStr(d.decision)
   const whyText = why ? barrierStr(d.why) : null
   const sup = !!d.is_superseded
-  const pills = evidencePills(d, null).filter(p => !(hideCard && p.key === 'card_id'))
+  const pills = trailEvidencePills(d, null).filter(p => !(hideCard && p.key === 'card_id'))
   const chips = trailEvidenceChips(pills, d.decision === 'deterministic_verify' ? 4 : 3)
   return <li className="fc-sb-trail-item" data-id={d.id} data-superseded={String(sup)}>
     {trailItemTop(d, sup)}
