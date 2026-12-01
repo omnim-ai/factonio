@@ -151,8 +151,14 @@ class TestUpdateRepoTool(unittest.TestCase):
         self.assertEqual(
             set(props),
             {"repo", "merge_policy", "publish_policy", "max_fix_rounds", "default_branch", "design_provider",
-             "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci"},
+             "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
+             "generated_rebuild_command"},
         )
+        self.assertEqual(props["generated_rebuild_command"]["type"], ["array", "null"])
+        self.assertEqual(props["generated_rebuild_command"]["items"]["type"], "string")
+        add_props = tools["factonio_add_repo"]["schema"]["parameters"]["properties"]
+        self.assertEqual((add_props["generated_rebuild_command"]["type"], add_props["generated_rebuild_command"]["minItems"]),
+                         ("array", 1))
         self.assertEqual(props["default_rigor"]["enum"], ["standard", "high", "inherit"])
         self.assertEqual(props["overlap_rebase_policy"]["enum"], ["strict", "conflicts_only", "inherit"])
         self.assertEqual(props["gate_verify_on_ci"]["enum"], ["auto", "always", "never", "inherit"])
@@ -196,6 +202,199 @@ class TestUpdateRepoTool(unittest.TestCase):
                     self.assertFalse(res["ok"])
                     self.assertTrue(res["error"])
             self.assertEqual(_store(home), before)
+
+
+_BAD_REBUILD_COMMANDS: tuple[Any, ...] = (
+    "", [], "bun run build", ["bun", ""], ["  "], [" -rf"], ["bun", "a\nb"], ["bun\x00"], [True], [3], True, {},
+    ["bun", None], ("bun",), ["bun", "\x7f"], ["/path/build "], [" bun", "run"], [" bun ", "run"],
+)
+
+
+class TestGeneratedRebuildCommandConfig(unittest.TestCase):
+    """`generated_rebuild_command` registry, CLI, agent tool, and Dashboard API validation and persistence."""
+
+    def test_strict_validator_domains(self):
+        from factonio.config import resolve_generated_rebuild_command, strict_generated_rebuild_command
+
+        for good in (["bun", "run", " a b "], ["/path/my build", " y", "x "], ["make"]):
+            with self.subTest(good=good):
+                self.assertEqual(strict_generated_rebuild_command(list(good), source="x"), good)
+        for spaced in (["/path/build "], [" bun", "run"]):
+            with self.subTest(spaced=spaced), self.assertRaisesRegex(ValueError, "leading or trailing whitespace"):
+                strict_generated_rebuild_command(spaced, source="x")
+        for bad in _BAD_REBUILD_COMMANDS:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                strict_generated_rebuild_command(bad, source="x")
+        self.assertIsNone(resolve_generated_rebuild_command({"slug": "s"}))
+        self.assertIsNone(resolve_generated_rebuild_command(None))
+        self.assertEqual(resolve_generated_rebuild_command({"generated_rebuild_command": ["make"]}), ["make"])
+        for stored in (None, "", [], "make"):
+            with self.subTest(stored=stored), self.assertRaisesRegex(ValueError, "repos.s.generated_rebuild_command"):
+                resolve_generated_rebuild_command({"slug": "s", "generated_rebuild_command": stored})
+
+    def test_registry_add_update_clear_and_atomic_rejection(self):
+        from unittest import mock
+
+        from factonio.repos import add_repo, update_repo
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            before = _store(home)
+            for bad in _BAD_REBUILD_COMMANDS:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    update_repo("acme/sample", generated_rebuild_command=bad)
+                with self.subTest(add=bad), mock.patch("factonio.repos._run_gh") as gh, self.assertRaises(ValueError):
+                    add_repo("acme/sample", generated_rebuild_command=bad, clone=True)
+                gh.assert_not_called()
+            with self.assertRaises(ValueError):
+                update_repo("acme/sample", generated_rebuild_command=["make"], max_fix_rounds=0)
+            self.assertEqual(_store(home), before)
+
+            res = update_repo("acme/sample", generated_rebuild_command=["bun", "run", "build:desktop"])
+            self.assertEqual(res["updated_fields"], ["generated_rebuild_command"])
+            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["bun", "run", "build:desktop"])
+            update_repo("acme/sample", merge_policy="ask")
+            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["bun", "run", "build:desktop"])
+            update_repo("acme/sample", generated_rebuild_command=None)
+            self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
+
+            local = home / "dev" / "sample"
+            add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False,
+                     generated_rebuild_command=["make", "gen"])
+            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["make", "gen"])
+            add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
+            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["make", "gen"])
+
+    def test_cli_add_update_clear_list_and_errors(self):
+        with isolated_hermes_home() as home:
+            _register(home)
+            run = TestUpdateCli()._cli()
+            code, out, _ = run("update", "acme/sample", "--generated-rebuild-command", "bun run 'build:desktop x'")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Generated rebuild: bun run 'build:desktop x'", out)
+            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"],
+                             ["bun", "run", "build:desktop x"])
+            code, out, _ = run("list")
+            self.assertIn("generated_rebuild=on]", out)
+
+            before = _store(home)
+            for bad in ("", "   ", "'unbalanced", "-rf /", "bun 'a\nb'", "'/path/build '", "' bun' run"):
+                with self.subTest(bad=bad):
+                    code, _, err = run("update", "acme/sample", "--generated-rebuild-command", bad)
+                    self.assertEqual(code, 1, bad)
+                    self.assertIn("Error:", err)
+            code, _, _ = run("update", "acme/sample", "--generated-rebuild-command", "make",
+                             "--clear-generated-rebuild-command")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(_store(home), before)
+
+            code, out, _ = run("update", "acme/sample", "--clear-generated-rebuild-command")
+            self.assertEqual(code, 0)
+            self.assertIn("Generated rebuild: none", out)
+            self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
+
+    def test_cli_add_persists_command(self):
+        from unittest import mock
+
+        with isolated_hermes_home() as home:
+            local = home / "dev" / "sample"
+            (local / ".git").mkdir(parents=True)
+            run = TestUpdateCli()._cli()
+            info = {"repo": "acme/sample", "url": "u", "default_branch": "main", "required_checks": [],
+                    "has_required_checks": False}
+            with mock.patch("factonio.repos.inspect_github_repo", return_value=info):
+                code, out, _ = run("add", "acme/sample", "--path", str(local), "--no-clone",
+                                   "--generated-rebuild-command", "npm run gen")
+                self.assertEqual(code, 0, out)
+                self.assertIn("Generated rebuild: npm run gen", out)
+                code, _, err = run("add", "acme/sample", "--path", str(local), "--no-clone",
+                                   "--generated-rebuild-command", "")
+                self.assertEqual(code, 1)
+                self.assertIn("generated-rebuild-command", err)
+                for spaced in ("'/path/build '", "' bun' run"):
+                    with self.subTest(spaced=spaced):
+                        code, _, err = run("add", "acme/sample", "--path", str(local), "--no-clone",
+                                           "--generated-rebuild-command", spaced)
+                        self.assertEqual(code, 1)
+                        self.assertIn("leading or trailing whitespace", err)
+            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["npm", "run", "gen"])
+
+    def test_agent_tools_validate_and_persist(self):
+        from unittest import mock
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            tools = TestUpdateRepoTool()._tools()
+            update, add = tools["factonio_update_repo"]["handler"], tools["factonio_add_repo"]["handler"]
+            res = json.loads(update({"repo": "acme/sample", "generated_rebuild_command": ["make", "gen"]}))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["make", "gen"])
+            before = _store(home)
+            for bad in ("make gen", [], [""], ["-x"], "inherit", ["/path/build "], [" bun", "run"]):
+                with self.subTest(bad=bad):
+                    res = json.loads(update({"repo": "acme/sample", "generated_rebuild_command": bad}))
+                    self.assertFalse(res.get("ok", False), res)
+                    with mock.patch("factonio.repos._run_gh") as gh:
+                        res = json.loads(add({"repo": "acme/sample", "generated_rebuild_command": bad}))
+                    self.assertFalse(res.get("ok", False), res)
+                    gh.assert_not_called()
+            self.assertEqual(_store(home), before)
+            res = json.loads(update({"repo": "acme/sample", "generated_rebuild_command": None}))
+            self.assertTrue(res["ok"], res)
+            self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
+
+    def test_dashboard_serializes_validates_and_is_atomic(self):
+        from fastapi import HTTPException
+
+        from factonio.config import load_settings, save_settings
+        from factonio.dashboard import plugin_api
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
+            self.assertIsNone(repo["generated_rebuild_command"])
+            res = plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": ["make", "gen"]},
+                                        profile=None)
+            self.assertEqual(res["repo"]["generated_rebuild_command"], ["make", "gen"])
+            before = _store(home)
+            for bad in ("make gen", [], [""], ["-x"], [1], ["a\nb"], ["/path/build "], [" bun", "run"]):
+                with self.subTest(bad=bad), self.assertRaises(HTTPException) as ctx:
+                    plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": bad,
+                                                                  "merge_policy": "ask"}, profile=None)
+                self.assertEqual(ctx.exception.status_code, 422)
+            self.assertEqual(_store(home), before)
+            repos = _store(home)
+            repos["acme-sample"]["generated_rebuild_command"] = "make gen"
+            save_settings({"repos": repos})
+            repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
+            self.assertIsNone(repo["generated_rebuild_command"])
+            plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": None}, profile=None)
+            self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
+
+    def test_dashboard_get_single_repo_route(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client = TestClient(app)
+            base = "/api/plugins/factonio/repos"
+            self.assertEqual(client.patch(f"{base}/acme-sample", json={"generated_rebuild_command": ["make", "gen"]})
+                             .status_code, 200)
+            listed = {r["slug"]: r for r in client.get(base).json()["repos"]}
+            resp = client.get(f"{base}/acme-sample")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["repo"]["generated_rebuild_command"], ["make", "gen"])
+            self.assertEqual(body["repo"], listed["acme-sample"])
+            missing = client.get(f"{base}/nope-missing")
+            self.assertEqual(missing.status_code, 404)
+            self.assertIn("nope-missing", missing.json()["detail"])
 
 
 if __name__ == "__main__":

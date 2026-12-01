@@ -91,6 +91,7 @@ const mountArchive = (rest, cards) => {
   cardsState = { data: { cards: cards || [...CARDS, ...CLEAN] }, isLoading: false, isError: false }
   trailState = { data: { decisions: [] }, isLoading: false, isError: false }
   notifications.length = 0
+  host.state.focusedStoredSessionId = 'sess_demo'
   const regs = []
   const rests = []
   const ctx = { rest: async (p, opts) => { rests.push({ path: p, opts: opts ? J(opts) : null }); return rest(p, opts) }, onDispose: () => {}, registerMany: items => regs.push(...items), storage: makeStorage({ 'sidebar.scope': 'all' }) }

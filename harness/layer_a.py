@@ -20,7 +20,14 @@ from .runtime import (
     path_fingerprint,
     resolve_repo,
 )
-from .schema import DEFAULT_HOOK_TIMEOUT, validate_timeout
+from .schema import (
+    BAD_SCENARIO_ENTRIES_ERROR,
+    DEFAULT_HOOK_TIMEOUT,
+    is_ignored_scenario_dir,
+    optional_unit_slug,
+    resolve_unit_scenario_scope,
+    validate_timeout,
+)
 
 
 LAYER_A_MAX_ENTRIES = 200
@@ -58,6 +65,62 @@ def scenario_entry_kind(path: str) -> str:
     return "file"
 
 
+def _listable_entry_kind(path: str) -> str:
+    """`scenario_entry_kind`, except a directory that cannot be opened and listed (symlinks never followed) is ``bad``."""
+    kind = scenario_entry_kind(path)
+    if kind != "dir":
+        return kind
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.listdir(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return "bad"
+    return "dir"
+
+
+def _immediate_kinds(root: Path) -> Optional[dict[str, str]]:
+    """`_listable_entry_kind` of every immediate entry of ``root`` (no symlink followed); ``None`` if unlistable."""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    return {n: _listable_entry_kind(os.path.join(root, n)) for n in sorted(names)}
+
+
+def _unit_dir(root: Path, scope: dict[str, Any]) -> dict[str, Any]:
+    """``scoped_dir`` for a resolved scope; a unit directory resolving outside ``root`` fails closed."""
+    if scope["mode"] in ("all", "flat"):
+        return {**scope, "scoped_dir": root}
+    candidate = (root / scope["subdir"]).resolve() if scope["mode"] == "unit" else None
+    if candidate is not None and candidate.is_relative_to(root) and candidate != root:
+        return {**scope, "scoped_dir": candidate}
+    errors = scope["errors"] or [f"1 {BAD_SCENARIO_ENTRIES_ERROR}"]
+    return {**scope, "mode": "missing" if scope["mode"] == "missing" else "bad", "subdir": None,
+            "scoped_dir": None, "errors": errors}
+
+
+def resolve_holdout_scope(holdout_dir: str | Path, *, unit: Optional[str] = None) -> dict[str, Any]:
+    """``{root, scoped_dir, unit, mode, subdir, errors}`` for one run over ``holdout_dir`` (`resolve_unit_scenario_scope`).
+
+    ``unit`` is validated before the disk is touched; only the immediate entries are inspected and no symlink is
+    followed. ``scoped_dir`` is the directory to run (``root`` itself, or ``root/<unit>``), or ``None`` when the run
+    must fail closed with the barrier-safe ``errors``. Read-only. ``ValueError`` on an invalid unit or directory.
+    """
+    clean = optional_unit_slug(unit)
+    root = validate_scenario_dir(holdout_dir)
+    if clean is None:
+        return {"root": root, **_unit_dir(root, resolve_unit_scenario_scope(None, ()))}
+    kinds = _immediate_kinds(root)
+    bad = 1 if kinds is None else sum(1 for k in kinds.values() if k == "bad")
+    kinds = kinds or {}
+    scope = resolve_unit_scenario_scope(clean, [n for n, k in kinds.items() if k == "dir"],
+                                        unit_entry_kind=kinds.get(clean), top_bad_count=bad)
+    return {"root": root, **_unit_dir(root, scope)}
+
+
 def walk_scenarios(top: Path) -> tuple[list[str], list[str]]:
     """Sorted relative POSIX paths of the regular files under ``top`` (no symlinks followed, at most
     `LAYER_A_MAX_ENTRIES` entries) and barrier-safe errors for symlinks, special or unreadable entries."""
@@ -75,8 +138,9 @@ def walk_scenarios(top: Path) -> tuple[list[str], list[str]]:
         kinds = {n: scenario_entry_kind(os.path.join(dirpath, n)) for n in [*dirnames, *filenames]}
         bad = sum(1 for kind in kinds.values() if kind == "bad")
         if bad:
-            errors.append(f"{bad} scenario entry(ies) are symlinks, special files or unreadable")
-        dirnames[:] = [d for d in dirnames if kinds[d] == "dir"]
+            errors.append(f"{bad} {BAD_SCENARIO_ENTRIES_ERROR}")
+        # `kinds` was checked first, so a symlink named like a cache directory still fails closed above.
+        dirnames[:] = [d for d in dirnames if kinds[d] == "dir" and not is_ignored_scenario_dir(d)]
         files.extend(prefix + n for n in sorted(filenames) if kinds[n] == "file")
     if walk_errors:
         errors.append(f"{len(walk_errors)} scenario directory(ies) could not be listed")
@@ -222,25 +286,35 @@ def run_blackbox_layer_a(
     holdout_dir: str | Path,
     base_ref: Optional[str] = None,
     timeout: int = DEFAULT_HOOK_TIMEOUT,
+    unit: Optional[str] = None,
 ) -> dict[str, Any]:
     """Deterministic, zero-LLM Black-Box Layer A: `check_harness` (Doctor, hooks, CQS, ``base_ref`` gates) plus
     every executable scenario script in ``holdout_dir`` (``.py`` via ``sys.executable``, ``.js`` / ``.mjs`` /
     ``.cjs`` via ``node``; ``shell=False``, bounded ``timeout``, isolated ``TMPDIR``, no bytecode) with the repo
     snapshot before and after (any change fails closed).
 
+    ``unit`` scopes the run with `resolve_holdout_scope`: only ``holdout_dir/<unit>/`` when it exists, the flat
+    directory when it has no unit directories, and otherwise zero scripts and a fail-closed ``unit_scenarios_missing``
+    error; the result then carries ``unit`` (omitted when unscoped, keeping the legacy key set).
+
     The receipt is barrier-safe: scenarios are opaque ``scenario-NN`` names with an ``executable`` flag, and no
     path, file name, script output or scenario prose reaches any field. ``layer_a_result`` (no holdout-named
     keys) and ``holdout_scenarios`` / ``required_hooks`` / ``hook_results`` / ``formal_specs_in_sync`` are the
-    `spawn_verification_pair(fast_path=...)` evidence. ``ValueError`` on an invalid timeout or directory."""
+    `spawn_verification_pair(fast_path=...)` evidence. ``ValueError`` on an invalid timeout, unit or directory."""
     timeout = validate_timeout(timeout)
+    clean_unit = optional_unit_slug(unit)
     target = resolve_repo(repo_spec)
-    top = validate_scenario_dir(holdout_dir)
-    hidden = tuple(dict.fromkeys([str(top), str(Path(holdout_dir).expanduser()), str(holdout_dir)]))
-    scenarios, discovery_errors = classify_scenarios(top)
+    scope = resolve_holdout_scope(holdout_dir, unit=clean_unit)
+    top: Optional[Path] = scope["scoped_dir"]
+    hidden = tuple(dict.fromkeys([str(scope["root"]), *([str(top)] if top else []),
+                                  str(Path(holdout_dir).expanduser()), str(holdout_dir)]))
+    scenarios, discovery_errors = classify_scenarios(top) if top is not None else ([], list(scope["errors"]))
     chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref)
     flags = harness_flags(chk)
-    scripts = run_scenario_scripts(target["path"], top, [s for s in scenarios if s["executable"]], timeout)
-    executable_ok = not discovery_errors and not scripts["errors"]
+    scripts: dict[str, Any] = {"run": 0, "passed": 0, "repo_clean": True, "errors": []}
+    if top is not None:
+        scripts = run_scenario_scripts(target["path"], top, [s for s in scenarios if s["executable"]], timeout)
+    executable_ok = top is not None and not discovery_errors and not scripts["errors"]
     ok = all(flags.values()) and executable_ok
     required_hooks, hook_results = hook_evidence(chk)
     errors = [*(public_error(str(e), hidden) for e in chk.get("errors") or []), *discovery_errors, *scripts["errors"]]
@@ -258,4 +332,5 @@ def run_blackbox_layer_a(
         },
         "holdout_scenarios": [{"name": s["name"], "executable": s["executable"]} for s in scenarios],
         "errors": errors,
+        **({} if clean_unit is None else {"unit": clean_unit}),
     }

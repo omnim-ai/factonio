@@ -464,7 +464,9 @@ def thread_cards(
     ``tenant``) and ``arenas`` (Dashboard-safe `/arena` summaries for the same tenants, newest first).
     """
     result, card_modes = _thread_card_rows(db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
-    tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | ({tenant} if tenant else set()))
+    # A session-scoped query never surfaces context for a tenant outside its own cards.
+    queried = {tenant} if tenant and session_id is None else set()
+    tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | queried)
     workstreams = _resolve_workstreams(
         tenants, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee
     )
@@ -485,18 +487,19 @@ def _arena_summaries(tenants: list[str], db_path: Path) -> list[dict[str, Any]]:
 
 
 def _session_scope(
-    conn: sqlite3.Connection, session_id: str, where: list[str], params: list[Any]
+    conn: sqlite3.Connection, session_id: str, assignee: str, where: list[str], params: list[Any]
 ) -> None:
     # Include cards directly stamped with session_id, subscribed via kanban_notify_subs,
-    # and sibling cards sharing their tenant.
+    # and sibling cards sharing their tenant. Only live cards of ``assignee`` seed a tenant:
+    # an archived or foreign task reusing a tenant slug must not pull another session's cards in.
     matched_ids: set[str] = set()
     seed_tenants_set: set[str] = set()
     for r in conn.execute(
-        "SELECT id, tenant FROM tasks WHERE session_id = ?",
-        (session_id,),
+        "SELECT id, tenant FROM tasks WHERE session_id = ? AND assignee = ? AND status != 'archived'",
+        (session_id, assignee),
     ).fetchall():
         matched_ids.add(r["id"])
-        if r["tenant"]:
+        if str(r["tenant"] or "").strip():
             seed_tenants_set.add(r["tenant"])
     try:
         for r in conn.execute(
@@ -504,12 +507,12 @@ def _session_scope(
             SELECT t.id, t.tenant
               FROM kanban_notify_subs s
               JOIN tasks t ON t.id = s.task_id
-             WHERE s.chat_id = ?
+             WHERE s.chat_id = ? AND t.assignee = ? AND t.status != 'archived'
             """,
-            (session_id,),
+            (session_id, assignee),
         ).fetchall():
             matched_ids.add(r["id"])
-            if r["tenant"]:
+            if str(r["tenant"] or "").strip():
                 seed_tenants_set.add(r["tenant"])
     except sqlite3.Error:
         pass
@@ -618,8 +621,12 @@ def _query_thread_task_rows(
     if tenant:
         where.append("tenant = ?")
         params.append(tenant)
-    elif session_id:
-        _session_scope(conn, session_id, where, params)
+    if session_id is not None:
+        # An explicit session_id always applies (ANDed with any tenant); a blank one fails closed.
+        session_id = session_id.strip()
+        if not session_id:
+            return []
+        _session_scope(conn, session_id, assignee, where, params)
 
     task_cols = _facade()._table_columns(conn, "tasks")
     task_extra = ", last_failure_error" if "last_failure_error" in task_cols else ""

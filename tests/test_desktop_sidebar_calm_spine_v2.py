@@ -54,7 +54,7 @@ const strings = (node, out = []) => {
 const mountWith = (cards, gates) => {
   cardsState = { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates } } }, isLoading: false, isError: false }
   trailState = { data: { decisions: [] }, isLoading: false, isError: false }
-  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
 const unitByKey = (tree, key) => find(tree, n => n.props.className === 'fc-sb-unit' && n.props['data-unit'] === key).node
 
@@ -173,7 +173,7 @@ const unitByKey = (tree, key) => find(tree, n => n.props.className === 'fc-sb-un
   const frameOf = (kind, cards) => {
     cardsState = { data: { cards, workstreams: { [T]: { kind, max_fix_rounds: 3, merged_prs: [], deterministic_gates: [] } } }, isLoading: false, isError: false }
     trailState = { data: { decisions: [] }, isLoading: false, isError: false }
-    const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+    const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
     const f = find(m.render(), n => n.props.className === 'fc-sb-frame')
     return f ? [f.node.props['data-running'] ?? null, findAll(f.node, n => n.props.className === 'fc-vf-sweep-wrap').map(h => [h.node.props['aria-hidden'], !!find(h.node, x => x.props.className === 'fc-vf-sweep')])] : null
   }

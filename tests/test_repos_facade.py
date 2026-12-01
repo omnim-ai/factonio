@@ -13,7 +13,9 @@ from unittest import mock
 from tests._env import isolated_hermes_home
 
 ROOT = Path(__file__).resolve().parent.parent
-SUBMODULES = ("registry", "git_ops", "pr_gate", "publish_merge", "close_archive", "restack", "worktrees")
+SUBMODULES = (
+    "registry", "git_ops", "pr_gate", "publish_merge", "close_archive", "restack", "worktrees", "generated",
+)
 SEAMS = {
     "_run_gh", "_run_git", "_run_git_ro", "_graphql_sleep", "_require_clean_str",
     "inspect_github_repo", "audit_worktrees", "_dirty_inventory", "tempfile",

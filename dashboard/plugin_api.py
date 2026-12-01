@@ -241,6 +241,14 @@ def _explicit_overlap_rebase_policy(info: dict[str, Any]) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
+def _safe_generated_rebuild_command(info: dict[str, Any]) -> Optional[list[str]]:
+    """The repo's operator rebuild argv, or None when unset or invalid (never runnable when invalid)."""
+    try:
+        return _config.resolve_generated_rebuild_command(info)
+    except ValueError:
+        return None
+
+
 def _explicit_gate_verify_on_ci(info: dict[str, Any]) -> Optional[str]:
     value = info.get("gate_verify_on_ci")
     return value if isinstance(value, str) and value in _vocabulary.GATE_VERIFY_ON_CI_POLICIES else None
@@ -301,6 +309,7 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "effective_overlap_rebase_policy": _safe_overlap_rebase_policy({**info, "slug": slug}),
         "gate_verify_on_ci": _explicit_gate_verify_on_ci(info),
         "effective_gate_verify_on_ci": _safe_gate_verify_on_ci(info),
+        "generated_rebuild_command": _safe_generated_rebuild_command(info),
         "has_required_checks": bool(info.get("has_required_checks")),
         "models": _config.resolve_all_phase_models(repo_slug=slug),
         "harness": _harness.summarize_harness_readonly(info.get("path")),
@@ -317,6 +326,16 @@ def repos(profile: Optional[str] = Query(None)):
             continue
         items.append(_serialize_repo(slug, info, settings))
     return {"repos": items, "defaults": _repo_defaults(settings)}
+
+
+@router.get("/repos/{slug}")
+def repo_detail(slug: str, profile: Optional[str] = Query(None)):
+    """One registered repository with explicit/effective settings (same shape as a `GET /repos` item)."""
+    entry = _config.get_repo(slug)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Repository not registered: {slug}")
+    settings = _config.load_settings(use_root=True)
+    return {"ok": True, "repo": _serialize_repo(str(entry["slug"]), entry, settings)}
 
 
 @router.patch("/repos/{slug}")

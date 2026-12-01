@@ -6,9 +6,9 @@ import json
 import math
 import os
 import re
-from typing import Any, Iterable, Optional, TypeGuard
+from typing import Any, Iterable, Optional, Sequence, TypeGuard
 
-from ..validators import validate_full_sha
+from ..validators import validate_full_sha, validate_unit_slug
 from ..vocabulary import DEPRECATED_HOOK_KINDS, HOOK_KINDS as HOOK_KINDS
 
 
@@ -717,3 +717,51 @@ def unchecked_gate(base_ref: Optional[str]) -> dict[str, Any]:
         "checked": False, "loosened": False, "base_ref": base_ref, "base_commit": None, "baseline_source": None,
         **{key: [] for key in GATE_LIST_KEYS}, "visual_baseline_changes": [], "findings": [],
     }
+
+
+# --- Unit-scoped scenario directories (`<scenario_dir>/<unit-slug>/`) ----------------------------------------------
+
+IGNORED_SCENARIO_SUBDIRS: frozenset[str] = frozenset({"__pycache__", "node_modules"})
+BAD_SCENARIO_ENTRIES_ERROR = "scenario entry(ies) are symlinks, special files or unreadable"
+
+
+def is_ignored_scenario_dir(name: str) -> bool:
+    """Hidden (``.pytest_cache``, ``.git``, ...) and cache directories never hold scenarios or partition units."""
+    return name.startswith(".") or name in IGNORED_SCENARIO_SUBDIRS
+
+
+def optional_unit_slug(unit: Any) -> Optional[str]:
+    """``None`` stays unscoped; anything else must be a valid `validators.validate_unit_slug` (``ValueError``)."""
+    return None if unit is None else validate_unit_slug(unit)
+
+
+def _scope(unit: Optional[str], mode: str, subdir: Optional[str] = None, error: Optional[str] = None) -> dict[str, Any]:
+    return {"unit": unit, "mode": mode, "subdir": subdir, "errors": [error] if error else []}
+
+
+def resolve_unit_scenario_scope(
+    unit: Optional[str],
+    immediate_dirs: Sequence[str],
+    *,
+    unit_entry_kind: Optional[str] = None,
+    top_bad_count: int = 0,
+) -> dict[str, Any]:
+    """Which scenarios a run covers: ``{unit, mode, subdir, errors}``.
+
+    ``immediate_dirs`` are the real directories directly in the scenario directory, ``unit_entry_kind`` the
+    `scenario_entry_kind` of ``<dir>/<unit>`` (``None`` when absent) and ``top_bad_count`` its symlink / special /
+    unreadable entries. ``mode`` is ``all`` (no unit: every scenario), ``bad`` (fail closed), ``unit`` (only
+    ``subdir``), ``flat`` (no unit directories: every scenario) or ``missing`` (unit-partitioned but no directory for
+    this unit: fail closed). Errors never name a path, file or sibling unit. ``ValueError`` on an invalid unit slug.
+    """
+    clean = optional_unit_slug(unit)
+    if clean is None:
+        return _scope(None, "all")
+    if top_bad_count > 0 or unit_entry_kind == "bad":
+        return _scope(clean, "bad", error=f"{max(top_bad_count, 1)} {BAD_SCENARIO_ENTRIES_ERROR}")
+    if unit_entry_kind == "dir":
+        return _scope(clean, "unit", subdir=clean)
+    if not any(isinstance(d, str) and d and not is_ignored_scenario_dir(d) for d in immediate_dirs):
+        return _scope(clean, "flat")
+    return _scope(clean, "missing", error=(f"unit_scenarios_missing: no scenario directory for unit '{clean}' in the "
+                                           f"unit-partitioned scenario directory"))

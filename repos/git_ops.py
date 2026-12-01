@@ -5,13 +5,14 @@ Also owns the default `git` / `gh` seam implementations the package facade binds
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ..git_cli import git_err, run_gh, run_git
-from ..validators import validate_default_branch
+from ..validators import FULL_SHA_RE, validate_default_branch
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -204,14 +205,126 @@ _LOCKFILE_NAMES_B = frozenset(n.encode("ascii") for n in {
     "poetry.lock", "pipfile.lock", "uv.lock", "pdm.lock", "cargo.lock", "gemfile.lock", "composer.lock",
     "go.sum", "flake.lock", "mix.lock", "pubspec.lock", "podfile.lock", "packages.lock.json", "gradle.lockfile",
 })
-_REBASE_REQUIRED_POLICIES = frozenset({"overlap_rebase_required", "workflow_rebase_required"})
+_REBASE_REQUIRED_POLICIES = frozenset(
+    {"overlap_rebase_required", "workflow_rebase_required", "generated_rebase_required"}
+)
+_GENERATED_ATTR_B = b"linguist-generated"
+
+
+def parse_check_attr_z(stdout: bytes) -> Optional[set[bytes]]:
+    """Paths `git check-attr -z linguist-generated` marks generated (``true`` any case, or bare ``set``).
+
+    Output is NUL-terminated ``(path, attr, value)`` triplets; ``unset``, ``false``, ``unspecified`` and any
+    other value are non-generated. Truncated or malformed output (wrong arity, another attribute, an empty
+    path, non-bytes) returns ``None`` so callers fail closed; empty output is an empty set.
+    """
+    if not isinstance(stdout, bytes):
+        return None
+    if not stdout:
+        return set()
+    if not stdout.endswith(b"\0"):
+        return None
+    fields = stdout[:-1].split(b"\0")
+    if len(fields) % 3:
+        return None
+    generated: set[bytes] = set()
+    for i in range(0, len(fields), 3):
+        path, attr, value = fields[i], fields[i + 1], fields[i + 2]
+        if not path or attr != _GENERATED_ATTR_B:
+            return None
+        if value.lower() == b"true" or value == b"set":
+            generated.add(path)
+    return generated
+
+
+def _isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
+    """Environment for a `git check-attr` that reads no config or attribute file outside the source tree.
+
+    Drops every inherited ``GIT_*`` variable and ``XDG_CONFIG_HOME``, points ``HOME`` at an empty directory,
+    disables system/global config and system attributes, and serves objects from the real object store.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "XDG_CONFIG_HOME"}
+    env.update(
+        HOME=home, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
+        GIT_OBJECT_DIRECTORY=objects_dir,
+    )
+    return env
+
+
+def _resolve_attr_source(cwd: Path, ref: str) -> Optional[tuple[str, str]]:
+    """``(commit_sha, absolute_objects_dir)`` for ``ref`` in the repo at ``cwd``, or ``None``."""
+    sha = run_git(["--no-optional-locks", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+                  cwd=cwd, capture_errors=True)
+    objs = run_git(["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-path", "objects"],
+                   cwd=cwd, capture_errors=True)
+    if sha.returncode != 0 or objs.returncode != 0:
+        return None
+    commit, objects_dir = str(sha.stdout).strip(), str(objs.stdout).rstrip("\n")
+    if not FULL_SHA_RE.fullmatch(commit) or not os.path.isabs(objects_dir) or not os.path.isdir(objects_dir):
+        return None
+    return commit, objects_dir
+
+
+def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optional[bytes]:
+    """Run `check-attr` against ``commit``'s tree in a throwaway config-less ``GIT_DIR``; stdout or ``None``.
+
+    The temporary ``GIT_DIR`` holds only ``HEAD`` and ``refs/`` (no ``config``, no ``info/attributes``) so
+    neither the registered checkout's ``.git/info/attributes`` nor its working tree, repo, global or system
+    configuration can add or strip an attribute; the checkout itself is never touched.
+    """
+    with _facade.tempfile.TemporaryDirectory(prefix="factonio-attr-") as tmp:
+        git_dir = os.path.join(tmp, "git")
+        os.makedirs(os.path.join(git_dir, "refs"))
+        with open(os.path.join(git_dir, "HEAD"), "w", encoding="ascii") as fh:
+            fh.write("ref: refs/heads/main\n")
+        proc = run_git(
+            [f"--git-dir={git_dir}", "--no-optional-locks", "-c", "core.bare=true",
+             "-c", f"core.attributesFile={os.devnull}", "check-attr", f"--source={commit}", "--stdin", "-z",
+             "linguist-generated", "--"],
+            cwd=tmp, input_text=stdin, timeout=60, text=False, capture_errors=True,
+            env=_isolated_attr_env(tmp, objects_dir),
+        )
+    if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
+        return None
+    return proc.stdout
+
+
+def classify_generated_paths(cwd: Path, source_ref: str, paths: Iterable[bytes]) -> tuple[set[bytes], bool]:
+    """Split raw byte ``paths`` by ``linguist-generated`` read strictly from ``source_ref``'s ``.gitattributes``.
+
+    ``source_ref`` is pinned to a commit and `git check-attr --source=<sha>` runs in an isolated, config-less
+    ``GIT_DIR`` (see `_check_attr_isolated`), so the working tree, a PR branch, ``.git/info/attributes`` and
+    global/system ``core.attributesFile`` cannot add or strip the attribute. Returns ``(generated, checked)``;
+    zero git calls for no paths, and ``(set(), False)`` whenever any step fails or the output does not cover
+    exactly the requested paths.
+    """
+    unique = set(paths)
+    if not unique:
+        return set(), True
+    if any(not isinstance(p, bytes) or not p or b"\0" in p for p in unique):
+        return set(), False
+    try:
+        ref = validate_git_ref(source_ref, "source_ref")
+    except ValueError:
+        return set(), False
+    source = _resolve_attr_source(cwd, ref)
+    if source is None:
+        return set(), False
+    try:
+        stdout = _check_attr_isolated(*source, b"".join(p + b"\0" for p in sorted(unique)))
+    except OSError:
+        return set(), False
+    generated = parse_check_attr_z(stdout) if stdout is not None else None
+    if generated is None or stdout is None or stdout.count(b"\0") != 3 * len(unique) or not generated <= unique:
+        return set(), False
+    return generated, True
 
 
 def _is_lockfile(path: bytes) -> bool:
     return path.rsplit(b"/", 1)[-1].lower() in _LOCKFILE_NAMES_B
 
 
-def _diff_name_bytes(cwd: Path, rng: str) -> set[bytes]:
+def diff_name_bytes(cwd: Path, rng: str) -> set[bytes]:
     """Raw byte paths changed in ``rng`` (Git paths need not be UTF-8; never fail on decoding)."""
     out = run_git(["--no-optional-locks", "diff", "--name-only", "-z", rng, "--"], cwd=cwd, timeout=60, text=False)
     if out.returncode != 0:
@@ -220,15 +333,19 @@ def _diff_name_bytes(cwd: Path, rng: str) -> set[bytes]:
     return {p for p in out.stdout.split(b"\0") if p}
 
 
-def _display_paths(paths: Iterable[bytes]) -> list[str]:
+def display_paths(paths: Iterable[bytes]) -> list[str]:
     return sorted({p.decode("utf-8", "replace") for p in paths})
 
 
-def _classify_drift_policy(ahead: int, trunk_raw: set[bytes], overlap_raw: set[bytes], workflow_raw: set[bytes]) -> str:
+def _classify_drift_policy(
+    ahead: int, trunk_raw: set[bytes], overlap_raw: set[bytes], workflow_raw: set[bytes], generated_only: bool = False,
+) -> str:
     if ahead == 0:
         return "clean"
     if workflow_raw:
         return "workflow_rebase_required"
+    if overlap_raw and generated_only:
+        return "generated_rebase_required"
     if overlap_raw:
         return "overlap_rebase_required"
     if trunk_raw and all(_is_lockfile(p) for p in trunk_raw):
@@ -251,8 +368,8 @@ def _collect_drift_inputs(
     if proc.returncode != 0:
         raise RuntimeError(git_err(proc, "rev-list"))
     ahead = int(proc.stdout.strip() or 0)
-    trunk_raw = _diff_name_bytes(cwd, f"{merge_base}..{trunk_ref}")
-    pr_raw = _diff_name_bytes(cwd, f"{merge_base}..{head_ref}")
+    trunk_raw = diff_name_bytes(cwd, f"{merge_base}..{trunk_ref}")
+    pr_raw = diff_name_bytes(cwd, f"{merge_base}..{head_ref}")
     return merge_base, ahead, trunk_raw, pr_raw
 
 
@@ -269,9 +386,11 @@ def assess_trunk_drift(
 
     ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``.
     ``policy`` tiers the drift: ``clean`` (trunk not ahead), ``workflow_rebase_required`` (trunk touched
-    ``.github/workflows/``), ``overlap_rebase_required`` (trunk and PR touched the same file),
+    ``.github/workflows/``), ``generated_rebase_required`` (every overlapping file is ``linguist-generated``
+    per the trunk ref's ``.gitattributes``), ``overlap_rebase_required`` (trunk and PR touched the same file),
     ``lockfile_only`` (trunk only touched lockfiles), ``disjoint`` (anything else), or ``unavailable`` on
-    error; ``rebase_required`` is True only for the two ``*_rebase_required`` policies.
+    error; ``rebase_required`` is True only for the ``*_rebase_required`` policies. A failed attribute lookup
+    reports ``generated_attr_checked: False`` and keeps ``overlap_rebase_required``.
     """
     try:
         cwd = Path(repo_path)
@@ -284,25 +403,33 @@ def assess_trunk_drift(
         return {
             "ok": False, "has_drift": False, "has_overlap": False, "overlapping_files": [],
             "policy": "unavailable", "rebase_required": False, "workflow_files": [], "error": str(exc),
+            "generated_overlapping_files": [], "non_generated_overlapping_files": [],
+            "generated_only_overlap": False, "generated_attr_checked": False,
         }
     overlap_raw = trunk_raw & pr_raw
     workflow_raw = {p for p in trunk_raw if p.startswith(_WORKFLOW_DIR_B)}
-    overlapping = _display_paths(overlap_raw)
-    policy = _classify_drift_policy(ahead, trunk_raw, overlap_raw, workflow_raw)
+    overlapping = display_paths(overlap_raw)
+    gen_raw, gen_checked = classify_generated_paths(cwd, trunk_ref, overlap_raw)
+    generated_only = bool(overlap_raw) and gen_checked and len(gen_raw) == len(overlap_raw)
+    policy = _classify_drift_policy(ahead, trunk_raw, overlap_raw, workflow_raw, generated_only)
     return {
         "ok": True,
         "trunk_ref": trunk_ref,
         "head_ref": head_ref,
         "merge_base": merge_base,
         "trunk_commits_ahead": ahead,
-        "trunk_files": _display_paths(trunk_raw),
-        "pr_files": _display_paths(pr_raw),
+        "trunk_files": display_paths(trunk_raw),
+        "pr_files": display_paths(pr_raw),
         "overlapping_files": overlapping,
         "has_drift": ahead > 0,
         "has_overlap": bool(overlapping),
         "policy": policy,
         "rebase_required": policy in _REBASE_REQUIRED_POLICIES,
-        "workflow_files": _display_paths(workflow_raw),
+        "workflow_files": display_paths(workflow_raw),
+        "generated_overlapping_files": display_paths(gen_raw),
+        "non_generated_overlapping_files": display_paths(overlap_raw - gen_raw),
+        "generated_only_overlap": generated_only,
+        "generated_attr_checked": gen_checked,
     }
 
 

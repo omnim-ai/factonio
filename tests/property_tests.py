@@ -618,8 +618,14 @@ class TestPhase3aProperties(unittest.TestCase):
 
 pr_gate = _load("repos.pr_gate")
 DRIFT_POLICIES = st.sampled_from(
-    ["clean", "disjoint", "lockfile_only", "overlap_rebase_required", "workflow_rebase_required", "unavailable"]
+    ["clean", "disjoint", "lockfile_only", "overlap_rebase_required", "workflow_rebase_required",
+     "generated_rebase_required", "unavailable"]
 )
+REBASE_POLICIES = {"overlap_rebase_required", "workflow_rebase_required", "generated_rebase_required"}
+ATTR_CHECKED = st.sampled_from([True, False, None, "true", 1, "<omitted>"])
+ATTR_PATH = st.binary(min_size=1, max_size=12).filter(lambda b: b"\0" not in b)
+ATTR_VALUE = st.sampled_from([b"true", b"TRUE", b"True", b"set", b"unset", b"false", b"unspecified", b"SET", b"1"])
+git_ops = _load("repos.git_ops")
 MERGEABLE = st.sampled_from(["MERGEABLE", "CONFLICTING", "UNKNOWN", ""])
 MERGE_STATES = st.sampled_from(["CLEAN", "DIRTY", "CONFLICTING", "BLOCKED", "UNSTABLE", "BEHIND", "UNKNOWN", ""])
 
@@ -645,20 +651,25 @@ class TestOverlapRebasePolicyProperties(unittest.TestCase):
         mergeable=MERGEABLE,
         state=MERGE_STATES,
         files=st.lists(REL_PATH, max_size=3),
+        generated=st.lists(REL_PATH, max_size=2),
+        checked=ATTR_CHECKED,
     )
     def test_waiver_truth_table(self, policy: str, drift_policy: str, ok: bool, mergeable: str, state: str,
-                                files: list[str]) -> None:
-        drift = {
+                                files: list[str], generated: list[str], checked: Any) -> None:
+        drift: dict[str, Any] = {
             "ok": ok, "policy": drift_policy, "has_overlap": bool(files), "overlapping_files": list(files),
-            "rebase_required": drift_policy in {"overlap_rebase_required", "workflow_rebase_required"},
+            "rebase_required": drift_policy in REBASE_POLICIES, "generated_overlapping_files": list(generated),
         }
+        if checked != "<omitted>":
+            drift["generated_attr_checked"] = checked
         snapshot = json.loads(json.dumps(drift))
         out = pr_gate.evaluate_overlap_rebase_drift(
             drift, overlap_rebase_policy=policy, mergeable_u=mergeable, merge_state_u=state
         )
         self.assertEqual(drift, snapshot)
         waive = (policy == "conflicts_only" and ok and drift_policy == "overlap_rebase_required"
-                 and mergeable == "MERGEABLE" and state not in {"DIRTY", "CONFLICTING"})
+                 and mergeable == "MERGEABLE" and state not in {"DIRTY", "CONFLICTING"}
+                 and not generated and (checked is True or checked == "<omitted>"))
         self.assertIs(out["overlap_waived"], waive)
         self.assertEqual(out["overlap_rebase_policy"], "conflicts_only" if policy == "conflicts_only" else "strict")
         self.assertEqual((out["overlapping_files"], out["has_overlap"]), (snapshot["overlapping_files"],
@@ -670,8 +681,114 @@ class TestOverlapRebasePolicyProperties(unittest.TestCase):
         else:
             self.assertEqual((out["policy"], out["rebase_required"]), (drift_policy, snapshot["rebase_required"]))
             self.assertIsNone(out["waiver_reason"])
-        if drift_policy == "workflow_rebase_required":
-            self.assertTrue(out["rebase_required"])
+        if drift_policy in {"workflow_rebase_required", "generated_rebase_required"} or generated:
+            self.assertEqual(out["rebase_required"], snapshot["rebase_required"])
+            self.assertFalse(out["overlap_waived"])
+
+    @BOUNDED
+    @given(rows=st.lists(st.tuples(ATTR_PATH, ATTR_VALUE), max_size=6))
+    def test_check_attr_parser_classifies_exactly_true_and_set(self, rows: list[tuple[bytes, bytes]]) -> None:
+        stdout = b"".join(p + b"\0linguist-generated\0" + v + b"\0" for p, v in rows)
+        expected = {p for p, v in rows if v.lower() == b"true" or v == b"set"}
+        self.assertEqual(git_ops.parse_check_attr_z(stdout), expected)
+        for cut in range(1, len(stdout)):
+            if stdout[:cut].count(b"\0") % 3 or not stdout[:cut].endswith(b"\0"):
+                self.assertIsNone(git_ops.parse_check_attr_z(stdout[:cut]))
+
+    @BOUNDED
+    @given(rows=st.lists(st.tuples(ATTR_PATH, ATTR_VALUE), min_size=1, max_size=4), attr=st.binary(max_size=20))
+    def test_check_attr_parser_rejects_foreign_attributes(self, rows: list[tuple[bytes, bytes]], attr: bytes) -> None:
+        if attr == b"linguist-generated" or b"\0" in attr:
+            return
+        stdout = b"".join(p + b"\0" + attr + b"\0" + v + b"\0" for p, v in rows)
+        self.assertIsNone(git_ops.parse_check_attr_z(stdout))
+
+
+generated = _load("repos.generated")
+ARGV_ELEMENT = st.one_of(st.text(max_size=6), st.sampled_from(["-x", " bun ", "a\nb", "\x00", "\x7f", "\x85", " "]))
+INDEX_PATH = st.binary(min_size=1, max_size=10).filter(lambda b: b"\0" not in b and b"\t" not in b)
+INDEX_ENTRY = st.tuples(st.sampled_from([b"100644", b"100755", b"120000"]),
+                        st.text(alphabet="0123456789abcdef", min_size=40, max_size=40).map(str.encode),
+                        st.sampled_from([b"0", b"1", b"2", b"3"]))
+
+
+def _clean_argv(value: Any) -> bool:
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(a, str) and a.strip() and not any(c in a for c in "\0\n\r\t\x7f\x85") for a in value)
+            and value[0] == value[0].strip() and not value[0].startswith("-"))
+
+
+class TestGeneratedRebuildProperties(unittest.TestCase):
+    @BOUNDED
+    @given(value=st.one_of(st.lists(ARGV_ELEMENT, max_size=4), ARGV_ELEMENT, st.none(), st.booleans(), st.integers(),
+                           st.lists(st.one_of(st.none(), st.integers(), st.booleans(), ARGV_ELEMENT), max_size=3)))
+    def test_rebuild_command_validation_is_fail_closed(self, value: Any) -> None:
+        try:
+            argv = config.strict_generated_rebuild_command(value, source="generated_rebuild_command")
+        except ValueError:
+            self.assertFalse(_clean_argv(value) and all(not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in a)
+                                                        for a in value))
+        else:
+            self.assertTrue(_clean_argv(value))
+            self.assertEqual(argv, list(value))
+            self.assertFalse(any(ord(c) < 32 or 127 <= ord(c) < 160 for a in argv for c in a))
+            self.assertEqual(config.strict_generated_rebuild_command(argv, source="x"), argv)
+
+    @BOUNDED
+    @given(before=st.sampled_from([None, "", "p1", "p2"]), after=st.sampled_from([None, "", "p1", "p2"]),
+           rebuilt=st.booleans(), overlap=st.booleans(), checked=st.booleans())
+    def test_restack_continuity_never_survives_generated_drift(self, before: Any, after: Any, rebuilt: bool,
+                                                               overlap: bool, checked: bool) -> None:
+        continuous = generated.restack_continuity(before, after, generated_rebuilt=rebuilt,
+                                                  generated_overlap=overlap, overlap_checked=checked)
+        if rebuilt or overlap or not checked:
+            self.assertFalse(continuous)
+        else:
+            self.assertIs(continuous, bool(before) and before == after)
+
+    @BOUNDED
+    @given(entries=st.dictionaries(INDEX_PATH, INDEX_ENTRY, max_size=5))
+    def test_ls_files_stage_parser_round_trips_and_fails_closed(self, entries: dict[bytes, Any]) -> None:
+        stdout = b"".join(b"%s %s %s\t%s\0" % (m, o, s, p) for p, (m, o, s) in entries.items())
+        stage0 = {p: (m, o) for p, (m, o, s) in entries.items() if s == b"0"}
+        unmerged = {p for p, (_, _, s) in entries.items() if s != b"0"}
+        self.assertEqual(generated.parse_ls_files_stage_z(stdout), (stage0, unmerged))
+        for cut in range(1, len(stdout)):
+            if not stdout[:cut].endswith(b"\0"):
+                self.assertIsNone(generated.parse_ls_files_stage_z(stdout[:cut]))
+        self.assertIsNone(generated.parse_ls_files_stage_z(stdout.decode("latin-1")))
+
+    @BOUNDED
+    @given(entries=st.dictionaries(INDEX_PATH, INDEX_ENTRY, min_size=1, max_size=5), data=st.data())
+    def test_index_guard_flags_exactly_changes_outside_the_allowed_paths(self, entries: dict[bytes, Any],
+                                                                         data: Any) -> None:
+        before = {p: (m, o) for p, (m, o, _) in entries.items()}
+        target = data.draw(st.sampled_from(sorted(before)))
+        allowed = data.draw(st.sets(st.sampled_from(sorted(before))))
+        changed = {**before, target: (b"100644", b"f" * 40 if before[target][1] != b"f" * 40 else b"e" * 40)}
+        dropped = {p: e for p, e in before.items() if p != target}
+        self.assertTrue(generated.index_unchanged_outside(before, before, allowed))
+        self.assertIs(generated.index_unchanged_outside(before, changed, allowed), target in allowed)
+        self.assertIs(generated.index_unchanged_outside(before, dropped, allowed), target in allowed)
+        self.assertIs(generated.index_unchanged_outside(dropped, before, allowed), target in allowed)
+        self.assertEqual(generated.index_delta(before, before), set())
+        self.assertEqual(generated.index_delta(before, changed), {target})
+        self.assertEqual(generated.index_delta(before, dropped), {target})
+        self.assertEqual(generated.index_delta(dropped, before), {target})
+
+    @BOUNDED
+    @given(tags=st.dictionaries(INDEX_PATH, st.sampled_from([b"H", b"h", b"S", b"s", b"M", b"R"]), max_size=5))
+    def test_ls_files_v_parser_round_trips_and_flags_new_visibility_tags(self, tags: dict[bytes, bytes]) -> None:
+        stdout = b"".join(b"%s %s\0" % (t, p) for p, t in tags.items())
+        self.assertEqual(generated.parse_ls_files_v_z(stdout), tags)
+        for cut in range(1, len(stdout)):
+            if not stdout[:cut].endswith(b"\0"):
+                self.assertIsNone(generated.parse_ls_files_v_z(stdout[:cut]))
+        self.assertIsNone(generated.parse_ls_files_v_z(stdout.decode("latin-1")))
+        normal = {p: b"H" for p in tags}
+        self.assertEqual(generated.flags_changed(normal, tags), {p for p, t in tags.items() if t != b"H"})
+        self.assertEqual(generated.flags_changed(tags, tags), set())
+        self.assertEqual(generated.flags_changed(tags, normal), set())
 
 
 UNIT_SLUG = st.from_regex(r"\A[a-z0-9](?:[a-z0-9-]{0,10}[a-z0-9])?\Z", fullmatch=True).filter(
@@ -839,6 +956,57 @@ class TestCloseArchiveProperties(unittest.TestCase):
         else:
             with self.assertRaises(ValueError):
                 close_archive._validate_close_pr_inputs("acme/x", pr, **kwargs)
+
+
+UNIT_SLUG = st.from_regex(r"[a-z0-9]{1,6}(-[a-z0-9]{1,6}){0,2}", fullmatch=True)
+IGNORED_DIR = st.one_of(st.sampled_from(["__pycache__", "node_modules"]), NAME.map(lambda n: "." + n))
+UNIT_ENTRY = st.sampled_from([None, "dir", "file", "bad"])
+
+
+class TestUnitScopedScenarioProperties(unittest.TestCase):
+    """`harness.schema.resolve_unit_scenario_scope`: the `holdout/<unit-slug>/` decision table."""
+
+    schema = _load("harness.schema")
+
+    @BOUNDED
+    @given(dirs=st.lists(NAME, max_size=5), kind=UNIT_ENTRY, bad=st.integers(0, 3))
+    def test_unscoped_runs_everything_regardless_of_layout(self, dirs: list[str], kind: Any, bad: int) -> None:
+        self.assertEqual(self.schema.resolve_unit_scenario_scope(None, dirs, unit_entry_kind=kind, top_bad_count=bad),
+                         {"unit": None, "mode": "all", "subdir": None, "errors": []})
+
+    @BOUNDED
+    @given(unit=UNIT_SLUG, dirs=st.lists(st.one_of(NAME, IGNORED_DIR), max_size=6), kind=UNIT_ENTRY,
+           bad=st.integers(0, 3))
+    def test_decision_table_is_total_and_fails_closed(self, unit: str, dirs: list[str], kind: Any, bad: int) -> None:
+        res = self.schema.resolve_unit_scenario_scope(unit, dirs, unit_entry_kind=kind, top_bad_count=bad)
+        partitioned = any(not self.schema.is_ignored_scenario_dir(d) for d in dirs)
+        if bad or kind == "bad":
+            expected = ("bad", None)
+        elif kind == "dir":
+            expected = ("unit", unit)
+        else:
+            expected = ("missing" if partitioned else "flat", None)
+        self.assertEqual((res["mode"], res["subdir"], res["unit"]), (*expected, unit))
+        self.assertEqual(bool(res["errors"]), res["mode"] in ("bad", "missing"))
+        for err in res["errors"]:
+            self.assertFalse(vocabulary.contains_holdout_reference(err), err)
+            self.assertEqual(vocabulary.scrub_public(err), err)
+            for d in dirs:
+                if d != unit and len(d) > 2:
+                    self.assertNotIn(d, err)
+
+    @BOUNDED
+    @given(dirs=st.lists(IGNORED_DIR, max_size=5), unit=UNIT_SLUG)
+    def test_hidden_and_cache_dirs_never_partition(self, dirs: list[str], unit: str) -> None:
+        self.assertEqual(self.schema.resolve_unit_scenario_scope(unit, dirs)["mode"], "flat")
+        self.assertTrue(all(self.schema.is_ignored_scenario_dir(d) for d in dirs))
+
+    @BOUNDED
+    @given(bad=st.one_of(st.sampled_from(["../x", "a/b", "", " ", "x\x00", "Holdout", "a_b", ".hidden"]),
+                         st.integers(), st.booleans()))
+    def test_invalid_unit_slugs_raise(self, bad: Any) -> None:
+        with self.assertRaises(ValueError):
+            self.schema.resolve_unit_scenario_scope(bad, ["a"])
 
 
 if __name__ == "__main__":

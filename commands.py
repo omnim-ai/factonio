@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sqlite3
 import sys
 from dataclasses import dataclass
@@ -20,10 +21,12 @@ from .config import (
     resolve_default_gate_verify_on_ci,
     resolve_default_publish_policy,
     resolve_gate_verify_on_ci,
+    resolve_generated_rebuild_command,
     resolve_publish_policy,
     resolve_repo_max_retries,
     resolve_rigor,
     resolve_verify_panel,
+    strict_generated_rebuild_command,
     strict_overlap_rebase_policy,
 )
 from .eval_skills import add_eval_arguments, run_eval_cli
@@ -299,6 +302,8 @@ def _print_harness_run_layer_a(res: dict[str, Any]) -> None:
     print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Black-Box Layer A "
           f"({la.get('scripts_passed', 0)}/{la.get('scripts_run', 0)} script(s) passed, "
           f"{sum(1 for s in scenarios if s.get('executable'))}/{len(scenarios)} scenario(s) executable)")
+    if res.get("unit"):
+        print(f"  unit: {res['unit']}")
     for key in ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean"):
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
@@ -450,8 +455,20 @@ def _print_restack_one(r: dict[str, Any]) -> None:
     print(f"  pushed={r.get('pushed')} retargeted={r.get('retargeted')} dry_run={r.get('dry_run')}")
     if r.get("conflict_files"):
         print(f"  Conflicting files: {', '.join(r['conflict_files'])}")
+    _print_restack_generated(r)
     if r.get("error"):
         print(f"  Error: {r['error']}")
+
+
+def _print_restack_generated(r: dict[str, Any]) -> None:
+    conflicts, overlap = r.get("generated_conflict_files") or [], r.get("generated_overlapping_files") or []
+    if conflicts:
+        kind = "generated-only" if r.get("generated_only_conflict") else "mixed"
+        print(f"  Generated conflict ({kind}): {', '.join(conflicts)}")
+    if overlap:
+        print(f"  Generated overlap (re-verify): {', '.join(overlap)}")
+    if r.get("generated_rebuilt"):
+        print("  Generated files rebuilt with generated_rebuild_command (re-verify required)")
 
 
 
@@ -700,6 +717,36 @@ def _handle_init(args: Any, as_json: bool, plugin_dir: Path) -> None:
         _print_init(res)
 
 
+_REBUILD_HELP = (
+    "Operator rebuild command for linguist-generated files, run without a shell during restack (split like a "
+    "shell, e.g. 'bun run build:desktop')"
+)
+
+
+def _parse_rebuild_command(text: str) -> list[str]:
+    """Split ``--generated-rebuild-command`` like a shell (no shell runs it later) and validate the argv."""
+    try:
+        argv = shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"--generated-rebuild-command: {exc}") from exc
+    return strict_generated_rebuild_command(argv, source="--generated-rebuild-command")
+
+
+def _rebuild_command_kwargs(args: Any) -> dict[str, Any]:
+    if getattr(args, "clear_generated_rebuild_command", False):
+        return {"generated_rebuild_command": None}
+    text = getattr(args, "generated_rebuild_command", None)
+    return {} if text is None else {"generated_rebuild_command": _parse_rebuild_command(text)}
+
+
+def _rebuild_command_label(r: dict[str, Any]) -> str:
+    try:
+        cmd = resolve_generated_rebuild_command(r)
+    except ValueError:
+        return "invalid"
+    return "none" if cmd is None else shlex.join(cmd)
+
+
 _OVERLAP_HELP = (
     "Merge Gate trunk-overlap policy: strict blocks any same-file overlap; conflicts_only allows it only when "
     "GitHub reports MERGEABLE"
@@ -718,6 +765,7 @@ def _parser_add(sub: Any) -> Any:
     )
     p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=_GATE_CI_HELP)
+    p.add_argument("--generated-rebuild-command", default=None, metavar="CMD", help=_REBUILD_HELP + ".")
     return p
 
 
@@ -736,6 +784,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     try:
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
+        policy_kwargs.update(_rebuild_command_kwargs(args))
         res = add_repo(
             args.repo,
             local_path=args.local_path,
@@ -758,6 +807,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         f" | Max fix rounds: {_max_retries_label(r)}"
     )
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
+    print(f"  Generated rebuild: {_rebuild_command_label(r)}")
 
 
 def _parser_update(sub: Any) -> Any:
@@ -801,6 +851,11 @@ def _parser_update(sub: Any) -> Any:
         default=None,
         help=_GATE_CI_HELP + " 'inherit' clears the override.",
     )
+    rebuild = p.add_mutually_exclusive_group()
+    rebuild.add_argument("--generated-rebuild-command", default=None, metavar="CMD", help=_REBUILD_HELP + ".")
+    rebuild.add_argument(
+        "--clear-generated-rebuild-command", action="store_true", help="Remove the generated rebuild command.",
+    )
     return p
 
 
@@ -814,6 +869,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     flag_map = {field: getattr(args, field, None) for field in _UPDATE_FIELDS}
     kwargs = {k: v for k, v in flag_map.items() if v is not None}
     try:
+        kwargs.update(_rebuild_command_kwargs(args))
         res = update_repo(args.repo, **kwargs)
     except (RepoNotFoundError, ValueError) as exc:
         _emit_error_and_exit(exc, as_json)
@@ -833,6 +889,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
         f" | Overlap rebase: {r.get('overlap_rebase_policy') or 'inherit'}"
         f" | CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}"
     )
+    print(f"  Generated rebuild: {_rebuild_command_label(r)}")
 
 
 def _parser_remove(sub: Any) -> Any:
@@ -871,6 +928,8 @@ def _repo_tags(r: dict[str, Any]) -> list[str]:
             tags.append(f"{label}={r[key]}")
     if r.get("effective_gate_verify_on_ci"):
         tags.append(f"ci_pre_gate={r['effective_gate_verify_on_ci']}")
+    if "generated_rebuild_command" in r:
+        tags.append("generated_rebuild=" + ("invalid" if _rebuild_command_label(r) in ("none", "invalid") else "on"))
     return tags
 
 
@@ -1074,6 +1133,8 @@ def _parser_verify(sub: Any) -> Any:
                     help="The change touches no UI: a passing pure-core Phase 3a receipt may earn the fast path.")
     p.add_argument("--impl-card-id", default=None, help="Parent Implementation card id.")
     p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Black-Box card.")
+    p.add_argument("--unit", default=None,
+                   help="Unit slug: scope Phase 3a and the Black-Box card to holdout/<unit>/ and stamp `- Unit:`.")
     return p
 
 
@@ -1082,6 +1143,8 @@ def _print_verify(res: dict[str, Any]) -> None:
     sha = (res.get("head_sha") or "")[:12] or "unpinned"
     print(f"Phase 3a: {res.get('phase_3a_status')} for {res.get('repo')} {target} at {sha}"
           f" (receipt {res.get('phase_3a_decision_id') or 'none'}, CI pre-gate {res.get('gate_verify_on_ci')})")
+    if res.get("unit"):
+        print(f"  unit: {res['unit']}")
     for reason in res.get("phase_3a_reasons") or res.get("reasons") or []:
         print(f"  - {reason}")
     for err in [*(res.get("public_errors") or []), *(res.get("scenario_symptom_errors") or [])]:
@@ -1101,7 +1164,7 @@ def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
             args.repo, args.tenant, args.pr_number, branch=args.branch, base_branch=args.base_branch,
             head_sha=args.head_sha, impl_card_id=args.impl_card_id, run_hint=args.run_hint, rigor=args.rigor,
             gate_verify_on_ci=args.gate_verify_on_ci, deterministic_only=bool(args.deterministic_only),
-            has_ui=args.has_ui,
+            has_ui=args.has_ui, unit=getattr(args, "unit", None),
         )
     except ValueError as exc:
         _emit_error_and_exit(exc, as_json)
@@ -1150,6 +1213,16 @@ def _overlap_waived_suffix(drift: dict[str, Any]) -> str:
     return " overlap_waived=True" if drift.get("overlap_waived") else ""
 
 
+def _generated_overlap_note(drift: dict[str, Any]) -> Optional[str]:
+    generated = drift.get("generated_overlapping_files") or []
+    if generated:
+        only = "generated only" if drift.get("generated_only_overlap") else "mixed with hand-authored files"
+        return f"  Generated overlap ({only}; rebuild after rebase): " + ", ".join(str(f) for f in generated[:10])
+    if drift.get("has_overlap") and drift.get("generated_attr_checked") is False:
+        return "  Generated overlap: linguist-generated lookup failed; overlap is not waived"
+    return None
+
+
 def _print_pr_gate_signals(res: dict[str, Any]) -> None:
     if res.get("approval_gates"):
         print(f"  Approval gates: {', '.join(res['approval_gates'])}")
@@ -1163,6 +1236,9 @@ def _print_pr_gate_signals(res: dict[str, Any]) -> None:
             f"  Trunk drift: policy={drift.get('policy')} rebase_required={bool(drift.get('rebase_required'))}"
             f" ahead={drift.get('trunk_commits_ahead')}" + _overlap_waived_suffix(drift)
         )
+        note = _generated_overlap_note(drift)
+        if note:
+            print(note)
     cont = res.get("patch_continuity")
     if isinstance(cont, dict):
         print(f"  Patch continuity: continuous={bool(cont.get('continuous'))} ({cont.get('reason') or cont.get('error')})")
@@ -1567,6 +1643,9 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--holdout-dir", dest="holdout_dir", default=None,
                    help="run-layer-a: hidden scenario directory; executable .py/.js/.mjs/.cjs scripts run, prose "
                    "scenarios are classified only.")
+    p.add_argument("--unit", default=None,
+                   help="run-layer-a: Unit slug; run only <holdout-dir>/<unit>/ (flat dirs run whole; a unit-partitioned "
+                   "dir without it fails closed).")
     p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
                    help="prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout in seconds.")
     return p
@@ -1600,7 +1679,7 @@ def _run_harness_run_layer_a(args: Any) -> dict[str, Any]:
     if not getattr(args, "holdout_dir", None):
         raise ValueError("harness run-layer-a requires --holdout-dir <dir>")
     return run_blackbox_layer_a(args.repo, holdout_dir=args.holdout_dir, base_ref=args.base_ref,
-                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
+                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT), unit=getattr(args, "unit", None))
 
 
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {

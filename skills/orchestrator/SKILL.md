@@ -47,7 +47,7 @@ When Definition reports `has_ui: true` (or the user asks) and `design_provider` 
 
 ### 4. Isolated Parallel Verification
 
-1. For a finished PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha)`. Verification has two stages:
+1. For a finished PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha, unit)`. Verification has two stages:
    - **Phase 3a (Deterministic Gate, zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `deterministic_verify` receipt in `trail.db`. `fail` / `pending` fails fast with zero cards: route `public_errors` (or opaque `scenario_symptom_errors`) to a fix round.
    - **Phase 3b (AI Verification):** `factonio:verify-diff` (Code Check: `spec.md` + diff, never `holdout/`) and `factonio:verify-blackbox` (Behavior Check, Layer B only: artifact + acceptance + `holdout/`, never source); neither repeats Phase 3a checks.
 2. `.factonio/verify.md` goes to Black-Box as the playbook and to Implementation as the contract, never to Diff Check. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh on `severity: stale`.
@@ -85,7 +85,7 @@ When Definition reports `has_ui: true` (or the user asks) and `design_provider` 
    - **Tiered trunk drift:** read `trunk_drift.policy`; `clean`, `disjoint`, `lockfile_only` never block; `overlap_rebase_required` and `workflow_rebase_required` are Tier 1; repo `overlap_rebase_policy: conflicts_only` turns overlap into `overlap_allowed` only when GitHub reports `MERGEABLE`.
      - **Rebase escalation cap:** before a **3rd rebase on the same PR**, stop rebasing and escalate to the user.
      - **Merge-result check on disjoint drift:** test the merge result when trunk touched used callers or APIs.
-5. **Stacked PRs:** merge the parent, then `factonio_restack_pr(repo, parent_pr=...)`. Gate stacks with `factonio_pr_gate(repo, stack_pr_numbers=[...])` (CLI `--stack 12,13,14`) and merge only the bottom of `contiguous_ready_run`; `allow_stacked_merge: true` only for a deliberate, logged parent-branch merge.
+5. **Stacked PRs:** merge the parent, then `factonio_restack_pr(repo, parent_pr=...)`. Generated overlap/rebuild forces re-verify. Gate stacks with `factonio_pr_gate(repo, stack_pr_numbers=[...])` (CLI `--stack 12,13,14`) and merge only the bottom of `contiguous_ready_run`; `allow_stacked_merge: true` only for a deliberate, logged parent-branch merge.
 6. `merge_policy` `auto` calls `factonio_merge_pr(repo, pr_number, expected_head_sha=...)` after both passes; `ask` presents PR, checks, verdicts, and limits and waits.
 7. **Live merge readback:** report merged only on live `MERGED`; report `queued` as queued; report `local_synced`.
 

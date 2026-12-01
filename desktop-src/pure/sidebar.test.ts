@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import {
   UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, phase1Strip, retryChip,
-  SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
+  SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
 } from './sidebar'
 import { partitionWorkstreamUnits, wsBadge } from './workstreams'
@@ -410,5 +410,33 @@ describe('verdictLabel / calloutKindLabel', () => {
       ['triage', 'Triage'], ['missing', 'Missing'], ['disagree', 'Disagree'], ['Missing', 'Missing'], ['advisory', 'Advisory'], ['constructor', 'Constructor'], ['', ''], [null, '']
     ]
     for (const [v, want] of cases) expect(calloutKindLabel(v)).toBe(want)
+  })
+})
+
+describe('sidebarCardsRequest', () => {
+  const UNFOCUSED = { enabled: false, queryKey: ['factonio', 'cards', '__unfocused__'], path: null } as const
+  test('blank, missing or non-string sessions disable the query with no path', () => {
+    for (const v of [null, undefined, '', ' ', '\t\n ', 0, 1, true, {}, [], ['sess'], { toString: () => 'sess' }]) {
+      expect(sidebarCardsRequest(v)).toEqual(UNFOCUSED)
+    }
+  })
+  test('a focused session is trimmed and URI-encoded into a scoped path', () => {
+    expect(sidebarCardsRequest('sess_a')).toEqual({ enabled: true, queryKey: ['factonio', 'cards', 'sess_a'], path: '/cards?session_id=sess_a' })
+    expect(sidebarCardsRequest('  sess b&c=d#e?f/ ')).toEqual({ enabled: true, queryKey: ['factonio', 'cards', 'sess b&c=d#e?f/'], path: '/cards?session_id=sess%20b%26c%3Dd%23e%3Ff%2F' })
+    expect(sidebarCardsRequest('all').path).toBe('/cards?session_id=all')
+  })
+  test('property: every request is either disabled or scoped to the trimmed session', () => {
+    fc.assert(fc.property(fc.oneof(fc.string(), fc.anything()), (v: unknown) => {
+      const req = sidebarCardsRequest(v)
+      const id = typeof v === 'string' ? v.trim() : ''
+      if (!id) {
+        expect(req).toEqual(UNFOCUSED)
+        return
+      }
+      expect(req.enabled).toBe(true)
+      expect(req.queryKey).toEqual(['factonio', 'cards', id])
+      expect(req.path).toBe(`/cards?session_id=${encodeURIComponent(id)}`)
+      expect(decodeURIComponent(req.path!.slice('/cards?session_id='.length))).toBe(id)
+    }), FC)
   })
 })

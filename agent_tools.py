@@ -134,7 +134,11 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # An omitted publish_policy / overlap_rebase_policy / gate_verify_on_ci inherits. An explicit publish_policy null
     # fails closed in add_repo; an explicit overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit"
     # clear only on update), checked here before add_repo touches gh or disk.
-    policy_kwargs = {k: args[k] for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci") if k in args}
+    policy_kwargs = {
+        k: args[k]
+        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "generated_rebuild_command")
+        if k in args
+    }
     if "overlap_rebase_policy" in policy_kwargs:
         strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
     return add_repo(
@@ -145,6 +149,13 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         clone=bool(args.get("clone", True)),
         **policy_kwargs,
     )
+
+
+_REBUILD_COMMAND_HELP = (
+    "Operator-owned argv (no shell) that rebuilds linguist-generated files when a restack hits a conflict "
+    "in generated files only; e.g. ['bun', 'run', 'build:desktop']. Never read from the PR branch."
+)
+_REBUILD_COMMAND_ITEMS: dict[str, Any] = {"type": "string", "minLength": 1}
 
 
 _ADD_REPO_TOOL = ToolSpec(
@@ -182,6 +193,12 @@ _ADD_REPO_TOOL = ToolSpec(
                 "enum": list(GATE_VERIFY_ON_CI_POLICIES),
                 "description": _GATE_VERIFY_ON_CI_HELP + " Omit to inherit the global default.",
             },
+            "generated_rebuild_command": {
+                "type": "array",
+                "items": _REBUILD_COMMAND_ITEMS,
+                "minItems": 1,
+                "description": _REBUILD_COMMAND_HELP + " Omit for none.",
+            },
         },
         "required": ["repo"],
     },
@@ -205,10 +222,10 @@ _UPDATE_REPO_TOOL = ToolSpec(
     description=(
         "Update settings of an already-registered Factonio repository. Only fields you pass are changed: "
         "merge_policy, publish_policy, max_fix_rounds, default_branch, design_provider, design_approval, "
-        "default_rigor, overlap_rebase_policy, gate_verify_on_ci. Pass "
+        "default_rigor, overlap_rebase_policy, gate_verify_on_ci, generated_rebuild_command. Pass "
         "'inherit' (or null) for design_provider/design_approval/default_rigor/overlap_rebase_policy/gate_verify_on_ci "
         "to clear the "
-        "per-repo override and use the global default."
+        "per-repo override and use the global default; null clears generated_rebuild_command."
     ),
     parameters={
         "type": "object",
@@ -254,6 +271,12 @@ _UPDATE_REPO_TOOL = ToolSpec(
                 "type": "string",
                 "enum": [*GATE_VERIFY_ON_CI_POLICIES, "inherit"],
                 "description": _GATE_VERIFY_ON_CI_HELP + " 'inherit' clears the override.",
+            },
+            "generated_rebuild_command": {
+                "type": ["array", "null"],
+                "items": _REBUILD_COMMAND_ITEMS,
+                "minItems": 1,
+                "description": _REBUILD_COMMAND_HELP + " null clears it.",
             },
         },
         "required": ["repo"],
@@ -710,7 +733,8 @@ _EVALUATE_ARENA_TOOL = ToolSpec(
 def _tool_status(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     res = workstream_status(
         tenant=args.get("tenant"),
-        session_id=None if args.get("all") else kwargs.get("session_id"),
+        # An explicit tenant inspects that workstream from any chat; the session scope applies otherwise.
+        session_id=None if args.get("all") or args.get("tenant") else kwargs.get("session_id"),
     )
     res["repos"] = list(list_repos().keys())
     res["models"] = resolve_all_phase_models(repo_slug=args.get("repo"))
@@ -953,7 +977,14 @@ def _harness_run_layer_a(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     if not args.get("holdout_dir"):
         raise ValueError("action=run-layer-a requires holdout_dir")
     return run_blackbox_layer_a(repo, holdout_dir=args["holdout_dir"], base_ref=args.get("base_ref") or None,
-                                timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
+                                timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT), **_unit_arg(args))
+
+
+def _unit_arg(args: dict[str, Any]) -> dict[str, Any]:
+    """A present ``unit`` key is forwarded raw (an explicit ``null`` is refused), so the domain fails closed on it."""
+    if "unit" in args and args["unit"] is None:
+        raise ValueError("unit must be a Unit slug string when given; omit it to run every scenario")
+    return _present(args, "unit")
 
 
 def _harness_show(repo: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1120,6 +1151,9 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                           "description": "verify-trace: override the config's repo-relative `.qnt` spec_path."},
             "holdout_dir": {"type": "string", "description": "run-layer-a (required): hidden scenario directory; "
                             "executable scripts run, prose scenarios are classified only."},
+            "unit": {"type": "string", "description": "run-layer-a: Unit slug (lowercase kebab-case); run only "
+                     "holdout_dir/<unit>/ (a flat holdout_dir runs whole; a unit-partitioned one without it fails "
+                     "closed)."},
             "timeout": {"type": "integer", "minimum": 1,
                         "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
                         "in seconds."},

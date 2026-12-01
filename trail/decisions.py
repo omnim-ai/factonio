@@ -21,6 +21,7 @@ from ..validators import (
     require_clean_str,
     validate_full_sha,
     validate_pr_number,
+    validate_unit_slug,
 )
 from ..vocabulary import (
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
@@ -566,9 +567,11 @@ _GateKey = tuple[str, str, tuple[str, Any]]  # (tenant, canonical repo slug, (ta
 
 
 def _receipt_lookup_target(
-    target_mode: Any, head_sha: Any, pr_number: Any, branch: Any, base_branch: Any
+    target_mode: Any, head_sha: Any, pr_number: Any, branch: Any, base_branch: Any, unit: Any = None
 ) -> dict[str, Any]:
-    """Validated exact-target filter for a receipt lookup; ``ValueError`` on any malformed input."""
+    """Validated exact-target filter for a receipt lookup; ``ValueError`` on any malformed input.
+
+    ``unit`` always filters: a scoped receipt matches only its own unit and ``None`` only unscoped (legacy) receipts."""
     if target_mode not in ("pr", "local"):
         raise ValueError(f"target_mode must be 'pr' or 'local'; got {target_mode!r}")
     target: dict[str, Any] = {"target_mode": target_mode, "head_sha": validate_full_sha(head_sha, "head_sha")}
@@ -580,6 +583,7 @@ def _receipt_lookup_target(
     require_clean_str(base_branch, "base_branch", optional=True, non_empty=True)
     if base_branch is not None:
         target["base_branch"] = base_branch
+    target["unit"] = None if unit is None else validate_unit_slug(unit)
     return target
 
 
@@ -593,16 +597,19 @@ def find_deterministic_verify_receipt(
     branch: Optional[str] = None,
     base_branch: Optional[str] = None,
     db_path: Optional[Path] = None,
+    unit: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``deterministic_verify`` row for exactly ``(tenant, repo, target, head_sha)``.
+    """The newest non-superseded ``deterministic_verify`` row for exactly ``(tenant, repo, target, head_sha, unit)``.
 
     Its ``evidence`` is the Phase 3a receipt; whether it *passes* is for
     `formal_verification.validate_deterministic_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
-    unreadable `trail.db` yields ``None`` and is never created. ``ValueError`` on a malformed tenant / repo / target.
+    unreadable `trail.db` yields ``None`` and is never created. ``unit`` matches strictly: a ``unit="a"`` lookup never
+    returns a ``"b"`` or unscoped receipt, and ``unit=None`` only an unscoped one. ``ValueError`` on a malformed
+    tenant / repo / target / unit.
     """
     require_clean_str(tenant, "tenant", non_empty=True)
     require_clean_str(repo_slug, "repo_slug", non_empty=True)
-    target = _receipt_lookup_target(target_mode, head_sha, pr_number, branch, base_branch)
+    target = _receipt_lookup_target(target_mode, head_sha, pr_number, branch, base_branch, unit)
     raw_slug = repo_slug.strip()
     rows = _read_rows_ro(
         resolve_db_path(db_path),

@@ -81,7 +81,7 @@ Tear down everything Launch and Drive started.
 
 ### Discovered surfaces
 
-- HTTP routes: `GET /cards`, `GET /doctor`, `GET /metrics`, `GET /metrics/history`, `GET /models`, `GET /repos`, `GET /status`, `GET /trail`, `GET /trail/audit`, `GET /trail/{decision_id}`, `GET /workstreams/{tenant}/report`, `PATCH /repos/{slug}`, `POST /arenas/evaluate`, `POST /panels/evaluate`, `POST /publish-pr`, `POST /repos/{slug}/harness/audit`, `POST /trail/decisions`, `POST /workstreams/{tenant}/archive`
+- HTTP routes: `GET /cards`, `GET /doctor`, `GET /metrics`, `GET /metrics/history`, `GET /models`, `GET /repos`, `GET /repos/{slug}`, `GET /status`, `GET /trail`, `GET /trail/audit`, `GET /trail/{decision_id}`, `GET /workstreams/{tenant}/report`, `PATCH /repos/{slug}`, `POST /arenas/evaluate`, `POST /panels/evaluate`, `POST /publish-pr`, `POST /repos/{slug}/harness/audit`, `POST /trail/decisions`, `POST /workstreams/{tenant}/archive`
 - CLI commands: `add`, `archive`, `arena`, `close-pr`, `doctor`, `eval`, `harness`, `init`, `issues`, `list`, `metrics`, `models`, `panel`, `pr-gate`, `publish-pr`, `remove`, `restack`, `start`, `status`, `trail`, `update`, `verify`, `worktrees`
 
 ## Feature Map
