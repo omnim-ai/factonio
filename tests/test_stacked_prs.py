@@ -271,7 +271,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             assert plain_task and stacked_task and plain_task.body and stacked_task.body
             self.assertNotIn("Target base branch", plain_task.body)
             self.assertNotIn("Stacked PR", plain_task.body)
-            self.assertIn("## Work Unit\nDo A\n\n## Information Barrier", plain_task.body)
+            self.assertIn("## Unit\nDo A\n\n## Information Barrier", plain_task.body)
             self.assertEqual(stacked_task.branch_name, branch)
             self.assertIn("- Target base branch: `feat/parent`", stacked_task.body)
             self.assertIn("- Stack parent PR: `acme/sample#5`", stacked_task.body)

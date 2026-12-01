@@ -1,17 +1,22 @@
 import type { Card, LocalTarget, LocalVerification, PublishEligibility, PublishForm, PublishPanel, PublishRequestBody, PublishTarget, SaveError } from '../types/domain'
 import { FULL_SHA_RE, GH_SLUG, HEX_SHA, barrierStr, fieldOf, isPlainRecord, recordOr, stripTag } from './barrier'
 import { TENANT_SLUG_RE } from './constants'
-import { low, plural, shortSha, verdictTone } from './formatters'
+import { low, normalizeWirePhase, plural, shortSha, verdictTone } from './formatters'
 
 type WsCards = (Card | null | undefined)[] | null | undefined
 
 type Panels = PublishPanel[] | null | undefined
 
+const isVerifyPhase = (phase: unknown) => {
+  const p = normalizeWirePhase(phase)
+  return p === 'verify-diff' || p === 'verify-blackbox'
+}
+
 // A verify lane (Code Check / Behavior Check) of the same unpublished branch at exactly this head.
 function isLocalLaneFor(c: Card | null | undefined, target: LocalTarget, sha: string, repo: string): c is Card {
   if (!c) return false
   const lt = c.local_target
-  if (!lt || (c.phase !== 'verify-diff' && c.phase !== 'verify-blackbox')) return false
+  if (!lt || !isVerifyPhase(c.phase)) return false
   return lt.branch === target.branch && low(lt.head_sha) === sha && (!repo || !lt.repo || low(lt.repo) === repo)
 }
 
@@ -24,7 +29,7 @@ function panelVerification(panelIds: Set<unknown>, panels: Panels, lanes: Card[]
 }
 
 function standardVerification(standard: Card[], lanes: Card[]): LocalVerification {
-  const passed = (ph: string) => standard.some(c => c.phase === ph && c.status === 'done' && verdictTone(c.verdict) === 'pass')
+  const passed = (ph: string) => standard.some(c => normalizeWirePhase(c.phase) === ph && c.status === 'done' && verdictTone(c.verdict) === 'pass')
   const allDone = standard.every(c => c.status === 'done' && verdictTone(c.verdict) === 'pass')
   if (passed('verify-diff') && passed('verify-blackbox') && allDone) return { verified: true, mode: 'standard', label: 'Code Check PASS · Behavior Check PASS', reason: '', lanes }
   return { verified: false, mode: 'standard', label: 'verifying', reason: 'Code Check and Behavior Check must both pass at this head.', lanes }
@@ -66,7 +71,7 @@ function publishTargetOf(t: Record<string, unknown>): PublishTarget | null {
 export function publishEligibility(card: Card | null | undefined, wsCards: WsCards, panels: Panels): PublishEligibility {
   if (!card || !isPlainRecord(card.local_target)) return { eligible: false, reason: 'no-local-target' }
   if (card.pr) return { eligible: false, reason: 'has-pr' }
-  if (card.phase === 'verify-diff' || card.phase === 'verify-blackbox') return { eligible: false, reason: 'verify-card' }
+  if (isVerifyPhase(card.phase)) return { eligible: false, reason: 'verify-card' }
   const target = publishTargetOf(card.local_target)
   if (!target) return { eligible: false, reason: 'invalid-target' }
   if (!target.repo) return { eligible: false, reason: 'unknown-repo', target }

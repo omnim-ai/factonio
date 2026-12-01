@@ -1,7 +1,7 @@
 import type { ArenaCandidate, ArenaJudge, Card, Evidence, LooseCard, LooseCards, ModelsStatusPayload, PanelBucket, PanelDissent, PanelLane, PanelReadiness, TrailDecision, WorkstreamArena, WorkstreamMode, WorkstreamPanel } from '../types/domain'
 import { arrayOr, barrierStr, fieldOf, isPlainRecord, safeBasename } from './barrier'
 import { REJECT_VERDICTS, WORKSTREAM_KINDS } from './constants'
-import { formatPhaseModelLabel, groupBy, plural, trailMs } from './formatters'
+import { formatPhaseModelLabel, groupBy, normalizeWirePhase, plural, trailMs } from './formatters'
 
 // GET /models verify_panel readiness: ready | incomplete | unconfigured (null when absent).
 export function panelReadiness(data: ModelsStatusPayload | null | undefined): PanelReadiness | null {
@@ -97,7 +97,8 @@ const laneIdList = (v: unknown): string[] => (Array.isArray(v) ? v.map(laneIdOf)
 
 const laneCount = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0)
 
-const SPAWN_LANE_KEYS = ['verify_diff_task_id', 'verify_blackbox_task_id', 'task_id']
+// Canonical Code Check / Behavior Check lane ids first, then the legacy keys older rows carry.
+const SPAWN_LANE_KEYS = ['verify_code_task_id', 'verify_behavior_task_id', 'verify_diff_task_id', 'verify_blackbox_task_id', 'task_id']
 
 // Adds the lanes one spawn_verify row recorded to `ids`; returns its expected lane count.
 function addSpawnLanes(ev: Evidence, ids: Set<string>) {
@@ -240,7 +241,9 @@ export function computeWorkstreamPanels(wsCards: LooseCards, trailDecisions: unk
   return out.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
 }
 
-export const mixedPhases = (lanes: readonly { phase?: unknown }[]) => new Set(lanes.map(l => l.phase)).size > 1
+// Canonical and legacy spellings of one phase are not mixed; non-string phases stay distinct as before.
+export const mixedPhases = (lanes: readonly { phase?: unknown }[]) =>
+  new Set(lanes.map(l => (typeof l.phase === 'string' ? normalizeWirePhase(l.phase) : l.phase))).size > 1
 
 // A clean pass (no disagreement, no missing lanes) folds to a 1-line summary strip.
 export const isCompactPanel = (p: WorkstreamPanel | null | undefined) => !!p && p.consensus === 'pass' && !p.hasDisagreement && !(p.missingLaneIds || []).length && !p.reason

@@ -1,13 +1,19 @@
 import type { PanelMember, PhaseModel } from '../types/domain'
 import { fieldOf, recordOr } from './barrier'
-import { PAGE_TABS, PHASE_DISPLAY, PHASE_ORDER, REJECT_VERDICTS, SHA_SHORT } from './constants'
+import { PAGE_TABS, PHASE_DISPLAY, PHASE_ORDER, REJECT_VERDICTS, SHA_SHORT, WIRE_PHASE_ALIASES } from './constants'
 
 export function auxModelRoute(phase: string) {
   return `/settings?tab=config:model&aux=factonio_${phase}`
 }
 
-export function phaseDisplayLabel(phase: unknown): string {
+/** Canonical wire phase (`build`, `verify-code`, `verify-behavior`) -> its legacy key; other strings unchanged, non-strings ''. */
+export function normalizeWirePhase(phase: unknown): string {
   const s = typeof phase === 'string' ? phase : ''
+  return Object.hasOwn(WIRE_PHASE_ALIASES, s) ? WIRE_PHASE_ALIASES[s]! : s
+}
+
+export function phaseDisplayLabel(phase: unknown): string {
+  const s = normalizeWirePhase(phase)
   return Object.hasOwn(PHASE_DISPLAY, s) ? PHASE_DISPLAY[s]! : s
 }
 

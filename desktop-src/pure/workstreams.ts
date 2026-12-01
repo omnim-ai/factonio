@@ -3,7 +3,7 @@ import { ANSI_RE, GH_PR_URL, GH_SLUG, arrayOr, barrierStr, cardText, fieldOf, ne
 import { latestCard, posInt } from './cards'
 import { resolveUnitPhase3a } from './checks'
 import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, TENANT_SLUG_RE, WS_RANK } from './constants'
-import { groupBy, low, plural, verdictTone, wsName } from './formatters'
+import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
 import { PANEL_NODE } from './panels'
 import { publishEligibility } from './publish'
 import { designApprovalState } from './trail'
@@ -45,6 +45,9 @@ function cardRank(c: Card, wsCards: LooseCards) {
 // No title parsing anywhere (spec non-goal).
 const UNIT_PHASES: ReadonlySet<unknown> = new Set(['implement', 'verify-diff', 'verify-blackbox'])
 
+// A card's phase with canonical wire names (`build`, `verify-code`, `verify-behavior`) folded onto legacy ones.
+const phaseOf = (c: { phase?: unknown } | null | undefined) => normalizeWirePhase(c?.phase)
+
 const byChrono = (a: Card, b: Card) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? '').localeCompare(String(b.id ?? ''))
 
 function cardIndex(cards: unknown): Map<string, Card> {
@@ -60,7 +63,7 @@ function prUnitKey(pr: PrRef | null | undefined) {
 
 type CardsById = Map<string, Card> | Readonly<Record<string, unknown>> | null | undefined
 
-const isUnitCard = (card: LooseCard): card is Card => !!card && typeof card === 'object' && UNIT_PHASES.has(card.phase)
+const isUnitCard = (card: LooseCard): card is Card => !!card && typeof card === 'object' && UNIT_PHASES.has(phaseOf(card))
 
 // `pr:<repo_lower>#<n>`, else `local:<branch>`, else null.
 function targetUnitKey(card: Card) {
@@ -85,7 +88,7 @@ function unitSlug(card: Card) {
 function canInheritParent(node: Card, parent: Card, active: string | null) {
   const parentUnit = unitSlug(parent)
   if (active && parentUnit && active !== parentUnit) return false
-  if (node.phase !== 'implement' || parent.phase !== 'implement') return true
+  if (phaseOf(node) !== 'implement' || phaseOf(parent) !== 'implement') return true
   if (active || parentUnit) return active === parentUnit
   return targetUnitKey(parent) === null
 }
@@ -107,7 +110,7 @@ function resolveUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, 
   seen.add(String(card.id))
   const inherited = parentUnitKey(card, byId, seen, active)
   if (inherited) return inherited
-  return card.phase === 'implement' ? `card:${card.id}` : 'unlinked'
+  return phaseOf(card) === 'implement' ? `card:${card.id}` : 'unlinked'
 }
 
 // `pr:<repo_lower>#<n>` → `local:<branch>` → (a targetless card inherits a parent unit card's
@@ -144,7 +147,7 @@ function unitCardsOf(c: LooseCard, wsCards: LooseCards) {
 // `o` supersedes `card`'s verdict: a strictly newer implement card or same-phase card, never a panel peer.
 function supersedes(o: unknown, card: Card) {
   return isCardObj(o) && o !== card && o.id !== card.id &&
-    (o.phase === 'implement' || o.phase === card.phase) && byChrono(o, card) > 0 &&
+    (phaseOf(o) === 'implement' || phaseOf(o) === phaseOf(card)) && byChrono(o, card) > 0 &&
     !(card.panel_id && o.panel_id === card.panel_id)
 }
 
@@ -213,12 +216,12 @@ function roundIndexOf(c: Card, roundOf: Map<string, number>, impls: readonly Car
 // links to via `parents`, else the newest implement card created before it.
 export function computeUnitRounds(unitCards: LooseCards): UnitRound[] {
   const cards = (Array.isArray(unitCards) ? unitCards : []).filter(isCardObj).sort(byChrono)
-  const impls = cards.filter(c => c.phase === 'implement')
+  const impls = cards.filter(c => phaseOf(c) === 'implement')
   if (!impls.length) return cards.length ? [{ index: 0, label: 'Round 1', implCard: null, verifyCards: cards, cards }] : []
   const rounds: UnitRound[] = impls.map((implCard, index) => ({ index, label: index === 0 ? 'Round 1' : `Retry ${index}`, implCard, verifyCards: [], cards: [implCard] }))
   const roundOf = new Map(impls.map((c, i) => [String(c.id), i]))
   for (const c of cards) {
-    if (c.phase === 'implement') continue
+    if (phaseOf(c) === 'implement') continue
     const i = roundIndexOf(c, roundOf, impls)
     rounds[i]!.verifyCards.push(c)
     rounds[i]!.cards.push(c)
@@ -238,7 +241,7 @@ function phaseLanes(cs: Card[]): Card[] {
 // shared by the flow chart, the unit's panel hold and its panel strip.
 export function activeVerifyLanes(round: unknown): VerifyLanes {
   const vc = arrayOr(fieldOf(round, 'verifyCards')).filter(isCardObj)
-  const lanesOf = (ph: VerifyPhase) => phaseLanes(vc.filter(c => c.phase === ph))
+  const lanesOf = (ph: VerifyPhase) => phaseLanes(vc.filter(c => phaseOf(c) === ph))
   return { 'verify-diff': lanesOf('verify-diff'), 'verify-blackbox': lanesOf('verify-blackbox') }
 }
 
@@ -348,7 +351,7 @@ function buildNodeState(impls: readonly Card[], cards: readonly LooseCard[], pan
 export function computeUnitFlow(unit: UnitFlowInput | null | undefined, panels: UnitPanels, isMerged: unknown, maxFixRounds: unknown, checks: UnitChecks | null = null): UnitFlow {
   const { cards, rounds } = flowCards(unit)
   const active = activeVerifyLanes(rounds[rounds.length - 1])
-  const impls = cards.filter((c): c is Card => !!c && c.phase === 'implement')
+  const impls = cards.filter((c): c is Card => !!c && phaseOf(c) === 'implement')
   const ck = checks && typeof checks === 'object' ? checks : null
   const x: VerifyNodeCtx = { active, cards, rounds, panels, isMerged, ck }
   const diff = verifyNodeState('verify-diff', x)
@@ -404,7 +407,7 @@ function attentionStatus(cards: readonly Card[], wsCards: LooseCards): UnitStatu
 }
 
 function runningStatus(running: Card): UnitStatusView {
-  const impl = running.phase === 'implement'
+  const impl = phaseOf(running) === 'implement'
   return { state: 'running', tone: 'info', badge: impl ? 'Building' : 'Verifying', word: impl ? 'building' : 'verifying' }
 }
 
@@ -465,7 +468,7 @@ const wsGates = (wsMeta: unknown) => fieldOf(recordOr(wsMeta), 'deterministic_ga
 function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuildOpts): Unit {
   const kind = unitKindOf(key)
   const pr = unitPr(key, cards)
-  const impls = cards.filter(c => c.phase === 'implement')
+  const impls = cards.filter(c => phaseOf(c) === 'implement')
   const titleCard = impls[0] || cards[0]
   const rounds = computeUnitRounds(cards)
   const merged = kind === 'pr' && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows)
@@ -633,8 +636,9 @@ export function matchStatus(c: Card, f: string, wsCards: LooseCards) {
 
 function matchPhase(c: Card, f: string) {
   if (f === 'all') return true
-  if (f === 'verify') return c.phase === 'verify-diff' || c.phase === 'verify-blackbox'
-  return c.phase === f
+  const p = phaseOf(c)
+  if (f === 'verify') return p === 'verify-diff' || p === 'verify-blackbox'
+  return p === f
 }
 
 /** Workstream cards by tenant (`''` for untenanted cards). */
@@ -664,7 +668,7 @@ export function groupWorkstreams(byTenant: ReadonlyMap<string, Card[]>, visible:
 export function sortCards(list: readonly Card[], wsCards: LooseCards) {
   return [...list].sort((a, b) =>
     cardRank(a, wsCards) - cardRank(b, wsCards) ||
-    (PHASE_RANK[String(a.phase)] ?? 5) - (PHASE_RANK[String(b.phase)] ?? 5) ||
+    (PHASE_RANK[phaseOf(a)] ?? 5) - (PHASE_RANK[phaseOf(b)] ?? 5) ||
     (a.created_at || 0) - (b.created_at || 0))
 }
 
@@ -678,7 +682,10 @@ const VERIFY_SPOTLIGHT_LABEL: Readonly<Record<string, string>> = { 'verify-diff'
 
 const PANEL_SUFFIX = /\s*\[panel:[^\]]+\]\s*$/i
 
-const verifySpotLabel = (phase: unknown) => (typeof phase === 'string' && Object.hasOwn(VERIFY_SPOTLIGHT_LABEL, phase) ? VERIFY_SPOTLIGHT_LABEL[phase] : null)
+const verifySpotLabel = (phase: unknown) => {
+  const p = normalizeWirePhase(phase)
+  return Object.hasOwn(VERIFY_SPOTLIGHT_LABEL, p) ? VERIFY_SPOTLIGHT_LABEL[p] ?? null : null
+}
 
 const phaseSpotLabel = (phase: unknown) => (typeof phase === 'string' && Object.hasOwn(PHASE_LABEL, phase) ? PHASE_LABEL[phase] : null) || 'task'
 
@@ -713,7 +720,7 @@ function unitTargetRefs(unit: unknown, card: Partial<Card>) {
 function hasVerifyTwin(c: Partial<Card>, cleaned: string, spotCards: unknown) {
   const same = low(cleaned)
   return arrayOr(spotCards).some(o => isCardObj(o) && o !== c &&
-    !!verifySpotLabel(o.phase) && o.phase !== c.phase && low(barrierStr(stripTag(o.title)) || '') === same)
+    !!verifySpotLabel(o.phase) && phaseOf(o) !== phaseOf(c) && low(barrierStr(stripTag(o.title)) || '') === same)
 }
 
 export function spotlightCardTitle(card: LooseCard, unit: unknown, spotCards: unknown) {

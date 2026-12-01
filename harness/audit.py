@@ -379,7 +379,7 @@ DRIFT_ACTIONS: dict[str, str] = {
         "command paths, timeouts) so the declared gates can run; do not edit product code or weaken gates to get green."
     ),
     "product_regression": (
-        "Report a product bug (e.g. a scoped `[implement]` fix card); never edit `.factonio/` to paper over "
+        "Report a product bug (e.g. a scoped `[build]` fix card); never edit `.factonio/` to paper over "
         "broken product behavior."
     ),
 }

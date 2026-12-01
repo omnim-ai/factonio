@@ -345,8 +345,8 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertEqual((res["branch"], res["base_branch"], res["head_sha"]), ("feat/x", "develop", SHA256))
             self.assertTrue(res["harness_present"])
             diff, bb = _get_task(res["verify_diff_task_id"]), _get_task(res["verify_blackbox_task_id"])
-            self.assertEqual(diff.title, "[verify:diff] acme/svc@feat/x")
-            self.assertEqual(bb.title, "[verify:blackbox] acme/svc@feat/x")
+            self.assertEqual(diff.title, "[verify:code] acme/svc@feat/x")
+            self.assertEqual(bb.title, "[verify:behavior] acme/svc@feat/x")
             stamp = f"- Local branch target: `feat/x` (base=`develop`, head=`{SHA256}`)"
             holdout = str(holdout_dir_path("t-loc"))
             for task in (diff, bb):
@@ -396,7 +396,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", "t-pr", 5, head_sha=SHA)
             self.assertEqual((res["target_mode"], res["pr_number"], res["branch"], res["base_branch"]), ("pr", 5, None, None))
             diff = _get_task(res["verify_diff_task_id"])
-            self.assertEqual(diff.title, "[verify:diff] acme/svc#5")
+            self.assertEqual(diff.title, "[verify:code] acme/svc#5")
             self.assertIn("gh pr diff 5 --repo acme/svc", diff.body)
             self.assertNotIn("Local branch target", diff.body)
 
@@ -424,8 +424,8 @@ class TestLocalVerifyCards(unittest.TestCase):
             for lane in panel["lanes"]:
                 diff, bb = _get_task(lane["verify_diff_task_id"]), _get_task(lane["verify_blackbox_task_id"])
                 with self.subTest(vendor=lane["vendor"]):
-                    self.assertEqual(diff.title, f"[verify:diff] acme/svc@feat/x [panel:{lane['vendor']}]")
-                    self.assertEqual(bb.title, f"[verify:blackbox] acme/svc@feat/x [panel:{lane['vendor']}]")
+                    self.assertEqual(diff.title, f"[verify:code] acme/svc@feat/x [panel:{lane['vendor']}]")
+                    self.assertEqual(bb.title, f"[verify:behavior] acme/svc@feat/x [panel:{lane['vendor']}]")
                     for task in (diff, bb):
                         self.assertIn(f"Verification panel: `{panel['panel_id']}`", task.body)
                         self.assertIn(f"- Local branch target: `feat/x` (base=`main`, head=`{SHA}`)", task.body)

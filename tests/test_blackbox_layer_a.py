@@ -501,7 +501,7 @@ class TestDeterministicSingleCard(unittest.TestCase):
             self.assertEqual(res["layer_a_receipt"], PASSING_RECEIPT)
             self.assertEqual(res["verification_mode"]["diff_mode"], "fast_path")
             diff = _get_task(res["verify_diff_task_id"])
-            self.assertEqual(diff.title, "[verify:diff] acme/svc#5")
+            self.assertEqual(diff.title, "[verify:code] acme/svc#5")
             self.assertIn("- Diff mode: `fast_path`", diff.body)
             self.assertNotIn("scenario-01", diff.body)
             self.assertNotIn("Layer B", diff.body)
@@ -699,16 +699,17 @@ class TestLayerAMetricsTargetMatching(unittest.TestCase):
     def test_any_target_mismatch_is_inconclusive(self):
         cases = {
             "local": (self._local, "t-loc", {"branch": "other", "base_branch": "dev", "head_sha": "d" * 40,
-                                             "verify_diff_task_id": "t_missing", "target_mode": "pr",
-                                             "pr_number": 5}),
-            "pr": (self._pr, "t-la", {"pr_number": 6, "verify_diff_task_id": "t_missing", "target_mode": "local",
-                                      "branch": "feat"}),
+                                             "verify_code_task_id": "t_missing", "verify_diff_task_id": "t_missing",
+                                             "target_mode": "pr", "pr_number": 5}),
+            "pr": (self._pr, "t-la", {"pr_number": 6, "verify_code_task_id": "t_missing",
+                                      "verify_diff_task_id": "t_missing", "target_mode": "local", "branch": "feat"}),
         }
         for kind, (make, tenant, changes) in cases.items():
             for field, value in changes.items():
                 with self.subTest(kind=kind, field=field), isolated_hermes_home() as home:
                     make(home)
-                    _supersede(tenant, **{field: value})
+                    # A legacy-only row (no canonical key) is matched through `verify_diff_task_id`.
+                    _supersede(tenant, drop=_LEGACY_ONLY_DROP.get(field, ()), **{field: value})
                     self._assert_counts(passed=0)
 
     def test_pr_head_sha_must_match_the_diff_card_expected_head(self):
@@ -803,7 +804,7 @@ class TestLayerAMetricsAssigneeScope(unittest.TestCase):
     def test_missing_diff_card_on_matching_assignee_stays_inconclusive(self):
         with isolated_hermes_home() as home:
             _spawn_local(home, verdict="pass")
-            _supersede("t-loc", verify_diff_task_id="t_missing")
+            _supersede("t-loc", verify_code_task_id="t_missing", verify_diff_task_id="t_missing")
             self.assertEqual(self._counts()[2:5], (0, 1, 0))
 
 
@@ -833,6 +834,9 @@ def _metrics_json() -> dict[str, Any]:
     code, out, err = _run_cli("metrics", "--json")
     assert code == 0, err
     return json.loads(out)
+
+
+_LEGACY_ONLY_DROP: dict[str, tuple[str, ...]] = {"verify_diff_task_id": ("verify_code_task_id",)}
 
 
 def _supersede(tenant: str, *, new_tenant: str = "", drop: tuple[str, ...] = (), **changes: Any) -> None:

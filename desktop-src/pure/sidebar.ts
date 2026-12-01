@@ -4,6 +4,7 @@ import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, Wo
 import { arrayOr, fieldOf } from './barrier'
 import { posInt } from './cards'
 import { REJECT_VERDICTS } from './constants'
+import { normalizeWirePhase } from './formatters'
 import { statusBucket } from './workstreams'
 
 /** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running. */
@@ -41,7 +42,10 @@ export const gateTone = (gate: Pick<UnitGate, 'state'> | null | undefined): Stag
 
 const PHASE_STAGE: Readonly<Record<string, UnitStage>> = { implement: 'build', 'verify-diff': 'code', 'verify-blackbox': 'behavior' }
 
-export const stageOfPhase = (phase: unknown): UnitStage | null => own(PHASE_STAGE, phase) ?? null
+export const stageOfPhase = (phase: unknown): UnitStage | null => own(PHASE_STAGE, normalizeWirePhase(phase)) ?? null
+
+/** The cards of one spine stage, whichever era (canonical or legacy) spelled their wire phase. */
+export const cardsOfStage = (cards: readonly Card[], stage: UnitStage): Card[] => cards.filter(c => stageOfPhase(c?.phase) === stage)
 
 export const isUnitStage = (v: unknown): v is UnitStage => typeof v === 'string' && (UNIT_STAGES as readonly string[]).includes(v)
 
@@ -92,7 +96,7 @@ const LANE_MARK: Readonly<Record<string, readonly [string, StageTone]>> = { pass
 
 // A lane counts as decided only once its card is done; anything else is still running (`…`).
 export function laneMarks(lanes: unknown, phase: string): LaneMark[] {
-  return arrayOr(lanes).filter(l => fieldOf(l, 'phase') === phase).map((l): LaneMark => {
+  return arrayOr(lanes).filter(l => normalizeWirePhase(fieldOf(l, 'phase')) === normalizeWirePhase(phase)).map((l): LaneMark => {
     const decided = fieldOf(l, 'status') === 'done' ? own(LANE_MARK, fieldOf(l, 'bucket')) : undefined
     const [mark, tone] = decided ?? ['…', 'run']
     return { vendor: String(fieldOf(l, 'vendor') || 'unknown'), mark, tone }

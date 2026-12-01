@@ -10,6 +10,7 @@ import { fmtDur, fmtTime, formatPhaseModelLabel, verdictTone } from '../../pure/
 import { PANEL_TONE, arenaStatusInfo, mixedPhases } from '../../pure/panels'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
+import { stageOfPhase } from '../../pure/sidebar'
 import type { Card } from '../../types/domain'
 import { ArenaCandidateChip, ArenaJudgeChip } from './ArenaStrip'
 import { CardDecisions } from './TrailStrip'
@@ -104,7 +105,7 @@ function arenaRows(c: Card, arena: DrawerArena | null, row: DrawerRow) {
 // Verify cards never show the local target they check; a malformed target shows nothing.
 function drawerLocalTarget(c: Card) {
   const t = c.local_target
-  if (!t || typeof t !== 'object' || c.phase === 'verify-diff' || c.phase === 'verify-blackbox') return null
+  if (!t || typeof t !== 'object' || stageOfPhase(c.phase) === 'code' || stageOfPhase(c.phase) === 'behavior') return null
   return t
 }
 
@@ -142,7 +143,7 @@ function cardOutcomeRows(c: Card, row: DrawerRow) {
 }
 
 export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport }: { ctx: PluginContext; card: Card; id: string; trail: ReturnType<typeof sidebarTrail>; panel: DrawerPanel | null; mode: DrawerMode | null; arena: DrawerArena | null; publish: DrawerPublish | null; onReport: (() => void) | null }) {
-  const rework = c.phase === 'implement' && Number(c.runs) > 1
+  const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
   const row: DrawerRow = (k, label, value, extra) => [
     <dt key={`${k}-t`} className={extra?.full ? 'fc-sb-full' : undefined}>{label}</dt>,
     <dd key={`${k}-d`} data-field={k} className={extra?.className}>{value}</dd>

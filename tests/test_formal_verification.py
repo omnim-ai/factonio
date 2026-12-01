@@ -983,7 +983,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             res, diff, bb = self._spawn(home, fast_path={**_eligible(), "rigor": "standard",
                                                          "changed_files": ["commands.py"]})
             self.assertEqual(res["verification_mode"]["diff_mode"], "full")
-            self.assertIn("- Diff mode: `full` (run the full Diff Check)", diff.body)
+            self.assertIn("- Diff mode: `full` (run the full Code Check)", diff.body)
             self.assertIn("Escalation: 1 high-risk file(s) touched (public_api)", diff.body)
             self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
         with isolated_hermes_home() as home:
@@ -1012,7 +1012,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
                     mode = res["verification_mode"]
                     self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
                     self.assertTrue(mode["diff_escalation_reasons"])
-                    self.assertIn("- Diff mode: `full` (run the full Diff Check)", diff.body)
+                    self.assertIn("- Diff mode: `full` (run the full Code Check)", diff.body)
                     self.assertNotIn("`fast_path`", diff.body)
                     self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
                     self.assertNotIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
