@@ -147,13 +147,26 @@ export function makeClient(): FakeQueryClient {
 
 const atom = <T>(get: () => T) => ({ get, subscribe: () => () => undefined })
 
-const host = {
+/** The mocked `host`; patch fields for one test with `patchHost`. */
+export const host: Record<string, unknown> = {
   navigate: (p: string) => { env.navigations.push(p) },
   notify: (n: unknown) => { env.notifications.push(n); return 'n' },
   composer: { submit: () => true },
   revealPane: () => undefined,
   paneVisibility: () => atom(() => true),
   state: { focusedStoredSessionId: atom(() => env.focused), focusedSessionId: atom(() => env.focused) },
+}
+
+/** Override `host` fields (e.g. `composer`, `revealPane`); the returned function restores them. */
+export function patchHost(over: Record<string, unknown>): () => void {
+  const prev = Object.keys(over).map(k => [k, Object.hasOwn(host, k), host[k]] as const)
+  Object.assign(host, over)
+  return () => {
+    for (const [k, had, v] of prev) {
+      if (had) host[k] = v
+      else Reflect.deleteProperty(host, k)
+    }
+  }
 }
 
 function useQuery(opts: UseQueryOptions<unknown>): QueryResult {
@@ -368,6 +381,8 @@ export interface MountOptions {
   focused?: string | null
   storage?: Storage
   rest?: RestHandler
+  /** Extra or overriding `ctx` members (`os`, `registerSettingsPage: undefined` for older hosts, ...). */
+  ctx?: Record<string, unknown>
 }
 
 function makeCtx(rests: RestCall[], regs: PluginContribution[], opts: MountOptions): PluginContext {
@@ -381,17 +396,26 @@ function makeCtx(rests: RestCall[], regs: PluginContribution[], opts: MountOptio
     onDispose: () => undefined,
     register: () => () => undefined,
     registerMany: (items: PluginContribution[]) => { regs.push(...items); return () => undefined },
+    registerSettingsPage: (page: PluginContribution) => { regs.push(page); return () => undefined },
     storage: opts.storage ?? makeStorage(),
+    ...opts.ctx,
   }
   return ctx as unknown as PluginContext
 }
 
-function mountArea(id: string, opts: MountOptions): Mounted {
+/** Register the plugin against a fake ctx; the settings page lands in `regs` with id `settings`. */
+export function registerPlugin(opts: MountOptions = {}): { regs: PluginContribution[]; rests: RestCall[] } {
   env.focused = opts.focused ?? null
   env.notifications.length = 0
   const rests: RestCall[] = []
   const regs: PluginContribution[] = []
   plugin.register(makeCtx(rests, regs, opts))
+  return { regs, rests }
+}
+
+/** Mount one registered area (`pane`, `page`, `settings`, `status-pill`) with fresh hooks and client. */
+export function mountArea(id: string, opts: MountOptions = {}): Mounted {
+  const { regs, rests } = registerPlugin(opts)
   const area = regs.find(r => r.id === id)
   if (area?.render === undefined) throw new Error(`${id} not registered`)
   const areaRender = area.render
