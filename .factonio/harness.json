@@ -605,6 +605,7 @@
       "GET /metrics/history",
       "GET /models",
       "GET /repos",
+      "GET /repos/{slug}",
       "GET /status",
       "GET /trail",
       "GET /trail/audit",
