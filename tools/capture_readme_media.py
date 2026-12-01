@@ -1651,12 +1651,20 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
     history.replaceState(null, '', location.pathname + location.search + '#/factonio?tab=repositories');
     __mount(document.getElementById('page-mount'), () => regs.page.render());
 
+    // Repositories top in view; an open editor panel (below the table) is kept fully visible.
     function scrollToRepos() {{
       const sec = document.querySelector('.fc-repos-sec');
       const page = document.querySelector('.fc-page');
-      if (sec && page) {{
-        page.scrollTop = Math.max(0, sec.offsetTop - 20);
+      if (!sec || !page) return;
+      const panel = sec.querySelector('.fc-repo-panel');
+      const top = Math.max(0, sec.offsetTop - 20);
+      if (!panel) {{
+        page.scrollTop = top;
+        return;
       }}
+      const pageTop = page.getBoundingClientRect().top;
+      const panelBottom = panel.getBoundingClientRect().bottom - pageTop + page.scrollTop;
+      page.scrollTop = Math.max(top, panelBottom + 16 - page.clientHeight);
     }}
 
     function setCaption(step, text) {{
@@ -1682,7 +1690,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
           setCaption(1, 'Inspect per-repository settings — quiet text inherits global defaults, solid pills are repository overrides');
           scrollToRepos();
         }} else if (i === 1) {{
-          setCaption(2, 'Click Edit on omnim-ai/factonio to open the inline editor beneath the row');
+          setCaption(2, 'Click Edit on omnim-ai/factonio to open its full-width editor below the table');
           const btn = document.querySelector('tr[data-slug="omnim-ai-factonio"] button[data-action="edit-repo"]');
           if (btn && btn.getAttribute('aria-expanded') !== 'true') btn.click();
           await new Promise(r => setTimeout(r, 40));
