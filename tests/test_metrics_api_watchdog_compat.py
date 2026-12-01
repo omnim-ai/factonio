@@ -503,7 +503,7 @@ class TestDashboardRetryLimitsAndBuildPhase(unittest.TestCase):
         with isolated_hermes_home() as home:
             body = self._repos(home, repos, {"default_max_retries": 5, "default_max_fix_rounds": 4}, "ft_u2_repos")
             self.assertEqual(set(body["defaults"]), {
-                "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval",
+                "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "design_provider", "design_approval",
                 "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
             })
             self.assertEqual(body["defaults"]["max_fix_rounds"], 5)

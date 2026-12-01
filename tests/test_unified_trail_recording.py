@@ -261,18 +261,22 @@ class TestMergeParity(_Base):
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             stacked = merge_pr(REPO, 22, tenant=TENANT)
             stale = merge_pr(REPO, 21, expected_head_sha=SHA_B, allow_patch_continuity=False, tenant=TENANT)
+        bogus_gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", bogus_gh):
             bogus = merge_pr(REPO, 21, method="octopus; rm -rf", tenant=TENANT, record_trail=True)
         self.assertIn("allow_stacked_merge=True", stacked["error"], "the caller still sees the override hint")
         self.assertFalse(stale["ok"])
-        self.assertTrue(bogus["merged"])
-        refused_stacked, refused_stale, merged = _rows("merge_pr")
+        self.assertEqual((bogus["ok"], bogus["merged"], bogus["queued"]), (False, False, False))
+        self.assertEqual(bogus_gh.calls, [], "an invalid method fails closed before any gh call")
+        refused_stacked, refused_stale, refused_method = _rows("merge_pr")
         self.assertEqual(refused_stacked["result"], "refused")
         self.assertEqual(
             refused_stacked["why"], "Refused stacked PR #22 on 'feat/a': merge the stack bottom-up and restack"
         )
         self.assertNotIn("allow_stacked_merge", json.dumps(refused_stacked))
         self.assertIn("HEAD mismatch", refused_stale["why"])
-        self.assertEqual(merged["evidence"]["method"], "squash", "caller text never reaches evidence")
+        self.assertEqual(refused_method["result"], "refused")
+        self.assertIsNone(refused_method["evidence"]["method"], "caller text never reaches evidence")
         self.assert_audit_has_no_gate_loosening()
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):

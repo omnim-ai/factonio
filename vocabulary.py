@@ -23,6 +23,8 @@ DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
+# `gh pr merge` strategy flags; `squash` is the global default.
+MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Remote GitHub CI pre-gate before Phase 3b: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.

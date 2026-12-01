@@ -13,7 +13,7 @@ import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
@@ -199,18 +199,23 @@ def status(profile: Optional[str] = Query(None)):
     }
 
 
+def _safe_effective(
+    resolve_default: Callable[[], str], resolve: Callable[..., str], info: Optional[dict[str, Any]],
+) -> Optional[str]:
+    """Effective value via a strict resolver pair, or None when a stored value or config.yaml is invalid."""
+    try:
+        return resolve_default() if info is None else resolve(repo=info)
+    except ValueError:
+        return None
+
+
 def _safe_publish_policy(info: Optional[dict[str, Any]] = None) -> Optional[str]:
     """Effective publish policy, or None when a stored value is invalid.
 
     Never falls back to ``"auto"`` on bad config: ``None`` tells the UI the value is unknown
     instead of implying Factonio may publish on its own.
     """
-    try:
-        if info is None:
-            return _config.resolve_default_publish_policy()
-        return _config.resolve_publish_policy(repo=info)
-    except ValueError:
-        return None
+    return _safe_effective(_config.resolve_default_publish_policy, _config.resolve_publish_policy, info)
 
 
 def _safe_overlap_rebase_policy(info: Optional[dict[str, Any]] = None) -> Optional[str]:
@@ -218,22 +223,22 @@ def _safe_overlap_rebase_policy(info: Optional[dict[str, Any]] = None) -> Option
 
     Never falls back to ``"conflicts_only"`` (or any value) on bad config: ``None`` marks it unknown.
     """
-    try:
-        if info is None:
-            return _config.resolve_default_overlap_rebase_policy()
-        return _config.resolve_overlap_rebase_policy(repo=info)
-    except ValueError:
-        return None
+    return _safe_effective(_config.resolve_default_overlap_rebase_policy, _config.resolve_overlap_rebase_policy, info)
 
 
 def _safe_gate_verify_on_ci(info: Optional[dict[str, Any]] = None) -> Optional[str]:
     """Effective CI pre-gate policy, or None when a stored value is invalid (fail closed, never ``auto``)."""
-    try:
-        if info is None:
-            return _config.resolve_default_gate_verify_on_ci()
-        return _config.resolve_gate_verify_on_ci(repo=info)
-    except ValueError:
-        return None
+    return _safe_effective(_config.resolve_default_gate_verify_on_ci, _config.resolve_gate_verify_on_ci, info)
+
+
+def _safe_merge_method(info: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Effective Merge Gate ``merge_method``, or None when a stored value or config.yaml is invalid (never guessed)."""
+    return _safe_effective(_config.resolve_default_merge_method, _config.resolve_merge_method, info)
+
+
+def _explicit_merge_method(info: dict[str, Any]) -> Optional[str]:
+    value = info.get("merge_method")
+    return value if isinstance(value, str) and value in _vocabulary.MERGE_METHODS else None
 
 
 def _explicit_overlap_rebase_policy(info: dict[str, Any]) -> Optional[str]:
@@ -256,7 +261,8 @@ def _explicit_gate_verify_on_ci(info: dict[str, Any]) -> Optional[str]:
 
 def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
     return {
-        "merge_policy": settings.get("default_merge_policy") or "auto",
+        "merge_policy": settings.get("default_merge_policy") or "ask",
+        "merge_method": _safe_merge_method(),
         "publish_policy": _safe_publish_policy(),
         "max_fix_rounds": _config.resolve_default_max_retries(),
         "design_provider": settings.get("design_provider") or "hermes",
@@ -296,6 +302,8 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "path": info.get("path"),
         "default_branch": info.get("default_branch", "main"),
         "merge_policy": info.get("merge_policy", defaults["merge_policy"]),
+        "merge_method": _explicit_merge_method(info),
+        "effective_merge_method": _safe_merge_method({**info, "slug": slug}),
         "publish_policy": _safe_publish_policy(info),
         "max_fix_rounds": _config.resolve_repo_max_retries(info, default_max=defaults["max_fix_rounds"]),
         "design_provider": explicit_provider,

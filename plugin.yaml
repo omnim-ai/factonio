@@ -51,15 +51,21 @@ config_schema:
   default_merge_policy:
     type: str
     choices: [auto, ask]
-    default: auto
+    default: ask
     label: "Default Merge Gate policy"
-    description: "auto squash-merges once the Merge Gate sees green CI plus a passing Code Check and Behavior Check; ask waits for human approval."
+    description: "auto merges (with the Repository's merge method) once the Merge Gate sees green CI plus a passing Code Check and Behavior Check; ask (default) waits for human approval."
+  default_merge_method:
+    type: str
+    choices: [squash, merge, rebase]
+    default: squash
+    label: "Default Merge Gate merge method"
+    description: "Strategy `factonio_merge_pr` passes to `gh pr merge` (squash, merge or rebase) when neither the call nor the Repository's merge_method sets one."
   default_publish_policy:
     type: str
     choices: [auto, ask]
-    default: auto
+    default: ask
     label: "Default PR publish policy"
-    description: "auto lets Build push branches and open GitHub PRs; ask keeps Build and Verify on local branches until an explicit factonio_publish_pr / `hermes factonio publish-pr`."
+    description: "auto lets Build push branches and open GitHub PRs; ask (default) keeps Build and Verify on local branches until an explicit factonio_publish_pr / `hermes factonio publish-pr`."
   default_max_fix_rounds:
     type: int
     default: 3

@@ -894,6 +894,12 @@ class TestOverlapRebasePolicyVocabularyHardening(unittest.TestCase):
         self.assertEqual(vocabulary.OVERLAP_REBASE_POLICIES, ("strict", "conflicts_only"))
         self.assertIsInstance(vocabulary.OVERLAP_REBASE_POLICIES, tuple)
 
+    def test_pinned_merge_methods(self):
+        from factonio import vocabulary
+
+        self.assertEqual(vocabulary.MERGE_METHODS, ("squash", "merge", "rebase"))
+        self.assertIsInstance(vocabulary.MERGE_METHODS, tuple)
+
 
 class TestQuintVocabularyHardening(unittest.TestCase):
     def test_pinned_quint_constants(self):

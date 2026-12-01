@@ -174,7 +174,7 @@ class StackGh:
 def _register(local: Path) -> None:
     from factonio.repos import add_repo
 
-    add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
+    add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, publish_policy="auto")
 
 
 def _worktree_count(repo: Path) -> int:

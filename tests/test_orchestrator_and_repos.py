@@ -52,7 +52,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 inspect_remote=False,
             )
             self.assertTrue(added["ok"])
-            self.assertEqual(added["repo"]["merge_policy"], "auto")
+            self.assertEqual(added["repo"]["merge_policy"], "ask")
 
             # 1. Start feature -> Definition card with goal_mode=True
             started = start_workstream(
@@ -698,7 +698,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual(r["default_branch"], "develop")
             self.assertEqual(r["design_provider"], "hermes")
             self.assertNotIn("design_approval", r)
-            self.assertEqual(r["merge_policy"], "auto")
+            self.assertEqual(r["merge_policy"], "ask")
             self.assertEqual(r["max_fix_rounds"], 3)
 
 
@@ -745,7 +745,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
                 return data
 
             jobs = [
-                ("acme/sample", {"merge_policy": "ask"}),
+                ("acme/sample", {"merge_policy": "auto"}),
                 ("acme/sample", {"max_fix_rounds": 7}),
                 ("acme/other", {"default_branch": "develop"}),
                 ("acme/other", {"design_provider": "hermes"}),
@@ -771,11 +771,11 @@ class TestRepoStoreConcurrency(unittest.TestCase):
                 self.assertIsInstance(res, dict, msg=repr(res))
                 self.assertTrue(res["ok"])
             store = json.loads(self._store_path(home).read_text(encoding="utf-8"))
-            self.assertEqual(store["acme-sample"]["merge_policy"], "ask")
+            self.assertEqual(store["acme-sample"]["merge_policy"], "auto")
             self.assertEqual(store["acme-sample"]["max_fix_rounds"], 7)
             self.assertEqual(store["acme-other"]["default_branch"], "develop")
             self.assertEqual(store["acme-other"]["design_provider"], "hermes")
-            self.assertEqual(store["acme-other"]["merge_policy"], "auto")
+            self.assertEqual(store["acme-other"]["merge_policy"], "ask")
             self.assertEqual(store["acme-other"]["max_fix_rounds"], 3)
             leftovers = [p.name for p in self._store_path(home).parent.glob("*.tmp")]
             self.assertEqual(leftovers, [])
@@ -797,7 +797,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
                 barrier = ctx.Barrier(2)
                 queue = ctx.Queue()
                 procs = [
-                    ctx.Process(target=_mp_update_worker, args=(barrier, {"merge_policy": "ask"}, queue)),
+                    ctx.Process(target=_mp_update_worker, args=(barrier, {"merge_policy": "auto"}, queue)),
                     ctx.Process(target=_mp_update_worker, args=(barrier, {"max_fix_rounds": 9}, queue)),
                 ]
                 with warnings.catch_warnings():
@@ -812,7 +812,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
 
                 raw = self._store_path(home).read_text(encoding="utf-8")
                 store = json.loads(raw)  # must be well-formed JSON
-                self.assertEqual(store["acme-sample"]["merge_policy"], "ask")
+                self.assertEqual(store["acme-sample"]["merge_policy"], "auto")
                 self.assertEqual(store["acme-sample"]["max_fix_rounds"], 9)
                 repo = get_repo("acme/sample")
                 self.assertIsNotNone(repo)

@@ -150,7 +150,8 @@ class TestUpdateRepoTool(unittest.TestCase):
         self.assertEqual(schema["parameters"]["required"], ["repo"])
         self.assertEqual(
             set(props),
-            {"repo", "merge_policy", "publish_policy", "max_fix_rounds", "max_retries", "default_branch", "design_provider",
+            {"repo", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "max_retries", "default_branch",
+             "design_provider",
              "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
              "generated_rebuild_command"},
         )
@@ -162,6 +163,8 @@ class TestUpdateRepoTool(unittest.TestCase):
         self.assertEqual(props["default_rigor"]["enum"], ["standard", "high", "inherit"])
         self.assertEqual(props["overlap_rebase_policy"]["enum"], ["strict", "conflicts_only", "inherit"])
         self.assertEqual(props["gate_verify_on_ci"]["enum"], ["auto", "always", "never", "inherit"])
+        self.assertEqual(props["merge_method"]["enum"], ["squash", "merge", "rebase", "inherit"])
+        self.assertEqual(add_props["merge_method"]["enum"], ["squash", "merge", "rebase"])
         self.assertIn("inherit", props["design_provider"]["enum"])
         self.assertIn("inherit", props["design_approval"]["enum"])
 
@@ -174,7 +177,7 @@ class TestUpdateRepoTool(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["updated_fields"], ["design_provider", "max_fix_rounds"])
             stored = _store(home)["acme-sample"]
-            self.assertEqual(stored["merge_policy"], "auto")
+            self.assertEqual(stored["merge_policy"], "ask")
             self.assertEqual(stored["design_provider"], "off")
 
             res = json.loads(handler({"repo": "acme-sample", "design_provider": None}))

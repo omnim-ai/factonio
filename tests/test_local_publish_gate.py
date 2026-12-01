@@ -162,6 +162,8 @@ class TestCompletionContract(unittest.TestCase):
 
         legacy = {"repo": "acme/svc", "slug": "acme-svc", "ci_contract": "github"}
         with isolated_hermes_home():
+            self.assertEqual(_completion_contract_for_repo(legacy), "local-only")
+            save_settings({"default_publish_policy": "auto"})
             self.assertEqual(_completion_contract_for_repo(legacy), "acme/svc")
             save_settings({"default_publish_policy": "ask"})
             self.assertEqual(_completion_contract_for_repo(legacy), "local-only")
@@ -202,7 +204,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home() as home:
-            _register(home)
+            _register(home, publish_policy="auto")
             _set_repo_field("acme-svc", ci_contract="github")
             res = start_workstream("acme/svc", "Fix the widget", kind="quick")
             self.assertEqual((res["publish_policy"], res["completion_contract"]), ("auto", "acme/svc"))
@@ -630,7 +632,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertEqual(cards[pr_panel["verify_diff_task_id"]]["pr"]["number"], 9)
 
             status = workstream_status(tenant="t-lp")
-            self.assertEqual(status["settings_publish_policy"], "auto")
+            self.assertEqual(status["settings_publish_policy"], "ask")
             panels = {p["panel_id"]: p for p in status["panels"]}
             self.assertEqual(panels[pid]["local_target"]["branch"], "feat/x#12")
 
@@ -653,9 +655,10 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertIn("[acme/svc@feat/x#12]", text)
             self.assertIn("[acme/svc#9]", text)
             self.assertIn(f"Panel {pid}: pass (4/4 lanes done) [acme/svc@feat/x#12]", text)
+            self.assertIn("Merge method (default_merge_method): squash", text)
             code, text, _ = run("--json", "status", "--tenant", "t-lp")
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(text)["settings_publish_policy"], "auto")
+            self.assertEqual(json.loads(text)["settings_publish_policy"], "ask")
 
     def test_pr_panel_worker_metadata_never_shadows_local_branch_panel(self):
         from factonio.metrics import load_panel_lanes, thread_cards
@@ -774,7 +777,10 @@ class TestLocalTargetMetrics(unittest.TestCase):
                 with self.subTest(argv=argv):
                     code, text, err = run(*argv)
                     self.assertEqual(code, 0, err)
-                    self.assertEqual(json.loads(text)["settings_publish_policy"], "auto")
+                    payload = json.loads(text)
+                    self.assertEqual(payload["settings_publish_policy"], "ask")
+                    self.assertEqual(payload["settings_merge_policy"], "ask")
+                    self.assertEqual(payload["settings_merge_method"], "squash")
 
     def test_implementation_handoff_local_target_and_settings_policy(self):
         from factonio.config import save_settings

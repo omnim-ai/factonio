@@ -27,6 +27,7 @@ from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabul
     DESIGN_PROVIDERS as DESIGN_PROVIDERS,
     GATE_VERIFY_ON_CI_POLICIES as GATE_VERIFY_ON_CI_POLICIES,
     LEGACY_DESIGN_PROVIDERS as LEGACY_DESIGN_PROVIDERS,
+    MERGE_METHODS as MERGE_METHODS,
     MERGE_POLICIES as MERGE_POLICIES,
     OPT_IN_PHASES as OPT_IN_PHASES,
     OVERLAP_REBASE_POLICIES as OVERLAP_REBASE_POLICIES,
@@ -85,8 +86,9 @@ AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
 DEFAULT_SETTINGS: dict[str, Any] = {
     "repos_root": "~/dev",
     "max_concurrent_workers": 4,
-    "default_merge_policy": "auto",
-    "default_publish_policy": "auto",
+    "default_merge_policy": "ask",
+    "default_merge_method": "squash",
+    "default_publish_policy": "ask",
     "default_max_fix_rounds": 3,
     "design_provider": "hermes",
     "design_approval": "ask",
@@ -979,10 +981,10 @@ def _strict_publish_policy(value: Any, *, source: str) -> str:
 
 
 def resolve_default_publish_policy() -> str:
-    """Global ``settings.default_publish_policy`` from the root config.yaml, or ``"auto"`` when absent.
+    """Global ``settings.default_publish_policy`` from the root config.yaml, or ``"ask"`` when absent.
 
     Reads the raw plugin settings because ``load_settings`` drops ``None`` values: an explicit
-    ``default_publish_policy: null`` (or ``""``) must fail closed, not fall back to ``"auto"``.
+    ``default_publish_policy: null`` (or ``""``) must fail closed, not fall back to the default.
     """
     raw = _read_plugin_settings_from_file(get_root_hermes_home_path() / "config.yaml")
     if "default_publish_policy" in raw:
@@ -1000,7 +1002,7 @@ def resolve_publish_policy(
     at a verified local branch and wait for an explicit publish (``"ask"``).
 
     Precedence: explicit ``override`` -> ``repo["publish_policy"]`` (``repo`` or the entry
-    registered as ``repo_slug``) -> plugin ``settings.default_publish_policy`` -> ``"auto"``. Only
+    registered as ``repo_slug``) -> plugin ``settings.default_publish_policy`` -> ``"ask"``. Only
     entries that omit the ``publish_policy`` key (legacy records) inherit the global default; a
     present-but-invalid value at any level (including ``null`` and ``""``) raises ``ValueError``
     rather than silently falling back to publishing. ``override=None`` means "not given".
@@ -1108,6 +1110,52 @@ def resolve_overlap_rebase_policy(
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.overlap_rebase_policy"
         return strict_overlap_rebase_policy(entry["overlap_rebase_policy"], source=field)
     return resolve_default_overlap_rebase_policy()
+
+
+def strict_merge_method(value: Any, *, source: str) -> str:
+    """Return ``"squash"`` / ``"merge"`` / ``"rebase"`` or raise ``ValueError`` (``None``, ``""`` and non-strings included)."""
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in MERGE_METHODS:
+            return norm
+    raise ValueError(f"{source} must be one of {', '.join(MERGE_METHODS)}; got {value!r}")
+
+
+def resolve_default_merge_method() -> str:
+    """Global ``settings.default_merge_method`` from the root config.yaml (read-only), fail closed.
+
+    An absent file or omitted key yields ``"squash"``; a corrupt or unreadable config, or an explicit ``null``,
+    ``""`` or unknown value, raises ``ValueError`` rather than guessing a merge strategy.
+    """
+    raw = read_plugin_settings_strict()
+    if raw is None:
+        raise ValueError("settings.default_merge_method: root config.yaml is unreadable or malformed")
+    if "default_merge_method" in raw:
+        return strict_merge_method(raw["default_merge_method"], source="settings.default_merge_method")
+    return str(DEFAULT_SETTINGS["default_merge_method"])
+
+
+def resolve_merge_method(
+    *,
+    repo_slug: Optional[str] = None,
+    repo: Optional[Mapping[str, Any]] = None,
+    override: Any = None,
+) -> str:
+    """Resolve the ``gh pr merge`` strategy (``"squash"``, ``"merge"`` or ``"rebase"``).
+
+    Precedence: explicit ``override`` -> ``repo["merge_method"]`` (``repo`` or the entry registered as
+    ``repo_slug``) -> `resolve_default_merge_method` -> ``"squash"``. Only an entry that omits the key inherits;
+    a persisted ``null``, ``""`` or unknown value raises ``ValueError``. ``override=None`` means "not given".
+    """
+    if override is not None:
+        return strict_merge_method(override, source="method")
+    entry: Any = repo
+    if entry is None and repo_slug:
+        entry = get_repo(repo_slug)
+    if isinstance(entry, Mapping) and "merge_method" in entry:
+        field = f"repos.{entry.get('slug') or repo_slug or '?'}.merge_method"
+        return strict_merge_method(entry["merge_method"], source=field)
+    return resolve_default_merge_method()
 
 
 def _clean_argv_element(arg: Any) -> bool:

@@ -23,6 +23,7 @@ from ..config import (
     save_settings,
     strict_gate_verify_on_ci,
     strict_generated_rebuild_command,
+    strict_merge_method,
     strict_overlap_rebase_policy,
 )
 from ..validators import normalize_repo, resolve_retry_limit_pair, validate_default_branch, validate_retry_limit
@@ -39,6 +40,7 @@ _UNSET: Any = object()
 
 EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "merge_policy",
+    "merge_method",
     "publish_policy",
     "max_fix_rounds",
     "max_retries",
@@ -55,7 +57,7 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
 CLEARABLE_REPO_FIELDS = frozenset(
     {
         "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "overlap_rebase_policy",
-        "generated_rebuild_command",
+        "generated_rebuild_command", "merge_method",
     }
 )
 
@@ -142,6 +144,17 @@ def validate_overlap_rebase_policy_override(value: Any) -> Optional[str]:
     return strict_overlap_rebase_policy(value, source="overlap_rebase_policy")
 
 
+def validate_merge_method_override(value: Any) -> Optional[str]:
+    """Validate a per-repo ``merge_method``; ``None`` (or ``"inherit"``) clears the override.
+
+    ``""``, ``"default"``, non-strings and unknown methods raise ``ValueError`` so a blank form field can never
+    silently change how the Merge Gate merges.
+    """
+    if value is None or (isinstance(value, str) and value.strip().lower() == "inherit"):
+        return None
+    return strict_merge_method(value, source="merge_method")
+
+
 def validate_generated_rebuild_command_override(value: Any) -> Optional[list[str]]:
     """Validate a per-repo ``generated_rebuild_command`` argv; only ``None`` clears it.
 
@@ -154,6 +167,7 @@ def validate_generated_rebuild_command_override(value: Any) -> Optional[list[str
 
 _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "merge_policy": _validate_merge_policy,
+    "merge_method": validate_merge_method_override,
     "publish_policy": validate_publish_policy,
     "max_fix_rounds": _validate_max_fix_rounds,
     "default_branch": validate_default_branch,
@@ -286,7 +300,7 @@ def _resolve_add_repo_options(
     elif existing.get("merge_policy"):
         policy = str(existing["merge_policy"])
     else:
-        policy = _validate_merge_policy(settings.get("default_merge_policy") or "auto")
+        policy = _validate_merge_policy(settings.get("default_merge_policy") or "ask")
 
     # Omitted inherits (missing key -> global default); an explicit value, including None, must be
     # valid, and a persisted null/"" fails closed here.
@@ -544,11 +558,12 @@ def add_repo(
     overlap_rebase_policy: Any = _UNSET,
     generated_rebuild_command: Any = _UNSET,
     max_retries: Any = _UNSET,
+    merge_method: Any = _UNSET,
 ) -> dict[str, Any]:
     """Register a GitHub repository with Factonio and anchor a Hermes Project.
 
     Re-running on an already-registered repository preserves existing per-repo overrides
-    (merge policy, publish policy, Retry limit, default branch, design settings, CI contract, models)
+    (merge policy, merge method, publish policy, Retry limit, default branch, design settings, CI contract, models)
     unless explicitly overridden by the caller. ``max_retries`` is an alias of ``max_fix_rounds``: an omitted
     pair inherits, while ``None``, an invalid value or two different values fail closed before any side effect.
     """
@@ -566,14 +581,14 @@ def add_repo(
     )
     explicit_branch = validate_default_branch(default_branch) if default_branch is not None else None
     design_updates: dict[str, Any] = dict(_resolve_design_updates(design_provider, design_approval))
-    if gate_verify_on_ci is not _UNSET:
-        design_updates["gate_verify_on_ci"] = validate_gate_verify_on_ci_override(gate_verify_on_ci)
-    if overlap_rebase_policy is not _UNSET:
-        design_updates["overlap_rebase_policy"] = validate_overlap_rebase_policy_override(overlap_rebase_policy)
-    if generated_rebuild_command is not _UNSET:
-        design_updates["generated_rebuild_command"] = validate_generated_rebuild_command_override(
-            generated_rebuild_command
-        )
+    design_updates.update(_validate_editable_fields({
+        k: v for k, v in (
+            ("gate_verify_on_ci", gate_verify_on_ci),
+            ("overlap_rebase_policy", overlap_rebase_policy),
+            ("generated_rebuild_command", generated_rebuild_command),
+            ("merge_method", merge_method),
+        ) if v is not _UNSET
+    }))
 
     checkout = _resolve_checkout(full_repo, local_path, settings, current_repos, slug)
     cloned = _ensure_local_clone(full_repo, checkout, clone)
@@ -628,7 +643,7 @@ def _build_added_entry(
     policy: Any,
     rounds: Any,
     design_updates: dict[str, Any],
-    publish_policy: str = "auto",
+    publish_policy: str = "ask",
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         **existing,
@@ -667,6 +682,7 @@ def update_repo(
     overlap_rebase_policy: Any = _UNSET,
     generated_rebuild_command: Any = _UNSET,
     max_retries: Any = _UNSET,
+    merge_method: Any = _UNSET,
 ) -> dict[str, Any]:
     """Update editable parameters of a registered repository (only fields explicitly supplied).
 
@@ -677,8 +693,8 @@ def update_repo(
     entry (including fields that only lived in config.yaml) is persisted atomically to
     ``plugin-data/factonio/repos.json``. Passing ``None``/``""``/``"inherit"``/``"default"`` for
     ``design_provider``, ``design_approval`` or ``default_rigor`` removes the per-repo override so
-    the global default applies; ``gate_verify_on_ci`` and ``overlap_rebase_policy`` clear only on ``None`` /
-    ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``.
+    the global default applies; ``gate_verify_on_ci``, ``overlap_rebase_policy`` and ``merge_method`` clear only
+    on ``None`` / ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``.
     """
     found = get_repo(slug_or_full)
     if found is None:
@@ -687,6 +703,7 @@ def update_repo(
     max_fix_rounds, _ = resolve_retry_limit_pair(max_fix_rounds, max_retries, unset=_UNSET)
     supplied = {
         "merge_policy": merge_policy,
+        "merge_method": merge_method,
         "publish_policy": publish_policy,
         "max_fix_rounds": max_fix_rounds,
         "default_branch": default_branch,

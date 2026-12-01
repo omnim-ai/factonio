@@ -118,8 +118,9 @@ class TestManifestGlossaryLabels(unittest.TestCase):
     FROZEN_SCHEMA = {
         "repos_root": {"type": "str", "default": "~/dev"},
         "max_concurrent_workers": {"type": "int", "default": 4},
-        "default_merge_policy": {"type": "str", "choices": ["auto", "ask"], "default": "auto"},
-        "default_publish_policy": {"type": "str", "choices": ["auto", "ask"], "default": "auto"},
+        "default_merge_policy": {"type": "str", "choices": ["auto", "ask"], "default": "ask"},
+        "default_merge_method": {"type": "str", "choices": ["squash", "merge", "rebase"], "default": "squash"},
+        "default_publish_policy": {"type": "str", "choices": ["auto", "ask"], "default": "ask"},
         "default_max_fix_rounds": {"type": "int", "default": 3},
         "design_provider": {"type": "str", "choices": ["hermes", "claude-design", "off"], "default": "hermes"},
         "design_approval": {"type": "str", "choices": ["ask", "auto"], "default": "ask"},
@@ -174,6 +175,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
             self.assertIn(term, description)
         self.assertEqual(schema["default_max_fix_rounds"]["label"], "Default max retries")
         self.assertIn("Merge Gate", schema["default_merge_policy"]["label"])
+        self.assertIn("Merge Gate", schema["default_merge_method"]["label"])
+        self.assertIn("Repository", schema["default_merge_method"]["description"])
         for key in ("default_merge_policy", "default_rigor"):
             self.assertIn("Code Check", schema[key]["description"])
             self.assertIn("Behavior Check", schema[key]["description"])
