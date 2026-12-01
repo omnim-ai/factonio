@@ -262,6 +262,27 @@ _UPDATE_REPO_TOOL = ToolSpec(
 )
 
 
+def _passthrough(args: dict[str, Any], *names: str) -> dict[str, Any]:
+    """Optional raw arguments forwarded only when present, so the domain validates (fails closed) on them."""
+    return {name: args[name] for name in names if args.get(name) is not None}
+
+
+def _present(args: dict[str, Any], *names: str) -> dict[str, Any]:
+    """Strict boolean flags forwarded whenever the key is present, so an explicit JSON ``null`` fails closed."""
+    return {name: args[name] for name in names if name in args}
+
+
+_UNIT_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the card(s) and recorded in trail.db.",
+}
+_ALLOW_CLOSED_SCHEMA: dict[str, Any] = {
+    "type": "boolean",
+    "default": False,
+    "description": "Spawn onto a workstream that is already closed (logged as closed_workstream_override).",
+}
+
+
 def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return start_workstream(
         str(args["repo"]),
@@ -272,6 +293,7 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         skip_define=bool(args.get("skip_define", False)),
         escaped_from=args.get("escaped_from"),
         session_id=kwargs.get("session_id"),
+        **_passthrough(args, "unit"),
     )
 
 
@@ -294,6 +316,8 @@ _START_TOOL = ToolSpec(
             "issue_number": {"type": "integer", "description": "Optional GitHub issue number."},
             "skip_define": {"type": "boolean", "default": False, "description": "Skip Definition phase."},
             "escaped_from": {"type": "string", "description": "Prior verified card id if recording an escaped bug."},
+            "unit": {**_UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build card (kind='quick' or "
+                     "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
         },
         "required": ["repo", "request"],
     },
@@ -311,6 +335,7 @@ def _tool_spawn_design(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         parents=args.get("parents"),
         session_id=kwargs.get("session_id"),
         idempotency_key=args.get("idempotency_key"),
+        **_present(args, "allow_closed_workstream"),
     )
 
 
@@ -335,6 +360,7 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
             },
             "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent card ids (e.g. Definition card)."},
             "idempotency_key": {"type": "string", "description": "Optional retry-safe key."},
+            "allow_closed_workstream": _ALLOW_CLOSED_SCHEMA,
         },
         "required": ["repo", "tenant"],
     },
@@ -344,9 +370,8 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
 
 def _tool_spawn_implement(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # repro_test_path passes through raw so spawn_implementation_card fails closed on bad input.
-    extra: dict[str, Any] = {}
-    if args.get("repro_test_path") is not None:
-        extra["repro_test_path"] = args["repro_test_path"]
+    extra = {**_passthrough(args, "repro_test_path", "unit"),
+             **_present(args, "allow_retry_overflow", "allow_closed_workstream")}
     return spawn_implementation_card(
         str(args["repo"]),
         str(args["tenant"]),
@@ -391,6 +416,14 @@ _SPAWN_IMPLEMENT_TOOL = ToolSpec(
                 "description": "Optional absolute path of the `bug` regression test from define (metadata.repro_test_path); "
                 "the run's repro/ directory is linked automatically when it holds files.",
             },
+            "unit": {**_UNIT_SCHEMA, "description": _UNIT_SCHEMA["description"] + " Enforces the unified Retry "
+                     "budget (max_retries) for repeat Build cards on the same Unit."},
+            "allow_retry_overflow": {
+                "type": "boolean",
+                "default": False,
+                "description": "Spawn another Build card for `unit` past its Retry budget (logged as retry_overflow_override).",
+            },
+            "allow_closed_workstream": _ALLOW_CLOSED_SCHEMA,
         },
         "required": ["repo", "tenant", "title", "body"],
     },
@@ -416,6 +449,7 @@ def _tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         gate_verify_on_ci=args.get("gate_verify_on_ci"),
         deterministic_only=_strict_bool(args.get("deterministic_only", False), "deterministic_only"),
         has_ui=args.get("has_ui"),
+        **_passthrough(args, "unit"),
     )
 
 
@@ -533,6 +567,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
                 "type": "boolean",
                 "description": "Whether the change touches UI (true forces full verification; unknown escalates).",
             },
+            "unit": _UNIT_SCHEMA,
         },
         "required": ["repo", "tenant"],
     },

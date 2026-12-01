@@ -234,6 +234,25 @@ def query_tenant_cards(
         return "unreadable", [], {}
 
 
+def find_idempotent_task(db_path: Path, idempotency_key: Any) -> Optional[str]:
+    """Id of the newest non-archived task carrying ``idempotency_key`` (Hermes ``create_task``'s replay rule),
+    strictly read-only; ``None`` for an empty/non-string key or a missing / unreadable DB."""
+    if not isinstance(idempotency_key, str) or not idempotency_key:
+        return None
+    try:
+        conn = open_kanban_ro(Path(db_path), strict=True)
+        if conn is None:
+            return None
+        with closing(conn):
+            row = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' "
+                "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    return str(row["id"]) if row else None
+
+
 def resolve_calling_session_id(explicit: Optional[str] = None) -> Optional[str]:
     """Resolve the active chat session id from explicit kwargs or Hermes session context."""
     if explicit and str(explicit).strip():

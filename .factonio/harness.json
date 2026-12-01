@@ -136,7 +136,7 @@
         "agent_tools.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording tests.test_define_executable_tests tests.test_phase_3a_gate -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording tests.test_define_executable_tests tests.test_phase_3a_gate tests.test_orchestrator_unit_guards -v'"
       ],
       "scenarios": [
         "Every `factonio_*` tool in `plugin.yaml` `provides_tools` is registered with a matching JSON schema and delegates cleanly to domain functions.",
@@ -150,12 +150,13 @@
         "orchestrator.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_local_publish_gate tests.test_verify_harness tests.test_define_executable_tests tests.test_phase_3a_gate -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_local_publish_gate tests.test_verify_harness tests.test_define_executable_tests tests.test_phase_3a_gate tests.test_orchestrator_unit_guards -v'"
       ],
       "scenarios": [
         "Information barrier holds across all phases: `define` handoffs (`spec.md` / `acceptance.md`), `design`, `implement`, and `verify-diff` never leak `holdout/`; `verify-blackbox` receives `acceptance.md` (when valid), `holdout/`, and `.factonio/` without source code.",
         "`rigor=\"high\"` panels require >= 2 distinct known vendors and fail closed unless every expected lane passes.",
-        "Workstream modes (`feature`, `bug`, `quick`, `refactor`, `perf`, `investigate`) and `publish_policy: ask` preserve their contracts."
+        "Workstream modes (`feature`, `bug`, `quick`, `refactor`, `perf`, `investigate`) and `publish_policy: ask` preserve their contracts.",
+        "Optional `unit` slugs are validated and stamped on direct Build, Implementation and every Verification card; a repeat Build past the unified Retry budget or a spawn onto a closed workstream fails closed with zero cards unless explicitly overridden (logged in trail.db)."
       ]
     },
     {
