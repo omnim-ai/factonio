@@ -6,6 +6,7 @@ import { Icon } from '../../components/Icons'
 import { domSafe } from '../../pure/barrier'
 import { TENANT_SLUG_RE } from '../../pure/constants'
 import { ARENA_RUN_ICON, arenaCallout, arenaCounts, arenaRunState, arenaStatusInfo, computeWorkstreamArenas, isCompactArena } from '../../pure/panels'
+import { calloutKindLabel } from '../../pure/sidebar'
 
 /** One arena of a workstream, as derived by `computeWorkstreamArenas`. */
 type ArenaView = ReturnType<typeof computeWorkstreamArenas>[number]
@@ -99,7 +100,7 @@ function arenaCalloutRow(a: ArenaView) {
     ? <div key="co" className="fc-sb-callout" data-tone={co.tone} data-kind={co.kind} role="note">
       <Icon key="i" name="attention" />
       <span key="b" className="fc-sb-callout-body" title={co.title}>
-        <span key="k" className="fc-sb-kind">{co.kind}</span>
+        <span key="k" className="fc-sb-kind">{calloutKindLabel(co.kind)}</span>
         {co.text}
       </span>
     </div>

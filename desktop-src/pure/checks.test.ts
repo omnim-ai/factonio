@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { UnitCheckTarget, UnitChecks } from '../types/domain'
-import { CHECK_STATUSES, hasCiPreGate, isCheckStatus, isCiPreGate, resolveGateVerifyOnCi, resolveUnitPhase3a, statusOf } from './checks'
+import { CHECK_STATUSES, blockingCheckPillar, checkPillarRows, hasCiPreGate, headShaOf, isCheckStatus, isCiPreGate, resolveGateVerifyOnCi, resolveUnitPhase3a, statusOf } from './checks'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1102, numRuns: 100 } as const
@@ -27,7 +27,8 @@ const BASE = {
   ci: { state: 'pending', n: null, policy: null },
   lead: null,
   reason: null,
-  decisionId: null
+  decisionId: null,
+  headSha: null
 }
 
 describe('status predicates', () => {
@@ -303,5 +304,91 @@ describe('hasCiPreGate', () => {
     expect(hasCiPreGate(Object.create({ gate_verify_on_ci: 'auto' }), null)).toBe(false)
     const arr = Object.assign([], { gate_verify_on_ci: 'auto' })
     expect(hasCiPreGate(arr, arr)).toBe(false)
+  })
+})
+
+describe('head commit SHA', () => {
+  test('headShaOf keeps 7-40 hex chars lower-cased, everything else fails closed', () => {
+    expect(headShaOf('ABCDEF0')).toBe('abcdef0')
+    expect(headShaOf('a'.repeat(40))).toBe('a'.repeat(40))
+    for (const v of ['abcdef', 'a'.repeat(41), 'abcdefg', ' abcdef0', 'abcdef0\n', 'holdout/x.md', '', null, undefined, 1234567, ['abcdef0'], { sha: 'abcdef0' }]) expect(headShaOf(v)).toBeNull()
+  })
+  test('resolveUnitPhase3a carries the validated receipt head_sha (both wire forms)', () => {
+    expect(R({ head_sha: 'DEADBEEF12' }).headSha).toBe('deadbeef12')
+    expect(R({ head_sha: '../../etc/passwd' }).headSha).toBeNull()
+    expect(R().headSha).toBeNull()
+    const row = { id: 'd1', decision: 'deterministic_verify', ts: '2026-01-01T00:00:00Z', evidence: gate({ head_sha: '0123abc' }) }
+    expect(ok(resolveUnitPhase3a(PR, null, [row])).headSha).toBe('0123abc')
+  })
+  test('property: any headSha that reaches the view is short lower-case hex', () => {
+    fc.assert(fc.property(fc.oneof(fc.string(), fc.stringMatching(/^[0-9a-fA-F]{5,42}$/)), v => {
+      const sha = R({ head_sha: v }).headSha
+      expect(sha === null || /^[0-9a-f]{7,40}$/.test(sha)).toBe(true)
+    }), FC)
+  })
+})
+
+const C = (over: Partial<UnitChecks> = {}): UnitChecks => ({
+  status: 'pass', fastPath: false, blocked: false, harness: { state: 'pass', n: '4/4' }, formal: { state: 'pass' },
+  ci: { state: 'pass', n: '6/6', policy: null }, lead: null, reason: null, decisionId: null, headSha: null, ...over
+})
+
+describe('blockingCheckPillar', () => {
+  test('unblocked checks hold nothing, even with a failing pillar', () => {
+    expect(blockingCheckPillar(C())).toBeNull()
+    expect(blockingCheckPillar(C({ harness: { state: 'fail', n: null } }))).toBeNull()
+  })
+  test('first failing pillar in Harness → Formal → CI order', () => {
+    const fail = { state: 'fail', n: null }
+    expect(blockingCheckPillar(C({ blocked: true, harness: fail, formal: { state: 'fail' }, ci: { ...fail, policy: null } }))).toBe('harness')
+    expect(blockingCheckPillar(C({ blocked: true, formal: { state: 'fail' }, ci: { ...fail, policy: null } }))).toBe('formal')
+    expect(blockingCheckPillar(C({ blocked: true, ci: { ...fail, policy: null } }))).toBe('ci')
+    expect(blockingCheckPillar(C({ blocked: true, ci: { state: 'pending', n: null, policy: null }, formal: { state: 'fail' } }))).toBe('formal')
+  })
+  test('else the first pending pillar in CI → Harness → Formal order', () => {
+    const pend = { state: 'pending', n: null }
+    expect(blockingCheckPillar(C({ blocked: true, harness: pend, formal: { state: 'pending' }, ci: { ...pend, policy: null } }))).toBe('ci')
+    expect(blockingCheckPillar(C({ blocked: true, harness: pend, formal: { state: 'pending' } }))).toBe('harness')
+    expect(blockingCheckPillar(C({ blocked: true, formal: { state: 'pending' } }))).toBe('formal')
+    expect(blockingCheckPillar(C({ blocked: true }))).toBeNull()
+  })
+})
+
+describe('checkPillarRows', () => {
+  test('three Title Case rows with scrubbed summaries', () => {
+    expect(checkPillarRows(C())).toEqual([
+      { key: 'harness', label: 'Harness', state: 'pass', value: '4/4', tone: 'ok', detail: '4 of 4 hooks passed', heldLead: null, heldReason: null },
+      { key: 'formal', label: 'Formal Check', state: 'pass', value: 'Passed', tone: 'ok', detail: 'Formal specs in sync with this commit', heldLead: null, heldReason: null },
+      { key: 'ci', label: 'GitHub CI', state: 'pass', value: 'Passed 6/6', tone: 'ok', detail: '6 of 6 checks passed', heldLead: null, heldReason: null }
+    ])
+  })
+  test('the blocking pillar carries the Held lead and reason', () => {
+    const rows = checkPillarRows(C({ status: 'fail', blocked: true, formal: { state: 'fail' }, lead: 'AI checks held', reason: 'Formal Check out of sync (1 of 1 stale)' }))
+    expect(rows.map(r => [r.key, r.heldLead, r.heldReason])).toEqual([['harness', null, null], ['formal', 'AI checks held', 'Formal Check out of sync (1 of 1 stale)'], ['ci', null, null]])
+    expect(rows[1]).toMatchObject({ value: 'Failed', tone: 'bad', detail: 'Formal Check failed or out of sync' })
+    const noLead = checkPillarRows(C({ status: 'fail', blocked: true, harness: { state: 'fail', n: null } }))
+    expect([noLead[0]?.heldLead, noLead[0]?.heldReason]).toEqual(['AI checks held', null])
+  })
+  test('pending CI: counts, policy and the CI wait lead', () => {
+    const rows = checkPillarRows(C({ status: 'pending', blocked: true, ci: { state: 'pending', n: '4/6', policy: 'always' }, lead: 'Waiting on GitHub CI', reason: '2 checks pending' }))
+    expect(rows[2]).toEqual({ key: 'ci', label: 'GitHub CI', state: 'pending', value: 'Waiting 4/6', tone: 'run', detail: '4 of 6 checks passed · CI pre-gate always', heldLead: 'Waiting on GitHub CI', heldReason: '2 checks pending' })
+  })
+  test('fixed phrases for every pillar state, never raw input', () => {
+    const row = (over: Partial<UnitChecks>, i: number) => checkPillarRows(C(over))[i]
+    expect(row({ harness: { state: 'fast', n: '3/3' } }, 0)).toMatchObject({ value: '3/3', tone: 'ok', detail: 'Fast-path: Behavior Check covered by Harness' })
+    expect(row({ harness: { state: 'pass', n: null } }, 0)?.detail).toBe('All required hooks passed')
+    expect(row({ harness: { state: 'fail', n: '2/3' } }, 0)).toMatchObject({ value: '2/3', tone: 'bad', detail: '2 of 3 hooks passed' })
+    expect(row({ harness: { state: 'fail', n: null } }, 0)?.detail).toBe('Harness failed')
+    expect(row({ harness: { state: 'pending', n: null } }, 0)).toMatchObject({ value: 'Waiting', tone: 'run', detail: 'Waiting for the Harness' })
+    expect(row({ harness: { state: 'skipped', n: null } }, 0)).toMatchObject({ value: 'Skipped', tone: 'wait', detail: 'No Harness in this repository' })
+    expect(row({ harness: { state: 'odd', n: 'x' } }, 0)).toMatchObject({ tone: 'wait', detail: 'Status unknown' })
+    expect(row({ harness: { state: 'toString', n: null } }, 0)).toMatchObject({ tone: 'wait', detail: 'Status unknown' })
+    expect(row({ formal: { state: 'pending' } }, 1)?.detail).toBe('Waiting for the Formal Check')
+    expect(row({ formal: { state: 'skipped' } }, 1)).toMatchObject({ value: 'Skipped', detail: 'No formal specs declared' })
+    expect(row({ ci: { state: 'pass', n: null, policy: null } }, 2)?.detail).toBe('GitHub CI passed')
+    expect(row({ ci: { state: 'fail', n: '1/4', policy: null } }, 2)).toMatchObject({ value: 'Failed 1/4', tone: 'bad', detail: '1 of 4 checks passed' })
+    expect(row({ ci: { state: 'fail', n: null, policy: 'never' } }, 2)?.detail).toBe('GitHub CI failed · CI pre-gate never')
+    expect(row({ ci: { state: 'pending', n: null, policy: null } }, 2)?.detail).toBe('Waiting on GitHub CI')
+    expect(row({ ci: { state: 'skipped', n: '2/2', policy: null } }, 2)).toMatchObject({ value: 'Skipped', detail: 'GitHub CI skipped' })
   })
 })

@@ -3,6 +3,7 @@ import { Icon, SbIcon } from '../../components/Icons'
 import { barrierStr, domToken, stripTag } from '../../pure/barrier'
 import { HIST_KIND, HIST_NAME } from '../../pure/constants'
 import { fmtDur, plural, verdictTone } from '../../pure/formatters'
+import { verdictLabel } from '../../pure/sidebar'
 import { isSupersededVerdict } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card } from '../../types/domain'
@@ -15,6 +16,7 @@ export interface SpotlightOpts {
   calmRunning?: boolean
   hidePhaseTag?: boolean
   titleOverride?: string | null
+  hidePrLink?: boolean
 }
 
 /** Renders one card row; `toggle` flips that card's open state. */
@@ -38,7 +40,7 @@ function HistRow({ card: c, unitCards, onOpen }: { card: Card; unitCards: Card[]
     <button type="button" className="fc-sb-hrow-btn" data-action="open-history-card" aria-expanded="false" aria-label={histRowLabel(c, title, verdict, sup)} title={title} onClick={(e: MouseEvent) => { e?.stopPropagation?.(); onOpen() }}>
       {sup ? <SbIcon key="i" name="x" className="fc-sb-i--sup" /> : <span key="i" className="fc-sb-dot" data-status={c.status} />}
       <span key="k" className="fc-sb-k">{HIST_KIND[String(c.phase)] || 'CARD'}</span>
-      {verdict ? <span key="v" className="fc-sb-tag" data-tone={tone === 'warn' ? 'warn' : tone || undefined}>{verdict}</span> : null}
+      {verdict ? <span key="v" className="fc-sb-tag" data-tone={tone === 'warn' ? 'warn' : tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null}
       <span key="t" className="t">{title}</span>
       <span key="d" className="fc-sb-dur">{fmtDur(c.active_duration_seconds ?? c.elapsed_seconds)}</span>
     </button>

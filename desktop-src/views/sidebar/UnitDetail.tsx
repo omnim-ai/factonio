@@ -1,19 +1,23 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactNode } from 'react'
-import { Icon } from '../../components/Icons'
+import { useState } from '../../api/runtime'
+import { ariaBool } from '../../components/DiagStrip'
+import { Icon, SbIcon } from '../../components/Icons'
 import { PrLink } from '../../components/PrLink'
-import { CK_WORD, VF_WORD, gateNodeView, retryTitle } from '../../pure/pipeline'
-import { checksTone, gateTone, shouldShowPanelQuote, stageTone } from '../../pure/sidebar'
+import { domToken } from '../../pure/barrier'
+import { posInt } from '../../pure/cards'
+import { blockingCheckPillar, checkPillarRows } from '../../pure/checks'
+import { BUILD_WORD, CK_ICON, VF_WORD, checksWord, gateNodeView, retryTitle, wordOf } from '../../pure/pipeline'
+import { calloutKindLabel, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageTone } from '../../pure/sidebar'
 import type { StageTone, UnitStage } from '../../pure/sidebar'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { spotlightCardTitle } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
-import type { Card } from '../../types/domain'
+import type { Card, CheckPillarRow, UnitChecks } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
 import { PanelStrip } from './PanelStrip'
 import { RoundHistoryGroup } from './RoundHistoryGroup'
 import type { RenderCard } from './RoundHistoryGroup'
-import { BUILD_WORD } from './UnitPipeline'
 
 type DetailUnit = ReturnType<typeof partitionWorkstreamUnits>['units'][number]
 type DetailPanel = ReturnType<typeof computeWorkstreamPanels>[number]
@@ -27,7 +31,7 @@ export interface UnitUi {
   cardOpen: Readonly<Record<string, boolean>>
 }
 
-/** Everything one contextual detail strip renders from. */
+/** Everything one contextual detail popover renders from. */
 export interface DetailArgs {
   wsKey: string
   unit: DetailUnit
@@ -46,14 +50,28 @@ interface DetailView {
   title: string
   tone: StageTone
   body: ReactNode
+  /** The body already links the unit's PR (Gate, inline panel footer): the footer skips it. */
+  prInBody?: boolean
 }
 
 const PHASE: Readonly<Record<'build' | 'code' | 'behavior', string>> = { build: 'implement', code: 'verify-diff', behavior: 'verify-blackbox' }
 
 const note = (text: string) => <p key="note" className="fc-sb-detail-note">{text}</p>
 
+const stop = (e: MouseEvent, run: () => void) => {
+  e?.stopPropagation?.()
+  run()
+}
+
+const unitPrOf = (u: DetailUnit) => (u.url && posInt(u.number) ? { url: u.url, number: u.number } : null)
+
+function unitPrLink(a: DetailArgs) {
+  const pr = unitPrOf(a.unit)
+  return pr ? <PrLink key="pr" ctx={a.ui.ctx} pr={{ url: pr.url }} className="fc-sb-pr" title={`Open PR #${pr.number}`}>{`#${pr.number}`}<Icon key="ext" name="ext" size={10} /></PrLink> : null
+}
+
 function spotCards(a: DetailArgs, cards: readonly Card[]) {
-  return cards.map((c: Card) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, titleOverride: spotlightCardTitle(c, a.unit, cards) }))
+  return cards.map((c: Card) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }))
 }
 
 const phaseCards = (a: DetailArgs, stage: 'build' | 'code' | 'behavior') => a.current.filter((c: Card) => c.phase === PHASE[stage])
@@ -65,31 +83,75 @@ function buildView(a: DetailArgs): DetailView {
     a.arena ? <ArenaStrip key={`arena:${a.arena.arena_id}`} ctx={a.ui.ctx} arena={a.arena} /> : null,
     cards.length || a.arena ? null : note('No Build card in this round yet.')
   ]
-  return { title: `Build · ${BUILD_WORD[a.unit.flow.impl] || 'queued'}`, tone: stageTone(a.unit.flow.impl), body }
+  return { title: `Build · ${wordOf(BUILD_WORD, a.unit.flow.impl) ?? 'Queued'}`, tone: stageTone(a.unit.flow.impl), body }
 }
 
-const checksWord = (c: DetailUnit['checks']) => (c?.fastPath ? 'passed, fast-path' : CK_WORD[String(c?.status)] || 'not run')
+// The inline left-accented `Held` callout: red while checks fail, amber while they wait on CI.
+function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | null) {
+  return <div key={key} className="fc-sb-callout fc-vf-ck-held" data-tone={c.status === 'fail' ? undefined : 'warn'} data-kind="held" role={c.blocked ? 'status' : undefined}>
+    <Icon key="i" name="attention" />
+    <span key="b" className="fc-sb-callout-body"><span key="k" className="fc-sb-kind">{calloutKindLabel('held')}</span>{reason ? `${lead} · ${reason}` : lead}</span>
+  </div>
+}
+
+function PillarRow({ id, row, c, open, onToggle }: { id: string; row: CheckPillarRow; c: UnitChecks; open: boolean; onToggle: () => void }) {
+  const subId = `${id}-${row.key}`
+  return <li className="fc-vf-ck-row" data-check={row.key} data-state={row.state} data-tone={row.tone}>
+    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-pillar" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
+      <SbIcon key="i" name={wordOf(CK_ICON, row.state) ?? 'dash'} />
+      <span key="n" className="fc-vf-ck-row-name">{row.label}</span>
+      <span key="v" className="fc-vf-ck-row-val">{row.value}</span>
+      <Icon key="c" name="chev" className="fc-sb-chev" />
+    </button>
+    {row.heldLead ? heldCallout('held', c, row.heldLead, row.heldReason) : null}
+    {open ? <p key="s" className="fc-vf-ck-row-sub" id={subId}>{row.detail}</p> : null}
+  </li>
+}
+
+// Harness · Formal Check · GitHub CI disclosure rows; the blocking pillar starts expanded and carries the
+// `Held` callout. Blocked checks with no single blocking pillar fall back to one stage-level callout.
+function ChecksBreakdown({ id, c }: { id: string; c: UnitChecks }) {
+  const [choice, setChoice] = useState<Readonly<Record<string, boolean>>>({})
+  const blocking = blockingCheckPillar(c)
+  const rows = checkPillarRows(c)
+  const stageHeld = c.blocked && !blocking ? heldCallout('stage-held', c, c.lead || 'AI checks held', c.reason) : null
+  const why = !c.blocked && c.lead ? <p key="why" className="fc-vf-why"><b key="b">{c.lead}</b>{c.reason ? ` · ${c.reason}` : null}</p> : null
+  return <div key="ck" className="fc-vf-ck-detail">
+    <ul key="rows" className="fc-vf-ck-rows" aria-label="Automated Checks breakdown">
+      {rows.map(row => {
+        const open = choice[row.key] ?? row.key === blocking
+        return <PillarRow key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} />
+      })}
+    </ul>
+    {stageHeld}
+    {why}
+  </div>
+}
 
 function checksView(a: DetailArgs): DetailView {
   const c = a.unit.checks
-  const word = checksWord(c)
-  const body = c?.lead
-    ? <p key="why" className="fc-vf-why" role={c.blocked ? 'status' : undefined}><b key="b">{c.lead}</b>{c.reason ? ` · ${c.reason}` : null}</p>
-    : note('Harness, Formal Check and CI ran on this exact commit.')
-  return { title: `Automated Checks · ${word}`, tone: checksTone(c?.status, c?.fastPath), body }
+  const body = c
+    ? <ChecksBreakdown key={`ck:${domToken(a.unit.key)}`} id={`fc-sb-ck-${domToken(a.wsKey)}-${domToken(a.unit.key)}`} c={c} />
+    : note('Harness, Formal Check and CI have not reported on this commit yet.')
+  return { title: `Automated Checks · ${checksWord(c) || 'Not run'}`, tone: checksTone(c?.status, c?.fastPath), body }
 }
+
+const stagePanel = (a: DetailArgs, phase: string) => (a.panel && a.panel.lanes.some(l => l.phase === phase) ? a.panel : null)
+
+const emptyVerifyNote = (state: string) => note(state === 'fast' ? 'Covered by the Harness fast-path.' : 'Not started in this round yet.')
 
 function verifyView(a: DetailArgs, stage: 'code' | 'behavior'): DetailView {
   const cards = phaseCards(a, stage)
-  const phase = PHASE[stage]
   const state = stage === 'code' ? a.unit.flow.diff : a.unit.flow.bb
-  const panel = a.panel && a.panel.lanes.some(l => l.phase === phase) ? a.panel : null
+  const panel = stagePanel(a, PHASE[stage])
+  const inline = shouldInlinePanelFooter(panel, cards)
+  const unitPr = unitPrOf(a.unit)
   const body = [
     ...spotCards(a, cards),
-    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} tenant={a.ui.tenant} showQuote={shouldShowPanelQuote(panel, cards)} /> : null,
-    cards.length || panel ? null : note(state === 'fast' ? 'Covered by the Harness fast-path.' : 'Not started in this round yet.')
+    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} tenant={a.ui.tenant} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} /> : null,
+    cards.length || panel ? null : emptyVerifyNote(state)
   ]
-  return { title: `${stage === 'code' ? 'Code' : 'Behavior'} Check · ${VF_WORD[state] || state}`, tone: stageTone(state), body }
+  return { title: `${stage === 'code' ? 'Code' : 'Behavior'} Check · ${wordOf(VF_WORD, state) ?? state}`, tone: stageTone(state), body, prInBody: inline && !!unitPr }
 }
 
 function gateNote(u: DetailUnit) {
@@ -102,11 +164,8 @@ function gateView(a: DetailArgs): DetailView {
   const u = a.unit
   const g = gateNodeView(u.flow.gate)
   const pub = u.cards.filter((c: Card) => u.publishIds.includes(c.id))
-  const body = [
-    pub.length ? spotCards(a, pub) : note(gateNote(u)),
-    u.url ? <PrLink key="pr" ctx={a.ui.ctx} pr={{ url: u.url }} className="fc-sb-pr" title={`Open PR #${u.number}`}>{`#${u.number}`}<Icon key="ext" name="ext" size={10} /></PrLink> : null
-  ]
-  return { title: g.sub ? `${g.label} · ${g.sub}` : g.label, tone: gateTone(u.flow.gate), body }
+  const body = [pub.length ? spotCards(a, pub) : note(gateNote(u)), unitPrLink(a)]
+  return { title: g.sub ? `${g.label} · ${g.sub}` : g.label, tone: gateTone(u.flow.gate), body, prInBody: true }
 }
 
 function historyView(a: DetailArgs): DetailView {
@@ -129,14 +188,26 @@ const VIEWS: Readonly<Record<UnitStage, (a: DetailArgs) => DetailView>> = {
   history: historyView
 }
 
-// One contextual strip beneath the spine for the selected stage: its current-round cards (with
-// their Reply in chat / Publish PR actions), the panel strip, and `Full log ▸` into round history.
+// The footer: one `#N ↗` unit PR link (unless the body already links it), the 7-char head commit of
+// the Automated Checks receipt, and `Full log ▸` into round history.
+const footSha = (stage: UnitStage, args: DetailArgs) => (stage === 'checks' ? args.unit.checks?.headSha ?? null : null)
+
+function detailFoot(stage: UnitStage, v: DetailView, args: DetailArgs, onSelect: (stage: UnitStage | '') => void) {
+  const pr = v.prInBody ? null : unitPrLink(args)
+  const sha = footSha(stage, args)
+  const log = stage !== 'history' && args.hist.length > 0
+  if (!(pr || sha || log)) return null
+  return <div key="f" className="fc-sb-detail-f">
+    {pr}
+    {sha ? <span key="sha" className="fc-sb-detail-sha" title="Exact head commit">{'Head '}<code>{sha.slice(0, 7)}</code></span> : null}
+    {log ? <button key="log" type="button" className="fc-sb-linkbtn fc-sb-fulllog" data-action="open-history" onClick={(e: MouseEvent) => stop(e, () => onSelect('history'))}>{'Full log ▸'}</button> : null}
+  </div>
+}
+
+// One contextual popover, inline beneath the selected spine stage: its current-round cards (with
+// their Reply in chat / Publish PR actions), the panel footer, and `Full log ▸` into round history.
 export function UnitDetail({ id, stage, args, onSelect }: { id: string; stage: UnitStage; args: DetailArgs; onSelect: (stage: UnitStage | '') => void }) {
   const v = VIEWS[stage](args)
-  const stop = (e: MouseEvent, run: () => void) => {
-    e?.stopPropagation?.()
-    run()
-  }
   return <div className="fc-sb-detail" id={id} data-stage={stage} data-tone={v.tone} role="region" aria-label={v.title}>
     <div key="h" className="fc-sb-detail-h">
       <span key="d" className="fc-sb-detail-dot" aria-hidden="true" />
@@ -146,10 +217,6 @@ export function UnitDetail({ id, stage, args, onSelect }: { id: string; stage: U
       </button>
     </div>
     <div key="b" className="fc-sb-detail-b">{v.body}</div>
-    {stage !== 'history' && args.hist.length
-      ? <div key="f" className="fc-sb-detail-f">
-        <button type="button" className="fc-sb-linkbtn fc-sb-fulllog" data-action="open-history" onClick={(e: MouseEvent) => stop(e, () => onSelect('history'))}>{'Full log ▸'}</button>
-      </div>
-      : null}
+    {detailFoot(stage, v, args, onSelect)}
   </div>
 }

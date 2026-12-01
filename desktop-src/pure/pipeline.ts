@@ -1,14 +1,17 @@
 // Vertical Delivery Unit pipeline (`.fc-vf`) words: Build → Automated Checks [Harness · Formal Check · CI]
-// → Code Check | Behavior Check → Merge Gate / Publish / Merged, with a Retry rail. GLOSSARY copy only.
+// → Code Check | Behavior Check → Merge Gate / Publish / Merged, with a Retry rail. GLOSSARY copy only,
+// in one Title Case vocabulary (`Done`, `Passed`, `Rejected`, `Blocked`, `Running`, `Waiting`, ...).
 import type { UnitChecks, UnitFlow, UnitGate } from '../types/domain'
 
-export const VF_WORD: Readonly<Record<string, string>> = { done: 'passed', running: 'running', queued: 'queued', pending: 'queued', held: 'held', fast: 'Covered by Harness', attention: 'rejected', needs_input: 'inconclusive' }
+export const VF_WORD: Readonly<Record<string, string>> = { done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive' }
 
 export const VF_ICON: Readonly<Record<string, string>> = { done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring' }
 
-const BUILD_WORD: Readonly<Record<string, string>> = { done: 'done', running: 'running', attention: 'blocked', needs_input: 'waiting for your reply', queued: 'queued', pending: 'queued' }
+export const BUILD_WORD: Readonly<Record<string, string>> = { done: 'Done', running: 'Running', attention: 'Blocked', needs_input: 'Needs reply', queued: 'Queued', pending: 'Queued' }
 
-export const CK_WORD: Readonly<Record<string, string>> = { pass: 'passed', fail: 'blocked', pending: 'waiting on CI', skipped: 'skipped' }
+export const CK_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fail: 'Blocked', pending: 'Running', skipped: 'Skipped' }
+
+export const PILLAR_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped' }
 
 export const CK_ICON: Readonly<Record<string, string>> = { pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash' }
 
@@ -16,7 +19,12 @@ export const CK_SR: Readonly<Record<string, string>> = { pass: 'passed', fast: '
 
 export const CK_SHIELD_MARK: Readonly<Record<string, string>> = { pass: 'M4.2 6.1 5.5 7.4 7.9 4.8', fail: 'M4.6 4.6l2.8 2.8M7.4 4.6 4.6 7.4', pending: 'M6 4.2V6.3l1.3.8', skipped: 'M4.4 6h3.2', fast: 'M6.4 3.6 4.6 6.3h1.6L5.6 8.4l1.8-2.7H5.8z' }
 
-const CI_WORD: Readonly<Record<string, string>> = { pass: 'pass', fail: 'fail', pending: 'waiting' }
+/** An own-property word lookup (never an inherited `toString`); undefined when unmapped. */
+export const wordOf = (table: Readonly<Record<string, string>>, key: unknown): string | undefined => (typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined)
+
+const CI_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fail: 'Failed', pending: 'Waiting' }
+
+const GATE_SUB: Readonly<Record<string, string>> = { ready: 'Ready', running: 'Running' }
 
 export interface GateNodeView {
   label: string
@@ -26,11 +34,13 @@ export interface GateNodeView {
 
 export function gateNodeView(gate: UnitGate): GateNodeView {
   if (gate.state === 'merged') return { label: 'Merged', icon: 'merge', sub: null }
-  if (gate.state === 'ready') return { label: gate.label, icon: 'publish', sub: 'ready' }
-  return { label: gate.label, icon: 'ring', sub: 'waiting' }
+  if (gate.state === 'ready') return { label: gate.label, icon: 'publish', sub: 'Ready' }
+  return { label: gate.label, icon: 'ring', sub: wordOf(GATE_SUB, gate.state) ?? 'Waiting' }
 }
 
-const checksWord = (checks: UnitChecks | null) => (checks ? (checks.fastPath ? 'passed, fast-path' : CK_WORD[checks.status]) : null)
+/** The Automated Checks status pill: `Blocked` / `Running` / `Passed` / `Fast-path` / `Skipped`. */
+export const checksWord = (checks: Pick<UnitChecks, 'status' | 'fastPath'> | null | undefined): string | null =>
+  (checks ? (checks.fastPath ? 'Fast-path' : wordOf(CK_WORD, checks.status) ?? null) : null)
 
 const retryWord = (r: UnitFlow['retry']) => (r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ''}` : null)
 
@@ -38,10 +48,10 @@ export function flowAria(flow: UnitFlow, checks: UnitChecks | null) {
   const ck = checksWord(checks)
   const g = gateNodeView(flow.gate)
   return [
-    `Pipeline: Build ${BUILD_WORD[flow.impl] || flow.impl}`,
+    `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
     ck ? `Automated Checks ${ck}` : null,
-    `Code Check ${VF_WORD[flow.diff] || flow.diff}`,
-    `Behavior Check ${VF_WORD[flow.bb] || flow.bb}`,
+    `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
+    `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
     g.sub ? `${g.label} ${g.sub}` : g.label,
     retryWord(flow.retry)
   ].filter(Boolean).join('; ')
@@ -55,12 +65,43 @@ export function pipelineChecks(flow: UnitFlow, checks: UnitChecks | null | undef
   return { ck, held: ck?.blocked && aiHeld ? ck.status : undefined }
 }
 
-// Pillar values: Harness reads its `passed/total` ratio (or its state), CI its word plus ratio.
+const pillarWord = (state: string) => wordOf(PILLAR_WORD, state) ?? state
+
+function harnessValue(h: UnitChecks['harness']) {
+  if (h.state === 'skipped') return 'Skipped'
+  return h.n || (h.state === 'fast' ? 'Passed' : pillarWord(h.state))
+}
+
+function ciValue(ci: UnitChecks['ci']) {
+  if (ci.state === 'skipped') return 'Skipped'
+  const word = wordOf(CI_WORD, ci.state) ?? ci.state
+  return ci.n ? `${word} ${ci.n}` : word
+}
+
+// Pillar values in Title Case: Harness reads its `passed/total` ratio (or its state word), Formal its
+// state word, CI its state word plus ratio (`Passed 6/6`, `Waiting 4/6`).
 export function checkValues(c: UnitChecks) {
-  const ciWord = CI_WORD[c.ci.state]
-  const ci = c.ci.state === 'skipped' ? 'skipped' : `${ciWord}${c.ci.n ? ` ${c.ci.n}` : ''}`
-  const harness = c.harness.state === 'skipped' ? 'skipped' : c.harness.n || (c.harness.state === 'fast' ? 'pass' : c.harness.state)
-  return { ci, harness }
+  return { harness: harnessValue(c.harness), formal: pillarWord(c.formal.state), ci: ciValue(c.ci) }
+}
+
+// A running stage wears the breathing dot and the bottom sweep. Fast-path checks never run.
+export function isStageRunning(stage: string, flow: UnitFlow, checks: UnitChecks | null | undefined): boolean {
+  if (stage === 'build') return flow.impl === 'running'
+  if (stage === 'checks') return checks?.status === 'pending' && !checks.fastPath
+  if (stage === 'code') return flow.diff === 'running'
+  if (stage === 'behavior') return flow.bb === 'running'
+  return stage === 'gate' && flow.gate.state === 'running'
+}
+
+/** Where the inline detail opens on the spine: directly beneath its stage (`split` for Code | Behavior). */
+export type DetailAnchor = 'build' | 'checks' | 'split' | 'gate'
+
+const ANCHOR: Readonly<Record<string, DetailAnchor>> = { build: 'build', history: 'build', checks: 'checks', code: 'split', behavior: 'split', gate: 'gate' }
+
+// `checks` without an Automated Checks stage falls back to the end of the spine (after the gate).
+export function detailAnchor(sel: unknown, hasChecks: boolean): DetailAnchor | null {
+  const a = typeof sel === 'string' && Object.hasOwn(ANCHOR, sel) ? ANCHOR[sel]! : null
+  return a === 'checks' && !hasChecks ? 'gate' : a
 }
 
 export const retryTitle = (r: NonNullable<UnitFlow['retry']>) =>

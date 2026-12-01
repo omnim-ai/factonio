@@ -2,11 +2,12 @@
 // GET /cards `workstreams[tenant].deterministic_gates` (newest per target) or, on older backends, the
 // newest active `deterministic_verify` /trail row → one Unit's scrubbed view. Only enums, counts and the
 // fixed phrases below ever reach the sidebar: never errors, paths, filenames or raw output.
-import type { Card, CheckPillar, CiPreGateView, TrailDecision, UnitChecks, UnitCheckTarget } from '../types/domain'
-import { arrayOr, isPlainRecord, recordOr } from './barrier'
+import type { Card, CheckPillar, CheckPillarKey, CheckPillarRow, CiPreGateView, TrailDecision, UnitChecks, UnitCheckTarget } from '../types/domain'
+import { HEX_SHA, arrayOr, isPlainRecord, recordOr } from './barrier'
 import { latestCard, posInt } from './cards'
 import { CI_PREGATE_OPTIONS } from './constants'
 import { low, plural, trailMs } from './formatters'
+import { checkValues } from './pipeline'
 
 type Wire = Readonly<Record<string, unknown>>
 
@@ -25,6 +26,9 @@ const ratio = (a: number, b: number) => (b > 0 ? `${a}/${b}` : null)
 export const isCiPreGate = (v: unknown): v is string => typeof v === 'string' && CI_PREGATE_OPTIONS.includes(v)
 
 const ciPreGateOf = (v: unknown) => (isCiPreGate(v) ? v : null)
+
+// Only a 7-40 char hex commit ever reaches the sidebar (lower-cased); anything else fails closed to null.
+export const headShaOf = (v: unknown): string | null => (typeof v === 'string' && HEX_SHA.test(v) ? v.toLowerCase() : null)
 
 // Canonical `owner-repo` slug (the backend's `repo_slug`): `acme/api` and `acme-api` name one repository.
 const repoKey = (r: unknown) => low(r).replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
@@ -89,6 +93,7 @@ function normalizeGate(g: Wire, decisionId: unknown) {
     ...ciFields(g, counts),
     ...loosenFields(g, counts),
     fastMode: g.blackbox_mode === 'layer_a_deterministic',
+    headSha: headShaOf(g.head_sha),
     ts: g.ts,
     decisionId: typeof decisionId === 'string' ? decisionId : null
   }
@@ -183,7 +188,67 @@ export function resolveUnitPhase3a(unit: UnitCheckTarget | null | undefined, gat
   const formal = { state: checkStatus(n.formal, 'skipped') }
   const ci = ciPillar(n, ciState)
   const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci])
-  return { status, fastPath, blocked: status === 'fail' || status === 'pending', harness, formal, ci, lead, reason, decisionId: n.decisionId }
+  return { status, fastPath, blocked: status === 'fail' || status === 'pending', harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha }
+}
+
+const PILLAR_KEYS: readonly CheckPillarKey[] = ['harness', 'formal', 'ci']
+
+const PENDING_ORDER: readonly CheckPillarKey[] = ['ci', 'harness', 'formal']
+
+const pillarState = (c: UnitChecks, k: CheckPillarKey) => c[k].state
+
+// The pillar holding blocked checks: the first failing one (Harness → Formal → CI), else the first
+// pending one (CI → Harness → Formal). Unblocked checks hold nothing.
+export function blockingCheckPillar(c: UnitChecks): CheckPillarKey | null {
+  if (!c.blocked) return null
+  return PILLAR_KEYS.find(k => pillarState(c, k) === 'fail') ?? PENDING_ORDER.find(k => pillarState(c, k) === 'pending') ?? null
+}
+
+const PILLAR_LABEL: Readonly<Record<CheckPillarKey, string>> = { harness: 'Harness', formal: 'Formal Check', ci: 'GitHub CI' }
+
+const PILLAR_TONE: Readonly<Record<string, string>> = { pass: 'ok', fast: 'ok', fail: 'bad', pending: 'run' }
+
+const pillarTone = (state: string) => (Object.hasOwn(PILLAR_TONE, state) ? PILLAR_TONE[state]! : 'wait')
+
+const ofTotal = (n: string | null, what: string) => {
+  const [a, b] = (n || '').split('/')
+  return a && b ? `${a} of ${b} ${what} passed` : null
+}
+
+const HARNESS_DETAIL: Readonly<Record<string, string>> = { pass: 'All required hooks passed', fast: 'Fast-path: Behavior Check covered by Harness', fail: 'Harness failed', pending: 'Waiting for the Harness', skipped: 'No Harness in this repository' }
+
+const FORMAL_DETAIL: Readonly<Record<string, string>> = { pass: 'Formal specs in sync with this commit', fail: 'Formal Check failed or out of sync', pending: 'Waiting for the Formal Check', skipped: 'No formal specs declared' }
+
+const CI_DETAIL: Readonly<Record<string, string>> = { pass: 'GitHub CI passed', fail: 'GitHub CI failed', pending: 'Waiting on GitHub CI', skipped: 'GitHub CI skipped' }
+
+const fixed = (table: Readonly<Record<string, string>>, state: string) => (Object.hasOwn(table, state) ? table[state]! : 'Status unknown')
+
+function harnessDetail(h: CheckPillar) {
+  if (h.state === 'fast') return fixed(HARNESS_DETAIL, 'fast')
+  return ofTotal(h.n, 'hooks') ?? fixed(HARNESS_DETAIL, h.state)
+}
+
+function ciDetail(ci: UnitChecks['ci']) {
+  const counts = ci.state === 'skipped' ? null : ofTotal(ci.n, 'checks')
+  const base = counts ?? fixed(CI_DETAIL, ci.state)
+  return ci.policy ? `${base} · CI pre-gate ${ci.policy}` : base
+}
+
+function pillarDetail(c: UnitChecks, k: CheckPillarKey) {
+  if (k === 'harness') return harnessDetail(c.harness)
+  return k === 'formal' ? fixed(FORMAL_DETAIL, c.formal.state) : ciDetail(c.ci)
+}
+
+// The 3-row Automated Checks breakdown: Title Case values, a scrubbed one-line summary per pillar (only
+// counts, CI pre-gate policy and fixed phrases), and the `Held` lead / reason on the blocking pillar.
+export function checkPillarRows(c: UnitChecks): CheckPillarRow[] {
+  const values = checkValues(c)
+  const blocking = blockingCheckPillar(c)
+  return PILLAR_KEYS.map((key): CheckPillarRow => {
+    const state = pillarState(c, key)
+    const held = key === blocking
+    return { key, label: PILLAR_LABEL[key], state, value: values[key], tone: pillarTone(state), detail: pillarDetail(c, key), heldLead: held ? c.lead || 'AI checks held' : null, heldReason: held ? c.reason : null }
+  })
 }
 
 // GET /repos repo + defaults → CI pre-gate display; unknown or invalid → effective null ("—").

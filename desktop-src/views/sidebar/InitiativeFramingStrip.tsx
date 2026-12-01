@@ -4,7 +4,7 @@ import { Icon } from '../../components/Icons'
 import { domToken } from '../../pure/barrier'
 import { plural } from '../../pure/formatters'
 import type { computeWorkstreamArenas, workstreamMode } from '../../pure/panels'
-import { phase1Strip } from '../../pure/sidebar'
+import { isFramingRunning, phase1Strip } from '../../pure/sidebar'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
@@ -53,8 +53,9 @@ function reportButton(p: FramingStripProps) {
 // ready` for investigations), tinted amber and opened by default while Design awaits approval.
 export function InitiativeFramingStrip(p: FramingStripProps) {
   const bodyId = `fc-sb-frame-${domToken(p.ws.tenant || '__ungrouped')}`
-  const { attn } = phase1Strip(p.part.framing, p.mode)
-  return <div className="fc-sb-frame" data-open={String(p.open)} data-attn={attn ? 'true' : undefined}>
+  const { items, attn } = phase1Strip(p.part.framing, p.mode)
+  const run = isFramingRunning(items)
+  return <div className="fc-sb-frame" data-open={String(p.open)} data-attn={attn ? 'true' : undefined} data-running={run ? 'true' : undefined}>
     <button key="t" type="button" className="fc-sb-frame-toggle" data-action="toggle-frame" aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={p.onToggle}>
       <span key="s" className="fc-sb-frame-steps">{stripSteps(p)}</span>
       <Icon key="c" name="chev" className="fc-sb-chev" />
@@ -69,5 +70,6 @@ export function InitiativeFramingStrip(p: FramingStripProps) {
         ]}
       </div>
       : null}
+    {run ? <span key="sw" className="fc-vf-sweep-wrap" aria-hidden="true"><span className="fc-vf-sweep" /></span> : null}
   </div>
 }

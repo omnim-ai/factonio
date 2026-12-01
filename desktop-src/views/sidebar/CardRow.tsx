@@ -9,6 +9,7 @@ import { PHASE_LABEL } from '../../pure/constants'
 import { fmtDur, shortSha, verdictTone } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
+import { calloutKindLabel, verdictLabel } from '../../pure/sidebar'
 import type { designApprovalState } from '../../pure/trail'
 import { cardArenaTag, cardAttn, cardCallouts, cardTitle, isAttention, isUnresolvedInconclusive, isUnresolvedReject } from '../../pure/workstreams'
 import type { Card, EligiblePublish } from '../../types/domain'
@@ -42,6 +43,7 @@ export interface CardRowProps {
   calmRunning?: boolean
   hidePhaseTag?: boolean
   titleOverride?: string | null
+  hidePrLink?: boolean
   onPublish: ((card: Card, publish: EligiblePublish) => void) | null
   onReport: (() => void) | null
 }
@@ -80,7 +82,7 @@ function cardVendorTag(c: Card) {
 function cardVerdictTag(c: Card) {
   const tone = verdictTone(c.verdict)
   const verdict = c.verdict ? barrierStr(String(c.verdict)) : null
-  return verdict ? <span className="fc-sb-tag" data-tone={tone || undefined} data-verdict={verdict}>{verdict}</span> : null
+  return verdict ? <span className="fc-sb-tag" data-tone={tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null
 }
 
 function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean }) {
@@ -134,7 +136,7 @@ function cardFoot(p: CardRowProps, ask: boolean, title: string, drawerId: string
   return <div className="fc-sb-card-foot">
     {cardPublishButton(c, publish, onPublish)}
     {cardPublishNote(publish, onPublish)}
-    {cardPrLink(ctx, c)}
+    {p.hidePrLink ? null : cardPrLink(ctx, c)}
     {ask
         ? <button key="reply" type="button" className="fc-sb-btn fc-sb-btn--warn" data-action="reply-in-chat" title="Prefill a reply in the chat composer (you review and send it)" onClick={(e: MouseEvent) => {
               e?.stopPropagation?.()
@@ -178,7 +180,7 @@ export function CardRow(props: CardRowProps) {
       <h4 className="fc-sb-card-title" title={barrierStr(c.title) || title}>{title}</h4>,
       ...cardCallouts(c, wsCards).map((co, i) => <div key={`co-${i}`} className="fc-sb-callout" data-tone={co.tone} data-kind={co.kind} role="note">
         <Icon name={co.tone === 'warn' ? 'queued' : 'attention'} />
-        <span className="fc-sb-callout-body"><span className="fc-sb-kind">{co.kind}</span>{co.text}</span>
+        <span className="fc-sb-callout-body"><span className="fc-sb-kind">{calloutKindLabel(co.kind)}</span>{co.text}</span>
       </div>),
       design ? <DesignApproval key={`design:${c.id}`} ctx={ctx} card={c} state={design} /> : null,
       open ? <CardDrawer key="drawer" ctx={ctx} card={c} id={drawerId} trail={trail} panel={panel} mode={mode} arena={arena} publish={publish} onReport={onReport} /> : null,
