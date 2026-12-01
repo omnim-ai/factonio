@@ -141,6 +141,15 @@ class TestModelsCommand(unittest.TestCase):
                              {"phase": "summary", "provider": None, "model": None, "source": "off"})
             self.assertFalse(_db(home).exists())
 
+    def test_models_phase_selector_accepts_summary(self):
+        with isolated_hermes_home() as home:
+            _aux_config(home, summary=False)
+            text = self._run("models", "--phase", "summary")
+            self.assertIn("Off (not configured)", text)
+            self.assertNotIn("watchdog", text.split("\n\n")[0])
+            data = json.loads(self._run("--json", "models", "--phase", "Summary"))
+            self.assertEqual((data["phase"], data["models"]["summary"]["source"]), ("summary", "off"))
+
     def test_models_shows_the_configured_summary_model(self):
         with isolated_hermes_home() as home:
             _aux_config(home, summary=True)

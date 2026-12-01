@@ -77,8 +77,8 @@ AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
     {
         "key": "factonio_summary",
         "phase": "summary",
-        "display_name": "Factonio: Summaries",
-        "description": "Optional (off unless configured) model for human-readable names and plain-English attention summaries.",
+        "display_name": "Factonio: Summary",
+        "description": "Optional, off until configured: low-cost model for human-readable Workstream, Unit and Card names and plain-English attention summaries.",
     },
 )
 
