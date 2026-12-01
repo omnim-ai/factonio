@@ -48,7 +48,7 @@ describe('checksTone / gateTone', () => {
   test('checks status and fast-path', () => {
     expect(checksTone('pass', false)).toBe('ok')
     expect(checksTone('fail', false)).toBe('bad')
-    expect(checksTone('pending', false)).toBe('warn')
+    expect(checksTone('pending', false)).toBe('run')
     expect(checksTone('skipped', false)).toBe('wait')
     expect(checksTone('fail', true)).toBe('ok')
     expect(checksTone('fail', 'true')).toBe('bad')

@@ -88,7 +88,7 @@ function buildView(a: DetailArgs): DetailView {
 
 // The inline left-accented `Held` callout: red while checks fail, amber while they wait on CI.
 function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | null, id?: string) {
-  return <div key={key} id={id} className="fc-sb-callout fc-vf-ck-held" data-tone={c.status === 'fail' ? undefined : 'warn'} data-kind="held" role={c.blocked ? 'status' : undefined}>
+  return <div key={key} id={id} className="fc-sb-callout fc-vf-ck-held" data-tone={c.status === 'fail' ? 'bad' : 'warn'} data-kind="held" role={c.blocked ? 'status' : undefined}>
     <Icon key="i" name="attention" />
     <span key="b" className="fc-sb-callout-body"><span key="k" className="fc-sb-kind">{calloutKindLabel('held')}</span>{reason ? `${lead} · ${reason}` : lead}</span>
   </div>

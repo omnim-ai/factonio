@@ -109,7 +109,9 @@ const unitByKey = (tree, key) => find(tree, n => n.props.className === 'fc-sb-un
     pill: normText(find(waitStage, n => n.props.className === 'fc-vf-ck-pill').node),
     held: held(wait),
     expanded: breakdown(wait).filter(r => r.expanded === 'true').map(r => r.check),
+    tones: [waitStage.props['data-tone'], find(waitStage, n => n.props.className === 'fc-vf-ck-pill').node.props['data-tone'], find(wait, n => n.props.className === 'fc-sb-detail').node.props['data-tone']],
   }
+  R.blocked.tones = [ckStage.props['data-tone'], find(ckStage, n => n.props.className === 'fc-vf-ck-pill').node.props['data-tone']]
   // A malformed receipt head_sha never reaches the sidebar; blocked with no failing pillar → one stage-level Held.
   tree = selectStage(m, tree, 'pr:acme/api#86', 'checks')
   const bad = unitByKey(tree, 'pr:acme/api#86')
@@ -150,9 +152,37 @@ const unitByKey = (tree, key) => find(tree, n => n.props.className === 'fc-sb-un
   }
   const frame = find(tree, n => n.props.className === 'fc-sb-frame')
   R.frame = frame ? [frame.node.props['data-running'] ?? null, findAll(frame.node, n => n.props.className === 'fc-vf-sweep-wrap').length] : null
+  // Every card row inside the Build, Code and Behavior popovers keeps its toggle-card chevron.
+  R.chevrons = {}
+  for (const stage of ['build', 'code', 'behavior']) {
+    tree = selectStage(m, tree, 'pr:acme/api#7', stage)
+    const det = () => find(unitByKey(tree, 'pr:acme/api#7'), n => n.props.className === 'fc-sb-detail').node
+    const toggles = () => findAll(det(), n => n.props['data-action'] === 'toggle-card').map(h => [h.node.props['aria-expanded'], !!find(h.node, x => cls(x).split(' ').includes('fc-sb-chev'))])
+    const before = toggles()
+    fire(find(det(), n => n.props['data-action'] === 'toggle-card')); tree = m.render()
+    const opened = toggles()
+    fire(find(det(), n => n.props['data-action'] === 'toggle-card')); tree = m.render()
+    R.chevrons[stage] = { before, opened, closed: toggles() }
+  }
   // The calm stage word on a selected Build popover title.
   tree = selectStage(m, tree, 'pr:acme/api#9', 'build')
   R.buildTitle = normText(find(unitByKey(tree, 'pr:acme/api#9'), n => n.props.className === 'fc-sb-detail-t').node)
+}
+// --- the framing strip runs for a running Define, a running Design and a pending investigation report ---
+{
+  const frameOf = (kind, cards) => {
+    cardsState = { data: { cards, workstreams: { [T]: { kind, max_fix_rounds: 3, merged_prs: [], deterministic_gates: [] } } }, isLoading: false, isError: false }
+    trailState = { data: { decisions: [] }, isLoading: false, isError: false }
+    const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+    const f = find(m.render(), n => n.props.className === 'fc-sb-frame')
+    return f ? [f.node.props['data-running'] ?? null, findAll(f.node, n => n.props.className === 'fc-vf-sweep-wrap').map(h => [h.node.props['aria-hidden'], !!find(h.node, x => x.props.className === 'fc-vf-sweep')])] : null
+  }
+  R.frames = {
+    define: frameOf('feature', [c({ id: 'fd', phase: 'define', status: 'running', title: '[define] x' })]),
+    design: frameOf('feature', [c({ id: 'fd', phase: 'define', title: '[define] x' }), c({ id: 'fg', phase: 'design', status: 'running', title: '[design] x', at: 1 })]),
+    report: frameOf('investigate', [c({ id: 'fd', phase: 'define', status: 'running', title: '[define] x' })]),
+    queued: frameOf('feature', [c({ id: 'fd', phase: 'define', title: '[define] x' }), c({ id: 'fg', phase: 'design', status: 'queued', title: '[design] x', at: 1 })]),
+  }
 }
 console.log(JSON.stringify(R))
 """
@@ -191,7 +221,7 @@ class TestCalmSpineV2Rendered(unittest.TestCase):
             ("harness", "fail", "true", True, "Harness 2/3"), ("formal", "pass", "false", True, "Formal Check Passed"), ("ci", "skipped", "false", True, "GitHub CI Skipped")])
         # The blocking pillar's expanded content is its `Held` callout, not a second summary line.
         self.assertIsNone(b["breakdown"][0]["sub"])
-        self.assertEqual(b["held"], [{"kind": "held", "role": "status", "tone": None, "prefix": "Held", "text": "Held AI checks held · Harness failed (2/3 checks passed)", "pillar": "harness"}])
+        self.assertEqual(b["held"], [{"kind": "held", "role": "status", "tone": "bad", "prefix": "Held", "text": "Held AI checks held · Harness failed (2/3 checks passed)", "pillar": "harness"}])
         toggled = {r["check"]: (r["expanded"], r["sub"]) for r in b["afterToggle"]}
         self.assertEqual(toggled["formal"], ("true", "Formal specs in sync with this commit"))
         self.assertEqual(toggled["harness"][0], "true")
@@ -224,6 +254,9 @@ class TestCalmSpineV2Rendered(unittest.TestCase):
         self.assertEqual(w["pill"], "Running")
         self.assertEqual(w["expanded"], ["ci"])
         self.assertEqual([(h["pillar"], h["tone"], h["role"]) for h in w["held"]], [("ci", "warn", "status")])
+        # Running checks read blue (`run`) on the stage, its pill and its popover, like every running stage.
+        self.assertEqual(w["tones"], ["run", "run", "run"])
+        self.assertEqual(self.r["blocked"]["tones"], ["bad", "bad"])
 
     def test_every_stage_detail_opens_inline_directly_beneath_its_stage(self):
         p = self.r["place"]
@@ -245,6 +278,20 @@ class TestCalmSpineV2Rendered(unittest.TestCase):
         self.assertEqual(r["gate7"], [None, 0])
         self.assertEqual(r["bareSweeps"], 0, "every sweep sits inside its overflow-clipping wrap")
         self.assertEqual(self.r["frame"], ["true", 1])
+
+    def test_framing_strip_runs_for_define_design_and_a_pending_report(self):
+        f = self.r["frames"]
+        for step in ("define", "design", "report"):
+            self.assertEqual(f[step], ["true", [["true", True]]], step)
+        self.assertEqual(f["queued"], [None, []])
+
+    def test_card_rows_in_every_stage_popover_keep_a_toggling_chevron(self):
+        for stage, ch in self.r["chevrons"].items():
+            self.assertTrue(ch["before"], stage)
+            self.assertTrue(all(chev for _, chev in ch["before"]), stage)
+            self.assertEqual(ch["before"][0][0], "false", stage)
+            self.assertEqual(ch["opened"][0][0], "true", stage)
+            self.assertEqual(ch["closed"][0][0], "false", stage)
 
     def test_detail_titles_use_title_case_words(self):
         self.assertEqual(self.r["buildTitle"], "Build · Running")
@@ -281,6 +328,7 @@ class TestCalmSpineV2Styles(unittest.TestCase):
             self.assertIn(decl, w)
         self.assertIn("position: relative", _rule(self.css, ".fc-sb-frame"))
         self.assertIn("animation: fc-sb-breath", _rule(self.css, '.fc-vf-stage[data-running="true"]::before'))
+        self.assertIn("animation: fc-sb-breath", _rule(self.css, '.fc-vf-tile[data-running="true"]::before'))
         start = self.css.index("@media (prefers-reduced-motion: reduce)")
         motion = self.css[start:self.css.index("\n}", start)]
         for sel in ('.fc-vf-stage[data-running="true"]::before', '.fc-sb-frame[data-running="true"] .fc-sb-sdot', ".fc-vf-sweep-wrap .fc-vf-sweep::after"):
@@ -311,6 +359,12 @@ class TestCalmSpineV2Styles(unittest.TestCase):
         refrow = _rule(self.css, ".fc-sb-unit-refrow")
         self.assertIn("flex: 0 1 auto", refrow)
         self.assertIn("min-width: 0", refrow)
+        self.assertIn("flex: 0 1 auto; min-width: 0", refrow)
+        # Callouts inside a popover (the Held callout included) are borderless with a 2px left accent.
+        callout = _rule(self.css, ".fc-sb-detail .fc-sb-callout")
+        self.assertIn("border: 0", callout)
+        self.assertIn("border-left: 2px solid var(--dt-destructive)", callout)
+        self.assertIn("border-left-color: var(--fc-sb-warn)", _rule(self.css, '.fc-sb-detail .fc-sb-callout[data-tone="warn"]'))
         foot = _rule(self.css, ".fc-sb-panel-foot")
         self.assertIn("border-top: 1px solid var(--ui-stroke-tertiary)", foot)
         self.assertIn("border: 0", foot)

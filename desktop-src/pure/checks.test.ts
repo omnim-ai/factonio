@@ -352,6 +352,9 @@ describe('blockingCheckPillar', () => {
     expect(blockingCheckPillar(C({ blocked: true, formal: { state: 'pending' } }))).toBe('formal')
     expect(blockingCheckPillar(C({ blocked: true }))).toBeNull()
   })
+  test('unknown, fast-path and skipped pillar states never block', () => {
+    expect(blockingCheckPillar(C({ blocked: true, harness: { state: 'fast', n: null }, formal: { state: 'skipped' }, ci: { state: 'bogus', n: null, policy: null } }))).toBeNull()
+  })
 })
 
 describe('checkPillarRows', () => {
