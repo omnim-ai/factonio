@@ -541,6 +541,68 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertLessEqual(measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")["estimated_tokens"],
                                  4500, skill)
 
+    def test_verify_diff_phase_3a_receipt_and_formal_gate_integrity(self):
+        from factonio.eval_skills import score_skill_contract
+
+        text = self._read("skills/verify-diff/SKILL.md")
+        self.assertEqual(score_skill_contract("verify-diff", text)["failed"], [])
+        # The no-rerun contract precedes the checklist; the formal audit lives inside item 10.
+        self.assertLess(text.index("### Phase 3a Receipt: No Duplicate Deterministic Work"),
+                        text.index("## Review Checklist"))
+        checklist = text.split("## Review Checklist", 1)[1].split("\n## ", 1)[0]
+        item10 = checklist.split("10. **Gate-Integrity Audit (mandatory):**", 1)[1].split("11. **Mode-specific", 1)[0]
+        self.assertIn("**`.factonio/formal/` audit:**", item10)
+        self.assertIn('"phase_3a_receipt"', text.split("## Output Format", 1)[1])
+        ref = self._read("skills/verify-diff/references/review-reference.md")
+        self._assert_all_in(ref, (
+            "## Phase 3a receipt: no duplicate deterministic work (long form)",
+            "### `.factonio/formal/` Gate-Integrity Audit", "`sensitivity_probes`", "`sync_commit` bump without matching proof",
+            "can_advance_sync_commit", "targeted",
+        ), "verify-diff reference")
+        self.assertNotIn("holdout", ref)
+
+    def test_verify_blackbox_layer_b_only_under_phase_3a_receipt(self):
+        from factonio.eval_skills import score_skill_contract
+
+        text = self._read("skills/verify-blackbox/SKILL.md")
+        self.assertEqual(score_skill_contract("verify-blackbox", text)["failed"], [])
+        heading = "## Layer B Only When Phase 3a Receipt Present"
+        self.assertLess(text.index("## Strict Information Barrier"), text.index(heading))
+        self.assertLess(text.index(heading), text.index("## Procedure"))
+        self.assertIn("`phase_3a_receipt`", text.split("## Output Format", 1)[1])
+        ref = self._read("skills/verify-blackbox/references/harness-and-verdict-reference.md")
+        self._assert_all_in(ref, (
+            "## Layer B only when a Phase 3a receipt is present (long form)", "DO NOT re-run",
+            "`blackbox_mode: layer_a_deterministic`", "`scenario-NN`", "`phase_3a_receipt`",
+        ), "verify-blackbox reference")
+
+    def test_orchestrator_two_stage_verification_and_prompt(self):
+        import factonio
+        from factonio.eval_skills import score_skill_contract
+
+        text = self._read("skills/orchestrator/SKILL.md")
+        self.assertEqual(score_skill_contract("orchestrator", text)["failed"], [])
+        section4 = text.split("### 4. Isolated Parallel Verification", 1)[1].split("### 4b.", 1)[0]
+        self.assertLess(section4.index("**Phase 3a (Deterministic Gate, zero-LLM):**"),
+                        section4.index("**Phase 3b (AI Verification):**"))
+        local = text.split("### 4b.", 1)[1].split("### 5.", 1)[0]
+        self.assertIn("CI pre-gate `skipped`", local)
+        merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
+        for needle in ("Phase 3a", "gate_verify_on_ci", "deterministic_verify"):
+            self.assertNotIn(needle, merge_gate)
+        ref = self._read("skills/orchestrator/references/workflow-reference.md")
+        self._assert_all_in(ref, (
+            "### Two-stage Verification: Phase 3a Deterministic Gate, then Phase 3b AI Verification",
+            "| `gate_verify_on_ci` | `rigor: standard` PR | `rigor: high` PR | Local branch (`publish_policy: ask`) |",
+            "| `auto` (default) |", "| `always` |", "| `never` |", "`formal_verification.evaluate_ci_pre_gate`",
+            "`derive_fast_path_from_receipt`", "`scenario_symptom_errors`", "`deterministic_verify` rows",
+            "there is no knob to skip Phase 3a",
+        ), "orchestrator reference")
+        prompt = factonio.ORCHESTRATOR_PROMPT_SECTION
+        self.assertLess(len(prompt), 2900)
+        self._assert_all_in(prompt, ("Phase 3a Deterministic Gate", "`gate_verify_on_ci`", "auto|always|never",
+                                     "never repeat its checks"), "orchestrator prompt Phase 3a")
+
     def test_verify_diff_and_blackbox_fast_path_layer_sections(self):
         diff = self._read("skills/verify-diff/SKILL.md")
         self._assert_all_in(diff, ("## Earned Fast Path (`## Verification Mode`)", "**Gate-Integrity + Intent**",

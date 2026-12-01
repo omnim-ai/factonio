@@ -1868,6 +1868,80 @@ class TestFixRound4PR57MinimalExecuteCode(TestFixRoundPR57AllowlistTightening):
     CASES = staticmethod(_fix_round4_cases)
 
 
+class TestSkillContractRubric(unittest.TestCase):
+    """Phase 3a no-duplicate-work and `.factonio/formal/` gate-integrity contracts in bundled skills."""
+
+    CONTRACT_SKILLS = {
+        "verify-diff": ["phase_3a_no_rerun", "formal_gate_integrity"],
+        "verify-blackbox": ["phase_3a_layer_b_only"],
+        "orchestrator": ["phase_3a_deterministic_gate"],
+    }
+
+    @staticmethod
+    def _skill(name: str) -> str:
+        return (PLUGIN_ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+
+    def test_bundled_skills_satisfy_their_contracts(self):
+        from factonio import SKILL_NAMES
+        from factonio.eval_skills import score_skill_contract
+
+        for skill in SKILL_NAMES:
+            res = score_skill_contract(skill, self._skill(skill))
+            self.assertTrue(res["ok"], (skill, [c["missing"] for c in res["checks"]]))
+            self.assertEqual(res["failed"], [])
+            self.assertEqual(res["passed"], self.CONTRACT_SKILLS.get(skill, []), skill)
+
+    def test_dropping_any_contract_phrase_fails_only_that_check(self):
+        from factonio.eval_skills import score_skill_contract
+
+        for skill, ids in self.CONTRACT_SKILLS.items():
+            text = self._skill(skill)
+            empty = score_skill_contract(skill, "")
+            self.assertEqual(empty["failed"], ids)
+            self.assertFalse(empty["ok"])
+            for check in empty["checks"]:
+                self.assertTrue(check["missing"], check["id"])
+                for phrase in check["missing"]:
+                    res = score_skill_contract(skill, text.replace(phrase, "<removed>"))
+                    self.assertFalse(res["ok"], (skill, phrase))
+                    self.assertIn(check["id"], res["failed"], (skill, phrase))
+                    failed_check = next(c for c in res["checks"] if c["id"] == check["id"])
+                    self.assertIn(phrase, failed_check["missing"])
+
+    def test_softened_no_rerun_and_formal_audit_rules_fail(self):
+        from factonio.eval_skills import score_skill_contract
+
+        diff = self._skill("verify-diff")
+        softened = diff.replace("**DO NOT re-run**", "Consider re-running")
+        self.assertEqual(score_skill_contract("verify-diff", softened)["failed"], ["phase_3a_no_rerun"])
+        weakened = diff.replace('unauthorized gate loosening -> `verdict: "reject"`', "worth a comment")
+        self.assertEqual(score_skill_contract("verify-diff", weakened)["failed"], ["formal_gate_integrity"])
+        bb = self._skill("verify-blackbox").replace("ONLY the non-deterministic **Layer B** checks", "every check")
+        self.assertEqual(score_skill_contract("verify:blackbox", bb)["failed"], ["phase_3a_layer_b_only"])
+
+    def test_phases_without_contract_and_invalid_inputs(self):
+        from factonio.eval_skills import score_skill_contract
+
+        for phase in ("define", "design", "implement", "verify-formal"):
+            self.assertEqual(score_skill_contract(phase, ""),
+                             {"skill": phase, "ok": True, "passed": [], "failed": [], "checks": []})
+        with self.assertRaises(ValueError):
+            score_skill_contract("release", self._skill("orchestrator"))
+        for bad in (None, b"text", 7, ["**DO NOT re-run**"]):
+            with self.assertRaises(ValueError):
+                score_skill_contract("verify-diff", bad)
+
+    def test_every_bundled_skill_within_soft_and_hard_budget(self):
+        from factonio import SKILL_NAMES
+        from factonio.eval_skills import DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS, measure_skill_bloat
+
+        self.assertEqual((DEFAULT_SOFT_TOKENS, DEFAULT_HARD_TOKENS), (3000, 4500))
+        for skill in SKILL_NAMES:
+            res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
+            self.assertEqual(res["status"], "ok", (skill, res["estimated_tokens"]))
+            self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS, skill)
+
+
 class TestVerifyFormalPhase(unittest.TestCase):
     """`verify-formal` is a registered, holdout-blind eval phase with its own rubric."""
 

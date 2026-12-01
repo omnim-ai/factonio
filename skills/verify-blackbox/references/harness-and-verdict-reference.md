@@ -6,6 +6,26 @@ Supporting detail for `skills/verify-blackbox/SKILL.md`. The skill is the operat
 
 A card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` multi-vendor panel. The barrier and harness instructions apply unchanged to every lane. Do not read, wait for, or echo other lanes' cards or verdicts; return your own `pass`/`reject`/`inconclusive`. Any lane's `reject` or `inconclusive` blocks the panel consensus.
 
+## Layer B only when a Phase 3a receipt is present (long form)
+
+Verification runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before this card exists, the orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached worktree, executes the executable hidden scripts (Layer A), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `deterministic_verify` receipt in `trail.db` (opaque `scenario-NN` labels only). **Phase 3b (AI Verification)** is this card and the Code Check card; they are spawned only after Phase 3a passed.
+
+When the card carries a `## Phase 3a Deterministic Gate` section naming a receipt `d_<id>` and the same `head_sha` you checked out:
+
+| Already proven by Phase 3a (DO NOT re-run) | Still your job (Layer B) |
+| --- | --- |
+| Doctor commands | build and launch the artifact you drive |
+| every `.factonio/` hook (`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`) | prose scenarios and acceptance criteria that need judgment |
+| unit tests, lint, type checks | interactive and exploratory flows from the user's point of view |
+| formal specs (model check, trace replay, `sync_commit` freshness) | UI/visual fidelity against approved `design/` previews |
+| CQS read-only checks and `gate_loosening` | anything the receipt does not list as proven |
+| executable hidden scripts (Layer A) | |
+
+- Scenarios the receipt proved count toward `scenarios_run` / `scenarios_passed`; cite the receipt id instead of re-running them.
+- **Earned fast path:** when every prerequisite holds (`blackbox_mode: layer_a_deterministic`), no Behavior Check card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a card, Layer B is required.
+- The receipt proves nothing when its `head_sha` differs from your checkout, when the section is absent, or when it reports anything other than a pass: run the full procedure (Layer A and Layer B).
+- Report `phase_3a_receipt` as the `d_<id>` you relied on, or `null`.
+
 ## Isolated checkout (long form)
 
 PR mode:
@@ -84,7 +104,7 @@ Before each scenario, establish the preconditions a real user or caller would ha
 
 ## Layer A / Layer B
 
-- Layer A (executable hidden scripts, acceptance commands and the harness Drive/hooks) always runs.
+- Layer A (executable hidden scripts, acceptance commands and the harness Drive/hooks) always runs: in Phase 3a when a receipt is pinned to `head_sha`, otherwise on this card.
 - `Layer B ... skipped`: every scenario was classified executable and no escalation boundary was touched, so prose/exploratory scenarios may be skipped; say so under `disclosed_limits`.
 - `Layer B ... required` (or no section): run every scenario.
 - A Layer A failure is a `reject` either way.
@@ -108,6 +128,7 @@ Before each scenario, establish the preconditions a real user or caller would ha
   "head_sha": "<40-char commit sha>",
   "scenarios_run": 3,
   "scenarios_passed": 3,
+  "phase_3a_receipt": null,
   "disclosed_limits": [
     "verified-unreachable: payment webhook scenario — `curl -X POST .../webhook` -> 401 (STRIPE_TEST_KEY unavailable in worker environment)."
   ],

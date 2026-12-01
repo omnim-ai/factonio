@@ -7,6 +7,7 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 - `factonio_update_repo(repo, ...)` edits merge policy, publish policy, max fix rounds, default branch, `default_rigor`, and design provider/approval. CLI: `hermes factonio update <repo> --merge-policy ask --publish-policy ask ...`.
 - `publish_policy: auto` inherits from `default_publish_policy` when omitted. An explicit null, empty, or invalid value is refused.
 - Pass `"inherit"` for `design_provider` / `design_approval` to clear the per-repo override and fall back to the global default.
+- `gate_verify_on_ci` (`auto` | `always` | `never`) sets the per-repo remote CI pre-gate policy for Phase 3a; `null` or `"inherit"` clears it back to the global `default_gate_verify_on_ci` (default `auto`). An empty string, a non-string or an unknown value is refused, and a corrupt persisted value fails closed at verify time.
 
 ## Arena (§1b)
 
@@ -25,6 +26,26 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 - Harness: `hermes factonio harness init <repo>` bootstraps `.factonio/`; review and commit it like code. The harness stages are `Launch -> Doctor -> Drive -> Evidence -> Cleanup`. It is never injected into Diff Check.
 - Panel resolution order: override `panel_models` -> `repos.<slug>.models.verify_panel` -> `auxiliary.factonio_verify_panel` -> `settings.verify_panel`. Router ids such as `openrouter/anthropic/...` count as their real vendor.
 - Every Black-Box lane keeps `holdout/` and the harness; every Diff lane keeps the barrier.
+
+### Two-stage Verification: Phase 3a Deterministic Gate, then Phase 3b AI Verification (§4.1)
+
+**Phase 3a (Deterministic Gate, zero-LLM)** runs synchronously inside `factonio_spawn_verify` before any Verify card exists. It spawns no Kanban card, no daemon and no model call:
+
+1. **Remote CI pre-gate** (published PRs only), decided by the pure `formal_verification.evaluate_ci_pre_gate` from the resolved `gate_verify_on_ci` policy (call override -> per-repo `gate_verify_on_ci` -> global `default_gate_verify_on_ci`, default `auto`; invalid or corrupt values fail closed):
+
+   | `gate_verify_on_ci` | `rigor: standard` PR | `rigor: high` PR | Local branch (`publish_policy: ask`) |
+   | --- | --- | --- | --- |
+   | `auto` (default) | skipped: Phase 3b runs in parallel with CI | green exact-head CI required first | skipped (`ci_gate.status = "skipped"`) |
+   | `always` | green exact-head CI required first | green exact-head CI required first | skipped |
+   | `never` | skipped | skipped | skipped |
+
+   Required CI fails closed on a `head_sha` mismatch, truncated contexts, failed checks or an `ERROR` / `FAILURE` rollup, and is `pending` while checks or review automation run; Tier 4 `approval_gates` alone never fail or pend it. Remote CI is still enforced at the Merge Gate (`factonio_pr_gate`) under every policy.
+2. **Local Harness + Formal Check** at the exact `head_sha` in a throwaway detached worktree: `.factonio/` schema, Doctor, every required hook (`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec` with Quint model check + trace replay + `sync_commit` freshness, `visual_diff`), CQS, gate loosening against the base ref, and the executable hidden scripts (Layer A).
+3. **Receipt:** an immutable `deterministic_verify` row in `trail.db` (`phase: verify`, `result: pass | fail | pending`) pinned to the lowercase full `head_sha` and target (`pr_number`, or `branch` + `base_branch`). It is barrier-safe: hidden scenarios appear only as opaque `scenario-NN` labels, never paths, file names, source or script output. A matching passing receipt is reused on retries instead of re-running the gate.
+4. **Fail fast:** on `fail` or `pending`, zero Phase 3b cards are spawned (`phase_3a_blocked: true`). Route `public_errors` to an Implementation fix round as-is; `scenario_symptom_errors` are opaque symptoms (never `holdout/` text). Wait out `pending` CI, then call `factonio_spawn_verify` again.
+5. **Earned fast path:** on `pass`, `derive_fast_path_from_receipt` feeds the receipt into `evaluate_verification_fast_path` automatically, so callers no longer hand-thread a `fast_path` dict (an explicit `fast_path` is still honoured). Under earned `fast_path` with every scenario executable, Behavior Check is skipped entirely (`blackbox_mode: layer_a_deterministic`).
+
+**Phase 3b (AI Verification)** then spawns Code Check (`factonio:verify-diff`) and Behavior Check (`factonio:verify-blackbox`), each stamped with the receipt id. Neither repeats what Phase 3a proved on that `head_sha`: Code Check skips the full test suite, `ruff`, `mypy`, `compileall` and the deterministic hooks (targeted repros only) and focuses on spec fidelity, semantics, blast radius and gate integrity (including `.factonio/formal/`); Behavior Check runs Layer B only (prose, interactive, exploratory and UI/visual checks). A deterministic-only run (no cards) is available as `factonio_spawn_verify(..., deterministic_only=true)` / `hermes factonio verify ... --deterministic-only`; there is no knob to skip Phase 3a.
 
 ### Verification-contract disclosure boundary (§3 / §4.3)
 
@@ -90,6 +111,7 @@ Never close a Factonio PR with raw `gh pr close`: its Kanban cards stay live and
 
 ## Decision trail rows
 
+- `deterministic_verify` rows (phase `verify`, result `pass` / `fail` / `pending`) are the immutable, barrier-safe Phase 3a receipts pinned to `head_sha` and target; a `fail` row is an escalation closed only by a later `pass` / `merged` / `published` row for the exact same target.
 - `spawn_verify` rows carry `rigor` / `panel_id`; `publish_pr` rows use phase `publish` with result `published` / `refused` / `error`.
 - `close_pr` rows use phase `merge` with result `superseded` / `abandoned` / `refused` / `error`; `archive_workstream` rows use phase `gate` with `archived` / `refused`. `superseded`, `abandoned`, and `archived` resolve earlier PR- or tenant-scoped escalations in `trail --audit`; an `archived` row also closes same-tenant escalations whose card is in its `evidence.archived_card_ids` or whose PR is in its `evidence.pr_numbers`.
 - Recall covers escapes, superseded dead ends, rejects/blocks, and keyword-relevant decisions from other workstreams on the repo.
@@ -151,11 +173,11 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 
 #### 4. Isolated Parallel Verification
 
-1. When an Implementation card finishes with a PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha)`.
-2. It launches two independent cards: `factonio:verify-diff` (`spec.md` + `git diff`, never `holdout/`) and `factonio:verify-blackbox` (runs the artifact against acceptance criteria and `holdout/`, never source or diffs).
+1. When an Implementation card finishes with a PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha)`. It first runs **Phase 3a (Deterministic Gate, zero-LLM)**: the local Harness and Formal Check on the exact `head_sha` plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `deterministic_verify` receipt in `trail.db`. A `fail` or `pending` gate fails fast with zero Verify cards; a pass computes earned `fast_path` automatically (§4.1 above).
+2. **Phase 3b (AI Verification)** launches two independent cards: `factonio:verify-diff` (Code Check: `spec.md` + `git diff`, never `holdout/`) and `factonio:verify-blackbox` (Behavior Check: runs the artifact against acceptance criteria and `holdout/`, never source or diffs, Layer B only under a pinned receipt). Neither repeats checks Phase 3a already proved.
 3. **Repo verification harness:** `<repo>/.factonio/verify.md` (and `harness.json`) goes to Black-Box as the full playbook (`harness_present` / `harness_path`) and to Implementation as the holdout-free contract (§3), never to Diff Check. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh when `action=audit` reports `severity: stale`.
    - **Formal upkeep:** when `audit` reports `stale_formal_specs` (covered files changed since `sync_commit`), spawn a `factonio:verify-formal` upkeep pass (4-way drift loop) before trusting that spec as a gate.
-   - **Earned fast path:** pure-core PRs pass `run-layer-a` evidence as `fast_path` to `factonio_spawn_verify`; `evaluate_verification_fast_path` grants Diff `fast_path` only if every prerequisite holds; Layer A always runs, only a clean pass skips Black-Box, doubt escalates (keys: reference).
+   - **Earned fast path:** derived automatically from the passing Phase 3a receipt (pure-core PRs may still pass `run-layer-a` evidence as `fast_path`); `evaluate_verification_fast_path` grants Diff `fast_path` only if every prerequisite holds; Layer A always runs, only a clean pass skips Black-Box, doubt escalates (keys: reference).
 4. **High-rigor panel (opt-in):** pass `rigor: "high"` (or set `default_rigor: high`) for security, migrations, money movement, or public APIs. It **fails closed** unless `verify_panel` spans >= 2 distinct vendor families (one Diff + Black-Box pair per model, one `panel_id`). Read `factonio_evaluate_panel(panel_id=...)`: only `consensus: pass` (`merge_allowed: true`) counts; `reject` routes `findings` to a fix round; `inconclusive` or `pending` blocks the merge. When `has_disagreement` is true, quote `disagreement_summary` to the user.
 5. On `verdict: reject`: within the repo's `max_fix_rounds` (default `3`), spawn a fix round with the concrete findings (Black-Box findings as observable symptoms only, never `holdout/` text); over budget, escalate to the user.
 6. Black-Box `verdict: inconclusive` is **not passed**: it blocks auto-merge exactly like a missing verdict. Fix the gap in `disclosed_limits` and re-verify, or present the limits and wait for an explicit decision. Never round it up to `pass`.
@@ -169,7 +191,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 
 #### 4b. Local-First Verification and Publish (`publish_policy: ask`)
 
-1. When a local-only Implementation card completes, call `factonio_spawn_verify(repo, tenant, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `pr_number` (both, or a short SHA, fail closed). Barriers are unchanged.
+1. When a local-only Implementation card completes, call `factonio_spawn_verify(repo, tenant, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `pr_number` (both, or a short SHA, fail closed). Barriers are unchanged; Phase 3a runs locally on the exact `head_sha` and the remote CI pre-gate is always `skipped`.
 2. `rigor="high"` works the same; read consensus with `factonio_evaluate_panel(panel_id=..., branch=<branch>)`.
 3. On `reject`, run bounded local fix rounds within `max_fix_rounds`: commit on the same local branch, report the new `head_sha`, and re-verify it.
 4. When local verification passes, present a Human Handoff (Ketchup) with `pr_title`, `pr_body`, verified `head_sha`, diff stat, and verdicts; ask `publish` or `hold`.

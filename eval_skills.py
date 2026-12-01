@@ -2,7 +2,7 @@
 
 Blinds two candidate transcripts into ``Candidate X`` / ``Candidate Y`` packets (stripping
 model/provider/vendor names, candidate labels, card ids and local home paths), audits
-transcripts for Information Barrier leaks, measures skill prompt bloat, and scores
+transcripts for Information Barrier leaks, measures skill prompt bloat, checks bundled skill contracts, and scores
 phase rubric compliance. Nothing here calls a model: a caller-supplied ``judge_fn``
 is optional and the default scorer is fully offline and reproducible.
 """
@@ -1624,6 +1624,67 @@ def score_rubric_compliance(transcript: Any, *, phase: str, audit: Optional[Mapp
         "passed": passed,
         "failed": failed,
         "total": len(checks),
+        "checks": checks,
+    }
+
+
+# --- Skill contract rubric -------------------------------------------------------------
+
+# Exact phrases each bundled SKILL.md must keep so its verification contract cannot silently
+# erode in a trim: Phase 3a no-rerun / Layer-B-only rules and the `.factonio/formal/` audit.
+_SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
+    "verify-diff": (
+        ("phase_3a_no_rerun", "Never re-runs deterministic checks a pinned Phase 3a receipt proved", (
+            "### Phase 3a Receipt: No Duplicate Deterministic Work", "`## Phase 3a Deterministic Gate`",
+            "exact target `head_sha`", "**DO NOT re-run** the full unit test suite, `ruff`, `mypy`, `compileall`",
+            "`code_health`, `mutation`, `property_test` and `formal_spec` hooks",
+            "**targeted reproduction commands**", "`phase_3a_receipt`",
+        )),
+        ("formal_gate_integrity", "Audits .factonio/formal/ edits in the Gate-Integrity Audit", (
+            "**`.factonio/formal/` audit:**", "`formal_spec` hook in `.factonio/harness.json`",
+            "Quint/TLA+ invariant", "dropped `covers` glob", "weakened trace replay assertion",
+            "`mutation_proof` broken variant", "`sensitivity_probes`", "`sync_commit` bump without matching re-proof",
+            'unauthorized gate loosening -> `verdict: "reject"`',
+        )),
+    ),
+    "verify-blackbox": (
+        ("phase_3a_layer_b_only", "Runs only Layer B checks under a pinned Phase 3a receipt", (
+            "## Layer B Only When Phase 3a Receipt Present", "`## Phase 3a Deterministic Gate`",
+            "exact target `head_sha`",
+            "**DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS",
+            "ONLY the non-deterministic **Layer B** checks", "UI/visual fidelity",
+            "`blackbox_mode: layer_a_deterministic`", "Behavior Check is skipped entirely", "`phase_3a_receipt`",
+        )),
+    ),
+    "orchestrator": (
+        ("phase_3a_deterministic_gate", "Runs the zero-LLM Phase 3a gate before Phase 3b AI Verification", (
+            "**Phase 3a (Deterministic Gate, zero-LLM):**", "local Harness + Formal Check at the exact `head_sha`",
+            "`gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`)", "`deterministic_verify` receipt",
+            "fails fast with zero cards", "**Phase 3b (AI Verification):**", "Layer B only",
+            "neither repeats Phase 3a checks", "derived from the passing receipt",
+        )),
+    ),
+}
+
+
+def score_skill_contract(skill: str, text: str) -> dict[str, Any]:
+    """Check one SKILL.md text against its phase contract: ``{skill, ok, passed, failed, checks}``.
+
+    Each check lists its ``missing`` phrases; a phase without a contract has no checks and is ``ok``.
+    """
+    canon = normalize_phase(skill)
+    if not isinstance(text, str):
+        raise ValueError(f"skill text must be a string, got {type(text).__name__}")
+    checks = []
+    for cid, desc, phrases in _SKILL_CONTRACTS.get(canon, ()):
+        missing = [phrase for phrase in phrases if phrase not in text]
+        checks.append({"id": cid, "description": desc, "passed": not missing, "missing": missing})
+    failed = [c["id"] for c in checks if not c["passed"]]
+    return {
+        "skill": canon,
+        "ok": not failed,
+        "passed": [c["id"] for c in checks if c["passed"]],
+        "failed": failed,
         "checks": checks,
     }
 
