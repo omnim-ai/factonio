@@ -3162,6 +3162,28 @@ function splitVerificationBadges(v) {
   const badges = CHECK_BADGES.map((b) => ({ ...b }));
   return v.mode === "panel" ? [...badges, { key: "panel", text: "Verification Panel" }] : badges;
 }
+var GLOSSARY_TITLES = { pr_gate: "Merge Gate check" };
+function decisionTitle(code) {
+  const key = String(code);
+  return Object.hasOwn(GLOSSARY_TITLES, key) ? GLOSSARY_TITLES[key] : humanDecision(code);
+}
+var routineFoldLabel = (code) => decisionTitle(code).replace(/ check$/, "");
+function routineFoldText(f) {
+  return { ...foldText(f), lead: `${f.count} routine ${routineFoldLabel(f.decision)} checks` };
+}
+function matchesTrailQuery(d, q) {
+  if (decisionMatchesQuery(d, q))
+    return true;
+  const needle = String(q).trim().toLowerCase();
+  if (!d || mentionsHoldout(needle))
+    return false;
+  const title = decisionTitle(d.decision);
+  return !mentionsHoldout(title) && title.toLowerCase().includes(needle);
+}
+function trailRowPredicate(supersededIds, auditIds) {
+  const base = trailFilterPredicate(supersededIds, auditIds);
+  return (d, f) => base(d, { ...f, q: "" }) && matchesTrailQuery(d, f.q);
+}
 
 // desktop-src/views/dashboard/SparkCard.tsx
 import { jsx as jsx3, jsxs as jsxs3 } from "react/jsx-runtime";
@@ -5583,7 +5605,7 @@ function SupersessionChain({ d, chain, open, loading, failed, onToggle }) {
               }),
               " · ",
               /* @__PURE__ */ jsx9("s", {
-                children: `${humanDecision(p.decision)} — ${p.result || "—"}`
+                children: `${decisionTitle(p.decision)} — ${p.result || "—"}`
               }),
               /* @__PURE__ */ jsx9("span", {
                 className: "fc-trail-sr",
@@ -5817,7 +5839,7 @@ function DecisionRow(props) {
   const { ctx, d, gh, tier, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
   const human = low(d.actor) === "human";
   const accent = decisionAccent(d, tier, findings);
-  const title = humanDecision(d.decision);
+  const title = decisionTitle(d.decision);
   const supBy = supersededByOf(d, superseded);
   const scan = rowEvidenceScan(d, gh, tier, findings.length, supBy);
   const why = barrierStr(d.why);
@@ -6037,7 +6059,7 @@ function renderSupersedeQuote(target) {
     "data-target": target.id,
     children: [
       /* @__PURE__ */ jsx11("b", {
-        children: humanDecision(target.decision)
+        children: decisionTitle(target.decision)
       }),
       ` · ${target.phase ? phaseDisplayLabel(target.phase) : "—"} · ${target.result || "—"} · `,
       /* @__PURE__ */ jsx11("code", {
@@ -6692,7 +6714,7 @@ function dayKeyNoonMs(dayKey) {
   return new Date(Number(y), Number(m) - 1, Number(d), 12).getTime();
 }
 function FoldChip({ fold, open, onToggle, children }) {
-  const t = foldText(fold);
+  const t = routineFoldText(fold);
   const id = `fold-${domSafe(fold.key)}`;
   return /* @__PURE__ */ jsxs15("li", {
     className: "fc-dh-foldwrap",
@@ -7218,7 +7240,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
       return slug;
     return k === "investigate" ? `${slug} · investigate · read-only` : `${slug} · ${k}`;
   };
-  const passes = useMemo(() => trailFilterPredicate(supersededIds, audit.ids), [supersededIds, audit]);
+  const passes = useMemo(() => trailRowPredicate(supersededIds, audit.ids), [supersededIds, audit]);
   const filters = { repo, tenant, phase, showSup, preset, q };
   const visible = useMemo(() => all.filter((d) => passes(d, { repo, tenant, phase, showSup, preset, q })), [all, passes, repo, tenant, phase, showSup, preset, q]);
   const scope = useMemo(() => {
@@ -9572,7 +9594,7 @@ function TrailItem({ d, why, hideCard }) {
       /* @__PURE__ */ jsx27("p", {
         className: "fc-sb-trail-title",
         title: decision ?? undefined,
-        children: cardText(d.decision, "") === WITHHELD ? WITHHELD : humanDecision(decision)
+        children: cardText(d.decision, "") === WITHHELD ? WITHHELD : decisionTitle(decision)
       }),
       whyText ? /* @__PURE__ */ jsx27("p", {
         className: "fc-sb-trail-why",
@@ -12863,8 +12885,9 @@ export {
   computeWorkstreamArenas,
   computeWorkstreamPanels,
   decisionAttribution,
-  decisionMatchesQuery,
+  matchesTrailQuery as decisionMatchesQuery,
   decisionPresetOptions,
+  decisionTitle,
   desktop_src_default as default,
   deliveryUnitKey,
   describeSaveError,
@@ -12909,6 +12932,7 @@ export {
   resolvePageTab,
   resolveUnitPhase3a,
   retriesView,
+  routineFoldText,
   safeMarkdownHref,
   scanEvidence,
   seedRepoDraft,

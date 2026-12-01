@@ -7,9 +7,10 @@ import { Icon } from '../../components/Icons'
 import { mentionsHoldout } from '../../pure/barrier'
 import { DH_MAX_LIMIT, DH_PAGE, SIGNAL_PRESETS, TRAIL_LIMIT, TRAIL_PHASE_ORDER } from '../../pure/constants'
 import { fmtTrailClock, groupBy, phaseDisplayLabel, plural } from '../../pure/formatters'
+import { trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
 import { describeSaveError } from '../../pure/repos'
-import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailGithubRepo, trailPath, trailTier, trailWsLabel } from '../../pure/trail'
+import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailPath, trailTier, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
 import { LogDecisionModal } from './LogDecisionModal'
@@ -219,7 +220,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     if (!isBadgedMode(k)) return slug
     return k === 'investigate' ? `${slug} · investigate · read-only` : `${slug} · ${k}`
   }
-  const passes = useMemo(() => trailFilterPredicate(supersededIds, audit.ids), [supersededIds, audit])
+  const passes = useMemo(() => trailRowPredicate(supersededIds, audit.ids), [supersededIds, audit])
   const filters: TrailViewFilters = { repo, tenant, phase, showSup, preset, q }
   const visible = useMemo(() => all.filter(d => passes(d, { repo, tenant, phase, showSup, preset, q })), [all, passes, repo, tenant, phase, showSup, preset, q])
   const scope = useMemo(() => {

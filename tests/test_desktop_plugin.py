@@ -3023,7 +3023,7 @@ async function runControlPlaneScenarios(report) {
   ]
   C.chains = Object.fromEntries(Object.entries(mod.buildSupersessionChains(chainRows)).map(([k, v]) => [k, { priors: v.priors.map(p => p.id), missing: v.missing }]))
   const qd = { id: 'd_1', decision: 'pr_gate', why: 'Flaky E2E', result: 'pass', card_id: 't_9', tenant: 'ws-a', repo_slug: 'acme', evidence: { head_sha: 'abc1234', note: 'see holdout/x.md' } }
-  C.query = ['flaky', 'ABC1234', 't_9', 'PR gate check', 'holdout', 'nothing', '', 'see holdout'].map(q => mod.decisionMatchesQuery(qd, q))
+  C.query = ['flaky', 'ABC1234', 't_9', 'Merge Gate check', 'holdout', 'nothing', '', 'see holdout'].map(q => mod.decisionMatchesQuery(qd, q))
   C.strip = J(mod.stripHoldout({ a: 1, holdout_files: 2, b: ['ok', 'holdout/x'], c: { d: 'HOLDOUT', e: 'fine' } }))
   C.audit = {
     unavailable404: J(mod.summarizeTrailAudit(undefined, true)),
@@ -5185,13 +5185,14 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(k["folds"], [])
         self.assertEqual(self._row(k, "d_rk02")["title"], "Human gate override")
         a = d["routineAll"]
-        self.assertEqual(a["folds"], [{"key": "fold:d_rt01", "expanded": "false", "text": "gate 4 routine pr_gate checks · 3 passed, 1 blocked · 17:34–17:52 Expand", "phase": "gate", "rows": []}])
+        self.assertEqual(a["folds"], [{"key": "fold:d_rt01", "expanded": "false", "text": "gate 4 routine Merge Gate checks · 3 passed, 1 blocked · 17:34–17:52 Expand", "phase": "gate", "rows": []}])
         self.assertEqual(self._rows(a), ["d_rk01", "d_rk02", "d_rt07", "d_rt08"])
         self.assertEqual(self._row(a, "d_rt07")["tier"], "3")
         u = d["routineUnfolded"]
         self.assertEqual(u["folds"][0]["expanded"], "true")
         self.assertEqual(u["folds"][0]["rows"], ["d_rt01", "d_rt02", "d_rt03", "d_rt04"])
         self.assertTrue(all(self._row(u, rid)["inFold"] for rid in u["folds"][0]["rows"]))
+        self.assertEqual({self._row(u, rid)["title"] for rid in u["folds"][0]["rows"]}, {"Merge Gate check"}, "pr_gate rows use Merge Gate terminology")
         self.assertTrue(all(self._row(u, rid)["pills"] == [] for rid in u["folds"][0]["rows"]), "tier-3 rows carry no scan pills")
 
     def test_trail_dashboard_log_human_decision_modal(self):
