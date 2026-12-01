@@ -9,11 +9,21 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..config import get_repo
+from ..config import get_repo, resolve_generated_rebuild_command
 from ..git_cli import git_err
 from ..validators import normalize_repo, validate_default_branch, validate_pr_number
+from .generated import (
+    ConflictReport,
+    amend_rebuilt_tip,
+    classify_restack_overlap,
+    recover_generated_conflicts,
+    restack_continuity,
+    run_git_lossy,
+    run_guarded_rebuild,
+)
 from .git_ops import (
     compute_patch_id,
+    display_paths,
     fetch_branch,
     fetch_pull_head,
     fetch_refspec,
@@ -168,6 +178,8 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, tenant: Optional[
         "pr_number", "head_branch", "old_head_sha", "new_head_sha", "old_base_branch", "target_base",
         "old_base_commit", "old_base_source", "rebase_mode", "before_patch_id", "after_patch_id",
         "verdict_continuous", "reverify_required", "conflict", "conflict_files", "pushed", "retargeted", "dry_run",
+        "generated_conflict_files", "generated_only_conflict", "generated_overlapping_files",
+        "generated_overlap_checked", "generated_rebuilt",
     )
     record_transition(
         "restack_pr",
@@ -216,18 +228,65 @@ def _fetch_restack_refs(
     return None
 
 
-def _rebase_failure(wt: Path, rebased: Any) -> dict[str, Any]:
-    unmerged = _facade._run_git(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
-    files = [line for line in unmerged.stdout.splitlines() if line.strip()]
-    _facade._run_git(["rebase", "--abort"], cwd=wt, timeout=60)
+def _rebase_failure(
+    wt: Path, rebased: Any, target_ref: str, rebuild_cmd: Optional[list[str]], result: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    """``None`` when a generated-only conflict was rebuilt and the rebase completed; else the aborted failure."""
+    report = ConflictReport()
+    reason = recover_generated_conflicts(wt, target_ref, rebuild_cmd, report)
+    result.update(
+        generated_conflict_files=display_paths(report.generated), generated_only_conflict=report.generated_only,
+    )
+    if reason is None:
+        result["generated_rebuilt"] = True
+        return None
+    run_git_lossy(wt, ["rebase", "--abort"], timeout=60)
     output = (rebased.stderr or rebased.stdout or "").strip()
-    conflict = bool(files) or "conflict" in output.lower()
-    last_line = (output.splitlines() or ["unknown"])[-1]
+    conflict = bool(report.conflicts) or "conflict" in output.lower()
+    detail = reason if report.conflicts else (output.splitlines() or ["unknown"])[-1]
     return {
         "conflict": conflict,
-        "conflict_files": files,
-        "error": ("rebase conflict: " if conflict else "rebase failed: ") + last_line,
+        "conflict_files": display_paths(report.conflicts),
+        "error": ("rebase conflict: " if conflict else "rebase failed: ") + detail,
     }
+
+
+def _rebuild_at_tip(
+    wt: Path, target_ref: str, rebuild_cmd: Optional[list[str]], generated_overlap: set[bytes], result: dict[str, Any]
+) -> Optional[str]:
+    """Re-run the operator rebuild at the rebased tip when generated files overlapped; amend if output changed."""
+    if not rebuild_cmd or result["noop"] or not (generated_overlap or result["generated_rebuilt"]):
+        return None
+    error, changed = run_guarded_rebuild(wt, target_ref, rebuild_cmd, generated_overlap)
+    if error is None and changed:
+        error = amend_rebuilt_tip(wt)
+        result["generated_rebuilt"] = error is None
+    if error is None:
+        return None
+    result["generated_rebuilt"] = False
+    return f"generated rebuild at the rebased tip failed closed: {error}"
+
+
+def _rebase_in_worktree(
+    wt: Path, result: dict[str, Any], *, old_head: str, old_base_commit: Optional[str], target_ref: str,
+    rebuild_cmd: Optional[list[str]], generated_overlap: set[bytes],
+) -> Optional[dict[str, Any]]:
+    """Rebase (recovering generated-only conflicts), rebuild at the tip; failure updates or ``None``."""
+    rebase_args = ["-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "rebase", "--no-autosquash"]
+    if old_base_commit:
+        result["rebase_mode"] = "onto"
+        rebase_args += ["--onto", target_ref, old_base_commit]
+    else:
+        result["rebase_mode"] = "plain"
+        rebase_args.append(target_ref)
+    rebased = run_git_lossy(wt, rebase_args)
+    if rebased.returncode != 0:
+        failure = _rebase_failure(wt, rebased, target_ref, rebuild_cmd, result)
+        if failure is not None:
+            return failure
+    result["noop"] = verify_commit(wt, "HEAD") == old_head
+    tip_error = _rebuild_at_tip(wt, target_ref, rebuild_cmd, generated_overlap, result)
+    return {"error": tip_error} if tip_error else None
 
 
 def _restack_publish(
@@ -285,32 +344,32 @@ def _restack_in_worktree(
     full_repo: str,
     old_base_branch: Any,
     target_base: str,
+    rebuild_cmd: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     added = _facade._run_git(["worktree", "add", "--detach", str(wt), old_head], cwd=cwd, timeout=120)
     if added.returncode != 0:
         return finish(error=git_err(added, "worktree add"))
-    rebase_args = ["-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "rebase", "--no-autosquash"]
-    if old_base_commit:
-        result["rebase_mode"] = "onto"
-        rebase_args += ["--onto", target_ref, old_base_commit]
-    else:
-        result["rebase_mode"] = "plain"
-        rebase_args.append(target_ref)
-    rebased = _facade._run_git(rebase_args, cwd=wt, timeout=300)
-    if rebased.returncode != 0:
-        return finish(**_rebase_failure(wt, rebased))
+    generated_overlap, overlap_checked = classify_restack_overlap(wt, target_ref, old_head, old_base_commit)
+    result.update(
+        generated_overlapping_files=display_paths(generated_overlap), generated_overlap_checked=overlap_checked,
+    )
+    failure = _rebase_in_worktree(
+        wt, result, old_head=old_head, old_base_commit=old_base_commit, target_ref=target_ref,
+        rebuild_cmd=rebuild_cmd, generated_overlap=generated_overlap,
+    )
+    if failure is not None:
+        return finish(**failure)
     new_head = verify_commit(wt, "HEAD")
     if not new_head:
         return finish(error="cannot resolve rebased HEAD")
     result["new_head_sha"] = new_head
-    result["noop"] = new_head == old_head
     try:
         result["after_patch_id"] = compute_patch_id(wt, new_head, base_ref=target_ref)
     except (ValueError, RuntimeError) as exc:
         result["after_patch_note"] = str(exc)
-    continuous = bool(
-        result["before_patch_id"] and result["after_patch_id"]
-        and result["before_patch_id"] == result["after_patch_id"]
+    continuous = restack_continuity(
+        result["before_patch_id"], result["after_patch_id"], generated_rebuilt=bool(result["generated_rebuilt"]),
+        generated_overlap=bool(generated_overlap), overlap_checked=overlap_checked,
     )
     result.update(verdict_continuous=continuous, reverify_required=not continuous)
 
@@ -347,6 +406,11 @@ def _initial_restack_result(gate: dict[str, Any], full_repo: str, pr_number: int
         "retargeted": False,
         "dry_run": bool(dry_run),
         "noop": False,
+        "generated_conflict_files": [],
+        "generated_only_conflict": False,
+        "generated_overlapping_files": [],
+        "generated_overlap_checked": False,
+        "generated_rebuilt": False,
     }
 
 
@@ -407,7 +471,12 @@ def restack_pr(
     (``old_base_sha`` -> ``parent_pr`` head -> ``<remote>/<old base>``) the rebase is
     ``--onto <remote>/<new_base> <old_base>``, which replays only the PR's own commits even when the
     parent was squash-merged and its branch deleted. ``verdict_continuous`` is true when the stable
-    patch-id before (vs. the old base) equals the patch-id after (vs. the new base).
+    patch-id before (vs. the old base) equals the patch-id after (vs. the new base), and no
+    ``linguist-generated`` file (per ``<remote>/<new_base>``'s ``.gitattributes``) overlapped or was rebuilt.
+
+    A conflict aborts cleanly unless every conflicting file is generated and the operator configured a
+    ``generated_rebuild_command`` for the repo; then the command rebuilds them under fail-closed guards
+    (see `repos.generated`) and the rebase continues, always forcing re-verification.
     """
     pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha = _validate_restack_args(
         pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha,
@@ -429,6 +498,10 @@ def restack_pr(
     )
     if gate_error is not None or checkout is None:
         return finish(error=gate_error)
+    try:
+        rebuild_cmd = resolve_generated_rebuild_command(entry)
+    except ValueError as exc:
+        return finish(error=str(exc))
     cwd = checkout
     old_base_branch = gate.get("base_branch")
     result["target_base"] = target_base
@@ -461,6 +534,7 @@ def restack_pr(
             finish, result, cwd, wt, old_head=old_head, old_base_commit=old_base_commit, target_ref=target_ref,
             head_branch=head_branch, remote=remote, push=push, retarget=retarget, dry_run=dry_run,
             pr_number=pr_number, full_repo=full_repo, old_base_branch=old_base_branch, target_base=target_base,
+            rebuild_cmd=rebuild_cmd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return finish(error=str(exc))

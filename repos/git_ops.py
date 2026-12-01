@@ -324,7 +324,7 @@ def _is_lockfile(path: bytes) -> bool:
     return path.rsplit(b"/", 1)[-1].lower() in _LOCKFILE_NAMES_B
 
 
-def _diff_name_bytes(cwd: Path, rng: str) -> set[bytes]:
+def diff_name_bytes(cwd: Path, rng: str) -> set[bytes]:
     """Raw byte paths changed in ``rng`` (Git paths need not be UTF-8; never fail on decoding)."""
     out = run_git(["--no-optional-locks", "diff", "--name-only", "-z", rng, "--"], cwd=cwd, timeout=60, text=False)
     if out.returncode != 0:
@@ -333,7 +333,7 @@ def _diff_name_bytes(cwd: Path, rng: str) -> set[bytes]:
     return {p for p in out.stdout.split(b"\0") if p}
 
 
-def _display_paths(paths: Iterable[bytes]) -> list[str]:
+def display_paths(paths: Iterable[bytes]) -> list[str]:
     return sorted({p.decode("utf-8", "replace") for p in paths})
 
 
@@ -368,8 +368,8 @@ def _collect_drift_inputs(
     if proc.returncode != 0:
         raise RuntimeError(git_err(proc, "rev-list"))
     ahead = int(proc.stdout.strip() or 0)
-    trunk_raw = _diff_name_bytes(cwd, f"{merge_base}..{trunk_ref}")
-    pr_raw = _diff_name_bytes(cwd, f"{merge_base}..{head_ref}")
+    trunk_raw = diff_name_bytes(cwd, f"{merge_base}..{trunk_ref}")
+    pr_raw = diff_name_bytes(cwd, f"{merge_base}..{head_ref}")
     return merge_base, ahead, trunk_raw, pr_raw
 
 
@@ -408,7 +408,7 @@ def assess_trunk_drift(
         }
     overlap_raw = trunk_raw & pr_raw
     workflow_raw = {p for p in trunk_raw if p.startswith(_WORKFLOW_DIR_B)}
-    overlapping = _display_paths(overlap_raw)
+    overlapping = display_paths(overlap_raw)
     gen_raw, gen_checked = classify_generated_paths(cwd, trunk_ref, overlap_raw)
     generated_only = bool(overlap_raw) and gen_checked and len(gen_raw) == len(overlap_raw)
     policy = _classify_drift_policy(ahead, trunk_raw, overlap_raw, workflow_raw, generated_only)
@@ -418,16 +418,16 @@ def assess_trunk_drift(
         "head_ref": head_ref,
         "merge_base": merge_base,
         "trunk_commits_ahead": ahead,
-        "trunk_files": _display_paths(trunk_raw),
-        "pr_files": _display_paths(pr_raw),
+        "trunk_files": display_paths(trunk_raw),
+        "pr_files": display_paths(pr_raw),
         "overlapping_files": overlapping,
         "has_drift": ahead > 0,
         "has_overlap": bool(overlapping),
         "policy": policy,
         "rebase_required": policy in _REBASE_REQUIRED_POLICIES,
-        "workflow_files": _display_paths(workflow_raw),
-        "generated_overlapping_files": _display_paths(gen_raw),
-        "non_generated_overlapping_files": _display_paths(overlap_raw - gen_raw),
+        "workflow_files": display_paths(workflow_raw),
+        "generated_overlapping_files": display_paths(gen_raw),
+        "non_generated_overlapping_files": display_paths(overlap_raw - gen_raw),
         "generated_only_overlap": generated_only,
         "generated_attr_checked": gen_checked,
     }

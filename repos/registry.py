@@ -20,6 +20,7 @@ from ..config import (
     resolve_publish_policy,
     save_settings,
     strict_gate_verify_on_ci,
+    strict_generated_rebuild_command,
     strict_overlap_rebase_policy,
 )
 from ..validators import normalize_repo, validate_default_branch
@@ -44,11 +45,15 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "default_rigor",
     "gate_verify_on_ci",
     "overlap_rebase_policy",
+    "generated_rebuild_command",
 )
 
 # Fields whose `None` (inherit) value removes the per-repo override instead of storing null.
 CLEARABLE_REPO_FIELDS = frozenset(
-    {"design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "overlap_rebase_policy"}
+    {
+        "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "overlap_rebase_policy",
+        "generated_rebuild_command",
+    }
 )
 
 _INHERIT_TOKENS = frozenset({"", "inherit", "default"})
@@ -120,6 +125,16 @@ def validate_overlap_rebase_policy_override(value: Any) -> Optional[str]:
     return strict_overlap_rebase_policy(value, source="overlap_rebase_policy")
 
 
+def validate_generated_rebuild_command_override(value: Any) -> Optional[list[str]]:
+    """Validate a per-repo ``generated_rebuild_command`` argv; only ``None`` clears it.
+
+    ``""``, ``[]``, a bare string, ``"inherit"`` and any invalid element raise ``ValueError``.
+    """
+    if value is None:
+        return None
+    return strict_generated_rebuild_command(value, source="generated_rebuild_command")
+
+
 _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "merge_policy": _validate_merge_policy,
     "publish_policy": validate_publish_policy,
@@ -130,6 +145,7 @@ _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "default_rigor": _validate_rigor_override,
     "gate_verify_on_ci": validate_gate_verify_on_ci_override,
     "overlap_rebase_policy": validate_overlap_rebase_policy_override,
+    "generated_rebuild_command": validate_generated_rebuild_command_override,
 }
 
 
@@ -325,6 +341,7 @@ def add_repo(
     publish_policy: Any = _UNSET,
     gate_verify_on_ci: Any = _UNSET,
     overlap_rebase_policy: Any = _UNSET,
+    generated_rebuild_command: Any = _UNSET,
 ) -> dict[str, Any]:
     """Register a GitHub repository with Factonio and anchor a Hermes Project.
 
@@ -343,11 +360,15 @@ def add_repo(
         existing, settings, merge_policy=merge_policy, publish_policy=publish_policy, max_fix_rounds=max_fix_rounds
     )
     explicit_branch = validate_default_branch(default_branch) if default_branch is not None else None
-    design_updates = _resolve_design_updates(design_provider, design_approval)
+    design_updates: dict[str, Any] = dict(_resolve_design_updates(design_provider, design_approval))
     if gate_verify_on_ci is not _UNSET:
         design_updates["gate_verify_on_ci"] = validate_gate_verify_on_ci_override(gate_verify_on_ci)
     if overlap_rebase_policy is not _UNSET:
         design_updates["overlap_rebase_policy"] = validate_overlap_rebase_policy_override(overlap_rebase_policy)
+    if generated_rebuild_command is not _UNSET:
+        design_updates["generated_rebuild_command"] = validate_generated_rebuild_command_override(
+            generated_rebuild_command
+        )
 
     checkout = _resolve_checkout(full_repo, local_path, settings)
     cloned = _ensure_local_clone(full_repo, checkout, clone)
@@ -397,7 +418,7 @@ def _build_added_entry(
     explicit_branch: Optional[str],
     policy: Any,
     rounds: Any,
-    design_updates: dict[str, Optional[str]],
+    design_updates: dict[str, Any],
     publish_policy: str = "auto",
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
@@ -435,6 +456,7 @@ def update_repo(
     publish_policy: Any = _UNSET,
     gate_verify_on_ci: Any = _UNSET,
     overlap_rebase_policy: Any = _UNSET,
+    generated_rebuild_command: Any = _UNSET,
 ) -> dict[str, Any]:
     """Update editable parameters of a registered repository (only fields explicitly supplied).
 
@@ -443,7 +465,7 @@ def update_repo(
     ``plugin-data/factonio/repos.json``. Passing ``None``/``""``/``"inherit"``/``"default"`` for
     ``design_provider``, ``design_approval`` or ``default_rigor`` removes the per-repo override so
     the global default applies; ``gate_verify_on_ci`` and ``overlap_rebase_policy`` clear only on ``None`` /
-    ``"inherit"`` (``""`` raises).
+    ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``.
     """
     found = get_repo(slug_or_full)
     if found is None:
@@ -459,6 +481,7 @@ def update_repo(
         "default_rigor": default_rigor,
         "gate_verify_on_ci": gate_verify_on_ci,
         "overlap_rebase_policy": overlap_rebase_policy,
+        "generated_rebuild_command": generated_rebuild_command,
     }
     supplied = {k: v for k, v in supplied.items() if v is not _UNSET}
     if not supplied:

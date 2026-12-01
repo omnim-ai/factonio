@@ -475,5 +475,340 @@ class TestPrGateSignalsGenerated(unittest.TestCase):
         self.assertTrue(lines[0].endswith(" overlap_waived=True"), lines[0])
 
 
+# --- Unit 2: generated-conflict classification and guarded rebuild recovery in `restack_pr` -------------------
+
+_BUILD_SCRIPT = """\
+import pathlib, subprocess, sys
+mode, log, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(log, "a", encoding="utf-8") as fh:
+    fh.write(pathlib.Path.cwd().name + "\\n")
+a = pathlib.Path("src/a.txt").read_text(encoding="utf-8").strip()
+b = pathlib.Path("src/b.txt").read_text(encoding="utf-8").strip()
+body = f"{a}|{b}\\n" if mode == "single" else f"{a}\\n.\\n.\\n.\\n.\\n{b}\\n"
+if mode == "multi-v2":
+    body += "// rebuilt\\n"
+pathlib.Path("dist/bundle.js").write_text(body, encoding="utf-8")
+if "fail" in extra:
+    sys.exit(3)
+if "stray" in extra:
+    pathlib.Path("stray.txt").write_text("x\\n", encoding="utf-8")
+if "touch-src" in extra:
+    pathlib.Path("src/a.txt").write_text("hacked\\n", encoding="utf-8")
+if "stage-src" in extra:
+    pathlib.Path("src/c.txt").write_text("hacked\\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/c.txt"], check=True)
+if "commit" in extra:
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "sneaky"], check=True)
+"""
+
+
+def _bundle(a: str, b: str, mode: str) -> str:
+    return f"{a}|{b}\n" if mode == "single" else f"{a}\n.\n.\n.\n.\n{b}\n"
+
+
+class GenRestackRepo:
+    """Bare origin + `seed` clone + registered operator clone; PR #7 `feat` -> `main` with built `dist/bundle.js`."""
+
+    def __init__(self, home: Path, *, pr: list[dict[str, str]], trunk: dict[str, str], mode: str = "single",
+                 pr_extra: Optional[dict[Any, str]] = None, trunk_extra: Optional[dict[Any, str]] = None) -> None:
+        self.home, self.mode = home, mode
+        self.origin = home / "origin.git"
+        _git(home, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        self.seed = home / "seed"
+        _git(home, "clone", "-q", str(self.origin), str(self.seed))
+        _git(self.seed, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.state = {"a": "A", "b": "B"}
+        _commit(self.seed, {".gitattributes": "dist/** linguist-generated=true\n", **self._files({})}, "init")
+        _git(self.seed, "push", "-q", "origin", "main")
+        _git(self.seed, "checkout", "-q", "-b", "feat")
+        for i, change in enumerate(pr):
+            self.pr_head = _commit(self.seed, self._files(change, pr_extra if i == 0 else None), f"pr {i}")
+        _git(self.seed, "push", "-q", "origin", "feat")
+        _git(self.seed, "checkout", "-q", "main")
+        self.state = {"a": "A", "b": "B"}
+        self.main_head = _commit(self.seed, self._files(trunk, trunk_extra), "trunk")
+        _git(self.seed, "push", "-q", "origin", "main")
+        self.local = home / "dev" / "sample"
+        self.local.parent.mkdir(parents=True, exist_ok=True)
+        _git(home, "clone", "-q", str(self.origin), str(self.local))
+        self.log = home / "rebuild.log"
+        self.script = home / "build.py"
+        self.script.write_text(_BUILD_SCRIPT, encoding="utf-8")
+
+    def _files(self, change: dict[str, str], extra: Optional[dict[Any, str]] = None) -> dict[Any, str]:
+        self.state.update(change)
+        files: dict[Any, str] = {"src/a.txt": self.state["a"] + "\n", "src/b.txt": self.state["b"] + "\n",
+                                 "dist/bundle.js": _bundle(self.state["a"], self.state["b"], self.mode)}
+        return {**files, **(extra or {})}
+
+    def command(self, mode: Optional[str] = None, *extra: str) -> list[str]:
+        return [sys.executable, str(self.script), mode or self.mode, str(self.log), *extra]
+
+    def register(self, command: Optional[list[str]]) -> None:
+        from factonio.repos import add_repo
+
+        kwargs: dict[str, Any] = {} if command is None else {"generated_rebuild_command": command}
+        add_repo("acme/sample", local_path=str(self.local), clone=False, inspect_remote=False, **kwargs)
+
+    def runs(self) -> int:
+        return len(self.log.read_text(encoding="utf-8").splitlines()) if self.log.exists() else 0
+
+    def origin_ref(self, branch: str) -> str:
+        return _git(self.origin, "rev-parse", f"refs/heads/{branch}")
+
+    def show(self, rev: str, path: str) -> str:
+        return _git(self.origin, "show", f"{rev}:{path}")
+
+    def restack(self) -> tuple[dict[str, Any], Any]:
+        from factonio.repos import restack_pr
+        from tests.test_stacked_prs import StackGh, _pr_node
+
+        gh = StackGh({7: _pr_node(7, "feat", self.pr_head, "main")})
+        with mock.patch("factonio.repos._run_gh", gh):
+            return restack_pr("acme/sample", 7, tenant="acme-sample-t1", card_id="t_orch"), gh
+
+
+GENERATED_KEYS = (
+    "generated_conflict_files", "generated_only_conflict", "generated_overlapping_files", "generated_rebuilt",
+)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestRestackGeneratedRecovery(unittest.TestCase):
+    def _snapshot(self, repo: GenRestackRepo) -> tuple[Any, ...]:
+        from tests.test_stacked_prs import _checkout_state, _restack_dirs
+
+        return _checkout_state(repo.local), _restack_dirs()
+
+    def _assert_untouched(self, repo: GenRestackRepo, snap: tuple[Any, ...], gh: Any) -> None:
+        from tests.test_stacked_prs import _checkout_state, _restack_dirs, _worktree_count
+
+        self.assertEqual(repo.origin_ref("feat"), repo.pr_head)
+        self.assertEqual(_checkout_state(repo.local), snap[0])
+        self.assertEqual(_worktree_count(repo.local), 1)
+        self.assertEqual(_restack_dirs() - snap[1], set())
+        self.assertEqual(gh.edits(), [])
+
+    def _trail(self) -> dict[str, Any]:
+        from tests.test_stacked_prs import _trail_rows
+
+        return _trail_rows("restack_pr")[0]
+
+    def test_generated_only_conflict_without_command_aborts_cleanly(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"})
+            repo.register(None)
+            snap = self._snapshot(repo)
+            res, gh = repo.restack()
+            self.assertFalse(res["ok"])
+            self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                             (True, True, False))
+            self.assertEqual((res["conflict_files"], res["generated_conflict_files"]),
+                             (["dist/bundle.js"], ["dist/bundle.js"]))
+            self.assertEqual(res["generated_overlapping_files"], ["dist/bundle.js"])
+            self.assertIn("no generated_rebuild_command", res["error"])
+            self.assertEqual((res["pushed"], res["verdict_continuous"], res["reverify_required"]), (False, False, True))
+            self._assert_untouched(repo, snap, gh)
+            row = self._trail()
+            self.assertEqual(row["result"], "conflict")
+            self.assertEqual({k: row["evidence"][k] for k in GENERATED_KEYS}, {k: res[k] for k in GENERATED_KEYS})
+
+    def test_mixed_conflict_with_command_aborts_without_running_it(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1", "b": "B1"}], trunk={"b": "B2"})
+            repo.register(repo.command())
+            snap = self._snapshot(repo)
+            res, gh = repo.restack()
+            self.assertFalse(res["ok"])
+            self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                             (True, False, False))
+            self.assertEqual(res["conflict_files"], ["dist/bundle.js", "src/b.txt"])
+            self.assertEqual(res["generated_conflict_files"], ["dist/bundle.js"])
+            self.assertIn("non-generated files conflict", res["error"])
+            self.assertEqual(repo.runs(), 0)
+            self._assert_untouched(repo, snap, gh)
+
+    def test_multi_commit_generated_only_conflict_is_rebuilt_and_forces_reverify(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}, {"a": "A2"}], trunk={"b": "B2"})
+            repo.register(repo.command())
+            snap = self._snapshot(repo)
+            res, gh = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                             (False, True, True))
+            self.assertEqual(res["generated_conflict_files"], ["dist/bundle.js"])
+            self.assertEqual((res["verdict_continuous"], res["reverify_required"], res["pushed"]), (False, True, True))
+            new_head = res["new_head_sha"]
+            self.assertEqual(repo.origin_ref("feat"), new_head)
+            self.assertEqual(_git(repo.origin, "rev-list", "--count", f"{repo.main_head}..{new_head}"), "2")
+            self.assertEqual(repo.show(f"{new_head}~1", "dist/bundle.js"), "A1|B2")
+            self.assertEqual(repo.show(new_head, "dist/bundle.js"), "A2|B2")
+            self.assertEqual(repo.show(new_head, "src/b.txt"), "B2")
+            self.assertGreaterEqual(repo.runs(), 2)
+            from tests.test_stacked_prs import _checkout_state, _restack_dirs, _worktree_count
+
+            self.assertEqual(_checkout_state(repo.local), snap[0])
+            self.assertEqual((_worktree_count(repo.local), _restack_dirs() - snap[1]), (1, set()))
+            self.assertEqual(gh.edits(), [])
+            row = self._trail()
+            self.assertEqual(row["result"], "reverify_required")
+            self.assertEqual((row["evidence"]["generated_rebuilt"], row["evidence"]["reverify_required"]), (True, True))
+
+    def test_rebuild_guard_violations_fail_closed(self):
+        cases = {
+            "fail": "exited 3",
+            "stray": "untracked files: ['stray.txt']",
+            "touch-src": "non-generated files: ['src/a.txt']",
+            "stage-src": "non-generated index entries",
+        }
+        for behavior, message in cases.items():
+            with self.subTest(behavior=behavior), isolated_hermes_home() as home, _git_env():
+                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"})
+                repo.register(repo.command(None, behavior))
+                snap = self._snapshot(repo)
+                res, gh = repo.restack()
+                self.assertFalse(res["ok"], res)
+                self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                                 (True, True, False))
+                self.assertIn(message, res["error"])
+                self.assertEqual(repo.runs(), 1)
+                self._assert_untouched(repo, snap, gh)
+
+    def test_clean_rebase_with_generated_overlap_forces_reverify_without_command(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi")
+            repo.register(None)
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["before_patch_id"], res["after_patch_id"])
+            self.assertEqual(res["generated_overlapping_files"], ["dist/bundle.js"])
+            self.assertEqual((res["conflict"], res["generated_rebuilt"]), (False, False))
+            self.assertEqual((res["verdict_continuous"], res["reverify_required"], res["pushed"]), (False, True, True))
+            self.assertEqual(repo.show(res["new_head_sha"], "dist/bundle.js"), "A1\n.\n.\n.\n.\nB2")
+            self.assertEqual(self._trail()["result"], "reverify_required")
+
+    def test_clean_rebase_with_generated_overlap_rebuilds_and_amends_tip(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi")
+            repo.register(repo.command("multi-v2"))
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["generated_rebuilt"], res["verdict_continuous"], res["reverify_required"]),
+                             (True, False, True))
+            head = res["new_head_sha"]
+            self.assertEqual(repo.origin_ref("feat"), head)
+            self.assertEqual(_git(repo.origin, "rev-list", "--count", f"{repo.main_head}..{head}"), "1")
+            self.assertEqual(repo.show(head, "dist/bundle.js"), "A1\n.\n.\n.\n.\nB2\n// rebuilt")
+            self.assertEqual(_git(repo.origin, "log", "-1", "--format=%s", head), "pr 0")
+
+    def test_clean_rebase_rebuild_without_output_change_keeps_tip(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi")
+            repo.register(repo.command())
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(repo.runs(), 1)
+            self.assertEqual((res["generated_rebuilt"], res["reverify_required"]), (False, True))
+
+    def test_attribute_lookup_failure_and_step_bound_abort_without_publishing(self):
+        from factonio.repos import generated
+
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}, {"a": "A2"}], trunk={"b": "B2"})
+            repo.register(repo.command())
+            snap = self._snapshot(repo)
+            with mock.patch.object(generated, "classify_generated_paths", return_value=(set(), False)):
+                res, gh = repo.restack()
+            self.assertFalse(res["ok"])
+            self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_overlap_checked"]),
+                             (True, False, False))
+            self.assertIn(".gitattributes inspection", res["error"])
+            self.assertEqual(repo.runs(), 0)
+            self._assert_untouched(repo, snap, gh)
+
+            with mock.patch.object(generated, "MAX_REBUILD_STEPS", 1):
+                res, gh = repo.restack()
+            self.assertFalse(res["ok"])
+            self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                             (True, True, False))
+            self.assertIn("exceeded 1 replayed commits", res["error"])
+            self._assert_untouched(repo, snap, gh)
+
+    def test_tip_rebuild_failure_fails_closed_without_push(self):
+        for behavior in ("fail", "touch-src", "stray", "stage-src", "commit"):
+            with self.subTest(behavior=behavior), isolated_hermes_home() as home, _git_env():
+                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi")
+                repo.register(repo.command(None, behavior))
+                snap = self._snapshot(repo)
+                res, gh = repo.restack()
+                self.assertFalse(res["ok"], res)
+                self.assertFalse(res["conflict"])
+                self.assertIn("rebased tip failed closed", res["error"])
+                self.assertEqual((res["pushed"], res["generated_rebuilt"]), (False, False))
+                self._assert_untouched(repo, snap, gh)
+                self.assertEqual(self._trail()["result"], "error")
+
+    def test_disjoint_restack_stays_continuous_and_never_runs_command(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={}, mode="multi", trunk_extra={"u.txt": "x\n"})
+            repo.register(repo.command())
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["generated_overlapping_files"], res["generated_overlap_checked"]), ([], True))
+            self.assertEqual(res["before_patch_id"], res["after_patch_id"])
+            self.assertEqual((res["verdict_continuous"], res["reverify_required"]), (True, False))
+            self.assertEqual(repo.runs(), 0)
+
+    def test_non_utf8_generated_conflict_paths_are_reported_as_display_strings(self):
+        weird = b"dist/sp ace\xff.js"
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, pr_extra={weird: "pr\n"},
+                                  trunk_extra={weird: "trunk\n"})
+            repo.register(None)
+            res, _ = repo.restack()
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["generated_only_conflict"])
+            shown = weird.decode("utf-8", "replace")
+            self.assertEqual(res["generated_conflict_files"], sorted(["dist/bundle.js", shown]))
+            self.assertIn(shown, res["generated_overlapping_files"])
+            json.dumps(res)
+
+    def test_invalid_persisted_command_refuses_before_rebasing(self):
+        from factonio.config import list_repos, save_settings
+
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"})
+            repo.register(None)
+            repos = list_repos()
+            repos["acme-sample"]["generated_rebuild_command"] = "python3 build.py"
+            save_settings({"repos": repos})
+            snap = self._snapshot(repo)
+            res, gh = repo.restack()
+            self.assertFalse(res["ok"])
+            self.assertIn("generated_rebuild_command", res["error"])
+            self.assertNotIn("temp_worktree", res)
+            self._assert_untouched(repo, snap, gh)
+
+
+class TestRestackGeneratedPrint(unittest.TestCase):
+    def test_print_restack_one_reports_generated_status(self):
+        from factonio.commands import _print_restack_one
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _print_restack_one({"ok": True, "verdict_continuous": False, "generated_conflict_files": ["dist/a.js"],
+                                "generated_only_conflict": True, "generated_overlapping_files": ["dist/a.js"],
+                                "generated_rebuilt": True})
+            _print_restack_one({"ok": False, "conflict": True, "conflict_files": ["dist/a.js", "x"],
+                                "generated_conflict_files": ["dist/a.js"], "generated_only_conflict": False})
+        text = out.getvalue()
+        self.assertIn("REVERIFY:", text)
+        self.assertIn("  Generated conflict (generated-only): dist/a.js", text)
+        self.assertIn("  Generated overlap (re-verify): dist/a.js", text)
+        self.assertIn("rebuilt with generated_rebuild_command", text)
+        self.assertIn("  Generated conflict (mixed): dist/a.js", text)
+
+
 if __name__ == "__main__":
     unittest.main()

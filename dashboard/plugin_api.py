@@ -241,6 +241,14 @@ def _explicit_overlap_rebase_policy(info: dict[str, Any]) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
+def _safe_generated_rebuild_command(info: dict[str, Any]) -> Optional[list[str]]:
+    """The repo's operator rebuild argv, or None when unset or invalid (never runnable when invalid)."""
+    try:
+        return _config.resolve_generated_rebuild_command(info)
+    except ValueError:
+        return None
+
+
 def _explicit_gate_verify_on_ci(info: dict[str, Any]) -> Optional[str]:
     value = info.get("gate_verify_on_ci")
     return value if isinstance(value, str) and value in _vocabulary.GATE_VERIFY_ON_CI_POLICIES else None
@@ -301,6 +309,7 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "effective_overlap_rebase_policy": _safe_overlap_rebase_policy({**info, "slug": slug}),
         "gate_verify_on_ci": _explicit_gate_verify_on_ci(info),
         "effective_gate_verify_on_ci": _safe_gate_verify_on_ci(info),
+        "generated_rebuild_command": _safe_generated_rebuild_command(info),
         "has_required_checks": bool(info.get("has_required_checks")),
         "models": _config.resolve_all_phase_models(repo_slug=slug),
         "harness": _harness.summarize_harness_readonly(info.get("path")),
