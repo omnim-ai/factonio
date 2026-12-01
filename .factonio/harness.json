@@ -545,7 +545,8 @@
       "optional": false,
       "description": "Differential Stryker mutation (stryker.config.mjs, command runner `bun test desktop-src/pure`) of desktop-src/pure/*.ts changed since merge-base(FACTONIO_BASE_REF, HEAD) in a temp staging copy; the pure-core tests must kill >= min_kill_rate percent (`bun run desktop:mutation -- --all` mutates the whole pure core).",
       "min_kill_rate": 80,
-      "changed_only": true
+      "changed_only": true,
+      "timeout": 300
     }
   ],
   "sensitivity_probes": [
