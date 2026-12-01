@@ -143,28 +143,56 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
 
         with isolated_hermes_home():
             receipt = _build_non_hook_fail_receipt()
-            trail.log_decision(
-                "deterministic_verify",
-                tenant="t1",
-                repo_slug="acme-sample",
-                phase="verify",
-                why="Automated checks on exact head",
-                evidence=receipt,
-                result=receipt["status"],
-            )
+            # Post-#129 receipts no longer carry script counts; historical schema-v1 receipts still do.
+            historical = {
+                **receipt,
+                "pr_number": 43,
+                "local_layer_a": {
+                    "status": "fail",
+                    "ran": True,
+                    "ok": False,
+                    "harness_valid": True,
+                    "doctor_ok": True,
+                    "hooks_ok": True,
+                    "cqs_ok": True,
+                    "formal_specs_in_sync": True,
+                    "scripts_ok": False,
+                    "repo_clean": False,
+                    "scripts_run": 2,
+                    "scripts_passed": 1,
+                },
+            }
+            for evidence in (receipt, historical):
+                trail.log_decision(
+                    "deterministic_verify",
+                    tenant="t1",
+                    repo_slug="acme-sample",
+                    phase="verify",
+                    why="Automated checks on exact head",
+                    evidence=evidence,
+                    result=evidence["status"],
+                )
             client = _client(_load_plugin_api("factonio_test_repro_non_hook_fail"))
             body = client.get(f"{BASE}/cards?tenant=t1").json()
-            gates = body["workstreams"]["t1"]["deterministic_gates"]
-            self.assertEqual(len(gates), 1)
-            gate = gates[0]
+            gates = {g["pr_number"]: g for g in body["workstreams"]["t1"]["deterministic_gates"]}
+            self.assertEqual(sorted(gates), [42, 43])
+            gate = gates[42]
 
             self.assertEqual(gate["status"], "fail")
             self.assertEqual(gate["local_layer_a"], "fail")
             self.assertEqual(gate["counts"]["harness_passed"], 19)
             self.assertEqual(gate["counts"]["harness_total"], 19)
-            self.assertEqual(gate["counts"].get("scripts_passed"), 2)
-            self.assertEqual(gate["counts"].get("scripts_run"), 2)
+            self.assertNotIn("scripts_passed", gate["counts"])
+            self.assertNotIn("scripts_run", gate["counts"])
             self.assertEqual(gate.get("local_layer_a_failed"), ["cqs"])
+
+            old = gates[43]
+            self.assertEqual(old["status"], "fail")
+            self.assertEqual(old["counts"]["harness_passed"], 19)
+            self.assertEqual(old["counts"]["harness_total"], 19)
+            self.assertEqual(old["counts"].get("scripts_passed"), 1)
+            self.assertEqual(old["counts"].get("scripts_run"), 2)
+            self.assertEqual(old.get("local_layer_a_failed"), ["scripts", "repo_clean"])
 
     def test_desktop_never_shows_contradictory_n_of_n_display(self):
         gate_summary = {
