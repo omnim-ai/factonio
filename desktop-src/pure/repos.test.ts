@@ -134,6 +134,7 @@ describe('seedRepoDraft', () => {
       design_provider: '', design_approval: '', default_rigor: '', gate_verify_on_ci: '', generated_rebuild_command: ''
     })
     expect(seedRepoDraft({ max_fix_rounds: 12 }, null).max_fix_rounds).toBe('12')
+    expect(seedRepoDraft({ generated_rebuild_command: ['printf', '\ufeff'] }, null).generated_rebuild_command).toBe("printf '\ufeff'")
   })
 })
 
@@ -184,6 +185,8 @@ describe('repoDraftChanges', () => {
     expect(repoDraftChanges({ generated_rebuild_command: 'bun run build' }, live, null)).toEqual({ generated_rebuild_command: ['bun', 'run', 'build'] })
     expect(repoDraftChanges({ generated_rebuild_command: 'bun run' }, live, null)).toEqual({ generated_rebuild_command: ['bun', 'run'] })
     expect(repoDraftChanges({ generated_rebuild_command: '   ' }, live, null)).toEqual({ generated_rebuild_command: null })
+    expect(repoDraftChanges({ generated_rebuild_command: '\ufeff' }, live, null)).toEqual({ generated_rebuild_command: ['\ufeff'] })
+    expect(repoDraftChanges({ generated_rebuild_command: '\u00a0' }, live, null)).toEqual({ generated_rebuild_command: null })
     expect(repoDraftChanges({ generated_rebuild_command: '' }, {}, null)).toEqual({})
     expect(repoDraftChanges({ generated_rebuild_command: 'make --flag="a b"' }, {}, null)).toEqual({ generated_rebuild_command: ['make', '--flag=a b'] })
     expect(repoDraftChanges({ generated_rebuild_command: 'make "x' }, live, null)).toEqual({ generated_rebuild_command: 'make "x' })

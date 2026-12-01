@@ -13,6 +13,17 @@ const CHARS = 'Command has invalid characters.'
 const SPACES = 'The program can’t start or end with spaces.'
 const DASH = 'The program can’t start with “-”.'
 
+// Oracle: `[hex(i) for i in range(0x110000) if chr(i).isspace()]` (Python 3); U+FEFF is not in it.
+const PY_SPACE = [0x9, 0xa, 0xb, 0xc, 0xd, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002,
+  0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000].map(c => String.fromCodePoint(c))
+const isCc = (ch: string) => { const c = ch.codePointAt(0) ?? 0; return c < 0x20 || (c >= 0x7f && c <= 0x9f) }
+const pyStrip = (s: string) => {
+  const cps = [...s]
+  while (cps.length && PY_SPACE.includes(cps[0] ?? '')) cps.shift()
+  while (cps.length && PY_SPACE.includes(cps.at(-1) ?? '')) cps.pop()
+  return cps.join('')
+}
+
 describe('formatRebuildCommand', () => {
   test('safe tokens verbatim, others single-quoted like shlex.join', () => {
     expect(formatRebuildCommand(['bun', 'run', 'build:desktop'])).toBe('bun run build:desktop')
@@ -77,7 +88,7 @@ describe('parseRebuildCommand', () => {
     expect(parseRebuildCommand('make "  "')).toEqual(err(BLANK))
     expect(parseRebuildCommand('make a\u0001b')).toEqual(err(CHARS))
     expect(parseRebuildCommand('make "a\nb"')).toEqual(err(CHARS))
-    expect(parseRebuildCommand('make \u0085')).toEqual(err(CHARS))
+    expect(parseRebuildCommand('make a\u0085')).toEqual(err(CHARS))
     expect(parseRebuildCommand('make \ud83d')).toEqual(err(CHARS))
     expect(parseRebuildCommand('-make')).toEqual(err(DASH))
     expect(parseRebuildCommand('"-make" x')).toEqual(err(DASH))
@@ -88,11 +99,11 @@ describe('parseRebuildCommand', () => {
     expect(parseRebuildCommand('"\u0001-" " x"')).toEqual(err(CHARS))
   })
   test('property: format then parse round-trips every valid argv', () => {
-    const tok = fc.string({ unit: fc.constantFrom('a', 'Z', '0', '-', ' ', "'", '"', '\\', '$', '=', '🚀', 'é', '\t'), minLength: 1, maxLength: 6 })
+    const tok = fc.string({ unit: fc.constantFrom('a', 'Z', '0', '-', ' ', "'", '"', '\\', '$', '=', '🚀', 'é', '\t', '\ufeff', '\u00a0'), minLength: 1, maxLength: 6 })
     fc.assert(fc.property(fc.array(tok, { minLength: 1, maxLength: 4 }), argv => {
       const line = formatRebuildCommand(argv)
       const back = parseRebuildCommand(line)
-      if (!line) return !back.ok || back.argv === null || !argv.every(a => a.trim()) || argv[0] !== argv[0]?.trim() || argv[0]?.startsWith('-')
+      if (!line) return !back.ok || back.argv === null || !argv.every(a => pyStrip(a)) || argv[0] !== pyStrip(argv[0] ?? '') || argv[0]?.startsWith('-')
       return back.ok && sameDraftValue(back.argv, argv) && formatRebuildCommand(back.argv) === line
     }), FC)
   })
@@ -104,6 +115,44 @@ describe('parseRebuildCommand', () => {
       const again = parseRebuildCommand(formatRebuildCommand(r.argv))
       return again.ok && sameDraftValue(again.argv, r.argv)
     }), FC)
+  })
+})
+
+describe('Python str.strip() whitespace parity', () => {
+  test('U+FEFF is argument data, not whitespace', () => {
+    expect(formatRebuildCommand(['printf', '\ufeff'])).toBe("printf '\ufeff'")
+    expect(parseRebuildCommand(formatRebuildCommand(['printf', '\ufeff']))).toEqual(ok(['printf', '\ufeff']))
+    expect(parseRebuildCommand('printf "\ufeff"')).toEqual(ok(['printf', '\ufeff']))
+    expect(parseRebuildCommand('\ufeff')).toEqual(ok(['\ufeff']))
+    expect(parseRebuildCommand('"\ufefffoo"')).toEqual(ok(['\ufefffoo']))
+    expect(formatRebuildCommand(['\ufeff'])).toBe("'\ufeff'")
+    expect(formatRebuildCommand(['b\ufeff', '\ufeffx'])).toBe("'b\ufeff' '\ufeffx'")
+  })
+  test('every Python whitespace code point blanks, clears and rejects program edges', () => {
+    for (const w of PY_SPACE) {
+      expect(parseRebuildCommand(w)).toEqual(ok(null))
+      expect(parseRebuildCommand(`make "${w}${w}"`)).toEqual(err(BLANK))
+      expect(formatRebuildCommand(['x', w])).toBe('')
+      const edge = isCc(w) ? CHARS : SPACES
+      expect(parseRebuildCommand(`"${w}make"`)).toEqual(err(edge))
+      expect(parseRebuildCommand(`"make${w}"`)).toEqual(err(edge))
+      expect(formatRebuildCommand([`b${w}x`])).toBe(isCc(w) ? '' : `'b${w}x'`)
+    }
+  })
+  test('neighbouring non-whitespace code points are data', () => {
+    for (const n of ['\ufeff', '\u200b', '\u1fff', '\u2027', '\u202a', '\u205e', '\u3001', '\u1681', '\u00a1', '!', '\u0084']) {
+      const r = isCc(n) ? err(CHARS) : ok([n])
+      expect(parseRebuildCommand(`"${n}"`)).toEqual(r)
+      expect(parseRebuildCommand(`"${n}make"`)).toEqual(isCc(n) ? err(CHARS) : ok([`${n}make`]))
+      expect(parseRebuildCommand(`make "${n}"`)).toEqual(isCc(n) ? err(CHARS) : ok(['make', n]))
+    }
+  })
+  test('NBSP stays Python whitespace', () => {
+    expect(parseRebuildCommand('\u00a0')).toEqual(ok(null))
+    expect(parseRebuildCommand('make "\u00a0"')).toEqual(err(BLANK))
+    expect(parseRebuildCommand('"\u00a0make"')).toEqual(err(SPACES))
+    expect(formatRebuildCommand(['\u00a0make'])).toBe('')
+    expect(formatRebuildCommand(['make', '\u00a0'])).toBe('')
   })
 })
 

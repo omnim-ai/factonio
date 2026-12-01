@@ -1716,17 +1716,20 @@ var hasCiPreGate = (repo, defaults) => ["gate_verify_on_ci", "effective_gate_ver
 // desktop-src/pure/rebuildCmd.ts
 var SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/;
 var quote = (a) => SAFE_TOKEN.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`;
+var PY_SPACE = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+var PY_BLANK = new RegExp(`^${PY_SPACE}*$`);
+var PY_EDGE_SPACE = new RegExp(`^${PY_SPACE}|${PY_SPACE}$`);
 function badCodePoint(ch) {
   const c = ch.codePointAt(0) ?? 0;
   return c < 32 || c >= 127 && c <= 159 || c >= 55296 && c <= 57343;
 }
 function argvError(argv) {
-  if (argv.some((a) => !a.trim()))
+  if (argv.some((a) => PY_BLANK.test(a)))
     return "Arguments can’t be blank.";
   if (argv.some((a) => [...a].some(badCodePoint)))
     return "Command has invalid characters.";
   const program = argv[0] ?? "";
-  if (program !== program.trim())
+  if (PY_EDGE_SPACE.test(program))
     return "The program can’t start or end with spaces.";
   if (program.startsWith("-"))
     return "The program can’t start with “-”.";
@@ -1795,7 +1798,7 @@ function parseRebuildCommand(input) {
   const s = input ?? "";
   if (typeof s !== "string")
     return { ok: false, error: "Command must be text." };
-  if (!s.trim())
+  if (PY_BLANK.test(s))
     return { ok: true, argv: null };
   const t = tokenize(s);
   if ("error" in t)

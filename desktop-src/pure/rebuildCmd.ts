@@ -8,6 +8,12 @@ const SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/
 
 const quote = (a: string) => (SAFE_TOKEN.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`)
 
+// Python `str.isspace()` code points (what `str.strip()` removes). Unlike JS `trim()` this keeps
+// U+FEFF and includes U+001C..U+001F and U+0085, so blankness matches the backend.
+const PY_SPACE = '[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]'
+const PY_BLANK = new RegExp(`^${PY_SPACE}*$`)
+const PY_EDGE_SPACE = new RegExp(`^${PY_SPACE}|${PY_SPACE}$`)
+
 // Unicode Cc (C0, DEL, C1) and Cs (lone surrogates), checked per code point so astral chars pass.
 function badCodePoint(ch: string) {
   const c = ch.codePointAt(0) ?? 0
@@ -15,10 +21,10 @@ function badCodePoint(ch: string) {
 }
 
 function argvError(argv: readonly string[]): string | null {
-  if (argv.some(a => !a.trim())) return 'Arguments can’t be blank.'
+  if (argv.some(a => PY_BLANK.test(a))) return 'Arguments can’t be blank.'
   if (argv.some(a => [...a].some(badCodePoint))) return 'Command has invalid characters.'
   const program = argv[0] ?? ''
-  if (program !== program.trim()) return 'The program can’t start or end with spaces.'
+  if (PY_EDGE_SPACE.test(program)) return 'The program can’t start or end with spaces.'
   if (program.startsWith('-')) return 'The program can’t start with “-”.'
   return null
 }
@@ -76,7 +82,7 @@ function tokenize(s: string): { argv: string[] } | { error: string } {
 export function parseRebuildCommand(input: unknown): RebuildCommandParse {
   const s = input ?? ''
   if (typeof s !== 'string') return { ok: false, error: 'Command must be text.' }
-  if (!s.trim()) return { ok: true, argv: null }
+  if (PY_BLANK.test(s)) return { ok: true, argv: null }
   const t = tokenize(s)
   if ('error' in t) return { ok: false, error: t.error }
   const error = argvError(t.argv)

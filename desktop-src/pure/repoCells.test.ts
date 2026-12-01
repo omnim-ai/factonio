@@ -12,6 +12,7 @@ describe('rebuildCommandView', () => {
       configured: true, text: 'bun run build:desktop', title: 'Generated rebuild command (run without a shell): bun run build:desktop'
     })
     expect(rebuildCommandView({ generated_rebuild_command: ['make', 'a b'] }).text).toBe("make 'a b'")
+    expect(rebuildCommandView({ generated_rebuild_command: ['printf', '\ufeff'] })).toMatchObject({ configured: true, text: "printf '\ufeff'" })
   })
   test('unset, omitted or malformed reads as not configured', () => {
     for (const v of [null, [], ['-x'], [''], ['bun', 'a\u0000']]) expect(rebuildCommandView({ generated_rebuild_command: v })).toEqual(OFF)
