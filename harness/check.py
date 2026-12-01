@@ -179,6 +179,7 @@ def check_harness(
     }
 
 
+POST_EXECUTION_FORMAL_ERROR = "formal_spec post-execution re-check failed: repository files became unreadable"
 POST_EXECUTION_GATE_ERROR = (f"Gate loosening: could not re-check {HARNESS_DIR_NAME}/ against the base after Doctor, "
                              "hooks or CQS ran (git metadata or harness files became unreadable)")
 
@@ -247,8 +248,14 @@ def merge_formal(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]:
 def recheck_formal_invariants(root: Path, info: dict[str, Any],
                                base: Optional[tuple[bool, Optional[str], Optional[str]]], formal: dict[str, Any],
                                errors: list[str], warnings: list[str]) -> dict[str, Any]:
-    """Re-audit the pre-execution `formal_spec` contract after Doctor/hooks/CQS ran (they may edit covered files)."""
-    post = check_formal_invariants(root, info, base)
+    """Re-audit the pre-execution `formal_spec` contract after Doctor/hooks/CQS ran (they may edit covered files);
+    execution that made repository files unreadable fails closed with a fixed, path-free error."""
+    try:
+        post = check_formal_invariants(root, info, base)
+    except OSError:
+        formal = {**formal, "errors": list(dict.fromkeys([*formal["errors"], POST_EXECUTION_FORMAL_ERROR]))}
+        errors.extend(e for e in [POST_EXECUTION_FORMAL_ERROR] if e not in errors)
+        return formal
     errors.extend(e for e in post["errors"] if e not in errors)
     warnings.extend(w for w in post["warnings"] if w not in warnings)
     return merge_formal(formal, post)

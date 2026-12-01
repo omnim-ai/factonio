@@ -2452,7 +2452,7 @@ def run_deterministic_verify(
     receipt for exactly this target, base branch and ``head_sha`` is reused unless ``force_rerun``. Otherwise a
     required remote CI pre-gate (live `inspect_pr_gate`)
     that fails or is pending is recorded and returned without running local checks; else `run_phase_3a_local`
-    checks the exact commit in a throwaway detached worktree. The barrier-safe receipt is logged to `trail.db`
+    checks the exact commit in a throwaway private `--shared` clone. The barrier-safe receipt is logged to `trail.db`
     (``decision="deterministic_verify"``) and, on ``pass``, the earned fast path is returned as
     ``verification_mode``. ``status`` is ``pass``, ``fail``, ``pending`` or (nothing to pin and nothing to check)
     ``skipped``. ``unit`` (validated before anything runs) scopes the hidden scenarios to ``holdout/<unit>/``

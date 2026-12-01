@@ -10,6 +10,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Optional
@@ -74,24 +75,35 @@ def _worktrees(repo: Path) -> str:
     return _git(repo, "worktree", "list", "--porcelain")
 
 
-def _common_state(repo: Path, *, identity: bool = False) -> dict[str, Any]:
-    """Type, mode and bytes / link target of `.git/config` and everything under `.git/info/` and `.git/hooks/`
-    (``identity`` adds inode + mtime, so a rewrite with identical bytes still shows)."""
+def _git_state(repo: Path) -> dict[str, Any]:
+    """Exact identity (type, mode, inode, mtime, bytes / link target) of everything in the registered checkout's
+    ``.git/`` except the ``index`` (which a plain `git status` by the test itself may refresh): Phase 3a must write
+    none of it (`config`, `info/`, `hooks/`, `worktrees/`, `packed-refs`, refs, objects)."""
     git = repo / ".git"
     state: dict[str, Any] = {}
-    for name in ("config", "info", "hooks"):
-        top = git / name
-        if not os.path.lexists(top):
-            state[name] = None
+    for path in [git, *sorted(git.rglob("*"))]:
+        rel = path.relative_to(git).as_posix()
+        if rel == "index" or rel.endswith(".lock"):
             continue
-        below = sorted(top.rglob("*")) if top.is_dir() and not top.is_symlink() else []
-        for path in [top, *below]:
+        try:
             st = os.lstat(path)
-            body = path.read_bytes() if stat.S_ISREG(st.st_mode) else (
-                os.readlink(path) if stat.S_ISLNK(st.st_mode) else None)
-            state[path.relative_to(git).as_posix()] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), body,
-                                                       *((st.st_ino, st.st_mtime_ns) if identity else ()))
+        except FileNotFoundError:  # a transient lock of git's own background maintenance
+            continue
+        body = path.read_bytes() if stat.S_ISREG(st.st_mode) else (
+            os.readlink(path) if stat.S_ISLNK(st.st_mode) else None)
+        state[rel] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), st.st_ino, st.st_mtime_ns, body)
     return state
+
+
+def _quiesce(repo: Path) -> None:
+    """Turn off git's own background auto-maintenance (triggered by the fixture's commits) and wait for a running one
+    to finish, so `_git_state` only sees Phase 3a's writes."""
+    _git(repo, "config", "maintenance.auto", "false")
+    _git(repo, "config", "gc.auto", "0")
+    lock = repo / ".git" / "objects" / "maintenance.lock"
+    deadline = time.monotonic() + 10
+    while os.path.lexists(lock) and time.monotonic() < deadline:
+        time.sleep(0.05)
 
 
 class TestSetupSchema(unittest.TestCase):
@@ -226,7 +238,7 @@ class TestPhase3aSetup(unittest.TestCase):
             repo, head = _setup_repo(home, hooks=[hook], setup_command=setup)
             before = _worktrees(repo)
             res = _phase_3a(repo, head)
-            self.assertEqual(_worktrees(repo), before, "the detached worktree is still removed")
+            self.assertEqual(_worktrees(repo), before, "the throwaway clone is still removed")
             self.assertFalse(marker.exists(), "no hook runs after a failed setup")
             self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                              {"ran": True, "status": "fail", "ok": False, "exit_code": 3, "timed_out": False})
@@ -324,10 +336,9 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
     """`setup_command` may only add untracked / ignored files: any change to a tracked file, the index, `HEAD` or
     anything under `.factonio/` fails Phase 3a closed before Doctor, hooks and CQS run."""
 
-    def _assert_mutation_fails_closed(self, res: dict[str, Any], needle: str, loosened: Optional[str] = None,
-                                      common_dir: Optional[str] = None) -> None:
-        """``loosened``: the gate a read-only gate-loosening check must still name (else nothing loosened);
-        ``common_dir``: the shared git common-dir surface setup mutated (restored and reported second)."""
+    def _assert_mutation_fails_closed(self, res: dict[str, Any], needle: str, loosened: Optional[str] = None
+                                      ) -> None:
+        """``loosened``: the gate a read-only gate-loosening check must still name (else nothing loosened)."""
         self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                          {"ran": True, "status": "fail", "ok": False, "exit_code": 0, "timed_out": False})
         duration = res["local_layer_a"].pop("duration_s")  # additive Phase 3a wall-clock timing
@@ -341,25 +352,20 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
         gate = res["gate_loosening"]
         self.assertTrue(gate["checked"])
         self.assertEqual(gate["loosened"], loosened is not None, gate)
-        common = [e for e in res["public_errors"] if "shared git common-dir" in e]
-        if common_dir is None:
-            self.assertEqual(common, [])
-        else:
-            self.assertEqual(common, [res["public_errors"][1]])
-            self.assertIn(f"checkout: {common_dir};", common[0])
-            self.assertIn("the pre-run snapshot was restored", common[0])
-        self.assertEqual(res["public_errors"][1 + len(common):], gate["findings"] if loosened else [])
+        self.assertEqual(res["public_errors"][1:], gate["findings"] if loosened else [])
         if loosened:
             self.assertTrue(any(loosened in f for f in gate["findings"]), gate)
 
     def _run(self, home: Path, *, main_hooks: Optional[list[dict[str, Any]]] = None, **main_fields: Any
              ) -> dict[str, Any]:
         repo, head = _setup_repo(home, hooks=main_hooks, **main_fields)
-        before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"), _common_state(repo))
+        _quiesce(repo)
+        before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"))
+        git_before = _git_state(repo)
         res = _phase_3a(repo, head)
-        self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"),
-                                  _common_state(repo)),
-                         "the worktree is removed and the registered checkout (and its git common-dir) untouched")
+        self.assertEqual(_git_state(repo), git_before, "zero writes to the registered checkout's .git/")
+        self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")),
+                         "the clone is removed and the registered checkout untouched")
         return res
 
     def test_rewriting_a_base_required_hook_command_fails_closed(self):
@@ -428,7 +434,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
                           "exist_ok=True); open(info, 'a').write('.factonio/cache/\\n'); "
                           "pathlib.Path('.factonio/cache').mkdir(); pathlib.Path('.factonio/cache/x').write_text('1')")
             res = self._run(home, setup_command=exclude)
-            self._assert_mutation_fails_closed(res, ".factonio/cache/", common_dir="info/exclude")
+            self._assert_mutation_fails_closed(res, ".factonio/cache/")
 
     def test_staging_hiding_or_committing_fails_closed(self):
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@e"]
@@ -447,8 +453,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
                    "filemode-off": "svc/core.py"}
         for name, setup in cases.items():
             with self.subTest(name), isolated_hermes_home() as home:
-                self._assert_mutation_fails_closed(self._run(home, setup_command=setup), needles[name],
-                                                   common_dir="config" if name == "filemode-off" else None)
+                self._assert_mutation_fails_closed(self._run(home, setup_command=setup), needles[name])
 
     def test_untracked_and_ignored_dependency_installs_still_pass(self):
         with isolated_hermes_home() as home:
@@ -466,15 +471,14 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
 
 
 def _git_dir_py(body: str, *, exit_code: int = 0) -> list[str]:
-    """A setup / hook argv binding ``g`` to the shared git common-dir (as the linked worktree sees it), running
-    ``body`` and exiting ``exit_code``."""
+    """A setup / hook argv binding ``g`` to the git common-dir of the checkout it runs in, running ``body`` and
+    exiting ``exit_code``."""
     return _py("import os, pathlib, subprocess, sys; g = pathlib.Path(subprocess.check_output(['git', 'rev-parse', "
                "'--git-common-dir'], text=True).strip()).resolve(); " + body + f"; sys.exit({exit_code})")
 
 
 _HUSKY = "subprocess.check_call(['git', 'config', 'core.hooksPath', '.husky/_'])"
 _EXCLUDE = "(g / 'info').mkdir(exist_ok=True); open(g / 'info' / 'exclude', 'a').write('dist/\\n')"
-_ATTRIBUTES = "(g / 'info').mkdir(exist_ok=True); (g / 'info' / 'attributes').write_text('*.py filter=evil\\n')"
 _PRE_COMMIT = ("(g / 'hooks').mkdir(exist_ok=True); p = g / 'hooks' / 'pre-commit'; p.write_text('#!/bin/sh\\n'); "
                "p.chmod(0o755)")
 
@@ -484,7 +488,12 @@ def _no_root(test: Any) -> Any:
     return unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs a non-root POSIX user")(test)
 
 
-class _CommonDirCase(unittest.TestCase):
+def _set_required_hooks(repo: Path, hooks: list[dict[str, Any]]) -> None:
+    data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
+    _edit_manifest(repo, hooks=[*(h for h in data["hooks"] if h["name"] in ("arch", "props")), *hooks])
+
+
+class _CloneCase(unittest.TestCase):
     def setUp(self) -> None:
         self._home_cm = isolated_hermes_home()
         self.home = self._home_cm.__enter__()
@@ -497,145 +506,155 @@ class _CommonDirCase(unittest.TestCase):
     def tearDown(self) -> None:
         self._home_cm.__exit__(None, None, None)
 
-    def _phase(self, repo: Path, head: str, *, identity: bool = False) -> dict[str, Any]:
-        """Phase 3a on ``head`` asserting the worktree, its temp dir and the common-dir are all back as before."""
-        before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"), _common_state(repo,
-                                                                                                    identity=identity))
-        res = _phase_3a(repo, head)
-        self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"),
-                                  _common_state(repo, identity=identity)))
-        self.assertEqual(list(self.tmp.iterdir()), [], "no leftover temp worktree directory")
+    def _phase(self, repo: Path, head: str, *, base_ref: str = "refs/heads/main", git_dir: Optional[Path] = None
+               ) -> dict[str, Any]:
+        """Phase 3a on ``head`` asserting zero writes to the registered ``.git/`` (``git_dir``'s repository when the
+        checkout is a linked worktree), zero leftover temp dirs and no temp path in any public field."""
+        from factonio.harness import run_phase_3a_local
+
+        owner = git_dir or repo
+        _quiesce(owner)
+        before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"))
+        git_before = _git_state(owner)
+        res = run_phase_3a_local(str(repo), head_sha=head, base_ref=base_ref)
+        self.assertEqual(_git_state(owner), git_before, "zero writes to the registered checkout's .git/")
+        self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")))
+        self.assertEqual(list(self.tmp.iterdir()), [], "no leftover temp clone directory")
         self.assertNotIn("prunable", _worktrees(repo))
         public = json.dumps([res["public_errors"], res["gate_loosening"]["findings"], res["formal_spec"]["errors"]])
         self.assertNotIn("factonio-phase3a-wt-", public)
         self.assertNotIn(str(self.tmp), public)
         return res
 
-    def _assert_common_error(self, res: dict[str, Any], source: str, surfaces: str, *, restored: bool = True) -> str:
-        errors = [e for e in res["public_errors"] if "shared git common-dir" in e]
-        self.assertEqual(len(errors), 1, res["public_errors"])
-        self.assertTrue(errors[0].startswith(f"{source} mutated the shared git common-dir"), errors[0])
-        self.assertIn(f"checkout: {surfaces};", errors[0])
-        self.assertIn("the pre-run snapshot was restored" if restored else "restoring the pre-run snapshot failed",
-                      errors[0])
-        self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
-        return errors[0]
+    def _assert_pass(self, res: dict[str, Any], setup: str = "pass") -> None:
+        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"], res["public_errors"]),
+                         (setup, "pass", []))
 
 
-class TestSharedGitCommonDirGuard(_CommonDirCase):
-    """Phase 3a snapshots the registered checkout's shared git `config`, `info/` and `hooks/` before any repository
-    command, restores whatever a command changed there and fails closed naming the surface."""
+class TestPrivateCloneIsolation(_CloneCase):
+    """Phase 3a runs in a private `--shared` clone: repository commands may write the clone's own git state (Husky,
+    `info/exclude`, `hooks/`) and pass, while nothing is ever written to the registered checkout's `.git/`."""
 
-    def _setup_fails(self, body: str, surfaces: str, *, exit_code: int = 0) -> dict[str, Any]:
-        top = Path(tempfile.mkdtemp(prefix="repo-", dir=self.home))
-        marker = top / "hook_ran"
-        hook = {"name": "marker", "kind": "static_check", "command": _py(f"open({str(marker)!r}, 'w').write('x')")}
-        repo, head = _setup_repo(top, hooks=[hook], setup_command=_git_dir_py(body, exit_code=exit_code))
-        res = self._phase(repo, head)
-        self.assertFalse(marker.exists(), "no Doctor, hook or CQS runs after setup mutated the common-dir")
-        self.assertEqual((res["hook_results"], res["required_hooks"]), ([], []))
-        self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code")},
-                         {"ran": True, "status": "fail", "ok": False, "exit_code": exit_code})
-        self._assert_common_error(res, "setup_command", surfaces)
-        return res
-
-    def test_setup_common_dir_mutations_are_restored_and_fail_fast(self):
-        cases = {"husky core.hooksPath": (_HUSKY, "config"), "info/exclude": (_EXCLUDE, "info/exclude"),
-                 "info/attributes": (_ATTRIBUTES, "info/attributes"), "hooks/pre-commit": (_PRE_COMMIT,
-                                                                                           "hooks/pre-commit"),
-                 "config deleted": ("(g / 'config').unlink()", "config"),
-                 "config replaced by a directory": ("(g / 'config').unlink(); (g / 'config').mkdir(); "
-                                                    "(g / 'config' / 'x').write_text('1')", "config"),
-                 "config replaced by a symlink": ("(g / 'config').rename(g / 'config.bak'); "
-                                                  "(g / 'config').symlink_to(g / 'config.bak')", "config"),
-                 "hooks replaced by a file": ("import shutil; shutil.rmtree(g / 'hooks'); "
-                                              "(g / 'hooks').write_text('x')", "hooks/")}
-        for label, (body, surfaces) in cases.items():
+    def test_private_git_state_writes_by_setup_pass_with_zero_registered_writes(self):
+        cases = {"husky core.hooksPath": _HUSKY, "info/exclude": _EXCLUDE, "hooks/pre-commit": _PRE_COMMIT,
+                 "all of them": "; ".join((_HUSKY, _EXCLUDE, _PRE_COMMIT))}
+        for label, body in cases.items():
             with self.subTest(label):
-                res = self._setup_fails(body, surfaces)
-                self.assertTrue(res["public_errors"][0].startswith("setup_command mutated the shared git common-dir"))
-                self.assertIn("failed closed before Doctor, hooks and CQS", res["public_errors"][0])
+                repo, head = _setup_repo(self.home / label.replace(" ", "-").replace("/", "-"),
+                                         setup_command=_git_dir_py(body))
+                self._assert_pass(self._phase(repo, head))
+                self.assertNotIn("husky", (repo / ".git" / "config").read_text(encoding="utf-8"))
 
-    @_no_root
-    def test_setup_chmod_000_config_and_hooks_are_restored(self):
-        self._setup_fails("(g / 'config').chmod(0)", "config")
-        self._setup_fails("(g / 'hooks').chmod(0)", "hooks/")
-
-    def test_absent_info_and_hooks_created_by_setup_are_removed(self):
-        repo, head = _setup_repo(self.home, setup_command=_git_dir_py(_EXCLUDE + "; " + _PRE_COMMIT))
-        import shutil
-
-        for name in ("info", "hooks"):
-            shutil.rmtree(repo / ".git" / name)
-        res = self._phase(repo, head)
-        self.assertFalse((repo / ".git" / "info").exists() or (repo / ".git" / "hooks").exists())
-        self._assert_common_error(res, "setup_command", "hooks/pre-commit, info/exclude")
-
-    def test_nonzero_setup_that_mutated_config_keeps_its_exit_code(self):
-        res = self._setup_fails(_HUSKY, "config", exit_code=7)
-        self.assertIn("setup_command exited with code 7", res["public_errors"][0])
-        self.assertIn("shared git common-dir", res["public_errors"][1])
-
-    def test_doctor_and_hook_mutations_are_restored_after_the_run(self):
+    def test_doctor_and_hook_git_config_writes_pass_with_zero_registered_writes(self):
         repo, head = _setup_repo(self.home / "hook", hooks=[
             {"name": "husky", "kind": "static_check", "command": _git_dir_py(_HUSKY + "; " + _PRE_COMMIT)}])
-        res = self._phase(repo, head)
-        self._assert_common_error(res, "Doctor, hooks or CQS", "config, hooks/pre-commit")
-        self.assertEqual(res["setup"]["status"], "skipped")
+        self._assert_pass(self._phase(repo, head), setup="skipped")
         repo, _ = _setup_repo(self.home / "doctor")
         phases = json.loads(_manifest(repo).read_text(encoding="utf-8"))["phases"]
         doctor = f"{PY} -c \"import subprocess; subprocess.check_call(['git', 'config', 'x.y', 'z'])\""
         head = _feat_commit(repo, phases={**phases, "doctor": [*phases.get("doctor", []), doctor]})
-        self._assert_common_error(self._phase(repo, head), "Doctor, hooks or CQS", "config")
+        self._assert_pass(self._phase(repo, head), setup="skipped")
 
-    def test_clean_runs_write_nothing_to_the_common_dir(self):
-        repo, head = _setup_repo(self.home / "a", setup_command=_py("pass"))
-        res = self._phase(repo, head, identity=True)
-        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"], res["public_errors"]),
-                         ("pass", "pass", []))
-        repo, head = _setup_repo(self.home / "b")
-        import shutil
+    def test_concurrent_writes_to_the_registered_checkout_persist(self):
+        """Another Build worker's `git config` / `git push -u` while Phase 3a runs is neither reverted nor blamed."""
+        script = self.home / "other_worker.py"
+        argv = [PY, str(script)]
+        repo, head = _setup_repo(self.home, hooks=[{"name": "worker", "kind": "static_check", "command": argv}],
+                                 setup_command=argv)
+        script.write_text(
+            "import subprocess\n"
+            f"r = {str(repo)!r}\n"
+            "subprocess.check_call(['git', '-C', r, 'config', 'branch.other-worker.remote', 'origin'])\n"
+            "subprocess.check_call(['git', '-C', r, 'config', 'branch.other-worker.merge', 'refs/heads/other-worker'])\n"
+            "subprocess.check_call(['git', '-C', r, 'update-ref', 'refs/remotes/origin/other-worker', 'main'])\n",
+            encoding="utf-8")
+        from factonio.harness import run_phase_3a_local
 
-        for name in ("info", "hooks"):
-            shutil.rmtree(repo / ".git" / name)
-        res = self._phase(repo, head, identity=True)
-        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("skipped", "pass"))
-        self.assertFalse((repo / ".git" / "info").exists() or (repo / ".git" / "hooks").exists())
+        res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+        self._assert_pass(res)
+        self.assertEqual(_git(repo, "config", "--get", "branch.other-worker.remote").strip(), "origin")
+        self.assertEqual(_git(repo, "config", "--get", "branch.other-worker.merge").strip(), "refs/heads/other-worker")
+        self.assertEqual(_git(repo, "rev-parse", "refs/remotes/origin/other-worker"), _git(repo, "rev-parse", "main"))
+        self.assertEqual(list(self.tmp.iterdir()), [])
 
-    def test_unsnapshottable_common_dir_fails_closed_before_any_command(self):
-        marker = self.home / "setup_ran"
-        for label in ("hooks symlink", "info file"):
-            with self.subTest(label):
-                repo, head = _setup_repo(self.home / label.replace(" ", "-"),
-                                         setup_command=_py(f"open({str(marker)!r}, 'w').write('x')"))
-                git = repo / ".git"
-                import shutil
+    def test_linked_worktree_checkout_writes_nothing_to_the_shared_git_dir(self):
+        repo, head = _setup_repo(self.home, setup_command=_git_dir_py(_HUSKY + "; " + _EXCLUDE))
+        linked = self.home / "linked"
+        _git(repo, "worktree", "add", "-q", "-b", "linked-branch", str(linked), "main")
+        self._assert_pass(self._phase(linked, head, git_dir=repo))
+        self.assertNotIn("husky", (repo / ".git" / "config").read_text(encoding="utf-8"))
 
-                if label == "hooks symlink":
-                    (git / "hooks").rename(git / "hooks.real")
-                    (git / "hooks").symlink_to(git / "hooks.real")
-                else:
-                    shutil.rmtree(git / "info")
-                    (git / "info").write_text("x")
-                res = self._phase(repo, head)
-                self.assertFalse(marker.exists())
-                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
-                self.assertEqual(len(res["public_errors"]), 1)
-                self.assertIn("could not resolve or safely snapshot the shared git common-dir",
-                              res["public_errors"][0])
+    def test_head_reachable_only_from_a_pull_ref(self):
+        repo, head = _setup_repo(self.home, setup_command=_py("pass"))
+        _git(repo, "update-ref", "refs/pull/99/head", head)
+        _git(repo, "branch", "-D", "feat")
+        self._assert_pass(self._phase(repo, head))
 
-    def test_unencodable_and_path_printing_commands_never_leak(self):
-        body = ("(g / 'hooks' / os.fsdecode(b'bad\\xff\\x01name')).write_text('x'); "
-                "(g / 'info' / 'holdout-scenario-01').write_text('x'); print(os.getcwd(), file=sys.stderr)")
-        repo, head = _setup_repo(self.home, setup_command=_git_dir_py(body, exit_code=4))
+    def _stale_main_repo(self) -> tuple[Path, str]:
+        """``(repo, head)``: ``origin/main`` (and remote-only ``origin/stack-base``) add a required ``newgate`` hook
+        the stale local ``main`` lacks; ``head`` (on top of them) removes it again."""
+        repo, _ = _setup_repo(self.home)
+        _git(repo, "checkout", "-q", "-b", "upstream", "main")
+        _set_required_hooks(repo, [{"name": "newgate", "kind": "static_check", "command": "true"}])
+        upstream = _commit_all(repo, "upstream adds newgate")
+        _git(repo, "update-ref", "refs/remotes/origin/main", upstream)
+        _git(repo, "update-ref", "refs/remotes/origin/stack-base", upstream)
+        _git(repo, "checkout", "-q", "-b", "stacked")
+        _set_required_hooks(repo, [])
+        _write(repo, "svc/core.py", "X = 5\n")
+        head = _commit_all(repo, "drop newgate")
+        _git(repo, "checkout", "-q", "main")
+        _git(repo, "branch", "-D", "upstream", "stacked")
+        return repo, head
+
+    def test_remote_tracking_base_refs_are_pinned_to_the_exact_base_commit(self):
+        repo, head = self._stale_main_repo()
+        for base_ref in ("origin/main", "refs/remotes/origin/main", "origin/stack-base",
+                         _git(repo, "rev-parse", "origin/main")):
+            with self.subTest(base_ref=base_ref):
+                res = self._phase(repo, head, base_ref=base_ref)
+                gate = res["gate_loosening"]
+                self.assertTrue(gate["loosened"], gate)
+                self.assertTrue(any("required hook 'newgate'" in f for f in gate["findings"]), gate)
+                self.assertEqual(res["local_layer_a"]["status"], "fail")
+        for base_ref in ("main", "refs/heads/main"):
+            with self.subTest(base_ref=base_ref):
+                res = self._phase(repo, head, base_ref=base_ref)
+                self.assertFalse(any("newgate" in f for f in res["gate_loosening"]["findings"]), res)
+
+
+class TestExcerptOnlyRedaction(_CloneCase):
+    """Only the first-output-line excerpt (or one unsafe path) is redacted; the diagnostic itself survives."""
+
+    PREFIX = "setup_command exited with code 4; Phase 3a failed fast before Doctor, hooks and CQS"
+
+    def _setup_error(self, label: str, code: str) -> dict[str, Any]:
+        repo, head = _setup_repo(self.home / label, setup_command=_py(code))
         res = self._phase(repo, head)
-        self.assertIn("[worktree]", res["public_errors"][0])
-        err = self._assert_common_error(res, "setup_command", "hooks/, info/")
+        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("fail", "fail"))
+        return res
+
+    def test_barrier_sensitive_stderr_keeps_the_exit_code(self):
+        res = self._setup_error("bar", "import sys; print('missing holdout/scenario-07.md', file=sys.stderr); "
+                                       "sys.exit(4)")
+        self.assertEqual(res["public_errors"][0], f"{self.PREFIX} (first output line: [redacted])")
+        self.assertEqual(res["setup"]["exit_code"], 4)
+
+    def test_cwd_only_stderr_is_scrubbed_not_redacted(self):
+        res = self._setup_error("cwd", "import os, sys; print(os.getcwd(), file=sys.stderr); sys.exit(4)")
+        self.assertEqual(res["public_errors"][0], f"{self.PREFIX} (first output line: [worktree])")
+
+    def test_barrier_sensitive_factonio_filename_is_redacted_per_path(self):
+        res = self._setup_error("path", "import pathlib; pathlib.Path('.factonio/holdout-notes.md').write_text('x'); "
+                                        "pathlib.Path('.factonio/extra.json').write_text('{}')")
+        err = res["public_errors"][0]
+        self.assertTrue(err.startswith("setup_command modified tracked files or .factonio/"), err)
+        self.assertIn(".factonio/extra.json", err)
+        self.assertIn("[redacted]", err)
         self.assertNotIn("holdout", err)
-        json.dumps(res, allow_nan=False).encode("utf-8")
+        self.assertIn("failed closed before Doctor, hooks and CQS", err)
 
-
-class TestUnreadableHarness(_CommonDirCase):
+class TestUnreadableHarness(_CloneCase):
     """`chmod 000` on `.factonio/`, its files or the worktree never raises: setup keeps its exit code and gate
     loosening fails closed with barrier-safe findings; read-only surfaces fail closed too."""
 
@@ -645,6 +664,7 @@ class TestUnreadableHarness(_CommonDirCase):
         ("chmod 000 harness.json", "os.chmod('.factonio/harness.json', 0)"),
         ("chmod 000 verify.md", "os.chmod('.factonio/verify.md', 0)"),
         ("chmod 000 worktree", "os.chmod('.', 0)"),
+        ("chmod 000 .git", "os.chmod('.git', 0)"),
     )
 
     @_no_root
@@ -666,7 +686,7 @@ class TestUnreadableHarness(_CommonDirCase):
         cases = (("chmod 000 .factonio", "os.chmod('.factonio', 0)"),
                  ("chmod 000 harness.json", "os.chmod('.factonio/harness.json', 0)"),
                  ("chmod 000 worktree", "os.chmod('.', 0)"),
-                 ("delete .git", "os.remove('.git')"))
+                 ("delete .git", "import shutil; shutil.rmtree('.git') if os.path.isdir('.git') else os.remove('.git')"))
         for label, body in cases:
             for code in (0, 5):
                 with self.subTest(label, exit_code=code):
@@ -735,8 +755,62 @@ class TestUnreadableHarness(_CommonDirCase):
                 self.assertFalse(chk["valid"])
                 self.assertTrue(chk["errors"] and all(str(repo) not in e for e in chk["errors"]), chk["errors"])
                 self.assertTrue(audit["drifted"])
+                self.assertTrue(audit["gate_loosening"]["loosened"], audit["gate_loosening"])
+                self.assertIn(info["manifest_error"], audit["manifest_errors"])
+                self.assertTrue(all(str(repo) not in e for e in audit["manifest_errors"] + audit["warnings"]))
                 self.assertTrue(summary["has_manifest_error"])
                 self.assertFalse(discover_harness(repo)["unreadable"])
+
+
+class TestUnreadableFormalAndSubdirs(_CloneCase):
+    """Python 3.11 raises `PermissionError` from `Path.exists()` / `is_file()` under an unreadable directory, where
+    3.12+ returns False: `formal_spec` re-checks, `list_repo_files` and audits must never crash on either."""
+
+    def _formal_repo(self, label: str, *extra: dict[str, Any], files: Optional[dict[str, str]] = None
+                     ) -> tuple[Path, str]:
+        from tests._harness_fixtures import _formal
+
+        repo, _ = _setup_repo(self.home / label, files=files)
+        sync = _git(repo, "rev-parse", "main").strip()
+        hooks = json.loads(_manifest(repo).read_text(encoding="utf-8"))["hooks"]
+        return repo, _feat_commit(repo, hooks=[*hooks, _formal("model", ["svc/**", "spec/**"], sync), *extra])
+
+    @_no_root
+    def test_hook_making_factonio_unreadable_with_a_formal_spec_fails_closed(self):
+        for label, body in (("factonio", "os.chmod('.factonio', 0)"), ("subdir", "os.chmod('.factonio/formal', 0)"),
+                            ("root", "os.chmod('.', 0)")):
+            with self.subTest(label):
+                breaker = {"name": "breaker", "kind": "static_check", "command": _py(f"import os; {body}")}
+                repo, head = self._formal_repo(label, breaker, files={".factonio/formal/model.qnt": "module m {}\n",
+                                                                       "spec/model.md": "x\n"})
+                res = self._phase(repo, head)
+                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
+                if label != "subdir":
+                    self.assertTrue(res["gate_loosening"]["loosened"], res["gate_loosening"])
+
+    @_no_root
+    def test_read_only_surfaces_survive_unreadable_subdirectories(self):
+        from factonio.harness import audit_harness, check_harness, detect_repo_profile, summarize_harness_readonly
+
+        for label, target in (("factonio subdir", ".factonio/formal"), ("covered dir", "spec")):
+            with self.subTest(label):
+                repo, _ = self._formal_repo(label.replace(" ", "-"), files={
+                    ".factonio/formal/model.qnt": "module m {}\n", "spec/model.md": "x\n"})
+                _git(repo, "checkout", "-q", "feat")
+                path = repo / target
+                os.chmod(path, 0)
+                try:
+                    chk = check_harness(str(repo))
+                    audit = audit_harness(str(repo), record_trail=False)
+                    summary = summarize_harness_readonly(repo)
+                    profile = detect_repo_profile(repo)
+                finally:
+                    os.chmod(path, 0o755)
+                self.assertTrue(isinstance(summary, dict) and isinstance(profile, dict))
+                self.assertTrue(all(str(repo) not in e for e in chk["errors"]), chk["errors"])
+                if label == "covered dir":
+                    self.assertFalse(chk["valid"], "a formal_spec cover glob matching only unreadable files is dead")
+                    self.assertTrue(audit["drifted"])
 
 
 class TestReceipt(unittest.TestCase):
@@ -766,7 +840,7 @@ class TestReceipt(unittest.TestCase):
             self.assertTrue(any("setup_command exited with code 4" in e for e in res["receipt"]["public_errors"]))
 
 
-_DROP_GIT = "import os, sys; os.remove('.git'); "
+_DROP_GIT = "import os, shutil, sys; shutil.rmtree('.git') if os.path.isdir('.git') else os.remove('.git'); "
 _DROP_ARCH = ("import json, pathlib; p = pathlib.Path('.factonio/harness.json'); d = json.loads(p.read_text()); "
               "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'arch']; p.write_text(json.dumps(d)); ")
 

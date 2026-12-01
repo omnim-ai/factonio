@@ -3387,88 +3387,14 @@ class TestPhase3aPublicHookNameHardening(unittest.TestCase):
         self.assertFalse(fv.validate_deterministic_verify_receipt({**r, "base_branch": "\ud800"}, **self.KW)[0])
 
 
-class TestGitCommonDirGuardHardening(unittest.TestCase):
-    """`harness.schema` shared git common-dir guard: diff, barrier-safe error formatting and path scrubbing."""
+class TestPhase3aPublicDiagnosticsHardening(unittest.TestCase):
+    """`harness.schema` temp-path scrubbing, excerpt-only barrier redaction and per-path mutation sanitizing."""
 
-    CFG = ("file", b"[core]\n", 0o644)
-    ROOT = ("dir", 0o755)
-
-    def _snap(self, **over: Any) -> dict[str, Any]:
-        return {"config": self.CFG, "info": {"": self.ROOT, "exclude": ("file", b"", 0o644)}, "hooks": None, **over}
+    PREFIX = "setup_command exited with code 4; Phase 3a failed fast before Doctor, hooks and CQS"
 
     def test_constants(self):
-        self.assertEqual(hs.GIT_COMMON_DIR_SURFACES, ("config", "info", "hooks"))
-        self.assertEqual((hs.MAX_SHOWN_COMMON_DIR_SURFACES, hs.WORKTREE_PLACEHOLDER), (5, "[worktree]"))
-
-    def test_diff_reports_each_surface(self):
-        d = hs.diff_git_common_dir_snapshots
-        base = self._snap()
-        self.assertEqual(d(base, self._snap()), [])
-        self.assertEqual(d(base, self._snap(config=None)), ["config"])
-        self.assertEqual(d(base, self._snap(config=("file", b"x", 0o644))), ["config"])
-        self.assertEqual(d(base, self._snap(info={"": self.ROOT, "exclude": ("file", b"x", 0o644)})),
-                         ["info/exclude"])
-        self.assertEqual(d(base, self._snap(info={"": self.ROOT})), ["info/exclude"])
-        self.assertEqual(d(base, self._snap(info={"": ("dir", 0), "exclude": ("file", b"", 0o644)})), ["info/"])
-        self.assertEqual(d(base, self._snap(info={"": ("dir", 0)})), ["info/"])
-        self.assertEqual(d(base, self._snap(info=None)), ["info/exclude"])
-        self.assertEqual(d(self._snap(info={"": self.ROOT}), self._snap(info=None)), ["info/"])
-        self.assertEqual(d(base, self._snap(hooks={"": self.ROOT})), ["hooks/"])
-        self.assertEqual(d(base, self._snap(hooks={"": self.ROOT, "b": ("file", b"", 0o755),
-                                                   "a": ("link", "x")})), ["hooks/a", "hooks/b"])
-        self.assertEqual(d(base, {"config": None, "info": None, "hooks": {"": ("link", "t")}}),
-                         ["config", "hooks/", "info/exclude"])
-        self.assertEqual(d({}, {}), [])
-        self.assertEqual(d({"config": None}, {}), [])
-
-    def test_changed_tree_surface(self):
-        f = hs._changed_tree_surface
-        self.assertEqual(f("info", None, None), [])
-        self.assertEqual(f("info", {"": self.ROOT}, {"": self.ROOT}), [])
-        self.assertEqual(f("info", None, {"": self.ROOT}), ["info/"])
-        self.assertEqual(f("info", None, {"": ("dir", 0), "x": ("file", b"", 0)}), ["info/x"])
-        self.assertEqual(f("hooks", {"": ("dir", 0)}, {"": self.ROOT, "x": ("error",)}), ["hooks/"])
-        self.assertEqual(f("hooks", {"": self.ROOT, "x": ("error",)}, {"": self.ROOT}), ["hooks/x"])
-
-    def test_public_surface(self):
-        p = hs._public_common_dir_surface
-        self.assertEqual(p("config"), "config")
-        self.assertEqual(p("info/exclude"), "info/exclude")
-        self.assertEqual(p("hooks/pre-commit"), "hooks/pre-commit")
-        self.assertEqual(p("hooks/"), "hooks/")
-        self.assertEqual(p("hooks"), "hooks/")
-        self.assertEqual(p("info/a\udcffb"), "info/")
-        self.assertEqual(p("info/a\nb"), "info/")
-        self.assertEqual(p("hooks/a\x7f"), "hooks/")
-        self.assertEqual(p("hooks/../config"), "hooks/")
-        self.assertEqual(p("info/a..b"), "info/")
-        self.assertEqual(p("info/holdout/s1.md"), "info/")
-        self.assertEqual(p("objects/x"), "common-dir")
-        self.assertEqual(p("configs"), "common-dir")
-        self.assertEqual(p("info/é ok"), "info/é ok")
-
-    def test_mutation_error_format(self):
-        fmt = hs.format_git_common_dir_mutation_error
-        head = "setup_command mutated the shared git common-dir (config, info/, hooks/) of the registered checkout: "
-        self.assertEqual(fmt(["config"], source="setup_command", restored=True),
-                         head + "config; the pre-run snapshot was restored")
-        self.assertEqual(fmt(["config", "info/exclude"], source="setup_command", restored=False),
-                         head + "config, info/exclude; restoring the pre-run snapshot failed")
-        self.assertEqual(fmt([], source="setup_command", restored=True),
-                         head + "unknown surface; the pre-run snapshot was restored")
-        self.assertEqual(fmt(["hooks/a\udcff", "hooks/b\n", "hooks/"], source="X", restored=True),
-                         "X mutated the shared git common-dir (config, info/, hooks/) of the registered checkout: "
-                         "hooks/; the pre-run snapshot was restored")
-        names = [f"hooks/h{i}" for i in range(7)]
-        out = fmt(names, source="s", restored=True)
-        self.assertIn("hooks/h0, hooks/h1, hooks/h2, hooks/h3, hooks/h4 (+2 more);", out)
-        self.assertNotIn("hooks/h5", out)
-        five = fmt(names[:5], source="s", restored=True)
-        self.assertIn("hooks/h4;", five)
-        self.assertNotIn("more", five)
-        six = fmt(names[:6], source="s", restored=True)
-        self.assertIn("(+1 more)", six)
-        self.assertEqual(fmt(["config"], source="holdout/x", restored=True), "[redacted]")
+        self.assertEqual((hs.WORKTREE_PLACEHOLDER, hs.SCENARIO_DIR_PLACEHOLDER), ("[worktree]", "[scenario-dir]"))
+        self.assertEqual((hs.MAX_SHOWN_MUTATION_PATHS, hs.PUBLIC_EXCERPT_CHARS), (5, 200))
 
     def test_scrub_worktree_paths(self):
         s = hs.scrub_worktree_paths
@@ -3481,7 +3407,71 @@ class TestGitCommonDirGuardHardening(unittest.TestCase):
         self.assertEqual(s("abc", ["bc", "ab"]), "[worktree]c")
         self.assertEqual(s("abc", ["bc", "a"]), "[worktree][worktree]")
         self.assertEqual(s("abc", ["bc", "x"]), "a[worktree]")
-        self.assertEqual(s("a1", [None, 3, "a"]), "[worktree]1")  # type: ignore[list-item]
+        self.assertEqual(s("a1", [None, 3, "a"]), "[worktree]1")  # type: ignore[list-item]  # non-str entries skipped
+
+    def test_sanitize_public_excerpt(self):
+        e = hs.sanitize_public_excerpt
+        self.assertEqual(e("plain"), "plain")
+        self.assertEqual(e("x" * 250), "x" * 200)
+        self.assertEqual(e("abcdef", limit=3), "abc")
+        self.assertEqual(e("abcdef", limit=0), "")
+        self.assertEqual(e("abcdef", limit=-1), "")
+        self.assertEqual(e("abc", limit=3), "abc")
+        self.assertEqual(e("in /h/dir/x and /h/dir", hidden=["/h/dir", "/h/dir/x"]),
+                         "in [scenario-dir] and [scenario-dir]")
+        self.assertEqual(e("cd /t/w", worktree_paths=["/t/w"]), "cd [worktree]")
+        self.assertEqual(e("cd /t/w", worktree_paths=["/t/w"], hidden=["/t/w"]), "cd [scenario-dir]")
+        self.assertEqual(e("missing holdout/s1.md"), "[redacted]")
+        self.assertEqual(e("x" * 199 + "holdout", limit=200), "[redacted]")
+        self.assertEqual(e("x" * 300 + "holdout", limit=5), "[redacted]")
+        self.assertEqual(e("a\x1b[31mb"), "ab")
+        self.assertEqual(e("a\ud800b"), "ab")
+        self.assertEqual(e("hold" + "x" * 5, limit=4), "hold")
+        self.assertEqual(e("x\nholdout"), "[redacted]")
+        self.assertEqual(e(7), "7")  # type: ignore[arg-type]  # str() coerced
+
+    def test_format_setup_failure_error(self):
+        f = hs.format_setup_failure_error
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300), self.PREFIX)
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="  \t "), self.PREFIX)
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line=" boom "),
+                         f"{self.PREFIX} (first output line: boom)")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="see holdout/x"),
+                         f"{self.PREFIX} (first output line: [redacted])")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="/t/w/wt",
+                           worktree_paths=["/t/w", "/t/w/wt"]), f"{self.PREFIX} (first output line: [worktree])")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="/h/s", hidden=["/h/s"]),
+                         f"{self.PREFIX} (first output line: [scenario-dir])")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="abcdef", limit=2),
+                         f"{self.PREFIX} (first output line: ab)")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="y" * 300),
+                         f"{self.PREFIX} (first output line: {'y' * 200})")
+        self.assertEqual(f(exit_code=None, timed_out=True, timeout=1.5),
+                         "setup_command timed out after 1.5s; Phase 3a failed fast before Doctor, hooks and CQS")
+        self.assertEqual(f(exit_code=9, timed_out=True, timeout=300, first_output_line="z"),
+                         "setup_command timed out after 300s; Phase 3a failed fast before Doctor, hooks and CQS "
+                         "(first output line: z)")
+        self.assertEqual(f(exit_code=None, timed_out=False, timeout=300),
+                         "setup_command exited with code None; Phase 3a failed fast before Doctor, hooks and CQS")
+
+    def test_sanitize_mutation_paths(self):
+        m = hs.sanitize_mutation_paths
+        self.assertEqual(m([]), "")
+        self.assertEqual(m(["b", "a", "b"]), "a, b")
+        self.assertEqual(m([f"p{i}" for i in range(5)]), "p0, p1, p2, p3, p4")
+        self.assertEqual(m([f"p{i}" for i in range(6)]), "p0, p1, p2, p3, p4 (+1 more)")
+        self.assertEqual(m([f"p{i}" for i in range(7)]), "p0, p1, p2, p3, p4 (+2 more)")
+        self.assertEqual(m(["a", "b", "c"], max_items=2), "a, b (+1 more)")
+        self.assertEqual(m(["a", "b"], max_items=0), " (+2 more)")
+        self.assertEqual(m(["a", "b"], max_items=-1), " (+2 more)")
+        self.assertEqual(m([".factonio/holdout-notes.md", ".factonio/x.json"]), "[redacted], .factonio/x.json")
+        self.assertEqual(m(["a\nb", "c"]), "[redacted], c")
+        self.assertEqual(m(["a\x7f", "c"]), "[redacted], c")
+        self.assertEqual(m(["a\udcffb", "c"]), "[redacted], c")
+        self.assertEqual(m(["/t/w/x"], worktree_paths=["/t/w"]), "[worktree]/x")
+        self.assertEqual(m(["/h/x"], hidden=["/h"]), "[scenario-dir]/x")
+        self.assertEqual(m(["q" * 250]), "q" * 200)
+        self.assertEqual(hs._public_mutation_path(3, (), ()), "[redacted]")
 
 
 if __name__ == "__main__":

@@ -11,8 +11,8 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, TypeGuard
 from ..validators import validate_full_sha, validate_unit_slug
 from ..vocabulary import (
     DEPRECATED_HOOK_KINDS,
+    HOLDOUT_REDACTED,
     HOOK_KINDS as HOOK_KINDS,
-    contains_holdout_reference,
     is_utf8_text,
     redact_holdout_text,
     scrub_public,
@@ -874,56 +874,64 @@ def resolve_unit_scenario_scope(
                                            f"unit-partitioned scenario directory"))
 
 
-# --- Phase 3a shared git common-dir guard (`config`, `info/`, `hooks/`) ---------------------------------------------
+# --- Phase 3a public diagnostics: temp-path scrubbing and excerpt-only barrier redaction ----------------------------
 
-GIT_COMMON_DIR_SURFACES: tuple[str, ...] = ("config", "info", "hooks")
-MAX_SHOWN_COMMON_DIR_SURFACES = 5
 WORKTREE_PLACEHOLDER = "[worktree]"
+SCENARIO_DIR_PLACEHOLDER = "[scenario-dir]"
+MAX_SHOWN_MUTATION_PATHS = 5
+PUBLIC_EXCERPT_CHARS = 200
 
 
-def _changed_tree_surface(surf: str, before: Any, after: Any) -> list[str]:
-    """Changed entries of one `snapshot_tree` directory surface: ``surf/`` when its root changed type or mode (its
-    unreadable children are not all reported as deleted), else each changed child (``surf/`` when there is none)."""
-    if before == after:
-        return []
-    old, new = before or {}, after or {}
-    if before is not None and after is not None and old.get("") != new.get(""):
-        return [f"{surf}/"]
-    rels = [f"{surf}/{rel}" for rel in old.keys() | new.keys() if rel and old.get(rel) != new.get(rel)]
-    return rels or [f"{surf}/"]
-
-
-def diff_git_common_dir_snapshots(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
-    """Sorted changed common-dir surfaces (``config``, ``info/``, ``info/<rel>``, ``hooks/``, ``hooks/<rel>``)
-    between two `snapshot_git_common_dir` snapshots; ``[]`` when nothing changed."""
-    changed = ["config"] if before.get("config") != after.get("config") else []
-    for surf in GIT_COMMON_DIR_SURFACES[1:]:
-        changed += _changed_tree_surface(surf, before.get(surf), after.get(surf))
-    return sorted(set(changed))
-
-
-def _public_common_dir_surface(name: str) -> str:
-    """``name`` when it is printable UTF-8 text without ``..`` or a holdout reference, else its top-level surface."""
-    top = name.split("/", 1)[0]
-    fallback = top if top == "config" else f"{top}/" if top in GIT_COMMON_DIR_SURFACES else "common-dir"
-    unsafe = not is_utf8_text(name) or not name.isprintable() or ".." in name or contains_holdout_reference(name)
-    return fallback if unsafe or not name.startswith(fallback) else str(scrub_public(name))
-
-
-def format_git_common_dir_mutation_error(changed: Sequence[str], *, source: str, restored: bool) -> str:
-    """Barrier-safe public error naming (at most 5, then ``(+N more)``) the common-dir surfaces ``source`` mutated
-    and whether the pre-run snapshot was restored."""
-    shown = list(dict.fromkeys(_public_common_dir_surface(str(name)) for name in changed))
-    more = len(shown) - MAX_SHOWN_COMMON_DIR_SURFACES
-    names = ", ".join(shown[:MAX_SHOWN_COMMON_DIR_SURFACES]) + (f" (+{more} more)" if more > 0 else "")
-    outcome = ("the pre-run snapshot was restored" if restored
-               else "restoring the pre-run snapshot failed")
-    return redact_holdout_text(f"{source} mutated the shared git common-dir (config, info/, hooks/) of the registered "
-                               f"checkout: {names or 'unknown surface'}; {outcome}")
+def _replace_longest_first(text: str, needles: Sequence[str], placeholder: str) -> str:
+    """``text`` with every non-empty string of ``needles`` (deduplicated, longest first) replaced by ``placeholder``."""
+    for needle in sorted({n for n in needles if isinstance(n, str) and n}, key=lambda n: (-len(n), n)):
+        text = text.replace(needle, placeholder)
+    return text
 
 
 def scrub_worktree_paths(text: str, worktree_paths: Sequence[str]) -> str:
     """``text`` with every non-empty path in ``worktree_paths`` (longest first) replaced by ``[worktree]``."""
-    for path in sorted({p for p in worktree_paths if isinstance(p, str) and p}, key=lambda p: (-len(p), p)):
-        text = text.replace(path, WORKTREE_PLACEHOLDER)
-    return text
+    return _replace_longest_first(text, worktree_paths, WORKTREE_PLACEHOLDER)
+
+
+def sanitize_public_excerpt(text: str, *, worktree_paths: Sequence[str] = (), hidden: Sequence[str] = (),
+                            limit: int = PUBLIC_EXCERPT_CHARS) -> str:
+    """A barrier-safe excerpt of ``text`` of at most ``limit`` chars: hidden scenario paths become ``[scenario-dir]``
+    and temp checkout paths ``[worktree]``, and the WHOLE excerpt is redacted (``[redacted]``) when it references a
+    holdout. Redaction runs on the full text before truncation, so clipping can never split a sensitive token into
+    an undetected partial leak."""
+    text = scrub_worktree_paths(_replace_longest_first(str(text), hidden, SCENARIO_DIR_PLACEHOLDER), worktree_paths)
+    folded = redact_holdout_text(text)
+    if folded == HOLDOUT_REDACTED:
+        return HOLDOUT_REDACTED
+    return str(scrub_public(redact_holdout_text(folded[:max(0, limit)])))
+
+
+def format_setup_failure_error(*, exit_code: Optional[int], timed_out: bool, timeout: int | float,
+                               first_output_line: str = "", worktree_paths: Sequence[str] = (),
+                               hidden: Sequence[str] = (), limit: int = PUBLIC_EXCERPT_CHARS) -> str:
+    """The public error of a ``setup_command`` that exited nonzero or timed out; only the first-output-line excerpt
+    is ever redacted, so the exit-code / timeout diagnostic always survives."""
+    why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {exit_code}"
+    text = f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
+    if not str(first_output_line).strip():
+        return text
+    excerpt = sanitize_public_excerpt(str(first_output_line).strip(), worktree_paths=worktree_paths, hidden=hidden,
+                                      limit=limit)
+    return f"{text} (first output line: {excerpt})"
+
+
+def _public_mutation_path(path: Any, worktree_paths: Sequence[str], hidden: Sequence[str]) -> str:
+    if not is_utf8_text(path) or not path.isprintable():
+        return HOLDOUT_REDACTED
+    return sanitize_public_excerpt(path, worktree_paths=worktree_paths, hidden=hidden)
+
+
+def sanitize_mutation_paths(paths: Sequence[str], *, worktree_paths: Sequence[str] = (), hidden: Sequence[str] = (),
+                            max_items: int = MAX_SHOWN_MUTATION_PATHS) -> str:
+    """Up to ``max_items`` sorted unique ``paths`` (then ``(+N more)``), each sanitized on its own: an unprintable,
+    non-UTF-8 or holdout-referencing path becomes ``[redacted]`` without erasing the others or the enclosing error."""
+    unique = sorted({str(p) for p in paths})
+    shown = ", ".join(_public_mutation_path(p, worktree_paths, hidden) for p in unique[:max(0, max_items)])
+    more = len(unique) - max(0, max_items)
+    return shown + (f" (+{more} more)" if more > 0 else "")

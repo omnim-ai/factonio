@@ -176,7 +176,7 @@ def list_repo_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> t
                     continue
                 if any(part in skip_dirs for part in rel.split("/")[:-1]):
                     continue
-                if not (repo_path / rel).exists():
+                if not path_exists(repo_path / rel):
                     continue
                 seen.add(rel)
                 files.append(rel)
@@ -205,7 +205,7 @@ def verify_unmatched_globs_git(
         if not rel or any(part in skip_dirs for part in rel.split("/")[:-1]):
             continue
         hits = [p for p, rx in pending.items() if rx.fullmatch(rel)]
-        if hits and (repo_path / rel).exists():
+        if hits and path_exists(repo_path / rel):
             matched.update(hits)
             for p in hits:
                 del pending[p]
@@ -233,7 +233,7 @@ def invariant_files(root: Path) -> list[str]:
 
 
 def load_toml(path: Path) -> dict[str, Any]:
-    if tomllib is None or not path.is_file():
+    if tomllib is None or not path_is_file(path):
         return {}
     try:
         return tomllib.loads(read_text(path))
@@ -242,7 +242,7 @@ def load_toml(path: Path) -> dict[str, Any]:
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    if not path_is_file(path):
         return {}
     try:
         data = json.loads(read_text(path))
@@ -397,56 +397,27 @@ def git_common_dir(root: Path) -> Optional[Path]:
         return None
     try:
         path = (root / raw).resolve()
+        return path if stat.S_ISDIR(os.stat(path).st_mode) else None
     except (OSError, RuntimeError):
         return None
-    return path if path.is_dir() else None
 
 
-def snapshot_git_common_dir(common_dir: Path, *, strict: bool = True) -> dict[str, Any]:
-    """Exact `lstat` state of the common dir's `config` (None when absent) and `info/` / `hooks/` trees (never
-    following a symlink). ``strict`` (the pre-run snapshot) raises ``OSError`` on anything it could not restore
-    exactly: an unreadable entry, a `config` that is not a regular file, or an `info` / `hooks` symlink or file."""
-    config = common_dir / "config"
-    entry = lstat_entry(config, strict) if os.path.lexists(config) else None
-    if strict and entry is not None and entry[0] != "file":
-        raise OSError("git common-dir config is not a regular file")
-    return {"config": entry, **{name: snapshot_tree(common_dir / name, strict=strict) for name in ("info", "hooks")}}
-
-
-def _restore_config(path: Path, want: Optional[tuple[Any, ...]]) -> None:
-    """Restore `config` to ``want`` atomically (no window where it is missing), removing whatever replaced it."""
-    if os.path.lexists(path) and not path.is_symlink() and path.is_dir():
-        make_tree_writable(path)
-        facade().shutil.rmtree(path)
-    if want is None:
-        if os.path.lexists(path):
-            os.unlink(path)
-        return
-    atomic_write(path, want[1])
-    os.chmod(path, want[2])
-
-
-def _snapshot_or_none(common_dir: Path) -> Optional[dict[str, Any]]:
+def path_exists(path: Path) -> bool:
+    """`os.stat` existence that never raises: an unreadable path or ancestor (``EACCES`` on Python 3.11, where
+    `Path.exists` raises) is treated as absent, like Python 3.12+."""
     try:
-        return snapshot_git_common_dir(common_dir, strict=False)
-    except OSError:
-        return None
+        os.stat(path)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
-def restore_git_common_dir(common_dir: Path, before: dict[str, Any], after: Optional[dict[str, Any]]) -> bool:
-    """Restore only the surfaces of ``after`` (None: unknown, so all) that differ from the strict pre-run ``before``
-    (zero writes when nothing changed); True only when a fresh snapshot equals ``before`` again."""
-    for name in ("config", "info", "hooks"):
-        if after is not None and before[name] == after.get(name):
-            continue
-        try:
-            if name == "config":
-                _restore_config(common_dir / name, before[name])
-            else:
-                restore_tree(common_dir / name, before[name])
-        except OSError:
-            continue  # the verifying re-snapshot below reports the failure
-    return _snapshot_or_none(common_dir) == before
+def path_is_file(path: Path) -> bool:
+    """`Path.is_file` that never raises (see `path_exists`)."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 _ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
