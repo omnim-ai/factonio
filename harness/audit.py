@@ -16,13 +16,12 @@ from .loosening import (
 from .runtime import (
     audit_base,
     changed_files,
-    dead_globs,
     discover_harness,
+    find_dead_globs,
     frozen_baseline_base,
     head_commit,
     invariant_files,
     is_git_repo_path,
-    list_repo_files,
     resolve_repo,
     verify_md_hook_errors,
 )
@@ -116,6 +115,8 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         "stale_feature_details": [],
         "orphaned_globs": [],
         "orphaned_glob_details": [],
+        "scan_truncated": False,
+        "unverified_globs": [],
         "new_routes": [],
         "removed_routes": [],
         "new_cli_commands": [],
@@ -145,10 +146,12 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
     result["changed_files"] = changed
     audit_feature_drift(result, manifest, changed)
 
-    files, _ = list_repo_files(root)
-    dead = dead_globs(manifest, files)
-    result["orphaned_glob_details"] = dead
-    result["orphaned_globs"] = sorted({d["glob"] for d in dead})
+    globs = find_dead_globs(root, manifest)
+    result["orphaned_glob_details"] = globs["dead"]
+    result["orphaned_globs"] = sorted({d["glob"] for d in globs["dead"]})
+    result["scan_truncated"] = globs["scan_truncated"]
+    result["unverified_globs"] = globs["unverified"]
+    result["warnings"].extend(globs["warnings"])
 
     audit_surface_drift(result, root, manifest)
 

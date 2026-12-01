@@ -20,7 +20,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 try:
     import tomllib
@@ -44,10 +44,12 @@ from .schema import (
     SKIP_DIRS,
     VERIFY_MD_NAME,
     glob_matches,
+    glob_to_regex,
     is_str_list,
     schema_deprecation_error,
     str_list,
     validate_hooks,
+    resolve_dead_globs,
     validate_ref,
     validate_sensitivity_probes,
 )
@@ -143,14 +145,15 @@ def walk_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> tuple[
     root_depth = len(repo_path.parts)
     for dirpath, dirnames, filenames in os.walk(repo_path):
         depth = len(Path(dirpath).parts) - root_depth
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in skip_dirs and not d.endswith(".egg-info") and depth < MAX_DEPTH
-        )
+        eligible = sorted(d for d in dirnames if d not in skip_dirs and not d.endswith(".egg-info"))
+        if depth >= MAX_DEPTH:
+            truncated = truncated or bool(eligible)
+            eligible = []
+        dirnames[:] = eligible
         for name in sorted(filenames):
-            rel = (Path(dirpath) / name).relative_to(repo_path).as_posix()
-            files.append(rel)
             if len(files) >= MAX_SCAN_FILES:
                 return files, True
+            files.append((Path(dirpath) / name).relative_to(repo_path).as_posix())
     return files, truncated
 
 
@@ -174,6 +177,48 @@ def list_repo_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> t
             truncated = len(files) > MAX_SCAN_FILES
             return files[:MAX_SCAN_FILES], truncated
     return walk_files(repo_path, skip_dirs)
+
+
+def verify_unmatched_globs_git(
+    repo_path: Path, patterns: Sequence[str], skip_dirs: frozenset[str] = SKIP_DIRS,
+) -> tuple[set[str], bool]:
+    """Which of ``patterns`` match an existing tracked or untracked non-ignored file anywhere in the repository.
+
+    Read-only and unbounded (no `MAX_SCAN_FILES` slice); stops once every pattern matched. ``(matched, True)`` when
+    the full inventory was read, ``(set(), False)`` when git could not list it.
+    """
+    proc = facade()._git_ro(repo_path, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
+    if proc.returncode != 0:
+        return set(), False
+    pending = {p: glob_to_regex(p) for p in dict.fromkeys(patterns)}
+    matched: set[str] = set()
+    for rel in proc.stdout.split("\0"):
+        if not pending:
+            break
+        if not rel or any(part in skip_dirs for part in rel.split("/")[:-1]):
+            continue
+        hits = [p for p, rx in pending.items() if rx.fullmatch(rel)]
+        if hits and (repo_path / rel).exists():
+            matched.update(hits)
+            for p in hits:
+                del pending[p]
+    return matched, True
+
+
+def find_dead_globs(root: Path, manifest: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """`resolve_dead_globs` verdict for ``manifest``'s feature_map: ``{dead, unverified, scan_truncated, warnings}``.
+
+    Globs unmatched by the bounded `list_repo_files` scan are re-checked against the full git inventory only when
+    that scan was truncated."""
+    if not manifest or not isinstance(manifest.get("feature_map"), list):
+        return resolve_dead_globs([], scan_truncated=False, verified_complete=True)
+    files, truncated = list_repo_files(root)
+    candidates = dead_globs(manifest, files)
+    matched: set[str] = set()
+    verified = not truncated
+    if truncated and candidates and is_git_repo_path(root):
+        matched, verified = verify_unmatched_globs_git(root, [c["glob"] for c in candidates])
+    return resolve_dead_globs(candidates, scan_truncated=truncated, verified_complete=verified, matched_globs=matched)
 
 
 def invariant_files(root: Path) -> list[str]:

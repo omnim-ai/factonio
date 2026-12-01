@@ -1923,6 +1923,38 @@ class TestHarnessSchemaGlobHardening(_HsBase):
                               "L " + HS_GLOB_MSG + "['/x', 'a/../b']")
 
 
+class TestHarnessSchemaDeadGlobsHardening(_HsBase):
+    PREFIX = ("Repository file scan truncated (MAX_SCAN_FILES=4000 / MAX_DEPTH=8): skipped the dead feature_map "
+              "glob check (dead_globs / orphaned_globs) for ")
+
+    def test_warning_lists_at_most_five_globs(self) -> None:
+        five = [f"g{i}" for i in range(5)]
+        self.assertEqual(hs.unverified_globs_warning(five),
+                         self.PREFIX + "5 unverified glob(s): `g0`, `g1`, `g2`, `g3`, `g4`")
+        self.assertEqual(hs.unverified_globs_warning([*five, "g5", "g6"]),
+                         self.PREFIX + "7 unverified glob(s): `g0`, `g1`, `g2`, `g3`, `g4` (+2 more)")
+        self.assertEqual(hs.unverified_globs_warning(["a"]), self.PREFIX + "1 unverified glob(s): `a`")
+
+    def test_complete_inventory_keeps_remaining_candidates_dead(self) -> None:
+        cands = [{"feature": "f", "glob": "a/**"}, {"feature": "g", "glob": "b/**"}, {"feature": "h", "glob": "a/**"}]
+        out = hs.resolve_dead_globs(cands, scan_truncated=False, verified_complete=False, matched_globs=["b/**"])
+        self.assertEqual(out, {"dead": [cands[0], cands[2]], "unverified": [], "scan_truncated": False, "warnings": []})
+        self.assertIsNot(out["dead"][0], cands[0])
+        out = hs.resolve_dead_globs(cands, scan_truncated=True, verified_complete=True)
+        self.assertEqual(out, {"dead": cands, "unverified": [], "scan_truncated": True, "warnings": []})
+        out = hs.resolve_dead_globs(cands, scan_truncated=True, verified_complete=True, matched_globs=("a/**", "b/**"))
+        self.assertEqual(out, {"dead": [], "unverified": [], "scan_truncated": True, "warnings": []})
+        self.assertIs(hs.resolve_dead_globs([], scan_truncated=0, verified_complete=False)["scan_truncated"], False)
+
+    def test_truncated_unverified_inventory_suppresses_with_a_warning(self) -> None:
+        cands = [{"feature": "f", "glob": "z/**"}, {"feature": "g", "glob": "b/**"}, {"feature": "h", "glob": "z/**"}]
+        out = hs.resolve_dead_globs(cands, scan_truncated=True, verified_complete=False)
+        self.assertEqual(out, {"dead": [], "unverified": cands, "scan_truncated": True,
+                               "warnings": [self.PREFIX + "2 unverified glob(s): `b/**`, `z/**`"]})
+        out = hs.resolve_dead_globs(cands, scan_truncated=1, verified_complete=False, matched_globs=["z/**", "b/**"])
+        self.assertEqual(out, {"dead": [], "unverified": [], "scan_truncated": True, "warnings": []})
+
+
 class TestHarnessSchemaCommandKindHardening(_HsBase):
     def test_validate_command(self) -> None:
         self.assertEqual(hs.validate_command("  ls -l ", "L"), "ls -l")

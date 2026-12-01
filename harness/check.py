@@ -16,12 +16,11 @@ from .loosening import (
 )
 from .runtime import (
     audit_base,
-    dead_globs,
     discover_harness,
     facade,
+    find_dead_globs,
     invariant_files,
     is_git_repo_path,
-    list_repo_files,
     resolve_repo,
     run_harness_hooks,
     verify_md_hook_errors,
@@ -76,22 +75,22 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
 
 
 def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
-                    warnings: list[str]) -> tuple[list[str], list[dict[str, str]]]:
-    """Manifest schema errors and dead feature_map globs of the discovered harness."""
+                    warnings: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """Manifest schema errors and the `find_dead_globs` verdict on the discovered harness's feature_map globs."""
     manifest_errors: list[str] = []
-    dead: list[dict[str, str]] = []
+    globs = find_dead_globs(root, None)
     if info["manifest_error"]:
         errors.append(info["manifest_error"])
     elif info["manifest"] is not None:
         manifest_errors = validate_manifest(info["manifest"])
         errors.extend(manifest_errors)
-        files, _ = list_repo_files(root)
-        dead = dead_globs(info["manifest"], files)
-        for d in dead:
+        globs = find_dead_globs(root, info["manifest"])
+        warnings.extend(globs["warnings"])
+        for d in globs["dead"]:
             errors.append(f"feature_map `{d['feature']}` glob `{d['glob']}` matches no files")
     elif info["present"]:
         warnings.append(f"No {HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}; using hand-authored verify.md only")
-    return manifest_errors, dead
+    return manifest_errors, globs
 
 
 def check_run_cqs(root: Path, info: dict[str, Any], errors: list[str]) -> dict[str, Any]:
@@ -113,7 +112,7 @@ def check_harness(
     errors: list[str] = []
     warnings: list[str] = []
     check_sections(info, errors, warnings)
-    manifest_errors, dead = check_manifest(root, info, errors, warnings)
+    manifest_errors, globs = check_manifest(root, info, errors, warnings)
     md_hook_errors = verify_md_hook_errors(info)
     errors.extend(md_hook_errors)
     harness_base = formal_base(root, info)
@@ -162,7 +161,9 @@ def check_harness(
         "schema_version": (info["manifest"] or {}).get("schema_version"),
         "sections": info["sections"],
         "missing_sections": info["missing_sections"],
-        "dead_globs": dead,
+        "dead_globs": globs["dead"],
+        "scan_truncated": globs["scan_truncated"],
+        "unverified_globs": globs["unverified"],
         "manifest_errors": ([info["manifest_error"]] if info["manifest_error"] else []) + manifest_errors,
         "hooks": info["hooks"],
         "errors": errors,
