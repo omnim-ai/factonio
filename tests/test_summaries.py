@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -593,6 +594,179 @@ class TestWatchdogAlertSync(_WaitsForIdleSlots):
                 mock.patch.object(store, "put_ready_sync", side_effect=sqlite3.OperationalError("locked")):
             self.assertEqual(summaries.summarize_watchdog_alert_sync("t_1", ALERT_FIELDS, call_fn=_Recorder()),
                              json.loads(ATTN_OK))
+
+
+_FAST_S = 0.25
+_LOCK_HOLDER = """
+import fcntl, sys, time
+with open(sys.argv[1], "a") as fh:
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    print("locked", flush=True)
+    time.sleep(float(sys.argv[2]))
+"""
+
+
+@contextlib.contextmanager
+def _lock_held_by_another_process(lock_path: Path, hold_s: float = 3.0) -> Iterator[None]:
+    import subprocess
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen([sys.executable, "-c", _LOCK_HOLDER, str(lock_path), str(hold_s)],
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "locked"
+        yield
+    finally:
+        proc.kill()
+        proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+@contextlib.contextmanager
+def _write_txn_held(db: Path) -> Iterator[None]:
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            conn.execute("ROLLBACK")
+
+
+def _timed(fn: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
+    start = time.monotonic()
+    result = fn(*args, **kwargs)
+    return result, time.monotonic() - start
+
+
+@unittest.skipIf(sys.platform == "win32", "flock contention is POSIX-only")
+class TestCallerThreadEnqueueIsBounded(unittest.TestCase):
+    """Caller-thread writes never wait on another writer beyond `CALLER_BUSY_TIMEOUT_MS`-scale budgets."""
+
+    def test_sidecar_flock_held_elsewhere_does_not_block_a_first_enqueue(self):
+        with isolated_hermes_home() as home, _enabled():
+            with _lock_held_by_another_process(_db(home).with_name("summaries.db.lock")):
+                digest, elapsed = _timed(summaries.enqueue_if_enabled, "card_name", "t_1", {"title": "x"}, kick=False)
+            self.assertLess(elapsed, _FAST_S)
+            self.assertIsNone(digest)
+            self.assertIsNotNone(summaries.enqueue_if_enabled("card_name", "t_1", {"title": "x"}, kick=False))
+
+    def test_initialized_db_skips_the_sidecar_lock(self):
+        with isolated_hermes_home() as home, _enabled():
+            first = summaries.enqueue_if_enabled("card_name", "t_1", {"title": "x"}, kick=False)
+            with _lock_held_by_another_process(_db(home).with_name("summaries.db.lock")):
+                digest, elapsed = _timed(summaries.enqueue_if_enabled, "card_name", "t_2", {"title": "y"}, kick=False)
+            self.assertLess(elapsed, _FAST_S)
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(digest)
+            self.assertEqual(len(_rows(home)), 2)
+
+    def test_in_process_init_lock_wait_is_bounded(self):
+        with isolated_hermes_home(), _enabled():
+            with store._INIT_LOCK:
+                digest, elapsed = _timed(summaries.enqueue_if_enabled, "card_name", "t_1", {"title": "x"}, kick=False)
+            self.assertLess(elapsed, _FAST_S)
+            self.assertIsNone(digest)
+
+    def test_sqlite_write_transaction_held_elsewhere_fails_closed_fast(self):
+        fields = {"title": "x"}
+        payload = {"headline": "Card stalled", "detail": "No heartbeat. Restart it."}
+        with isolated_hermes_home() as home, _enabled():
+            summaries.enqueue_summary("card_name", "t_0", fields)
+            for initialized in (True, False):
+                with self.subTest(initialized=initialized), \
+                        mock.patch.object(store, "_INITIALIZED", set(store._INITIALIZED) if initialized else set()), \
+                        _write_txn_held(_db(home)):
+                    digest, elapsed = _timed(summaries.enqueue_if_enabled, "card_name", "t_1", fields)
+                    self.assertIsNone(digest)
+                    self.assertLess(elapsed, _FAST_S)
+                    cached, elapsed = _timed(summaries.put_ready_sync, "watchdog_alert", "t_1", ALERT_FIELDS, payload)
+                    self.assertIsNone(cached)
+                    self.assertLess(elapsed, _FAST_S)
+            self.assertEqual([r["entity_key"] for r in _rows(home)], ["t_0"])
+            self.assertIsNotNone(summaries.enqueue_if_enabled("card_name", "t_1", fields, kick=False))
+            self.assertIsNotNone(summaries.enqueue_if_enabled("card_name", "t_1", fields, kick=False))
+            self.assertEqual([r["entity_key"] for r in _rows(home)], ["t_0", "t_1"])
+
+    def test_background_writes_keep_the_long_busy_timeout(self):
+        self.assertGreater(store.BUSY_TIMEOUT_MS, store.CALLER_BUSY_TIMEOUT_MS)
+        self.assertLessEqual(store.CALLER_BUSY_TIMEOUT_MS, 100)
+
+
+def _corrupt(db: Path) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_bytes(b"not a sqlite db")
+
+
+def _unreadable(db: Path) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.executescript(store.SCHEMA_SQL)
+    db.chmod(0)
+
+
+def _directory(db: Path) -> None:
+    db.mkdir(parents=True)
+
+
+def _parent_is_file(db: Path) -> None:
+    db.parent.parent.mkdir(parents=True, exist_ok=True)
+    db.parent.write_bytes(b"x")
+
+
+def _lock_is_directory(db: Path) -> None:
+    db.with_name("summaries.db.lock").mkdir(parents=True)
+
+
+class TestBrokenStorageFailsClosed(_WaitsForIdleSlots):
+    BROKEN = {"corrupt": _corrupt, "mode-000": _unreadable, "directory": _directory,
+              "parent-is-file": _parent_is_file, "lock-is-directory": _lock_is_directory}
+
+    def _assert_fails_closed(self, home: Path) -> None:
+        payload = {"headline": "Card stalled", "detail": "No heartbeat. Restart it."}
+        fake = _Recorder()
+        self.assertEqual(summaries.claim_due_pending(), [])
+        self.assertEqual(summaries.drain_pending_once(call_fn=fake),
+                         {"claimed": 0, "ready": 0, "pending": 0, "failed": 0, "skipped": 0, "deferred": 0})
+        self.assertIsNone(summaries.enqueue_summary("card_name", "t_1", {"title": "x"}))
+        self.assertIsNone(summaries.enqueue_if_enabled("card_name", "t_1", {"title": "x"}))
+        self.assertFalse(summaries.mark_ready("watchdog_alert", "t_1", "d", payload))
+        self.assertIsNone(summaries.mark_retry_or_failed("watchdog_alert", "t_1", "d", "boom"))
+        self.assertFalse(summaries.release_claim("watchdog_alert", "t_1", "d"))
+        self.assertIsNone(summaries.put_ready_sync("watchdog_alert", "t_1", ALERT_FIELDS, payload))
+        self.assertEqual(summaries.read_ready("card_name"), {})
+        self.assertIsNone(summaries.lookup_digest("card_name", "t_1", "d"))
+        self.assertFalse(summaries.has_due_pending())
+        self.assertEqual(summaries.summarize_watchdog_alert_sync("t_1", ALERT_FIELDS, call_fn=fake),
+                         json.loads(ATTN_OK))
+        for thread in (summaries.kick_drainer(call_fn=fake), summaries.kick_drainer_if_pending()):
+            if thread is not None:
+                thread.join(5)
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_every_exported_store_and_worker_call_fails_closed(self):
+        for name, breaker in self.BROKEN.items():
+            if name == "mode-000" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                continue
+            with self.subTest(storage=name), isolated_hermes_home() as home, _enabled():
+                breaker(_db(home))
+                try:
+                    self._assert_fails_closed(home)
+                finally:
+                    if _db(home).is_file():
+                        _db(home).chmod(0o600)
+
+    def test_invalid_stored_input_is_marked_failed_instead_of_crashing_the_drainer(self):
+        with isolated_hermes_home() as home, _enabled():
+            digest = summaries.enqueue_summary("card_name", "t_1", {"title": "x"})
+            summaries.enqueue_summary("card_name", "t_2", {"title": "y"})
+            with contextlib.closing(sqlite3.connect(_db(home))) as conn:
+                conn.execute("UPDATE summaries SET input_json = '[1]' WHERE entity_key = 't_1'")
+                conn.commit()
+            claimed = summaries.claim_due_pending()
+            self.assertEqual([c["entity_key"] for c in claimed], ["t_2"])
+            row = next(r for r in _rows(home) if r["input_digest"] == digest)
+            self.assertEqual((row["status"], row["last_error"]), ("failed", "invalid stored input"))
 
 
 if __name__ == "__main__":
