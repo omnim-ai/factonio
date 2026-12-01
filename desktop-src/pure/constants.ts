@@ -46,11 +46,12 @@ export const RIGOR_HINT: Readonly<Record<string, string>> = {
   high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
 }
 
-export const REPO_FIELD_ORDER: RepoField[] = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci']
+export const REPO_FIELD_ORDER: RepoField[] = ['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command']
 
 export const REPO_FIELD_LABELS: Readonly<Record<string, string>> = {
   default_branch: 'default branch', merge_policy: 'merge policy', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
-  design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate'
+  design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate',
+  generated_rebuild_command: 'rebuild command'
 }
 
 // GET /repos `gate_verify_on_ci`: unknown or invalid values resolve to null ("—").
@@ -62,7 +63,7 @@ export const CI_PREGATE_TITLES: Readonly<Record<string, string>> = {
   never: 'never: automated checks run locally only'
 }
 
-export const REPO_COLS = 6
+export const REPO_COLS = 7
 
 // ---------------------------------------------------------------------------
 // Decision Trail (approved Phase 1b design: design/DESIGN.md). GET /trail feeds

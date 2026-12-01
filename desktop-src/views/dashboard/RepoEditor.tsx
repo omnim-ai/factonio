@@ -48,10 +48,17 @@ function providerHint(draft: { design_provider?: string | null }, defaults: Repo
   return ['Currently resolves to ', repoEdMono(target), '.']
 }
 
-// Client-side validation failed: focus the first invalid text control (branch before rounds).
-function focusFirstInvalid(found: RepoDraftErrors, branchRef: RefObject<HTMLInputElement | null>, roundsRef: RefObject<HTMLInputElement | null>) {
-  if (found.default_branch) branchRef.current?.focus?.()
-  else if (found.max_fix_rounds) roundsRef.current?.focus?.()
+interface RepoEdRefs {
+  branch: RefObject<HTMLInputElement | null>
+  rounds: RefObject<HTMLInputElement | null>
+  rebuild: RefObject<HTMLInputElement | null>
+}
+
+// Client-side validation failed: focus the first invalid text control (branch, rounds, rebuild).
+function focusFirstInvalid(found: RepoDraftErrors, refs: RepoEdRefs) {
+  if (found.default_branch) refs.branch.current?.focus?.()
+  else if (found.max_fix_rounds) refs.rounds.current?.focus?.()
+  else if (found.generated_rebuild_command) refs.rebuild.current?.focus?.()
 }
 
 function refreshRepos(queryClient: QueryClient, reposQ: UseQueryResult<ReposPayload>) {
@@ -166,6 +173,17 @@ function repoEdDesignRow(field: RepoFieldRenderer, select: RepoSelectFactory, hi
   </div>
 }
 
+function repoEdRebuildRow(field: RepoFieldRenderer, rebuildRef: RefObject<HTMLInputElement | null>) {
+  return <div key="r3" className="fc-ed-row fc-ed-row--1" data-row="rebuild">
+    {field({
+        name: 'generated_rebuild_command',
+        label: 'Generated rebuild command',
+        hint: 'Regenerates generated files on restack. Runs as an argv without a shell (quote arguments with spaces); leave empty to clear.',
+        control: (props: RepoControlProps) => <input {...props} ref={rebuildRef} className="fc-input fc-mono" type="text" placeholder="bun run build:desktop" spellCheck={false} autoComplete="off" />
+      })}
+  </div>
+}
+
 interface RepoEdFootProps {
   saving: boolean
   count: number
@@ -217,6 +235,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
   const [apiError, setApiError] = useState<RepoSaveError | null>(null)
   const branchRef = useRef<HTMLInputElement>(null)
   const roundsRef = useRef<HTMLInputElement>(null)
+  const rebuildRef = useRef<HTMLInputElement>(null)
 
   // Focus moves to the Default branch input when the editor opens.
   useEffect(() => {
@@ -258,7 +277,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
     if (Object.keys(found).length) {
       setErrors(found)
       setApiError(null)
-      focusFirstInvalid(found, branchRef, roundsRef)
+      focusFirstInvalid(found, { branch: branchRef, rounds: roundsRef, rebuild: rebuildRef })
       return false
     }
     setErrors({})
@@ -332,6 +351,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
         <fieldset className="fc-ed-grid" disabled={saving}>
           {repoEdPolicyRow(field, select, branchRef, roundsRef)}
           {repoEdDesignRow(field, select, hints, defaults)}
+          {repoEdRebuildRow(field, rebuildRef)}
         </fieldset>
         {repoEdFoot({ saving, count, errorCount, apiError, status, onCancel: cancel, onReset: () => { setEdits({}); setErrors({}); setApiError(null) } })}
       </form>

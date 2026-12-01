@@ -22,7 +22,7 @@ var RIGOR_HINT = {
   standard: "Single cross-model code check + behavior check.",
   high: "Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement."
 };
-var REPO_FIELD_ORDER = ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci"];
+var REPO_FIELD_ORDER = ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "generated_rebuild_command"];
 var REPO_FIELD_LABELS = {
   default_branch: "default branch",
   merge_policy: "merge policy",
@@ -31,7 +31,8 @@ var REPO_FIELD_LABELS = {
   design_provider: "design provider",
   design_approval: "design approval",
   default_rigor: "rigor",
-  gate_verify_on_ci: "CI pre-gate"
+  gate_verify_on_ci: "CI pre-gate",
+  generated_rebuild_command: "rebuild command"
 };
 var CI_PREGATE_OPTIONS = ["auto", "always", "never"];
 var CI_PREGATE_TITLES = {
@@ -39,7 +40,7 @@ var CI_PREGATE_TITLES = {
   always: "always: every PR waits for GitHub CI",
   never: "never: automated checks run locally only"
 };
-var REPO_COLS = 6;
+var REPO_COLS = 7;
 var TRAIL_LIMIT = 200;
 var TRAIL_PHASE_ORDER = ["define", "design", "implement", "verify", "publish", "gate", "merge", "intake", "harness", "eval", "escape", "watchdog"];
 var TRAIL_PHASE_GROUPS = [["define", "design", "implement", "verify", "publish", "gate", "merge"], ["intake", "harness", "eval"], ["escape", "watchdog"]];
@@ -411,12 +412,12 @@ var STYLES = `
 .fc-repos-scroll { overflow-x: auto; max-width: 100%; }
 .fc-repos-wrap::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: 40px; pointer-events: none; border-radius: 0 8px 8px 0; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--ui-bg-elevated) 94%, transparent)); box-shadow: inset -1px 0 0 var(--ui-stroke-secondary); opacity: 0; transition: opacity 0.15s; }
 .fc-repos-wrap[data-more="true"]::after { opacity: 1; }
-.fc-repos { table-layout: fixed; min-width: 900px; }
+.fc-repos { table-layout: fixed; min-width: 990px; }
 .fc-repos tbody tr:last-child > td { border-bottom: 0; }
 .fc-repos th { white-space: normal; line-height: 1.25; vertical-align: bottom; }
 .fc-repos td { vertical-align: middle; }
 .fc-repos tbody tr:not(.fc-repo-ed):hover > td { background: var(--ui-row-hover-background); }
-.fc-col-repo { width: 18%; } .fc-col-branch { width: 128px; } .fc-col-gates { width: 17%; } .fc-col-design { width: 150px; } .fc-col-rigor { width: 96px; }
+.fc-col-repo { width: 15%; } .fc-col-branch { width: 110px; } .fc-col-gates { width: 13%; } .fc-col-design { width: 140px; } .fc-col-rigor { width: 96px; } .fc-col-rebuild { width: 144px; }
 .fc-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; }
 .fc-cell-sep { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; color: var(--ui-text-tertiary); }
 .fc-gate { display: grid; grid-template-columns: max-content minmax(0, max-content); justify-content: start; align-items: center; gap: 2px 10px; min-width: 0; }
@@ -440,6 +441,7 @@ var STYLES = `
 .fc-repo-name { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--ui-text-primary); }
 .fc-repo-path { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 10.5px; color: var(--ui-text-secondary); margin-top: 1px; }
 .fc-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; box-sizing: border-box; padding: 0 7px; border-radius: 999px; border: 1px solid transparent; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+.fc-tag[data-field="generated_rebuild_command"] { display: inline-block; line-height: 18px; }
 .fc-tag--set { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 15%, transparent); color: var(--ui-text-primary); font-weight: 600; }
 .fc-repos tr[data-editing="true"] > td { background: var(--ui-row-active-background); border-bottom-color: transparent; }
 .fc-repos tr[data-editing="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }
@@ -448,6 +450,7 @@ var STYLES = `
 .fc-ed-grid { display: flex; flex-direction: column; gap: 12px; border: 0; margin: 0; padding: 0; min-width: 0; }
 .fc-ed-row { display: grid; gap: 12px 16px; min-width: 0; }
 .fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }
+.fc-ed-row--1 { grid-template-columns: minmax(0, 1fr); }
 @container (max-width: 640px) { .fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }
 .fc-ed-msg--dirty { color: var(--fc-warn-text); }
@@ -1710,6 +1713,102 @@ function resolveGateVerifyOnCi(repo, defaults) {
 var plainHas = (v, k) => isPlainRecord(v) && Object.hasOwn(v, k);
 var hasCiPreGate = (repo, defaults) => ["gate_verify_on_ci", "effective_gate_verify_on_ci"].some((k) => plainHas(repo, k)) || plainHas(defaults, "gate_verify_on_ci");
 
+// desktop-src/pure/rebuildCmd.ts
+var SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/;
+var quote = (a) => SAFE_TOKEN.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`;
+function badCodePoint(ch) {
+  const c = ch.codePointAt(0) ?? 0;
+  return c < 32 || c >= 127 && c <= 159 || c >= 55296 && c <= 57343;
+}
+function argvError(argv) {
+  if (argv.some((a) => !a.trim()))
+    return "Arguments can’t be blank.";
+  if (argv.some((a) => [...a].some(badCodePoint)))
+    return "Command has invalid characters.";
+  const program = argv[0] ?? "";
+  if (program !== program.trim())
+    return "The program can’t start or end with spaces.";
+  if (program.startsWith("-"))
+    return "The program can’t start with “-”.";
+  return null;
+}
+var isArgv = (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string") && !argvError(v);
+function formatRebuildCommand(argv) {
+  return isArgv(argv) ? argv.map(quote).join(" ") : "";
+}
+function plain(t, ch) {
+  if (ch === " " || ch === "\t") {
+    if (t.open)
+      t.argv.push(t.cur);
+    t.cur = "";
+    t.open = false;
+    return;
+  }
+  t.open = true;
+  if (ch === "'" || ch === '"' || ch === "\\")
+    t.mode = ch;
+  else
+    t.cur += ch;
+}
+var STEP = {
+  "": plain,
+  "'": (t, ch) => {
+    if (ch === "'")
+      t.mode = "";
+    else
+      t.cur += ch;
+  },
+  '"': (t, ch) => {
+    if (ch === '"')
+      t.mode = "";
+    else if (ch === "\\")
+      t.mode = '"\\';
+    else
+      t.cur += ch;
+  },
+  "\\": (t, ch) => {
+    t.cur += ch;
+    t.mode = "";
+  },
+  '"\\': (t, ch) => {
+    t.cur += ch === '"' || ch === "\\" ? ch : `\\${ch}`;
+    t.mode = '"';
+  }
+};
+var UNCLOSED = {
+  "": "",
+  "'": "Unclosed single quote.",
+  '"': "Unclosed double quote.",
+  '"\\': "Unclosed double quote.",
+  "\\": "Trailing backslash."
+};
+function tokenize(s) {
+  const t = { argv: [], cur: "", open: false, mode: "" };
+  for (const ch of s)
+    STEP[t.mode](t, ch);
+  if (t.mode)
+    return { error: UNCLOSED[t.mode] };
+  plain(t, " ");
+  return { argv: t.argv };
+}
+function parseRebuildCommand(input) {
+  const s = input ?? "";
+  if (typeof s !== "string")
+    return { ok: false, error: "Command must be text." };
+  if (!s.trim())
+    return { ok: true, argv: null };
+  const t = tokenize(s);
+  if ("error" in t)
+    return { ok: false, error: t.error };
+  const error = argvError(t.argv);
+  return error ? { ok: false, error } : { ok: true, argv: t.argv };
+}
+function sameDraftValue(a, b) {
+  if (Array.isArray(a) && Array.isArray(b))
+    return a.length === b.length && a.every((x, i) => x === b[i]);
+  return a === b;
+}
+
 // desktop-src/pure/repos.ts
 var controlChars = (s) => [...s].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
 function validateRepoDraft(draft) {
@@ -1729,6 +1828,9 @@ function validateRepoDraft(draft) {
   const roundsErr = validateRounds(d.max_fix_rounds);
   if (roundsErr)
     errors.max_fix_rounds = roundsErr;
+  const cmd = parseRebuildCommand(d.generated_rebuild_command);
+  if (!cmd.ok)
+    errors.generated_rebuild_command = cmd.error;
   return errors;
 }
 var ROUNDS_WHOLE_MSG = "Must be a whole number, 1 or more.";
@@ -1777,13 +1879,15 @@ function seedRepoDraft(repo, defaults) {
     design_provider: repo.design_provider ? String(repo.design_provider) : "",
     design_approval: repo.design_approval ? String(repo.design_approval) : "",
     default_rigor: repo.default_rigor ? String(repo.default_rigor) : "",
-    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : ""
+    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : "",
+    generated_rebuild_command: formatRebuildCommand(repo.generated_rebuild_command)
   };
 }
 var orNull = (v) => v || null;
 function normalizeRepoDraft(d) {
   const rounds = String(d.max_fix_rounds ?? "").trim();
   const n = /^[0-9]+$/.test(rounds) ? Number(rounds) : NaN;
+  const cmd = parseRebuildCommand(d.generated_rebuild_command);
   return {
     default_branch: String(d.default_branch ?? "").trim(),
     merge_policy: String(d.merge_policy ?? ""),
@@ -1792,7 +1896,8 @@ function normalizeRepoDraft(d) {
     design_provider: orNull(d.design_provider),
     design_approval: orNull(d.design_approval),
     default_rigor: orNull(d.default_rigor),
-    gate_verify_on_ci: orNull(d.gate_verify_on_ci)
+    gate_verify_on_ci: orNull(d.gate_verify_on_ci),
+    generated_rebuild_command: cmd.ok ? cmd.argv : String(d.generated_rebuild_command)
   };
 }
 function repoDraftChanges(edits, repo, defaults) {
@@ -1801,7 +1906,7 @@ function repoDraftChanges(edits, repo, defaults) {
   const base = normalizeRepoDraft(seedRepoDraft(repo || {}, defaults));
   const body = {};
   for (const k of REPO_FIELD_ORDER) {
-    if (!Object.prototype.hasOwnProperty.call(own, k) || next[k] === base[k])
+    if (!Object.prototype.hasOwnProperty.call(own, k) || sameDraftValue(next[k], base[k]))
       continue;
     body[k] = k === "max_fix_rounds" ? Number(next[k]) : next[k];
   }
@@ -4158,6 +4263,12 @@ function designOffSource(repo, defaults) {
     return null;
   return repo.design_provider ? "set" : "inherit";
 }
+function rebuildCommandView(repo) {
+  const text = formatRebuildCommand(repo.generated_rebuild_command);
+  if (!text)
+    return { configured: false, text: "—", title: "No generated rebuild command configured" };
+  return { configured: true, text, title: `Generated rebuild command (run without a shell): ${text}` };
+}
 function rigorFieldHint(draft, defaults) {
   const effective = draft.default_rigor || defaults?.default_rigor || "standard";
   return RIGOR_HINT[effective] || `Rigor ${effective}.`;
@@ -4478,11 +4589,13 @@ function providerHint(draft, defaults) {
   }
   return ["Currently resolves to ", repoEdMono(target), "."];
 }
-function focusFirstInvalid(found, branchRef, roundsRef) {
+function focusFirstInvalid(found, refs) {
   if (found.default_branch)
-    branchRef.current?.focus?.();
+    refs.branch.current?.focus?.();
   else if (found.max_fix_rounds)
-    roundsRef.current?.focus?.();
+    refs.rounds.current?.focus?.();
+  else if (found.generated_rebuild_command)
+    refs.rebuild.current?.focus?.();
 }
 function refreshRepos(queryClient, reposQ) {
   try {
@@ -4631,6 +4744,26 @@ function repoEdDesignRow(field, select, hints, defaults) {
     ]
   }, "r2");
 }
+function repoEdRebuildRow(field, rebuildRef) {
+  return /* @__PURE__ */ jsx7("div", {
+    className: "fc-ed-row fc-ed-row--1",
+    "data-row": "rebuild",
+    children: field({
+      name: "generated_rebuild_command",
+      label: "Generated rebuild command",
+      hint: "Regenerates generated files on restack. Runs as an argv without a shell (quote arguments with spaces); leave empty to clear.",
+      control: (props) => /* @__PURE__ */ jsx7("input", {
+        ...props,
+        ref: rebuildRef,
+        className: "fc-input fc-mono",
+        type: "text",
+        placeholder: "bun run build:desktop",
+        spellCheck: false,
+        autoComplete: "off"
+      })
+    })
+  }, "r3");
+}
 function repoEdFoot({ saving, count, errorCount, apiError, status, onCancel, onReset }) {
   return /* @__PURE__ */ jsxs7("div", {
     className: "fc-ed-foot",
@@ -4678,6 +4811,7 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
   const [apiError, setApiError] = useState(null);
   const branchRef = useRef(null);
   const roundsRef = useRef(null);
+  const rebuildRef = useRef(null);
   useEffect(() => {
     branchRef.current?.focus?.();
   }, []);
@@ -4716,7 +4850,7 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
     if (Object.keys(found).length) {
       setErrors(found);
       setApiError(null);
-      focusFirstInvalid(found, branchRef, roundsRef);
+      focusFirstInvalid(found, { branch: branchRef, rounds: roundsRef, rebuild: rebuildRef });
       return false;
     }
     setErrors({});
@@ -4826,7 +4960,8 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
             disabled: saving,
             children: [
               repoEdPolicyRow(field, select, branchRef, roundsRef),
-              repoEdDesignRow(field, select, hints, defaults)
+              repoEdDesignRow(field, select, hints, defaults),
+              repoEdRebuildRow(field, rebuildRef)
             ]
           }),
           repoEdFoot({ saving, count, errorCount, apiError, status, onCancel: cancel, onReset: () => {
@@ -5124,6 +5259,31 @@ function repoRigorCell(r, defaults) {
     })
   }, "rigor");
 }
+function repoRebuildCell(r) {
+  const v = rebuildCommandView(r);
+  return /* @__PURE__ */ jsx8("td", {
+    "data-field": "generated_rebuild_command",
+    children: v.configured ? /* @__PURE__ */ jsx8("span", {
+      className: "fc-tag fc-tag--set",
+      "data-field": "generated_rebuild_command",
+      "data-src": "set",
+      title: v.title,
+      children: v.text
+    }) : /* @__PURE__ */ jsxs8("span", {
+      className: "fc-inh",
+      "data-field": "generated_rebuild_command",
+      "data-src": "off",
+      title: v.title,
+      children: [
+        "—",
+        /* @__PURE__ */ jsx8("span", {
+          className: "fc-sr",
+          children: " (not configured)"
+        }, "sr")
+      ]
+    })
+  }, "rebuild");
+}
 function RepoRow({ repo: r, defaults, editing, busy, editorId, onEdit, buttonRef, audit, auditId, onAudit }) {
   const label = r.repo || r.slug;
   return /* @__PURE__ */ jsxs8("tr", {
@@ -5136,6 +5296,7 @@ function RepoRow({ repo: r, defaults, editing, busy, editorId, onEdit, buttonRef
       repoGatesCell(r, defaults),
       repoDesignCell(r, defaults),
       repoRigorCell(r, defaults),
+      repoRebuildCell(r),
       /* @__PURE__ */ jsx8("td", {
         className: "fc-act",
         children: /* @__PURE__ */ jsxs8("div", {
@@ -5367,7 +5528,7 @@ function ReposSection({ ctx, reposQ }) {
           className: "fc-table fc-repos",
           children: [
             /* @__PURE__ */ jsx8("colgroup", {
-              children: ["fc-col-repo", "fc-col-branch", "fc-col-gates", "fc-col-design", "fc-col-rigor", "fc-col-act"].map(repoCol)
+              children: ["fc-col-repo", "fc-col-branch", "fc-col-gates", "fc-col-design", "fc-col-rigor", "fc-col-rebuild", "fc-col-act"].map(repoCol)
             }),
             /* @__PURE__ */ jsx8("thead", {
               children: /* @__PURE__ */ jsxs8("tr", {
@@ -5394,6 +5555,11 @@ function ReposSection({ ctx, reposQ }) {
                     scope: "col",
                     children: "Rigor"
                   }, "g2"),
+                  /* @__PURE__ */ jsx8("th", {
+                    scope: "col",
+                    title: "Generated-file rebuild command (restack)",
+                    children: "Rebuild"
+                  }, "rb"),
                   /* @__PURE__ */ jsxs8("th", {
                     scope: "col",
                     className: "fc-act",
@@ -12925,6 +13091,7 @@ export {
   foldRoutineDecisions,
   formatDecisionCountMeta,
   formatHarnessAudit,
+  formatRebuildCommand,
   formatReplyPrompt,
   groupRepoFilterOptions,
   groupTrailRows,
@@ -12948,10 +13115,12 @@ export {
   parseInlineCodeSpans,
   parseInlineMarkdown,
   parseMarkdownBlocks,
+  parseRebuildCommand,
   partitionWorkstreamUnits,
   phaseDisplayLabel,
   publishEligibility,
   publishRequestBody,
+  rebuildCommandView,
   replyInChat,
   repoDraftChanges,
   reportView,

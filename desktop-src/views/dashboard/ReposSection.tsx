@@ -8,7 +8,7 @@ import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
 import { CI_PREGATE_TITLES, POLICY_TITLES } from '../../pure/constants'
 import { plural } from '../../pure/formatters'
 import { HARNESS_ICON, describeSaveError, resolvePublishPolicy, summarizeHarnessBadge } from '../../pure/repos'
-import { type InheritSource, designOffSource, hasMoreRight, retriesView } from '../../pure/repoCells'
+import { type InheritSource, designOffSource, hasMoreRight, rebuildCommandView, retriesView } from '../../pure/repoCells'
 import type { Repo, RepoDefaults, ReposPayload } from '../../types/domain'
 import { AuditDrawer } from './AuditDrawer'
 import { RepoEditor } from './RepoEditor'
@@ -169,6 +169,19 @@ function repoRigorCell(r: Repo, defaults: RepoDefaults) {
   </td>
 }
 
+// Per-repository rebuild command: never inherited, so unset reads as a quiet `—`.
+function repoRebuildCell(r: Repo) {
+  const v = rebuildCommandView(r)
+  return <td key="rebuild" data-field="generated_rebuild_command">
+    {v.configured
+        ? <span className="fc-tag fc-tag--set" data-field="generated_rebuild_command" data-src="set" title={v.title}>{v.text}</span>
+        : <span className="fc-inh" data-field="generated_rebuild_command" data-src="off" title={v.title}>
+          {'—'}
+          <span key="sr" className="fc-sr">{' (not configured)'}</span>
+        </span>}
+  </td>
+}
+
 interface RepoRowProps {
   repo: Repo
   defaults: RepoDefaults
@@ -190,6 +203,7 @@ function RepoRow({ repo: r, defaults, editing, busy, editorId, onEdit, buttonRef
     {repoGatesCell(r, defaults)}
     {repoDesignCell(r, defaults)}
     {repoRigorCell(r, defaults)}
+    {repoRebuildCell(r)}
     <td key="act" className="fc-act">
       <div className="fc-act-btns">
         <HarnessBadge key="h" harness={r.harness} label={label} audit={audit} auditId={auditId} onAudit={onAudit} />
@@ -334,7 +348,7 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
     <ReposScroll>
       <table className="fc-table fc-repos">
         <colgroup>
-          {['fc-col-repo', 'fc-col-branch', 'fc-col-gates', 'fc-col-design', 'fc-col-rigor', 'fc-col-act'].map(repoCol)}
+          {['fc-col-repo', 'fc-col-branch', 'fc-col-gates', 'fc-col-design', 'fc-col-rigor', 'fc-col-rebuild', 'fc-col-act'].map(repoCol)}
         </colgroup>
         <thead>
           <tr>
@@ -343,6 +357,7 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
             <th key="g" scope="col" title="Merge policy · publish policy · max retries · CI pre-gate">{'Merge Gate'}</th>
             <th key="d" scope="col" title="Design provider · design approval">{'Design'}</th>
             <th key="g2" scope="col">{'Rigor'}</th>
+            <th key="rb" scope="col" title="Generated-file rebuild command (restack)">{'Rebuild'}</th>
             <th key="a" scope="col" className="fc-act">
               {'Harness'}
               <span key="sr" className="fc-sr">{' and actions'}</span>

@@ -11,7 +11,7 @@ describe('routes, ids and numeric limits', () => {
     expect(C.PANE_ID).toBe('factonio:pane')
     expect(C.CARDS_POLL_MS).toBe(15000)
     expect(C.PLUGIN_SETTINGS_ROUTE).toBe('/settings?tab=plugins&plugin=factonio')
-    expect(C.REPO_COLS).toBe(6)
+    expect(C.REPO_COLS).toBe(7)
     expect(C.TRAIL_LIMIT).toBe(200)
     expect(C.EVIDENCE_MAX_BYTES).toBe(16384)
     expect(C.DH_PAGE).toBe(60)
@@ -66,10 +66,11 @@ describe('repository editor', () => {
       standard: 'Single cross-model code check + behavior check.',
       high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
     })
-    expect(C.REPO_FIELD_ORDER).toEqual(['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci'])
+    expect(C.REPO_FIELD_ORDER).toEqual(['default_branch', 'merge_policy', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command'])
     expect(C.REPO_FIELD_LABELS).toEqual({
       default_branch: 'default branch', merge_policy: 'merge policy', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
-      design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate'
+      design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate',
+      generated_rebuild_command: 'rebuild command'
     })
     expect(C.CI_PREGATE_OPTIONS).toEqual(['auto', 'always', 'never'])
     expect(C.CI_PREGATE_TITLES).toEqual({

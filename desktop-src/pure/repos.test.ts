@@ -52,6 +52,13 @@ describe('validateRepoDraft', () => {
   test('branch boundary characters that are allowed', () => {
     for (const b of ['a.b', 'a-b', 'a~b', 'a\u0080b', 'ü', '!', 'a.', '.a']) expect(branchErr(b)).toBeUndefined()
   })
+  test('rebuild command: undefined, empty and valid text pass; invalid text reports the parse error', () => {
+    const cmdErr = (c: unknown) => validateRepoDraft({ default_branch: 'main', max_fix_rounds: 1, generated_rebuild_command: c }).generated_rebuild_command
+    for (const c of [undefined, null, '', '   ', 'bun run build:desktop', "make 'a b'"]) expect(cmdErr(c)).toBeUndefined()
+    expect(cmdErr('make "x')).toBe('Unclosed double quote.')
+    expect(cmdErr('-x')).toBe('The program can’t start with “-”.')
+    expect(validateRepoDraft({ generated_rebuild_command: 'a ""' })).toEqual({ default_branch: 'Branch is required.', max_fix_rounds: WHOLE, generated_rebuild_command: 'Arguments can’t be blank.' })
+  })
   test('numeric rounds', () => {
     expect(roundsErr(1)).toBeUndefined()
     expect(roundsErr(2)).toBeUndefined()
@@ -105,24 +112,26 @@ describe('seedRepoDraft', () => {
   test('empty repo seeds defaults', () => {
     expect(seedRepoDraft({}, null)).toEqual({
       default_branch: '', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: '',
-      design_provider: '', design_approval: '', default_rigor: '', gate_verify_on_ci: ''
+      design_provider: '', design_approval: '', default_rigor: '', gate_verify_on_ci: '', generated_rebuild_command: ''
     })
   })
   test('full repo seeds string values', () => {
     const repo: Partial<Repo> = {
       default_branch: 'dev', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 0,
-      design_provider: 'figma', design_approval: 'required', default_rigor: 'high', gate_verify_on_ci: 'never'
+      design_provider: 'figma', design_approval: 'required', default_rigor: 'high', gate_verify_on_ci: 'never',
+      generated_rebuild_command: ['bun', 'run', 'build:desktop', 'a b']
     }
     expect(seedRepoDraft(repo, { publish_policy: 'auto' })).toEqual({
       default_branch: 'dev', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: '0',
-      design_provider: 'figma', design_approval: 'required', default_rigor: 'high', gate_verify_on_ci: 'never'
+      design_provider: 'figma', design_approval: 'required', default_rigor: 'high', gate_verify_on_ci: 'never',
+      generated_rebuild_command: "bun run build:desktop 'a b'"
     })
   })
   test('null / empty fields', () => {
     const repo: Partial<Repo> = { default_branch: null, merge_policy: null, max_fix_rounds: null, design_provider: '', default_rigor: null }
     expect(seedRepoDraft(repo, { publish_policy: 'ask' })).toEqual({
       default_branch: '', merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: '',
-      design_provider: '', design_approval: '', default_rigor: '', gate_verify_on_ci: ''
+      design_provider: '', design_approval: '', default_rigor: '', gate_verify_on_ci: '', generated_rebuild_command: ''
     })
     expect(seedRepoDraft({ max_fix_rounds: 12 }, null).max_fix_rounds).toBe('12')
   })
@@ -167,6 +176,19 @@ describe('repoDraftChanges', () => {
     expect(repoDraftChanges({ merge_policy: 'ask' }, {}, null)).toEqual({ merge_policy: 'ask' })
     expect(repoDraftChanges({ merge_policy: null }, {}, null)).toEqual({ merge_policy: '' })
   })
+  test('rebuild command: argv sent, cleared to null, re-spacing and untouched omitted, invalid text kept dirty', () => {
+    const live: Partial<Repo> = { generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
+    expect(repoDraftChanges({ generated_rebuild_command: '  bun  run\tbuild:desktop ' }, live, null)).toEqual({})
+    expect(repoDraftChanges({ generated_rebuild_command: "bun 'run' build:desktop" }, live, null)).toEqual({})
+    expect(repoDraftChanges({}, live, null)).toEqual({})
+    expect(repoDraftChanges({ generated_rebuild_command: 'bun run build' }, live, null)).toEqual({ generated_rebuild_command: ['bun', 'run', 'build'] })
+    expect(repoDraftChanges({ generated_rebuild_command: 'bun run' }, live, null)).toEqual({ generated_rebuild_command: ['bun', 'run'] })
+    expect(repoDraftChanges({ generated_rebuild_command: '   ' }, live, null)).toEqual({ generated_rebuild_command: null })
+    expect(repoDraftChanges({ generated_rebuild_command: '' }, {}, null)).toEqual({})
+    expect(repoDraftChanges({ generated_rebuild_command: 'make --flag="a b"' }, {}, null)).toEqual({ generated_rebuild_command: ['make', '--flag=a b'] })
+    expect(repoDraftChanges({ generated_rebuild_command: 'make "x' }, live, null)).toEqual({ generated_rebuild_command: 'make "x' })
+    expect(repoDraftChanges({ generated_rebuild_command: 'make "x' }, {}, null)).toEqual({ generated_rebuild_command: 'make "x' })
+  })
   test('only touched fields are sent, in REPO_FIELD_ORDER', () => {
     const body = repoDraftChanges({ gate_verify_on_ci: 'never', default_branch: 'dev', max_fix_rounds: '3' }, repo, null)
     expect(Object.keys(body)).toEqual(['default_branch', 'max_fix_rounds', 'gate_verify_on_ci'])
@@ -179,7 +201,8 @@ describe('repoDraftChanges', () => {
     const repoArb = fc.record({
       default_branch: opt(fc.constantFrom('main', 'dev', ' x ')), merge_policy: opt(fc.constantFrom('auto', 'ask')),
       publish_policy: opt(fc.constantFrom('auto', 'ask', 'bad')), max_fix_rounds: opt(fc.integer({ min: 0, max: 50 })),
-      default_rigor: opt(fc.constantFrom('standard', 'high', '')), gate_verify_on_ci: opt(fc.constantFrom('auto', 'never'))
+      default_rigor: opt(fc.constantFrom('standard', 'high', '')), gate_verify_on_ci: opt(fc.constantFrom('auto', 'never')),
+      generated_rebuild_command: opt(fc.array(fc.constantFrom('bun', 'a b', "it's", '-x', ''), { maxLength: 3 }))
     }, { requiredKeys: [] })
     const defArb = fc.option(fc.record({ publish_policy: opt(fc.constantFrom('auto', 'ask')) }, { requiredKeys: [] }), { nil: null })
     fc.assert(fc.property(repoArb, defArb, (r, d) => {
