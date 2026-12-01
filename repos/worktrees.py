@@ -131,18 +131,19 @@ def _is_real_entry(path: Path, want_dir: bool) -> bool:
 
 
 def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None) -> bool:
-    match = _match_regenerable_ignored(rel)
-    if match is None:
+    if _match_regenerable_ignored(rel) is None:
         return False
     if worktree_path is None:
         return True
-    kind, parts = match
-    # Never follow symlinks: every ancestor must be a real directory and the matched entry a real
-    # directory/regular file, so a symlink masquerading as a cache never authorizes removal.
+    # Never follow symlinks: validate the FULL reported path (not just the matched prefix). Every
+    # ancestor must be a real directory and the reported leaf a real directory ("/"-suffixed) or
+    # regular file, so a symlink anywhere in the path never authorizes removal.
+    parts = [p for p in rel.strip("/").split("/") if p]
+    leaf_is_dir = rel.endswith("/")
     current = worktree_path
     for i, part in enumerate(parts):
         current = current / part
-        if not _is_real_entry(current, want_dir=(kind == "dir" or i < len(parts) - 1)):
+        if not _is_real_entry(current, want_dir=(leaf_is_dir or i < len(parts) - 1)):
             return False
     return True
 
