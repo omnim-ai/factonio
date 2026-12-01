@@ -60,42 +60,39 @@ _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY
 
 # Modules large enough to dominate a worker or CI shard on their own; split per TestCase class.
 _EXPAND_MODULES: frozenset[str] = frozenset({
+    "tests.test_blackbox_layer_a",
+    "tests.test_phase_3a_gate",
     "tests.test_verify_harness",
-    "tests.test_verification_stack_phase3",
-    "tests.test_verification_stack_phase4",
     "tests.test_watchdog_metrics_api",
 })
 
-# Heaviest targets first, in descending order of measured uncontended CI seconds (4-vCPU runner), so
+# Heaviest targets first, in descending order of mean measured seconds (3 full runs, 4 workers pinned to 4 CPUs), so
 # the snake split of --shard I/N spreads them evenly; the rest follow by estimated weight in order_targets.
 _PRIORITY_TARGETS: tuple[str, ...] = (
-    "tests.test_verification_stack_phase3.TestPhase3Dogfood",
-    "tests.test_blackbox_layer_a",
-    "tests.test_watchdog_metrics_api.TestInvestigationReportApi",
     "tests.test_verify_harness.TestRepoDogfoodHarness",
-    "tests.test_fast_path_formal",
-    "tests.test_verification_stack_phase4.TestSpawnVerificationFastPath",
-    "tests.test_recall_and_principles",
-    "tests.test_phase_3a_gate",
     "tests.test_worktree_audit",
-    "tests.test_verification_stack_phase2",
+    "tests.test_formal_verification",
+    "tests.test_trail",
     "tests.test_arena",
-    "tests.test_local_publish_gate",
+    "tests.test_code_health_and_profiles",
     "tests.test_verification_stack_phase1",
     "tests.test_generated_drift_restack",
-    "tests.test_define_executable_tests",
-    "tests.test_orchestrator_unit_guards",
-    "tests.test_watchdog_liveness",
-    "tests.test_verify_panel",
-    "tests.test_workstream_modes",
-    "tests.test_verification_stack_phase4.TestPanelConsensusDogfood",
-    "tests.test_phase_3a_core",
     "tests.test_metrics_history",
-    "tests.test_watchdog_metrics_api.TestWorkstreamEnrichmentFailClosed",
-    "tests.test_verification_stack_phase4.TestVerifyFormalTrace",
+    "tests.test_recall_and_principles",
+    "tests.test_pr_gate_hardening",
+    "tests.test_mutation_and_sensitivity",
+    "tests.test_local_publish_gate",
+    "tests.test_issue_intake",
+    "tests.test_mutation_hardening",
     "tests.test_verify_harness.TestFrozenBaselinesAreRegularFiles",
-    "tests.test_mutation_hardening_core",
-    "tests.test_verification_stack_phase4.TestFormalTraceCheckTool",
+    "tests.test_blackbox_layer_a.TestLayerAMetricsTargetMatching",
+    "tests.test_publish_pr",
+    "tests.test_summary_triggers",
+    "tests.test_phase3a_setup_command",
+    "tests.test_phase_3a_core",
+    "tests.test_orchestrator_unit_guards",
+    "tests.test_phase_3a_gate.TestSpawnGate",
+    "tests.test_phase_3a_gate.TestRunDeterministicVerify",
 )
 _PRIORITY_TARGET_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_TARGETS)}
 _EXPAND_TIMEOUT_S = 120
