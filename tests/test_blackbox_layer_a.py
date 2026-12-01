@@ -18,12 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _harnessed_repo
 from tests.test_verify_harness import TestSurfaces, _commit_all, _copy_tracked_checkout, _make_repo, _write
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_phase_3a_gate.py).
+# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
 from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
@@ -35,19 +36,6 @@ PASSING_RECEIPT = {"ran": True, "ok": True, "harness_valid": True, "doctor_ok": 
 _LAYER_A_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "required_hooks",
                  "hook_results", "layer_a_result", "holdout_scenarios", "errors"}
 _BAD_ENTRIES = "scenario entry(ies) are symlinks, special files or unreadable"
-
-
-def _harnessed_repo(home: Path) -> Path:
-    from factonio.harness import bootstrap_verify_harness
-
-    repo = _make_repo(home)
-    res = bootstrap_verify_harness(str(repo), hooks=[
-        {"name": "arch", "kind": "architecture", "command": "true"},
-        {"name": "props", "kind": "property_test", "command": "true"},
-    ])
-    assert res["written"], res
-    _commit_all(repo, "harness")
-    return repo
 
 
 def _scenarios(home: Path, files: dict[str, str]) -> Path:

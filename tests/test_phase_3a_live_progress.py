@@ -19,8 +19,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests.test_phase_3a_core import LAYER_A, SHA, _ci, _receipt
-from tests.test_phase_3a_gate import TENANT, _feature_repo, _register
+from tests._phase3a import LAYER_A, SHA, TENANT, _ci, _feature_repo, _receipt, _register_repo
 from tests.test_verify_harness import _make_repo
 
 NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -399,7 +398,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
-            _register(repo)
+            _register_repo(repo)
             observer = _Observer()
             res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=observer)
             self.assertEqual(res["status"], "pass")
@@ -432,7 +431,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
-            _register(repo)
+            _register_repo(repo)
             res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=fixed)
             self.assertEqual((res["status"], len(calls)), ("pass", 1))
             self.assertIsInstance(res["receipt"]["local_layer_a"]["duration_s"], float)
@@ -443,7 +442,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
-            _register(repo)
+            _register_repo(repo)
             with mock.patch("factonio.orchestrator._p3a_log", side_effect=RuntimeError("trail down")):
                 with self.assertRaises(RuntimeError):
                     run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head)
@@ -459,7 +458,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, _, _ = _feature_repo(home)
-            _register(repo)
+            _register_repo(repo)
             res = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=SHA, gate_verify_on_ci="always",
                                            pr_gate_fn=pending_gate)
             self.assertEqual(res["status"], "pending")
@@ -590,7 +589,7 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
-            _register(repo)
+            _register_repo(repo)
             res = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, gate_verify_on_ci="never",
                                            pr_gate_fn=_tainted_base_gate(head))
             self.assertIn(res["status"], ("pass", "fail", "pending"))
@@ -601,7 +600,7 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
-            _register(repo)
+            _register_repo(repo)
             with mock.patch("factonio.orchestrator._p3a_log", side_effect=RuntimeError("trail down")):
                 with self.assertRaises(RuntimeError):
                     run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, gate_verify_on_ci="never",
@@ -641,7 +640,7 @@ class TestOptionalHooksLiveToCompleted(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, head = _optional_hooks_repo(home)
-            _register(repo)
+            _register_repo(repo)
             observer = _Observer()
             res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=observer)
             self.assertEqual(res["status"], "pass")  # (a) a failing optional hook never fails the gate
@@ -829,7 +828,7 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             _write(repo, "svc/core.py", "X = 1\n")
             head = _commit_all(repo, "feature")
             _git(repo, "checkout", "-q", "main")
-            _register(repo)
+            _register_repo(repo)
             out = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head)
             self.assertEqual(out["status"], "fail")
             self.assertNotIn("passwd", json.dumps(out["receipt"]))

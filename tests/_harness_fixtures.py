@@ -68,6 +68,20 @@ def _make_repo(root: Path, name: str = "svc") -> Path:
     return repo
 
 
+def _harnessed_repo(home: Path) -> Path:
+    """`_make_repo` plus a committed `.factonio/` harness with two required no-op hooks (`arch`, `props`)."""
+    from factonio.harness import bootstrap_verify_harness
+
+    repo = _make_repo(home)
+    res = bootstrap_verify_harness(str(repo), hooks=[
+        {"name": "arch", "kind": "architecture", "command": "true"},
+        {"name": "props", "kind": "property_test", "command": "true"},
+    ])
+    assert res["written"], res
+    _commit_all(repo, "harness")
+    return repo
+
+
 def _index_fingerprint(repo: Path) -> tuple[bytes, int]:
     index = repo / ".git" / "index"
     return index.read_bytes(), index.stat().st_mtime_ns

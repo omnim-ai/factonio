@@ -34,7 +34,7 @@ from tests.test_watchdog_metrics_api import _api, _pr_meta, _seed_kanban_db, _se
 _V1_META = "INSERT INTO schema_meta(key, value, updated_at) VALUES ('schema_version', ?, '2026-01-01T00:00:00.000000Z')"
 
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_phase_3a_gate.py).
+# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
 from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
