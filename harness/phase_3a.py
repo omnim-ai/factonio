@@ -6,7 +6,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..validators import validate_full_sha
 from .layer_a import (
@@ -20,15 +20,27 @@ from .layer_a import (
     resolve_holdout_scope,
 )
 from .loosening import existed_at
-from .runtime import ProgressCallback, discover_harness, facade, resolve_repo
+from .runtime import (
+    ProgressCallback,
+    discover_harness,
+    facade,
+    git_common_dir,
+    make_tree_writable,
+    resolve_repo,
+    restore_git_common_dir,
+    snapshot_git_common_dir,
+)
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
     DEFAULT_SETUP_TIMEOUT,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     VERIFY_MD_NAME,
+    diff_git_common_dir_snapshots,
+    format_git_common_dir_mutation_error,
     normalize_setup_receipt,
     optional_unit_slug,
+    scrub_worktree_paths,
     validate_manifest,
     validate_setup_command,
     validate_setup_timeout,
@@ -46,6 +58,50 @@ _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
     ("diff", "--cached", "--name-only", "-z", "HEAD", "--"),
     ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--", HARNESS_DIR_NAME),
 )
+_FAILED_CLOSED = "Phase 3a failed closed before Doctor, hooks and CQS"
+_LATE_COMMON_DIR_SOURCE = "Doctor, hooks or CQS"
+_COMMON_DIR_SNAPSHOT_ERROR = ("could not resolve or safely snapshot the shared git common-dir (config, info/, hooks/) "
+                              "of the registered checkout before running repository commands; Phase 3a failed closed")
+_ALL_COMMON_DIR_SURFACES = ["config", "info/", "hooks/"]
+CommonDirCheck = Callable[[str], Optional[str]]
+
+
+class _CommonDirGuard:
+    """Strict pre-run snapshot of the registered checkout's shared git common-dir (`config`, `info/`, `hooks/`): a
+    repository command run in the linked worktree writes there (`git config`, `info/exclude`, `hooks/`), outside the
+    throwaway worktree."""
+
+    def __init__(self, common_dir: Path, before: dict[str, Any]) -> None:
+        self.common_dir = common_dir
+        self.before = before
+        self.failed = False
+
+    @classmethod
+    def take(cls, root: Path) -> Optional["_CommonDirGuard"]:
+        """None when the common dir cannot be resolved or safely snapshotted (Phase 3a then fails closed)."""
+        common_dir = git_common_dir(root)
+        if common_dir is None:
+            return None
+        try:
+            return cls(common_dir, snapshot_git_common_dir(common_dir, strict=True))
+        except OSError:
+            return None
+
+    def check(self, source: str) -> Optional[str]:
+        """None when nothing changed since the pre-run snapshot (zero writes); else restore it and return the
+        barrier-safe public error (a restore failure is reported once)."""
+        try:
+            after: Optional[dict[str, Any]] = snapshot_git_common_dir(self.common_dir, strict=False)
+        except OSError:
+            after = None
+        changed = _ALL_COMMON_DIR_SURFACES if after is None else diff_git_common_dir_snapshots(self.before, after)
+        if not changed:
+            return None
+        restored = restore_git_common_dir(self.common_dir, self.before, after)
+        if not restored and self.failed:
+            return None
+        self.failed = self.failed or not restored
+        return format_git_common_dir_mutation_error(changed, source=source, restored=restored)
 
 
 def _git_toplevel(root: Path) -> bool:
@@ -143,8 +199,19 @@ def _worktree_registered(root: Path, paths: set[str]) -> bool:
     return bool(listed & paths)
 
 
+def _restore_tree_permissions(tmp: Path) -> None:
+    """Owner ``rwx`` on ``tmp`` and every real directory below it (never following a symlink), so a command that ran
+    ``chmod 000`` inside the worktree cannot block its removal."""
+    try:
+        if os.path.lexists(tmp) and not tmp.is_symlink() and tmp.is_dir():
+            make_tree_writable(tmp)
+    except OSError:
+        pass
+
+
 def _remove_worktree(root: Path, tmp: Path, wt: Path) -> bool:
     """Remove the throwaway worktree, its git registration and its temp dir; True only when nothing is left."""
+    _restore_tree_permissions(tmp)
     paths = {str(wt), str(wt.resolve())}
     removed = facade().run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120,
                                capture_errors=True).returncode == 0
@@ -265,10 +332,14 @@ def _z_paths(out: str, *, status: bool) -> list[str]:
 
 def _setup_mutation(work: Path, sha: str, index_before: Optional[str]) -> Optional[str]:
     """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
-    entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed).
+    entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed, and so does a worktree
+    or ``.factonio/`` it made unreadable).
 
-    shortcut: git attributes / clean filters injected via the shared git dir are not neutralised; a content hash of
-    every tracked file would close that if setup is ever treated as hostile rather than as a careless installer."""
+    shortcut: git attributes / clean filters injected outside the restored shared git common-dir (e.g. a global
+    ``~/.gitconfig``) are not neutralised; a content hash of every tracked file would close that if setup is ever
+    treated as hostile rather than as a careless installer."""
+    if discover_harness(work).get("unreadable"):
+        return f"setup_command made the worktree or {HARNESS_DIR_NAME}/ harness files unreadable"
     head = _git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
     if head is None or head.strip() != sha:
         return f"setup_command moved HEAD away from {sha[:12]}"
@@ -288,33 +359,33 @@ def _setup_mutation(work: Path, sha: str, index_before: Optional[str]) -> Option
             f"files such as dependencies): {', '.join(paths[:5])}{more}")
 
 
-def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float]) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs ``setup_command`` once in ``work`` with ``shell=False``, then
-    fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``) is untouched."""
+def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float],
+               common_check: CommonDirCheck) -> tuple[dict[str, Any], list[str]]:
+    """``(setup receipt, public errors)``: runs ``setup_command`` once in ``work`` with ``shell=False``, restores the
+    shared git common-dir it mutated (before any read-only probe), then fails closed unless the checked-out commit
+    (tracked files, index, ``HEAD``, ``.factonio/``) and the common-dir are untouched."""
     argv, timeout = plan
     index_before = _git_probe(work, _INDEX_LISTING)
     res = facade()._run_command(argv, work, timeout)
+    common = common_check("setup_command")
     setup = normalize_setup_receipt({**res, "ran": True, "status": "pass" if res.get("ok") is True else "fail"})
     if not setup["ok"]:
         why = f"timed out after {timeout:g}s" if setup["timed_out"] else f"exited with code {setup['exit_code']}"
-        return setup, (f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
-                       f"{_first_output_line(res)}")
-    mutation = _setup_mutation(work, sha, index_before)
-    if mutation is None:
-        return setup, None
-    return (normalize_setup_receipt({**setup, "status": "fail"}),
-            f"{mutation}; Phase 3a failed closed before Doctor, hooks and CQS")
+        return setup, [f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
+                       f"{_first_output_line(res)}", *([common] if common else [])]
+    whys = [f"{why}; {_FAILED_CLOSED}" for why in (_setup_mutation(work, sha, index_before), common) if why]
+    return (normalize_setup_receipt({**setup, "status": "fail"}) if whys else setup), whys
 
 
 def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
     """Gate loosening of ``work`` against ``ref``; loosened (fail closed) when setup broke ``work``'s git metadata
-    (e.g. deleted or re-initialised ``.git``) so ``ref`` can no longer be compared. The `ValueError` text names the
-    temp worktree path, so it is never surfaced."""
+    (e.g. deleted or re-initialised ``.git``) or permissions so ``ref`` can no longer be compared. The exception text
+    names the temp worktree path, so it is never surfaced."""
     try:
         loosening = facade().detect_harness_gate_loosening(work, ref)
-    except ValueError:
+    except (ValueError, OSError):
         why = (f"Gate loosening: could not compare {HARNESS_DIR_NAME}/ against {ref} after setup_command broke git "
-               "metadata")
+               f"metadata or made {HARNESS_DIR_NAME}/ unreadable")
         return {"checked": False, "loosened": True, "findings": [public_error(why, hidden)]}
     return _gate(loosening, _removed_harness_files(work, ref), hidden)
 
@@ -327,27 +398,29 @@ def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> 
             "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
 
 
-def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gate: dict[str, Any]) -> dict[str, Any]:
+def _setup_failed(result: dict[str, Any], whys: list[str], hidden: tuple[str, ...], gate: dict[str, Any]
+                  ) -> dict[str, Any]:
     """Fail closed before Doctor, hooks and CQS, still reporting what setup loosened (read-only)."""
     result["local_layer_a"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
     result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
     result["gate_loosening"] = gate
-    result["public_errors"] = [public_error(why, hidden), *(gate["findings"] if gate["loosened"] else [])]
+    result["public_errors"] = [*(public_error(why, hidden) for why in whys),
+                               *(gate["findings"] if gate["loosened"] else [])]
     return result
 
 
 def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str,
                      scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
-                     progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
+                     common_check: CommonDirCheck, progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
     scenarios, hidden = scenario_info
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
     result.update(ran=True, changed_files=_changed_files(root, base_ref, sha), pure_core_globs=_pure_core_globs(info))
     plan = _setup_plan(info)
     if plan is not None:  # before Doctor, hooks, CQS and gate loosening, so they all see the prepared worktree
-        result["setup"], why = _run_setup(work, sha, plan)
-        if why is not None:
-            return _setup_failed(result, why, hidden, _tamper_gate(work, (base_ref, sha), hidden))
+        result["setup"], whys = _run_setup(work, sha, plan, common_check)
+        if whys:
+            return _setup_failed(result, whys, hidden, _tamper_gate(work, (base_ref, sha), hidden))
     flags: dict[str, bool] = {}
     if info.get("mode") != "absent":
         harness = _harness_result(work, base_ref, hidden, progress_cb)
@@ -374,7 +447,8 @@ def run_phase_3a_local(
     """Phase 3a local checks of exactly ``head_sha`` in a throwaway detached worktree of the registered checkout.
 
     The worktree is always removed (a failed cleanup fails closed); the registered checkout's files are never
-    touched. With a `.factonio/` harness: `check_harness` with Doctor, every hook, CQS, formal specs and gate
+    touched, and its shared git common-dir (`config`, `info/`, `hooks/`) is snapshotted before any repository command
+    runs and restored (failing closed) when setup, Doctor, a hook or CQS mutated it. With a `.factonio/` harness: `check_harness` with Doctor, every hook, CQS, formal specs and gate
     loosening against ``base_ref``; without one, only gate loosening against ``base_ref`` (so a harness removed since
     the base fails closed). In a git checkout an unset or unresolvable ``base_ref`` always fails closed, before any
     harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Nothing in
@@ -411,12 +485,30 @@ def run_phase_3a_local(
         rolled_back = _remove_worktree(root, tmp, wt)
         why = f"could not check out {sha[:12]} in a detached worktree"
         return _pin_failure(root, scenarios, why if rolled_back else f"{why}; partial worktree cleanup failed")
+    worktree_paths = _worktree_paths(tmp, wt)
+    guard: Optional[_CommonDirGuard] = None
     try:
-        result = _run_in_worktree(root, wt, sha, base_ref, scenario_info, progress_cb)
+        guard = _CommonDirGuard.take(root)
+        result = (_run_in_worktree(root, wt, sha, base_ref, scenario_info, guard.check, progress_cb) if guard
+                  else _pin_failure(root, scenarios, _COMMON_DIR_SNAPSHOT_ERROR))
     finally:
+        late = guard.check(_LATE_COMMON_DIR_SOURCE) if guard else None
         cleaned = _remove_worktree(root, tmp, wt)
     result["local_layer_a"]["duration_s"] = round(time.monotonic() - started, 3)
-    if not cleaned:
-        result["public_errors"].append("Phase 3a worktree cleanup failed.")
+    for why in ([late] if late else []) + ([] if cleaned else ["Phase 3a worktree cleanup failed."]):
+        result["public_errors"].append(why)
         result["local_layer_a"].update(status="fail", ok=False)
+    return _scrub_worktree_paths(result, worktree_paths)
+
+
+def _worktree_paths(tmp: Path, wt: Path) -> tuple[str, ...]:
+    """Every spelling of the throwaway worktree's location (taken before any command could break it)."""
+    return tuple(dict.fromkeys([str(wt), str(tmp), os.path.realpath(wt), os.path.realpath(tmp), tmp.name]))
+
+
+def _scrub_worktree_paths(result: dict[str, Any], paths: tuple[str, ...]) -> dict[str, Any]:
+    """No temp worktree path in ``public_errors``, ``gate_loosening.findings`` or ``formal_spec.errors``."""
+    for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"),
+                        (result["formal_spec"], "errors")):
+        holder[key] = [scrub_worktree_paths(str(text), paths) for text in holder.get(key) or []]
     return result

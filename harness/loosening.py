@@ -20,6 +20,7 @@ from .runtime import (
     is_git_repo_path,
     is_real_file_under,
     resolve_commit,
+    UNREADABLE_HARNESS_ERROR,
 )
 from .schema import (
     FORMAL_SPEC_META_KEYS,
@@ -733,6 +734,8 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
         baseline = {"source": "live", "hooks": [], "doctor": [], "sensitivity_probes": None}
     result["checked"] = True
     result["baseline_source"] = baseline["source"]
+    if live.get("unreadable"):
+        result["findings"].append(f"Gate loosening: {live.get('manifest_error') or UNREADABLE_HARNESS_ERROR}")
 
     live_by_name = {str(h.get("name") or "").strip(): h for h in live_hooks}
     short = sha[:12]

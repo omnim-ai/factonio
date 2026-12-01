@@ -146,12 +146,7 @@ def check_harness(
         cqs = check_run_cqs(root, info, errors)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)
-        # A Doctor command or hook may regenerate a frozen baseline while it runs: re-check after execution,
-        # both against the live harness and against the contract fixed before anything ran (execution may also
-        # unfreeze, remove or rewrite the hook, or move HEAD).
-        gate = merge_gate(gate, detect_harness_gate_loosening(root, base_ref))
-        if pre_frozen and pre_sha:
-            gate = merge_gate(gate, frozen_contract_gate(root, pre_sha, pre_frozen, base_ref))
+        gate = recheck_gate(root, base_ref, gate, pre_sha, pre_frozen)
     if gate["loosened"]:
         errors.extend(gate["findings"])
 
@@ -182,6 +177,26 @@ def check_harness(
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
     }
+
+
+POST_EXECUTION_GATE_ERROR = (f"Gate loosening: could not re-check {HARNESS_DIR_NAME}/ against the base after Doctor, "
+                             "hooks or CQS ran (git metadata or harness files became unreadable)")
+
+
+def recheck_gate(root: Path, base_ref: Optional[str], gate: dict[str, Any], pre_sha: Optional[str],
+                 pre_frozen: dict[str, list[str]]) -> dict[str, Any]:
+    """A Doctor command or hook may regenerate a frozen baseline while it runs: re-check after execution, both against
+    the live harness and against the contract fixed before anything ran (execution may also unfreeze, remove or
+    rewrite the hook, or move HEAD). Execution that broke git metadata or `.factonio/` permissions fails closed with a
+    path-free finding instead of raising."""
+    try:
+        gate = merge_gate(gate, detect_harness_gate_loosening(root, base_ref))
+        if pre_frozen and pre_sha:
+            gate = merge_gate(gate, frozen_contract_gate(root, pre_sha, pre_frozen, base_ref))
+    except (ValueError, OSError):
+        findings = list(dict.fromkeys([*(gate.get("findings") or []), POST_EXECUTION_GATE_ERROR]))
+        return {**gate, "checked": True, "loosened": True, "findings": findings}
+    return gate
 
 
 def formal_base(root: Path, info: dict[str, Any]) -> Optional[tuple[bool, Optional[str], Optional[str]]]:

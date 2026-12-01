@@ -7,6 +7,7 @@ reaches every module of the package.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -387,26 +388,126 @@ def _restore_dir_modes(top: Path, snap: dict[str, tuple[Any, ...]]) -> None:
             os.chmod(top / rel, want[1])
 
 
+def git_common_dir(root: Path) -> Optional[Path]:
+    """The registered checkout's shared git common dir (`git rev-parse --git-common-dir`), or None when git fails or
+    it is not a real directory."""
+    proc = facade()._git_ro(root, ["rev-parse", "--git-common-dir"])
+    raw = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not raw:
+        return None
+    try:
+        path = (root / raw).resolve()
+    except (OSError, RuntimeError):
+        return None
+    return path if path.is_dir() else None
+
+
+def snapshot_git_common_dir(common_dir: Path, *, strict: bool = True) -> dict[str, Any]:
+    """Exact `lstat` state of the common dir's `config` (None when absent) and `info/` / `hooks/` trees (never
+    following a symlink). ``strict`` (the pre-run snapshot) raises ``OSError`` on anything it could not restore
+    exactly: an unreadable entry, a `config` that is not a regular file, or an `info` / `hooks` symlink or file."""
+    config = common_dir / "config"
+    entry = lstat_entry(config, strict) if os.path.lexists(config) else None
+    if strict and entry is not None and entry[0] != "file":
+        raise OSError("git common-dir config is not a regular file")
+    return {"config": entry, **{name: snapshot_tree(common_dir / name, strict=strict) for name in ("info", "hooks")}}
+
+
+def _restore_config(path: Path, want: Optional[tuple[Any, ...]]) -> None:
+    """Restore `config` to ``want`` atomically (no window where it is missing), removing whatever replaced it."""
+    if os.path.lexists(path) and not path.is_symlink() and path.is_dir():
+        make_tree_writable(path)
+        facade().shutil.rmtree(path)
+    if want is None:
+        if os.path.lexists(path):
+            os.unlink(path)
+        return
+    atomic_write(path, want[1])
+    os.chmod(path, want[2])
+
+
+def _snapshot_or_none(common_dir: Path) -> Optional[dict[str, Any]]:
+    try:
+        return snapshot_git_common_dir(common_dir, strict=False)
+    except OSError:
+        return None
+
+
+def restore_git_common_dir(common_dir: Path, before: dict[str, Any], after: Optional[dict[str, Any]]) -> bool:
+    """Restore only the surfaces of ``after`` (None: unknown, so all) that differ from the strict pre-run ``before``
+    (zero writes when nothing changed); True only when a fresh snapshot equals ``before`` again."""
+    for name in ("config", "info", "hooks"):
+        if after is not None and before[name] == after.get(name):
+            continue
+        try:
+            if name == "config":
+                _restore_config(common_dir / name, before[name])
+            else:
+                restore_tree(common_dir / name, before[name])
+        except OSError:
+            continue  # the verifying re-snapshot below reports the failure
+    return _snapshot_or_none(common_dir) == before
+
+
+_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+UNREADABLE_HARNESS_ERROR = f"{HARNESS_DIR_NAME}/ harness files are unreadable (permission or I/O error)"
+UNREADABLE_MANIFEST_ERROR = f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME} is unreadable (permission or I/O error)"
+
+
+def _stat_regular(path: Path) -> tuple[bool, bool]:
+    """``(is_regular_file, unreadable)`` via `os.stat` (follows symlinks like `Path.is_file`), identically on Python
+    3.11-3.14: a missing path or ancestor is absent, any other `OSError` (e.g. ``EACCES``) is unreadable."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode), False
+    except OSError as exc:
+        return False, exc.errno not in _ABSENT_ERRNOS
+
+
+def _read_harness_file(path: Path) -> Optional[str]:
+    """Up to `MAX_FILE_BYTES` of ``path`` decoded as UTF-8, or None when reading it raises `OSError`."""
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(MAX_FILE_BYTES)
+    except OSError:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def _load_manifest(text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    try:
+        loaded = json.loads(text)
+    except ValueError as exc:
+        return None, f"harness.json is not valid JSON: {exc}"
+    if isinstance(loaded, dict):
+        return loaded, None
+    return None, "harness.json must contain a JSON object"
+
+
+def _read_harness_files(verify_md: Path, harness_json: Path) -> dict[str, Any]:
+    """Permission-safe stat and read of both harness files: ``has_md`` / ``has_json`` / ``md_text`` / ``manifest`` /
+    ``manifest_error`` / ``unreadable`` (any stat or read `OSError`, reported with a relative, path-free error)."""
+    has_md, md_bad = _stat_regular(verify_md)
+    has_json, json_bad = _stat_regular(harness_json)
+    md_text = _read_harness_file(verify_md) if has_md else ""
+    json_text = _read_harness_file(harness_json) if has_json else None
+    md_bad = md_bad or md_text is None
+    json_bad = json_bad or (has_json and json_text is None)
+    manifest, manifest_error = _load_manifest(json_text) if json_text is not None else (None, None)
+    if md_bad or json_bad:
+        manifest = None
+        manifest_error = UNREADABLE_MANIFEST_ERROR if not md_bad else UNREADABLE_HARNESS_ERROR
+    return {"has_md": has_md, "has_json": has_json, "md_text": md_text or "", "manifest": manifest,
+            "manifest_error": manifest_error, "unreadable": md_bad or json_bad}
+
+
 def discover_harness(repo_path: str | Path) -> dict[str, Any]:
-    """Read-only discovery of `<repo>/.factonio/` (full harness or a hand-authored `verify.md` only)."""
+    """Read-only discovery of `<repo>/.factonio/` (full harness or a hand-authored `verify.md` only). Never raises on
+    an unreadable `.factonio/` (``unreadable: True`` with a relative, path-free ``manifest_error``)."""
     root = Path(repo_path).expanduser()
     hdir, verify_md, harness_json = harness_paths(root)
-    has_md = verify_md.is_file()
-    has_json = harness_json.is_file()
-    md_text = read_text(verify_md) if has_md else ""
-    sections_map = split_sections(md_text) if has_md else {}
-    sections = list(sections_map)
-    manifest: Optional[dict[str, Any]] = None
-    manifest_error: Optional[str] = None
-    if has_json:
-        try:
-            loaded = json.loads(read_text(harness_json))
-            if isinstance(loaded, dict):
-                manifest = loaded
-            else:
-                manifest_error = "harness.json must contain a JSON object"
-        except ValueError as exc:
-            manifest_error = f"harness.json is not valid JSON: {exc}"
+    files = _read_harness_files(verify_md, harness_json)
+    has_md, has_json, manifest = files["has_md"], files["has_json"], files["manifest"]
+    sections_map = split_sections(files["md_text"]) if has_md else {}
     hooks, phases = effective_hooks_and_phases(manifest, sections_map if has_md else None)
     return {
         "present": has_md,
@@ -415,10 +516,11 @@ def discover_harness(repo_path: str | Path) -> dict[str, Any]:
         "harness_dir": str(hdir),
         "verify_md": str(verify_md) if has_md else None,
         "harness_json": str(harness_json) if has_json else None,
-        "sections": sections,
+        "sections": list(sections_map),
         "missing_sections": [s for s in REQUIRED_SECTIONS if s not in sections_map] if has_md else list(REQUIRED_SECTIONS),
         "manifest": manifest,
-        "manifest_error": manifest_error,
+        "manifest_error": files["manifest_error"],
+        "unreadable": files["unreadable"],
         "phases": phases,
         "hooks": hooks,
         "sensitivity_probes": discovered_probes(manifest),
