@@ -7,7 +7,7 @@ import { Icon } from '../../components/Icons'
 import { mentionsHoldout } from '../../pure/barrier'
 import { DH_MAX_LIMIT, DH_PAGE, SIGNAL_PRESETS, TRAIL_LIMIT, TRAIL_PHASE_ORDER } from '../../pure/constants'
 import { fmtTrailClock, groupBy, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { trailRowPredicate } from '../../pure/labels'
+import { decisionTitle, trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
 import { trailQueryPlan } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
@@ -385,11 +385,11 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
       if (target) s.setChains(cur => ({ ...cur, [row.id]: true }))
       s.pendingJump.current = row.id
       s.setFlash(row.id)
-      s.setMsg(`Logged ${row.decision || 'decision'}`)
+      s.setMsg(`Logged ${decisionTitle(row.decision) || 'decision'}`)
     } else {
       s.setMsg('Decision logged')
     }
-    host.notify?.({ kind: 'info', message: `Logged ${row?.decision || 'decision'}` })
+    host.notify?.({ kind: 'info', message: `Logged ${decisionTitle(row?.decision) || 'decision'}` })
     invalidateKeys(queryClient, [['factonio', 'trail']])
   }
 

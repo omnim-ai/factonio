@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { EvidencePill, LocalVerification, TrailDecision, TrailFold } from '../types/domain'
-import { decisionTitle, decisionTitleSpans, humanizeEvidencePill, inlineTextSpans, humanizeSnapshotSource, matchesTrailQuery, rewriteFixRound, routineFoldLabel, routineFoldText, splitVerificationBadges, trailEvidencePills, trailRowPredicate, trailScanEvidence } from './labels'
+import { attentionFlagTitle, decisionTitle, decisionTitleSpans, decisionTooltip, humanizeEvidencePill, inlineTextSpans, humanizeSnapshotSource, matchesTrailQuery, rewriteFixRound, routineFoldLabel, routineFoldText, splitVerificationBadges, trailEvidencePills, trailRowPredicate, trailScanEvidence } from './labels'
 import { evidencePills, humanDecision, scanEvidence } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
@@ -68,7 +68,7 @@ describe('decisionTitle', () => {
     const cases: Array<[string, string]> = [
       ['panel_consensus', 'Panel consensus'], ['verify_diff', 'Code Check'], ['verify_blackbox', 'Behavior Check'], ['harness_drift', 'Harness drift'],
       ['verify_diff_verdict', 'Code Check verdict'], ['verify_blackbox_verdict', 'Behavior Check verdict'],
-      ['ci_pre_gate', 'CI pre gate'], ['ui_api_sha_cli', 'UI API SHA CLI'], ['pr_review', 'PR review'], ['api', 'API'],
+      ['ci_pre_gate', 'CI pre-gate'], ['ci_pre_gate_wait', 'CI pre-gate wait'], ['ui_api_sha_cli', 'UI API SHA CLI'], ['pr_review', 'PR review'], ['api', 'API'],
       ['escape_gap_analysis_t_9e7cc799', 'Escape gap analysis t_9e7cc799'], ['t_9e7cc799_retro', 't_9e7cc799 retro'],
       ['supersede_d_9fe3796cb0cb', 'Supersede d_9fe3796cb0cb'], ['rerun_pr_gate_for_t_abcdef12', 'Rerun Merge Gate for t_abcdef12'], ['pr_gate_wait', 'Merge Gate wait'],
       ['fix_round_2', 'Retry 2'], ['bump_fix_rounds', 'Bump retries'], ['  spaced__out  ', 'Spaced out'],
@@ -103,6 +103,24 @@ describe('decisionTitle', () => {
       expect(plain.includes('_')).toBe(false)
       expect(spans.every(s => s.text.length > 0)).toBe(true)
     }), FC)
+  })
+})
+
+describe('decisionTooltip', () => {
+  test('the canonical code without backticks; blank, non-string or holdout codes get no tooltip', () => {
+    expect(decisionTooltip('merge `pr_gate` now')).toBe('merge pr_gate now')
+    expect(decisionTooltip('unpaired ` tick')).toBe('unpaired tick')
+    expect(decisionTooltip('spawn_fix_round')).toBe('spawn_fix_round')
+    expect(decisionTooltip(' `ci_pre_gate` ')).toBe('ci_pre_gate')
+    for (const v of [null, undefined, '', '   ', '``', ' ` ', 7, 'see `holdout/x`', 'hold\u200bout_peek']) expect(decisionTooltip(v)).toBeUndefined()
+  })
+})
+
+describe('attentionFlagTitle', () => {
+  test('lists each flagged result, withholding holdout-tainted ones and dashing blanks', () => {
+    expect(attentionFlagTitle([row('d_a', { result: 'stalled' })])).toBe('1 active decision need attention: stalled')
+    expect(attentionFlagTitle([row('d_a', { result: 'blocked' }), row('d_b', { result: 'holdout_peek' }), row('d_c', { result: ' ' })])).toBe('3 active decisions need attention: blocked, Details withheld, —')
+    expect(attentionFlagTitle([])).toBe('0 active decisions need attention: ')
   })
 })
 

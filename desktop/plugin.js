@@ -3504,6 +3504,7 @@ function splitVerificationBadges(v) {
 var GLOSSARY_TITLES = {
   pr_gate: "Merge Gate check",
   panel_consensus: "Panel consensus",
+  ci_pre_gate: "CI pre-gate",
   verify_diff_verdict: "Code Check verdict",
   verify_blackbox_verdict: "Behavior Check verdict",
   verify_diff: "Code Check",
@@ -3547,6 +3548,12 @@ function decisionTitleSpans(code) {
 }
 function decisionTitle(code) {
   return decisionTitleSpans(code).map((s) => s.text).join("");
+}
+function decisionTooltip(code) {
+  return barrierStr(code)?.replace(/`/g, "").replace(/\s+/g, " ").trim() || undefined;
+}
+function attentionFlagTitle(ds) {
+  return `${plural(ds.length, "active decision", "active decisions")} need attention: ${ds.map((d) => cardText(d.result, "—")).join(", ")}`;
 }
 function inlineTextSpans(text) {
   return barrierStr(text) === null ? [] : parseInlineCodeSpans(text);
@@ -6142,7 +6149,7 @@ function rowEvidenceScan(d, gh, tier, findingsN, supBy) {
 function renderRowTitle(d, superseded, human) {
   return /* @__PURE__ */ jsxs10("h3", {
     className: "fc-dh-title",
-    title: barrierStr(d.decision) ?? undefined,
+    title: decisionTooltip(d.decision),
     children: [
       /* @__PURE__ */ jsx11(InlineSpans, {
         spans: decisionTitleSpans(d.decision)
@@ -7899,11 +7906,11 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
         s.setChains((cur) => ({ ...cur, [row.id]: true }));
       s.pendingJump.current = row.id;
       s.setFlash(row.id);
-      s.setMsg(`Logged ${row.decision || "decision"}`);
+      s.setMsg(`Logged ${decisionTitle(row.decision) || "decision"}`);
     } else {
       s.setMsg("Decision logged");
     }
-    host.notify?.({ kind: "info", message: `Logged ${row?.decision || "decision"}` });
+    host.notify?.({ kind: "info", message: `Logged ${decisionTitle(row?.decision) || "decision"}` });
     invalidateKeys(queryClient, [["factonio", "trail"]]);
   };
   const alert = trailAlert(query, hasData, () => retryQuery(query, queryClient, queryKey));
@@ -10147,7 +10154,6 @@ function trailItemTop(d, sup) {
   });
 }
 function TrailItem({ d, why, hideCard }) {
-  const decision = barrierStr(d.decision);
   const whyText = why ? barrierStr(d.why) : null;
   const sup = !!d.is_superseded;
   const pills = trailEvidencePills(d, null).filter((p) => !(hideCard && p.key === "card_id"));
@@ -10160,7 +10166,7 @@ function TrailItem({ d, why, hideCard }) {
       trailItemTop(d, sup),
       /* @__PURE__ */ jsx29("p", {
         className: "fc-sb-trail-title",
-        title: decision ?? undefined,
+        title: decisionTooltip(d.decision),
         children: /* @__PURE__ */ jsx29(InlineSpans, {
           spans: decisionTitleSpans(d.decision)
         })
@@ -10239,7 +10245,7 @@ function trailPhaseSummary(ds) {
 function trailBadFlag(bad) {
   return bad.length ? /* @__PURE__ */ jsxs28("span", {
     className: "fc-sb-trail-flag",
-    title: `${plural(bad.length, "active decision", "active decisions")} need attention: ${bad.map((d) => d.result).join(", ")}`,
+    title: attentionFlagTitle(bad),
     children: [
       /* @__PURE__ */ jsx29(Icon, {
         name: "attention",
@@ -13656,6 +13662,7 @@ export {
   decisionPresetOptions,
   decisionTitle,
   decisionTitleSpans,
+  decisionTooltip,
   desktop_src_default as default,
   deliveryUnitKey,
   describeSaveError,

@@ -37,7 +37,7 @@ export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions,
 export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
 export { retriesView, designOffSource, rebuildCommandView } from './pure/repoCells'
 export { parseRebuildCommand, formatRebuildCommand } from './pure/rebuildCmd'
-export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, decisionTitleSpans, inlineTextSpans, routineFoldText, matchesTrailQuery as decisionMatchesQuery, trailEvidencePills as evidencePills, trailScanEvidence as scanEvidence } from './pure/labels'
+export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, routineFoldText, matchesTrailQuery as decisionMatchesQuery, trailEvidencePills as evidencePills, trailScanEvidence as scanEvidence } from './pure/labels'
 export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'
 
 export default {

@@ -1,6 +1,7 @@
 import type { EvidencePill, LocalVerification, TrailDecision, TrailFilters, TrailFold } from '../types/domain'
 import { type InlineSpan, parseInlineCodeSpans } from './audit'
-import { WITHHELD, barrierStr, mentionsHoldout } from './barrier'
+import { WITHHELD, barrierStr, cardText, mentionsHoldout } from './barrier'
+import { plural } from './formatters'
 import { decisionMatchesQuery, evidencePills, foldText, humanDecision, scanEvidence, trailFilterPredicate } from './trail'
 
 // Snapshot source codes in prose (DESIGN.md Feature Word List): `panel_consensus` -> `panel consensus`.
@@ -32,6 +33,7 @@ export function splitVerificationBadges(v: LocalVerification | null | undefined)
 const GLOSSARY_TITLES: Readonly<Record<string, string>> = {
   pr_gate: 'Merge Gate check',
   panel_consensus: 'Panel consensus',
+  ci_pre_gate: 'CI pre-gate',
   verify_diff_verdict: 'Code Check verdict',
   verify_blackbox_verdict: 'Behavior Check verdict',
   verify_diff: 'Code Check',
@@ -95,6 +97,19 @@ export function decisionTitleSpans(code: unknown): InlineSpan[] {
 /** `decisionTitleSpans` as plain text (code spans without their backticks). */
 export function decisionTitle(code: unknown): string {
   return decisionTitleSpans(code).map(s => s.text).join('')
+}
+
+/**
+ * Title tooltip: the canonical wire code (`spawn_fix_round`) with markdown backticks removed, so no
+ * raw backtick shows; undefined for a blank or holdout-mentioning code (never a withheld stand-in).
+ */
+export function decisionTooltip(code: unknown): string | undefined {
+  return barrierStr(code)?.replace(/`/g, '').replace(/\s+/g, ' ').trim() || undefined
+}
+
+/** Sidebar attention-flag tooltip: the flagged decisions' results, each barrier-scrubbed (`Details withheld`). */
+export function attentionFlagTitle(ds: readonly TrailDecision[]): string {
+  return `${plural(ds.length, 'active decision', 'active decisions')} need attention: ${ds.map(d => cardText(d.result, '—')).join(', ')}`
 }
 
 /** Barrier-safe inline runs of free text (`why`, results, findings): blank or holdout-tainted text yields none. */

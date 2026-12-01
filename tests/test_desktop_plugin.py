@@ -1956,6 +1956,7 @@ async function runTrailScenarios(report) {
       busy: btn.props['aria-busy'] ?? null,
       phases: (() => { const p = find(btn, n => n.props.className === 'fc-sb-trail-phases'); return p ? norm(p.node) : null })(),
       flag: (() => { const f = find(btn, n => n.props.className === 'fc-sb-trail-flag'); return f ? norm(f.node) : null })(),
+      flagTitle: (() => { const f = find(btn, n => n.props.className === 'fc-sb-trail-flag'); return f ? f.node.props.title : null })(),
       list: list ? {
         id: list.node.props.id,
         label: list.node.props['aria-label'],
@@ -2067,10 +2068,12 @@ async function runTrailScenarios(report) {
     m.rests.length = 0
     await sigQ.fn()
     S.pending = { state: readTrail(tree).state, busy: readTrail(tree).busy, skeletons: readTrail(tree).skeletons, box: readTrail(tree).box, key: sigQ.key, rest: m.rests.map(r => r.path), base: baseTrailQuery() }
-    sig = { data: { decisions: [oldRow], summary: { total: 1 }, filters: {} }, isLoading: false, isError: false }
+    const codeRow = { ...oldRow, id: 'd_old0000000b2', ts: '2026-10-01T09:00:00Z', decision: 'rerun_ci_pre_gate after `npm test`', why: '' }
+    sig = { data: { decisions: [oldRow, codeRow], summary: { total: 2 }, filters: {} }, isLoading: false, isError: false }
     tree = m.render()
     const row = readTrail(tree).rows.find(r => r.id === oldRow.id)
-    S.loaded = { state: readTrail(tree).state, rows: readTrail(tree).rows.map(r => r.id), title: row.title, titleCodes: row.titleCodes, whyCodes: row.whyCodes, text: allStrings(dhSection(tree).node).filter(x => x.includes('`')) }
+    const codeRead = readTrail(tree).rows.find(r => r.id === codeRow.id)
+    S.loaded = { state: readTrail(tree).state, rows: readTrail(tree).rows.map(r => r.id), title: row.title, titleCodes: row.titleCodes, whyCodes: row.whyCodes, text: allStrings(dhSection(tree).node).filter(x => x.includes('`')), code: { title: codeRead.title, tooltip: codeRead.rawTitle, titleCodes: codeRead.titleCodes } }
     sig = { data: undefined, isLoading: false, isError: true, error: new Error('503: {"detail":"trail.db unreadable"}'), refetch: () => { sigRefetch.push(1); return Promise.resolve() } }
     trailSelect(tree, 'tenant', ''); tree = m.render()
     trailSelect(tree, 'repo', 'acme-web'); tree = m.render()
@@ -5511,9 +5514,9 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("actor", lg["body"][0]["body"])
         after = lg["after"]
         self.assertIsNone(after["modal"])
-        self.assertEqual(after["live"], "Logged override_gate")
+        self.assertEqual(after["live"], "Logged Human gate override")
         self.assertEqual((after["rows"][0]["id"], after["rows"][0]["flash"]), ("d_human00001", "true"))
-        self.assertEqual(lg["notified"], [{"kind": "info", "message": "Logged override_gate"}])
+        self.assertEqual(lg["notified"], [{"kind": "info", "message": "Logged Human gate override"}])
         self.assertIn("factonio/trail", lg["invalidated"])
         err = lg["error"]
         self.assertEqual(err["banner"], {"tone": "bad", "text": "Not recorded (422). phase is not allowed Nothing was logged. Your entries are kept."})
@@ -5665,6 +5668,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(c["meta"]["text"], "7 decisions verify · gate · build · +2 1")
         self.assertEqual(c["meta"]["expanded"], "false")
         self.assertEqual(c["meta"]["flag"], "1")  # one active bad-tone decision; the superseded blocked one is excluded
+        self.assertEqual(c["meta"]["flagTitle"], "1 active decision need attention: stalled")
         self.assertTrue(c["meta"]["isLastChild"])
         self.assertIsNone(c["meta"]["list"])
         self.assertEqual(c["sidebar"]["text"], "1 decision verify")
@@ -5823,10 +5827,12 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertGreater(p["skeletons"], 0)
         # The returned rows merge into the ledger, titles humanized and backticks rendered as <code>.
         ld = s["loaded"]
-        self.assertEqual((ld["state"], ld["rows"]), ("populated", ["d_old0000000a1"]))
+        self.assertEqual((ld["state"], ld["rows"]), ("populated", ["d_old0000000a1", "d_old0000000b2"]))
         self.assertEqual(ld["title"], "Escape gap analysis t_9e7cc799")
         self.assertEqual(ld["whyCodes"], ["npm test"])
         self.assertEqual(ld["text"], [], "no literal backtick reaches the ledger")
+        # Backticked titles: <code> in the heading; the tooltip keeps the wire code minus its backticks.
+        self.assertEqual(ld["code"], {"title": "Rerun CI pre-gate after npm test", "tooltip": "rerun_ci_pre_gate after npm test", "titleCodes": ["npm test"]})
         # A failed filtered page surfaces a retryable alert; the ledger falls back to loaded matches.
         f = s["failed"]
         self.assertEqual(f["key"], ["factonio", "trail", 200, "signal", "all", "repo", "acme-web"])

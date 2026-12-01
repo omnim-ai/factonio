@@ -7,7 +7,7 @@ import { barrierStr, cardText, domSafe, stripHoldout } from '../../pure/barrier'
 import { BADGED_MODES, TIER1_RESULTS } from '../../pure/constants'
 import { type InspectorRow, inspectorRows } from '../../pure/decisions'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { decisionTitle, decisionTitleSpans, inlineTextSpans, trailScanEvidence } from '../../pure/labels'
+import { decisionTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, trailScanEvidence } from '../../pure/labels'
 import { ROW_TONE, type buildSupersessionChains } from '../../pure/trail'
 import type { TrailDecision } from '../../types/domain'
 import type { TrailAuditFindingView } from './TrailAuditBanner'
@@ -179,7 +179,7 @@ function rowEvidenceScan(d: TrailDecision, gh: string | null, tier: number, find
 }
 
 function renderRowTitle(d: TrailDecision, superseded: boolean, human: boolean) {
-  return <h3 className="fc-dh-title" title={barrierStr(d.decision) ?? undefined}>
+  return <h3 className="fc-dh-title" title={decisionTooltip(d.decision)}>
     <InlineSpans spans={decisionTitleSpans(d.decision)} />
     {superseded ? <span key="sr" className="fc-trail-sr">{' (superseded)'}</span> : null}
     <span key="sep" className="fc-dh-actor-sep" aria-hidden="true" />
