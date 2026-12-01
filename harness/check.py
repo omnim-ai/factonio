@@ -63,10 +63,12 @@ def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnin
 
 def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
                      warnings: list[str], base_ref: Optional[str] = None,
-                     progress_cb: Optional[ProgressCallback] = None) -> Optional[dict[str, Any]]:
+                     progress_cb: Optional[ProgressCallback] = None,
+                     parallel_hooks: bool = False) -> Optional[dict[str, Any]]:
     hooks_res = None
     try:
-        hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref, progress_cb=progress_cb)
+        hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref, progress_cb=progress_cb,
+                                      parallel_hooks=parallel_hooks)
         warnings.extend(hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
@@ -103,11 +105,12 @@ def check_run_cqs(root: Path, info: dict[str, Any], errors: list[str]) -> dict[s
 
 def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
-    run_cqs: bool = False, progress_cb: Optional[ProgressCallback] = None,
+    run_cqs: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
 ) -> dict[str, Any]:
     """Validate presence, required sections, manifest schema (v2 only), live globs, `formal_spec` staleness and
-    gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks and the CQS read-only checks.
-    ``progress_cb`` receives `run_harness_hooks`'s best-effort per-hook progress events."""
+    gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks (concurrently with
+    ``parallel_hooks``) and the CQS read-only checks. ``progress_cb`` receives `run_harness_hooks`'s best-effort
+    per-hook progress events."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
     gate = detect_harness_gate_loosening(root, base_ref)
@@ -137,7 +140,8 @@ def check_harness(
     if run_doctor:
         doctor = check_run_doctor(root, info, errors, warnings)
     if run_hooks:
-        hooks_res = check_run_hooks(root, info, md_hook_errors, errors, warnings, base_ref, progress_cb)
+        hooks_res = check_run_hooks(root, info, md_hook_errors, errors, warnings, base_ref, progress_cb,
+                                    parallel_hooks)
     if run_cqs:
         cqs = check_run_cqs(root, info, errors)
     if executes:
