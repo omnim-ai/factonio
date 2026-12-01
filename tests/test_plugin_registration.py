@@ -1190,6 +1190,46 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                      "Acceptance Contract", "Holdouts"):
             self.assertIn(term, soul)
 
+    LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
+
+    def _repo_docs(self) -> dict[str, str]:
+        rels = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "docs/architecture.md",
+                "docs/development.md"]
+        rels += sorted(str(p.relative_to(PLUGIN_ROOT)) for p in (PLUGIN_ROOT / "docs" / "architecture").glob("*.md"))
+        return {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8") for rel in rels}
+
+    def test_repo_docs_use_glossary_terms_and_canonical_skill_paths(self):
+        docs = self._repo_docs()
+        self.assertGreaterEqual(len(docs), 12)
+        for rel, text in docs.items():
+            with self.subTest(doc=rel):
+                # Link targets such as `pr-gate-and-repos.md` are file names, not prose.
+                prose = self.LINK_TARGET.sub("]()", self._prose(text))
+                self.assertEqual(self.RETIRED_PROSE.findall(prose), [])
+                for retired in ("skills/implement/", "skills/verify-diff/", "skills/verify-blackbox/"):
+                    self.assertNotIn(retired, text)
+        layout = docs["docs/development.md"]
+        for skill in ("build", "verify-code", "verify-behavior"):
+            self.assertRegex(layout, rf"\n  {re.escape(skill)}/SKILL\.md ")
+
+    def test_repo_docs_document_retry_aliases_canonical_phases_and_legacy_names(self):
+        docs = self._repo_docs()
+        arch = "\n".join(docs[rel] for rel in docs if rel.startswith("docs/architecture/"))
+        for label, text, needles in (("README.md", docs["README.md"], (
+            "--max-retries N", "`max_retries`", "`max_fix_rounds`", "`factonio_add_repo`", "`factonio_update_repo`",
+            "`PATCH /repos/{slug}`", "hermes factonio models [--repo SLUG] [--phase P]", "--phase build",
+            "`factonio:build`", "`factonio:verify-code`", "`factonio:verify-behavior`",
+            "`[build]`", "`[verify:code]`", "`[verify:behavior]`",
+            "`default_max_fix_rounds`", "`factonio_implement`", "`factonio_spawn_implement`",
+            "all 17 agent tool names", "all 23 CLI subcommands", "historical `trail.db` rows",
+        )), ("docs/architecture/", arch, (
+            "`validators.resolve_retry_limit_pair`", "`max_retries`", "`default_max_fix_rounds`",
+            "`verify_code_task_id`", "`verify_blackbox_task_id`", "`phase=\"build\"`", "`normalizeWirePhase`",
+        ))):
+            for needle in needles:
+                with self.subTest(doc=label, needle=needle):
+                    self.assertIn(needle, text)
+
 
 class TestMarketplaceCatalogReadiness(unittest.TestCase):
     """Marketplace catalog contract: manifest floor, public hermes_yaml imports, and README parity."""
