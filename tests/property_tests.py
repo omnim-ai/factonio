@@ -100,6 +100,41 @@ class TestValidatorsProperties(unittest.TestCase):
         self.assertRegex(tenant, r"\A[a-z0-9-]+\Z")
         self.assertEqual(validators.safe_tenant_dirname(tenant), tenant)
 
+    @BOUNDED
+    @given(rounds=st.one_of(st.just("omit"), st.integers(-3, 50)), retries=st.one_of(st.just("omit"), st.integers(-3, 50)))
+    def test_retry_limit_pair_resolves_or_fails_closed(self, rounds: Any, retries: Any) -> None:
+        unset = object()
+        pair = (unset if rounds == "omit" else rounds, unset if retries == "omit" else retries)
+        supplied: list[int] = [v for v in (rounds, retries) if v != "omit"]
+        valid = all(v >= 1 for v in supplied) and len(set(supplied)) <= 1
+        if not valid:
+            with self.assertRaises(ValueError):
+                validators.resolve_retry_limit_pair(*pair, unset=unset)
+            return
+        limit, present = validators.resolve_retry_limit_pair(*pair, unset=unset)
+        self.assertIs(present, bool(supplied))
+        self.assertEqual(limit, supplied[0] if supplied else unset)
+        self.assertEqual(validators.resolve_retry_limit_pair(pair[1], pair[0], unset=unset), (limit, present))
+
+    @BOUNDED
+    @given(bad=st.one_of(st.none(), st.booleans(), st.floats(), st.text(max_size=5), st.lists(st.integers(), max_size=2)),
+           alias=st.booleans())
+    def test_retry_limit_pair_rejects_non_integers(self, bad: Any, alias: bool) -> None:
+        unset = object()
+        args = (unset, bad) if alias else (bad, unset)
+        with self.assertRaises(ValueError):
+            validators.resolve_retry_limit_pair(*args, unset=unset)
+
+    @BOUNDED
+    @given(name=st.sampled_from(sorted(validators.MODEL_PHASE_SELECTORS)), pad=st.sampled_from(["", " ", "\t"]),
+           upper=st.booleans())
+    def test_model_phase_selector_is_spelling_insensitive(self, name: str, pad: str, upper: bool) -> None:
+        raw = pad + (name.upper() if upper else name) + pad
+        phase, subphase = validators.resolve_model_phase_selector(raw)
+        self.assertEqual((phase, subphase), validators.MODEL_PHASE_SELECTORS[name])
+        self.assertIn(phase, vocabulary.PHASES)
+        self.assertIn(subphase, (None, "verify-code", "verify-behavior"))
+
 
 JSON_LEAVES = st.one_of(st.none(), st.booleans(), st.integers(), st.floats(), SAFE_TEXT, HOLDOUT_SPELLINGS)
 JSON_VALUES = st.recursive(JSON_LEAVES, lambda kids: st.lists(kids, max_size=4)

@@ -9,6 +9,7 @@ must stay fast and hermetic: every mutant reruns this module.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 import unittest
@@ -142,6 +143,58 @@ class TestValidatorsHardening(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 validate_tenant_slug(bad)
         self.assertEqual(validate_tenant_slug("a" * 128), "a" * 128)
+
+    def test_retry_limit(self):
+        from factonio.validators import validate_retry_limit
+
+        self.assertEqual(validate_retry_limit(1), 1)
+        self.assertEqual(validate_retry_limit(7, "max_retries"), 7)
+        for bad in (0, -1, True, False, None, 1.0, "3", [3]):
+            with self.assertRaisesRegex(ValueError, rf"^max_retries must be an integer >= 1; got {re.escape(repr(bad))}$", msg=bad):
+                validate_retry_limit(bad, "max_retries")
+        with self.assertRaisesRegex(ValueError, r"^max_fix_rounds must be"):
+            validate_retry_limit(0)
+
+    def test_retry_limit_pair(self):
+        from factonio.validators import resolve_retry_limit_pair
+
+        unset = object()
+        self.assertEqual(resolve_retry_limit_pair(unset, unset, unset=unset), (unset, False))
+        self.assertEqual(resolve_retry_limit_pair(4, unset, unset=unset), (4, True))
+        self.assertEqual(resolve_retry_limit_pair(unset, 5, unset=unset), (5, True))
+        self.assertEqual(resolve_retry_limit_pair(6, 6, unset=unset), (6, True))
+        self.assertEqual(resolve_retry_limit_pair(1, 1, unset=unset), (1, True))
+        with self.assertRaisesRegex(
+            ValueError, r"^max_fix_rounds \(2\) and max_retries \(3\) conflict; pass one Retry limit or equal values$"
+        ):
+            resolve_retry_limit_pair(2, 3, unset=unset)
+        with self.assertRaisesRegex(ValueError, r"^max_fix_rounds must be an integer >= 1; got None$"):
+            resolve_retry_limit_pair(None, unset, unset=unset)
+        with self.assertRaisesRegex(ValueError, r"^max_retries must be an integer >= 1; got 0$"):
+            resolve_retry_limit_pair(3, 0, unset=unset)
+        with self.assertRaisesRegex(ValueError, r"^max_retries must be an integer >= 1; got True$"):
+            resolve_retry_limit_pair(unset, True, unset=unset)
+        # `None` is only "omitted" when it is the caller's sentinel.
+        self.assertEqual(resolve_retry_limit_pair(None, 2, unset=None), (2, True))
+
+    def test_model_phase_selector(self):
+        from factonio.validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector
+
+        expected = {
+            "define": ("define", None), "design": ("design", None), "build": ("implement", None),
+            "implement": ("implement", None), "verify": ("verify", None), "verify-code": ("verify", "verify-code"),
+            "verify-diff": ("verify", "verify-code"), "verify-behavior": ("verify", "verify-behavior"),
+            "verify-blackbox": ("verify", "verify-behavior"), "watchdog": ("watchdog", None),
+        }
+        self.assertEqual(MODEL_PHASE_SELECTORS, expected)
+        self.assertEqual(list(MODEL_PHASE_SELECTORS), list(expected))
+        self.assertEqual(resolve_model_phase_selector("  Build "), ("implement", None))
+        self.assertEqual(resolve_model_phase_selector("VERIFY-CODE"), ("verify", "verify-code"))
+        for bad in ("", "gate", "verify-formal", "implementation", None, 3):
+            with self.assertRaisesRegex(ValueError, rf"^Unknown phase {re.escape(repr(bad))} \(expected one of define, design, build, "
+                                        r"implement, verify, verify-code, verify-diff, verify-behavior, "
+                                        r"verify-blackbox, watchdog\)$", msg=bad):
+                resolve_model_phase_selector(bad)
 
 
 class TestVocabularyHardening(unittest.TestCase):
