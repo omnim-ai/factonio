@@ -328,3 +328,43 @@ describe('matchesTrailQuery Retry and legacy queries', () => {
     expect(shown('spawn retry')).toEqual(['d_1'])
   })
 })
+
+describe('post-transform barrier: split-backtick references', () => {
+  const SPLIT = ['See `hold`out/scenarios.json', 'check `hold`out', 'hold`out', '`hold`out', 'x `hold``out` y', 'hold`\u200b`out_peek']
+  const text = (spans: readonly { text: string }[]) => spans.map(s => s.text).join('')
+  test('titles, tooltips and inline text fail closed when backtick removal joins a restricted word', () => {
+    for (const v of SPLIT) {
+      expect(decisionTitleSpans(v)).toEqual([{ code: false, text: 'Details withheld' }])
+      expect(decisionTitle(v)).toBe('Details withheld')
+      expect(decisionTooltip(v)).toBeUndefined()
+      expect(inlineTextSpans(v)).toEqual([])
+    }
+  })
+  test('split backticks that do not join a restricted word still render', () => {
+    expect(decisionTitleSpans('See `hold` out')).toEqual([{ code: false, text: 'See ' }, { code: true, text: 'hold' }, { code: false, text: ' out' }])
+    expect(decisionTooltip('See `hold` out')).toBe('See hold out')
+    expect(inlineTextSpans('hold `x` out')).toEqual([{ code: false, text: 'hold ' }, { code: true, text: 'x' }, { code: false, text: ' out' }])
+  })
+  test('a row whose decision, why or result renders a restricted word matches no non-blank query', () => {
+    for (const field of ['decision', 'why', 'result'] as const) {
+      const d = row('d_s', { decision: 'merge_pr', [field]: 'See `hold`out/scenarios.json' })
+      for (const q of ['holdout', 'scenarios.json', 'withheld', 'see', 'd_s', 'merge']) expect(matchesTrailQuery(d, q)).toBe(false)
+      for (const q of ['', '  ', null, undefined]) expect(matchesTrailQuery(d, q)).toBe(true)
+      expect(trailRowPredicate(new Set(), null)(d, { preset: 'all', q: 'scenarios.json', showSup: true })).toBe(false)
+    }
+    expect(matchesTrailQuery(row('d_o', { decision: 'merge_pr', why: 'See `hold` out' }), 'hold')).toBe(true)
+  })
+  test('property: no rendered title, tooltip, inline text or search hit reveals a split restricted word', () => {
+    const word = 'HoldOut'
+    const split = fc.tuple(fc.integer({ min: 1, max: word.length - 1 }), fc.constantFrom('`', '``', '`\u200b`', '`x`'), fc.constantFrom('', 'See ', 'a `b` '), fc.constantFrom('', '/scenarios.json', '_peek', ' `c`'))
+      .map(([i, sep, pre, post]) => `${pre}${word.slice(0, i)}${sep}${word.slice(i)}${post}`)
+      .filter(v => /holdout/i.test(v.replace(/[`\p{Cf}]/gu, '')))
+    fc.assert(fc.property(split, v => {
+      const leaks = (s: string) => /holdout/i.test(s.normalize('NFKC').replace(/\p{Cf}/gu, ''))
+      expect(leaks(text(decisionTitleSpans(v)))).toBe(false)
+      expect(leaks(decisionTooltip(v) ?? '')).toBe(false)
+      expect(leaks(text(inlineTextSpans(v)))).toBe(false)
+      expect(matchesTrailQuery(row('d_p', { decision: v }), 'out')).toBe(false)
+    }), FC)
+  })
+})

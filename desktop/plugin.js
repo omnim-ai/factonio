@@ -3526,6 +3526,8 @@ function tableTitle(code) {
   return t === humanDecision(`${code} `) ? null : t;
 }
 var prose = (text) => text ? [{ code: false, text }] : [];
+var spanText = (spans) => spans.map((s) => s.text).join("");
+var renderedMentionsHoldout = (v) => typeof v === "string" && mentionsHoldout(spanText(parseInlineCodeSpans(v)));
 function finishTitle(spans) {
   const out = spans.map((s, i) => s.code ? s : { code: false, text: i === 0 ? s.text.trimStart() : s.text });
   const last = out[out.length - 1];
@@ -3544,19 +3546,24 @@ function decisionTitleSpans(code) {
   const fixed = Object.hasOwn(GLOSSARY_TITLES, code) ? GLOSSARY_TITLES[code] : tableTitle(code);
   if (fixed !== null)
     return prose(rewriteFixRound(fixed));
-  return finishTitle(parseInlineCodeSpans(code).map((s) => s.code ? s : { code: false, text: humanizeLabel(s.text) }));
+  const spans = finishTitle(parseInlineCodeSpans(code).map((s) => s.code ? s : { code: false, text: humanizeLabel(s.text) }));
+  return mentionsHoldout(spanText(spans)) ? prose(WITHHELD) : spans;
 }
 function decisionTitle(code) {
-  return decisionTitleSpans(code).map((s) => s.text).join("");
+  return spanText(decisionTitleSpans(code));
 }
 function decisionTooltip(code) {
-  return barrierStr(code)?.replace(/`/g, "").replace(/\s+/g, " ").trim() || undefined;
+  const tip = barrierStr(code)?.replace(/`/g, "").replace(/\s+/g, " ").trim();
+  return tip && !mentionsHoldout(tip) ? tip : undefined;
 }
 function attentionFlagTitle(ds) {
   return `${plural(ds.length, "active decision", "active decisions")} need attention: ${ds.map((d) => cardText(d.result, "—")).join(", ")}`;
 }
 function inlineTextSpans(text) {
-  return barrierStr(text) === null ? [] : parseInlineCodeSpans(text);
+  if (barrierStr(text) === null)
+    return [];
+  const spans = parseInlineCodeSpans(text);
+  return mentionsHoldout(spanText(spans)) ? [] : spans;
 }
 function humanizeEvidencePill(p) {
   return p.label === undefined ? { ...p } : { ...p, label: rewriteFixRound(p.label) };
@@ -3584,6 +3591,8 @@ function routineFoldText(f) {
   return { ...foldText(f), lead: `${f.count} routine ${routineFoldLabel(f.decision)} checks` };
 }
 function matchesTrailQuery(d, q) {
+  if (d && [d.decision, d.why, d.result].some(renderedMentionsHoldout))
+    return !String(q ?? "").trim();
   if (decisionMatchesQuery(d, q))
     return true;
   const needle = String(q).trim().toLowerCase();

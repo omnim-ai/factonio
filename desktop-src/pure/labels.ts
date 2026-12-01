@@ -71,6 +71,12 @@ function tableTitle(code: string): string | null {
 
 const prose = (text: string): InlineSpan[] => (text ? [{ code: false, text }] : [])
 
+const spanText = (spans: readonly InlineSpan[]) => spans.map(s => s.text).join('')
+
+// Dropping backticks can join `hold`out into a restricted word, so the barrier is rechecked on the
+// rendered text as a whole (the word may straddle prose and code runs), never per span.
+const renderedMentionsHoldout = (v: unknown) => typeof v === 'string' && mentionsHoldout(spanText(parseInlineCodeSpans(v)))
+
 // Trim the title's outer edges, drop prose emptied by trimming, and capitalize a leading word.
 function finishTitle(spans: InlineSpan[]): InlineSpan[] {
   const out = spans.map((s, i) => (s.code ? s : { code: false, text: i === 0 ? s.text.trimStart() : s.text }))
@@ -91,12 +97,13 @@ export function decisionTitleSpans(code: unknown): InlineSpan[] {
   if (mentionsHoldout(code)) return prose(WITHHELD)
   const fixed = Object.hasOwn(GLOSSARY_TITLES, code) ? GLOSSARY_TITLES[code]! : tableTitle(code)
   if (fixed !== null) return prose(rewriteFixRound(fixed))
-  return finishTitle(parseInlineCodeSpans(code).map(s => (s.code ? s : { code: false, text: humanizeLabel(s.text) })))
+  const spans = finishTitle(parseInlineCodeSpans(code).map(s => (s.code ? s : { code: false, text: humanizeLabel(s.text) })))
+  return mentionsHoldout(spanText(spans)) ? prose(WITHHELD) : spans
 }
 
 /** `decisionTitleSpans` as plain text (code spans without their backticks). */
 export function decisionTitle(code: unknown): string {
-  return decisionTitleSpans(code).map(s => s.text).join('')
+  return spanText(decisionTitleSpans(code))
 }
 
 /**
@@ -104,7 +111,8 @@ export function decisionTitle(code: unknown): string {
  * raw backtick shows; undefined for a blank or holdout-mentioning code (never a withheld stand-in).
  */
 export function decisionTooltip(code: unknown): string | undefined {
-  return barrierStr(code)?.replace(/`/g, '').replace(/\s+/g, ' ').trim() || undefined
+  const tip = barrierStr(code)?.replace(/`/g, '').replace(/\s+/g, ' ').trim()
+  return tip && !mentionsHoldout(tip) ? tip : undefined
 }
 
 /** Sidebar attention-flag tooltip: the flagged decisions' results, each barrier-scrubbed (`Details withheld`). */
@@ -114,7 +122,9 @@ export function attentionFlagTitle(ds: readonly TrailDecision[]): string {
 
 /** Barrier-safe inline runs of free text (`why`, results, findings): blank or holdout-tainted text yields none. */
 export function inlineTextSpans(text: unknown): InlineSpan[] {
-  return barrierStr(text) === null ? [] : parseInlineCodeSpans(text)
+  if (barrierStr(text) === null) return []
+  const spans = parseInlineCodeSpans(text)
+  return mentionsHoldout(spanText(spans)) ? [] : spans
 }
 
 /** A copy of the pill with its visible label in glossary terms; key, text, title and href stay raw. */
@@ -154,8 +164,10 @@ export function routineFoldText(f: TrailFold) {
 }
 
 // Trail search over every canonical field plus the visible glossary title and Retry pill phrases,
-// so `merge gate` finds pr_gate rows and `retry 2` / `fix round 2` find fix_round evidence. Holdout-mentioning needles or titles never match.
+// so `merge gate` finds pr_gate rows and `retry 2` / `fix round 2` find fix_round evidence. Holdout-mentioning needles or titles never match,
+// and a row whose decision, why or result renders as a restricted reference matches no non-blank query.
 export function matchesTrailQuery(d: TrailDecision | null | undefined, q: unknown): boolean {
+  if (d && [d.decision, d.why, d.result].some(renderedMentionsHoldout)) return !String(q ?? '').trim()
   if (decisionMatchesQuery(d, q)) return true
   // Nullish / blank queries already matched above.
   const needle = String(q).trim().toLowerCase()

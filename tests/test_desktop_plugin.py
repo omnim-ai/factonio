@@ -2089,6 +2089,50 @@ async function runTrailScenarios(report) {
     S.polling = [...new Set(trailQueries.filter(x => x.interval).map(x => x.key.join('/')))]
   }
 
+  // Split-backtick barrier: dropping markdown backticks must never reconstruct a restricted reference
+  // in a rendered title, tooltip, rationale, chain, supersede quote, audit finding or sidebar strip.
+  {
+    const X = T.splitBarrier = {}
+    const SPLIT = 'See `hold`out/scenarios.json'
+    const leaks = node => (node ? [text(node), ...allStrings(node)].filter(x => /holdout/i.test(x.replace(/[\p{Cf}]/gu, ''))) : [])
+    const meta = { tenant: META, repo_slug: 'tozes-factonio', phase: 'verify', card_id: 't_a1b2c3d4', actor: 'orchestrator' }
+    const rows = [
+      dec({ ...meta, id: 'd_split0000001', ts: '2026-11-25T18:00:00.000000Z', decision: SPLIT, why: SPLIT, result: 'pass', supersedes_id: 'd_split0000000' }),
+      dec({ ...meta, id: 'd_split0000000', ts: '2026-11-25T17:30:00.000000Z', decision: 'check `hold`out', why: SPLIT, result: 'reject', superseded_by: ['d_split0000001'], is_superseded: true }),
+      dec({ ...meta, id: 'd_split0000002', ts: '2026-11-25T17:00:00.000000Z', decision: 'rerun_ci_pre_gate after `npm test`', why: 'Ran `npm test`.', result: 'pass' })
+    ]
+    const data = { decisions: rows, summary: { total: 3, active: 2, superseded: 1, by_tenant: { [META]: 3 } }, filters: {} }
+    const audit = { ok: true, clean: false, inspected: 3, findings: [{ kind: 'weak_evidence', decision_id: 'd_split0000002', message: SPLIT }] }
+    trailState = routeTrail(data, audit)
+    trailQueries.length = 0
+    m = mountDash(); tree = m.render()
+    trailPreset(tree, 'all'); tree = m.render()
+    trailSup(tree, true); tree = m.render()
+    rowAction(tree, 'd_split0000001', 'toggle-chain'); tree = m.render()
+    trailAction(tree, 'toggle-audit'); tree = m.render()
+    const t = readTrail(tree)
+    const pick = id => { const r = t.rows.find(x => x.id === id); return r ? { title: r.title, tooltip: r.rawTitle ?? null, why: r.why, chain: r.chain && r.chain.items.map(i => i.text) } : null }
+    const banner = find(dhSection(tree).node, hasCls('fc-dh-audit'))
+    X.dashboard = { split: pick('d_split0000001'), splitOld: pick('d_split0000000'), control: pick('d_split0000002'), banner: banner ? norm(banner.node) : null, leaks: leaks(dhSection(tree).node) }
+    X.search = {}
+    for (const q of ['holdout', 'scenarios.json', 'withheld', 'npm test']) {
+      trailQ(tree, q); tree = m.render()
+      X.search[q] = readTrail(tree).rows.map(r => r.id)
+    }
+    trailQ(tree, ''); tree = m.render()
+    rowAction(tree, 'd_split0000001', 'toggle-row'); tree = m.render()
+    rowAction(tree, 'd_split0000001', 'supersede'); tree = m.render()
+    const md = modalOf(tree)
+    X.modal = { quote: readModal(tree)?.quote ?? null, leaks: leaks(md && md.node) }
+    trailState = { data, isLoading: false, isError: false }
+    m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+    tree = m.render()
+    fire(find(secNode(tree, META).node, byAttr('data-action', 'toggle-trail'))); tree = m.render()
+    const strip = stripOf(tree, META)
+    X.sidebar = { items: strip && strip.list ? strip.list.items.filter(i => String(i.id || '').startsWith('d_split')).map(i => ({ id: i.id, title: i.title, why: i.why })) : null, leaks: leaks(secNode(tree, META)?.node) }
+    trailState = routeTrail(TRAIL_DATA, AUDIT_CLEAN)
+  }
+
   trailState = { data: undefined, isLoading: true, isError: false }
   cardsState = { data: undefined, isLoading: true, isError: false }
   globalThis.__fcReposState = undefined
@@ -5829,6 +5873,31 @@ class TestDesktopPlugin(unittest.TestCase):
         body = source[start : source.index("\n}\n", start)]
         self.assertNotIn("useState(", body, "TrailSection view state lives in useTrailState")
         self.assertGreaterEqual(body.count("useMemo("), 8)
+
+    def test_trail_split_backtick_never_reconstructs_restricted_text(self):
+        # `See `hold`out/...` passes the input scrub; once backticks drop the rendered text would name
+        # the restricted directory, so every surface withholds it as a whole (DecisionRow title,
+        # tooltip, why and chain; TrailAuditBanner; LogDecisionModal quote; sidebar TrailStrip).
+        x = self.report["trail"]["splitBarrier"]
+        d = x["dashboard"]
+        self.assertEqual(d["leaks"], [])
+        self.assertEqual(d["split"]["title"], "Details withheld")
+        self.assertIsNone(d["split"]["tooltip"])
+        self.assertEqual(d["split"]["why"], "")
+        self.assertEqual(d["splitOld"]["title"], "Details withheld (superseded)")
+        self.assertIsNone(d["splitOld"]["tooltip"])
+        self.assertEqual(d["splitOld"]["why"], "")
+        self.assertIn("weak evidence · d_split0000002", d["banner"])
+        self.assertNotIn("scenarios", d["banner"])
+        # Paired backticks that join nothing restricted still render as code.
+        self.assertEqual(d["control"], {"title": "Rerun CI pre-gate after npm test", "tooltip": "rerun_ci_pre_gate after npm test", "why": "Ran npm test .", "chain": None})
+        # Search is no oracle for the withheld row: neither the joined word, its path nor the stand-in finds it.
+        self.assertEqual(x["search"], {"holdout": [], "scenarios.json": [], "withheld": [], "npm test": ["d_split0000002"]})
+        self.assertEqual(x["modal"]["leaks"], [])
+        self.assertEqual(x["modal"]["quote"], {"target": "d_split0000001", "text": "Details withheld · verify · pass · d_split0000001"})
+        sb = x["sidebar"]
+        self.assertEqual(sb["leaks"], [])
+        self.assertEqual([(i["id"], i["title"]) for i in sb["items"]], [("d_split0000001", "Details withheld"), ("d_split0000000", "Details withheld"), ("d_split0000002", "Rerun CI pre-gate after npm test")])
 
     def test_trail_scale_filtering_loads_server_pages(self):
         s = self.report["trail"]["scale"]
