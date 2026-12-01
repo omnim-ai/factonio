@@ -9065,7 +9065,7 @@ function canInheritParent(node, parent, active) {
   const parentUnit = unitSlug(parent);
   if (active && parentUnit && active !== parentUnit)
     return false;
-  if (node.phase !== "implement" || parent.phase !== "implement")
+  if (phaseOf(node) !== "implement" || phaseOf(parent) !== "implement")
     return true;
   if (active || parentUnit)
     return active === parentUnit;

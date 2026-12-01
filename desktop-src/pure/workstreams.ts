@@ -88,7 +88,7 @@ function unitSlug(card: Card) {
 function canInheritParent(node: Card, parent: Card, active: string | null) {
   const parentUnit = unitSlug(parent)
   if (active && parentUnit && active !== parentUnit) return false
-  if (node.phase !== 'implement' || parent.phase !== 'implement') return true
+  if (phaseOf(node) !== 'implement' || phaseOf(parent) !== 'implement') return true
   if (active || parentUnit) return active === parentUnit
   return targetUnitKey(parent) === null
 }

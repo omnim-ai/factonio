@@ -11,7 +11,7 @@ import { localVerification, publishEligibility } from './publish'
 import { cardsOfStage, laneMarks, stageOfPhase } from './sidebar'
 import type { LaneMark } from './sidebar'
 import { decisionDraftFor, designApprovalState, trailFilterPredicate } from './trail'
-import { cardTitle, computeUnitFlow, computeUnitRounds, filterCards, partitionWorkstreamUnits, sortCards, spotlightCardTitle } from './workstreams'
+import { cardTitle, computeUnitFlow, computeUnitRounds, deliveryUnitKey, filterCards, isSupersededVerdict, isUnresolvedReject, partitionWorkstreamUnits, sortCards, spotlightCardTitle } from './workstreams'
 
 // Canonical GLOSSARY.md wire phases (`build`, `verify-code`, `verify-behavior`) and their legacy twins
 // (`implement`, `verify-diff`, `verify-blackbox`) must read identically everywhere (zero shadowing).
@@ -190,5 +190,45 @@ describe('Sidebar stage drawers: canonical cards read like legacy ones (unfolded
     expect(laneMarks(rawLanes, 'verify-blackbox')).toEqual([{ vendor: 'C', mark: '…', tone: 'run' }])
     expect(laneMarks(rawLanes, 'verify-diff')).toEqual(marks)
     expect(laneMarks([{ phase: 7 }, null], 'verify-diff')).toEqual([])
+  })
+})
+
+describe('Build-to-Build Unit ownership: targetless Build children across eras', () => {
+  const OWNERS = { pr: { pr: { repo: 'Acme/API', number: 7 } }, local: { local_target: { branch: 'feat/x' } } } as const
+  const OWNER_KEY = { pr: 'pr:acme/api#7', local: 'local:feat/x' } as const
+  const BUILDS = ['implement', 'build'] as const
+  // [parent stamp, child stamp, child inherits the owner Unit]
+  const STAMPS: ReadonlyArray<readonly [string | undefined, string | undefined, boolean]> = [
+    [undefined, undefined, false], ['u1', 'u1', true], ['U1 ', 'u1', true], [undefined, 'u1', false], ['u1', undefined, false], ['u1', 'u2', false],
+  ]
+  const scenario = (target: keyof typeof OWNERS, pPhase: string, cPhase: string, vPhase: string, pUnit?: string, cUnit?: string) => {
+    const parent = C({ id: 'p', phase: pPhase, ...OWNERS[target], created_at: 1, ...(pUnit ? { unit: pUnit } : {}) })
+    const rejected = C({ id: 'v', phase: vPhase, verdict: 'reject', status: 'done', ...OWNERS[target], parents: ['p'], created_at: 2 })
+    const child = C({ id: 'c', phase: cPhase, parents: ['p'], created_at: 3, ...(cUnit ? { unit: cUnit } : {}) })
+    const cards = [parent, rejected, child]
+    const byId = new Map(cards.map(c => [c.id, c]))
+    const sameUnit = cards.filter(c => deliveryUnitKey(c, byId) === deliveryUnitKey(rejected, byId))
+    return { child: deliveryUnitKey(child, byId), owner: deliveryUnitKey(parent, byId), superseded: isSupersededVerdict(rejected, sameUnit), unresolved: isUnresolvedReject(rejected, cards) }
+  }
+  for (const target of ['pr', 'local'] as const) {
+    for (const [pUnit, cUnit, inherits] of STAMPS) {
+      test(`${target} owner, stamps ${String(pUnit)}/${String(cUnit)}: legacy, canonical and mixed eras agree`, () => {
+        for (const pPhase of BUILDS) for (const cPhase of BUILDS) for (const vPhase of ['verify-diff', 'verify-code']) {
+          const got = scenario(target, pPhase, cPhase, vPhase, pUnit, cUnit)
+          const ctx = `${pPhase}->${cPhase} (${vPhase})`
+          expect([ctx, got.owner]).toEqual([ctx, OWNER_KEY[target]])
+          expect([ctx, got.child]).toEqual([ctx, inherits ? OWNER_KEY[target] : 'card:c'])
+          expect([ctx, got.superseded, got.unresolved]).toEqual([ctx, inherits, !inherits])
+        }
+      })
+    }
+  }
+  test('a targetless Build child of an unowned Build parent still joins its Unit in every era', () => {
+    for (const pPhase of BUILDS) for (const cPhase of BUILDS) {
+      const parent = C({ id: 'p', phase: pPhase, created_at: 1 })
+      const child = C({ id: 'c', phase: cPhase, parents: ['p'], created_at: 2 })
+      const byId = new Map([parent, child].map(c => [c.id, c]))
+      expect([pPhase, cPhase, deliveryUnitKey(child, byId)]).toEqual([pPhase, cPhase, 'card:p'])
+    }
   })
 })
