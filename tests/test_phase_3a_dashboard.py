@@ -363,7 +363,7 @@ const unit = (n, extra = {}) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}
   ]
   cardsState = { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates } } }, isLoading: false, isError: false }
   trailState = { data: { decisions: [] }, isLoading: false, isError: false }
-  const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
   let tree = expandDisclosures(m, m.render())
   // The Automated Checks breakdown (`why`) lives in the stage's detail strip: select it on each unit.
   const nUnits = findAll(tree, n => n.props.className === 'fc-sb-unit').length

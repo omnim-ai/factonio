@@ -1,8 +1,13 @@
-import type { HostComposer, PluginContext } from '@hermes/plugin-sdk'
+import type { HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
 import { formatReplyPrompt } from '../pure/barrier'
 import { PANE_ID, ROUTE_PATH } from '../pure/constants'
 import type { Card } from '../types/domain'
 import { host, useState } from './runtime'
+
+const NO_FOCUSED_SESSION: ReadableAtom<string | null> = { get: () => null, subscribe: () => () => undefined }
+
+// The focused stored session atom; an older or minimal host without `host.state` reads as unfocused.
+export const focusedSessionAtom = (): ReadableAtom<string | null> => host.state?.focusedStoredSessionId ?? NO_FOCUSED_SESSION
 
 export const prefersReducedMotion = () => {
   try { return !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches } catch { return false }

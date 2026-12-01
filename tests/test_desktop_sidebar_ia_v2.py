@@ -589,7 +589,7 @@ const c = o => ({ ...base, created_at: at(o.at ?? 0), ...o })
 const mount = (cards, decisions = []) => {
   cardsState = { data: { cards }, isLoading: false, isError: false }
   trailState = { data: { decisions }, isLoading: false, isError: false }
-  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: null })
+  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
 // Every string a DOM serializer would emit: text nodes and string/number attributes.
 const strings = (node, out = []) => {
@@ -944,7 +944,7 @@ const strings = (node, out = []) => {
   cardsState = { data: { cards }, isLoading: false, isError: false }
   trailState = { data: { decisions: [] }, isLoading: false, isError: false }
   const storage = makeStorage({ 'sidebar.scope': 'all' })
-  const m = mountPane({ storage, focused: null })
+  const m = mountPane({ storage, focused: 'sess_demo' })
   const tree = expandDisclosures(m, selectStage(m, expandDisclosures(m, m.render()), 0, 'build'))
   const unit = find(tree, n => n.props.className === 'fc-sb-unit').node
   const flow = find(unit, n => n.props.className === 'fc-vf').node

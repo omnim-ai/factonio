@@ -733,7 +733,8 @@ _EVALUATE_ARENA_TOOL = ToolSpec(
 def _tool_status(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     res = workstream_status(
         tenant=args.get("tenant"),
-        session_id=None if args.get("all") else kwargs.get("session_id"),
+        # An explicit tenant inspects that workstream from any chat; the session scope applies otherwise.
+        session_id=None if args.get("all") or args.get("tenant") else kwargs.get("session_id"),
     )
     res["repos"] = list(list_repos().keys())
     res["models"] = resolve_all_phase_models(repo_slug=args.get("repo"))
