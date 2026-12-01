@@ -320,7 +320,8 @@
       "scenarios": [
         "`desktop/plugin.js` is a deterministic zero-build ESM bundle compiled from strictly typed, acyclic `desktop-src/` (`bun run build:desktop -- --check`, `desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` pass), importing only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`.",
         "Sidebar pipeline and `/factonio` tabs use GLOSSARY copy, host CSS theme tokens, and fail-closed state rendering.",
-        "Sidebar A2 Calm Signal Spine: compact `All` / `Active` header, Phase 1 strip, semantic Git icons, a static spine with one contextual detail strip, and Archive confirmation stay clean from 260px to 560px."
+        "Sidebar A2 Calm Signal Spine: compact `All` / `Active` header, Phase 1 strip, semantic Git icons, a static spine with one contextual detail strip, and Archive confirmation stay clean from 260px to 560px.",
+        "Repositories table (900px minimum, right-edge scroll fade, quiet inherited text vs solid override pills, aligned Merge Gate grid), the harness `AuditDrawer` (pass strip, humanized codes, `<code>` + Copy) and the Decision Trail inspector, filters and Log decision modal render GLOSSARY copy with no `trail.db` or `trail --audit` leaks."
       ]
     },
     {
