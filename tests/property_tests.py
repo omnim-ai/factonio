@@ -382,6 +382,61 @@ class TestArchitectureBaselineProperties(unittest.TestCase):
         self.assertEqual(profiles == ["generic"], not set(stack) & {"python", "node", "go", "rust"})
 
 
+WS_CHARS = st.text(alphabet="ab./\\*?[]!# '\"\x00\x1f-", max_size=24)
+WS_ITEM = st.one_of(WS_CHARS, st.integers(), st.none(), st.lists(st.text(max_size=3), max_size=2))
+LOCKFILES = [name for name, _ in harness_profiles.NODE_LOCKFILES] + [
+    "uv.lock", "poetry.lock", "Pipfile.lock", "Pipfile", "pyproject.toml", "README.md"]
+
+
+class TestWorkspaceDetectionProperties(unittest.TestCase):
+    def _assert_safe(self, pattern: str, literal: bool = False) -> None:
+        self.assertTrue(pattern and not pattern.startswith("/") and "\\" not in pattern)
+        self.assertLessEqual(len(pattern), harness_profiles.MAX_PATTERN_LEN)
+        self.assertFalse(any(ord(c) < 32 or ord(c) == 127 for c in pattern))
+        self.assertFalse(set(pattern.split("/")) & {"", ".", ".."})
+        wild = sum(pattern.count(c) for c in "*?[]")
+        self.assertLessEqual(wild, 0 if literal else harness_profiles.MAX_PATTERN_WILDCARDS)
+
+    @BOUNDED
+    @given(items=st.lists(WS_ITEM, max_size=12), wrap=st.booleans())
+    def test_workspace_patterns_are_always_safe_and_bounded(self, items: list[Any], wrap: bool) -> None:
+        pkg = {"workspaces": {"packages": items} if wrap else items}
+        includes, excludes = harness_profiles.parse_package_json_workspaces(pkg)
+        cargo = harness_profiles.parse_cargo_workspaces({"workspace": {"members": items, "exclude": items}})
+        yaml_text = "packages:\n" + "".join(f"  - {i}\n" for i in items if isinstance(i, str) and "\n" not in i)
+        pnpm = harness_profiles.parse_pnpm_workspace_yaml(yaml_text)
+        for pattern in [*includes, *excludes, *cargo[0], *cargo[1], *pnpm[0], *pnpm[1]]:
+            self._assert_safe(pattern)
+        go_text = "use (\n" + "".join(f"{i}\n" for i in items if isinstance(i, str) and "\n" not in i) + ")\n"
+        for path in harness_profiles.parse_go_work_uses(go_text):
+            self._assert_safe(path, literal=True)
+        self.assertLessEqual(len(includes) + len(excludes), harness_profiles.MAX_WORKSPACE_PATTERNS)
+
+    @BOUNDED
+    @given(dirs=st.lists(REL_PATH, max_size=10), patterns=st.lists(st.sampled_from(
+        ["*", "**", "a*/**", "b?/*", "**/c*", "abc", "a/**/b"]), max_size=3))
+    def test_discovered_packages_are_sorted_backed_and_excluded(self, dirs: list[str], patterns: list[str]) -> None:
+        files = {f"{d}/package.json" for d in dirs}
+        found = harness_profiles.discover_workspace_packages(files, "package.json", patterns)
+        self.assertEqual(found, sorted(set(found)))
+        self.assertTrue(all(f"{d}/package.json" in files for d in found))
+        self.assertEqual(harness_profiles.discover_workspace_packages(files, "package.json", patterns, patterns), [])
+
+    @BOUNDED
+    @given(files=st.sets(st.sampled_from(LOCKFILES), max_size=6), field=st.one_of(
+        st.none(), st.integers(), st.text(max_size=12), st.sampled_from(["pnpm@9", "yarn@4+sha", "bun", "npm@10"])))
+    def test_package_manager_selection_is_total_and_deterministic(self, files: set[str], field: Any) -> None:
+        manager, locked = harness_profiles.detect_node_package_manager(files, {"packageManager": field})
+        self.assertIn(manager, harness_profiles.NODE_MANAGERS)
+        self.assertEqual(locked, bool(files & {n for n, _ in harness_profiles.NODE_LOCKFILES}))
+        self.assertEqual((manager, locked), harness_profiles.detect_node_package_manager(set(files),
+                                                                                          {"packageManager": field}))
+        self.assertIn(harness_profiles.node_script_command(manager, "test"), harness_profiles.NODE_TEST_COMMANDS)
+        setup = harness_profiles.detect_python_setup_command(files)
+        has_python = bool(files & {"uv.lock", "poetry.lock", "Pipfile.lock", "Pipfile", "pyproject.toml"})
+        self.assertEqual(setup is not None, has_python)
+
+
 IDENT = st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=8).filter(
     lambda s: s not in formal._QUINT_RESERVED)
 TRACE_VALUE = st.one_of(st.booleans(), st.integers(-1000, 1000), st.text(alphabet="abcxyz -_.", max_size=8),
