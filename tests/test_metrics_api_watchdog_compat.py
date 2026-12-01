@@ -563,15 +563,77 @@ class TestRegistryRetryAliases(unittest.TestCase):
             _write_registry(home, None, {"default_max_fix_rounds": 2})
             self.assertEqual(self._add(home)["max_fix_rounds"], 2)
 
-    def test_existing_max_retries_wins_and_explicit_arg_wins(self):
+    def _effective(self, home: Path, name: str) -> tuple[int, int]:
+        """(resolver limit, ``GET /repos`` ``max_fix_rounds``) for the seeded repo."""
         from factonio import config
 
+        body = _client(_load_plugin_api(name)).get("/api/plugins/factonio/repos").json()
+        served = {r["slug"]: r["max_fix_rounds"] for r in body["repos"]}["acme-sample"]
+        return config.resolve_repo_max_retries(config.get_repo("acme/sample")), served
+
+    def _stored(self, home: Path) -> dict:
+        return json.loads(self._store(home))["acme-sample"]
+
+    def test_existing_max_retries_wins_and_explicit_arg_wins(self):
         with isolated_hermes_home() as home:
             self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
             entry = self._add(home)
             self.assertEqual((entry["max_fix_rounds"], entry["max_retries"]), (4, 4))
-            self.assertEqual(config.resolve_repo_max_retries(config.get_repo("acme/sample")), 4)
-            self.assertEqual(self._add(home, max_fix_rounds=5)["max_fix_rounds"], 5)
+            self.assertEqual(self._effective(home, "ft_u2_add_passive"), (4, 4))
+            entry = self._add(home, max_fix_rounds=5)
+            self.assertEqual(entry["max_fix_rounds"], 5)
+            self.assertNotIn("max_retries", self._stored(home))
+            self.assertEqual(self._effective(home, "ft_u2_add_explicit"), (5, 5))
+
+    def test_update_explicit_limit_clears_stale_max_retries(self):
+        from factonio.repos import update_repo
+
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
+            update_repo("acme-sample", merge_policy="ask")
+            self.assertEqual((self._stored(home)["max_retries"], self._stored(home)["merge_policy"]), (4, "ask"))
+            self.assertEqual(self._effective(home, "ft_u2_upd_unrelated"), (4, 4))
+            for bad in (0, -1, "bad", True, None):
+                with self.subTest(bad=bad):
+                    before = self._store(home)
+                    with self.assertRaises(ValueError):
+                        update_repo("acme-sample", max_fix_rounds=bad)
+                    self.assertEqual(self._store(home), before)
+            update_repo("acme-sample", max_fix_rounds=6)
+            self.assertEqual(self._stored(home)["max_fix_rounds"], 6)
+            self.assertNotIn("max_retries", self._stored(home))
+            self.assertEqual(self._effective(home, "ft_u2_upd_explicit"), (6, 6))
+
+    def test_invalid_explicit_add_keeps_max_retries(self):
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {"max_retries": 4})
+            for bad in (0, -1, "bad", True):
+                with self.subTest(bad=bad):
+                    before = self._store(home)
+                    with self.assertRaises(ValueError):
+                        self._add(home, max_fix_rounds=bad)
+                    self.assertEqual(self._store(home), before)
+
+    def test_patch_explicit_limit_takes_effect(self):
+        from factonio import config
+
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
+            client = _client(_load_plugin_api("ft_u2_patch_limit"))
+            url = "/api/plugins/factonio/repos/acme-sample"
+            before = self._store(home)
+            res = client.patch(url, json={"max_fix_rounds": 0})
+            self.assertEqual(res.status_code, 422, res.text)
+            self.assertEqual(self._store(home), before)
+            res = client.patch(url, json={"merge_policy": "ask"})
+            self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 4))
+            self.assertEqual(self._stored(home)["max_retries"], 4)
+            res = client.patch(url, json={"max_fix_rounds": 8})
+            self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 8), res.text)
+            served = {r["slug"]: r["max_fix_rounds"] for r in client.get("/api/plugins/factonio/repos").json()["repos"]}
+            self.assertEqual(served["acme-sample"], 8)
+            self.assertEqual(config.resolve_repo_max_retries(config.get_repo("acme/sample")), 8)
+            self.assertNotIn("max_retries", self._stored(home))
 
     def test_invalid_aliases_fail_closed_without_writes(self):
         for existing, settings in (

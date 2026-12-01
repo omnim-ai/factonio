@@ -394,6 +394,9 @@ def add_repo(
             design_updates=design_updates,
             publish_policy=publish,
         )
+        if max_fix_rounds is not None:
+            # An explicit Retry limit is authoritative: drop the stale higher-precedence alias.
+            entry.pop("max_retries", None)
         repos[slug] = entry
         save_settings({"repos": repos})
 
@@ -500,6 +503,9 @@ def update_repo(
                 entry.pop(field, None)
             else:
                 entry[field] = value
+        if "max_fix_rounds" in validated:
+            # An explicit Retry limit is authoritative: drop the stale higher-precedence alias.
+            entry.pop("max_retries", None)
         repos[slug] = entry
         save_settings({"repos": repos})
 
