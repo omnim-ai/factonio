@@ -471,6 +471,22 @@ class TestAudit(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     audit_harness(str(repo), base_ref=bad)
 
+    def test_covered_feature_edit_is_advisory_not_drifted(self):
+        from factonio.harness import audit_harness, bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo))
+            _commit_all(repo, "add harness")
+            _write(repo, "svc/logic.py", "def compute(x):\n    return x + 1\n")
+            _commit_all(repo, "edit covered file")
+
+            res = audit_harness(str(repo))
+            self.assertEqual(res["stale_features"], ["svc"])
+            self.assertFalse(res["drifted"])
+            self.assertEqual(res["severity"], "clean")
+            self.assertEqual(res["drift_classification"]["classification"], "clean")
+
 
 class _FakeCtx:
     def __init__(self) -> None:
@@ -1953,8 +1969,12 @@ class TestDriftClassification(unittest.TestCase):
         self.assertEqual(classify_harness_drift({"severity": "missing"})["classification"], "doc_drift")
 
         doctor_fail = {"doctor": {"ok": False, "results": [{"command": "node --version", "ok": False, "exit_code": 127}]}}
-        gap = classify_harness_drift({"severity": "stale", "stale_features": ["api"]}, doctor_fail)
+        gap = classify_harness_drift({"severity": "stale", "uncovered_changed_files": ["api/new.py"]}, doctor_fail)
         self.assertEqual((gap["classification"], gap["classifications"]), ("harness_gap", ["harness_gap", "doc_drift"]))
+        self.assertEqual(
+            classify_harness_drift({"severity": "clean", "stale_features": ["api"]})["classification"],
+            "clean",
+        )
 
         for hook in (self._hook("h", ok=False, exit_code=127), self._hook("h", ok=False, exit_code=None, timed_out=True)):
             res = classify_harness_drift({"severity": "clean"}, {"hook_results": {"results": [hook]}})

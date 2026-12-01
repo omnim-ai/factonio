@@ -120,7 +120,7 @@ def check_markdown_links(errors: list[str]) -> None:
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "SECURITY.md",
         REPO_ROOT / "AGENTS.md",
-        *sorted((REPO_ROOT / "docs").glob("*.md")),
+        *sorted((REPO_ROOT / "docs").rglob("*.md")),
         *sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md")),
     ]
     for md_file in md_files:

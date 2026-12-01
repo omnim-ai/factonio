@@ -168,7 +168,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
     doc_drifted = any(
         result[k]
         for k in (
-            "uncovered_changed_files", "stale_features", "orphaned_globs",
+            "uncovered_changed_files", "orphaned_globs",
             "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
             "stale_invariants", "dead_cover_globs",
         )
@@ -395,7 +395,6 @@ FROZEN_BASELINE_RECOMMENDATION = (
 def classify_audit_doc_drift(audit: dict[str, Any], reasons: dict[str, list[str]]) -> None:
     for key, label in (
         ("uncovered_changed_files", "changed source files outside every feature_map glob"),
-        ("stale_features", "features whose files changed since the baseline"),
         ("orphaned_globs", "feature_map globs matching no files"),
         ("new_routes", "new HTTP routes"),
         ("removed_routes", "removed HTTP routes"),
