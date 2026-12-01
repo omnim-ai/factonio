@@ -32,8 +32,12 @@ _facade = sys.modules[__package__]
 _REGENERABLE_IGNORED_DIRS: tuple[str, ...] = (
     "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".venv", "venv",
     "build", "dist", ".tox", ".eggs", "*.egg-info",
+    "target", ".next", ".nuxt", ".turbo", ".gradle", ".svelte-kit", ".parcel-cache", ".cache",
+    "coverage", "htmlcov", ".nox", ".zig-cache", "zig-out", ".dart_tool", ".angular", ".vite",
 )
-_REGENERABLE_IGNORED_FILES: tuple[str, ...] = ("*.pyc", ".coverage", ".DS_Store", "uv.lock")
+_REGENERABLE_IGNORED_FILES: tuple[str, ...] = (
+    "*.pyc", ".coverage", ".DS_Store", "uv.lock", "*.tsbuildinfo", ".eslintcache", ".stylelintcache",
+)
 _MAX_LISTED_PATHS = 50
 _Refusal = tuple[Optional[tuple[str, str]], str, Optional[str]]
 
@@ -96,21 +100,51 @@ def parse_worktree_porcelain(text: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None) -> bool:
-    # Git reports an opaque ignored directory with a trailing "/"; it must never match a file
-    # pattern (an ignored ``uv.lock/`` directory can hold unique data).
+def _matches_any(name: str, patterns: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+
+
+def _match_regenerable_ignored(rel: str) -> Optional[tuple[str, tuple[str, ...]]]:
+    """Pure path classifier: ``("dir" | "file", matched_parts)`` or ``None``.
+
+    Git reports an opaque ignored directory with a trailing "/" but an ignored symlink (even one
+    pointing at a directory) without it, so directory patterns only match directory segments and
+    file patterns only match a non-directory leaf (an ignored ``uv.lock/`` can hold unique data).
+    """
     is_dir = rel.endswith("/")
-    parts = [p for p in rel.strip("/").split("/") if p]
-    if not parts:
+    parts = tuple(p for p in rel.strip("/").split("/") if p)
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    dir_parts = parts if is_dir else parts[:-1]
+    for i, part in enumerate(dir_parts):
+        if _matches_any(part, _REGENERABLE_IGNORED_DIRS):
+            return "dir", parts[: i + 1]
+    if not is_dir and _matches_any(parts[-1], _REGENERABLE_IGNORED_FILES):
+        return "file", parts
+    return None
+
+
+def _is_real_entry(path: Path, want_dir: bool) -> bool:
+    if path.is_symlink():
         return False
-    if any(fnmatch.fnmatchcase(part, pat) for part in parts for pat in _REGENERABLE_IGNORED_DIRS):
-        return True
-    if is_dir or not any(fnmatch.fnmatchcase(parts[-1], pat) for pat in _REGENERABLE_IGNORED_FILES):
+    return path.is_dir() if want_dir else path.is_file()
+
+
+def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None) -> bool:
+    match = _match_regenerable_ignored(rel)
+    if match is None:
         return False
     if worktree_path is None:
         return True
-    entry = worktree_path / rel
-    return not entry.is_symlink() and entry.is_file()
+    kind, parts = match
+    # Never follow symlinks: every ancestor must be a real directory and the matched entry a real
+    # directory/regular file, so a symlink masquerading as a cache never authorizes removal.
+    current = worktree_path
+    for i, part in enumerate(parts):
+        current = current / part
+        if not _is_real_entry(current, want_dir=(kind == "dir" or i < len(parts) - 1)):
+            return False
+    return True
 
 
 def _classify_status_entries(
