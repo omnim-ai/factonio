@@ -494,7 +494,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
 class TestMilestoneHooks(unittest.TestCase):
     def test_confirmed_merge_captures_snapshot_and_queued_merge_does_not(self):
         from factonio import trail
-        from tests.test_pr_gate_and_git import HEAD_SHA, FakeGh, _pr
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
 
         with isolated_hermes_home() as home, _no_worker_env():
             _register(home, "acme/sample")
@@ -884,7 +884,7 @@ class TestBestEffortLockBudget(unittest.TestCase):
         from factonio import trail
         from factonio.metrics import capture_metrics_snapshot
         from factonio.repos import merge_pr
-        from tests.test_pr_gate_and_git import HEAD_SHA, FakeGh, _pr
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
 
         with isolated_hermes_home() as home, _no_worker_env():
             _register(home, "acme/sample")

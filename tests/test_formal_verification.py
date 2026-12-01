@@ -943,7 +943,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
     def _spawn(self, home: Path, *, register: bool = True, pr: int = 5,
                **kwargs: Any) -> tuple[dict[str, Any], Any, Any]:
         from factonio.orchestrator import spawn_verification_pair
-        from tests.test_local_publish_gate import _get_task, _register
+        from tests._repo_fixtures import _get_task, _register
 
         if register:
             _register(home)
@@ -995,7 +995,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             self.assertIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
         with isolated_hermes_home() as home:
             from factonio.orchestrator import spawn_verification_pair
-            from tests.test_local_publish_gate import _register
+            from tests._repo_fixtures import _register
 
             _register(home)
             for bad in ({"unknown": 1}, ["enabled"]):

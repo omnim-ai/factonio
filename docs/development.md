@@ -78,6 +78,7 @@ skills/
 tests/                       29 `test_*.py` modules (992 tests), all inside `isolated_hermes_home()`
   _env.py                    Clean-room `isolated_hermes_home()` context manager
   _harness_fixtures.py       Shared real-git harness fixtures (`_git`, `_make_repo`, `_copy_tracked_checkout`, `_FakeCtx`, `harness_cli`, read-only `setUpClass` `TemplateRepo`); re-exported by `test_verify_harness.py`
+  _repo_fixtures.py          Shared git / GitHub fixtures for Repository, PR gate and publish suites (`FakeGh`, `Gh`, `PublishGh`, `Repo`, `PublishFixture`, `_git`, `_git_env`, `_pr_node`, `_register`, Kanban / trail readers, in-process `_cli` / `_tools`)
   _phase3a.py                Legacy Phase 3a gate stub plus shared receipt / CI pre-gate / registry builders
   test_architecture_invariants.py  AST-checked 5-layer acyclic import DAG, no cross-module private imports, single kanban.db opener / SHA regex / git seam, `pyproject.toml` quality floor, stdlib-only `-S` eval closure
   test_foundation_layer.py   vocabulary / validators / git_cli / store_kanban / verification units, batched watchdog queries
@@ -95,10 +96,8 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_arena.py              Arena spawn / evaluate / judge, rollback, summaries
   test_issue_intake.py       GitHub Issues triage, 2x reproduction, verify-existing-fix
   test_eval_skills.py        Sanitizer, blinding, allowlist-first barrier audit, bloat, rubric, A/B eval, standalone CLI
-  test_publish_pr.py         Exact-SHA `publish_pr` gate
-  test_local_publish_gate.py  `publish_policy: ask` local-only delivery and local-branch verification
-  test_pr_gate_and_git.py    Exact-HEAD PR gate and git helpers
-  test_pr_gate_hardening.py  Gate pagination, retries, tiers, approval gates
+  test_publish_pr.py         Exact-SHA `publish_pr` gate, `publish_policy` settings, `publish_policy: ask` local-only delivery and local-branch verification
+  test_pr_gate_and_git.py    Exact-HEAD PR gate (pagination, retries, tiers, approval gates, stack gate), merge readback, git patch helpers, tiered trunk drift
   test_recall_and_principles.py  Cross-workstream recall, crash pickup, core principles
   test_watchdog_metrics_api.py  Watchdog tick, metrics, Dashboard API (incl. strict session scoping), Units / unified Retries / Workstream closure; shared fast fixtures (cached `plugin_api` `TestClient`, template-backed `kanban.db` seeding, class-scoped read-only homes)
   test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage, Unit Retry caps

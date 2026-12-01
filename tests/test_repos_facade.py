@@ -196,12 +196,12 @@ class TestTempfileSeam(unittest.TestCase):
 
     def test_replaced_tempfile_module_reaches_publish_pr(self):
         from factonio import repos
-        from tests.test_publish_pr import FakeGh, PublishFixture, _git_env
+        from tests._repo_fixtures import PublishFixture, PublishGh, _git_env
 
         with isolated_hermes_home() as home, _git_env():
             fx = PublishFixture(home)
             fake = _CountingTempfile()
-            with mock.patch.object(repos, "tempfile", fake), mock.patch("factonio.repos._run_gh", FakeGh(head=fx.sha)):
+            with mock.patch.object(repos, "tempfile", fake), mock.patch("factonio.repos._run_gh", PublishGh(head=fx.sha)):
                 res = repos.publish_pr("acme/sample", "feat/x", expected_head_sha=fx.sha, title="Add x", body="b\n")
         self.assertTrue(res["ok"], res)
         self.assertEqual(fake.calls, ["mkstemp"])

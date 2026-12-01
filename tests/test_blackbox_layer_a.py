@@ -462,7 +462,7 @@ def _eligible_fast_path(**over: Any) -> dict[str, Any]:
 
 def _spawn(home: Path, **kwargs: Any) -> dict[str, Any]:
     from factonio.orchestrator import spawn_verification_pair
-    from tests.test_local_publish_gate import _register
+    from tests._repo_fixtures import _register
 
     _register(home)
     return spawn_verification_pair("acme/svc", "t-la", 5, head_sha=SHA, **kwargs)
@@ -477,7 +477,7 @@ def _spawn_rows(tenant: str = "t-la") -> list[dict[str, Any]]:
 class TestDeterministicSingleCard(unittest.TestCase):
     def test_clean_receipt_spawns_only_the_diff_card(self):
         from factonio.vocabulary import contains_holdout_reference
-        from tests.test_local_publish_gate import _get_task
+        from tests._repo_fixtures import _get_task
         from tests.test_verify_panel import _task_count
 
         with isolated_hermes_home() as home:
@@ -546,7 +546,7 @@ class TestDeterministicSingleCard(unittest.TestCase):
     def test_tool_forwards_fast_path_raw(self):
         from factonio.agent_tools import _SPAWN_VERIFY_TOOL, _tool_spawn_verify
         from factonio.orchestrator import _FAST_PATH_KEYS
-        from tests.test_local_publish_gate import _register
+        from tests._repo_fixtures import _register
         from tests.test_verify_panel import _task_count
 
         props = _SPAWN_VERIFY_TOOL.parameters["properties"]
@@ -627,7 +627,7 @@ class TestDownstreamConsumers(unittest.TestCase):
 
 def _spawn_local(home: Path, *, verdict: str) -> dict[str, Any]:
     from factonio.orchestrator import spawn_verification_pair
-    from tests.test_local_publish_gate import _register
+    from tests._repo_fixtures import _register
 
     _register(home, git_repo=True)
     subprocess.run(["git", "-C", str(home / "dev" / "svc"), "branch", "feat"], check=True)
@@ -640,7 +640,7 @@ def _spawn_local(home: Path, *, verdict: str) -> dict[str, Any]:
 
 
 def _complete(task_id: str, verdict: str) -> None:
-    from tests.test_local_publish_gate import _complete as complete
+    from tests._repo_fixtures import _complete as complete
 
     if verdict:
         complete(task_id, verdict)
@@ -719,7 +719,7 @@ class TestLayerAMetricsTargetMatching(unittest.TestCase):
 
     def test_pr_fast_path_without_a_full_head_sha_keeps_the_blackbox_card(self):
         from factonio.orchestrator import spawn_verification_pair
-        from tests.test_local_publish_gate import _register
+        from tests._repo_fixtures import _register
         from tests.test_verify_panel import _task_count
 
         for label, head in (("missing", None), ("abbreviated", "c" * 12)):
@@ -866,7 +866,7 @@ class TestStrictLayerABooleanFlags(unittest.TestCase):
     def test_spawn_keeps_both_cards(self):
         from factonio.agent_tools import _tool_spawn_verify
         from factonio.orchestrator import spawn_verification_pair
-        from tests.test_local_publish_gate import _register
+        from tests._repo_fixtures import _register
         from tests.test_verify_panel import _task_count
 
         with isolated_hermes_home() as home:

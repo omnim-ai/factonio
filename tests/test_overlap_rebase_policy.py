@@ -4,7 +4,6 @@ repo override, the pure `evaluate_overlap_rebase_drift` waiver, real-git gate / 
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import copy
 import io
@@ -18,8 +17,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests.test_cli_and_tools import _FakeCtx
-from tests.test_pr_gate_hardening import Gh, Repo, _git, _git_env, _pr_node
+from tests._repo_fixtures import Gh, Repo, _cli, _git, _git_env, _pr_node, _store, _tools
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -38,10 +36,6 @@ def _register(home: Path, **kw: Any) -> dict[str, Any]:
     local = home / "dev" / "sample"
     (local / ".git").mkdir(parents=True, exist_ok=True)
     return add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, **kw)
-
-
-def _store(home: Path) -> dict[str, Any]:
-    return json.loads((home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8"))
 
 
 def _set_raw_policy(value: Any) -> None:
@@ -501,36 +495,6 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             self.assertFalse(failed["ready_to_merge"])
             self.assertFalse(failed["trunk_drift"]["overlap_waived"])
             self.assertEqual(failed["trunk_drift"]["policy"], "overlap_rebase_required")
-
-
-def _cli() -> Any:
-    from factonio.commands import register_cli
-
-    ctx = _FakeCtx()
-    register_cli(ctx, PLUGIN_ROOT)
-    entry = ctx.cli["factonio"]
-    parser = argparse.ArgumentParser(prog="hermes factonio")
-    entry["setup_fn"](parser)
-
-    def run(*argv: str) -> tuple[int, str, str]:
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                entry["handler_fn"](parser.parse_args(list(argv)))
-            except SystemExit as exc:
-                code = int(exc.code or 0)
-        return code, out.getvalue(), err.getvalue()
-
-    return run
-
-
-def _tools() -> dict[str, Any]:
-    from factonio.agent_tools import register_tools
-
-    ctx = _FakeCtx()
-    register_tools(ctx)
-    return ctx.tools
 
 
 class TestOverlapRebasePolicyAdapters(unittest.TestCase):
