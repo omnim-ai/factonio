@@ -215,6 +215,37 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertTrue(has_holdout_reference("x", folded="holdout"))
         self.assertFalse(has_holdout_reference("plain", folded=None))
 
+    def test_drop_controls_branches_and_tables(self):
+        from types import MappingProxyType
+
+        from factonio.vocabulary import (
+            _ANSI_SYNTAX,
+            _ASCII_ANSI_DROP_TABLE,
+            _ASCII_CONTROLS,
+            _ASCII_DROP_TABLE,
+            _drop_controls,
+        )
+
+        self.assertEqual(_ASCII_CONTROLS, (*range(32), 127))
+        self.assertIsInstance(_ASCII_DROP_TABLE, MappingProxyType)
+        self.assertIsInstance(_ASCII_ANSI_DROP_TABLE, MappingProxyType)
+        self.assertEqual(_ASCII_DROP_TABLE[9], " ")
+        self.assertEqual(sorted(_ASCII_ANSI_DROP_TABLE), sorted(set(_ASCII_CONTROLS) - {7, 9, 10, 13, 27}))
+        dropped = "\x00\x7f\x85\u200b\ud800\ue000\U000e0001\U0010ffff\u034f\ufe0f\U000e0100"
+        ansi, custom = _ANSI_SYNTAX, frozenset("\x00\u200b\u2028x")
+        cases = [
+            ("", frozenset(), ""),
+            ("a\tb\nc\rd\x00\x1b\x07", frozenset(), "a b c d"),
+            ("a\tb\x00\x1b\x07", ansi, "a\tb\x1b\x07"),
+            ("a\tb\x00\x1b\x07", custom, "a\tb\x00"),
+            ("\u00e9\t\u2028\u2029" + dropped + "\U0001f600", frozenset(), "\u00e9   \U0001f600"),
+            ("\u00e9\t\x1b\x9b\x9c\x85\u2028" + dropped, ansi, "\u00e9\t\x1b\x9b\x9c "),
+            ("\u00e9\t\x1b\u2028\u2029" + dropped, custom, "\u00e9\t\u2028 \x00\u200b"),
+            ("\u00e9\U0001f600plain", ansi, "\u00e9\U0001f600plain"),
+        ]
+        for text, keep, want in cases:
+            self.assertEqual(_drop_controls(text, keep), want, (text, keep))
+
     def test_redact_and_scrub_public(self):
         from factonio.vocabulary import HOLDOUT_REDACTED, redact_holdout_text, scrub_public
 

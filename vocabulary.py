@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
 PLUGIN_ID = "factonio"
@@ -343,20 +344,42 @@ _ANSI_ESCAPE_RE = re.compile(
 _ANSI_SYNTAX = frozenset("\x07\x1b\x90\x98\x9b\x9c\x9d\x9e\x9f")
 
 
+def _replacement(ch: str, keep: frozenset) -> Optional[str]:
+    """What ``_drop_controls`` turns ``ch`` into: itself, a space, or ``None`` (deleted)."""
+    if ch in keep:
+        return ch
+    if ch in "\t\n\r":
+        return ch if keep else " "
+    category = unicodedata.category(ch)
+    if category in ("Zl", "Zp"):
+        return " "
+    if category.startswith("C") or ord(ch) in _INVISIBLE:
+        return None
+    return ch
+
+
+def _non_ascii_drop_table(text: str, keep: frozenset) -> dict[int, Optional[str]]:
+    """A ``str.translate`` table for the distinct characters of ``text`` that change (non-ASCII text, a custom
+    ``keep``, and the prebuilt ASCII tables)."""
+    table: dict[int, Optional[str]] = {}
+    for ch in set(text):
+        replacement = _replacement(ch, keep)
+        if replacement != ch:
+            table[ord(ch)] = replacement
+    return table
+
+
+_ASCII_CONTROLS = tuple(cp for cp in range(128) if unicodedata.category(chr(cp)).startswith("C"))
+_ASCII_DROP_TABLE = MappingProxyType(_non_ascii_drop_table("".join(map(chr, _ASCII_CONTROLS)), frozenset()))
+_ASCII_ANSI_DROP_TABLE = MappingProxyType(_non_ascii_drop_table("".join(map(chr, _ASCII_CONTROLS)), _ANSI_SYNTAX))
+
+
 def _drop_controls(text: str, keep: frozenset = frozenset()) -> str:
-    out = []
-    for ch in text:
-        if ch in keep:
-            out.append(ch)
-        elif ch in "\t\n\r":
-            out.append(" " if not keep else ch)
-        elif unicodedata.category(ch) in ("Zl", "Zp"):
-            out.append(" ")
-        elif unicodedata.category(ch).startswith("C") or ord(ch) in _INVISIBLE:
-            continue
-        else:
-            out.append(ch)
-    return "".join(out)
+    if text.isascii() and not keep:
+        return text.translate(_ASCII_DROP_TABLE)
+    if text.isascii() and keep == _ANSI_SYNTAX:
+        return text.translate(_ASCII_ANSI_DROP_TABLE)
+    return text.translate(_non_ascii_drop_table(text, keep))
 
 
 def _strip_ansi(text: str) -> str:

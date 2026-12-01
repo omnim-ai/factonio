@@ -1041,5 +1041,41 @@ class TestDashboardPatchAlias(unittest.TestCase):
             self.assertIn("max_fix_rounds", listing["defaults"])
 
 
+
+def _reference_drop_controls(text: str, keep: frozenset) -> str:
+    """The original per-character `vocabulary._drop_controls` rule, kept verbatim as the parity oracle."""
+    import unicodedata
+
+    out = []
+    for ch in text:
+        if ch in keep:
+            out.append(ch)
+        elif ch in "\t\n\r":
+            out.append(" " if not keep else ch)
+        elif unicodedata.category(ch) in ("Zl", "Zp"):
+            out.append(" ")
+        elif unicodedata.category(ch).startswith("C") or ord(ch) in vocabulary._INVISIBLE:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class TestDropControlsCodepointParity(unittest.TestCase):
+    """`_drop_controls`'s `str.translate` tables match the per-character rule on every code point 0..0x10FFFF."""
+
+    KEEPS = (frozenset(), vocabulary._ANSI_SYNTAX, frozenset("\t\x00\x1b\x85\u200b\u2028\ud800\ufe0f\U000e0100a"))
+
+    def test_every_code_point_alone_and_together(self):
+        every = [chr(cp) for cp in range(0x110000)]
+        for keep in self.KEEPS:
+            expected = [_reference_drop_controls(ch, keep) for ch in every]
+            got = [vocabulary._drop_controls(ch, keep) for ch in every]
+            mismatched = [hex(cp) for cp, (a, b) in enumerate(zip(got, expected, strict=True)) if a != b]
+            self.assertEqual(mismatched, [], sorted(keep))
+            self.assertEqual(vocabulary._drop_controls("".join(every), keep), "".join(expected))
+            ascii_text = "".join(every[:128]) * 3
+            self.assertEqual(vocabulary._drop_controls(ascii_text, keep), _reference_drop_controls(ascii_text, keep))
+
 if __name__ == "__main__":
     unittest.main()
