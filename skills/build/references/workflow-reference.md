@@ -5,7 +5,7 @@ Supporting detail for `skills/build/SKILL.md`. The skill is the operational cont
 ## Orient (long form)
 
 1. Confirm `git status` and `git branch --show-current` inside the Worktree.
-2. Read the Card's Work Unit section, `spec.md` (if present), and the Repository's `AGENTS.md` or contributing guidelines.
+2. Read the Card's Unit section, `spec.md` (if present), and the Repository's `AGENTS.md` or contributing guidelines.
 3. Inspect existing code and tests before editing; match Repository conventions and reuse existing utilities.
 4. When an Approved Design directory is linked, treat `DESIGN.md` and its previews/tokens as binding UI acceptance criteria alongside `spec.md`.
 
@@ -195,7 +195,7 @@ Local-only (`publish_policy: ask`): omit `pr_number` / `published_pr` and report
 ## Example
 
 ```text
-Work unit: Add exponential backoff to webhook retries (spec.md unit-1).
+Unit: Add exponential backoff to webhook retries (spec.md unit-1).
 Steps:
 1. Read spec.md and src/webhooks.py.
 2. Add test_retry_backoff in tests/test_webhooks.py (confirm it fails).

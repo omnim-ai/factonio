@@ -94,7 +94,7 @@ Zero Technical approach, internal names, Task DAG, or `holdout/` content. On div
 
 Write 2 to 5 Holdout scenarios under `holdout/` (e.g. `holdout/01-happy-path.py`), each with **Setup**, **Action**, **Expected result**, and **Failure signal**, focused on edge cases, failure modes, and integration seams.
 
-- **Strictly black-box executable:** runnable through public entrypoints and judged on observable output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
+- **Strictly public-surface executable:** runnable through public entrypoints and judged on observable output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
 - **Per-Unit scoping for multi-PR DAGs:** with >1 Unit, put each Unit's scenarios in `holdout/<unit-slug>/` (= `units[].slug`); Phase 3a runs only that Unit's.
 
 **Executable boundary scripts (default for `feature`, `bug`, `refactor`, `perf`):** when a public CLI, HTTP API, or documented entrypoint is observable, each scenario is a deterministic, bounded `.py` / `.mjs` / `.js` / `.cjs` script that exits `0` on pass and nonzero on violation. Target public CLI / HTTP / use-case boundaries only (never private helpers or file layout); write temp files outside the checkout. Syntax-check each (`python3 -m py_compile` / `node --check`); for `bug` or existing-behavior changes, prove it fails on base read-only. Use prose `.md` only for non-scriptable visual/UX/external flows, noting why inside that file.

@@ -38,14 +38,14 @@ When the Card says `Diff mode: \`fast_path\``, every prerequisite passed fail-cl
 A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number.
 
 - **Exact HEAD check:** `git -C <repo_path> rev-parse refs/heads/<branch>` must equal `expected_head_sha`, else `kanban_block(kind="needs_input", ...)` quoting both SHAs.
-- **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>` (`git -C <repo_path> log <base_ref>..<head_sha>` is fine for context).
+- **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>` (`git -C <repo_path> log <base_ref>..<head_sha>` for context).
 - **Skip `gh pr diff` and `factonio_pr_gate`:** there is no PR yet. Never push, open a PR, or call `factonio_publish_pr`.
 - Otherwise unchanged: run tests (only targeted repros under a pinned Phase 3a receipt) in a scratch Worktree at `<head_sha>` (never the Build worker's), apply the whole checklist, and never search for, open, or read any `holdout/` directory. Report `branch`, `base_branch`, and `head_sha` (with `pr_number: null`).
 
 ## Review Checklist
 
 1. **Exact HEAD check:** Call `factonio_pr_gate(repo, pr_number)` and confirm the live `head_sha` matches the Card's expected SHA (local branch mode: the `rev-parse` check above).
-2. **Spec fidelity:** Check every requirement and non-goal in `spec.md` against the diff; flag missing requirements or unrequested scope creep.
+2. **Specification fidelity:** Check every requirement and non-goal in `spec.md` against the diff; flag missing requirements or unrequested scope creep.
 3. **Correctness and edge cases:** boundary values, error paths, concurrency/race conditions, resource cleanup, backwards compatibility.
 4. **Security and hygiene:** secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, bypassed validation.
 5. **Test substance:** tests verify real behavior (not mocked tautologies) and cover happy and failure paths.

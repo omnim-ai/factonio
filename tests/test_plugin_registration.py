@@ -294,7 +294,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "## Acceptance Criteria -> Behavior Map", "## Non-Goals", "## Pre-Completion Drift & Slop Self-Audit Checklist",
             "**Rendered = checked:**", "**Screenshot observations:**", "**CSS hypotheses:**",
             "## `kanban_complete` Metadata Schema", '"self_audit"', "## Error Handling (Long Form)",
-            "## Worked Example (Repo-Agnostic)", "discover and obey the target Repository's own design system",
+            "## Worked Example (Repository-Agnostic)", "discover and obey the target Repository's own design system",
         ), "design reference")
         for state in self._DESIGN_STATES:
             self.assertIn(f"| {state.strip('`')} |", ref, f"design reference State Matrix is missing {state}")
@@ -306,7 +306,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
     def test_implement_skill_rigor_sections_and_barrier(self):
         text = self._read("skills/build/SKILL.md")
         self._assert_all_in(text, (
-            "### 3c. Attack the Premise (Fix-Round Circuit Breaker)",
+            "### 3c. Attack the Premise (Retry Circuit Breaker)",
             "**2 failed Retries against the same gate**",
             "**2 consecutive rejections in the same module/subsystem**",
             "shared assumption",
@@ -347,7 +347,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "implement 2a")
         self.assertEqual(len(re.findall(r"^[1-5]\. \*\*", contract, re.M)), 5, "self-audit must have 5 points")
         self.assertNotIn("holdout", contract)
-        premise = text.split("### 3c. Attack the Premise (Fix-Round Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
+        premise = text.split("### 3c. Attack the Premise (Retry Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(premise, (
             "After **2 failed Retries against the same gate** or **2 consecutive rejections in the same "
             "module/subsystem**",
@@ -365,7 +365,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(section, ("ONLY", "## Goals and acceptance criteria", "## Non-goals",
                                       "## Verification commands", "Zero Technical approach"), "define 2b")
         holdout = text.split("### 3. Author Hidden Holdout Checks", 1)[1].split("\n### ", 1)[0]
-        self._assert_all_in(holdout, ("**Strictly black-box executable:**", "AST inspection",
+        self._assert_all_in(holdout, ("**Strictly public-surface executable:**", "AST inspection",
                                       "**Per-Unit scoping for multi-PR DAGs:**", "`inconclusive`"), "define 3")
         complete = text.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
         self.assertIn('"acceptance_path"', complete)
@@ -1027,15 +1027,28 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
 
     CANONICAL = ("orchestrator", "define", "design", "build", "verify-code", "verify-behavior", "verify-formal")
     RETIRED_SKILLS = ("implement", "verify-diff", "verify-blackbox")
-    # Retired prose outside code spans; wire values such as `[verify:blackbox]` stay legal in backticks.
+    # Retired prose outside code spans, in any casing (headings included); wire values such as
+    # `[verify:blackbox]`, `--repo` or `owner/repo` stay legal in backticks and fenced blocks.
     RETIRED_PROSE = re.compile(
-        r"Black-Box|Diff Check|Diff Verification|[Ff]ix[- ]rounds?|\bImplementation\b|\bDefinition\b|"
-        r"\bwork units?\b|verify panel"
+        r"(?i:black-?box|diff check|diff verification|fix[- ]rounds?|work units?|verify panel)|"
+        r"\bImplementation\b|\bDefinition\b|\b[Rr]epo(?:s|'s)?\b"
     )
     CODE_SPAN = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 
     def _prose(self, text: str) -> str:
         return self.CODE_SPAN.sub("", text)
+
+    def test_retired_prose_guard_catches_every_casing(self):
+        for retired in ("Attack the Premise (Fix-Round Circuit Breaker)", "## Worked Example (Repo-Agnostic)",
+                        "## Repo design system", "the repo's tokens", "per-repo override", "Strictly black-box",
+                        "read the Work Unit", "a Blackbox pass", "Fix Rounds left", "Diff Check"):
+            with self.subTest(retired=retired):
+                self.assertTrue(self.RETIRED_PROSE.search(self._prose(retired)), retired)
+        for canonical in ("Attack the Premise (Retry Circuit Breaker)", "## Worked Example (Repository-Agnostic)",
+                          "per-Repository override", "`--repo <owner/repo>`", "`[verify:blackbox]`",
+                          "a single-implementation interface"):
+            with self.subTest(canonical=canonical):
+                self.assertIsNone(self.RETIRED_PROSE.search(self._prose(canonical)), canonical)
 
     def test_skill_dirs_and_frontmatter_names_are_canonical(self):
         from factonio import SKILL_NAMES

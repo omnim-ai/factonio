@@ -55,7 +55,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) car
 ## Checklist detail
 
 - **Exact HEAD check:** note any mismatch between the live `head_sha` from `factonio_pr_gate(repo, pr_number)` and the Card's expected SHA.
-- **Spec fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
+- **Specification fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
 - **Correctness and edge cases:** trace boundary values, error paths, concurrency/race conditions, resource cleanup, and backwards compatibility.
 - **Security and hygiene:** check for secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, or bypassed validation.
 - **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths.

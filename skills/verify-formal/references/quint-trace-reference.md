@@ -36,7 +36,7 @@ Fail closed (`formal_verification.parse_and_validate_trace` raises `ValueError`)
 }
 ```
 
-`spec_path` is a canonical repo-relative `.qnt` path (no leading/trailing `/`, `./`, `//`, `\`, `..`, globs or whitespace); every name is a Quint identifier; `set_vars` is a subset of `state_vars`; `init` takes no args; bounds are positive integers (`seed >= 0`). Each event name is the Quint action it replays, with args passed positionally in the declared order.
+`spec_path` is a canonical Repository-relative `.qnt` path (no leading/trailing `/`, `./`, `//`, `\`, `..`, globs or whitespace); every name is a Quint identifier; `set_vars` is a subset of `state_vars`; `init` takes no args; bounds are positive integers (`seed >= 0`). Each event name is the Quint action it replays, with args passed positionally in the declared order.
 
 ## Generated replay
 

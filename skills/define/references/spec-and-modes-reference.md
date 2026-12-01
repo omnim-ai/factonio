@@ -35,7 +35,7 @@ Record it in `spec.md`:
 ```markdown
 ## Failing Regression Test
 - Artifact: `<runs/<tenant>/repro/test_empty_body.py>`
-- Repo destination: `tests/test_empty_body.py`
+- Repository destination: `tests/test_empty_body.py`
 - Command: `python3 -m unittest tests/test_empty_body.py`
 - Base result: exit `1`: `AssertionError: 500 != 400` (1-line error signature)
 ```
@@ -85,7 +85,7 @@ Write a concise, concrete Markdown file at the exact `spec.md` path named in the
 - <Explicit exclusion>
 
 ## Technical approach
-<Key files, interfaces, data flow, and constraints grounded in verified repo paths>
+<Key files, interfaces, data flow, and constraints grounded in verified Repository paths>
 
 ### Core vs. Shell (Humble Object)
 - Pure core: <modules/functions, zero I/O>  |  Thin shells: <adapters that only call the core>
@@ -138,7 +138,7 @@ Focus scenarios on edge cases, failure modes, and integration seams that unit te
 
 Guardrails that keep Behavior Check Verdicts decisive:
 
-- Strictly black-box executable: every scenario must be runnable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping source code; Behavior Check cannot do that and would return `inconclusive`.
+- Strictly public-surface executable: every scenario must be runnable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping source code; Behavior Check cannot do that and would return `inconclusive`.
 - Per-Unit scoping for multi-PR DAGs: a Task DAG with more than one Unit puts each Unit's scenarios in its own directory, `holdout/<unit-slug>/`, named exactly as `units[].slug`. Phase 3a (`spawn_verification_pair(..., unit=...)`, `hermes factonio verify --unit`, `harness run-layer-a --unit`) then runs only that Unit's scripts, and the Unit's Behavior Check card is pointed at `holdout/<unit-slug>/`, so unimplemented future Units never fail or go `inconclusive` there. A single-Unit DAG keeps the flat layout. Inside a unit directory, prose scenarios may still carry a first line `Unit: <unit-slug>` for readers.
 
   ```text
@@ -194,7 +194,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
   "units": [
     {"slug": "unit-1", "title": "...", "depends_on": []}
   ],
-  "run_hint": "<command to build/run for black-box verification>"
+  "run_hint": "<command to build/run for Behavior Check>"
 }
 ```
 

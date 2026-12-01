@@ -1,6 +1,6 @@
 # Design Phase Reference (`factonio:design`)
 
-Long-form companion to `skills/design/SKILL.md`. The skill holds the binding rules; this file holds templates, exact commands, the full self-audit checklist, the completion schema, and a worked example. Everything here is repo-agnostic: always discover and obey the target Repository's own design system, tokens, components, and nearby screens first, and use these defaults only where the Repository is silent.
+Long-form companion to `skills/design/SKILL.md`. The skill holds the binding rules; this file holds templates, exact commands, the full self-audit checklist, the completion schema, and a worked example. Everything here is Repository-agnostic: always discover and obey the target Repository's own design system, tokens, components, and nearby screens first, and use these defaults only where the Repository is silent.
 
 ## Information Barrier Reminder
 
@@ -46,10 +46,10 @@ Headless `claude -p` only manages `/design` access and never designs, so drive a
 Do not commit this file or any file under <design_dir>. Do not edit repository files.
 
 ## Target screens
-- <screen / surface and where it lives in the repo>
+- <screen / surface and where it lives in the Repository>
 
 ## Real data shapes
-- <entity: fields, typical lengths, empty / large cases, taken from the repo or spec.md>
+- <entity: fields, typical lengths, empty / large cases, taken from the Repository or spec.md>
 
 ## Platform constraints
 - <build step, SDK surface, theme variables, light/dark, viewport widths (desktop + narrow)>
@@ -57,7 +57,7 @@ Do not commit this file or any file under <design_dir>. Do not edit repository f
 ## Locked Flow
 <paste the Flow section from DESIGN.md: Job, Who acts, One home per entity, Text path, Shaping decisions, Left out>
 
-## Repo design system (cite paths, do not copy raw values)
+## Repository design system (cite paths, do not copy raw values)
 - Tokens: <path to tokens / CSS variables>
 - Shared components: <paths>
 - Nearby screen to match: <path>
@@ -69,7 +69,7 @@ Do not commit this file or any file under <design_dir>. Do not edit repository f
 ## Interaction, layout and copy rules
 - At most one primary action visible per screen / open dialog; no do-nothing controls.
 - Click destination grammar; confirm only destructive or high-impact irreversible actions.
-- No layout shift on hover/state change; gap between groups > gap within groups; repo spacing scale.
+- No layout shift on hover/state change; gap between groups > gap within groups; Repository spacing scale.
 - Saving model: <whole form / per section / save on change>.
 - Feature Word List: <concept -> word>.
 
@@ -101,7 +101,7 @@ Do not commit this file or any file under <design_dir>. Do not edit repository f
 | --- | --- | --- |
 
 ## Component Decision Path
-| UI piece | Content it shows | Decision (use as-is / extend / extract into shared / compose new in feature / respect deliberate limit) | Repo path |
+| UI piece | Content it shows | Decision (use as-is / extend / extract into shared / compose new in feature / respect deliberate limit) | Repository path |
 | --- | --- | --- | --- |
 
 ## Layout, Typography and Tokens
@@ -185,17 +185,17 @@ Any failed check → revise the preview, re-render both viewports, and re-run th
 - **Claude CLI missing or unauthenticated (`claude-design`):** never substitute fake artifacts. Block with `needs_input` naming the missing prerequisite, or recommend switching `design_provider` to `hermes`.
 - **Interactive Session stalls (>15 minutes, no log progress):** send one lone `"\r"` to flush an unsubmitted prompt; if still idle, exit cleanly, Retry once, and escalate via `needs_input` if it stalls again.
 - **Shaping decision cannot be resolved from the Repository + `spec.md`:** mark it `OPEN` in `DESIGN.md` and block with `needs_input` carrying one focused question and a recommended option. Do not design both branches silently.
-- **Repo design system conflicts with a universal default:** the Repository wins; note the deviation under `Component Decision Path` or `Non-Goals`.
+- **Repository design system conflicts with a universal default:** the Repository wins; note the deviation under `Component Decision Path` or `Non-Goals`.
 - **No Repository design system at all:** use the universal defaults, keep tokens as named CSS variables in the preview, and record them in `DESIGN.md` so Build can introduce them deliberately.
 - **Self-audit fails:** revise and re-render; never hand off unverified mockups.
 - **Repository left dirty:** design artifacts live only under `<design_dir>`; restore any accidental Repository edits before completing.
 
-## Worked Example (Repo-Agnostic)
+## Worked Example (Repository-Agnostic)
 
 ```text
 Card: [design] Add archive action to the project list (provider: hermes, approval: ask)
 
-1. Ground: read spec.md, the project list screen, the repo's tokens file and its shared
+1. Ground: read spec.md, the project list screen, the Repository's tokens file and its shared
    list-row and menu components; note light/dark themes and a 360px narrow width.
 2. Flow:
    Job: I want to archive finished projects so that my list shows only active work.

@@ -6,8 +6,8 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 
 - `factonio_update_repo(repo, ...)` edits merge policy, Publish Policy, max Retries, default branch, `default_rigor`, and design provider/approval. CLI: `hermes factonio update <repo> --merge-policy ask --publish-policy ask ...`.
 - `publish_policy: auto` inherits from `default_publish_policy` when omitted. An explicit null, empty, or invalid value is refused.
-- Pass `"inherit"` for `design_provider` / `design_approval` to clear the per-repo override and fall back to the global default.
-- `gate_verify_on_ci` (`auto` | `always` | `never`) sets the per-repo remote CI pre-gate policy for Phase 3a; `null` or `"inherit"` clears it back to the global `default_gate_verify_on_ci` (default `auto`). An empty string, a non-string or an unknown value is refused, and a corrupt persisted value fails closed at verify time.
+- Pass `"inherit"` for `design_provider` / `design_approval` to clear the per-Repository override and fall back to the global default.
+- `gate_verify_on_ci` (`auto` | `always` | `never`) sets the per-Repository remote CI pre-gate policy for Phase 3a; `null` or `"inherit"` clears it back to the global `default_gate_verify_on_ci` (default `auto`). An empty string, a non-string or an unknown value is refused, and a corrupt persisted value fails closed at verify time.
 
 ## Arena (§1b)
 
@@ -31,7 +31,7 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 
 **Phase 3a (Deterministic Gate, zero-LLM)** runs synchronously inside `factonio_spawn_verify` before any Verify Card exists. It spawns no Kanban Card, no daemon and no model call:
 
-1. **Remote CI pre-gate** (published PRs only), decided by the pure `formal_verification.evaluate_ci_pre_gate` from the resolved `gate_verify_on_ci` policy (call override -> per-repo `gate_verify_on_ci` -> global `default_gate_verify_on_ci`, default `auto`; invalid or corrupt values fail closed):
+1. **Remote CI pre-gate** (published PRs only), decided by the pure `formal_verification.evaluate_ci_pre_gate` from the resolved `gate_verify_on_ci` policy (call override -> per-Repository `gate_verify_on_ci` -> global `default_gate_verify_on_ci`, default `auto`; invalid or corrupt values fail closed):
 
    | `gate_verify_on_ci` | `rigor: standard` PR | `rigor: high` PR | Local branch (`publish_policy: ask`) |
    | --- | --- | --- | --- |
