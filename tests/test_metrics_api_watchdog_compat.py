@@ -172,6 +172,30 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
 
+    def test_closure_and_merges_independent_of_card_page(self):
+        from factonio import metrics, trail
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed(db, [
+                {"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]},
+                {"id": "t_2", "unit": "billing", "runs": [_pr_meta(8)]},
+                {"id": "t_3", "unit": "search", "runs": [_pr_meta(9)]},
+            ], now)
+            for number in (7, 8, 9):  # tenant-less rows: correlated only through a card's PR
+                trail.log_decision("merge_pr", repo_slug="acme/api", phase="merge",
+                                   evidence={"pr_number": number}, result="merged")
+            expected = [{"repo": "acme/api", "number": n} for n in (7, 8, 9)]
+            for limit in (1, 2, 100):
+                with self.subTest(limit=limit):
+                    out = metrics.thread_cards(db, tenant="ws-u", limit=limit)
+                    self.assertEqual(len(out["cards"]), min(limit, 3))
+                    ws = out["workstreams"]["ws-u"]
+                    self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
+                    self.assertEqual(sorted(ws["merged_prs"], key=lambda m: m["number"]), expected)
+                    self.assertEqual(set(ws["units"]), {"auth", "billing", "search"})
+
     def test_missing_db_for_queried_tenant(self):
         from factonio import metrics
 
@@ -530,6 +554,69 @@ class TestWatchdogUnitRetries(unittest.TestCase):
                                                  pid_alive_fn=lambda pid: False, runs_root=home / "no-runs")
                 kinds = {a["task_id"]: a["kind"] for a in out["alerts"]}
                 self.assertEqual(kinds.get("t_l") == "fix_cap_reached", capped)
+
+
+class TestTrailReadPathsKeepJournalMode(unittest.TestCase):
+    """GET reads open an existing `trail.db` with ``mode=ro``: never re-journaled, migrated or created."""
+
+    def _delete_journal_store(self, *, drop_snapshots: bool = False) -> Path:
+        import sqlite3
+
+        from factonio import trail
+
+        trail.log_decision("merge_pr", tenant="ws-u", repo_slug="acme/api", phase="merge",
+                           evidence={"pr_number": 7}, result="merged")
+        trail.record_metric_snapshot({"trail": {}}, source="manual", tenant="ws-u")
+        path = trail.trail_db_path()
+        conn = sqlite3.connect(str(path))
+        try:
+            if drop_snapshots:  # a pre-v2 store: read paths must not migrate it
+                conn.execute("DROP TABLE metric_snapshots")
+                conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.assertEqual(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+        finally:
+            conn.close()
+        for suffix in ("-wal", "-shm", "-journal"):
+            self.assertFalse(Path(f"{path}{suffix}").exists(), suffix)
+        return path
+
+    def _assert_untouched(self, path: Path, before: bytes, files: set[Path]) -> None:
+        import sqlite3
+
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(set(path.parent.iterdir()), files)
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        finally:
+            conn.close()
+
+    def test_get_endpoints_preserve_delete_journal_bytes(self):
+        now = time.time()
+        with isolated_hermes_home() as home:
+            _seed(home / "kanban.db", [{"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]}], now)
+            path = self._delete_journal_store()
+            before, files = path.read_bytes(), set(path.parent.iterdir())
+            client = _client(_load_plugin_api("ft_u2_trail_ro"))
+            for url in ("/metrics?range=all", "/metrics?range=all&tenant=ws-u", "/cards?tenant=ws-u",
+                        "/cards", "/metrics/history", "/trail?tenant=ws-u"):
+                with self.subTest(url=url):
+                    resp = client.get(f"/api/plugins/factonio{url}")
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    self._assert_untouched(path, before, files)
+            body = client.get("/api/plugins/factonio/metrics?range=all").json()
+            self.assertEqual(body["history"]["snapshot_count"], 1)
+
+    def test_pre_v2_store_reads_snapshots_as_empty_without_migrating(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            path = self._delete_journal_store(drop_snapshots=True)
+            before, files = path.read_bytes(), set(path.parent.iterdir())
+            self.assertEqual(trail.query_metric_snapshots(), [])
+            self.assertEqual(trail.summarize_metric_snapshots()["total"], 0)
+            self._assert_untouched(path, before, files)
 
 
 if __name__ == "__main__":

@@ -325,27 +325,34 @@ _UNIT_FIELDS = (
 )
 
 
+TenantSnapshot = Optional[tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]]
+
+
+def _tenant_snapshot(db_path: Optional[Path], tenant: str, assignee: str) -> TenantSnapshot:
+    """``(rows with "pr", runs_by_task)`` for every card of ``tenant`` (archived included, never paginated).
+
+    ``None`` when `kanban.db` is missing or unreadable (fail closed).
+    """
+    if db_path is None:
+        return None
+    status, tasks, runs = query_tenant_cards(db_path, tenant=tenant, assignee=assignee, open_ro=_facade()._open_ro)
+    if status != "ok":
+        return None
+    return [{**t, "pr": card_targets(t, runs.get(t["id"], []))[0]} for t in tasks], runs
+
+
 def _unit_projection(
-    db_path: Optional[Path],
-    tenant: str,
-    assignee: str,
+    snapshot: TenantSnapshot,
     *,
     kind: Optional[str],
     report_exists: bool,
     max_retries: Optional[int],
     merged_prs: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """``{closed, closed_reason, units}`` over every card of ``tenant`` (archived included), read-only.
-
-    A missing or unreadable `kanban.db` fails closed: never ``closed``, no ``units``.
-    """
-    status, tasks, runs = (
-        query_tenant_cards(db_path, tenant=tenant, assignee=assignee, open_ro=_facade()._open_ro)
-        if db_path is not None else ("missing", [], {})
-    )
-    if status != "ok":
+    """``{closed, closed_reason, units}`` over a full tenant snapshot; ``None`` fails closed (never ``closed``)."""
+    if snapshot is None:
         return {"closed": False, "closed_reason": None, "units": {}}
-    rows = [{**t, "pr": card_targets(t, runs.get(t["id"], []))[0]} for t in tasks]
+    rows, runs = snapshot
     closure = evaluate_workstream_closure(kind, rows, merged_prs, report_exists=report_exists)
     by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries)["by_unit"]
     return {
@@ -373,9 +380,12 @@ def _resolve_workstreams(
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
     repos, default_max = _registry_snapshot() if tenants else ({}, None)
     trail_repos = _facade().workstream_repos_from_trail(tenants, db_path=trail_db)
+    snapshots = {tenant: _tenant_snapshot(db_path, tenant, assignee) for tenant in tenants}
+    # Merge correlation spans every tenant card, so closure never depends on the displayed page (`limit`).
+    snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
     merged = _facade().merged_prs_from_trail(
-        tenants, card_prs_by_tenant=_collect_card_prs_by_tenant(cards), repo_aliases=_repo_aliases(repos),
-        db_path=trail_db,
+        tenants, card_prs_by_tenant=_collect_card_prs_by_tenant([*cards, *snapshot_rows]),
+        repo_aliases=_repo_aliases(repos), db_path=trail_db,
     )
     gates = _facade().deterministic_verify_from_trail(tenants, db_path=trail_db)
     out: dict[str, dict[str, Any]] = {}
@@ -398,7 +408,7 @@ def _resolve_workstreams(
         entry["merged_prs"] = merged.get(tenant, [])
         entry["deterministic_gates"] = gates.get(tenant, [])
         entry.update(_unit_projection(
-            db_path, tenant, assignee, kind=kind, report_exists=entry["report_exists"],
+            snapshots[tenant], kind=kind, report_exists=entry["report_exists"],
             max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
         ))
         out[tenant] = entry
