@@ -7031,8 +7031,9 @@ function rawDiagnostics(c) {
 }
 var summaryAt = (map, key) => key ? attentionSummaryOf(own(map, key)) : null;
 var OPEN_PANEL_CONSENSUS = new Set(["reject", "inconclusive"]);
+var panelIsOpen = (panel) => !!panel.hasDisagreement || OPEN_PANEL_CONSENSUS.has(panel.consensus);
 function currentPanelSummary(panel, summary) {
-  return summary && (panel.hasDisagreement || OPEN_PANEL_CONSENSUS.has(panel.consensus)) ? summary : null;
+  return summary && panelIsOpen(panel) ? summary : null;
 }
 function panelAttentionSummary(panelSummaries, panel) {
   return panel ? currentPanelSummary(panel, summaryAt(panelSummaries, panel.id)) : null;
@@ -7082,18 +7083,24 @@ function collapsedUnitAttentionSubtitle(p) {
   const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], p.fallbacks);
   return text ? { text, tone: p.unit.tone === "bad" ? "bad" : "warn" } : null;
 }
+var attentionUnits = (p) => p.units.filter((u) => ATTENTION_UNIT_STATES.has(u.state));
 function currentWorkstreamSummaries(p) {
-  const open = p.units.filter((u) => ATTENTION_UNIT_STATES.has(u.state));
+  const open = attentionUnits(p);
   return [
     ...open.flatMap((u) => unitPanelAttentionSummaries(p.meta?.panel_summaries, p.panels, u)),
     ...open.map((u) => unitGateSummary(p.meta?.gate_summaries, u))
   ];
 }
+function currentWorkstreamFallbacks(p) {
+  const open = attentionUnits(p);
+  const dissent = open.flatMap((u) => unitActivePanels(p.panels, u).filter(panelIsOpen).map((x) => x.dissent?.lead));
+  return [...dissent, ...open.map((u) => u.checks?.status === "fail" ? u.checks.lead : null)];
+}
 function collapsedWorkstreamAttentionSubtitle(p) {
   if (p.open || p.state !== "attention")
     return null;
   const cards = p.wsCards.filter((c) => isAttention(c, p.wsCards));
-  const text = attentionHeadline(cards, currentWorkstreamSummaries(p), []);
+  const text = attentionHeadline(cards, currentWorkstreamSummaries(p), currentWorkstreamFallbacks(p));
   if (!text)
     return null;
   const bad = cards.some((c) => cardAttn(c, true, isUnresolvedReject(c, p.wsCards)) === "bad");

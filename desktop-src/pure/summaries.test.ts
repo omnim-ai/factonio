@@ -364,6 +364,33 @@ describe('collapsedWorkstreamAttentionSubtitle', () => {
     }
     expect(ws({ meta, units: [prUnit()], panels: [] })).toEqual({ text: 'Merge Gate held: CI is red', tone: 'warn' })
   })
+  describe('Summary Off: deterministic fallbacks of attention units', () => {
+    const done = card({ id: 't_d', status: 'done' })
+    const dissent = (o: Record<string, unknown> = {}) => ({ id: 'vp_a', consensus: 'pass', hasDisagreement: true, dissent: { lead: 'openai reject vs anthropic pass' }, ...o })
+    const failing = { status: 'fail', lead: 'CI failed on the exact head' }
+    test('a current panel dissent lead, then a failing Automated Checks lead', () => {
+      expect(ws({ wsCards: [done], units: [prUnit()], panels: [dissent()] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
+      expect(ws({ wsCards: [done], units: [prUnit({ state: 'needs_input', activePanelIds: [], checks: failing })] })).toEqual({ text: 'CI failed on the exact head', tone: 'bad' })
+      expect(ws({ wsCards: [done], units: [prUnit({ activePanelIds: [], checks: failing }), prUnit()], panels: [dissent()] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
+      expect(ws({ wsCards: [done], units: [prUnit()], panels: [dissent({ consensus: 'reject', hasDisagreement: false })] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
+    })
+    test('ready summaries and raw block reasons keep priority over the fallbacks', () => {
+      const units = [prUnit({ checks: failing })]
+      expect(ws({ units, panels: [dissent()] })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+      expect(ws({ wsCards: [done], meta: { panel_summaries: { vp_a: att('Vendors split') } }, units, panels: [dissent()] })).toEqual({ text: 'Vendors split', tone: 'bad' })
+    })
+    test('passed panels, passing / pending checks, calm or ungoverned units and tainted leads contribute nothing', () => {
+      const none = (o: Partial<Parameters<typeof collapsedWorkstreamAttentionSubtitle>[0]>) => expect(ws({ wsCards: [done], ...o })).toBeNull()
+      none({ units: [prUnit()], panels: [dissent({ hasDisagreement: false })] })
+      for (const status of ['pass', 'pending', undefined]) none({ units: [prUnit({ activePanelIds: [], checks: { ...failing, status } })] })
+      for (const state of ['running', 'done', 'gate_wait', 'merged']) none({ units: [prUnit({ state, checks: failing })], panels: [dissent()] })
+      none({ units: [prUnit({ activePanelIds: [] })], panels: [dissent()] })
+      none({ units: [prUnit({ checks: { status: 'fail', lead: `${H} probe failed` } })], panels: [dissent({ dissent: { lead: `${H} reject` } })] })
+      none({ units: [prUnit({ checks: null })], panels: [dissent({ dissent: null })] })
+      expect(ws({ open: true, wsCards: [done], units: [prUnit()], panels: [dissent()] })).toBeNull()
+      expect(ws({ state: 'completed', wsCards: [done], units: [prUnit()], panels: [dissent()] })).toBeNull()
+    })
+  })
 })
 
 describe('trail workstream names', () => {

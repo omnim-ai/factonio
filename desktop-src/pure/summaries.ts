@@ -110,11 +110,13 @@ export const summaryAt = (map: unknown, key: string | null | undefined): Attenti
 
 const OPEN_PANEL_CONSENSUS: ReadonlySet<unknown> = new Set(['reject', 'inconclusive'])
 
-interface SummaryPanel { id: string; consensus: unknown; hasDisagreement?: boolean }
+interface SummaryPanel { id: string; consensus: unknown; hasDisagreement?: boolean; dissent?: { lead?: unknown } | null }
+
+const panelIsOpen = (panel: SummaryPanel) => !!panel.hasDisagreement || OPEN_PANEL_CONSENSUS.has(panel.consensus)
 
 /** A panel summary shows only while the panel currently disagrees or rejects / is inconclusive; never once it passes. */
 export function currentPanelSummary(panel: SummaryPanel, summary: AttentionLine | null | undefined): AttentionLine | null {
-  return summary && (panel.hasDisagreement || OPEN_PANEL_CONSENSUS.has(panel.consensus)) ? summary : null
+  return summary && panelIsOpen(panel) ? summary : null
 }
 
 /** The panel's ready `panel_summaries` entry, gated by `currentPanelSummary`. */
@@ -198,6 +200,7 @@ export interface WorkstreamSubtitleUnit {
   number?: unknown
   merged?: unknown
   activePanelIds?: readonly string[] | null
+  checks?: { status?: unknown; lead?: unknown } | null
 }
 
 export interface WorkstreamSubtitleInput {
@@ -209,21 +212,31 @@ export interface WorkstreamSubtitleInput {
   panels: readonly SummaryPanel[]
 }
 
+const attentionUnits = (p: WorkstreamSubtitleInput) => p.units.filter(u => ATTENTION_UNIT_STATES.has(u.state))
+
 // Only Units that currently need the user contribute: each active governing panel while it still
 // disagrees / rejects, and their unmerged Merge Gate hold. Passed, superseded and merged entries stay cached but unused.
 function currentWorkstreamSummaries(p: WorkstreamSubtitleInput): (AttentionLine | null)[] {
-  const open = p.units.filter(u => ATTENTION_UNIT_STATES.has(u.state))
+  const open = attentionUnits(p)
   return [
     ...open.flatMap(u => unitPanelAttentionSummaries(p.meta?.panel_summaries, p.panels, u)),
     ...open.map(u => unitGateSummary(p.meta?.gate_summaries, u))
   ]
 }
 
+// The deterministic leads of those same Units (Summary Off / pending): each active governing panel's
+// dissent lead while it still disagrees / rejects, then their failing Automated Checks lead.
+function currentWorkstreamFallbacks(p: WorkstreamSubtitleInput): unknown[] {
+  const open = attentionUnits(p)
+  const dissent = open.flatMap(u => unitActivePanels(p.panels, u).filter(panelIsOpen).map(x => x.dissent?.lead))
+  return [...dissent, ...open.map(u => (u.checks?.status === 'fail' ? u.checks.lead : null))]
+}
+
 /** Calm invariant: only a collapsed Workstream in the `attention` state gets a one-line subtitle. */
 export function collapsedWorkstreamAttentionSubtitle(p: WorkstreamSubtitleInput): AttentionSubtitle | null {
   if (p.open || p.state !== 'attention') return null
   const cards = p.wsCards.filter(c => isAttention(c, p.wsCards))
-  const text = attentionHeadline(cards, currentWorkstreamSummaries(p), [])
+  const text = attentionHeadline(cards, currentWorkstreamSummaries(p), currentWorkstreamFallbacks(p))
   if (!text) return null
   const bad = cards.some(c => cardAttn(c, true, isUnresolvedReject(c, p.wsCards)) === 'bad')
   return { text, tone: bad || !cards.length ? 'bad' : 'warn' }

@@ -297,6 +297,37 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
     expect(subtitles(section(toggleWs(m, tree, T), T)).map(s => s.text)).toEqual([headline])
   })
 
+  describe('Summary Off: deterministic fallbacks on collapsed headers', () => {
+    const collapsedSubtitles = (m: Mounted) => {
+      let tree = expandDisclosures(m, m.render())
+      fire(find(unitByKey(tree, 'pr:acme/api#68'), byAttr('data-action', 'toggle-unit')))
+      tree = m.render()
+      const unit = subtitles(unitByKey(tree, 'pr:acme/api#68')).map(s => s.text)
+      return { unit, ws: subtitles(section(toggleWs(m, tree, T), T)).map(s => s.text) }
+    }
+    const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
+    const failing = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
+
+    test('a disagreeing governing panel shows its dissent lead on the collapsed Unit and Workstream', () => {
+      expect(collapsedSubtitles(mountSidebar(cards, meta({})))).toEqual({ unit: ['openai reject vs anthropic pass'], ws: ['openai reject vs anthropic pass'] })
+    })
+
+    test('failing Automated Checks show their lead on the collapsed Workstream', () => {
+      const reject = c({ id: 't_68r', phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Code Check', pr: pr(68), parents: ['t_68i'], at: 2, summary: 'Retry loop re-captures without the idempotency key.' })
+      expect(collapsedSubtitles(mountSidebar([impl, reject], meta({ deterministic_gates: [failing] })))).toEqual({ unit: ['AI checks held'], ws: ['AI checks held'] })
+    })
+
+    test('a passed or superseded panel leaves the collapsed Unit and Workstream with zero subtitles', () => {
+      const recorded = (panel: string, lanes: string[]) => ({ id: `d_${panel}`, tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result: 'pass', why: 'Panel', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: panel, lanes } })
+      const passed = [impl, lane('t_68da', 'anthropic', 'pass'), lane('t_68do', 'openai', 'pass')]
+      expect(collapsedSubtitles(mountSidebar(passed, meta({}), [recorded('vp_3c19e0', ['t_68da', 't_68do'])]))).toEqual({ unit: [], ws: [] })
+      const retry = c({ id: 't_68j', phase: 'implement', title: '[implement] Retry declined captures', pr: pr(68), parents: ['t_68do'], at: 5 })
+      const retryLane = (id: string, vendor: string) => c({ id, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check', pr: pr(68), parents: ['t_68j'], panel_id: 'vp_retry', panel_vendor: vendor, provider: vendor, at: 6 })
+      const superseded = [...cards, retry, retryLane('t_68ra', 'anthropic'), retryLane('t_68ro', 'openai')]
+      expect(collapsedSubtitles(mountSidebar(superseded, meta({}), [recorded('vp_retry', ['t_68ra', 't_68ro'])]))).toEqual({ unit: [], ws: [] })
+    })
+  })
+
   test('Automated Checks stay deterministic', () => {
     const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
     const receipt = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
