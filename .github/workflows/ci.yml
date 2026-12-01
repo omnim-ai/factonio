@@ -157,7 +157,7 @@ jobs:
           "$py" tools/run_tests.py --shard "${{ matrix.shard }}/4" \
             --coverage-dir "$COV_DIR" --coverage-shard "$COV_DIR/coverage.shard-${{ matrix.shard }}" -v
       - name: Upload coverage shard
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/factonio-coverage/coverage.shard-${{ matrix.shard }}
@@ -165,8 +165,8 @@ jobs:
 
   harness:
     name: Verify .factonio/ harness
+    # Runs in parallel with the test shards; only the `code-health` job below consumes their coverage.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    needs: [tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -196,21 +196,6 @@ jobs:
       - name: Sync Hermes Agent runtime
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
-      - name: Install coverage into the Hermes runtime
-        run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.8.0
-      - name: Download test coverage shards
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
-        with:
-          pattern: coverage-shard-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/factonio-coverage
-      - name: Combine coverage shards to coverage.json
-        working-directory: factonio
-        env:
-          COV_DIR: ${{ runner.temp }}/factonio-coverage
-        run: |
-          py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
-          "$py" tools/run_tests.py --combine-coverage-dir "$COV_DIR" --coverage-json "$COV_DIR/coverage.json"
       - name: Formal model negative controls (broken Quint variant, forged JSONL trace)
         working-directory: factonio
         run: |
@@ -230,7 +215,6 @@ jobs:
         working-directory: factonio
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          COV_DIR: ${{ runner.temp }}/factonio-coverage
           FORMAL_DIR: ${{ runner.temp }}/factonio-formal
         run: |
           export PATH="${{ github.workspace }}/hermes-agent/.venv/bin:$PATH"
@@ -242,17 +226,80 @@ jobs:
           # the checkout ($RUNNER_TEMP/factonio-formal); the required `panel-consensus-formal` hook replays it.
           mkdir -p "$FORMAL_DIR"
           python3 tools/formal_trace_check.py --emit-panel-trace "$FORMAL_DIR/panel_trace.jsonl" --json
-          # The required `code-health` hook reads per-function coverage for its CRAP scores; the required
-          # `mutation-core` hook mutates the pure-core functions changed since $BASE (FACTONIO_BASE_REF).
-          FACTONIO_FORMAL_TRACE_JSONL="$FORMAL_DIR/panel_trace.jsonl" \
-            FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
-            hermes factonio harness check . ${BASE:+--base "$BASE"} --run-doctor --run-hooks --run-cqs --json
+          # Hooks run concurrently (--parallel-hooks); the required `mutation-core` hook mutates the pure-core
+          # functions changed since $BASE (FACTONIO_BASE_REF). Coverage-backed CRAP runs in `code-health` below.
+          FACTONIO_FORMAL_TRACE_JSONL="$FORMAL_DIR/panel_trace.jsonl" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
+            hermes factonio harness check . ${BASE:+--base "$BASE"} --run-doctor --run-hooks --parallel-hooks \
+            --run-cqs --json
+
+  code-health:
+    name: Coverage-backed code health
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    needs: [tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          # Same checkout path as `tests`, so the shards' recorded source paths resolve when combined.
+          path: factonio
+          # Full history so the changed-function scope can diff against the PR base.
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - name: Download test coverage shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: coverage-shard-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/factonio-coverage
+      - name: Combine coverage shards to coverage.json
+        working-directory: factonio
+        env:
+          COV_DIR: ${{ runner.temp }}/factonio-coverage
+        run: |
+          uv run --no-project --with coverage==7.8.0 python tools/run_tests.py \
+            --combine-coverage-dir "$COV_DIR" --coverage-json "$COV_DIR/coverage.json"
+          # Fail closed unless the report measured production files inside this checkout.
+          python3 - "$COV_DIR/coverage.json" <<'PY'
+          import json, pathlib, sys
+          from tools.code_health_check import load_coverage
+          cov = load_coverage(sys.argv[1], pathlib.Path.cwd())
+          prod = [p for p in cov if not p.startswith("tests/")]
+          print(f"coverage.json: {len(cov)} files resolved under the checkout, {len(prod)} production")
+          sys.exit(0 if prod else "coverage.json resolved no production source files under the checkout")
+          PY
+      - name: Changed-function CRAP and DRY (thresholds from .factonio/harness.json `code-health`)
+        working-directory: factonio
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          COV_DIR: ${{ runner.temp }}/factonio-coverage
+        run: |
+          # A separate assignment so a missing hook or threshold fails the step (-e) instead of using defaults.
+          thresholds=$(python3 - <<'PY'
+          import json, shlex
+          hook = {h["name"]: h for h in json.load(open(".factonio/harness.json"))["hooks"]}["code-health"]
+          print(f"export FACTONIO_MAX_CRAP={shlex.quote(repr(hook['max_crap']))}")
+          print(f"export FACTONIO_MAX_CLONE_PERCENT={shlex.quote(repr(hook['max_clone_percent']))}")
+          print(f"export FACTONIO_CHANGED_ONLY={'1' if hook.get('changed_only', True) else '0'}")
+          PY
+          )
+          eval "$thresholds"
+          echo "max_crap=$FACTONIO_MAX_CRAP max_clone_percent=$FACTONIO_MAX_CLONE_PERCENT changed_only=$FACTONIO_CHANGED_ONLY"
+          # PRs diff against the base sha; pushes to main keep the tool's default base (HEAD).
+          if [ -n "$BASE" ]; then export FACTONIO_BASE_REF="$BASE"; fi
+          FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" python3 tools/code_health_check.py --json
 
   result:
     name: CI passed
     # Single required check for branch protection: passes when every job above succeeded or was cleanly skipped.
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    needs: [lint, media, tests, harness]
+    needs: [lint, media, tests, harness, code-health]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

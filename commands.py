@@ -1722,6 +1722,9 @@ def _parser_harness(sub: Any) -> Any:
     )
     p.add_argument("--run-doctor", action="store_true", help="check: also run the Doctor commands.")
     p.add_argument("--run-hooks", action="store_true", help="check: also run declared hooks.")
+    p.add_argument("--parallel-hooks", action="store_true",
+                   help="check: run hooks concurrently (bounded pool, manifest-ordered report); "
+                   "also FACTONIO_PARALLEL_HOOKS=1.")
     p.add_argument("--run-cqs", action="store_true",
                    help="check: run every read_only feature command twice and fail on mutation or divergence.")
     p.add_argument("--cmd", default=None, help="prove-red: command that must pass now and fail at --base; "
@@ -1791,7 +1794,7 @@ def _run_harness(args: Any) -> dict[str, Any]:
     if action == "check":
         return check_harness(
             args.repo, run_doctor=bool(args.run_doctor), run_hooks=bool(args.run_hooks), base_ref=args.base_ref,
-            run_cqs=bool(getattr(args, "run_cqs", False)),
+            run_cqs=bool(getattr(args, "run_cqs", False)), parallel_hooks=bool(getattr(args, "parallel_hooks", False)),
         )
     if action in _HARNESS_RUNNERS:
         return _HARNESS_RUNNERS[action](args)

@@ -121,7 +121,7 @@ tools/
     update-readme-media/     Project-local contributor skill for auto-regenerating & QA'ing README visuals
 pyproject.toml               Ruff (`E9,F,B,C901`, `max-complexity = 10`) and mypy configuration (every production module + every script under `tools/`)
 .github/workflows/
-  ci.yml                     Lint & manifest (compileall, ruff, mypy, node --check, Desktop bundle + `desktop:*` gates, integrity), media freshness, pinned test suite
+  ci.yml                     Lint & manifest (compileall, ruff, mypy, node --check, Desktop bundle + `desktop:*` gates, integrity), media freshness, pinned test suite, parallel harness, coverage-backed code health
 .factonio/
   verify.md, harness.json    Dogfooded Behavior Check Harness: Launch/Doctor/Drive/Evidence/Cleanup, feature map, required hooks
 docs/
@@ -193,7 +193,7 @@ On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bu
 | Type check (every production module + every script under `tools/`) | `uvx mypy` | `uv` or `mypy` |
 | Skill bloat budget | `python3 tools/eval_skills.py bloat skills --fail-on-over-budget` | Python 3.12+ |
 | Standalone eval (no site-packages) | `python3 -S tools/eval_skills.py bloat skills/build --json` | Python 3.12+ |
-| Harness self-check and read-only audit | `hermes factonio harness check "$PWD" --run-doctor --run-hooks --json` and `hermes factonio harness audit "$PWD" --json` (in a throwaway `HERMES_HOME`, see `.factonio/verify.md`) | Hermes Agent |
+| Harness self-check and read-only audit | `hermes factonio harness check "$PWD" --run-doctor --run-hooks --json` (add `--parallel-hooks`, or set `FACTONIO_PARALLEL_HOOKS=1`, to run hooks concurrently in a bounded pool; results keep manifest order; every hook runs with `PYTHONDONTWRITEBYTECODE=1` and throwaway `PYTHONPYCACHEPREFIX` / `MYPY_CACHE_DIR` / `RUFF_CACHE_DIR` directories, so no bytecode or mypy / Ruff cache lands in the checkout) and `hermes factonio harness audit "$PWD" --json` (in a throwaway `HERMES_HOME`, see `.factonio/verify.md`) | Hermes Agent |
 | Desktop JS syntax check | `node --check desktop/plugin.js` | Node 22+ |
 | Desktop bundle freshness and TypeScript gates | `bun run build:desktop -- --check`, `bun run desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` (see [Desktop TypeScript source](#desktop-typescript-source-desktop-src)) | Bun 1.4+ |
 | Manifest, skills & doc links | `uv run --with pyyaml python tools/check_repo_integrity.py` | `uv` (or Python + `pyyaml`) |
@@ -250,8 +250,9 @@ Factonio runs two GitHub Actions workflows:
    - **Lint & manifest:** Runs `compileall`, `uvx ruff check .` and `uvx mypy` (both configured only by `pyproject.toml`), `node --check desktop/plugin.js`, `bun run build:desktop -- --check`, the fast `bun run desktop:*` gates (`typecheck`, `lint`, `arch`, `test`, `health`), and `tools/check_repo_integrity.py`.
    - **README media freshness:** Ensures PRs modifying `desktop/plugin.js`, `desktop-src/` or `tools/capture_readme_media.py` also refresh `docs/images/`, unless the PR carries the `no-visual-change` label.
    - **Test suite on Hermes (shard 1..4/4):** Checks out `NousResearch/hermes-agent` at `HERMES_REF`, syncs with `uv`, and runs all unit and Desktop UI tests across 4 parallel matrix shards (`tools/run_tests.py --shard I/4`), uploading each shard's coverage artifact.
-   - **Verify `.factonio/` harness:** Downloads and combines the 4 coverage shards into `coverage.json`, runs formal negative controls, and executes `hermes factonio harness check --base "$BASE" --run-doctor --run-hooks --run-cqs` (enforcing every required hook once, including differential `desktop-mutation` and coverage-backed `code-health`).
-   - **CI passed:** Single aggregator check required by branch protection on `main`.
+   - **Verify `.factonio/` harness:** Runs in parallel with the test shards (no `needs:`): formal negative controls, the live panel trace, and `hermes factonio harness check --base "$BASE" --run-doctor --run-hooks --parallel-hooks --run-cqs` (every required hook once, concurrently, including differential `desktop-mutation`; `code-health` here uses its static CC floor because no coverage exists yet).
+   - **Coverage-backed code health:** After `tests` (`needs: [tests]`), downloads and combines the 4 coverage shards into `coverage.json` (`coverage==7.8.0`), fails closed unless it resolves production files in the checkout, and runs `tools/code_health_check.py --json` with `FACTONIO_COVERAGE_JSON`, `FACTONIO_BASE_REF="$BASE"` and the `max_crap` / `max_clone_percent` / `changed_only` thresholds read from the `code-health` hook in `.factonio/harness.json`.
+   - **CI passed:** Single aggregator check required by branch protection on `main`; it needs `lint`, `media`, `tests`, `harness` and `code-health`.
 2. **`.github/workflows/hermes-upstream.yml`** (runs daily and on `workflow_dispatch`):
    - Runs the full test suite against `NousResearch/hermes-agent` `main` (or a custom `hermes_ref`) to catch upstream API changes early.
 

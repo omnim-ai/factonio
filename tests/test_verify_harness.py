@@ -1164,6 +1164,255 @@ class TestCommittedHarnessCliCommands(unittest.TestCase):
                 json.loads(out.getvalue())
 
 
+class TestParallelHooks(unittest.TestCase):
+    """Opt-in concurrent hooks (`parallel_hooks` / `--parallel-hooks` / `FACTONIO_PARALLEL_HOOKS`)."""
+
+    HOOKS = [
+        {"name": "slow-hard", "kind": "custom", "command": "slow-hard"},
+        {"name": "soft", "kind": "visual_diff", "command": "soft", "optional": True},
+        {"name": "fast-ok", "kind": "static_check", "command": "fast-ok"},
+        {"name": "hard", "kind": "custom", "command": "hard"},
+    ]
+    # Later manifest hooks finish first, so completion order is the reverse of manifest order.
+    DELAYS = {"slow-hard": 0.3, "soft": 0.2, "fast-ok": 0.1, "hard": 0.0}
+    EXIT = {"slow-hard": 2, "soft": 3, "fast-ok": 0, "hard": 1}
+
+    def _fake_runner(self, barrier: Any = None):
+        import threading
+
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0, "finished": []}
+
+        def fake(command: Any, cwd: Path, timeout: int, env: Any = None) -> dict[str, Any]:
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            try:
+                if barrier is not None:
+                    barrier.wait()
+                time.sleep(self.DELAYS.get(command, 0.05))
+            finally:
+                with lock:
+                    state["active"] -= 1
+                    state["finished"].append(command)
+            code = self.EXIT.get(command, 0)
+            return {"command": command, "ok": code == 0, "exit_code": code, "timed_out": False,
+                    "stdout": command, "stderr": ""}
+
+        return fake, state
+
+    def _run(self, fake: Any, *, cpus: int | None = 8, env: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        from factonio.harness import run_harness_hooks
+
+        environ = {k: v for k, v in os.environ.items() if k != "FACTONIO_PARALLEL_HOOKS"}
+        if env is not None:
+            environ["FACTONIO_PARALLEL_HOOKS"] = env
+        with isolated_hermes_home() as home, mock.patch("factonio.harness._run_command", fake), \
+                mock.patch.dict(os.environ, environ, clear=True), mock.patch("os.cpu_count", return_value=cpus):
+            return run_harness_hooks(home, hooks=[dict(h) for h in self.HOOKS], **kwargs)
+
+    def _assert_manifest_ordered(self, res: dict[str, Any]) -> None:
+        self.assertEqual([r["name"] for r in res["results"]], ["slow-hard", "soft", "fast-ok", "hard"])
+        self.assertEqual([r["stdout"] for r in res["results"]], ["slow-hard", "soft", "fast-ok", "hard"])
+        self.assertEqual(res["failed_required"], ["slow-hard", "hard"])
+        self.assertEqual(res["warnings"], ["Optional hook 'soft' (visual_diff) failed: exit 3"])
+        self.assertEqual((res["ok"], res["ran"], res["passed"]), (False, 4, 1))
+
+    def test_default_is_sequential(self):
+        fake, state = self._fake_runner()
+        res = self._run(fake)
+        self.assertEqual(state["peak"], 1)
+        self.assertEqual(state["finished"], ["slow-hard", "soft", "fast-ok", "hard"])
+        self._assert_manifest_ordered(res)
+
+    def test_parallel_hooks_overlap_and_keep_manifest_order(self):
+        import threading
+
+        # Every hook must be in flight at once to pass the barrier: a sequential run would time out.
+        fake, state = self._fake_runner(threading.Barrier(len(self.HOOKS), timeout=10))
+        parallel = self._run(fake, parallel_hooks=True)
+        self.assertEqual(state["peak"], len(self.HOOKS))
+        self.assertEqual(state["finished"], ["hard", "fast-ok", "soft", "slow-hard"])
+        self._assert_manifest_ordered(parallel)
+        seq_fake, _ = self._fake_runner()
+
+        def untimed(res: dict[str, Any]) -> dict[str, Any]:
+            return {**res, "results": [{k: v for k, v in r.items() if k != "duration_s"} for r in res["results"]]}
+
+        self.assertEqual(untimed(parallel), untimed(self._run(seq_fake)))
+        from factonio.harness.runtime import DEFAULT_HOOK_TIMEOUT
+
+        for entry in parallel["results"]:
+            self.assertGreaterEqual(entry["duration_s"], self.DELAYS[entry["name"]])
+            self.assertEqual(entry["timeout_s"], DEFAULT_HOOK_TIMEOUT)
+
+    def test_parallel_progress_events_are_complete_and_serialized(self):
+        import threading
+
+        lock = threading.Lock()
+        state = {"inside": 0, "overlap": False}
+        events: list[dict[str, Any]] = []
+
+        def progress(event: dict[str, Any]) -> None:
+            with lock:
+                state["inside"] += 1
+                state["overlap"] = state["overlap"] or state["inside"] > 1
+            time.sleep(0.01)
+            events.append(event)
+            with lock:
+                state["inside"] -= 1
+
+        fake, _ = self._fake_runner(threading.Barrier(len(self.HOOKS), timeout=10))
+        self._assert_manifest_ordered(self._run(fake, parallel_hooks=True, progress_cb=progress))
+        self.assertFalse(state["overlap"])
+        self.assertEqual(events[0]["event"], "hooks_planned")
+        self.assertEqual([h["name"] for h in events[0]["hooks"]], [h["name"] for h in self.HOOKS])
+        names = [h["name"] for h in self.HOOKS]
+        for kind in ("hook_started", "hook_finished"):
+            self.assertCountEqual([e["name"] for e in events if e["event"] == kind], names)
+        finished = {e["name"]: e["ok"] for e in events if e["event"] == "hook_finished"}
+        self.assertEqual(finished, {n: self.EXIT[n] == 0 for n in names})
+
+    def test_parallel_progress_callback_failure_is_advisory(self):
+        def boom(event: dict[str, Any]) -> None:
+            raise RuntimeError("display down")
+
+        fake, _ = self._fake_runner()
+        self._assert_manifest_ordered(self._run(fake, parallel_hooks=True, progress_cb=boom))
+
+    def test_parallel_pool_is_bounded_by_cpu_count(self):
+        fake, state = self._fake_runner()
+        self._assert_manifest_ordered(self._run(fake, cpus=2, parallel_hooks=True))
+        self.assertEqual(state["peak"], 2)
+        fake, state = self._fake_runner()
+        self._run(fake, cpus=None, parallel_hooks=True)  # os.cpu_count() may return None
+        self.assertEqual(state["peak"], 1)
+
+    def test_env_opt_in(self):
+        import threading
+
+        for value in ("1", "true", " YES "):
+            with self.subTest(value=value):
+                fake, state = self._fake_runner(threading.Barrier(len(self.HOOKS), timeout=10))
+                self._assert_manifest_ordered(self._run(fake, env=value))
+                self.assertEqual(state["peak"], len(self.HOOKS))
+        for value in ("0", "", "no", "on"):
+            with self.subTest(value=value):
+                fake, state = self._fake_runner()
+                self._run(fake, env=value)
+                self.assertEqual(state["peak"], 1)
+
+    def test_resolve_parallel_hooks(self):
+        from factonio.harness.runtime import resolve_parallel_hooks
+
+        self.assertFalse(resolve_parallel_hooks())
+        self.assertTrue(resolve_parallel_hooks(True))
+        self.assertTrue(resolve_parallel_hooks(True, "0"))
+        for value, want in (("1", True), ("true", True), ("Yes\n", True), ("0", False), ("false", False),
+                            ("", False), (None, False), ("2", False), ("y", False)):
+            with self.subTest(value=value):
+                self.assertIs(resolve_parallel_hooks(False, value), want)
+
+    def test_summarize_hook_results(self):
+        from factonio.harness.runtime import summarize_hook_results
+
+        self.assertEqual(summarize_hook_results([]), {"ok": True, "ran": 0, "passed": 0, "failed_required": [],
+                                                      "warnings": [], "results": []})
+        entries = [
+            {"name": "t", "kind": "custom", "optional": True, "ok": False, "timed_out": True, "exit_code": None},
+            {"name": "p", "kind": "custom", "optional": False, "ok": True, "timed_out": False, "exit_code": 0},
+            {"name": "r", "kind": "mutation", "optional": False, "ok": False, "timed_out": True, "exit_code": None},
+        ]
+        res = summarize_hook_results(entries)
+        self.assertEqual(res["warnings"], ["Optional hook 't' (custom) failed: timed out"])
+        self.assertEqual((res["ok"], res["ran"], res["passed"], res["failed_required"]), (False, 3, 1, ["r"]))
+        self.assertIs(res["results"], entries)
+
+    def test_check_harness_forwards_parallel_hooks(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "ok", "kind": "static_check", "command": "true"}])
+            for flag in (False, True):
+                with self.subTest(parallel_hooks=flag), \
+                        mock.patch("factonio.harness.check.run_harness_hooks",
+                                   return_value={"warnings": [], "failed_required": []}) as run:
+                    check_harness(str(repo), run_hooks=True, parallel_hooks=flag)
+                    self.assertIs(run.call_args.kwargs["parallel_hooks"], flag)
+            real = check_harness(str(repo), run_hooks=True, parallel_hooks=True)
+            self.assertEqual(real["hook_results"]["ran"], 1, real["errors"])
+
+    def test_facade_exports_parallel_helpers(self):
+        from factonio import harness
+        from factonio.harness import resolve_parallel_hooks, summarize_hook_results
+
+        self.assertIs(resolve_parallel_hooks, harness.runtime.resolve_parallel_hooks)
+        self.assertIs(summarize_hook_results, harness.runtime.summarize_hook_results)
+        self.assertLessEqual({"resolve_parallel_hooks", "summarize_hook_results", "run_harness_hooks"},
+                             set(harness.__all__))
+
+    def test_hook_cache_env(self):
+        from factonio.harness.runtime import hook_cache_env
+
+        env = hook_cache_env({"PATH": "/bin"}, "/c/0")
+        self.assertEqual(env, {"PATH": "/bin", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/c/0/pycache",
+                               "MYPY_CACHE_DIR": "/c/0/mypy", "RUFF_CACHE_DIR": "/c/0/ruff"})
+        mine = {"MYPY_CACHE_DIR": "/mine", "PYTHONDONTWRITEBYTECODE": ""}
+        self.assertEqual({k: hook_cache_env(mine, "/c")[k] for k in mine}, mine)
+
+    def test_hooks_leave_no_bytecode_or_caches_in_the_checkout(self):
+        from factonio.harness import run_harness_hooks
+        from factonio.harness.runtime import snapshot_tree
+
+        probe = 'printf "%s|%s|%s" "$PYTHONPYCACHEPREFIX" "$MYPY_CACHE_DIR" "$RUFF_CACHE_DIR"'
+        write_caches = (f'{shlex.quote(sys.executable)} -c "import os; d = os.environ[\'MYPY_CACHE_DIR\']; '
+                        "os.makedirs(d); open(os.path.join(d, 'cache.db'), 'w').close()\"")
+        hooks = [{"name": f"compile-{i}", "kind": "static_check",
+                  "command": f"{shlex.quote(sys.executable)} -W error -m compileall -q ."} for i in range(3)]
+        hooks += [{"name": "probe", "kind": "custom", "command": probe},
+                  {"name": "caches", "kind": "custom", "command": write_caches}]
+        for parallel in (False, True):
+            with self.subTest(parallel_hooks=parallel), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                before = snapshot_tree(repo)
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "MYPY_CACHE_DIR",
+                                    "RUFF_CACHE_DIR", "FACTONIO_PARALLEL_HOOKS")}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    res = run_harness_hooks(repo, hooks=[dict(h) for h in hooks], parallel_hooks=parallel)
+                self.assertEqual((res["ok"], res["passed"]), (True, 5), res["results"])
+                self.assertEqual(snapshot_tree(repo), before)
+                dirs = res["results"][3]["stdout"].split("|")
+                self.assertEqual(len({str(Path(d).parent) for d in dirs}), 1, dirs)
+                self.assertFalse(str(Path(dirs[0]).parent).startswith(str(repo)))
+                self.assertFalse(os.path.lexists(Path(dirs[0]).parent.parent), "hook caches must be removed")
+
+    def test_tool_forwards_parallel_hooks(self):
+        from factonio.agent_tools import register_tools
+
+        with isolated_hermes_home() as home:
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            tool = ctx.tools["factonio_bootstrap_verify"]
+            self.assertEqual(tool["schema"]["parameters"]["properties"]["parallel_hooks"]["type"], "boolean")
+            for args, want in (({"parallel_hooks": True}, True), ({}, False)):
+                with self.subTest(args=args), mock.patch("factonio.agent_tools.check_harness",
+                                                         return_value={"ok": True}) as chk:
+                    tool["handler"]({"action": "check", "repo": str(home), "run_hooks": True, **args})
+                    self.assertIs(chk.call_args.kwargs["parallel_hooks"], want)
+
+    def test_cli_parallel_hooks_flag_is_parsed_and_forwarded(self):
+        run = TestSurfaces()._cli()
+        for argv, want in ((("--parallel-hooks",), True), ((), False)):
+            with self.subTest(argv=argv), isolated_hermes_home() as home, \
+                    mock.patch("factonio.commands.check_harness", return_value={"ok": True}) as chk:
+                code, _, err = run("harness", "check", str(home), "--run-hooks", *argv, "--json")
+                self.assertEqual(code, 0, err)
+                self.assertIs(chk.call_args.kwargs["parallel_hooks"], want)
+                self.assertTrue(chk.call_args.kwargs["run_hooks"])
+
+
 class TestVerificationHarnessInjection(unittest.TestCase):
     def test_harness_playbook_only_reaches_blackbox_card(self):
         from hermes_cli import kanban_db as kb
@@ -1712,8 +1961,9 @@ PUBLIC = (
     "VISUAL_META_KEYS", "audit_harness", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
     "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
-    "render_verify_md", "resolve_holdout_scope", "run_blackbox_layer_a", "run_cqs_checks", "run_harness_hooks", "run_phase_3a_local", "show_harness",
-    "split_sections", "summarize_harness_readonly", "validate_hooks", "validate_sensitivity_probes",
+    "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_blackbox_layer_a", "run_cqs_checks",
+    "run_harness_hooks", "run_phase_3a_local", "show_harness", "split_sections", "summarize_harness_readonly",
+    "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
     "validate_setup_command", "validate_setup_timeout",
 )

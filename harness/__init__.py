@@ -65,9 +65,11 @@ from .markdown import (
 )
 from .runtime import (
     discover_harness as discover_harness,
+    resolve_parallel_hooks as resolve_parallel_hooks,
     run_harness_hooks as run_harness_hooks,
     show_harness as show_harness,
     summarize_harness_readonly as summarize_harness_readonly,
+    summarize_hook_results as summarize_hook_results,
 )
 from .detect import (
     detect_repo_profile as detect_repo_profile,
@@ -193,6 +195,7 @@ __all__ = [
     "prove_red_before_green",
     "render_verify_md",
     "resolve_holdout_scope",
+    "resolve_parallel_hooks",
     "run_blackbox_layer_a",
     "run_cqs_checks",
     "run_phase_3a_local",
@@ -200,6 +203,7 @@ __all__ = [
     "show_harness",
     "split_sections",
     "summarize_harness_readonly",
+    "summarize_hook_results",
     "validate_hooks",
     "validate_sensitivity_probes",
     "validate_setup_command",

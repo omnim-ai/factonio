@@ -975,6 +975,7 @@ def _harness_check(repo: str, args: dict[str, Any]) -> dict[str, Any]:
         run_hooks=bool(args.get("run_hooks", False)),
         base_ref=args.get("base_ref") or None,
         run_cqs=bool(args.get("run_cqs", False)),
+        parallel_hooks=bool(args.get("parallel_hooks", False)),
     )
 
 
@@ -1146,6 +1147,12 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
             },
             "run_doctor": {"type": "boolean", "default": False, "description": "check: also run the Doctor commands."},
             "run_hooks": {"type": "boolean", "default": False, "description": "check: also run declared hooks."},
+            "parallel_hooks": {
+                "type": "boolean",
+                "default": False,
+                "description": "check: run hooks concurrently in a bounded pool (report keeps manifest order); "
+                "also FACTONIO_PARALLEL_HOOKS=1.",
+            },
             "run_cqs": {
                 "type": "boolean",
                 "default": False,

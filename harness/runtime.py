@@ -17,7 +17,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
@@ -630,8 +632,73 @@ def emit_progress(progress_cb: Optional[ProgressCallback], event: dict[str, Any]
         logger.debug("factonio harness: progress callback failed", exc_info=True)
 
 
+def serialized_progress(progress_cb: ProgressCallback) -> ProgressCallback:
+    """``progress_cb`` behind a lock, so concurrent hooks never deliver overlapping events to it."""
+    lock = threading.Lock()
+
+    def locked(event: dict[str, Any]) -> None:
+        with lock:
+            progress_cb(event)
+
+    return locked
+
+
 def _hook_public(hook: dict[str, Any], timeout_s: int) -> dict[str, Any]:
     return {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], "timeout_s": timeout_s}
+
+
+PARALLEL_HOOKS_ENV = "FACTONIO_PARALLEL_HOOKS"
+MAX_PARALLEL_HOOKS = 8
+
+
+def resolve_parallel_hooks(parallel_hooks: bool = False, env_value: Optional[str] = None) -> bool:
+    """Whether hooks run concurrently: the explicit flag, or a `FACTONIO_PARALLEL_HOOKS` value of 1/true/yes."""
+    return bool(parallel_hooks) or (env_value or "").strip().lower() in ("1", "true", "yes")
+
+
+def summarize_hook_results(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The `run_harness_hooks` report of per-hook ``entries``, every list in ``entries`` order."""
+    warnings: list[str] = []
+    failed_required: list[str] = []
+    for entry in entries:
+        if entry["ok"]:
+            continue
+        why = "timed out" if entry["timed_out"] else f"exit {entry['exit_code']}"
+        if entry["optional"]:
+            warnings.append(f"Optional hook {entry['name']!r} ({entry['kind']}) failed: {why}")
+        else:
+            failed_required.append(entry["name"])
+    return {
+        "ok": not failed_required,
+        "ran": len(entries),
+        "passed": sum(1 for e in entries if e["ok"]),
+        "failed_required": failed_required,
+        "warnings": warnings,
+        "results": entries,
+    }
+
+
+HOOK_CACHE_ENV = (("PYTHONPYCACHEPREFIX", "pycache"), ("MYPY_CACHE_DIR", "mypy"), ("RUFF_CACHE_DIR", "ruff"))
+
+
+def hook_cache_env(env: dict[str, str], cache_dir: str) -> dict[str, str]:
+    """``env`` with bytecode and the mypy / Ruff caches redirected below ``cache_dir`` (values already in ``env``
+    win), so hooks — concurrent or not — leave none of them in the checkout."""
+    redirected = {var: os.path.join(cache_dir, sub) for var, sub in HOOK_CACHE_ENV}
+    return {"PYTHONDONTWRITEBYTECODE": "1", **redirected, **env}
+
+
+def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
+                  cache_dir: str, progress_cb: Optional[ProgressCallback]) -> dict[str, Any]:
+    public = _hook_public(hook, hook_timeout)
+    emit_progress(progress_cb, {"event": "hook_started", **public})
+    env = hook_cache_env(hook_env(hook, base_ref) or dict(os.environ), cache_dir)
+    started = time.monotonic()
+    res = facade()._run_command(hook["command"], root, hook_timeout, env)
+    duration = round(time.monotonic() - started, 3)
+    emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": res["ok"] is True, "duration_s": duration})
+    return {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
+            "timeout_s": hook_timeout, "duration_s": duration}
 
 
 def run_harness_hooks(
@@ -642,47 +709,38 @@ def run_harness_hooks(
     timeout: int = DEFAULT_HOOK_TIMEOUT,
     base_ref: Optional[str] = None,
     progress_cb: Optional[ProgressCallback] = None,
+    parallel_hooks: bool = False,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. ``base_ref``
-    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base.
+    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base. ``parallel_hooks``
+    (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order. Each hook
+    gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards.
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
-    best effort) receives ``hooks_planned`` once, then ``hook_started`` / ``hook_finished`` per hook; events carry only
-    the public ``name`` / ``kind`` / ``optional`` / ``timeout_s`` (+ ``ok`` / ``duration_s``), never commands or output."""
+    best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
+    ``hook_finished`` per hook; events carry only the public ``name`` / ``kind`` / ``optional`` / ``timeout_s``
+    (+ ``ok`` / ``duration_s``), never commands or output."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     hook_list = selected_hooks(root, hooks, kinds)
-    timeouts = [int(hook.get("timeout") or timeout) for hook in hook_list]
-    emit_progress(progress_cb, {"event": "hooks_planned",
-                                "hooks": [_hook_public(h, t) for h, t in zip(hook_list, timeouts, strict=True)]})
-    results: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    failed_required: list[str] = []
-    for hook, hook_timeout in zip(hook_list, timeouts, strict=True):
-        public = _hook_public(hook, hook_timeout)
-        emit_progress(progress_cb, {"event": "hook_started", **public})
-        started = time.monotonic()
-        res = facade()._run_command(hook["command"], root, hook_timeout, hook_env(hook, base_ref))
-        duration = round(time.monotonic() - started, 3)
-        entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
-                 "timeout_s": hook_timeout, "duration_s": duration}
-        results.append(entry)
-        emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": res["ok"] is True,
-                                    "duration_s": duration})
-        if not res["ok"]:
-            why = "timed out" if res["timed_out"] else f"exit {res['exit_code']}"
-            if hook["optional"]:
-                warnings.append(f"Optional hook {hook['name']!r} ({hook['kind']}) failed: {why}")
-            else:
-                failed_required.append(hook["name"])
-    return {
-        "ok": not failed_required,
-        "ran": len(results),
-        "passed": sum(1 for r in results if r["ok"]),
-        "failed_required": failed_required,
-        "warnings": warnings,
-        "results": results,
-    }
+    planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
+    emit_progress(progress_cb, {"event": "hooks_planned", "hooks": [_hook_public(h, t) for h, t in planned]})
+    parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
+    if parallel and progress_cb is not None:
+        progress_cb = serialized_progress(progress_cb)
+    with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches:
+
+        def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
+            index, (hook, hook_timeout) = indexed
+            return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)), progress_cb)
+
+        if parallel:
+            workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                entries = list(pool.map(run, enumerate(planned)))
+        else:
+            entries = [run(indexed) for indexed in enumerate(planned)]
+    return summarize_hook_results(entries)
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT) -> dict[str, Any]:
