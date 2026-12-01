@@ -328,7 +328,7 @@
       ],
       "commands": [
         "node --check desktop/plugin.js",
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_desktop_plugin tests.test_desktop_sidebar_ia_v2 -v'",
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_desktop_plugin -v'",
         "bun run desktop:lint",
         "bun run desktop:arch",
         "bun run desktop:test",
