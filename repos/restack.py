@@ -251,12 +251,27 @@ def _rebase_failure(
     }
 
 
+def _tip_is_target(wt: Path, target_ref: str) -> Optional[bool]:
+    """Whether the rebase dropped every PR commit (``HEAD == target_ref``); ``None`` when either is unresolvable."""
+    head, target = verify_commit(wt, "HEAD"), verify_commit(wt, target_ref)
+    if not head or not target:
+        return None
+    return head == target
+
+
 def _rebuild_at_tip(
     wt: Path, target_ref: str, rebuild_cmd: Optional[list[str]], generated_overlap: set[bytes], result: dict[str, Any]
 ) -> Optional[str]:
-    """Re-run the operator rebuild at the rebased tip when generated files overlapped; amend if output changed."""
+    """Re-run the operator rebuild at the rebased tip when generated files overlapped; amend if output changed.
+
+    The tip is never rebuilt when no PR commit survived the rebase: amending would rewrite ``target_ref`` itself.
+    """
     if not rebuild_cmd or result["noop"] or not (generated_overlap or result["generated_rebuilt"]):
         return None
+    at_target = _tip_is_target(wt, target_ref)
+    if at_target is not False:
+        result["generated_rebuilt"] = False
+        return None if at_target else "generated rebuild at the rebased tip failed closed: cannot resolve HEAD or the target base"
     error, changed = run_guarded_rebuild(wt, target_ref, rebuild_cmd, generated_overlap)
     if error is None and changed:
         error = amend_rebuilt_tip(wt)

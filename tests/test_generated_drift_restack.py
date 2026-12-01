@@ -574,13 +574,14 @@ class GenRestackRepo:
     def show(self, rev: str, path: str) -> str:
         return _git(self.origin, "show", f"{rev}:{path}")
 
-    def restack(self) -> tuple[dict[str, Any], Any]:
+    def restack(self, old_base_sha: Optional[str] = None) -> tuple[dict[str, Any], Any]:
         from factonio.repos import restack_pr
         from tests.test_stacked_prs import StackGh, _pr_node
 
         gh = StackGh({7: _pr_node(7, "feat", self.pr_head, "main")})
         with mock.patch("factonio.repos._run_gh", gh):
-            return restack_pr("acme/sample", 7, tenant="acme-sample-t1", card_id="t_orch"), gh
+            res = restack_pr("acme/sample", 7, old_base_sha=old_base_sha, tenant="acme-sample-t1", card_id="t_orch")
+        return res, gh
 
 
 GENERATED_KEYS = (
@@ -757,6 +758,33 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
             self.assertEqual(_git(repo.origin, "rev-list", "--count", f"{repo.main_head}..{head}"), "1")
             self.assertEqual(repo.show(head, "dist/bundle.js"), "A1\n.\n.\n.\n.\nB2\n// rebuilt")
             self.assertEqual(_git(repo.origin, "log", "-1", "--format=%s", head), "pr 0")
+
+    def test_rebase_dropping_every_pr_commit_never_amends_the_target_commit(self):
+        for mode in ("plain", "onto"):
+            with self.subTest(mode=mode), isolated_hermes_home() as home, _git_env():
+                repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"a": "A1", "b": "B2"}, mode="multi")
+                repo.register(repo.command("multi-v2"))
+                old_base = _git(repo.origin, "rev-parse", f"{repo.main_head}~1") if mode == "onto" else None
+                res, _ = repo.restack(old_base)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["rebase_mode"], mode)
+                self.assertEqual(res["generated_overlapping_files"], ["dist/bundle.js"])
+                self.assertEqual((res["new_head_sha"], res["generated_rebuilt"]), (repo.main_head, False))
+                self.assertEqual((repo.origin_ref("main"), repo.origin_ref("feat")), (repo.main_head, repo.main_head))
+                self.assertEqual(repo.runs(), 0)
+                ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", "main", "feat"], cwd=repo.origin)
+                self.assertEqual(ancestry.returncode, 0)
+                self.assertEqual(repo.show(res["new_head_sha"], "dist/bundle.js"), "A1\n.\n.\n.\n.\nB2")
+
+    def test_unresolvable_target_fails_tip_rebuild_closed_without_running_it(self):
+        from factonio.repos.restack import _rebuild_at_tip
+
+        with isolated_hermes_home() as home, _git_env():
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, mode="multi")
+            result = {"noop": False, "generated_rebuilt": True}
+            error = _rebuild_at_tip(repo.local, "origin/missing", repo.command("multi-v2"), {b"dist/bundle.js"}, result)
+            self.assertIn("cannot resolve HEAD or the target base", error or "")
+            self.assertEqual((result["generated_rebuilt"], repo.runs()), (False, 0))
 
     def test_clean_rebase_rebuild_without_output_change_keeps_tip(self):
         with isolated_hermes_home() as home, _git_env():
