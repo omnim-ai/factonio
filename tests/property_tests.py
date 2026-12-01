@@ -1372,5 +1372,71 @@ class TestPhase3aTimingProperties(unittest.TestCase):
             self.assertEqual(g["live"], g["pr_number"] in live_prs and expect_live)
 
 
+TREE_ENTRY = st.one_of(st.tuples(st.just("dir"), st.sampled_from([0o755, 0o700, 0])),
+                       st.tuples(st.just("file"), st.binary(max_size=3), st.sampled_from([0o644, 0o755, 0])),
+                       st.tuples(st.just("link"), SEGMENT), st.just(("error",)))
+TREE = st.one_of(st.none(), st.builds(lambda root, kids: {"": root, **kids},
+                                      st.sampled_from([("dir", 0o755), ("dir", 0), ("link", "x")]),
+                                      st.dictionaries(REL_PATH, TREE_ENTRY, max_size=4)))
+COMMON_SNAPSHOT = st.fixed_dictionaries({"config": st.one_of(st.none(), TREE_ENTRY), "info": TREE, "hooks": TREE})
+WT_PATH = st.builds(lambda a, b: f"/tmp/{a}/factonio-phase3a-wt-{b}", SEGMENT, SEGMENT)
+
+
+class TestGitCommonDirGuardProperties(unittest.TestCase):
+    """`harness.schema` shared git common-dir diff, barrier-safe mutation error and worktree-path scrubbing."""
+
+    schema = _load("harness.schema")
+
+    @BOUNDED
+    @given(snap=COMMON_SNAPSHOT)
+    def test_identical_snapshots_have_no_diff(self, snap: dict[str, Any]) -> None:
+        self.assertEqual(self.schema.diff_git_common_dir_snapshots(snap, dict(snap)), [])
+
+    @BOUNDED
+    @given(before=COMMON_SNAPSHOT, after=COMMON_SNAPSHOT)
+    def test_diff_is_sorted_complete_and_scoped_to_the_surfaces(self, before: dict[str, Any],
+                                                               after: dict[str, Any]) -> None:
+        out = self.schema.diff_git_common_dir_snapshots(before, after)
+        self.assertEqual(out, sorted(set(out)))
+        self.assertEqual(bool(out), before != after)
+        self.assertEqual("config" in out, before["config"] != after["config"])
+        for surf in ("info", "hooks"):
+            mine = [c for c in out if c.startswith(f"{surf}/")]
+            self.assertEqual(bool(mine), before[surf] != after[surf])
+        self.assertTrue(all(c == "config" or c.split("/", 1)[0] in ("info", "hooks") for c in out))
+        self.assertEqual(out, self.schema.diff_git_common_dir_snapshots(after, before))
+
+    @BOUNDED
+    @given(changed=st.lists(st.one_of(st.sampled_from(["config", "info/", "hooks/"]),
+                                      st.builds(lambda s, r: f"{s}/{r}", st.sampled_from(["info", "hooks"]),
+                                                st.one_of(REL_PATH, st.text(max_size=8), HOLDOUT_SPELLINGS))),
+                            max_size=9),
+           source=st.sampled_from(["setup_command", "Doctor, hooks or CQS"]), restored=st.booleans())
+    def test_mutation_error_is_barrier_safe_and_bounded(self, changed: list[str], source: str,
+                                                        restored: bool) -> None:
+        msg = self.schema.format_git_common_dir_mutation_error(changed, source=source, restored=restored)
+        self.assertTrue(msg.startswith(f"{source} mutated the shared git common-dir"))
+        self.assertTrue(vocabulary.is_utf8_text(msg) and msg.isprintable(), repr(msg))
+        self.assertFalse(vocabulary.contains_holdout_reference(msg))
+        self.assertNotIn("..", msg)
+        self.assertEqual(msg.endswith("the pre-run snapshot was restored"), restored)
+        self.assertLessEqual(msg.count(", "), 2 + 4 + 1)
+
+    @BOUNDED
+    @given(paths=st.lists(WT_PATH, min_size=1, max_size=4), parts=st.lists(SAFE_TEXT, min_size=1, max_size=4))
+    def test_scrub_removes_every_worktree_path(self, paths: list[str], parts: list[str]) -> None:
+        nested = [*paths, *(f"{p}/wt" for p in paths)]
+        text = "".join(f"{part}{nested[i % len(nested)]}" for i, part in enumerate(parts))
+        out = self.schema.scrub_worktree_paths(text, nested)
+        self.assertNotIn("factonio-phase3a-wt-", out)
+        self.assertEqual(self.schema.scrub_worktree_paths(out, nested), out)
+
+    @BOUNDED
+    @given(text=SAFE_TEXT)
+    def test_scrub_without_paths_is_identity(self, text: str) -> None:
+        self.assertEqual(self.schema.scrub_worktree_paths(text, []), text)
+        self.assertEqual(self.schema.scrub_worktree_paths(text, [""]), text)
+
+
 if __name__ == "__main__":
     unittest.main()

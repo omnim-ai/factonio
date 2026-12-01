@@ -9,7 +9,14 @@ import re
 from typing import Any, Iterable, Mapping, Optional, Sequence, TypeGuard
 
 from ..validators import validate_full_sha, validate_unit_slug
-from ..vocabulary import DEPRECATED_HOOK_KINDS, HOOK_KINDS as HOOK_KINDS
+from ..vocabulary import (
+    DEPRECATED_HOOK_KINDS,
+    HOOK_KINDS as HOOK_KINDS,
+    contains_holdout_reference,
+    is_utf8_text,
+    redact_holdout_text,
+    scrub_public,
+)
 
 
 HARNESS_DIR_NAME = ".factonio"
@@ -865,3 +872,58 @@ def resolve_unit_scenario_scope(
         return _scope(clean, "flat")
     return _scope(clean, "missing", error=(f"unit_scenarios_missing: no scenario directory for unit '{clean}' in the "
                                            f"unit-partitioned scenario directory"))
+
+
+# --- Phase 3a shared git common-dir guard (`config`, `info/`, `hooks/`) ---------------------------------------------
+
+GIT_COMMON_DIR_SURFACES: tuple[str, ...] = ("config", "info", "hooks")
+MAX_SHOWN_COMMON_DIR_SURFACES = 5
+WORKTREE_PLACEHOLDER = "[worktree]"
+
+
+def _changed_tree_surface(surf: str, before: Any, after: Any) -> list[str]:
+    """Changed entries of one `snapshot_tree` directory surface: ``surf/`` when its root changed type or mode (its
+    unreadable children are not all reported as deleted), else each changed child (``surf/`` when there is none)."""
+    if before == after:
+        return []
+    old, new = before or {}, after or {}
+    if before is not None and after is not None and old.get("") != new.get(""):
+        return [f"{surf}/"]
+    rels = [f"{surf}/{rel}" for rel in old.keys() | new.keys() if rel and old.get(rel) != new.get(rel)]
+    return rels or [f"{surf}/"]
+
+
+def diff_git_common_dir_snapshots(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
+    """Sorted changed common-dir surfaces (``config``, ``info/``, ``info/<rel>``, ``hooks/``, ``hooks/<rel>``)
+    between two `snapshot_git_common_dir` snapshots; ``[]`` when nothing changed."""
+    changed = ["config"] if before.get("config") != after.get("config") else []
+    for surf in GIT_COMMON_DIR_SURFACES[1:]:
+        changed += _changed_tree_surface(surf, before.get(surf), after.get(surf))
+    return sorted(set(changed))
+
+
+def _public_common_dir_surface(name: str) -> str:
+    """``name`` when it is printable UTF-8 text without ``..`` or a holdout reference, else its top-level surface."""
+    top = name.split("/", 1)[0]
+    fallback = top if top == "config" else f"{top}/" if top in GIT_COMMON_DIR_SURFACES else "common-dir"
+    unsafe = not is_utf8_text(name) or not name.isprintable() or ".." in name or contains_holdout_reference(name)
+    return fallback if unsafe or not name.startswith(fallback) else str(scrub_public(name))
+
+
+def format_git_common_dir_mutation_error(changed: Sequence[str], *, source: str, restored: bool) -> str:
+    """Barrier-safe public error naming (at most 5, then ``(+N more)``) the common-dir surfaces ``source`` mutated
+    and whether the pre-run snapshot was restored."""
+    shown = list(dict.fromkeys(_public_common_dir_surface(str(name)) for name in changed))
+    more = len(shown) - MAX_SHOWN_COMMON_DIR_SURFACES
+    names = ", ".join(shown[:MAX_SHOWN_COMMON_DIR_SURFACES]) + (f" (+{more} more)" if more > 0 else "")
+    outcome = ("the pre-run snapshot was restored" if restored
+               else "restoring the pre-run snapshot failed")
+    return redact_holdout_text(f"{source} mutated the shared git common-dir (config, info/, hooks/) of the registered "
+                               f"checkout: {names or 'unknown surface'}; {outcome}")
+
+
+def scrub_worktree_paths(text: str, worktree_paths: Sequence[str]) -> str:
+    """``text`` with every non-empty path in ``worktree_paths`` (longest first) replaced by ``[worktree]``."""
+    for path in sorted({p for p in worktree_paths if isinstance(p, str) and p}, key=lambda p: (-len(p), p)):
+        text = text.replace(path, WORKTREE_PLACEHOLDER)
+    return text
