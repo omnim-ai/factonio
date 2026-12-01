@@ -137,6 +137,25 @@ Updating a model to match an intentional, Specification-authorized promise chang
 - **No shadow policy in adapters:** I/O shells (CLI handlers, HTTP routes, UI components, jobs) must call the pure core instead of re-deriving its domain rules. Flag a rule duplicated or re-implemented in an adapter while the core version is only exercised by unit tests: the shipped path then diverges from the tested one.
 - **Gate & ratchet integrity:** verify no ratchet baseline (`.factonio/architecture_baseline.json`, known-violations files, coverage or CRAP thresholds such as `max_crap` / `max_clone_percent`), property assertion, example bound, model bound or `mutation_proof` was silently loosened to pass. A baseline may only shrink unless `spec.md` authorizes growth; regenerated baselines that absorb new violations are blocking (same countersign rule as the Gate-Integrity Audit).
 
+### Brownfield and external Repositories
+
+Judge the diff against the target Repository's own `AGENTS.md`, contributing guides, lint config, and established architectural idioms, not against Factonio's internal layout. Items 12-13 and git `-z` plumbing are applied where relevant to the diff and Repository stack; `.factonio/` hooks apply only when `.factonio/` exists. A change that follows the Repository's documented convention is not a finding because Factonio would structure it differently.
+
+| Stack | Real finding | False-positive rejection to avoid |
+| --- | --- | --- |
+| Rails | a uniqueness rule enforced only by `validates :x, uniqueness: true` with no unique index, so two concurrent requests both insert (run-prove with two writers) | rejecting business rules that live in an ActiveRecord model or concern because they are not in a separate pure-core module |
+| Django | a state transition checked only in one view while another view or the admin bypasses it; a missing `UniqueConstraint` / `CheckConstraint` for an invariant concurrent writers can break | rejecting model methods, `clean()`, managers, or serializer validation as "shadow policy" when every write path goes through them |
+| React | a permission or pricing rule re-derived inside a component while the tested helper says otherwise | demanding a new store, layer, or folder split when the Repository's hooks/selectors already isolate pure logic |
+| Go | an ignored `error`, a data race (prove with `go test -race`), or SQL built by string concatenation | rejecting explicit `if err != nil` handling, consumer-side interfaces, or package-level functions as missing a core/shell split |
+| Rust | `unwrap()`/`expect()` on fallible input from a trust boundary, or `unsafe` without a stated invariant | asking for runtime validators where newtypes or enums already make the invalid state unrepresentable |
+
+Applicability checks:
+
+- **Item 12 (DB-level constraints):** only when the diff changes a schema, migration, or persisted model; accept the Repository's ORM or migration idiom (`add_index ... unique: true`, `UniqueConstraint`, SQL `CHECK`) as the constraint. No persisted state touched means no item 12 finding.
+- **Item 13 (Pure Core vs Thin Shell):** only when the same rule exists in two places that can diverge (a tested helper and an untested adapter copy). A framework's own controller/model, view/form, or handler/service split already satisfies it.
+- **git `-z` plumbing:** only when the diff shells out to `git` or parses its output.
+- **Missing `AGENTS.md` clean-Worktree setup:** not blocking on its own; note it when the diff adds setup steps (env vars, ports, services) without documenting them.
+
 ## Run-proven findings (long form)
 
 - Every blocking finding includes an executable repro or test command and its observed output (exit code, assertion, stderr). When the code path genuinely cannot be run in your workspace, give the exact trace instead (input -> `file:line` -> `file:line` -> wrong result) and say why it was unrunnable.
