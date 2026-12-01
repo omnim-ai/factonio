@@ -17,6 +17,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import isolated_hermes_home
+from tests._harness_fixtures import _make_repo
 from tests.test_blackbox_layer_a import _harnessed_repo
 from tests.test_verify_harness import _commit_all, _git, _write
 
@@ -658,6 +659,26 @@ class TestPrivateCloneIsolation(_CloneCase):
         present = _git(part, "rev-parse", "origin/main").strip()
         self._assert_pass(self._phase(part, present, base_ref="origin/main"), setup="skipped")
 
+    def test_unnormalized_crlf_text_files_are_a_complete_checkout(self):
+        """A committed CRLF file later covered by a `.gitattributes` `text` rule (never renormalized) reads as
+        modified in `git status`, yet every blob and file is there: harnessed and unharnessed repositories pass."""
+        for label, status in (("harnessed", "pass"), ("unharnessed", "skipped")):
+            with self.subTest(label):
+                home = self.home / label
+                repo = _setup_repo(home)[0] if label == "harnessed" else _make_repo(home)
+                _git(repo, "checkout", "-q", "-b", "crlf")
+                (repo / "legacy.txt").write_bytes(b"one\r\ntwo\r\n")
+                _commit_all(repo, "crlf legacy file")
+                _write(repo, ".gitattributes", "*.txt text\n")
+                _git(repo, "add", ".gitattributes")
+                _git(repo, "commit", "-q", "-m", "text attributes without renormalizing")
+                head = _git(repo, "rev-parse", "HEAD")
+                self.assertRegex(_git(repo, "ls-files", "--eol", "legacy.txt"), r"^i/crlf\s+w/crlf\s+attr/text\s")
+                _git(repo, "checkout", "-q", "-f", "main")
+                res = self._phase(repo, head)
+                self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"], res["public_errors"]),
+                                 ("skipped", status, []))
+
     def test_directory_file_ref_names_never_collide_in_the_private_clone(self):
         """Local `release` + `origin/release/v1` and local `release/v1` + `origin/release` (a ref name that is a
         prefix of another) both pin the remote-tracking base cleanly."""
@@ -678,6 +699,7 @@ class TestPrivateCloneIsolation(_CloneCase):
         self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("fail", "fail"))
         self.assertTrue(res["public_errors"][0].startswith(
             "setup_command moved the pinned base ref refs/heads/main away from "), res["public_errors"])
+        self.assertTrue(res["public_errors"][0].endswith("; Phase 3a failed closed before Doctor, hooks and CQS"))
         self.assertTrue(res["gate_loosening"]["loosened"])
         self.assertTrue(any("'arch'" in f for f in res["gate_loosening"]["findings"]), res["gate_loosening"])
         repo, head = _setup_repo(self.home / "hook", hooks=[{"name": "mover", "kind": "static_check",
@@ -685,8 +707,10 @@ class TestPrivateCloneIsolation(_CloneCase):
         res = self._phase(repo, head)
         self.assertEqual(res["local_layer_a"]["status"], "fail")
         self.assertTrue(res["gate_loosening"]["loosened"])
-        self.assertTrue(any(e.startswith("a Doctor command, hook or CQS command moved the pinned base ref")
-                            for e in res["public_errors"]), res["public_errors"])
+        moved = [e for e in res["public_errors"]
+                 if e.startswith("a Doctor command, hook or CQS command moved the pinned base ref")]
+        self.assertEqual(len(moved), 1, res["public_errors"])
+        self.assertNotIn("failed closed before Doctor", moved[0], "Doctor, hooks and CQS already ran")
 
 
 class TestExcerptOnlyRedaction(_CloneCase):

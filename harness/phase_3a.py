@@ -189,9 +189,13 @@ def _borrow_objects(common_dir: Path, git_dir: Path) -> bool:
 
 def _checkout_complete(wt: Path) -> bool:
     """`git checkout` exits 0 even when it could not write a file whose blob is missing (a blob-filtered partial
-    registered checkout cannot lazily fetch into the private clone): only a tree identical to ``HEAD`` counts."""
-    proc = facade()._git_ro(wt, ["status", "--porcelain=v1", "-z", "--untracked-files=no"], timeout=120)
-    return proc.returncode == 0 and not proc.stdout
+    registered checkout cannot lazily fetch into the private clone): every tracked file must exist and every object
+    of ``HEAD``'s tree must be present. Not `git status`, which also flags unrenormalized CRLF `text` files."""
+    git = facade()._git_ro
+    deleted = git(wt, ["ls-files", "--deleted", "-z"], timeout=120)
+    missing = git(wt, ["rev-list", "--objects", "--missing=print", "--no-walk", "HEAD"], timeout=120)
+    return (deleted.returncode == 0 and not deleted.stdout and missing.returncode == 0
+            and not any(line.startswith("?") for line in missing.stdout.splitlines()))
 
 
 def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
@@ -408,7 +412,7 @@ def _base_moved(work: Path, base_ref: str, base_sha: str, who: str) -> Optional[
     commit), or ``None`` while ``base_ref`` still resolves to ``base_sha``."""
     if resolve_commit(work, base_ref) == base_sha:
         return None
-    return f"{who} moved the pinned base ref {base_ref} away from {base_sha[:12]}; {_FAILED_CLOSED}"
+    return f"{who} moved the pinned base ref {base_ref} away from {base_sha[:12]}"
 
 
 def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
@@ -427,7 +431,7 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
         if why is not None or moved is not None:
             result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
             gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
-            return _setup_failed(result, why or str(moved), hidden, gate)
+            return _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
     flags: dict[str, bool] = {}
     if info.get("mode") != "absent":
         harness = _harness_result(work, base_ref, hidden, progress_cb)
