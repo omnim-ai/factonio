@@ -14,6 +14,7 @@ from .layer_a import (
     harness_flags,
     hook_evidence,
     optional_hook_evidence,
+    parallel_hooks_kwargs,
     public_error,
     remove_temp_dir,
     resolve_holdout_scope,
@@ -203,8 +204,9 @@ def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> 
 def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
                     progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``."""
-    chk = facade().check_harness(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
-                                 progress_cb=progress_cb)
+    checker = facade().check_harness
+    chk = checker(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
+                  progress_cb=progress_cb, **parallel_hooks_kwargs(checker))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True)
     removed = _removed_harness_files(work, base_ref)

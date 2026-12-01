@@ -16,9 +16,10 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _harnessed_repo
+from tests._harness_fixtures import _harnessed_repo, _rendezvous_repo
 from tests.test_verify_harness import TestSurfaces, _commit_all, _copy_tracked_checkout, _make_repo, _write
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -274,6 +275,63 @@ _MISSING_API = ("unit_scenarios_missing: no scenario directory for unit 'api' in
                 "directory")
 _PASS = "print('ok')\n"
 _FAIL = "raise SystemExit(4)\n"
+
+
+class TestLayerAParallelHooks(unittest.TestCase):
+    """Layer A runs the Repository hooks concurrently whenever `check_harness` accepts ``parallel_hooks``."""
+
+    def test_parallel_hooks_kwargs_inspects_the_checker_signature(self):
+        from factonio.harness import check_harness
+        from factonio.harness.layer_a import parallel_hooks_kwargs
+
+        def named(repo_spec: str, *, parallel_hooks: bool = False) -> None: ...
+        def var_kw(repo_spec: str, **kwargs: Any) -> None: ...
+        def fixed(repo_spec: str, *, run_hooks: bool = False) -> None: ...
+
+        self.assertEqual(parallel_hooks_kwargs(check_harness), {"parallel_hooks": True})
+        self.assertEqual(parallel_hooks_kwargs(named), {"parallel_hooks": True})
+        self.assertEqual(parallel_hooks_kwargs(var_kw), {"parallel_hooks": True})
+        self.assertEqual(parallel_hooks_kwargs(fixed), {})
+        self.assertEqual(parallel_hooks_kwargs(None), {})  # uninspectable: fail safe to the sequential default
+
+    def test_rendezvous_hooks_overlap_in_manifest_order_without_checkout_writes(self):
+        from factonio.harness import run_blackbox_layer_a
+
+        with isolated_hermes_home() as home, mock.patch("os.cpu_count", return_value=4):
+            repo, markers = _rendezvous_repo(home)
+            before = _git_state(repo)
+            res = run_blackbox_layer_a(str(repo))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["hook_results"], [{"name": "arch", "ok": True}, {"name": "props", "ok": True}])
+            self.assertEqual([h["name"] for h in res["required_hooks"]], ["arch", "props"])
+            self.assertEqual(sorted(p.name for p in markers.iterdir()), ["arch", "props"])
+            self.assertEqual(_git_state(repo), before)
+
+    def test_forwards_parallel_hooks_and_keeps_fixed_signature_doubles(self):
+        from factonio.harness import check_harness, run_blackbox_layer_a
+
+        seen: list[dict[str, Any]] = []
+
+        def spy(repo_spec: str, **kwargs: Any) -> dict[str, Any]:
+            seen.append(kwargs)
+            return check_harness(repo_spec, **kwargs)
+
+        def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_cqs: bool,
+                  base_ref: Any) -> dict[str, Any]:
+            seen.append({"fixed": True})
+            return check_harness(repo_spec, run_doctor=run_doctor, run_hooks=run_hooks, run_cqs=run_cqs,
+                                 base_ref=base_ref)
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            with mock.patch("factonio.harness.layer_a.check_harness", spy):
+                self.assertTrue(run_blackbox_layer_a(str(repo))["ok"])
+            with mock.patch("factonio.harness.layer_a.check_harness", fixed):
+                res = run_blackbox_layer_a(str(repo))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["layer_a_result"], PASSING_RECEIPT)
+        self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_cqs": True, "base_ref": None,
+                                 "parallel_hooks": True}, {"fixed": True}])
 
 
 class TestUnitScopedHoldoutDirs(unittest.TestCase):

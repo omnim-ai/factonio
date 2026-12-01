@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -80,6 +81,31 @@ def _harnessed_repo(home: Path) -> Path:
     assert res["written"], res
     _commit_all(repo, "harness")
     return repo
+
+
+def _rendezvous_hook(markers: Path, mine: str, theirs: str) -> str:
+    """A hook that drops its own marker, then passes only once the other hook's marker appears (10 s budget),
+    so two such hooks both pass only when they run concurrently."""
+    me, other = shlex.quote(str(markers / mine)), shlex.quote(str(markers / theirs))
+    return (f"touch {me}; i=0; while [ ! -e {other} ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; "
+            f"[ -e {other} ]")
+
+
+def _rendezvous_repo(home: Path) -> tuple[Path, Path]:
+    """``(repo, markers)``: `_make_repo` plus a committed harness whose two required hooks (`arch`, `props`) wait for
+    each other, with the markers written outside the checkout."""
+    from factonio.harness import bootstrap_verify_harness
+
+    markers = home / "rendezvous"
+    markers.mkdir()
+    repo = _make_repo(home)
+    res = bootstrap_verify_harness(str(repo), hooks=[
+        {"name": "arch", "kind": "architecture", "command": _rendezvous_hook(markers, "arch", "props")},
+        {"name": "props", "kind": "property_test", "command": _rendezvous_hook(markers, "props", "arch")},
+    ])
+    assert res["written"], res
+    _commit_all(repo, "harness")
+    return repo, markers
 
 
 def _index_fingerprint(repo: Path) -> tuple[bytes, int]:
