@@ -1,5 +1,5 @@
 import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
-import type { ButtonHTMLAttributes, ReactElement } from 'react'
+import type { ButtonHTMLAttributes, ReactElement, ReactNode } from 'react'
 import { REPOS_QUERY_KEY, invalidateKeys } from '../../api/queries'
 import { EmptyState, useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
 import { Icon, PanelGlyph } from '../../components/Icons'
@@ -8,6 +8,7 @@ import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
 import { CI_PREGATE_TITLES, POLICY_TITLES } from '../../pure/constants'
 import { plural } from '../../pure/formatters'
 import { HARNESS_ICON, describeSaveError, resolvePublishPolicy, summarizeHarnessBadge } from '../../pure/repos'
+import { type InheritSource, designOffSource, hasMoreRight, retriesView } from '../../pure/repoCells'
 import type { Repo, RepoDefaults, ReposPayload } from '../../types/domain'
 import { AuditDrawer } from './AuditDrawer'
 import { RepoEditor } from './RepoEditor'
@@ -20,14 +21,19 @@ type RepoAuditState =
 
 type MaybeText = string | null | undefined
 
+// Inherited defaults read as quiet borderless text; explicit repository overrides as solid pills.
+function InheritedText({ text, title }: { text: string; title: string }) {
+  return <span className="fc-inh" title={title}>
+    {text}
+    <span key="sr" className="fc-sr">{' (inherited)'}</span>
+  </span>
+}
+
 function DesignTag({ value, effective, resolved }: { value: MaybeText; effective: MaybeText; resolved?: MaybeText }) {
   if (value) {
     return <span className="fc-tag fc-tag--set" title="Repository override">{String(value)}</span>
   }
-  return <span className="fc-tag fc-tag--inherit" title={resolved ? `Inherited from global default; resolves to ${resolved}` : 'Inherited from global default'}>
-    {String(effective ?? '—')}
-    <span key="sr" className="fc-sr">{' (inherited)'}</span>
-  </span>
+  return <InheritedText text={String(effective ?? '—')} title={resolved ? `Inherited from global default; resolves to ${resolved}` : 'Inherited from global default'} />
 }
 
 function RigorTag({ value, effective }: { value: MaybeText; effective: string }) {
@@ -39,28 +45,31 @@ function RigorTag({ value, effective }: { value: MaybeText; effective: string })
   </span>
 }
 
-// Policies are non-clearable per-repo values, so they render as plain text with a
-// dot (ask) / ring (auto) instead of the inherited/override `.fc-tag` badges; an
-// unknown value fails closed to `—` with no dot.
-function PolicyPill({ field, label, value }: { field: string; label: string; value: MaybeText }) {
+// Merge and publish policies are non-clearable per-repository values: plain text with a dot (ask) /
+// ring (auto); an unknown value fails closed to `—` with no dot.
+function PolicyValue({ field, value }: { field: string; value: MaybeText }) {
   const v = value == null || value === '' ? null : String(value)
   return <span className="fc-pol" data-field={field} data-pol={v ?? undefined} title={(v && POLICY_TITLES[field]?.[v]) || `${field.replace('_', ' ')}: ${v ?? 'unknown'}`}>
-    <span key="k" className="fc-pol-k">{label}</span>
-    {' '}
     {v ?? '—'}
+  </span>
+}
+
+function RetriesValue({ repo, defaults }: { repo: Repo; defaults: RepoDefaults }) {
+  const v = retriesView(repo, defaults)
+  const set = v.source === 'set'
+  return <span className={set ? 'fc-tag fc-tag--set' : 'fc-inh'} data-field="max_fix_rounds" data-src={v.source} title={set ? 'Max retries · repository override' : 'Max retries · inherited from global default'}>
+    {v.text}
+    {set ? null : <span key="sr" className="fc-sr">{' (inherited)'}</span>}
   </span>
 }
 
 // Clearable CI pre-gate: solid accent dot for an override (hollow ring for `never`), dashed ring when
 // inherited; an unknown effective value fails closed to `—` with no dot.
-function CiPreGatePill({ repo, defaults }: { repo: Repo; defaults: RepoDefaults }) {
-  if (!hasCiPreGate(repo, defaults)) return null
+function CiPreGateValue({ repo, defaults }: { repo: Repo; defaults: RepoDefaults }) {
   const c = resolveGateVerifyOnCi(repo, defaults)
   const v = c.effective
   const src = c.inherited ? ' (inherited)' : ' (repository override)'
   return <span className="fc-pol" data-field="gate_verify_on_ci" data-src={c.inherited ? 'inherit' : 'set'} data-pol={v ?? undefined} title={`CI pre-gate ${v ? CI_PREGATE_TITLES[v] : 'unknown'}${src}`}>
-    <span key="k" className="fc-pol-k">{'CI'}</span>
-    {' '}
     {v ?? '—'}
     {c.inherited ? <span key="sr" className="fc-sr">{' (inherited)'}</span> : null}
   </span>
@@ -90,6 +99,7 @@ function HarnessBadge({ harness, label, audit, auditId, onAudit }: { harness: Re
     {busy ? <span key="s" className="fc-spin" aria-hidden="true" /> : <Icon key="i" name={HARNESS_ICON[b.state]} size={11} />}
     {b.key ? <span key="k" className="fc-harness-k" aria-hidden="true">{b.key}</span> : null}
     <span key="t" className="fc-harness-t" aria-hidden="true">{b.text}</span>
+    <span key="c" className="fc-harness-chev" aria-hidden="true">{'▾'}</span>
     <span key="sr" className="fc-sr">{b.sr}</span>
   </button>
 }
@@ -107,31 +117,45 @@ function repoBranchCell(r: Repo) {
   </td>
 }
 
+const gateRow = (key: string, label: string, value: ReactElement) => [
+  <span key={`${key}-k`} className="fc-gate-k">{label}</span>,
+  <span key={`${key}-v`} className="fc-gate-v">{value}</span>
+]
+
+// Merge Gate stack: label / value rows on one grid, so merge, publish, retries and CI align across rows.
 function repoGatesCell(r: Repo, defaults: RepoDefaults) {
-  const rounds = r.max_fix_rounds
   return <td key="gates" data-field="gates">
-    <div className="fc-cell">
-      <PolicyPill key="m" field="merge_policy" label="merge" value={r.merge_policy} />
-      <PolicyPill key="p" field="publish_policy" label="publish" value={resolvePublishPolicy(r, defaults)} />
-      <span key="r" className="fc-pol fc-pol--n" data-field="max_fix_rounds" title="Max retries">
-        {rounds == null ? '— retries' : plural(rounds, 'retry', 'retries')}
-      </span>
-      <CiPreGatePill key="c" repo={r} defaults={defaults} />
+    <div className="fc-gate">
+      {[
+          ...gateRow('m', 'Merge', <PolicyValue field="merge_policy" value={r.merge_policy} />),
+          ...gateRow('p', 'Publish', <PolicyValue field="publish_policy" value={resolvePublishPolicy(r, defaults)} />),
+          ...gateRow('r', 'Retries', <RetriesValue repo={r} defaults={defaults} />),
+          ...(hasCiPreGate(r, defaults) ? gateRow('c', 'CI', <CiPreGateValue repo={r} defaults={defaults} />) : [])
+        ]}
     </div>
   </td>
 }
 
+function DesignOff({ source }: { source: InheritSource }) {
+  if (source === 'set') {
+    return <span className="fc-tag fc-tag--set" data-field="design_provider" data-off="true" title="Design phase skipped (repository override)">{'Design: off'}</span>
+  }
+  return <span className="fc-inh" data-field="design_provider" data-off="true" title="Design phase skipped (inherited)">
+    {'off'}
+    <span key="sr" className="fc-sr">{' (inherited)'}</span>
+  </span>
+}
+
 function repoDesignCell(r: Repo, defaults: RepoDefaults) {
-  const provider = r.effective_design_provider ?? defaults?.design_provider
+  const off = designOffSource(r, defaults)
   return <td key="design" data-field="design">
-    {provider === 'off'
-        ? <span className="fc-tag fc-tag--off" data-field="design_provider" title={r.design_provider ? 'Design phase skipped (repository override)' : 'Design phase skipped (inherited)'}>
-          {'off'}
-        </span>
+    {off
+        ? <DesignOff source={off} />
         : <div className="fc-cell">
           <span key="p" data-field="design_provider">
-            <DesignTag value={r.design_provider} effective={provider} resolved={r.resolved_design_provider} />
+            <DesignTag value={r.design_provider} effective={r.effective_design_provider ?? defaults?.design_provider} resolved={r.resolved_design_provider} />
           </span>
+          <span key="s" className="fc-cell-sep" aria-hidden="true">{'/'}</span>
           <span key="a" data-field="design_approval">
             <DesignTag value={r.design_approval} effective={r.effective_design_approval ?? defaults?.design_approval} />
           </span>
@@ -194,6 +218,25 @@ function repoDefaultsLine(defaults: RepoDefaults) {
     {repoMono(defaults.default_rigor || 'standard')}
     {hasCiPreGate({}, defaults) ? [' · CI pre-gate ', <b key="ci" className="fc-mono">{resolveGateVerifyOnCi({}, defaults).effective || 'unknown'}</b>] : null}
   </p>
+}
+
+// Horizontal scroll container with a right-edge fade while columns remain off-screen.
+function ReposScroll({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement | null>(null)
+  const [more, setMore] = useState(false)
+  const measure = () => {
+    const el = ref.current
+    const next = !!el && hasMoreRight(el.scrollLeft, el.clientWidth, el.scrollWidth)
+    setMore(cur => (cur === next ? cur : next))
+  }
+  useEffect(measure)
+  useEffect(() => {
+    globalThis.addEventListener?.('resize', measure)
+    return () => globalThis.removeEventListener?.('resize', measure)
+  }, [])
+  return <div className="fc-repos-wrap" data-more={more ? 'true' : undefined}>
+    <div className="fc-repos-scroll" ref={ref} onScroll={measure}>{children}</div>
+  </div>
 }
 
 const repoCol = (c: string) => <col key={c} className={c} />
@@ -271,7 +314,7 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
       out.push(<RepoEditor key={`ed:${r.slug}`} ctx={ctx} repo={r} defaults={defaults} reposQ={reposQ} editorId={editorIdFor(r.slug)} saving={saving} setSaving={setSaving} onClose={() => close(r.slug)} onSaved={() => close(r.slug)} />)
     }
     if (audit) {
-      out.push(<AuditDrawer key={`au:${r.slug}`} repo={r} audit={audit} id={auditIdFor(r.slug)} onRun={() => runAudit(r)} onClose={() => closeAudit(r.slug)} />)
+      out.push(<AuditDrawer key={`au:${r.slug}`} ctx={ctx} repo={r} audit={audit} id={auditIdFor(r.slug)} onRun={() => runAudit(r)} onClose={() => closeAudit(r.slug)} />)
     }
     return out
   }
@@ -285,10 +328,10 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
       </div>
       <span className="fc-legend">
         <span key="s" className="fc-tag fc-tag--set">{'override'}</span>
-        <span key="i" className="fc-tag fc-tag--inherit">{'inherited'}</span>
+        <span key="i" className="fc-inh">{'inherited'}</span>
       </span>
     </div>
-    <div className="fc-repos-wrap">
+    <ReposScroll>
       <table className="fc-table fc-repos">
         <colgroup>
           {['fc-col-repo', 'fc-col-branch', 'fc-col-gates', 'fc-col-design', 'fc-col-rigor', 'fc-col-act'].map(repoCol)}
@@ -297,17 +340,17 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
           <tr>
             <th key="r" scope="col">{'Repository'}</th>
             <th key="b" scope="col">{'Branch'}</th>
-            <th key="g" scope="col" title="Merge policy · publish policy · max retries · CI pre-gate">
-              {'PR gates'}
-              <span key="s" className="fc-th-sub">{'merge · publish · retries · CI'}</span>
-            </th>
+            <th key="g" scope="col" title="Merge policy · publish policy · max retries · CI pre-gate">{'Merge Gate'}</th>
             <th key="d" scope="col" title="Design provider · design approval">{'Design'}</th>
             <th key="g2" scope="col">{'Rigor'}</th>
-            <th key="a" scope="col" className="fc-act">{'Harness & actions'}</th>
+            <th key="a" scope="col" className="fc-act">
+              {'Harness'}
+              <span key="sr" className="fc-sr">{' and actions'}</span>
+            </th>
           </tr>
         </thead>
         <tbody>{rows}</tbody>
       </table>
-    </div>
+    </ReposScroll>
   </div>
 }

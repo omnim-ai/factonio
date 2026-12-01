@@ -2,8 +2,9 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { copyText, openExternalUrl } from '../../api/host'
 import { Icon } from '../../components/Icons'
-import { barrierStr, domSafe, mentionsHoldout, safeEvidence, stripHoldout } from '../../pure/barrier'
+import { barrierStr, domSafe, stripHoldout } from '../../pure/barrier'
 import { BADGED_MODES, TIER1_RESULTS } from '../../pure/constants'
+import { type InspectorRow, inspectorRows } from '../../pure/decisions'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { ROW_TONE, type buildSupersessionChains, humanDecision, scanEvidence } from '../../pure/trail'
 import type { TrailDecision } from '../../types/domain'
@@ -37,26 +38,24 @@ function DhPill({ ctx, pill }: { ctx: PluginContext; pill: EvidencePill }) {
 
 const INSPECTOR_VIEWS = [['fields', 'Fields'], ['json', 'JSON']] as const
 
-function inspectorFields(d: TrailDecision): Array<[string, string, boolean?]> {
-  const ev = d.evidence && typeof d.evidence === 'object' && !Array.isArray(d.evidence) ? safeEvidence(d.evidence) : {}
-  const val = (v: unknown) => (v == null || v === '' ? '—' : typeof v === 'object' ? JSON.stringify(stripHoldout(v)) : String(v))
-  const field = (v: unknown): string => (barrierStr(v) ?? (v == null || v === '' ? '—' : mentionsHoldout(v) ? '[redacted]' : String(v)))
+// `sep` draws the hairline above the first row of a group.
+const kvRows = (rows: InspectorRow[], sep: boolean) => rows.flatMap((r, i) => {
+  const cls = sep && i === 0 ? 'fc-dh-kv-sep' : undefined
   return [
-    ['why', field(d.why), true],
-    ['id', d.id],
-    ['decision', field(d.decision)],
-    ['actor', field(d.actor)],
-    ['card_id', field(d.card_id)],
-    ['tenant', field(d.tenant)],
-    ['repo_slug', field(d.repo_slug)],
-    ['ts', field(d.ts)],
-    ...(d.supersedes_id ? [['supersedes_id', String(d.supersedes_id)] as [string, string]] : []),
-    ...Object.entries(ev).map(([k, v]): [string, string] => [`evidence.${k}`, val(v)])
+    <dt key={`${r.key}-t`} className={cls}>{r.label}</dt>,
+    <dd key={`${r.key}-d`} className={cls} data-k={r.key}>{r.value}</dd>
   ]
+})
+
+// Fields view: evidence first, a hairline, then the labelled record fields.
+function inspectorKv(d: TrailDecision) {
+  const { evidence, meta } = inspectorRows(d)
+  return <dl key="kv" className="fc-dh-kv">
+    {[...kvRows(evidence, false), ...kvRows(meta, evidence.length > 0)]}
+  </dl>
 }
 
 function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }: { ctx: PluginContext; d: TrailDecision; tab: string; onTab: (tab: string) => void; onSupersede: (d: TrailDecision) => void; superseded: boolean }) {
-  const fields = inspectorFields(d)
   const json = JSON.stringify(stripHoldout({ ...d }), null, 2)
   return <div className="fc-dh-insp" id={`insp-${domSafe(d.id)}`} role="region" aria-label="Evidence inspector" onClick={stopClick}>
     <div key="tabs" className="fc-dh-insp-tabs">
@@ -68,7 +67,7 @@ function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }: { ct
       <span className="fc-spacer" />
       <button type="button" className="fc-btn fc-btn--s" data-action="copy-decision-id" onClick={() => copyText(ctx, d.id, 'decision ID')}>
         <Icon name="copy" size={11} />
-        {'Copy id'}
+        {'Copy ID'}
       </button>
       {superseded
             ? null
@@ -79,12 +78,7 @@ function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }: { ct
     </div>
     {tab === 'json'
         ? <pre key="json" className="fc-dh-json">{json}</pre>
-        : <dl key="kv" className="fc-dh-kv">
-          {fields.flatMap(([k, v, prose]) => [
-              <dt key={`${k}-t`}>{k}</dt>,
-              <dd key={`${k}-d`} className={prose ? 'fc-dh-prose' : undefined} data-k={k}>{v}</dd>
-            ])}
-        </dl>}
+        : inspectorKv(d)}
   </div>
 }
 
@@ -180,7 +174,9 @@ function renderRowTitle(d: TrailDecision, title: string, superseded: boolean, hu
   return <h3 className="fc-dh-title" title={d.decision ?? undefined}>
     {title}
     {superseded ? <span key="sr" className="fc-trail-sr">{' (superseded)'}</span> : null}
+    <span key="sep" className="fc-dh-actor-sep" aria-hidden="true" />
     <span key="a" className="fc-dh-actor" data-actor={d.actor || ''}>
+      <span key="sr" className="fc-trail-sr">{' · by '}</span>
       {human ? <Icon key="i" name="person" size={11} /> : null}
       {d.actor || 'unknown'}
     </span>

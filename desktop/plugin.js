@@ -403,17 +403,24 @@ var STYLES = `
 .fc-btn:hover:not(:disabled) { background: var(--ui-row-hover-background); }
 .fc-btn:disabled { opacity: 0.5; cursor: default; }
 .fc-btn:focus-visible, .fc-input:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-.fc-repos-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); }
-.fc-repos { table-layout: fixed; min-width: 720px; }
+.fc-repos-wrap { position: relative; max-width: 100%; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); overflow: hidden; }
+.fc-repos-scroll { overflow-x: auto; max-width: 100%; }
+.fc-repos-wrap::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: 40px; pointer-events: none; border-radius: 0 8px 8px 0; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--ui-bg-elevated) 94%, transparent)); box-shadow: inset -1px 0 0 var(--ui-stroke-secondary); opacity: 0; transition: opacity 0.15s; }
+.fc-repos-wrap[data-more="true"]::after { opacity: 1; }
+.fc-repos { table-layout: fixed; min-width: 900px; }
 .fc-repos tbody tr:last-child > td { border-bottom: 0; }
 .fc-repos th { white-space: normal; line-height: 1.25; vertical-align: bottom; }
 .fc-repos td { vertical-align: middle; }
 .fc-repos tbody tr:not(.fc-repo-ed):hover > td { background: var(--ui-row-hover-background); }
-.fc-col-repo { width: 22%; } .fc-col-branch { width: 9%; } .fc-col-gates { width: 21%; } .fc-col-design { width: 15%; } .fc-col-rigor { width: 10%; } .fc-col-act { width: 23%; }
-.fc-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; min-width: 0; }
-.fc-pol-k { font-family: var(--dt-font-sans); font-weight: 400; color: var(--ui-text-secondary); }
+.fc-col-repo { width: 18%; } .fc-col-branch { width: 128px; } .fc-col-gates { width: 17%; } .fc-col-design { width: 150px; } .fc-col-rigor { width: 96px; }
+.fc-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; }
+.fc-cell-sep { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; color: var(--ui-text-tertiary); }
+.fc-gate { display: grid; grid-template-columns: max-content minmax(0, max-content); justify-content: start; align-items: center; gap: 2px 10px; min-width: 0; }
+.fc-gate-k { font-size: 11px; color: var(--ui-text-secondary); }
+.fc-gate-v { display: flex; align-items: center; min-width: 0; min-height: 18px; }
+.fc-gate .fc-tag { height: 18px; }
+.fc-inh { display: inline-flex; align-items: center; max-width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-pol:not([data-pol])::before { display: none; }
-.fc-tag--off { border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-tertiary); background: transparent; }
 .fc-pol { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; font-family: var(--dt-font-mono); font-size: 11.5px; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-pol::before { content: ""; flex: none; width: 6px; height: 6px; box-sizing: border-box; border-radius: 999px; border: 1.25px solid color-mix(in srgb, var(--ui-text-secondary) 58%, transparent); }
 .fc-pol[data-pol="ask"] { color: var(--ui-text-primary); font-weight: 600; }
@@ -423,27 +430,20 @@ var STYLES = `
 .fc-pol[data-field="gate_verify_on_ci"][data-src="set"][data-pol="never"]::before { background: transparent; border-color: var(--ui-accent); }
 .fc-pol[data-field="gate_verify_on_ci"][data-src="inherit"]::before { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 75%, transparent); }
 .fc-pol[data-field="gate_verify_on_ci"][data-src="inherit"][data-pol="never"]::before { background: transparent; border-color: color-mix(in srgb, var(--ui-text-secondary) 65%, transparent); }
-.fc-th-sub { display: block; font-weight: 400; font-size: 10.5px; color: var(--ui-text-secondary); }
 .fc-num, .fc-act { text-align: right !important; }
+.fc-repos .fc-act { text-align: left !important; }
 .fc-trunc { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-repo-name { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--ui-text-primary); }
 .fc-repo-path { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 10.5px; color: var(--ui-text-secondary); margin-top: 1px; }
 .fc-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; box-sizing: border-box; padding: 0 7px; border-radius: 999px; border: 1px solid transparent; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
-.fc-tag--inherit { border: 1px dashed color-mix(in srgb, var(--ui-text-secondary) 48%, transparent); background: color-mix(in srgb, var(--ui-chat-surface-background) 65%, transparent); color: var(--ui-text-secondary); }
-.fc-tag--inherit .fc-tag-src { font-family: inherit; color: var(--ui-text-secondary); opacity: 0.85; }
 .fc-tag--set { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 15%, transparent); color: var(--ui-text-primary); font-weight: 600; }
 .fc-repos tr[data-editing="true"] > td { background: var(--ui-row-active-background); border-bottom-color: transparent; }
 .fc-repos tr[data-editing="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }
-.fc-repos tr[data-editing="true"] .fc-tag--inherit { background: var(--ui-chat-surface-background); }
 .fc-repo-ed > td { padding: 0; }
-.fc-ed { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 2px 14px 14px 16px; border: 0; min-width: 0; position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box; }
-.fc-ed-id { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11px; color: var(--ui-text-secondary); }
-.fc-ed-id .fc-mono { color: var(--ui-text-primary); }
-.fc-ed-id .fc-ed-h { font-size: 12.5px; font-weight: 600; color: var(--ui-text-primary); }
+.fc-ed { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 12px 14px 14px 16px; border: 0; min-width: 0; position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box; }
 .fc-ed-grid { display: flex; flex-direction: column; gap: 12px; border: 0; margin: 0; padding: 0; min-width: 0; }
 .fc-ed-row { display: grid; gap: 12px 16px; min-width: 0; }
-.fc-ed-row--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.fc-ed-row--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }
 @container (max-width: 640px) { .fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }
 .fc-ed-msg--dirty { color: var(--fc-warn-text); }
@@ -813,7 +813,8 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-harness[data-state="ok"] .fc-sb-ico { color: var(--fc-ok-text); }
 .fc-harness[data-state="error"] { color: var(--fc-warn-text); border-color: color-mix(in srgb, var(--fc-warn) 50%, transparent); background: color-mix(in srgb, var(--fc-warn) 12%, transparent); font-weight: 600; }
 .fc-harness[data-state="error"] .fc-harness-k { color: inherit; font-weight: 400; }
-.fc-harness[data-state="absent"] { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 38%, transparent); color: var(--ui-text-tertiary); }
+.fc-harness[data-state="absent"] { border-color: var(--ui-stroke-tertiary); color: var(--ui-text-tertiary); }
+.fc-harness-chev { flex: none; font-family: var(--dt-font-sans); font-size: 11px; line-height: 1; }
 /* Decision History + control plane (DESIGN.md d_889fc8b89d65: .fc-dh*, .fc-m*, .fc-au*, .fc-md, .fc-sb-appr*, .fc-sb-reeval): host tokens, transparent, currentColor and color-mix only. */
 .fc-spacer { flex: 1 1 auto; }
 .fc-dh .fc-btn, .fc-m .fc-btn, .fc-au .fc-btn, .fc-act-btns .fc-btn { display: inline-flex; align-items: center; gap: 6px; }
@@ -901,6 +902,7 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-dh-phase[data-phase="escape"], .fc-dh-phase[data-phase="watchdog"] { color: var(--ui-text-primary); border-color: var(--ui-stroke-secondary); }
 .fc-dh-body { min-width: 0; }
 .fc-dh-title { margin: 0; font-size: 13px; font-weight: 500; color: var(--ui-text-primary); line-height: 20px; }
+.fc-dh-actor-sep { display: inline-block; width: 1px; height: 12px; margin-left: 8px; vertical-align: -1px; background: var(--ui-stroke-secondary); }
 .fc-dh-actor { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; font-weight: 400; font-size: 11.5px; color: var(--ui-text-tertiary); text-decoration: none; }
 .fc-dh-actor[data-actor="human"] { color: var(--fc-info-text); font-weight: 600; }
 .fc-dh-why { margin: 1px 0 0; font-size: 12px; color: var(--ui-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -934,13 +936,13 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-dh-fold-x { color: var(--fc-info-text); }
 .fc-dh-foldrows { border-top: 1px solid var(--ui-stroke-tertiary); background: color-mix(in srgb, var(--ui-text-tertiary) 3%, transparent); box-shadow: inset 3px 0 0 var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
 .fc-dh-foldrows > .fc-dh-row:last-child { border-bottom: 0; }
-.fc-dh-insp { margin: 0 14px 12px 168px; border: 1px solid var(--ui-stroke-secondary); border-radius: 7px; background: var(--ui-bg-elevated); overflow: hidden; cursor: auto; }
+.fc-dh-insp { margin: 0 14px 12px; border: 1px solid var(--ui-stroke-secondary); border-radius: 7px; background: var(--ui-bg-elevated); overflow: hidden; cursor: auto; }
 .fc-dh-insp-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
 .fc-dh-kv { display: grid; grid-template-columns: 152px minmax(0, 1fr); margin: 0; font-size: 12px; }
 .fc-dh-kv dt, .fc-dh-kv dd { margin: 0; padding: 5px 10px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
 .fc-dh-kv dt { color: var(--ui-text-secondary); font-family: var(--dt-font-mono); font-size: 11px; }
 .fc-dh-kv dd { font-family: var(--dt-font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
-.fc-dh-kv dd.fc-dh-prose { font-family: var(--dt-font-sans); font-size: 12px; }
+.fc-dh-kv .fc-dh-kv-sep { border-top: 1px solid var(--ui-stroke-secondary); }
 .fc-dh-json { margin: 0; padding: 10px; font-family: var(--dt-font-mono); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
 .fc-dh-skel { display: grid; grid-template-columns: 52px 78px minmax(0, 1fr); gap: 12px; padding: 14px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
 .fc-dh-skel span { display: block; height: 10px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-secondary) 18%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
@@ -996,7 +998,7 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-md th { background: var(--ui-row-hover-background); }
 
 .fc-repos td.fc-act { overflow: visible; }
-.fc-act-btns { display: flex; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: 4px; }
+.fc-act-btns { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 8px; }
 .fc-act-btns .fc-harness { flex: 0 1 auto; min-width: 22px; margin: 0; }
 .fc-act-btns .fc-harness-k { display: none; }
 .fc-act-btns .fc-harness-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -1014,7 +1016,11 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-au-grid h4 { margin: 0 0 4px; font-size: 11px; font-weight: 600; color: var(--ui-text-secondary); text-transform: uppercase; letter-spacing: 0.04em; }
 .fc-au-grid ul { margin: 0; padding-left: 16px; font-size: 12px; overflow-wrap: anywhere; }
 .fc-au-grid li { margin: 2px 0; }
-.fc-au-none { margin: 0; font-size: 12px; color: var(--ui-text-tertiary); }
+.fc-au-pass { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; margin: 0; font-size: 11.5px; color: var(--fc-ok-text); }
+.fc-au-pass-i { display: inline-flex; align-items: center; gap: 4px; white-space: pre; }
+.fc-au-cmd { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; vertical-align: middle; }
+.fc-au-cmd code { padding: 1px 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-tertiary); background: var(--ui-bg-elevated); overflow-wrap: anywhere; }
+.fc-au-cmd .fc-btn--s { height: 20px; padding: 0 6px; font-size: 11px; }
 
 .fc-sb-panel { container-type: inline-size; }
 .fc-sb-reeval { flex: none; height: 20px; padding: 0 6px; font-size: 10.5px; color: var(--ui-text-primary); }
@@ -1048,16 +1054,15 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
   .fc-dh-main .fc-dh-end { grid-column: 3; grid-row: 1 / span 2; }
   .fc-dh-fold { grid-template-columns: 44px auto minmax(0, 1fr) auto; }
   .fc-dh-fold .fc-dh-phase { width: auto; }
-  .fc-dh-chain, .fc-dh-insp { margin-left: 70px; }
+  .fc-dh-chain { margin-left: 70px; }
   .fc-dh .fc-trail-sel .fc-input { max-width: 160px; }
 }
 @container (max-width: 640px) {
-  .fc-dh-chain, .fc-dh-insp { margin-left: 14px; }
+  .fc-dh-chain { margin-left: 14px; }
   .fc-dh-fold { grid-template-columns: auto auto minmax(0, 1fr); }
   .fc-dh-fold-x { display: none; }
   .fc-dh-kv { grid-template-columns: minmax(0, 1fr); }
   .fc-dh-kv dt { border-bottom: 0; padding-bottom: 0; }
-  .fc-dh-meta { margin-left: 0; }
   .fc-dh .fc-seg button { padding: 0 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1122,7 +1127,9 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-disc-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; padding: 4px 10px 10px; }
 .fc-disc-body .fc-full { grid-column: 1 / -1; }
 @media (max-width: 480px) { .fc-disc-body { grid-template-columns: minmax(0, 1fr); } }
-.fc-confirm { padding: 8px 10px; border-radius: 7px; background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
+.fc-confirm { padding: 8px 10px; border-radius: 7px; border: 1px solid var(--ui-stroke-secondary); background: var(--ui-chat-surface-background); color: var(--ui-text-primary); }
+.fc-confirm[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-warn) 50%, transparent); background: color-mix(in srgb, var(--fc-warn) 10%, transparent); }
+.fc-hd-attr { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 11.5px; color: var(--ui-text-secondary); }
 .fc-settings { display: flex; flex-direction: column; gap: 14px; max-width: 760px; }
 .fc-settings > .fc-vp { margin-bottom: 0; }
 .fc-aux-note { margin: 0; font-size: 12px; color: var(--ui-text-secondary); }
@@ -1814,11 +1821,6 @@ function describeSaveError(err) {
   const detail = errorDetailText(body);
   return { status, detail: detail || `HTTP ${status}` };
 }
-function rigorHint(draft, defaults) {
-  const effective = draft.default_rigor || defaults?.default_rigor || "standard";
-  const base = RIGOR_HINT[effective] || `Rigor ${effective}.`;
-  return draft.default_rigor ? base : `${base} (inherited)`;
-}
 function ciPreGateBase(effective, rigor) {
   if (effective === "auto") {
     return rigor === "high" ? "High-rigor PRs wait for GitHub CI before AI checks run — this repository is high rigor, so its PRs wait." : "High-rigor PRs wait for GitHub CI before AI checks run; this repository is standard, so automated checks run locally.";
@@ -2389,11 +2391,6 @@ function summarizeTrailAudit(data, error) {
   const byId = auditFindingsById(findings);
   const inspected = typeof data.inspected === "number" && Number.isSafeInteger(data.inspected) && data.inspected >= 0 ? data.inspected : null;
   return { available: true, clean: findings.length === 0, findings, counts, inspected, ids: new Set(byId.keys()), byId };
-}
-var countOrZero = (v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
-function formatDecisionCountMeta({ shown, routineHidden, supersededHidden } = {}) {
-  const hidden = [countOrZero(routineHidden) ? `${countOrZero(routineHidden)} routine` : null, countOrZero(supersededHidden) ? `${countOrZero(supersededHidden)} superseded` : null].filter(Boolean);
-  return `${countOrZero(shown)} shown${hidden.length ? ` · ${hidden.join(" · ")} hidden` : ""}`;
 }
 function trailPath({ tenant, limit = TRAIL_LIMIT, signal, q } = {}) {
   const parts = [];
@@ -4046,6 +4043,84 @@ function OverviewTab({ ctx, range, setRange, modelsQ }) {
   ];
 }
 
+// desktop-src/pure/repoCells.ts
+var retriesText = (n) => posInt(n) ? String(n) : "—";
+function retriesView(repo, defaults) {
+  const own = repo.max_fix_rounds;
+  const global = defaults?.max_fix_rounds;
+  if (!posInt(own))
+    return { text: retriesText(global), source: "inherit" };
+  return { text: retriesText(own), source: own === global ? "inherit" : "set" };
+}
+function designOffSource(repo, defaults) {
+  const provider = repo.effective_design_provider ?? defaults?.design_provider;
+  if (provider !== "off")
+    return null;
+  return repo.design_provider ? "set" : "inherit";
+}
+function rigorFieldHint(draft, defaults) {
+  const effective = draft.default_rigor || defaults?.default_rigor || "standard";
+  return RIGOR_HINT[effective] || `Rigor ${effective}.`;
+}
+var hasMoreRight = (scrollLeft, clientWidth, scrollWidth) => scrollLeft + clientWidth < scrollWidth - 1;
+
+// desktop-src/pure/audit.ts
+var AUDIT_CODE_LABELS = {
+  doc_drift: "Doc drift",
+  harness_gap: "Harness gap",
+  product_regression: "Product regression",
+  harness_audit: "Harness audit",
+  verify_md_only: "Verify notes only",
+  markdown_only: "Verify notes only",
+  gate_loosening: "Gate loosening"
+};
+function humanizeAuditCode(code) {
+  if (typeof code !== "string")
+    return "Unknown";
+  const s = code.trim();
+  if (Object.hasOwn(AUDIT_CODE_LABELS, s))
+    return AUDIT_CODE_LABELS[s];
+  const words = s.replace(/[_\s]+/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : "Unknown";
+}
+function pushSpan(out, code, text) {
+  if (code ? !text.trim() : !text)
+    return;
+  const last = out[out.length - 1];
+  if (!code && last && !last.code)
+    last.text += text;
+  else
+    out.push({ code, text: code ? text.trim() : text });
+}
+function parseInlineCodeSpans(text) {
+  const parts = typeof text === "string" ? text.split("`") : [];
+  const lastClosed = parts.length % 2 === 1 ? parts.length : parts.length - 1;
+  const out = [];
+  parts.forEach((part, i) => pushSpan(out, i % 2 === 1 && i < lastClosed, part));
+  return out;
+}
+var AUDIT_CATEGORIES = [
+  ["drifted", "drifted files", "driftedFiles"],
+  ["stale", "stale invariants", "staleInvariants"],
+  ["gate", "gate loosening", "gateLoosening"],
+  ["manifest", "manifest errors", "manifestErrors"]
+];
+var capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+function auditSections(view) {
+  const passed = [];
+  const sections = [];
+  for (const [key, name, field] of AUDIT_CATEGORIES) {
+    const items = view[field];
+    if (items.length)
+      sections.push({ key, title: capitalize(name), items });
+    else
+      passed.push(`No ${name}`);
+  }
+  if (view.recommendations.length)
+    sections.push({ key: "recs", title: "Recommendations", items: view.recommendations });
+  return { passed, sections };
+}
+
 // desktop-src/views/dashboard/AuditDrawer.tsx
 import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
 function auditBusyInner(repo) {
@@ -4067,7 +4142,7 @@ function auditBusyInner(repo) {
           /* @__PURE__ */ jsx6("code", {
             children: repo.default_branch || "HEAD"
           }),
-          " — read-only, no repo files touched…"
+          " — read-only, no repository files touched…"
         ]
       })
     ]
@@ -4095,26 +4170,93 @@ function auditErrorInner(error, label, btns) {
     }, "h")
   ];
 }
-function auditCard(key, title, items, full) {
-  return /* @__PURE__ */ jsxs6("section", {
-    "data-section": key,
-    className: full ? "fc-au-full" : undefined,
+function AuditItemText({ ctx, text }) {
+  return parseInlineCodeSpans(text).map((span, i) => span.code ? /* @__PURE__ */ jsxs6("span", {
+    className: "fc-au-cmd",
     children: [
-      /* @__PURE__ */ jsx6("h4", {
-        children: full ? title : `${title} · ${items.length}`
+      /* @__PURE__ */ jsx6("code", {
+        children: span.text
       }),
-      items.length ? /* @__PURE__ */ jsx6("ul", {
-        children: items.map((x, i) => /* @__PURE__ */ jsx6("li", {
-          children: x
-        }, i))
-      }) : /* @__PURE__ */ jsx6("p", {
-        className: "fc-au-none",
-        children: "None"
+      /* @__PURE__ */ jsxs6("button", {
+        type: "button",
+        className: "fc-btn fc-btn--s",
+        "data-action": "copy-command",
+        "aria-label": `Copy ${span.text}`,
+        onClick: () => copyText(ctx, span.text, "command"),
+        children: [
+          /* @__PURE__ */ jsx6(Icon, {
+            name: "copy",
+            size: 11
+          }),
+          "Copy"
+        ]
       })
     ]
-  }, key);
+  }, i) : span.text);
 }
-function auditResultInner(result, btns) {
+function auditCard(ctx, section) {
+  return /* @__PURE__ */ jsxs6("section", {
+    "data-section": section.key,
+    className: section.key === "recs" ? "fc-au-full" : undefined,
+    children: [
+      /* @__PURE__ */ jsx6("h4", {
+        children: `${section.title} · ${section.items.length}`
+      }),
+      /* @__PURE__ */ jsx6("ul", {
+        children: section.items.map((x, i) => /* @__PURE__ */ jsx6("li", {
+          children: /* @__PURE__ */ jsx6(AuditItemText, {
+            ctx,
+            text: x
+          })
+        }, i))
+      })
+    ]
+  }, section.key);
+}
+function auditPassStrip(passed) {
+  if (!passed.length)
+    return null;
+  return /* @__PURE__ */ jsx6("p", {
+    className: "fc-au-pass",
+    "data-field": "audit-pass",
+    children: passed.map((p, i) => /* @__PURE__ */ jsxs6("span", {
+      className: "fc-au-pass-i",
+      children: [
+        i ? " · " : null,
+        /* @__PURE__ */ jsx6(Icon, {
+          name: "check",
+          size: 10
+        }),
+        p
+      ]
+    }, p))
+  }, "pass");
+}
+function auditFindings(ctx, v) {
+  if (v.severity === "clean" && !v.recommendations.length) {
+    return /* @__PURE__ */ jsxs6("p", {
+      className: "fc-m-note",
+      children: [
+        /* @__PURE__ */ jsx6(Icon, {
+          name: "check",
+          size: 11
+        }),
+        v.head ? ["Feature map, hooks and invariants match the tree at ", /* @__PURE__ */ jsx6("code", {
+          children: v.head
+        }, "h"), "."] : "Feature map, hooks and invariants match the tree."
+      ]
+    }, "ok");
+  }
+  const { passed, sections } = auditSections(v);
+  return [
+    auditPassStrip(passed),
+    sections.length ? /* @__PURE__ */ jsx6("div", {
+      className: "fc-au-grid",
+      children: sections.map((s) => auditCard(ctx, s))
+    }, "grid") : null
+  ];
+}
+function auditResultInner(ctx, result, btns) {
   const v = formatHarnessAudit(result);
   return [
     /* @__PURE__ */ jsx6("div", {
@@ -4129,39 +4271,23 @@ function auditResultInner(result, btns) {
               name: v.severity === "clean" ? "check" : "attention",
               size: 10
             }),
-            v.severity
+            humanizeAuditCode(v.severity)
           ]
         }),
-        /* @__PURE__ */ jsxs6("span", {
+        /* @__PURE__ */ jsx6("span", {
           className: "fc-chip",
           "data-field": "mode",
-          children: [
-            "mode ",
-            /* @__PURE__ */ jsx6("code", {
-              children: v.mode
-            })
-          ]
+          children: `Mode ${humanizeAuditCode(v.mode)}`
         }),
-        /* @__PURE__ */ jsxs6("span", {
+        /* @__PURE__ */ jsx6("span", {
           className: "fc-chip",
           "data-tone": v.classification === "clean" ? undefined : v.classTone,
           "data-field": "drift",
-          children: [
-            "drift ",
-            /* @__PURE__ */ jsx6("code", {
-              children: v.classification
-            })
-          ]
+          children: `Drift ${humanizeAuditCode(v.classification)}`
         }),
-        /* @__PURE__ */ jsxs6("span", {
+        /* @__PURE__ */ jsx6("span", {
           className: "fc-m-note",
-          children: [
-            "audited just now · logged ",
-            /* @__PURE__ */ jsx6("code", {
-              children: "harness_audit"
-            }),
-            " to trail"
-          ]
+          children: "Audited just now · logged to the Decision Trail"
         }),
         /* @__PURE__ */ jsx6("span", {
           className: "fc-spacer"
@@ -4169,37 +4295,17 @@ function auditResultInner(result, btns) {
         ...btns
       ]
     }, "h"),
-    v.severity === "clean" && !v.recommendations.length ? /* @__PURE__ */ jsxs6("p", {
-      className: "fc-m-note",
-      children: [
-        /* @__PURE__ */ jsx6(Icon, {
-          name: "check",
-          size: 11
-        }),
-        v.head ? ["feature_map, hooks and invariants match the tree at ", /* @__PURE__ */ jsx6("code", {
-          children: v.head
-        }, "h"), "."] : "feature_map, hooks and invariants match the tree."
-      ]
-    }, "ok") : /* @__PURE__ */ jsxs6("div", {
-      className: "fc-au-grid",
-      children: [
-        auditCard("drifted", "Drifted files", v.driftedFiles),
-        auditCard("stale", "Stale invariants", v.staleInvariants),
-        auditCard("gate", "Gate loosening", v.gateLoosening),
-        auditCard("manifest", "Manifest errors", v.manifestErrors),
-        auditCard("recs", "Recommendations", v.recommendations, true)
-      ]
-    }, "grid")
+    auditFindings(ctx, v)
   ];
 }
-function auditInner(repo, audit, label, btns) {
+function auditInner(ctx, repo, audit, label, btns) {
   if (audit.status === "busy")
     return auditBusyInner(repo);
   if (audit.status === "error")
     return auditErrorInner(audit.error || {}, label, btns);
-  return auditResultInner(audit.result, btns);
+  return auditResultInner(ctx, audit.result, btns);
 }
-function AuditDrawer({ repo, audit, onRun, onClose, id }) {
+function AuditDrawer({ ctx, repo, audit, onRun, onClose, id }) {
   const label = repo.repo || repo.slug;
   const btns = [
     /* @__PURE__ */ jsxs6("button", {
@@ -4224,8 +4330,6 @@ function AuditDrawer({ repo, audit, onRun, onClose, id }) {
       children: "Close"
     }, "c")
   ];
-  const inner = auditInner(repo, audit, label, btns);
-  const parts = [];
   return /* @__PURE__ */ jsx6("tr", {
     className: "fc-au-row",
     "data-slug": repo.slug,
@@ -4238,16 +4342,16 @@ function AuditDrawer({ repo, audit, onRun, onClose, id }) {
         "aria-label": `Harness audit result for ${label}`,
         "data-status": audit.status,
         children: [
-          ...parts.concat(inner),
+          auditInner(ctx, repo, audit, label, btns),
           /* @__PURE__ */ jsxs6("p", {
             className: "fc-au-note",
             "data-field": "audit-note",
             children: [
-              "Read-only. The audit reads committed files through ",
+              "Read-only. Compares ",
               /* @__PURE__ */ jsx6("code", {
-                children: ".git/index"
+                children: ".factonio/"
               }, "c"),
-              " and never changes the working tree."
+              " against the committed repository state without modifying any files."
             ]
           }, "note")
         ]
@@ -4450,7 +4554,7 @@ function repoEdFoot({ saving, count, errorCount, apiError, status, onCancel, onR
         "data-action": "reset-edit",
         disabled: saving || count === 0 && errorCount === 0,
         onClick: onReset,
-        children: "Reset"
+        children: "Discard edits"
       }),
       /* @__PURE__ */ jsx7("button", {
         type: "submit",
@@ -4592,7 +4696,7 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
   const status = repoEdMessage(saving, apiError, errorCount, Object.keys(changes));
   const hints = {
     provider: providerHint(draft, defaults),
-    rigor: rigorHint(draft, defaults),
+    rigor: rigorFieldHint(draft, defaults),
     ci: hasCiPreGate(repo, defaults) ? ciPreGateHint(draft, repo, defaults) : null
   };
   const label = repo.repo || repo.slug;
@@ -4617,20 +4721,6 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
           }
         },
         children: [
-          /* @__PURE__ */ jsxs7("div", {
-            className: "fc-ed-id",
-            children: [
-              /* @__PURE__ */ jsx7("b", {
-                className: "fc-ed-h",
-                children: `Editing ${label}`
-              }, "h"),
-              /* @__PURE__ */ jsx7("span", {
-                className: "fc-mono",
-                title: repo.path || "",
-                children: repo.path || "—"
-              }, "p")
-            ]
-          }),
           /* @__PURE__ */ jsxs7("fieldset", {
             className: "fc-ed-grid",
             disabled: saving,
@@ -4652,6 +4742,19 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
 
 // desktop-src/views/dashboard/ReposSection.tsx
 import { jsx as jsx8, jsxs as jsxs8 } from "react/jsx-runtime";
+function InheritedText({ text, title }) {
+  return /* @__PURE__ */ jsxs8("span", {
+    className: "fc-inh",
+    title,
+    children: [
+      text,
+      /* @__PURE__ */ jsx8("span", {
+        className: "fc-sr",
+        children: " (inherited)"
+      }, "sr")
+    ]
+  });
+}
 function DesignTag({ value, effective, resolved }) {
   if (value) {
     return /* @__PURE__ */ jsx8("span", {
@@ -4660,16 +4763,9 @@ function DesignTag({ value, effective, resolved }) {
       children: String(value)
     });
   }
-  return /* @__PURE__ */ jsxs8("span", {
-    className: "fc-tag fc-tag--inherit",
-    title: resolved ? `Inherited from global default; resolves to ${resolved}` : "Inherited from global default",
-    children: [
-      String(effective ?? "—"),
-      /* @__PURE__ */ jsx8("span", {
-        className: "fc-sr",
-        children: " (inherited)"
-      }, "sr")
-    ]
+  return /* @__PURE__ */ jsx8(InheritedText, {
+    text: String(effective ?? "—"),
+    title: resolved ? `Inherited from global default; resolves to ${resolved}` : "Inherited from global default"
   });
 }
 function RigorTag({ value, effective }) {
@@ -4689,26 +4785,34 @@ function RigorTag({ value, effective }) {
     ]
   });
 }
-function PolicyPill({ field, label, value }) {
+function PolicyValue({ field, value }) {
   const v = value == null || value === "" ? null : String(value);
-  return /* @__PURE__ */ jsxs8("span", {
+  return /* @__PURE__ */ jsx8("span", {
     className: "fc-pol",
     "data-field": field,
     "data-pol": v ?? undefined,
     title: v && POLICY_TITLES[field]?.[v] || `${field.replace("_", " ")}: ${v ?? "unknown"}`,
+    children: v ?? "—"
+  });
+}
+function RetriesValue({ repo, defaults }) {
+  const v = retriesView(repo, defaults);
+  const set = v.source === "set";
+  return /* @__PURE__ */ jsxs8("span", {
+    className: set ? "fc-tag fc-tag--set" : "fc-inh",
+    "data-field": "max_fix_rounds",
+    "data-src": v.source,
+    title: set ? "Max retries · repository override" : "Max retries · inherited from global default",
     children: [
-      /* @__PURE__ */ jsx8("span", {
-        className: "fc-pol-k",
-        children: label
-      }, "k"),
-      " ",
-      v ?? "—"
+      v.text,
+      set ? null : /* @__PURE__ */ jsx8("span", {
+        className: "fc-sr",
+        children: " (inherited)"
+      }, "sr")
     ]
   });
 }
-function CiPreGatePill({ repo, defaults }) {
-  if (!hasCiPreGate(repo, defaults))
-    return null;
+function CiPreGateValue({ repo, defaults }) {
   const c = resolveGateVerifyOnCi(repo, defaults);
   const v = c.effective;
   const src = c.inherited ? " (inherited)" : " (repository override)";
@@ -4719,11 +4823,6 @@ function CiPreGatePill({ repo, defaults }) {
     "data-pol": v ?? undefined,
     title: `CI pre-gate ${v ? CI_PREGATE_TITLES[v] : "unknown"}${src}`,
     children: [
-      /* @__PURE__ */ jsx8("span", {
-        className: "fc-pol-k",
-        children: "CI"
-      }, "k"),
-      " ",
       v ?? "—",
       c.inherited ? /* @__PURE__ */ jsx8("span", {
         className: "fc-sr",
@@ -4787,6 +4886,11 @@ Click to audit (read-only).`,
         children: b.text
       }, "t"),
       /* @__PURE__ */ jsx8("span", {
+        className: "fc-harness-chev",
+        "aria-hidden": "true",
+        children: "▾"
+      }, "c"),
+      /* @__PURE__ */ jsx8("span", {
         className: "fc-sr",
         children: b.sr
       }, "sr")
@@ -4818,46 +4922,72 @@ function repoBranchCell(r) {
     })
   }, "branch");
 }
+var gateRow = (key, label, value) => [
+  /* @__PURE__ */ jsx8("span", {
+    className: "fc-gate-k",
+    children: label
+  }, `${key}-k`),
+  /* @__PURE__ */ jsx8("span", {
+    className: "fc-gate-v",
+    children: value
+  }, `${key}-v`)
+];
 function repoGatesCell(r, defaults) {
-  const rounds = r.max_fix_rounds;
   return /* @__PURE__ */ jsx8("td", {
     "data-field": "gates",
-    children: /* @__PURE__ */ jsxs8("div", {
-      className: "fc-cell",
+    children: /* @__PURE__ */ jsx8("div", {
+      className: "fc-gate",
       children: [
-        /* @__PURE__ */ jsx8(PolicyPill, {
+        ...gateRow("m", "Merge", /* @__PURE__ */ jsx8(PolicyValue, {
           field: "merge_policy",
-          label: "merge",
           value: r.merge_policy
-        }, "m"),
-        /* @__PURE__ */ jsx8(PolicyPill, {
+        })),
+        ...gateRow("p", "Publish", /* @__PURE__ */ jsx8(PolicyValue, {
           field: "publish_policy",
-          label: "publish",
           value: resolvePublishPolicy(r, defaults)
-        }, "p"),
-        /* @__PURE__ */ jsx8("span", {
-          className: "fc-pol fc-pol--n",
-          "data-field": "max_fix_rounds",
-          title: "Max retries",
-          children: rounds == null ? "— retries" : plural(rounds, "retry", "retries")
-        }, "r"),
-        /* @__PURE__ */ jsx8(CiPreGatePill, {
+        })),
+        ...gateRow("r", "Retries", /* @__PURE__ */ jsx8(RetriesValue, {
           repo: r,
           defaults
-        }, "c")
+        })),
+        ...hasCiPreGate(r, defaults) ? gateRow("c", "CI", /* @__PURE__ */ jsx8(CiPreGateValue, {
+          repo: r,
+          defaults
+        })) : []
       ]
     })
   }, "gates");
 }
+function DesignOff({ source }) {
+  if (source === "set") {
+    return /* @__PURE__ */ jsx8("span", {
+      className: "fc-tag fc-tag--set",
+      "data-field": "design_provider",
+      "data-off": "true",
+      title: "Design phase skipped (repository override)",
+      children: "Design: off"
+    });
+  }
+  return /* @__PURE__ */ jsxs8("span", {
+    className: "fc-inh",
+    "data-field": "design_provider",
+    "data-off": "true",
+    title: "Design phase skipped (inherited)",
+    children: [
+      "off",
+      /* @__PURE__ */ jsx8("span", {
+        className: "fc-sr",
+        children: " (inherited)"
+      }, "sr")
+    ]
+  });
+}
 function repoDesignCell(r, defaults) {
-  const provider = r.effective_design_provider ?? defaults?.design_provider;
+  const off = designOffSource(r, defaults);
   return /* @__PURE__ */ jsx8("td", {
     "data-field": "design",
-    children: provider === "off" ? /* @__PURE__ */ jsx8("span", {
-      className: "fc-tag fc-tag--off",
-      "data-field": "design_provider",
-      title: r.design_provider ? "Design phase skipped (repository override)" : "Design phase skipped (inherited)",
-      children: "off"
+    children: off ? /* @__PURE__ */ jsx8(DesignOff, {
+      source: off
     }) : /* @__PURE__ */ jsxs8("div", {
       className: "fc-cell",
       children: [
@@ -4865,10 +4995,15 @@ function repoDesignCell(r, defaults) {
           "data-field": "design_provider",
           children: /* @__PURE__ */ jsx8(DesignTag, {
             value: r.design_provider,
-            effective: provider,
+            effective: r.effective_design_provider ?? defaults?.design_provider,
             resolved: r.resolved_design_provider
           })
         }, "p"),
+        /* @__PURE__ */ jsx8("span", {
+          className: "fc-cell-sep",
+          "aria-hidden": "true",
+          children: "/"
+        }, "s"),
         /* @__PURE__ */ jsx8("span", {
           "data-field": "design_approval",
           children: /* @__PURE__ */ jsx8(DesignTag, {
@@ -4957,6 +5092,30 @@ function repoDefaultsLine(defaults) {
         children: resolveGateVerifyOnCi({}, defaults).effective || "unknown"
       }, "ci")] : null
     ]
+  });
+}
+function ReposScroll({ children }) {
+  const ref = useRef(null);
+  const [more, setMore] = useState(false);
+  const measure = () => {
+    const el = ref.current;
+    const next = !!el && hasMoreRight(el.scrollLeft, el.clientWidth, el.scrollWidth);
+    setMore((cur) => cur === next ? cur : next);
+  };
+  useEffect(measure);
+  useEffect(() => {
+    globalThis.addEventListener?.("resize", measure);
+    return () => globalThis.removeEventListener?.("resize", measure);
+  }, []);
+  return /* @__PURE__ */ jsx8("div", {
+    className: "fc-repos-wrap",
+    "data-more": more ? "true" : undefined,
+    children: /* @__PURE__ */ jsx8("div", {
+      className: "fc-repos-scroll",
+      ref,
+      onScroll: measure,
+      children
+    })
   });
 }
 var repoCol = (c) => /* @__PURE__ */ jsx8("col", {
@@ -5063,6 +5222,7 @@ function ReposSection({ ctx, reposQ }) {
     }
     if (audit) {
       out.push(/* @__PURE__ */ jsx8(AuditDrawer, {
+        ctx,
         repo: r,
         audit,
         id: auditIdFor(r.slug),
@@ -5095,15 +5255,14 @@ function ReposSection({ ctx, reposQ }) {
                 children: "override"
               }, "s"),
               /* @__PURE__ */ jsx8("span", {
-                className: "fc-tag fc-tag--inherit",
+                className: "fc-inh",
                 children: "inherited"
               }, "i")
             ]
           })
         ]
       }),
-      /* @__PURE__ */ jsx8("div", {
-        className: "fc-repos-wrap",
+      /* @__PURE__ */ jsx8(ReposScroll, {
         children: /* @__PURE__ */ jsxs8("table", {
           className: "fc-table fc-repos",
           children: [
@@ -5121,16 +5280,10 @@ function ReposSection({ ctx, reposQ }) {
                     scope: "col",
                     children: "Branch"
                   }, "b"),
-                  /* @__PURE__ */ jsxs8("th", {
+                  /* @__PURE__ */ jsx8("th", {
                     scope: "col",
                     title: "Merge policy · publish policy · max retries · CI pre-gate",
-                    children: [
-                      "PR gates",
-                      /* @__PURE__ */ jsx8("span", {
-                        className: "fc-th-sub",
-                        children: "merge · publish · retries · CI"
-                      }, "s")
-                    ]
+                    children: "Merge Gate"
                   }, "g"),
                   /* @__PURE__ */ jsx8("th", {
                     scope: "col",
@@ -5141,10 +5294,16 @@ function ReposSection({ ctx, reposQ }) {
                     scope: "col",
                     children: "Rigor"
                   }, "g2"),
-                  /* @__PURE__ */ jsx8("th", {
+                  /* @__PURE__ */ jsxs8("th", {
                     scope: "col",
                     className: "fc-act",
-                    children: "Harness & actions"
+                    children: [
+                      "Harness",
+                      /* @__PURE__ */ jsx8("span", {
+                        className: "fc-sr",
+                        children: " and actions"
+                      }, "sr")
+                    ]
                   }, "a")
                 ]
               })
@@ -5157,6 +5316,58 @@ function ReposSection({ ctx, reposQ }) {
       })
     ]
   });
+}
+
+// desktop-src/pure/decisions.ts
+var titleCase = (s) => s.replace(/\b\w/g, (ch) => ch.toUpperCase());
+var HUMAN_PHASE_OPTIONS = HUMAN_DECISION_PHASES.map((p) => [p, titleCase(phaseDisplayLabel(p))]);
+var DECISION_PRESET_LABELS = {
+  approve_design: "Approve design",
+  request_design_revision: "Request design revision",
+  override_gate: "Override merge gate",
+  accept_risk: "Accept risk",
+  start_workstream: "Start workstream"
+};
+var decisionPresetOptions = () => DECISION_PRESETS.map((code) => ({ code, label: DECISION_PRESET_LABELS[code] ?? code }));
+var isDecisionPreset = (code) => typeof code === "string" && DECISION_PRESETS.includes(code);
+var isRiskyDecision = (code) => typeof code === "string" && (code.trim().startsWith("override_") || code.trim() === "accept_risk");
+var trimmed = (v) => typeof v === "string" ? v.trim() : "";
+function decisionAttribution(form) {
+  const scope = [trimmed(form.repo), trimmed(form.tenant)].filter(Boolean).join(" / ");
+  return `Logging as human · ${scope || "no repository or workstream"}`;
+}
+function logDecisionDraft(target, tenant) {
+  const draft = decisionDraftFor(target, tenant);
+  const keep = !!target && typeof target.phase === "string" && HUMAN_DECISION_PHASES.includes(target.phase);
+  return { ...draft, phase: keep ? draft.phase : "" };
+}
+function groupRepoFilterOptions(options, registered) {
+  const reg = new Set(registered);
+  return { registered: options.filter((o) => reg.has(o)), other: options.filter((o) => !reg.has(o)) };
+}
+var countOrZero = (v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
+function formatDecisionCountMeta({ shown, routineHidden, supersededHidden } = {}) {
+  const hidden = [[routineHidden, "routine"], [supersededHidden, "superseded"]].filter(([n]) => countOrZero(n)).map(([n, label]) => `${countOrZero(n)} ${label}`);
+  return `${countOrZero(shown)} shown${hidden.length ? ` · ${hidden.join(", ")} hidden` : ""}`;
+}
+var INSPECTOR_META = [
+  ["id", "Decision ID"],
+  ["decision", "Decision"],
+  ["actor", "Actor"],
+  ["card_id", "Card ID"],
+  ["repo_slug", "Repository"],
+  ["tenant", "Workstream"],
+  ["ts", "Timestamp"],
+  ["supersedes_id", "Supersedes"]
+];
+var isBlank = (v) => v == null || typeof v === "string" && !v.trim();
+var evidenceValue = (v) => typeof v === "object" ? JSON.stringify(v) : String(v);
+function inspectorRows(d) {
+  const ev = isPlainRecord(d.evidence) ? safeEvidence(d.evidence) : {};
+  return {
+    evidence: Object.entries(ev).filter(([, v]) => !isBlank(v)).map(([k, v]) => ({ key: `evidence.${k}`, label: `evidence.${k}`, value: evidenceValue(v) })),
+    meta: INSPECTOR_META.filter(([k]) => !isBlank(d[k])).map(([k, label]) => ({ key: k, label, value: mentionsHoldout(d[k]) ? "[redacted]" : String(d[k]) }))
+  };
 }
 
 // desktop-src/views/dashboard/DecisionRow.tsx
@@ -5198,25 +5409,28 @@ function DhPill({ ctx, pill }) {
   });
 }
 var INSPECTOR_VIEWS = [["fields", "Fields"], ["json", "JSON"]];
-function inspectorFields(d) {
-  const ev = d.evidence && typeof d.evidence === "object" && !Array.isArray(d.evidence) ? safeEvidence(d.evidence) : {};
-  const val = (v) => v == null || v === "" ? "—" : typeof v === "object" ? JSON.stringify(stripHoldout(v)) : String(v);
-  const field = (v) => barrierStr(v) ?? (v == null || v === "" ? "—" : mentionsHoldout(v) ? "[redacted]" : String(v));
+var kvRows = (rows, sep) => rows.flatMap((r, i) => {
+  const cls = sep && i === 0 ? "fc-dh-kv-sep" : undefined;
   return [
-    ["why", field(d.why), true],
-    ["id", d.id],
-    ["decision", field(d.decision)],
-    ["actor", field(d.actor)],
-    ["card_id", field(d.card_id)],
-    ["tenant", field(d.tenant)],
-    ["repo_slug", field(d.repo_slug)],
-    ["ts", field(d.ts)],
-    ...d.supersedes_id ? [["supersedes_id", String(d.supersedes_id)]] : [],
-    ...Object.entries(ev).map(([k, v]) => [`evidence.${k}`, val(v)])
+    /* @__PURE__ */ jsx9("dt", {
+      className: cls,
+      children: r.label
+    }, `${r.key}-t`),
+    /* @__PURE__ */ jsx9("dd", {
+      className: cls,
+      "data-k": r.key,
+      children: r.value
+    }, `${r.key}-d`)
   ];
+});
+function inspectorKv(d) {
+  const { evidence, meta } = inspectorRows(d);
+  return /* @__PURE__ */ jsx9("dl", {
+    className: "fc-dh-kv",
+    children: [...kvRows(evidence, false), ...kvRows(meta, evidence.length > 0)]
+  }, "kv");
 }
 function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }) {
-  const fields = inspectorFields(d);
   const json = JSON.stringify(stripHoldout({ ...d }), null, 2);
   return /* @__PURE__ */ jsxs9("div", {
     className: "fc-dh-insp",
@@ -5253,7 +5467,7 @@ function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }) {
                 name: "copy",
                 size: 11
               }),
-              "Copy id"
+              "Copy ID"
             ]
           }),
           superseded ? null : /* @__PURE__ */ jsxs9("button", {
@@ -5274,19 +5488,7 @@ function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded }) {
       tab === "json" ? /* @__PURE__ */ jsx9("pre", {
         className: "fc-dh-json",
         children: json
-      }, "json") : /* @__PURE__ */ jsx9("dl", {
-        className: "fc-dh-kv",
-        children: fields.flatMap(([k, v, prose]) => [
-          /* @__PURE__ */ jsx9("dt", {
-            children: k
-          }, `${k}-t`),
-          /* @__PURE__ */ jsx9("dd", {
-            className: prose ? "fc-dh-prose" : undefined,
-            "data-k": k,
-            children: v
-          }, `${k}-d`)
-        ])
-      }, "kv")
+      }, "json") : inspectorKv(d)
     ]
   });
 }
@@ -5399,10 +5601,18 @@ function renderRowTitle(d, title, superseded, human) {
         className: "fc-trail-sr",
         children: " (superseded)"
       }, "sr") : null,
+      /* @__PURE__ */ jsx9("span", {
+        className: "fc-dh-actor-sep",
+        "aria-hidden": "true"
+      }, "sep"),
       /* @__PURE__ */ jsxs9("span", {
         className: "fc-dh-actor",
         "data-actor": d.actor || "",
         children: [
+          /* @__PURE__ */ jsx9("span", {
+            className: "fc-trail-sr",
+            children: " · by "
+          }, "sr"),
           human ? /* @__PURE__ */ jsx9(Icon, {
             name: "person",
             size: 11
@@ -5790,12 +6000,82 @@ function appendedDecisionOf(result) {
   const decision = result && typeof result === "object" && "decision" in result ? result.decision : null;
   return decision && typeof decision === "object" ? decision : null;
 }
-var decisionModalCopy = (target) => target ? { title: "Supersede decision", sub: "Record a correction. The original stays in the trail, shown struck through beneath yours." } : { title: "Log decision", sub: "Record a human decision in the trail." };
+var decisionModalCopy = (target) => target ? { title: "Supersede decision", sub: "Record a correction. The original stays in the Decision Trail, shown struck through beneath yours." } : { title: "Log decision", sub: "Record a human decision in the Decision Trail." };
+var CUSTOM_DECISION = "__custom";
+function decisionPickerHint(value, custom) {
+  if (custom)
+    return "A short code without spaces, e.g. override_gate.";
+  return value ? ["Recorded as ", /* @__PURE__ */ jsx11("code", {
+    children: value
+  }, "c")] : "Pick a preset, or Custom code… for anything else.";
+}
+function DecisionPicker({ value, custom, disabled, error, onPick, onCode }) {
+  const describedBy = error ? "fc-hd-decision-e" : "fc-hd-decision-h";
+  return /* @__PURE__ */ jsxs11("div", {
+    className: "fc-field",
+    "data-field": "decision",
+    children: [
+      /* @__PURE__ */ jsx11("label", {
+        htmlFor: "fc-hd-decision_preset",
+        children: "Decision"
+      }),
+      /* @__PURE__ */ jsx11("select", {
+        id: "fc-hd-decision_preset",
+        name: "decision_preset",
+        className: "fc-input",
+        disabled,
+        value: custom ? CUSTOM_DECISION : isDecisionPreset(value) ? value : "",
+        "aria-invalid": error && !custom ? "true" : undefined,
+        "aria-describedby": describedBy,
+        onChange: (ev) => onPick(ev?.target?.value ?? ""),
+        children: [
+          /* @__PURE__ */ jsx11("option", {
+            value: "",
+            children: "Choose a decision…"
+          }, "__none"),
+          ...decisionPresetOptions().map((o) => /* @__PURE__ */ jsx11("option", {
+            value: o.code,
+            children: o.label
+          }, o.code)),
+          /* @__PURE__ */ jsx11("option", {
+            value: CUSTOM_DECISION,
+            children: "Custom code…"
+          }, CUSTOM_DECISION)
+        ]
+      }),
+      custom ? /* @__PURE__ */ jsx11("input", {
+        id: "fc-hd-decision",
+        name: "decision",
+        className: "fc-input fc-mono",
+        type: "text",
+        spellCheck: false,
+        autoComplete: "off",
+        placeholder: "override_gate",
+        "aria-label": "Decision code",
+        disabled,
+        "aria-invalid": error ? "true" : undefined,
+        "aria-describedby": describedBy,
+        value,
+        onChange: (ev) => onCode(ev?.target?.value ?? "")
+      }) : null,
+      error ? /* @__PURE__ */ jsx11("span", {
+        className: "fc-field-err",
+        id: "fc-hd-decision-e",
+        children: error
+      }) : /* @__PURE__ */ jsx11("span", {
+        className: "fc-field-hint",
+        id: "fc-hd-decision-h",
+        children: decisionPickerHint(value, custom)
+      })
+    ]
+  });
+}
 var hasDecisionContext = (target) => !!(target && (target.repo_slug || target.tenant || target.card_id));
 function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, onAppended }) {
-  const [form, setForm] = useState(() => decisionDraftFor(target, tenant));
+  const [form, setForm] = useState(() => logDecisionDraft(target, tenant));
   const [tried, setTried] = useState(false);
   const [moreOpen, setMoreOpen] = useState(() => hasDecisionContext(target));
+  const [custom, setCustom] = useState(() => !!form.decision && !isDecisionPreset(form.decision));
   const [state, run] = useAction();
   const phaseRef = useRef(null);
   const goRef = useRef(null);
@@ -5805,6 +6085,11 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
   const errors = tried ? validateDecisionDraft(form) : {};
   const set = (k, v) => setForm((prev) => ({ ...prev, [k]: v }));
   const ready = isDecisionReady(form);
+  const pickDecision = (choice) => {
+    const toCustom = choice === CUSTOM_DECISION;
+    setCustom(toCustom);
+    set("decision", toCustom ? "" : choice);
+  };
   const revealOptionalError = (found) => {
     const optionalErr = OPTIONAL_DECISION_FIELDS.find((k) => found[k]);
     if (!optionalErr)
@@ -5861,7 +6146,6 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
   const input = (extra = {}) => (props) => /* @__PURE__ */ jsx11("input", {
     ...props,
     ref: extra.ref,
-    list: extra.list,
     className: `fc-input${extra.mono ? " fc-mono" : ""}`,
     type: "text",
     spellCheck: false,
@@ -5945,20 +6229,27 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
               ...props,
               ref: phaseRef,
               className: "fc-input",
-              children: HUMAN_DECISION_PHASES.map((p) => /* @__PURE__ */ jsx11("option", {
-                value: p,
-                children: phaseDisplayLabel(p)
-              }, p))
+              children: [
+                /* @__PURE__ */ jsx11("option", {
+                  value: "",
+                  children: "Select phase…"
+                }, "__none"),
+                ...HUMAN_PHASE_OPTIONS.map(([v, l]) => /* @__PURE__ */ jsx11("option", {
+                  value: v,
+                  children: l
+                }, v))
+              ]
             })),
-            field("decision", "Decision", input({ mono: true, placeholder: "override_gate", list: "fc-hd-decision-presets" }))
+            /* @__PURE__ */ jsx11(DecisionPicker, {
+              value: form.decision,
+              custom,
+              disabled: busy,
+              error: errors.decision,
+              onPick: pickDecision,
+              onCode: (code) => set("decision", code)
+            }, "decision")
           ]
         }, "g1"),
-        /* @__PURE__ */ jsx11("datalist", {
-          id: "fc-hd-decision-presets",
-          children: DECISION_PRESETS.map((v) => /* @__PURE__ */ jsx11("option", {
-            value: v
-          }, v))
-        }, "dl"),
         field("why", "Why", textarea(3, { placeholder: "The reason a future reader needs" })),
         /* @__PURE__ */ jsxs11("details", {
           className: "fc-disc",
@@ -5994,15 +6285,27 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
               children: [
                 field("result", "Result", input({ placeholder: "approved", ref: refFor("result") })),
                 field("card_id", "Card ID", input({ mono: true, placeholder: "t_…", ref: refFor("card_id") })),
-                field("repo", "Repo", choice(repoOpts, form.repo, (o) => o, "None")),
+                field("repo", "Repository", choice(repoOpts, form.repo, (o) => o, "None")),
                 field("tenant", "Workstream", choice(tenantOpts, form.tenant, (o) => o, "None")),
                 field("evidence", "Evidence JSON", textarea(3, { mono: true, placeholder: '{"pr_number": 44}', ref: refFor("evidence") }), { hint: "A JSON object, up to 16 KB.", full: true })
               ]
             }, "b")
           ]
         }, "more"),
+        /* @__PURE__ */ jsxs11("p", {
+          className: "fc-hd-attr",
+          "data-field": "attribution",
+          children: [
+            /* @__PURE__ */ jsx11(Icon, {
+              name: "person",
+              size: 11
+            }),
+            decisionAttribution(form)
+          ]
+        }, "attr"),
         /* @__PURE__ */ jsxs11("label", {
           className: "fc-chk fc-chk--wrap fc-confirm",
+          "data-tone": isRiskyDecision(form.decision) ? "warn" : undefined,
           children: [
             /* @__PURE__ */ jsx11("input", {
               type: "checkbox",
@@ -6012,7 +6315,7 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
               onChange: (ev) => set("confirm", !!ev?.target?.checked)
             }),
             /* @__PURE__ */ jsx11("span", {
-              children: "I confirm this logs a permanent decision attributed to me."
+              children: "I confirm this decision is attributed to me in the Decision Trail (append-only; can be superseded later)."
             })
           ]
         }, "ok")
@@ -6029,7 +6332,7 @@ function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }) {
   return /* @__PURE__ */ jsxs12("div", {
     className: "fc-dh-audit",
     role: "region",
-    "aria-label": "Trail audit findings",
+    "aria-label": "Decision Trail audit findings",
     children: [
       /* @__PURE__ */ jsxs12("button", {
         type: "button",
@@ -6057,7 +6360,7 @@ function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }) {
           }, "c"),
           /* @__PURE__ */ jsx12("span", {
             className: "fc-m-note",
-            children: `trail --audit${audit.inspected != null ? ` · ${audit.inspected.toLocaleString("en-US")} inspected` : ""}`
+            children: audit.inspected != null ? `${audit.inspected.toLocaleString("en-US")} inspected` : ""
           }, "m"),
           /* @__PURE__ */ jsx12(Icon, {
             name: "chev",
@@ -6116,6 +6419,10 @@ function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }) {
 
 // desktop-src/views/dashboard/TrailFilterBar.tsx
 import { jsx as jsx13, jsxs as jsxs13 } from "react/jsx-runtime";
+var optionGroup = (label, opts) => opts.length ? /* @__PURE__ */ jsx13("optgroup", {
+  label,
+  children: opts
+}, label) : null;
 function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets, wsOptionLabel, onPreset, onQuery, onFilter, onShowSup }) {
   const { preset, q, repo, tenant, phase, showSup } = filters;
   const { visible, routineHidden, supersededHidden, attnN, scopeN, phaseN } = counts;
@@ -6143,6 +6450,8 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
     ...extra,
     children: l
   }, v || "__all");
+  const repoGroups = groupRepoFilterOptions(facets.repoOpts, facets.registeredRepos);
+  const meta = loading ? "Loading…" : hasData ? formatDecisionCountMeta({ shown: visible, routineHidden: preset === "key" ? routineHidden : 0, supersededHidden: showSup ? 0 : supersededHidden }) : "";
   const phaseGroups = [...TRAIL_PHASE_OPTGROUPS, ...facets.extraPhases.length ? [["Other", facets.extraPhases]] : []];
   return /* @__PURE__ */ jsxs13("div", {
     className: "fc-dh-bar fc-trail-bar",
@@ -6210,13 +6519,23 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
                 })
               }, "x") : null
             ]
-          })
+          }),
+          /* @__PURE__ */ jsx13("span", {
+            className: "fc-dh-meta",
+            "aria-live": "polite",
+            "data-field": "shown",
+            children: meta
+          }, "meta")
         ]
       }, "r1"),
       /* @__PURE__ */ jsxs13("div", {
         className: "fc-dh-row2",
         children: [
-          select("fc-trail-repo", "repo", "Repository", [opt("", "All repos"), ...facets.repoOpts.map((r) => opt(r, r))], repo),
+          select("fc-trail-repo", "repo", "Repository", [
+            opt("", "All repositories"),
+            optionGroup("Registered", repoGroups.registered.map((r) => opt(r, r))),
+            optionGroup("Other in trail", repoGroups.other.map((r) => opt(r, r)))
+          ], repo),
           select("fc-trail-ws", "tenant", "Workstream", [opt("", "All workstreams"), ...facets.tenantOpts.map((t) => opt(t, wsOptionLabel(t)))], tenant),
           select("fc-trail-phase", "phase", "Phase", [
             opt("", `All phases (${scopeN})`),
@@ -6240,13 +6559,7 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
               }),
               "Show superseded"
             ]
-          }, "sup"),
-          /* @__PURE__ */ jsx13("span", {
-            className: "fc-dh-meta",
-            "aria-live": "polite",
-            "data-field": "shown",
-            children: loading ? "Loading…" : hasData ? formatDecisionCountMeta({ shown: visible, routineHidden: preset === "key" ? routineHidden : 0, supersededHidden: showSup ? 0 : supersededHidden }) : ""
-          }, "meta")
+          }, "sup")
         ]
       }, "r2")
     ]
@@ -6265,7 +6578,7 @@ function TrailHeader({ headingRef, hasData, loading, audit, total, onLog }) {
           /* @__PURE__ */ jsx14("h2", {
             id: "fc-trail-h",
             ref: headingRef,
-            children: "Decision History"
+            children: "Decision Trail"
           }),
           /* @__PURE__ */ jsx14("p", {
             className: "fc-sec-sub",
@@ -6280,7 +6593,7 @@ function TrailHeader({ headingRef, hasData, loading, audit, total, onLog }) {
             className: "fc-chip",
             "data-tone": "ok",
             "data-field": "audit-clean",
-            title: "trail --audit: 0 findings",
+            title: "Decision Trail audit: 0 findings",
             children: [
               /* @__PURE__ */ jsx14(Icon, {
                 name: "shieldOk",
@@ -6407,7 +6720,7 @@ function DhSkeleton() {
   }, i);
   return [row(0, 40, 82), row(1, 34, 70), row(2, 46, 88), row(3, 30, 64), row(4, 38, 76), /* @__PURE__ */ jsx15("span", {
     className: "fc-trail-sr",
-    children: "Loading decision history…"
+    children: "Loading the Decision Trail…"
   }, "sr")];
 }
 function TrailLedger({ state, visible, shown, limit, total, loadedN, allN, folds, reveal, chips, rowProps, onFold, onMore, onClear }) {
@@ -6432,7 +6745,7 @@ function TrailLedger({ state, visible, shown, limit, total, loadedN, allN, folds
           children: "No decisions yet"
         }),
         /* @__PURE__ */ jsx15("p", {
-          children: "Gates, pivots and overrides are appended to trail.db as workstreams run. You can log a human decision now, or inspect the ledger from a terminal:"
+          children: "Gates, pivots and overrides are appended to the Decision Trail as workstreams run. You can log a human decision now, or inspect it from a terminal:"
         }),
         /* @__PURE__ */ jsx15("div", {
           className: "fc-step-cmd",
@@ -6730,7 +7043,7 @@ function trailAlert(query, hasData, onRetry) {
           }, "r"), " returned ", /* @__PURE__ */ jsx16("span", {
             className: "fc-mono",
             children: String(errStatus)
-          }, "s"), "."] : " The trail endpoint could not be reached.",
+          }, "s"), "."] : " The Decision Trail could not be reached.",
           " Nothing was changed."
         ]
       }),
@@ -6836,7 +7149,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     ])].filter((t) => !mentionsHoldout(t)).sort();
     const knownPhases = new Set(TRAIL_PHASE_ORDER);
     const extraPhases = [...new Set([...all.map((d) => d.phase).filter(isTruthyText), ...phase ? [phase] : []])].filter((p) => !knownPhases.has(p) && !mentionsHoldout(p)).sort();
-    return { repoOpts, tenantOpts, extraPhases };
+    return { repoOpts, registeredRepos: registered.map((r) => r?.slug).filter(isTruthyText), tenantOpts, extraPhases };
   }, [all, registered, summary.by_tenant, repo, tenant, phase]);
   const byTenantRows = useMemo(() => groupBy(all.filter((d) => d.tenant), (d) => d.tenant), [all]);
   const modeKind = useMemo(() => {
@@ -8642,8 +8955,8 @@ function sidebarCards(scoped, byTenant, filter) {
     return [...scoped];
   return scoped.filter((c) => statusBucket(c, byTenant.get(c.tenant || "") || []) !== "done");
 }
-var capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
-var initiativeBadge = (badge) => badge ? { tone: "warn", text: capitalize(badge.text) } : null;
+var capitalize2 = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+var initiativeBadge = (badge) => badge ? { tone: "warn", text: capitalize2(badge.text) } : null;
 function spineUnit(u) {
   const gate = u.flow.gate.label === "Publish" ? { ...u.flow.gate, label: "Publish PR" } : u.flow.gate;
   const human = u.state === "human";
@@ -9671,7 +9984,7 @@ function designRecordedBanner(recorded) {
       "by you · just now",
       id ? [" · ", /* @__PURE__ */ jsx29("code", {
         children: id
-      }, "c"), " appended to trail.db"] : null
+      }, "c"), " logged to the Decision Trail"] : null
     ]
   });
 }
@@ -12430,6 +12743,7 @@ var desktop_src_default = {
 export {
   activeVerifyLanes,
   archiveErrorText,
+  auditSections,
   buildSupersessionChains,
   canArchiveWorkstream,
   ciPreGateHint,
@@ -12437,23 +12751,30 @@ export {
   computeUnitRounds,
   computeWorkstreamArenas,
   computeWorkstreamPanels,
+  decisionAttribution,
   decisionMatchesQuery,
+  decisionPresetOptions,
   desktop_src_default as default,
   deliveryUnitKey,
   describeSaveError,
   designApprovalState,
+  designOffSource,
   evidencePills,
   filterCards,
   foldRoutineDecisions,
   formatDecisionCountMeta,
   formatHarnessAudit,
   formatReplyPrompt,
+  groupRepoFilterOptions,
   groupTrailRows,
   hasCustomModelSource,
   humanDecisionBody,
+  humanizeAuditCode,
+  inspectorRows,
   isAttentionDecision,
   isCompactArena,
   isCompactPanel,
+  isRiskyDecision,
   isRoutineDecision,
   isSupersededVerdict,
   isUnitMerged,
@@ -12462,6 +12783,7 @@ export {
   matchStatus,
   mergedVerifyFallback,
   panelMemberVendorPill,
+  parseInlineCodeSpans,
   parseInlineMarkdown,
   parseMarkdownBlocks,
   partitionWorkstreamUnits,
@@ -12474,6 +12796,7 @@ export {
   resolveGateVerifyOnCi,
   resolvePageTab,
   resolveUnitPhase3a,
+  retriesView,
   safeMarkdownHref,
   scanEvidence,
   seedRepoDraft,

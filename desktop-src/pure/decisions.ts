@@ -1,0 +1,91 @@
+import type { DecisionDraft, TrailDecision } from '../types/domain'
+import { isPlainRecord, mentionsHoldout, safeEvidence } from './barrier'
+import { DECISION_PRESETS, HUMAN_DECISION_PHASES } from './constants'
+import { phaseDisplayLabel } from './formatters'
+import { decisionDraftFor } from './trail'
+
+// --- Log decision form -----------------------------------------------------------------------
+
+const titleCase = (s: string) => s.replace(/\b\w/g, ch => ch.toUpperCase())
+
+/** `[wire value, Title Case label]` per phase a human may log (`implement` reads `Build`). */
+export const HUMAN_PHASE_OPTIONS: ReadonlyArray<readonly [string, string]> = HUMAN_DECISION_PHASES.map(p => [p, titleCase(phaseDisplayLabel(p))] as const)
+
+const DECISION_PRESET_LABELS: Readonly<Record<string, string>> = {
+  approve_design: 'Approve design',
+  request_design_revision: 'Request design revision',
+  override_gate: 'Override merge gate',
+  accept_risk: 'Accept risk',
+  start_workstream: 'Start workstream'
+}
+
+/** Human-readable decision presets mapped to their canonical `snake_case` wire codes. */
+export const decisionPresetOptions = (): Array<{ code: string; label: string }> => DECISION_PRESETS.map(code => ({ code, label: DECISION_PRESET_LABELS[code] ?? code }))
+
+export const isDecisionPreset = (code: unknown) => typeof code === 'string' && DECISION_PRESETS.includes(code)
+
+// Overrides and accepted risks get the amber confirmation surface.
+export const isRiskyDecision = (code: unknown) => typeof code === 'string' && (code.trim().startsWith('override_') || code.trim() === 'accept_risk')
+
+const trimmed = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+
+// `Logging as human · <repository> / <workstream>`: the actor and target scope stay visible while the
+// optional context fields are collapsed.
+export function decisionAttribution(form: { repo?: unknown; tenant?: unknown }) {
+  const scope = [trimmed(form.repo), trimmed(form.tenant)].filter(Boolean).join(' / ')
+  return `Logging as human · ${scope || 'no repository or workstream'}`
+}
+
+// A new decision starts with no phase so the user picks one; a correction keeps its target's phase
+// only when a human may log it.
+export function logDecisionDraft(target: TrailDecision | null, tenant: string | null | undefined): DecisionDraft {
+  const draft = decisionDraftFor(target, tenant)
+  const keep = !!target && typeof target.phase === 'string' && HUMAN_DECISION_PHASES.includes(target.phase)
+  return { ...draft, phase: keep ? draft.phase : '' }
+}
+
+// --- Decision Trail filter bar ---------------------------------------------------------------
+
+/** Repository filter `<optgroup>`s: registered repositories first, then other slugs in the trail. */
+export function groupRepoFilterOptions(options: readonly string[], registered: readonly unknown[]) {
+  const reg = new Set(registered)
+  return { registered: options.filter(o => reg.has(o)), other: options.filter(o => !reg.has(o)) }
+}
+
+const countOrZero = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0)
+
+// `14 shown · 10 routine, 2 superseded hidden`; zero parts are omitted.
+export function formatDecisionCountMeta({ shown, routineHidden, supersededHidden }: { shown?: unknown; routineHidden?: unknown; supersededHidden?: unknown } = {}) {
+  const hidden = ([[routineHidden, 'routine'], [supersededHidden, 'superseded']] as const)
+    .filter(([n]) => countOrZero(n))
+    .map(([n, label]) => `${countOrZero(n)} ${label}`)
+  return `${countOrZero(shown)} shown${hidden.length ? ` · ${hidden.join(', ')} hidden` : ''}`
+}
+
+// --- Evidence inspector ----------------------------------------------------------------------
+
+export interface InspectorRow {
+  key: string
+  label: string
+  value: string
+}
+
+const INSPECTOR_META: ReadonlyArray<readonly [keyof TrailDecision, string]> = [
+  ['id', 'Decision ID'], ['decision', 'Decision'], ['actor', 'Actor'], ['card_id', 'Card ID'],
+  ['repo_slug', 'Repository'], ['tenant', 'Workstream'], ['ts', 'Timestamp'], ['supersedes_id', 'Supersedes']
+]
+
+const isBlank = (v: unknown) => v == null || (typeof v === 'string' && !v.trim())
+
+// `safeEvidence` already dropped every holdout-tainted entry, so values render as-is.
+const evidenceValue = (v: unknown) => (typeof v === 'object' ? JSON.stringify(v) : String(v))
+
+// Fields view: barrier-safe `evidence.*` first, then the labelled record fields. Empty values are
+// omitted and `why` is left to the row itself.
+export function inspectorRows(d: TrailDecision): { evidence: InspectorRow[]; meta: InspectorRow[] } {
+  const ev = isPlainRecord(d.evidence) ? safeEvidence(d.evidence) : {}
+  return {
+    evidence: Object.entries(ev).filter(([, v]) => !isBlank(v)).map(([k, v]) => ({ key: `evidence.${k}`, label: `evidence.${k}`, value: evidenceValue(v) })),
+    meta: INSPECTOR_META.filter(([k]) => !isBlank(d[k])).map(([k, label]) => ({ key: k, label, value: mentionsHoldout(d[k]) ? '[redacted]' : String(d[k]) }))
+  }
+}

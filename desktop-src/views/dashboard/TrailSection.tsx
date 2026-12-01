@@ -93,7 +93,7 @@ function trailAlert(query: TrailQuery, hasData: boolean, onRetry: () => unknown)
       {hasData ? ` Showing data from ${updated ? fmtTrailClock(new Date(updated).toISOString()) : 'earlier'}.` : ''}
       {errStatus
           ? [' ', <span key="r" className="fc-mono">{'GET /trail'}</span>, ' returned ', <span key="s" className="fc-mono">{String(errStatus)}</span>, '.']
-          : ' The trail endpoint could not be reached.'}
+          : ' The Decision Trail could not be reached.'}
       {' Nothing was changed.'}
     </div>
     <button type="button" className="fc-btn" data-action="retry" onClick={onRetry}>
@@ -203,7 +203,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     ])].filter(t => !mentionsHoldout(t)).sort()
     const knownPhases = new Set<unknown>(TRAIL_PHASE_ORDER)
     const extraPhases = [...new Set([...all.map(d => d.phase).filter(isTruthyText), ...(phase ? [phase] : [])])].filter(p => !knownPhases.has(p) && !mentionsHoldout(p)).sort()
-    return { repoOpts, tenantOpts, extraPhases }
+    return { repoOpts, registeredRepos: registered.map(r => r?.slug).filter(isTruthyText), tenantOpts, extraPhases }
   }, [all, registered, summary.by_tenant, repo, tenant, phase])
   const byTenantRows = useMemo(() => groupBy(all.filter(d => d.tenant), (d: TrailDecision) => d.tenant), [all])
   const modeKind = useMemo(() => {

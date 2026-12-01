@@ -65,7 +65,7 @@ function designRecordedBanner(recorded: DesignRecord) {
   const id = recorded.row?.id
   return <Banner tone={recorded.kind === 'approve' ? 'ok' : 'info'} icon="check" title={recorded.kind === 'approve' ? 'Design approved' : 'Revision requested'}>
     {'by you · just now'}
-    {id ? [' · ', <code key="c">{id}</code>, ' appended to trail.db'] : null}
+    {id ? [' · ', <code key="c">{id}</code>, ' logged to the Decision Trail'] : null}
   </Banner>
 }
 

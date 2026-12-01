@@ -31,7 +31,10 @@ export { computeWorkstreamPanels, workstreamMode, computeWorkstreamArenas, isCom
 export { localVerification, publishEligibility, publishRequestBody } from './pure/publish'
 export { shouldShowPanelQuote } from './pure/sidebar'
 export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint } from './pure/repos'
-export { evidencePills, isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState, formatDecisionCountMeta } from './pure/trail'
+export { evidencePills, isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState } from './pure/trail'
+export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision } from './pure/decisions'
+export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
+export { retriesView, designOffSource } from './pure/repoCells'
 export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'
 
 export default {
