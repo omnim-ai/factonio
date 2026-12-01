@@ -292,6 +292,25 @@ describe("scoreReport and mutationPassed", () => {
   test("malformed reports throw", () => {
     for (const bad of [null, {}, { files: [] }, { files: null }, { files: { a: {} } }, { files: { a: { mutants: 1 } } }]) expect(() => scoreReport(bad)).toThrow();
   });
+  test("every mutant must be an object with a recognized status, else the report throws", () => {
+    const withMutants = (mutants: unknown): unknown => ({ files: { "desktop-src/pure/x.ts": { mutants } } });
+    const badMutants: unknown[] = [
+      [{}], [null], [undefined], [1], ["Killed"], [[]], [{ status: null }], [{ status: 1 }], [{ status: "" }],
+      [{ status: "Bogus" }], [{ status: "killed" }], [{ status: "Killed " }], [{ status: "Killed" }, { status: "Bogus" }],
+    ];
+    for (const mutants of badMutants) expect(() => scoreReport(withMutants(mutants))).toThrow(/invalid status/);
+    for (const entry of [null, 1, "x", [], [{ status: "Killed" }]]) expect(() => scoreReport({ files: { "desktop-src/pure/x.ts": entry } })).toThrow(/no mutants array/);
+    for (const files of [1, "x", true]) expect(() => scoreReport({ files })).toThrow(/no files object/);
+  });
+  test("every recognized status scores; excluded ones and empty mutant lists still allow zero mutants", () => {
+    const all = ["Killed", "Timeout", "Survived", "NoCoverage", "CompileError", "RuntimeError", "Ignored", "Pending"].map(status => ({ status }));
+    expect(scoreReport({ files: { "desktop-src/pure/x.ts": { mutants: all } } })).toMatchObject({ killed: 2, total: 4, kill_rate: 50 });
+    const excluded = scoreReport({ files: { "desktop-src/pure/x.ts": { mutants: all.slice(4) } } });
+    expect([excluded.total, excluded.kill_rate]).toEqual([0, 100]);
+    const empty = scoreReport({ files: { "desktop-src/pure/x.ts": { mutants: [] } } });
+    expect(mutationPassed(0, empty, true)).toBe(true);
+    expect(mutationPassed(0, empty, false)).toBe(false);
+  });
   test("full mode fails closed on zero mutants, nonzero exit or a low kill rate", () => {
     expect(mutationPassed(0, summary(8, 10))).toBe(true);
     expect(mutationPassed(0, summary(7, 10))).toBe(false);
@@ -384,6 +403,13 @@ describe("changedPureTargets (temporary git repos)", () => {
       sh(repo, "commit", "-q", "-am", "edit");
       expect(changedPureTargets("main", repo)).toEqual([`${CARDS}:3-3`, `${CARDS}:10-12`, `${CARDS}:15-15`]);
       expect(changedPureTargets("HEAD", repo)).toEqual([]);
+    });
+  });
+  test("disjoint edits stay disjoint whatever diff.interHunkContext is configured", () => {
+    withRepo(repo => {
+      sh(repo, "config", "diff.interHunkContext", "10");
+      write(repo, CARDS, edit(20, [3, 10]));
+      expect(changedPureTargets("HEAD", repo)).toEqual([`${CARDS}:3-3`, `${CARDS}:10-10`]);
     });
   });
   test("merge-base, not the base tip: base-side edits are ignored", () => {

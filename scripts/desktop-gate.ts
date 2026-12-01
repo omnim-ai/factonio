@@ -267,7 +267,7 @@ function git(args: readonly string[], cwd: string = ROOT): string {
 }
 
 function changedLineTargets(file: string, mergeBase: string, root: string): string[] {
-  const diff = git(["--literal-pathspecs", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--diff-filter=AMCR", mergeBase, "--", file], root);
+  const diff = git(["--literal-pathspecs", "diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-renames", "--diff-filter=AMCR", mergeBase, "--", file], root);
   return formatMutateTargets(file, parseHunkRanges(diff));
 }
 
@@ -300,17 +300,30 @@ export interface MutationSummary {
 }
 
 const DETECTED = new Set(["Killed", "Timeout"]);
-// CompileError / RuntimeError / Ignored mutants are invalid and excluded, as in Stryker's score.
 const UNDETECTED = new Set(["Survived", "NoCoverage"]);
+// Valid mutation-testing-report-schema statuses excluded from the score, as in Stryker's own score.
+const EXCLUDED = new Set(["CompileError", "RuntimeError", "Ignored", "Pending"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function mutantStatus(file: string, mutant: unknown): string {
+  const status = isRecord(mutant) ? mutant["status"] : undefined;
+  if (typeof status !== "string" || !(DETECTED.has(status) || UNDETECTED.has(status) || EXCLUDED.has(status))) {
+    throw new Error(`mutation report entry ${file} has a mutant with invalid status: ${JSON.stringify(mutant)}`);
+  }
+  return status;
+}
 
 function rate(killed: number, total: number): number {
   return total === 0 ? 100 : (100 * killed) / total;
 }
 
 function fileScore(file: string, data: unknown): MutationScore {
-  const mutants: unknown = (data as { mutants?: unknown } | null)?.mutants;
+  const mutants = isRecord(data) ? data["mutants"] : undefined;
   if (!Array.isArray(mutants)) throw new Error(`mutation report entry ${file} has no mutants array`);
-  const statuses = mutants.map(m => String((m as { status?: unknown } | null)?.status));
+  const statuses = mutants.map((m: unknown) => mutantStatus(file, m));
   const killed = statuses.filter(s => DETECTED.has(s)).length;
   const total = killed + statuses.filter(s => UNDETECTED.has(s)).length;
   return { file, killed, total, kill_rate: rate(killed, total) };
@@ -318,8 +331,8 @@ function fileScore(file: string, data: unknown): MutationScore {
 
 /** Kill rate per file and overall from a Stryker mutation-testing-report-schema JSON report. */
 export function scoreReport(report: unknown): MutationSummary {
-  const files: unknown = (report as { files?: unknown } | null)?.files;
-  if (files === null || typeof files !== "object" || Array.isArray(files)) throw new Error("mutation report has no files object");
+  const files = isRecord(report) ? report["files"] : undefined;
+  if (!isRecord(files)) throw new Error("mutation report has no files object");
   const scores = Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1)).map(([file, data]) => fileScore(file, data));
   const killed = scores.reduce((n, s) => n + s.killed, 0);
   const total = scores.reduce((n, s) => n + s.total, 0);
