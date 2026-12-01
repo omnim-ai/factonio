@@ -1,8 +1,10 @@
-"""Phase 3a local runner: the zero-LLM deterministic gate on a throwaway private `--shared` clone of an exact commit."""
+"""Phase 3a local runner: the zero-LLM deterministic gate on a throwaway private alternates-backed clone of an exact
+commit."""
 
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -20,7 +22,15 @@ from .layer_a import (
     resolve_holdout_scope,
 )
 from .loosening import existed_at
-from .runtime import ProgressCallback, discover_harness, facade, git_common_dir, resolve_commit, resolve_repo
+from .runtime import (
+    ProgressCallback,
+    discover_harness,
+    facade,
+    git_common_dir,
+    path_is_file,
+    resolve_commit,
+    resolve_repo,
+)
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
     DEFAULT_SETUP_TIMEOUT,
@@ -141,10 +151,9 @@ def _clone_git(args: list[str], cwd: Path, timeout: int) -> bool:
 
 
 def _pin_base_ref(wt: Path, base_ref: str, base_sha: str, base_sym: str) -> str:
-    """Pin ``base_ref`` inside the throwaway clone to the exact ``base_sha`` resolved on the registered checkout (a
-    `--shared` clone maps the source's ``refs/heads/*`` onto ``refs/remotes/origin/*``, so e.g. ``origin/main`` would
-    otherwise be the stale local ``main``). Returns the ref to compare against in the clone (``base_ref``, else the
-    raw ``base_sha``), or ``""`` when neither resolves to ``base_sha`` there."""
+    """Pin ``base_ref`` inside the throwaway clone (which starts with no refs at all) to the exact ``base_sha``
+    resolved on the registered checkout. Returns the ref to compare against in the clone (``base_ref``, else the raw
+    ``base_sha`` for a SHA, ``HEAD`` or relative revspec), or ``""`` when neither resolves to ``base_sha`` there."""
     if base_sym.startswith("refs/") and base_ref != "HEAD":
         if not _clone_git(["update-ref", base_sym, base_sha], wt, 60):
             return ""
@@ -153,19 +162,52 @@ def _pin_base_ref(wt: Path, base_ref: str, base_sha: str, base_sym: str) -> str:
     return base_sha if resolve_commit(wt, base_sha) == base_sha else ""
 
 
+def _object_format(root: Path) -> str:
+    """The registered repository's object format (read-only), ``sha1`` when git cannot tell."""
+    proc = facade()._git_ro(root, ["rev-parse", "--show-object-format"])
+    return (proc.stdout.strip() if proc.returncode == 0 else "") or "sha1"
+
+
+def _borrow_objects(common_dir: Path, git_dir: Path) -> bool:
+    """Point ``git_dir`` at the registered object store through ``objects/info/alternates`` (nothing is copied) and
+    copy the registered ``shallow`` boundary list when there is one. False when the store is not a real directory or
+    a write fails."""
+    objects = common_dir / "objects"
+    if "\n" in str(objects) or str(objects).startswith('"'):  # one unquoted path per alternates line
+        return False
+    try:
+        if not stat.S_ISDIR(os.stat(objects).st_mode):
+            return False
+        (git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (git_dir / "objects" / "info" / "alternates").write_text(f"{objects}\n", encoding="utf-8")
+        if path_is_file(common_dir / "shallow"):
+            (git_dir / "shallow").write_bytes((common_dir / "shallow").read_bytes())
+    except OSError:
+        return False
+    return True
+
+
+def _checkout_complete(wt: Path) -> bool:
+    """`git checkout` exits 0 even when it could not write a file whose blob is missing (a blob-filtered partial
+    registered checkout cannot lazily fetch into the private clone): only a tree identical to ``HEAD`` counts."""
+    proc = facade()._git_ro(wt, ["status", "--porcelain=v1", "-z", "--untracked-files=no"], timeout=120)
+    return proc.returncode == 0 and not proc.stdout
+
+
 def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
                      ) -> tuple[Path, Path, str, bool]:
-    """``(tmp_dir, checkout, effective_base_ref, ok)``: a private throwaway clone of the registered checkout's git
-    common dir sharing its objects read-only via ``objects/info/alternates`` (zero copying, zero writes to the
-    registered ``.git/``, no registered hook ever runs), detached at ``sha`` with ``base_ref`` pinned. The temp dir
-    is returned even when ``ok`` is False, so the caller rolls back the partial clone."""
+    """``(tmp_dir, checkout, effective_base_ref, ok)``: a private throwaway repository (`git init`, never `clone`, so
+    no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
+    ``objects/info/alternates`` (zero copying, zero writes to the registered ``.git/``, no registered hook ever runs;
+    a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. The temp dir is returned
+    even when ``ok`` is False, so the caller rolls back the partial clone."""
     base_ref, base_sha, base_sym = base
     tmp = Path(tempfile.mkdtemp(prefix="factonio-phase3a-wt-"))
     wt = tmp / "wt"
-    if not _clone_git([*_NO_HOOKS, "clone", "--shared", "--no-checkout", "--no-tags", "-q", "--", str(common_dir),
-                       str(wt)], root, 300):
-        return tmp, wt, "", False
-    if not _clone_git([*_NO_HOOKS, "checkout", "-q", "--detach", sha], wt, 300):
+    if not (_clone_git([*_NO_HOOKS, "init", "-q", f"--object-format={_object_format(root)}", "--", str(wt)], tmp, 60)
+            and _borrow_objects(common_dir, wt / ".git")
+            and _clone_git([*_NO_HOOKS, "checkout", "-q", "--detach", sha], wt, 300)
+            and _checkout_complete(wt)):
         return tmp, wt, "", False
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
     return tmp, wt, effective, bool(effective)
@@ -289,9 +331,9 @@ def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: t
     entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed, and so does a checkout
     or ``.factonio/`` it made unreadable). ``public`` is ``(worktree_paths, hidden)`` for per-path sanitizing.
 
-    shortcut: git attributes / clean filters injected outside the private clone (e.g. a global ``~/.gitconfig``) are
-    not neutralised; a content hash of every tracked file would close that if setup is ever treated as hostile
-    rather than as a careless installer."""
+    shortcut: git attributes / clean filters that setup injects into the clone's own git dir (``info/attributes`` +
+    ``filter.<name>.clean``) or the global config are not neutralised; a content hash of every tracked file would
+    close that if setup is ever treated as hostile rather than as a careless installer."""
     if discover_harness(work).get("unreadable"):
         return f"setup_command made the worktree or {HARNESS_DIR_NAME}/ harness files unreadable"
     head = _git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
@@ -361,20 +403,31 @@ def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gat
     return result
 
 
-def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str],
+def _base_moved(work: Path, base_ref: str, base_sha: str, who: str) -> Optional[str]:
+    """Why ``who`` retargeted the base pinned in the clone (so gate loosening would compare against the wrong
+    commit), or ``None`` while ``base_ref`` still resolves to ``base_sha``."""
+    if resolve_commit(work, base_ref) == base_sha:
+        return None
+    return f"{who} moved the pinned base ref {base_ref} away from {base_sha[:12]}; {_FAILED_CLOSED}"
+
+
+def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
                      scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
                      worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
-    """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone)``."""
+    """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone, base_sha)``."""
     scenarios, hidden = scenario_info
-    root_base, base_ref = refs
+    root_base, base_ref, base_sha = refs
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
     result.update(ran=True, changed_files=_changed_files(root, root_base, sha), pure_core_globs=_pure_core_globs(info))
     plan = _setup_plan(info)
     if plan is not None:  # before Doctor, hooks, CQS and gate loosening, so they all see the prepared worktree
         result["setup"], why = _run_setup(work, sha, plan, (worktree_paths, hidden))
-        if why is not None:
-            return _setup_failed(result, why, hidden, _tamper_gate(work, (base_ref, sha), hidden))
+        moved = _base_moved(work, base_ref, base_sha, "setup_command")
+        if why is not None or moved is not None:
+            result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
+            gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
+            return _setup_failed(result, why or str(moved), hidden, gate)
     flags: dict[str, bool] = {}
     if info.get("mode") != "absent":
         harness = _harness_result(work, base_ref, hidden, progress_cb)
@@ -382,6 +435,10 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str],
         result.update(harness)
     else:
         result.update(_absent_harness_result(work, base_ref, hidden))
+    moved = _base_moved(work, base_ref, base_sha, "a Doctor command, hook or CQS command")
+    if moved is not None:
+        result["public_errors"].append(moved)
+        result["gate_loosening"].update(loosened=True, findings=[*result["gate_loosening"]["findings"], moved])
     ok = all(flags.values()) and not result["public_errors"]
     status = "skipped" if not flags and not result["public_errors"] else "pass" if ok else "fail"
     result["local_layer_a"] = {"status": status, "ran": True, "ok": ok, **flags}
@@ -400,13 +457,14 @@ def run_phase_3a_local(
 ) -> dict[str, Any]:
     """Phase 3a local checks of exactly ``head_sha`` in a throwaway private clone of the registered checkout.
 
-    The clone (`git clone --shared --no-checkout` of the registered git common dir, hooks disabled, detached at
-    ``head_sha``, ``base_ref`` pinned to the exact base commit resolved on the registered checkout) shares objects
-    read-only, so nothing is ever written to the registered checkout's files or ``.git/`` (repository commands may
-    freely write the clone's own git config, ``info/`` or ``hooks/``); it is always removed (a failed cleanup fails
-    closed). With a `.factonio/` harness: `check_harness` with Doctor, every hook, CQS, formal specs and gate
-    loosening against ``base_ref``; without one, only gate loosening against ``base_ref`` (so a harness removed since
-    the base fails closed). In a git checkout an unset, invalid or unresolvable ``base_ref`` always fails closed,
+    The clone (a `git init` repository borrowing the registered git common dir's objects through
+    ``objects/info/alternates`` plus its ``shallow`` list, hooks disabled, detached at ``head_sha``, ``base_ref``
+    pinned to the exact base commit resolved on the registered checkout and re-verified after setup and after the
+    harness ran) shares objects read-only, so nothing is ever written to the registered checkout's files or
+    ``.git/`` (repository commands may freely write the clone's own git config, ``info/`` or ``hooks/``); it is
+    always removed (a failed cleanup fails closed). With a `.factonio/` harness: `check_harness` with Doctor, every
+    hook, CQS, formal specs and gate loosening against ``base_ref``; without one, only gate loosening against
+    ``base_ref`` (so a harness removed since the base fails closed). In a git checkout an unset, invalid or unresolvable ``base_ref`` always fails closed,
     before any harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Nothing in
     ``holdout_dir`` is ever executed: it is only listed read-only into opaque ``scenario-NN`` prose labels (``None``
     when unclassifiable, which requires Behavior Check). Returns `formal_verification.build_deterministic_verify_evidence`
@@ -448,7 +506,8 @@ def run_phase_3a_local(
         return _pin_failure(root, scenarios, why if _remove_checkout(tmp) else f"{why}; partial cleanup failed")
     worktree_paths = _worktree_paths(tmp, wt)
     try:
-        result = _run_in_worktree(root, wt, sha, (ref, pinned), scenario_info, worktree_paths, progress_cb)
+        result = _run_in_worktree(root, wt, sha, (ref, pinned, base_sha), scenario_info, worktree_paths,
+                                  progress_cb)
     finally:
         cleaned = _remove_checkout(tmp)
     result["local_layer_a"]["duration_s"] = round(time.monotonic() - started, 3)

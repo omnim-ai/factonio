@@ -727,9 +727,9 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     if baseline is None:
         result["reason"] = f"no {HARNESS_DIR_NAME}/ harness committed at {sha[:12]}"
         # A first, not-yet-committed harness has no committed gates to compare, but its frozen baselines that
-        # already exist at ``sha`` are still protected (`baseline_source: live`).
-        if not any(frozen_baseline_globs(h) for h in live_hooks
-                   if isinstance(h, dict) and str(h.get("name") or "").strip()):
+        # already exist at ``sha`` are still protected (`baseline_source: live`), and an unreadable one fails closed.
+        if not live.get("unreadable") and not any(frozen_baseline_globs(h) for h in live_hooks
+                                                  if isinstance(h, dict) and str(h.get("name") or "").strip()):
             return result
         baseline = {"source": "live", "hooks": [], "doctor": [], "sensitivity_probes": None}
     result["checked"] = True

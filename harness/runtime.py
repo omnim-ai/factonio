@@ -454,14 +454,33 @@ def _load_manifest(text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     return None, "harness.json must contain a JSON object"
 
 
-def _read_harness_files(verify_md: Path, harness_json: Path) -> dict[str, Any]:
+def _harness_tree_unreadable(hdir: Path) -> bool:
+    """True when ``hdir`` (a real `.factonio/` directory) or any real directory below it cannot be listed or searched
+    (e.g. ``chmod 000`` / ``chmod 400`` on ``.factonio/formal``, even when empty). Symlinks are never followed; a
+    missing ``hdir`` is not unreadable."""
+    try:
+        if not stat.S_ISDIR(os.lstat(hdir).st_mode):
+            return False
+    except OSError as exc:
+        return exc.errno not in _ABSENT_ERRNOS
+    errors: list[OSError] = []
+    for dirpath, _, _ in os.walk(hdir, onerror=errors.append, followlinks=False):
+        try:
+            os.stat(os.path.join(dirpath, "."))
+        except OSError as exc:
+            errors.append(exc)
+    return any(exc.errno not in _ABSENT_ERRNOS for exc in errors)
+
+
+def _read_harness_files(hdir: Path, verify_md: Path, harness_json: Path) -> dict[str, Any]:
     """Permission-safe stat and read of both harness files: ``has_md`` / ``has_json`` / ``md_text`` / ``manifest`` /
-    ``manifest_error`` / ``unreadable`` (any stat or read `OSError`, reported with a relative, path-free error)."""
+    ``manifest_error`` / ``unreadable`` (any stat or read `OSError`, or an unlistable / unsearchable directory under
+    ``hdir``, reported with a relative, path-free error)."""
     has_md, md_bad = _stat_regular(verify_md)
     has_json, json_bad = _stat_regular(harness_json)
     md_text = _read_harness_file(verify_md) if has_md else ""
     json_text = _read_harness_file(harness_json) if has_json else None
-    md_bad = md_bad or md_text is None
+    md_bad = md_bad or md_text is None or _harness_tree_unreadable(hdir)
     json_bad = json_bad or (has_json and json_text is None)
     manifest, manifest_error = _load_manifest(json_text) if json_text is not None else (None, None)
     if md_bad or json_bad:
@@ -476,7 +495,7 @@ def discover_harness(repo_path: str | Path) -> dict[str, Any]:
     an unreadable `.factonio/` (``unreadable: True`` with a relative, path-free ``manifest_error``)."""
     root = Path(repo_path).expanduser()
     hdir, verify_md, harness_json = harness_paths(root)
-    files = _read_harness_files(verify_md, harness_json)
+    files = _read_harness_files(hdir, verify_md, harness_json)
     has_md, has_json, manifest = files["has_md"], files["has_json"], files["manifest"]
     sections_map = split_sections(files["md_text"]) if has_md else {}
     hooks, phases = effective_hooks_and_phases(manifest, sections_map if has_md else None)

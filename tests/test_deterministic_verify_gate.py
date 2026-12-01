@@ -1282,7 +1282,7 @@ class TestRunPhase3aLocal(unittest.TestCase):
 
         from factonio.harness import run_phase_3a_local
 
-        for step in (("-c", "core.hooksPath=/dev/null", "clone"), ("-c", "core.hooksPath=/dev/null", "checkout"),
+        for step in (("-c", "core.hooksPath=/dev/null", "init"), ("-c", "core.hooksPath=/dev/null", "checkout"),
                      ("update-ref",)):
             for harness in (False, True):
                 with self.subTest(step=step[-1], harness=harness), isolated_hermes_home() as home:
@@ -1297,6 +1297,23 @@ class TestRunPhase3aLocal(unittest.TestCase):
                     self.assertEqual(res["public_errors"],
                                      [f"could not check out {head[:12]} in a private throwaway clone"])
                     self.assertEqual(list(scratch.iterdir()), [], "partial clone rolled back")
+
+    def test_unborrowable_object_store_fails_closed_and_rolls_back(self):
+        import tempfile
+        from pathlib import Path
+
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=True)
+            scratch = home / "phase3a-tmp"
+            scratch.mkdir()
+            with mock.patch.object(Path, "write_text", side_effect=OSError(28, "No space left on device")), \
+                    mock.patch.object(tempfile, "tempdir", str(scratch)):
+                res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+            self.assertEqual((res["local_layer_a"]["status"], res["public_errors"]),
+                             ("fail", [f"could not check out {head[:12]} in a private throwaway clone"]))
+            self.assertEqual(list(scratch.iterdir()), [], "partial clone rolled back")
 
     def test_registered_hooks_never_run_and_a_failed_checkout_rolls_back_the_partial_clone(self):
         import os
