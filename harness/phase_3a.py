@@ -187,15 +187,24 @@ def _borrow_objects(common_dir: Path, git_dir: Path) -> bool:
     return True
 
 
-def _checkout_complete(wt: Path) -> bool:
+def _checkout_complete(wt: Path, base_sha: str) -> bool:
     """`git checkout` exits 0 even when it could not write a file whose blob is missing (a blob-filtered partial
-    registered checkout cannot lazily fetch into the private clone): every tracked file must exist and every object
-    of ``HEAD``'s tree must be present. Not `git status`, which also flags unrenormalized CRLF `text` files."""
+    registered checkout cannot lazily fetch into the private clone): every tracked file must exist, and every object
+    of ``HEAD``'s tree, every tree of ``base_sha`` and every ``.factonio/`` object of ``base_sha`` must be present.
+    Not `git status`, which also flags unrenormalized CRLF `text` files."""
     git = facade()._git_ro
     deleted = git(wt, ["ls-files", "--deleted", "-z"], timeout=120)
-    missing = git(wt, ["rev-list", "--objects", "--missing=print", "--no-walk", "HEAD"], timeout=120)
-    return (deleted.returncode == 0 and not deleted.stdout and missing.returncode == 0
-            and not any(line.startswith("?") for line in missing.stdout.splitlines()))
+    if deleted.returncode != 0 or deleted.stdout:
+        return False
+    probes = (["HEAD"], ["--filter=blob:none", base_sha],
+              # a tree start point: a pathspec on a `--no-walk` commit that did not itself touch `.factonio/`
+              # prunes that commit and lists no object at all
+              [f"{base_sha}^{{tree}}", "--", HARNESS_DIR_NAME])
+    for args in probes:
+        missing = git(wt, ["rev-list", "--objects", "--missing=print", "--no-walk", *args], timeout=120)
+        if missing.returncode != 0 or any(line.startswith("?") for line in missing.stdout.splitlines()):
+            return False
+    return True
 
 
 def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
@@ -211,7 +220,7 @@ def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, st
     if not (_clone_git([*_NO_HOOKS, "init", "-q", f"--object-format={_object_format(root)}", "--", str(wt)], tmp, 60)
             and _borrow_objects(common_dir, wt / ".git")
             and _clone_git([*_NO_HOOKS, "checkout", "-q", "--detach", sha], wt, 300)
-            and _checkout_complete(wt)):
+            and _checkout_complete(wt, base_sha)):
         return tmp, wt, "", False
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
     return tmp, wt, effective, bool(effective)

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -658,6 +659,46 @@ class TestPrivateCloneIsolation(_CloneCase):
                          ("fail", [f"could not check out {head[:12]} in a private throwaway clone"]))
         present = _git(part, "rev-parse", "origin/main").strip()
         self._assert_pass(self._phase(part, present, base_ref="origin/main"), setup="skipped")
+
+    def _partial_pr_clone(self, label: str, filt: str, edit: Any) -> tuple[Path, str]:
+        """``(clone, head)``: a ``--filter=<filt>`` partial clone checked out on a ``pr`` branch whose one commit
+        applies ``edit`` to a source whose ``main`` (the clone's ``origin/main``) requires the ``strict`` hook, so
+        base-only objects (a changed base `.factonio/` blob, base trees) were never fetched into the clone."""
+        src, _ = _setup_repo(self.home / label / "src",
+                             hooks=[{"name": "strict", "kind": "static_check", "command": "true"}])
+        _git(src, "config", "uploadpack.allowFilter", "true")
+        _git(src, "checkout", "-q", "-b", "pr", "main")
+        edit(src)
+        head = _commit_all(src, "pr")
+        _git(src, "checkout", "-q", "main")
+        part = self.home / label / "partial"
+        _git(self.home, "clone", "-q", "--no-local", f"--filter={filt}", "-b", "pr", f"file://{src}", str(part))
+        self.assertEqual(_git(part, "rev-parse", "HEAD").strip(), head)
+        return part, head
+
+    def test_partial_checkout_missing_base_harness_objects_fails_closed_instead_of_hiding_gate_loosening(self):
+        """The gate-loosening comparison reads the base's `.factonio/` blobs and trees: a partial clone checked out
+        on a PR that removes a required hook or the whole `.factonio/` lacks them and must fail closed, never pass
+        or skip on an unreadable base harness."""
+        def drop_strict(src: Path) -> None:
+            _set_required_hooks(src, [])
+
+        def drop_harness(src: Path) -> None:
+            shutil.rmtree(src / ".factonio")
+
+        for label, filt, edit in (("blob-drop-hook", "blob:none", drop_strict),
+                                  ("blob-drop-harness", "blob:none", drop_harness),
+                                  ("tree-drop-hook", "tree:0", drop_strict)):
+            with self.subTest(label):
+                part, head = self._partial_pr_clone(label, filt, edit)
+                res = self._phase(part, head, base_ref="origin/main")
+                self.assertEqual((res["local_layer_a"]["status"], res["public_errors"]),
+                                 ("fail", [f"could not check out {head[:12]} in a private throwaway clone"]))
+
+    def test_partial_checkout_with_an_unchanged_harness_still_passes(self):
+        part, head = self._partial_pr_clone("blob-unchanged", "blob:none",
+                                            lambda src: _write(src, "svc/core.py", "X = 3\n"))
+        self._assert_pass(self._phase(part, head, base_ref="origin/main"), setup="skipped")
 
     def test_unnormalized_crlf_text_files_are_a_complete_checkout(self):
         """A committed CRLF file later covered by a `.gitattributes` `text` rule (never renormalized) reads as
