@@ -206,7 +206,7 @@ class TestUpdateRepoTool(unittest.TestCase):
 
 _BAD_REBUILD_COMMANDS: tuple[Any, ...] = (
     "", [], "bun run build", ["bun", ""], ["  "], [" -rf"], ["bun", "a\nb"], ["bun\x00"], [True], [3], True, {},
-    ["bun", None], ("bun",), ["bun", "\x7f"],
+    ["bun", None], ("bun",), ["bun", "\x7f"], ["/path/build "], [" bun", "run"], [" bun ", "run"],
 )
 
 
@@ -216,8 +216,12 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
     def test_strict_validator_domains(self):
         from factonio.config import resolve_generated_rebuild_command, strict_generated_rebuild_command
 
-        self.assertEqual(strict_generated_rebuild_command([" bun ", "run", " a b "], source="x"),
-                         ["bun", "run", " a b "])
+        for good in (["bun", "run", " a b "], ["/path/my build", " y", "x "], ["make"]):
+            with self.subTest(good=good):
+                self.assertEqual(strict_generated_rebuild_command(list(good), source="x"), good)
+        for spaced in (["/path/build "], [" bun", "run"]):
+            with self.subTest(spaced=spaced), self.assertRaisesRegex(ValueError, "leading or trailing whitespace"):
+                strict_generated_rebuild_command(spaced, source="x")
         for bad in _BAD_REBUILD_COMMANDS:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 strict_generated_rebuild_command(bad, source="x")
@@ -274,7 +278,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             self.assertIn("generated_rebuild=on]", out)
 
             before = _store(home)
-            for bad in ("", "   ", "'unbalanced", "-rf /", "bun 'a\nb'"):
+            for bad in ("", "   ", "'unbalanced", "-rf /", "bun 'a\nb'", "'/path/build '", "' bun' run"):
                 with self.subTest(bad=bad):
                     code, _, err = run("update", "acme/sample", "--generated-rebuild-command", bad)
                     self.assertEqual(code, 1, bad)
@@ -305,8 +309,14 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
                 self.assertIn("Generated rebuild: npm run gen", out)
                 code, _, err = run("add", "acme/sample", "--path", str(local), "--no-clone",
                                    "--generated-rebuild-command", "")
-            self.assertEqual(code, 1)
-            self.assertIn("generated-rebuild-command", err)
+                self.assertEqual(code, 1)
+                self.assertIn("generated-rebuild-command", err)
+                for spaced in ("'/path/build '", "' bun' run"):
+                    with self.subTest(spaced=spaced):
+                        code, _, err = run("add", "acme/sample", "--path", str(local), "--no-clone",
+                                           "--generated-rebuild-command", spaced)
+                        self.assertEqual(code, 1)
+                        self.assertIn("leading or trailing whitespace", err)
             self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["npm", "run", "gen"])
 
     def test_agent_tools_validate_and_persist(self):
@@ -320,7 +330,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["make", "gen"])
             before = _store(home)
-            for bad in ("make gen", [], [""], ["-x"], "inherit"):
+            for bad in ("make gen", [], [""], ["-x"], "inherit", ["/path/build "], [" bun", "run"]):
                 with self.subTest(bad=bad):
                     res = json.loads(update({"repo": "acme/sample", "generated_rebuild_command": bad}))
                     self.assertFalse(res.get("ok", False), res)
@@ -347,7 +357,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
                                         profile=None)
             self.assertEqual(res["repo"]["generated_rebuild_command"], ["make", "gen"])
             before = _store(home)
-            for bad in ("make gen", [], [""], ["-x"], [1], ["a\nb"]):
+            for bad in ("make gen", [], [""], ["-x"], [1], ["a\nb"], ["/path/build "], [" bun", "run"]):
                 with self.subTest(bad=bad), self.assertRaises(HTTPException) as ctx:
                     plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": bad,
                                                                   "merge_policy": "ask"}, profile=None)

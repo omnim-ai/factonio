@@ -1099,17 +1099,19 @@ def strict_generated_rebuild_command(value: Any, *, source: str) -> list[str]:
     """Return a validated rebuild argv (run without a shell) or raise ``ValueError``.
 
     Requires a non-empty list of non-blank strings free of control characters (NUL and newlines included) and
-    surrogates; ``argv[0]`` is trimmed and must not start with ``-``. A bare string, ``None``, a bool, an empty
-    list or any invalid element raises.
+    surrogates; ``argv[0]`` must have no leading or trailing whitespace and must not start with ``-``. A bare
+    string, ``None``, a bool, an empty list or any invalid element raises. An accepted argv is returned unchanged.
     """
     if not isinstance(value, list) or not value or not all(_clean_argv_element(a) for a in value):
         raise ValueError(
             f"{source} must be a non-empty list of non-blank strings without control characters; got {value!r}"
         )
-    program = value[0].strip()
+    program = value[0]
+    if program != program.strip():
+        raise ValueError(f"{source}[0] must not have leading or trailing whitespace; got {program!r}")
     if program.startswith("-"):
-        raise ValueError(f"{source}[0] must be a program, not an option; got {value[0]!r}")
-    return [program, *value[1:]]
+        raise ValueError(f"{source}[0] must be a program, not an option; got {program!r}")
+    return list(value)
 
 
 def resolve_generated_rebuild_command(repo: Optional[Mapping[str, Any]]) -> Optional[list[str]]:

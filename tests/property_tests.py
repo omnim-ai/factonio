@@ -715,7 +715,7 @@ INDEX_ENTRY = st.tuples(st.sampled_from([b"100644", b"100755", b"120000"]),
 def _clean_argv(value: Any) -> bool:
     return (isinstance(value, list) and bool(value)
             and all(isinstance(a, str) and a.strip() and not any(c in a for c in "\0\n\r\t\x7f\x85") for a in value)
-            and not value[0].strip().startswith("-"))
+            and value[0] == value[0].strip() and not value[0].startswith("-"))
 
 
 class TestGeneratedRebuildProperties(unittest.TestCase):
@@ -730,7 +730,7 @@ class TestGeneratedRebuildProperties(unittest.TestCase):
                                                         for a in value))
         else:
             self.assertTrue(_clean_argv(value))
-            self.assertEqual(argv, [value[0].strip(), *value[1:]])
+            self.assertEqual(argv, list(value))
             self.assertFalse(any(ord(c) < 32 or 127 <= ord(c) < 160 for a in argv for c in a))
             self.assertEqual(config.strict_generated_rebuild_command(argv, source="x"), argv)
 
