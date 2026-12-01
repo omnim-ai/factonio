@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
 import re
 import stat
 import shlex
+import time
 import unicodedata
 import uuid
 from pathlib import Path
@@ -68,6 +70,7 @@ from .store_kanban import auto_subscribe_task, find_idempotent_task, query_tenan
 from .store_kanban import resolve_kanban_db_path
 from .summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from .trail import (
+    LiveCheckTracker,
     contains_holdout_reference,
     find_deterministic_verify_receipt,
     log_decision,
@@ -2254,13 +2257,17 @@ def _p3a_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Option
     return str(row["id"])
 
 
-def _p3a_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+def _p3a_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
+                 duration_s: Optional[float] = None) -> dict[str, Any]:
     """The Phase 3a receipt, stamped with its validated ``unit`` (``None`` when unscoped) for unit-scoped reuse and
-    the fixed-key opt-in ``setup_command`` outcome (``skipped`` when none ran)."""
+    the fixed-key opt-in ``setup_command`` outcome (``skipped`` when none ran). ``duration_s`` is this run's overall
+    wall time (a re-evaluated reused receipt keeps its original timings)."""
+    if duration_s is None and isinstance(fields.get("duration_s"), (int, float)):
+        duration_s = fields["duration_s"]
     receipt = build_deterministic_verify_evidence(
         target_mode=t["target_mode"], repo=t["full_repo"], head_sha=t["head_sha"], ci_gate=ci,
         pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"],
-        base_ref=_p3a_base_ref(t) if t["base_branch"] else None,
+        base_ref=_p3a_base_ref(t) if t["base_branch"] else None, duration_s=duration_s,
         **{k: fields[k] for k in _P3A_RECEIPT_FIELDS if k in fields},
     )
     receipt["unit"] = t["unit"]
@@ -2303,19 +2310,43 @@ def _mapping_or_empty(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _p3a_local(t: dict[str, Any], *, run_layer_a_fn: Any, timeout: int, head_drift: Optional[str]) -> dict[str, Any]:
+def _accepts_progress_cb(runner: Any) -> bool:
+    """Only `run_phase_3a_local` or a runner whose signature takes ``progress_cb`` (or ``**kwargs``) gets it, so
+    fixed-signature runner stubs keep working unchanged."""
+    if runner is run_phase_3a_local:
+        return True
+    try:
+        params = inspect.signature(runner).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "progress_cb" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _with_local_duration(fields: Any, duration_s: float) -> Any:
+    """Stamp the measured wall ``duration_s`` on ``local_layer_a`` when the runner did not report one."""
+    local = fields.get("local_layer_a") if isinstance(fields, dict) else None
+    if not isinstance(local, Mapping) or "duration_s" in local:
+        return fields
+    return {**fields, "local_layer_a": {**local, "duration_s": round(duration_s, 3)}}
+
+
+def _p3a_local(t: dict[str, Any], *, run_layer_a_fn: Any, timeout: int, head_drift: Optional[str],
+               progress_cb: Any = None) -> dict[str, Any]:
     """Local Layer A fields for the receipt (a head drift or unresolved PR base fails closed without running)."""
     if head_drift:
         return {"local_layer_a": {**_P3A_SKIPPED_LOCAL, "status": "fail", "ok": False}, "public_errors": [head_drift]}
     if t["pr"] is not None and t["head_sha"] and t["path"] and Path(t["path"]).is_dir():
         _fetch_pr_commit(t["path"], t["pr"], t["head_sha"], t["base_branch"])
     runner = run_layer_a_fn or run_phase_3a_local
+    extra = {"progress_cb": progress_cb} if progress_cb is not None and _accepts_progress_cb(runner) else {}
+    started = time.monotonic()
     try:
-        return runner(t["path"] or t["slug"], head_sha=t["head_sha"], base_ref=_p3a_base_ref(t),
-                      holdout_dir=holdout_dir_path(t["tenant"]), timeout=timeout, **_unit_field(t["unit"]))
+        fields = runner(t["path"] or t["slug"], head_sha=t["head_sha"], base_ref=_p3a_base_ref(t),
+                        holdout_dir=holdout_dir_path(t["tenant"]), timeout=timeout, **_unit_field(t["unit"]), **extra)
     except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
         return {"local_layer_a": {**_P3A_SKIPPED_LOCAL, "status": "fail", "ok": False},
                 "public_errors": [f"Phase 3a local checks could not run: {scrub_public(str(exc))}"]}
+    return _with_local_duration(fields, time.monotonic() - started)
 
 
 def _p3a_pr_metadata(t: dict[str, Any], pr_gate_fn: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
@@ -2399,16 +2430,55 @@ def run_deterministic_verify(
     ``skipped``. ``unit`` (validated before anything runs) scopes the hidden scenarios to ``holdout/<unit>/``
     (`harness.resolve_holdout_scope`), is stamped on the receipt and returned additively, and a receipt is only reused
     for the same unit. ``ValueError`` on an unregistered repo or invalid target / rigor / policy / unit.
+
+    While it runs, a barrier-safe live progress snapshot (`trail.LiveCheckTracker`: pillar states, per-hook status and
+    timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
+    CI pre-gate, Layer A, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
     clean_unit = _optional_unit(unit)
     repo = get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     t = _p3a_target(repo, tenant, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit)
+    live = _p3a_live_tracker(t)
+    try:
+        return _p3a_run(t, live, head_sha=head_sha, impl_card_id=impl_card_id, has_ui=has_ui,
+                        pure_core_globs=pure_core_globs, force_rerun=force_rerun, timeout=timeout, actor=actor,
+                        run_layer_a_fn=run_layer_a_fn, pr_gate_fn=pr_gate_fn)
+    finally:
+        live.clear()
+
+
+def _p3a_live_tracker(t: dict[str, Any]) -> LiveCheckTracker:
+    """Publish this run's live Phase 3a progress snapshot (best effort; removed by the caller's ``finally``)."""
+    return LiveCheckTracker.start(
+        tenant=t["tenant"], repo=t["slug"], repo_slug=t["slug"], target_mode=t["target_mode"], pr_number=t["pr"],
+        branch=t["branch"], base_branch=t["base_branch"], head_sha=t["head_sha"], ci_policy=t["policy"],
+        ci_required=t["ci_required"],
+    )
+
+
+def _p3a_ci(t: dict[str, Any], live: LiveCheckTracker, pr_gate_fn: Any,
+            head_sha: Any) -> tuple[dict[str, Any], Optional[str]]:
+    """``(ci_gate, base_error)``: live PR metadata plus the timed remote CI pre-gate (``duration_s`` when required)."""
+    live.pillar("ci", "running" if t["ci_required"] else "skipped")
+    started = time.monotonic()
     gate, base_error = _p3a_pr_metadata(t, pr_gate_fn)  # before receipt reuse and local checks, for every policy
     ci = evaluate_ci_pre_gate(policy=t["policy"], rigor=t["rigor"], target_mode=t["target_mode"],
                               pr_gate_result=gate if t["ci_required"] else None,
                               expected_head_sha=t["head_sha"] or head_sha)
+    if t["ci_required"]:
+        ci = {**ci, "duration_s": round(time.monotonic() - started, 3)}
+        live.pillar("ci", ci["status"])
+    live.update(head_sha=t["head_sha"], base_branch=t["base_branch"])
+    return ci, base_error
+
+
+def _p3a_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str], impl_card_id: Optional[str],
+             has_ui: Optional[bool], pure_core_globs: Optional[list[str]], force_rerun: bool, timeout: int,
+             actor: str, run_layer_a_fn: Any, pr_gate_fn: Any) -> dict[str, Any]:
+    started = time.monotonic()
+    ci, base_error = _p3a_ci(t, live, pr_gate_fn, head_sha)
     if t["head_sha"] is None:
         fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, head_drift=base_error)
         return _p3a_unpinned(t, ci, fields)
@@ -2423,15 +2493,26 @@ def run_deterministic_verify(
     if reused is not None:
         receipt = reused[1]
     elif ci["status"] in ("fail", "pending"):
-        receipt = _p3a_receipt(t, ci, {"local_layer_a": _P3A_SKIPPED_LOCAL, "has_ui": has_ui})
+        receipt = _p3a_receipt(t, ci, {"local_layer_a": _P3A_SKIPPED_LOCAL, "has_ui": has_ui},
+                               duration_s=time.monotonic() - started)
     else:
-        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, head_drift=drift)
+        live.pillar("harness", "running")
+        fields = _p3a_local(t, run_layer_a_fn=run_layer_a_fn, timeout=timeout, head_drift=drift,
+                            progress_cb=live.progress)
+        live.pillar("harness", _status_of_local(fields))
         receipt = _p3a_receipt(t, ci, {**fields, "has_ui": has_ui,
-                                       **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})})
+                                       **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})},
+                               duration_s=time.monotonic() - started)
     decision_id = _p3a_log(t, receipt, impl_card_id=impl_card_id, actor=actor)
     fail, waiting = phase_3a_blocking_reasons(receipt)
     return _p3a_result(t, receipt["status"], receipt=receipt, decision_id=decision_id, reasons=fail + waiting,
                        mode=_p3a_mode(t, receipt, has_ui, pure_core_globs))
+
+
+def _status_of_local(fields: Any) -> str:
+    local = fields.get("local_layer_a") if isinstance(fields, Mapping) else None
+    status = local.get("status") if isinstance(local, Mapping) else None
+    return status if status in ("pass", "fail", "skipped") else "fail"
 
 
 run_deterministic_verification = run_deterministic_verify

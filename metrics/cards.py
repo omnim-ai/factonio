@@ -4,7 +4,7 @@ additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` su
 Patchable seams (``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
 ``deterministic_verify_from_trail``,
-``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
+``read_live_check_progress``, ``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches them.
 """
 
@@ -21,6 +21,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..config import resolve_repo_max_retries
 from ..store_kanban import chunked_in_query, load_runs_by_task, query_tenant_cards
+from ..trail import merge_live_gates
 from ..validators import OWNER_REPO_RE, SLUG_RE, safe_tenant_dirname
 from ..verification import (
     card_targets,
@@ -443,7 +444,8 @@ def _resolve_workstreams(
     assignee: str = WORKER_PROFILE,
 ) -> dict[str, dict[str, Any]]:
     """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, max_retries, merged_prs,
-    deterministic_gates, closed, closed_reason, units}}``.
+    deterministic_gates, closed, closed_reason, units}}``; ``deterministic_gates`` merges completed receipts with
+    active live Phase 3a progress per ``(repo_slug, target)`` (`merge_live_gates`).
 
     Strictly read-only (never mkdir, never creates `kanban.db` / `trail.db` / `repos.json` / `config.yaml`).
     """
@@ -459,6 +461,7 @@ def _resolve_workstreams(
         repo_aliases=_repo_aliases(repos), db_path=trail_db,
     )
     gates = _facade().deterministic_verify_from_trail(tenants, db_path=trail_db)
+    live = _facade().read_live_check_progress(tenants)
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
         card = _tenant_card_mode(snapshots[tenant], card_modes.get(tenant))
@@ -477,7 +480,7 @@ def _resolve_workstreams(
         )
         entry["max_retries"] = entry["max_fix_rounds"]
         entry["merged_prs"] = merged.get(tenant, [])
-        entry["deterministic_gates"] = gates.get(tenant, [])
+        entry["deterministic_gates"] = merge_live_gates(gates.get(tenant, []), live.get(tenant, []))
         entry.update(_unit_projection(
             snapshots[tenant], kind=kind, report_exists=entry["report_exists"],
             max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],

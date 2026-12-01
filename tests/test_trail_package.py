@@ -18,7 +18,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-SUBMODULES = ("store", "decisions", "audit", "snapshots", "recall", "render")
+SUBMODULES = ("store", "live_progress", "decisions", "audit", "snapshots", "recall", "render")
 
 # Every public name the monolithic `trail.py` exposed (incl. config/validators imports), plus private names callers use.
 LEGACY_PUBLIC = (
@@ -36,7 +36,7 @@ LEGACY_PUBLIC = (
 )
 # Public names added after the package split.
 ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "deterministic_verify_from_trail",
-                "find_deterministic_verify_receipt")
+                "find_deterministic_verify_receipt", "LiveCheckTracker", "merge_live_gates", "read_live_check_progress")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",
@@ -163,7 +163,7 @@ def _imports(path: Path) -> set[str]:
 class TestPackageLayering(unittest.TestCase):
     def test_submodules_import_only_layer0_config_and_lower_trail_modules(self):
         allowed_external = {"config", "vocabulary", "validators"}
-        order = ["trail.store", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render"]
+        order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}

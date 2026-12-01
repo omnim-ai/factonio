@@ -33,6 +33,10 @@ GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
 OVERLAP_REBASE_POLICIES: tuple[str, ...] = ("strict", "conflicts_only")
 # Phase 3a deterministic gate states (overall, Layer A, formal spec and CI sub-gates).
 PHASE_3A_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
+# Live Phase 3a progress (`GET /cards` wire contract): pillars, their states and per-hook statuses.
+PHASE_3A_PILLARS: tuple[str, ...] = ("harness", "formal", "ci")
+PHASE_3A_PILLAR_STATES: tuple[str, ...] = ("queued", "running", "pass", "fail", "pending", "skipped")
+PHASE_3A_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail")
 # `trail.db` decision name of the immutable, `head_sha`-pinned Phase 3a receipt.
 DETERMINISTIC_VERIFY_DECISION = "deterministic_verify"
 WORKSTREAM_KINDS: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
@@ -414,6 +418,20 @@ def layer_a_failed_flags(receipt: Mapping[Any, Any]) -> list[str]:
 def _is_layer_a_flag(key: Any) -> bool:
     return isinstance(key, str) and (
         key in LAYER_A_BOOL_FLAGS or key in LEGACY_LAYER_A_BOOL_FLAGS or key.endswith("_ok"))
+
+
+def duration_or_none(value: Any) -> Optional[float]:
+    """A finite non-negative wall-clock duration in seconds (rounded to milliseconds), else ``None``.
+
+    Fail closed: booleans, strings, ``NaN``, infinities and negative numbers are never durations."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return None
+    return round(float(value), 3)
+
+
+def timeout_or_none(value: Any) -> Optional[int]:
+    """A positive integer timeout in seconds, else ``None`` (booleans and floats are rejected, not coerced)."""
+    return value if type(value) is int and value > 0 else None
 
 
 def scrub_public(value: Any) -> Any:

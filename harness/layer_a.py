@@ -171,14 +171,20 @@ def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
     }
 
 
-def hook_evidence(chk: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """``(required_hooks, hook_results)`` fast-path evidence from a `check_harness` result."""
+def hook_evidence(chk: dict[str, Any], *, timings: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """``(required_hooks, hook_results)`` fast-path evidence from a `check_harness` result; with ``timings`` (the
+    Phase 3a receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known."""
     required = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in (chk.get("hooks") or [])
                 if isinstance(h, dict) and not h.get("optional", False) and h.get("name") and h.get("kind")]
-    results = [{"name": r["name"], "ok": bool(r.get("ok"))}
+    results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {})}
                for r in ((chk.get("hook_results") or {}).get("results") or [])
                if isinstance(r, dict) and not r.get("optional", False) and r.get("name")]
     return required, results
+
+
+def _hook_timing(result: dict[str, Any]) -> dict[str, Any]:
+    """The public ``kind`` / ``duration_s`` / ``timeout_s`` of one hook result, each only when present."""
+    return {k: result[k] for k in ("kind", "duration_s", "timeout_s") if result.get(k) is not None}
 
 
 def public_error(text: str, hidden: tuple[str, ...]) -> str:

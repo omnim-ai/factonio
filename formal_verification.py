@@ -27,6 +27,8 @@ from .vocabulary import (
     layer_a_failed_flags,
     scrub_public,
 )
+from .vocabulary import duration_or_none as _duration_or_none
+from .vocabulary import timeout_or_none as _timeout_or_none
 
 # ---------------------------------------------------------------------------
 # Polyglot JSONL boundary trace contract
@@ -849,6 +851,43 @@ def _project(entries: Any, keys: tuple[str, ...]) -> list[Any]:
     return [{k: e[k] for k in keys if k in e} if isinstance(e, Mapping) else None for e in entries]
 
 
+_TIMED_SUB_GATES: tuple[str, ...] = ("local_layer_a", "formal_spec", "ci_gate")
+
+
+def _with_duration(entry: dict[str, Any], raw: Any) -> dict[str, Any]:
+    """``entry`` plus the raw mapping's valid ``duration_s``; an absent or invalid duration is omitted."""
+    duration = _duration_or_none(_mapping(raw).get("duration_s"))
+    return entry if duration is None else {**entry, "duration_s": duration}
+
+
+def _timed_hook_result(src: Any) -> Any:
+    """One hook result kept to ``name`` / ``kind`` / ``ok`` plus valid timings; a non-mapping becomes ``None``."""
+    if not isinstance(src, Mapping):
+        return None
+    entry = _with_duration({k: src[k] for k in ("name", "kind", "ok") if k in src}, src)
+    timeout = _timeout_or_none(src.get("timeout_s"))
+    return entry if timeout is None else {**entry, "timeout_s": timeout}
+
+
+def _timed_hook_results(hook_results: Any) -> list[Any]:
+    return [_timed_hook_result(e) for e in hook_results] if isinstance(hook_results, (list, tuple)) else []
+
+
+def _bad_timing(holder: Any, key: str, normalize: Any) -> bool:
+    return isinstance(holder, Mapping) and key in holder and normalize(holder[key]) is None
+
+
+def _timing_errors(receipt: Mapping[str, Any]) -> list[str]:
+    """Optional timing keys may be absent (legacy receipts) but, when present, must be well typed."""
+    hooks = receipt.get("hook_results")
+    hook_holders = [(f"hook_results[{i}]", h) for i, h in enumerate(hooks if isinstance(hooks, list) else [])]
+    holders = [("receipt", receipt), *((k, receipt.get(k)) for k in _TIMED_SUB_GATES), *hook_holders]
+    errors = [f"{label} duration_s must be a finite non-negative number"
+              for label, holder in holders if _bad_timing(holder, "duration_s", _duration_or_none)]
+    return errors + [f"{label} timeout_s must be a positive integer"
+                     for label, holder in hook_holders if _bad_timing(holder, "timeout_s", _timeout_or_none)]
+
+
 def _opaque_scenarios(raw: Any) -> Optional[list[dict[str, Any]]]:
     """Opaque ``scenario-NN`` prose labels; ``None`` (unclassified, so Layer B is required) unless ``raw`` is a list."""
     if not isinstance(raw, (list, tuple)):
@@ -998,6 +1037,7 @@ def build_deterministic_verify_evidence(
     pure_core_globs: Sequence[str] = (),
     has_ui: Optional[bool] = None,
     public_errors: Sequence[Any] = (),
+    duration_s: Optional[float] = None,
 ) -> dict[str, Any]:
     """The canonical schema-v1 ``deterministic_verify`` receipt (the `trail.db` row's evidence).
 
@@ -1006,24 +1046,29 @@ def build_deterministic_verify_evidence(
     scrubbed with `scrub_public`, and the overall ``status`` (``pass`` / ``fail`` / ``pending``) and ``ok`` are
     derived by `phase_3a_blocking_reasons`. ``ValueError`` on an invalid target, repo or SHA, a missing
     ``ci_gate``, or if any hidden-scenario reference survives serialization.
+
+    Optional timings are additive: a finite non-negative ``duration_s`` (overall, and on the raw ``local_layer_a`` /
+    ``formal_spec`` / ``ci_gate`` / ``hook_results`` entries) and a positive integer hook ``timeout_s`` are kept;
+    absent or invalid timings are omitted, so a timing-free call yields the exact legacy receipt.
     """
     out: dict[str, Any] = {
         "schema_version": PHASE_3A_SCHEMA_VERSION,
         **_receipt_target(target_mode, pr_number, branch, base_branch),
         **_receipt_identity(repo, head_sha, base_ref),
         "harness_present": _strict_bool(harness_present),
-        "local_layer_a": _norm_local_layer_a(local_layer_a),
-        "formal_spec": _norm_formal_spec(formal_spec),
-        "ci_gate": _norm_ci_gate(ci_gate),
+        "local_layer_a": _with_duration(_norm_local_layer_a(local_layer_a), local_layer_a),
+        "formal_spec": _with_duration(_norm_formal_spec(formal_spec), formal_spec),
+        "ci_gate": _with_duration(_norm_ci_gate(ci_gate), ci_gate),
         "gate_loosening": _norm_gate_loosening(gate_loosening),
         "required_hooks": _project(required_hooks, ("name", "kind", "optional")),
-        "hook_results": _project(hook_results, ("name", "kind", "ok")),
+        "hook_results": _timed_hook_results(hook_results),
         "scenarios": _opaque_scenarios(scenarios),
         "changed_files": list(changed_files) if isinstance(changed_files, (list, tuple)) else [],
         "pure_core_globs": _str_list(pure_core_globs),
         "has_ui": has_ui if isinstance(has_ui, bool) else None,
         "public_errors": _str_list(public_errors),
     }
+    out = _with_duration(out, {"duration_s": duration_s})
     out = scrub_public(out)
     fail, waiting = phase_3a_blocking_reasons(out)
     out["status"] = "fail" if fail else "pending" if waiting else "pass"
@@ -1067,7 +1112,8 @@ def validate_deterministic_verify_receipt(
 ) -> tuple[bool, list[str]]:
     """``(ok, errors)``: whether ``receipt`` is a passing schema-v1 Phase 3a receipt for exactly this target and
     ``head_sha``. Fails closed on any schema, SHA, target, strict-flag, formal-spec, gate-loosening, CI (when
-    ``require_ci_pass``) or hidden-scenario barrier violation."""
+    ``require_ci_pass``), present-but-malformed timing (``duration_s`` / hook ``timeout_s``) or hidden-scenario barrier
+    violation; absent timings (legacy receipts) are fine."""
     if not isinstance(receipt, Mapping):
         return False, ["receipt must be an object"]
     errors: list[str] = []
@@ -1080,7 +1126,7 @@ def validate_deterministic_verify_receipt(
     if receipt.get("status") != "pass" or receipt.get("ok") is not True:
         errors.append(f"receipt status is {receipt.get('status')!r}, not a passing gate")
     fail, waiting = phase_3a_blocking_reasons(receipt)
-    errors += fail + waiting + _receipt_ci_errors(receipt, require_ci_pass is True)
+    errors += fail + waiting + _receipt_ci_errors(receipt, require_ci_pass is True) + _timing_errors(receipt)
     if not _barrier_clean(receipt):
         errors.append("receipt is not barrier-safe (hidden-scenario reference or unserializable value)")
     return not errors, errors

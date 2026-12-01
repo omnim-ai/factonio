@@ -3248,5 +3248,60 @@ class TestTraceValueDepthHardening(unittest.TestCase):
             fv._check_value({"k": 1}, "x", depth=8)
 
 
+
+class TestPhase3aTimingHardening(unittest.TestCase):
+    def test_with_duration_keeps_only_valid_durations(self):
+        self.assertEqual(fv._with_duration({"a": 1}, {"duration_s": 2}), {"a": 1, "duration_s": 2.0})
+        self.assertEqual(fv._with_duration({"a": 1}, {"duration_s": 0}), {"a": 1, "duration_s": 0.0})
+        for raw in ({"duration_s": -1}, {"duration_s": True}, {}, None, "x"):
+            self.assertEqual(fv._with_duration({"a": 1}, raw), {"a": 1}, raw)
+
+    def test_timed_hook_results(self):
+        self.assertEqual(fv._timed_hook_results("x"), [])
+        self.assertEqual(fv._timed_hook_results(({"name": "a", "ok": True},)), [{"name": "a", "ok": True}])
+        self.assertEqual(fv._timed_hook_results([None, 3]), [None, None])
+        self.assertEqual(fv._timed_hook_results([{"name": "a", "kind": "custom", "ok": False, "stdout": "x",
+                                                  "duration_s": 1, "timeout_s": 5}]),
+                         [{"name": "a", "kind": "custom", "ok": False, "duration_s": 1.0, "timeout_s": 5}])
+        self.assertEqual(fv._timed_hook_results([{"name": "a", "ok": True, "timeout_s": 0, "duration_s": -1}]),
+                         [{"name": "a", "ok": True}])
+        self.assertEqual(fv._timed_hook_results([{"name": "a", "ok": True, "timeout_s": 1}]),
+                         [{"name": "a", "ok": True, "timeout_s": 1}])
+
+    def test_bad_timing(self):
+        self.assertFalse(fv._bad_timing({}, "duration_s", fv._duration_or_none))
+        self.assertFalse(fv._bad_timing({"duration_s": 0}, "duration_s", fv._duration_or_none))
+        self.assertTrue(fv._bad_timing({"duration_s": None}, "duration_s", fv._duration_or_none))
+        self.assertFalse(fv._bad_timing(None, "duration_s", fv._duration_or_none))
+        self.assertFalse(fv._bad_timing([("duration_s", -1)], "duration_s", fv._duration_or_none))
+
+    def test_timing_errors(self):
+        r = _p3a_receipt()
+        self.assertEqual(fv._timing_errors(r), [])
+        self.assertEqual(fv._timing_errors({**r, "duration_s": -1}),
+                         ["receipt duration_s must be a finite non-negative number"])
+        self.assertEqual(fv._timing_errors({**r, "ci_gate": {"duration_s": "1"}}),
+                         ["ci_gate duration_s must be a finite non-negative number"])
+        self.assertEqual(fv._timing_errors({**r, "local_layer_a": {"duration_s": True}, "formal_spec": "x"}),
+                         ["local_layer_a duration_s must be a finite non-negative number"])
+        hooks = [{"name": "a", "ok": True, "duration_s": 1.0, "timeout_s": 1},
+                 {"name": "b", "ok": True, "duration_s": -2, "timeout_s": 0}, "junk"]
+        self.assertEqual(fv._timing_errors({**r, "hook_results": hooks}),
+                         ["hook_results[1] duration_s must be a finite non-negative number",
+                          "hook_results[1] timeout_s must be a positive integer"])
+        self.assertEqual(fv._timing_errors({**r, "hook_results": "x", "timeout_s": 0}), [])
+        self.assertEqual(fv._timing_errors({**r, "ci_gate": {"timeout_s": 0}}), [])
+
+    def test_build_and_validate_timings(self):
+        r = _p3a_receipt(duration_s=1.5)
+        self.assertEqual(r["duration_s"], 1.5)
+        self.assertNotIn("duration_s", _p3a_receipt())
+        self.assertNotIn("duration_s", _p3a_receipt(duration_s=float("nan")))
+        kw = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
+        self.assertTrue(fv.validate_deterministic_verify_receipt(r, **kw)[0])
+        ok, errors = fv.validate_deterministic_verify_receipt({**r, "duration_s": -1}, **kw)
+        self.assertEqual((ok, errors), (False, ["receipt duration_s must be a finite non-negative number"]))
+
+
 if __name__ == "__main__":
     unittest.main()

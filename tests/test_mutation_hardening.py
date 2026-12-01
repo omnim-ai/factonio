@@ -230,6 +230,19 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertEqual(scrub_public(7), 7)
         self.assertIsNone(scrub_public(None))
 
+    def test_duration_and_timeout_normalization(self):
+        from factonio.vocabulary import duration_or_none, timeout_or_none
+
+        self.assertEqual(duration_or_none(0), 0.0)
+        self.assertIsInstance(duration_or_none(0), float)
+        self.assertEqual(duration_or_none(1.23456), 1.235)
+        self.assertEqual(duration_or_none(7), 7.0)
+        for bad in (-0.001, -1, float("nan"), float("inf"), float("-inf"), True, False, "1", None, [1]):
+            self.assertIsNone(duration_or_none(bad), bad)
+        self.assertEqual((timeout_or_none(1), timeout_or_none(600)), (1, 600))
+        for bad in (0, -1, 1.0, 1.5, True, False, "60", None):
+            self.assertIsNone(timeout_or_none(bad), bad)
+
     def test_loosening_hint_scrub(self):
         from factonio.vocabulary import norm_token_text, scrub_loosening_hints
 

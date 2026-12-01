@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -54,6 +55,8 @@ from .schema import (
     validate_sensitivity_probes,
     setup_command_errors,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def facade() -> ModuleType:
@@ -614,6 +617,23 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]
 
 
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def emit_progress(progress_cb: Optional[ProgressCallback], event: dict[str, Any]) -> None:
+    """Best-effort progress event: a missing or failing callback never changes a check's outcome."""
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(event)
+    except Exception:  # progress is advisory display state; the gate result must not depend on it
+        logger.debug("factonio harness: progress callback failed", exc_info=True)
+
+
+def _hook_public(hook: dict[str, Any], timeout_s: int) -> dict[str, Any]:
+    return {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], "timeout_s": timeout_s}
+
+
 def run_harness_hooks(
     repo_path: str | Path,
     *,
@@ -621,19 +641,34 @@ def run_harness_hooks(
     kinds: Optional[list[str]] = None,
     timeout: int = DEFAULT_HOOK_TIMEOUT,
     base_ref: Optional[str] = None,
+    progress_cb: Optional[ProgressCallback] = None,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. ``base_ref``
-    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base."""
+    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base.
+
+    Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
+    best effort) receives ``hooks_planned`` once, then ``hook_started`` / ``hook_finished`` per hook; events carry only
+    the public ``name`` / ``kind`` / ``optional`` / ``timeout_s`` (+ ``ok`` / ``duration_s``), never commands or output."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     hook_list = selected_hooks(root, hooks, kinds)
+    timeouts = [int(hook.get("timeout") or timeout) for hook in hook_list]
+    emit_progress(progress_cb, {"event": "hooks_planned",
+                                "hooks": [_hook_public(h, t) for h, t in zip(hook_list, timeouts, strict=True)]})
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
     failed_required: list[str] = []
-    for hook in hook_list:
-        res = facade()._run_command(hook["command"], root, int(hook.get("timeout") or timeout), hook_env(hook, base_ref))
-        entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res}
+    for hook, hook_timeout in zip(hook_list, timeouts, strict=True):
+        public = _hook_public(hook, hook_timeout)
+        emit_progress(progress_cb, {"event": "hook_started", **public})
+        started = time.monotonic()
+        res = facade()._run_command(hook["command"], root, hook_timeout, hook_env(hook, base_ref))
+        duration = round(time.monotonic() - started, 3)
+        entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
+                 "timeout_s": hook_timeout, "duration_s": duration}
         results.append(entry)
+        emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": res["ok"] is True,
+                                    "duration_s": duration})
         if not res["ok"]:
             why = "timed out" if res["timed_out"] else f"exit {res['exit_code']}"
             if hook["optional"]:
