@@ -251,6 +251,19 @@ describe('sidebar filters', () => {
     const udone = card({ ...done, id: 'udone', tenant: null })
     expect(ids(sidebarCards([udone], new Map([['', [udone]]]), 'open', new Set([''])))).toEqual(['udone'])
   })
+  test('`open` drops every card of a confirmed-merged PR unit, per tenant meta or trail', () => {
+    const ask = card({ id: 'ask', tenant: 'ws', phase: 'verify-diff', status: 'blocked', block_kind: 'needs_input', created_at: 3, parents: ['fix'] })
+    const scoped = [done, rej, fix, ask, blk]
+    const tenants = new Map<string, LooseCard[]>([['ws', [done, rej, fix, ask]], ['', [blk]]])
+    expect(ids(sidebarCards(scoped, tenants, 'open'))).toEqual(['fix', 'ask', 'blk'])
+    const merged = { ws: { merged_prs: [{ repo: PR.repo, number: PR.number }] } }
+    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), merged))).toEqual(['blk'])
+    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), { other: merged.ws }))).toEqual(['fix', 'ask', 'blk'])
+    const mergeRow = { id: 'm', decision: 'merge_pr', result: 'merged', evidence: { pr_number: PR.number } }
+    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), null, new Map([['ws', [mergeRow]]])))).toEqual(['blk'])
+    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), null, new Map([['', [mergeRow]]])))).toEqual(['fix', 'ask', 'blk'])
+    expect(ids(sidebarCards(scoped, tenants, 'all', new Set(), merged))).toEqual(ids(scoped))
+  })
   test('`all` and retired or unknown values keep every card in a fresh array', () => {
     const scoped = [done, rej, fix, blk]
     for (const f of ['all', 'active', 'done', 'attention', '']) {

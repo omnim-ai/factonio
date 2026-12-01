@@ -6279,8 +6279,14 @@ function isUnresolvedVerdict(c, wsCards, tone) {
 }
 var isUnresolvedReject = (c, wsCards) => isUnresolvedVerdict(c, wsCards, "reject");
 var isUnresolvedInconclusive = (c, wsCards) => isUnresolvedVerdict(c, wsCards, "warn");
-var isAttention = (c, wsCards) => c.status === "blocked" || c.status === "triage" || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards);
-var isCollapsibleDone = (c, wsCards) => c.status === "done" && !isUnresolvedReject(c, wsCards) && !isUnresolvedInconclusive(c, wsCards);
+var isHardBlock = (c) => isCardObj(c) && (c.status === "blocked" && !needsInput(c) || c.status === "triage");
+function isSupersededBlock(card, unitCards) {
+  return isHardBlock(card) && isUnitCard(card) && arrayOr(unitCards).some((o) => supersedes(o, card));
+}
+function isUnresolvedBlock(c, wsCards) {
+  return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, unitCardsOf(c, wsCards));
+}
+var isAttention = (c, wsCards) => isUnresolvedBlock(c, wsCards) || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards);
 function cardRank(c, wsCards) {
   if (isAttention(c, wsCards))
     return 0;
@@ -6570,10 +6576,13 @@ function unitPanelHold(rounds, panels) {
   return hold;
 }
 function attentionStatus(cards, wsCards) {
-  if (!cards.some((c) => isAttention(c, wsCards)))
-    return null;
-  const rej = cards.some((c) => isUnresolvedReject(c, wsCards));
-  return { state: "attention", tone: "bad", badge: rej ? "Rejected" : "Blocked", word: rej ? "rejected" : "blocked" };
+  if (cards.some((c) => isUnresolvedReject(c, wsCards)))
+    return { state: "attention", tone: "bad", badge: "Rejected", word: "rejected" };
+  if (cards.some((c) => isUnresolvedBlock(c, wsCards)))
+    return { state: "attention", tone: "bad", badge: "Blocked", word: "blocked" };
+  if (cards.some((c) => isUnresolvedInconclusive(c, wsCards)))
+    return { state: "attention", tone: "warn", badge: "Inconclusive", word: "inconclusive" };
+  return null;
 }
 function runningStatus(running) {
   const impl = phaseOf(running) === "implement";
@@ -6587,8 +6596,6 @@ function checksHoldStatus(checks) {
   return null;
 }
 function settledStatus(cards, f) {
-  if (f.merged)
-    return { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
   const held = checksHoldStatus(f.checks);
   if (held)
     return held;
@@ -6608,6 +6615,8 @@ function settledStatus(cards, f) {
 function unitStatus(cards, wsCards, f) {
   if (f.human)
     return { state: "human", tone: "info", badge: "Ready", word: "ready to publish" };
+  if (f.merged)
+    return { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
   if (cards.some(needsInput))
     return { state: "needs_input", tone: "warn", badge: "Needs reply", word: "needs your reply" };
   return attentionStatus(cards, wsCards) ?? settledStatus(cards, f);
@@ -6634,7 +6643,7 @@ function buildUnit(key, cards, wsCards, o) {
   const merged = kind === "pr" && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows);
   const publishIds = unitPublishIds(kind, cards, wsCards, o.panels);
   const human = publishIds.length > 0;
-  const allDone = cards.every((c) => statusBucket(c, wsCards) === "done");
+  const allDone = cards.every((c) => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === "done");
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels);
   const branch = kind === "local" ? key.slice("local:".length) : null;
   const checks = resolveUnitPhase3a({ kind, number: pr.number, repo: pr.repo, branch, cards }, wsGates(o.wsMeta), o.trailRows);
@@ -6771,18 +6780,29 @@ function partitionWorkstreamUnits(wsCards, visibleCards, wsMeta, wsTrail, panels
     maxFixRounds
   };
 }
-function wsState(wsCards) {
-  const buckets = wsCards.map((c) => statusBucket(c, wsCards));
+function prRefFromUnitKey(key) {
+  const m = typeof key === "string" ? /^pr:(.*)#(\d+)$/.exec(key) : null;
+  return m ? { number: Number(m[2]), repo: m[1] } : null;
+}
+function isCardInMergedUnit(c, wsCards, wsMeta, wsTrail) {
+  const keys = unitKeysOf(wsCards);
+  const key = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(wsCards));
+  return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail);
+}
+function wsState(wsCards, wsMeta, wsTrail) {
+  const buckets = wsCards.map((c) => statusBucket(c, wsCards, wsMeta, wsTrail));
   if (buckets.includes("attention"))
     return "attention";
   if (buckets.includes("active"))
     return "active";
   return "completed";
 }
-function statusBucket(c, wsCards) {
+function statusBucket(c, wsCards, wsMeta, wsTrail) {
+  if (isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
+    return "done";
   if (isAttention(c, wsCards))
     return "attention";
-  if (isCollapsibleDone(c, wsCards))
+  if (c.status === "done" || isHardBlock(c))
     return "done";
   return "active";
 }
@@ -6797,10 +6817,14 @@ function matchPhase(c, f) {
     return p === "verify-diff" || p === "verify-blackbox";
   return p === f;
 }
-function statusCounts(scoped, byTenant) {
+function scopedBucket(c, byTenant, workstreams, trailByTenant) {
+  const t = c.tenant || "";
+  return statusBucket(c, byTenant.get(t) || [], recordOr(workstreams)[t], trailByTenant?.get(t));
+}
+function statusCounts(scoped, byTenant, workstreams, trailByTenant) {
   const n = { all: scoped.length, active: 0, attention: 0, done: 0 };
   for (const c of scoped)
-    n[statusBucket(c, byTenant.get(c.tenant || "") || [])]++;
+    n[scopedBucket(c, byTenant, workstreams, trailByTenant)]++;
   return n;
 }
 function filterCards(scoped, byTenant, status, phase) {
@@ -6912,8 +6936,8 @@ function unitAria(unit) {
   const loop = unit.fixRounds ? `, Retry ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ""}` : "";
   return `${ref}, ${unit.title || "untitled"}, ${unit.word}${loop}`;
 }
-function wsBadge(ws, canPublish, awaitsDesign) {
-  if (ws.wsCards.some(needsInput))
+function wsBadge(ws, canPublish, awaitsDesign, wsMeta, wsTrail) {
+  if (ws.wsCards.some((c) => needsInput(c) && !isCardInMergedUnit(c, ws.wsCards, wsMeta, wsTrail)))
     return { tone: "warn", text: "needs reply" };
   if (ws.wsCards.some(canPublish))
     return { tone: "info", text: "ready to publish" };
@@ -6961,7 +6985,7 @@ function initiativeState(state, units) {
 }
 function effectiveWsState(wsCards, wsMeta, wsTrail) {
   const units = partitionWorkstreamUnits(wsCards, wsCards, wsMeta, wsTrail, computeWorkstreamPanels(wsCards, wsTrail)).units;
-  return initiativeState(wsState(wsCards), units);
+  return initiativeState(wsState(wsCards, wsMeta, wsTrail), units);
 }
 
 // desktop-src/pure/summaries.ts
@@ -7109,7 +7133,8 @@ function currentWorkstreamFallbacks(p) {
 function collapsedWorkstreamAttentionSubtitle(p) {
   if (p.open || p.state !== "attention")
     return null;
-  const cards = p.wsCards.filter((c) => isAttention(c, p.wsCards));
+  const settled = new Set(p.units.flatMap((u) => u.merged === true ? u.cards ?? [] : []));
+  const cards = p.wsCards.filter((c) => !settled.has(c) && isAttention(c, p.wsCards));
   const text = attentionHeadline(cards, currentWorkstreamSummaries(p), currentWorkstreamFallbacks(p));
   if (!text)
     return null;
@@ -10014,10 +10039,10 @@ function sidebarCardsRequest(sessionId) {
   return { enabled: true, queryKey: ["factonio", "cards", id], path: `/cards?session_id=${encodeURIComponent(id)}` };
 }
 var SIDEBAR_FILTERS = ["all", "open"];
-function sidebarCards(scoped, byTenant, filter, held = new Set) {
+function sidebarCards(scoped, byTenant, filter, held = new Set, workstreams, trailByTenant) {
   if (filter !== "open")
     return [...scoped];
-  return scoped.filter((c) => held.has(c.tenant || "") || statusBucket(c, byTenant.get(c.tenant || "") || []) !== "done");
+  return scoped.filter((c) => held.has(c.tenant || "") || scopedBucket(c, byTenant, workstreams, trailByTenant) !== "done");
 }
 var capitalize2 = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 var initiativeBadge = (badge) => badge ? { tone: "warn", text: capitalize2(badge.text) } : null;
@@ -12759,6 +12784,8 @@ function latestDur(cards, stage) {
 function selectedStage(choice, unit, current, wsCards) {
   if (choice !== undefined)
     return isUnitStage(choice) ? choice : "";
+  if (unit.merged)
+    return "";
   const urgent = current.filter((c) => needsInput(c) || isAttention(c, wsCards)).map((c) => c.phase);
   return defaultUnitStage([...urgent, ...flowUrgentPhases(unit.flow)], unit.checks ? unit.flow.checks : null, unit.publishReady);
 }
@@ -13973,7 +14000,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => archiveOpen ? closeArchive() : setArchiveOpen(true) });
   const displayName = workstreamDisplayName(ui.workstreams, ws.tenant);
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels });
-  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
+  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
   if (closeStale)
     setArchiveOpen(false);
@@ -14010,13 +14037,16 @@ import { jsx as jsx45, jsxs as jsxs42 } from "react/jsx-runtime";
 function workstreamStates(byTenant, data, trail) {
   const states = { byTenant: new Map, held: new Set };
   for (const [t, cs] of byTenant) {
-    const state = effectiveWsState(cs, workstreamMeta(data?.workstreams, t), workstreamTrail(trail, t).wsTrail);
+    const meta = workstreamMeta(data?.workstreams, t);
+    const { wsTrail } = workstreamTrail(trail, t);
+    const state = effectiveWsState(cs, meta, wsTrail);
     states.byTenant.set(t, state);
-    if (state !== wsState(cs))
+    if (state !== wsState(cs, meta, wsTrail))
       states.held.add(t);
   }
   return states;
 }
+var readyTrail = (trail) => trail?.status === "ready" ? trail.byTenant : undefined;
 var DISABLED_CARDS = { data: undefined, scoped: [], isError: false, loading: false };
 function paneCards(enabled, query) {
   if (!enabled)
@@ -14029,7 +14059,7 @@ function paneCards(enabled, query) {
 }
 function paneWorkstreams(a) {
   const { ctx, scoped, byTenant, states, status, data } = a;
-  const visibleCards = sidebarCards(scoped, byTenant, status, states.held);
+  const visibleCards = sidebarCards(scoped, byTenant, status, states.held, data?.workstreams, readyTrail(a.ui.trail));
   if (!visibleCards.length) {
     return /* @__PURE__ */ jsx45(SidebarEmpty, {
       icon: "filter",
@@ -14077,12 +14107,12 @@ function staleCardsBanner(isError, dataUpdatedAt, hasData) {
     ]
   });
 }
-function headerCounts(loading, scoped, byTenant, states, data) {
+function headerCounts(loading, scoped, byTenant, states, data, trail) {
   if (loading)
     return null;
   const ws = workstreamFilterCounts([...states.byTenant.values()]);
   const heldAttention = [...states.held].filter((t) => states.byTenant.get(t) === "attention").length;
-  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) + heldAttention : 0;
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant, data?.workstreams, readyTrail(trail)).attention) + heldAttention : 0;
   return { ...ws, hot };
 }
 function ThreadCardsPane({ ctx, visible = true }) {
@@ -14120,7 +14150,7 @@ function ThreadCardsPane({ ctx, visible = true }) {
     "data-visible": String(!!visible),
     children: [
       /* @__PURE__ */ jsx45(SidebarHeader, {
-        n: headerCounts(loading, scoped, byTenant, states, data),
+        n: headerCounts(loading, scoped, byTenant, states, data, trail),
         status,
         setStatus
       }),

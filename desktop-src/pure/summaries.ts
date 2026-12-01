@@ -202,6 +202,7 @@ export interface WorkstreamSubtitleUnit {
   merged?: unknown
   activePanelIds?: readonly string[] | null
   checks?: { status?: unknown; lead?: unknown } | null
+  cards?: readonly Card[]
 }
 
 export interface WorkstreamSubtitleInput {
@@ -236,7 +237,9 @@ function currentWorkstreamFallbacks(p: WorkstreamSubtitleInput): unknown[] {
 /** Calm invariant: only a collapsed Workstream in the `attention` state gets a one-line subtitle. */
 export function collapsedWorkstreamAttentionSubtitle(p: WorkstreamSubtitleInput): AttentionSubtitle | null {
   if (p.open || p.state !== 'attention') return null
-  const cards = p.wsCards.filter(c => isAttention(c, p.wsCards))
+  // Cards of a merged PR unit are settled history: they never lead the Workstream subtitle.
+  const settled = new Set(p.units.flatMap(u => (u.merged === true ? u.cards ?? [] : [])))
+  const cards = p.wsCards.filter(c => !settled.has(c) && isAttention(c, p.wsCards))
   const text = attentionHeadline(cards, currentWorkstreamSummaries(p), currentWorkstreamFallbacks(p))
   if (!text) return null
   const bad = cards.some(c => cardAttn(c, true, isUnresolvedReject(c, p.wsCards)) === 'bad')

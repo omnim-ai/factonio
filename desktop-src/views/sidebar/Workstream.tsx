@@ -242,7 +242,7 @@ export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: Work
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) })
   const displayName = workstreamDisplayName(ui.workstreams, ws.tenant)
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels })
-  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned)
   if (closeStale) setArchiveOpen(false)
   if (showArchive) {

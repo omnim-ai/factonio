@@ -395,6 +395,11 @@ describe('collapsedWorkstreamAttentionSubtitle', () => {
     }
     expect(ws({ meta, units: [prUnit()], panels: [] })).toEqual({ text: 'Merge Gate held: CI is red', tone: 'warn' })
   })
+  test('cards of a merged PR unit never lead or tone the Workstream subtitle', () => {
+    expect(ws({ wsCards: [hard, ask], units: [prUnit({ merged: true, cards: [hard] })] })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+    expect(ws({ wsCards: [hard, ask], units: [prUnit({ merged: false, cards: [hard] })] })).toEqual({ text: 'Disk full', tone: 'bad' })
+    expect(ws({ wsCards: [ask], units: [prUnit({ merged: true, cards: [ask] })] })).toBeNull()
+  })
   describe('Summary Off: deterministic fallbacks of attention units', () => {
     const done = card({ id: 't_d', status: 'done' })
     const dissent = (o: Record<string, unknown> = {}) => ({ id: 'vp_a', consensus: 'pass', hasDisagreement: true, dissent: { lead: 'openai reject vs anthropic pass' }, ...o })
