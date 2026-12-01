@@ -719,7 +719,7 @@ class TestCli(_Base):
     def test_archive_cli_text_json_and_refusal(self):
         _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_r", "[implement] r", OTHER_WS, "running", None)])
         code, out, _ = _cli("archive", WS)
-        self.assertEqual((code, out.strip()), (0, f"Archived 1 card(s) in workstream {WS}."))
+        self.assertEqual((code, out.strip()), (0, f"Archived 1 Card(s) in Workstream {WS}."))
         code, out, _ = _cli("--json", "archive", WS)
         self.assertEqual((code, json.loads(out)["already_archived"]), (0, True))
         code, out, _ = _cli("archive", OTHER_WS, "--json")

@@ -669,12 +669,12 @@ class TestRegistryRetryAliases(unittest.TestCase):
         options = ("auto", "auto", 3)
         refresh = registry._refresh_inherited_options
         kw = {"merge_policy": None, "publish_policy": registry._UNSET}
-        self.assertEqual(refresh({"max_retries": 5, "max_fix_rounds": 2}, options, max_fix_rounds=None, **kw)[2], 5)
-        self.assertEqual(refresh({"max_fix_rounds": 2}, options, max_fix_rounds=None, **kw)[2], 2)
-        self.assertEqual(refresh({}, options, max_fix_rounds=None, **kw)[2], 3)
+        self.assertEqual(refresh({"max_retries": 5, "max_fix_rounds": 2}, options, max_fix_rounds=registry._UNSET, **kw)[2], 5)
+        self.assertEqual(refresh({"max_fix_rounds": 2}, options, max_fix_rounds=registry._UNSET, **kw)[2], 2)
+        self.assertEqual(refresh({}, options, max_fix_rounds=registry._UNSET, **kw)[2], 3)
         self.assertEqual(refresh({"max_retries": 5}, ("auto", "auto", 9), max_fix_rounds=9, **kw)[2], 9)
         with self.assertRaises(ValueError):
-            refresh({"max_retries": -1}, options, max_fix_rounds=None, **kw)
+            refresh({"max_retries": -1}, options, max_fix_rounds=registry._UNSET, **kw)
 
 
 class TestWatchdogUnitRetries(unittest.TestCase):

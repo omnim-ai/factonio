@@ -746,7 +746,7 @@ class TestDownstreamConsumers(unittest.TestCase):
             self._local(home)
             code, out, _ = _run_cli("metrics")
             self.assertEqual(code, 0)
-            self.assertIn("Black-Box Check: pass=1 reject=0 inconclusive=0 pass_rate=100.0% deterministic_layer_a=1",
+            self.assertIn("Behavior Check: pass=1 reject=0 inconclusive=0 pass_rate=100.0% deterministic_layer_a=1",
                           out)
 
 

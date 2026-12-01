@@ -124,19 +124,25 @@ _MODEL_ENTRY_SCHEMA: dict[str, Any] = {
 
 
 _GATE_VERIFY_ON_CI_HELP = (
-    "Remote CI pre-gate before Phase 3b AI verification: 'auto' requires green CI before rigor=high panels on "
-    "PRs, 'always' before every PR verification, 'never' runs local Phase 3a only (CI stays enforced at the merge "
-    "gate)."
+    "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' requires green CI before a high-Rigor "
+    "Verification Panel on PRs, 'always' before every PR Verify, 'never' runs only the local deterministic gate (CI "
+    "stays enforced at the Merge Gate)."
 )
 
 
+_MAX_FIX_ROUNDS_HELP = "Max Retries per Unit before escalating (persisted key; alias: max_retries)."
+_MAX_RETRIES_HELP = "Alias of max_fix_rounds; passing both with different values fails closed."
+
+
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    # An omitted publish_policy / overlap_rebase_policy / gate_verify_on_ci inherits. An explicit publish_policy null
-    # fails closed in add_repo; an explicit overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit"
-    # clear only on update), checked here before add_repo touches gh or disk.
+    # An omitted publish_policy / overlap_rebase_policy / gate_verify_on_ci / Retry limit inherits; a present one
+    # (even null) is forwarded raw so add_repo fails closed on null, invalid or conflicting values. An explicit
+    # overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit" clear only on update), checked here
+    # before add_repo touches gh or disk.
     policy_kwargs = {
         k: args[k]
-        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "generated_rebuild_command")
+        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "generated_rebuild_command",
+                  "max_fix_rounds", "max_retries")
         if k in args
     }
     if "overlap_rebase_policy" in policy_kwargs:
@@ -145,7 +151,6 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         str(args["repo"]),
         local_path=args.get("local_path"),
         merge_policy=args.get("merge_policy"),
-        max_fix_rounds=args.get("max_fix_rounds"),
         clone=bool(args.get("clone", True)),
         **policy_kwargs,
     )
@@ -167,14 +172,14 @@ _ADD_REPO_TOOL = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "GitHub repo as 'owner/repo' or full GitHub URL."},
+            "repo": {"type": "string", "description": "GitHub Repository as 'owner/repo' or full GitHub URL."},
             "local_path": {"type": "string", "description": "Optional local checkout path override."},
-            "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "PR merge policy."},
+            "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "Merge Gate policy."},
             "publish_policy": {
                 "type": "string",
                 "enum": ["auto", "ask"],
                 "description": (
-                    "PR publish policy: 'auto' lets Implementation push and open PRs; 'ask' keeps work on "
+                    "Publish Policy: 'auto' lets Build push and open PRs; 'ask' keeps each Unit on "
                     "verified local branches until factonio_publish_pr."
                 ),
             },
@@ -186,7 +191,8 @@ _ADD_REPO_TOOL = ToolSpec(
                     "allows overlap only when GitHub reports MERGEABLE."
                 ),
             },
-            "max_fix_rounds": {"type": "integer", "minimum": 1, "description": "Max repair loops per PR."},
+            "max_fix_rounds": {"type": "integer", "minimum": 1, "description": _MAX_FIX_ROUNDS_HELP},
+            "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
             "clone": {"type": "boolean", "default": True, "description": "Clone via gh if not present locally."},
             "gate_verify_on_ci": {
                 "type": "string",
@@ -220,32 +226,33 @@ def _tool_update_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _UPDATE_REPO_TOOL = ToolSpec(
     name="factonio_update_repo",
     description=(
-        "Update settings of an already-registered Factonio repository. Only fields you pass are changed: "
-        "merge_policy, publish_policy, max_fix_rounds, default_branch, design_provider, design_approval, "
+        "Update settings of an already-registered Factonio Repository. Only fields you pass are changed: "
+        "merge_policy, publish_policy, max_fix_rounds (alias max_retries), default_branch, design_provider, design_approval, "
         "default_rigor, overlap_rebase_policy, gate_verify_on_ci, generated_rebuild_command. Pass "
         "'inherit' (or null) for design_provider/design_approval/default_rigor/overlap_rebase_policy/gate_verify_on_ci "
         "to clear the "
-        "per-repo override and use the global default; null clears generated_rebuild_command."
+        "per-Repository override and use the global default; null clears generated_rebuild_command."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
-            "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "PR merge policy."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
+            "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "Merge Gate policy."},
             "publish_policy": {
                 "type": "string",
                 "enum": ["auto", "ask"],
                 "description": (
-                    "PR publish policy: 'auto' lets Implementation push and open PRs; 'ask' keeps work on "
+                    "Publish Policy: 'auto' lets Build push and open PRs; 'ask' keeps each Unit on "
                     "verified local branches until factonio_publish_pr."
                 ),
             },
-            "max_fix_rounds": {"type": "integer", "minimum": 1, "description": "Max repair loops per PR."},
+            "max_fix_rounds": {"type": "integer", "minimum": 1, "description": _MAX_FIX_ROUNDS_HELP},
+            "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
             "default_branch": {"type": "string", "description": "Base branch for PRs and worktrees."},
             "design_provider": {
                 "type": "string",
                 "enum": [*DESIGN_PROVIDERS, "inherit"],
-                "description": "Phase 1b design provider override; 'inherit' clears it.",
+                "description": "Design Phase provider override; 'inherit' clears it.",
             },
             "design_approval": {
                 "type": "string",
@@ -256,7 +263,7 @@ _UPDATE_REPO_TOOL = ToolSpec(
                 "type": "string",
                 "enum": ["standard", "high", "inherit"],
                 "description": (
-                    "Verification rigor override: 'high' runs a multi-vendor verify panel; 'inherit' clears it."
+                    "Rigor override: 'high' runs a multi-vendor Verification Panel; 'inherit' clears it."
                 ),
             },
             "overlap_rebase_policy": {
@@ -297,7 +304,7 @@ def _present(args: dict[str, Any], *names: str) -> dict[str, Any]:
 
 _UNIT_SCHEMA: dict[str, Any] = {
     "type": "string",
-    "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the card(s) and recorded in trail.db.",
+    "description": "Optional Unit slug (lowercase kebab-case) stamped as `- Unit:` on the Card(s) and recorded in trail.db.",
 }
 _ALLOW_CLOSED_SCHEMA: dict[str, Any] = {
     "type": "boolean",
@@ -323,23 +330,23 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _START_TOOL = ToolSpec(
     name="factonio_start",
     description=(
-        "Start a Factonio software factory workstream on a registered GitHub repo. Creates the initial "
-        "Definition card (or direct Implementation card for quick tasks) on the dedicated `factonio` "
-        "worker profile with the configured phase model. Kinds: feature, bug, quick, refactor "
+        "Start a Factonio software factory Workstream on a registered GitHub Repository. Creates the initial "
+        "Define Card (or a direct Build Card for quick Workstreams) on the dedicated `factonio` "
+        "worker profile with the configured Phase model. Workstream Modes: feature, bug, quick, refactor "
         "(behavior-preservation pins), perf (7 pre-optimization questions + 7 measurement mantras), "
         "investigate (read-only root-cause report at `report_path`; cannot skip_define, no source edits or PRs)."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "request": {"type": "string", "description": "Full problem statement, goal, or issue context."},
             "kind": {"type": "string", "enum": list(WORKSTREAM_KINDS), "default": "feature"},
-            "title": {"type": "string", "description": "Short workstream title."},
+            "title": {"type": "string", "description": "Short Workstream title."},
             "issue_number": {"type": "integer", "description": "Optional GitHub issue number."},
-            "skip_define": {"type": "boolean", "default": False, "description": "Skip Definition phase."},
-            "escaped_from": {"type": "string", "description": "Prior verified card id if recording an escaped bug."},
-            "unit": {**_UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build card (kind='quick' or "
+            "skip_define": {"type": "boolean", "default": False, "description": "Skip the Define Phase."},
+            "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
+            "unit": {**_UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (kind='quick' or "
                      "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
         },
         "required": ["repo", "request"],
@@ -365,14 +372,14 @@ def _tool_spawn_design(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _SPAWN_DESIGN_TOOL = ToolSpec(
     name="factonio_spawn_design",
     description=(
-        "Spawn a Phase 1b Design card for UI/UX work in an existing Factonio workstream. "
+        "Spawn an optional Design Card for UI/UX work in an existing Factonio Workstream. "
         "Uses pure-Hermes prototyping by default, or interactive Claude Design (/design) when design_provider is explicitly claude-design, "
         "writing DESIGN.md, static HTML previews, and screenshots to the run's design/ directory without exposing holdout/."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "tenant": {"type": "string", "description": "Workstream tenant slug."},
             "title": {"type": "string", "description": "Short design task title."},
             "brief": {"type": "string", "description": "UI/UX design brief, constraints, and surface scope."},
@@ -381,7 +388,7 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
                 "enum": list(DESIGN_PROVIDERS),
                 "description": "Optional per-card override for design_provider.",
             },
-            "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent card ids (e.g. Definition card)."},
+            "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent Card ids (e.g. the Define Card)."},
             "idempotency_key": {"type": "string", "description": "Optional retry-safe key."},
             "allow_closed_workstream": _ALLOW_CLOSED_SCHEMA,
         },
@@ -412,22 +419,22 @@ def _tool_spawn_implement(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
 _SPAWN_IMPLEMENT_TOOL = ToolSpec(
     name="factonio_spawn_implement",
     description=(
-        "Create one scoped Implementation worktree card in an existing Factonio workstream, "
-        "linked to `spec.md` without exposing `holdout/`, using the configured Implementation model. "
-        "Pass `base_branch` (and `stack_parent_pr`) to stack the unit on a parent PR's branch."
+        "Create one scoped Build Card (isolated Worktree) for one Unit in an existing Factonio Workstream, "
+        "linked to the Specification (`spec.md`) without exposing `holdout/`, using the configured Build model. "
+        "Pass `base_branch` (and `stack_parent_pr`) to Stack the Unit on a parent PR's branch."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "tenant": {"type": "string", "description": "Workstream tenant slug."},
-            "title": {"type": "string", "description": "Short task title."},
-            "body": {"type": "string", "description": "Scoped work unit instructions and acceptance criteria."},
-            "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent card ids."},
+            "title": {"type": "string", "description": "Short Card title."},
+            "body": {"type": "string", "description": "Scoped Unit instructions and acceptance criteria."},
+            "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent Card ids."},
             "idempotency_key": {"type": "string", "description": "Optional retry-safe key."},
             "base_branch": {
                 "type": "string",
-                "description": "Stacked PR base branch (default: the repo's default branch).",
+                "description": "Stack parent base branch (default: the Repository's default branch).",
             },
             "stack_parent_pr": {
                 "type": "integer",
@@ -440,11 +447,11 @@ _SPAWN_IMPLEMENT_TOOL = ToolSpec(
                 "the run's repro/ directory is linked automatically when it holds files.",
             },
             "unit": {**_UNIT_SCHEMA, "description": _UNIT_SCHEMA["description"] + " Enforces the unified Retry "
-                     "budget (max_retries) for repeat Build cards on the same Unit."},
+                     "budget (max_retries) for repeat Build Cards on the same Unit."},
             "allow_retry_overflow": {
                 "type": "boolean",
                 "default": False,
-                "description": "Spawn another Build card for `unit` past its Retry budget (logged as retry_overflow_override).",
+                "description": "Spawn another Build Card for `unit` past its Retry budget (logged as retry_overflow_override).",
             },
             "allow_closed_workstream": _ALLOW_CLOSED_SCHEMA,
         },
@@ -489,12 +496,12 @@ _FAST_PATH_SCHEMA: dict[str, Any] = {
     "description": (
         "Optional earned fast-path evidence for formal_verification.evaluate_verification_fast_path (omit for full "
         "verification). The harness fields come from factonio_bootstrap_verify(action='run-layer-a'). At "
-        "rigor=standard, a fast_path Diff mode with Layer B skipped, no escalation and a clean passing "
-        "layer_a_result spawns only the Diff card (blackbox_mode: layer_a_deterministic)."
+        "rigor=standard, a fast_path Code Check mode with Layer B skipped, no escalation and a clean passing "
+        "layer_a_result spawns only the Code Check Card (blackbox_mode: layer_a_deterministic)."
     ),
     "properties": {
         "enabled": {"type": "boolean", "description": "Opt in to the fast path (anything but true escalates)."},
-        "changed_files": {"type": "array", "items": {"type": "string"}, "description": "Repo-relative changed files."},
+        "changed_files": {"type": "array", "items": {"type": "string"}, "description": "Repository-relative changed files."},
         "pure_core_globs": {"type": "array", "items": {"type": "string"},
                             "description": "Globs of pure-core files eligible for the fast path."},
         "required_hooks": {"type": "array", "items": {**_HOOK_EVIDENCE_ITEMS, "properties": {
@@ -515,24 +522,24 @@ _FAST_PATH_SCHEMA: dict[str, Any] = {
 _SPAWN_VERIFY_TOOL = ToolSpec(
     name="factonio_spawn_verify",
     description=(
-        "Spawn Factonio's two isolated parallel Verification cards for a PR: Diff Check (spec + git diff, "
-        "no holdout) and Black-Box Check (built artifact + holdout, no diff), both using the Verification model. "
+        "Spawn Factonio's two isolated parallel Verify Cards for a Unit: Code Check (Specification + git diff, "
+        "no Holdouts) and Behavior Check (built artifact + Holdouts, no diff), both using the Verify model. "
         "Target either pr_number OR (publish_policy: ask) an unpublished local branch via branch + full head_sha "
         "(+ optional base_branch); passing both, neither, or a branch without a full SHA fails closed. "
-        "rigor='high' (or the repo's default_rigor) instead fans out one Diff + Black-Box pair per member of a "
-        "multi-vendor verify panel under a shared panel_id, failing closed unless the panel spans >= 2 vendor "
+        "rigor='high' (or the Repository's default_rigor) instead fans out one Code Check + Behavior Check pair per "
+        "member of a multi-vendor Verification Panel under a shared panel_id, failing closed unless it spans >= 2 vendor "
         "families; aggregate the lanes with factonio_evaluate_panel. Optional fast_path evidence (from "
-        "factonio_bootstrap_verify action=run-layer-a) can earn a fast_path Diff Check and, at rigor=standard with a "
-        "clean passing Layer A receipt, replace the Black-Box card with the deterministic Layer A "
-        "(blackbox_mode: layer_a_deterministic). The zero-LLM Phase 3a deterministic gate always runs (or reuses a "
-        "passing head_sha-pinned deterministic_verify receipt) first: on fail or pending it spawns zero cards "
+        "factonio_bootstrap_verify action=run-layer-a) can earn a fast_path Code Check and, at rigor=standard with a "
+        "clean passing Layer A receipt, replace the Behavior Check Card with the deterministic Layer A "
+        "(blackbox_mode: layer_a_deterministic). The zero-LLM deterministic gate always runs (or reuses a "
+        "passing head_sha-pinned deterministic_verify receipt) first: on fail or pending it spawns zero Cards "
         "(blocked_by: deterministic_gate); on pass it derives the earned fast path from the receipt and stamps it "
-        "on every card. deterministic_only=true runs Phase 3a without spawning cards."
+        "on every Card. deterministic_only=true runs the deterministic gate without spawning Cards."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "tenant": {"type": "string", "description": "Workstream tenant slug."},
             "pr_number": {
                 "type": "integer",
@@ -544,18 +551,18 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
             },
             "base_branch": {
                 "type": "string",
-                "description": "Local target only: base branch to diff against (default: repo default branch).",
+                "description": "Local target only: base branch to diff against (default: the Repository default branch).",
             },
-            "impl_card_id": {"type": "string", "description": "Optional parent Implementation card id."},
+            "impl_card_id": {"type": "string", "description": "Optional parent Build Card id."},
             "head_sha": {
                 "type": "string",
                 "description": "Expected HEAD commit SHA (PR head, or the required full 40/64-hex local branch SHA).",
             },
-            "run_hint": {"type": "string", "description": "Optional build/run/preview command hint for Black-Box Check."},
+            "run_hint": {"type": "string", "description": "Optional build/run/preview command hint for Behavior Check."},
             "rigor": {
                 "type": "string",
                 "enum": ["standard", "high"],
-                "description": "Verification rigor (default: repo default_rigor, then global, then 'standard').",
+                "description": "Verify Rigor (default: Repository default_rigor, then global, then 'standard').",
             },
             "panel_models": {
                 "type": "array",
@@ -573,18 +580,18 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
                         },
                     ]
                 },
-                "description": "rigor=high: explicit panel members overriding the configured verify_panel.",
+                "description": "rigor=high: explicit Verification Panel members overriding the configured verify_panel.",
             },
             "fast_path": _FAST_PATH_SCHEMA,
             "deterministic_only": {
                 "type": "boolean",
                 "default": False,
-                "description": "Run (or reuse) only the Phase 3a deterministic gate and log its receipt; spawn no cards.",
+                "description": "Run (or reuse) only the deterministic gate and log its receipt; spawn no Cards.",
             },
             "gate_verify_on_ci": {
                 "type": "string",
                 "enum": list(GATE_VERIFY_ON_CI_POLICIES),
-                "description": "Override the repo's CI pre-gate policy for this run. " + _GATE_VERIFY_ON_CI_HELP,
+                "description": "Override the Repository's CI pre-gate policy for this run. " + _GATE_VERIFY_ON_CI_HELP,
             },
             "has_ui": {
                 "type": "boolean",
@@ -612,20 +619,20 @@ def _tool_evaluate_panel(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _EVALUATE_PANEL_TOOL = ToolSpec(
     name="factonio_evaluate_panel",
     description=(
-        "Aggregate a rigor='high' verification panel's lanes (read-only from Kanban) into a fail-closed "
+        "Aggregate a rigor='high' Verification Panel's lanes (read-only from Kanban) into a fail-closed "
         "consensus: any reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass "
-        "only when every lane passed across >= 2 vendor families. Returns merge_allowed, per-verdict lanes, "
-        "disagreement_summary and aggregated findings, and records terminal consensus in trail.db."
+        "only when every lane passed across >= 2 vendor families. Returns merge_allowed, per-Verdict lanes, "
+        "disagreement_summary and aggregated findings, and records terminal consensus in the Decision Trail (trail.db)."
     ),
     parameters={
         "type": "object",
         "properties": {
             "panel_id": {"type": "string", "description": "Panel id (vp_...) from factonio_spawn_verify."},
-            "tenant": {"type": "string", "description": "Workstream tenant (latest panel when panel_id is omitted)."},
-            "pr_number": {"type": "integer", "description": "PR number (latest panel when panel_id is omitted)."},
+            "tenant": {"type": "string", "description": "Workstream tenant (latest Verification Panel when panel_id is omitted)."},
+            "pr_number": {"type": "integer", "description": "PR number (latest Verification Panel when panel_id is omitted)."},
             "branch": {
                 "type": "string",
-                "description": "Local branch target filter (latest local-branch panel when panel_id is omitted).",
+                "description": "Local branch target filter (latest local-branch Verification Panel when panel_id is omitted).",
             },
             "record": {
                 "type": "boolean",
@@ -657,16 +664,16 @@ def _tool_spawn_arena(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _SPAWN_ARENA_TOOL = ToolSpec(
     name="factonio_spawn_arena",
     description=(
-        "Opt-in arena for a contested spec or design: fan out one isolated Definition (target='define') or "
-        "Design (target='design') candidate card per model across >= 2 vendor families (fails closed, no "
-        "cards, otherwise), each writing only to runs/<tenant>/arena/<arena_id>/candidates/<slot>/, plus a "
-        "dependent cross-vendor judge card that hand-grafts the canonical spec.md or design/ and logs "
+        "Opt-in Arena for a contested Specification or Design: fan out one isolated Define (target='define') or "
+        "Design (target='design') candidate Card per model across >= 2 vendor families (fails closed, no "
+        "Cards, otherwise), each writing only to runs/<tenant>/arena/<arena_id>/candidates/<slot>/, plus a "
+        "dependent cross-vendor judge Card that hand-grafts the canonical spec.md or design/ and logs "
         "arena_synthesis. Track it with factonio_evaluate_arena."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "tenant": {"type": "string", "description": "Workstream tenant (omit to derive a new one)."},
             "request": {"type": "string", "description": "Problem statement or design brief every candidate gets."},
             "target": {"type": "string", "enum": list(ARENA_TARGETS), "default": "define"},
@@ -680,13 +687,13 @@ _SPAWN_ARENA_TOOL = ToolSpec(
                 **_MODEL_ENTRY_SCHEMA,
                 "description": "Judge model (default: the target/verify phase model, preferring a vendor no candidate uses).",
             },
-            "auto_judge": {"type": "boolean", "default": True, "description": "Spawn the dependent judge card now."},
+            "auto_judge": {"type": "boolean", "default": True, "description": "Spawn the dependent judge Card now."},
             "strict_cross_vendor": {
                 "type": "boolean",
                 "default": False,
                 "description": "Fail closed unless the judge's vendor family differs from every candidate's.",
             },
-            "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent card ids for the candidates."},
+            "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent Card ids for the candidates."},
         },
         "required": ["repo", "request"],
     },
@@ -708,16 +715,16 @@ def _tool_evaluate_arena(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _EVALUATE_ARENA_TOOL = ToolSpec(
     name="factonio_evaluate_arena",
     description=(
-        "Read-only arena progress from kanban.db and the candidate directories: per-candidate card status "
+        "Read-only arena progress from kanban.db and the candidate directories: per-candidate Card status "
         "and artifact size, judge status, status, ready_for_synthesis, synthesized and "
-        "canonical_artifact_exists. spawn_judge=true creates the dependent judge card when none exists."
+        "canonical_artifact_exists. spawn_judge=true creates the dependent judge Card when none exists."
     ),
     parameters={
         "type": "object",
         "properties": {
             "arena_id": {"type": "string", "description": "Arena id (ar_...) from factonio_spawn_arena."},
             "tenant": {"type": "string", "description": "Workstream tenant (latest arena when arena_id is omitted)."},
-            "spawn_judge": {"type": "boolean", "default": False, "description": "Create the judge card if missing."},
+            "spawn_judge": {"type": "boolean", "default": False, "description": "Create the judge Card if missing."},
             "judge_model": {**_MODEL_ENTRY_SCHEMA, "description": "spawn_judge: judge model override."},
             "strict_cross_vendor": {
                 "type": "boolean",
@@ -746,15 +753,15 @@ def _tool_status(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _STATUS_TOOL = ToolSpec(
     name="factonio_status",
     description=(
-        "Inspect active Factonio workstream cards, phase progress, registered repositories, "
-        "and resolved per-phase provider/model assignments."
+        "Inspect active Factonio Workstream Cards, Phase progress, registered Repositories, "
+        "and resolved per-Phase provider/model assignments."
     ),
     parameters={
         "type": "object",
         "properties": {
             "tenant": {"type": "string", "description": "Optional workstream tenant filter."},
-            "repo": {"type": "string", "description": "Optional repo slug to inspect repo-specific model overrides."},
-            "all": {"type": "boolean", "default": False, "description": "Include cards from all sessions."},
+            "repo": {"type": "string", "description": "Optional Repository slug to inspect per-Repository model overrides."},
+            "all": {"type": "boolean", "default": False, "description": "Include Cards from all sessions."},
         },
     },
     handler=_tool_status,
@@ -792,7 +799,7 @@ _PR_GATE_TOOL = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "pr_number": {"type": "integer", "description": "GitHub pull request number (or use stack_pr_numbers)."},
             "stack_pr_numbers": {
                 "type": "array",
@@ -808,8 +815,8 @@ _PR_GATE_TOOL = ToolSpec(
                 "default": False,
                 "description": "Fetch the base branch and PR head into the registered checkout before drift checks.",
             },
-            "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
+            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo"],
     },
@@ -837,9 +844,9 @@ _MERGE_PR_TOOL = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "pr_number": {"type": "integer", "description": "GitHub pull request number."},
-            "expected_head_sha": {"type": "string", "description": "Exact HEAD commit SHA verified by Diff and Black-Box checks."},
+            "expected_head_sha": {"type": "string", "description": "Exact HEAD commit SHA verified by the Code Check and Behavior Check."},
             "method": {"type": "string", "enum": ["squash", "merge", "rebase"], "default": "squash"},
             "delete_branch": {
                 "type": "boolean",
@@ -864,8 +871,8 @@ _MERGE_PR_TOOL = ToolSpec(
                 "default": False,
                 "description": "Fetch base/head into the registered checkout before drift and continuity checks.",
             },
-            "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
+            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo", "pr_number"],
     },
@@ -901,7 +908,7 @@ _PUBLISH_PR_TOOL = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "branch": {"type": "string", "description": "Local feature branch to publish (never the base branch)."},
             "expected_head_sha": {
                 "type": "string",
@@ -910,11 +917,11 @@ _PUBLISH_PR_TOOL = ToolSpec(
             "title": {"type": "string", "description": "Single-line PR title."},
             "body": {"type": "string", "description": "PR body text (mutually exclusive with body_file)."},
             "body_file": {"type": "string", "description": "Path to a UTF-8 PR body file (mutually exclusive with body)."},
-            "base_branch": {"type": "string", "description": "PR base branch (defaults to the repo default branch)."},
+            "base_branch": {"type": "string", "description": "PR base branch (defaults to the Repository default branch)."},
             "draft": {"type": "boolean", "default": False, "description": "Open the PR as a draft."},
             "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
-            "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
+            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo", "branch", "expected_head_sha", "title"],
     },
@@ -1019,7 +1026,7 @@ def _tool_bootstrap_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
 _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
     name="factonio_bootstrap_verify",
     description=(
-        "Manage a repository's git-tracked verification harness under `.factonio/` (`verify.md` "
+        "Manage a Repository's git-tracked Harness under `.factonio/` (`verify.md` "
         "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2; live "
         "schema v1 / `invariant` hooks fail closed with a migration error). action=init auto-detects "
         "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
@@ -1032,13 +1039,13 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "drift_classification (clean, doc_drift, harness_gap, product_regression); prove-red runs cmd on the "
         "checkout (must pass) and in a throwaway worktree at base_ref (must genuinely fail); prove-sensitivity "
         "runs cmd (positive control, must exit 0) and negative_cmd (faulted, must exit a real nonzero code; exit 0 "
-        "is vacuous, 126/127/timeout unrunnable) in place without writing to the repo; verify-trace validates a "
+        "is vacuous, 126/127/timeout unrunnable) in place without writing to the Repository; verify-trace validates a "
         "schema-v1 JSONL boundary trace (trace_path) against a formal trace config (config_path) and replays it "
         "with pinned Quint `--backend typescript` in a temp dir; run-layer-a runs the deterministic zero-LLM "
-        "Black-Box Layer A (check with Doctor, hooks and CQS plus every executable .py/.js/.mjs/.cjs scenario in "
-        "holdout_dir, shell-free with zero repo mutations) and returns barrier-safe fast_path evidence "
-        "(layer_a_result, holdout_scenarios with opaque names, required_hooks, hook_results). Black-Box "
-        "Verification cards receive the harness automatically."
+        "Behavior Check Layer A (check with Doctor, hooks and CQS plus every executable .py/.js/.mjs/.cjs Holdout in "
+        "holdout_dir, shell-free with zero Repository mutations) and returns barrier-safe fast_path evidence "
+        "(layer_a_result, holdout_scenarios with opaque names, required_hooks, hook_results). Behavior Check "
+        "Cards receive the Harness automatically."
     ),
     parameters={
         "type": "object",
@@ -1046,7 +1053,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
             "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
                                                   "verify-trace", "run-layer-a"],
                        "default": "init"},
-            "repo": {"type": "string", "description": "Registered repo slug, 'owner/repo', or local checkout path."},
+            "repo": {"type": "string", "description": "Registered Repository slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
             "dry_run": {"type": "boolean", "default": False, "description": "init: return generated content without writing."},
             "prove": {
@@ -1063,13 +1070,13 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                     "properties": {
                         "name": {"type": "string"},
                         "kind": {"type": "string", "enum": list(HOOK_KINDS)},
-                        "command": {"type": "string", "description": "Shell command run in the repo root."},
+                        "command": {"type": "string", "description": "Shell command run in the Repository root."},
                         "optional": {"type": "boolean", "default": False},
                         "timeout": {"type": "integer", "minimum": 1},
                         "covers": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "formal_spec (required): normalized repo-relative globs of the files "
+                            "description": "formal_spec (required): normalized Repository-relative globs of the files "
                             "this formal spec/model covers.",
                         },
                         "sync_commit": {
@@ -1091,7 +1098,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                         },
                         "trace_config": {
                             "type": "string",
-                            "description": "formal_spec (optional): repo-relative formal trace config JSON replayed "
+                            "description": "formal_spec (optional): Repository-relative formal trace config JSON replayed "
                             "by verify-trace; exported to the hook as FACTONIO_FORMAL_TRACE_CONFIG.",
                         },
                         "baseline_paths": {
@@ -1119,7 +1126,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
             "run_cqs": {
                 "type": "boolean",
                 "default": False,
-                "description": "check: run every read_only feature command twice; fail on any repo/index "
+                "description": "check: run every read_only feature command twice; fail on any Repository/index "
                 "mutation, failure or output divergence.",
             },
             "cmd": {"type": "string", "description": "prove-red: command that must pass now and fail at base_ref; "
@@ -1141,14 +1148,14 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
             "test_files": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "prove-red: repo-relative test files overlaid onto the base worktree.",
+                "description": "prove-red: Repository-relative test files overlaid onto the base worktree.",
             },
             "config_path": {"type": "string",
-                            "description": "verify-trace: repo-relative formal trace config JSON."},
+                            "description": "verify-trace: Repository-relative formal trace config JSON."},
             "trace_path": {"type": "string", "description": "verify-trace: schema-v1 JSONL boundary trace "
-                           "(relative paths resolve against the repo)."},
+                           "(relative paths resolve against the Repository)."},
             "spec_path": {"type": "string",
-                          "description": "verify-trace: override the config's repo-relative `.qnt` spec_path."},
+                          "description": "verify-trace: override the config's Repository-relative `.qnt` spec_path."},
             "holdout_dir": {"type": "string", "description": "run-layer-a (required): hidden scenario directory; "
                             "executable scripts run, prose scenarios are classified only."},
             "unit": {"type": "string", "description": "run-layer-a: Unit slug (lowercase kebab-case); run only "
@@ -1157,8 +1164,8 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
             "timeout": {"type": "integer", "minimum": 1,
                         "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
                         "in seconds."},
-            "tenant": {"type": "string", "description": "Workstream tenant for the decision trail (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban card id for the decision trail (defaults to the worker's card)."},
+            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo"],
     },
@@ -1199,18 +1206,18 @@ _RESTACK_PR_TOOL = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "pr_number": {"type": "integer", "description": "Child PR to restack (omit to restack all children)."},
             "parent_pr": {"type": "integer", "description": "Parent PR whose head was the old base."},
             "from_branch": {"type": "string", "description": "Restack all open PRs targeting this branch."},
-            "new_base": {"type": "string", "description": "New base branch (default: parent's base or repo default)."},
+            "new_base": {"type": "string", "description": "New base branch (default: parent's base or the Repository default)."},
             "old_base_sha": {"type": "string", "description": "Commit the PR was stacked on (overrides parent_pr)."},
             "verified_head_sha": {"type": "string", "description": "HEAD the existing verdict was given on."},
             "push": {"type": "boolean", "default": True, "description": "Force-with-lease push the rebased head."},
             "retarget": {"type": "boolean", "default": True, "description": "Retarget the PR base via gh pr edit."},
             "dry_run": {"type": "boolean", "default": False, "description": "Rebase and compare only; no push/retarget."},
-            "tenant": {"type": "string", "description": "Workstream tenant for the decision trail."},
-            "card_id": {"type": "string", "description": "Kanban card id for the decision trail."},
+            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
         },
         "required": ["repo"],
     },
@@ -1258,17 +1265,17 @@ _LOG_DECISION_TOOL = ToolSpec(
             "why": {"type": "string", "description": "Plain-language reason a reviewer can audit."},
             "phase": {
                 "type": "string",
-                "description": "Phase: define, design, implement, verify, gate, merge, escape, retro, or watchdog.",
+                "description": "Phase: define, design, build (legacy: implement), verify, gate, merge, escape, retro, or watchdog.",
             },
             "result": {"type": "string", "description": "Outcome, e.g. 'adopted', 'rejected', 'pass', 'blocked'."},
             "evidence": {
                 "type": "object",
                 "description": "Structured evidence (pr_number, head_sha, patch_id, tests_passed, command, ...).",
             },
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "tenant": {"type": "string", "description": "Workstream tenant (defaults to the worker's tenant)."},
-            "card_id": {"type": "string", "description": "Kanban card id (defaults to the worker's card)."},
-            "actor": {"type": "string", "description": "Who decided (defaults to 'worker' inside a card, else 'orchestrator')."},
+            "card_id": {"type": "string", "description": "Kanban Card id (defaults to the worker's Card)."},
+            "actor": {"type": "string", "description": "Who decided (defaults to 'worker' inside a Card, else 'orchestrator')."},
             "supersedes_id": {"type": "string", "description": "Id (d_...) of an earlier decision this row corrects."},
         },
         "required": ["decision", "why"],
@@ -1329,7 +1336,7 @@ _TRIAGE_ISSUES_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": list(TRIAGE_ACTIONS), "default": "triage"},
-            "repo": {"type": "string", "description": "Registered repo slug or 'owner/repo'."},
+            "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "issue_number": {"type": "integer", "minimum": 1, "description": "Triage (or record) one issue only."},
             "labels": {"type": "array", "items": {"type": "string"}, "description": "triage: only non-urgent issues with these labels (stop-the-line issues are never filtered out)."},
             "require_opt_in_label": {"type": "string", "description": "triage: issues must carry this opt-in label."},
@@ -1356,8 +1363,8 @@ _TRIAGE_ISSUES_TOOL = ToolSpec(
                 "description": "verify_existing_fix: >= 2 runs at the PR head, each {reproduced|passed, head_sha: full 40-char PR head SHA, run_id, fresh_state: true}; run_ids distinct from before_runs.",
             },
             "required_runs": {"type": "integer", "minimum": 2, "default": 2},
-            "tenant": {"type": "string", "description": "Workstream tenant for the decision trail."},
-            "card_id": {"type": "string", "description": "Kanban card id for the decision trail."},
+            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail."},
+            "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
         },
         "required": [],
     },

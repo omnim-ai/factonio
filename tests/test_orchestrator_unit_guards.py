@@ -433,7 +433,7 @@ class TestToolsAndCli(unittest.TestCase):
         self.assertEqual(props["factonio_spawn_implement"]["allow_retry_overflow"]["type"], "boolean")
         for name in ("factonio_spawn_implement", "factonio_spawn_design"):
             self.assertEqual(props[name]["allow_closed_workstream"]["type"], "boolean")
-        self.assertNotIn("max_retries", props["factonio_update_repo"])
+        self.assertEqual(props["factonio_update_repo"]["max_retries"]["minimum"], 1)
         self.assertNotIn("unit", props["factonio_update_repo"])
 
     def test_tools_forward_raw_values_so_domain_fails_closed(self):
@@ -467,10 +467,10 @@ class TestToolsAndCli(unittest.TestCase):
             self.assertIn("unit applies only to direct Build workstreams", out)
             code, out = _run_cli("list")
             self.assertEqual(code, 0, out)
-            self.assertIn("fix_rounds=4", out)
+            self.assertIn("max_retries=4", out)
             code, out = _run_cli("update", REPO, "--max-fix-rounds", "2")
             self.assertEqual(code, 0, out)
-            self.assertIn("Max fix rounds: 2", out)
+            self.assertIn("Max retries: 2", out)
 
 
 def _call_tool(tools: dict[str, dict[str, Any]], name: str, **args: Any) -> dict[str, Any]:

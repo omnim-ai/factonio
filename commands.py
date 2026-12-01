@@ -18,6 +18,7 @@ from .config import (
     check_cross_model_warning,
     list_repos,
     resolve_all_phase_models,
+    resolve_phase_model,
     resolve_default_gate_verify_on_ci,
     resolve_default_publish_policy,
     resolve_gate_verify_on_ci,
@@ -80,7 +81,8 @@ from .trail import (
     render_trail_text,
     trail_payload,
 )
-from .vocabulary import CLOSE_PR_REASONS
+from .validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector
+from .vocabulary import CLOSE_PR_REASONS, canonical_glossary_phase
 
 
 def _cli_trail_context() -> dict[str, Any]:
@@ -299,7 +301,7 @@ def _print_harness_verify_trace(res: dict[str, Any]) -> None:
 def _print_harness_run_layer_a(res: dict[str, Any]) -> None:
     la = res.get("layer_a_result") or {}
     scenarios = res.get("holdout_scenarios") or []
-    print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Black-Box Layer A "
+    print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Behavior Check Layer A "
           f"({la.get('scripts_passed', 0)}/{la.get('scripts_run', 0)} script(s) passed, "
           f"{sum(1 for s in scenarios if s.get('executable'))}/{len(scenarios)} scenario(s) executable)")
     if res.get("unit"):
@@ -371,14 +373,15 @@ def _print_panel(res: dict[str, Any]) -> None:
     badge = _target_badge(res)
     pr_label = f" {badge}" if badge else ""
     merge = "merge allowed" if res.get("merge_allowed") else "merge blocked"
-    print(f"{str(res['consensus']).upper()}: panel {res['panel_id']}{pr_label} ({merge})")
+    print(f"{str(res['consensus']).upper()}: Verification Panel {res['panel_id']}{pr_label} ({merge})")
     print(f"  Vendors: {', '.join(res.get('vendors') or []) or '-'} | {res.get('reason')}")
     local = res.get("local_target") or {}
     if local:
         print(f"  Local target: {local.get('branch')} (base {local.get('base_branch') or '-'}) at {local.get('head_sha')}")
     for lane in res.get("lanes") or []:
         verdict = lane.get("verdict") or "-"
-        print(f"  {lane.get('task_id')} | {lane.get('status'):<8} | {lane.get('phase'):<15} | {lane.get('vendor')} ({lane.get('model')}) -> {verdict}")
+        phase = canonical_glossary_phase(str(lane.get("phase")))
+        print(f"  {lane.get('task_id')} | {lane.get('status'):<8} | {phase:<15} | {lane.get('vendor')} ({lane.get('model')}) -> {verdict}")
     if res.get("disagreement_summary"):
         print(f"  Disagreement: {res['disagreement_summary']}")
     for finding in (res.get("findings") or [])[:20]:
@@ -398,7 +401,7 @@ def _print_metrics(m: dict[str, Any]) -> None:
         f"  Cards: total={t['cards']} done={t['done']} running={t['running']} blocked={t['blocked']}"
         f" triage={t['triage']} | workstreams={t['workstreams']}"
     )
-    for label, key in (("Diff Check", "diff"), ("Black-Box Check", "blackbox")):
+    for label, key in (("Code Check", "diff"), ("Behavior Check", "blackbox")):
         b = v[key]
         layer_a = f" deterministic_layer_a={b['deterministic_layer_a']}" if b.get("deterministic_layer_a") else ""
         print(f"  {label}: pass={b['pass']} reject={b['reject']} inconclusive={b['inconclusive']} "
@@ -410,7 +413,7 @@ def _print_metrics(m: dict[str, Any]) -> None:
     print(f"  Escapes: {esc['count']}/{esc['verified_total']} escape_rate={_rate(esc['escape_rate'])}")
     for phase, info in m["phases"].items():
         med = "-" if info["median_seconds"] is None else f"{info['median_seconds']:.0f}s"
-        print(f"  Phase {phase:<15} count={info['count']} done={info['done']} median={med}")
+        print(f"  Phase {canonical_glossary_phase(phase):<15} count={info['count']} done={info['done']} median={med}")
     vp = m.get("verification_panels") or {}
     if vp:
         print(
@@ -433,9 +436,9 @@ def _print_verify_panel(panel: dict[str, Any], rigor: Any) -> None:
     if panel["entries"]:
         rendered = ", ".join(f"{e['label']} [{e.get('vendor') or 'unknown'}]" for e in panel["entries"])
         state = "valid" if panel["valid"] else "INVALID"
-        print(f"  verify panel  -> {rendered} ({panel['source']}, {state})")
+        print(f"  Verification Panel -> {rendered} ({panel['source']}, {state})")
     else:
-        print("  verify panel  -> (unset)")
+        print("  Verification Panel -> (unset)")
 
 
 def _print_restack_one(r: dict[str, Any]) -> None:
@@ -665,10 +668,10 @@ def _print_issue_triage(res: dict[str, Any]) -> None:
 # Each builder calls the subparser factory with a literal command name: `harness/detect.py` discovers CLI surfaces by
 # scanning this file for those literals, and multi-action commands keep a positional `action` (no nested subparsers).
 
-_POLICY_HELP = "PR publish policy: 'ask' keeps work on verified local branches until publish-pr."
+_POLICY_HELP = "Publish Policy: 'ask' keeps each Unit on a verified local branch until publish-pr."
 _GATE_CI_HELP = (
-    "Remote CI pre-gate before AI verification: 'auto' (green CI before rigor=high panels on PRs), 'always' "
-    "(before every PR verification) or 'never' (local Phase 3a only)."
+    "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' (green CI before a high-Rigor "
+    "Verification Panel on PRs), 'always' (before every PR Verify) or 'never' (local deterministic gate only)."
 )
 
 
@@ -753,13 +756,33 @@ _OVERLAP_HELP = (
 )
 
 
+def _add_retry_limit_arguments(p: Any) -> None:
+    # Raw strings: the domain validates (and reconciles) both aliases, so bad values exit 1, not argparse's 2.
+    p.add_argument("--max-fix-rounds", default=None, metavar="N",
+                   help="Max Retries per Unit before escalating (>= 1; alias: --max-retries).")
+    p.add_argument("--max-retries", default=None, metavar="N",
+                   help="Alias of --max-fix-rounds; both with different values fail closed.")
+
+
+def _retry_limit_kwargs(args: Any) -> dict[str, Any]:
+    """Supplied ``--max-fix-rounds`` / ``--max-retries`` values; ASCII decimal text becomes ``int``, the rest stays raw."""
+    supplied = {k: getattr(args, k, None) for k in ("max_fix_rounds", "max_retries")}
+    return {k: _cli_int(v) for k, v in supplied.items() if v is not None}
+
+
+def _cli_int(text: str) -> Any:
+    stripped = text.strip()
+    digits = stripped[1:] if stripped.startswith("-") else stripped
+    return int(stripped) if digits.isascii() and digits.isdigit() else text
+
+
 def _parser_add(sub: Any) -> Any:
-    p = sub.add_parser("add", help="Register a GitHub repository (`owner/repo`) with Factonio.")
-    p.add_argument("repo", help="GitHub repository ('owner/repo' or URL).")
+    p = sub.add_parser("add", help="Register a GitHub Repository (`owner/repo`) with Factonio.")
+    p.add_argument("repo", help="GitHub Repository ('owner/repo' or URL).")
     p.add_argument("--path", dest="local_path", default=None, help="Local checkout path override.")
-    p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="PR merge policy.")
+    p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="Merge Gate policy.")
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
-    p.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR.")
+    _add_retry_limit_arguments(p)
     p.add_argument(
         "--overlap-rebase-policy", default=None, metavar="{strict,conflicts_only}", help=_OVERLAP_HELP + ".",
     )
@@ -781,6 +804,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci")
         if getattr(args, k, None) is not None
     }
+    policy_kwargs.update(_retry_limit_kwargs(args))
     try:
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
@@ -789,7 +813,6 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
             args.repo,
             local_path=args.local_path,
             merge_policy=args.merge_policy,
-            max_fix_rounds=args.max_fix_rounds,
             clone=not bool(args.no_clone),
             **policy_kwargs,
         )
@@ -804,7 +827,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  Default branch: {r['default_branch']} | Required checks: {len(r['required_checks'])}")
     print(
         f"  Merge policy: {r['merge_policy']} | Publish policy: {_publish_policy_label(r)}"
-        f" | Max fix rounds: {_max_retries_label(r)}"
+        f" | Max retries: {_max_retries_label(r)}"
     )
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
     print(f"  Generated rebuild: {_rebuild_command_label(r)}")
@@ -814,18 +837,18 @@ def _parser_update(sub: Any) -> Any:
     p = sub.add_parser(
         "update",
         aliases=["edit"],
-        help="Update configuration parameters for a registered repository.",
+        help="Update configuration parameters for a registered Repository.",
     )
-    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
-    p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="PR merge policy.")
+    p.add_argument("repo", help="Repository slug or 'owner/repo'.")
+    p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="Merge Gate policy.")
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
-    p.add_argument("--max-fix-rounds", type=int, default=None, help="Max verification fix rounds per PR (>= 1).")
+    _add_retry_limit_arguments(p)
     p.add_argument("--default-branch", default=None, help="Base branch for PRs and worktrees.")
     p.add_argument(
         "--design-provider",
         choices=[*DESIGN_PROVIDERS, "inherit"],
         default=None,
-        help="Phase 1b design provider override ('inherit' clears it to use the global default).",
+        help="Design Phase provider override ('inherit' clears it to use the global default).",
     )
     p.add_argument(
         "--design-approval",
@@ -837,7 +860,7 @@ def _parser_update(sub: Any) -> Any:
         "--default-rigor",
         choices=["standard", "high", "inherit"],
         default=None,
-        help="Verification rigor override; 'high' runs a multi-vendor verify panel ('inherit' clears it).",
+        help="Rigor override; 'high' runs a multi-vendor Verification Panel ('inherit' clears it).",
     )
     p.add_argument(
         "--overlap-rebase-policy",
@@ -860,7 +883,7 @@ def _parser_update(sub: Any) -> Any:
 
 
 _UPDATE_FIELDS = (
-    "merge_policy", "publish_policy", "max_fix_rounds", "default_branch",
+    "merge_policy", "publish_policy", "default_branch",
     "design_provider", "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
 )
 
@@ -868,6 +891,7 @@ _UPDATE_FIELDS = (
 def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     flag_map = {field: getattr(args, field, None) for field in _UPDATE_FIELDS}
     kwargs = {k: v for k, v in flag_map.items() if v is not None}
+    kwargs.update(_retry_limit_kwargs(args))
     try:
         kwargs.update(_rebuild_command_kwargs(args))
         res = update_repo(args.repo, **kwargs)
@@ -880,7 +904,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"Updated {r.get('repo')} (slug: {r['slug']}): {', '.join(res['updated_fields'])}")
     print(
         f"  Branch: {r.get('default_branch', 'main')} | Merge policy: {r.get('merge_policy', 'auto')}"
-        f" | Publish policy: {_publish_policy_label(r)} | Max fix rounds: {_max_retries_label(r)}"
+        f" | Publish policy: {_publish_policy_label(r)} | Max retries: {_max_retries_label(r)}"
     )
     print(
         f"  Design provider: {r.get('design_provider') or 'inherit'}"
@@ -893,8 +917,8 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_remove(sub: Any) -> Any:
-    p = sub.add_parser("remove", help="Unregister a repository from Factonio (keeps local files).")
-    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
+    p = sub.add_parser("remove", help="Unregister a Repository from Factonio (keeps local files).")
+    p.add_argument("repo", help="Repository slug or 'owner/repo'.")
     return p
 
 
@@ -908,7 +932,7 @@ def _handle_remove(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_list(sub: Any) -> Any:
-    return sub.add_parser("list", help="List registered Factonio repositories.")
+    return sub.add_parser("list", help="List registered Factonio Repositories.")
 
 
 def _repo_tags(r: dict[str, Any]) -> list[str]:
@@ -916,7 +940,7 @@ def _repo_tags(r: dict[str, Any]) -> list[str]:
         f"branch={r.get('default_branch', 'main')}",
         f"merge={r.get('merge_policy', 'auto')}",
         f"publish={_publish_policy_label(r)}",
-        f"fix_rounds={_max_retries_label(r)}",
+        f"max_retries={_max_retries_label(r)}",
     ]
     for key, label in (
         ("design_provider", "design"),
@@ -961,13 +985,33 @@ def _handle_list(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_models(sub: Any) -> Any:
-    p = sub.add_parser("models", help="Show resolved provider/model per Factonio phase.")
-    p.add_argument("--repo", default=None, help="Optional repo slug to include per-repo overrides.")
+    p = sub.add_parser("models", help="Show resolved provider/model per Factonio Phase.")
+    p.add_argument("--repo", default=None, help="Optional Repository slug to include per-Repository overrides.")
+    p.add_argument(
+        "--phase",
+        default=None,
+        metavar="PHASE",
+        help="Show one Phase or Verify pass: " + ", ".join(MODEL_PHASE_SELECTORS)
+        + " (canonical build / verify-code / verify-behavior or their legacy names).",
+    )
     return p
 
 
+def _selected_phase_models(args: Any, as_json: bool) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Resolved models (all Phases, or the one ``--phase`` selects) and their canonical display labels."""
+    if args.phase is None:
+        models = resolve_all_phase_models(repo_slug=args.repo)
+        return models, {phase: canonical_glossary_phase(phase) for phase in models}
+    try:
+        phase, subphase = resolve_model_phase_selector(args.phase)
+        info = resolve_phase_model(phase, repo_slug=args.repo, subphase=subphase)
+    except ValueError as exc:
+        _emit_error_and_exit(exc, as_json)
+    return {phase: info}, {phase: subphase or canonical_glossary_phase(phase)}
+
+
 def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    models = resolve_all_phase_models(repo_slug=args.repo)
+    models, labels = _selected_phase_models(args, as_json)
     warn = check_cross_model_warning(repo_slug=args.repo)
     panel = resolve_verify_panel(repo_slug=args.repo)
     try:
@@ -975,11 +1019,14 @@ def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
     except ValueError:
         rigor = None
     if as_json:
-        _emit_json({"models": models, "warning": warn, "verify_panel": panel, "default_rigor": rigor})
+        payload = {"models": models, "warning": warn, "verify_panel": panel, "default_rigor": rigor}
+        if args.phase is not None:
+            payload["phase"] = next(iter(labels.values()))
+        _emit_json(payload)
         return
     for phase, info in models.items():
         label = f"{info['provider']}/{info['model']}" if info.get("provider") else (info.get("model") or "(unset)")
-        print(f"  {phase:<10} -> {label:<36} ({info['source']})")
+        print(f"  {labels[phase]:<15} -> {label:<36} ({info['source']})")
     _print_verify_panel(panel, rigor)
     if rigor == "high" and not panel["valid"]:
         print(f"\nWarning: {panel['warning']}")
@@ -991,10 +1038,10 @@ def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_panel(sub: Any) -> Any:
     p = sub.add_parser(
         "panel",
-        help="Evaluate a high-rigor verification panel's fail-closed consensus (read-only Kanban).",
+        help="Evaluate a high-rigor Verification Panel's fail-closed consensus (read-only Kanban).",
     )
     p.add_argument("panel_id", nargs="?", default=None, help="Panel id (vp_...); default: latest match.")
-    p.add_argument("--tenant", default=None, help="Workstream tenant (latest panel when panel_id is omitted).")
+    p.add_argument("--tenant", default=None, help="Workstream tenant (latest Verification Panel when panel_id is omitted).")
     p.add_argument("--pr", dest="pr_number", type=int, default=None, help="PR number filter.")
     p.add_argument("--branch", default=None, help="Unpublished local branch target filter (publish_policy: ask).")
     p.add_argument(
@@ -1028,23 +1075,23 @@ def _handle_panel(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_start(sub: Any) -> Any:
     p = sub.add_parser(
         "start",
-        help="Start a workstream (feature, bug, quick, refactor, perf, or read-only investigate).",
+        help="Start a Workstream (feature, bug, quick, refactor, perf, or read-only investigate).",
     )
-    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("request", help="Full problem statement, goal, or issue context.")
-    p.add_argument("--kind", choices=list(WORKSTREAM_KINDS), default="feature", help="Workstream mode.")
-    p.add_argument("--title", default=None, help="Short workstream title.")
+    p.add_argument("--kind", choices=list(WORKSTREAM_KINDS), default="feature", help="Workstream Mode.")
+    p.add_argument("--title", default=None, help="Short Workstream title.")
     p.add_argument("--issue", dest="issue_number", type=int, default=None, help="GitHub issue number.")
     p.add_argument(
         "--skip-define",
         action="store_true",
-        help="Skip Definition and open an Implementation card (rejected for --kind investigate).",
+        help="Skip Define and open a Build Card (rejected for --kind investigate).",
     )
-    p.add_argument("--escaped-from", default=None, help="Verification card id the regression escaped from.")
+    p.add_argument("--escaped-from", default=None, help="Verify Card id the Escaped Regression escaped from.")
     p.add_argument(
         "--unit",
         default=None,
-        help="Unit slug stamped on the direct Build card (only with --kind quick or --skip-define).",
+        help="Unit slug stamped on the direct Build Card (only with --kind quick or --skip-define).",
     )
     return p
 
@@ -1077,14 +1124,14 @@ def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_status(sub: Any) -> Any:
-    p = sub.add_parser("status", help="Show active Factonio Kanban workstreams and cards.")
-    p.add_argument("--tenant", default=None, help="Filter by workstream tenant.")
+    p = sub.add_parser("status", help="Show active Factonio Workstreams and their Kanban Cards.")
+    p.add_argument("--tenant", default=None, help="Filter by Workstream tenant.")
     return p
 
 
 def _print_status(res: dict[str, Any]) -> None:
     c = res["counts"]
-    print(f"Factonio cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
+    print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
     if res.get("settings_publish_policy_error"):
         print(f"Warning: {res['settings_publish_policy_error']}")
     if res.get("settings_gate_verify_on_ci_error"):
@@ -1094,7 +1141,8 @@ def _print_status(res: dict[str, Any]) -> None:
     for card in res["cards"][:20]:
         badge = _target_badge(card)
         target = f" [{badge}]" if badge else ""
-        print(f"  {card['id']} | {card['status']:<7} | {card['phase']:<15} | {card['title']}{target}")
+        print(f"  {card['id']} | {card['status']:<7} | {canonical_glossary_phase(str(card['phase'])):<15} | "
+              f"{card['title']}{target}")
     for panel_summary in res.get("panels") or []:
         badge = _target_badge(panel_summary)
         print(
@@ -1115,26 +1163,27 @@ def _handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_verify(sub: Any) -> Any:
     p = sub.add_parser(
         "verify",
-        help="Run the zero-LLM Phase 3a deterministic gate, then spawn Diff + Black-Box verification cards.",
+        help="Run the zero-LLM deterministic gate, then spawn the Code Check and Behavior Check Cards.",
     )
-    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("--tenant", required=True, help="Workstream tenant.")
     p.add_argument("--pr", dest="pr_number", type=int, default=None, help="Pull request number (PR target).")
     p.add_argument("--branch", default=None, help="Unpublished local branch (local target; needs --head-sha).")
     p.add_argument("--head-sha", default=None, help="Expected full head commit SHA.")
-    p.add_argument("--base-branch", default=None, help="Local target only: base branch (default: repo default).")
-    p.add_argument("--deterministic-only", action="store_true", help="Run Phase 3a only; spawn no cards.")
-    p.add_argument("--rigor", choices=["standard", "high"], default=None, help="Verification rigor override.")
+    p.add_argument("--base-branch", default=None, help="Local target only: base branch (default: the Repository default).")
+    p.add_argument("--deterministic-only", action="store_true", help="Run the deterministic gate only; spawn no Cards.")
+    p.add_argument("--rigor", choices=["standard", "high"], default=None, help="Verify Rigor override.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=_GATE_CI_HELP)
     ui = p.add_mutually_exclusive_group()
     ui.add_argument("--has-ui", dest="has_ui", action="store_const", const=True, default=None,
-                    help="The change touches UI: always full verification (Diff + Black-Box).")
+                    help="The change touches UI: always full Verify (Code Check + Behavior Check).")
     ui.add_argument("--no-ui", dest="has_ui", action="store_const", const=False,
-                    help="The change touches no UI: a passing pure-core Phase 3a receipt may earn the fast path.")
-    p.add_argument("--impl-card-id", default=None, help="Parent Implementation card id.")
-    p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Black-Box card.")
+                    help="The change touches no UI: a passing pure-core deterministic gate receipt may earn the fast path.")
+    p.add_argument("--impl-card-id", default=None, help="Parent Build Card id.")
+    p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Behavior Check Card.")
     p.add_argument("--unit", default=None,
-                   help="Unit slug: scope Phase 3a and the Black-Box card to holdout/<unit>/ and stamp `- Unit:`.")
+                   help="Unit slug: scope the deterministic gate and the Behavior Check Card to holdout/<unit>/ and stamp "
+                   "`- Unit:`.")
     return p
 
 
@@ -1153,7 +1202,7 @@ def _print_verify(res: dict[str, Any]) -> None:
     if isinstance(mode, dict) and not res.get("blocked_by"):
         print(f"Verification: diff_mode={mode.get('diff_mode')} blackbox_mode={res.get('blackbox_mode')}")
     if res.get("blocked_by"):
-        print("Blocked: no verification cards were spawned.")
+        print("Blocked: no Verify Cards were spawned.")
     elif res.get("spawned_cards"):
         print("Spawned: " + ", ".join(res["spawned_cards"]))
 
@@ -1177,7 +1226,7 @@ def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 def _parser_pr_gate(sub: Any) -> Any:
     p = sub.add_parser("pr-gate", help="Inspect a GitHub PR's live HEAD and CI check status.")
-    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
+    p.add_argument("repo", help="Repository slug or 'owner/repo'.")
     p.add_argument("pr_number", type=int, nargs="?", default=None, help="Pull request number (or --stack).")
     p.add_argument(
         "--stack",
@@ -1281,11 +1330,11 @@ def _parser_restack(sub: Any) -> Any:
         "restack",
         help="Rebase a stacked PR (or every child of a parent) onto its new base with patch-id continuity.",
     )
-    p.add_argument("repo", help="Repo slug or 'owner/repo'.")
+    p.add_argument("repo", help="Repository slug or 'owner/repo'.")
     p.add_argument("pr_number", type=int, nargs="?", default=None, help="Child PR (omit to restack all children).")
     p.add_argument("--parent-pr", type=int, default=None, help="Parent PR whose head was the old base.")
     p.add_argument("--from-branch", default=None, help="Restack all open PRs targeting this branch.")
-    p.add_argument("--new-base", default=None, help="New base branch (default: parent's base or repo default).")
+    p.add_argument("--new-base", default=None, help="New base branch (default: parent's base or the Repository default).")
     p.add_argument("--old-base-sha", default=None, help="Commit the PR was stacked on (overrides --parent-pr).")
     p.add_argument("--verified-sha", default=None, help="HEAD the existing verdict was given on.")
     p.add_argument("--no-push", action="store_true", help="Do not push the rebased head.")
@@ -1339,18 +1388,18 @@ def _parser_publish_pr(sub: Any) -> Any:
         "publish-pr",
         help="Push a verified local branch by exact SHA and open its GitHub PR (fail-closed on drift).",
     )
-    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("branch", help="Local feature branch to publish.")
     p.add_argument("--expected-head-sha", required=True, help="Full commit SHA local verification passed on.")
     p.add_argument("--title", required=True, help="Single-line PR title.")
     body_group = p.add_mutually_exclusive_group()
     body_group.add_argument("--body", default=None, help="PR body text.")
     body_group.add_argument("--body-file", default=None, help="Path to a UTF-8 PR body file.")
-    p.add_argument("--base", dest="base_branch", default=None, help="PR base branch (default: repo default).")
+    p.add_argument("--base", dest="base_branch", default=None, help="PR base branch (default: the Repository default).")
     p.add_argument("--draft", action="store_true", help="Open the PR as a draft.")
     p.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")
-    p.add_argument("--tenant", default=None, help="Workstream tenant for the decision trail.")
-    p.add_argument("--card-id", default=None, help="Kanban card id for the decision trail.")
+    p.add_argument("--tenant", default=None, help="Workstream tenant for the Decision Trail.")
+    p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     return p
 
 
@@ -1390,26 +1439,26 @@ def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_close_pr(sub: Any) -> Any:
     p = sub.add_parser(
         "close-pr",
-        help="Close (abandon) or supersede a Factonio PR and archive its Kanban cards (fail-closed).",
+        help="Close (abandon) or supersede a Factonio PR and archive its Kanban Cards (fail-closed).",
     )
-    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("pr_number", type=int, help="PR number to close.")
     p.add_argument("--reason", choices=CLOSE_PR_REASONS, default="abandoned", help="Why the PR closes (default: abandoned).")
     p.add_argument("--superseded-by", dest="superseded_by", type=int, default=None,
                    help="Replacement PR number (only with --reason superseded).")
     p.add_argument("--delete-branch", action="store_true", help="Delete the PR head branch when closing it.")
     p.add_argument("--archive-workstream", action="store_true",
-                   help="Archive every card of the PR's workstream, not only the cards targeting this PR.")
+                   help="Archive every Card of the PR's Workstream, not only the Cards targeting this PR.")
     p.add_argument("--tenant", default=None, help="Workstream tenant (default: inferred from kanban.db).")
-    p.add_argument("--card-id", default=None, help="Kanban card id for the decision trail.")
-    p.add_argument("--why", default=None, help="Rationale recorded in the decision trail.")
+    p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
+    p.add_argument("--why", default=None, help="Rationale recorded in the Decision Trail.")
     return p
 
 
 def _print_close_pr(res: dict[str, Any]) -> None:
     if res.get("ok"):
         how = "already closed" if res.get("pr_already_closed") else "closed"
-        print(f"PR {res['repo']}#{res['pr_number']} {how} ({res['reason']}); archived {res['archived_count']} card(s)")
+        print(f"PR {res['repo']}#{res['pr_number']} {how} ({res['reason']}); archived {res['archived_count']} Card(s)")
         return
     label = "Refused" if res.get("refused") else "Error"
     print(f"{label}: {res.get('error')}", file=sys.stderr)
@@ -1440,11 +1489,11 @@ def _handle_close_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_archive(sub: Any) -> Any:
     p = sub.add_parser(
         "archive",
-        help="Archive every Factonio Kanban card of a workstream (refuses while any card is running).",
+        help="Archive every Factonio Kanban Card of a Workstream (refuses while any Card is running).",
     )
     p.add_argument("tenant", help="Workstream tenant to archive.")
-    p.add_argument("--repo", default=None, help="Repo slug or 'owner/repo' for the decision trail.")
-    p.add_argument("--why", default=None, help="Rationale recorded in the decision trail.")
+    p.add_argument("--repo", default=None, help="Repository slug or 'owner/repo' for the Decision Trail.")
+    p.add_argument("--why", default=None, help="Rationale recorded in the Decision Trail.")
     return p
 
 
@@ -1453,7 +1502,7 @@ def _print_archive(res: dict[str, Any]) -> None:
         if res.get("already_archived"):
             print(f"Workstream {res['tenant']} is already archived.")
         else:
-            print(f"Archived {res['archived_count']} card(s) in workstream {res['tenant']}.")
+            print(f"Archived {res['archived_count']} Card(s) in Workstream {res['tenant']}.")
         return
     label = "Refused" if res.get("refused") else "Error"
     print(f"{label}: {res.get('error')}", file=sys.stderr)
@@ -1473,7 +1522,7 @@ def _parser_worktrees(sub: Any) -> Any:
         "worktrees",
         help="Audit git worktrees into safety buckets (read-only unless --prune-safe).",
     )
-    p.add_argument("repo", nargs="?", default=None, help="Repo slug, 'owner/repo', or local path (default: all registered).")
+    p.add_argument("repo", nargs="?", default=None, help="Repository slug, 'owner/repo', or local path (default: all registered).")
     p.add_argument("--base", default=None, help="Base ref for merged detection (default: origin/<default_branch>).")
     p.add_argument(
         "--prune-safe",
@@ -1498,12 +1547,18 @@ def _handle_worktrees(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _exit_unless(res.get("ok"))
 
 
+_TRAIL_PHASE_HELP = (
+    "Filter by Phase (define, design, build, verify, verify-code, verify-behavior, gate, merge, escape, ...); "
+    "legacy implement / verify-diff / verify-blackbox rows match their canonical name."
+)
+
+
 def _parser_trail(sub: Any) -> Any:
-    p = sub.add_parser("trail", help="Show the append-only Factonio decision trail (trail.db).")
-    p.add_argument("--tenant", default=None, help="Filter by workstream tenant.")
-    p.add_argument("--repo", default=None, help="Filter by repo slug or 'owner/repo'.")
-    p.add_argument("--phase", default=None, help="Filter by phase (define, design, implement, verify, gate, merge, escape, ...).")
-    p.add_argument("--card", dest="card_id", default=None, help="Filter by Kanban card id.")
+    p = sub.add_parser("trail", help="Show the append-only Factonio Decision Trail (trail.db).")
+    p.add_argument("--tenant", default=None, help="Filter by Workstream tenant.")
+    p.add_argument("--repo", default=None, help="Filter by Repository slug or 'owner/repo'.")
+    p.add_argument("--phase", default=None, help=_TRAIL_PHASE_HELP)
+    p.add_argument("--card", dest="card_id", default=None, help="Filter by Kanban Card id.")
     p.add_argument(
         "--limit", type=int, default=None, help="Max decisions to show, newest first (default: 50; --recall: 12)."
     )
@@ -1590,7 +1645,7 @@ def _parser_metrics(sub: Any) -> Any:
         help="KPI window (default 30d; --snapshot defaults to all; with --history it is the --since fallback).",
     )
     p.add_argument("--tenant", default=None, help="Filter KPIs/history by tenant; tags a --snapshot.")
-    p.add_argument("--repo", default=None, help="Filter history by repo slug or 'owner/repo'; tags a --snapshot.")
+    p.add_argument("--repo", default=None, help="Filter history by Repository slug or 'owner/repo'; tags a --snapshot.")
     p.add_argument("--history", action="store_true", help="Show long-term metric snapshots (oldest first).")
     p.add_argument("--snapshot", action="store_true", help="Capture a factory-wide snapshot into trail.db now.")
     p.add_argument("--source", default=None, help="history: filter by source (merge, panel_consensus, retro, manual).")
@@ -1603,12 +1658,12 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, or run the deterministic Black-Box Layer A against a repo's .factonio/ harness.",
+        "formal JSONL trace, or run the deterministic Behavior Check Layer A against a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "run-layer-a"],
                    help="Harness action.")
-    p.add_argument("repo", help="Repo slug, 'owner/repo', or local checkout path.")
+    p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
     p.add_argument("--dry-run", action="store_true", help="init: print the generated harness without writing.")
     p.add_argument(
@@ -1633,13 +1688,13 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--negative-cmd", dest="negative_cmd", default=None,
                    help="prove-sensitivity: the same check with a fault injected; must exit with a real nonzero code.")
     p.add_argument("--test-file", dest="test_files", action="append", default=None,
-                   help="prove-red: repo-relative test file overlaid onto the base worktree (repeatable).")
+                   help="prove-red: Repository-relative test file overlaid onto the base worktree (repeatable).")
     p.add_argument("--config", dest="config_path", default=None,
-                   help="verify-trace: repo-relative formal trace config JSON (e.g. a formal_spec trace_config).")
+                   help="verify-trace: Repository-relative formal trace config JSON (e.g. a formal_spec trace_config).")
     p.add_argument("--trace", dest="trace_path", default=None,
-                   help="verify-trace: schema-v1 JSONL boundary trace (relative paths resolve against the repo).")
+                   help="verify-trace: schema-v1 JSONL boundary trace (relative paths resolve against the Repository).")
     p.add_argument("--spec", dest="spec_path", default=None,
-                   help="verify-trace: override the config's repo-relative `.qnt` spec_path.")
+                   help="verify-trace: override the config's Repository-relative `.qnt` spec_path.")
     p.add_argument("--holdout-dir", dest="holdout_dir", default=None,
                    help="run-layer-a: hidden scenario directory; executable .py/.js/.mjs/.cjs scripts run, prose "
                    "scenarios are classified only.")
@@ -1724,7 +1779,7 @@ def _parser_issues(sub: Any) -> Any:
         "issues",
         help="Read-only GitHub Issues intake triage (stop-the-line, allowlist, dedup, .factonio/ translation).",
     )
-    p.add_argument("repo", help="Registered repo slug or 'owner/repo'.")
+    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("--issue", type=int, default=None, help="Triage one issue number only.")
     p.add_argument("--label", action="append", default=None, help="Only non-urgent open issues with this label (repeatable; stop-the-line issues are always included).")
     p.add_argument("--require-label", default=None, help="Opt-in label every automated issue must carry.")
@@ -1781,7 +1836,7 @@ def _handle_eval(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_doctor(sub: Any) -> Any:
-    return sub.add_parser("doctor", help="Verify git, gh auth, worker profile, Kanban config, and phase models.")
+    return sub.add_parser("doctor", help="Verify git, gh auth, worker profile, Kanban config, and Phase models.")
 
 
 def _print_doctor(res: dict[str, Any]) -> None:
@@ -1809,7 +1864,7 @@ def _parser_arena(sub: Any) -> Any:
         help="Opt-in arena: competing cross-vendor define/design candidates plus a judge (spawn), or its progress (status).",
     )
     p.add_argument("action", choices=["spawn", "status"], help="Arena action.")
-    p.add_argument("repo", nargs="?", default=None, help="spawn: repo slug or 'owner/repo'.")
+    p.add_argument("repo", nargs="?", default=None, help="spawn: Repository slug or 'owner/repo'.")
     p.add_argument("--request", default=None, help="spawn: problem statement or design brief for every candidate.")
     p.add_argument("--target", choices=list(ARENA_TARGETS), default="define", help="spawn: define or design.")
     p.add_argument("--tenant", default=None, help="Workstream tenant (spawn: omit to derive; status: latest arena).")
@@ -1822,15 +1877,15 @@ def _parser_arena(sub: Any) -> Any:
         help="spawn: candidate 'provider/model' (repeat; default: the configured verify_panel).",
     )
     p.add_argument("--judge-model", default=None, help="Judge 'provider/model' override.")
-    p.add_argument("--no-judge", action="store_true", help="spawn: do not create the judge card yet.")
+    p.add_argument("--no-judge", action="store_true", help="spawn: do not create the judge Card yet.")
     p.add_argument(
         "--strict-cross-vendor",
         action="store_true",
         help="Fail closed unless the judge's vendor family differs from every candidate's.",
     )
-    p.add_argument("--parent", dest="parents", action="append", default=None, help="spawn: parent card id (repeat).")
+    p.add_argument("--parent", dest="parents", action="append", default=None, help="spawn: parent Card id (repeat).")
     p.add_argument("--arena-id", default=None, help="status: arena id (ar_...).")
-    p.add_argument("--spawn-judge", action="store_true", help="status: create the judge card if none exists.")
+    p.add_argument("--spawn-judge", action="store_true", help="status: create the judge Card if none exists.")
     return p
 
 

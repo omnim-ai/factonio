@@ -114,6 +114,57 @@ def validate_pr_number(value: Any, field: str = "pr_number") -> int:
     return number
 
 
+def validate_retry_limit(value: Any, field: str = "max_fix_rounds") -> int:
+    """A Retry limit: a real ``int`` (never ``bool``) ``>= 1``; anything else raises ``ValueError``."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{field} must be an integer >= 1; got {value!r}")
+    return value
+
+
+def resolve_retry_limit_pair(max_fix_rounds: Any, max_retries: Any, *, unset: Any) -> tuple[Any, bool]:
+    """Reconcile the ``max_fix_rounds`` / ``max_retries`` aliases into ``(limit, supplied)``.
+
+    A value ``is unset`` is omitted. Each supplied value must pass `validate_retry_limit`; supplying both
+    with different values is a conflict. Neither supplied returns ``(unset, False)``.
+    """
+    supplied = [
+        validate_retry_limit(value, field)
+        for field, value in (("max_fix_rounds", max_fix_rounds), ("max_retries", max_retries))
+        if value is not unset
+    ]
+    if not supplied:
+        return unset, False
+    if len(supplied) == 2 and supplied[0] != supplied[1]:
+        raise ValueError(
+            f"max_fix_rounds ({supplied[0]}) and max_retries ({supplied[1]}) conflict; "
+            "pass one Retry limit or equal values"
+        )
+    return supplied[0], True
+
+
+# `models --phase` selector (canonical and legacy spelling) -> (model-slot phase key, verification subphase).
+MODEL_PHASE_SELECTORS: dict[str, tuple[str, Optional[str]]] = {
+    "define": ("define", None),
+    "design": ("design", None),
+    "build": ("implement", None),
+    "implement": ("implement", None),
+    "verify": ("verify", None),
+    "verify-code": ("verify", "verify-code"),
+    "verify-diff": ("verify", "verify-code"),
+    "verify-behavior": ("verify", "verify-behavior"),
+    "verify-blackbox": ("verify", "verify-behavior"),
+    "watchdog": ("watchdog", None),
+}
+
+
+def resolve_model_phase_selector(phase: Any) -> tuple[str, Optional[str]]:
+    """``(phase, subphase)`` for a `MODEL_PHASE_SELECTORS` name (trimmed, any case); ``ValueError`` otherwise."""
+    selector = MODEL_PHASE_SELECTORS.get(phase.strip().lower()) if isinstance(phase, str) else None
+    if selector is None:
+        raise ValueError(f"Unknown phase {phase!r} (expected one of {', '.join(MODEL_PHASE_SELECTORS)})")
+    return selector
+
+
 def validate_default_branch(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"default_branch must be a non-empty branch name; got {value!r}")

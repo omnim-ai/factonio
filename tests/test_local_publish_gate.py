@@ -637,7 +637,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             run = _cli()
             code, text, _ = run("panel", "--branch", "feat/x#12")
             self.assertEqual(code, 0)
-            self.assertIn(f"PASS: panel {pid} acme/svc@feat/x#12 (merge allowed)", text)
+            self.assertIn(f"PASS: Verification Panel {pid} acme/svc@feat/x#12 (merge allowed)", text)
             self.assertIn(f"Local target: feat/x#12 (base main) at {SHA}", text)
             code, text, _ = run("panel", "--branch", "feat/x#12", "--json")
             self.assertEqual((code, json.loads(text)["panel_id"]), (0, pid))
