@@ -10,7 +10,7 @@ Verify observable behavior end to end against the Acceptance Contract and Holdou
 
 ## When to Use
 
-- Preloaded on `[verify:blackbox]` Kanban Cards running under the `factonio` worker profile.
+- Preloaded on `[verify:behavior]` (legacy `[verify:blackbox]`) Kanban Cards running under the `factonio` worker profile.
 - Runs in parallel with `factonio:verify-code` so behavioral testing stays free of confirmation bias.
 - Read-only Verify: do not modify Repository source code, push commits, or merge the pull request.
 - Long-form Harness rules, script-runner rules, Verdict detail, and the full metadata example live in [references/harness-and-verdict-reference.md](references/harness-and-verdict-reference.md) (`skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`).
@@ -32,7 +32,7 @@ When the Card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id
 
 1. Confirm live PR state and `head_sha` using `factonio_pr_gate(repo, pr_number)`.
 2. In your scratch workspace, `gh repo clone <owner/repo> app -- --depth 50`, then `cd app && gh pr checkout <pr_number>` (no diffs). Verify `git rev-parse HEAD` matches the PR's `head_sha`.
-   **Local unpublished branch mode (`publish_policy: ask`):** a Card titled `[verify:blackbox] <owner/repo>@<branch>` gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`; build a scratch checkout of the exact commit (no network, never the Build worker's Worktree):
+   **Local unpublished branch mode (`publish_policy: ask`):** a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`; build a scratch checkout of the exact commit (no network, never the Build worker's Worktree):
    ```bash
    git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
    git rev-parse HEAD

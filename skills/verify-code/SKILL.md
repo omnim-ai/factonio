@@ -10,7 +10,7 @@ Independently audit a pull request's diff against the written specification befo
 
 ## When to Use
 
-- Preloaded on `[verify:diff]` Kanban Cards running under the `factonio` worker profile.
+- Preloaded on `[verify:code]` (legacy `[verify:diff]`) Kanban Cards on the `factonio` worker profile.
 - Runs in parallel with `factonio:verify-behavior` on a different model than Build.
 - Read-only review: do not edit source files, push commits, or merge the pull request.
 - Long-form checklist wording, the full metadata example, and extended error handling live in [references/review-reference.md](references/review-reference.md) (`skill_view(name="factonio:verify-code", file_path="references/review-reference.md")`).
@@ -35,7 +35,7 @@ When the Card says `Diff mode: \`fast_path\``, every prerequisite passed fail-cl
 
 ## Local Unpublished Branch Mode (`publish_policy: ask`)
 
-A Card titled `[verify:diff] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number.
+A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number.
 
 - **Exact HEAD check:** `git -C <repo_path> rev-parse refs/heads/<branch>` must equal `expected_head_sha`, else `kanban_block(kind="needs_input", ...)` quoting both SHAs.
 - **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>` (`git -C <repo_path> log <base_ref>..<head_sha>` is fine for context).

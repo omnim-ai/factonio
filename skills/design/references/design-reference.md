@@ -121,7 +121,7 @@ Do not commit this file or any file under <design_dir>. Do not edit repository f
 | post-success | | | |
 
 ## Acceptance Criteria -> Behavior Map
-| Acceptance criterion | Observable behavior | How to check (Implementation / Code Check / Behavior Check) |
+| Acceptance criterion | Observable behavior | How to check (Build / Code Check / Behavior Check) |
 | --- | --- | --- |
 
 ## Previews and Screenshots

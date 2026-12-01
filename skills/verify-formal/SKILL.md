@@ -67,7 +67,7 @@ Run this whenever covered files changed since `sync_commit` (the hook fails clos
    - `bug_candidate`: the code now violates a promise the model still states. It is a product bug only after live replay against real code reproduces it.
 3. **Update the model from code before rerunning** (for `model_drifted` / `intentional_promise_change`): edit actions and invariants to match the code and evidence, never to silence a failing check.
 4. **Re-prove:** rerun the model check and trace replay (must pass), and the broken variant (must still fail nonzero); update the broken variant when the promise itself moved.
-5. **Report model drift and product bugs separately:** model drift is a Harness update (one commit to `.factonio/formal/`); each confirmed `bug_candidate` is a product bug for a scoped `[implement]` fix Card. Never advance `sync_commit` past a `bug_candidate`.
+5. **Report model drift and product bugs separately:** model drift is a Harness update (one commit to `.factonio/formal/`); each confirmed `bug_candidate` is a product bug for a scoped `[build]` fix Card. Never advance `sync_commit` past a `bug_candidate`.
 6. **Advance `sync_commit` only after the proof passes** (zero bug candidates, model updated from code, model check + broken variant + trace replay all green). `formal_verification.classify_formal_drift` encodes this gate; its `can_advance_sync_commit` must be `true`.
 
 Gate integrity: removing or downgrading a required `formal_spec`, dropping a `covers` glob, or changing / removing a committed `trace_config` is flagged as `gate_loosening.loosened_formal_hooks`. Never weaken the hook to make drift disappear.

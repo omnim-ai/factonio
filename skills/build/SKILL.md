@@ -10,7 +10,7 @@ Deliver one scoped, tested change inside your assigned git Worktree and publish 
 
 ## When to Use
 
-- Preloaded on `[implement]` Kanban Cards running under the `factonio` worker profile.
+- Preloaded on `[build]` (legacy `[implement]`) Kanban Cards running under the `factonio` worker profile.
 - Also used for bounded Retries when Code Check or Behavior Check returns findings.
 - Do not use to merge pull requests directly unless explicitly instructed; the Orchestrator runs the Merge Gate after independent Verify.
 - Long-form walkthroughs, shell snippets, full metadata payloads, error handling, and a worked example live in [references/workflow-reference.md](references/workflow-reference.md) (`skill_view(name="factonio:build", file_path="references/workflow-reference.md")`).

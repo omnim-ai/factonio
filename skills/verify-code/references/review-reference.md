@@ -45,7 +45,7 @@ The **Gate-Integrity + Intent** pass confirms the diff touches only the listed p
 
 ## Local unpublished branch mode (long form)
 
-A Card titled `[verify:diff] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number: the change has not been pushed or opened as a PR yet.
+A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number: the change has not been pushed or opened as a PR yet.
 
 - Exact HEAD check: a missing branch or any mismatch between `git -C <repo_path> rev-parse refs/heads/<branch>` and `expected_head_sha` means the target moved: call `kanban_block(kind="needs_input", ...)` quoting both SHAs instead of reviewing a different commit.
 - Diff: the Card names `<base_ref>`, normally `base_branch` or `origin/<base_branch>`; `git -C <repo_path> log <base_ref>..<head_sha>` is fine for commit context.

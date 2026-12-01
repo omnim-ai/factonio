@@ -199,7 +199,7 @@ Work unit: Add exponential backoff to webhook retries (spec.md unit-1).
 Steps:
 1. Read spec.md and src/webhooks.py.
 2. Add test_retry_backoff in tests/test_webhooks.py (confirm it fails).
-3. Implement capped backoff in src/webhooks.py; run pytest (14 passed).
+3. Add capped backoff in src/webhooks.py; run pytest (14 passed).
 4. Commit, push, run `gh pr create`, and capture `pr_number` / `head_sha` once with `factonio_pr_gate` (do not sleep-poll pending CI).
 5. Call `kanban_complete` with pr_number, published_pr, head_sha, and changed_files.
 ```

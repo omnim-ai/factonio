@@ -38,7 +38,7 @@ git rev-parse HEAD
 
 Verify `git rev-parse HEAD` matches the PR's `head_sha`.
 
-Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:blackbox] <owner/repo>@<branch>` has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
+Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
 
 ```bash
 git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
