@@ -3,10 +3,11 @@ import type { SidebarTrail } from '../../api/queries'
 import { host } from '../../api/runtime'
 import { ariaBool } from '../../components/DiagStrip'
 import { Icon } from '../../components/Icons'
-import { WITHHELD, barrierStr, cardText, domSafe } from '../../pure/barrier'
+import { InlineSpans } from '../../components/InlineCode'
+import { barrierStr, domSafe } from '../../pure/barrier'
 import { ROUTE_PATH, TRAIL_SB_TONE } from '../../pure/constants'
-import { fmtTrailClock, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { decisionTitle, trailEvidencePills } from '../../pure/labels'
+import { fmtTrailClock, phaseDisplayLabel } from '../../pure/formatters'
+import { attentionFlagTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, trailEvidencePills } from '../../pure/labels'
 import { resultTone } from '../../pure/trail'
 import type { Card, TrailDecision } from '../../types/domain'
 
@@ -48,17 +49,16 @@ function trailItemTop(d: TrailDecision, sup: boolean) {
 }
 
 function TrailItem({ d, why, hideCard }: { d: TrailDecision; why?: boolean; hideCard?: boolean }) {
-  const decision = barrierStr(d.decision)
   const whyText = why ? barrierStr(d.why) : null
   const sup = !!d.is_superseded
   const pills = trailEvidencePills(d, null).filter(p => !(hideCard && p.key === 'card_id'))
   const chips = trailEvidenceChips(pills, d.decision === 'deterministic_verify' ? 4 : 3)
   return <li className="fc-sb-trail-item" data-id={d.id} data-superseded={String(sup)}>
     {trailItemTop(d, sup)}
-    <p className="fc-sb-trail-title" title={decision ?? undefined}>
-      {cardText(d.decision, '') === WITHHELD ? WITHHELD : decisionTitle(decision)}
+    <p className="fc-sb-trail-title" title={decisionTooltip(d.decision)}>
+      <InlineSpans spans={decisionTitleSpans(d.decision)} />
     </p>
-    {whyText ? <p className="fc-sb-trail-why">{whyText}</p> : null}
+    {whyText ? <p className="fc-sb-trail-why"><InlineSpans spans={inlineTextSpans(whyText)} /></p> : null}
     {pills.length ? <div className="fc-sb-trail-ev">{chips}</div> : null}
   </li>
 }
@@ -95,7 +95,7 @@ function trailPhaseSummary(ds: readonly TrailDecision[]) {
 
 function trailBadFlag(bad: readonly TrailDecision[]) {
   return bad.length
-    ? <span className="fc-sb-trail-flag" title={`${plural(bad.length, 'active decision', 'active decisions')} need attention: ${bad.map(d => d.result).join(', ')}`}>
+    ? <span className="fc-sb-trail-flag" title={attentionFlagTitle(bad)}>
       <Icon name="attention" size={10} />
       {String(bad.length)}
     </span>

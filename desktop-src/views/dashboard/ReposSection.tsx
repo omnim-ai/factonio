@@ -315,24 +315,23 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
   }
   const editingSlug = repos.some(r => r.slug === editing) ? editing : null
 
-  // Per repository: its row, then its open editor, then its audit drawer.
-  const rowsFor = (r: Repo) => {
+  // The table holds only the repository rows; open editor and audit panels follow it full-width.
+  const rowFor = (r: Repo) => {
     const open = editingSlug === r.slug
     const audit = audits[r.slug] || null
-    const out: ReactElement[] = [<RepoRow key={`row:${r.slug}`} repo={r} defaults={defaults} editing={open} busy={saving} audit={audit} auditId={auditIdFor(r.slug)} onAudit={() => (audit && audit.status !== 'busy' ? closeAudit(r.slug) : audit ? null : runAudit(r))} editorId={editorIdFor(r.slug)} buttonRef={(el: HTMLButtonElement | null) => { editButtons.current[r.slug] = el }} onEdit={() => {
+    return <RepoRow key={`row:${r.slug}`} repo={r} defaults={defaults} editing={open} busy={saving} audit={audit} auditId={auditIdFor(r.slug)} onAudit={() => (audit && audit.status !== 'busy' ? closeAudit(r.slug) : audit ? null : runAudit(r))} editorId={editorIdFor(r.slug)} buttonRef={(el: HTMLButtonElement | null) => { editButtons.current[r.slug] = el }} onEdit={() => {
         if (saving) return
         if (open) close(r.slug)
         else setEditing(r.slug)
-      }} />]
-    if (open) {
-      out.push(<RepoEditor key={`ed:${r.slug}`} ctx={ctx} repo={r} defaults={defaults} reposQ={reposQ} editorId={editorIdFor(r.slug)} saving={saving} setSaving={setSaving} onClose={() => close(r.slug)} onSaved={() => close(r.slug)} />)
-    }
-    if (audit) {
-      out.push(<AuditDrawer key={`au:${r.slug}`} ctx={ctx} repo={r} audit={audit} id={auditIdFor(r.slug)} onRun={() => runAudit(r)} onClose={() => closeAudit(r.slug)} />)
-    }
-    return out
+      }} />
   }
-  const rows = repos.flatMap(rowsFor)
+  const panels: ReactElement[] = [
+    ...repos.filter(r => r.slug === editingSlug).map(r => <RepoEditor key={`ed:${r.slug}`} ctx={ctx} repo={r} defaults={defaults} reposQ={reposQ} editorId={editorIdFor(r.slug)} saving={saving} setSaving={setSaving} onClose={() => close(r.slug)} onSaved={() => close(r.slug)} />),
+    ...repos.flatMap(r => {
+      const audit = audits[r.slug]
+      return audit ? [<AuditDrawer key={`au:${r.slug}`} ctx={ctx} repo={r} audit={audit} id={auditIdFor(r.slug)} onRun={() => runAudit(r)} onClose={() => closeAudit(r.slug)} />] : []
+    })
+  ]
 
   return <div className="fc-sec fc-repos-sec">
     <div className="fc-sec-head">
@@ -364,8 +363,9 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
             </th>
           </tr>
         </thead>
-        <tbody>{rows}</tbody>
+        <tbody>{repos.map(rowFor)}</tbody>
       </table>
     </ReposScroll>
+    {panels}
   </div>
 }

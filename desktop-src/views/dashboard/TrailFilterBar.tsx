@@ -47,6 +47,13 @@ interface TrailFilterBarProps {
   onShowSup: (show: boolean) => void
 }
 
+// Preset tooltips, worded like the Decision Trail subtitle and the `N routine hidden` count meta.
+const SIGNAL_PRESET_HINTS: Readonly<Record<string, string>> = {
+  key: 'Key Decisions: hides routine gate ticks (counted as routine hidden).',
+  attention: 'Flagged: only decisions that need attention.',
+  all: 'All: shows routine gate ticks, folding consecutive same-day runs into expandable groups.'
+}
+
 const optionGroup = (label: string, opts: ReactNode[]) => (opts.length ? <optgroup key={label} label={label}>{opts}</optgroup> : null)
 
 // Signal presets, keyword search and the inline count meta; then repository / workstream / phase
@@ -67,7 +74,7 @@ export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts,
   return <div className="fc-dh-bar fc-trail-bar" role="search" aria-label="Filter decisions" data-disabled={String(controlsOff)}>
     <div key="r1" className="fc-dh-row1">
       <span className="fc-seg" role="group" aria-label="Signal preset">
-        {SIGNAL_PRESETS.map(([v, l]) => <button key={v} type="button" data-action="preset" data-value={v} aria-pressed={`${preset === v}`} disabled={controlsOff} onClick={() => onPreset(v)}>
+        {SIGNAL_PRESETS.map(([v, l]) => <button key={v} type="button" data-action="preset" data-value={v} aria-pressed={`${preset === v}`} title={SIGNAL_PRESET_HINTS[v]} disabled={controlsOff} onClick={() => onPreset(v)}>
               {l}
               {v === 'attention' && hasData && attnN > 0 ? <span key="n" className="fc-count" aria-label={`${attnN} flagged`}>{String(attnN)}</span> : null}
             </button>)}

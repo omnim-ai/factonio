@@ -32,12 +32,12 @@ export { localVerification, publishEligibility, publishRequestBody } from './pur
 export { shouldShowPanelQuote, sidebarCardsRequest, shouldInlinePanelFooter, shouldHideCardPrLink, verdictLabel, calloutKindLabel, isFramingRunning, gateTone, checksTone } from './pure/sidebar'
 export { BUILD_WORD, VF_WORD, CK_WORD, PILLAR_WORD, checkValues, checksWord, gateNodeView, isStageRunning, detailAnchor } from './pure/pipeline'
 export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint } from './pure/repos'
-export { isRoutineDecision, isAttentionDecision, trailTier, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState } from './pure/trail'
-export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision } from './pure/decisions'
+export { isRoutineDecision, isAttentionDecision, trailTier, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, validateDecisionDraft, humanDecisionBody, designApprovalState } from './pure/trail'
+export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision, trailFilterPath, trailFilterPath as trailPath, trailQueryPlan } from './pure/decisions'
 export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
 export { retriesView, designOffSource, rebuildCommandView } from './pure/repoCells'
 export { parseRebuildCommand, formatRebuildCommand } from './pure/rebuildCmd'
-export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, routineFoldText, matchesTrailQuery as decisionMatchesQuery, trailEvidencePills as evidencePills, trailScanEvidence as scanEvidence } from './pure/labels'
+export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, routineFoldText, matchesTrailQuery as decisionMatchesQuery, trailEvidencePills as evidencePills, trailScanEvidence as scanEvidence } from './pure/labels'
 export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'
 
 export default {
