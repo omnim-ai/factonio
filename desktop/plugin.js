@@ -7075,12 +7075,19 @@ function collapsedUnitAttentionSubtitle(p) {
   const text = attentionHeadline(cards, [p.panelSummary, p.gateSummary], p.fallbacks);
   return text ? { text, tone: p.unit.tone === "bad" ? "bad" : "warn" } : null;
 }
-var summaryValues = (map) => isPlainRecord(map) ? Object.keys(map).sort().map((k) => map[k]) : [];
+function currentWorkstreamSummaries(p) {
+  const open = p.units.filter((u) => ATTENTION_UNIT_STATES.has(u.state));
+  const panelOf = (u) => p.panels.find((x) => (u.activePanelIds || []).includes(x.id));
+  return [
+    ...open.map((u) => panelAttentionSummary(p.meta?.panel_summaries, panelOf(u))),
+    ...open.map((u) => unitGateSummary(p.meta?.gate_summaries, u))
+  ];
+}
 function collapsedWorkstreamAttentionSubtitle(p) {
   if (p.open || p.state !== "attention")
     return null;
   const cards = p.wsCards.filter((c) => isAttention(c, p.wsCards));
-  const text = attentionHeadline(cards, [...summaryValues(p.meta?.panel_summaries), ...summaryValues(p.meta?.gate_summaries)], []);
+  const text = attentionHeadline(cards, currentWorkstreamSummaries(p), []);
   if (!text)
     return null;
   const bad = cards.some((c) => cardAttn(c, true, isUnresolvedReject(c, p.wsCards)) === "bad");
@@ -13936,7 +13943,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   };
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => archiveOpen ? closeArchive() : setArchiveOpen(true) });
   const displayName = workstreamDisplayName(ui.workstreams, ws.tenant);
-  const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) });
+  const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels });
   const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
   if (closeStale)

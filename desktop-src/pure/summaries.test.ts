@@ -291,7 +291,11 @@ describe('collapsedUnitAttentionSubtitle', () => {
 describe('collapsedWorkstreamAttentionSubtitle', () => {
   const ask = card({ id: 't_q', status: 'blocked', block_kind: 'needs_input', block_reason: 'Design paused: choose fallback' })
   const hard = card({ id: 't_h', status: 'blocked', block_reason: 'Disk full' })
-  const ws = (o: Partial<Parameters<typeof collapsedWorkstreamAttentionSubtitle>[0]>) => collapsedWorkstreamAttentionSubtitle({ open: false, state: 'attention', wsCards: [ask], meta: null, ...o })
+  const prUnit = (o: Record<string, unknown> = {}) => ({ state: 'attention', kind: 'pr', repo: 'A/B', number: 1, merged: false, activePanelIds: ['vp_a'], ...o })
+  const rejected = { id: 'vp_a', consensus: 'reject', hasDisagreement: false }
+  const split = { id: 'vp_b', consensus: 'pass', hasDisagreement: true }
+  const ws = (o: Partial<Parameters<typeof collapsedWorkstreamAttentionSubtitle>[0]>) =>
+    collapsedWorkstreamAttentionSubtitle({ open: false, state: 'attention', wsCards: [ask], meta: null, units: [], panels: [], ...o })
   test('calm invariant: open or non-attention workstreams never get a subtitle', () => {
     expect(ws({ open: true })).toBeNull()
     for (const state of ['active', 'completed']) expect(ws({ state })).toBeNull()
@@ -300,17 +304,36 @@ describe('collapsedWorkstreamAttentionSubtitle', () => {
     expect(ws({})).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
     expect(ws({ wsCards: [ask, hard] })).toEqual({ text: 'Design paused: choose fallback', tone: 'bad' })
   })
-  test('ready card summaries, then panel and gate summaries (sorted keys), then raw text', () => {
+  test('ready card summaries, then current panel and gate summaries (unit order), then raw text', () => {
     const meta = { panel_summaries: { vp_b: att('Panel B'), vp_a: att('Panel A') }, gate_summaries: { 'a/b#1': att('Gate') } }
-    expect(ws({ wsCards: [card({ ...ask, attention_summary: att('Waiting on you') })], meta })).toEqual({ text: 'Waiting on you', tone: 'warn' })
-    expect(ws({ meta })).toEqual({ text: 'Panel A', tone: 'warn' })
-    expect(ws({ meta: { gate_summaries: { 'a/b#1': att('Gate') } } })).toEqual({ text: 'Gate', tone: 'warn' })
-    expect(ws({ meta: { panel_summaries: [att('x')] as never } })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+    const units = [prUnit({ activePanelIds: ['vp_b'] }), prUnit()]
+    const panels = [rejected, split]
+    expect(ws({ wsCards: [card({ ...ask, attention_summary: att('Waiting on you') })], meta, units, panels })).toEqual({ text: 'Waiting on you', tone: 'warn' })
+    expect(ws({ meta, units, panels })).toEqual({ text: 'Panel B', tone: 'warn' })
+    expect(ws({ meta: { gate_summaries: meta.gate_summaries }, units, panels })).toEqual({ text: 'Gate', tone: 'warn' })
+    expect(ws({ meta: { panel_summaries: [att('x')] as never }, units, panels })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
   })
   test('a panel-hold attention with no attention card reads bad, and no text means no subtitle', () => {
     const done = card({ id: 't_d', status: 'done' })
-    expect(ws({ wsCards: [done], meta: { panel_summaries: { vp: att('Panel rejected') } } })).toEqual({ text: 'Panel rejected', tone: 'bad' })
+    expect(ws({ wsCards: [done], meta: { panel_summaries: { vp_a: att('Panel rejected') } }, units: [prUnit()], panels: [rejected] })).toEqual({ text: 'Panel rejected', tone: 'bad' })
     expect(ws({ wsCards: [done] })).toBeNull()
+  })
+  test('a passed panel summary never masks a current needs-input reason', () => {
+    const meta = { panel_summaries: { vp_a: att('Vendors disagree on the old fix') } }
+    const passed = { id: 'vp_a', consensus: 'pass', hasDisagreement: false }
+    expect(ws({ meta, units: [prUnit()], panels: [passed] })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+    // Neither does a cached summary of a panel no attention unit is governed by (superseded / calm unit / unknown).
+    for (const units of [[prUnit({ activePanelIds: [] })], [prUnit({ state: 'done' })], []]) {
+      expect(ws({ meta, units, panels: [rejected] })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+    }
+    expect(ws({ meta, units: [prUnit({ state: 'needs_input' })], panels: [rejected] })).toEqual({ text: 'Vendors disagree on the old fix', tone: 'warn' })
+  })
+  test('a merged or calm unit gate summary never masks another unit\'s attention reason', () => {
+    const meta = { gate_summaries: { 'a/b#1': att('Merge Gate held: CI is red') } }
+    for (const u of [prUnit({ merged: true }), prUnit({ state: 'done' }), prUnit({ state: 'running' })]) {
+      expect(ws({ meta, units: [u], panels: [] })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+    }
+    expect(ws({ meta, units: [prUnit()], panels: [] })).toEqual({ text: 'Merge Gate held: CI is red', tone: 'warn' })
   })
 })
 

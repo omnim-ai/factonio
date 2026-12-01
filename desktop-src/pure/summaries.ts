@@ -179,13 +179,41 @@ export function collapsedUnitAttentionSubtitle(p: UnitSubtitleInput): AttentionS
   return text ? { text, tone: p.unit.tone === 'bad' ? 'bad' : 'warn' } : null
 }
 
-const summaryValues = (map: unknown) => (isPlainRecord(map) ? Object.keys(map).sort().map(k => map[k]) : [])
+/** A Unit as the collapsed Workstream subtitle sees it: its state, Merge Gate identity and active panels. */
+export interface WorkstreamSubtitleUnit {
+  state: string
+  kind?: unknown
+  repo?: unknown
+  number?: unknown
+  merged?: unknown
+  activePanelIds?: readonly string[] | null
+}
+
+export interface WorkstreamSubtitleInput {
+  open: boolean
+  state: string
+  wsCards: Card[]
+  meta: WorkstreamMeta | null | undefined
+  units: readonly WorkstreamSubtitleUnit[]
+  panels: readonly SummaryPanel[]
+}
+
+// Only Units that currently need the user contribute: their active governing panel while it still
+// disagrees / rejects, and their unmerged Merge Gate hold. Passed, superseded and merged entries stay cached but unused.
+function currentWorkstreamSummaries(p: WorkstreamSubtitleInput): (AttentionLine | null)[] {
+  const open = p.units.filter(u => ATTENTION_UNIT_STATES.has(u.state))
+  const panelOf = (u: WorkstreamSubtitleUnit) => p.panels.find(x => (u.activePanelIds || []).includes(x.id))
+  return [
+    ...open.map(u => panelAttentionSummary(p.meta?.panel_summaries, panelOf(u))),
+    ...open.map(u => unitGateSummary(p.meta?.gate_summaries, u))
+  ]
+}
 
 /** Calm invariant: only a collapsed Workstream in the `attention` state gets a one-line subtitle. */
-export function collapsedWorkstreamAttentionSubtitle(p: { open: boolean; state: string; wsCards: Card[]; meta: WorkstreamMeta | null | undefined }): AttentionSubtitle | null {
+export function collapsedWorkstreamAttentionSubtitle(p: WorkstreamSubtitleInput): AttentionSubtitle | null {
   if (p.open || p.state !== 'attention') return null
   const cards = p.wsCards.filter(c => isAttention(c, p.wsCards))
-  const text = attentionHeadline(cards, [...summaryValues(p.meta?.panel_summaries), ...summaryValues(p.meta?.gate_summaries)], [])
+  const text = attentionHeadline(cards, currentWorkstreamSummaries(p), [])
   if (!text) return null
   const bad = cards.some(c => cardAttn(c, true, isUnresolvedReject(c, p.wsCards)) === 'bad')
   return { text, tone: bad || !cards.length ? 'bad' : 'warn' }

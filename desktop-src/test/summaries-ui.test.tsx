@@ -267,6 +267,23 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
     expect(find(unitByKey(tree, 'pr:acme/api#68'), n => n.props['data-kind'] === 'gate')).toBeNull()
   })
 
+  const storage = c({ id: 't_store', phase: 'design', status: 'blocked', block_kind: 'needs_input', block_reason: 'Choose Redis or Postgres', title: '[design] Storage decision', at: 3 })
+  const wsSubtitles = (m: Mounted) => subtitles(section(toggleWs(m, m.render(), T), T)).map(s => [s.text, s.tone])
+
+  test('a passed panel retained summary never masks a current needs-input reason in the collapsed Workstream', () => {
+    const passCards = [impl, lane('t_68da', 'anthropic', 'pass'), lane('t_68do', 'openai', 'pass'), storage]
+    const recorded = { id: 'd_pc68', tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result: 'pass', why: 'Panel', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: 'vp_3c19e0', lanes: ['t_68da', 't_68do'] } }
+    const m = mountSidebar(passCards, meta({ panel_summaries: { vp_3c19e0: att('Vendors disagree on the old fix', 'Address the old rejection and re-run.') } }), [recorded])
+    expect(wsSubtitles(m)).toEqual([['Choose Redis or Postgres', 'warn']])
+  })
+
+  test('a merged unit retained gate summary never masks another card\'s current needs-input reason', () => {
+    const gate = { 'acme/api#68': att('Merge Gate held: CI is red', 'Two required checks failed on the exact head. Fix them and re-run the gate.') }
+    const merged = [impl, lane('t_68da', 'anthropic', 'pass'), lane('t_68do', 'openai', 'pass'), storage]
+    const m = mountSidebar(merged, meta({ gate_summaries: gate, merged_prs: [{ repo: 'acme/api', number: 68 }] }))
+    expect(wsSubtitles(m)).toEqual([['Choose Redis or Postgres', 'warn']])
+  })
+
   test('Automated Checks stay deterministic', () => {
     const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
     const receipt = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
