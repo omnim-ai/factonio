@@ -6,7 +6,7 @@ import { Icon } from '../../components/Icons'
 import { type AuditSection, auditSections, humanizeAuditCode, parseInlineCodeSpans } from '../../pure/audit'
 import { formatHarnessAudit } from '../../pure/repos'
 import type { ApiError, Repo } from '../../types/domain'
-import { RepoPanel } from './RepoPanel'
+import { RepoPanel, RepoPanelHead } from './RepoPanel'
 
 /** One on-demand harness audit run (POST /repos/{slug}/harness/audit) shown in the drawer. */
 export interface HarnessAuditRun {
@@ -126,9 +126,10 @@ export function AuditDrawer({ ctx, repo, audit, onRun, onClose, id }: { ctx: Plu
       {'Close'}
     </button>
   ]
-  return <RepoPanel kind="Harness audit" label={label} slug={repo.slug} panel="audit">
+  return <RepoPanel slug={repo.slug} panel="audit">
     <div className="fc-au" id={id} role="region" aria-label={`Harness audit result for ${label}`} data-status={audit.status}>
       {[
+        <RepoPanelHead key="repo-h" kind="Harness audit" label={label} />,
         auditInner(ctx, repo, audit, label, btns),
         <p key="note" className="fc-au-note" data-field="audit-note">
           {'Read-only. Compares '}

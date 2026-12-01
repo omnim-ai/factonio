@@ -654,10 +654,10 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-repos tr[data-audit="true"] > td { background: var(--ui-row-active-background); border-bottom-color: transparent; }
 .fc-repos tr[data-audit="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }
 .fc-repo-panel { margin-top: 10px; min-width: 0; max-width: 100%; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-left: 2px solid var(--ui-accent); border-radius: 8px; background: var(--ui-bg-elevated); white-space: normal; overflow-wrap: anywhere; }
-.fc-repo-panel-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 10px 14px 0 16px; font-size: 12px; }
+.fc-repo-panel-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; padding: 0; font-size: 12px; }
 .fc-repo-panel-k { font-weight: 600; color: var(--ui-text-secondary); }
 .fc-repo-panel-t { min-width: 0; font-family: var(--dt-font-mono); color: var(--ui-text-primary); }
-.fc-au { padding: 12px 14px; display: grid; gap: 10px; }
+.fc-au { padding: 12px 14px 12px 16px; display: grid; gap: 10px; }
 .fc-au-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 12px; }
 .fc-au-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
 .fc-au-grid section { border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; padding: 8px 10px; background: var(--ui-chat-surface-background); min-width: 0; }

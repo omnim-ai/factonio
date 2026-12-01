@@ -9,7 +9,7 @@ import { plural } from '../../pure/formatters'
 import { rigorFieldHint } from '../../pure/repoCells'
 import { ciPreGateHint, describeSaveError, repoDraftChanges, seedRepoDraft, validateRepoDraft } from '../../pure/repos'
 import type { Repo, RepoDefaults, RepoDraft, RepoField, ReposPayload } from '../../types/domain'
-import { RepoPanel } from './RepoPanel'
+import { RepoPanel, RepoPanelHead } from './RepoPanel'
 
 type RepoSaveError = ReturnType<typeof describeSaveError>
 
@@ -340,7 +340,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
     ci: hasCiPreGate(repo, defaults) ? ciPreGateHint(draft, repo, defaults) : null
   }
   const label = repo.repo || repo.slug
-  return <RepoPanel kind="Edit settings" label={label} slug={repo.slug} panel="editor">
+  return <RepoPanel slug={repo.slug} panel="editor">
     <form className="fc-ed" id={editorId} aria-label={`Edit settings for ${label}`} aria-busy={saving ? 'true' : undefined} noValidate={true} onSubmit={submit} onKeyDown={(e: KeyboardEvent<HTMLFormElement>) => {
         if (e?.key === 'Escape' && !saving) {
           e.preventDefault?.()
@@ -348,6 +348,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
           cancel()
         }
       }}>
+      <RepoPanelHead kind="Edit settings" label={label} />
       <fieldset className="fc-ed-grid" disabled={saving}>
         {repoEdPolicyRow(field, select, branchRef, roundsRef)}
         {repoEdDesignRow(field, select, hints, defaults)}

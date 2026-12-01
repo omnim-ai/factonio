@@ -1031,6 +1031,7 @@ function readEditor(tree) {
     placement: panelPlacement(tree, tr.node),
     formId: form.props.id,
     formLabel: form.props['aria-label'],
+    formHead: { repo: text(find(form, clsHas('fc-repo-panel-t')).node).trim(), kind: text(find(form, clsHas('fc-repo-panel-k')).node).trim() },
     busy: form.props['aria-busy'] || null,
     noValidate: form.props.noValidate,
     identity: find(form, n => n.props.className === 'fc-ed-id') ? 'present' : null,
@@ -3628,7 +3629,8 @@ async function runControlPlaneScenarios(report) {
     const box = find(d.node, hasCls('fc-au')).node
     return {
       placement: panelPlacement(t, d.node), status: box.props['data-status'], id: box.props.id, label: box.props['aria-label'],
-      chips: findAll(box, n => n.props['data-field'] && !['audit-note', 'audit-pass'].includes(n.props['data-field'])).map(h => [h.node.props['data-field'], norm(h.node), h.node.props['data-tone'] ?? null]),
+      landmark: { role: box.props.role, head: !!find(box, hasCls('fc-repo-panel-h')), repo: norm(find(box, hasCls('fc-repo-panel-t')).node), kind: norm(find(box, hasCls('fc-repo-panel-k')).node) },
+      chips: findAll(box, n => n.props['data-field'] && !['audit-note', 'audit-pass', 'panel-repo'].includes(n.props['data-field'])).map(h => [h.node.props['data-field'], norm(h.node), h.node.props['data-tone'] ?? null]),
       pass: (() => { const p = find(box, byAttr('data-field', 'audit-pass')); return p ? norm(p.node) : null })(),
       codes: findAll(box, n => n.type === 'li').flatMap(li => findAll(li.node, n => n.type === 'code').map(c => norm(c.node))),
       copies: findAll(box, byAttr('data-action', 'copy-command')).map(b => [b.node.props['aria-label'], norm(b.node)]),
@@ -6107,6 +6109,8 @@ class TestDesktopPlugin(unittest.TestCase):
         # Full-width panel after the scroll container, labelled with its repository; never a table row.
         self.assertEqual(ed["placement"], {"inScroll": False, "sectionChild": True, "kind": "Edit settings", "repo": "tozes/factonio", "cls": "fc-repo-panel fc-repo-ed"})
         self.assertEqual(ed["formLabel"], "Edit settings for tozes/factonio")
+        # The repository identity header sits inside the form landmark (aria-controls target) itself.
+        self.assertEqual(ed["formHead"], {"repo": "tozes/factonio", "kind": "Edit settings"})
         self.assertTrue(ed["noValidate"])
         self.assertIsNone(ed["identity"], "the redundant `Editing <repo>` bar is gone")
         self.assertEqual(ed["reset"], "Discard edits")
@@ -7449,6 +7453,8 @@ class TestDesktopPlugin(unittest.TestCase):
         b = a["busy"]
         self.assertEqual(b["drawer"]["placement"], {"inScroll": False, "sectionChild": True, "kind": "Harness audit", "repo": "tozes/factonio", "cls": "fc-repo-panel fc-au-panel"})
         self.assertEqual(b["drawer"]["status"], "busy")
+        # The role="region" landmark (aria-controls target) itself carries the repository identity header.
+        self.assertEqual(b["drawer"]["landmark"], {"role": "region", "head": True, "repo": "tozes/factonio", "kind": "Harness audit"})
         self.assertIn("read-only, no repository files touched", b["drawer"]["text"])
         self.assertEqual(b["btn"], {"disabled": True, "expanded": "true", "controls": "fc-repo-au-tozes-factonio"})
         self.assertEqual(b["rowAudit"], "true")

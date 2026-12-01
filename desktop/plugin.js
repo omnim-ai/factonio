@@ -1018,10 +1018,10 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-repos tr[data-audit="true"] > td { background: var(--ui-row-active-background); border-bottom-color: transparent; }
 .fc-repos tr[data-audit="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }
 .fc-repo-panel { margin-top: 10px; min-width: 0; max-width: 100%; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-left: 2px solid var(--ui-accent); border-radius: 8px; background: var(--ui-bg-elevated); white-space: normal; overflow-wrap: anywhere; }
-.fc-repo-panel-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 10px 14px 0 16px; font-size: 12px; }
+.fc-repo-panel-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; padding: 0; font-size: 12px; }
 .fc-repo-panel-k { font-weight: 600; color: var(--ui-text-secondary); }
 .fc-repo-panel-t { min-width: 0; font-family: var(--dt-font-mono); color: var(--ui-text-primary); }
-.fc-au { padding: 12px 14px; display: grid; gap: 10px; }
+.fc-au { padding: 12px 14px 12px 16px; display: grid; gap: 10px; }
 .fc-au-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 12px; }
 .fc-au-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
 .fc-au-grid section { border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; padding: 8px 10px; background: var(--ui-chat-surface-background); min-width: 0; }
@@ -4557,31 +4557,31 @@ var hasMoreRight = (scrollLeft, clientWidth, scrollWidth) => scrollLeft + client
 
 // desktop-src/views/dashboard/RepoPanel.tsx
 import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
-function RepoPanel({ kind, label, slug, panel, children }) {
-  return /* @__PURE__ */ jsxs6("div", {
+function RepoPanel({ slug, panel, children }) {
+  return /* @__PURE__ */ jsx6("div", {
     className: panel === "editor" ? "fc-repo-panel fc-repo-ed" : "fc-repo-panel fc-au-panel",
     "data-panel": panel,
     "data-slug": slug,
     "data-editing": panel === "editor" ? "true" : undefined,
-    children: [
-      /* @__PURE__ */ jsxs6("div", {
-        className: "fc-repo-panel-h",
-        children: [
-          /* @__PURE__ */ jsx6("span", {
-            className: "fc-repo-panel-k",
-            children: kind
-          }, "k"),
-          /* @__PURE__ */ jsx6("span", {
-            className: "fc-repo-panel-t",
-            "data-field": "panel-repo",
-            title: label,
-            children: label
-          }, "t")
-        ]
-      }, "h"),
-      children
-    ]
+    children
   });
+}
+function RepoPanelHead({ kind, label }) {
+  return /* @__PURE__ */ jsxs6("div", {
+    className: "fc-repo-panel-h",
+    children: [
+      /* @__PURE__ */ jsx6("span", {
+        className: "fc-repo-panel-k",
+        children: kind
+      }, "k"),
+      /* @__PURE__ */ jsx6("span", {
+        className: "fc-repo-panel-t",
+        "data-field": "panel-repo",
+        title: label,
+        children: label
+      }, "t")
+    ]
+  }, "repo-h");
 }
 
 // desktop-src/views/dashboard/AuditDrawer.tsx
@@ -4794,8 +4794,6 @@ function AuditDrawer({ ctx, repo, audit, onRun, onClose, id }) {
     }, "c")
   ];
   return /* @__PURE__ */ jsx7(RepoPanel, {
-    kind: "Harness audit",
-    label,
     slug: repo.slug,
     panel: "audit",
     children: /* @__PURE__ */ jsx7("div", {
@@ -4805,6 +4803,10 @@ function AuditDrawer({ ctx, repo, audit, onRun, onClose, id }) {
       "aria-label": `Harness audit result for ${label}`,
       "data-status": audit.status,
       children: [
+        /* @__PURE__ */ jsx7(RepoPanelHead, {
+          kind: "Harness audit",
+          label
+        }, "repo-h"),
         auditInner(ctx, repo, audit, label, btns),
         /* @__PURE__ */ jsxs7("p", {
           className: "fc-au-note",
@@ -5186,8 +5188,6 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
   };
   const label = repo.repo || repo.slug;
   return /* @__PURE__ */ jsx8(RepoPanel, {
-    kind: "Edit settings",
-    label,
     slug: repo.slug,
     panel: "editor",
     children: /* @__PURE__ */ jsxs8("form", {
@@ -5205,6 +5205,10 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
         }
       },
       children: [
+        /* @__PURE__ */ jsx8(RepoPanelHead, {
+          kind: "Edit settings",
+          label
+        }),
         /* @__PURE__ */ jsxs8("fieldset", {
           className: "fc-ed-grid",
           disabled: saving,
