@@ -61,21 +61,20 @@ _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY
 # Modules large enough to dominate a worker or CI shard on their own; split per TestCase class.
 _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_blackbox_layer_a",
-    "tests.test_phase_3a_gate",
+    "tests.test_deterministic_verify_gate",
+    "tests.test_harness_gates_and_baselines",
     "tests.test_verify_harness",
     "tests.test_watchdog_metrics_api",
 })
 
-# Heaviest targets first, in descending order of mean measured seconds (3 full runs, 4 workers pinned to 4 CPUs), so
+# Heaviest targets first, in descending order of mean measured seconds (4 workers pinned to 4 CPUs), so
 # the snake split of --shard I/N spreads them evenly; the rest follow by estimated weight in order_targets.
 _PRIORITY_TARGETS: tuple[str, ...] = (
-    "tests.test_verify_harness.TestRepoDogfoodHarness",
     "tests.test_worktree_audit",
     "tests.test_formal_verification",
     "tests.test_trail",
     "tests.test_arena",
     "tests.test_code_health_and_profiles",
-    "tests.test_verification_stack_phase1",
     "tests.test_generated_drift_restack",
     "tests.test_metrics_history",
     "tests.test_recall_and_principles",
@@ -84,15 +83,16 @@ _PRIORITY_TARGETS: tuple[str, ...] = (
     "tests.test_local_publish_gate",
     "tests.test_issue_intake",
     "tests.test_mutation_hardening",
-    "tests.test_verify_harness.TestFrozenBaselinesAreRegularFiles",
+    "tests.test_harness_gates_and_baselines.TestFrozenBaselinesAreRegularFiles",
+    "tests.test_harness_gates_and_baselines.TestVisualDiffByteIdenticalCommandAndMaxDiff",
     "tests.test_blackbox_layer_a.TestLayerAMetricsTargetMatching",
     "tests.test_publish_pr",
     "tests.test_summary_triggers",
     "tests.test_phase3a_setup_command",
-    "tests.test_phase_3a_core",
     "tests.test_orchestrator_unit_guards",
-    "tests.test_phase_3a_gate.TestSpawnGate",
-    "tests.test_phase_3a_gate.TestRunDeterministicVerify",
+    "tests.test_deterministic_verify_gate.TestSpawnGate",
+    "tests.test_deterministic_verify_gate.TestRunDeterministicVerify",
+    "tests.test_deterministic_verify_gate.TestRunPhase3aLocal",
 )
 _PRIORITY_TARGET_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_TARGETS)}
 _EXPAND_TIMEOUT_S = 120
