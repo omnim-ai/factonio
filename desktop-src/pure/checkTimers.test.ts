@@ -90,6 +90,17 @@ describe('hasLiveChecks', () => {
     for (const g of [{ live: true, status: 'pass' }, { live: 'true', status: 'running' }, { status: 'running' }, null, 'x', [{ live: true, status: 'running' }]]) expect(hasLiveChecks(ws([g]))).toBe(false)
     for (const w of [null, undefined, [], 'x', 5, { t: null }, { t: { deterministic_gates: 'x' } }, ws({ live: true, status: 'running' })]) expect(hasLiveChecks(w)).toBe(false)
   })
+  test('a stale live gate of an already-merged PR never keeps the ticker running', () => {
+    const LIVE = { live: true, status: 'running', pr_number: 7, repo_slug: 'acme-api' }
+    const merged = (m: unknown, g: unknown = LIVE) => hasLiveChecks({ t: { merged_prs: m, deterministic_gates: [g] } })
+    for (const m of [[7], [{ number: 7 }], [{ number: 7, repo: 'acme/api' }], [{ number: 7, repo: 'Acme-API' }], [8, 7]]) expect(merged(m)).toBe(false)
+    for (const m of [[], [8], ['7'], [{ number: 8 }], [{ number: '7' }], [{ number: 7, repo: 'acme/web' }], 'x', null, [null]]) expect(merged(m)).toBe(true)
+    // the merge only silences its own gate: a sibling's live run (or a branch gate) still ticks
+    expect(hasLiveChecks({ t: { merged_prs: [7], deterministic_gates: [LIVE, { ...LIVE, pr_number: 8 }] } })).toBe(true)
+    expect(merged([7], { live: true, status: 'running', branch: 'feat' })).toBe(true)
+    expect(merged([7], { live: true, status: 'running', pr_number: 7, repo: 'acme/api' })).toBe(false)
+    expect(merged([{ number: 7, repo: 'acme/api' }], { live: true, status: 'running', pr_number: 7, repo: 'acme/web', repo_slug: 'acme-api' })).toBe(false)
+  })
 })
 
 describe('checkTimer', () => {

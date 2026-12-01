@@ -3,7 +3,8 @@
 // arrives as an explicit `nowMs`.
 import type { CheckTiming } from '../types/domain'
 import { arrayOr, fieldOf, isPlainRecord, recordOr } from './barrier'
-import { fmtDur, trailMs } from './formatters'
+import { posInt } from './cards'
+import { fmtDur, low, trailMs } from './formatters'
 
 /** The slow-running threshold without a known hook timeout, and its cap with one. */
 export const SLOW_DEFAULT_S = 60
@@ -36,14 +37,27 @@ export const slowThresholdS = (timeoutS: unknown): number => (finite(timeoutS) &
 export const isSlowCheck = (running: boolean, elapsedS: unknown, timeoutS: unknown): boolean =>
   running === true && finite(elapsedS) && elapsedS >= slowThresholdS(timeoutS)
 
-const isLiveGate = (g: unknown) => isPlainRecord(g) && g.live === true && g.status === 'running'
+const isLiveGate = (g: unknown): g is Record<string, unknown> => isPlainRecord(g) && g.live === true && g.status === 'running'
 
-// Any workstream's `deterministic_gates` carries a running live Phase 3a run (GET /cards `workstreams`).
+// `owner/repo` and `owner-repo` name one repository; a missing repo on either side matches any.
+const repoSlug = (r: unknown) => low(r).replace(/[^a-z0-9]+/g, '-')
+const sameRepo = (a: unknown, b: unknown) => !a || !b || typeof a !== 'string' || typeof b !== 'string' || repoSlug(a) === repoSlug(b)
+
+// The gate's PR is already in the workstream's `merged_prs` (a bare number or `{ number, repo }`).
+function isMergedGate(g: Record<string, unknown>, mergedPrs: unknown): boolean {
+  const n = g.pr_number
+  if (!posInt(n)) return false
+  return arrayOr(mergedPrs).some(e => e === n || (isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo)))
+}
+
+// Any workstream's `deterministic_gates` carries a running live Phase 3a run (GET /cards `workstreams`);
+// a stale live gate of an already-merged PR never keeps the live ticker or fast poll running.
 export function hasLiveChecks(workstreams: unknown): boolean {
   if (!isPlainRecord(workstreams)) return false
   for (const ws of Object.values(workstreams)) {
-    for (const g of arrayOr(fieldOf(recordOr(ws), 'deterministic_gates'))) {
-      if (isLiveGate(g)) return true
+    const meta = recordOr(ws)
+    for (const g of arrayOr(fieldOf(meta, 'deterministic_gates'))) {
+      if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs)) return true
     }
   }
   return false

@@ -1709,12 +1709,21 @@ function elapsedSeconds(startedAt, durationS, running, nowMs) {
 var slowThresholdS = (timeoutS) => finite(timeoutS) && timeoutS > 0 ? Math.min(SLOW_CAP_S, timeoutS * 0.5) : SLOW_DEFAULT_S;
 var isSlowCheck = (running, elapsedS, timeoutS) => running === true && finite(elapsedS) && elapsedS >= slowThresholdS(timeoutS);
 var isLiveGate = (g) => isPlainRecord(g) && g.live === true && g.status === "running";
+var repoSlug = (r) => low(r).replace(/[^a-z0-9]+/g, "-");
+var sameRepo = (a, b) => !a || !b || typeof a !== "string" || typeof b !== "string" || repoSlug(a) === repoSlug(b);
+function isMergedGate(g, mergedPrs) {
+  const n = g.pr_number;
+  if (!posInt(n))
+    return false;
+  return arrayOr(mergedPrs).some((e) => e === n || isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo));
+}
 function hasLiveChecks(workstreams) {
   if (!isPlainRecord(workstreams))
     return false;
   for (const ws of Object.values(workstreams)) {
-    for (const g of arrayOr(fieldOf(recordOr(ws), "deterministic_gates"))) {
-      if (isLiveGate(g))
+    const meta = recordOr(ws);
+    for (const g of arrayOr(fieldOf(meta, "deterministic_gates"))) {
+      if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs))
         return true;
     }
   }

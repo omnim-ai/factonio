@@ -550,6 +550,9 @@ describe('partitionWorkstreamUnits', () => {
     expect([live.checks?.live, live.checks?.status, live.checks?.blocked, live.flow.diff, live.flow.bb]).toEqual([true, 'running', false, 'pending', 'pending'])
     // a merged unit stays Merged even with a stale live entry; verified units still pass
     expect(statusOf(unitOf([i1], { merged_prs: [7], deterministic_gates: [LIVE] }))).toEqual(['merged', 'ok', 'Merged', 'merged', true])
+    // ...and its workstream stays completed (never reopened as active by the stale live gate)
+    expect(effectiveWsState([i1], { merged_prs: [7], deterministic_gates: [LIVE] }, [])).toBe('completed')
+    expect(effectiveWsState([i1], { merged_prs: [8], deterministic_gates: [LIVE] }, [])).toBe('active')
     expect(statusOf(unitOf([i1, vd(), vb()]))).toEqual(['done', 'ok', 'Passed', 'passed', true])
     expect(statusOf(unitOf([i1, vd()]))).toEqual(['done', 'ok', 'Passed', 'passed', true])
     // a non-live `running` status fails closed to a held pending receipt, never Verifying
@@ -963,6 +966,10 @@ describe('archiving', () => {
     expect(isActiveUnit({ isComplete: true, cards: [] }, [])).toBe(false)
     expect(isActiveUnit({ isComplete: true, cards: [done, run] }, [done, run])).toBe(true)
     expect(isActiveUnit({ isComplete: true, cards: [blk] }, [blk])).toBe(true)
+    // a merged Unit is settled: its leftover cards never keep it under Active
+    expect(isActiveUnit({ isComplete: true, merged: true, cards: [blk, run] }, [blk, run])).toBe(false)
+    expect(isActiveUnit({ isComplete: false, merged: true, cards: [done] }, [done])).toBe(true)
+    expect(isActiveUnit({ isComplete: true, merged: false, cards: [blk] }, [blk])).toBe(true)
   })
   test('initiativeState', () => {
     expect(initiativeState('active', [{ panelHold: 'reject' }])).toBe('active')
@@ -985,6 +992,10 @@ describe('archiving', () => {
     expect(initiativeState('completed', [{ panelHold: null, checks: { live: 'true' } }, { checks: null }])).toBe('completed')
     expect(initiativeState('completed', [{ panelHold: 'reject', checks: { live: true } }])).toBe('attention')
     expect(initiativeState('active', [{ checks: { live: true } }])).toBe('active')
+    // a merged Unit's stale live gate never reopens a completed workstream
+    expect(initiativeState('completed', [{ merged: true, checks: { live: true } }])).toBe('completed')
+    expect(initiativeState('completed', [{ merged: false, checks: { live: true } }])).toBe('active')
+    expect(initiativeState('completed', [{ merged: 'true', checks: { live: true } }])).toBe('active')
   })
   test('initiativeState: unfinished or blocked Delivery Units keep a done workstream open', () => {
     const u = (state: string, isComplete: unknown) => ({ panelHold: null, checks: null, state, isComplete })

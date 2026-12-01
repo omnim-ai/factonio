@@ -58,6 +58,25 @@ describe('a workstream with an unfinished Delivery Unit', () => {
       expect([r.state, r.open]).toEqual([state, 'true'])
     })
   }
+  test('a merged unit with a stale live gate stays completed and out of the Active filter', () => {
+    const merged = (filter = 'all') => {
+      env.queryData = {
+        cards: { data: { cards: BUILD, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [140], deterministic_gates: [GATES.verifying] } } }, isLoading: false, isError: false },
+        trail: { data: { decisions: [] }, isLoading: false, isError: false },
+      }
+      const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+      let tree = m.render()
+      const pills = findAll(tree, byCls('fc-sb-pill')).map(h => normText(h.node))
+      if (filter !== 'all') {
+        fire(find(tree, byAttr('data-value', filter)))
+        tree = m.render()
+      }
+      const sec = find(tree, n => n.type === 'section' && n.props['data-tenant'] === T)?.node
+      return { pills, state: sec?.props['data-state'] ?? null, open: sec?.props['data-open'] ?? null, units: findAll(tree, byCls('fc-sb-unit')).length }
+    }
+    expect(merged()).toEqual({ pills: ['All 1', 'Active 0'], state: 'completed', open: 'false', units: 0 })
+    expect(merged('open')).toEqual({ pills: ['All 1', 'Active 0'], state: null, open: null, units: 0 })
+  })
   test('a verified unit completes, collapses and leaves the Active filter', () => {
     const r = render(VERIFIED, gate({}))
     expect([r.state, r.open, r.pills]).toEqual(['completed', 'false', ['All 1', 'Active 0']])
@@ -99,6 +118,13 @@ describe('the Active filter in a multi-unit workstream', () => {
     const gates = [ON(142, 'verifying')]
     expect(renderUnits(cards, gates, [141], 'all')).toEqual(['Merged', 'Verifying'])
     expect(renderUnits(cards, gates, [141], 'open')).toEqual(['Verifying'])
+  })
+  test('a merged unit with a leftover blocked card stays out of Active beside a running sibling', () => {
+    const p = { ...pr, number: 146, url: 'https://github.com/acme/api/pull/146' }
+    const stale = c({ id: 'x146', phase: 'verify-diff', status: 'blocked', block_reason: 'flaky', parents: ['b146'], pr: p, title: '[verify-diff] unit 146', created_at: 146.5 })
+    const cards = [...unitCards(141, 'running'), ...unitCards(146, 'done', true), stale]
+    expect(renderUnits(cards, [], [146], 'all')).toEqual(['Building', 'Merged'])
+    expect(renderUnits(cards, [], [146], 'open')).toEqual(['Building'])
   })
 })
 
