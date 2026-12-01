@@ -18,15 +18,19 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..store_kanban import chunked_in_query, load_runs_by_task
+from ..config import resolve_repo_max_retries
+from ..store_kanban import chunked_in_query, load_runs_by_task, query_tenant_cards
 from ..validators import OWNER_REPO_RE, SLUG_RE, safe_tenant_dirname
 from ..verification import (
     card_targets,
     card_verdict,
     classify_phase,
+    evaluate_workstream_closure,
     parse_arena_tag,
     parse_panel_tag,
+    parse_unit_slug,
     parse_workstream_mode,
+    summarize_unit_retries,
     text_or_none,
 )
 from ..vocabulary import (
@@ -277,7 +281,7 @@ def _resolve_repo_max_fix_rounds(
     if info is None:
         return None
     # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
-    return _positive_int(info["max_fix_rounds"] if "max_fix_rounds" in info else default_max)
+    return resolve_repo_max_retries(info, default_max=default_max)
 
 
 def _collect_card_prs_by_tenant(cards: Iterable[Mapping[str, Any]]) -> dict[str, set[tuple[str, int]]]:
@@ -315,16 +319,55 @@ def _registry_snapshot() -> tuple[dict[str, Any], Any]:
     return (repos if isinstance(repos, dict) else {}), default_max
 
 
+_UNIT_FIELDS = (
+    "card_ids", "card_count", "run_count", "executions", "retries", "max_retries", "retries_remaining",
+    "budget_exhausted",
+)
+
+
+def _unit_projection(
+    db_path: Optional[Path],
+    tenant: str,
+    assignee: str,
+    *,
+    kind: Optional[str],
+    report_exists: bool,
+    max_retries: Optional[int],
+    merged_prs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """``{closed, closed_reason, units}`` over every card of ``tenant`` (archived included), read-only.
+
+    A missing or unreadable `kanban.db` fails closed: never ``closed``, no ``units``.
+    """
+    status, tasks, runs = (
+        query_tenant_cards(db_path, tenant=tenant, assignee=assignee, open_ro=_facade()._open_ro)
+        if db_path is not None else ("missing", [], {})
+    )
+    if status != "ok":
+        return {"closed": False, "closed_reason": None, "units": {}}
+    rows = [{**t, "pr": card_targets(t, runs.get(t["id"], []))[0]} for t in tasks]
+    closure = evaluate_workstream_closure(kind, rows, merged_prs, report_exists=report_exists)
+    by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries)["by_unit"]
+    return {
+        "closed": closure["closed"] is True,
+        "closed_reason": closure["reason"],
+        "units": {str(slug): {k: entry[k] for k in _UNIT_FIELDS} for slug, entry in by_unit.items()},
+    }
+
+
 def _resolve_workstreams(
     tenants: list[str],
     card_modes: Mapping[str, dict[str, Any]],
     *,
     trail_db: Optional[Path] = None,
     cards: Sequence[Mapping[str, Any]] = (),
+    db_path: Optional[Path] = None,
+    assignee: str = WORKER_PROFILE,
 ) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, merged_prs, deterministic_gates}}``.
+    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, max_retries, merged_prs,
+    deterministic_gates, closed, closed_reason, units}}``.
 
-    Strictly read-only (never mkdir, never creates `trail.db` / `repos.json` / `config.yaml`).
+    Strictly read-only (never mkdir, never creates `kanban.db` / `trail.db` / `repos.json` / `config.yaml`).
     """
     trail_modes = _facade().workstream_modes_from_trail(tenants, db_path=trail_db)
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
@@ -351,8 +394,13 @@ def _resolve_workstreams(
         entry["max_fix_rounds"] = _resolve_repo_max_fix_rounds(
             tenant, tenant_cards, trail_repos.get(tenant), repos, default_max
         )
+        entry["max_retries"] = entry["max_fix_rounds"]
         entry["merged_prs"] = merged.get(tenant, [])
         entry["deterministic_gates"] = gates.get(tenant, [])
+        entry.update(_unit_projection(
+            db_path, tenant, assignee, kind=kind, report_exists=entry["report_exists"],
+            max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
+        ))
         out[tenant] = entry
     return out
 
@@ -373,7 +421,9 @@ def thread_cards(
     """
     result, card_modes = _thread_card_rows(db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
     tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | ({tenant} if tenant else set()))
-    workstreams = _resolve_workstreams(tenants, card_modes, trail_db=trail_db, cards=result["cards"])
+    workstreams = _resolve_workstreams(
+        tenants, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee
+    )
     for card in result["cards"]:
         card["workstream_kind"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("kind")
     result["workstreams"] = workstreams
@@ -490,6 +540,8 @@ def _thread_card(
         "pr": pr_ref,
         "local_target": local_target,
         "runs": len(runs),
+        "retries": max(0, len(runs) - 1),
+        "unit": parse_unit_slug(r.get("body")),
         "elapsed_seconds": elapsed,
         "created_at": created,
         "completed_at": completed,
