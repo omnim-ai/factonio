@@ -48,7 +48,7 @@ metrics/                     Read-only SQLite metrics over `kanban.db`; `__init_
   cards.py                   Thread Cards (runs, parents, verdict counts) + workstream / arena enrichment
   card_summaries.py          Read-only opt-in `summaries.db` names / attention summaries on Thread Cards
 watchdog.py                  In-process `on_kanban_dispatch_tick` PID/side-effect liveness, phase-aware stall detection, bounded triage
-summary_hooks.py             Opt-in `factonio_summary` Kanban observers (blocked / reject verdict / worker exit) and drainer kick
+summary_hooks.py             Opt-in `factonio_summary` Kanban / Arena observers (blocked / reject verdict / worker exit / Arena needs_attention) and drainer kick
 dashboard/
   manifest.json              Hermes Dashboard API discovery manifest
   plugin_api.py              FastAPI router mounted at `/api/plugins/factonio/*`
