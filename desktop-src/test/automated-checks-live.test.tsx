@@ -89,6 +89,7 @@ function popView(u: HostNode) {
     stage: d.props['data-stage'], title: textOf(d, 'fc-sb-detail-t'),
     rows: findAll(d, byCls('fc-vf-ck-row')).map(({ node: h }) => [h.props['data-check'], h.props['data-state'], textOf(h, 'fc-vf-ck-row-val'), slowOf(h), hasCue(h)]),
     subs: findAll(d, byCls('fc-vf-ck-row-sub')).map(h => normText(h.node)),
+    groups: findAll(d, byCls('fc-vf-ck-row-main')).map(({ node: g }) => ['fc-vf-ck-row-name', 'fc-vf-slow-cue', 'fc-vf-ck-row-val'].filter(k => find(g, byCls(k)) !== null)),
     hooksHeading: textOf(d, 'fc-vf-hooks-h'),
     hooksList: list ? [list.node.type, list.node.props['aria-label']] : null,
     hooks: findAll(d, byCls('fc-vf-hook')).map(({ node: h }) => [h.type, h.props['data-state'], textOf(h, 'fc-vf-hook-name'), textOf(h, 'fc-vf-hook-dur'), slowOf(h), hasCue(h)]),
@@ -233,6 +234,8 @@ describe('rendered Automated Checks stage', () => {
     const p = r.units.live.pop
     expect(p.title).toBe('Automated Checks · Running')
     expect(p.rows[0]).toEqual(['harness', 'running', '5/7 · 2m 18s', 'true', true])
+    // Name, Slow cue and value share one wrapping group so a narrow pane reflows the timing, not the name.
+    expect(p.groups[0]).toEqual(['fc-vf-ck-row-name', 'fc-vf-slow-cue', 'fc-vf-ck-row-val'])
     expect(p.hooksHeading).toBe('Hooks')
     expect(p.hooksList).toEqual(['ul', 'Automated Checks hooks'])
     expect(p.hooks).toEqual([
@@ -330,6 +333,16 @@ describe('Automated Checks styles', () => {
     expect(rule('.fc-vf-hook-dur')).toContain('flex: none')
     expect(rule('.fc-vf-slow-cue')).toContain('flex: none')
     expect(rule('.fc-vf-ck-dur')).toContain('tabular-nums')
+  })
+
+  test('a narrow popover wraps pillar timing below the name instead of truncating it', () => {
+    const main = rule('.fc-vf-ck-row-main')
+    for (const decl of ['flex: 1 1 auto', 'min-width: 0', 'flex-wrap: wrap']) expect(main).toContain(decl)
+    const name = rule('.fc-vf-ck-row-name')
+    expect(name).toContain('flex: 0 0 auto')
+    expect(name).not.toContain('flex: 0 1')
+    expect(name).toContain('max-width: 100%')
+    expect(rule('.fc-vf-ck-row-val')).toContain('margin-left: auto')
   })
 
   test('CSS stays token-only', () => {

@@ -1331,7 +1331,9 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck-row + .fc-vf-ck-row { border-top: 1px solid var(--ui-stroke-tertiary); padding-top: 5px; }
 .fc-vf-ck-row-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; padding: 1px 2px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
 .fc-vf-ck-row-btn:hover { background: var(--ui-row-hover-background); }
-.fc-vf-ck-row-name { flex: 0 1 auto; min-width: 0; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Name, Slow cue and value wrap as a group: on a narrow pane the timing reflows to a second line, never squeezing the pillar name. */
+.fc-vf-ck-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 5px; row-gap: 2px; }
+.fc-vf-ck-row-name { flex: 0 0 auto; max-width: 100%; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-vf-ck-row-val { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-vf-ck-row-sub { margin: 0; padding-left: 17px; font-size: 10.5px; line-height: 1.35; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-ck-row[data-state="pass"] .fc-sb-i, .fc-vf-ck-row[data-state="fast"] .fc-sb-i { color: var(--ui-success); }
@@ -12418,12 +12420,17 @@ function PillarRow({ id, row, c, open, onToggle, nowMs }) {
           /* @__PURE__ */ jsx37(SbIcon, {
             name: wordOf(CK_ICON, row.state) ?? "dash"
           }, "i"),
-          /* @__PURE__ */ jsx37("span", {
-            className: "fc-vf-ck-row-name",
-            children: row.label
-          }, "n"),
-          slowCue(t),
-          rowValue(row, t),
+          /* @__PURE__ */ jsxs35("span", {
+            className: "fc-vf-ck-row-main",
+            children: [
+              /* @__PURE__ */ jsx37("span", {
+                className: "fc-vf-ck-row-name",
+                children: row.label
+              }, "n"),
+              slowCue(t),
+              rowValue(row, t)
+            ]
+          }, "m"),
           /* @__PURE__ */ jsx37(Icon, {
             name: "chev",
             className: "fc-sb-chev"
