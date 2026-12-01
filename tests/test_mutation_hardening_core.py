@@ -3301,6 +3301,33 @@ class TestPhase3aTimingHardening(unittest.TestCase):
         self.assertTrue(fv.validate_deterministic_verify_receipt(r, **kw)[0])
         ok, errors = fv.validate_deterministic_verify_receipt({**r, "duration_s": -1}, **kw)
         self.assertEqual((ok, errors), (False, ["receipt duration_s must be a finite non-negative number"]))
+        self.assertNotIn("duration_s", _p3a_receipt(duration_s=10 ** 400))
+        ok, errors = fv.validate_deterministic_verify_receipt({**r, "duration_s": 10 ** 400}, **kw)
+        self.assertEqual((ok, errors), (False, ["receipt duration_s must be a finite non-negative number"]))
+
+    def test_optional_hook_results(self):
+        self.assertEqual(fv._list_or_empty([1]), [1])
+        self.assertEqual((fv._list_or_empty((1,)), fv._list_or_empty(None)), ([], []))
+        msg = ["optional_hook_results must be a list of hook results (canonical `name`, bool `ok`)"]
+        self.assertEqual(fv._optional_hook_errors({}), [])
+        self.assertEqual(fv._optional_hook_errors({"optional_hook_results": []}), [])
+        self.assertEqual(fv._optional_hook_errors({"optional_hook_results": [{"name": "a", "ok": False}]}), [])
+        for bad in ({}, "ab", None, [{"name": "a"}], [{"name": "a", "ok": True}, 3]):
+            self.assertEqual(fv._optional_hook_errors({"optional_hook_results": bad}), msg, bad)
+        good = {"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1, "timeout_s": 5, "stdout": "x"}
+        r = _p3a_receipt(optional_hook_results=[good, {"name": " x", "ok": True}, None])
+        self.assertEqual(r["optional_hook_results"],
+                         [{"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1.0, "timeout_s": 5}])
+        self.assertEqual((r["status"], r["ok"]), ("pass", True))
+        self.assertNotIn("optional_hook_results", _p3a_receipt(optional_hook_results=[None]))
+        kw = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
+        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **kw), (True, []))
+        bad_timing = {**r, "optional_hook_results": [{"name": "a", "ok": True, "duration_s": -1, "timeout_s": 0}]}
+        self.assertEqual(fv._timing_errors(bad_timing),
+                         ["optional_hook_results[0] duration_s must be a finite non-negative number",
+                          "optional_hook_results[0] timeout_s must be a positive integer"])
+        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "optional_hook_results": {}}, **kw),
+                         (False, msg))
 
 
 if __name__ == "__main__":

@@ -237,8 +237,12 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertIsInstance(duration_or_none(0), float)
         self.assertEqual(duration_or_none(1.23456), 1.235)
         self.assertEqual(duration_or_none(7), 7.0)
-        for bad in (-0.001, -1, float("nan"), float("inf"), float("-inf"), True, False, "1", None, [1]):
+        for bad in (-0.001, -1, float("nan"), float("inf"), float("-inf"), True, False, "1", None, [1],
+                    10 ** 400, -(10 ** 400)):
             self.assertIsNone(duration_or_none(bad), bad)
+        self.assertEqual(duration_or_none(10 ** 300), 1e300)
+        self.assertEqual(str(duration_or_none(-0.0)), "0.0")
+        self.assertEqual(str(duration_or_none(0.0004)), "0.0")
         self.assertEqual((timeout_or_none(1), timeout_or_none(600)), (1, 600))
         for bad in (0, -1, 1.0, 1.5, True, False, "60", None):
             self.assertIsNone(timeout_or_none(bad), bad)
