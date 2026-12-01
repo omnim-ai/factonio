@@ -679,6 +679,31 @@ class TestTrailReceipts(unittest.TestCase):
             self.assertEqual(trail.find_deterministic_verify_receipt(**{**find, "head_sha": SHA.upper(),
                                                                         "base_branch": "main"})["id"], fix["id"])
 
+    def test_find_matches_the_unit_strictly(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            find = dict(tenant="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
+            legacy = _log(trail, db, _receipt())
+            api = _log(trail, db, {**_receipt(), "unit": "api"})
+            unscoped = _log(trail, db, {**_receipt(), "unit": None})
+            self.assertEqual(trail.find_deterministic_verify_receipt(**find, unit="api")["id"], api["id"])
+            self.assertEqual(trail.find_deterministic_verify_receipt(**find, unit=" API ")["id"], api["id"])
+            self.assertEqual(trail.find_deterministic_verify_receipt(**find)["id"], unscoped["id"])
+            self.assertIsNone(trail.find_deterministic_verify_receipt(**find, unit="web"))
+            only_api = home / "only-api.db"
+            _log(trail, only_api, {**_receipt(), "unit": "api"})
+            self.assertIsNone(trail.find_deterministic_verify_receipt(**{**find, "db_path": only_api}))
+            self.assertNotEqual(legacy["id"], unscoped["id"])
+            only_legacy = home / "only-legacy.db"
+            old = _log(trail, only_legacy, _receipt())
+            self.assertEqual(trail.find_deterministic_verify_receipt(**{**find, "db_path": only_legacy})["id"], old["id"])
+            self.assertIsNone(trail.find_deterministic_verify_receipt(**{**find, "db_path": only_legacy}, unit="api"))
+            for bad in ("", "a/b", "../api", "holdout-x", 3, True):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    trail.find_deterministic_verify_receipt(**find, unit=bad)
+
     def test_find_local_target_and_validation(self):
         from factonio import trail
 

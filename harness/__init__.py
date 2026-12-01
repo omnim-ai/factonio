@@ -79,6 +79,7 @@ from .check import (
 )
 from .layer_a import (
     LAYER_A_MAX_ENTRIES as LAYER_A_MAX_ENTRIES,
+    resolve_holdout_scope as resolve_holdout_scope,
     run_blackbox_layer_a as run_blackbox_layer_a,
 )
 from .phase_3a import (
@@ -184,6 +185,7 @@ __all__ = [
     "prove_probe_sensitivity",
     "prove_red_before_green",
     "render_verify_md",
+    "resolve_holdout_scope",
     "run_blackbox_layer_a",
     "run_cqs_checks",
     "run_phase_3a_local",

@@ -14,12 +14,19 @@ from .layer_a import (
     hook_evidence,
     public_error,
     remove_temp_dir,
+    resolve_holdout_scope,
     run_scenario_scripts,
-    validate_scenario_dir,
 )
 from .loosening import existed_at
 from .runtime import discover_harness, facade, resolve_repo
-from .schema import DEFAULT_HOOK_TIMEOUT, HARNESS_DIR_NAME, HARNESS_JSON_NAME, VERIFY_MD_NAME, validate_timeout
+from .schema import (
+    DEFAULT_HOOK_TIMEOUT,
+    HARNESS_DIR_NAME,
+    HARNESS_JSON_NAME,
+    VERIFY_MD_NAME,
+    optional_unit_slug,
+    validate_timeout,
+)
 
 _SKIPPED_LAYER_A: dict[str, Any] = {
     "status": "skipped", "ran": False, "ok": True, "scripts_ok": True, "repo_clean": True,
@@ -42,17 +49,23 @@ def _commit_available(root: Path, sha: str) -> bool:
     return facade()._git_ro(root, ["cat-file", "-e", f"{sha}^{{commit}}"]).returncode == 0
 
 
-def _scenarios(holdout_dir: Any) -> tuple[Optional[Path], list[dict[str, Any]], list[str], tuple[str, ...]]:
-    """``(top, scenarios, errors, hidden)``; an absent directory has no scenarios, a malformed one fails closed."""
+def _scenarios(holdout_dir: Any, *, unit: Optional[str] = None
+               ) -> tuple[Optional[Path], list[dict[str, Any]], list[str], tuple[str, ...]]:
+    """``(top, scenarios, errors, hidden)``; an absent directory has no scenarios, a malformed one fails closed, and a
+    ``unit`` scope that cannot be resolved (`resolve_holdout_scope`) fails closed with zero scenarios."""
     if holdout_dir is None or not os.path.lexists(os.path.expanduser(str(holdout_dir))):
         return None, [], [], ()
     hidden = tuple(dict.fromkeys([str(holdout_dir), str(Path(holdout_dir).expanduser())]))
     try:
-        top = validate_scenario_dir(holdout_dir)
+        scope = resolve_holdout_scope(holdout_dir, unit=unit)
     except ValueError:
         return None, [], ["the scenario directory is not a real directory"], hidden
+    top: Optional[Path] = scope["scoped_dir"]
+    hidden = tuple(dict.fromkeys([*hidden, str(scope["root"]), *([str(top)] if top else [])]))
+    if top is None:
+        return None, [], list(scope["errors"]), hidden
     scenarios, errors = classify_scenarios(top)
-    return top, scenarios, errors, tuple(dict.fromkeys([*hidden, str(top)]))
+    return top, scenarios, errors, hidden
 
 
 def _opaque(scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -236,6 +249,7 @@ def run_phase_3a_local(
     base_ref: Optional[str] = None,
     holdout_dir: Optional[str | Path] = None,
     timeout: int = DEFAULT_HOOK_TIMEOUT,
+    unit: Optional[str] = None,
 ) -> dict[str, Any]:
     """Phase 3a local checks of exactly ``head_sha`` in a throwaway detached worktree of the registered checkout.
 
@@ -248,11 +262,14 @@ def run_phase_3a_local(
     keyword fields; ``public_errors`` never name hidden scenarios and ``scenario_symptom_errors`` only use opaque
     ``scenario-NN`` labels. In a git checkout a missing ``head_sha``, an unavailable commit or a failed
     ``git worktree add`` always fails closed. Only a non-git checkout cannot be pinned: ``skipped`` when there is
-    nothing to check, else ``fail``.
+    nothing to check, else ``fail``. ``unit`` (validated first, before any repo, git or disk access) scopes the
+    scenarios to ``holdout_dir/<unit>/`` via `resolve_holdout_scope`; an unresolvable scope runs zero scripts and fails
+    closed with its barrier-safe error in ``scenario_symptom_errors``.
     """
+    clean_unit = optional_unit_slug(unit)
     timeout = validate_timeout(timeout)
     root: Path = resolve_repo(repo_spec)["path"]
-    scenario_info = _scenarios(holdout_dir)
+    scenario_info = _scenarios(holdout_dir, unit=clean_unit)
     _top, scenarios, errors, _hidden = scenario_info
     is_git = _git_toplevel(root)
     if head_sha is None:

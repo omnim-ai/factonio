@@ -958,5 +958,56 @@ class TestCloseArchiveProperties(unittest.TestCase):
                 close_archive._validate_close_pr_inputs("acme/x", pr, **kwargs)
 
 
+UNIT_SLUG = st.from_regex(r"[a-z0-9]{1,6}(-[a-z0-9]{1,6}){0,2}", fullmatch=True)
+IGNORED_DIR = st.one_of(st.sampled_from(["__pycache__", "node_modules"]), NAME.map(lambda n: "." + n))
+UNIT_ENTRY = st.sampled_from([None, "dir", "file", "bad"])
+
+
+class TestUnitScopedScenarioProperties(unittest.TestCase):
+    """`harness.schema.resolve_unit_scenario_scope`: the `holdout/<unit-slug>/` decision table."""
+
+    schema = _load("harness.schema")
+
+    @BOUNDED
+    @given(dirs=st.lists(NAME, max_size=5), kind=UNIT_ENTRY, bad=st.integers(0, 3))
+    def test_unscoped_runs_everything_regardless_of_layout(self, dirs: list[str], kind: Any, bad: int) -> None:
+        self.assertEqual(self.schema.resolve_unit_scenario_scope(None, dirs, unit_entry_kind=kind, top_bad_count=bad),
+                         {"unit": None, "mode": "all", "subdir": None, "errors": []})
+
+    @BOUNDED
+    @given(unit=UNIT_SLUG, dirs=st.lists(st.one_of(NAME, IGNORED_DIR), max_size=6), kind=UNIT_ENTRY,
+           bad=st.integers(0, 3))
+    def test_decision_table_is_total_and_fails_closed(self, unit: str, dirs: list[str], kind: Any, bad: int) -> None:
+        res = self.schema.resolve_unit_scenario_scope(unit, dirs, unit_entry_kind=kind, top_bad_count=bad)
+        partitioned = any(not self.schema.is_ignored_scenario_dir(d) for d in dirs)
+        if bad or kind == "bad":
+            expected = ("bad", None)
+        elif kind == "dir":
+            expected = ("unit", unit)
+        else:
+            expected = ("missing" if partitioned else "flat", None)
+        self.assertEqual((res["mode"], res["subdir"], res["unit"]), (*expected, unit))
+        self.assertEqual(bool(res["errors"]), res["mode"] in ("bad", "missing"))
+        for err in res["errors"]:
+            self.assertFalse(vocabulary.contains_holdout_reference(err), err)
+            self.assertEqual(vocabulary.scrub_public(err), err)
+            for d in dirs:
+                if d != unit and len(d) > 2:
+                    self.assertNotIn(d, err)
+
+    @BOUNDED
+    @given(dirs=st.lists(IGNORED_DIR, max_size=5), unit=UNIT_SLUG)
+    def test_hidden_and_cache_dirs_never_partition(self, dirs: list[str], unit: str) -> None:
+        self.assertEqual(self.schema.resolve_unit_scenario_scope(unit, dirs)["mode"], "flat")
+        self.assertTrue(all(self.schema.is_ignored_scenario_dir(d) for d in dirs))
+
+    @BOUNDED
+    @given(bad=st.one_of(st.sampled_from(["../x", "a/b", "", " ", "x\x00", "Holdout", "a_b", ".hidden"]),
+                         st.integers(), st.booleans()))
+    def test_invalid_unit_slugs_raise(self, bad: Any) -> None:
+        with self.assertRaises(ValueError):
+            self.schema.resolve_unit_scenario_scope(bad, ["a"])
+
+
 if __name__ == "__main__":
     unittest.main()

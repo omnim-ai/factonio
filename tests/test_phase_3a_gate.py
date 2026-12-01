@@ -916,6 +916,198 @@ class TestUnavailableGitBaseRef(unittest.TestCase):
             self.assertEqual(receipt["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
 
 
+_UNIT_MISSING = ("unit_scenarios_missing: no scenario directory for unit 'cli' in the unit-partitioned scenario "
+                 "directory")
+_UNIT_LAYOUT = {"api/check_api.py": "print('api')\n", "web/check_web.py": "print('web')\n",
+                "web/check_web_two.py": "print('web 2')\n"}
+
+
+def _bb_holdout_line(body: str) -> str:
+    return next(line for line in body.splitlines() if line.startswith("- Hidden holdout directory:"))
+
+
+class TestUnitScopedPhase3a(unittest.TestCase):
+    """`holdout/<unit-slug>/` through `run_phase_3a_local`, unit-scoped receipts and Behavior Check card scoping."""
+
+    def test_local_runner_scopes_to_the_unit_and_fails_closed_when_missing(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            top = _holdout({**_UNIT_LAYOUT, "web/check_web_fail.py": "raise SystemExit(5)\n"})
+            kw = {"head_sha": head, "base_ref": "refs/heads/main", "holdout_dir": top}
+            res = run_phase_3a_local(str(repo), unit="api", **kw)
+            self.assertEqual(res["local_layer_a"]["status"], "pass", res)
+            self.assertEqual((res["local_layer_a"]["scripts_run"], res["scenarios"]),
+                             (1, [{"name": "scenario-01", "executable": True}]))
+            missing = run_phase_3a_local(str(repo), unit="cli", **kw)
+            self.assertEqual((missing["local_layer_a"]["status"], missing["local_layer_a"]["scripts_ok"],
+                              missing["local_layer_a"]["scripts_run"]), ("fail", False, 0))
+            self.assertEqual((missing["scenario_symptom_errors"], missing["scenarios"]), ([_UNIT_MISSING], []))
+            for blob in (json.dumps(res), json.dumps(missing)):
+                for leak in (str(top), "check_web", "holdout"):
+                    self.assertNotIn(leak, blob)
+            everything = run_phase_3a_local(str(repo), **kw)
+            self.assertEqual((everything["local_layer_a"]["status"], everything["local_layer_a"]["scripts_run"]),
+                             ("fail", 4))
+            unpinned = run_phase_3a_local(str(repo), unit="cli", base_ref="refs/heads/main", holdout_dir=top)
+            self.assertEqual((unpinned["local_layer_a"]["status"], unpinned["scenario_symptom_errors"]),
+                             ("fail", [_UNIT_MISSING]))
+
+    def test_local_runner_validates_unit_before_any_repo_or_disk_access(self):
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            for bad in ("../api", "a/b", "", "holdout-a", 7, False):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
+                    run_phase_3a_local(str(home / "no-such-repo"), head_sha="x", holdout_dir=home / "nope", unit=bad)
+
+    def test_receipts_are_reused_only_for_the_same_unit(self):
+        from factonio.orchestrator import run_deterministic_verify
+        from factonio.trail import find_deterministic_verify_receipt
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            _holdout(_UNIT_LAYOUT)
+            spy = _RunnerSpy()
+
+            def run(unit: Optional[str]) -> dict[str, Any]:
+                return run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy,
+                                                unit=unit)
+
+            api = run("api")
+            self.assertEqual((api["status"], api["unit"], api["reused"], spy.calls), ("pass", "api", False, 1))
+            self.assertEqual((api["receipt"]["unit"], api["receipt"]["local_layer_a"]["scripts_run"]), ("api", 1))
+            self.assertEqual((run("api")["reused"], spy.calls), (True, 1))
+            web = run("web")
+            self.assertEqual((web["reused"], web["unit"], web["receipt"]["local_layer_a"]["scripts_run"], spy.calls),
+                             (False, "web", 2, 2))
+            unscoped = run(None)
+            self.assertEqual((unscoped["reused"], spy.calls), (False, 3))
+            self.assertNotIn("unit", unscoped)
+            self.assertIsNone(unscoped["receipt"]["unit"])
+            self.assertEqual(unscoped["receipt"]["local_layer_a"]["scripts_run"], 3)
+            self.assertEqual((run(None)["reused"], run("api")["reused"], run("web")["reused"], spy.calls),
+                             (True, True, True, 3))
+            self.assertEqual({r["evidence"]["unit"] for r in _receipt_rows()}, {"api", "web", None})
+            self.assertIn("(unit api)", next(r["why"] for r in _receipt_rows() if r["evidence"]["unit"] == "api"))
+            look = {"tenant": TENANT, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
+                    "branch": "feat"}
+            for unit, decision in (("api", api["decision_id"]), ("web", web["decision_id"]),
+                                   (None, unscoped["decision_id"])):
+                self.assertEqual(find_deterministic_verify_receipt(**look, unit=unit)["id"], decision)
+            self.assertIsNone(find_deterministic_verify_receipt(**look, unit="cli"))
+            with self.assertRaises(ValueError):
+                find_deterministic_verify_receipt(**look, unit="../api")
+
+    def test_unit_scoped_receipt_is_never_reused_for_another_unit_or_unscoped(self):
+        from factonio.orchestrator import run_deterministic_verify
+        from factonio.trail import find_deterministic_verify_receipt
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            _holdout(_UNIT_LAYOUT)
+            spy = _RunnerSpy()
+            run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy, unit="api")
+            look = {"tenant": TENANT, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
+                    "branch": "feat"}
+            self.assertIsNone(find_deterministic_verify_receipt(**look))
+            self.assertIsNone(find_deterministic_verify_receipt(**look, unit="web"))
+            missing = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy,
+                                               unit="cli")
+            self.assertEqual((missing["status"], missing["ok"], missing["unit"], spy.calls), ("fail", False, "cli", 2))
+            self.assertEqual(missing["scenario_symptom_errors"], [_UNIT_MISSING])
+            with self.assertRaises(ValueError):
+                run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy,
+                                         unit="API/x")
+            self.assertEqual((spy.calls, len(_receipt_rows())), (2, 2))
+
+    def test_behavior_check_cards_point_at_the_unit_directory(self):
+        from factonio.config import holdout_dir_path
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            _holdout(_UNIT_LAYOUT)
+            root = holdout_dir_path(TENANT)
+            for unit, expected in (("api", root / "api"), ("cli", root), (None, root)):
+                with self.subTest(unit=unit):
+                    res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head,
+                                                  unit=unit, has_ui=True)
+                    if unit == "cli":
+                        self.assertEqual((res["ok"], res["blocked_by"], res["spawned_cards"]),
+                                         (False, "deterministic_gate", []))
+                        continue
+                    self.assertTrue(res["ok"], res)
+                    bb = _get_task(res["verify_blackbox_task_id"]).body
+                    self.assertEqual(_bb_holdout_line(bb), f"- Hidden holdout directory: `{expected}`")
+                    diff = _get_task(res["verify_diff_task_id"]).body
+                    self.assertNotIn("Hidden holdout directory", diff)
+                    self.assertNotIn(str(root), diff)
+
+    def test_panel_and_pr_behavior_cards_are_scoped_too(self):
+        from factonio.config import holdout_dir_path
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            _holdout(_UNIT_LAYOUT)
+            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
+                                          pr_gate_fn=_GateStub(_green(head)), unit="web")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["unit"], res["phase_3a"]["unit"], len(res["spawned_cards"])), ("web", "web", 4))
+            for lane in res["panel"]["lanes"]:
+                bb = _get_task(lane["verify_blackbox_task_id"]).body
+                self.assertEqual(_bb_holdout_line(bb), f"- Hidden holdout directory: `{holdout_dir_path(TENANT) / 'web'}`")
+                diff = _get_task(lane["verify_diff_task_id"]).body
+                self.assertNotIn("Hidden holdout directory", diff)
+                self.assertNotIn(str(holdout_dir_path(TENANT)), diff)
+
+    def test_cli_verify_and_spawn_tool_forward_unit(self):
+        run = _cli()
+        tools = _tools()
+        with isolated_hermes_home() as home, _offline():
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            _holdout(_UNIT_LAYOUT)
+            base = ("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", head,
+                    "--deterministic-only")
+            code, out, _ = run(*base, "--unit", "api", "--json")
+            self.assertEqual(code, 0, out)
+            payload = json.loads(out)
+            self.assertEqual((payload["unit"], payload["receipt"]["unit"]), ("api", "api"))
+            code, out, _ = run(*base, "--unit", "api")
+            self.assertEqual(code, 0)
+            self.assertIn("  unit: api", out)
+            code, out, _ = run(*base, "--unit", "cli")
+            self.assertEqual(code, 1)
+            self.assertIn(_UNIT_MISSING, out)
+            code, out, _ = run(*base, "--unit", "../api", "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("unit", json.loads(out)["error"])
+            spawn = tools["factonio_spawn_verify"]["handler"]
+            res = json.loads(spawn({"repo": "acme/svc", "tenant": TENANT, "branch": "feat", "head_sha": head,
+                                    "deterministic_only": True, "unit": "web"}))
+            self.assertEqual((res["status"], res["unit"], res["receipt"]["local_layer_a"]["scripts_run"]),
+                             ("pass", "web", 2))
+            schema = tools["factonio_bootstrap_verify"]["schema"]["parameters"]["properties"]
+            self.assertEqual(schema["unit"]["type"], "string")
+
+    def test_define_card_instructs_unit_subdirectories(self):
+        from factonio.orchestrator import _build_define_card
+
+        ctx = {"full_repo": "acme/svc", "repo_path": "/r", "tenant": TENANT, "issue_line": "", "escape_line": "",
+               "request": "x", "mode_section": "", "escaped_from": None, "escape_prefix": "", "short_title": "x"}
+        _, body = _build_define_card(ctx, kind="feature", spec_path=Path("/s/spec.md"), holdout_dir=Path("/h/holdout"),
+                                     report_path=None, acceptance_path=Path("/s/acceptance.md"))
+        self.assertIn("A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `/h/holdout/<unit-slug>/`", body)
+        self.assertIn("`units[].slug`", body)
+
+
 class TestSurfaces(unittest.TestCase):
     def test_tool_schemas(self):
         tools = _tools()

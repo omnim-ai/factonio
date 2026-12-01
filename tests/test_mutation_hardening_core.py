@@ -1934,6 +1934,66 @@ _EMPTY_PHASES = [
 _FEATURE_HEAD = ["## Feature Map", "", "| Feature | Surface | Paths | Verify with |", "|---|---|---|---|"]
 
 
+class TestHarnessSchemaUnitScopeHardening(_HsBase):
+    """`harness.schema` unit-scoped scenario directories (`resolve_unit_scenario_scope` and helpers)."""
+
+    MISSING = ("unit_scenarios_missing: no scenario directory for unit 'api' in the unit-partitioned scenario "
+               "directory")
+
+    def test_ignored_dirs(self) -> None:
+        self.assertEqual(hs.IGNORED_SCENARIO_SUBDIRS, frozenset({"__pycache__", "node_modules"}))
+        for name in (".pytest_cache", ".git", ".", "__pycache__", "node_modules"):
+            self.assertIs(hs.is_ignored_scenario_dir(name), True, name)
+        for name in ("api", "x.", "_pycache_", "node_module", "nodes_modules", "a.b", "__pycache__x"):
+            self.assertIs(hs.is_ignored_scenario_dir(name), False, name)
+
+    def test_optional_unit_slug(self) -> None:
+        self.assertIsNone(hs.optional_unit_slug(None))
+        self.assertEqual(hs.optional_unit_slug("  API-v2 "), "api-v2")
+        for bad in ("", "a/b", "../a", "a_b", 3, False):
+            with self.assertRaises(ValueError):
+                hs.optional_unit_slug(bad)
+
+    def test_unscoped(self) -> None:
+        for kind, bad in ((None, 0), ("bad", 3), ("dir", 0)):
+            self.assertEqual(hs.resolve_unit_scenario_scope(None, ["api", "web"], unit_entry_kind=kind,
+                                                            top_bad_count=bad),
+                             {"unit": None, "mode": "all", "subdir": None, "errors": []})
+
+    def test_bad_entries(self) -> None:
+        for kind, bad, count in (("bad", 0, 1), (None, 1, 1), ("dir", 2, 2), ("bad", 3, 3), (None, 5, 5)):
+            self.assertEqual(
+                hs.resolve_unit_scenario_scope("api", ["api"], unit_entry_kind=kind, top_bad_count=bad),
+                {"unit": "api", "mode": "bad", "subdir": None,
+                 "errors": [f"{count} scenario entry(ies) are symlinks, special files or unreadable"]})
+        self.assertEqual(hs.BAD_SCENARIO_ENTRIES_ERROR, "scenario entry(ies) are symlinks, special files or unreadable")
+
+    def test_unit_dir(self) -> None:
+        self.assertEqual(hs.resolve_unit_scenario_scope(" API ", ["api", "web"], unit_entry_kind="dir"),
+                         {"unit": "api", "mode": "unit", "subdir": "api", "errors": []})
+        self.assertEqual(hs.resolve_unit_scenario_scope("api", [], unit_entry_kind="dir", top_bad_count=0),
+                         {"unit": "api", "mode": "unit", "subdir": "api", "errors": []})
+
+    def test_flat(self) -> None:
+        for dirs in ([], [".pytest_cache", "__pycache__", "node_modules"], ["", 7, None], (".git",)):
+            for kind in (None, "file"):
+                self.assertEqual(hs.resolve_unit_scenario_scope("api", dirs, unit_entry_kind=kind),
+                                 {"unit": "api", "mode": "flat", "subdir": None, "errors": []}, (dirs, kind))
+
+    def test_missing(self) -> None:
+        for dirs in (["web"], ["web", ".cache"], [".cache", "x", "__pycache__"], ["api"]):
+            for kind in (None, "file"):
+                res = hs.resolve_unit_scenario_scope("api", dirs, unit_entry_kind=kind)
+                self.assertEqual(res, {"unit": "api", "mode": "missing", "subdir": None, "errors": [self.MISSING]})
+        self.assertNotIn("web", self.MISSING)
+
+    def test_scope_helper(self) -> None:
+        self.assertEqual(hs._scope("a", "unit", "a"), {"unit": "a", "mode": "unit", "subdir": "a", "errors": []})
+        self.assertEqual(hs._scope(None, "bad", error="e"), {"unit": None, "mode": "bad", "subdir": None,
+                                                              "errors": ["e"]})
+        self.assertEqual(hs._scope("a", "flat", error=""), {"unit": "a", "mode": "flat", "subdir": None, "errors": []})
+
+
 class TestHarnessMarkdownMetadataHardening(unittest.TestCase):
     def test_hook_metadata_md_empty(self) -> None:
         self.assertEqual(hm.hook_metadata_md({}), "")
