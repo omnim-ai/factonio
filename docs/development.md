@@ -233,7 +233,7 @@ Every Python test runs inside `tests._env.isolated_hermes_home()`, which creates
 
 - Settings landing page registration and older-host compatibility
 - `/factonio` Overview / Decisions / Repositories tabs (ARIA keyboard navigation, `?tab=` / `?tenant=` deep links, governance alerts, model routing strip), dashboard metrics, Auxiliary Models deep-links, and the editable Registered Repositories table (dirty tracking, validation, background-refresh isolation, error preservation, `PATCH` payload filtering)
-- Docked right-sidebar Factonio tab (visibility-aware polling, workstream grouping, phase pipeline resolution across multi-round verification, disjoint status tiles and Phase select, human-turn-first card order, compact strips, Reply in chat prefill, card detail drawer, external URL sanitization)
+- Docked right-sidebar Factonio tab (visibility-aware polling, workstream grouping, phase pipeline resolution across multi-round verification, compact All / Active header with the attention dot, A2 spine stages and the single detail strip, compact strips, Reply in chat prefill, card detail drawer, external URL sanitization)
 - Hermes's official Desktop SDK surface lint (`hermes_cli.plugin_validate_desktop`) and theme-token-only CSS checks
 
 The Python suites need no `bun install`: they test the committed bundle, while the `desktop:*` gates cover `desktop-src/`.
