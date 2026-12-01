@@ -8,6 +8,7 @@ import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestF
 import { publishEligibility } from '../../pure/publish'
 import { designApprovalState } from '../../pure/trail'
 import { initiativeBadge, spinePartition } from '../../pure/sidebar'
+import { collapsedWorkstreamAttentionSubtitle, workstreamDisplayName } from '../../pure/summaries'
 import { archiveWorkstreamPath, canArchiveWorkstream, initiativeState, partitionWorkstreamUnits, sortCards, wsBadge } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
 import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision } from '../../types/domain'
@@ -97,7 +98,7 @@ function archiveTriggerOf(canArchive: boolean, trigger: ArchiveTrigger): Archive
   return canArchive ? trigger : null
 }
 
-function wsSectionProps(ws: WorkstreamGroup, mode: WsMode, humanTurn: boolean, open: boolean) {
+function wsSectionProps(ws: WorkstreamGroup, mode: WsMode, humanTurn: boolean, open: boolean, label: string) {
   const badged = !!mode.kind && BADGED_MODES.has(mode.kind)
   const investigate = mode.kind === 'investigate'
   return {
@@ -106,7 +107,7 @@ function wsSectionProps(ws: WorkstreamGroup, mode: WsMode, humanTurn: boolean, o
     'data-human': humanTurn ? 'true' : undefined,
     'data-tenant': ws.tenant || '',
     'data-open': String(open),
-    'aria-label': `${ws.name.slug} workstream, ${ws.state}${badged ? `, ${mode.kind} mode` : ''}${investigate ? `, read-only, report ${mode.reportExists ? 'ready' : 'pending'}` : ''}`,
+    'aria-label': `${label} workstream, ${ws.state}${badged ? `, ${mode.kind} mode` : ''}${investigate ? `, read-only, report ${mode.reportExists ? 'ready' : 'pending'}` : ''}`,
     'data-mode': badged ? mode.kind : undefined
   }
 }
@@ -168,7 +169,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={ui.trail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={c.local_target ? publishEligibility(c, ws.wsCards, panels) : null} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} />
   renderCard.toggle = toggleCard
 
-  const unitUi: SidebarUi & UnitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards }
+  const unitUi: SidebarUi & UnitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) || null }
   const units = part.units.filter((u: WsPart['units'][number]) => !filtering || u.visible.length).map((u: WsPart['units'][number]) => {
     const ids = new Set(u.cards.map((c: Card) => c.id))
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete)
@@ -239,13 +240,15 @@ export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: Work
     }
   }
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) })
-  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign)), mode, unitCount: part.units.length, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  const displayName = workstreamDisplayName(ui.workstreams, ws.tenant)
+  const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) })
+  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned)
   if (closeStale) setArchiveOpen(false)
   if (showArchive) {
-    head.splice(1, 0, <ArchiveWorkstreamConfirm key="archive-confirm" id={archiveId} count={ws.wsCards.length} busy={archiveBusy} err={archiveErrorOf(archiveAction)} canConfirm={canArchive} onConfirm={confirmArchive} onCancel={dismissArchive} />)
+    head.push(<ArchiveWorkstreamConfirm key="archive-confirm" id={archiveId} count={ws.wsCards.length} busy={archiveBusy} err={archiveErrorOf(archiveAction)} canConfirm={canArchive} onConfirm={confirmArchive} onCancel={dismissArchive} />)
   }
-  const sectionProps = wsSectionProps(ws, mode, humanTurn, open)
+  const sectionProps = wsSectionProps(ws, mode, humanTurn, open, displayName || ws.name.slug)
   const modalEl = wsModalEl(ctx, ws, modal, () => setModal(null))
   if (!open) return <section {...sectionProps}>{[...head, modalEl]}</section>
   return <section {...sectionProps}>

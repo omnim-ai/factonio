@@ -63,11 +63,11 @@ export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts,
   const { visible, routineHidden, supersededHidden, attnN, scopeN, phaseN } = counts
   const select = (id: string, key: TrailFilterKey, label: string, children: ReactNode, value: string) => <span key={key} className="fc-trail-sel">
     <label htmlFor={id}>{label}</label>
-    <select id={id} className="fc-input" data-filter={key} data-set={String(!!value)} disabled={controlsOff} value={value} onChange={(ev: ChangeEvent<HTMLSelectElement>) => onFilter(key, ev?.target?.value)}>
+    <select id={id} className="fc-input" data-filter={key} data-set={String(!!value)} title={key === 'tenant' && value ? value : undefined} disabled={controlsOff} value={value} onChange={(ev: ChangeEvent<HTMLSelectElement>) => onFilter(key, ev?.target?.value)}>
       {children}
     </select>
   </span>
-  const opt = (v: string, l: string, extra?: { disabled: boolean }) => <option key={v || '__all'} value={v} {...extra}>{l}</option>
+  const opt = (v: string, l: string, extra?: { disabled?: boolean; title?: string }) => <option key={v || '__all'} value={v} {...extra}>{l}</option>
   const repoGroups = groupRepoFilterOptions(facets.repoOpts, facets.registeredRepos)
   const meta = loading ? 'Loading…' : hasData ? formatDecisionCountMeta({ shown: visible, routineHidden: preset === 'key' ? routineHidden : 0, supersededHidden: showSup ? 0 : supersededHidden }) : ''
   const phaseGroups: Array<readonly [string, readonly string[]]> = [...TRAIL_PHASE_OPTGROUPS, ...(facets.extraPhases.length ? [['Other', facets.extraPhases] as const] : [])]
@@ -95,7 +95,7 @@ export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts,
             optionGroup('Registered', repoGroups.registered.map(r => opt(r, r))),
             optionGroup('Other in trail', repoGroups.other.map(r => opt(r, r)))
           ], repo)}
-      {select('fc-trail-ws', 'tenant', 'Workstream', [opt('', 'All workstreams'), ...facets.tenantOpts.map(t => opt(t, wsOptionLabel(t)))], tenant)}
+      {select('fc-trail-ws', 'tenant', 'Workstream', [opt('', 'All workstreams'), ...facets.tenantOpts.map(t => opt(t, wsOptionLabel(t), { title: t }))], tenant)}
       {select('fc-trail-phase', 'phase', 'Phase', [
             opt('', `All phases (${scopeN})`),
             ...phaseGroups.map(([g, ps]) => <optgroup key={g} label={g}>

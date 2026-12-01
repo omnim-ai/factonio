@@ -11,6 +11,7 @@ import { decisionTitle, trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
 import { mergeDecisionPages, trailQueryPlan, withFilteredPage } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
+import { trailWorkstreamLabel, withNameSearch, workstreamNamesOf } from '../../pure/summaries'
 import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailTier, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
@@ -235,13 +236,18 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
       return cache.get(t) ?? null
     }
   }, [byTenantRows])
+  // Opt-in human-readable workstream names (`GET /trail` `workstream_names`); the raw slug is the fallback.
+  // Keyed by content, so a new filtered page with the same names keeps the row predicate memoized.
+  const namesKey = JSON.stringify(workstreamNamesOf(data, signalData))
+  const names = useMemo((): Record<string, unknown> => JSON.parse(namesKey), [namesKey])
+  const wsLabelOf = (t: string | null | undefined) => trailWorkstreamLabel(t, names, trailWsLabel(t, ghRepos))
   const wsOptionLabel = (t: string) => {
     const k = modeKind(t)
-    const slug = trailWsLabel(t, ghRepos)
+    const slug = wsLabelOf(t)
     if (!isBadgedMode(k)) return slug
     return k === 'investigate' ? `${slug} · investigate · read-only` : `${slug} · ${k}`
   }
-  const passes = useMemo(() => trailRowPredicate(supersededIds, audit.ids), [supersededIds, audit])
+  const passes = useMemo(() => withNameSearch(trailRowPredicate(supersededIds, audit.ids), names), [supersededIds, audit, names])
   const filters: TrailViewFilters = { repo, tenant, phase, showSup, preset, q }
   const visible = useMemo(() => all.filter(d => passes(d, { repo, tenant, phase, showSup, preset, q })), [all, passes, repo, tenant, phase, showSup, preset, q])
   const scope = useMemo(() => {
@@ -415,7 +421,8 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     chainLoading: !!s.chainLoading[d.id],
     chainFailed: !!s.chainFailed[d.id],
     showWs: !tenant && (!!repo || !!phase || !!q),
-    wsLabel: trailWsLabel(d.tenant, ghRepos),
+    wsLabel: wsLabelOf(d.tenant),
+    wsHuman: wsLabelOf(d.tenant) !== trailWsLabel(d.tenant, ghRepos),
     wsKind: d.tenant ? modeKind(d.tenant) : null,
     onToggle: (id: string) => s.setOpen(cur => ({ ...cur, [id]: !cur[id] })),
     onTab: (id: string, v: string) => s.setTabs(cur => ({ ...cur, [id]: v })),
@@ -427,7 +434,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   })
 
   const ledgerState = trailLedgerStateOf(ledgerLoading, hasData, empty, visible.length)
-  const chips = ledgerState === 'filtered' ? trailFilterChips(filters, t => trailWsLabel(t, ghRepos), modeKind) : []
+  const chips = ledgerState === 'filtered' ? trailFilterChips(filters, wsLabelOf, modeKind) : []
   const body = ledgerState
     ? <div key="body" className="fc-dh-scroll" {...trailBusyAttrs(ledgerLoading)}>
       <TrailLedger state={ledgerState} visible={visible} shown={shown} limit={limit} total={total} loadedN={loaded.length} allN={all.length} folds={s.folds} reveal={s.reveal} chips={chips} rowProps={rowProps} onFold={(item: TrailFoldItem) => s.setFolds(cur => ({ ...cur, [item.key]: !(cur[item.key] || item.rows.some((r: TrailDecision) => r.id === s.reveal)) }))} onMore={(moreServer: boolean) => {

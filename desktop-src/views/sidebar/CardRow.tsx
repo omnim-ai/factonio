@@ -4,12 +4,15 @@ import { replyInChat } from '../../api/host'
 import type { sidebarTrail } from '../../api/queries'
 import { Icon } from '../../components/Icons'
 import { PrLink } from '../../components/PrLink'
+import { SummaryText } from '../../components/SummaryText'
 import { barrierStr, domSafe, mentionsHoldout, needsInput } from '../../pure/barrier'
 import { PHASE_LABEL } from '../../pure/constants'
 import { fmtDur, shortSha, verdictTone } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
 import { calloutKindLabel, stageOfPhase, verdictLabel } from '../../pure/sidebar'
+import { cardDisplayTitle, enhanceCardCallouts } from '../../pure/summaries'
+import type { SummaryCallout } from '../../pure/summaries'
 import type { designApprovalState } from '../../pure/trail'
 import { cardArenaTag, cardAttn, cardCallouts, cardTitle, isAttention, isUnresolvedInconclusive, isUnresolvedReject } from '../../pure/workstreams'
 import type { Card, EligiblePublish } from '../../types/domain'
@@ -155,11 +158,25 @@ function cardFoot(p: CardRowProps, ask: boolean, title: string, drawerId: string
   </div>
 }
 
+// Substantive cards prefer their human-readable name; Verify cards keep the deterministic label.
+const rowTitle = (c: Card, override: string | null) => cardDisplayTitle(c) || override || cardTitle(c)
+
+// A plain-English callout keeps the raw text in its tooltip (and in the drawer's Raw details).
+function cardCallout(co: SummaryCallout, i: number) {
+  return <div key={`co-${i}`} className="fc-sb-callout" data-tone={co.tone} data-kind={co.kind} data-summary={co.headline ? 'true' : undefined} role="note">
+    <Icon name={co.tone === 'warn' ? 'queued' : 'attention'} />
+    <span className="fc-sb-callout-body" title={co.headline ? co.text || undefined : undefined}>
+      <span className="fc-sb-kind">{calloutKindLabel(co.kind)}</span>
+      {co.headline && co.detail ? <SummaryText headline={co.headline} detail={co.detail} /> : co.text}
+    </span>
+  </div>
+}
+
 export function CardRow(props: CardRowProps) {
   const { ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, hidePhaseTag = false, titleOverride = null, onReport } = props
   const f = cardFlags(c, wsCards)
   const drawerId = `fc-sb-card-${domSafe(c.id)}`
-  const title = titleOverride || cardTitle(c)
+  const title = rowTitle(c, titleOverride)
   return <article className="fc-sb-card" data-id={c.id} data-open={String(open)} data-attn={cardAttn(c, f.attn, f.rej)} data-human={human ? 'true' : undefined} data-round={round ? String(round) : undefined}
     // Escape inside an open card closes its drawer.
     onKeyDown={(e: KeyboardEvent) => {
@@ -178,10 +195,7 @@ export function CardRow(props: CardRowProps) {
     {[
       cardTop(c, f, { open, round, calmRunning, hidePhaseTag }),
       <h4 className="fc-sb-card-title" title={barrierStr(c.title) || title}>{title}</h4>,
-      ...cardCallouts(c, wsCards).map((co, i) => <div key={`co-${i}`} className="fc-sb-callout" data-tone={co.tone} data-kind={co.kind} role="note">
-        <Icon name={co.tone === 'warn' ? 'queued' : 'attention'} />
-        <span className="fc-sb-callout-body"><span className="fc-sb-kind">{calloutKindLabel(co.kind)}</span>{co.text}</span>
-      </div>),
+      ...enhanceCardCallouts(c, cardCallouts(c, wsCards)).map(cardCallout),
       design ? <DesignApproval key={`design:${c.id}`} ctx={ctx} card={c} state={design} /> : null,
       open ? <CardDrawer key="drawer" ctx={ctx} card={c} id={drawerId} trail={trail} panel={panel} mode={mode} arena={arena} publish={publish} onReport={onReport} /> : null,
       cardFoot(props, f.ask, title, drawerId)

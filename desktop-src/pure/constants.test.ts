@@ -24,7 +24,7 @@ describe('routes, ids and numeric limits', () => {
 
 describe('phase glossary and tabs', () => {
   test('phase order and display words', () => {
-    expect(C.PHASE_ORDER).toEqual(['define', 'design', 'implement', 'verify', 'watchdog'])
+    expect(C.PHASE_ORDER).toEqual(['define', 'design', 'implement', 'verify', 'watchdog', 'summary'])
     expect(C.PHASE_DISPLAY).toEqual({ implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' })
     expect(C.WIRE_PHASE_ALIASES).toEqual({ build: 'implement', 'verify-code': 'verify-diff', 'verify-behavior': 'verify-blackbox' })
     expect(C.PAGE_TABS).toEqual(['overview', 'decisions', 'repositories'])

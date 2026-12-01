@@ -17,7 +17,7 @@ type Opts = UseQueryOptions<unknown>
 
 // --- fixtures ----------------------------------------------------------------------------------
 
-const PHASES = ['define', 'design', 'implement', 'verify', 'watchdog']
+const PHASES = ['define', 'design', 'implement', 'verify', 'watchdog', 'summary']
 const DISPLAY: Record<string, string> = { implement: 'build' }
 const auxRoute = (phase: string) => `/settings?tab=config:model&aux=factonio_${phase}`
 const SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
@@ -267,7 +267,9 @@ describe('Settings → Plugins → Factonio page', () => {
   test('renders the Auxiliary Models note, resolved phase models and the cross-model warning', () => {
     const t = text(settingsTree(STATES['full'] ?? LOADING))
     expect(t).toContain('Auxiliary Models ↗')
-    expect(t).toContain('Phase models for Define, Design, Build, Verify, and Watchdog are configured in')
+    expect(t).toContain('Phase models for Define, Design, Build, Verify, Watchdog, and Summary (opt-in) are configured in')
+    // The opt-in Summary slot never falls back to the profile default: unset reads Off.
+    expect(t).toContain('Off (not configured)')
     for (const phase of PHASES) expect(t).toContain(DISPLAY[phase] ?? phase)
     for (const s of ['anthropic/claude-x', 'openai/gpt-y', 'solo-model', '(profile default)', WARNING]) expect(t).toContain(s)
     // Standard sources (auxiliary.factonio_<phase>, profile:*, unset) move into the model-cell tooltip.
@@ -280,7 +282,7 @@ describe('Settings → Plugins → Factonio page', () => {
       const tree = settingsTree(models)
       const rows = modelRows(tree)
       expect([state, rows.map(r => r.key)]).toEqual([state, PHASES])
-      expect(rows.map(r => r.phase)).toEqual(['define', 'design', 'build', 'verify', 'watchdog'])
+      expect(rows.map(r => r.phase)).toEqual(['define', 'design', 'build', 'verify', 'watchdog', 'summary'])
       const b = must(rows[2])
       expect([b.title, b.aria]).toEqual(['Configure the build phase model in Auxiliary Models', 'Configure build model'])
       expect(`${String(b.title)}${String(b.aria)}`).not.toContain('implement')
@@ -323,10 +325,10 @@ describe('Settings → Plugins → Factonio page', () => {
     const alias = { ...PANEL_OK, entries: [...PANEL_OK.entries, { label: 'openrouter/claude-opus', vendor: 'anthropic', index: 2 }] }
     const std = readSettings(settingsTree(ok({ ...MODELS_OK, verify_panel: alias })))
     expect(std.order).toEqual(['fc-aux-note', 'fc-gov-row', 'fc-card fc-vp', 'fc-table fc-models'])
-    expect(std.buttons).toEqual(['Auxiliary Models ↗', ...Array<string>(5).fill('Configure ↗')])
+    expect(std.buttons).toEqual(['Auxiliary Models ↗', ...Array<string>(6).fill('Configure ↗')])
     expect(std.gov).toEqual([{ text: `Same vendor ${WARNING}`, buttons: 0 }])
     expect([std.headers, std.sourceCol]).toEqual([['Phase', 'Provider / Model', 'Configure'], 'false'])
-    expect(std.titles).toEqual(['auxiliary.factonio_define', 'auxiliary.factonio_design', 'auxiliary.factonio_implement', 'auxiliary.factonio_verify', 'profile default'])
+    expect(std.titles).toEqual(['auxiliary.factonio_define', 'auxiliary.factonio_design', 'auxiliary.factonio_implement', 'auxiliary.factonio_verify', 'profile default', 'off'])
     // Redundant vendor pills are stripped; routed aliases keep a subtle pill.
     expect(std.members).toEqual([['openai/gpt-5.4', null, null], ['google/gemini-3-pro', null, null], ['openrouter/claude-opus', 'anthropic', 'false']])
     const bad = readSettings(settingsTree(ok({ ...MODELS_OK, verify_panel: PANEL_BAD })))

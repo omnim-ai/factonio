@@ -148,6 +148,8 @@ export interface DecisionRowProps {
   chainFailed: boolean
   showWs: boolean
   wsLabel: string
+  /** `wsLabel` is the workstream's human-readable name (the raw slug stays in the chip tooltip). */
+  wsHuman?: boolean
   wsKind: string | null
   onToggle: (id: string) => void
   onTab: (id: string, tab: string) => void
@@ -213,11 +215,11 @@ function renderMoreEvidenceChip(more: number, inspId: string, onOpen: () => void
   </button>
 }
 
-function renderWorkstreamChip(d: TrailDecision, showWs: boolean, wsLabel: string, wsKind: string | null) {
+function renderWorkstreamChip(d: TrailDecision, showWs: boolean, wsLabel: string, wsKind: string | null, wsHuman: boolean) {
   if (!(showWs && d.tenant)) return null
-  return <span key="ws" className="fc-chip" data-ev="tenant" title={d.tenant}>
+  return <span key="ws" className="fc-chip" data-ev="tenant" data-human-name={wsHuman ? 'true' : undefined} title={d.tenant}>
     <span key="k" className="fc-chip-k">{'ws'}</span>
-    {wsLabel}
+    {wsHuman ? <span key="t" className="fc-chip-t">{wsLabel}</span> : wsLabel}
     {isBadgedMode(wsKind) && d.decision !== 'start_workstream' ? <span key="m" className="fc-dh-mode">{wsKind}</span> : null}
   </span>
 }
@@ -231,12 +233,13 @@ interface RowEvidenceArgs {
   showWs: boolean
   wsLabel: string
   wsKind: string | null
+  wsHuman: boolean
   inspId: string
   onJump: (id: string) => Promise<void>
   onOpen: () => void
 }
 
-function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, inspId, onJump, onOpen }: RowEvidenceArgs) {
+function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, wsHuman, inspId, onJump, onOpen }: RowEvidenceArgs) {
   if (!(findings.length || supBy || scan.top.length || showWs)) return null
   return <div className="fc-dh-ev">
     {[
@@ -247,7 +250,7 @@ function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsK
         renderSupersededByChip(supBy, onJump),
         ...scan.top.map((p: EvidencePill) => <DhPill key={p.key} ctx={ctx} pill={p} />),
         renderMoreEvidenceChip(scan.more, inspId, onOpen),
-        renderWorkstreamChip(d, showWs, wsLabel, wsKind)
+        renderWorkstreamChip(d, showWs, wsLabel, wsKind, wsHuman)
       ]}
   </div>
 }
@@ -274,7 +277,7 @@ function renderRowChain(p: DecisionRowProps) {
 }
 
 export function DecisionRow(props: DecisionRowProps) {
-  const { ctx, d, gh, tier, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props
+  const { ctx, d, gh, tier, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props
   const human = low(d.actor) === 'human'
   const accent = decisionAccent(d, tier, findings)
   const title = decisionTitle(d.decision)
@@ -301,7 +304,7 @@ export function DecisionRow(props: DecisionRowProps) {
       <div key="b" className="fc-dh-body">
         {renderRowTitle(d, superseded, human)}
         {why ? <p className="fc-dh-why"><InlineSpans spans={inlineTextSpans(why)} /></p> : null}
-        {renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, inspId, onJump, onOpen })}
+        {renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, wsHuman, inspId, onJump, onOpen })}
       </div>
       {renderRowEnd(d, open, inspId, title, chevRef, toggle)}
     </div>

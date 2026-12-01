@@ -31,10 +31,10 @@ export function formatPhaseModelLabel(info: PhaseModel | null | undefined) {
   return i.provider && i.model ? `${i.provider}/${i.model}` : (i.model || '(profile default)')
 }
 
-// Standard sources: unset, profile:*, or the phase's own auxiliary.factonio_<phase> slot.
+// Standard sources: unset, off (the opt-in Summary slot), profile:*, or the phase's own auxiliary.factonio_<phase> slot.
 export function isStandardModelSource(phase: string, source: unknown) {
   const s = typeof source === 'string' ? source.trim() : ''
-  return !s || s === 'unset' || s.startsWith('profile:') || s === `auxiliary.factonio_${phase}`
+  return !s || s === 'unset' || s === 'off' || s.startsWith('profile:') || s === `auxiliary.factonio_${phase}`
 }
 
 export function hasCustomModelSource(models: unknown) {

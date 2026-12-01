@@ -4,6 +4,7 @@ import { useState } from '../../api/runtime'
 import { ariaBool } from '../../components/DiagStrip'
 import { Icon, SbIcon } from '../../components/Icons'
 import { PrLink } from '../../components/PrLink'
+import { SummaryText } from '../../components/SummaryText'
 import { domToken } from '../../pure/barrier'
 import { posInt } from '../../pure/cards'
 import { blockingCheckPillar, checkPillarRows } from '../../pure/checks'
@@ -11,9 +12,10 @@ import { BUILD_WORD, CK_ICON, VF_WORD, checksWord, gateNodeView, retryTitle, wor
 import { calloutKindLabel, cardsOfStage, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageOfPhase, stageTone } from '../../pure/sidebar'
 import type { StageTone, UnitStage } from '../../pure/sidebar'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
+import { summaryAt, unitGateSummary } from '../../pure/summaries'
 import { spotlightCardTitle } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
-import type { Card, CheckPillarRow, UnitChecks } from '../../types/domain'
+import type { Card, CheckPillarRow, UnitChecks, WorkstreamMeta } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
 import { PanelStrip } from './PanelStrip'
 import { RoundHistoryGroup } from './RoundHistoryGroup'
@@ -29,6 +31,8 @@ export interface UnitUi {
   tenant: string
   wsCards: Card[]
   cardOpen: Readonly<Record<string, boolean>>
+  /** The workstream's `GET /cards` meta (opt-in panel / gate summaries, unit names). */
+  meta: WorkstreamMeta | null
 }
 
 /** Everything one contextual detail popover renders from. */
@@ -149,7 +153,7 @@ function verifyView(a: DetailArgs, stage: 'code' | 'behavior'): DetailView {
   const unitPr = unitPrOf(a.unit)
   const body = [
     ...spotCards(a, cards),
-    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} tenant={a.ui.tenant} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} /> : null,
+    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} tenant={a.ui.tenant} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} summary={summaryAt(a.ui.meta?.panel_summaries, panel.id)} /> : null,
     cards.length || panel ? null : emptyVerifyNote(state)
   ]
   return { title: `${stage === 'code' ? 'Code' : 'Behavior'} Check · ${wordOf(VF_WORD, state) ?? state}`, tone: stageTone(state), body, prInBody: inline && !!unitPr }
@@ -161,11 +165,22 @@ function gateNote(u: DetailUnit) {
   return 'Merges once Code Check, Behavior Check and CI pass on the exact head.'
 }
 
+// A ready plain-English Merge Gate / CI hold of an unmerged PR unit: red while the unit is blocked, else amber.
+function gateHoldCallout(a: DetailArgs) {
+  const s = unitGateSummary(a.ui.meta?.gate_summaries, a.unit)
+  return s
+    ? <div key="gate-hold" className="fc-sb-callout" data-tone={a.unit.state === 'attention' ? undefined : 'warn'} data-kind="gate" role="note">
+      <Icon key="i" name="attention" />
+      <span key="b" className="fc-sb-callout-body"><span key="k" className="fc-sb-kind">{'Merge Gate'}</span><SummaryText headline={s.headline} detail={s.detail} /></span>
+    </div>
+    : null
+}
+
 function gateView(a: DetailArgs): DetailView {
   const u = a.unit
   const g = gateNodeView(u.flow.gate)
   const pub = u.cards.filter((c: Card) => u.publishIds.includes(c.id))
-  const body = [pub.length ? spotCards(a, pub) : note(gateNote(u)), unitPrLink(a)]
+  const body = [gateHoldCallout(a), pub.length ? spotCards(a, pub) : note(gateNote(u)), unitPrLink(a)]
   return { title: g.sub ? `${g.label} · ${g.sub}` : g.label, tone: gateTone(u.flow.gate), body, prInBody: true }
 }
 

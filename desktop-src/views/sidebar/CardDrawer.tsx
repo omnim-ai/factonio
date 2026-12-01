@@ -11,6 +11,8 @@ import { PANEL_TONE, arenaStatusInfo, mixedPhases } from '../../pure/panels'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
 import { stageOfPhase } from '../../pure/sidebar'
+import { rawDiagnostics } from '../../pure/summaries'
+import type { RawDiagnostics } from '../../pure/summaries'
 import type { Card } from '../../types/domain'
 import { ArenaCandidateChip, ArenaJudgeChip } from './ArenaStrip'
 import { CardDecisions } from './TrailStrip'
@@ -142,8 +144,23 @@ function cardOutcomeRows(c: Card, row: DrawerRow) {
   ]
 }
 
+// Raw details & diagnostics: a native disclosure, collapsed by default, holding the raw text a
+// plain-English summary replaced (barrier-checked like every drawer field).
+function rawRows(raw: RawDiagnostics) {
+  if (!raw.fields.length) return []
+  return [<dd key="raw" className="fc-sb-full" data-field="raw-diagnostics">
+    <details className="fc-sb-raw">
+      <summary key="s" className="fc-sb-raw-sum"><Icon key="c" name="chev" className="fc-sb-chev" size={10} />{'Raw details & diagnostics'}</summary>
+      <dl key="l" className="fc-sb-raw-dl">
+        {raw.fields.flatMap(([k, label, v]) => [<dt key={`${k}-t`}>{label}</dt>, <dd key={`${k}-d`} data-raw={k}>{cardText(v)}</dd>])}
+      </dl>
+    </details>
+  </dd>]
+}
+
 export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport }: { ctx: PluginContext; card: Card; id: string; trail: ReturnType<typeof sidebarTrail>; panel: DrawerPanel | null; mode: DrawerMode | null; arena: DrawerArena | null; publish: DrawerPublish | null; onReport: (() => void) | null }) {
   const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
+  const raw = rawDiagnostics(c)
   const row: DrawerRow = (k, label, value, extra) => [
     <dt key={`${k}-t`} className={extra?.full ? 'fc-sb-full' : undefined}>{label}</dt>,
     <dd key={`${k}-d`} data-field={k} className={extra?.className}>{value}</dd>
@@ -177,7 +194,8 @@ export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publis
         </button>
       ]),
       ...CardDecisions({ card: c, trail }),
-      ...(c.summary ? row('summary', 'Worker summary', cardText(c.summary), { full: true, className: 'fc-sb-full fc-sb-summary' }) : [])
+      ...(c.summary && !raw.failure ? row('summary', 'Worker summary', cardText(c.summary), { full: true, className: 'fc-sb-full fc-sb-summary' }) : []),
+      ...rawRows(raw)
     ]}
   </dl>
 }

@@ -1,6 +1,7 @@
 import { host } from '../../api/runtime'
 import { PHASE_ORDER } from '../../pure/constants'
-import { auxModelRoute, formatPhaseModelLabel, hasCustomModelSource, isStandardModelSource, phaseDisplayLabel } from '../../pure/formatters'
+import { auxModelRoute, hasCustomModelSource, isStandardModelSource, phaseDisplayLabel } from '../../pure/formatters'
+import { formatSlotModelLabel } from '../../pure/summaries'
 import type { Dict, PhaseModel } from '../../types/domain'
 
 export function PhaseModelsTable({ models }: { models: Dict<PhaseModel> | null | undefined }) {
@@ -19,10 +20,12 @@ export function PhaseModelsTable({ models }: { models: Dict<PhaseModel> | null |
       {PHASE_ORDER.map(phase => {
           const info: PhaseModel = map[phase] || {}
           const custom = !isStandardModelSource(phase, info.source)
+          const label = formatSlotModelLabel(phase, info)
+          // The opt-in Summary slot has no profile fallback: unset reads as a quiet dashed `Off` pill.
           return <tr key={phase}>
             <td key="p" className="fc-mono">{phaseDisplayLabel(phase)}</td>
-            <td key="m" className="fc-mono" data-unset={info.model ? undefined : 'true'} title={info.source || 'profile default'}>
-              {formatPhaseModelLabel(info)}
+            <td key="m" className="fc-mono" data-unset={info.model ? undefined : 'true'} data-off={label.off ? 'true' : undefined} title={info.source || (label.off ? 'off' : 'profile default')}>
+              {label.off ? <span className="fc-model-off">{label.text}</span> : label.text}
             </td>
             {showSource
                 ? <td key="s" className="fc-mono fc-models-src" data-custom={String(custom)}>{info.source || '—'}</td>

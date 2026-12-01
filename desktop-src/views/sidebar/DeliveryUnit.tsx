@@ -4,9 +4,12 @@ import { fmtDur } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
 import type { UnitStage } from '../../pure/sidebar'
+import { collapsedUnitAttentionSubtitle, summaryAt, unitDisplayTitle, unitGateSummary } from '../../pure/summaries'
+import type { AttentionSubtitle } from '../../pure/summaries'
 import { isAttention, unitAria } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card } from '../../types/domain'
+import { AttentionSubtitleLine } from './InitiativeHeader'
 import type { RenderCard } from './RoundHistoryGroup'
 import { UnitDetail } from './UnitDetail'
 import type { UnitUi } from './UnitDetail'
@@ -27,13 +30,16 @@ export function unitRefText(unit: UnitModel) {
 
 // Folded rows read `<git> ref · title` on one line; an expanded header at <= 380px stacks a 2-line
 // title over the Git icon + ref (CSS container query), wider panes keep it compact on one line.
-// An untitled unit shows its ref once.
-function unitHead(unit: UnitModel, open: boolean, bodyId: string, onToggle: () => void) {
+// An untitled unit shows its ref once. A ready human-readable name replaces the title (the raw
+// title stays in the tooltip).
+function unitHead(unit: UnitModel, open: boolean, bodyId: string, onToggle: () => void, name: string | null, subId: string | null) {
   const ref = unitRefText(unit)
-  return <button type="button" className="fc-sb-unit-head" data-action="toggle-unit" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} aria-label={unitAria(unit)} title={unitAria(unit)} onClick={onToggle}>
+  const title = name || unit.title
+  const tip = name && unit.title ? `${unitAria(unit)} · ${unit.title}` : unitAria(unit)
+  return <button type="button" className="fc-sb-unit-head" data-action="toggle-unit" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} aria-describedby={subId || undefined} aria-label={unitAria(unit)} title={tip} onClick={onToggle}>
     <Icon key="c" name="chev" className="fc-sb-chev" />
     <span key="m" className="fc-sb-unit-main">
-      {unit.title ? <span key="t" className="fc-sb-unit-title">{unit.title}</span> : null}
+      {title ? <span key="t" className="fc-sb-unit-title" data-human-name={name ? 'true' : undefined}>{title}</span> : null}
       <span key="r" className="fc-sb-unit-refrow">
         <GitIcon key="g" kind={unitGitKind(unit)} tone={unitGitTone(unit.tone)} />
         <span key="r" className={unit.kind === 'pr' ? 'fc-sb-unit-ref' : 'fc-sb-unit-ref fc-sb-branch'} title={ref}>{ref}</span>
@@ -98,11 +104,28 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   </div>
 }
 
+// Attention-only collapsed subtitle: ready summaries first, else the raw block reason / error, the
+// panel dissent lead or the Automated Checks lead.
+function unitSubtitle(p: DeliveryUnitProps): AttentionSubtitle | null {
+  const meta = p.ui.meta
+  return collapsedUnitAttentionSubtitle({
+    open: p.open,
+    unit: p.unit,
+    wsCards: p.ui.wsCards,
+    panelSummary: summaryAt(meta?.panel_summaries, p.panel?.id),
+    gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
+    fallbacks: [p.panel?.dissent?.lead, p.unit.checks?.lead]
+  })
+}
+
 export function DeliveryUnit(p: DeliveryUnitProps) {
   const { unit, open } = p
   const bodyId = `fc-sb-unit-${domToken(p.wsKey)}-${domToken(unit.key)}`
+  const sub = unitSubtitle(p)
+  const subId = sub ? `${bodyId}-attn` : null
   return <div className="fc-sb-unit" data-unit={unit.key} data-kind={unit.kind} data-state={unit.state} data-open={String(open)}>
-    {unitHead(unit, open, bodyId, p.onToggle)}
+    {unitHead(unit, open, bodyId, p.onToggle, unitDisplayTitle(unit, p.ui.meta?.unit_names), subId)}
+    {sub && subId ? <AttentionSubtitleLine key="attn" id={subId} sub={sub} onToggle={p.onToggle} /> : null}
     {open ? unitBody(p, bodyId) : null}
   </div>
 }

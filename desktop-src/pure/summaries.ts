@@ -1,0 +1,196 @@
+// Opt-in `factonio_summary` display layer over the additive `GET /cards` / `GET /trail` fields:
+// human-readable names and plain-English `{headline, detail}` attention summaries. Every served
+// value is re-checked (string, single line, length, information barrier); anything else falls
+// back to the deterministic text the caller already renders.
+import type { Card, CardCallout, LooseCard, PhaseModel, TrailDecision, TrailFilters, WorkstreamMeta } from '../types/domain'
+import { fieldOf, isPlainRecord, mentionsHoldout } from './barrier'
+import { posInt } from './cards'
+import { formatPhaseModelLabel } from './formatters'
+import { matchesTrailQuery, renderedMentionsHoldout } from './labels'
+import { cardAttn, isAttention, isUnresolvedReject } from './workstreams'
+
+export const MAX_NAME_CHARS = 55
+export const MAX_HEADLINE_CHARS = 80
+export const MAX_DETAIL_CHARS = 320
+export const SUMMARY_OFF_LABEL = 'Off (not configured)'
+
+const VERIFY_PHASES: ReadonlySet<unknown> = new Set(['verify-diff', 'verify-blackbox', 'verify-formal'])
+const UNIT_PHASES: ReadonlySet<unknown> = new Set(['implement', 'verify-diff', 'verify-blackbox'])
+const ATTENTION_UNIT_STATES: ReadonlySet<unknown> = new Set(['attention', 'needs_input'])
+// `summaries/core.py` `clean_line`: no control / separator characters other than the plain space.
+const NOT_ONE_LINE = /(?! )[\p{C}\p{Z}]/u
+const NOT_A_TOKEN = /[\s\p{C}]/u
+
+export interface AttentionLine { headline: string; detail: string }
+export interface AttentionSubtitle { text: string; tone: 'bad' | 'warn' }
+export interface SummaryCallout extends CardCallout { headline: string | null; detail: string | null }
+
+const codePoints = (s: string) => [...s].length
+
+/** A served summary string: trimmed, non-blank, one line, at most `max` code points, barrier-clean. */
+export function servedLine(v: unknown, max: number): string | null {
+  if (typeof v !== 'string') return null
+  const s = v.trim()
+  if (!s || codePoints(s) > max || NOT_ONE_LINE.test(s) || mentionsHoldout(s)) return null
+  return s
+}
+
+const own = (map: unknown, key: string): unknown => (isPlainRecord(map) && Object.hasOwn(map, key) ? map[key] : undefined)
+
+/** The Settings label of a phase model: the opt-in Summary slot reads `Off (not configured)` until set. */
+export function formatSlotModelLabel(phase: string, info: PhaseModel | null | undefined): { text: string; off: boolean } {
+  const i: PhaseModel = info || {}
+  if (phase === 'summary' && (i.source === 'off' || !i.model)) return { text: SUMMARY_OFF_LABEL, off: true }
+  return { text: formatPhaseModelLabel(i), off: false }
+}
+
+export function workstreamDisplayName(workstreams: unknown, tenant: string): string | null {
+  return servedLine(fieldOf(own(workstreams, tenant), 'display_name'), MAX_NAME_CHARS)
+}
+
+const token = (v: unknown): string | null => (typeof v === 'string' && v.trim() && !NOT_A_TOKEN.test(v.trim()) ? v.trim() : null)
+
+/** The unit's root Build card: the earliest created `implement` card (ties keep list order). */
+function rootBuild(cards: readonly Card[]): Card | null {
+  let root: Card | null = null
+  for (const c of cards) {
+    if (c.phase === 'implement' && (!root || Number(c.created_at) < Number(root.created_at))) root = c
+  }
+  return root
+}
+
+/** `summaries.core.stable_unit_key`: `unit:<slug>`, else `card:<root Build id>`, else `pr:<repo>#<n>` / `local:<branch>`. */
+export function unitStableKey(unit: { kind?: unknown; number?: unknown; repo?: unknown; branch?: unknown; cards?: readonly LooseCard[] | null }): string | null {
+  const cards = (unit.cards || []).filter((c): c is Card => isPlainRecord(c))
+  const slug = cards.filter(c => UNIT_PHASES.has(c.phase)).map(c => token(c.unit)).find(Boolean)
+  if (slug) return `unit:${slug}`
+  const root = token(rootBuild(cards)?.id)
+  if (root) return `card:${root}`
+  const repo = token(unit.repo)
+  if (unit.kind === 'pr' && repo && posInt(unit.number)) return `pr:${repo.toLowerCase()}#${unit.number}`
+  const branch = unit.kind === 'local' ? token(unit.branch) : null
+  return branch ? `local:${branch}` : null
+}
+
+export function unitDisplayTitle(unit: Parameters<typeof unitStableKey>[0], unitNames: unknown): string | null {
+  const key = unitStableKey(unit)
+  return key ? servedLine(own(unitNames, key), MAX_NAME_CHARS) : null
+}
+
+/** Substantive cards only: Code / Behavior / Formal Check cards keep their deterministic labels. */
+export function cardDisplayTitle(card: Card | null | undefined): string | null {
+  if (!card || VERIFY_PHASES.has(card.phase) || String(card.title ?? '').toLowerCase().startsWith('[verify')) return null
+  return servedLine(card.display_title, MAX_NAME_CHARS)
+}
+
+export function attentionSummaryOf(v: unknown): AttentionLine | null {
+  const headline = servedLine(fieldOf(v, 'headline'), MAX_HEADLINE_CHARS)
+  const detail = servedLine(fieldOf(v, 'detail'), MAX_DETAIL_CHARS)
+  return isPlainRecord(v) && headline && detail ? { headline, detail } : null
+}
+
+export interface RawDiagnostics {
+  /** A failure is summarized: the raw failure fields (and the worker summary) move into the disclosure. */
+  failure: boolean
+  /** `[data-raw key, label, raw text]` of the Card Drawer's `Raw details & diagnostics` (non-blank only). */
+  fields: [string, string, string][]
+}
+
+/** What the Card Drawer keeps behind `Raw details & diagnostics` once a summary replaces raw text. */
+export function rawDiagnostics(c: Card): RawDiagnostics {
+  const failure = !!(attentionSummaryOf(c.attention_summary) || attentionSummaryOf(c.watchdog_alert))
+  if (!failure && !cardDisplayTitle(c)) return { failure, fields: [] }
+  const all: [string, string, unknown][] = [['title', 'Original title', c.title]]
+  if (failure) all.push(['block-reason', 'Raw block reason', c.block_reason], ['error', 'Raw error', c.last_error], ['watchdog', 'Watchdog raw reason', fieldOf(c.watchdog_alert, 'raw_reason')], ['summary', 'Worker summary', c.summary])
+  return { failure, fields: all.filter((f): f is [string, string, string] => typeof f[2] === 'string' && f[2].trim() !== '') }
+}
+
+/** The ready summary stored under `key` of a `panel_summaries` / `gate_summaries` map. */
+export const summaryAt = (map: unknown, key: string | null | undefined): AttentionLine | null => (key ? attentionSummaryOf(own(map, key)) : null)
+
+/** The Merge Gate hold summary of an unmerged PR unit (`<repo_lower>#<number>`). */
+export function unitGateSummary(gateSummaries: unknown, unit: { kind?: unknown; repo?: unknown; number?: unknown; merged?: unknown }): AttentionLine | null {
+  const repo = token(unit.repo)
+  if (unit.kind !== 'pr' || unit.merged || !repo || !posInt(unit.number)) return null
+  return summaryAt(gateSummaries, `${repo.toLowerCase()}#${unit.number}`)
+}
+
+// A ready summary replaces the card's deterministic callouts with one plain-English callout (the raw
+// text stays in the Card Drawer); a Watchdog summary is tagged `watchdog`.
+export function enhanceCardCallouts(card: Card, callouts: readonly CardCallout[]): SummaryCallout[] {
+  const s = attentionSummaryOf(card.attention_summary)
+  if (!s) return callouts.map(co => ({ ...co, headline: null, detail: null }))
+  const watchdog = fieldOf(card.attention_summary, 'kind') === 'watchdog_alert'
+  const first = callouts[0] ?? { tone: watchdog ? 'danger' : 'warn', kind: 'attention', text: null }
+  return [{ tone: first.tone, kind: watchdog ? 'watchdog' : first.kind, text: first.text, headline: s.headline, detail: s.detail }]
+}
+
+/** One collapsed line of raw text: whitespace folded, barrier-checked, ellipsized past `max` code points. */
+export function clipLine(v: unknown, max: number): string | null {
+  if (typeof v !== 'string' || mentionsHoldout(v)) return null
+  const s = v.replace(/[\s\p{C}]+/gu, ' ').trim()
+  const cps = [...s]
+  return cps.length > max ? `${cps.slice(0, max - 1).join('').trimEnd()}…` : s || null
+}
+
+// Ready headline (Watchdog > card > panel > gate summaries), else the first raw block reason / error /
+// caller fallback (panel dissent lead, Automated Checks lead), else null.
+function attentionHeadline(cards: readonly Card[], summaries: readonly unknown[], fallbacks: readonly unknown[]): string | null {
+  const ready = [...cards.map(c => c.watchdog_alert), ...cards.map(c => c.attention_summary), ...summaries].map(attentionSummaryOf).find(Boolean)
+  if (ready) return ready.headline
+  const raw = [...cards.map(c => c.block_reason), ...cards.map(c => c.last_error), ...fallbacks]
+  return raw.map(r => clipLine(r, MAX_HEADLINE_CHARS)).find(Boolean) ?? null
+}
+
+export interface UnitSubtitleInput {
+  open: boolean
+  unit: { state: string; tone: string | undefined; cards: readonly Card[] }
+  wsCards: Card[]
+  panelSummary: unknown
+  gateSummary: unknown
+  fallbacks: readonly unknown[]
+}
+
+/** Calm invariant: only a collapsed Unit that needs the user gets a one-line subtitle. */
+export function collapsedUnitAttentionSubtitle(p: UnitSubtitleInput): AttentionSubtitle | null {
+  if (p.open || !ATTENTION_UNIT_STATES.has(p.unit.state)) return null
+  const cards = p.unit.cards.filter(c => isAttention(c, p.wsCards))
+  const text = attentionHeadline(cards, [p.panelSummary, p.gateSummary], p.fallbacks)
+  return text ? { text, tone: p.unit.tone === 'bad' ? 'bad' : 'warn' } : null
+}
+
+const summaryValues = (map: unknown) => (isPlainRecord(map) ? Object.keys(map).sort().map(k => map[k]) : [])
+
+/** Calm invariant: only a collapsed Workstream in the `attention` state gets a one-line subtitle. */
+export function collapsedWorkstreamAttentionSubtitle(p: { open: boolean; state: string; wsCards: Card[]; meta: WorkstreamMeta | null | undefined }): AttentionSubtitle | null {
+  if (p.open || p.state !== 'attention') return null
+  const cards = p.wsCards.filter(c => isAttention(c, p.wsCards))
+  const text = attentionHeadline(cards, [...summaryValues(p.meta?.panel_summaries), ...summaryValues(p.meta?.gate_summaries)], [])
+  if (!text) return null
+  const bad = cards.some(c => cardAttn(c, true, isUnresolvedReject(c, p.wsCards)) === 'bad')
+  return { text, tone: bad || !cards.length ? 'bad' : 'warn' }
+}
+
+/** `workstream_names` of every `GET /trail` payload, later pages winning (each name is re-checked on read). */
+export function workstreamNamesOf(...payloads: unknown[]): Record<string, unknown> {
+  return Object.assign({}, ...payloads.map(p => fieldOf(p, 'workstream_names')).filter(isPlainRecord))
+}
+
+/** The Decisions tab workstream label: its human name when ready, else the caller's slug label. */
+export function trailWorkstreamLabel(tenant: string | null | undefined, names: unknown, fallback: string): string {
+  return (tenant && servedLine(own(names, tenant), MAX_NAME_CHARS)) || fallback
+}
+
+/** `matchesTrailQuery` that also matches the row's human workstream name (a withheld row matches nothing). */
+export function matchesTrailQueryWithNames(d: TrailDecision | null | undefined, q: unknown, names: unknown): boolean {
+  if (matchesTrailQuery(d, q)) return true
+  const needle = String(q ?? '').trim().toLowerCase()
+  if (!d || mentionsHoldout(needle) || [d.decision, d.why, d.result].some(renderedMentionsHoldout)) return false
+  const name = trailWorkstreamLabel(d.tenant, names, '')
+  return !!name && name.toLowerCase().includes(needle)
+}
+
+/** A row predicate whose free-text query goes through `matchesTrailQueryWithNames`. */
+export function withNameSearch(pred: (d: TrailDecision, f: TrailFilters) => boolean, names: unknown): (d: TrailDecision, f: TrailFilters) => boolean {
+  return (d, f) => pred(d, { ...f, q: '' }) && matchesTrailQueryWithNames(d, f.q, names)
+}

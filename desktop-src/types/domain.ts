@@ -69,6 +69,27 @@ export interface Card {
   arena_vendor?: string | null
   arena_target?: string | null
   workstream_kind?: string | null
+  /** Opt-in `factonio_summary` name (substantive cards only; Verify cards are always null). */
+  display_title?: string | null
+  attention_summary?: AttentionSummary | null
+  watchdog_alert?: WatchdogAlert | null
+}
+
+/** A plain-English `{headline, detail}` from `summaries.db` (re-checked before display). */
+export interface AttentionText {
+  headline?: string | null
+  detail?: string | null
+}
+
+export interface AttentionSummary extends AttentionText {
+  kind?: string | null
+}
+
+/** A Watchdog stall alert summary; `raw_reason` keeps the deterministic diagnostic. */
+export interface WatchdogAlert extends AttentionText {
+  kind?: string | null
+  raw_reason?: string | null
+  updated_at?: number | null
 }
 
 /** Status counts returned beside the cards (`_empty_counts` + derived totals). */
@@ -82,6 +103,14 @@ export interface WorkstreamMeta {
   report_exists?: boolean | null
   /** Newest Automated Checks receipt per target (barrier-scrubbed; older backends omit it). */
   deterministic_gates?: JsonValue[] | null
+  /** Opt-in `factonio_summary` fields (absent or empty while the slot is Off). */
+  display_name?: string | null
+  /** Unit names keyed by `stable_unit_key` (`unit:<slug>` / `card:<id>` / `pr:<repo>#<n>` / `local:<branch>`). */
+  unit_names?: Dict<string> | null
+  /** Panel disagreement summaries keyed by panel id. */
+  panel_summaries?: Dict<AttentionText> | null
+  /** Merge Gate hold summaries keyed by `<repo_lower>#<pr_number>`. */
+  gate_summaries?: Dict<AttentionText> | null
 }
 
 /** Arena summary row (`list_arena_summaries`). */
@@ -130,6 +159,8 @@ export interface TrailPayload {
   decisions?: TrailDecision[] | null
   summary?: JsonObject | null
   filters?: JsonObject | null
+  /** Opt-in human-readable workstream names keyed by tenant. */
+  workstream_names?: Dict<string> | null
 }
 
 /** One `trail --audit` finding. */

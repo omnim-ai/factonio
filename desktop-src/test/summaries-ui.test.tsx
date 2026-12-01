@@ -1,0 +1,277 @@
+// Opt-in `factonio_summary` UI: the Settings Summary row (Off vs configured), human-readable
+// Workstream / Unit / Card names, attention-only collapsed subtitles (calm rows stay one line),
+// plain-English callouts, the Card Drawer's Raw details & diagnostics, and Decisions tab names.
+import { describe, expect, test } from 'bun:test'
+import type { HostNode, Mounted } from './harness'
+import { byAttr, byCls, env, expand, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPage, mountPane, normText, openDrawer, selectStage, unitByKey } from './harness'
+
+const T = 'acme-oauth-refresh'
+const CALM = 'acme-docs-sweep'
+const H = 'hold' + 'out'
+const at = (s: number) => 1_800_000_000 + s
+const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
+const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
+const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const att = (headline: string, detail: string) => ({ headline, detail })
+
+const BLOCKED = c({
+  id: 't_b118', phase: 'implement', status: 'blocked', block_reason: 'Worker stalled; raw log: no git activity after test failure', pr: pr(118), at: 1,
+  title: '[implement] PR 118 Unit 2: refresh-mutex', display_title: 'Refresh mutex and retry backoff', summary: 'FAIL: test_refresh_race',
+  attention_summary: { ...att('Build stalled after a failing refresh test', 'The worker stopped after test_refresh_race failed. Fix the race and re-run the Build.'), kind: 'card_attention' },
+})
+const CALM_CARDS = [
+  c({ id: 't_c1', tenant: CALM, phase: 'implement', title: '[implement] Docs sweep', pr: pr(120), at: 2 }),
+  c({ id: 't_c1d', tenant: CALM, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check', pr: pr(120), parents: ['t_c1'], at: 3, display_title: 'Never shown' }),
+]
+const WS = {
+  [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], display_name: 'OAuth token refresh reliability', unit_names: { 'card:t_b118': 'Refresh mutex and retry backoff' }, panel_summaries: {}, gate_summaries: {} },
+  [CALM]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], display_name: 'Docs sweep', unit_names: { 'card:t_c1': 'Calm docs unit' } },
+}
+
+function mountSidebar(cards: unknown[], workstreams: unknown = WS): Mounted {
+  env.queryData = {
+    cards: { data: { cards, workstreams }, isLoading: false, isError: false },
+    trail: { data: { decisions: [] }, isLoading: false, isError: false },
+  }
+  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+}
+
+const section = (tree: unknown, tenant: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant, `section ${tenant}`)
+const subtitles = (node: unknown) => findAll(node, byAttr('data-role', 'attention-subtitle')).map(h => ({ text: normText(h.node), tone: h.node.props['data-tone'], id: h.node.props['id'] }))
+const toggleWs = (m: Mounted, tree: unknown, tenant: string) => {
+  fire(find(section(tree, tenant), byAttr('data-action', 'toggle-ws')))
+  return m.render()
+}
+
+// Imported after the harness has mocked the host modules.
+const { PhaseModelsTable } = await import('../views/settings/PhaseModelsTable')
+
+describe('Settings Summary row', () => {
+  const row = (models: unknown) => {
+    const tree = expand(PhaseModelsTable({ models: models as never }))
+    const rows = findAll(tree, n => n.type === 'tr').slice(1).map(h => h.node)
+    return { rows, summary: rows[rows.length - 1]! }
+  }
+  test('six rows; unset Summary reads a dashed Off pill, never the profile default', () => {
+    const { rows, summary } = row({ summary: { phase: 'summary', provider: null, model: null, source: 'off' } })
+    expect(rows.map(r => normText(findAll(r, n => n.type === 'td')[0]!.node))).toEqual(['define', 'design', 'build', 'verify', 'watchdog', 'summary'])
+    const cell = findAll(summary, n => n.type === 'td')[1]!.node
+    expect([cell.props['data-off'], cell.props['data-unset'], cell.props['title']]).toEqual(['true', 'true', 'off'])
+    expect(normText(get(cell, hasCls('fc-model-off')))).toBe('Off (not configured)')
+    expect(normText(rows[4]!)).toContain('(profile default)')
+    fire(find(summary, n => n.type === 'button'))
+    expect(env.navigations.pop()).toBe('/settings?tab=config:model&aux=factonio_summary')
+  })
+  test('a configured Summary renders like every other phase', () => {
+    const { summary } = row({ summary: { provider: 'openrouter', model: 'google/gemini-2.5-flash-lite', source: 'auxiliary.factonio_summary' } })
+    const cell = findAll(summary, n => n.type === 'td')[1]!.node
+    expect([cell.props['data-off'], cell.props['data-unset'], normText(cell)]).toEqual([undefined, undefined, 'openrouter/google/gemini-2.5-flash-lite'])
+    expect(find(cell, hasCls('fc-model-off'))).toBeNull()
+  })
+})
+
+describe('Sidebar names and collapsed attention subtitles', () => {
+  test('human-readable workstream and unit names keep raw slug / ref / title in tooltips', () => {
+    const m = mountSidebar([BLOCKED, ...CALM_CARDS])
+    const tree = expandDisclosures(m, m.render())
+    const sec = section(tree, T)
+    const label = get(sec, byCls('fc-sb-ws-label'))
+    expect([normText(label), label.props['data-human-name']]).toEqual(['OAuth token refresh reliability', 'true'])
+    expect(get(sec, byAttr('data-action', 'toggle-ws')).props['title']).toBe(`OAuth token refresh reliability · ${T}`)
+    expect(sec.props['aria-label']).toStartWith('OAuth token refresh reliability workstream')
+    const head = get(unitByKey(tree, 'pr:acme/api#118'), byCls('fc-sb-unit-head'))
+    expect(normText(get(head, byCls('fc-sb-unit-title')))).toBe('Refresh mutex and retry backoff')
+    expect(normText(get(head, byCls('fc-sb-unit-refrow')))).toBe('#118')
+    expect(String(head.props['title'])).toContain('#118')
+  })
+
+  test('calm invariant: open, running and completed rows render zero subtitles', () => {
+    const m = mountSidebar([BLOCKED, ...CALM_CARDS])
+    let tree = m.render()
+    // Attention workstreams open by default; the calm completed one is collapsed with no subtitle.
+    expect(section(tree, T).props['data-open']).toBe('true')
+    expect(section(tree, CALM).props['data-open']).toBe('false')
+    expect(subtitles(tree)).toEqual([])
+    tree = expandDisclosures(m, tree)
+    expect(subtitles(tree)).toEqual([])
+    // Collapsing the calm unit and workstream still adds nothing.
+    fire(find(unitByKey(tree, 'pr:acme/api#120'), byAttr('data-action', 'toggle-unit')))
+    tree = toggleWs(m, m.render(), CALM)
+    expect(subtitles(section(tree, CALM))).toEqual([])
+  })
+
+  test('a collapsed attention workstream and unit show one headline linked from the toggle', () => {
+    const m = mountSidebar([BLOCKED, ...CALM_CARDS])
+    let tree = expandDisclosures(m, m.render())
+    fire(find(unitByKey(tree, 'pr:acme/api#118'), byAttr('data-action', 'toggle-unit')))
+    tree = m.render()
+    const unit = unitByKey(tree, 'pr:acme/api#118')
+    const sub = subtitles(unit)
+    expect(sub.map(s => [s.text, s.tone])).toEqual([['Build stalled after a failing refresh test', 'bad']])
+    expect(get(unit, byCls('fc-sb-unit-head')).props['aria-describedby']).toBe(sub[0]!.id)
+    // Clicking the subtitle expands the unit again.
+    fire(find(unit, byCls('fc-sb-attn-sub')))
+    tree = m.render()
+    expect(subtitles(unitByKey(tree, 'pr:acme/api#118'))).toEqual([])
+    tree = toggleWs(m, tree, T)
+    const ws = subtitles(section(tree, T))
+    expect(ws.map(s => [s.text, s.tone])).toEqual([['Build stalled after a failing refresh test', 'bad']])
+    expect(get(section(tree, T), byAttr('data-action', 'toggle-ws')).props['aria-describedby']).toBe(ws[0]!.id)
+  })
+
+  test('with summaries Off the collapsed subtitle falls back to the raw block reason', () => {
+    const raw = { ...BLOCKED, display_title: null, attention_summary: null }
+    const m = mountSidebar([raw], { [T]: { kind: 'feature' } })
+    const tree = toggleWs(m, m.render(), T)
+    const sec = section(tree, T)
+    expect(normText(get(sec, byCls('fc-sb-ws-label')))).toBe(T)
+    expect(subtitles(sec).map(s => s.text)).toEqual(['Worker stalled; raw log: no git activity after test failure'])
+  })
+
+  test('tainted names and summaries fail closed to deterministic text', () => {
+    const bad = { ...BLOCKED, display_title: `${H} plan`, attention_summary: att(`${H} reason`, 'x') }
+    const m = mountSidebar([bad], { [T]: { kind: 'feature', display_name: `${H} name`, unit_names: { 'card:t_b118': `${H}` } } })
+    const tree = toggleWs(m, m.render(), T)
+    expect(JSON.stringify(tree)).not.toMatch(/holdout/i)
+    expect(subtitles(section(tree, T)).map(s => s.text)).toEqual(['Worker stalled; raw log: no git activity after test failure'])
+  })
+})
+
+describe('Cards, callouts and Raw details & diagnostics', () => {
+  test('substantive cards show their name; the callout reads headline + detail; Verify cards stay deterministic', () => {
+    const m = mountSidebar([BLOCKED, ...CALM_CARDS])
+    let tree = openDrawer(m, m.render(), 't_b118')
+    const art = get(tree, n => n.type === 'article' && n.props['data-id'] === 't_b118')
+    const h4 = get(art, n => n.type === 'h4')
+    expect([normText(h4), h4.props['title']]).toEqual(['Refresh mutex and retry backoff', '[implement] PR 118 Unit 2: refresh-mutex'])
+    const callouts = findAll(art, hasCls('fc-sb-callout')).map(h => h.node)
+    expect(callouts.length).toBe(1)
+    const co = callouts[0]!
+    expect([co.props['data-kind'], co.props['data-summary']]).toEqual(['blocked', 'true'])
+    expect(normText(get(co, byCls('fc-sb-co-head')))).toBe('Build stalled after a failing refresh test')
+    expect(normText(get(co, byCls('fc-sb-co-detail')))).toBe('The worker stopped after test_refresh_race failed. Fix the race and re-run the Build.')
+    expect(get(co, byCls('fc-sb-callout-body')).props['title']).toBe('Worker stalled; raw log: no git activity after test failure')
+    // The worker summary moved into the collapsed raw disclosure with every raw failure field.
+    expect(find(art, byAttr('data-field', 'summary'))).toBeNull()
+    const raw = get(art, byAttr('data-field', 'raw-diagnostics'))
+    const details = get(raw, n => n.type === 'details')
+    expect(details.props['open']).toBeUndefined()
+    expect(normText(get(details, n => n.type === 'summary'))).toBe('Raw details & diagnostics')
+    expect(findAll(details, n => n.type === 'dd').map(h => [h.node.props['data-raw'], normText(h.node)])).toEqual([
+      ['title', '[implement] PR 118 Unit 2: refresh-mutex'],
+      ['block-reason', 'Worker stalled; raw log: no git activity after test failure'],
+      ['summary', 'FAIL: test_refresh_race'],
+    ])
+    tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#120', 'code')
+    const verify = get(tree, n => n.type === 'article' && n.props['data-id'] === 't_c1d')
+    expect(normText(get(verify, n => n.type === 'h4'))).toBe('Code Check')
+  })
+
+  test('cards without summaries keep the Worker summary row and no disclosure', () => {
+    const plain = { ...BLOCKED, display_title: null, attention_summary: null }
+    const m = mountSidebar([plain], { [T]: { kind: 'feature' } })
+    const tree = openDrawer(m, m.render(), 't_b118')
+    const art = get(tree, n => n.type === 'article' && n.props['data-id'] === 't_b118')
+    expect(normText(get(art, byAttr('data-field', 'summary')))).toBe('FAIL: test_refresh_race')
+    expect(find(art, byAttr('data-field', 'raw-diagnostics'))).toBeNull()
+    expect(find(art, byCls('fc-sb-co-head'))).toBeNull()
+  })
+
+  test('a Watchdog alert on a running card renders a watchdog callout and keeps the raw reason', () => {
+    const run = c({ id: 't_run', phase: 'implement', status: 'running', pr: pr(121), title: '[implement] Rate limits', at: 1, watchdog_alert: { kind: 'silent_start', ...att('Worker silent for 18m', 'No side effects since start. Check the worker log.'), raw_reason: 'no side effects 1080s', updated_at: at(2) }, attention_summary: { ...att('Worker silent for 18m', 'No side effects since start. Check the worker log.'), kind: 'watchdog_alert' } })
+    const m = mountSidebar([run], { [T]: { kind: 'feature' } })
+    const tree = openDrawer(m, m.render(), 't_run')
+    const art = get(tree, n => n.type === 'article' && n.props['data-id'] === 't_run')
+    const co = get(art, hasCls('fc-sb-callout'))
+    expect([co.props['data-kind'], normText(get(co, byCls('fc-sb-kind')))]).toEqual(['watchdog', 'Watchdog'])
+    const raws = findAll(get(art, n => n.type === 'details'), n => n.type === 'dd').map(h => h.node.props['data-raw'])
+    expect(raws).toEqual(['title', 'watchdog'])
+  })
+})
+
+describe('Panel disagreement and Merge Gate hold summaries', () => {
+  const impl = c({ id: 't_68i', phase: 'implement', title: '[implement] Retry declined captures', pr: pr(68), at: 1 })
+  const lane = (id: string, vendor: string, verdict: string) => c({ id, phase: 'verify-diff', verdict, title: `[verify-diff] Code Check · ${vendor} lane`, pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: vendor, provider: vendor, at: 2, summary: verdict === 'reject' ? 'Retry loop re-captures without the idempotency key.' : null })
+  const cards = [impl, lane('t_68da', 'anthropic', 'pass'), lane('t_68do', 'openai', 'reject')]
+  const meta = (o: Record<string, unknown>) => ({ [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], ...o } })
+
+  test('PanelStrip renders the ready panel summary as headline + detail', () => {
+    const m = mountSidebar(cards, meta({ panel_summaries: { vp_3c19e0: att('Vendors split on idempotency', 'Anthropic passed while OpenAI rejected. Address the objection and re-evaluate.') } }))
+    const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#68', 'code')
+    // Every lane card renders, so the panel collapses to its inline footer; the summary sits on top of it.
+    const foot = get(tree, byCls('fc-sb-panel-foot'))
+    const dis = get(foot, n => hasCls('fc-sb-callout')(n) && n.props['data-kind'] === 'disagree')
+    expect(dis.props['data-summary']).toBe('true')
+    expect(normText(get(dis, byCls('fc-sb-co-head')))).toBe('Vendors split on idempotency')
+    expect(normText(get(dis, byCls('fc-sb-co-detail')))).toBe('Anthropic passed while OpenAI rejected. Address the objection and re-evaluate.')
+    // Without a summary the footer keeps its deterministic single row.
+    const off = mountSidebar(cards, meta({}))
+    const plainTree = selectStage(off, expandDisclosures(off, off.render()), 'pr:acme/api#68', 'code')
+    expect(find(get(plainTree, byCls('fc-sb-panel-foot')), hasCls('fc-sb-callout'))).toBeNull()
+  })
+
+  test('the Merge Gate view shows a ready hold summary only for an unmerged PR unit', () => {
+    const gateMeta = { gate_summaries: { 'acme/api#68': att('Merge Gate held: CI is red', 'Two required checks failed on the exact head. Fix them and re-run the gate.') } }
+    let m = mountSidebar(cards, meta(gateMeta))
+    let tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#68', 'gate')
+    const hold = get(unitByKey(tree, 'pr:acme/api#68'), n => n.props['data-kind'] === 'gate')
+    expect(normText(get(hold, byCls('fc-sb-kind')))).toBe('Merge Gate')
+    expect(normText(get(hold, byCls('fc-sb-co-detail')))).toBe('Two required checks failed on the exact head. Fix them and re-run the gate.')
+    m = mountSidebar(cards, meta({ ...gateMeta, merged_prs: [{ repo: 'acme/api', number: 68 }] }))
+    tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#68', 'gate')
+    expect(find(unitByKey(tree, 'pr:acme/api#68'), n => n.props['data-kind'] === 'gate')).toBeNull()
+  })
+
+  test('Automated Checks stay deterministic', () => {
+    const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
+    const receipt = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
+    const m = mountSidebar(cards, meta({ deterministic_gates: [receipt], gate_summaries: { 'acme/api#68': att('Gate held', 'Detail.') }, panel_summaries: { vp_3c19e0: att('Split', 'Detail.') } }))
+    const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#68', 'checks')
+    const detail = get(unitByKey(tree, 'pr:acme/api#68'), byCls('fc-sb-detail'))
+    expect(detail.props['data-stage']).toBe('checks')
+    expect(find(detail, byCls('fc-sb-co-head'))).toBeNull()
+    expect(normText(detail)).not.toContain('Gate held')
+  })
+})
+
+describe('Decisions tab workstream names', () => {
+  const NAMES = { [T]: 'OAuth token refresh reliability' }
+  const row = (id: string, tenant: string, why: string) => ({ id, ts: '2027-03-01T00:00:00Z', tenant, repo_slug: 'acme-api', phase: 'verify', card_id: 't_x', actor: 'orchestrator', decision: 'panel_consensus', why, evidence: {}, result: 'reject', supersedes_id: null, superseded_by: [], is_superseded: false })
+  const DECISIONS = [row('d_000000000001', T, 'OpenAI rejected the TTL guard.'), row('d_000000000002', 'legacy-cleanup', 'Historical row.')]
+  function mountTrail(names: unknown = NAMES): Mounted {
+    env.queryData = { trail: { data: { decisions: DECISIONS, summary: { total: 2, by_tenant: { [T]: 1, 'legacy-cleanup': 1 } }, workstream_names: names }, isLoading: false, isError: false } }
+    return mountPage('decisions')
+  }
+  const wsSelect = (tree: unknown) => get(tree, byAttr('id', 'fc-trail-ws'))
+  const visibleIds = (tree: unknown) => findAll(tree, n => n.type === 'li' && typeof n.props['data-id'] === 'string').map(h => h.node.props['data-id'])
+
+  test('the Workstream select lists human names with the raw slug as option title', () => {
+    const tree = mountTrail().render()
+    const opts = findAll(wsSelect(tree), n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node), h.node.props['title'] ?? null])
+    expect(opts).toEqual([['', 'All workstreams', null], [T, 'OAuth token refresh reliability', T], ['legacy-cleanup', 'legacy-cleanup', 'legacy-cleanup']])
+  })
+
+  test('search matches the human name and the raw slug; ws chips show the name with the slug tooltip', () => {
+    const m = mountTrail()
+    let tree = m.render()
+    const search = (q: string) => {
+      const input = get(tree, byAttr('id', 'fc-dh-q'))
+      ;(input.props['onChange'] as (e: unknown) => void)({ target: { value: q } })
+      tree = m.render()
+      return tree
+    }
+    expect(visibleIds(search('token refresh'))).toContain('d_000000000001')
+    expect(visibleIds(tree)).not.toContain('d_000000000002')
+    const chip = find(tree, n => n.props['data-ev'] === 'tenant')
+    expect(chip && [chip.node.props['data-human-name'], chip.node.props['title'], normText(get(chip.node, byCls('fc-chip-t')))]).toEqual(['true', T, 'OAuth token refresh reliability'])
+    expect(visibleIds(search('legacy-cleanup'))).toContain('d_000000000002')
+    const slugChip = find(tree, n => n.props['data-ev'] === 'tenant')
+    expect(slugChip && [slugChip.node.props['data-human-name'], find(slugChip.node, byCls('fc-chip-t'))]).toEqual([undefined, null])
+    expect(visibleIds(search(H))).toEqual([])
+  })
+
+  test('without names the select falls back to slugs', () => {
+    const tree = mountTrail(null).render()
+    expect(findAll(wsSelect(tree), n => n.type === 'option').map(h => normText(h.node))).toEqual(['All workstreams', T, 'legacy-cleanup'])
+  })
+})

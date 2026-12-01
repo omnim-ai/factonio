@@ -75,7 +75,7 @@ const spanText = (spans: readonly InlineSpan[]) => spans.map(s => s.text).join('
 
 // Dropping backticks can join `hold`out into a restricted word, so the barrier is rechecked on the
 // rendered text as a whole (the word may straddle prose and code runs), never per span.
-const renderedMentionsHoldout = (v: unknown) => typeof v === 'string' && mentionsHoldout(spanText(parseInlineCodeSpans(v)))
+export const renderedMentionsHoldout = (v: unknown) => typeof v === 'string' && mentionsHoldout(spanText(parseInlineCodeSpans(v)))
 
 // Trim the title's outer edges, drop prose emptied by trimming, and capitalize a leading word.
 function finishTitle(spans: InlineSpan[]): InlineSpan[] {

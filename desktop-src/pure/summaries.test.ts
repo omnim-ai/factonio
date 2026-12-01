@@ -1,0 +1,318 @@
+import { describe, expect, test } from 'bun:test'
+import fc from 'fast-check'
+import type { Card, TrailDecision, TrailFilters } from '../types/domain'
+import {
+  MAX_DETAIL_CHARS, MAX_HEADLINE_CHARS, MAX_NAME_CHARS, SUMMARY_OFF_LABEL, attentionSummaryOf, cardDisplayTitle, clipLine,
+  collapsedUnitAttentionSubtitle, collapsedWorkstreamAttentionSubtitle, enhanceCardCallouts, formatSlotModelLabel,
+  matchesTrailQueryWithNames, rawDiagnostics, servedLine, summaryAt, trailWorkstreamLabel, unitGateSummary, workstreamNamesOf, unitDisplayTitle, unitStableKey, withNameSearch, workstreamDisplayName,
+} from './summaries'
+
+// Deterministic: every property runs with a fixed seed.
+const FC = { seed: 1131, numRuns: 100 } as const
+const H = 'hold' + 'out'
+const card = (o: Partial<Card> & { id?: string } = {}): Card => ({ id: 't_1', ...o }) as Card
+const att = (headline: string, detail = 'Fix it and re-run the build.') => ({ headline, detail })
+
+describe('constants', () => {
+  test('length budgets match summaries/core.py', () => {
+    expect([MAX_NAME_CHARS, MAX_HEADLINE_CHARS, MAX_DETAIL_CHARS]).toEqual([55, 80, 320])
+    expect(SUMMARY_OFF_LABEL).toBe('Off (not configured)')
+  })
+})
+
+describe('servedLine', () => {
+  test('trims and accepts a clean single line up to the budget (code points)', () => {
+    expect(servedLine('  Retry backoff  ', 55)).toBe('Retry backoff')
+    expect(servedLine('a'.repeat(5), 5)).toBe('aaaaa')
+    expect(servedLine('😀'.repeat(5), 5)).toBe('😀'.repeat(5))
+    expect(servedLine('a b', 3)).toBe('a b')
+  })
+  test('rejects non-strings, blanks, overlong, multi-line, control and separator characters, and the barrier', () => {
+    for (const v of [null, undefined, 3, true, {}, ['x'], '', '   ']) expect(servedLine(v, 55)).toBeNull()
+    expect(servedLine('a'.repeat(6), 5)).toBeNull()
+    for (const v of ['a\nb', 'a\tb', 'a\u0000b', 'a\u200bb', 'a\u00a0b', 'a\u2028b', `see ${H}/x`, 'HOLDOUT']) expect(servedLine(v, 55)).toBeNull()
+  })
+  test('property: a served line is trimmed, bounded and barrier-clean', () => {
+    fc.assert(fc.property(fc.string({ maxLength: 70 }), s => {
+      const out = servedLine(s, 55)
+      return out === null || (out === out.trim() && out.length > 0 && [...out].length <= 55 && !/holdout/i.test(out) && !/[\n\t]/.test(out))
+    }), FC)
+  })
+})
+
+describe('formatSlotModelLabel', () => {
+  test('the Summary slot reads Off until a model is configured', () => {
+    expect(formatSlotModelLabel('summary', { source: 'off', provider: null, model: null })).toEqual({ text: SUMMARY_OFF_LABEL, off: true })
+    expect(formatSlotModelLabel('summary', null)).toEqual({ text: SUMMARY_OFF_LABEL, off: true })
+    expect(formatSlotModelLabel('summary', { source: 'off', model: 'x' })).toEqual({ text: SUMMARY_OFF_LABEL, off: true })
+    expect(formatSlotModelLabel('summary', { source: 'auxiliary.factonio_summary', provider: 'openrouter', model: 'gemini' })).toEqual({ text: 'openrouter/gemini', off: false })
+  })
+  test('every other phase keeps the profile default label', () => {
+    expect(formatSlotModelLabel('watchdog', { source: 'off' })).toEqual({ text: '(profile default)', off: false })
+    expect(formatSlotModelLabel('define', undefined)).toEqual({ text: '(profile default)', off: false })
+    expect(formatSlotModelLabel('define', { provider: 'a', model: 'b' })).toEqual({ text: 'a/b', off: false })
+  })
+})
+
+describe('workstreamDisplayName', () => {
+  test('reads a clean display_name of the tenant (own keys only)', () => {
+    const ws = { acme: { display_name: ' OAuth token refresh ' }, bad: { display_name: `${H} plan` }, long: { display_name: 'x'.repeat(56) } }
+    expect(workstreamDisplayName(ws, 'acme')).toBe('OAuth token refresh')
+    expect(workstreamDisplayName(ws, 'bad')).toBeNull()
+    expect(workstreamDisplayName(ws, 'long')).toBeNull()
+    expect(workstreamDisplayName(ws, 'missing')).toBeNull()
+    expect(workstreamDisplayName(ws, 'constructor')).toBeNull()
+    expect(workstreamDisplayName(null, 'acme')).toBeNull()
+    expect(workstreamDisplayName([], 'acme')).toBeNull()
+  })
+})
+
+describe('unitStableKey', () => {
+  const build = (id: string, created_at: number, o: Partial<Card> = {}) => card({ id, phase: 'implement', created_at, ...o })
+  test('a stamped unit slug wins (from any delivery card)', () => {
+    expect(unitStableKey({ kind: 'pr', repo: 'a/b', number: 3, cards: [build('t_b', 2), card({ id: 't_v', phase: 'verify-diff', unit: ' auth-unit ' })] })).toBe('unit:auth-unit')
+    // A framing card's slug, a blank slug and a slug with whitespace never count.
+    expect(unitStableKey({ cards: [card({ id: 't_d', phase: 'define', unit: 'spec' }), build('t_b', 1, { unit: 'two words' })] })).toBe('card:t_b')
+    expect(unitStableKey({ cards: [build('t_b', 1, { unit: '  ' })] })).toBe('card:t_b')
+    expect(unitStableKey({ cards: [build('t_b', 1, { unit: 'impl-slug' })] })).toBe('unit:impl-slug')
+    expect(unitStableKey({ kind: 'pr', repo: 'a/b', number: 1, cards: [card({ id: 't_bb', phase: 'verify-blackbox', unit: 'bb-slug' })] })).toBe('unit:bb-slug')
+  })
+  test('else the earliest Build card id (ties keep list order)', () => {
+    expect(unitStableKey({ kind: 'pr', repo: 'A/B', number: 7, cards: [build('t_late', 9), build('t_root', 1), card({ id: 't_v', phase: 'verify-diff', created_at: 0 })] })).toBe('card:t_root')
+    expect(unitStableKey({ cards: [build('t_a', 4), build('t_b', 4)] })).toBe('card:t_a')
+    expect(unitStableKey({ cards: [build('t_a', 5), build('t_b', 4)] })).toBe('card:t_b')
+    expect(unitStableKey({ cards: [null, undefined, build('t_x', 2)] })).toBe('card:t_x')
+  })
+  test('else the PR or local branch of a unit with no Build card', () => {
+    expect(unitStableKey({ kind: 'pr', repo: 'Acme/API', number: 12, cards: [] })).toBe('pr:acme/api#12')
+    expect(unitStableKey({ kind: 'pr', repo: 'acme/api', number: 0, cards: [] })).toBeNull()
+    expect(unitStableKey({ kind: 'pr', repo: '', number: 3, cards: [] })).toBeNull()
+    expect(unitStableKey({ kind: 'local', repo: 'acme/api', number: 3, branch: 'feat/x', cards: [] })).toBe('local:feat/x')
+    expect(unitStableKey({ kind: 'local', branch: 'feat x' })).toBeNull()
+    expect(unitStableKey({ kind: 'card', branch: 'feat/x', repo: 'a/b', number: 2 })).toBeNull()
+    expect(unitStableKey({ kind: 'pr', repo: 'a/b', number: 2, cards: [card({ id: 'bad id', phase: 'implement' })] })).toBe('pr:a/b#2')
+  })
+  test('property: the key is invariant across the pre-PR -> local branch -> PR lifecycle', () => {
+    fc.assert(fc.property(fc.stringMatching(/^t_[a-z0-9]{1,8}$/), fc.integer({ min: 1, max: 999 }), (id, n) => {
+      const cards = [build(id, 1)]
+      const keys = [{ kind: 'card', cards }, { kind: 'local', branch: 'feat/x', cards }, { kind: 'pr', repo: 'acme/api', number: n, cards }].map(unitStableKey)
+      return keys.every(k => k === `card:${id}`)
+    }), FC)
+  })
+})
+
+describe('unitDisplayTitle', () => {
+  const unit = { kind: 'pr', repo: 'acme/api', number: 4, cards: [card({ id: 't_b', phase: 'implement', created_at: 1 })] }
+  test('looks the stable key up in unit_names', () => {
+    expect(unitDisplayTitle(unit, { 'card:t_b': 'Refresh mutex and retry backoff' })).toBe('Refresh mutex and retry backoff')
+    expect(unitDisplayTitle(unit, { 'pr:acme/api#4': 'Other' })).toBeNull()
+    expect(unitDisplayTitle(unit, { 'card:t_b': 'x'.repeat(56) })).toBeNull()
+    expect(unitDisplayTitle(unit, null)).toBeNull()
+    expect(unitDisplayTitle({ kind: 'unlinked', cards: [] }, { 'null': 'x' })).toBeNull()
+  })
+})
+
+describe('cardDisplayTitle', () => {
+  test('substantive cards show their display title; Verify cards never do', () => {
+    expect(cardDisplayTitle(card({ phase: 'implement', display_title: 'Add session revocation' }))).toBe('Add session revocation')
+    expect(cardDisplayTitle(card({ phase: 'define', display_title: ' Spec ' }))).toBe('Spec')
+    for (const phase of ['verify-diff', 'verify-blackbox', 'verify-formal']) expect(cardDisplayTitle(card({ phase, display_title: 'Name' }))).toBeNull()
+    expect(cardDisplayTitle(card({ phase: 'custom', title: '[Verify:diff] x', display_title: 'Name' }))).toBeNull()
+    expect(cardDisplayTitle(card({ phase: 'custom', title: '[verify] x', display_title: 'Name' }))).toBeNull()
+    expect(cardDisplayTitle(card({ phase: 'custom', title: 'Verify x', display_title: 'Name' }))).toBe('Name')
+    expect(cardDisplayTitle(card({ phase: 'implement', display_title: `${H} name` }))).toBeNull()
+    expect(cardDisplayTitle(card({ phase: 'implement' }))).toBeNull()
+    expect(cardDisplayTitle(null)).toBeNull()
+  })
+})
+
+describe('attentionSummaryOf', () => {
+  test('both fields must be clean and within budget', () => {
+    expect(attentionSummaryOf(att(' Blocked on token ', ' Add a guard. '))).toEqual({ headline: 'Blocked on token', detail: 'Add a guard.' })
+    expect(attentionSummaryOf(att('h'.repeat(80), 'd'.repeat(320)))).toEqual({ headline: 'h'.repeat(80), detail: 'd'.repeat(320) })
+    expect(attentionSummaryOf(att('h'.repeat(81)))).toBeNull()
+    expect(attentionSummaryOf(att('h', 'd'.repeat(321)))).toBeNull()
+    expect(attentionSummaryOf(att('h', ''))).toBeNull()
+    expect(attentionSummaryOf(att('', 'd'))).toBeNull()
+    expect(attentionSummaryOf(att('h', `${H} said no`))).toBeNull()
+    expect(attentionSummaryOf(['h', 'd'])).toBeNull()
+    expect(attentionSummaryOf(null)).toBeNull()
+    expect(attentionSummaryOf('h')).toBeNull()
+  })
+})
+
+describe('rawDiagnostics', () => {
+  const raw = { title: '[implement] PR 3 Unit 2: fix', block_reason: 'raw block', last_error: ' ', summary: 'FAIL: x', watchdog_alert: { ...att('Stalled'), raw_reason: 'no side effects 18m' } }
+  test('no summary: nothing moves', () => {
+    expect(rawDiagnostics(card({ ...raw, watchdog_alert: null }))).toEqual({ failure: false, fields: [] })
+    expect(rawDiagnostics(card({ title: 't', attention_summary: att('h'.repeat(81)) }))).toEqual({ failure: false, fields: [] })
+  })
+  test('a name only keeps the original title', () => {
+    expect(rawDiagnostics(card({ ...raw, phase: 'implement', display_title: 'Fix', watchdog_alert: null }))).toEqual({ failure: false, fields: [['title', 'Original title', '[implement] PR 3 Unit 2: fix']] })
+  })
+  test('a summarized failure moves every non-blank raw failure field', () => {
+    expect(rawDiagnostics(card(raw))).toEqual({ failure: true, fields: [
+      ['title', 'Original title', '[implement] PR 3 Unit 2: fix'], ['block-reason', 'Raw block reason', 'raw block'],
+      ['watchdog', 'Watchdog raw reason', 'no side effects 18m'], ['summary', 'Worker summary', 'FAIL: x'],
+    ] })
+    expect(rawDiagnostics(card({ attention_summary: att('Rejected'), last_error: 'boom', title: null }))).toEqual({ failure: true, fields: [['error', 'Raw error', 'boom']] })
+  })
+})
+
+describe('summaryAt / unitGateSummary', () => {
+  const gates = { 'acme/api#4': att('CI is red'), 'acme/api#5': att('h'.repeat(81)) }
+  test('summaryAt reads one ready own entry', () => {
+    expect(summaryAt({ vp_1: att('Split') }, 'vp_1')).toEqual({ headline: 'Split', detail: 'Fix it and re-run the build.' })
+    expect(summaryAt({ vp_1: att('Split') }, 'vp_2')).toBeNull()
+    expect(summaryAt({ vp_1: att('Split') }, null)).toBeNull()
+    expect(summaryAt({ vp_1: att('Split') }, '')).toBeNull()
+    expect(summaryAt(null, 'vp_1')).toBeNull()
+  })
+  test('unitGateSummary keys unmerged PR units by lower-cased repo and number', () => {
+    expect(unitGateSummary(gates, { kind: 'pr', repo: 'Acme/API', number: 4 })?.headline).toBe('CI is red')
+    expect(unitGateSummary(gates, { kind: 'pr', repo: 'acme/api', number: 4, merged: true })).toBeNull()
+    expect(unitGateSummary(gates, { kind: 'local', repo: 'acme/api', number: 4 })).toBeNull()
+    expect(unitGateSummary(gates, { kind: 'pr', repo: '', number: 4 })).toBeNull()
+    expect(unitGateSummary(gates, { kind: 'pr', repo: 'acme/api', number: '4' })).toBeNull()
+    expect(unitGateSummary(gates, { kind: 'pr', repo: 'acme/api', number: 5 })).toBeNull()
+  })
+})
+
+describe('enhanceCardCallouts', () => {
+  const blocked = { tone: 'danger', kind: 'blocked', text: 'raw reason' }
+  const error = { tone: 'danger', kind: 'error', text: 'raw error' }
+  test('without a summary the deterministic callouts pass through', () => {
+    expect(enhanceCardCallouts(card(), [blocked, error])).toEqual([{ ...blocked, headline: null, detail: null }, { ...error, headline: null, detail: null }])
+    expect(enhanceCardCallouts(card({ attention_summary: att('h'.repeat(81)) }), [blocked])).toEqual([{ ...blocked, headline: null, detail: null }])
+    expect(enhanceCardCallouts(card(), [])).toEqual([])
+  })
+  test('a card summary replaces every callout with one plain-English callout', () => {
+    const c = card({ attention_summary: { ...att('Missing expiry check', 'Add an expiry guard.'), kind: 'card_attention' } })
+    expect(enhanceCardCallouts(c, [blocked, error])).toEqual([{ tone: 'danger', kind: 'blocked', text: 'raw reason', headline: 'Missing expiry check', detail: 'Add an expiry guard.' }])
+    expect(enhanceCardCallouts(c, [])).toEqual([{ tone: 'warn', kind: 'attention', text: null, headline: 'Missing expiry check', detail: 'Add an expiry guard.' }])
+  })
+  test('a Watchdog summary is tagged watchdog', () => {
+    const c = card({ status: 'running', attention_summary: { ...att('Worker stalled for 18m'), kind: 'watchdog_alert' } })
+    expect(enhanceCardCallouts(c, [])).toEqual([{ tone: 'danger', kind: 'watchdog', text: null, headline: 'Worker stalled for 18m', detail: 'Fix it and re-run the build.' }])
+    expect(enhanceCardCallouts(c, [{ tone: 'warn', kind: 'needs input', text: 'q' }])[0]).toMatchObject({ tone: 'warn', kind: 'watchdog', text: 'q' })
+  })
+})
+
+describe('clipLine', () => {
+  test('folds whitespace, drops tainted text and ellipsizes past the budget', () => {
+    expect(clipLine('  a \n b\t c ', 80)).toBe('a b c')
+    expect(clipLine('abcdef', 6)).toBe('abcdef')
+    expect(clipLine('abcdefg', 6)).toBe('abcde…')
+    expect(clipLine('abcd  efg', 6)).toBe('abcd…')
+    for (const v of [null, 3, '', ' \n ', `${H}: nope`]) expect(clipLine(v, 6)).toBeNull()
+  })
+  test('property: never longer than the budget', () => {
+    fc.assert(fc.property(fc.string({ maxLength: 120 }), s => {
+      const out = clipLine(s, 80)
+      return out === null || ([...out].length <= 80 && out === out.trim() && !/\n/.test(out))
+    }), FC)
+  })
+})
+
+describe('collapsedUnitAttentionSubtitle', () => {
+  const blockedCard = card({ id: 't_b', status: 'blocked', block_reason: 'Need the staging token', phase: 'implement' })
+  const unit = (state: string, cards: Card[], tone: string | undefined = 'bad') => ({ state, tone, cards })
+  const sub = (o: Partial<Parameters<typeof collapsedUnitAttentionSubtitle>[0]>) => collapsedUnitAttentionSubtitle({ open: false, unit: unit('attention', [blockedCard]), wsCards: [blockedCard], panelSummary: null, gateSummary: null, fallbacks: [], ...o })
+  test('calm invariant: open, running, done, merged or queued units never get a subtitle', () => {
+    expect(sub({ open: true })).toBeNull()
+    for (const state of ['running', 'done', 'merged', 'queued', 'human', 'gate_wait']) expect(sub({ unit: unit(state, [blockedCard]) })).toBeNull()
+  })
+  test('a ready summary wins over the raw reason (Watchdog first)', () => {
+    const w = card({ ...blockedCard, watchdog_alert: att('Worker stalled'), attention_summary: att('Blocked on token') })
+    expect(sub({ unit: unit('attention', [w]), wsCards: [w] })).toEqual({ text: 'Worker stalled', tone: 'bad' })
+    const a = card({ ...blockedCard, attention_summary: att('Blocked on token') })
+    expect(sub({ unit: unit('attention', [a]), wsCards: [a], panelSummary: att('Panel split') })).toEqual({ text: 'Blocked on token', tone: 'bad' })
+    expect(sub({ panelSummary: att('Panel split'), gateSummary: att('CI red') })).toEqual({ text: 'Panel split', tone: 'bad' })
+    expect(sub({ gateSummary: att('CI red') })).toEqual({ text: 'CI red', tone: 'bad' })
+  })
+  test('else the raw block reason, error or caller fallback; needs_input reads warn', () => {
+    expect(sub({})).toEqual({ text: 'Need the staging token', tone: 'bad' })
+    const err = card({ id: 't_e', status: 'blocked', last_error: 'exit 1' })
+    expect(sub({ unit: unit('needs_input', [err], 'warn'), wsCards: [err] })).toEqual({ text: 'exit 1', tone: 'warn' })
+    const bare = card({ id: 't_r', status: 'blocked' })
+    expect(sub({ unit: { state: 'attention', tone: undefined, cards: [bare] }, wsCards: [bare], fallbacks: [null, 'Lanes disagree'] })).toEqual({ text: 'Lanes disagree', tone: 'warn' })
+    expect(sub({ unit: unit('attention', [bare]), wsCards: [bare] })).toBeNull()
+  })
+  test('only cards that need attention contribute', () => {
+    const calm = card({ id: 't_ok', status: 'done', last_error: 'old error', attention_summary: att('Old') })
+    expect(sub({ unit: unit('attention', [calm]), wsCards: [calm], fallbacks: ['Checks failed'] })).toEqual({ text: 'Checks failed', tone: 'bad' })
+  })
+  test('property: open units never get a subtitle', () => {
+    fc.assert(fc.property(fc.constantFrom('attention', 'needs_input', 'running', 'done'), fc.string(), (state, reason) => sub({ open: true, unit: unit(state, [card({ status: 'blocked', block_reason: reason })]) }) === null), FC)
+  })
+})
+
+describe('collapsedWorkstreamAttentionSubtitle', () => {
+  const ask = card({ id: 't_q', status: 'blocked', block_kind: 'needs_input', block_reason: 'Design paused: choose fallback' })
+  const hard = card({ id: 't_h', status: 'blocked', block_reason: 'Disk full' })
+  const ws = (o: Partial<Parameters<typeof collapsedWorkstreamAttentionSubtitle>[0]>) => collapsedWorkstreamAttentionSubtitle({ open: false, state: 'attention', wsCards: [ask], meta: null, ...o })
+  test('calm invariant: open or non-attention workstreams never get a subtitle', () => {
+    expect(ws({ open: true })).toBeNull()
+    for (const state of ['active', 'completed']) expect(ws({ state })).toBeNull()
+  })
+  test('needs_input reads warn; a hard block reads bad', () => {
+    expect(ws({})).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+    expect(ws({ wsCards: [ask, hard] })).toEqual({ text: 'Design paused: choose fallback', tone: 'bad' })
+  })
+  test('ready card summaries, then panel and gate summaries (sorted keys), then raw text', () => {
+    const meta = { panel_summaries: { vp_b: att('Panel B'), vp_a: att('Panel A') }, gate_summaries: { 'a/b#1': att('Gate') } }
+    expect(ws({ wsCards: [card({ ...ask, attention_summary: att('Waiting on you') })], meta })).toEqual({ text: 'Waiting on you', tone: 'warn' })
+    expect(ws({ meta })).toEqual({ text: 'Panel A', tone: 'warn' })
+    expect(ws({ meta: { gate_summaries: { 'a/b#1': att('Gate') } } })).toEqual({ text: 'Gate', tone: 'warn' })
+    expect(ws({ meta: { panel_summaries: [att('x')] as never } })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
+  })
+  test('a panel-hold attention with no attention card reads bad, and no text means no subtitle', () => {
+    const done = card({ id: 't_d', status: 'done' })
+    expect(ws({ wsCards: [done], meta: { panel_summaries: { vp: att('Panel rejected') } } })).toEqual({ text: 'Panel rejected', tone: 'bad' })
+    expect(ws({ wsCards: [done] })).toBeNull()
+  })
+})
+
+describe('trail workstream names', () => {
+  const names = { 'acme-oauth': 'OAuth token refresh', tainted: `${H} plan`, constructor: 'x' }
+  test('workstreamNamesOf merges the payloads, later pages winning', () => {
+    expect(workstreamNamesOf({ workstream_names: { a: 'A', b: 'B' } }, null, { workstream_names: { b: 'B2' } }, { workstream_names: ['x'] }, { workstream_names: 'x' })).toEqual({ a: 'A', b: 'B2' })
+    expect(workstreamNamesOf()).toEqual({})
+    expect(workstreamNamesOf(undefined, {})).toEqual({})
+  })
+  test('trailWorkstreamLabel prefers a clean human name', () => {
+    expect(trailWorkstreamLabel('acme-oauth', names, 'acme-oauth')).toBe('OAuth token refresh')
+    expect(trailWorkstreamLabel('tainted', names, 'tainted')).toBe('tainted')
+    expect(trailWorkstreamLabel('other', names, 'other-slug')).toBe('other-slug')
+    expect(trailWorkstreamLabel(null, names, 'fb')).toBe('fb')
+    expect(trailWorkstreamLabel('acme-oauth', null, 'fb')).toBe('fb')
+  })
+  const row = (o: Partial<TrailDecision> = {}): TrailDecision => ({ id: 'd_1', tenant: 'acme-oauth', decision: 'pr_gate', why: 'ok', result: 'pass', ...o })
+  test('matchesTrailQueryWithNames matches the human name and the raw slug', () => {
+    expect(matchesTrailQueryWithNames(row(), 'token refresh', names)).toBe(true)
+    expect(matchesTrailQueryWithNames(row(), ' TOKEN ', names)).toBe(true)
+    expect(matchesTrailQueryWithNames(row({ tenant: 'zzz' }), 'here', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row(), 'acme-oauth', names)).toBe(true)
+    expect(matchesTrailQueryWithNames(row(), '', names)).toBe(true)
+    expect(matchesTrailQueryWithNames(row(), 'nomatch', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ tenant: 'zzz' }), 'token', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row(), 'token', null)).toBe(false)
+    expect(matchesTrailQueryWithNames(null, 'token', names)).toBe(false)
+  })
+  test('withheld rows and holdout needles never match by name', () => {
+    expect(matchesTrailQueryWithNames(row({ why: `see ${H}` }), 'token', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ result: `${H}` }), 'token', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ decision: `${H}_x` }), 'token', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ tenant: 'x' }), H, { x: `a ${H}` })).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ tenant: 'tainted' }), 'plan', names)).toBe(false)
+  })
+  test('withNameSearch keeps the base predicate and adds name matching', () => {
+    const seen: TrailFilters[] = []
+    const pred = (d: TrailDecision, f: TrailFilters) => { seen.push(f); return d.id !== 'd_x' }
+    const p = withNameSearch(pred, names)
+    expect(p(row(), { q: 'token', repo: 'r' })).toBe(true)
+    expect(seen[0]).toEqual({ q: '', repo: 'r' })
+    expect(p(row({ id: 'd_x' }), { q: 'token' })).toBe(false)
+    expect(p(row(), { q: 'nomatch' })).toBe(false)
+  })
+})
