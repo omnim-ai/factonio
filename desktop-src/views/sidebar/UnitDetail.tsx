@@ -8,7 +8,7 @@ import { domToken } from '../../pure/barrier'
 import { posInt } from '../../pure/cards'
 import { blockingCheckPillar, checkPillarRows } from '../../pure/checks'
 import { BUILD_WORD, CK_ICON, VF_WORD, checksWord, gateNodeView, retryTitle, wordOf } from '../../pure/pipeline'
-import { calloutKindLabel, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageTone } from '../../pure/sidebar'
+import { calloutKindLabel, cardsOfStage, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageOfPhase, stageTone } from '../../pure/sidebar'
 import type { StageTone, UnitStage } from '../../pure/sidebar'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { spotlightCardTitle } from '../../pure/workstreams'
@@ -54,8 +54,6 @@ interface DetailView {
   prInBody?: boolean
 }
 
-const PHASE: Readonly<Record<'build' | 'code' | 'behavior', string>> = { build: 'implement', code: 'verify-diff', behavior: 'verify-blackbox' }
-
 const note = (text: string) => <p key="note" className="fc-sb-detail-note">{text}</p>
 
 const stop = (e: MouseEvent, run: () => void) => {
@@ -74,7 +72,7 @@ function spotCards(a: DetailArgs, cards: readonly Card[]) {
   return cards.map((c: Card) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }))
 }
 
-const phaseCards = (a: DetailArgs, stage: 'build' | 'code' | 'behavior') => a.current.filter((c: Card) => c.phase === PHASE[stage])
+const phaseCards = (a: DetailArgs, stage: 'build' | 'code' | 'behavior') => cardsOfStage(a.current, stage)
 
 function buildView(a: DetailArgs): DetailView {
   const cards = phaseCards(a, 'build')
@@ -139,14 +137,14 @@ function checksView(a: DetailArgs): DetailView {
   return { title: `Automated Checks · ${checksWord(c) || 'Not run'}`, tone: checksTone(c?.status, c?.fastPath), body }
 }
 
-const stagePanel = (a: DetailArgs, phase: string) => (a.panel && a.panel.lanes.some(l => l.phase === phase) ? a.panel : null)
+const stagePanel = (a: DetailArgs, stage: 'code' | 'behavior') => (a.panel && a.panel.lanes.some(l => stageOfPhase(l.phase) === stage) ? a.panel : null)
 
 const emptyVerifyNote = (state: string) => note(state === 'fast' ? 'Covered by the Harness fast-path.' : 'Not started in this round yet.')
 
 function verifyView(a: DetailArgs, stage: 'code' | 'behavior'): DetailView {
   const cards = phaseCards(a, stage)
   const state = stage === 'code' ? a.unit.flow.diff : a.unit.flow.bb
-  const panel = stagePanel(a, PHASE[stage])
+  const panel = stagePanel(a, stage)
   const inline = shouldInlinePanelFooter(panel, cards)
   const unitPr = unitPrOf(a.unit)
   const body = [

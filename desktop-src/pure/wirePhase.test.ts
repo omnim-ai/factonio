@@ -6,9 +6,10 @@ import { resolveUnitPhase3a } from './checks'
 import { PHASE_LABEL, WIRE_PHASE_ALIASES } from './constants'
 import { logDecisionDraft } from './decisions'
 import { normalizeWirePhase, phaseDisplayLabel } from './formatters'
-import { computeWorkstreamPanels } from './panels'
+import { computeWorkstreamPanels, mixedPhases } from './panels'
 import { localVerification, publishEligibility } from './publish'
-import { stageOfPhase } from './sidebar'
+import { cardsOfStage, laneMarks, stageOfPhase } from './sidebar'
+import type { LaneMark } from './sidebar'
 import { decisionDraftFor, designApprovalState, trailFilterPredicate } from './trail'
 import { cardTitle, computeUnitFlow, computeUnitRounds, filterCards, partitionWorkstreamUnits, sortCards, spotlightCardTitle } from './workstreams'
 
@@ -147,5 +148,47 @@ describe('Build / Code Check / Behavior Check cards: mixed-era parity', () => {
   })
   test('an all-canonical board projects identically', () => {
     expect(snapshot(ws.map(canonical), local.map(canonical))).toBe(snapshot(ws, local))
+  })
+})
+
+describe('Sidebar stage drawers: canonical cards read like legacy ones (unfolded)', () => {
+  const round = [
+    C({ id: 'b', phase: 'implement', status: 'blocked', created_at: 1, active_duration_seconds: 60 }),
+    C({ id: 'c1', phase: 'verify-diff', status: 'done', verdict: 'pass', panel_id: 'p', panel_vendor: 'A', created_at: 2 }),
+    C({ id: 'c2', phase: 'verify-diff', status: 'done', verdict: 'reject', panel_id: 'p', panel_vendor: 'B', created_at: 2 }),
+    C({ id: 'h1', phase: 'verify-blackbox', status: 'running', panel_id: 'p', panel_vendor: 'A', created_at: 3 }),
+    C({ id: 'd', phase: 'define', status: 'done', created_at: 0 })
+  ]
+  const spawn = { id: 's', decision: 'spawn_verify', evidence: { panel_id: 'p', vendors: ['A', 'B'] } } as unknown as TrailDecision
+  const ids = (cs: readonly Card[]) => cs.map(c => c.id)
+  test('cardsOfStage selects each stage across eras and ignores other / malformed phases', () => {
+    const want = { build: ['b'], code: ['c1', 'c2'], behavior: ['h1'], checks: [], gate: [] } as const
+    for (const cards of [round, round.map(canonical)]) {
+      for (const [stage, expected] of Object.entries(want)) expect(ids(cardsOfStage(cards, stage as keyof typeof want))).toEqual([...expected])
+    }
+    expect(cardsOfStage([null, C({ id: 'x', phase: 7 as unknown as string }), C({ id: 'y' })] as unknown as Card[], 'build')).toEqual([])
+    expect(ids(cardsOfStage([C({ id: 'z', phase: 'Build' }), C({ id: 'w', phase: 'build' })], 'build'))).toEqual(['w'])
+  })
+  test('panel lanes of canonical cards land on the same stages, lane marks and mixed flag', () => {
+    const lanesOf = (cards: Card[]) => computeWorkstreamPanels(cards, [spawn])[0]?.lanes ?? []
+    const legacy = lanesOf(round)
+    const canon = lanesOf(round.map(canonical))
+    expect(canon.map(l => l.phase)).toEqual(['verify-code', 'verify-code', 'verify-behavior'])
+    expect(canon.map(l => stageOfPhase(l.phase))).toEqual(legacy.map(l => stageOfPhase(l.phase)))
+    expect(canon.map(l => stageOfPhase(l.phase))).toEqual(['code', 'code', 'behavior'])
+    for (const ph of ['verify-diff', 'verify-blackbox', 'verify-code', 'verify-behavior']) expect(laneMarks(canon, ph)).toEqual(laneMarks(legacy, ph))
+    expect(laneMarks(canon, 'verify-diff').map(m => m.vendor)).toEqual(['A', 'B'])
+    expect(mixedPhases(canon)).toBe(true)
+    expect(mixedPhases(canon.slice(0, 2))).toBe(false)
+    expect(mixedPhases(legacy)).toBe(true)
+    expect(mixedPhases([{ phase: 'verify-code' }, { phase: 'verify-diff' }])).toBe(false)
+    expect(mixedPhases([{ phase: 'verify-code' }, { phase: 'verify-behavior' }])).toBe(true)
+    expect(mixedPhases([{ phase: 'build' }, {}])).toBe(true)
+    const rawLanes = [{ phase: 'verify-code', vendor: 'A', status: 'done', bucket: 'pass' }, { phase: 'verify-diff', vendor: 'B', status: 'done', bucket: 'reject' }, { phase: 'verify-behavior', vendor: 'C', status: 'running' }]
+    const marks: LaneMark[] = [{ vendor: 'A', mark: '✓', tone: 'ok' }, { vendor: 'B', mark: '✕', tone: 'bad' }]
+    expect(laneMarks(rawLanes, 'verify-diff')).toEqual(laneMarks(rawLanes, 'verify-code'))
+    expect(laneMarks(rawLanes, 'verify-blackbox')).toEqual([{ vendor: 'C', mark: '…', tone: 'run' }])
+    expect(laneMarks(rawLanes, 'verify-diff')).toEqual(marks)
+    expect(laneMarks([{ phase: 7 }, null], 'verify-diff')).toEqual([])
   })
 })

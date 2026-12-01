@@ -9,7 +9,7 @@ import { PHASE_LABEL } from '../../pure/constants'
 import { fmtDur, shortSha, verdictTone } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
-import { calloutKindLabel, verdictLabel } from '../../pure/sidebar'
+import { calloutKindLabel, stageOfPhase, verdictLabel } from '../../pure/sidebar'
 import type { designApprovalState } from '../../pure/trail'
 import { cardArenaTag, cardAttn, cardCallouts, cardTitle, isAttention, isUnresolvedInconclusive, isUnresolvedReject } from '../../pure/workstreams'
 import type { Card, EligiblePublish } from '../../types/domain'
@@ -86,7 +86,7 @@ function cardVerdictTag(c: Card) {
 }
 
 function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean }) {
-  const rework = c.phase === 'implement' && Number(c.runs) > 1
+  const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
   const dur = c.active_duration_seconds ?? c.elapsed_seconds
   const dotStatus = cardDotStatus(c, f)
   return <div className="fc-sb-card-top">

@@ -2,7 +2,7 @@ import { GitIcon, Icon } from '../../components/Icons'
 import { domToken, needsInput } from '../../pure/barrier'
 import { fmtDur } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
-import { defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
+import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
 import type { UnitStage } from '../../pure/sidebar'
 import { isAttention, unitAria } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -48,8 +48,8 @@ function currentRoundPanel(panel: UnitPanel | null, current: UnitRound | undefin
   return panel && panel.lanes.some((l) => current?.cards.some((c: Card) => c.id === l.cardId)) ? panel : null
 }
 
-function latestDur(cards: readonly Card[], phase: string) {
-  const of = cards.filter((x: Card) => x.phase === phase)
+function latestDur(cards: readonly Card[], stage: UnitStage) {
+  const of = cardsOfStage(cards, stage)
   const c = of[of.length - 1]
   const s = c ? c.active_duration_seconds ?? c.elapsed_seconds : null
   return typeof s === 'number' && Number.isFinite(s) ? fmtDur(s) : null
@@ -89,7 +89,7 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   const detailId = `${bodyId}-detail`
   const pick = (s: UnitStage) => p.onStage(sel === s ? '' : s)
   const roundOf = new Map<string, number>(unit.rounds.flatMap((r: UnitRound) => r.cards.map((c: Card): [string, number] => [c.id, r.index])))
-  const durations = { build: latestDur(currentCards, 'implement'), code: latestDur(currentCards, 'verify-diff'), behavior: latestDur(currentCards, 'verify-blackbox') }
+  const durations = { build: latestDur(currentCards, 'build'), code: latestDur(currentCards, 'code'), behavior: latestDur(currentCards, 'behavior') }
   const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist }
   // The detail popover renders inline on the spine, directly beneath its selected stage.
   const detail = sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null

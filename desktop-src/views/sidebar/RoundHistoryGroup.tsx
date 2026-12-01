@@ -2,7 +2,7 @@ import type { MouseEvent, ReactElement } from 'react'
 import { Icon, SbIcon } from '../../components/Icons'
 import { barrierStr, domToken, stripTag } from '../../pure/barrier'
 import { HIST_KIND, HIST_NAME } from '../../pure/constants'
-import { fmtDur, plural, verdictTone } from '../../pure/formatters'
+import { fmtDur, normalizeWirePhase, plural, verdictTone } from '../../pure/formatters'
 import { verdictLabel } from '../../pure/sidebar'
 import { isSupersededVerdict } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -24,11 +24,11 @@ export type RenderCard = ((c: Card, round: number, spot?: SpotlightOpts) => Reac
 
 // A title the barrier withholds falls back to the phase name, never to an empty row.
 function histRowTitle(c: Card) {
-  return barrierStr(stripTag(c.title)) || HIST_NAME[String(c.phase)] || 'Card'
+  return barrierStr(stripTag(c.title)) || HIST_NAME[normalizeWirePhase(c.phase)] || 'Card'
 }
 
 function histRowLabel(c: Card, title: string, verdict: string | null, sup: boolean) {
-  return `${HIST_KIND[String(c.phase)] || barrierStr(c.phase) || 'CARD'} · ${title}${verdict ? ` · ${verdict}` : ''}${sup ? ' · superseded' : ''}. Show details`
+  return `${HIST_KIND[normalizeWirePhase(c.phase)] || barrierStr(c.phase) || 'CARD'} · ${title}${verdict ? ` · ${verdict}` : ''}${sup ? ' · superseded' : ''}. Show details`
 }
 
 function HistRow({ card: c, unitCards, onOpen }: { card: Card; unitCards: Card[]; onOpen: () => void }) {
@@ -39,7 +39,7 @@ function HistRow({ card: c, unitCards, onOpen }: { card: Card; unitCards: Card[]
   return <li className="fc-sb-hrow" data-id={c.id} data-superseded={sup ? 'true' : undefined}>
     <button type="button" className="fc-sb-hrow-btn" data-action="open-history-card" aria-expanded="false" aria-label={histRowLabel(c, title, verdict, sup)} title={title} onClick={(e: MouseEvent) => { e?.stopPropagation?.(); onOpen() }}>
       {sup ? <SbIcon key="i" name="x" className="fc-sb-i--sup" /> : <span key="i" className="fc-sb-dot" data-status={c.status} />}
-      <span key="k" className="fc-sb-k">{HIST_KIND[String(c.phase)] || 'CARD'}</span>
+      <span key="k" className="fc-sb-k">{HIST_KIND[normalizeWirePhase(c.phase)] || 'CARD'}</span>
       {verdict ? <span key="v" className="fc-sb-tag" data-tone={tone === 'warn' ? 'warn' : tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null}
       <span key="t" className="t">{title}</span>
       <span key="d" className="fc-sb-dur">{fmtDur(c.active_duration_seconds ?? c.elapsed_seconds)}</span>

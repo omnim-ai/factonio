@@ -3401,7 +3401,7 @@ function computeWorkstreamPanels(wsCards, trailDecisions) {
   const out = [...groups].map(([id, cards]) => buildPanel(id, cards, panelRows));
   return out.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 }
-var mixedPhases = (lanes) => new Set(lanes.map((l) => l.phase)).size > 1;
+var mixedPhases = (lanes) => new Set(lanes.map((l) => typeof l.phase === "string" ? normalizeWirePhase(l.phase) : l.phase)).size > 1;
 var isCompactPanel = (p) => !!p && p.consensus === "pass" && !p.hasDisagreement && !(p.missingLaneIds || []).length && !p.reason;
 var isCompactArena = (a) => !!a && !a.legacy && a.status === "synthesized" && !(a.advisories || []).length && a.judge?.cross_vendor === true;
 function panelSummary(p, total) {
@@ -9713,6 +9713,7 @@ var GATE_TONE = { merged: "ok", ready: "warn", running: "run" };
 var gateTone = (gate) => own(GATE_TONE, gate?.state) ?? "wait";
 var PHASE_STAGE = { implement: "build", "verify-diff": "code", "verify-blackbox": "behavior" };
 var stageOfPhase = (phase) => own(PHASE_STAGE, normalizeWirePhase(phase)) ?? null;
+var cardsOfStage = (cards, stage) => cards.filter((c) => stageOfPhase(c?.phase) === stage);
 var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
 function defaultUnitStage(urgentPhases, checksStatus, publishReady) {
   for (const phase of arrayOr(urgentPhases)) {
@@ -9741,7 +9742,7 @@ var unitGitTone = (badgeTone) => own(GIT_TONE, badgeTone) ?? "muted";
 var retryChip = (r) => `↻ ${r.n}${r.max ? `/${r.max}` : ""}`;
 var LANE_MARK = { pass: ["✓", "ok"], reject: ["✕", "bad"], inconclusive: ["?", "warn"] };
 function laneMarks(lanes, phase) {
-  return arrayOr(lanes).filter((l) => fieldOf(l, "phase") === phase).map((l) => {
+  return arrayOr(lanes).filter((l) => normalizeWirePhase(fieldOf(l, "phase")) === normalizeWirePhase(phase)).map((l) => {
     const decided = fieldOf(l, "status") === "done" ? own(LANE_MARK, fieldOf(l, "bucket")) : undefined;
     const [mark, tone] = decided ?? ["…", "run"];
     return { vendor: String(fieldOf(l, "vendor") || "unknown"), mark, tone };
@@ -10726,7 +10727,7 @@ function arenaRows(c, arena, row) {
 }
 function drawerLocalTarget(c) {
   const t = c.local_target;
-  if (!t || typeof t !== "object" || c.phase === "verify-diff" || c.phase === "verify-blackbox")
+  if (!t || typeof t !== "object" || stageOfPhase(c.phase) === "code" || stageOfPhase(c.phase) === "behavior")
     return null;
   return t;
 }
@@ -10775,7 +10776,7 @@ function cardOutcomeRows(c, row) {
   ];
 }
 function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport }) {
-  const rework = c.phase === "implement" && Number(c.runs) > 1;
+  const rework = stageOfPhase(c.phase) === "build" && Number(c.runs) > 1;
   const row = (k, label, value, extra) => [
     /* @__PURE__ */ jsx30("dt", {
       className: extra?.full ? "fc-sb-full" : undefined,
@@ -11101,7 +11102,7 @@ function cardVerdictTag(c) {
   }) : null;
 }
 function cardTop(c, f, { open, round, calmRunning, hidePhaseTag }) {
-  const rework = c.phase === "implement" && Number(c.runs) > 1;
+  const rework = stageOfPhase(c.phase) === "build" && Number(c.runs) > 1;
   const dur = c.active_duration_seconds ?? c.elapsed_seconds;
   const dotStatus = cardDotStatus(c, f);
   return /* @__PURE__ */ jsxs31("div", {
@@ -11503,10 +11504,10 @@ function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, u
 // desktop-src/views/sidebar/RoundHistoryGroup.tsx
 import { jsx as jsx34, jsxs as jsxs33 } from "react/jsx-runtime";
 function histRowTitle(c) {
-  return barrierStr(stripTag(c.title)) || HIST_NAME[String(c.phase)] || "Card";
+  return barrierStr(stripTag(c.title)) || HIST_NAME[normalizeWirePhase(c.phase)] || "Card";
 }
 function histRowLabel(c, title, verdict, sup) {
-  return `${HIST_KIND[String(c.phase)] || barrierStr(c.phase) || "CARD"} · ${title}${verdict ? ` · ${verdict}` : ""}${sup ? " · superseded" : ""}. Show details`;
+  return `${HIST_KIND[normalizeWirePhase(c.phase)] || barrierStr(c.phase) || "CARD"} · ${title}${verdict ? ` · ${verdict}` : ""}${sup ? " · superseded" : ""}. Show details`;
 }
 function HistRow({ card: c, unitCards, onOpen }) {
   const sup = isSupersededVerdict(c, unitCards);
@@ -11538,7 +11539,7 @@ function HistRow({ card: c, unitCards, onOpen }) {
         }, "i"),
         /* @__PURE__ */ jsx34("span", {
           className: "fc-sb-k",
-          children: HIST_KIND[String(c.phase)] || "CARD"
+          children: HIST_KIND[normalizeWirePhase(c.phase)] || "CARD"
         }, "k"),
         verdict ? /* @__PURE__ */ jsx34("span", {
           className: "fc-sb-tag",
@@ -11615,7 +11616,6 @@ function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, car
 
 // desktop-src/views/sidebar/UnitDetail.tsx
 import { jsx as jsx35, jsxs as jsxs34 } from "react/jsx-runtime";
-var PHASE = { build: "implement", code: "verify-diff", behavior: "verify-blackbox" };
 var note = (text) => /* @__PURE__ */ jsx35("p", {
   className: "fc-sb-detail-note",
   children: text
@@ -11644,7 +11644,7 @@ function unitPrLink(a) {
 function spotCards(a, cards) {
   return cards.map((c) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }));
 }
-var phaseCards = (a, stage) => a.current.filter((c) => c.phase === PHASE[stage]);
+var phaseCards = (a, stage) => cardsOfStage(a.current, stage);
 function buildView(a) {
   const cards = phaseCards(a, "build");
   const body = [
@@ -11768,12 +11768,12 @@ function checksView(a) {
   }, `ck:${domToken(a.unit.key)}`) : note("Harness, Formal Check and CI have not reported on this commit yet.");
   return { title: `Automated Checks · ${checksWord(c) || "Not run"}`, tone: checksTone(c?.status, c?.fastPath), body };
 }
-var stagePanel = (a, phase) => a.panel && a.panel.lanes.some((l) => l.phase === phase) ? a.panel : null;
+var stagePanel = (a, stage) => a.panel && a.panel.lanes.some((l) => stageOfPhase(l.phase) === stage) ? a.panel : null;
 var emptyVerifyNote = (state) => note(state === "fast" ? "Covered by the Harness fast-path." : "Not started in this round yet.");
 function verifyView(a, stage) {
   const cards = phaseCards(a, stage);
   const state = stage === "code" ? a.unit.flow.diff : a.unit.flow.bb;
-  const panel = stagePanel(a, PHASE[stage]);
+  const panel = stagePanel(a, stage);
   const inline = shouldInlinePanelFooter(panel, cards);
   const unitPr = unitPrOf(a.unit);
   const body = [
@@ -12231,8 +12231,8 @@ function unitHead(unit, open, bodyId, onToggle) {
 function currentRoundPanel(panel, current) {
   return panel && panel.lanes.some((l) => current?.cards.some((c) => c.id === l.cardId)) ? panel : null;
 }
-function latestDur(cards, phase) {
-  const of = cards.filter((x) => x.phase === phase);
+function latestDur(cards, stage) {
+  const of = cardsOfStage(cards, stage);
   const c = of[of.length - 1];
   const s = c ? c.active_duration_seconds ?? c.elapsed_seconds : null;
   return typeof s === "number" && Number.isFinite(s) ? fmtDur(s) : null;
@@ -12254,7 +12254,7 @@ function unitBody(p, bodyId) {
   const detailId = `${bodyId}-detail`;
   const pick = (s) => p.onStage(sel === s ? "" : s);
   const roundOf = new Map(unit.rounds.flatMap((r) => r.cards.map((c) => [c.id, r.index])));
-  const durations = { build: latestDur(currentCards, "implement"), code: latestDur(currentCards, "verify-diff"), behavior: latestDur(currentCards, "verify-blackbox") };
+  const durations = { build: latestDur(currentCards, "build"), code: latestDur(currentCards, "code"), behavior: latestDur(currentCards, "behavior") };
   const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist };
   const detail = sel ? /* @__PURE__ */ jsx37(UnitDetail, {
     id: detailId,
