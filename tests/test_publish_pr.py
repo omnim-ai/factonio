@@ -141,17 +141,20 @@ class TestPublishPolicyConfig(unittest.TestCase):
         from factonio.config import DEFAULT_SETTINGS, PUBLISH_POLICIES
 
         self.assertEqual(PUBLISH_POLICIES, ("auto", "ask"))
-        self.assertEqual(DEFAULT_SETTINGS["default_publish_policy"], "auto")
+        self.assertEqual(DEFAULT_SETTINGS["default_publish_policy"], "ask")
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
         schema = manifest["config_schema"]["default_publish_policy"]
-        self.assertEqual((schema["type"], schema["choices"], schema["default"]), ("str", ["auto", "ask"], "auto"))
+        self.assertEqual((schema["type"], schema["choices"], schema["default"]), ("str", ["auto", "ask"], "ask"))
         self.assertIn("factonio_publish_pr", manifest["provides_tools"])
 
     def test_resolution_precedence(self):
         from factonio.config import resolve_publish_policy, save_settings
 
         with isolated_hermes_home() as home:
+            self.assertEqual(resolve_publish_policy(), "ask")
+            save_settings({"default_publish_policy": "auto"})
             self.assertEqual(resolve_publish_policy(), "auto")
+            self.assertEqual(resolve_publish_policy(repo={"slug": "legacy"}), "auto")
             save_settings({"default_publish_policy": "ask"})
             self.assertEqual(resolve_publish_policy(), "ask")
             self.assertEqual(resolve_publish_policy(repo={"slug": "legacy"}), "ask")
@@ -222,14 +225,14 @@ class TestRepoPublishPolicy(unittest.TestCase):
         from factonio.config import save_settings
 
         with isolated_hermes_home() as home:
-            self.assertEqual(_register_stub(home)["repo"]["publish_policy"], "auto")
-            self.assertEqual(_register_stub(home, publish_policy="ask")["repo"]["publish_policy"], "ask")
-            save_settings({"default_publish_policy": "auto"})
             self.assertEqual(_register_stub(home)["repo"]["publish_policy"], "ask")
-            self.assertEqual(_store(home)["acme-sample"]["publish_policy"], "ask")
-
+            self.assertEqual(_register_stub(home, publish_policy="auto")["repo"]["publish_policy"], "auto")
             save_settings({"default_publish_policy": "ask"})
-            self.assertEqual(_register_stub(home, "acme/other")["repo"]["publish_policy"], "ask")
+            self.assertEqual(_register_stub(home)["repo"]["publish_policy"], "auto")
+            self.assertEqual(_store(home)["acme-sample"]["publish_policy"], "auto")
+
+            save_settings({"default_publish_policy": "auto"})
+            self.assertEqual(_register_stub(home, "acme/other")["repo"]["publish_policy"], "auto")
 
     def test_add_invalid_publish_policy_has_no_side_effects(self):
         from factonio.repos import add_repo
@@ -282,13 +285,13 @@ class TestRepoPublishPolicy(unittest.TestCase):
             gh.assert_not_called()
             self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
 
-            _register_stub(home, publish_policy="ask")
+            _register_stub(home, publish_policy="auto")
             before = _store(home)
             with self.assertRaises(ValueError):
                 _register_stub(home, publish_policy=None)
             self.assertEqual(_store(home), before)
-            self.assertEqual(_register_stub(home)["repo"]["publish_policy"], "ask")
-            self.assertEqual(_register_stub(home, "acme/other")["repo"]["publish_policy"], "auto")
+            self.assertEqual(_register_stub(home)["repo"]["publish_policy"], "auto")
+            self.assertEqual(_register_stub(home, "acme/other")["repo"]["publish_policy"], "ask")
 
     def test_update_publish_policy(self):
         from factonio.repos import update_repo
@@ -864,18 +867,18 @@ class TestPublishToolAndCli(unittest.TestCase):
             self.assertIn("publish_policy", res["error"])
             self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
 
-            self.assertTrue(json.loads(handler({**args, "publish_policy": "ask"}))["ok"])
+            self.assertTrue(json.loads(handler({**args, "publish_policy": "auto"}))["ok"])
             before = _store(home)
             res = json.loads(handler({**args, "publish_policy": None}))
             self.assertFalse(res["ok"], res)
             self.assertEqual(_store(home), before)
             self.assertTrue(json.loads(handler(dict(args)))["ok"])
-            self.assertEqual(_store(home)["acme-sample"]["publish_policy"], "ask")
+            self.assertEqual(_store(home)["acme-sample"]["publish_policy"], "auto")
 
             other = home / "dev" / "other"
             (other / ".git").mkdir(parents=True)
             self.assertTrue(json.loads(handler({"repo": "acme/other", "local_path": str(other), "clone": False}))["ok"])
-            self.assertEqual(_store(home)["acme-other"]["publish_policy"], "auto")
+            self.assertEqual(_store(home)["acme-other"]["publish_policy"], "ask")
 
     def test_publish_tool_refuses_non_bool_draft_and_surrogates(self):
         from factonio.agent_tools import register_tools

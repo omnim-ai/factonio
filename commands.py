@@ -19,10 +19,13 @@ from .config import (
     list_repos,
     resolve_all_phase_models,
     resolve_phase_model,
+    MERGE_METHODS,
     resolve_default_gate_verify_on_ci,
+    resolve_default_merge_method,
     resolve_default_publish_policy,
     resolve_gate_verify_on_ci,
     resolve_generated_rebuild_command,
+    resolve_merge_method,
     resolve_publish_policy,
     resolve_repo_max_retries,
     resolve_rigor,
@@ -119,23 +122,42 @@ def _publish_policy_errors(repos: dict[str, Any]) -> list[str]:
     return errors
 
 
-def _effective_ci_pre_gates(repos: dict[str, Any]) -> tuple[dict[str, Optional[str]], list[str]]:
-    """``({slug: effective gate_verify_on_ci or None}, errors)`` via the strict resolver, inherited default included."""
+def _effective_per_repo(
+    repos: dict[str, Any], resolve_default: Callable[[], str], resolve: Callable[..., str],
+) -> tuple[dict[str, Optional[str]], list[str]]:
+    """``({slug: effective value or None}, errors)`` via a strict resolver pair, inherited default included."""
     effective: dict[str, Optional[str]] = {}
     errors: list[str] = []
     try:
-        resolve_default_gate_verify_on_ci()
+        resolve_default()
     except ValueError as exc:
         errors.append(str(exc))
     for slug, r in sorted(repos.items()):
         try:
-            effective[slug] = resolve_gate_verify_on_ci(repo={**r, "slug": r.get("slug") or slug}
-                                                        if isinstance(r, dict) else None)
+            effective[slug] = resolve(repo={**r, "slug": r.get("slug") or slug} if isinstance(r, dict) else None)
         except ValueError as exc:
             effective[slug] = None
             if str(exc) not in errors:
                 errors.append(str(exc))
     return effective, errors
+
+
+def _effective_ci_pre_gates(repos: dict[str, Any]) -> tuple[dict[str, Optional[str]], list[str]]:
+    """Effective ``gate_verify_on_ci`` per Repository (see `_effective_per_repo`)."""
+    return _effective_per_repo(repos, resolve_default_gate_verify_on_ci, resolve_gate_verify_on_ci)
+
+
+def _effective_merge_methods(repos: dict[str, Any]) -> tuple[dict[str, Optional[str]], list[str]]:
+    """Effective ``merge_method`` per Repository (see `_effective_per_repo`)."""
+    return _effective_per_repo(repos, resolve_default_merge_method, resolve_merge_method)
+
+
+def _merge_method_label(repo: dict[str, Any]) -> str:
+    """Effective merge method for display; ``invalid`` when a stored value fails closed."""
+    try:
+        return resolve_merge_method(repo=repo)
+    except ValueError:
+        return "invalid"
 
 
 # --- Shared CLI output / error / exit helpers -------------------------------------------------------------
@@ -669,6 +691,7 @@ def _print_issue_triage(res: dict[str, Any]) -> None:
 # scanning this file for those literals, and multi-action commands keep a positional `action` (no nested subparsers).
 
 _POLICY_HELP = "Publish Policy: 'ask' keeps each Unit on a verified local branch until publish-pr."
+_MERGE_METHOD_HELP = "Merge method `gh pr merge` uses at the Merge Gate (default: settings.default_merge_method)"
 _GATE_CI_HELP = (
     "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' (green CI before a high-Rigor "
     "Verification Panel on PRs), 'always' (before every PR Verify) or 'never' (local deterministic gate only)."
@@ -782,6 +805,7 @@ def _parser_add(sub: Any) -> Any:
     p.add_argument("--path", dest="local_path", default=None, help="Local checkout path override.")
     p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="Merge Gate policy.")
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
+    p.add_argument("--merge-method", choices=list(MERGE_METHODS), default=None, help=_MERGE_METHOD_HELP + ".")
     _add_retry_limit_arguments(p)
     p.add_argument(
         "--overlap-rebase-policy", default=None, metavar="{strict,conflicts_only}", help=_OVERLAP_HELP + ".",
@@ -801,7 +825,7 @@ def _max_retries_label(r: dict[str, Any]) -> str:
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     policy_kwargs = {
         k: getattr(args, k)
-        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci")
+        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "merge_method")
         if getattr(args, k, None) is not None
     }
     policy_kwargs.update(_retry_limit_kwargs(args))
@@ -826,8 +850,8 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  Path: {r['path']} (project: {r['project_slug']})")
     print(f"  Default branch: {r['default_branch']} | Required checks: {len(r['required_checks'])}")
     print(
-        f"  Merge policy: {r['merge_policy']} | Publish policy: {_publish_policy_label(r)}"
-        f" | Max retries: {_max_retries_label(r)}"
+        f"  Merge policy: {r['merge_policy']} | Merge method: {_merge_method_label(r)}"
+        f" | Publish policy: {_publish_policy_label(r)} | Max retries: {_max_retries_label(r)}"
     )
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
     print(f"  Generated rebuild: {_rebuild_command_label(r)}")
@@ -841,6 +865,10 @@ def _parser_update(sub: Any) -> Any:
     )
     p.add_argument("repo", help="Repository slug or 'owner/repo'.")
     p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="Merge Gate policy.")
+    p.add_argument(
+        "--merge-method", choices=[*MERGE_METHODS, "inherit"], default=None,
+        help=_MERGE_METHOD_HELP + " ('inherit' clears it).",
+    )
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
     _add_retry_limit_arguments(p)
     p.add_argument("--default-branch", default=None, help="Base branch for PRs and worktrees.")
@@ -883,7 +911,7 @@ def _parser_update(sub: Any) -> Any:
 
 
 _UPDATE_FIELDS = (
-    "merge_policy", "publish_policy", "default_branch",
+    "merge_policy", "merge_method", "publish_policy", "default_branch",
     "design_provider", "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
 )
 
@@ -903,7 +931,8 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     r = res["repo"]
     print(f"Updated {r.get('repo')} (slug: {r['slug']}): {', '.join(res['updated_fields'])}")
     print(
-        f"  Branch: {r.get('default_branch', 'main')} | Merge policy: {r.get('merge_policy', 'auto')}"
+        f"  Branch: {r.get('default_branch', 'main')} | Merge policy: {r.get('merge_policy', 'ask')}"
+        f" | Merge method: {_merge_method_label(r)}"
         f" | Publish policy: {_publish_policy_label(r)} | Max retries: {_max_retries_label(r)}"
     )
     print(
@@ -938,7 +967,8 @@ def _parser_list(sub: Any) -> Any:
 def _repo_tags(r: dict[str, Any]) -> list[str]:
     tags = [
         f"branch={r.get('default_branch', 'main')}",
-        f"merge={r.get('merge_policy', 'auto')}",
+        f"merge={r.get('merge_policy', 'ask')}",
+        f"merge_method={r.get('effective_merge_method') or 'invalid'}",
         f"publish={_publish_policy_label(r)}",
         f"max_retries={_max_retries_label(r)}",
     ]
@@ -969,9 +999,13 @@ def _print_repo_list(repos: dict[str, Any]) -> None:
 def _handle_list(args: Any, as_json: bool, plugin_dir: Path) -> None:
     repos = list_repos()
     ci_gates, ci_errors = _effective_ci_pre_gates(repos)
-    repos = {slug: {**r, "effective_gate_verify_on_ci": ci_gates[slug]} if isinstance(r, dict) else r
-             for slug, r in repos.items()}
-    policy_errors = _publish_policy_errors(repos) + ci_errors
+    methods, method_errors = _effective_merge_methods(repos)
+    repos = {
+        slug: {**r, "effective_gate_verify_on_ci": ci_gates[slug], "effective_merge_method": methods[slug]}
+        if isinstance(r, dict) else r
+        for slug, r in repos.items()
+    }
+    policy_errors = _publish_policy_errors(repos) + ci_errors + method_errors
     if as_json:
         payload: dict[str, Any] = {"repos": repos}
         if policy_errors:
@@ -1138,6 +1172,10 @@ def _print_status(res: dict[str, Any]) -> None:
         print(f"Warning: {res['settings_gate_verify_on_ci_error']}")
     else:
         print(f"CI pre-gate (default_gate_verify_on_ci): {res.get('settings_gate_verify_on_ci')}")
+    if res.get("settings_merge_method_error"):
+        print(f"Warning: {res['settings_merge_method_error']}")
+    else:
+        print(f"Merge method (default_merge_method): {res.get('settings_merge_method')}")
     for card in res["cards"][:20]:
         badge = _target_badge(card)
         target = f" [{badge}]" if badge else ""

@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..config import get_repo, single_line
+from ..config import get_repo, resolve_merge_method, single_line
 from ..git_cli import git_err
 from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
 from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
@@ -24,6 +24,7 @@ from ..validators import (
     validate_full_sha,
     validate_git_ref_name,
 )
+from ..vocabulary import MERGE_METHODS
 from .git_ops import (
     is_configured_remote,
     sync_local_default_branch,
@@ -37,12 +38,20 @@ from .registry import registered_checkout
 _facade = sys.modules[__package__]
 
 
-_MERGE_METHODS = ("squash", "merge", "rebase")
+def _resolve_merge_method_or_refuse(repo_spec: str, method: Any) -> str | dict[str, Any]:
+    """The resolved merge method, or a refusal result when ``method`` or a stored method is invalid.
+
+    Precedence: explicit ``method`` -> ``repo.merge_method`` -> ``settings.default_merge_method`` -> ``"squash"``.
+    """
+    try:
+        return resolve_merge_method(repo_slug=repo_spec, override=method)
+    except ValueError as exc:
+        return {"ok": False, "merged": False, "queued": False, "error": str(exc)}
 
 
 def _record_merge(
     repo_spec: str, pr_number: Any, res: dict[str, Any], *,
-    expected_head_sha: Optional[str], method: str, allow_patch_continuity: bool, allow_stacked_merge: bool,
+    expected_head_sha: Optional[str], method: Optional[str], allow_patch_continuity: bool, allow_stacked_merge: bool,
     tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
     if res.get("merged"):
@@ -59,15 +68,15 @@ def _record_merge(
         why = f"Refused stacked PR #{pr_number} on {gate.get('base_branch')!r}: merge the stack bottom-up and restack"
     else:
         why = str(res.get("error") or f"PR #{pr_number} {result}")
-    used_method = res.get("method") or method or "squash"
+    used_method = res.get("method") or method
     record_gate_row(
         "merge_pr", phase="merge", repo_spec=repo_spec, why=why, fallback=f"PR #{pr_number} {result}",
         evidence={
             "pr_number": pr_number,
             "head_sha": res.get("head_sha") or gate.get("head_sha"),
             "expected_head_sha": expected_head_sha,
-            # merge_pr falls back to squash for unknown methods; never echo caller text into evidence.
-            "method": used_method if used_method in _MERGE_METHODS else "squash",
+            # An unresolved (invalid) method records None; never echo caller text into evidence.
+            "method": used_method if used_method in MERGE_METHODS else None,
             "url": res.get("url"),
             # Overrides are logged only when used so trail audits can flag them.
             **({"allow_stacked_merge": True} if allow_stacked_merge else {}),
@@ -82,7 +91,7 @@ def merge_pr(
     pr_number: int,
     *,
     expected_head_sha: Optional[str] = None,
-    method: str = "squash",
+    method: Optional[str] = None,
     delete_branch: bool = True,
     tenant: Optional[str] = None,
     allow_patch_continuity: bool = False,
@@ -97,17 +106,20 @@ def merge_pr(
 
     The internal gate inspection never records its own ``pr_gate`` row. See ``_merge_pr``.
     A blank ``tenant`` is inferred read-only from ``kanban.db`` (see ``_resolve_merge_trail_context``)
-    for both the trail row and the merge metrics snapshot.
+    for both the trail row and the merge metrics snapshot. An omitted ``method`` resolves through
+    ``resolve_merge_method``; an invalid one refuses with zero ``gh`` calls.
     """
     tenant, card_id = _resolve_merge_trail_context(repo_spec, pr_number, tenant=tenant, card_id=card_id)
-    res = _merge_pr(
-        repo_spec, pr_number, expected_head_sha=expected_head_sha, method=method, delete_branch=delete_branch,
+    outcome = _resolve_merge_method_or_refuse(repo_spec, method)
+    resolved = outcome if isinstance(outcome, str) else None
+    res = outcome if isinstance(outcome, dict) else _merge_pr(
+        repo_spec, pr_number, expected_head_sha=expected_head_sha, method=resolved, delete_branch=delete_branch,
         tenant=tenant, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
         check_trunk_drift=check_trunk_drift, fetch=fetch,
     )
     if record_trail:
         _record_merge(
-            repo_spec, pr_number, res, expected_head_sha=expected_head_sha, method=method,
+            repo_spec, pr_number, res, expected_head_sha=expected_head_sha, method=resolved,
             allow_patch_continuity=bool(allow_patch_continuity), allow_stacked_merge=bool(allow_stacked_merge),
             tenant=tenant, card_id=card_id, actor=actor,
         )
@@ -293,7 +305,7 @@ def _merge_confirmed(
 def _run_gh_merge(
     gate: dict[str, Any], pr_number: int, method: str, delete_branch: bool
 ) -> subprocess.CompletedProcess[str]:
-    flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}.get(method, "--squash")
+    flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}[method]
     args = ["pr", "merge", str(int(pr_number)), "--repo", str(gate["repo"]), flag]
     if delete_branch:
         args.append("--delete-branch")
@@ -374,7 +386,7 @@ def _merge_pr(
     pr_number: int,
     *,
     expected_head_sha: Optional[str] = None,
-    method: str = "squash",
+    method: Optional[str] = None,
     delete_branch: bool = True,
     tenant: Optional[str] = None,
     allow_patch_continuity: bool = False,
@@ -400,6 +412,9 @@ def _merge_pr(
     captures a best-effort ``source="merge"`` metrics snapshot tagged with the repo and
     ``tenant`` (``metrics_snapshot_id``, ``None`` if the capture failed).
     """
+    resolved = _resolve_merge_method_or_refuse(repo_spec, method)
+    if isinstance(resolved, dict):
+        return resolved
     gate = inspect_pr_gate(
         repo_spec,
         pr_number,
@@ -416,7 +431,7 @@ def _merge_pr(
     )
     if refusal is not None:
         return refusal
-    proc = _run_gh_merge(gate, pr_number, method, delete_branch)
+    proc = _run_gh_merge(gate, pr_number, resolved, delete_branch)
     if proc.returncode != 0:
         return {
             "ok": False,
@@ -425,7 +440,7 @@ def _merge_pr(
             "error": (proc.stderr or proc.stdout or f"gh merge exit {proc.returncode}").strip(),
             "gate": gate,
         }
-    base_result = _merge_base_result(gate, method, delete_branch, expected_head_sha)
+    base_result = _merge_base_result(gate, resolved, delete_branch, expected_head_sha)
     return _readback_merge_state(repo_spec, gate, pr_number, base_result, tenant=tenant)
 
 

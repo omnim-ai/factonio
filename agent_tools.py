@@ -15,7 +15,9 @@ from .config import (
     check_cross_model_warning,
     list_repos,
     resolve_all_phase_models,
+    MERGE_METHODS,
     resolve_design_provider,
+    strict_merge_method,
     strict_overlap_rebase_policy,
 )
 from .harness import (
@@ -130,23 +132,29 @@ _GATE_VERIFY_ON_CI_HELP = (
 )
 
 
+_MERGE_METHOD_HELP = (
+    "Merge method factonio_merge_pr passes to `gh pr merge` when the call omits one (global default: "
+    "settings.default_merge_method, squash)."
+)
 _MAX_FIX_ROUNDS_HELP = "Max Retries per Unit before escalating (persisted key; alias: max_retries)."
 _MAX_RETRIES_HELP = "Alias of max_fix_rounds; passing both with different values fails closed."
 
 
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    # An omitted publish_policy / overlap_rebase_policy / gate_verify_on_ci / Retry limit inherits; a present one
-    # (even null) is forwarded raw so add_repo fails closed on null, invalid or conflicting values. An explicit
-    # overlap_rebase_policy must be "strict" or "conflicts_only" (null/"inherit" clear only on update), checked here
-    # before add_repo touches gh or disk.
+    # An omitted publish_policy / overlap_rebase_policy / merge_method / gate_verify_on_ci / Retry limit inherits; a
+    # present one (even null) is forwarded raw so add_repo fails closed on null, invalid or conflicting values. An
+    # explicit overlap_rebase_policy or merge_method must be a concrete value (null/"inherit" clear only on update),
+    # checked here before add_repo touches gh or disk.
     policy_kwargs = {
         k: args[k]
-        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "generated_rebuild_command",
-                  "max_fix_rounds", "max_retries")
+        for k in ("publish_policy", "overlap_rebase_policy", "merge_method", "gate_verify_on_ci",
+                  "generated_rebuild_command", "max_fix_rounds", "max_retries")
         if k in args
     }
     if "overlap_rebase_policy" in policy_kwargs:
         strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
+    if "merge_method" in policy_kwargs:
+        strict_merge_method(policy_kwargs["merge_method"], source="merge_method")
     return add_repo(
         str(args["repo"]),
         local_path=args.get("local_path"),
@@ -191,6 +199,9 @@ _ADD_REPO_TOOL = ToolSpec(
                     "allows overlap only when GitHub reports MERGEABLE."
                 ),
             },
+            "merge_method": {
+                "type": "string", "enum": list(MERGE_METHODS), "description": _MERGE_METHOD_HELP + " Omit to inherit.",
+            },
             "max_fix_rounds": {"type": "integer", "minimum": 1, "description": _MAX_FIX_ROUNDS_HELP},
             "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
             "clone": {"type": "boolean", "default": True, "description": "Clone via gh if not present locally."},
@@ -227,10 +238,10 @@ _UPDATE_REPO_TOOL = ToolSpec(
     name="factonio_update_repo",
     description=(
         "Update settings of an already-registered Factonio Repository. Only fields you pass are changed: "
-        "merge_policy, publish_policy, max_fix_rounds (alias max_retries), default_branch, design_provider, design_approval, "
-        "default_rigor, overlap_rebase_policy, gate_verify_on_ci, generated_rebuild_command. Pass "
-        "'inherit' (or null) for design_provider/design_approval/default_rigor/overlap_rebase_policy/gate_verify_on_ci "
-        "to clear the "
+        "merge_policy, merge_method, publish_policy, max_fix_rounds (alias max_retries), default_branch, design_provider, "
+        "design_approval, default_rigor, overlap_rebase_policy, gate_verify_on_ci, generated_rebuild_command. Pass "
+        "'inherit' (or null) for merge_method/design_provider/design_approval/default_rigor/overlap_rebase_policy/"
+        "gate_verify_on_ci to clear the "
         "per-Repository override and use the global default; null clears generated_rebuild_command."
     ),
     parameters={
@@ -238,6 +249,11 @@ _UPDATE_REPO_TOOL = ToolSpec(
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "Merge Gate policy."},
+            "merge_method": {
+                "type": "string",
+                "enum": [*MERGE_METHODS, "inherit"],
+                "description": _MERGE_METHOD_HELP + " 'inherit' (or null) clears it.",
+            },
             "publish_policy": {
                 "type": "string",
                 "enum": ["auto", "ask"],
@@ -829,7 +845,7 @@ def _tool_merge_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         str(args["repo"]),
         int(args["pr_number"]),
         expected_head_sha=args.get("expected_head_sha"),
-        method=str(args.get("method") or "squash"),
+        method=args.get("method"),
         delete_branch=bool(args.get("delete_branch", True)),
         allow_patch_continuity=bool(args.get("allow_patch_continuity", False)),
         allow_stacked_merge=bool(args.get("allow_stacked_merge", False)),
@@ -840,14 +856,21 @@ def _tool_merge_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
 _MERGE_PR_TOOL = ToolSpec(
     name="factonio_merge_pr",
-    description="Verify PR gates and exact HEAD commit SHA, then squash-merge a verified GitHub PR and delete its branch.",
+    description=(
+        "Verify PR gates and exact HEAD commit SHA, then merge a verified GitHub PR (the Repository's merge_method, "
+        "default squash) and delete its branch."
+    ),
     parameters={
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "pr_number": {"type": "integer", "description": "GitHub pull request number."},
             "expected_head_sha": {"type": "string", "description": "Exact HEAD commit SHA verified by the Code Check and Behavior Check."},
-            "method": {"type": "string", "enum": ["squash", "merge", "rebase"], "default": "squash"},
+            "method": {
+                "type": "string",
+                "enum": list(MERGE_METHODS),
+                "description": "Omit to use the Repository's merge_method, then settings.default_merge_method (squash).",
+            },
             "delete_branch": {
                 "type": "boolean",
                 "default": True,

@@ -39,6 +39,7 @@ class TestVocabulary(unittest.TestCase):
         pairs = [
             (config.WORKSTREAM_KINDS, vocabulary.WORKSTREAM_KINDS),
             (config.PUBLISH_POLICIES, vocabulary.PUBLISH_POLICIES),
+            (config.MERGE_METHODS, vocabulary.MERGE_METHODS),
             (config._VENDOR_ALIASES, vocabulary.VENDOR_ALIASES),
             (config._ROUTER_PROVIDERS, vocabulary.ROUTER_PROVIDERS),
             (eval_skills._VENDOR_ALIASES, vocabulary.VENDOR_ALIASES),

@@ -11,7 +11,7 @@ import shlex
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from .config import (
     PLUGIN_ID,
@@ -24,6 +24,7 @@ from .config import (
     load_settings,
     resolve_design_provider,
     resolve_default_gate_verify_on_ci,
+    resolve_default_merge_method,
     resolve_default_publish_policy,
     resolve_gate_verify_on_ci,
     resolve_phase_model,
@@ -289,7 +290,7 @@ def _build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tupl
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream tenant: `{ctx['tenant']}`\n"
         f"{_unit_line(ctx.get('unit'))}"
-        f"- Merge policy: `{repo.get('merge_policy', 'auto')}`\n"
+        f"- Merge policy: `{repo.get('merge_policy', 'ask')}`\n"
         f"- Publish policy: `{publish_policy}`\n"
         f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n"
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
@@ -2747,20 +2748,12 @@ def evaluate_verification_panel(
     }
 
 
-def _settings_publish_policy() -> dict[str, Any]:
-    """Global ``default_publish_policy`` for status; an invalid value surfaces as an error, never ``auto``."""
+def _settings_value(key: str, resolve_default: Callable[[], str]) -> dict[str, Any]:
+    """``{settings_<key>: value}`` for status; an invalid global value surfaces as ``settings_<key>_error``, never a default."""
     try:
-        return {"settings_publish_policy": resolve_default_publish_policy()}
+        return {f"settings_{key}": resolve_default()}
     except ValueError as exc:
-        return {"settings_publish_policy": None, "settings_publish_policy_error": str(exc)}
-
-
-def _settings_gate_verify_on_ci() -> dict[str, Any]:
-    """Global ``default_gate_verify_on_ci`` for status; an invalid value surfaces as an error, never ``auto``."""
-    try:
-        return {"settings_gate_verify_on_ci": resolve_default_gate_verify_on_ci()}
-    except ValueError as exc:
-        return {"settings_gate_verify_on_ci": None, "settings_gate_verify_on_ci_error": str(exc)}
+        return {f"settings_{key}": None, f"settings_{key}_error": str(exc)}
 
 
 def workstream_status(
@@ -2787,9 +2780,10 @@ def workstream_status(
     return {
         "ok": True,
         "tenant": tenant,
-        "settings_merge_policy": load_settings(use_root=True).get("default_merge_policy", "auto"),
-        **_settings_publish_policy(),
-        **_settings_gate_verify_on_ci(),
+        "settings_merge_policy": load_settings(use_root=True).get("default_merge_policy", "ask"),
+        **_settings_value("publish_policy", resolve_default_publish_policy),
+        **_settings_value("gate_verify_on_ci", resolve_default_gate_verify_on_ci),
+        **_settings_value("merge_method", resolve_default_merge_method),
         **data,
         "panels": panels,
     }

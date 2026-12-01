@@ -1049,8 +1049,7 @@ class TestMergeTrailAudit(unittest.TestCase):
         with isolated_hermes_home():
             handler = self._handler()
             with mock.patch("factonio.repos._run_gh", Gh({12: _pr_node(12)})):
-                refused = json.loads(handler({**self.CTX, "pr_number": 12, "expected_head_sha": "b" * 40,
-                                              "method": "force_merge"}))
+                refused = json.loads(handler({**self.CTX, "pr_number": 12, "expected_head_sha": "b" * 40}))
             self.assertFalse(refused["ok"])
             self.assertIn("HEAD mismatch", refused["error"])
             self.assertEqual(self._audit()["counts"]["gate_loosening"], 0)

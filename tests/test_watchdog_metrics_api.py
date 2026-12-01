@@ -239,7 +239,8 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 body = r.json()
                 self.assertEqual(
                     body["defaults"],
-                    {"merge_policy": "auto", "publish_policy": "auto", "max_fix_rounds": 3, "design_provider": "hermes",
+                    {"merge_policy": "ask", "merge_method": "squash", "publish_policy": "ask", "max_fix_rounds": 3,
+                     "design_provider": "hermes",
                      "design_approval": "ask", "default_rigor": "standard", "overlap_rebase_policy": "strict",
                      "gate_verify_on_ci": "auto"},
                 )
@@ -255,14 +256,14 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
 
                 r = client.patch(
                     f"{base}/repos/acme-sample",
-                    json={"merge_policy": "ask", "max_fix_rounds": 4, "default_branch": "develop",
+                    json={"merge_policy": "auto", "max_fix_rounds": 4, "default_branch": "develop",
                           "design_provider": "off", "design_approval": "auto"},
                 )
                 self.assertEqual(r.status_code, 200, r.text)
                 body = r.json()
                 self.assertTrue(body["ok"])
                 repo = body["repo"]
-                self.assertEqual(repo["merge_policy"], "ask")
+                self.assertEqual(repo["merge_policy"], "auto")
                 self.assertEqual(repo["max_fix_rounds"], 4)
                 self.assertEqual(repo["default_branch"], "develop")
                 self.assertEqual(repo["design_provider"], "off")
@@ -316,7 +317,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(r.status_code, 404, r.text)
 
                 r = client.get(f"{base}/repos")
-                self.assertEqual(r.json()["repos"][0]["merge_policy"], "ask")
+                self.assertEqual(r.json()["repos"][0]["merge_policy"], "auto")
 
     def test_repos_api_publish_policy(self):
         from fastapi import FastAPI
@@ -329,7 +330,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             for name in ("sample", "legacy"):
                 local = home / "dev" / name
                 (local / ".git").mkdir(parents=True)
-                add_repo(f"acme/{name}", local_path=str(local), clone=False, inspect_remote=False)
+                add_repo(f"acme/{name}", local_path=str(local), clone=False, inspect_remote=False, publish_policy="auto")
             store = list_repos()
             store["acme-legacy"].pop("publish_policy", None)
             save_repos_store(store)
@@ -350,7 +351,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             body = client.get(f"{base}/repos").json()
             self.assertEqual(body["defaults"]["publish_policy"], "ask")
             by_slug = {r["slug"]: r for r in body["repos"]}
-            # add_repo seeded the explicit value at registration time (global was auto then).
+            # A persisted explicit "auto" is unaffected by the "ask" global default.
             self.assertEqual(by_slug["acme-sample"]["publish_policy"], "auto")
             # Legacy records without the key inherit the current global default.
             self.assertNotIn("publish_policy", json.loads(repos_json.read_text(encoding="utf-8"))["acme-legacy"])

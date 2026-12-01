@@ -4,8 +4,9 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 
 ## Repository settings (§1)
 
-- `factonio_update_repo(repo, ...)` edits merge policy, Publish Policy, max Retries, default branch, `default_rigor`, and design provider/approval. CLI: `hermes factonio update <repo> --merge-policy ask --publish-policy ask ...`.
-- `publish_policy: auto` inherits from `default_publish_policy` when omitted. An explicit null, empty, or invalid value is refused.
+- `factonio_update_repo(repo, ...)` edits merge policy, `merge_method`, Publish Policy, max Retries, default branch, `default_rigor`, and design provider/approval. CLI: `hermes factonio update <repo> --merge-policy ask --publish-policy ask ...`.
+- An omitted `publish_policy` / `merge_policy` inherits `default_publish_policy` / `default_merge_policy` (both default `ask`); a Repository that already persists `auto` keeps it. An explicit null, empty, or invalid `publish_policy` is refused.
+- `merge_method` (`squash` | `merge` | `rebase`) is the `gh pr merge` strategy; `null` or `"inherit"` clears it back to `default_merge_method` (default `squash`). `""`, `"default"` or an unknown value is refused, and an invalid stored or global method makes `factonio_merge_pr` refuse before any `gh` call.
 - Pass `"inherit"` for `design_provider` / `design_approval` to clear the per-Repository override and fall back to the global default.
 - `gate_verify_on_ci` (`auto` | `always` | `never`) sets the per-Repository remote CI pre-gate policy for Phase 3a; `null` or `"inherit"` clears it back to the global `default_gate_verify_on_ci` (default `auto`). An empty string, a non-string or an unknown value is refused, and a corrupt persisted value fails closed at verify time.
 
@@ -139,7 +140,7 @@ The full step-by-step wording behind the condensed `SKILL.md` sections (§1-§5,
 1. Confirm the Repository is registered with `factonio_status` (else `factonio_add_repo`).
 2. Ask at most one concise batch of clarifying questions when scope or acceptance criteria are genuinely ambiguous.
    - **"No is an acceptable answer":** when a request is unsafe, already solved, contradicted by prior decisions, or not worth its cost, push back with evidence and a recommended alternative instead of starting a Workstream.
-3. To change Repository settings, call `factonio_update_repo(repo, <only changed fields>)` (CLI: `hermes factonio update <repo> --publish-policy ask ...`); never re-run `factonio_add_repo`. `publish_policy` is `auto` (default: Build pushes and opens the PR) or `ask` (Build stays local-only until the user approves publishing, §4b).
+3. To change Repository settings, call `factonio_update_repo(repo, <only changed fields>)` (CLI: `hermes factonio update <repo> --publish-policy ask ...`); never re-run `factonio_add_repo`. `publish_policy` is `ask` (default: Build stays local-only until the user approves publishing, §4b) or `auto` (Build pushes and opens the PR).
 4. Choose the entry path:
    - **Feature (`kind="feature"`):** Define -> optional Design -> Build -> Verify -> Merge.
    - **Bug (`kind="bug"`):** Define (diagnosis) -> Build -> Verify -> Merge.
@@ -217,7 +218,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
    - **Generated files:** `linguist-generated` paths are read from the target base's `.gitattributes`. A conflict touching only generated files (`generated_only_conflict: true`) aborts unless the operator set the Repository's `generated_rebuild_command` (an argv, via `factonio_update_repo`); otherwise rebuild it in a Retry. Restack runs that command only under fail-closed guards. Any `generated_overlapping_files`, or `generated_rebuilt: true`, forces `reverify_required`.
    - **Stack-wide gate:** `factonio_pr_gate(repo, stack_pr_numbers=[...])` (CLI `--stack 12,13,14`) reports tier-major blockers, `contiguous_ready_run`, and `next_action`. Act on `next_action`; merge only the bottom of `contiguous_ready_run`, then restack.
    - **Out-of-order merge guard:** `factonio_merge_pr` refuses `is_stacked: true` unless `allow_stacked_merge: true`; use it only for a deliberate merge into the parent branch and log why.
-6. Follow `merge_policy`: `auto` calls `factonio_merge_pr(repo, pr_number, expected_head_sha=...)` only when both Verdicts pass; `ask` presents PR, checks, Verdicts, and `disclosed_limits` and waits.
+6. Follow `merge_policy` (default `ask`): `auto` calls `factonio_merge_pr(repo, pr_number, expected_head_sha=...)` only when both Verdicts pass (omit `method` so the Repository's `merge_method` applies); `ask` presents PR, checks, Verdicts, and `disclosed_limits` and waits.
 7. **Live merge readback:** report merged only when the live PR state is `MERGED` with `mergedAt`; report `queued` as queued. Report `local_synced`; never discard local work to sync.
 
 ### Decision Trail (Show Your Work)
