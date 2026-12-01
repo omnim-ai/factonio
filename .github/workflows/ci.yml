@@ -219,7 +219,7 @@ jobs:
         run: |
           export PATH="${{ github.workspace }}/hermes-agent/.venv/bin:$PATH"
           d=$(mktemp -d)
-          trap 'rm -rf "$d"' EXIT
+          trap 'rc=$?; rm -rf "$d" 2>/dev/null || (sleep 0.2 && rm -rf "$d") 2>/dev/null || true; exit $rc' EXIT
           mkdir -p "$d/plugins" && ln -s "$PWD" "$d/plugins/factonio"
           printf 'plugins:\n  enabled: [factonio]\n' > "$d/config.yaml"
           # Live JSONL boundary trace from real `verification.aggregate_panel_verdicts` calls, written outside
