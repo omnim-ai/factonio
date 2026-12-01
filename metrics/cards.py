@@ -380,6 +380,16 @@ def _unit_projection(
     }
 
 
+def _tenant_card_mode(snapshot: TenantSnapshot, page_mode: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Card-stamped ``{kind, report_path}`` from every live card of the full tenant snapshot (never the
+    ``limit`` page); only an unreadable snapshot falls back to the displayed page's stamp."""
+    if snapshot is None:
+        return page_mode or {}
+    rows, runs = snapshot
+    live_newest_first = [r for r in reversed(rows) if r.get("status") != "archived"]
+    return next(iter(_stamp_card_modes(live_newest_first, runs).values()), {})
+
+
 def _resolve_workstreams(
     tenants: list[str],
     card_modes: Mapping[str, dict[str, Any]],
@@ -408,7 +418,7 @@ def _resolve_workstreams(
     gates = _facade().deterministic_verify_from_trail(tenants, db_path=trail_db)
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
-        card = card_modes.get(tenant) or {}
+        card = _tenant_card_mode(snapshots[tenant], card_modes.get(tenant))
         kind = (trail_modes.get(tenant) or {}).get("kind") or card.get("kind")
         entry: dict[str, Any] = {"kind": kind, "read_only": False, "report_path": None, "report_exists": False}
         if kind == "investigate":

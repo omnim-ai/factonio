@@ -220,6 +220,40 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                     self.assertEqual((auth["max_retries"], auth["retries_remaining"], auth["budget_exhausted"]),
                                      (2, 0, True))
 
+    def test_investigation_mode_and_closure_independent_of_card_page(self):
+        from factonio import metrics, trail
+
+        now = time.time()
+        define = json.dumps(["factonio:define"])
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            report = home / "plugin-data" / "factonio" / "runs" / "ws-inv" / "investigation.md"
+            report.parent.mkdir(parents=True)
+            report.write_text("# Findings\n", encoding="utf-8")
+            _seed(db, [
+                {"id": "t_old", "tenant": "ws-inv", "skills": define, "title": "[define] [investigate] why slow",
+                 "body": "- Mode: `investigate`\nInvestigate.\n", "created": now - 500},
+                {"id": "t_new", "tenant": "ws-inv", "skills": define, "title": "[define] follow-up",
+                 "body": "Plain follow-up.\n", "created": now - 100},
+            ], now)
+            pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
+            self.assertEqual([c["id"] for c in pages[1]["cards"]], ["t_new"])
+            self.assertEqual(len(pages[100]["cards"]), 2)
+            ws = pages[1]["workstreams"]["ws-inv"]
+            self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
+            self.assertEqual((ws["kind"], ws["read_only"], ws["report_path"], ws["report_exists"]),
+                             ("investigate", True, str(report), True))
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "investigation_complete"))
+            self.assertEqual(pages[1]["cards"][0]["workstream_kind"], "investigate")
+
+            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"kind": "feature"})
+            pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
+            ws = pages[1]["workstreams"]["ws-inv"]
+            self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
+            self.assertEqual((ws["kind"], ws["read_only"], ws["report_path"], ws["report_exists"]),
+                             ("feature", False, None, False))
+            self.assertFalse(ws["closed"])
+
     def test_retry_limit_from_body_repository_stamp_only(self):
         from factonio import metrics
 
