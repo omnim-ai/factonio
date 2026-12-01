@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
+from tests import test_verify_harness
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests.test_verify_harness import TestSurfaces, _commit_all, _FakeCtx, _git, _index_fingerprint, _make_repo, _write
+from tests.test_verify_harness import _commit_all, _FakeCtx, _git, _index_fingerprint, _make_repo, _write
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -38,7 +39,7 @@ TOOL = str(PLUGIN_ROOT / "tools" / "mutation_check.py")
 
 
 def _cli(*argv: str) -> tuple[int, str, str]:
-    return TestSurfaces()._cli()(*argv)
+    return test_verify_harness.TestSurfaces()._cli()(*argv)
 
 
 def _mut(**meta: Any) -> dict[str, Any]:

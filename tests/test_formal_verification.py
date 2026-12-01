@@ -24,9 +24,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from tests import test_verify_harness
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests.test_verify_harness import (
-    TestSurfaces,
     _commit_all,
     _copy_tracked_checkout,
     _formal,
@@ -557,25 +557,7 @@ class TestFormalTraceCheckTool(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def _status(self) -> str:
-        return subprocess.run(["git", "--no-optional-locks", "status", "--porcelain", "--ignored"], cwd=PLUGIN_ROOT,
-                              capture_output=True, text=True, check=False).stdout
-
-    def test_model_and_real_traces_pass_without_writing_the_checkout(self):
-        before = self._status()
-        code, res = _run_tool("--config", PANEL_CONFIG_REL, "--self-trace-panel", env=self.env)
-        self.assertEqual(code, 0, res)
-        self.assertEqual((res["ok"], res["backend"], res["module"]), (True, "typescript", "panel_consensus"))
-        self.assertEqual((res["model_check"]["ran"], res["model_check"]["ok"], res["model_check"]["invariants"]),
-                         (True, True, ["safety_inv"]))
-        tv = res["trace_validation"]
-        self.assertEqual((tv["ran"], tv["ok"], tv["trace_count"], tv["record_count"]), (True, True, 5, 19))
-        self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
-        self.assertEqual(self._status(), before)
-        self.assertEqual([n for n in os.listdir(self._tmp) if n.startswith("factonio-quint-")], [],
-                         "the factonio-quint-* temp dir is removed")
-
-    def test_cold_checkout_run_writes_no_bytecode(self):
+    def test_model_and_real_traces_pass_in_a_cold_checkout_without_writing_it(self):
         clone = _copy_tracked_checkout(PLUGIN_ROOT, Path(self._tmp) / "cold" / "factonio")
 
         def tree() -> set[str]:
@@ -586,15 +568,23 @@ class TestFormalTraceCheckTool(unittest.TestCase):
         status = ["git", "--no-optional-locks", "status", "--porcelain", "--ignored"]
         self.assertEqual(subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout, "")
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
-        env.update({"FACTONIO_FORMAL_TRACE_JSONL": "", "TMPDIR": self._tmp})
+        env.update({**self.env, "TMPDIR": self._tmp})
         proc = subprocess.run([sys.executable, "tools/formal_trace_check.py", "--config", PANEL_CONFIG_REL,
                                "--self-trace-panel", "--json"], cwd=clone, env=env, capture_output=True, text=True,
                               check=False, timeout=600)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertTrue(json.loads(proc.stdout)["ok"])
+        res = json.loads(proc.stdout)
+        self.assertEqual((res["ok"], res["backend"], res["module"]), (True, "typescript", "panel_consensus"))
+        self.assertEqual((res["model_check"]["ran"], res["model_check"]["ok"], res["model_check"]["invariants"]),
+                         (True, True, ["safety_inv"]))
+        tv = res["trace_validation"]
+        self.assertEqual((tv["ran"], tv["ok"], tv["trace_count"], tv["record_count"]), (True, True, 5, 19))
+        self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
         self.assertEqual(subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout, "")
         self.assertEqual(tree() - before, set())
         self.assertEqual(list(clone.rglob("*.pyc")) + list(clone.rglob("__pycache__")), [])
+        self.assertEqual([n for n in os.listdir(self._tmp) if n.startswith("factonio-quint-")], [],
+                         "the factonio-quint-* temp dir is removed")
 
     def test_negative_controls_exit_one(self):
         code, res = _run_tool("--config", PANEL_CONFIG_REL, "--spec", ".factonio/formal/panel_consensus_broken.qnt",
@@ -780,7 +770,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
             self.assertEqual((bad["ok"], bad["exit_code"], bad["unrunnable"]), (False, 1, False), bad)
             self.assertIn("QNT508", bad["stdout"] + bad["stderr"])
             self.assertEqual(_git(repo, "status", "--porcelain"), before)
-            run = TestSurfaces()._cli()
+            run = test_verify_harness.TestSurfaces()._cli()
             code, out, _ = run("harness", "verify-trace", str(repo), "--config", PANEL_CONFIG_REL, "--trace",
                                "traces/real.jsonl", "--json")
             self.assertEqual((code, json.loads(out)["action"], json.loads(out)["ok"]), (0, "verify-trace", True))
