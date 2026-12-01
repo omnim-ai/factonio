@@ -133,6 +133,7 @@ class TestCardsDeterministicGates(unittest.TestCase):
             self.assertEqual(ok["counts"], {"harness_passed": 2, "harness_total": 2, "formal_hooks": 1, "formal_stale": 0,
                                             "ci_passed": 0, "ci_failed": 0, "ci_pending": 0,
                                             "gate_loosening_findings": 0})
+            self.assertEqual(ok["local_layer_a_failed"], [])
             bad = gates[8]
             self.assertEqual((bad["status"], bad["decision_id"], bad["gate_loosening"], bad["formal_in_sync"]),
                              ("fail", fail_row["id"], True, False))
@@ -219,6 +220,75 @@ class TestCardsDeterministicGates(unittest.TestCase):
         unpinned = {pr: None for pr in range(21, 29)}
         self.assertEqual(out, {**unpinned, 30: "layer_a_deterministic", 31: "layer_a_deterministic",
                                32: "layer_a_deterministic"})
+
+
+_FLAGS_OK = {"ran": True, "ok": False, "harness_valid": True, "doctor_ok": True, "hooks_ok": True, "cqs_ok": True,
+             "formal_specs_in_sync": True, "scripts_ok": True, "repo_clean": True}
+
+
+def _raw_gate(pr: int, local: Any, harness_present: bool = True) -> dict[str, Any]:
+    return {"target_mode": "pr", "pr_number": pr, "head_sha": SHA, "status": "fail", "harness_present": harness_present,
+            "local_layer_a": local, "gate_loosening": {"checked": True, "loosened": False, "findings": []},
+            "hook_results": [{"name": "h", "ok": True}]}
+
+
+class TestCardsLayerAFailures(unittest.TestCase):
+    """`local_layer_a_failed` and `counts.scripts_*` on GET /cards gate summaries: allowlisted tokens only."""
+
+    CASES: tuple[tuple[Any, bool, list[str]], ...] = (
+        ({**_FLAGS_OK, "status": "fail", "cqs_ok": False}, True, ["cqs"]),
+        ({**_FLAGS_OK, "status": "fail", "ran": False, "cqs_ok": False}, True, ["not_run"]),
+        ({**_FLAGS_OK, "status": "fail", "repo_clean": 0, "scripts_ok": None, "harness_valid": "true",
+          "doctor_ok": False, "formal_specs_in_sync": [], "cqs_ok": 1}, True,
+         ["harness_valid", "doctor", "cqs", "formal_specs_in_sync", "scripts", "repo_clean"]),
+        ({**_FLAGS_OK, "status": "fail", "doctor_ok": False, "scripts_ok": False, "failed_sub_checks": ["cqs"]}, False,
+         ["scripts", "other"]),
+        ({**_FLAGS_OK, "status": "fail", "failed_sub_checks": ["doctor_ok", "doctor", "scripts", "repo_clean",
+                                                                "executable_holdouts_ok", "secret_path.py", 3, None]},
+         True, ["doctor", "scripts", "repo_clean", "other"]),
+        ({**_FLAGS_OK, "status": "fail", "failed_sub_checks": "holdout/s1.py"}, True, ["other"]),
+        ({**_FLAGS_OK, "status": "fail", "failed_sub_checks": None}, True, ["other"]),
+        ({**_FLAGS_OK, "status": "fail", "failed_sub_checks": []}, True, []),
+        ({**_FLAGS_OK, "status": "fail", "lint_ok": False}, True, ["other"]),
+        ({**_FLAGS_OK, "status": "fail", "lint_ok": True, "note": False}, True, []),
+        ({**_FLAGS_OK, "status": "fail", "ok": False, "hooks_ok": False}, True, []),
+        ({"status": "fail"}, True, []),
+        ({**_FLAGS_OK, "status": "pass", "cqs_ok": False}, True, []),
+        ({**_FLAGS_OK, "status": "skipped", "doctor_ok": False}, True, []),
+        ("fail", True, []),
+    )
+
+    def _gates(self, receipts: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+        from factonio import trail
+
+        for receipt in receipts:
+            _log_receipt(trail, receipt)
+        return {g["pr_number"]: g for g in trail.deterministic_verify_from_trail(["t1"])["t1"]}
+
+    def test_tokens_are_allowlisted_ordered_and_fail_closed(self):
+        with isolated_hermes_home():
+            gates = self._gates([_raw_gate(i + 1, local, present) for i, (local, present, _) in enumerate(self.CASES)])
+            for i, (local, present, want) in enumerate(self.CASES):
+                self.assertEqual(gates[i + 1]["local_layer_a_failed"], want, (local, present))
+            text = json.dumps(gates)
+            for leaked in ("lint_ok", "secret_path", "executable_holdouts_ok", "holdout", "doctor_ok", "cqs_ok"):
+                self.assertNotIn(leaked, text)
+
+    def test_script_counts_only_when_scripts_ran_and_clamped(self):
+        cases = (({"scripts_run": 3, "scripts_passed": 1}, {"scripts_passed": 1, "scripts_run": 3}),
+                 ({"scripts_run": 2, "scripts_passed": 5}, {"scripts_passed": 2, "scripts_run": 2}),
+                 ({"scripts_run": 2, "scripts_passed": "2"}, {"scripts_passed": 0, "scripts_run": 2}),
+                 ({"scripts_run": 0, "scripts_passed": 0}, {}),
+                 ({"scripts_run": -1, "scripts_passed": 1}, {}),
+                 ({"scripts_run": True, "scripts_passed": True}, {}),
+                 ({"scripts_run": 2.0}, {}),
+                 ({}, {}))
+        with isolated_hermes_home():
+            gates = self._gates([_raw_gate(i + 1, {**_FLAGS_OK, "status": "fail", **extra}) for i, (extra, _) in enumerate(cases)])
+            for i, (extra, want) in enumerate(cases):
+                got = {k: v for k, v in gates[i + 1]["counts"].items() if k.startswith("scripts_")}
+                self.assertEqual(got, want, extra)
+                self.assertEqual((gates[i + 1]["counts"]["harness_passed"], gates[i + 1]["counts"]["harness_total"]), (1, 1))
 
 
 if __name__ == "__main__":  # pragma: no cover

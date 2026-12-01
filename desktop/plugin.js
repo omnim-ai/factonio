@@ -1658,9 +1658,20 @@ function pipelineChecks(flow, checks) {
   return { ck, held: ck?.blocked && aiHeld ? ck.status : undefined };
 }
 var pillarWord = (state) => wordOf(PILLAR_WORD, state) ?? state;
+var RATIO = /^(\d+)\/(\d+)$/;
+function parseRatio(n) {
+  const m = typeof n === "string" ? RATIO.exec(n) : null;
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+function isFailingRatio(n) {
+  const r = parseRatio(n);
+  return r !== null && r[0] < r[1];
+}
 function harnessValue(h) {
   if (h.state === "skipped")
     return "Skipped";
+  if (h.state === "fail")
+    return isFailingRatio(h.n) ? h.n : "Failed";
   return h.n || (h.state === "fast" ? "Passed" : pillarWord(h.state));
 }
 function ciValue(ci) {
@@ -1742,6 +1753,61 @@ function loosenFields(g, counts) {
   const findings = Array.isArray(glObj.findings) ? glObj.findings.length : 0;
   return { loosened, findings: countOf(counts.gate_loosening_findings ?? findings) };
 }
+var LAYER_A_PHRASE = {
+  harness_valid: "Harness manifest invalid",
+  doctor: "Doctor failed",
+  cqs: "Code quality check failed",
+  formal_specs_in_sync: "Formal specs out of sync",
+  scripts: "Verification scripts failed",
+  repo_clean: "Working tree changed during checks",
+  not_run: "Harness checks did not run",
+  other: "Non-hook Harness check failed"
+};
+var LAYER_A_ORDER = Object.keys(LAYER_A_PHRASE);
+var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["cqs_ok", "cqs"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
+var COMMON_FLAGS = [["scripts_ok", "scripts"], ["repo_clean", "repo_clean"]];
+var HARNESS_TOKENS = new Set(HARNESS_FLAGS.map(([, t]) => t));
+var LAYER_A_TOKEN_MAP = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]));
+var KNOWN_FLAGS = new Set(["ran", "hooks_ok", ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)]);
+var isLayerAFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
+var ordered = (found) => LAYER_A_ORDER.filter((t) => found.has(t));
+var wireToken = (v) => typeof v === "string" && Object.hasOwn(LAYER_A_PHRASE, v) ? v : "other";
+function subCheckToken(v, harnessPresent) {
+  const t = typeof v === "string" && Object.hasOwn(LAYER_A_TOKEN_MAP, v) ? LAYER_A_TOKEN_MAP[v] : "other";
+  return HARNESS_TOKENS.has(t) && !harnessPresent ? "other" : t;
+}
+function subCheckTokens(la, harnessPresent) {
+  if (!Object.hasOwn(la, "failed_sub_checks"))
+    return [];
+  const extra = la.failed_sub_checks;
+  return Array.isArray(extra) ? extra.map((v) => subCheckToken(v, harnessPresent)) : ["other"];
+}
+function rawLayerATokens(la, harnessPresent) {
+  const failed = new Set(Object.keys(la).filter((k) => isLayerAFlag(k) && la[k] !== true));
+  if (failed.has("ran"))
+    return ["not_run"];
+  const found = new Set(subCheckTokens(la, harnessPresent));
+  for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS)
+    if (failed.has(flag))
+      found.add(token);
+  for (const k of failed)
+    if (!KNOWN_FLAGS.has(k))
+      found.add("other");
+  return ordered(found);
+}
+function layerAFailedTokens(g) {
+  if (statusOf(g.local_layer_a) !== "fail")
+    return [];
+  const wire = g.local_layer_a_failed;
+  if (Object.hasOwn(g, "local_layer_a_failed") && wire != null)
+    return Array.isArray(wire) ? ordered(new Set(wire.map(wireToken))) : ["other"];
+  return isPlainRecord(g.local_layer_a) ? rawLayerATokens(g.local_layer_a, g.harness_present === true) : [];
+}
+function layerAFields(g, counts) {
+  const la = isPlainRecord(g.local_layer_a) ? g.local_layer_a : {};
+  const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run);
+  return { harnessFailed: layerAFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) };
+}
 function normalizeGate(g, decisionId) {
   const counts = isPlainRecord(g.counts) ? g.counts : {};
   return {
@@ -1750,6 +1816,7 @@ function normalizeGate(g, decisionId) {
     targetMode: g.target_mode,
     harness: statusOf(g.local_layer_a),
     ...harnessCounts(g, counts),
+    ...layerAFields(g, counts),
     ...formalFields(g, counts),
     ...ciFields(g, counts),
     ...loosenFields(g, counts),
@@ -1772,16 +1839,29 @@ function findUnitGate(unit, gates, trailRows) {
 }
 var failedText = (label, n) => n ? `${label} failed (${n} checks passed)` : `${label} failed`;
 var formalFailText = (n) => n.formalInSync ? "Formal Check failed" : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`;
+function layerAPhrase(t, n) {
+  const scripts = t === "scripts" && n.scriptsPassed < n.scriptsRun ? ` (${n.scriptsPassed}/${n.scriptsRun} passed)` : "";
+  return LAYER_A_PHRASE[t] + scripts;
+}
+var layerAReason = (n) => n.harnessFailed.map((t) => layerAPhrase(t, n)).join(", ");
+var allHooksPassedText = (total) => `Harness check failed (all ${total} hooks passed)`;
+function harnessFailText(n, harness) {
+  if (harness.n)
+    return failedText("Harness", harness.n);
+  if (n.harnessFailed.length > 0)
+    return layerAReason(n);
+  return n.harnessTotal > 0 ? allHooksPassedText(n.harnessTotal) : "Harness failed";
+}
 function failReason(n, harness, formal, ci) {
   if (n.loosened)
     return `Gate Loosening detected (${plural(n.findings || 1, "finding", "findings")})`;
   if (harness.state === "fail")
-    return failedText("Harness", harness.n);
+    return harnessFailText(n, harness);
   if (formal.state === "fail")
     return formalFailText(n);
   if (ci.state === "fail")
     return failedText("GitHub CI", ci.n);
-  return "Automated Checks failed";
+  return n.harnessFailed.length > 0 ? layerAReason(n) : "Automated Checks failed";
 }
 function gateReason(n, status, harness, formal, ci) {
   if (status === "fail")
@@ -1801,12 +1881,12 @@ function unitCheckStatus(n, ciState) {
   const status = checkStatus(n.status, "pending");
   return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status;
 }
+var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "fail" && n.harnessPassed >= n.harnessTotal;
 function harnessPillar(n, fastPath) {
-  const noHarness = n.harnessPresent === false;
-  let state = noHarness ? "skipped" : n.loosened ? "fail" : checkStatus(n.harness, "pending");
+  let state = n.harnessPresent === false ? "skipped" : n.loosened ? "fail" : checkStatus(n.harness, "pending");
   if (fastPath && state === "pass")
     state = "fast";
-  return { state, n: n.loosened || noHarness ? null : ratio(n.harnessPassed, n.harnessTotal) };
+  return { state, n: hideHarnessRatio(n, state) ? null : ratio(n.harnessPassed, n.harnessTotal) };
 }
 function ciPillar(n, state) {
   return { state, n: state === "skipped" ? null : ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending), policy: n.ciPolicy };
@@ -1857,9 +1937,18 @@ var HARNESS_DETAIL = { pass: "All required hooks passed", fast: "Fast-path: Beha
 var FORMAL_DETAIL = { pass: "Formal specs in sync with this commit", fail: "Formal Check failed or out of sync", pending: "Waiting for the Formal Check", skipped: "No formal specs declared" };
 var CI_DETAIL = { pass: "GitHub CI passed", fail: "GitHub CI failed", pending: "Waiting on GitHub CI", skipped: "GitHub CI skipped" };
 var fixed = (table, state) => Object.hasOwn(table, state) ? table[state] : "Status unknown";
-function harnessDetail(h) {
+function failingHarnessDetail(c) {
+  const r = parseRatio(c.harness.n);
+  if (r && r[0] < r[1])
+    return `${r[0]} of ${r[1]} hooks passed`;
+  return c.reason || (r && r[1] > 0 ? allHooksPassedText(r[1]) : fixed(HARNESS_DETAIL, "fail"));
+}
+function harnessDetail(c) {
+  const h = c.harness;
   if (h.state === "fast")
     return fixed(HARNESS_DETAIL, "fast");
+  if (h.state === "fail")
+    return failingHarnessDetail(c);
   return ofTotal(h.n, "hooks") ?? fixed(HARNESS_DETAIL, h.state);
 }
 function ciDetail(ci) {
@@ -1869,7 +1958,7 @@ function ciDetail(ci) {
 }
 function pillarDetail(c, k) {
   if (k === "harness")
-    return harnessDetail(c.harness);
+    return harnessDetail(c);
   return k === "formal" ? fixed(FORMAL_DETAIL, c.formal.state) : ciDetail(c.ci);
 }
 function checkPillarRows(c) {

@@ -7,7 +7,7 @@ import { HEX_SHA, arrayOr, isPlainRecord, recordOr } from './barrier'
 import { latestCard, posInt } from './cards'
 import { CI_PREGATE_OPTIONS } from './constants'
 import { low, plural, trailMs } from './formatters'
-import { checkValues } from './pipeline'
+import { checkValues, parseRatio } from './pipeline'
 
 type Wire = Readonly<Record<string, unknown>>
 
@@ -80,6 +80,79 @@ function loosenFields(g: Wire, counts: Wire) {
   return { loosened, findings: countOf(counts.gate_loosening_findings ?? findings) }
 }
 
+// A failing non-hook Harness sub-check (doctor, code quality, ...) → one fixed phrase; `other` covers any
+// unknown or malformed sub-check, so raw keys never reach the sidebar.
+export type LayerAFailureToken = 'harness_valid' | 'doctor' | 'cqs' | 'formal_specs_in_sync' | 'scripts' | 'repo_clean' | 'not_run' | 'other'
+
+const LAYER_A_PHRASE: Readonly<Record<LayerAFailureToken, string>> = {
+  harness_valid: 'Harness manifest invalid',
+  doctor: 'Doctor failed',
+  cqs: 'Code quality check failed',
+  formal_specs_in_sync: 'Formal specs out of sync',
+  scripts: 'Verification scripts failed',
+  repo_clean: 'Working tree changed during checks',
+  not_run: 'Harness checks did not run',
+  other: 'Non-hook Harness check failed'
+}
+
+const LAYER_A_ORDER = Object.keys(LAYER_A_PHRASE) as LayerAFailureToken[]
+
+type FlagToken = readonly [string, LayerAFailureToken]
+
+const HARNESS_FLAGS: readonly FlagToken[] = [['harness_valid', 'harness_valid'], ['doctor_ok', 'doctor'], ['cqs_ok', 'cqs'], ['formal_specs_in_sync', 'formal_specs_in_sync']]
+
+const COMMON_FLAGS: readonly FlagToken[] = [['scripts_ok', 'scripts'], ['repo_clean', 'repo_clean']]
+
+const HARNESS_TOKENS: ReadonlySet<string> = new Set(HARNESS_FLAGS.map(([, t]) => t))
+
+// Raw flag names and canonical tokens both map to the canonical token (own properties only).
+const LAYER_A_TOKEN_MAP: Readonly<Record<string, LayerAFailureToken>> = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]))
+
+// Known Layer A flags (the overall `ok` verdict is not a sub-check); any other `*_ok` key failing reads `other`.
+const KNOWN_FLAGS: ReadonlySet<string> = new Set(['ran', 'hooks_ok', ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)])
+
+const isLayerAFlag = (k: string) => KNOWN_FLAGS.has(k) || k.endsWith('_ok')
+
+const ordered = (found: ReadonlySet<string>) => LAYER_A_ORDER.filter(t => found.has(t))
+
+const wireToken = (v: unknown): LayerAFailureToken => (typeof v === 'string' && Object.hasOwn(LAYER_A_PHRASE, v) ? (v as LayerAFailureToken) : 'other')
+
+function subCheckToken(v: unknown, harnessPresent: boolean): LayerAFailureToken {
+  const t = typeof v === 'string' && Object.hasOwn(LAYER_A_TOKEN_MAP, v) ? LAYER_A_TOKEN_MAP[v]! : 'other'
+  return HARNESS_TOKENS.has(t) && !harnessPresent ? 'other' : t
+}
+
+function subCheckTokens(la: Wire, harnessPresent: boolean): LayerAFailureToken[] {
+  if (!Object.hasOwn(la, 'failed_sub_checks')) return []
+  const extra = la.failed_sub_checks
+  return Array.isArray(extra) ? extra.map(v => subCheckToken(v, harnessPresent)) : ['other']
+}
+
+// A raw /trail receipt's full Layer A object, judged like the GET /cards projection (fail closed).
+function rawLayerATokens(la: Wire, harnessPresent: boolean): LayerAFailureToken[] {
+  const failed = new Set(Object.keys(la).filter(k => isLayerAFlag(k) && la[k] !== true))
+  if (failed.has('ran')) return ['not_run']
+  const found = new Set<string>(subCheckTokens(la, harnessPresent))
+  for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS) if (failed.has(flag)) found.add(token)
+  for (const k of failed) if (!KNOWN_FLAGS.has(k)) found.add('other')
+  return ordered(found)
+}
+
+/** The failing non-hook Harness sub-checks of a failing receipt: GET /cards `local_layer_a_failed`, else the raw
+ *  /trail `local_layer_a` object; an older backend's bare status yields none. Malformed input reads `other`. */
+export function layerAFailedTokens(g: Wire): LayerAFailureToken[] {
+  if (statusOf(g.local_layer_a) !== 'fail') return []
+  const wire = g.local_layer_a_failed
+  if (Object.hasOwn(g, 'local_layer_a_failed') && wire != null) return Array.isArray(wire) ? ordered(new Set(wire.map(wireToken))) : ['other']
+  return isPlainRecord(g.local_layer_a) ? rawLayerATokens(g.local_layer_a, g.harness_present === true) : []
+}
+
+function layerAFields(g: Wire, counts: Wire) {
+  const la = isPlainRecord(g.local_layer_a) ? g.local_layer_a : {}
+  const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run)
+  return { harnessFailed: layerAFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) }
+}
+
 // One GET /cards summary or raw trail receipt → the same flat shape (both wire forms, fail closed).
 function normalizeGate(g: Wire, decisionId: unknown) {
   const counts = isPlainRecord(g.counts) ? g.counts : {}
@@ -89,6 +162,7 @@ function normalizeGate(g: Wire, decisionId: unknown) {
     targetMode: g.target_mode,
     harness: statusOf(g.local_layer_a),
     ...harnessCounts(g, counts),
+    ...layerAFields(g, counts),
     ...formalFields(g, counts),
     ...ciFields(g, counts),
     ...loosenFields(g, counts),
@@ -123,12 +197,28 @@ const failedText = (label: string, n: string | null | undefined) => (n ? `${labe
 
 const formalFailText = (n: NormalizedGate) => (n.formalInSync ? 'Formal Check failed' : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`)
 
+function layerAPhrase(t: LayerAFailureToken, n: NormalizedGate) {
+  const scripts = t === 'scripts' && n.scriptsPassed < n.scriptsRun ? ` (${n.scriptsPassed}/${n.scriptsRun} passed)` : ''
+  return LAYER_A_PHRASE[t] + scripts
+}
+
+const layerAReason = (n: NormalizedGate) => n.harnessFailed.map(t => layerAPhrase(t, n)).join(', ')
+
+const allHooksPassedText = (total: number) => `Harness check failed (all ${total} hooks passed)`
+
+// A hook ratio only when hooks actually failed; otherwise the failing non-hook sub-checks, never `N/N`.
+function harnessFailText(n: NormalizedGate, harness: PillarState) {
+  if (harness.n) return failedText('Harness', harness.n)
+  if (n.harnessFailed.length > 0) return layerAReason(n)
+  return n.harnessTotal > 0 ? allHooksPassedText(n.harnessTotal) : 'Harness failed'
+}
+
 function failReason(n: NormalizedGate, harness: PillarState, formal: PillarState, ci: PillarState) {
   if (n.loosened) return `Gate Loosening detected (${plural(n.findings || 1, 'finding', 'findings')})`
-  if (harness.state === 'fail') return failedText('Harness', harness.n)
+  if (harness.state === 'fail') return harnessFailText(n, harness)
   if (formal.state === 'fail') return formalFailText(n)
   if (ci.state === 'fail') return failedText('GitHub CI', ci.n)
-  return 'Automated Checks failed'
+  return n.harnessFailed.length > 0 ? layerAReason(n) : 'Automated Checks failed'
 }
 
 function gateReason(n: NormalizedGate, status: string, harness: PillarState, formal: PillarState, ci: PillarState): [string | null, string | null] {
@@ -150,11 +240,13 @@ function unitCheckStatus(n: NormalizedGate, ciState: string) {
   return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status
 }
 
+// A failing Harness whose hooks all passed (a non-hook sub-check failed) carries no ratio: never a red `N/N`.
+const hideHarnessRatio = (n: NormalizedGate, state: string) => n.loosened || n.harnessPresent === false || (state === 'fail' && n.harnessPassed >= n.harnessTotal)
+
 function harnessPillar(n: NormalizedGate, fastPath: boolean): CheckPillar {
-  const noHarness = n.harnessPresent === false
-  let state = noHarness ? 'skipped' : n.loosened ? 'fail' : checkStatus(n.harness, 'pending')
+  let state = n.harnessPresent === false ? 'skipped' : n.loosened ? 'fail' : checkStatus(n.harness, 'pending')
   if (fastPath && state === 'pass') state = 'fast'
-  return { state, n: n.loosened || noHarness ? null : ratio(n.harnessPassed, n.harnessTotal) }
+  return { state, n: hideHarnessRatio(n, state) ? null : ratio(n.harnessPassed, n.harnessTotal) }
 }
 
 function ciPillar(n: NormalizedGate, state: string): UnitChecks['ci'] {
@@ -223,8 +315,18 @@ const CI_DETAIL: Readonly<Record<string, string>> = { pass: 'GitHub CI passed', 
 
 const fixed = (table: Readonly<Record<string, string>>, state: string) => (Object.hasOwn(table, state) ? table[state]! : 'Status unknown')
 
-function harnessDetail(h: CheckPillar) {
+// A failing Harness reads `P of T hooks passed` only when hooks failed; otherwise the Held reason (or a fixed
+// phrase), so a direct `{ state: 'fail', n: '19/19' }` never reads `19 of 19 hooks passed`.
+function failingHarnessDetail(c: UnitChecks) {
+  const r = parseRatio(c.harness.n)
+  if (r && r[0] < r[1]) return `${r[0]} of ${r[1]} hooks passed`
+  return c.reason || (r && r[1] > 0 ? allHooksPassedText(r[1]) : fixed(HARNESS_DETAIL, 'fail'))
+}
+
+function harnessDetail(c: UnitChecks) {
+  const h = c.harness
   if (h.state === 'fast') return fixed(HARNESS_DETAIL, 'fast')
+  if (h.state === 'fail') return failingHarnessDetail(c)
   return ofTotal(h.n, 'hooks') ?? fixed(HARNESS_DETAIL, h.state)
 }
 
@@ -235,7 +337,7 @@ function ciDetail(ci: UnitChecks['ci']) {
 }
 
 function pillarDetail(c: UnitChecks, k: CheckPillarKey) {
-  if (k === 'harness') return harnessDetail(c.harness)
+  if (k === 'harness') return harnessDetail(c)
   return k === 'formal' ? fixed(FORMAL_DETAIL, c.formal.state) : ciDetail(c.ci)
 }
 

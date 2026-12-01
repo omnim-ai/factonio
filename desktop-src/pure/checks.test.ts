@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { UnitCheckTarget, UnitChecks } from '../types/domain'
-import { CHECK_STATUSES, blockingCheckPillar, checkPillarRows, hasCiPreGate, headShaOf, isCheckStatus, isCiPreGate, resolveGateVerifyOnCi, resolveUnitPhase3a, statusOf } from './checks'
+import { CHECK_STATUSES, blockingCheckPillar, checkPillarRows, hasCiPreGate, headShaOf, isCheckStatus, isCiPreGate, layerAFailedTokens, resolveGateVerifyOnCi, resolveUnitPhase3a, statusOf } from './checks'
+import { checkValues } from './pipeline'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1102, numRuns: 100 } as const
@@ -199,6 +200,125 @@ describe('resolveUnitPhase3a fail reasons', () => {
     expect(fail({ ci_gate: { status: 'fail', checks_passed: 2, checks_failed: 1 } }).reason).toBe('GitHub CI failed (2/3 checks passed)')
     expect(fail({ ci_gate: { status: 'fail' } }).reason).toBe('GitHub CI failed')
     expect(fail({}).reason).toBe('Automated Checks failed')
+  })
+})
+
+describe('non-hook Harness failures', () => {
+  const ALL_OK = { ran: true, ok: false, harness_valid: true, doctor_ok: true, hooks_ok: true, cqs_ok: true, formal_specs_in_sync: true, scripts_ok: true, repo_clean: true }
+  const raw = (over: G, present: unknown = true): G => ({ local_layer_a: { status: 'fail', ...ALL_OK, ...over }, harness_present: present })
+  const N19 = { harness_passed: 19, harness_total: 19 }
+  const fail = (extra: G) => ok(run({ status: 'fail', local_layer_a: 'fail', counts: N19, ...extra }))
+  const trailRow = (evidence: G) => ({ id: 'd1', decision: 'deterministic_verify', ts: '2026-01-01T00:00:00Z', evidence })
+  test('layerAFailedTokens: GET /cards tokens are canonicalized, ordered and deduped', () => {
+    const t = (v: unknown, la: unknown = 'fail') => layerAFailedTokens({ local_layer_a: la, local_layer_a_failed: v })
+    expect(t(['repo_clean', 'cqs', 'cqs', 'harness_valid'])).toEqual(['harness_valid', 'cqs', 'repo_clean'])
+    expect(t(['other', 'not_run', 'scripts', 'formal_specs_in_sync', 'doctor'])).toEqual(['doctor', 'formal_specs_in_sync', 'scripts', 'not_run', 'other'])
+    expect(t(['doctor_ok', 'holdout/x.md', 3, null, 'toString', '__proto__'])).toEqual(['other'])
+    expect(t([['cqs']])).toEqual(['other'])
+    expect(t([])).toEqual([])
+    expect(t('cqs')).toEqual(['other'])
+    expect(t({ 0: 'cqs' })).toEqual(['other'])
+    expect(t(['cqs'], 'pass')).toEqual([])
+    expect(t(['cqs'], { status: 'fail' })).toEqual(['cqs'])
+    expect(t(null)).toEqual([])
+    expect(t(undefined)).toEqual([])
+    expect(layerAFailedTokens({ local_layer_a: 'fail' })).toEqual([])
+    expect(layerAFailedTokens(Object.assign(Object.create({ local_layer_a_failed: ['cqs'] }), { local_layer_a: 'fail' }))).toEqual([])
+  })
+  test('layerAFailedTokens: raw /trail Layer A objects mirror the backend projection', () => {
+    expect(layerAFailedTokens(raw({ cqs_ok: false }))).toEqual(['cqs'])
+    expect(layerAFailedTokens(raw({ ran: false, cqs_ok: false }))).toEqual(['not_run'])
+    expect(layerAFailedTokens(raw({ ran: 1 }))).toEqual(['not_run'])
+    expect(layerAFailedTokens(raw({ repo_clean: 0, scripts_ok: null, harness_valid: 'true', doctor_ok: false, formal_specs_in_sync: [], cqs_ok: 1 }))).toEqual(['harness_valid', 'doctor', 'cqs', 'formal_specs_in_sync', 'scripts', 'repo_clean'])
+    expect(layerAFailedTokens(raw({ doctor_ok: false, scripts_ok: false, failed_sub_checks: ['cqs'] }, false))).toEqual(['scripts', 'other'])
+    expect(layerAFailedTokens(raw({ doctor_ok: false, repo_clean: false }, 'yes'))).toEqual(['repo_clean'])
+    expect(layerAFailedTokens(raw({ failed_sub_checks: ['doctor_ok', 'doctor', 'scripts', 'repo_clean'] }))).toEqual(['doctor', 'scripts', 'repo_clean'])
+    expect(layerAFailedTokens(raw({ failed_sub_checks: ['executable_holdouts_ok', 'x.py', 3, null, 'toString'] }))).toEqual(['other'])
+    expect(layerAFailedTokens(raw({ failed_sub_checks: [['doctor']] }))).toEqual(['other'])
+    expect(layerAFailedTokens(raw({ failed_sub_checks: 'holdout/s1.py' }))).toEqual(['other'])
+    expect(layerAFailedTokens(raw({ failed_sub_checks: null }))).toEqual(['other'])
+    expect(layerAFailedTokens(raw({ failed_sub_checks: [] }))).toEqual([])
+    expect(layerAFailedTokens(raw({ lint_ok: false }))).toEqual(['other'])
+    expect(layerAFailedTokens(raw({ executable_holdouts_ok: false }))).toEqual(['other'])
+    expect(layerAFailedTokens(raw({ lint_ok: true, note: false }))).toEqual([])
+    expect(layerAFailedTokens(raw({ ok: false, hooks_ok: false }))).toEqual([])
+    expect(layerAFailedTokens({ local_layer_a: { status: 'fail' }, harness_present: true })).toEqual([])
+    expect(layerAFailedTokens({ local_layer_a: { ...ALL_OK, status: 'pass', cqs_ok: false }, harness_present: true })).toEqual([])
+    expect(layerAFailedTokens({ local_layer_a: Object.assign(Object.create({ cqs_ok: false }), { status: 'fail' }), harness_present: true })).toEqual([])
+  })
+  test('all hooks passed: Failed with the non-hook cause, never N/N', () => {
+    const r = fail({ local_layer_a_failed: ['cqs'] })
+    expect(r).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'fail', n: null }, lead: 'AI checks held', reason: 'Code quality check failed' })
+    expect(checkValues(r).harness).toBe('Failed')
+    expect(checkPillarRows(r)[0]).toMatchObject({ value: 'Failed', tone: 'bad', detail: 'Code quality check failed', heldReason: 'Code quality check failed' })
+    const phrases: [string, string][] = [['harness_valid', 'Harness manifest invalid'], ['doctor', 'Doctor failed'], ['cqs', 'Code quality check failed'], ['formal_specs_in_sync', 'Formal specs out of sync'], ['scripts', 'Verification scripts failed'], ['repo_clean', 'Working tree changed during checks'], ['not_run', 'Harness checks did not run'], ['other', 'Non-hook Harness check failed']]
+    for (const [tok, phrase] of phrases) expect(fail({ local_layer_a_failed: [tok] }).reason).toBe(phrase)
+    expect(fail({ local_layer_a_failed: ['repo_clean', 'doctor'] }).reason).toBe('Doctor failed, Working tree changed during checks')
+    expect(fail({ local_layer_a_failed: ['cqs'], counts: { harness_passed: 0, harness_total: 0 } }).reason).toBe('Code quality check failed')
+  })
+  test('script counts only when some scripts failed (clamped, both wire forms)', () => {
+    const s = (counts: G) => fail({ local_layer_a_failed: ['scripts'], counts: { ...N19, ...counts } }).reason
+    expect(s({ scripts_passed: 1, scripts_run: 3 })).toBe('Verification scripts failed (1/3 passed)')
+    expect(s({ scripts_passed: 0, scripts_run: 1 })).toBe('Verification scripts failed (0/1 passed)')
+    expect(s({ scripts_passed: 2, scripts_run: 2 })).toBe('Verification scripts failed')
+    expect(s({ scripts_passed: 5, scripts_run: 2 })).toBe('Verification scripts failed')
+    expect(s({ scripts_passed: 1 })).toBe('Verification scripts failed')
+    expect(s({ scripts_passed: -1, scripts_run: 2 })).toBe('Verification scripts failed (0/2 passed)')
+    expect(s({ scripts_passed: 1, scripts_run: '3' })).toBe('Verification scripts failed')
+    expect(fail({ local_layer_a_failed: ['cqs'], counts: { ...N19, scripts_passed: 1, scripts_run: 3 } }).reason).toBe('Code quality check failed')
+    const ev = { ...gate(raw({ scripts_ok: false, scripts_run: 4, scripts_passed: 3 })), status: 'fail', hook_results: [{ ok: true }] }
+    expect(ok(resolveUnitPhase3a(PR, null, [trailRow(ev)])).reason).toBe('Verification scripts failed (3/4 passed)')
+    const both = raw({ scripts_ok: false, scripts_run: 4, scripts_passed: 3 }).local_layer_a
+    expect(fail({ local_layer_a: both, counts: { ...N19, scripts_run: 2, scripts_passed: 1 } }).reason).toBe('Verification scripts failed (1/2 passed)')
+  })
+  test('older backends degrade to a non-contradictory phrase', () => {
+    const r = fail({})
+    expect(r.harness).toEqual({ state: 'fail', n: null })
+    expect(r.reason).toBe('Harness check failed (all 19 hooks passed)')
+    expect(checkPillarRows(r)[0]).toMatchObject({ value: 'Failed', detail: 'Harness check failed (all 19 hooks passed)' })
+    expect(fail({ counts: { harness_passed: 0, harness_total: 0 } }).reason).toBe('Harness failed')
+    expect(fail({ counts: { harness_passed: 5, harness_total: 3 } }).reason).toBe('Harness check failed (all 3 hooks passed)')
+    expect(fail({ local_layer_a_failed: 'oops' }).reason).toBe('Non-hook Harness check failed')
+  })
+  test('real hook failures keep the ratio even with non-hook causes', () => {
+    const r = fail({ counts: { harness_passed: 18, harness_total: 19 }, local_layer_a_failed: ['cqs'] })
+    expect(r.harness).toEqual({ state: 'fail', n: '18/19' })
+    expect(r.reason).toBe('Harness failed (18/19 checks passed)')
+    expect(checkPillarRows(r)[0]).toMatchObject({ value: '18/19', detail: '18 of 19 hooks passed' })
+  })
+  test('raw /trail fallback reads the full Layer A object', () => {
+    const ev = { ...gate(raw({ doctor_ok: false })), status: 'fail', hook_results: Array.from({ length: 3 }, () => ({ ok: true })) }
+    const r = ok(resolveUnitPhase3a(PR, null, [trailRow(ev)]))
+    expect([r.harness, r.reason, checkValues(r).harness]).toEqual([{ state: 'fail', n: null }, 'Doctor failed', 'Failed'])
+  })
+  test('without a Harness, failing non-hook checks name the cause after Formal / CI', () => {
+    const nh = (extra: G) => ok(run({ status: 'fail', harness_present: false, local_layer_a: 'fail', local_layer_a_failed: ['scripts'], counts: { scripts_passed: 1, scripts_run: 2 }, ...extra }))
+    expect(nh({})).toMatchObject({ harness: { state: 'skipped', n: null }, reason: 'Verification scripts failed (1/2 passed)' })
+    expect(nh({ formal_spec: 'fail', formal_in_sync: true }).reason).toBe('Formal Check failed')
+    expect(nh({ ci_gate: { status: 'fail' } }).reason).toBe('GitHub CI failed')
+    expect(nh({ local_layer_a_failed: [] }).reason).toBe('Automated Checks failed')
+  })
+  test('direct callers with an all-passed ratio degrade safely', () => {
+    const c = (n: string | null, reason: string | null = null) => checkPillarRows(C({ status: 'fail', blocked: true, harness: { state: 'fail', n }, reason }))[0]
+    expect(c('19/19')).toMatchObject({ value: 'Failed', detail: 'Harness check failed (all 19 hooks passed)' })
+    expect(c('19/19', 'Doctor failed')).toMatchObject({ value: 'Failed', detail: 'Doctor failed', heldReason: 'Doctor failed' })
+    expect(c('0/0')).toMatchObject({ value: 'Failed', detail: 'Harness failed' })
+    expect(c('x/y')).toMatchObject({ value: 'Failed', detail: 'Harness failed' })
+    expect(c(null, 'Gate Loosening detected (1 finding)')?.detail).toBe('Gate Loosening detected (1 finding)')
+    expect(c('2/3', 'whatever')).toMatchObject({ value: '2/3', detail: '2 of 3 hooks passed' })
+  })
+  test('property: a failing Harness never shows an all-passed ratio or N of N hooks passed', () => {
+    const tok = fc.constantFrom<unknown>('harness_valid', 'doctor', 'cqs', 'formal_specs_in_sync', 'scripts', 'repo_clean', 'not_run', 'other', 'x', 3)
+    const failed = fc.oneof(fc.array(tok, { maxLength: 4 }), fc.constant(undefined), fc.string())
+    fc.assert(fc.property(fc.nat(30), fc.nat(30), failed, fc.nat(5), fc.nat(5), (a: number, b: number, f: unknown, sp: number, sr: number) => {
+      const r = fail({ counts: { harness_passed: a, harness_total: b, scripts_passed: sp, scripts_run: sr }, local_layer_a_failed: f })
+      const row = checkPillarRows(r)[0]
+      const hooksFailed = b > 0 && a < b
+      expect(r.harness).toEqual({ state: 'fail', n: hooksFailed ? `${a}/${b}` : null })
+      expect(row?.value).toBe(hooksFailed ? `${a}/${b}` : 'Failed')
+      expect(String(r.reason)).not.toMatch(/\((\d+)\/\1 checks passed\)|\b(\d+)\/\2 passed/)
+      expect(String(row?.detail)).not.toMatch(/^(\d+) of \1 hooks passed$/)
+    }), FC)
   })
 })
 

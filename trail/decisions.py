@@ -30,6 +30,7 @@ from ..vocabulary import (
     PHASE_3A_STATUSES,
     TRAIL_SIGNALS,
     contains_holdout_reference,
+    layer_a_failed_flags,
     scrub_public,
 )
 from .store import (
@@ -669,8 +670,67 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+# Failing non-hook Layer A sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
+_LAYER_A_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
+    ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("cqs_ok", "cqs"),
+    ("formal_specs_in_sync", "formal_specs_in_sync"),
+)
+_LAYER_A_COMMON_FLAGS: tuple[tuple[str, str], ...] = (("scripts_ok", "scripts"), ("repo_clean", "repo_clean"))
+_LAYER_A_TOKEN_ORDER: tuple[str, ...] = (
+    "harness_valid", "doctor", "cqs", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
+)
+_LAYER_A_HARNESS_TOKENS = frozenset(token for _, token in _LAYER_A_HARNESS_FLAGS)
+_LAYER_A_TOKEN_MAP: dict[str, str] = {
+    **{flag: token for flag, token in (*_LAYER_A_HARNESS_FLAGS, *_LAYER_A_COMMON_FLAGS)},
+    **{token: token for _, token in (*_LAYER_A_HARNESS_FLAGS, *_LAYER_A_COMMON_FLAGS)},
+}
+_LAYER_A_KNOWN_BOOL_KEYS = frozenset({
+    "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
+})
+
+
+def _sub_check_token(entry: Any, harness_present: bool) -> str:
+    token = _LAYER_A_TOKEN_MAP.get(entry, "other") if isinstance(entry, str) else "other"
+    return "other" if token in _LAYER_A_HARNESS_TOKENS and not harness_present else token
+
+
+def _failed_sub_check_tokens(local: Mapping[str, Any], harness_present: bool) -> list[str]:
+    if "failed_sub_checks" not in local:
+        return []
+    extra = local["failed_sub_checks"]
+    if not isinstance(extra, list):
+        return ["other"]
+    return [_sub_check_token(entry, harness_present) for entry in extra]
+
+
+def _local_layer_a_failed(ev: Mapping[str, Any]) -> list[str]:
+    """Allowlisted tokens naming each failing non-hook Layer A sub-check of a failing receipt (``[]`` otherwise).
+
+    Unknown or malformed sub-checks fail closed to ``"other"``; raw keys never reach the public summary."""
+    local = _as_mapping(ev.get("local_layer_a"))
+    if _status_of(local) != "fail":
+        return []
+    failed = set(layer_a_failed_flags(local))
+    if "ran" in failed:
+        return ["not_run"]
+    harness_present = ev.get("harness_present") is True
+    pairs = (*_LAYER_A_HARNESS_FLAGS, *_LAYER_A_COMMON_FLAGS) if harness_present else _LAYER_A_COMMON_FLAGS
+    found = {token for flag, token in pairs if flag in failed}
+    found.update(_failed_sub_check_tokens(local, harness_present))
+    if failed - _LAYER_A_KNOWN_BOOL_KEYS:
+        found.add("other")
+    return [token for token in _LAYER_A_TOKEN_ORDER if token in found]
+
+
+def _script_counts(ev: Mapping[str, Any]) -> dict[str, int]:
+    local = _as_mapping(ev.get("local_layer_a"))
+    run = _int_count(local.get("scripts_run"))
+    return {"scripts_passed": min(_int_count(local.get("scripts_passed")), run), "scripts_run": run} if run else {}
+
+
 def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
-    """Bare counts for the Desktop Automated Checks view: Harness hooks, Formal Check hooks, GitHub CI checks."""
+    """Bare counts for the Desktop Automated Checks view: Harness hooks, Formal Check hooks, GitHub CI checks and,
+    when any ran, verification scripts."""
     hooks = ev.get("hook_results")
     entries = hooks if isinstance(hooks, list) else []
     formal, ci, gate = (_as_mapping(ev.get(k)) for k in ("formal_spec", "ci_gate", "gate_loosening"))
@@ -683,6 +743,7 @@ def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
         "ci_failed": _int_count(ci.get("checks_failed")),
         "ci_pending": _int_count(ci.get("checks_pending")),
         "gate_loosening_findings": _list_len(gate.get("findings")),
+        **_script_counts(ev),
     }
 
 
@@ -721,6 +782,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "ok": status == "pass" and ev.get("ok") is True,
         "harness_present": ev.get("harness_present") is True,
         "local_layer_a": _status_of(ev.get("local_layer_a")),
+        "local_layer_a_failed": _local_layer_a_failed(ev),
         "formal_spec": _status_of(ev.get("formal_spec")),
         "ci_gate": {
             "policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,

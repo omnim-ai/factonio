@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { UnitChecks, UnitFlow, UnitRetry } from '../types/domain'
-import { BUILD_WORD, CK_ICON, CK_SHIELD_MARK, CK_SR, CK_WORD, PILLAR_WORD, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, wordOf, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryPill, retryTitle } from './pipeline'
+import { BUILD_WORD, CK_ICON, CK_SHIELD_MARK, CK_SR, CK_WORD, PILLAR_WORD, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, wordOf, flowAria, gateNodeView, isFailingRatio, isStageRunning, parseRatio, pipelineChecks, retryPill, retryTitle } from './pipeline'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1104, numRuns: 100 } as const
@@ -130,9 +130,31 @@ describe('checkValues', () => {
     expect(cv(['pass', null], ['skipped', '1/1']).harness).toBe('Skipped')
     expect(cv(['pass', null], ['odd', null]).harness).toBe('odd')
   })
+  test('a failing Harness shows its ratio only when hooks failed, never a red N/N', () => {
+    expect(cv(['pass', null], ['fail', '2/3']).harness).toBe('2/3')
+    expect(cv(['pass', null], ['fail', '0/1']).harness).toBe('0/1')
+    for (const n of ['19/19', '0/0', '4/3', '', 'x/y', '1/2 ', ' 1/2', '1/2/3', '-1/2', '1.5/2']) expect(cv(['pass', null], ['fail', n]).harness).toBe('Failed')
+  })
   test('formal reads its Title Case state', () => {
     const cases: [string, string][] = [['pass', 'Passed'], ['fail', 'Failed'], ['pending', 'Waiting'], ['skipped', 'Skipped'], ['odd', 'odd'], ['toString', 'toString']]
     for (const [s, w] of cases) expect(cv(['pass', null], ['pass', null], s).formal).toBe(w)
+  })
+})
+
+describe('parseRatio / isFailingRatio', () => {
+  test('only a whole `passed/total` string parses', () => {
+    expect(parseRatio('2/3')).toEqual([2, 3])
+    expect(parseRatio('19/19')).toEqual([19, 19])
+    expect(parseRatio('007/10')).toEqual([7, 10])
+    for (const v of ['', '2/', '/3', '2/3x', 'x2/3', ' 2/3', '2/3\n', '-2/3', '2.0/3', '2 / 3', null, undefined, 23, ['2/3'], { n: '2/3' }]) expect(parseRatio(v)).toBeNull()
+  })
+  test('failing only when fewer passed than total', () => {
+    expect(isFailingRatio('2/3')).toBe(true)
+    expect(isFailingRatio('0/1')).toBe(true)
+    for (const v of ['3/3', '0/0', '4/3', 'Failed', null, 7]) expect(isFailingRatio(v)).toBe(false)
+  })
+  test('property: isFailingRatio agrees with integer comparison', () => {
+    fc.assert(fc.property(fc.nat(50), fc.nat(50), (a, b) => isFailingRatio(`${a}/${b}`) === a < b), FC)
   })
 })
 
