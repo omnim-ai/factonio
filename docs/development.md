@@ -243,9 +243,9 @@ The Python suites need no `bun install`: they test the committed bundle, while t
 Factonio runs two GitHub Actions workflows:
 
 1. **`.github/workflows/ci.yml`** (runs on pushes to `main`, non-draft pull requests, and `workflow_dispatch`):
-   - **Lint & manifest:** Runs `compileall`, `uvx ruff check .` and `uvx mypy` (both configured only by `pyproject.toml`), `node --check desktop/plugin.js`, `bun run build:desktop -- --check`, every `bun run desktop:*` gate (`desktop:mutation` diffs against the PR base), and `tools/check_repo_integrity.py`.
+   - **Lint & manifest:** Runs `compileall`, `uvx ruff check .` and `uvx mypy` (both configured only by `pyproject.toml`), `node --check desktop/plugin.js`, `bun run build:desktop -- --check`, the fast `bun run desktop:*` gates (`typecheck`, `lint`, `arch`, `test`, `health`), and `tools/check_repo_integrity.py`.
    - **README media freshness:** Ensures PRs modifying `desktop/plugin.js`, `desktop-src/` or `tools/capture_readme_media.py` also refresh `docs/images/`, unless the PR carries the `no-visual-change` label.
-   - **Test suite on Hermes (pinned):** Checks out `NousResearch/hermes-agent` at `HERMES_REF`, syncs with `uv`, and runs all unit and Desktop UI tests.
+   - **Test suite on Hermes (pinned):** Checks out `NousResearch/hermes-agent` at `HERMES_REF`, syncs with `uv`, runs all unit and Desktop UI tests in parallel under coverage (`tools/run_tests.py --coverage-dir`), and runs `hermes factonio harness check --base "$BASE" --run-doctor --run-hooks --run-cqs` (which enforces every required hook once, including differential `desktop-mutation`).
    - **CI passed:** Single aggregator check required by branch protection on `main`.
 2. **`.github/workflows/hermes-upstream.yml`** (runs daily and on `workflow_dispatch`):
    - Runs the full test suite against `NousResearch/hermes-agent` `main` (or a custom `hermes_ref`) to catch upstream API changes early.

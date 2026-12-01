@@ -28,9 +28,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        with:
-          # Full history so the differential Desktop mutation gate can diff against the PR base.
-          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
@@ -63,10 +60,6 @@ jobs:
         run: bun run desktop:test
       - name: Desktop code health (jscpd clones <= 5%)
         run: bun run desktop:health
-      - name: Desktop differential mutation (Stryker >= 80% on changed desktop-src/pure/)
-        env:
-          FACTONIO_BASE_REF: ${{ github.event.pull_request.base.sha }}
-        run: bun run desktop:mutation
       - name: Manifest, skills, and documentation link integrity
         run: uv run --with pyyaml python tools/check_repo_integrity.py
 
@@ -157,8 +150,7 @@ jobs:
         run: |
           mkdir -p "$COV_DIR"
           py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
-          "$py" -m coverage run --data-file="$COV_DIR/.coverage" --source=. -m unittest discover -s tests -v
-          "$py" -m coverage json --data-file="$COV_DIR/.coverage" -o "$COV_DIR/coverage.json"
+          "$py" tools/run_tests.py --coverage-dir "$COV_DIR" -v
       - name: Formal model negative controls (broken Quint variant, forged JSONL trace)
         working-directory: factonio
         run: |

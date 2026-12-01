@@ -58,4 +58,4 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
         run: |
-          "${{ github.workspace }}/hermes-agent/.venv/bin/python" -m unittest discover -s tests -v
+          "${{ github.workspace }}/hermes-agent/.venv/bin/python" tools/run_tests.py -v

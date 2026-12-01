@@ -37,8 +37,8 @@ hermes skills trust   # optional: auto-loads repo contributor skills in .agents/
 Run the test suite and static checks:
 
 ```bash
-# Full clean-room test suite (always runs in a temporary HERMES_HOME; never touches ~/.hermes)
-PYTHONPATH=/path/to/hermes-agent python3 -m unittest discover -s tests -v
+# Full clean-room test suite (parallel; always runs in a temporary HERMES_HOME; never touches ~/.hermes)
+PYTHONPATH=/path/to/hermes-agent python3 tools/run_tests.py -v
 
 # Static checks (no Hermes checkout needed)
 python3 -W error -m compileall -q .

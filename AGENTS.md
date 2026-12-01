@@ -19,7 +19,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. It defi
 3. Never touch the user's real `~/.hermes` in tests — always wrap tests in `tests._env.isolated_hermes_home()`.
 4. Update affected docs if behavior, CLI flags, APIs, or workflows changed.
 5. Run all verification commands before reporting done:
-   - `python3 -m unittest discover -s tests -v`
+   - `python3 tools/run_tests.py` (parallel clean-room runner across `tests/test_*.py`; works from any worktree; or `python3 -m unittest discover -s tests -v`)
    - `python3 -W error -m compileall -q .`
    - `uvx ruff check .` (Ruff `E9,F,B,C901` with `max-complexity = 10`, configured in `pyproject.toml`)
    - `uvx mypy` (incremental type check over `pyproject.toml` `[tool.mypy] files`)
