@@ -14,7 +14,7 @@ import unittest
 from typing import Any
 
 from tests._env import isolated_hermes_home
-from tests.test_phase_3a_core import SHA, _ci, _receipt, _register, _store
+from tests._phase3a import SHA, _ci, _receipt, _register, _store
 from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
 BASE = "/api/plugins/factonio"

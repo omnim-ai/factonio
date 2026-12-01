@@ -77,13 +77,14 @@ skills/
   <skill>/references/*.md    Progressive-disclosure detail (templates, long-form walkthroughs, full JSON examples) loaded via `skill_view(name="factonio:<skill>", file_path="references/<file>.md")`; not counted as skills, so every `SKILL.md` stays under the 3,000-token soft budget (`status: "ok"`)
 tests/                       29 `test_*.py` modules (992 tests), all inside `isolated_hermes_home()`
   _env.py                    Clean-room `isolated_hermes_home()` context manager
+  _harness_fixtures.py       Shared real-git harness fixtures (`_git`, `_make_repo`, `_copy_tracked_checkout`, `_FakeCtx`, `harness_cli`, read-only `setUpClass` `TemplateRepo`); re-exported by `test_verify_harness.py`
+  _phase3a.py                Legacy Phase 3a gate stub plus shared receipt / CI pre-gate / registry builders
   test_architecture_invariants.py  AST-checked 5-layer acyclic import DAG, no cross-module private imports, single kanban.db opener / SHA regex / git seam, `pyproject.toml` quality floor, stdlib-only `-S` eval closure
   test_foundation_layer.py   vocabulary / validators / git_cli / store_kanban / verification units, batched watchdog queries
   test_glossary_read_compat.py  Canonical + legacy glossary read-compat, Unit / Retry / Workstream closure, `max_retries` alias and GLOSSARY.md copy on every surface
   test_declarative_adapters.py  `CommandSpec` (20 CLI subcommands) and `ToolSpec` (17 agent tools) registries, `--json` parity, patch seams
   test_repos_facade.py       `repos/` facade re-exports and patch seams
   test_trail_package.py      `trail/` facade re-exports, seams, standalone `-S` import
-  test_harness_facade.py     `harness/` facade: public / legacy-private names, call-time seam forwarding, alternate package roots
   test_unified_trail_recording.py  Domain-owned `pr_gate` / `merge_pr` / `harness_audit` rows: CLI / tool / API parity, zero duplicates
   test_dashboard_identity_and_settings.py  Canonical Dashboard package identity, `_kanban_db()`, atomic `save_settings`
   test_plugin_registration.py  Manifest, prompts, canonical skills, GLOSSARY.md doc sweep, AGENTS.md Rule-to-Enforcer Ledger
@@ -103,7 +104,9 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage, Unit Retry caps
   test_summary_triggers.py   Opt-in summary enqueue triggers, Kanban summary hooks + hook parity, Watchdog alert rewriting
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
-  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Behavior Check Harness + Build Card contract injection
+  test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, read-only drift audit, CLI/tool/blueprint, Behavior Check Harness + Build Card contract injection, `harness/` facade parity and call-time seams, fast read-only dogfood check of the committed Harness (hooks run in CI)
+  test_harness_gates_and_baselines.py  Gate loosening, schema v1 -> v2 migration, `formal_spec` drift and commit checks, CQS, `prove-red` / `mutation_proof` / `prove`, `visual_diff` byte-identical + `max_diff` contract, frozen baselines and symlink safety
+  test_deterministic_verify_gate.py  Phase 3a Automated Checks: CI pre-gate matrix, receipt build/validate, earned fast path, fail-closed Layer A, `gate_verify_on_ci`, Decision Trail receipts/audit, end-to-end gate on real git worktrees (spawn gating, stacked bases, Unit-scoped Holdouts, CLI/tool)
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool
   test_verify_panel.py       Rigor / `verify_panel` config + vendor diversity, per-Repository default_rigor (tool/CLI/API/doctor), high-Rigor Verification Panel fan-out, fail-closed consensus, panel CLI/tool, additive metrics
   test_blackbox_layer_a.py   Deterministic Behavior Check Layer A (`harness run-layer-a`, Repository checks only; hidden scenarios never executed), single-card fast path, local status / metrics consumers, Quint scaffold command, squash-merge provenance, hyphenated-checkout `uvx mypy`
@@ -205,7 +208,7 @@ Verify runs in two stages (see [docs/architecture.md](architecture.md)): the zer
 
 - **Mutation (`mutation-core`):** `.factonio/mutation_manifest.json` targets every `PURE_CORE_RATCHET` module. `validators.py`, `vocabulary.py` and `verification.py` map to `tests.test_mutation_hardening`; `formal_verification.py`, `harness_profiles.py`, `trail/render.py`, `harness/schema.py`, `harness/markdown.py` and `summaries/core.py` map to the zero-I/O `tests.test_mutation_hardening_core`. Keep that module pure (stdlib `unittest` + `factonio` pure modules; no SQLite, `isolated_hermes_home()`, filesystem or subprocess) because every mutant reruns it, and add tests there when `--files <module>` drops below 80%.
 - **Formal specs:** `panel-consensus-formal` models `verification.aggregate_panel_verdicts` and `fast-path-formal` models `formal_verification.evaluate_verification_fast_path` (`.factonio/formal/fast_path.qnt`). `--self-trace-fast-path` reads only `$FACTONIO_FAST_PATH_TRACE_JSONL` (never the panel-scoped `$FACTONIO_FORMAL_TRACE_JSONL` CI exports); `--emit-fast-path-trace PATH` writes its 5 real traces. Negative controls must exit `1`: `--spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken` and `--skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl`. Editing `formal_verification.py` makes `fast-path-formal` stale until its `sync_commit` is advanced after a drift pass; a bump also updates the `PANEL_SYNC_COMMIT` / `FAST_PATH_SYNC_COMMIT` pin in `tests/test_formal_verification.py`.
-- **Live hooks run in CI, not in unit tests:** the CI `harness` job runs the live `mutation-core`, `panel-consensus-formal` and `fast-path-formal` hooks on every PR. The unit suites (`tests/test_mutation_and_sensitivity.py`, `tests/test_formal_verification.py`) pin the manifest wiring and `sync_commit`, and they cover the tools with synthetic fixtures and negative controls, so they never mutate or model-check the whole checkout.
+- **Live hooks run in CI, not in unit tests:** the CI `harness` job runs the live `mutation-core`, `panel-consensus-formal` and `fast-path-formal` hooks on every PR. The unit suites (`tests/test_mutation_and_sensitivity.py`, `tests/test_formal_verification.py`, and the read-only `TestRepoDogfoodHarness` check/audit in `tests/test_verify_harness.py`) pin the manifest wiring and `sync_commit`, and they cover the tools with synthetic fixtures and negative controls, so they never mutate or model-check the whole checkout.
 
 ### Quality floor (`pyproject.toml`)
 

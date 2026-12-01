@@ -34,11 +34,12 @@ _MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 # Longest-running modules start at t=0 so tail latency stays bounded on 4-core CI runners.
 _PRIORITY_MODULES: tuple[str, ...] = (
-    "tests.test_verify_harness",
-    "tests.test_formal_verification",
+    "tests.test_harness_gates_and_baselines",
     "tests.test_blackbox_layer_a",
+    "tests.test_deterministic_verify_gate",
+    "tests.test_formal_verification",
+    "tests.test_verify_harness",
     "tests.test_arena",
-    "tests.test_phase_3a_gate",
     "tests.test_code_health_and_profiles",
     "tests.test_recall_and_principles",
     "tests.test_watchdog_metrics_api",
