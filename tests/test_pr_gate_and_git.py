@@ -259,8 +259,20 @@ class TestGraphqlPrGate(unittest.TestCase):
             self.assertEqual(gate["blocker_tier"], 3)
             self.assertEqual(gate["blockers"], ["Merge blocked with head statusCheckRollup=ERROR"])
             self.assertFalse(gate["checks_green"])
-            # BLOCKED with a green rollup (e.g. awaiting review) is not a tier-3 CI blocker.
-            self.assertIsNone(_gate(_pr(mergeStateStatus="BLOCKED"))["blocker_tier"])
+            # BLOCKED with green CI (branch protection / ruleset / required review) is a Tier 4 gate, not CI.
+            gate = _gate(_pr(mergeStateStatus="BLOCKED"))
+            self.assertEqual(gate["blocker_tier"], 4)
+            self.assertEqual(gate["blockers"], [
+                "Merge blocked by branch protection, ruleset, or required review (mergeStateStatus=BLOCKED)",
+            ])
+            self.assertTrue(gate["checks_green"])
+            self.assertFalse(gate["ready_to_merge"])
+            # REVIEW_REQUIRED is a Tier 4 review gate with green CI.
+            gate = _gate(_pr(reviewDecision="REVIEW_REQUIRED"))
+            self.assertEqual(gate["blocker_tier"], 4)
+            self.assertEqual(gate["blockers"], ["Review decision is REVIEW_REQUIRED"])
+            self.assertTrue(gate["checks_green"])
+            self.assertFalse(gate["ready_to_merge"])
             # Tier 4 gates.
             self.assertEqual(_gate(_pr(state="MERGED"))["blockers"], ["PR state is MERGED"])
             self.assertEqual(
