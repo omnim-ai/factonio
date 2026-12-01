@@ -546,7 +546,17 @@ def normalize_setup_receipt(raw: Any) -> dict[str, Any]:
               and raw.get("timed_out") is False)
     return {"ran": True, "status": "pass" if passed else "fail", "ok": passed, "exit_code": exit_code,
             "timed_out": raw.get("timed_out") is True,
-            "duration_s": float(duration) if valid_max_diff(duration) else 0.0}
+            "duration_s": _receipt_duration(duration)}
+
+
+def _receipt_duration(value: Any) -> float:
+    """A finite non-negative ``duration_s`` as a float, else ``0.0`` (an int too large for a float never raises)."""
+    if not valid_max_diff(value):
+        return 0.0
+    try:
+        return float(value)
+    except OverflowError:
+        return 0.0
 
 
 SENSITIVITY_PROBE_KEYS: tuple[str, ...] = (

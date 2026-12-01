@@ -35,6 +35,13 @@ from .schema import (
 _SKIPPED_LAYER_A: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 _HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
 _SETUP_DETAIL_CHARS = 200
+_STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false")
+_INDEX_LISTING = ["ls-files", "-v", "-z"]
+_SETUP_PROBES: tuple[tuple[str, ...], ...] = (
+    ("diff", "--name-only", "-z", "HEAD", "--"),
+    ("diff", "--cached", "--name-only", "-z", "HEAD", "--"),
+    ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--", HARNESS_DIR_NAME),
+)
 
 
 def _git_toplevel(root: Path) -> bool:
@@ -229,16 +236,59 @@ def _first_output_line(res: dict[str, Any]) -> str:
     return ""
 
 
-def _run_setup(work: Path, plan: tuple[list[str], int | float]) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs ``setup_command`` once in ``work`` with ``shell=False``."""
+def _git_probe(work: Path, args: list[str]) -> Optional[str]:
+    """Read-only git stdout in ``work`` with stat checks pinned strict (setup may rewrite the shared git config to
+    hide content changes behind a lax stat), or ``None`` when git fails."""
+    proc = facade()._git_ro(work, [*_STRICT_STAT_CONFIG, *args], timeout=120)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _z_paths(out: str, *, status: bool) -> list[str]:
+    entries = [e for e in out.split("\0") if e]
+    return [e[3:] if status and len(e) > 3 and e[2] == " " else e for e in entries]
+
+
+def _setup_mutation(work: Path, sha: str, index_before: Optional[str]) -> Optional[str]:
+    """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
+    entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed).
+
+    shortcut: git attributes / clean filters injected via the shared git dir are not neutralised; a content hash of
+    every tracked file would close that if setup is ever treated as hostile rather than as a careless installer."""
+    head = _git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+    if head is None or head.strip() != sha:
+        return f"setup_command moved HEAD away from {sha[:12]}"
+    if index_before is None or _git_probe(work, _INDEX_LISTING) != index_before:
+        return "setup_command changed the git index (staged, removed or flagged tracked files)"
+    changed: list[str] = []
+    for args in _SETUP_PROBES:
+        out = _git_probe(work, list(args))
+        if out is None:
+            return f"could not verify that setup_command left tracked files and {HARNESS_DIR_NAME}/ unchanged"
+        changed += _z_paths(out, status=args[0] == "status")
+    if not changed:
+        return None
+    paths = sorted(set(changed))
+    more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+    return (f"setup_command modified tracked files or {HARNESS_DIR_NAME}/ (setup must only add untracked or ignored "
+            f"files such as dependencies): {', '.join(paths[:5])}{more}")
+
+
+def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float]) -> tuple[dict[str, Any], Optional[str]]:
+    """``(setup receipt, public error or None)``: runs ``setup_command`` once in ``work`` with ``shell=False``, then
+    fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``) is untouched."""
     argv, timeout = plan
+    index_before = _git_probe(work, _INDEX_LISTING)
     res = facade()._run_command(argv, work, timeout)
     setup = normalize_setup_receipt({**res, "ran": True, "status": "pass" if res.get("ok") is True else "fail"})
-    if setup["ok"]:
+    if not setup["ok"]:
+        why = f"timed out after {timeout:g}s" if setup["timed_out"] else f"exited with code {setup['exit_code']}"
+        return setup, (f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
+                       f"{_first_output_line(res)}")
+    mutation = _setup_mutation(work, sha, index_before)
+    if mutation is None:
         return setup, None
-    why = f"timed out after {timeout:g}s" if setup["timed_out"] else f"exited with code {setup['exit_code']}"
-    return setup, (f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
-                   f"{_first_output_line(res)}")
+    return (normalize_setup_receipt({**setup, "status": "fail"}),
+            f"{mutation}; Phase 3a failed closed before Doctor, hooks and CQS")
 
 
 def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...]) -> dict[str, Any]:
@@ -256,7 +306,7 @@ def _run_in_worktree(root: Path, work: Path, sha: str, base_ref: str,
     result.update(ran=True, changed_files=_changed_files(root, base_ref, sha), pure_core_globs=_pure_core_globs(info))
     plan = _setup_plan(info)
     if plan is not None:  # before Doctor, hooks, CQS and gate loosening, so they all see the prepared worktree
-        result["setup"], why = _run_setup(work, plan)
+        result["setup"], why = _run_setup(work, sha, plan)
         if why is not None:
             return _setup_failed(result, why, hidden)
     flags: dict[str, bool] = {}

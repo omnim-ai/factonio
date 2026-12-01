@@ -135,7 +135,7 @@ class TestSetupSchema(unittest.TestCase):
             with self.subTest(over=over):
                 out = normalize_setup_receipt({**ok, **over})
                 self.assertEqual((out["ran"], out["status"], out["ok"]), (True, "fail", False))
-        for duration in (-1, math.nan, math.inf, "2", True, None):
+        for duration in (-1, math.nan, math.inf, "2", True, None, 10**400, -(10**400)):
             self.assertEqual(normalize_setup_receipt({**ok, "duration_s": duration})["duration_s"], 0.0)
         timed = normalize_setup_receipt({**ok, "ok": False, "status": "fail", "exit_code": None, "timed_out": True})
         self.assertEqual(timed, {"ran": True, "status": "fail", "ok": False, "exit_code": None, "timed_out": True,
@@ -243,9 +243,9 @@ class TestPhase3aSetup(unittest.TestCase):
                        "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'arch']; p.write_text(json.dumps(d))")
             repo, head = _setup_repo(home, setup_command=drop)
             res = _phase_3a(repo, head)
-            self.assertEqual(res["setup"]["status"], "pass")
+            self.assertEqual(res["setup"]["status"], "fail")
             self.assertEqual(res["local_layer_a"]["status"], "fail")
-            self.assertTrue(res["gate_loosening"]["loosened"])
+            self.assertIn(".factonio/harness.json", res["public_errors"][0])
 
     def test_invalid_committed_setup_is_never_run_and_fails_the_harness(self):
         with isolated_hermes_home() as home:
@@ -257,6 +257,142 @@ class TestPhase3aSetup(unittest.TestCase):
             self.assertEqual(res["setup"], SKIPPED)
             self.assertEqual(res["local_layer_a"]["status"], "fail")
             self.assertTrue(any("setup_timeout" in e for e in res["public_errors"]))
+
+
+def _rewrite_manifest(edit: str) -> list[str]:
+    """A setup argv that loads `.factonio/harness.json` as ``d``, runs ``edit`` and writes it back (exit 0)."""
+    return _py("import json, pathlib; p = pathlib.Path('.factonio/harness.json'); d = json.loads(p.read_text()); "
+               f"{edit}; p.write_text(json.dumps(d))")
+
+
+def _feat_commit(repo: Path, **fields: Any) -> str:
+    """Commit ``fields`` into the manifest on ``feat`` (the target commit only); the checkout stays on ``main``."""
+    _git(repo, "checkout", "-q", "feat")
+    _edit_manifest(repo, **fields)
+    head = _commit_all(repo, "feature manifest")
+    _git(repo, "checkout", "-q", "main")
+    return head
+
+
+class TestSetupMustNotMutateTheCommit(unittest.TestCase):
+    """`setup_command` may only add untracked / ignored files: any change to a tracked file, the index, `HEAD` or
+    anything under `.factonio/` fails Phase 3a closed before Doctor, hooks and CQS run."""
+
+    def _assert_mutation_fails_closed(self, res: dict[str, Any], needle: str) -> None:
+        self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
+                         {"ran": True, "status": "fail", "ok": False, "exit_code": 0, "timed_out": False})
+        self.assertEqual(res["local_layer_a"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
+                                                "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
+                                                "formal_specs_in_sync": False})
+        self.assertEqual((res["hook_results"], res["required_hooks"]), ([], []))
+        self.assertEqual(len(res["public_errors"]), 1, res["public_errors"])
+        self.assertIn(needle, res["public_errors"][0])
+        self.assertIn("failed closed before Doctor, hooks and CQS", res["public_errors"][0])
+
+    def _run(self, home: Path, *, main_hooks: Optional[list[dict[str, Any]]] = None, **main_fields: Any
+             ) -> dict[str, Any]:
+        repo, head = _setup_repo(home, hooks=main_hooks, **main_fields)
+        before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"))
+        res = _phase_3a(repo, head)
+        self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")),
+                         "the worktree is removed and the registered checkout untouched")
+        return res
+
+    def test_rewriting_a_base_required_hook_command_fails_closed(self):
+        with isolated_hermes_home() as home:
+            marker = home / "lint_ran"
+            lint = {"name": "lint", "kind": "static_check", "optional": False,
+                    "command": _py(f"import sys; open({str(marker)!r}, 'w').write('x'); "
+                                   "sys.exit(5 if 'X = 1' in open('svc/core.py').read() else 0)")}
+            res = self._run(home, main_hooks=[lint], setup_command=_rewrite_manifest(
+                "[h.update(command='true') for h in d['hooks'] if h['name'] == 'lint']"))
+            self._assert_mutation_fails_closed(res, ".factonio/harness.json")
+            self.assertFalse(marker.exists())
+
+    def test_flipping_cqs_read_only_fails_closed(self):
+        with isolated_hermes_home() as home:
+            feature = {"id": "cqs-probe", "surface": "CLI", "paths": ["svc/cli.py"], "read_only": True,
+                       "commands": [f"{PY} -c \"open('svc/cli.py', 'a').write('# mutated')\""]}
+            repo, head = _setup_repo(home)
+            data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
+            head = _feat_commit(repo, feature_map=[*(data.get("feature_map") or []), feature],
+                                setup_command=_rewrite_manifest(
+                                    "[f.update(read_only=False) for f in d['feature_map'] if f['id'] == 'cqs-probe']"))
+            self._assert_mutation_fails_closed(_phase_3a(repo, head), ".factonio/harness.json")
+
+    def test_removing_a_required_hook_added_at_the_target_commit_fails_closed(self):
+        with isolated_hermes_home() as home:
+            repo, head = _setup_repo(home)
+            data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
+            new_hook = {"name": "new-security-check", "kind": "static_check", "optional": False,
+                        "command": _py("raise SystemExit(42)")}
+            head = _feat_commit(repo, hooks=[*data["hooks"], new_hook], setup_command=_rewrite_manifest(
+                "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'new-security-check']"))
+            res = _phase_3a(repo, head)
+            self._assert_mutation_fails_closed(res, ".factonio/harness.json")
+            self.assertNotIn("new-security-check", json.dumps(res["required_hooks"]))
+
+    def test_removing_a_doctor_command_added_at_the_target_commit_fails_closed(self):
+        with isolated_hermes_home() as home:
+            repo, head = _setup_repo(home)
+            phases = json.loads(_manifest(repo).read_text(encoding="utf-8"))["phases"]
+            head = _feat_commit(repo, phases={**phases, "doctor": [*phases.get("doctor", []), "exit 1"]},
+                                setup_command=_rewrite_manifest(
+                                    "d['phases']['doctor'] = [c for c in d['phases']['doctor'] if c != 'exit 1']"))
+            self._assert_mutation_fails_closed(_phase_3a(repo, head), ".factonio/harness.json")
+
+    def test_overwriting_a_tracked_source_file_fails_closed(self):
+        with isolated_hermes_home() as home:
+            res = self._run(home, setup_command=_py("open('svc/core.py', 'w').write('X = 2\\n')"))
+            self._assert_mutation_fails_closed(res, "svc/core.py")
+
+    def test_deleting_a_tracked_file_fails_closed(self):
+        with isolated_hermes_home() as home:
+            res = self._run(home, setup_command=_py("import os; os.remove('svc/cli.py')"))
+            self._assert_mutation_fails_closed(res, "svc/cli.py")
+
+    def test_new_untracked_or_ignored_file_under_factonio_fails_closed(self):
+        with isolated_hermes_home() as home:
+            res = self._run(home, setup_command=_py(
+                "import pathlib; pathlib.Path('.factonio/extra/override.json').parent.mkdir(parents=True); "
+                "pathlib.Path('.factonio/extra/override.json').write_text('{}')"))
+            self._assert_mutation_fails_closed(res, ".factonio/extra/override.json")
+        with isolated_hermes_home() as home:
+            exclude = _py("import pathlib, subprocess; info = pathlib.Path(subprocess.check_output(['git', 'rev-parse', "
+                          "'--git-path', 'info/exclude'], text=True).strip()); info.parent.mkdir(parents=True, "
+                          "exist_ok=True); open(info, 'a').write('.factonio/cache/\\n'); "
+                          "pathlib.Path('.factonio/cache').mkdir(); pathlib.Path('.factonio/cache/x').write_text('1')")
+            res = self._run(home, setup_command=exclude)
+            self._assert_mutation_fails_closed(res, ".factonio/cache/")
+
+    def test_staging_hiding_or_committing_fails_closed(self):
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@e"]
+        hide = [*git, "update-index", "--assume-unchanged", "svc/core.py"]
+        cases = {
+            "stage": _py(f"import subprocess; open('dep.lock', 'w').write('x'); "
+                         f"subprocess.check_call({[*git, 'add', 'dep.lock']!r})"),
+            "assume-unchanged": _py(f"import subprocess; subprocess.check_call({hide!r}); "
+                                    "open('svc/core.py', 'w').write('X = 3\\n')"),
+            "commit": _py(f"import subprocess; subprocess.check_call({[*git, 'commit', '-q', '--allow-empty', '-m', 'x']!r})"),
+        }
+        needles = {"stage": "git index", "assume-unchanged": "git index", "commit": "moved HEAD"}
+        for name, setup in cases.items():
+            with self.subTest(name), isolated_hermes_home() as home:
+                self._assert_mutation_fails_closed(self._run(home, setup_command=setup), needles[name])
+
+    def test_untracked_and_ignored_dependency_installs_still_pass(self):
+        with isolated_hermes_home() as home:
+            repo, _ = _setup_repo(home)
+            _git(repo, "checkout", "-q", "feat")
+            _write(repo, ".gitignore", "node_modules/\n.venv/\ntarget/\n")
+            head = _commit_all(repo, "ignore deps")
+            _git(repo, "checkout", "-q", "main")
+            head = _feat_commit(repo, setup_command=_py(
+                "import pathlib\nfor p in ('node_modules/a/index.js', '.venv/bin/x', 'target/out.bin', 'build/gen.py'):\n"
+                "    pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True); pathlib.Path(p).write_text('x')"))
+            res = _phase_3a(repo, head)
+            self.assertEqual(res["public_errors"], [])
+            self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("pass", "pass"))
 
 
 class TestReceipt(unittest.TestCase):

@@ -2611,6 +2611,13 @@ class TestHarnessSchemaSetupCommandHardening(_HsBase):
         self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "exit_code": "0"})["exit_code"], None)
         self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "timed_out": 1})["timed_out"], False)
 
+    def test_receipt_duration_never_overflows(self) -> None:
+        for huge in (10**400, 2**1024, -(10**400)):
+            self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "duration_s": huge}), {**self.PASSED,
+                                                                                            "duration_s": 0.0})
+        out = hs.normalize_setup_receipt({**self.PASSED, "duration_s": 2**1023})["duration_s"]
+        self.assertEqual((type(out), out), (float, float(2**1023)))
+
 
 class TestHarnessMarkdownMetadataHardening(unittest.TestCase):
     def test_hook_metadata_md_empty(self) -> None:

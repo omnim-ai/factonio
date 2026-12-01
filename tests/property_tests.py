@@ -1278,6 +1278,14 @@ class TestSetupCommandProperties(unittest.TestCase):
         if out["status"] == "pass":
             self.assertTrue(raw["ok"] is True and raw["exit_code"] == 0 and raw["timed_out"] is False)
 
+    @BOUNDED
+    @given(duration=st.one_of(st.integers(), st.integers(min_value=2**1020, max_value=10**400),
+                              st.floats(allow_nan=True, allow_infinity=True)))
+    def test_receipt_duration_is_a_finite_float_for_any_number(self, duration: Any) -> None:
+        raw = {"ran": True, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False, "duration_s": duration}
+        out = self.schema.normalize_setup_receipt(raw)["duration_s"]
+        self.assertTrue(isinstance(out, float) and math.isfinite(out) and out >= 0)
+
 
 if __name__ == "__main__":
     unittest.main()
