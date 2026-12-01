@@ -408,9 +408,12 @@ def write_live_check_progress(snapshot: Mapping[str, Any]) -> Path:
 
 
 def _load_snapshot_file(path: Path) -> Optional[dict[str, Any]]:
-    """One snapshot file, read without following symlinks; ``None`` on any irregularity."""
+    """One snapshot file, read without following symlinks; ``None`` on any irregularity.
+
+    ``O_NONBLOCK`` keeps a FIFO (or other special file) planted under a snapshot name from blocking the open before
+    the ``S_ISREG`` check rejects it."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return None
     try:

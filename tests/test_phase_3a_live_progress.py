@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -838,6 +839,78 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             resp = _client(_load_plugin_api("factonio_test_p3a_path_hook")).get(f"{BASE}/cards?tenant={TENANT}")
             self.assertEqual(resp.status_code, 200)
             self.assertNotIn("passwd", resp.text)
+
+
+def _bounded(test: unittest.TestCase, fn: Any, fifo: Any, timeout: float = 10.0) -> Any:
+    """Run ``fn`` in a daemon thread; if it is still blocked after ``timeout``, open the FIFO's write end to release
+    the blocked reader and fail (so a regression fails fast instead of hanging the suite)."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # surfaced to the test thread below
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(timeout)
+        test.fail(f"blocked for {timeout}s on a FIFO snapshot")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+@unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
+class TestFifoSnapshotNeverBlocks(unittest.TestCase):
+    """A FIFO planted under a canonical 64-hex snapshot name is skipped without blocking: the reader, the real
+    ``GET /cards`` route and ``LiveCheckTracker.clear`` all return promptly while regular snapshots still load."""
+
+    TARGET = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
+              "pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA, "ci_policy": "auto",
+              "ci_required": False}
+
+    def _fifo_beside_a_valid_snapshot(self) -> Any:
+        from factonio.trail.live_progress import live_check_key, live_checks_dir, write_live_check_progress
+
+        write_live_check_progress(_snap(now_iso=_iso(datetime.now(timezone.utc))))
+        fifo = live_checks_dir() / f"{live_check_key('t1', 'acme-sample', 'pr', 99)}.json"
+        os.mkfifo(fifo)
+        return fifo
+
+    def test_reader_skips_a_fifo_and_still_loads_regular_snapshots(self):
+        from factonio.trail.live_progress import read_live_check_progress
+
+        with isolated_hermes_home():
+            fifo = self._fifo_beside_a_valid_snapshot()
+            out = _bounded(self, lambda: read_live_check_progress(["t1"]), fifo)
+            self.assertEqual([(g["live"], g["pr_number"]) for g in out["t1"]], [(True, 7)])
+
+    def test_get_cards_returns_promptly_with_a_fifo_snapshot(self):
+        with isolated_hermes_home():
+            fifo = self._fifo_beside_a_valid_snapshot()
+            resp = _bounded(self, lambda: _cards("factonio_test_p3a_fifo"), fifo)
+            self.assertEqual(resp.status_code, 200)
+            gates = resp.json()["workstreams"]["t1"]["deterministic_gates"]
+            self.assertEqual([(g["live"], g["pr_number"]) for g in gates], [(True, 7)])
+
+    def test_tracker_clear_returns_promptly_when_its_snapshot_became_a_fifo(self):
+        from factonio.trail.live_progress import LiveCheckTracker, live_checks_dir
+
+        with isolated_hermes_home():
+            tracker = LiveCheckTracker.start(**self.TARGET)
+            (path,) = live_checks_dir().iterdir()
+            path.unlink()
+            os.mkfifo(path)
+            _bounded(self, tracker.clear, path)
+            self.assertTrue(path.is_fifo())  # never unlinked: it is not this tracker's snapshot
+            path.unlink()
+            tracker.publish()
+            tracker.clear()
+            self.assertEqual(list(live_checks_dir().iterdir()), [])
 
 
 if __name__ == "__main__":
