@@ -53,8 +53,13 @@ describe('routes and labels', () => {
 
 describe('model sources', () => {
   test('isStandardModelSource', () => {
-    for (const s of [undefined, null, '', '   ', 'unset', ' unset ', 'profile:x', 'profile:', 'auxiliary.factonio_define', 7]) expect(isStandardModelSource('define', s)).toBe(true)
-    for (const s of ['custom', 'auxiliary.factonio_design', 'Unset', 'xprofile:a', 'auxiliary.factonio_define2']) expect(isStandardModelSource('define', s)).toBe(false)
+    for (const s of [undefined, null, '', '   ', 'unset', ' unset ', 'off', ' off ', 'profile:x', 'profile:', 'auxiliary.factonio_define', 7]) expect(isStandardModelSource('define', s)).toBe(true)
+    for (const s of ['custom', 'auxiliary.factonio_design', 'Unset', 'Off', 'offline', 'xprofile:a', 'auxiliary.factonio_define2']) expect(isStandardModelSource('define', s)).toBe(false)
+    // The opt-in Summary slot: Off and its own auxiliary slot are standard; a repo override is custom.
+    for (const s of ['off', 'auxiliary.factonio_summary']) expect(isStandardModelSource('summary', s)).toBe(true)
+    expect(isStandardModelSource('summary', 'repo:acme.models.summary')).toBe(false)
+    expect(hasCustomModelSource({ summary: { source: 'off' } })).toBe(false)
+    expect(hasCustomModelSource({ summary: { source: 'repo:acme.models.summary' } })).toBe(true)
   })
   test('hasCustomModelSource', () => {
     expect(hasCustomModelSource(null)).toBe(false)

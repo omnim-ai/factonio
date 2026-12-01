@@ -9,7 +9,7 @@ export const CARDS_POLL_MS = 15000
 
 // Factonio phase models live in Hermes Auxiliary Models (Settings → Model →
 // Auxiliary) under the `factonio_<phase>` aux task keys.
-export const PHASE_ORDER = ['define', 'design', 'implement', 'verify', 'watchdog']
+export const PHASE_ORDER = ['define', 'design', 'implement', 'verify', 'watchdog', 'summary']
 
 // Display-only phase glossary: wire slugs stay `implement` / `verify-diff` / `verify-blackbox`.
 export const PHASE_DISPLAY: Readonly<Record<string, string>> = { implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' }

@@ -8,10 +8,10 @@ import type { ModelsStatusPayload } from '../../types/domain'
 import { PhaseModelsTable } from './PhaseModelsTable'
 import { VerifyPanelStatus } from './VerifyPanelStatus'
 
-// Deep link to Settings → Model → Auxiliary, where all five phase slots are configured.
+// Deep link to Settings → Model → Auxiliary, where all six phase slots are configured.
 function AuxModelsNote() {
   return <p className="fc-aux-note">
-    {'Phase models for Define, Design, Build, Verify, and Watchdog are configured in '}
+    {'Phase models for Define, Design, Build, Verify, Watchdog, and Summary (opt-in) are configured in '}
     <button type="button" className="fc-link" data-action="open-aux-models" title="Settings → Model → Auxiliary" onClick={() => host.navigate(DEFAULT_AUX_MODEL_ROUTE)}>
       {'Auxiliary Models'}
       <span className="fc-ext-cue" aria-hidden="true">{'↗'}</span>

@@ -631,6 +631,8 @@ export const MODELS_DATA = {
     implement: { provider: 'anthropic', model: 'claude-sonnet-4-5', source: 'auxiliary.factonio_implement' },
     verify:    { provider: 'openai',    model: 'gpt-5',             source: 'auxiliary.factonio_verify' },
     watchdog:  { provider: 'google',    model: 'gemini-2.5-flash',  source: 'auxiliary.factonio_watchdog' },
+    // The opt-in Summary slot (factonio_summary) is Off until configured: no profile-default fallback.
+    summary:   { phase: 'summary', provider: null, model: null, source: 'off' },
   },
   cross_model_warning: null,
   // GET /models additive v0.2.0 fields (config.resolve_verify_panel + resolve_rigor).
@@ -894,10 +896,12 @@ export function trailPayload(list, path = '', audit = null) {
   if (signal === 'key') rows = rows.filter(d => !isRoutineRow(d));
   if (signal === 'attention') rows = rows.filter(d => !d.is_superseded && (flagged.has(d.id) || (!isRoutineRow(d) && (d.phase === 'escape' || d.phase === 'watchdog' || ATTN_RESULTS.has(d.result)))));
   const q = (params.get('q') || '').toLowerCase();
-  if (q) rows = rows.filter(d => [d.decision, d.why, d.result, d.card_id, d.tenant, d.repo_slug, JSON.stringify(d.evidence)].some(v => String(v || '').toLowerCase().includes(q)));
+  if (q) rows = rows.filter(d => [d.decision, d.why, d.result, d.card_id, d.tenant, TRAIL_WORKSTREAM_NAMES[d.tenant], d.repo_slug, JSON.stringify(d.evidence)].some(v => String(v || '').toLowerCase().includes(q)));
   const count = key => rows.reduce((acc, d) => ({ ...acc, [d[key] || 'unknown']: (acc[d[key] || 'unknown'] || 0) + 1 }), {});
   const superseded = rows.filter(d => d.is_superseded).length;
   return {
+    // Opt-in factonio_summary human-readable workstream names (GET /trail `workstream_names`).
+    workstream_names: TRAIL_WORKSTREAM_NAMES,
     decisions: rows.slice(0, Number(params.get('limit') || 100)),
     summary: { total: rows.length, active: rows.length - superseded, superseded, by_phase: count('phase'), by_actor: count('actor'), by_tenant: count('tenant'), latest_ts: rows[0]?.ts || null },
     filters: { tenant: params.get('tenant'), repo: params.get('repo'), phase: params.get('phase'), card_id: params.get('card_id'), limit: Number(params.get('limit') || 100) },
@@ -905,6 +909,10 @@ export function trailPayload(list, path = '', audit = null) {
 }
 
 const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness';
+export const TRAIL_WORKSTREAM_NAMES = {
+  'omnim-ai-factonio-wave-2-watchdog-liveness': 'Watchdog liveness checks',
+  'omnim-ai-factonio-wave-5-desktop-ui': 'Desktop UI parity',
+};
 const ACME = 'acme-payments-api-rate-limit-i42';
 const d = trailDecision;
 const W5 = 'omnim-ai-factonio-wave-5-desktop-ui';
@@ -1199,7 +1207,10 @@ SIDEBAR_HTML = f"""<!doctype html>
       // PR #70: Automated Checks held the first Build (Formal Check out of sync), so the Retry came from them.
       c({{ id: 't_70i', tenant: CHK, phase: 'implement', title: '[implement] Ledger rows for declined captures', pr: pr(70), ...done(4600, 1500) }}),
       c({{ id: 't_70f', tenant: CHK, phase: 'implement', title: '[implement] Ledger rows for declined captures', pr: pr(70), parents: ['t_70i'], ...done(2200, 1100) }}),
-      c({{ id: 't_idem', tenant: CHK, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
+      c({{ id: 't_idem', tenant: CHK, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM,
+        // Opt-in factonio_summary fields (GET /cards): a plain-English name and attention summary; raw text stays in the drawer.
+        display_title: 'Idempotency keys for capture retries',
+        attention_summary: {{ kind: 'card_attention', headline: 'Choose where idempotency keys are stored', detail: 'The Build is paused on a storage decision: Redis with a 24h TTL, or Postgres beside the payment row. Reply in chat to continue.' }}, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
     ];
     const CARDS = [
       c({{ id: 't_7c21a9e4', tenant: IA, phase: 'define', title: '[define] Spec: Sidebar IA v2 multi-PR delivery units', model: 'claude-opus-5-5', ...done(26000, 840) }}),
@@ -1223,10 +1234,14 @@ SIDEBAR_HTML = f"""<!doctype html>
       [CHK]: [gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}) }})],
     }};
     // GET /cards additive context: modes, max_fix_rounds, merged_prs and deterministic_gates per workstream.
+    // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
     const WORKSTREAMS = {{
-      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], deterministic_gates: GATES[IA] }},
-      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], deterministic_gates: GATES[META] }},
-      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], deterministic_gates: GATES[CHK] }},
+      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], deterministic_gates: GATES[IA],
+        display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_65r1i': 'Delivery units with live cues' }} }},
+      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], deterministic_gates: GATES[META], display_name: 'Richer /cards metadata' }},
+      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], deterministic_gates: GATES[CHK],
+        display_name: 'Idempotent checkout retries', unit_names: {{ 'card:t_68i': 'Retry declined card captures', 'card:t_70i': 'Ledger rows for declined captures', 'card:t_idem': 'Idempotency keys for capture retries' }},
+        panel_summaries: {{ vp_3c19e0: {{ headline: 'Vendors split on capture idempotency', detail: 'Anthropic passed while OpenAI found the retry loop re-captures without the idempotency key. Fix the retry path and re-check the panel.' }} }} }},
       [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_fix_rounds: null, merged_prs: [] }},
     }};
 

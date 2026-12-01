@@ -6,6 +6,7 @@ import { ModePill } from '../../components/PrLink'
 import { BADGED_MODES } from '../../pure/constants'
 import type { workstreamMode } from '../../pure/panels'
 import type { initiativeBadge } from '../../pure/sidebar'
+import type { AttentionSubtitle } from '../../pure/summaries'
 import { archiveErrorText } from '../../pure/workstreams'
 import type { ApiError } from '../../types/domain'
 
@@ -80,21 +81,52 @@ function archiveToggleButton(archive: ArchiveTrigger | null) {
     : null
 }
 
-// Chevron, title, a mode tag for non-feature workstreams, the unit count (`Nu`), the folded
-// attention badge and the Archive trigger (non-running workstreams only).
-export function InitiativeHeader({ ws, open, bodyId, badge, mode, unitCount, onToggle, archive }: { ws: HeaderWorkstream; open: boolean; bodyId: string; badge: ReturnType<typeof initiativeBadge>; mode: HeaderMode; unitCount: number; onToggle: () => void; archive: ArchiveTrigger | null }) {
+/** The collapsed one-line attention subtitle under a Workstream or Unit header (clicking it expands). */
+export function AttentionSubtitleLine({ id, sub, onToggle }: { id: string; sub: AttentionSubtitle; onToggle: () => void }) {
+  return <p key="attn" id={id} className="fc-sb-attn-sub" data-role="attention-subtitle" data-tone={sub.tone} title={sub.text} onClick={(e: MouseEvent) => {
+      e?.stopPropagation?.()
+      onToggle()
+    }}>{sub.text}</p>
+}
+
+type HeaderProps = { ws: HeaderWorkstream; open: boolean; bodyId: string; badge: ReturnType<typeof initiativeBadge>; mode: HeaderMode; unitCount: number; onToggle: () => void; archive: ArchiveTrigger | null; displayName?: string | null; subtitle?: AttentionSubtitle | null }
+
+// The raw tenant slug (and repository) stays in the tooltip after a human-readable name.
+function headerTitle(ws: HeaderWorkstream, displayName: string | null | undefined) {
+  const raw = [ws.tenant || 'Ungrouped', ws.name.repo].filter(Boolean).join(' · ')
+  return displayName ? `${displayName} · ${raw}` : raw
+}
+
+function headerTags({ open, badge, mode, unitCount }: HeaderProps) {
   const badged = !!mode.kind && BADGED_MODES.has(mode.kind)
-  const title = [ws.tenant || 'Ungrouped', ws.name.repo].filter(Boolean).join(' · ')
+  return [
+    badged ? <ModePill key="m" mode={mode} /> : null,
+    badge && !open ? <span key="b" className="fc-sb-badge" data-tone={badge.tone}>{badge.text}</span> : null,
+    unitCount ? <span key="n" className="fc-sb-ws-count" title={`${unitCount} ${unitCount === 1 ? 'unit' : 'units'}`}>{`${unitCount}u`}</span> : null
+  ]
+}
+
+function headerToggle(p: HeaderProps, subId: string) {
+  const { ws, open, displayName } = p
+  return <button key="tg" type="button" className="fc-sb-ws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} aria-controls={p.bodyId} aria-describedby={p.subtitle ? subId : undefined} title={headerTitle(ws, displayName)} onClick={p.onToggle}>
+    {[
+      <Icon key="c" name="chev" className="fc-sb-chev" />,
+      <span key="l" className="fc-sb-ws-label" data-human-name={displayName ? 'true' : undefined}>{displayName || ws.name.slug}</span>,
+      ...headerTags(p)
+    ]}
+  </button>
+}
+
+// Chevron, title (the human-readable name when ready; raw slug in the tooltip), a mode tag for
+// non-feature workstreams, the unit count (`Nu`), the folded attention badge and the Archive
+// trigger (non-running workstreams only); a collapsed workstream needing attention adds one subtitle line.
+export function InitiativeHeader(p: HeaderProps) {
+  const subId = `${p.bodyId}-attn`
   return [
     <div key="head" className="fc-sb-ws-head">
-      <button key="tg" type="button" className="fc-sb-ws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} aria-controls={bodyId} title={title} onClick={onToggle}>
-        <Icon key="c" name="chev" className="fc-sb-chev" />
-        <span key="l" className="fc-sb-ws-label">{ws.name.slug}</span>
-        {badged ? <ModePill key="m" mode={mode} /> : null}
-        {badge && !open ? <span key="b" className="fc-sb-badge" data-tone={badge.tone}>{badge.text}</span> : null}
-        {unitCount ? <span key="n" className="fc-sb-ws-count" title={`${unitCount} ${unitCount === 1 ? 'unit' : 'units'}`}>{`${unitCount}u`}</span> : null}
-      </button>
-      {archiveToggleButton(archive)}
-    </div>
+      {headerToggle(p, subId)}
+      {archiveToggleButton(p.archive)}
+    </div>,
+    ...(p.subtitle ? [<AttentionSubtitleLine key="attn" id={subId} sub={p.subtitle} onToggle={p.onToggle} />] : [])
   ]
 }

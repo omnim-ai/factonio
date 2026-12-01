@@ -4,7 +4,7 @@ import { latestCard, posInt } from './cards'
 import { resolveUnitPhase3a } from './checks'
 import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, TENANT_SLUG_RE, WS_RANK } from './constants'
 import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
-import { PANEL_NODE } from './panels'
+import { PANEL_NODE, computeWorkstreamPanels } from './panels'
 import { publishEligibility } from './publish'
 import { designApprovalState } from './trail'
 
@@ -656,12 +656,13 @@ export function filterCards(scoped: readonly Card[], byTenant: CardsByTenant, st
 
 // Visible workstreams (>= 1 card passes the filters), ordered attention → active → completed,
 // ties by most recent max(started_at || created_at). Pipelines use every scoped card.
-export function groupWorkstreams(byTenant: ReadonlyMap<string, Card[]>, visible: readonly Card[], repos: Iterable<unknown>): WorkstreamGroup[] {
+// `states` overrides a workstream's card-derived state (e.g. `effectiveWsState`) for its badge and rank.
+export function groupWorkstreams(byTenant: ReadonlyMap<string, Card[]>, visible: readonly Card[], repos: Iterable<unknown>, states?: ReadonlyMap<string, string>): WorkstreamGroup[] {
   const vis = groupBy(visible, c => c.tenant || '')
   const latest = (cs: readonly Card[]) => Math.max(0, ...cs.map(c => c.started_at || c.created_at || 0))
   return [...vis].map(([t, cards]): WorkstreamGroup => {
     const wsCards = byTenant.get(t) || []
-    return { tenant: t, wsCards, visible: cards, state: wsState(wsCards), name: wsName(t, repos) }
+    return { tenant: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) }
   }).sort((a, b) => WS_RANK[a.state]! - WS_RANK[b.state]! || latest(b.wsCards) - latest(a.wsCards))
 }
 
@@ -813,11 +814,25 @@ export function archiveErrorText(err: ArchiveError | null | undefined): string {
   return `${err.status}: ${detail ? detail.slice(0, ARCHIVE_DETAIL_MAX) : 'Request failed.'}`
 }
 
-// A workstream whose cards are all done is still not completed while a unit's panel
-// consensus is unresolved: a reject / inconclusive needs action, a pending one is active.
+// An unmerged unit's hold: its panel consensus, else Automated Checks that still block it.
+function unitHold(u: unknown): unknown {
+  if (fieldOf(u, 'merged') === true) return null
+  const checks = fieldOf(u, 'checks')
+  return fieldOf(u, 'panelHold') || (fieldOf(checks, 'blocked') === true ? fieldOf(checks, 'status') : null)
+}
+
+// A workstream whose cards are all done is still not completed while a unit is held by an
+// unresolved panel consensus or blocking Automated Checks: a reject / inconclusive / failing
+// hold needs action, a pending one is active.
 export function initiativeState(state: string, units: unknown) {
   if (state !== 'completed') return state
-  const holds = arrayOr(units).map(u => fieldOf(u, 'panelHold')).filter(Boolean)
+  const holds = arrayOr(units).map(unitHold).filter(Boolean)
   if (!holds.length) return state
   return holds.some(h => h !== 'pending') ? 'attention' : 'active'
+}
+
+/** The workstream state the sidebar shows, counts and filters by: `wsState` lifted by unit holds. */
+export function effectiveWsState(wsCards: Card[], wsMeta: unknown, wsTrail: TrailDecision[]): string {
+  const units = partitionWorkstreamUnits(wsCards, wsCards, wsMeta, wsTrail, computeWorkstreamPanels(wsCards, wsTrail)).units
+  return initiativeState(wsState(wsCards), units)
 }

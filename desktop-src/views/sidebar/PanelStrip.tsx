@@ -4,12 +4,15 @@ import { useQueryClient } from '../../api/runtime'
 import { DiagStrip, ReevalButton, ReevalMessage, stripActs } from '../../components/DiagStrip'
 import { Icon } from '../../components/Icons'
 import { PrLink, VendorChip } from '../../components/PrLink'
+import { SummaryText } from '../../components/SummaryText'
 import type { ActionState } from '../../api/queries'
 import { domSafe } from '../../pure/barrier'
 import { TENANT_SLUG_RE } from '../../pure/constants'
 import { PANEL_TONE, isCompactPanel, mixedPhases, panelSummary } from '../../pure/panels'
 import type { computeWorkstreamPanels } from '../../pure/panels'
 import { calloutKindLabel, verdictLabel } from '../../pure/sidebar'
+import { currentPanelSummary } from '../../pure/summaries'
+import type { AttentionLine } from '../../pure/summaries'
 
 type StripPanel = ReturnType<typeof computeWorkstreamPanels>[number]
 
@@ -39,17 +42,21 @@ function dissentQuote(quote: string | null, showQuote: boolean) {
   return showQuote ? [': ', <q key="q">{quote}</q>] : <span key="above" className="fc-sb-quote-above">{' · reason above'}</span>
 }
 
-function panelDissentCallout(p: StripPanel, full: string, showQuote: boolean) {
-  return p.hasDisagreement && p.dissent
-    ? <div key="dis" className="fc-sb-callout" data-tone="warn" data-kind="disagree" data-quote={showQuote ? undefined : 'above'} role="note">
-      <Icon key="i" name="split" />
-      <span key="b" className="fc-sb-callout-body" title={full}>
-        <span key="k" className="fc-sb-kind">{calloutKindLabel('disagree')}</span>
-        {p.dissent.lead}
-        {dissentQuote(p.dissent.quote, showQuote)}
-      </span>
-    </div>
-    : null
+// A ready plain-English summary replaces the lead + quote (kept in the tooltip); it also explains a
+// rejected / inconclusive consensus whose lanes agree.
+function dissentText(p: StripPanel, showQuote: boolean) {
+  return p.dissent ? [p.dissent.lead, dissentQuote(p.dissent.quote, showQuote)] : null
+}
+
+function panelDissentCallout(p: StripPanel, full: string, showQuote: boolean, summary: AttentionLine | null | undefined) {
+  if (!summary && !(p.hasDisagreement && p.dissent)) return null
+  return <div key="dis" className="fc-sb-callout" data-tone="warn" data-kind="disagree" data-quote={showQuote || summary ? undefined : 'above'} data-summary={summary ? 'true' : undefined} role="note">
+    <Icon key="i" name="split" />
+    <span key="b" className="fc-sb-callout-body" title={full || undefined}>
+      <span key="k" className="fc-sb-kind">{calloutKindLabel('disagree')}</span>
+      {summary ? <SummaryText key="s" headline={summary.headline} detail={summary.detail} /> : dissentText(p, showQuote)}
+    </span>
+  </div>
 }
 
 /** The unit's own PR, linked once from the flat inline footer. */
@@ -61,8 +68,10 @@ export interface UnitPrRef {
 interface InlineFootProps {
   ctx: PluginContext
   panel: StripPanel
+  summary: AttentionLine | null | undefined
+  /** The deterministic `N of M lanes` footer line. */
+  plain: string
   label: string
-  summary: string
   unitPr: UnitPrRef | null | undefined
   action: ActionState<unknown>
   onRun: () => unknown
@@ -70,12 +79,14 @@ interface InlineFootProps {
 
 // Every lane card already renders above: a flat hairline footer (summary, Re-check, one `#N ↗` PR link)
 // replaces the vendor chips and the nested strip. No raw vp_* IDs reach visible text.
-function InlinePanelFoot({ ctx, panel: p, label, summary, unitPr, action, onRun }: InlineFootProps) {
+// A ready plain-English panel summary sits above the footer row (the lane cards keep their raw reasons).
+function InlinePanelFoot({ ctx, panel: p, label, summary, plain, unitPr, action, onRun }: InlineFootProps) {
   return <div className="fc-sb-panel-foot" role="group" data-panel={p.id} data-consensus={p.consensus} data-disagree={String(!!p.hasDisagreement)} data-inline="true" aria-label={label}>
+    {summary ? panelDissentCallout(p, panelDissentTitle(p), true, summary) : null}
     <div key="row" className="fc-sb-panel-foot-row">
       <span key="l" className="fc-sb-panel-foot-l" data-tone={p.hasDisagreement ? 'warn' : PANEL_TONE[p.consensus]}>
         <Icon key="i" name={p.hasDisagreement ? 'split' : 'panel'} size={11} />
-        <span key="s" className="fc-sb-panel-foot-sum">{summary}</span>
+        <span key="s" className="fc-sb-panel-foot-sum">{plain}</span>
       </span>
       <span key="a" className="fc-sb-panel-foot-acts">
         {ctx ? <ReevalButton key="re" label="verification panel" state={action} onRun={onRun} /> : null}
@@ -93,9 +104,12 @@ export interface PanelStripProps {
   showQuote?: boolean
   inline?: boolean
   unitPr?: UnitPrRef | null
+  /** Ready plain-English panel disagreement summary (`panel_summaries[panel.id]`). */
+  summary?: AttentionLine | null
 }
 
-export function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, unitPr = null }: PanelStripProps) {
+export function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, unitPr = null, summary: served }: PanelStripProps) {
+  const summary = currentPanelSummary(p, served)
   const queryClient = useQueryClient()
   const [action, run] = useAction()
   const reeval = () => run(async () => {
@@ -108,7 +122,7 @@ export function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = f
   const mixed = mixedPhases(p.lanes)
   const total = Math.max(p.lanes.length, p.expectedLaneCount || 0)
   const label = panelStripLabel(p, total)
-  if (inline) return <InlinePanelFoot ctx={ctx} panel={p} label={label} summary={panelSummary(p, total)} unitPr={unitPr} action={action} onRun={reeval} />
+  if (inline) return <InlinePanelFoot ctx={ctx} panel={p} label={label} summary={summary} plain={panelSummary(p, total)} unitPr={unitPr} action={action} onRun={reeval} />
   const full = panelDissentTitle(p)
   return <DiagStrip className="fc-sb-panel fc-sb-strip" label={label} data={{ 'data-panel': p.id, 'data-consensus': p.consensus, 'data-disagree': String(!!p.hasDisagreement) }} tone={p.consensus === 'reject' || p.hasDisagreement ? 'reject' : undefined} compact={isCompactPanel(p)} bodyId={`fc-sb-vp-${domSafe(p.id)}`} kind={<span key="k" className="fc-sb-strip-k" title="Multi-vendor verification panel">
       <Icon key="i" name="panel" size={11} />
@@ -120,7 +134,7 @@ export function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = f
       {p.lanes.map((l) => <VendorChip key={l.cardId} lane={l} mixed={mixed} />)}
     </div>
     {panelMissingCallout(p)}
-    {panelDissentCallout(p, full, showQuote)}
+    {panelDissentCallout(p, full, showQuote, summary)}
     {stripActs(ctx ? <ReevalButton key="re" label="verification panel" state={action} onRun={reeval} /> : null)}
     {ctx ? <ReevalMessage key="msg" state={action} onRun={reeval} what="panel" /> : null}
   </DiagStrip>
