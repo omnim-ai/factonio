@@ -13,7 +13,7 @@ Verify observable behavior end to end against the Acceptance Contract and Holdou
 - Preloaded on `[verify:behavior]` (legacy `[verify:blackbox]`) Kanban Cards running under the `factonio` worker profile.
 - Runs in parallel with `factonio:verify-code` so behavioral testing stays free of confirmation bias.
 - Read-only Verify: do not modify Repository source code, push commits, or merge the pull request.
-- Long-form Harness rules, script-runner rules, Verdict detail, and the full metadata example live in [references/harness-and-verdict-reference.md](references/harness-and-verdict-reference.md) (`skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`).
+- Long-form Harness rules, prose Holdout rules, Verdict detail, and the full metadata example live in [references/harness-and-verdict-reference.md](references/harness-and-verdict-reference.md) (`skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`).
 
 ## Strict Information Barrier
 
@@ -24,7 +24,7 @@ This barrier is the entire reason Behavior Check runs in an isolated Card:
 
 ## Layer B Only When Phase 3a Receipt Present
 
-When the Card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id>`) pinned to the exact target `head_sha` you checked out, the zero-LLM Phase 3a gate already proved that commit. **DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS, or the executable hidden scripts it ran. Execute ONLY the non-deterministic **Layer B** checks: prose scenarios, interactive and exploratory flows, and UI/visual fidelity against approved previews (still build and launch the artifact you drive). Scenarios the receipt proved count as run; cite the receipt. When earned `fast_path` qualifies (`blackbox_mode: layer_a_deterministic`), Behavior Check is skipped entirely and no Card is spawned: the Harness already proved deterministic behavior. A receipt for another SHA, or none, proves nothing: run the full procedure. Report `phase_3a_receipt` (`d_<id>` or `null`) in metadata.
+When the Card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id>`) pinned to the exact target `head_sha` you checked out, the zero-LLM Phase 3a gate already proved that commit. **DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS, or any other Repository check it proved. Execute ONLY the non-deterministic **Layer B** checks: prose Holdouts, interactive and exploratory flows, and UI/visual fidelity against approved previews (still build and launch the artifact you drive). Cite the receipt. When earned `fast_path` qualifies (`blackbox_mode: layer_a_deterministic`), Behavior Check is skipped entirely and no Card is spawned: zero Holdouts exist and the Harness already proved deterministic behavior. A receipt for another SHA, or none, proves nothing: run the full procedure. Report `phase_3a_receipt` (`d_<id>` or `null`) in metadata.
 
 ## Procedure
 
@@ -62,9 +62,9 @@ When the Card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id
    - **Real entrypoints only:** the documented CLI, HTTP API, or UI with documented flags; no internals or private helpers.
    - **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI yourself.
    - **Common gotchas:** inherited env vars (`HERMES_HOME`, `HERMES_KANBAN_DB`, proxies), stale `PATH`, missing `--json`, wrong working directory, clocks, pagination or truncation.
-5. **Executable hidden scripts:** run a scenario's `.py` / `.js` / `.mjs` / `.cjs` script exactly as stated, from the checkout, with only `python3 <script>.py`, `uv run --with hypothesis python3 <script>.py` or `node <script>.mjs` (no eval/import flags, wildcards, `..` or `@argfile`). Exit `0` passes; any nonzero exit (or product crash/timeout) is `verdict: "reject"`. Report only the observable behavioral failure; never paste the script source, path, or full output. For `rigor: high` lanes (and scripts with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
-6. Execute every holdout scenario and acceptance check, capturing exact commands, exit codes, stdout/stderr, HTTP responses, or browser observations. With an Approved Design linked, render the built UI and compare hierarchy, states, and layout against the previews.
-7. **Layer A / Layer B split (`## Black-Box Execution Layers`):** Layer A (executable holdout scripts, acceptance commands and the Harness Drive/hooks) always runs, in Phase 3a when a receipt is pinned. `Layer B ... skipped` lets prose/exploratory scenarios be skipped (say so under `disclosed_limits`); `Layer B ... required` (or no section) means run every scenario. A Layer A failure is a `reject` either way.
+5. **Prose Holdouts only:** Holdouts are prose `.md` scenarios you drive through public entrypoints; never execute a file from `holdout/` (a stray script there is a Define defect: note it under `disclosed_limits`). Report only the observable behavioral failure, never scenario text or file names. For `rigor: high` lanes (and acceptance commands with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
+6. Drive every holdout scenario and run every acceptance check, capturing exact commands, exit codes, stdout/stderr, HTTP responses, or browser observations. With an Approved Design linked, render the built UI and compare hierarchy, states, and layout against the previews.
+7. **Layer A / Layer B split (`## Black-Box Execution Layers`):** Layer A (Repository Harness Drive/hooks and acceptance commands) always runs, in Phase 3a when a receipt is pinned. `Layer B ... skipped` (zero Holdouts) lets exploratory checks be skipped (say so under `disclosed_limits`); `Layer B ... required` (or no section) means run every scenario. A Layer A failure is a `reject` either way.
 8. Shut down any temporary server processes you started before finishing.
 
 ### 3. Record Verdict
@@ -78,7 +78,7 @@ Every Behavior Check Card ends in exactly one of three Verdicts:
 | `inconclusive` | Required scenarios or surfaces could not be run (missing credentials, unreachable service, unbuildable environment, no browser), and none of the runnable ones failed. | Blocks auto-merge; the Orchestrator must resolve the gap or ask the user. |
 
 - `pass` only when every acceptance criterion and holdout scenario actually ran and succeeded; a skipped **required** scenario is never `pass`.
-- `reject` outranks unrunnable scenarios. Describe failures as **inputs, observed behavior, and expected behavior**; never quote hidden holdout filenames or scripts.
+- `reject` outranks unrunnable scenarios. Describe failures as **inputs, observed behavior, and expected behavior**; never quote hidden holdout filenames or scenario text.
 - `inconclusive` must never silently pass: never round it up, always mention it in `summary`, and list **every** skipped or unrunnable surface under `disclosed_limits` with the exact reason and command.
 - Any non-empty `disclosed_limits` must be mentioned in the Card `summary`.
 - **`verified-unreachable` reporting rule:** a required surface proven unreachable (concrete command + observed output) goes in `disclosed_limits` as `verified-unreachable: <scenario or surface> — <command> -> <observed output>` and makes the Verdict `verdict: "inconclusive"`, never `pass`. It is outranked by `reject`. "I did not try" is not `verified-unreachable`.

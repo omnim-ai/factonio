@@ -411,7 +411,7 @@ def _eligible_fast_path(**over: Any) -> dict[str, Any]:
             "pure_core_globs": ["*.py", "**"], "required_hooks": [{"name": "a", "kind": "architecture"},
                                                                   {"name": "p", "kind": "property_test"}],
             "hook_results": [{"name": "a", "ok": True}, {"name": "p", "ok": True}],
-            "layer_a_result": {"ran": True, "ok": True}, "holdout_scenarios": [{"executable": True}],
+            "layer_a_result": {"ran": True, "ok": True}, "holdout_scenarios": [],
             "has_ui": False, "formal_specs_in_sync": True, **over}
 
 
@@ -452,32 +452,29 @@ class TestFormalVerificationProperties(unittest.TestCase):
 
     @BOUNDED
     @given(extra=st.lists(HIGH_RISK_FILE, min_size=1, max_size=3), rigor=st.sampled_from(["standard", "high"]),
-           prose=st.booleans())
-    def test_escalation_is_monotonic_and_layer_a_always_runs(self, extra: list[str], rigor: str, prose: bool) -> None:
+           scenarios=st.lists(st.fixed_dictionaries({"executable": FLAG}), max_size=3))
+    def test_escalation_is_monotonic_and_layer_a_always_runs(self, extra: list[str], rigor: str,
+                                                             scenarios: list[dict[str, Any]]) -> None:
         base = formal.evaluate_verification_fast_path(**_eligible_fast_path())
         self.assertEqual((base["diff_mode"], base["blackbox_layer_b_required"]), ("fast_path", False))
-        scenarios = [{"executable": True}, {"executable": not prose}]
         res = formal.evaluate_verification_fast_path(**_eligible_fast_path(
             changed_files=["validators.py", *extra], rigor=rigor, holdout_scenarios=scenarios))
         self.assertEqual(res["diff_mode"], "full")
         self.assertTrue(res["blackbox_layer_a_required"])
         self.assertTrue(res["blackbox_layer_b_required"])
         self.assertTrue({h["file"] for h in res["high_risk_files"]} >= set(extra))
-        only_prose = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=scenarios))
-        self.assertEqual(only_prose["diff_mode"], "fast_path")
-        self.assertEqual(only_prose["blackbox_layer_b_required"], prose)
+        holdouts_only = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=scenarios))
+        self.assertEqual(holdouts_only["diff_mode"], "fast_path")
+        self.assertEqual(holdouts_only["blackbox_layer_b_required"], bool(scenarios))
 
     @BOUNDED
-    @given(path=REL_PATH, ext=st.sampled_from([".py", ".js", ".mjs", ".cjs", ".md", ".txt", ""]),
-           bad=st.sampled_from(list("\\*?[]{}()<>;&|$`'\"!#@ \t\n\x00\x1b") + ["..", "~"]))
-    def test_holdout_script_classification_is_canonical_and_fail_closed(self, path: str, ext: str, bad: str) -> None:
-        runner = formal.classify_holdout_script(path + ext)
-        self.assertEqual(runner, formal.HOLDOUT_SCRIPT_RUNNERS.get(ext))
-        unsafe = [f"{bad}/{path}{ext}", f"/{path}{ext}", f"{path}/../x{ext}", f"./{path}{ext}", f"{path}//x{ext}"]
-        if len(bad) == 1 and bad != "~":
-            unsafe.append(f"{path}{bad}{ext}")
-        for candidate in unsafe:
-            self.assertIsNone(formal.classify_holdout_script(candidate), candidate)
+    @given(inventory=st.one_of(st.none(), st.text(max_size=3), st.integers(),
+                               st.lists(st.one_of(st.fixed_dictionaries({"executable": FLAG}), st.text(max_size=2),
+                                                  st.none()), min_size=1, max_size=4)))
+    def test_any_hidden_scenario_or_unclassified_inventory_requires_behavior_check(self, inventory: Any) -> None:
+        res = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=inventory))
+        self.assertEqual((res["diff_mode"], res["blackbox_layer_b_required"]), ("fast_path", True))
+        self.assertTrue(res["blackbox_escalation_reasons"])
 
     @BOUNDED
     @given(values=st.lists(st.text(alphabet="abcdef", max_size=4), max_size=6))
@@ -524,7 +521,7 @@ RIGOR = st.sampled_from(["standard", "high"])
 TARGET_MODE = st.sampled_from(["pr", "local"])
 NON_TRUE = st.sampled_from([False, None, 1, 0, "true", "yes", [], {}])
 LAYER_A_PASS = {"status": "pass", **{k: True for k in ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
-                                                         "formal_specs_in_sync", "scripts_ok", "repo_clean")}}
+                                                         "formal_specs_in_sync")}}
 
 
 def _phase_3a_receipt(**over: Any) -> dict[str, Any]:
@@ -579,7 +576,7 @@ class TestPhase3aProperties(unittest.TestCase):
     def test_receipts_never_leak_holdout_references(self, prefix: str, marker: str, suffix: str, n: int) -> None:
         text = prefix + marker + suffix
         receipt = _phase_3a_receipt(
-            public_errors=[text], scenario_symptom_errors=[text] if n % 2 else [],
+            public_errors=[text],
             scenarios=[{"name": text, "path": text, "executable": True}] * n,
             gate_loosening={"checked": True, "loosened": False, "findings": [text, {text: text}]},
             changed_files=[text], pure_core_globs=[text],
@@ -599,6 +596,25 @@ class TestPhase3aProperties(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(errors)
         self.assertEqual(formal.derive_fast_path_from_receipt(receipt, rigor="standard")["diff_mode"], "full")
+
+    @BOUNDED
+    @given(flag=st.sampled_from(["scripts_ok", "repo_clean"]), value=NON_TRUE, harness=st.booleans(),
+           symptoms=st.lists(st.text(alphabet="abc -", max_size=6), max_size=2))
+    def test_historical_legacy_fields_fail_closed_when_not_clean(self, flag: str, value: Any, harness: bool,
+                                                                 symptoms: list[str]) -> None:
+        receipt = _phase_3a_receipt(harness_present=harness, scenarios=[])
+        clean = {**receipt, "local_layer_a": {**receipt["local_layer_a"], "scripts_ok": True, "repo_clean": True,
+                                              "scripts_run": 1}, "scenario_symptom_errors": []}
+        if harness:
+            self.assertTrue(formal.validate_deterministic_verify_receipt(clean, target_mode="pr", head_sha="c" * 40,
+                                                                         pr_number=3)[0])
+        dirty = {**clean, "local_layer_a": {**clean["local_layer_a"], flag: value}}
+        if symptoms:
+            dirty = {**clean, "scenario_symptom_errors": symptoms}
+        self.assertFalse(formal.validate_deterministic_verify_receipt(dirty, target_mode="pr", head_sha="c" * 40,
+                                                                      pr_number=3)[0])
+        self.assertTrue(formal.phase_3a_blocking_reasons(dirty)[0])
+        self.assertFalse(formal.derive_fast_path_from_receipt(dirty, rigor="standard")["fast_path_enabled"])
 
     @BOUNDED
     @given(stem=st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=12), value=NON_TRUE,

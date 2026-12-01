@@ -92,12 +92,11 @@ Zero Technical approach, internal names, Task DAG, or `holdout/` content. On div
 
 ### 3. Author Hidden Holdout Checks
 
-Write 2 to 5 Holdout scenarios under `holdout/` (e.g. `holdout/01-happy-path.py`), each with **Setup**, **Action**, **Expected result**, and **Failure signal**, focused on edge cases, failure modes, and integration seams.
+Write 2 to 5 Holdout scenarios under `holdout/` as prose `.md` files (e.g. `holdout/01-happy-path.md`), each with **Setup**, **Action**, **Expected result**, and **Failure signal**, focused on edge cases, failure modes, and integration seams.
 
-- **Strictly public-surface executable:** runnable through public entrypoints and judged on observable output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
-- **Per-Unit scoping for multi-PR DAGs:** with >1 Unit, put each Unit's scenarios in `holdout/<unit-slug>/` (= `units[].slug`); Phase 3a runs only that Unit's.
-
-**Executable boundary scripts (default for `feature`, `bug`, `refactor`, `perf`):** when a public CLI, HTTP API, or documented entrypoint is observable, each scenario is a deterministic, bounded `.py` / `.mjs` / `.js` / `.cjs` script that exits `0` on pass and nonzero on violation. Target public CLI / HTTP / use-case boundaries only (never private helpers or file layout); write temp files outside the checkout. Syntax-check each (`python3 -m py_compile` / `node --check`); for `bug` or existing-behavior changes, prove it fails on base read-only. Use prose `.md` only for non-scriptable visual/UX/external flows, noting why inside that file.
+- **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed (Phase 3a runs only Repository checks). Any Holdout means Behavior Check runs. Executable `mode: bug` proof lives in `repro/`.
+- **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads, and expected output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
+- **Per-Unit scoping for multi-PR DAGs:** with >1 Unit, put each Unit's scenarios in `holdout/<unit-slug>/` (= `units[].slug`); that Unit's Behavior Check reads only them.
 
 ### 3b. Verification Gap Analysis (Escaped Regressions)
 
@@ -113,7 +112,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`).
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a 2-sentence `summary` and `metadata` (full example in the reference): `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "executable_holdout_count", "prose_holdout_count", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Set `"has_ui": true` when the change introduces or visibly alters UI, layouts, styling, or interactive views so the Orchestrator can dispatch Design.
+Call `kanban_complete` with a 2-sentence `summary` and `metadata` (full example in the reference): `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Set `"has_ui": true` when the change introduces or visibly alters UI, layouts, styling, or interactive views so the Orchestrator can dispatch Design.
 
 ## Error Handling
 

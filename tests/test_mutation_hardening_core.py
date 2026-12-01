@@ -46,8 +46,8 @@ def _fv_fast_inputs() -> dict[str, Any]:
                            {"name": "props", "kind": "property_test"},
                            {"name": "vis", "kind": "visual_diff", "optional": True}],
         "hook_results": [{"name": "arch", "ok": True}, {"name": "props", "ok": True}],
-        "layer_a_result": {"ran": True, "ok": True, "scripts_ok": True},
-        "holdout_scenarios": [{"executable": True}], "has_ui": False, "formal_specs_in_sync": True,
+        "layer_a_result": {"ran": True, "ok": True, "hooks_ok": True},
+        "holdout_scenarios": [], "has_ui": False, "formal_specs_in_sync": True,
     }
 
 
@@ -313,16 +313,10 @@ class TestFormalVerificationGlobHardening(unittest.TestCase):
         self.assertFalse(fv.glob_match("d/c.py", "x/c.py", basename_fallback=True))
         self.assertFalse(fv.glob_match("d/c.txt", "*.py", basename_fallback=True))
 
-    def test_high_risk_and_holdout_scripts(self):
+    def test_high_risk_categories(self):
         self.assertEqual(fv.high_risk_categories("src/auth_api.py"), ["auth_security", "public_api"])
         self.assertEqual(fv.high_risk_categories("lib/core.py"), [])
         self.assertEqual(fv.high_risk_categories("web/package.json"), ["dependencies_workflows"])
-        expect = {"a.py": "python", "d/b.js": "node", "x.mjs": "node", "x.cjs": "node", "x.md": None, ".py": None,
-                  "a": None, "/a.py": None, "~a.py": None, "@a.py": None, "a b.py": None, "a/./b.py": None,
-                  "a//b.py": None, "a/../b.py": None, "a$.py": None, "a\x01.py": None, "": None}
-        for path, runner in expect.items():
-            self.assertEqual(fv.classify_holdout_script(path), runner, path)
-        self.assertIsNone(fv.classify_holdout_script(5))
 
 
 class TestFormalVerificationFastPathHardening(unittest.TestCase):
@@ -417,17 +411,20 @@ class TestFormalVerificationFastPathHardening(unittest.TestCase):
             ({"ran": 1, "ok": True}, ["Black-Box Layer A did not run cleanly"]),
             ({"ran": True, "ok": True, "scripts_ok": 1, "detail": None, "x": False},
              ["Black-Box Layer A sub-check(s) failed: detail, scripts_ok, x"]),
+            ({"ran": True, "ok": True, "repo_clean": 1}, ["Black-Box Layer A sub-check(s) failed: repo_clean"]),
         ]
         for layer_a, reasons in cases:
             self.assertEqual(_fv_fast(layer_a_result=layer_a)["diff_escalation_reasons"], reasons, layer_a)
         for holdouts, reasons in (
-                (None, ["holdout scenarios were not classified as executable"]),
-                ("x", ["holdout scenarios were not classified as executable"]),
-                ([{"executable": 1}], ["malformed holdout scenario entry (needs a bool `executable`)"]),
-                (["x"], ["malformed holdout scenario entry (needs a bool `executable`)"]),
-                ([{"executable": False}, {"executable": True}, {"executable": False}],
-                 ["2 holdout scenario(s) are not executable and need Layer B"]),
-                ((), [])):
+                (None, ["holdout scenarios were not checked"]),
+                ("x", ["holdout scenarios were not checked"]),
+                ({"name": "scenario-01"}, ["holdout scenarios were not checked"]),
+                (["x"], ["malformed holdout scenario entry"]),
+                ([{"name": "scenario-01"}, None], ["malformed holdout scenario entry"]),
+                ([{"executable": True}], ["1 holdout scenario(s) require Layer B"]),
+                ([{"executable": False}, {"executable": True}, {}],
+                 ["3 holdout scenario(s) require Layer B"]),
+                ((), []), ([], [])):
             res = _fv_fast(holdout_scenarios=holdouts)
             self.assertEqual((res["diff_mode"], res["blackbox_escalation_reasons"], res["blackbox_layer_b_required"]),
                              ("fast_path", reasons, bool(reasons)), holdouts)
@@ -2447,8 +2444,7 @@ if __name__ == "__main__":
 P3A_SHA = "a" * 40
 P3A_LAYER_A: dict[str, Any] = {
     "status": "pass", "ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
-    "cqs_ok": True, "formal_specs_in_sync": True, "scripts_ok": True, "repo_clean": True, "scripts_run": 2,
-    "scripts_passed": 2,
+    "cqs_ok": True, "formal_specs_in_sync": True,
 }
 P3A_FORMAL: dict[str, Any] = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1,
                               "stale_count": 0, "errors": []}
@@ -2597,12 +2593,18 @@ class TestPhase3aNormalizationHardening(unittest.TestCase):
     def test_layer_a_projection(self):
         self.assertEqual(fv._norm_local_layer_a(P3A_LAYER_A), {**P3A_LAYER_A, "failed_sub_checks": []})
         self.assertEqual(fv._norm_local_layer_a(None),
-                         {"status": "fail", **{k: False for k in fv.LOCAL_LAYER_A_FLAGS}, "failed_sub_checks": [],
-                          "scripts_run": 0, "scripts_passed": 0})
+                         {"status": "fail", **{k: False for k in fv.LOCAL_LAYER_A_FLAGS}, "failed_sub_checks": []})
+        self.assertEqual(fv.LOCAL_LAYER_A_FLAGS, ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
+                                                  "formal_specs_in_sync"))
         raw = {**P3A_LAYER_A, "status": "bogus", "custom_ok": 0, "hooks_ok": 1, "scripts_run": -2}
         out = fv._norm_local_layer_a(raw)
-        self.assertEqual((out["status"], out["hooks_ok"], out["failed_sub_checks"], out["scripts_run"]),
-                         ("fail", False, ["custom_ok"], 0))
+        self.assertEqual((out["status"], out["hooks_ok"], out["failed_sub_checks"]), ("fail", False, ["custom_ok"]))
+        self.assertNotIn("scripts_run", out)
+        legacy = fv._norm_local_layer_a({**P3A_LAYER_A, "scripts_ok": False, "repo_clean": None, "scripts_run": 2})
+        self.assertEqual((legacy["status"], legacy["failed_sub_checks"]), ("fail", ["repo_clean", "scripts_ok"]))
+        self.assertEqual(set(legacy), {"status", *fv.LOCAL_LAYER_A_FLAGS, "failed_sub_checks"})
+        clean = fv._norm_local_layer_a({**P3A_LAYER_A, "scripts_ok": True, "repo_clean": True})
+        self.assertEqual((clean["status"], clean["failed_sub_checks"]), ("pass", []))
         self.assertEqual(fv._norm_local_layer_a({**P3A_LAYER_A, "status": "bogus"})["status"], "pass")
         self.assertEqual(fv._norm_local_layer_a({**P3A_LAYER_A, "status": "skipped"})["status"], "skipped")
         self.assertEqual(fv._norm_local_layer_a({**P3A_LAYER_A, "status": "pass", "x_ok": None})["status"], "fail")
@@ -2627,9 +2629,12 @@ class TestPhase3aNormalizationHardening(unittest.TestCase):
         self.assertEqual(fv._project([{"a": 1, "b": 2}, 3], ("a", "c")), [{"a": 1}, None])
         self.assertEqual(fv._project("x", ("a",)), [])
         self.assertEqual(fv._opaque_scenarios([{"executable": True}, {"executable": 1}, "x"]),
-                         [{"name": "scenario-01", "executable": True}, {"name": "scenario-02", "executable": False},
+                         [{"name": "scenario-01", "executable": False}, {"name": "scenario-02", "executable": False},
                           {"name": "scenario-03", "executable": False}])
-        self.assertEqual(fv._opaque_scenarios(None), [])
+        self.assertEqual(fv._opaque_scenarios(({"name": "x"},)), [{"name": "scenario-01", "executable": False}])
+        self.assertEqual(fv._opaque_scenarios([]), [])
+        for raw in (None, "ab", {"a": 1}, 3):
+            self.assertIsNone(fv._opaque_scenarios(raw), raw)
 
     def test_target_and_identity(self):
         self.assertEqual(fv._receipt_target("pr", 7, None, "main"),
@@ -2663,14 +2668,24 @@ class TestPhase3aReasonsHardening(unittest.TestCase):
         self.assertEqual(fv._local_layer_a_reasons(P3A_LAYER_A, True), [])
         self.assertEqual(fv._local_layer_a_flag_failures({"scripts_ok": True, "repo_clean": True, "x_ok": 0}, False),
                          set())
+        self.assertEqual(fv._local_layer_a_flag_failures({}, False), set())
+        self.assertEqual(fv._local_layer_a_flag_failures({"ok": None, "ran": False}, False), set())
+        self.assertEqual(fv._local_layer_a_flag_failures({"ok": False}, False), {"ok"})
+        self.assertEqual(fv._local_layer_a_flag_failures({"scripts_ok": 1, "repo_clean": None}, False),
+                         {"scripts_ok", "repo_clean"})
+        self.assertEqual(fv._local_layer_a_flag_failures({"scripts_ok": False, "ok": False}, "yes"),
+                         {"scripts_ok", "ok"})
         self.assertEqual(fv._local_layer_a_flag_failures({**P3A_LAYER_A, "x_ok": 0}, True), {"x_ok"})
-        self.assertEqual(fv._local_layer_a_flag_failures({}, "yes"), {"scripts_ok", "repo_clean"})
-        self.assertEqual(fv._local_layer_a_reasons({"status": "fail", "scripts_ok": True, "repo_clean": True}, None),
+        self.assertEqual(fv._local_layer_a_flag_failures({**P3A_LAYER_A, "repo_clean": 0}, True), {"repo_clean"})
+        self.assertEqual(fv._local_layer_a_flag_failures({"ok": True}, True),
+                         {"ran", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"})
+        self.assertEqual(fv._local_layer_a_reasons({"status": "fail", "ok": True}, None),
                          ["local Layer A status is 'fail'", "harness_present must be a boolean"])
         self.assertEqual(fv._local_layer_a_reasons({**P3A_LAYER_A, "status": "skipped"}, True),
                          ["local Layer A was skipped on a harnessed repository"])
-        self.assertEqual(fv._local_layer_a_reasons({"status": "skipped", "scripts_ok": True, "repo_clean": True},
-                                                   False), [])
+        self.assertEqual(fv._local_layer_a_reasons({"status": "skipped", "ran": False, "ok": True}, False), [])
+        self.assertEqual(fv._local_layer_a_reasons({"status": "skipped", "ok": True, "repo_clean": False}, False),
+                         ["local Layer A sub-check(s) failed: repo_clean"])
         self.assertEqual(fv._local_layer_a_reasons({**P3A_LAYER_A, "hooks_ok": False, "cqs_ok": None}, True),
                          ["local Layer A sub-check(s) failed: cqs_ok, hooks_ok"])
 
@@ -2687,7 +2702,11 @@ class TestPhase3aReasonsHardening(unittest.TestCase):
                          ["1 other local Layer A sub-check(s) failed"])
 
     def test_error_lists(self):
+        self.assertEqual(fv._error_list_reasons({"public_errors": []}), [])
+        self.assertEqual(fv._error_list_reasons({}), ["public_errors must be a list"])
         self.assertEqual(fv._error_list_reasons({"public_errors": [], "scenario_symptom_errors": []}), [])
+        self.assertEqual(fv._error_list_reasons({"public_errors": [], "scenario_symptom_errors": ["s"]}),
+                         ["1 scenario_symptom_errors"])
         self.assertEqual(fv._error_list_reasons({"public_errors": ["a", "b"], "scenario_symptom_errors": None}),
                          ["2 public_errors", "scenario_symptom_errors must be a list"])
 
@@ -2725,16 +2744,16 @@ class TestPhase3aReceiptHardening(unittest.TestCase):
                                                {"name": "props", "kind": "property_test", "optional": False}])
         self.assertEqual(r["hook_results"], [{"name": "arch", "kind": "architecture", "ok": True},
                                              {"name": "props", "kind": "property_test", "ok": True}])
-        self.assertEqual(r["scenarios"], [{"name": "scenario-01", "executable": True},
-                                          {"name": "scenario-02", "executable": True}])
+        self.assertEqual(r["scenarios"], [{"name": "scenario-01", "executable": False},
+                                          {"name": "scenario-02", "executable": False}])
         self.assertEqual((r["changed_files"], r["pure_core_globs"], r["has_ui"], r["harness_present"]),
                          (["validators.py"], ["validators.py"], False, True))
-        self.assertEqual((r["public_errors"], r["scenario_symptom_errors"]), ([], []))
-        odd = _p3a_receipt(changed_files="x", has_ui=1, harness_present=1, public_errors=("e",),
-                           scenario_symptom_errors=["s"])
+        self.assertEqual(r["public_errors"], [])
+        self.assertNotIn("scenario_symptom_errors", r)
+        odd = _p3a_receipt(changed_files="x", has_ui=1, harness_present=1, public_errors=("e",))
         self.assertEqual((odd["changed_files"], odd["has_ui"], odd["harness_present"], odd["public_errors"],
-                          odd["scenario_symptom_errors"], odd["status"], odd["ok"]),
-                         ([], None, False, ["e"], ["s"], "fail", False))
+                          odd["status"], odd["ok"]),
+                         ([], None, False, ["e"], "fail", False))
         default = fv.build_deterministic_verify_evidence(target_mode="pr", repo="o/r", head_sha=P3A_SHA, pr_number=1,
                                                          ci_gate=_p3a_skipped_ci())
         self.assertEqual((default["harness_present"], default["status"], default["has_ui"]), (False, "fail", None))

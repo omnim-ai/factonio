@@ -351,8 +351,8 @@ def _eligible(**over: Any) -> dict[str, Any]:
         "enabled": True, "rigor": "standard", "changed_files": ["validators.py", "formal_verification.py"],
         "pure_core_globs": ["validators.py", "vocabulary.py", "formal_verification.py"], "required_hooks": hooks,
         "hook_results": [{"name": n, "ok": True} for n in ("arch", "props", "lint")],
-        "layer_a_result": {"ran": True, "ok": True, "scripts_ok": True, "detail": "3 scripts"},
-        "holdout_scenarios": [{"executable": True}, {"executable": True}], "has_ui": False,
+        "layer_a_result": {"ran": True, "ok": True, "hooks_ok": True, "detail": "7 hooks"},
+        "holdout_scenarios": [], "has_ui": False,
         "formal_specs_in_sync": True, **over,
     }
 
@@ -443,7 +443,8 @@ class TestEarnedFastPath(unittest.TestCase):
             "layer a missing": {"layer_a_result": None},
             "layer a not run": {"layer_a_result": {"ran": False, "ok": True}},
             "layer a failed": {"layer_a_result": {"ran": True, "ok": False}},
-            "layer a sub-flag": {"layer_a_result": {"ran": True, "ok": True, "scripts_ok": False}},
+            "layer a sub-flag": {"layer_a_result": {"ran": True, "ok": True, "hooks_ok": False}},
+            "legacy layer a sub-flag": {"layer_a_result": {"ran": True, "ok": True, "repo_clean": False}},
         }
         for label, over in triggers.items():
             res = fv.evaluate_verification_fast_path(**_eligible(**over))
@@ -453,7 +454,8 @@ class TestEarnedFastPath(unittest.TestCase):
             self.assertTrue(res["blackbox_layer_b_required"], label)
 
     def test_blackbox_escalation_requires_layer_b_but_keeps_the_diff_fast_path(self):
-        for scenarios in (None, [{"executable": False}], [{"executable": True}, {}], [{"executable": "yes"}], "x"):
+        for scenarios in (None, [{"executable": False}], [{"executable": True}], [{"executable": True}, {}],
+                          [{"executable": "yes"}], "x"):
             res = fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=scenarios))
             self.assertEqual(res["diff_mode"], "fast_path", scenarios)
             self.assertTrue(res["blackbox_layer_b_required"], scenarios)
@@ -473,10 +475,13 @@ class TestEarnedFastPath(unittest.TestCase):
         self.assertIn("duplicate hook result name(s): lint", res["diff_escalation_reasons"])
 
     def test_malformed_holdout_scenario_or_layer_a_escalates(self):
-        for scenarios in ([{"executable": 1}], [{"executable": None}], [["executable"]], [{}]):
+        for scenarios in ([["executable"]], [None], [{}, "scenario-02"]):
             res = fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=scenarios))
-            self.assertEqual(res["blackbox_escalation_reasons"],
-                             ["malformed holdout scenario entry (needs a bool `executable`)"], scenarios)
+            self.assertEqual(res["blackbox_escalation_reasons"], ["malformed holdout scenario entry"], scenarios)
+            self.assertIs(res["blackbox_layer_b_required"], True, scenarios)
+        for scenarios in ([{"executable": 1}], [{"executable": None}], [{}]):
+            res = fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=scenarios))
+            self.assertEqual(res["blackbox_escalation_reasons"], ["1 holdout scenario(s) require Layer B"], scenarios)
             self.assertIs(res["blackbox_layer_b_required"], True, scenarios)
         for layer_a in ({"ran": 1, "ok": True}, {"ran": True, "ok": "yes"}, {"ran": True, "ok": True, "x": None},
                         [("ran", True)]):
@@ -800,7 +805,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
                 self.assertIn(reason, bb.body)
             self.assertNotIn("secret-scenario", diff.body + bb.body)
             self.assertNotIn("Layer B", diff.body)
-            self.assertIn("## Black-Box Execution Layers\n- Layer A (executable holdout checks + harness Drive): "
+            self.assertIn("## Black-Box Execution Layers\n- Layer A (Repository Harness Drive & deterministic hooks): "
                           "required\n- Layer B (prose / exploratory scenarios): required", bb.body)
 
     def test_escalation_and_rigor_override(self):

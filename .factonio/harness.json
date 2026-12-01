@@ -202,7 +202,7 @@
       "scenarios": [
         "`harness check --run-doctor --run-hooks --run-cqs --json` exits 0 with `valid: true` and catches gate loosening, dead globs, and malformed manifests.",
         "`harness audit --json` is strictly read-only (no `.git/index` mutation), reports structural drift fail-closed, and treats `stale_features` as advisory.",
-        "`harness run-layer-a` executes deterministic checks and allowlisted holdout scripts without mutating the repository tree."
+        "`harness run-layer-a` runs only the deterministic Repository checks and never executes any file under the hidden scenario directory."
       ]
     },
     {
@@ -219,7 +219,7 @@
       ],
       "scenarios": [
         "Quint formal specs under `.factonio/formal/` (`panel_consensus.qnt`, `panel_consensus_broken.qnt`, `panel_consensus_trace.json`, `panel_consensus_invalid_trace.jsonl`, `fast_path.qnt`, `fast_path_broken.qnt`, `fast_path_trace.json`, `fast_path_invalid_trace.jsonl`) pass model checks, broken-variant negative controls, and live JSONL trace replay.",
-        "Earned fast-path eligibility fails closed unless rigor is `standard`, no UI is touched, formal specs are in sync, Layer A passed, and all holdouts are executable."
+        "Earned fast-path eligibility fails closed unless rigor is `standard`, no UI is touched, formal specs are in sync, Layer A passed, and zero holdouts exist."
       ]
     },
     {
@@ -479,12 +479,12 @@
       "covers": [
         "formal_verification.py"
       ],
-      "sync_commit": "f37f1d352086722a1e33bfdcee6d9910ea29e5d5",
-      "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Layer A not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_prose/all_executable; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
+      "sync_commit": "5ef86260c39878486705e2420e8196bbf316beef",
+      "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Layer A not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "dedf7c2b44f119be2827ca4364dce84fb06c7c10",
-        "verified_at": "2026-11-30T12:51:07Z",
+        "verified_commit": "5ef86260c39878486705e2420e8196bbf316beef",
+        "verified_at": "2026-12-01T17:00:27Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json"
@@ -591,8 +591,8 @@
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl --json",
       "timeout": 300,
       "description": "The Quint trace replay passes on 5 real formal_verification.evaluate_verification_fast_path traces and rejects a forged trace claiming fast_path / Layer B skipped with a subflag_bad Layer A (read-only, temp dir only).",
-      "verified_commit": "dedf7c2b44f119be2827ca4364dce84fb06c7c10",
-      "verified_at": "2026-11-30T12:51:07Z",
+      "verified_commit": "5ef86260c39878486705e2420e8196bbf316beef",
+      "verified_at": "2026-12-01T17:00:27Z",
       "exit_code": 1
     },
     {

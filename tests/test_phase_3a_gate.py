@@ -185,7 +185,8 @@ class TestRunPhase3aLocal(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
-            top = _holdout({"check_one.py": "import os\nassert os.path.exists('svc/core.py')\n", "story.md": "x"})
+            marker = home / "ran.txt"
+            top = _holdout({"check_one.py": f"open({str(marker)!r}, 'w').write('x')\n", "story.md": "x"})
             before = (_git(repo, "worktree", "list", "--porcelain"), _git(repo, "status", "--porcelain"),
                       _git(repo, "rev-parse", "HEAD"))
             res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main", holdout_dir=top)
@@ -194,24 +195,31 @@ class TestRunPhase3aLocal(unittest.TestCase):
             self.assertEqual(before, after)
             self.assertFalse((repo / "svc" / "core.py").exists(), "the registered checkout stays on main")
             self.assertTrue(res["harness_present"])
-            self.assertEqual(res["local_layer_a"]["status"], "pass")
-            self.assertEqual((res["local_layer_a"]["scripts_run"], res["local_layer_a"]["scripts_passed"]), (1, 1))
-            self.assertEqual(res["scenarios"], [{"name": "scenario-01", "executable": True},
+            self.assertEqual(res["local_layer_a"], {"status": "pass", "ran": True, "ok": True, "harness_valid": True,
+                                                    "doctor_ok": True, "hooks_ok": True, "cqs_ok": True,
+                                                    "formal_specs_in_sync": True})
+            self.assertEqual(res["scenarios"], [{"name": "scenario-01", "executable": False},
                                                 {"name": "scenario-02", "executable": False}])
+            self.assertFalse(marker.exists(), "Phase 3a never executes a hidden scenario")
+            self.assertNotIn("scenario_symptom_errors", res)
             self.assertEqual(res["changed_files"], ["svc/core.py"])
             self.assertEqual(res["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
             self.assertEqual([h["name"] for h in res["hook_results"]], ["arch", "props"])
 
-    def test_failing_script_is_an_opaque_symptom(self):
+    def test_failing_or_mutating_script_never_runs(self):
         from factonio.harness import run_phase_3a_local
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, harness=False)
-            top = _holdout({"secret_probe_name.py": "raise SystemExit(3)\n"})
+            marker = home / "ran.txt"
+            top = _holdout({"secret_probe_name.py": f"open({str(marker)!r}, 'w').write('x')\nraise SystemExit(3)\n",
+                            "secret_probe_name.sh": f"touch {str(marker)!r}\nexit 3\n"})
             res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main", holdout_dir=top)
             self.assertFalse(res["harness_present"])
-            self.assertEqual(res["local_layer_a"]["status"], "fail")
-            self.assertEqual(res["scenario_symptom_errors"], ["scenario-01 failed (exit 3)"])
+            self.assertEqual((res["local_layer_a"]["status"], res["public_errors"]), ("skipped", []))
+            self.assertEqual(res["scenarios"], [{"name": "scenario-01", "executable": False},
+                                                {"name": "scenario-02", "executable": False}])
+            self.assertFalse(marker.exists())
             blob = json.dumps(res)
             for leak in ("secret_probe_name", str(top), "holdout"):
                 self.assertNotIn(leak, blob)
@@ -324,15 +332,15 @@ class TestRunPhase3aLocal(unittest.TestCase):
             self.assertEqual(fault.failed, [("worktree", "remove"), ("worktree", "prune")])
             self.assertIn("prunable", _git(repo, "worktree", "list", "--porcelain"), "registration was left behind")
             layer_a = res["local_layer_a"]
-            self.assertEqual((layer_a["status"], layer_a["ok"], layer_a["repo_clean"]), ("fail", False, False))
-            self.assertEqual(res["scenario_symptom_errors"], ["Phase 3a worktree cleanup failed."])
+            self.assertEqual((layer_a["status"], layer_a["ok"]), ("fail", False))
+            self.assertEqual(res["public_errors"], ["Phase 3a worktree cleanup failed."])
             _git(repo, "worktree", "prune")
             clean = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-            self.assertEqual((clean["local_layer_a"]["status"], clean["local_layer_a"]["repo_clean"]), ("skipped", True))
+            self.assertEqual((clean["local_layer_a"]["status"], clean["local_layer_a"]["ok"]), ("skipped", True))
             self.assertNotIn("prunable", _git(repo, "worktree", "list", "--porcelain"))
 
-    def test_non_git_directory_skips_only_when_nothing_to_check(self):
-        from factonio.harness import run_phase_3a_local
+    def test_non_git_directory_skips_only_without_a_harness(self):
+        from factonio.harness import bootstrap_verify_harness, run_phase_3a_local
 
         with isolated_hermes_home() as home:
             plain = home / "plain"
@@ -340,7 +348,11 @@ class TestRunPhase3aLocal(unittest.TestCase):
             self.assertEqual(run_phase_3a_local(str(plain), head_sha=SHA)["local_layer_a"]["status"], "skipped")
             top = _holdout({"check.py": "pass\n"})
             res = run_phase_3a_local(str(plain), head_sha=SHA, holdout_dir=top)
-            self.assertEqual(res["local_layer_a"]["status"], "fail")
+            self.assertEqual((res["local_layer_a"]["status"], res["scenarios"]),
+                             ("skipped", [{"name": "scenario-01", "executable": False}]))
+            bootstrap_verify_harness(str(plain), hooks=[{"name": "arch", "kind": "architecture", "command": "true"}])
+            harnessed = run_phase_3a_local(str(plain), head_sha=SHA)
+            self.assertEqual((harnessed["local_layer_a"]["status"], harnessed["harness_present"]), ("fail", True))
 
     def test_unresolvable_base_ref_fails_a_harnessed_head(self):
         from factonio.harness import run_phase_3a_local
@@ -517,7 +529,8 @@ class TestRunDeterministicVerify(unittest.TestCase):
             res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head,
                                            run_layer_a_fn=_RunnerSpy(leak))
             self.assertEqual(res["status"], "fail")
-            self.assertEqual(res["scenario_symptom_errors"], ["scenario-01 failed (exit 1)"])
+            self.assertNotIn("scenario_symptom_errors", res)
+            self.assertEqual(res["receipt"]["scenarios"], [{"name": "scenario-01", "executable": False}])
             for blob in (json.dumps(res), json.dumps(_receipt_rows()[0]["evidence"])):
                 self.assertNotIn("leaky_name_check", blob)
                 self.assertNotIn("holdout", blob)
@@ -666,7 +679,8 @@ class TestSpawnGate(unittest.TestCase):
             bb = _get_task(res["verify_blackbox_task_id"]).body
             self.assertIn("No verification harness: Phase 3a proved no tests", diff)
             self.assertNotIn("Do Not Re-Run", diff)
-            self.assertIn("Do NOT re-run the 1 executable scenario script(s)", bb)
+            self.assertIn("Nothing deterministic was proven locally; run Layer A and Layer B as usual.", bb)
+            self.assertNotIn("script", bb.split("## Phase 3a Deterministic Gate Receipt")[1])
             self.assertIn(f"`phase_3a_receipt: {res['phase_3a_decision_id']}`", bb)
 
     def test_removed_harness_spawns_zero_cards(self):
@@ -917,8 +931,6 @@ class TestUnavailableGitBaseRef(unittest.TestCase):
             self.assertEqual(receipt["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
 
 
-_UNIT_MISSING = ("unit_scenarios_missing: no scenario directory for unit 'cli' in the unit-partitioned scenario "
-                 "directory")
 _UNIT_LAYOUT = {"api/check_api.py": "print('api')\n", "web/check_web.py": "print('web')\n",
                 "web/check_web_two.py": "print('web 2')\n"}
 
@@ -930,7 +942,7 @@ def _bb_holdout_line(body: str) -> str:
 class TestUnitScopedPhase3a(unittest.TestCase):
     """`holdout/<unit-slug>/` through `run_phase_3a_local`, unit-scoped receipts and Behavior Check card scoping."""
 
-    def test_local_runner_scopes_to_the_unit_and_fails_closed_when_missing(self):
+    def test_local_runner_scopes_the_inventory_to_the_unit(self):
         from factonio.harness import run_phase_3a_local
 
         with isolated_hermes_home() as home:
@@ -939,27 +951,22 @@ class TestUnitScopedPhase3a(unittest.TestCase):
             kw = {"head_sha": head, "base_ref": "refs/heads/main", "holdout_dir": top}
             res = run_phase_3a_local(str(repo), unit="api", **kw)
             self.assertEqual(res["local_layer_a"]["status"], "pass", res)
-            self.assertEqual((res["local_layer_a"]["scripts_run"], res["scenarios"]),
-                             (1, [{"name": "scenario-01", "executable": True}]))
+            self.assertEqual(res["scenarios"], [{"name": "scenario-01", "executable": False}])
             missing = run_phase_3a_local(str(repo), unit="cli", **kw)
-            self.assertEqual((missing["local_layer_a"]["status"], missing["local_layer_a"]["scripts_ok"],
-                              missing["local_layer_a"]["scripts_run"]), ("fail", False, 0))
-            self.assertEqual((missing["scenario_symptom_errors"], missing["scenarios"]), ([_UNIT_MISSING], []))
+            self.assertEqual((missing["local_layer_a"]["status"], missing["scenarios"], missing["public_errors"]),
+                             ("pass", None, []))
             for blob in (json.dumps(res), json.dumps(missing)):
                 for leak in (str(top), "check_web", "holdout"):
                     self.assertNotIn(leak, blob)
             everything = run_phase_3a_local(str(repo), **kw)
-            self.assertEqual((everything["local_layer_a"]["status"], everything["local_layer_a"]["scripts_run"]),
-                             ("fail", 4))
+            self.assertEqual((everything["local_layer_a"]["status"], len(everything["scenarios"])), ("pass", 4))
             unpinned = run_phase_3a_local(str(repo), unit="cli", base_ref="refs/heads/main", holdout_dir=top)
-            self.assertEqual((unpinned["local_layer_a"]["status"], unpinned["scenario_symptom_errors"]),
-                             ("fail", [_UNIT_MISSING]))
+            self.assertEqual((unpinned["local_layer_a"]["status"], unpinned["scenarios"]), ("fail", None))
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses mode-000 permissions")
-    def test_local_runner_fails_closed_on_unreadable_top_level_entries(self):
+    def test_local_runner_leaves_unreadable_top_level_entries_unclassified(self):
         from factonio.harness import run_phase_3a_local
 
-        bad = ["1 scenario entry(ies) are symlinks, special files or unreadable"]
         for locked_rel in ("web", "__pycache__", "notes_secret.md"):
             with self.subTest(locked=locked_rel), isolated_hermes_home() as home:
                 repo, _, head = _feature_repo(home)
@@ -974,10 +981,9 @@ class TestUnitScopedPhase3a(unittest.TestCase):
                                              holdout_dir=top)
                 finally:
                     locked.chmod(0o755)
-                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["scripts_ok"],
-                                  res["local_layer_a"]["scripts_run"], res["scenarios"],
-                                  res["scenario_symptom_errors"]), ("fail", False, 0, [], bad))
-                self.assertFalse(marker.exists(), "no script may run when a top-level entry is unreadable")
+                self.assertEqual((res["local_layer_a"]["status"], res["scenarios"], res["public_errors"]),
+                                 ("pass", None, []))
+                self.assertFalse(marker.exists(), "no hidden scenario ever runs")
                 for leak in (str(top), "secret", "web", "notes", "holdout"):
                     self.assertNotIn(leak, json.dumps(res))
 
@@ -1005,16 +1011,16 @@ class TestUnitScopedPhase3a(unittest.TestCase):
 
             api = run("api")
             self.assertEqual((api["status"], api["unit"], api["reused"], spy.calls), ("pass", "api", False, 1))
-            self.assertEqual((api["receipt"]["unit"], api["receipt"]["local_layer_a"]["scripts_run"]), ("api", 1))
+            self.assertEqual((api["receipt"]["unit"], len(api["receipt"]["scenarios"])), ("api", 1))
             self.assertEqual((run("api")["reused"], spy.calls), (True, 1))
             web = run("web")
-            self.assertEqual((web["reused"], web["unit"], web["receipt"]["local_layer_a"]["scripts_run"], spy.calls),
+            self.assertEqual((web["reused"], web["unit"], len(web["receipt"]["scenarios"]), spy.calls),
                              (False, "web", 2, 2))
             unscoped = run(None)
             self.assertEqual((unscoped["reused"], spy.calls), (False, 3))
             self.assertNotIn("unit", unscoped)
             self.assertIsNone(unscoped["receipt"]["unit"])
-            self.assertEqual(unscoped["receipt"]["local_layer_a"]["scripts_run"], 3)
+            self.assertEqual(len(unscoped["receipt"]["scenarios"]), 3)
             self.assertEqual((run(None)["reused"], run("api")["reused"], run("web")["reused"], spy.calls),
                              (True, True, True, 3))
             self.assertEqual({r["evidence"]["unit"] for r in _receipt_rows()}, {"api", "web", None})
@@ -1044,8 +1050,8 @@ class TestUnitScopedPhase3a(unittest.TestCase):
             self.assertIsNone(find_deterministic_verify_receipt(**look, unit="web"))
             missing = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy,
                                                unit="cli")
-            self.assertEqual((missing["status"], missing["ok"], missing["unit"], spy.calls), ("fail", False, "cli", 2))
-            self.assertEqual(missing["scenario_symptom_errors"], [_UNIT_MISSING])
+            self.assertEqual((missing["status"], missing["ok"], missing["unit"], spy.calls), ("pass", True, "cli", 2))
+            self.assertIsNone(missing["receipt"]["scenarios"], "an unresolvable unit scope stays unclassified")
             with self.assertRaises(ValueError):
                 run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=spy,
                                          unit="API/x")
@@ -1064,10 +1070,6 @@ class TestUnitScopedPhase3a(unittest.TestCase):
                 with self.subTest(unit=unit):
                     res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head,
                                                   unit=unit, has_ui=True)
-                    if unit == "cli":
-                        self.assertEqual((res["ok"], res["blocked_by"], res["spawned_cards"]),
-                                         (False, "deterministic_gate", []))
-                        continue
                     self.assertTrue(res["ok"], res)
                     bb = _get_task(res["verify_blackbox_task_id"]).body
                     self.assertEqual(_bb_holdout_line(bb), f"- Hidden holdout directory: `{expected}`")
@@ -1110,17 +1112,15 @@ class TestUnitScopedPhase3a(unittest.TestCase):
             code, out, _ = run(*base, "--unit", "api")
             self.assertEqual(code, 0)
             self.assertIn("  unit: api", out)
-            code, out, _ = run(*base, "--unit", "cli")
-            self.assertEqual(code, 1)
-            self.assertIn(_UNIT_MISSING, out)
+            code, out, _ = run(*base, "--unit", "cli", "--json")
+            self.assertEqual((code, json.loads(out)["receipt"]["scenarios"]), (0, None))
             code, out, _ = run(*base, "--unit", "../api", "--json")
             self.assertEqual(code, 1)
             self.assertIn("unit", json.loads(out)["error"])
             spawn = tools["factonio_spawn_verify"]["handler"]
             res = json.loads(spawn({"repo": "acme/svc", "tenant": TENANT, "branch": "feat", "head_sha": head,
                                     "deterministic_only": True, "unit": "web"}))
-            self.assertEqual((res["status"], res["unit"], res["receipt"]["local_layer_a"]["scripts_run"]),
-                             ("pass", "web", 2))
+            self.assertEqual((res["status"], res["unit"], len(res["receipt"]["scenarios"])), ("pass", "web", 2))
             schema = tools["factonio_bootstrap_verify"]["schema"]["parameters"]["properties"]
             self.assertEqual(schema["unit"]["type"], "string")
 
@@ -1132,7 +1132,9 @@ class TestUnitScopedPhase3a(unittest.TestCase):
         _, body = _build_define_card(ctx, kind="feature", spec_path=Path("/s/spec.md"), holdout_dir=Path("/h/holdout"),
                                      report_path=None, acceptance_path=Path("/s/acceptance.md"))
         self.assertIn("A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `/h/holdout/<unit-slug>/`", body)
-        self.assertIn("`units[].slug`", body)
+        self.assertIn("`units[].slug`) so Behavior Check scopes to that unit", body)
+        self.assertIn("Hidden scenarios are prose `.md` files only, never executable scripts", body)
+        self.assertNotIn("prefers executable", body)
 
 
 class TestSurfaces(unittest.TestCase):

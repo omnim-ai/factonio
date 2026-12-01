@@ -3,7 +3,7 @@
 // Bounds: <= 4 recorded hooks of kinds architecture / property_test / mutation / formal_spec / static_check with
 // outcomes pass / fail / missing / duplicate; rigor standard / high / bogus (unknown); changed files none /
 // pure_core / uncovered / high_risk (glob-covered but high-risk); Black-Box Layer A not_run / not_clean /
-// subflag_bad / passed; holdouts unclassified / has_prose / all_executable. Checked with
+// subflag_bad / passed; holdouts unclassified / has_holdouts / none. Checked with
 // `npx --yes @informalsystems/quint@0.35.0 run --backend typescript --invariant safety_inv`.
 module fast_path {
   pure val MAX_HOOKS = 4
@@ -13,7 +13,7 @@ module fast_path {
   pure val FAST_PATH_RUNGS = Set("property_test", "mutation", "formal_spec")
   pure val HOOK_OUTCOMES = Set("pass", "fail", "missing", "duplicate")
   pure val LAYER_A_STATES = Set("not_run", "not_clean", "subflag_bad", "passed")
-  pure val HOLDOUT_STATES = Set("unclassified", "has_prose", "all_executable")
+  pure val HOLDOUT_STATES = Set("unclassified", "has_holdouts", "none")
 
   // Inputs (as the trace emitter feeds them to the real code).
   var gate_enabled: bool
@@ -64,7 +64,7 @@ module fast_path {
       fast_path_enabled' = ge,
       diff_mode' = if (earned) "fast_path" else "full",
       blackbox_layer_a_required' = true,
-      blackbox_layer_b_required' = (not(earned) or ho != "all_executable"),
+      blackbox_layer_b_required' = (not(earned) or ho != "none"),
     }
   }
 
@@ -136,7 +136,7 @@ module fast_path {
     nondet rung = FAST_PATH_RUNGS.oneOf()
     record_hook(rung, "pass"),
     set_layer_a("passed"),
-    set_holdouts("all_executable"),
+    set_holdouts("none"),
   }
 
   action fault_step = {
@@ -170,8 +170,8 @@ module fast_path {
     active_rungs.intersect(FAST_PATH_RUNGS).size() > 0, layer_a_status == "passed",
   }
   val inv_full_forces_layer_b = diff_mode == "full" implies blackbox_layer_b_required
-  val inv_skip_layer_b_requires_fast_path_and_executable_holdouts =
-    not(blackbox_layer_b_required) implies (diff_mode == "fast_path" and holdout_status == "all_executable")
+  val inv_skip_layer_b_requires_fast_path_and_no_holdouts =
+    not(blackbox_layer_b_required) implies (diff_mode == "fast_path" and holdout_status == "none")
   val inv_bad_hook_evidence_clears_rungs = not(hook_evidence_ok) implies active_rungs == Set()
   val inv_nonstandard_rigor_full = rigor != "standard" implies (diff_mode == "full" and blackbox_layer_b_required)
   val inv_bad_layer_a_always_full =
@@ -183,7 +183,7 @@ module fast_path {
     inv_enabled_mirrors_gate,
     inv_diff_fast_path_preconditions,
     inv_full_forces_layer_b,
-    inv_skip_layer_b_requires_fast_path_and_executable_holdouts,
+    inv_skip_layer_b_requires_fast_path_and_no_holdouts,
     inv_bad_hook_evidence_clears_rungs,
     inv_nonstandard_rigor_full,
     inv_bad_layer_a_always_full,

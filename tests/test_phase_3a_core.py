@@ -33,8 +33,10 @@ HOOKS = [
 HOOK_RESULTS = [{"name": "arch", "kind": "architecture", "ok": True, "stdout": "x"},
                 {"name": "props", "kind": "property_test", "ok": True}]
 LAYER_A = {"status": "pass", "ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
-           "cqs_ok": True, "formal_specs_in_sync": True, "scripts_ok": True, "repo_clean": True, "scripts_run": 2,
-           "scripts_passed": 2}
+           "cqs_ok": True, "formal_specs_in_sync": True}
+# Legacy script/cleanliness fields a historical schema-v1 `trail.db` receipt may still carry.
+LEGACY_LAYER_A = {"scripts_ok": True, "repo_clean": True, "scripts_run": 2, "scripts_passed": 2}
+SKIPPED_LAYER_A = {"status": "skipped", "ran": False, "ok": True}
 FORMAL = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1, "stale_count": 0, "errors": []}
 
 
@@ -154,12 +156,16 @@ class TestBuildReceipt(unittest.TestCase):
         self.assertEqual((r["schema_version"], r["status"], r["ok"]), (1, "pass", True))
         self.assertEqual(r["head_sha"], SHA)
         self.assertEqual((r["target_mode"], r["pr_number"], r["base_branch"]), ("pr", 7, "main"))
-        self.assertEqual(r["scenarios"], [{"name": "scenario-01", "executable": True},
-                                          {"name": "scenario-02", "executable": True}])
+        # Even a stale caller's `executable: true` becomes an opaque prose label.
+        self.assertEqual(r["scenarios"], [{"name": "scenario-01", "executable": False},
+                                          {"name": "scenario-02", "executable": False}])
         self.assertEqual(r["hook_results"][0], {"name": "arch", "kind": "architecture", "ok": True})
         self.assertEqual(set(r["local_layer_a"]), {"status", "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok",
-                                                   "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
-                                                   "failed_sub_checks", "scripts_run", "scripts_passed"})
+                                                   "cqs_ok", "formal_specs_in_sync", "failed_sub_checks"})
+        self.assertNotIn("scenario_symptom_errors", r)
+        self.assertIsNone(_receipt(scenarios=None)["scenarios"])
+        self.assertIsNone(_receipt(scenarios="x")["scenarios"])
+        self.assertEqual(_receipt(scenarios=[])["scenarios"], [])
         self.assertEqual(r["local_layer_a"]["failed_sub_checks"], [])
         self.assertEqual(set(r["formal_spec"]), {"status", "in_sync", "checked", "hook_count", "stale_count", "errors"})
         self.assertEqual(set(r["ci_gate"]), {"policy", "required", "status", "ok", "checks_passed", "checks_failed",
@@ -169,7 +175,6 @@ class TestBuildReceipt(unittest.TestCase):
 
     def test_barrier_scrubbing(self):
         r = _receipt(public_errors=["hook failed in holdout/s1.py", "lint failed"],
-                     scenario_symptom_errors=["scenario-01 failed"],
                      gate_loosening={"checked": True, "loosened": False, "findings": [{"holdout_path": "x"}]})
         self.assertEqual(r["public_errors"], [vocabulary.HOLDOUT_REDACTED, "lint failed"])
         self.assertEqual(r["gate_loosening"]["findings"], [{}])
@@ -201,7 +206,7 @@ class TestBuildReceipt(unittest.TestCase):
         self.assertEqual(r["ci_gate"]["status"], "skipped")
 
     def test_non_boolean_flags_fail_closed(self):
-        for flag, value in (("hooks_ok", "true"), ("doctor_ok", 1), ("cqs_ok", None), ("repo_clean", "yes")):
+        for flag, value in (("hooks_ok", "true"), ("doctor_ok", 1), ("cqs_ok", None), ("ran", "yes")):
             with self.subTest(flag=flag):
                 r = _receipt(local_layer_a={**LAYER_A, flag: value})
                 self.assertIs(r["local_layer_a"][flag], False)
@@ -226,13 +231,18 @@ class TestBuildReceipt(unittest.TestCase):
         for loosening in ({"loosened": True}, {"loosened": "no"}, {"loosened": None}):
             with self.subTest(loosening=loosening):
                 self.assertEqual(_receipt(gate_loosening=loosening)["status"], "fail")
-        self.assertEqual(_receipt(scenario_symptom_errors=["scenario-02 failed"])["status"], "fail")
+        with self.assertRaises(TypeError):
+            _receipt(scenario_symptom_errors=[])
 
-    def test_unharnessed_repo_passes_on_clean_scripts_only(self):
-        local = {"status": "skipped", "scripts_ok": True, "repo_clean": True}
+    def test_unharnessed_repo_passes_with_nothing_to_run(self):
+        local = SKIPPED_LAYER_A
         r = _receipt(harness_present=False, local_layer_a=local, formal_spec={"status": "skipped"}, gate_loosening=None)
         self.assertEqual((r["status"], r["harness_present"]), ("pass", False))
-        self.assertEqual(_receipt(harness_present=False, local_layer_a={**local, "repo_clean": False})["status"], "fail")
+        self.assertEqual(_receipt(harness_present=False, local_layer_a={**local, "ok": False})["status"], "fail")
+        for flag in ("repo_clean", "scripts_ok"):
+            with self.subTest(legacy=flag):
+                self.assertEqual(_receipt(harness_present=False, local_layer_a={**local, flag: False})["status"],
+                                 "fail")
         self.assertEqual(_receipt(harness_present=True, local_layer_a=local)["status"], "fail")
         self.assertIs(_receipt(harness_present="yes")["harness_present"], False)
 
@@ -266,7 +276,11 @@ class TestValidateReceipt(unittest.TestCase):
             "status fail": lambda r: r.update(status="fail"),
             "ok truthy": lambda r: r.update(ok=1),
             "string flag": lambda r: r["local_layer_a"].update(hooks_ok="true"),
-            "scripts not ok": lambda r: r["local_layer_a"].update(scripts_ok=False),
+            "legacy scripts not ok": lambda r: r["local_layer_a"].update(scripts_ok=False),
+            "legacy repo not clean": lambda r: r["local_layer_a"].update(repo_clean=False),
+            "legacy executable holdouts not ok": lambda r: r["local_layer_a"].update(executable_holdouts_ok=None),
+            "legacy symptoms present": lambda r: r.update(scenario_symptom_errors=["scenario-01 failed (exit 3)"]),
+            "legacy symptoms not a list": lambda r: r.update(scenario_symptom_errors=None),
             "formal fail": lambda r: r["formal_spec"].update(status="fail"),
             "formal missing": lambda r: r.pop("formal_spec"),
             "loosened": lambda r: r["gate_loosening"].update(loosened=True),
@@ -297,7 +311,7 @@ class TestValidateReceipt(unittest.TestCase):
 
 class TestDeriveFastPath(unittest.TestCase):
     def test_earned_fast_path(self):
-        mode = fv.derive_fast_path_from_receipt(_receipt(), rigor="standard")
+        mode = fv.derive_fast_path_from_receipt(_receipt(scenarios=[]), rigor="standard")
         self.assertEqual(mode["diff_mode"], "fast_path", mode["diff_escalation_reasons"])
         self.assertFalse(mode["blackbox_layer_b_required"])
         self.assertTrue(mode["fast_path_enabled"])
@@ -308,17 +322,21 @@ class TestDeriveFastPath(unittest.TestCase):
             "high rigor": (_receipt(), {"rigor": "high"}),
             "unknown ui": (_receipt(has_ui=None), {}),
             "ui override": (_receipt(), {"has_ui": True}),
-            "unharnessed": (_receipt(harness_present=False, local_layer_a={"status": "skipped", "scripts_ok": True,
-                                                                            "repo_clean": True}), {}),
+            "unharnessed": (_receipt(harness_present=False, local_layer_a=SKIPPED_LAYER_A), {}),
             "failing receipt": (_receipt(public_errors=["x"]), {}),
             "globs override": (_receipt(), {"pure_core_globs": ["other/**"]}),
             "prose scenario": (_receipt(scenarios=[{"executable": False}]), {}),
+            "stale executable scenario": (_receipt(scenarios=[{"executable": True}]), {}),
+            "unclassified scenarios": (_receipt(scenarios=None), {}),
+            "malformed persisted scenario": ({**_receipt(scenarios=[]), "scenarios": ["x"]}, {}),
+            "forged executable persisted scenario": ({**_receipt(scenarios=[]),
+                                                      "scenarios": [{"name": "scenario-01", "executable": True}]}, {}),
         }
         for label, (receipt, kw) in cases.items():
             with self.subTest(label):
                 mode = fv.derive_fast_path_from_receipt(receipt, **{"rigor": "standard", **kw})
                 self.assertTrue(mode["blackbox_layer_b_required"])
-                if label != "prose scenario":
+                if "scenario" not in label:
                     self.assertEqual(mode["diff_mode"], "full")
         with self.assertRaises(ValueError):
             fv.derive_fast_path_from_receipt(None, rigor="standard")  # type: ignore[arg-type]
@@ -331,6 +349,7 @@ class TestDeriveFastPath(unittest.TestCase):
 
 EXTRA_FAILING_FLAGS: tuple[tuple[str, Any], ...] = (
     ("executable_holdouts_ok", False), ("executable_holdouts_ok", None), ("executable_holdouts_ok", "true"),
+    ("scripts_ok", False), ("scripts_ok", None), ("repo_clean", False), ("repo_clean", None), ("repo_clean", "yes"),
     ("custom_ok", False), ("custom_ok", None), ("custom_ok", 1), ("custom_ok", "yes"), ("custom_ok", []),
 )
 EXECUTION_FLAGS = ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
@@ -370,7 +389,7 @@ class TestLayerAFailClosed(unittest.TestCase):
                     self._assert_blocked(forged)
 
     def test_passing_extra_flags_still_pass(self):
-        r = _receipt(local_layer_a={**LAYER_A, "executable_holdouts_ok": True, "custom_ok": True})
+        r = _receipt(local_layer_a={**LAYER_A, **LEGACY_LAYER_A, "custom_ok": True})
         self.assertEqual((r["status"], r["local_layer_a"]["failed_sub_checks"]), ("pass", []))
         self.assertEqual(_validate(r), (True, []))
 
@@ -386,7 +405,7 @@ class TestLayerAFailClosed(unittest.TestCase):
 
     def test_schema_v1_receipt_may_omit_failed_sub_checks(self):
         r = _without("failed_sub_checks")
-        self.assertEqual(set(r["local_layer_a"]), {"status", *fv.LOCAL_LAYER_A_FLAGS, "scripts_run", "scripts_passed"})
+        self.assertEqual(set(r["local_layer_a"]), {"status", *fv.LOCAL_LAYER_A_FLAGS})
         self.assertEqual(_validate(r), (True, []))
         mode = fv.derive_fast_path_from_receipt(r, rigor="standard")
         self.assertTrue(mode["fast_path_enabled"])
@@ -425,8 +444,8 @@ class TestLayerAFailClosed(unittest.TestCase):
         r["local_layer_a"]["custom_ok"] = None
         self._assert_blocked(r)
 
-    def test_unharnessed_receipt_still_needs_only_scripts_and_clean_repo(self):
-        local = {"status": "skipped", "scripts_ok": True, "repo_clean": True}
+    def test_unharnessed_receipt_needs_no_script_flags(self):
+        local = SKIPPED_LAYER_A
         r = _receipt(harness_present=False, local_layer_a=local, formal_spec={"status": "skipped"}, gate_loosening=None)
         self.assertEqual(_validate(r), (True, []))
 
@@ -438,6 +457,52 @@ class TestLayerAFailClosed(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("pr_number" in e for e in errors), errors)
         self.assertFalse(_validate(_receipt(pr_number=1), pr_number=True)[0])
+
+
+def _historical(symptoms: Any = (), **legacy: Any) -> dict[str, Any]:
+    """A passing receipt as an older Factonio persisted it: legacy script/cleanliness fields included."""
+    r = copy.deepcopy(_receipt(scenarios=[]))
+    r["local_layer_a"].update({**LEGACY_LAYER_A, **legacy})
+    r["scenario_symptom_errors"] = list(symptoms)
+    return r
+
+
+class TestHistoricalReceiptReadCompat(unittest.TestCase):
+    """Schema-v1 receipts persisted with the retired script fields still parse, and any failing one fails closed."""
+
+    def test_passing_historical_receipt_still_validates_and_earns_the_fast_path(self):
+        from factonio import trail
+
+        r = _historical()
+        self.assertEqual(_validate(r), (True, []))
+        self.assertEqual(fv.phase_3a_blocking_reasons(r), ([], []))
+        mode = fv.derive_fast_path_from_receipt(r, rigor="standard")
+        self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("fast_path", False))
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            _log(trail, db, r)
+            [gate] = trail.deterministic_verify_from_trail(["t1"], db_path=db)["t1"]
+        self.assertEqual((gate["status"], gate["ok"], gate["local_layer_a"], gate["scenario_symptom_error_count"]),
+                         ("pass", True, "pass", 0))
+
+    def test_failing_legacy_fields_fail_closed(self):
+        cases = {
+            "scripts_ok false": {"scripts_ok": False},
+            "repo_clean false": {"repo_clean": False},
+            "repo_clean non-bool": {"repo_clean": 1},
+            "executable_holdouts_ok false": {"executable_holdouts_ok": False},
+            "symptoms present": {"symptoms": ["scenario-01 failed (exit 3)"]},
+        }
+        for label, legacy in cases.items():
+            for harness_present in (True, False):
+                with self.subTest(label, harness_present=harness_present):
+                    r = _historical(**legacy)
+                    r["harness_present"] = harness_present
+                    ok, errors = _validate(r)
+                    self.assertFalse(ok)
+                    self.assertTrue(errors)
+                    mode = fv.derive_fast_path_from_receipt(r, rigor="standard")
+                    self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
 
 
 class TestLayerAFailClosedPersisted(unittest.TestCase):
@@ -765,6 +830,7 @@ class TestTrailReceipts(unittest.TestCase):
                                                       "formal_spec", "gate_loosening", "scenario_count")},
                              {"status": "pass", "ok": True, "harness_present": True, "local_layer_a": "pass",
                               "formal_spec": "pass", "gate_loosening": False, "scenario_count": 2})
+            self.assertEqual(pr_gate["scenario_symptom_error_count"], 0)
             self.assertEqual(pr_gate["ci_gate"], {"policy": "auto", "required": False, "status": "skipped"})
             text = json.dumps(out)
             self.assertFalse(vocabulary.contains_holdout_reference(text))

@@ -15,7 +15,7 @@ from unittest import mock
 def skipped_phase_3a(repo_spec: str, tenant: str, pr_number: Optional[int] = None, **kwargs: Any) -> dict[str, Any]:
     return {
         "ok": True, "status": "skipped", "phase_3a_status": "skipped", "decision_id": None, "receipt": None,
-        "reused": False, "reasons": [], "public_errors": [], "scenario_symptom_errors": [],
+        "reused": False, "reasons": [], "public_errors": [],
         "verification_mode": None, "tenant": tenant, "pr_number": pr_number, "head_sha": kwargs.get("head_sha"),
         "gate_verify_on_ci": kwargs.get("gate_verify_on_ci"),
     }

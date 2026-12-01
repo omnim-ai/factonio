@@ -1,7 +1,10 @@
 """Compliance PR 1 (Part A): the deterministic zero-LLM Black-Box Layer A (`harness.run_blackbox_layer_a`,
 `harness run-layer-a`, `factonio_bootstrap_verify(action="run-layer-a")`), the single-card deterministic fast path in
 `spawn_verification_pair`, its downstream consumers (`local_branch_verification_status`, `compute_metrics`), the
-`fast_path` tool parameter, the pinned Quint scaffold command and hyphenated-checkout `uvx mypy`."""
+`fast_path` tool parameter, the pinned Quint scaffold command and hyphenated-checkout `uvx mypy`.
+
+Layer A runs only deterministic Repository checks: nothing under the hidden scenario directory is ever executed,
+it is only listed read-only into an opaque prose inventory."""
 
 from __future__ import annotations
 
@@ -26,11 +29,12 @@ from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
 SHA = "c" * 40
-HAS_NODE = shutil.which("node") is not None
 HAS_UVX = shutil.which("uvx") is not None
 PASSING_RECEIPT = {"ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
-                   "cqs_ok": True, "formal_specs_in_sync": True, "scripts_ok": True, "repo_clean": True,
-                   "scripts_run": 1, "scripts_passed": 1}
+                   "cqs_ok": True, "formal_specs_in_sync": True}
+_LAYER_A_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "required_hooks",
+                 "hook_results", "layer_a_result", "holdout_scenarios", "errors"}
+_BAD_ENTRIES = "scenario entry(ies) are symlinks, special files or unreadable"
 
 
 def _harnessed_repo(home: Path) -> Path:
@@ -54,28 +58,67 @@ def _scenarios(home: Path, files: dict[str, str]) -> Path:
     return top
 
 
+def _marker_script(marker: Path, *, exit_code: int = 0) -> str:
+    """A scenario script that would leave ``marker`` behind (and mutate the repo) if anything ever executed it."""
+    return (f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text('ran')\n"
+            f"pathlib.Path('mutated.txt').write_text('x')\nsys.exit({exit_code})\n")
+
+
+def _prose(n: int) -> list[dict[str, Any]]:
+    return [{"name": f"scenario-{i:02d}", "executable": False} for i in range(1, n + 1)]
+
+
 def _run_cli(*argv: str) -> tuple[int, str, str]:
     return TestSurfaces("_cli")._cli()(*argv)
 
 
-class TestClassifyHoldoutScript(unittest.TestCase):
-    def test_runners_and_prose(self):
-        from factonio.formal_verification import classify_holdout_script
+def _git_state(repo: Path) -> tuple[str, str]:
+    status = subprocess.run(["git", "status", "--porcelain", "--ignored"], cwd=repo, capture_output=True,
+                            text=True, check=True).stdout
+    refs = subprocess.run(["git", "for-each-ref"], cwd=repo, capture_output=True, text=True, check=True).stdout
+    return status, refs
 
-        for rel, runner in (("check.py", "python"), ("a/b/check.js", "node"), ("x.mjs", "node"), ("y.cjs", "node"),
-                            ("deep/dir-1/v_2.py", "python")):
-            self.assertEqual(classify_holdout_script(rel), runner, rel)
-        for rel in ("scenario.md", "notes.txt", "Makefile", ".py", "x.PY", "x.ts", "x.py.md"):
-            self.assertIsNone(classify_holdout_script(rel), rel)
 
-    def test_non_canonical_or_unsafe_paths_never_execute(self):
-        from factonio.formal_verification import classify_holdout_script
+class TestNoHoldoutScriptExecution(unittest.TestCase):
+    """The script runner, its classifier and the full-tree repo snapshot engine are gone."""
 
-        for rel in ("", "/abs/x.py", "~/x.py", "@x.py", "a/@b.py", "../x.py", "a/../x.py", "./x.py", "a//x.py",
-                    "a/", "a\\b.py", "*.py", "x?.py", "[x].py", "a;b.py", "a&b.py", "a|b.py", "a$b.py", "a`b`.py",
-                    "a'b.py", 'a"b.py', "a(b).py", "a<b.py", "a b.py", "a\tb.py", "a\nb.py", "a\x00b.py",
-                    "a\x1bb.py", "{a,b}.py", None, 7, ["x.py"]):
-            self.assertIsNone(classify_holdout_script(rel), repr(rel))
+    def test_script_runner_and_snapshot_engine_are_removed(self):
+        from factonio import formal_verification, harness
+        from factonio.harness import layer_a, phase_3a
+
+        for module, names in ((formal_verification, ("classify_holdout_script", "HOLDOUT_SCRIPT_RUNNERS")),
+                              (layer_a, ("SCRIPT_ARGV", "run_scenario_script", "run_scenario_scripts",
+                                         "snapshot_layer_a_state", "layer_a_scan_roots", "layer_a_walk",
+                                         "MAX_LAYER_A_SCAN")),
+                              (phase_3a, ("run_scenario_scripts",)),
+                              (harness, ("_MAX_LAYER_A_SCAN",))):
+            for name in names:
+                with self.subTest(module=module.__name__, name=name):
+                    self.assertFalse(hasattr(module, name))
+
+    def test_every_script_kind_is_listed_as_prose_and_never_executed(self):
+        from factonio.harness import run_blackbox_layer_a
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            before = _git_state(repo)
+            markers = {ext: home / f"ran-{ext}.txt" for ext in ("py", "js", "mjs", "cjs", "sh")}
+            top = _scenarios(home, {
+                "a_check.py": _marker_script(markers["py"], exit_code=3),
+                "b_check.js": f"require('fs').writeFileSync({str(markers['js'])!r}, 'ran')\n",
+                "c_check.mjs": f"import fs from 'fs'; fs.writeFileSync({str(markers['mjs'])!r}, 'ran')\n",
+                "d_check.cjs": f"require('fs').writeFileSync({str(markers['cjs'])!r}, 'ran')\n",
+                "e_check.sh": f"#!/bin/sh\ntouch {str(markers['sh'])!r}\nexit 9\n",
+                "f_story.md": "Prose scenario.",
+            })
+            (top / "e_check.sh").chmod(0o755)
+            res = run_blackbox_layer_a(str(repo), holdout_dir=top, timeout=1)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(res["holdout_scenarios"], _prose(6))
+            self.assertEqual(res["errors"], [])
+            for ext, marker in markers.items():
+                self.assertFalse(marker.exists(), f"the .{ext} scenario must never run")
+            self.assertEqual(_git_state(repo), before)
 
 
 class TestRunBlackboxLayerA(unittest.TestCase):
@@ -86,92 +129,55 @@ class TestRunBlackboxLayerA(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
+            marker = home / "ran.txt"
             top = _scenarios(home, {
                 "secret-flow.md": "Prose scenario: the secret-flow walkthrough.",
-                "sub/boundary_secret.py": (
-                    "import os, sys, tempfile\n"
-                    "tmp = tempfile.gettempdir()\n"
-                    "assert tmp == os.environ['TMPDIR'] and 'factonio-layer-a-' in tmp, tmp\n"
-                    "assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'\n"
-                    "open(os.path.join(tmp, 'scratch.txt'), 'w').write('x')\n"
-                    "open(os.path.join(os.environ['HOME'], 'tmp-seen.txt'), 'w').write(tmp)\n"
-                    "print('SECRET-STDOUT-MARKER'); print('SECRET-STDERR-MARKER', file=sys.stderr)\n"
-                ),
+                "sub/boundary_secret.py": _marker_script(marker),
             })
             res = run_blackbox_layer_a(str(repo), holdout_dir=top)
             self.assertTrue(res["ok"], res["errors"])
-            self.assertEqual(set(res), {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
-                                        "executable_holdouts_ok", "required_hooks", "hook_results", "layer_a_result",
-                                        "holdout_scenarios", "errors"})
+            self.assertEqual(set(res), _LAYER_A_KEYS)
             la = res["layer_a_result"]
-            self.assertEqual(la, {**PASSING_RECEIPT, "scripts_run": 1, "scripts_passed": 1})
-            self.assertEqual(res["holdout_scenarios"], [{"name": "scenario-01", "executable": False},
-                                                       {"name": "scenario-02", "executable": True}])
+            self.assertEqual(la, PASSING_RECEIPT)
+            self.assertEqual(res["holdout_scenarios"], _prose(2))
             self.assertEqual(res["required_hooks"], [{"name": "arch", "kind": "architecture", "optional": False},
                                                      {"name": "props", "kind": "property_test", "optional": False}])
             self.assertEqual(res["hook_results"], [{"name": "arch", "ok": True}, {"name": "props", "ok": True}])
             self.assertEqual(res["errors"], [])
+            self.assertFalse(marker.exists())
             dump = json.dumps(res)
-            for leak in (str(top), str(home), "secret", "boundary", "SECRET-STD", ".md", ".py"):
+            for leak in (str(top), str(home), "secret", "boundary", ".md", ".py"):
                 self.assertNotIn(leak, dump)
             for public in (la, res["errors"], res["required_hooks"], res["hook_results"], res["repo"],
                            [s["name"] for s in res["holdout_scenarios"]]):
                 self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
-            # The isolated TMPDIR is removed afterwards, and the repo is untouched.
-            seen = Path((Path(os.environ["HOME"]) / "tmp-seen.txt").read_text())
-            self.assertFalse(seen.exists())
             self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True,
                                             text=True, check=True).stdout, "")
-            # The receipt is exactly the evidence the fast path consumes.
-            mode = evaluate_verification_fast_path(
-                enabled=True, changed_files=["validators.py"], pure_core_globs=["validators.py"],
-                required_hooks=res["required_hooks"], hook_results=res["hook_results"],
-                layer_a_result=la, holdout_scenarios=[s for s in res["holdout_scenarios"] if s["executable"]],
-                formal_specs_in_sync=res["formal_specs_in_sync"])
-            self.assertEqual(mode["diff_mode"], "fast_path", mode["diff_escalation_reasons"])
+            # The receipt is exactly the evidence the fast path consumes; any Holdout still needs Layer B.
+            common = {"enabled": True, "changed_files": ["validators.py"], "pure_core_globs": ["validators.py"],
+                      "required_hooks": res["required_hooks"], "hook_results": res["hook_results"],
+                      "layer_a_result": la, "formal_specs_in_sync": res["formal_specs_in_sync"]}
+            mode = evaluate_verification_fast_path(**common, holdout_scenarios=res["holdout_scenarios"])
+            self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("fast_path", True), mode)
+            self.assertEqual(mode["blackbox_escalation_reasons"], ["2 holdout scenario(s) require Layer B"])
+            mode = evaluate_verification_fast_path(**common, holdout_scenarios=[])
+            self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("fast_path", False), mode)
 
-    def test_failing_script_or_repo_mutation_fails_closed(self):
-        from factonio.harness import run_blackbox_layer_a
-
-        cases = {
-            "exit": ("import sys\nsys.exit(3)\n", "scenario-01 failed (exit 3)"),
-            "mutation": ("open('mutated.txt', 'w').write('x')\n",
-                         "the repository changed while scenario scripts ran, or its state could not be verified"),
-        }
-        for label, (source, error) in cases.items():
-            with self.subTest(label), isolated_hermes_home() as home:
-                repo = _harnessed_repo(home)
-                top = _scenarios(home, {"check_one.py": source})
-                res = run_blackbox_layer_a(str(repo), holdout_dir=top)
-                self.assertFalse(res["ok"])
-                self.assertFalse(res["executable_holdouts_ok"])
-                self.assertFalse(res["layer_a_result"]["ok"])
-                self.assertFalse(res["layer_a_result"]["scripts_ok"])
-                self.assertIn(error, res["errors"])
-                self.assertEqual(res["layer_a_result"]["repo_clean"], label != "mutation")
-
-    def test_timeout_is_bounded(self):
+    def test_no_scenario_directory_runs_repository_checks_only(self):
         from factonio.harness import run_blackbox_layer_a
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            top = _scenarios(home, {"slow.py": "import time\ntime.sleep(30)\n"})
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top, timeout=1)
-            self.assertFalse(res["ok"])
-            self.assertIn("scenario-01 timed out after 1s", res["errors"])
+            res = run_blackbox_layer_a(str(repo))
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(set(res), _LAYER_A_KEYS)
+            self.assertEqual(res["layer_a_result"], PASSING_RECEIPT)
+            self.assertIsNone(res["holdout_scenarios"])
+            empty = home / "empty-holdout"
+            empty.mkdir()
+            self.assertEqual(run_blackbox_layer_a(str(repo), holdout_dir=empty)["holdout_scenarios"], [])
 
-    @unittest.skipUnless(HAS_NODE, "node is required for .mjs scenarios")
-    def test_node_scripts_run_via_node(self):
-        from factonio.harness import run_blackbox_layer_a
-
-        with isolated_hermes_home() as home:
-            repo = _harnessed_repo(home)
-            top = _scenarios(home, {"ok.mjs": "process.exit(0)\n", "bad.cjs": "process.exit(4)\n"})
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            self.assertEqual(res["errors"], ["scenario-01 failed (exit 4)"])
-            self.assertEqual((res["layer_a_result"]["scripts_run"], res["layer_a_result"]["scripts_passed"]), (2, 1))
-
-    def test_symlinks_special_files_and_bounds_fail_closed_without_leaking(self):
+    def test_symlinks_special_files_and_bounds_leave_the_inventory_unclassified(self):
         from factonio import harness
         from factonio.harness import run_blackbox_layer_a
 
@@ -182,21 +188,18 @@ class TestRunBlackboxLayerA(unittest.TestCase):
             os.symlink(repo, top / "linked_dir")
             os.mkfifo(top / "pipe_secret")
             res = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            self.assertFalse(res["ok"])
-            self.assertFalse(res["executable_holdouts_ok"])
-            self.assertEqual(res["holdout_scenarios"], [{"name": "scenario-01", "executable": True}])
-            self.assertIn("3 scenario entry(ies) are symlinks, special files or unreadable", res["errors"])
+            self.assertEqual((res["ok"], res["holdout_scenarios"], res["errors"]), (True, None, []))
+            self.assertEqual(res["layer_a_result"], PASSING_RECEIPT)
             for leak in ("linked", "pipe", "secret", str(top)):
                 self.assertNotIn(leak, json.dumps(res))
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             top = _scenarios(home, {f"s{i}.md": "x" for i in range(harness.LAYER_A_MAX_ENTRIES + 1)})
             res = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            self.assertFalse(res["ok"])
-            self.assertIn(f"scenario directory exceeds {harness.LAYER_A_MAX_ENTRIES} entries", res["errors"])
+            self.assertEqual((res["ok"], res["holdout_scenarios"]), (True, None))
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read a mode-000 file")
-    def test_unreadable_prose_scenario_fails_closed_without_leaking(self):
+    def test_unreadable_prose_scenario_is_unclassified_without_leaking(self):
         from factonio.harness import run_blackbox_layer_a
 
         with isolated_hermes_home() as home:
@@ -208,16 +211,12 @@ class TestRunBlackboxLayerA(unittest.TestCase):
                 res = run_blackbox_layer_a(str(repo), holdout_dir=top)
             finally:
                 notes.chmod(0o644)
-            self.assertEqual((res["ok"], res["executable_holdouts_ok"], res["layer_a_result"]["ok"]),
-                             (False, False, False))
-            self.assertEqual(res["holdout_scenarios"], [{"name": "scenario-01", "executable": True}])
-            self.assertEqual(res["errors"], ["1 scenario entry(ies) are symlinks, special files or unreadable"])
+            self.assertEqual((res["ok"], res["layer_a_result"]["ok"], res["holdout_scenarios"]), (True, True, None))
             dump = json.dumps(res)
             for leak in ("notes", ".md", "secret", str(top), str(home)):
                 self.assertNotIn(leak, dump)
-            notes.chmod(0o644)
             readable = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            self.assertTrue(readable["ok"], readable["errors"])
+            self.assertEqual(readable["holdout_scenarios"], _prose(2))
 
     def test_invalid_inputs_raise_without_naming_the_directory(self):
         from factonio.harness import run_blackbox_layer_a
@@ -230,7 +229,8 @@ class TestRunBlackboxLayerA(unittest.TestCase):
             for kwargs in ({"holdout_dir": top / "missing"}, {"holdout_dir": top / "a.md"}, {"holdout_dir": link},
                            {"holdout_dir": ""}, {"holdout_dir": "  "}, {"holdout_dir": True},
                            {"holdout_dir": top, "timeout": 0}, {"holdout_dir": top, "timeout": True},
-                           {"holdout_dir": top, "timeout": -5}, {"holdout_dir": top, "timeout": "9"}):
+                           {"holdout_dir": top, "timeout": -5}, {"holdout_dir": top, "timeout": "9"},
+                           {"timeout": 0}):
                 with self.subTest(kwargs), self.assertRaises(ValueError) as cm:
                     run_blackbox_layer_a(str(repo), **kwargs)
                 self.assertNotIn(str(home), str(cm.exception))
@@ -252,32 +252,38 @@ class TestRunBlackboxLayerA(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            top = _scenarios(home, {"check_ok.py": "print('ok')\n"})
+            marker = home / "ran.txt"
+            top = _scenarios(home, {"check_ok.py": _marker_script(marker, exit_code=2)})
             code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", str(top), "--json")
             payload = json.loads(out)
             self.assertEqual((code, payload["action"], payload["ok"]), (0, "run-layer-a", True))
+            self.assertEqual(payload["holdout_scenarios"], _prose(1))
             code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", str(top))
             self.assertEqual(code, 0)
             self.assertIn("PASS: ", out)
-            self.assertIn("(1/1 script(s) passed, 1/1 scenario(s) executable)", out)
+            self.assertIn("(hidden scenarios: 1 prose scenario(s); never executed)", out)
+            self.assertIn("  hooks_ok: True", out)
+            self.assertNotIn("script", out)
             code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--json")
-            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
-            self.assertIn("requires --holdout-dir", json.loads(out)["error"])
-            (top / "bad_check.py").write_text("raise SystemExit(2)\n", encoding="utf-8")
-            code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", str(top), "--json")
-            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"], payload["holdout_scenarios"]), (0, True, None))
+            code, out, _ = _run_cli("harness", "run-layer-a", str(repo))
+            self.assertIn("(hidden scenarios: unclassified; never executed)", out)
             res = _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo), "holdout_dir": str(top),
                                           "timeout": 30})
-            self.assertEqual((res["action"], res["ok"]), ("run-layer-a", False))
-            with self.assertRaisesRegex(ValueError, "requires holdout_dir"):
-                _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo)})
+            self.assertEqual((res["action"], res["ok"], res["holdout_scenarios"]), ("run-layer-a", True, _prose(1)))
+            res = _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo)})
+            self.assertEqual((res["ok"], res["holdout_scenarios"]), (True, None))
+            for blank in ("", "  "):
+                with self.subTest(blank=blank), self.assertRaises(ValueError):
+                    _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo), "holdout_dir": blank})
+            code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", "", "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertFalse(marker.exists())
 
 
 _MISSING_API = ("unit_scenarios_missing: no scenario directory for unit 'api' in the unit-partitioned scenario "
                 "directory")
-_LEGACY_LAYER_A_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
-                        "executable_holdouts_ok", "required_hooks", "hook_results", "layer_a_result",
-                        "holdout_scenarios", "errors"}
 _PASS = "print('ok')\n"
 _FAIL = "raise SystemExit(4)\n"
 
@@ -315,21 +321,20 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             os.symlink(elsewhere, top / "api")
             scope = resolve_holdout_scope(top, unit="api")
             self.assertEqual((scope["mode"], scope["scoped_dir"], scope["subdir"]), ("bad", None, None))
-            self.assertEqual(scope["errors"], ["1 scenario entry(ies) are symlinks, special files or unreadable"])
+            self.assertEqual(scope["errors"], [f"1 {_BAD_ENTRIES}"])
         with isolated_hermes_home() as home:
             top = _scenarios(home, {"api/check_api.py": _PASS})
             os.symlink(home, top / "__pycache__")
             os.mkfifo(top / "pipe")
             scope = resolve_holdout_scope(top, unit="api")
             self.assertEqual((scope["mode"], scope["scoped_dir"]), ("bad", None))
-            self.assertEqual(scope["errors"], ["2 scenario entry(ies) are symlinks, special files or unreadable"])
+            self.assertEqual(scope["errors"], [f"2 {_BAD_ENTRIES}"])
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses mode-000 permissions")
-    def test_unreadable_top_level_entry_fails_closed_with_zero_scripts(self):
+    def test_unreadable_top_level_entry_leaves_the_unit_unclassified(self):
         from factonio.harness import resolve_holdout_scope, run_blackbox_layer_a
         from factonio.vocabulary import contains_holdout_reference
 
-        bad = ["1 scenario entry(ies) are symlinks, special files or unreadable"]
         for locked_rel, files in (("web", {"web/check_web_secret.py": _PASS}),
                                   (".pytest_cache", {".pytest_cache/v_secret": "x"}),
                                   ("__pycache__", {"__pycache__/x_secret.pyc": "x"}),
@@ -337,7 +342,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             with self.subTest(locked=locked_rel), isolated_hermes_home() as home:
                 repo = _harnessed_repo(home)
                 marker = home / "ran.txt"
-                top = _scenarios(home, {"api/check_api.py": f"open({str(marker)!r}, 'w').write('x')\n", **files})
+                top = _scenarios(home, {"api/check_api.py": _marker_script(marker), **files})
                 locked = top / locked_rel
                 locked.chmod(0)
                 try:
@@ -346,15 +351,14 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
                 finally:
                     locked.chmod(0o755)
                 self.assertEqual((scope["mode"], scope["scoped_dir"], scope["subdir"], scope["errors"]),
-                                 ("bad", None, None, bad))
-                self.assertEqual((res["ok"], res["executable_holdouts_ok"], res["layer_a_result"]["scripts_ok"],
-                                  res["layer_a_result"]["scripts_run"], res["holdout_scenarios"], res["errors"]),
-                                 (False, False, False, 0, [], bad))
-                self.assertFalse(marker.exists(), "no script may run when a top-level entry is unreadable")
+                                 ("bad", None, None, [f"1 {_BAD_ENTRIES}"]))
+                self.assertEqual((res["ok"], res["holdout_scenarios"], res["errors"], res["unit"]),
+                                 (True, None, [], "api"))
+                self.assertFalse(marker.exists())
                 dump = json.dumps(res)
                 for leak in (str(top), "secret", "web", "cache", "notes"):
                     self.assertNotIn(leak, dump)
-                for public in (res["layer_a_result"], res["errors"], res["unit"], res["holdout_scenarios"]):
+                for public in (res["layer_a_result"], res["errors"], res["unit"]):
                     self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
 
     def test_invalid_unit_raises_before_touching_disk(self):
@@ -376,48 +380,42 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
                                     "node_modules/m.js": "", "api/.hidden/c.py": ""})
             self.assertEqual(walk_scenarios(top), (["a.py", "api/b.py"], []))
             os.symlink(home, top / "api" / ".cache")
-            self.assertEqual(walk_scenarios(top), (["a.py", "api/b.py"],
-                                                   ["1 scenario entry(ies) are symlinks, special files or unreadable"]))
+            self.assertEqual(walk_scenarios(top), (["a.py", "api/b.py"], [f"1 {_BAD_ENTRIES}"]))
 
-    def test_unit_runs_only_its_own_scripts(self):
+    def test_unit_lists_only_its_own_scenarios(self):
         from factonio.harness import run_blackbox_layer_a
         from factonio.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            top = _scenarios(home, {"api/check_api_secret.py": _PASS, "api/story.md": "x",
+            marker = home / "ran.txt"
+            top = _scenarios(home, {"api/check_api_secret.py": _marker_script(marker), "api/story.md": "x",
                                     "web/check_web_secret.py": _FAIL, "top_secret.py": _FAIL})
             res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
             self.assertTrue(res["ok"], res["errors"])
-            self.assertEqual(set(res), _LEGACY_LAYER_A_KEYS | {"unit"})
-            self.assertEqual(res["unit"], "api")
-            self.assertEqual((res["layer_a_result"]["scripts_run"], res["layer_a_result"]["scripts_passed"]), (1, 1))
-            self.assertEqual(res["holdout_scenarios"], [{"name": "scenario-01", "executable": True},
-                                                       {"name": "scenario-02", "executable": False}])
+            self.assertEqual(set(res), _LAYER_A_KEYS | {"unit"})
+            self.assertEqual((res["unit"], res["holdout_scenarios"]), ("api", _prose(2)))
             dump = json.dumps(res)
             for leak in (str(top), "secret", "web", "story"):
                 self.assertNotIn(leak, dump)
             for public in (res["layer_a_result"], res["errors"], res["unit"], res["holdout_scenarios"]):
                 self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
             unscoped = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            self.assertEqual(set(unscoped), _LEGACY_LAYER_A_KEYS)
-            self.assertFalse(unscoped["ok"])
-            self.assertEqual((unscoped["layer_a_result"]["scripts_run"], unscoped["layer_a_result"]["scripts_passed"]),
-                             (3, 1))
+            self.assertEqual(set(unscoped), _LAYER_A_KEYS)
+            self.assertEqual((unscoped["ok"], unscoped["holdout_scenarios"]), (True, _prose(4)))
+            self.assertFalse(marker.exists())
 
-    def test_missing_unit_in_partitioned_dir_runs_zero_scripts_and_fails_closed(self):
+    def test_missing_unit_in_partitioned_dir_is_unclassified(self):
         from factonio.harness import run_blackbox_layer_a
         from factonio.vocabulary import contains_holdout_reference, scrub_public
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             marker = home / "ran.txt"
-            top = _scenarios(home, {"web/check_web.py": f"open({str(marker)!r}, 'w').write('x')\n"})
+            top = _scenarios(home, {"web/check_web.py": _marker_script(marker)})
             res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
-            self.assertEqual((res["ok"], res["executable_holdouts_ok"], res["unit"]), (False, False, "api"))
-            self.assertEqual(res["layer_a_result"]["scripts_run"], 0)
-            self.assertEqual(res["holdout_scenarios"], [])
-            self.assertEqual(res["errors"], [_MISSING_API])
+            self.assertEqual((res["ok"], res["unit"], res["holdout_scenarios"], res["errors"]),
+                             (True, "api", None, []))
             self.assertFalse(marker.exists(), "no other unit's script may run")
             self.assertFalse(contains_holdout_reference(_MISSING_API))
             self.assertEqual(scrub_public(_MISSING_API), _MISSING_API)
@@ -432,8 +430,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
                                     ".pytest_cache/README.md": "x"})
             res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
             self.assertTrue(res["ok"], res["errors"])
-            self.assertEqual((res["unit"], res["layer_a_result"]["scripts_run"], len(res["holdout_scenarios"])),
-                             ("api", 2, 2))
+            self.assertEqual((res["unit"], res["holdout_scenarios"]), ("api", _prose(2)))
 
     def test_cli_and_tool_forward_unit(self):
         from factonio.agent_tools import _tool_bootstrap_verify
@@ -444,16 +441,17 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             base = ("harness", "run-layer-a", str(repo), "--holdout-dir", str(top))
             code, out, _ = _run_cli(*base, "--unit", "api", "--json")
             self.assertEqual((code, json.loads(out)["ok"], json.loads(out)["unit"]), (0, True, "api"))
+            self.assertEqual(json.loads(out)["holdout_scenarios"], _prose(1))
             code, out, _ = _run_cli(*base, "--unit", "api")
             self.assertEqual(code, 0)
             self.assertIn("  unit: api", out)
             code, out, _ = _run_cli(*base, "--unit", "cli", "--json")
-            self.assertEqual((code, json.loads(out)["errors"]), (1, [_MISSING_API.replace("'api'", "'cli'")]))
+            self.assertEqual((code, json.loads(out)["holdout_scenarios"], json.loads(out)["unit"]), (0, None, "cli"))
             code, out, _ = _run_cli(*base, "--unit", "../web", "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False))
             self.assertIn("unit", json.loads(out)["error"])
             code, out, _ = _run_cli(*base, "--json")
-            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertEqual((code, json.loads(out)["holdout_scenarios"]), (0, _prose(2)))
             self.assertNotIn("unit", json.loads(out))
             args = {"action": "run-layer-a", "repo": str(repo), "holdout_dir": str(top)}
             res = _tool_bootstrap_verify({**args, "unit": "api"})
@@ -463,126 +461,13 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
                     _tool_bootstrap_verify({**args, "unit": bad})
 
 
-_MUTATED = "the repository changed while scenario scripts ran, or its state could not be verified"
-
-
-def _git_script(*args: str) -> str:
-    return f"import subprocess\nsubprocess.run({['git', *args]!r}, check=True)\n"
-
-
-class TestLayerAFullTreeSnapshot(unittest.TestCase):
-    """Layer A snapshots the whole tree (ignored files and git metadata included) and fails closed on any change."""
-
-    def _assert_fails_closed(self, res: dict[str, Any], *leaks: str) -> None:
-        la = res["layer_a_result"]
-        self.assertEqual((res["ok"], res["executable_holdouts_ok"], la["ok"], la["repo_clean"]),
-                         (False, False, False, False))
-        self.assertEqual(res["errors"], [_MUTATED])
-        dump = json.dumps(res)
-        for leak in ("runtime.db", ".git", "refs/", "config", "probe", *leaks):
-            self.assertNotIn(leak, dump)
-
-    def _repo(self, home: Path) -> Path:
-        repo = _harnessed_repo(home)
-        _write(repo, ".gitignore", "runtime.db\ncache/\n")
-        _commit_all(repo, "ignore runtime state")
-        _write(repo, "runtime.db", "before")
-        return repo
-
-    def test_ignored_file_and_git_metadata_mutations_fail_closed(self):
-        from factonio.harness import run_blackbox_layer_a
-
-        cases = {
-            "overwrite ignored file": "open('runtime.db', 'w').write('after')\n",
-            "create ignored file": "import os\nos.makedirs('cache')\nopen('cache/x', 'w').write('x')\n",
-            "git config": _git_script("config", "core.fileMode", "false"),
-            "git update-ref": _git_script("update-ref", "refs/heads/probe", "HEAD"),
-        }
-        for label, source in cases.items():
-            with self.subTest(label), isolated_hermes_home() as home:
-                repo = self._repo(home)
-                res = run_blackbox_layer_a(str(repo), holdout_dir=_scenarios(home, {"check_one.py": source}))
-                self._assert_fails_closed(res, str(repo))
-
-    def test_untouched_ignored_state_stays_clean(self):
-        from factonio.harness import run_blackbox_layer_a
-
-        with isolated_hermes_home() as home:
-            repo = self._repo(home)
-            res = run_blackbox_layer_a(str(repo), holdout_dir=_scenarios(home, {"check_one.py": "x = 1\n"}))
-            self.assertTrue(res["ok"], res["errors"])
-            self.assertTrue(res["layer_a_result"]["repo_clean"])
-
-    def test_linked_worktree_common_git_config_mutation_fails_closed(self):
-        from factonio.harness import run_blackbox_layer_a
-        from tests.test_verify_harness import _git
-
-        with isolated_hermes_home() as home:
-            main = self._repo(home)
-            linked = home / "linked"
-            _git(main, "worktree", "add", "-q", "-b", "linked", str(linked))
-            self.assertTrue((linked / ".git").is_file())
-            clean = run_blackbox_layer_a(str(linked), holdout_dir=_scenarios(home, {"check_one.py": "x = 1\n"}))
-            self.assertTrue(clean["ok"], clean["errors"])
-            shutil.rmtree(home / "runs")
-            source = _git_script("config", "core.fileMode", "false")
-            res = run_blackbox_layer_a(str(linked), holdout_dir=_scenarios(home, {"check_one.py": source}))
-            self._assert_fails_closed(res, str(linked), str(main))
-
-    def test_linked_worktree_common_git_object_write_fails_closed(self):
-        from factonio.harness import run_blackbox_layer_a
-        from tests.test_verify_harness import _git
-
-        source = ("import subprocess\n"
-                  "subprocess.run(['git', 'hash-object', '-w', '--stdin'], input=b'layer-a object write', check=True)\n")
-        with isolated_hermes_home() as home:
-            main = self._repo(home)
-            linked = home / "linked"
-            _git(main, "worktree", "add", "-q", "-b", "linked", str(linked))
-            oid = subprocess.run(["git", "hash-object", "--stdin"], input=b"layer-a object write", cwd=linked,
-                                 capture_output=True, check=True).stdout.decode().strip()
-            obj = main / ".git" / "objects" / oid[:2] / oid[2:]
-            read_only = _git_script("cat-file", "-e", "HEAD")
-            clean = run_blackbox_layer_a(str(linked), holdout_dir=_scenarios(home, {"check_one.py": read_only}))
-            self.assertTrue(clean["ok"], clean["errors"])
-            self.assertTrue(clean["layer_a_result"]["repo_clean"])
-            self.assertFalse(obj.exists())
-            shutil.rmtree(home / "runs")
-            res = run_blackbox_layer_a(str(linked), holdout_dir=_scenarios(home, {"check_one.py": source}))
-            self.assertTrue(obj.exists(), "the scenario must have written into the shared common git dir")
-            self._assert_fails_closed(res, str(linked), str(main), oid, "objects")
-
-    def test_truncated_or_unreadable_snapshot_fails_closed(self):
-        from unittest import mock
-
-        from factonio import harness
-
-        with self.subTest("cap exceeded"), isolated_hermes_home() as home:
-            repo = self._repo(home)
-            with mock.patch.object(harness, "_MAX_LAYER_A_SCAN", 3):
-                res = harness.run_blackbox_layer_a(str(repo), holdout_dir=_scenarios(home, {"check_one.py": "x = 1\n"}))
-            self._assert_fails_closed(res, str(repo))
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root can list a mode-000 directory")
-        with self.subTest("unreadable directory"), isolated_hermes_home() as home:
-            repo = self._repo(home)
-            locked = repo / "cache"
-            locked.mkdir()
-            locked.chmod(0)
-            try:
-                res = harness.run_blackbox_layer_a(str(repo), holdout_dir=_scenarios(home, {"check_one.py": "x = 1\n"}))
-            finally:
-                locked.chmod(0o755)
-            self._assert_fails_closed(res, str(repo))
-
-
 def _eligible_fast_path(**over: Any) -> dict[str, Any]:
     return {
         "enabled": True, "changed_files": ["validators.py"], "pure_core_globs": ["validators.py"],
         "required_hooks": [{"name": "arch", "kind": "architecture", "optional": False},
                            {"name": "props", "kind": "property_test", "optional": False}],
         "hook_results": [{"name": "arch", "ok": True}, {"name": "props", "ok": True}],
-        "layer_a_result": dict(PASSING_RECEIPT), "holdout_scenarios": [{"name": "scenario-01", "executable": True}],
+        "layer_a_result": dict(PASSING_RECEIPT), "holdout_scenarios": [],
         "has_ui": False, "formal_specs_in_sync": True, **over,
     }
 
@@ -638,6 +523,8 @@ class TestDeterministicSingleCard(unittest.TestCase):
             "holdout reference": {"fast_path": _eligible_fast_path(layer_a_result={**PASSING_RECEIPT,
                                                                                     "note": "holdout/s1.md"})},
             "prose scenario": {"fast_path": _eligible_fast_path(holdout_scenarios=[{"executable": False}])},
+            "stale executable scenario": {"fast_path": _eligible_fast_path(holdout_scenarios=[{"executable": True}])},
+            "unclassified scenarios": {"fast_path": _eligible_fast_path(holdout_scenarios=None)},
             "full diff": {"fast_path": _eligible_fast_path(changed_files=["commands.py"])},
             "not a mapping": {"fast_path": _eligible_fast_path(layer_a_result=[True])},
         }
@@ -921,76 +808,7 @@ class TestLayerAMetricsAssigneeScope(unittest.TestCase):
 
 
 class TestLayerATempDirCleanup(unittest.TestCase):
-    """The isolated scenario ``TMPDIR`` is always removed, and a failed removal fails the receipt closed."""
-
-    @staticmethod
-    def _leftovers(before: set[str]) -> set[str]:
-        import tempfile
-
-        return {p.name for p in Path(tempfile.gettempdir()).glob("factonio-layer-a-*")} - before
-
-    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
-    def test_read_only_tmpdir_is_removed(self):
-        import tempfile
-
-        from factonio.harness import run_blackbox_layer_a
-
-        source = ("import os\n"
-                  "tmp = os.environ['TMPDIR']\n"
-                  "open(os.path.join(tmp, 'secret.txt'), 'w').write('x')\n"
-                  "sub = os.path.join(tmp, 'sub')\n"
-                  "os.mkdir(sub)\n"
-                  "open(os.path.join(sub, 'nested.txt'), 'w').write('y')\n"
-                  "os.chmod(sub, 0o500)\n"
-                  "os.chmod(tmp, 0o500)\n"
-                  "open(os.path.join(os.environ['HOME'], 'tmp-seen.txt'), 'w').write(tmp)\n")
-        with isolated_hermes_home() as home:
-            repo = _harnessed_repo(home)
-            top = _scenarios(home, {"check_perm.py": source})
-            before = {p.name for p in Path(tempfile.gettempdir()).glob("factonio-layer-a-*")}
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            self.assertTrue(res["ok"], res["errors"])
-            self.assertTrue(res["layer_a_result"]["repo_clean"])
-            seen = Path((Path(os.environ["HOME"]) / "tmp-seen.txt").read_text())
-            self.assertFalse(os.path.lexists(seen))
-            self.assertEqual(self._leftovers(before), set())
-
-    def test_failed_removal_fails_closed_without_naming_the_directory(self):
-        import tempfile
-        from unittest import mock
-
-        from factonio import harness
-        from factonio.harness import run_blackbox_layer_a
-
-        real = shutil.rmtree
-        seen: list[str] = []
-
-        def flaky(path: Any, *args: Any, **kwargs: Any) -> None:
-            if Path(path).name.startswith("factonio-layer-a-"):
-                seen.append(str(path))
-                raise OSError("simulated teardown failure")
-            real(path, *args, **kwargs)
-
-        with isolated_hermes_home() as home:
-            repo = _harnessed_repo(home)
-            top = _scenarios(home, {"check_ok.py": "print(1)\n"})
-            before = {p.name for p in Path(tempfile.gettempdir()).glob("factonio-layer-a-*")}
-            try:
-                with mock.patch.object(harness.shutil, "rmtree", side_effect=flaky):
-                    res = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            finally:
-                for path in seen:
-                    real(path, ignore_errors=True)
-            self.assertEqual(len(seen), 1)
-            self.assertFalse(res["ok"])
-            self.assertFalse(res["executable_holdouts_ok"])
-            self.assertFalse(res["layer_a_result"]["ok"])
-            self.assertFalse(res["layer_a_result"]["repo_clean"])
-            self.assertFalse(res["layer_a_result"]["scripts_ok"])
-            self.assertEqual(res["errors"], ["Temporary directory cleanup failed."])
-            self.assertNotIn(seen[0], json.dumps(res))
-            self.assertNotIn("factonio-layer-a-", json.dumps(res))
-            self.assertEqual(self._leftovers(before), set())
+    """`_remove_temp_dir` (Phase 3a worktree teardown) never follows a symlink."""
 
     def test_tmpdir_replaced_by_a_symlink_is_unlinked_not_followed(self):
         from factonio.harness import _remove_temp_dir

@@ -83,7 +83,7 @@ The public goals, non-goals, and acceptance criteria that **Define** writes for 
 _Avoid_: Public spec, requirements doc
 
 **Holdout**:
-A hidden behavioral test scenario or boundary script that **Define** writes for **Behavior Check** alone.
+A hidden prose behavioral test scenario that **Define** writes for **Behavior Check** alone; it is never executed.
 _Avoid_: Hidden test, private eval, oracle
 
 **Information Barrier**:

@@ -753,15 +753,17 @@ class TestStrictLayerAFlagHardening(unittest.TestCase):
     MALFORMED = (0, 1, "yes", "true", [], {}, False, None)
 
     def test_layer_a_failed_flags(self):
-        from factonio.vocabulary import LAYER_A_BOOL_FLAGS, layer_a_failed_flags
+        from factonio.vocabulary import LAYER_A_BOOL_FLAGS, LEGACY_LAYER_A_BOOL_FLAGS, layer_a_failed_flags
 
         self.assertEqual(LAYER_A_BOOL_FLAGS, frozenset({
-            "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok",
-            "repo_clean", "executable_holdouts_ok"}))
-        self.assertEqual(layer_a_failed_flags({flag: True for flag in LAYER_A_BOOL_FLAGS}), [])
+            "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"}))
+        self.assertEqual(LEGACY_LAYER_A_BOOL_FLAGS, frozenset({"repo_clean"}))
+        self.assertEqual(layer_a_failed_flags({flag: True for flag in LAYER_A_BOOL_FLAGS | LEGACY_LAYER_A_BOOL_FLAGS}),
+                         [])
         self.assertEqual(layer_a_failed_flags({}), [])
+        legacy = ["scripts_ok", "executable_holdouts_ok", *LEGACY_LAYER_A_BOOL_FLAGS]
         for value in self.MALFORMED:
-            for flag in sorted(LAYER_A_BOOL_FLAGS) + ["custom_ok"]:
+            for flag in sorted(LAYER_A_BOOL_FLAGS) + legacy + ["custom_ok"]:
                 self.assertEqual(layer_a_failed_flags({"ran": True, flag: value}), [flag], (flag, value))
         self.assertEqual(layer_a_failed_flags({"z_ok": 0, "repo_clean": "yes", "a_ok": [], "ran": True}),
                          ["a_ok", "repo_clean", "z_ok"])

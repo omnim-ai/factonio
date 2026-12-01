@@ -323,13 +323,13 @@ def _print_harness_verify_trace(res: dict[str, Any]) -> None:
 
 def _print_harness_run_layer_a(res: dict[str, Any]) -> None:
     la = res.get("layer_a_result") or {}
-    scenarios = res.get("holdout_scenarios") or []
-    print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Behavior Check Layer A "
-          f"({la.get('scripts_passed', 0)}/{la.get('scripts_run', 0)} script(s) passed, "
-          f"{sum(1 for s in scenarios if s.get('executable'))}/{len(scenarios)} scenario(s) executable)")
+    scenarios = res.get("holdout_scenarios")
+    inventory = "unclassified" if scenarios is None else f"{len(scenarios)} prose scenario(s)"
+    print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Layer A Repository checks "
+          f"(hidden scenarios: {inventory}; never executed)")
     if res.get("unit"):
         print(f"  unit: {res['unit']}")
-    for key in ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean"):
+    for key in ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"):
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
         print(f"  Error: {err}")
@@ -1237,7 +1237,7 @@ def _print_verify(res: dict[str, Any]) -> None:
         print(f"  unit: {res['unit']}")
     for reason in res.get("phase_3a_reasons") or res.get("reasons") or []:
         print(f"  - {reason}")
-    for err in [*(res.get("public_errors") or []), *(res.get("scenario_symptom_errors") or [])]:
+    for err in res.get("public_errors") or []:
         print(f"  ! {err}")
     mode = res.get("verification_mode")
     if isinstance(mode, dict) and not res.get("blocked_by"):
@@ -1737,11 +1737,11 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--spec", dest="spec_path", default=None,
                    help="verify-trace: override the config's Repository-relative `.qnt` spec_path.")
     p.add_argument("--holdout-dir", dest="holdout_dir", default=None,
-                   help="run-layer-a: hidden scenario directory; executable .py/.js/.mjs/.cjs scripts run, prose "
-                   "scenarios are classified only.")
+                   help="run-layer-a: optional hidden scenario directory, only listed read-only (never executed) "
+                   "into an opaque prose inventory.")
     p.add_argument("--unit", default=None,
-                   help="run-layer-a: Unit slug; run only <holdout-dir>/<unit>/ (flat dirs run whole; a unit-partitioned "
-                   "dir without it fails closed).")
+                   help="run-layer-a: Unit slug; list only <holdout-dir>/<unit>/ (flat dirs whole; an unresolvable "
+                   "scope leaves the inventory unclassified).")
     p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
                    help="prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout in seconds.")
     return p
@@ -1772,9 +1772,7 @@ def _run_harness_verify_trace(args: Any) -> dict[str, Any]:
 
 
 def _run_harness_run_layer_a(args: Any) -> dict[str, Any]:
-    if not getattr(args, "holdout_dir", None):
-        raise ValueError("harness run-layer-a requires --holdout-dir <dir>")
-    return run_blackbox_layer_a(args.repo, holdout_dir=args.holdout_dir, base_ref=args.base_ref,
+    return run_blackbox_layer_a(args.repo, holdout_dir=getattr(args, "holdout_dir", None), base_ref=args.base_ref,
                                 timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT), unit=getattr(args, "unit", None))
 
 

@@ -347,9 +347,9 @@ _DEFINE_MODE_LABELS = {
 }
 
 
-_EXECUTABLE_SCENARIO_INSTRUCTION = (
-    "Hidden black-box verification prefers executable public-boundary scripts (`.py`, `.mjs`, `.js`, `.cjs`) "
-    "over prose-only `.md` scenarios whenever public CLI/HTTP/API surfaces are observable.\n"
+_PROSE_SCENARIO_INSTRUCTION = (
+    "Hidden scenarios are prose `.md` files only, never executable scripts (`.py`, `.js`, `.mjs`, `.cjs`, `.sh`); "
+    "nothing under the holdout directory is ever executed.\n"
 )
 
 
@@ -390,8 +390,8 @@ def _build_define_card(
         f"write `{spec_path}` (goals, acceptance criteria, technical approach, and parallel task DAG), "
         f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
         f"A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `{holdout_dir}/<unit-slug>/` (matching "
-        f"`units[].slug`) so Phase 3a runs only that unit's scripts; a single-unit DAG keeps them flat.\n"
-        + _EXECUTABLE_SCENARIO_INSTRUCTION
+        f"`units[].slug`) so Behavior Check scopes to that unit; a single-unit DAG keeps them flat.\n"
+        + _PROSE_SCENARIO_INSTRUCTION
         + _acceptance_instructions(acceptance_path)
     )
     if ctx["mode_section"]:
@@ -1791,7 +1791,7 @@ def _mode_sections(mode: Optional[dict[str, Any]]) -> tuple[str, str]:
     layer_b = "required" if mode["blackbox_layer_b_required"] else "skipped (every prerequisite holds)"
     reasons = mode["diff_escalation_reasons"] + mode["blackbox_escalation_reasons"]
     bb = ("\n## Black-Box Execution Layers\n"
-          "- Layer A (executable holdout checks + harness Drive): required\n"
+          "- Layer A (Repository Harness Drive & deterministic hooks): required\n"
           f"- Layer B (prose / exploratory scenarios): {layer_b}\n"
           + _bullets([f"Escalation: {r}" for r in reasons]))
     return diff, bb
@@ -2117,12 +2117,9 @@ def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Option
 
 _P3A_RECEIPT_FIELDS = (
     "harness_present", "local_layer_a", "formal_spec", "gate_loosening", "required_hooks", "hook_results",
-    "scenarios", "changed_files", "pure_core_globs", "has_ui", "public_errors", "scenario_symptom_errors",
+    "scenarios", "changed_files", "pure_core_globs", "has_ui", "public_errors",
 )
-_P3A_SKIPPED_LOCAL: dict[str, Any] = {
-    "status": "skipped", "ran": False, "ok": True, "scripts_ok": True, "repo_clean": True,
-    "scripts_run": 0, "scripts_passed": 0,
-}
+_P3A_SKIPPED_LOCAL: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 
 
 def _git_ok(cwd: str, args: list[str]) -> Optional[str]:
@@ -2191,7 +2188,6 @@ def _p3a_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, A
         "reused": reused,
         "reasons": list(reasons or []),
         "public_errors": list(rec.get("public_errors") or []),
-        "scenario_symptom_errors": list(rec.get("scenario_symptom_errors") or []),
         "verification_mode": mode,
         "tenant": t["tenant"],
         "repo": t["full_repo"],
@@ -2328,10 +2324,10 @@ def _p3a_unpinned(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, An
     errors = [str(e) for e in fields.get("public_errors") or []]
     if ci["status"] in ("fail", "pending"):
         return _p3a_result(t, ci["status"], reasons=list(ci["reasons"]))
-    if local.get("status") == "skipped" and not errors and not fields.get("scenario_symptom_errors"):
+    if local.get("status") == "skipped" and not errors:
         return _p3a_result(t, "skipped", reasons=["no full head_sha to pin; nothing deterministic to check"])
     res = _p3a_result(t, "fail", reasons=errors or ["Phase 3a could not be pinned to a full head_sha"])
-    res.update(public_errors=errors, scenario_symptom_errors=list(fields.get("scenario_symptom_errors") or []))
+    res.update(public_errors=errors)
     return res
 
 
@@ -2426,28 +2422,20 @@ def _phase_3a_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, str]:
     title = "\n## Phase 3a Deterministic Gate Receipt\n"
     pin = f"- Receipt: `{did}` (`deterministic_verify`, status `pass`) pinned to head `{receipt['head_sha']}`\n"
     record = f"Record `phase_3a_receipt: {did}` in your metadata.\n"
-    scripts = _count_of(_mapping_or_empty(receipt.get("local_layer_a")).get("scripts_passed"))
-    scripts_line = f"- Executable scenario scripts proven on this head: {scripts}\n" if scripts else ""
     if receipt.get("harness_present") is not True:
         diff = title + pin + "- No verification harness: Phase 3a proved no tests, lint or type checks here; run the full Diff Check.\n"
-        bb_rule = (f"- Do NOT re-run the {scripts} executable scenario script(s) already proven on this head; run the "
-                   f"rest of Layer A and Layer B as usual. " if scripts else
-                   "- Nothing deterministic was proven locally; run Layer A and Layer B as usual. ")
-        return diff, title + pin + scripts_line + bb_rule + record
+        bb_rule = "- Nothing deterministic was proven locally; run Layer A and Layer B as usual. "
+        return diff, title + pin + bb_rule + record
     proven = _p3a_proven_line(receipt)
     diff = (title + "### Phase 3a Deterministic Gate (Passed — Do Not Re-Run)\n" + pin + proven
             + "- Do NOT re-run unit tests, `ruff`, `mypy`, hooks, formal specs or other deterministic checks already "
               "proven on this head. Run a targeted command ONLY to reproduce a specific new bug or counterexample you "
               "found in the diff.\n")
-    bb = (title + "### Phase 3a Deterministic Gate (Passed — Layer B Only)\n" + pin + proven + scripts_line
-          + "- Do NOT re-run Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS or executable "
-            "scenario scripts already proven on this head. Execute ONLY Layer B: prose, interactive, exploratory and "
-            "UI scenarios. " + record)
+    bb = (title + "### Phase 3a Deterministic Gate (Passed — Layer B Only)\n" + pin + proven
+          + "- Do NOT re-run Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs or CQS already "
+            "proven on this head. Execute ONLY Layer B: prose Holdouts, interactive, exploratory and UI scenarios. "
+          + record)
     return diff, bb
-
-
-def _count_of(value: Any) -> int:
-    return value if type(value) is int and value > 0 else 0
 
 
 def _p3a_blocked(gate: dict[str, Any]) -> dict[str, Any]:
@@ -2533,7 +2521,7 @@ def spawn_verification_pair(
     ``head_sha``-pinned ``deterministic_verify`` receipt first, for every rigor and target. ``deterministic_only``
     returns its result without creating any card. A ``fail`` or ``pending`` gate creates **zero** cards and returns
     ``ok: False``, ``blocked_by: "deterministic_gate"``, ``phase_3a_status``, ``phase_3a_receipt``,
-    ``phase_3a_reasons``, ``public_errors`` and opaque ``scenario_symptom_errors``. On ``pass`` every Diff and
+    ``phase_3a_reasons`` and ``public_errors``. On ``pass`` every Diff and
     Black-Box card carries a `## Phase 3a Deterministic Gate Receipt` section (pinned ``head_sha``, receipt id, proven
     checks, do-not-re-run instruction) and, unless the caller passes ``fast_path``, the earned fast path is derived
     from the receipt.

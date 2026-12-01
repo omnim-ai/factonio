@@ -110,7 +110,7 @@ class TestCardsDeterministicGates(unittest.TestCase):
         with isolated_hermes_home():
             _log_receipt(trail, _receipt())
             failing = _receipt(pr_number=8, public_errors=["holdout/s1.py failed: secret output"],
-                               scenario_symptom_errors=["scenario-01 failed"], formal_spec={"status": "fail", "in_sync": False, "checked": True,
+                               formal_spec={"status": "fail", "in_sync": False, "checked": True,
                                                           "hook_count": 2, "stale_count": 1, "errors": ["stale"]},
                                gate_loosening={"checked": True, "loosened": True, "findings": [{"kind": "threshold"}]})
             fail_row = _log_receipt(trail, failing)
