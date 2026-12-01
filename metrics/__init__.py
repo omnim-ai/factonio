@@ -7,7 +7,7 @@ single home of every patchable seam: the submodules look ``record_metric_snapsho
 ``default_kanban_db_path``, ``query_decisions``, ``summarize_trail``, ``summarize_metric_snapshots``,
 ``best_effort``, ``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``deterministic_verify_from_trail``,
-``merged_prs_from_trail``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
+``merged_prs_from_trail``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches every caller.
 """
 
@@ -38,6 +38,7 @@ from ..config import (
     resolve_default_max_fix_rounds,
 )
 from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
+from ..summaries import read_ready_details
 from ..trail import (
     BEST_EFFORT_BUDGET_S,
     best_effort,
@@ -93,6 +94,7 @@ _local_target_from_metadata = local_target_from_metadata
 _panel_lane = panel_lane
 _text_or_none = text_or_none
 _open_ro = open_kanban_ro
+read_summary_details = read_ready_details
 _table_columns = table_columns
 _card_expected_head = card_expected_head
 _REJECT_VERDICTS = REJECT_VERDICTS

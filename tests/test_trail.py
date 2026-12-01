@@ -630,7 +630,8 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertIn("d_missing", missing.json()["detail"])
             # The list route and its exact filters contract are untouched by the single-row route.
             listing = client.get("/api/plugins/factonio/trail").json()
-            self.assertEqual(set(listing), {"decisions", "summary", "filters"})
+            self.assertEqual(set(listing), {"decisions", "summary", "filters", "workstream_names"})
+            self.assertEqual(listing["workstream_names"], {})
             self.assertEqual(listing["filters"], {"tenant": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
 
     def test_trail_api_contract_and_metrics_summary(self):
@@ -650,7 +651,7 @@ class TestTrailCliAndApi(unittest.TestCase):
             resp = client.get("/api/plugins/factonio/trail", params={"tenant": "acme-api-i42", "phase": "verify"})
             self.assertEqual(resp.status_code, 200)
             body = resp.json()
-            self.assertEqual(set(body), {"decisions", "summary", "filters"})
+            self.assertEqual(set(body), {"decisions", "summary", "filters", "workstream_names"})
             row = next(d for d in body["decisions"] if d["id"] == first["id"])
             self.assertEqual(
                 list(row),

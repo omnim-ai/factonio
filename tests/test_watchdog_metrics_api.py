@@ -791,6 +791,8 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 _UNENRICHED = {
     "max_fix_rounds": None, "max_retries": None, "merged_prs": [], "deterministic_gates": [],
     "closed": False, "closed_reason": None, "units": {},
+    # Opt-in `summaries.db` fields: empty while no summary row exists.
+    "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
 }
 _LEGACY_MODE = {"kind": None, "read_only": False, "report_path": None, "report_exists": False, **_UNENRICHED}
 

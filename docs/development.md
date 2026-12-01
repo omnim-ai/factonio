@@ -46,6 +46,7 @@ trail/                       Append-only SQLite `trail.db` package; `__init__.py
 metrics/                     Read-only SQLite metrics over `kanban.db`; `__init__.py` is the facade and seam home
   kpi.py                     Phase timings, pass rates, rework, escapes, Layer A tallies + best-effort snapshot capture
   cards.py                   Thread Cards (runs, parents, verdict counts) + workstream / arena enrichment
+  card_summaries.py          Read-only opt-in `summaries.db` names / attention summaries on Thread Cards
 watchdog.py                  In-process `on_kanban_dispatch_tick` PID/side-effect liveness, phase-aware stall detection, bounded triage
 dashboard/
   manifest.json              Hermes Dashboard API discovery manifest

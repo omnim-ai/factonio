@@ -157,8 +157,23 @@ def _public_texts(value: Any) -> Iterator[str]:
         yield str(value)
 
 
-def _public_match(row: sqlite3.Row, needle: str) -> bool:
-    """Case-folded ``needle`` occurs in the row's decoded public (scrubbed) text; redacted content never matches."""
+def _public_tenant_names(names: Optional[Mapping[str, Any]]) -> dict[str, str]:
+    """``{tenant: case-folded name}`` of ``extra_tenant_names`` entries whose tenant and name are clean strings."""
+    if not isinstance(names, Mapping):
+        return {}
+    return {
+        tenant: name.casefold()
+        for tenant, name in names.items()
+        if isinstance(tenant, str) and isinstance(name, str) and name.strip()
+        and not contains_holdout_reference(tenant) and not contains_holdout_reference(name)
+    }
+
+
+def _public_match(row: sqlite3.Row, needle: str, tenant_names: Optional[Mapping[str, str]] = None) -> bool:
+    """Case-folded ``needle`` occurs in the row's decoded public (scrubbed) text or in its tenant's extra name
+    (``tenant_names`` from `_public_tenant_names`); redacted content never matches."""
+    if tenant_names and needle in tenant_names.get(str(row["tenant"] or ""), ""):
+        return True
     for col in _SEARCH_COLUMNS:
         raw = row[col]
         if col == "evidence_json":
@@ -202,11 +217,13 @@ def query_decisions(
     q: Optional[str] = None,
     signal: Optional[str] = None,
     include_superseded: Optional[bool] = None,
+    extra_tenant_names: Optional[Mapping[str, str]] = None,
 ) -> list[dict[str, Any]]:
     """Return matching decisions newest-first, each with `evidence`, `superseded_by`, `is_superseded`.
 
     Read-only (``mode=ro``). ``actor`` matches exactly; ``q`` is a case-insensitive substring of the
-    row's public (holdout-scrubbed) text; ``signal`` is ``all`` / ``key`` (routine ticks folded away) /
+    row's public (holdout-scrubbed) text or of its tenant's ``extra_tenant_names`` entry (e.g. a human
+    workstream name); ``signal`` is ``all`` / ``key`` (routine ticks folded away) /
     ``attention`` (active audit findings, escapes and failures); ``include_superseded=False`` keeps
     only active rows. Raises ``ValueError`` for malformed filters.
     """
@@ -221,6 +238,7 @@ def query_decisions(
     )
     cap = clamp_limit(limit)
     needle = q.strip().casefold() if isinstance(q, str) else ""
+    names = _public_tenant_names(extra_tenant_names)
     with closing(query_trail_ro(path)) as conn:
         if not needle:
             rows = conn.execute(
@@ -229,7 +247,7 @@ def query_decisions(
         else:
             rows = []
             for row in conn.execute(f"SELECT * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC", params):
-                if _public_match(row, needle):
+                if _public_match(row, needle, names):
                     rows.append(row)
                     if len(rows) >= cap:
                         break
@@ -289,8 +307,12 @@ def summarize_trail(
     q: Optional[str] = None,
     signal: Optional[str] = None,
     include_superseded: Optional[bool] = None,
+    extra_tenant_names: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
-    """Aggregate counts over every matching decision (not truncated by any display limit). Read-only."""
+    """Aggregate counts over every matching decision (not truncated by any display limit). Read-only.
+
+    ``q`` / ``extra_tenant_names`` match exactly like `query_decisions`.
+    """
     _validate_trail_filters(actor, q, signal, include_superseded)
     path = resolve_db_path(db_path)
     if not path.is_file():
@@ -311,7 +333,8 @@ def summarize_trail(
             params,
         ).fetchall()
     if needle:
-        rows = [r for r in rows if _public_match(r, needle)]
+        names = _public_tenant_names(extra_tenant_names)
+        rows = [r for r in rows if _public_match(r, needle, names)]
     if not rows:
         return _empty_summary()
     superseded = sum(1 for r in rows if r["superseded"])
@@ -338,11 +361,13 @@ def trail_payload(
     q: Optional[str] = None,
     signal: Optional[str] = None,
     include_superseded: Optional[bool] = None,
+    extra_tenant_names: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """The `{decisions, summary, filters}` contract shared by the REST API and `--json` CLI.
 
     ``filters`` keeps the legacy keys exactly; ``actor`` / ``q`` / ``signal`` / ``include_superseded``
-    appear in it only when passed (not ``None``).
+    appear in it only when passed (not ``None``). ``extra_tenant_names`` (``{tenant: name}``) lets ``q``
+    also match a tenant's human name; it is never echoed in ``filters``.
     """
     _validate_trail_filters(actor, q, signal, include_superseded)
     clamped = clamp_limit(limit)
@@ -355,7 +380,10 @@ def trail_payload(
     }
     extra = {"actor": actor, "q": q, "signal": signal, "include_superseded": include_superseded}
     filters.update({k: v for k, v in extra.items() if v is not None})
-    query = {"tenant": tenant, "repo": repo, "phase": phase, "card_id": card_id, "db_path": db_path, **extra}
+    query: dict[str, Any] = {"tenant": tenant, "repo": repo, "phase": phase, "card_id": card_id, "db_path": db_path,
+                             **extra}
+    if extra_tenant_names is not None:
+        query["extra_tenant_names"] = extra_tenant_names
     seams = facade()
     return {
         "decisions": seams.query_decisions(limit=clamped, **query),

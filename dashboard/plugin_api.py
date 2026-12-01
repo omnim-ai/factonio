@@ -83,6 +83,7 @@ _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.profile_setup")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _store_kanban = importlib.import_module(f"{_PKG_NAME}.store_kanban")
+_summaries = importlib.import_module(f"{_PKG_NAME}.summaries")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.validators")
 _vocabulary = importlib.import_module(f"{_PKG_NAME}.vocabulary")
@@ -431,13 +432,60 @@ def cards(
 ):
     """Kanban cards for the focused chat session or workstream tenant.
 
-    ``workstreams[tenant].deterministic_gates`` (read-only Automated Checks summaries) are re-scrubbed here.
+    ``workstreams[tenant].deterministic_gates`` (read-only Automated Checks summaries) are re-scrubbed here,
+    and the opt-in `summaries.db` fields are re-checked against the barrier (tainted values are dropped).
+    Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
     """
     result = _metrics.thread_cards(_kanban_db(), session_id=session_id, tenant=tenant, limit=limit)
     for entry in (result.get("workstreams") or {}).values():
         if isinstance(entry, dict) and "deterministic_gates" in entry:
             entry["deterministic_gates"] = _scrub_public(entry["deterministic_gates"])
+        if isinstance(entry, dict):
+            _recheck_workstream_summaries(entry)
+    for card in result.get("cards") or []:
+        _recheck_card_summaries(card)
+    _kick_summary_drainer()
     return result
+
+
+_CARD_SUMMARY_FIELDS = ("display_title", "attention_summary", "watchdog_alert")
+_WORKSTREAM_SUMMARY_MAPS = ("unit_names", "panel_summaries", "gate_summaries")
+
+
+def _barrier_clean(value: Any) -> bool:
+    """True when the public serializer would leave ``value`` unchanged (no holdout text, no non-finite floats)."""
+    return bool(_scrub_public(value) == value)
+
+
+def _recheck_workstream_summaries(entry: dict[str, Any]) -> None:
+    if "display_name" in entry and not _barrier_clean(entry["display_name"]):
+        entry["display_name"] = None
+    for field in _WORKSTREAM_SUMMARY_MAPS:
+        value = entry.get(field)
+        if isinstance(value, dict):
+            entry[field] = {k: v for k, v in value.items() if _barrier_clean({k: v})}
+
+
+def _recheck_card_summaries(card: Any) -> None:
+    if not isinstance(card, dict):
+        return
+    for field in _CARD_SUMMARY_FIELDS:
+        if field in card and not _barrier_clean(card[field]):
+            card[field] = None
+
+
+def _kick_summary_drainer() -> None:
+    """Start the summary drainer only when due `pending` rows exist (read-only probe; never creates the DB)."""
+    try:
+        _summaries.kick_drainer_if_pending()
+    except (OSError, sqlite3.Error, RuntimeError):  # RuntimeError: thread start refused; reads still succeed
+        pass
+
+
+def _workstream_names() -> dict[str, str]:
+    """``{tenant: human name}`` of every ready, barrier-clean `workstream_name` row (``{}`` on any failure)."""
+    names = _summaries.read_ready("workstream_name")
+    return {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str) and _barrier_clean({k: v})}
 
 
 def _scrub_public(value: Any) -> Any:
@@ -460,17 +508,22 @@ def trail(
     include_superseded: Optional[bool] = Query(None),
     profile: Optional[str] = Query(None),
 ):
-    """Append-only decision trail from `trail.db` (read-only): `{decisions, summary, filters}`."""
+    """Append-only decision trail from `trail.db` (read-only): `{decisions, summary, filters, workstream_names}`.
+
+    ``q`` also matches a workstream's human name from `summaries.db` (``workstream_names``, keyed by tenant).
+    """
+    names = _workstream_names()
     try:
         payload = _trail.trail_payload(
             tenant=tenant, repo=repo, phase=phase, card_id=card_id, limit=limit,
-            actor=actor, q=q, signal=signal, include_superseded=include_superseded,
+            actor=actor, q=q, signal=signal, include_superseded=include_superseded, extra_tenant_names=names,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(status_code=503, detail="trail.db unreadable") from exc
-    return _scrub_public(payload)
+    _kick_summary_drainer()
+    return _scrub_public({**payload, "workstream_names": names})
 
 
 @router.get("/trail/audit")
