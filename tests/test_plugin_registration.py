@@ -606,7 +606,12 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "| `auto` (default) |", "| `always` |", "| `never` |", "`formal_verification.evaluate_ci_pre_gate`",
             "`derive_fast_path_from_receipt`", "`scenario_symptom_errors`", "`deterministic_verify` rows",
             "there is no knob to skip Phase 3a",
+            "Phase 3a then inventories (read-only, never executing anything) only `holdout/<unit-slug>/`",
+            "leaves the scenarios unclassified (`null`) without failing the Repository checks",
+            "Behavior Check stays mandatory whenever the inventory is non-empty or unclassified",
         ), "orchestrator reference")
+        for stale in ("Phase 3a then runs only", "fails closed with `unit_scenarios_missing`"):
+            self.assertNotIn(stale, ref)
         prompt = factonio.ORCHESTRATOR_PROMPT_SECTION
         self.assertLess(len(prompt), 2900)
         self._assert_all_in(prompt, ("Phase 3a Deterministic Gate", "`gate_verify_on_ci`", "auto|always|never",
