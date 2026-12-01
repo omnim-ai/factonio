@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -200,17 +201,37 @@ def _fetch_repo_metadata(full_repo: str) -> tuple[str, str, Optional[bool]]:
     return default_branch, repo_url, is_private
 
 
-def _fetch_required_checks(full_repo: str, default_branch: str) -> list[str]:
-    pdata = _gh_json_dict([
-        "api",
-        f"repos/{full_repo}/branches/{default_branch}/protection/required_status_checks",
-    ])
-    contexts = pdata.get("contexts") or []
-    checks = pdata.get("checks") or []
-    names = [str(c) for c in contexts if c] + [
-        str(c.get("context")) for c in checks if isinstance(c, dict) and c.get("context")
-    ]
+def _context_names(items: Any, key: Optional[str] = None) -> list[str]:
+    """Non-empty string names from a list of strings (``key is None``) or of ``{key: name}`` objects."""
+    if not isinstance(items, list):
+        return []
+    values = items if key is None else [item.get(key) for item in items if isinstance(item, dict)]
+    return [v for v in values if isinstance(v, str) and v.strip()]
+
+
+def extract_required_checks(protection_payload: Any, rules_payload: Any) -> list[str]:
+    """Required status-check names from legacy branch protection, then Repository Rulesets (deduped, in order).
+
+    ``protection_payload`` is the ``.../protection/required_status_checks`` object; ``rules_payload`` is the
+    ``.../rules/branches/<branch>`` list. Any other shape contributes nothing.
+    """
+    names: list[str] = []
+    if isinstance(protection_payload, dict):
+        names += _context_names(protection_payload.get("contexts"))
+        names += _context_names(protection_payload.get("checks"), "context")
+    if isinstance(rules_payload, list):
+        for rule in rules_payload:
+            if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
+                params = rule.get("parameters")
+                if isinstance(params, dict):
+                    names += _context_names(params.get("required_status_checks"), "context")
     return list(dict.fromkeys(names))
+
+
+def _fetch_required_checks(full_repo: str, default_branch: str) -> list[str]:
+    pdata = _gh_json_dict(["api", f"repos/{full_repo}/branches/{default_branch}/protection/required_status_checks"])
+    rdata = _gh_json_dict(["api", f"repos/{full_repo}/rules/branches/{default_branch}"])
+    return extract_required_checks(pdata, rdata)
 
 
 def inspect_github_repo(full_repo: str) -> dict[str, Any]:
@@ -296,11 +317,173 @@ def _resolve_design_updates(design_provider: Any, design_approval: Any) -> dict[
     return design_updates
 
 
-def _resolve_checkout(full_repo: str, local_path: Optional[str], settings: dict[str, Any]) -> Path:
-    if local_path:
-        return Path(local_path).expanduser().resolve()
-    repos_root = Path(str(settings.get("repos_root") or "~/dev")).expanduser().resolve()
-    return repos_root / full_repo.split("/", 1)[1]
+_GITHUB_ORIGIN_PREFIXES = ("https://github.com/", "http://github.com/", "git@github.com:", "ssh://git@github.com/")
+
+
+def _parse_github_origin(url: str) -> Optional[str]:
+    """``owner/repo`` for a standard GitHub HTTPS / SCP-SSH / ``ssh://`` remote URL, else ``None``."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    prefix = next((p for p in _GITHUB_ORIGIN_PREFIXES if raw.lower().startswith(p)), None)
+    if prefix is None:
+        return None
+    try:
+        return normalize_repo("https://github.com/" + raw[len(prefix):])[0]
+    except ValueError:
+        return None
+
+
+def _git_origin_owner_repo(path: Path) -> Optional[str]:
+    """``owner/repo`` of the checkout's GitHub ``origin`` remote (``None`` when absent or not GitHub)."""
+    if not (path / ".git").exists():
+        return None
+    proc = _facade._run_git_ro(["remote", "get-url", "origin"], cwd=path)
+    if proc.returncode != 0:
+        return None
+    return _parse_github_origin(proc.stdout or "")
+
+
+def _same_repo(candidate: Any, full_repo: str) -> bool:
+    """Case-insensitive ``owner/repo`` identity; anything that is not a string never matches."""
+    return isinstance(candidate, str) and candidate.strip().lower() == full_repo.lower()
+
+
+def _assert_registry_identity(repos: dict[str, Any], slug: str, full_repo: str) -> None:
+    """Fail closed unless ``slug`` is free or held by ``full_repo``, and no other key holds ``full_repo``.
+
+    ``normalize_repo`` is many-to-one (``a-b/c`` and ``a/b-c`` share ``a-b-c``; long slugs truncate at 64), so a
+    matching key never proves identity: the stored ``repo`` must, and an unidentifiable occupant is refused.
+    """
+    if slug in repos:
+        entry = repos[slug]
+        stored = entry.get("repo") if isinstance(entry, dict) else None
+        if not _same_repo(stored, full_repo):
+            shown = stored.strip() if isinstance(stored, str) and stored.strip() else "an unidentifiable entry"
+            raise ValueError(
+                f"Registry slug {slug!r} is already registered to {shown!r}; refusing to register {full_repo}"
+            )
+    for other_slug, entry in repos.items():
+        if other_slug != slug and isinstance(entry, dict) and _same_repo(entry.get("repo"), full_repo):
+            raise ValueError(f"Repository {full_repo} is already registered under slug {other_slug!r}")
+
+
+def _assert_origin_consistent(checkout: Path, origin: Optional[str], full_repo: str) -> None:
+    """A checkout whose GitHub ``origin`` names another repository is never adopted (no clone would fix it)."""
+    if origin is not None and not _same_repo(origin, full_repo):
+        raise ValueError(f"Checkout path {checkout} has origin {origin}, not {full_repo}")
+
+
+def _canonical_path(path: Any) -> Path:
+    """Absolute path with every symlinked component resolved; never raises on loops or missing targets."""
+    return Path(os.path.realpath(Path(path).expanduser()))
+
+
+def _claimed(path: Path, other_registered_paths: Any) -> bool:
+    """Whether ``path`` *or any symlink alias of it* is the canonical checkout of another Repository."""
+    return _canonical_path(path) in other_registered_paths
+
+
+def _split_checkout_name(full_repo: str) -> tuple[str, str]:
+    owner, _, name = full_repo.partition("/")
+    for part in (owner, name):
+        if part in ("", ".", "..") or "/" in part or "\\" in part:
+            raise ValueError(f"Invalid repository {full_repo!r} for a checkout path (path traversal)")
+    return owner, name
+
+
+def _saved_checkout(existing_entry: Any, other_registered_paths: Any) -> Optional[Path]:
+    saved = existing_entry.get("path") if isinstance(existing_entry, dict) else None
+    if not isinstance(saved, str) or not saved.strip():
+        return None
+    resolved = _canonical_path(saved)
+    return None if _claimed(resolved, other_registered_paths) else resolved
+
+
+def choose_default_checkout_path(
+    full_repo: str,
+    repos_root: Path,
+    *,
+    explicit_local_path: Optional[str] = None,
+    existing_entry: Optional[dict[str, Any]] = None,
+    other_registered_paths: Any = frozenset(),
+    legacy_exists: bool = False,
+    legacy_origin: Optional[str] = None,
+    qualified_exists: bool = False,
+    qualified_origin: Optional[str] = None,
+) -> Path:
+    """Decide the local checkout for ``full_repo``; raise ``ValueError`` instead of colliding.
+
+    Order: explicit ``local_path`` > the entry's saved ``path`` > an existing ``<repos_root>/<name>`` whose
+    ``origin`` is this repository > ``<repos_root>/<owner>/<name>``. A path whose canonical (symlink-resolved)
+    form is claimed by another registered Repository is never returned, and the qualified default fails closed
+    when occupied by an unrelated checkout, directory, file or dangling symlink.
+    """
+    owner, name = _split_checkout_name(full_repo)
+    if explicit_local_path:
+        target = _canonical_path(explicit_local_path)
+        if _claimed(target, other_registered_paths):
+            raise ValueError(f"Checkout path {target} is already registered to another Repository")
+        return target
+    saved = _saved_checkout(existing_entry, other_registered_paths)
+    if saved is not None:
+        return saved
+    legacy = repos_root / name
+    if legacy_exists and _same_repo(legacy_origin, full_repo) and not _claimed(legacy, other_registered_paths):
+        return legacy
+    qualified = repos_root / owner / name
+    if _claimed(qualified, other_registered_paths):
+        raise ValueError(f"Checkout path {qualified} is already registered to another Repository")
+    if qualified_exists and not _same_repo(qualified_origin, full_repo):
+        raise ValueError(f"Checkout path {qualified} is occupied by an unrelated checkout, directory or file")
+    return qualified
+
+
+def _other_registered_paths(repos: dict[str, Any], slug: str) -> frozenset[Path]:
+    paths: set[Path] = set()
+    for other_slug, entry in repos.items():
+        raw = entry.get("path") if isinstance(entry, dict) else None
+        if other_slug != slug and isinstance(raw, str) and raw.strip():
+            paths.add(_canonical_path(raw))
+    return frozenset(paths)
+
+
+def _probe_checkout(path: Path) -> tuple[bool, Optional[str]]:
+    exists = path.exists() or path.is_symlink()
+    return exists, (_git_origin_owner_repo(path) if exists else None)
+
+
+def _resolve_checkout(
+    full_repo: str, local_path: Optional[str], settings: dict[str, Any], repos: dict[str, Any], slug: str
+) -> Path:
+    """Probe the filesystem/``origin`` remotes and delegate to :func:`choose_default_checkout_path`."""
+    repos_root = _canonical_path(str(settings.get("repos_root") or "~/dev"))
+    owner, name = _split_checkout_name(full_repo)
+    probes: dict[str, Any] = {}
+    if not local_path:
+        legacy_exists, legacy_origin = _probe_checkout(repos_root / name)
+        qualified_exists, qualified_origin = _probe_checkout(repos_root / owner / name)
+        probes = {
+            "legacy_exists": legacy_exists, "legacy_origin": legacy_origin,
+            "qualified_exists": qualified_exists, "qualified_origin": qualified_origin,
+        }
+    existing = repos.get(slug)
+    checkout = choose_default_checkout_path(
+        full_repo,
+        repos_root,
+        explicit_local_path=local_path,
+        existing_entry=existing if isinstance(existing, dict) else None,
+        other_registered_paths=_other_registered_paths(repos, slug),
+        **probes,
+    )
+    _assert_origin_consistent(checkout, _git_origin_owner_repo(checkout), full_repo)
+    return checkout
+
+
+def _assert_checkout_unclaimed(checkout: Path, repos: dict[str, Any], slug: str) -> None:
+    """Re-check under ``repos_store_lock()`` that no other Repository claimed ``checkout`` meanwhile."""
+    if _claimed(checkout, _other_registered_paths(repos, slug)):
+        raise ValueError(f"Checkout path {checkout} is already registered to another Repository")
 
 
 def _ensure_local_clone(full_repo: str, checkout: Path, clone: bool) -> bool:
@@ -372,8 +555,9 @@ def add_repo(
     full_repo, slug = normalize_repo(repo_spec)
     settings = load_settings(use_root=True)
 
-    raw_existing = list_repos().get(slug)
-    existing: dict[str, Any] = raw_existing if isinstance(raw_existing, dict) else {}
+    current_repos = list_repos()
+    _assert_registry_identity(current_repos, slug, full_repo)
+    existing: dict[str, Any] = current_repos.get(slug) or {}
 
     # Validate every explicit argument before any side effects (clone, project, disk writes).
     max_fix_rounds, _ = resolve_retry_limit_pair(max_fix_rounds, max_retries, unset=_UNSET)
@@ -391,7 +575,7 @@ def add_repo(
             generated_rebuild_command
         )
 
-    checkout = _resolve_checkout(full_repo, local_path, settings)
+    checkout = _resolve_checkout(full_repo, local_path, settings, current_repos, slug)
     cloned = _ensure_local_clone(full_repo, checkout, clone)
     remote_info = _facade.inspect_github_repo(full_repo) if inspect_remote else _offline_remote_info(full_repo)
     project_slug = _ensure_hermes_project(slug, full_repo, checkout) if checkout.exists() else None
@@ -400,8 +584,9 @@ def add_repo(
     # landed during the (slow, unlocked) clone/inspect above are merged, not clobbered.
     with repos_store_lock():
         repos = list_repos()
-        raw_existing = repos.get(slug)
-        existing = raw_existing if isinstance(raw_existing, dict) else {}
+        _assert_registry_identity(repos, slug, full_repo)
+        _assert_checkout_unclaimed(checkout, repos, slug)
+        existing = repos.get(slug) or {}
         policy, publish, rounds = _refresh_inherited_options(
             existing, options, merge_policy=merge_policy, publish_policy=publish_policy, max_fix_rounds=max_fix_rounds
         )

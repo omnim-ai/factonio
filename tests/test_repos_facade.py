@@ -150,7 +150,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             with self.assertRaises(repos._GateQueryError):
                 repos._gate_graphql("o/r", 1, max_attempts=1)
         self.assertEqual(info["default_branch"], "main")
-        self.assertEqual(gh.call_count, 3)
+        self.assertEqual(gh.call_count, 4)
 
     def test_graphql_sleep_patch_drives_capped_backoff(self):
         from factonio import repos
