@@ -1525,19 +1525,25 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         __rerender();
         await new Promise(r => setTimeout(r, 40));
         if (step.expandCompleted) {{
-          // Pick Verify in the Phase select so the verification cards + expanded drawer sit front-and-center
-          const phaseSel = document.querySelector('select[data-filter="phase"]');
-          if (phaseSel) {{ phaseSel.value = 'verify'; phaseSel.dispatchEvent(new Event('change', {{ bubbles: true }})); }}
-          await new Promise(r => setTimeout(r, 50));
+          // Open the completed workstream and its folded merged unit so the spine is in frame.
           const wsToggle = document.querySelector('[data-action="toggle-ws"]');
           if (wsToggle && wsToggle.getAttribute('aria-expanded') === 'false') wsToggle.click();
           await new Promise(r => setTimeout(r, 50));
-          // Phase filters open round histories by default; open any a manual toggle left shut.
-          for (const btn of document.querySelectorAll('[data-action="toggle-history"][aria-expanded="false"]')) btn.click();
+          for (const btn of document.querySelectorAll('[data-action="toggle-unit"][aria-expanded="false"]')) btn.click();
           await new Promise(r => setTimeout(r, 50));
         }}
         if (step.openCardId) {{
-          // Completed cards fold into the round history; open the row first, then its drawer.
+          // A card lives in one spine stage's detail strip (or round history): select stages until it shows.
+          const shown = () => document.querySelector(`article[data-id="${{step.openCardId}}"], li.fc-sb-hrow[data-id="${{step.openCardId}}"]`);
+          for (const sel of ['[data-stage="behavior"]', '[data-stage="code"]', '[data-stage="build"]', '[data-action="select-retry"]']) {{
+            if (shown()) break;
+            const btn = document.querySelector(`.fc-vf ${{sel}}`);
+            if (btn && btn.getAttribute('aria-pressed') !== 'true') btn.click();
+            await new Promise(r => setTimeout(r, 40));
+            for (const h of document.querySelectorAll('[data-action="toggle-history"][aria-expanded="false"]')) h.click();
+            await new Promise(r => setTimeout(r, 30));
+          }}
+          // Completed history rows expand into their full card first, then its drawer.
           document.querySelector(`li.fc-sb-hrow[data-id="${{step.openCardId}}"] button`)?.click();
           await new Promise(r => setTimeout(r, 40));
           const cardEl = document.querySelector(`article[data-id="${{step.openCardId}}"]`);

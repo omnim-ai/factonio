@@ -614,14 +614,16 @@ const strings = (node, out = []) => {
     c({ id: 'i2', tenant: T, phase: 'implement', status: 'running', title: '[implement] i2', pr, at: 4 }),
   ])
   let tree = m.render()
-  const unit = () => find(tree, n => n.props.className === 'fc-sb-unit')
-  const spotIds = () => { const s = find(unit().node, n => n.props.className === 'fc-sb-spot'); return s ? findAll(s.node, n => n.type === 'article').map(a => a.node.props['data-id']) : [] }
-  R.spot = { ids: spotIds(), flow: unitsOf(tree)[0].flow }
-  fire(find(unit().node, byAttr('data-action', 'toggle-history'))); tree = m.render()
-  R.spot.history = findAll(unit().node, n => n.props.className === 'fc-sb-rgroup').map(g => [normText(find(g.node, n => n.type === 'h4').node), findAll(g.node, isCardNode).map(r => r.node.props['data-id'])])
-  R.spot.idsAfter = spotIds()
-  const all = sectionsOf(tree)[0].cards
-  R.spot.parity = { rendered: [...new Set(all)].sort(), all: headerOf(tree).tiles.all.n }
+  const seen = new Set()
+  const stageCards = stage => { tree = selectStage(m, tree, 0, stage); const u = unitsOf(tree)[0]; u.cards.forEach(id => seen.add(id)); return [u.stage, u.cards] }
+  R.spot = { initial: unitsOf(tree)[0].stage, flow: unitsOf(tree)[0].flow }
+  R.spot.stages = Object.fromEntries(['build', 'code', 'behavior', 'gate'].map(s => [s, stageCards(s)]))
+  tree = selectStage(m, tree, 0, 'history')
+  tree = expandDisclosures(m, tree)
+  const unit = find(tree, n => n.props.className === 'fc-sb-unit')
+  R.spot.history = findAll(unit.node, n => n.props.className === 'fc-sb-rgroup').map(g => [normText(find(g.node, n => n.type === 'h4').node), findAll(g.node, isCardNode).map(r => r.node.props['data-id'])])
+  R.spot.history.forEach(([, ids]) => ids.forEach(id => seen.add(id)))
+  R.spot.parity = [...seen].sort()
 }
 
 // --- disclosure ids are unique across initiatives ---------------------------------------
@@ -635,18 +637,21 @@ const strings = (node, out = []) => {
     c({ id: `${T}-ld`, tenant: T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] ld', parents: [`${T}-l`], at: 5 }),
   ]
   const m = mount([...ws('acme-api-one'), ...ws('acme-api-two')])
-  const tree = expandDisclosures(m, m.render())
+  let tree = expandDisclosures(m, m.render())
+  // Open a detail strip on every unit, so each unit's strip id is in the tree too.
+  const n = findAll(tree, x => x.props.className === 'fc-sb-unit').length
+  for (let i = 0; i < n; i++) tree = selectStage(m, tree, i, 'build')
   const ids = findAll(tree, n => typeof n.props.id === 'string').map(h => h.node.props.id)
   const dup = ids.filter((id, i) => ids.indexOf(id) !== i)
   const controls = []
   for (const s of findAll(tree, n => n.type === 'section')) {
     const own = findAll(s.node, n => typeof n.props.id === 'string').map(h => h.node.props.id)
-    for (const h of findAll(s.node, n => n.props['aria-expanded'] === 'true' && n.props['aria-controls'])) {
+    for (const h of findAll(s.node, n => (n.props['aria-expanded'] === 'true' || n.props['aria-pressed'] === 'true') && n.props['aria-controls'])) {
       const id = h.node.props['aria-controls']
       controls.push({ id, inSection: own.filter(x => x === id).length, global: ids.filter(x => x === id).length })
     }
   }
-  R.ids = { count: ids.length, dup, controls, units: findAll(tree, n => n.props['data-action'] === 'toggle-unit').length, hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').length }
+  R.ids = { count: ids.length, dup, controls, units: findAll(tree, n => n.props['data-action'] === 'toggle-unit').length, details: findAll(tree, n => n.props.className === 'fc-sb-detail').length }
 }
 
 // --- disclosure ids stay injective for lossy-looking branch / tenant tuples --------------
@@ -663,17 +668,19 @@ const strings = (node, out = []) => {
   ]
   const cards = [...units.flatMap(([T, b], i) => unitCards(T, b, i + 1)), ...framed('fr.x', 20), ...framed('fr_x', 21), ...framed('fr-x', 22)]
   const m = mount(cards)
-  const tree = expandDisclosures(m, m.render())
+  let tree = expandDisclosures(m, m.render())
+  const nUnits = findAll(tree, x => x.props.className === 'fc-sb-unit').length
+  for (let i = 0; i < nUnits; i++) tree = selectStage(m, tree, i, 'build')
   const ids = findAll(tree, n => typeof n.props.id === 'string').map(h => h.node.props.id)
   const count = id => ids.filter(x => x === id).length
   const buttons = findAll(tree, n => typeof n.props['aria-controls'] === 'string')
   R.inj = {
     dup: [...new Set(ids.filter((id, i) => ids.indexOf(id) !== i))],
     units: findAll(tree, n => n.props['data-action'] === 'toggle-unit').length,
-    hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').length,
+    details: findAll(tree, n => n.props.className === 'fc-sb-detail').length,
     frames: findAll(tree, n => n.props['data-action'] === 'toggle-frame').length,
     collapsed: buttons.filter(h => DISCLOSURES.includes(h.node.props['data-action']) && h.node.props['aria-expanded'] === 'false').map(h => h.node.props['aria-controls']),
-    controls: buttons.filter(h => h.node.props['aria-expanded'] === 'true').map(h => [h.node.props['aria-controls'], count(h.node.props['aria-controls'])]),
+    controls: buttons.filter(h => h.node.props['aria-expanded'] === 'true' || h.node.props['aria-pressed'] === 'true').map(h => [h.node.props['aria-controls'], count(h.node.props['aria-controls'])]),
     idChars: ids.filter(id => !/^[A-Za-z0-9_-]+$/.test(id)),
   }
 }
@@ -694,12 +701,8 @@ const strings = (node, out = []) => {
   let tree = m.render()
   R.privacy = { collapsed: leaks(tree) }
   tree = expandDisclosures(m, tree, { cards: true })
-  tree = openDrawer(m, tree, 't_leak')
-  tree = openDrawer(m, tree, 't_rej')
-  tree = openDrawer(m, tree, 't_clean')
   const art = id => find(tree, n => n.type === 'article' && n.props['data-id'] === id)
-  R.privacy.expanded = leaks(tree)
-  R.privacy.drawers = ['t_leak', 't_rej', 't_clean'].map(id => !!find(art(id).node, n => n.type === 'dl'))
+  // One detail strip per unit: open each card's drawer and read it before revealing the next.
   const card = id => ({
     title: normText(find(art(id).node, n => n.type === 'h4').node),
     attr: find(art(id).node, n => n.type === 'h4').node.props.title,
@@ -708,9 +711,14 @@ const strings = (node, out = []) => {
     why: findAll(art(id).node, n => n.props.className === 'fc-sb-trail-why').map(h => normText(h.node)),
     decisions: findAll(art(id).node, n => n.props.className === 'fc-sb-trail-title').map(h => normText(h.node)),
   })
-  R.privacy.leak = card('t_leak')
-  R.privacy.rej = card('t_rej')
-  R.privacy.clean = card('t_clean')
+  R.privacy.expanded = []
+  R.privacy.drawers = []
+  for (const [key, id] of [['leak', 't_leak'], ['rej', 't_rej'], ['clean', 't_clean']]) {
+    tree = openDrawer(m, tree, id)
+    R.privacy.expanded.push(...leaks(tree))
+    R.privacy.drawers.push(!!find(art(id).node, n => n.type === 'dl'))
+    R.privacy[key] = card(id)
+  }
 }
 // --- rendered flow: a panel phase reads passed only with recorded consensus ---------------
 {
@@ -741,6 +749,8 @@ const strings = (node, out = []) => {
   const read = tree => sectionsOf(tree).map(s => {
     const u = find(tree, n => n.type === 'section' && n.props['data-tenant'] === s.tenant)
     const head = find(u.node, n => n.props.className === 'fc-sb-unit-head')
+    const git = head && find(head.node, n => n.props.className === 'fc-sb-git')
+    const unit = unitsOf(u.node)[0]
     return {
       tenant: s.tenant,
       wsState: s.state,
@@ -748,14 +758,26 @@ const strings = (node, out = []) => {
       unit: head ? {
         expanded: head.node.props['aria-expanded'],
         badge: normText(find(head.node, n => n.props.className === 'fc-sb-badge').node),
-        okIcon: !!find(head.node, n => String(n.props.className || '').includes('fc-sb-i--ok')),
+        badgeTone: find(head.node, n => n.props.className === 'fc-sb-badge').node.props['data-tone'],
+        git: git ? [git.node.props['data-git'], git.node.props['data-tone']] : null,
         state: find(u.node, n => n.props.className === 'fc-sb-unit').node.props['data-state'],
-        flow: (unitsOf(u.node)[0] || {}).flow || null,
-        panelStrip: !!find(u.node, n => String(n.props.className || '').includes('fc-sb-panel')),
-        panelIds: findAll(u.node, n => typeof n.props['data-panel'] === 'string').map(h => h.node.props['data-panel']),
+        flow: (unit || {}).flow || null,
+        stage: (unit || {}).stage || null,
+        marks: findAll(u.node, n => n.props.className === 'fc-vf-mark').map(h => [normText(h.node), h.node.props['data-tone']]),
       } : null,
     }
   })
+  // The panel strip lives in the Code stage's detail strip: select it on every open unit and read it.
+  const panels = (m, tree) => {
+    const n = findAll(tree, x => x.props.className === 'fc-sb-unit').length
+    for (let i = 0; i < n; i++) {
+      if (unitNode(tree, i).node.props['data-open'] === 'true') tree = selectStage(m, tree, i, 'code')
+    }
+    return Object.fromEntries(findAll(tree, x => x.type === 'section').map(s => [s.node.props['data-tenant'], {
+      panelStrip: !!find(s.node, n => String(n.props.className || '').split(' ').includes('fc-sb-panel')),
+      panelIds: findAll(s.node, n => typeof n.props['data-panel'] === 'string').map(h => h.node.props['data-panel']),
+    }]))
+  }
   // Opens only collapsed workstreams, so unit default (auto-collapse) state stays observable.
   const openWs = (m, tree) => { for (let i = 0; i < 20; i++) { const h = find(tree, n => n.props['data-action'] === 'toggle-ws' && n.props['aria-expanded'] === 'false'); if (!h) break; fire(h); tree = m.render() } return tree }
   const cases = { absent: () => [], unknown: (T, k) => [rec(T, k, 'maybe')], pass: (T, k) => [rec(T, k, 'pass')] }
@@ -765,7 +787,8 @@ const strings = (node, out = []) => {
     const decisions = [...rows(`acme-api-pr-${name}`, 'pr'), ...rows(`acme-api-local-${name}`, 'local')]
     const m = mount(cards, decisions)
     const first = read(m.render())
-    R.unitPanel[name] = { initial: first, opened: read(openWs(m, m.render())) }
+    const opened = read(openWs(m, m.render()))
+    R.unitPanel[name] = { initial: first, opened, panels: panels(m, m.render()) }
   }
   // Successive same-phase panels in one round: only the newest (governing) panel counts.
   const succWs = T => {
@@ -791,8 +814,7 @@ const strings = (node, out = []) => {
     const m = mount(succWs(T), rows(T))
     const first = read(m.render())[0]
     const opened = read(openWs(m, m.render()))[0]
-    const tree = m.render()
-    R.successive[name] = { initial: first, opened, chip: (find(tree, n => n.props.className === 'fc-sb-prs') ? findAll(find(tree, n => n.props.className === 'fc-sb-prs').node, n => typeof n.props['data-state'] === 'string').map(h => h.node.props['data-state']) : []), newId: `vp_new${T.length}` }
+    R.successive[name] = { initial: first, opened, panel: panels(m, m.render())[T], newId: `vp_new${T.length}` }
   }
 }
 
@@ -844,26 +866,22 @@ const strings = (node, out = []) => {
     c({ id: 'sd', tenant: T, phase: 'verify-diff', status: 'running', title: '[verify-diff] sd', pr, parents: ['si'], at: 2 }),
     c({ id: 'sb', tenant: T, phase: 'verify-blackbox', status: 'ready', title: '[verify-blackbox] sb', pr, parents: ['si'], at: 3 }),
   ])
-  const live = node => {
-    const spins = findAll(node, n => String(n.props.className || '').split(' ').includes('fc-sb-spin')).length
-    const flowSpins = findAll(node, n => n.props.className === 'fc-vf-spin').length
-    const liveDots = findAll(node, n => n.props.className === 'fc-sb-dot' && n.props['data-status'] === 'running' && n.props['data-calm'] !== 'true').length
-    return { spins, flowSpins, liveDots, total: spins + flowSpins + liveDots }
-  }
+  // Running cues: the tile's 1px sweep + breathing dot only; never a rotating spinner.
+  const live = node => ({
+    sweeps: findAll(node, n => n.props.className === 'fc-vf-sweep').length,
+    spins: findAll(node, n => /(?:^|\s)fc-(?:sb-|vf-)?spin(?:\s|$)/.test(String(n.props.className || ''))).length,
+    runTiles: findAll(node, n => n.props.className === 'fc-vf-tile' && n.props['data-tone'] === 'run').map(h => h.node.props['data-node']),
+  })
   const unitView = tree => {
     const u = find(tree, n => n.props.className === 'fc-sb-unit').node
     const head = find(u, n => n.props.className === 'fc-sb-unit-head').node
-    const ico = find(head, n => n.props.className === 'fc-sb-unit-ico').node
-    return {
-      open: u.props['data-open'],
-      unit: live(u),
-      head: live(head),
-      calmHead: !!find(ico, n => n.props.className === 'fc-sb-rdot'),
-      spotDots: findAll(u, n => n.props.className === 'fc-sb-dot').map(h => [h.node.props['data-status'], h.node.props['data-calm'] ?? null, h.node.props['aria-label']]),
-    }
+    const git = find(head, n => n.props.className === 'fc-sb-git').node
+    return { open: u.props['data-open'], unit: live(u), head: live(head), git: [git.props['data-git'], git.props['data-tone']], badge: normText(find(head, n => n.props.className === 'fc-sb-badge').node) }
   }
   let tree = m.render()
   R.spinner = { expanded: unitView(tree) }
+  tree = selectStage(m, tree, 0, 'code')
+  R.spinner.spotDots = findAll(find(tree, n => n.props.className === 'fc-sb-detail').node, n => n.props.className === 'fc-sb-dot').map(h => [h.node.props['data-status'], h.node.props['data-calm'] ?? null, h.node.props['aria-label']])
   fire(find(tree, n => n.props['data-action'] === 'toggle-unit')); tree = m.render()
   R.spinner.collapsed = unitView(tree)
 }
@@ -884,35 +902,34 @@ const strings = (node, out = []) => {
   const merged = [{ id: 'mm90', tenant: T, decision: 'merge_pr', phase: 'merge', result: 'merged', why: 'PR #90 merged', ts: '2026-11-30T00:00:00Z', evidence: { pr_number: 90, url: 'https://github.com/acme/api/pull/90' }, repo_slug: 'acme-api' }]
   const m = mount(cards, merged)
   const tree = expandDisclosures(m, m.render())
-  const icons = node => findAll(node, n => n.type === 'svg' && typeof n.props['data-icon'] === 'string').map(h => h.node.props['data-icon'])
+  const gitOf = node => { const g = find(node, n => n.props.className === 'fc-sb-git'); return g ? [g.node.props['data-git'], g.node.props['data-tone']] : null }
   const byUnit = n => find(tree, x => x.props.className === 'fc-sb-unit' && x.props['data-unit'] === `pr:acme/api#${n}`).node
   const flowOf = u => {
     const f = find(u, n => n.props.className === 'fc-vf').node
-    const rail = find(f, n => n.props.className === 'fc-vf-rail')
+    const retry = find(f, n => n.props.className === 'fc-vf-retry')
     return {
       type: f.type, role: f.props.role, retry: f.props['data-retry'] ?? null, held: f.props['data-held'] ?? null,
-      nodes: findAll(f, n => typeof n.props['data-node'] === 'string').map(h => [h.node.props['data-node'], h.node.props['data-state'], icons(h.node)]),
-      pill: normText(find(f, n => n.props.className === 'fc-vf-pill').node),
-      rail: rail ? rail.node.props['data-from'] : null,
-      stretch: findAll(f, n => n.type === 'svg' && n.props.preserveAspectRatio === 'none').map(h => h.node.props.viewBox),
-      fixed: findAll(f, n => n.type === 'svg' && n.props.preserveAspectRatio !== 'none').map(h => [h.node.props.className, h.node.props.viewBox]),
+      nodes: findAll(f, n => typeof n.props['data-node'] === 'string').map(h => [h.node.props['data-node'], h.node.props['data-state'], h.node.props['data-tone']]),
+      chip: retry ? normText(retry.node) : null,
       grid: (Array.isArray(f.props.children) ? f.props.children : []).filter(Boolean).map(ch => ch.props['data-node'] || ch.props.className),
-      ai: findAll(find(f, n => n.props.className === 'fc-vf-ai').node, n => typeof n.props['data-node'] === 'string').map(h => h.node.props['data-node']),
-      checks: findAll(f, n => n.props.className === 'fc-vf-checks').length,
+      split: findAll(find(f, n => n.props.className === 'fc-vf-split').node, n => typeof n.props['data-node'] === 'string').map(h => h.node.props['data-node']),
+      checks: findAll(f, n => String(n.props.className || '').split(' ').includes('fc-vf-checks')).length,
       labels: findAll(f, n => n.props.className === 'fc-vf-l').map(h => normText(h.node)),
-      subs: findAll(f, n => n.props.className === 'fc-vf-sub').map(h => normText(h.node)),
+      subs: findAll(f, n => String(n.props.className || '').split(' ').includes('fc-vf-sub')).map(h => normText(h.node)),
+      gate: gitOf(find(f, n => n.props['data-node'] === 'gate').node),
+      svgs: findAll(f, n => n.type === 'svg').map(h => [h.node.props.className, h.node.props.viewBox]),
     }
   }
-  const headIcons = n => icons(find(byUnit(n), x => x.props.className === 'fc-sb-unit-head').node)
-  const chips = findAll(tree, n => n.props.className === 'fc-sb-prchip').map(h => [h.node.props['data-pr'], h.node.props['data-state'], normText(h.node), icons(h.node)])
+  const headGit = n => gitOf(find(byUnit(n), x => x.props.className === 'fc-sb-unit-head').node)
   const classes = findAll(tree, n => typeof n.props.className === 'string').flatMap(h => h.node.props.className.split(' '))
   R.icons = {
-    chips, merged: { head: headIcons(90), flow: flowOf(byUnit(90)) }, passed: { head: headIcons(91), flow: flowOf(byUnit(91)) },
+    merged: { head: headGit(90), flow: flowOf(byUnit(90)) }, passed: { head: headGit(91), flow: flowOf(byUnit(91)) },
     barrier: strings(tree).filter(s => /barrier/i.test(s)),
     roundPills: classes.filter(k => k === 'fc-sb-round' || k === 'fc-sb-prround'),
     heads: findAll(tree, n => n.props.className === 'fc-sb-unit-head').map(h => normText(h.node)),
-    hist: findAll(tree, n => n.props['data-action'] === 'toggle-history').map(h => normText(h.node)),
   }
+  const t2 = selectStage(m, tree, 'pr:acme/api#90', 'history')
+  R.icons.hist = findAll(t2, n => n.props.className === 'fc-sb-detail').map(h => normText(find(h.node, x => x.props.className === 'fc-sb-detail-t').node))
 }
 // --- build vocabulary: display copy says build, wire slugs stay implement -----------------
 {
@@ -928,11 +945,10 @@ const strings = (node, out = []) => {
   trailState = { data: { decisions: [] }, isLoading: false, isError: false }
   const storage = makeStorage({ 'sidebar.scope': 'all' })
   const m = mountPane({ storage, focused: null })
-  let tree = expandDisclosures(m, m.render())
+  const tree = expandDisclosures(m, selectStage(m, expandDisclosures(m, m.render()), 0, 'build'))
   const unit = find(tree, n => n.props.className === 'fc-sb-unit').node
   const flow = find(unit, n => n.props.className === 'fc-vf').node
   const spot = find(unit, n => n.type === 'article' && n.props['data-id'] === 'bi2').node
-  const sel = find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase').node
   const textNodes = (node, out = []) => {
     if (node == null || typeof node === 'boolean') return out
     if (typeof node !== 'object') { out.push(String(node)); return out }
@@ -949,21 +965,15 @@ const strings = (node, out = []) => {
     unitAria: findAll(unit, n => typeof n.props['aria-label'] === 'string' && n.props['aria-label'].startsWith('PR #12')).map(h => h.node.props['aria-label']),
     flowAria: flow.props['aria-label'],
     implNode: (() => { const h = find(flow, n => n.props['data-node'] === 'build').node; return { state: h.props['data-state'], text: normText(h) } })(),
-    hist: findAll(unit, n => n.props.className === 'fc-sb-hrow').map(h => {
+    hist: findAll(find(expandDisclosures(m, selectStage(m, tree, 0, 'history')), n => n.props.className === 'fc-sb-unit').node, n => n.props.className === 'fc-sb-hrow').map(h => {
       const b = find(h.node, n => typeof n.props['aria-label'] === 'string').node
       return { id: h.node.props['data-id'], kind: normText(find(h.node, n => n.props.className === 'fc-sb-k').node), aria: b.props['aria-label'] }
     }),
     spotPhaseTags: findAll(spot, n => typeof n.props['data-phase'] === 'string').length,
     spotTitle: normText(find(spot, n => n.type === 'h4').node),
-    options: findAll(sel, n => n.type === 'option').map(h => [h.node.props.value, normText(h.node)]),
     // Raw Kanban card titles (`[implement] ...`) are backend prose and stay verbatim in tooltips.
     leaks: textNodes(tree).filter(t => !cards.some(k => k.title === t) && /\bimpl(ement(ing|ation|er)?)?\b/i.test(t)),
   }
-  sel.props.onChange({ target: { value: 'implement' } })
-  tree = m.render()
-  R.vocab.filtered = { stored: storage.data['sidebar.phase'], value: find(tree, n => n.type === 'select' && n.props['data-filter'] === 'phase').node.props.value, cards: findAll(tree, isCardNode).map(h => h.node.props['data-id']).sort() }
-  const m2 = mountPane({ storage, focused: null })
-  R.vocab.restored = find(m2.render(), n => n.type === 'select' && n.props['data-filter'] === 'phase').node.props.value
 }
 // --- glossary spotlight: no phase pills, parallel verify rows read Code Check / Behavior Check ---
 {
@@ -978,24 +988,30 @@ const strings = (node, out = []) => {
     c({ id: 'gb2', tenant: T, phase: 'verify-blackbox', status: 'running', title: '[verify:blackbox] omnim-ai/factonio#76', pr, parents: ['gi2'], at: 6 }),
   ]
   const m = mount(cards)
-  const tree = expandDisclosures(m, m.render(), { cards: true })
-  const unit = find(tree, n => n.props.className === 'fc-sb-unit').node
-  const spot = find(unit, n => n.props.className === 'fc-sb-spot').node
+  let tree = expandDisclosures(m, m.render(), { cards: true })
   const row = h => {
     const h4 = find(h.node, n => n.type === 'h4').node
     const tags = findAll(h.node, n => typeof n.props['data-phase'] === 'string').map(t => [t.node.props['data-phase'], normText(t.node)])
     return { id: h.node.props['data-id'], title: normText(h4), hover: h4.props.title, tags }
   }
-  const articles = findAll(tree, n => n.type === 'article')
-  const spotIds = new Set(findAll(spot, n => n.type === 'article').map(h => h.node.props['data-id']))
+  // Stage detail strips (the A2 spotlight): the Code and Behavior tiles' current-round cards.
+  const detailRows = stage => {
+    tree = selectStage(m, tree, 0, stage)
+    const d = find(tree, n => n.props.className === 'fc-sb-detail').node
+    return { rows: findAll(d, n => n.type === 'article').map(row), calm: findAll(d, n => n.props.className === 'fc-sb-dot').map(h => h.node.props['data-calm'] ?? null) }
+  }
+  const code = detailRows('code')
+  const behavior = detailRows('behavior')
+  tree = expandDisclosures(m, selectStage(m, tree, 0, 'history'), { cards: true })
+  const spotIds = new Set([...code.rows, ...behavior.rows].map(r => r.id))
   R.gloss = {
-    spot: findAll(spot, n => n.type === 'article').map(row),
-    spotCalm: findAll(spot, n => n.props.className === 'fc-sb-dot').map(h => h.node.props['data-calm'] ?? null),
-    outside: articles.filter(h => !spotIds.has(h.node.props['data-id'])).map(row),
+    spot: [...code.rows, ...behavior.rows],
+    spotCalm: [...code.calm, ...behavior.calm],
+    outside: findAll(tree, n => n.type === 'article').filter(h => !spotIds.has(h.node.props['data-id'])).map(row),
     histKinds: findAll(tree, n => n.props.className === 'fc-sb-k').map(h => normText(h.node)),
   }
   const m2 = mount(cards)
-  const collapsedHist = expandDisclosures(m2, m2.render())
+  const collapsedHist = expandDisclosures(m2, selectStage(m2, expandDisclosures(m2, m2.render()), 0, 'history'))
   R.gloss.hist = findAll(collapsedHist, n => n.props.className === 'fc-sb-hrow').map(h => [h.node.props['data-id'], normText(find(h.node, n => n.props.className === 'fc-sb-k').node), find(h.node, n => typeof n.props['aria-label'] === 'string').node.props['aria-label']])
 }
 console.log(JSON.stringify(R))
@@ -1020,13 +1036,15 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
     def setUpClass(cls):
         cls.r = run_render()
 
-    def test_spotlight_holds_only_current_round_cards(self):
+    def test_stage_detail_strips_hold_only_current_round_cards(self):
         s = self.r["spot"]
-        self.assertEqual(s["ids"], ["i2"])
-        self.assertEqual(s["idsAfter"], ["i2"])
+        # A running unit stays calm: no detail strip opens by itself.
+        self.assertIsNone(s["initial"])
         self.assertIn("Build running; Code Check queued; Behavior Check queued", s["flow"])
+        self.assertEqual(s["stages"], {"build": ["build", ["i2"]], "code": ["code", []], "behavior": ["behavior", []], "gate": ["gate", []]})
+        # Earlier rounds live only in round history, grouped by round.
         self.assertEqual(s["history"], [["Round 1", ["i1", "d1", "b1"]]])
-        self.assertEqual(s["parity"], {"rendered": ["b1", "d1", "i1", "i2"], "all": "4"})
+        self.assertEqual(s["parity"], ["b1", "d1", "i1", "i2"], "every card stays reachable from the spine")
 
     def test_flow_reports_panel_pass_only_with_recorded_consensus(self):
         p = self.r["panelFlow"]
@@ -1037,7 +1055,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
     def test_disclosure_ids_are_unique_across_initiatives(self):
         ids = self.r["ids"]
         self.assertEqual(ids["dup"], [])
-        self.assertEqual((ids["units"], ids["hist"]), (4, 4))
+        self.assertEqual((ids["units"], ids["details"]), (4, 4))
         self.assertTrue(ids["controls"])
         for ctl in ids["controls"]:
             self.assertEqual((ctl["inSection"], ctl["global"]), (1, 1), ctl)
@@ -1045,7 +1063,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
     def test_disclosure_ids_are_injective_for_lossy_branch_and_tenant_tuples(self):
         inj = self.r["inj"]
         self.assertEqual(inj["dup"], [])
-        self.assertEqual((inj["units"], inj["hist"], inj["frames"]), (12, 12, 3))
+        self.assertEqual((inj["units"], inj["details"], inj["frames"]), (12, 12, 3))
         self.assertEqual(inj["collapsed"], [])
         self.assertGreaterEqual(len(inj["controls"]), 12 + 12 + 3)
         for ctl, n in inj["controls"]:
@@ -1061,28 +1079,31 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
                     self.assertEqual((ws["wsState"], ws["wsExpanded"]), ("active", "true"))
                     self.assertIsNotNone(u)
                     self.assertNotEqual(u["state"], "done")
-                    self.assertNotEqual(u["badge"], "Passed")
                     self.assertEqual(u["badge"], "Pending")
-                    self.assertFalse(u["okIcon"])
+                    self.assertEqual(u["git"][1], "muted", "never the green done tone")
                     self.assertEqual(u["expanded"], "true")
-                    self.assertTrue(u["panelStrip"])
                     self.assertIn("Code Check queued", u["flow"])
                     self.assertNotIn("Code Check passed", u["flow"])
-                    gate = "Publish waiting" if "-local-" in ws["tenant"] else "Merge Gate waiting"
+                    gate = "Publish PR waiting" if "-local-" in ws["tenant"] else "Merge Gate waiting"
                     self.assertIn(gate, u["flow"])
+                    # Lane glyphs on the Code tile; the panel strip opens in the Code detail strip.
+                    self.assertEqual(u["marks"], [["anthropic ✓", "ok"], ["openai ✓", "ok"]])
+                    self.assertTrue(up[case]["panels"][ws["tenant"]]["panelStrip"])
 
     def test_recorded_panel_pass_unit_header_passes_and_pr_unit_collapses(self):
         p = self.r["unitPanel"]["pass"]
         by = {ws["tenant"]: ws for ws in p["opened"]}
         pr = by["acme-api-pr-pass"]["unit"]
-        self.assertEqual((pr["state"], pr["badge"], pr["okIcon"], pr["expanded"]), ("done", "Passed", True, "false"))
-        self.assertIsNone(pr["flow"])  # collapsed: the flow chart is not mounted
+        self.assertEqual((pr["state"], pr["badge"], pr["git"], pr["expanded"]), ("done", "Passed", ["pr", "ok"], "false"))
+        self.assertIsNone(pr["flow"])  # folded: the spine is not mounted
         init = {ws["tenant"]: ws for ws in p["initial"]}
         self.assertEqual(init["acme-api-pr-pass"]["wsExpanded"], "false")  # completed initiative collapses
         loc = by["acme-api-local-pass"]["unit"]
-        self.assertEqual((loc["state"], loc["badge"], loc["okIcon"], loc["expanded"]), ("human", "Ready", False, "true"))
+        # Ready to publish: the amber human-action tone on badge and branch icon, never green.
+        self.assertEqual((loc["state"], loc["badge"], loc["badgeTone"], loc["git"], loc["expanded"]), ("human", "Ready to publish", "warn", ["branch", "warn"], "true"))
         self.assertIn("Code Check passed", loc["flow"])
-        self.assertIn("Publish ready", loc["flow"])
+        self.assertIn("Publish PR ready", loc["flow"])
+        self.assertEqual(loc["stage"], "gate", "the Publish PR stage opens its detail strip by itself")
 
     def test_superseded_same_phase_panel_never_holds_rendered_unit(self):
         for case in ("reject-pass", "inconclusive-pass", "pending-pass"):
@@ -1090,76 +1111,70 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual((r["initial"]["wsState"], r["initial"]["wsExpanded"]), ("completed", "false"))
                 u = r["opened"]["unit"]
-                self.assertEqual((u["state"], u["badge"], u["okIcon"], u["expanded"]), ("done", "Passed", True, "false"))
-                self.assertEqual(r["chip"], ["open"])
+                self.assertEqual((u["state"], u["badge"], u["git"], u["expanded"]), ("done", "Passed", ["pr", "ok"], "false"))
 
     def test_governing_same_phase_panel_fails_closed_rendered(self):
-        for case, badge in (("reject-pending", "Pending"), ("reject-reject", "Rejected")):
+        for case, badge, tone, stage in (("reject-pending", "Pending", "muted", None), ("reject-reject", "Rejected", "bad", "code")):
             r = self.r["successive"][case]
             with self.subTest(case=case):
                 self.assertNotEqual(r["initial"]["wsState"], "completed")
                 self.assertEqual(r["initial"]["wsExpanded"], "true")
                 u = r["initial"]["unit"]
-                self.assertEqual((u["badge"], u["expanded"], u["okIcon"]), (badge, "true", False))
+                self.assertEqual((u["badge"], u["expanded"], u["git"][1]), (badge, "true", tone))
                 self.assertNotEqual(u["state"], "done")
-                self.assertEqual(u["panelIds"], [r["newId"]])  # the strip shows the governing panel only
-        self.assertEqual(self.r["successive"]["reject-reject"]["chip"], ["reject"])
-        self.assertEqual(self.r["successive"]["reject-pending"]["chip"], ["open"])
+                # A rejected Code Check opens its own detail strip; a pending one stays calm.
+                self.assertEqual(u["stage"], stage)
+                self.assertEqual(r["panel"]["panelIds"], [r["newId"]])  # the strip shows the governing panel only
 
-    def test_expanded_running_unit_has_exactly_one_live_spinner(self):
+    def test_running_unit_uses_one_calm_sweep_and_no_spinner(self):
         e = self.r["spinner"]["expanded"]
         self.assertEqual(e["open"], "true")
-        self.assertEqual(e["unit"], {"spins": 0, "flowSpins": 1, "liveDots": 0, "total": 1}, "only the pipeline's active node spins")
-        self.assertTrue(e["calmHead"])
-        self.assertIn(["running", "true", "Status: running"], e["spotDots"], "calm spotlight dot keeps its status label")
+        # Only the running Code tile animates (1px sweep + breathing dot); nothing rotates.
+        self.assertEqual(e["unit"], {"sweeps": 1, "spins": 0, "runTiles": ["code"]})
+        self.assertEqual((e["git"], e["badge"]), (["pr", "run"], "Verifying"))
+        self.assertIn(["running", "true", "Status: running"], self.r["spinner"]["spotDots"], "calm detail-strip dot keeps its status label")
 
-    def test_collapsed_running_unit_keeps_its_header_spinner(self):
+    def test_folded_running_unit_reads_running_from_its_git_icon_and_badge(self):
         c = self.r["spinner"]["collapsed"]
         self.assertEqual(c["open"], "false")
-        self.assertEqual(c["head"]["spins"], 1)
-        self.assertFalse(c["calmHead"])
-        self.assertEqual(c["unit"]["total"], 1)
+        self.assertEqual(c["unit"], {"sweeps": 0, "spins": 0, "runTiles": []})
+        self.assertEqual((c["git"], c["badge"]), (["pr", "run"], "Verifying"))
 
-    def test_merged_states_use_git_merge_icon_and_done_steps_keep_check(self):
+    def test_merged_states_use_git_merge_icon_and_done_stages_stay_green(self):
         ic = self.r["icons"]
-        self.assertIn(["90", "merged", "#90", ["merge"]], ic["chips"])
-        self.assertIn(["91", "open", "#91", []], ic["chips"])
-        self.assertEqual(ic["merged"]["head"], ["merge"])
-        self.assertEqual(ic["passed"]["head"], ["check"])
+        self.assertEqual(ic["merged"]["head"], ["merge", "ok"])
+        self.assertEqual(ic["passed"]["head"], ["pr", "ok"])
         self.assertEqual(ic["merged"]["flow"]["nodes"], [
-            ["build", "done", ["check"]], ["code", "done", ["check"]], ["behavior", "done", ["check"]], ["gate", "merged", ["merge"]],
+            ["build", "done", "ok"], ["code", "done", "ok"], ["behavior", "done", "ok"], ["gate", "merged", "ok"],
         ], "rebase-only merged unit keeps its verified checks")
-        self.assertEqual(ic["passed"]["flow"]["nodes"][3], ["gate", "pending", ["ring"]])
+        self.assertEqual(ic["merged"]["flow"]["gate"], ["merge", "ok"])
+        self.assertEqual(ic["passed"]["flow"]["nodes"][3], ["gate", "pending", "wait"])
+        self.assertEqual(ic["passed"]["flow"]["gate"], ["pr", "muted"])
 
-    def test_no_barrier_divider_and_no_fix_round_pills_outside_the_flow(self):
+    def test_no_barrier_divider_and_retry_count_lives_only_on_the_build_chip(self):
         ic = self.r["icons"]
         self.assertEqual(ic["barrier"], [])
         self.assertEqual(ic["roundPills"], [])
         for head in ic["heads"]:
             self.assertNotRegex(head, r"\b\d+/\d+\b|\u21bb")
-        self.assertEqual(ic["merged"]["flow"]["pill"], "Retry 2")
-        self.assertEqual((ic["merged"]["flow"]["retry"], ic["merged"]["flow"]["rail"]), ("muted", "verify"))
-        self.assertEqual((ic["passed"]["flow"]["retry"], ic["passed"]["flow"]["rail"]), ("muted", "verify"))
-        self.assertIn("Round history · 2 retries", ic["hist"])
+        self.assertEqual(ic["merged"]["flow"]["chip"], "↻ 2")
+        self.assertEqual(ic["passed"]["flow"]["chip"], "↻ 1")
+        self.assertEqual(ic["merged"]["flow"]["retry"], "muted")
+        self.assertEqual(ic["hist"], ["Retry 2"])
 
-    def test_flow_chart_is_a_vertical_grid_with_fixed_size_icons(self):
+    def test_spine_reads_build_then_parallel_split_then_gate(self):
         f = self.r["icons"]["passed"]["flow"]
         self.assertEqual((f["type"], f["role"], f["retry"], f["held"]), ("div", "group", "muted", None))
-        self.assertEqual([n[0] for n in f["nodes"]], ["build", "code", "behavior", "gate"])
-        self.assertEqual(f["stretch"], ["0 0 10 100"], "only the Retry rail stretches")
-        for cls, box in f["fixed"]:
-            self.assertEqual(box, "0 0 12 12", cls)
+        self.assertEqual(f["grid"], ["build", "fc-vf-split", "gate"])
+        self.assertEqual(f["split"], ["code", "behavior"])
+        self.assertEqual(f["checks"], 0, "no Automated Checks stage without a deterministic_verify receipt")
+        self.assertEqual(f["labels"], ["Build", "Code", "Behavior", "Merge Gate"])
+        self.assertEqual(f["subs"], ["waiting"])
+        self.assertEqual(self.r["icons"]["merged"]["flow"]["labels"], ["Build", "Code", "Behavior", "Merged"])
+        # The only SVG on the spine is the 16px semantic Git icon on the gate stage.
+        self.assertEqual(f["svgs"], [["fc-sb-git", "0 0 16 16"]])
 
-    def test_flow_chart_reads_build_then_parallel_checks_then_gate(self):
-        f = self.r["icons"]["passed"]["flow"]
-        self.assertEqual(f["grid"], ["fc-vf-rail", "fc-vf-pill", "build", "fc-vf-link", "fc-vf-fork", "fc-vf-ai", "fc-vf-join", "gate"])
-        self.assertEqual(f["ai"], ["code", "behavior"])
-        self.assertEqual(f["checks"], 0, "no Automated Checks card without a deterministic_verify receipt")
-        self.assertEqual(f["labels"], ["Build", "Code Check", "Behavior Check", "Merge Gate"])
-        self.assertEqual(f["subs"], ["passed", "passed", "waiting"])
-        self.assertEqual(self.r["icons"]["merged"]["flow"]["labels"], ["Build", "Code Check", "Behavior Check", "Merged"])
-
-    def test_spotlight_rows_drop_phase_pills_and_name_parallel_verify_checks(self):
+    def test_detail_rows_drop_phase_pills_and_name_parallel_verify_checks(self):
         g = self.r["gloss"]
         self.assertEqual(g["spot"], [
             {"id": "gd2", "title": "Code Check", "hover": "[verify:diff] omnim-ai/factonio#76", "tags": []},
@@ -1189,22 +1204,17 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
 
     def test_build_vocabulary_on_sidebar_surfaces_keeps_implement_wire_slugs(self):
         v = self.r["vocab"]
+        # An untitled unit shows its ref once.
         self.assertEqual(v["head"], "#12 Building")
         self.assertEqual(v["unitAria"], ["PR #12, untitled, building, Retry 1"])
         self.assertEqual(v["flowAria"], "Pipeline: Build running; Code Check queued; Behavior Check queued; Merge Gate waiting; Retry 1")
-        self.assertEqual(v["implNode"]["state"], "running")
-        self.assertEqual(v["implNode"]["text"], "Build")
+        self.assertEqual(v["implNode"], {"state": "running", "text": "Build ↻ 1"})
         kinds = {h["id"]: h for h in v["hist"]}
         self.assertEqual(kinds["bi1"]["kind"], "BUILD")
         self.assertEqual(kinds["bi1"]["aria"], "BUILD · Build. Show details")
-        self.assertEqual(v["spotPhaseTags"], 0, "spotlight rows drop the redundant phase pill")
+        self.assertEqual(v["spotPhaseTags"], 0, "detail rows drop the redundant phase pill")
         self.assertEqual(v["spotTitle"], "build")
-        self.assertEqual(v["options"], [["all", "All phases"], ["define", "Define"], ["design", "Design"], ["implement", "Build"], ["verify", "Verify"]])
         self.assertEqual(v["leaks"], [])
-        self.assertEqual(v["filtered"]["stored"], "implement")
-        self.assertEqual(v["filtered"]["value"], "implement")
-        self.assertEqual(v["filtered"]["cards"], ["bi1", "bi2"])
-        self.assertEqual(v["restored"], "implement")
 
     def test_private_barrier_strings_never_render(self):
         p = self.r["privacy"]
@@ -1229,7 +1239,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
 
 def _ia_css() -> str:
     src = PLUGIN_JS.read_text(encoding="utf-8")
-    start = src.index("/* Sidebar IA v2 (DESIGN.md")
+    start = src.index("/* Sidebar A2 Calm Signal Spine (DESIGN.md")
     end = src.index("\n`", start)
     return src[start:end]
 
@@ -1245,20 +1255,33 @@ def _rule(css: str, selector: str) -> str:
     return " ".join(bodies)
 
 
+def _container(css: str, query: str) -> str:
+    """The body of one ``@container`` block (one level of nested rules)."""
+    start = css.index(query)
+    depth, i = 0, css.index("{", start)
+    for j in range(i, len(css)):
+        depth += {"{": 1, "}": -1}.get(css[j], 0)
+        if depth == 0:
+            return css[i + 1 : j]
+    raise AssertionError(f"unterminated {query}")
+
+
 class TestSidebarIaV2Styles(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.src = PLUGIN_JS.read_text(encoding="utf-8")
         cls.css = _ia_css()
+        cls.sheet = cls.src[cls.src.index("var STYLES = `") :]
 
     def test_ia_css_uses_theme_tokens_only(self):
         self.assertNotRegex(self.css, r"#[0-9a-fA-F]{3,8}\b")
         self.assertNotRegex(self.css, r"\b(rgb|rgba|hsl|hsla)\(")
         self.assertIn("--fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary))", self.css)
+        for tone, token in (("ok", "var(--ui-success)"), ("bad", "var(--dt-destructive)"), ("warn", "var(--fc-sb-warn)"), ("run", "var(--fc-sb-run)")):
+            self.assertIn(f"--fc-tone: {token}", _rule(self.css, f'.fc-sb [data-tone="{tone}"]'))
 
-    def test_flow_svg_has_no_inline_paint_or_marker_ids(self):
-        # The vertical pipeline block: the bundled pure/pipeline.ts words (VF_WORD .. flowAria) and the
-        # UnitPipeline view module, each delimited by Bun's per-module `// desktop-src/...` banners.
+    def test_spine_source_has_no_inline_paint_marker_ids_or_glyph_literals(self):
+        # pure/pipeline.ts words + the UnitPipeline view, each delimited by Bun's module banners.
         def module(path):
             start = self.src.index(f"// desktop-src/{path}\n")
             return self.src[start:self.src.index("\n// desktop-src/", start + 1)]
@@ -1270,85 +1293,98 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertNotRegex(flow_src, r"\b(fill|stroke)\s*:\s*['\"]")
         self.assertNotIn("marker", flow_src)
         self.assertNotRegex(flow_src, r"\bid\s*:")
+        # Retry chip and lane glyphs come from the pure core (retryChip / laneMarks), never inline.
         self.assertNotRegex(flow_src, r"[\u21bb\u2713\u2715\u2717\u25cb]")
 
-    def test_reduced_motion_disables_every_ia_animation(self):
-        animated = set(re.findall(r"([.\w\-\[\]=\"\s]+?)\s*\{[^}]*\banimation:\s*fc-sb", self.css))
-        self.assertTrue(animated, "expected IA v2 animations")
+    def test_reduced_motion_disables_every_sidebar_animation(self):
+        animated = set(re.findall(r"([^{}]+?)\s*\{[^}]*\banimation:\s*fc-sb", self.css))
+        self.assertTrue(animated, "expected spine animations")
         rm = self.css[self.css.index("@media (prefers-reduced-motion: reduce)"):]
-        for sel in (".fc-sb-spin", ".fc-vf-spin", '.fc-vf[data-retry="active"] .fc-vf-rail path'):
-            self.assertRegex(rm, re.escape(sel) + r"\s*\{[^}]*animation:\s*none")
+        for sel in (".fc-sb .fc-vf-stage::before", ".fc-sb .fc-vf-tile::before", ".fc-sb .fc-vf-dot", ".fc-sb .fc-sb-sdot", ".fc-sb .fc-vf-sweep::after"):
+            self.assertIn(sel, rm)
+        self.assertRegex(rm, r"\.fc-sb \.fc-sb-dot\[data-status=\"running\"\] \{[^}]*animation: none")
         for sel in animated:
-            cls = re.findall(r"\.fc-(?:sb|vf)-[\w-]+", sel)[0]
-            self.assertIn(cls, rm, f"{sel.strip()} animates without a reduced-motion fallback")
+            for cls in re.findall(r"\.fc-(?:sb|vf)-[\w-]+", sel):
+                if cls in (".fc-sb-sdot", ".fc-vf-dot", ".fc-vf-stage", ".fc-vf-split", ".fc-vf-tile", ".fc-vf-sweep", ".fc-sb-dot"):
+                    self.assertIn(cls, rm, f"{sel.strip()} animates without a reduced-motion fallback")
 
-    def test_polish_retry_cues_are_amber(self):
-        self.assertIn("var(--fc-sb-warn-text)", _rule(self.css, '.fc-vf[data-retry="active"] .fc-vf-pill'))
-        self.assertRegex(self.src, r"['\"]fc-sb-tag fc-sb-fixtag['\"],\s*['\"]data-tone['\"]: ['\"]warn['\"]")
-        self.assertIn("var(--fc-sb-warn)", _rule(self.css, '.fc-vf[data-retry="active"]'))
-        self.assertIn("stroke: var(--rail-c)", _rule(self.css, '.fc-vf[data-retry="active"] .fc-vf-rail path'))
+    def test_spine_is_a_static_hairline_without_glow_or_pulse_rings(self):
+        rail = _rule(self.css, ".fc-vf::before")
+        self.assertIn("width: 1.5px", rail)
+        self.assertNotIn("animation", rail)
+        self.assertNotIn("box-shadow", rail)
+        self.assertNotRegex(self.css, r"\.fc-vf[^{}]*\{[^}]*box-shadow: 0 0 \d", "no glow halos on the spine")
+        dot = _rule(self.css, ".fc-vf-stage::before")
+        self.assertIn("border-radius: 999px", dot)
+        self.assertNotIn("box-shadow", dot)
 
-    def test_polish_publish_cta_is_solid_accent(self):
-        pub = _rule(self.css, ".fc-sb .fc-sb-pub")
+    def test_code_behavior_tiles_and_running_sweep(self):
+        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", _rule(self.css, ".fc-vf-split"))
+        tile = _rule(self.css, ".fc-vf-tile")
+        self.assertIn("border-left: 2.5px solid var(--fc-tone, var(--ui-stroke-secondary))", tile)
+        self.assertIn("height: 1px", _rule(self.css, ".fc-vf-sweep"))
+        self.assertIn("animation: fc-sb-sweep", _rule(self.css, ".fc-vf-sweep::after"))
+        self.assertIn("color: var(--fc-tone, var(--ui-text-secondary))", _rule(self.css, ".fc-vf-mark b"))
+
+    def test_narrow_pane_stacks_tiles_with_a_spine_dot_per_tile(self):
+        narrow = _container(self.css, "@container fc-sb (max-width: 270px)")
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", _rule(narrow, ".fc-vf-split"))
+        self.assertIn("display: none", _rule(narrow, ".fc-vf-split::before"), "no floating dot in the gap")
+        per_tile = _rule(narrow, ".fc-vf-tile::before")
+        self.assertIn("top: 50%", per_tile)
+        self.assertIn("border-radius: 999px", per_tile)
+
+    def test_expanded_unit_header_stacks_a_two_line_title_at_380px(self):
+        q = _container(self.css, "@container fc-sb (max-width: 380px)")
+        self.assertIn("-webkit-line-clamp: 2", _rule(q, '.fc-sb-unit[data-open="true"] .fc-sb-unit-title'))
+        self.assertIn("flex-direction: column", _rule(q, '.fc-sb-unit[data-open="true"] .fc-sb-unit-main'))
+
+    def test_compact_header_hides_dashboard_label_at_270px(self):
+        self.assertIn("@container fc-sb (max-width: 270px) { .fc-sb-dash-l { display: none; } }", self.sheet)
+        self.assertIn("background: var(--fc-sb-warn, var(--fc-warn))", _rule(self.sheet, ".fc-sb-hot"))
+
+    def test_retry_chip_is_amber_and_muted_once_resolved(self):
+        chip = _rule(self.css, ".fc-vf-retry")
+        self.assertIn("var(--fc-sb-warn-text)", chip)
+        self.assertIn("var(--fc-sb-warn) 12%", chip)
+        self.assertIn("var(--ui-text-secondary)", _rule(self.css, '.fc-vf-retry[data-state="muted"]'))
+
+    def test_publish_cta_is_solid_accent_with_accent_free_disabled_state(self):
+        pub = _rule(self.css, ".fc-sb .fc-sb-btn.fc-sb-btn--primary")
         self.assertIn("background: var(--ui-accent)", pub)
+        self.assertIn("color: var(--ui-on-accent, var(--ui-bg-chrome))", pub)
+        off = _rule(self.css, ".fc-sb .fc-sb-btn.fc-sb-btn--primary:disabled")
+        self.assertNotIn("accent", off)
         self.assertIn("var(--ui-text-primary)", _rule(self.css, ".fc-sb-pub-note"))
 
-    def test_removed_barrier_and_round_pill_styles_stay_gone(self):
-        for sel in (".fc-sb-flow-barrier", ".fc-sb-round", ".fc-sb-prround"):
-            self.assertNotIn(sel, self.css)
-            self.assertNotIn(sel.lstrip("."), self.src)
+    def test_removed_ia_v2_styles_stay_gone(self):
+        for sel in (".fc-sb-flow-barrier", ".fc-sb-round", ".fc-sb-prround", ".fc-sb-stat", ".fc-sb-rdot", ".fc-vf-spin", ".fc-vf-rail", ".fc-sb-ws-labelrow", ".fc-sb-report"):
+            self.assertNotIn(sel + " ", self.sheet)
+            self.assertNotIn(sel + "{", self.sheet)
         self.assertNotIn("BARRIER", self.src)
         self.assertNotIn("loopWarn", self.src)
 
-    def test_vertical_flow_caps_wide_panes_without_scaling_type_or_icons(self):
-        flow = _rule(self.css, ".fc-vf")
-        for want in ("display: grid", "grid-template-columns: minmax(0, 1fr)", "max-width: 420px", "min-width: 0"):
-            self.assertIn(want, flow)
-        self.assertIn("grid-template-columns: 10px minmax(0, 1fr)", _rule(self.css, ".fc-vf[data-retry]"))
-        self.assertIn("font-size: 11.5px", _rule(self.css, ".fc-vf-node"))
-        self.assertIn("white-space: nowrap", _rule(self.css, ".fc-vf-l"))
-        self.assertNotIn("ellipsis", _rule(self.css, ".fc-vf-l"), "Merged / Behavior Check never truncate")
-        self.assertIn("width: 12px; height: 12px", _rule(self.css, ".fc-vf-node .fc-sb-i"))
-        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", _rule(self.css, ".fc-vf-ai"))
-        self.assertIn("vector-effect: non-scaling-stroke", _rule(self.css, ".fc-vf-rail path"))
-        self.assertIn("container: fc-unit / inline-size", _rule(self.css, ".fc-sb-unit-body"))
-        self.assertIn("@container fc-unit (min-width: 400px)", self.css)
+    def test_held_checks_use_status_tokens(self):
+        self.assertIn("var(--dt-destructive) 65%", _rule(self.css, '.fc-vf[data-held="fail"] .fc-vf-split::before'))
+        self.assertIn("var(--fc-sb-warn) 70%", _rule(self.css, '.fc-vf[data-held="pending"] .fc-vf-split::before'))
+        self.assertIn("border-style: dashed", _rule(self.css, '.fc-vf-tile[data-state="held"]'))
+        self.assertIn("var(--dt-destructive)", _rule(self.css, '.fc-vf-ck[data-state="fail"] > .fc-sb-i'))
+        self.assertIn("var(--fc-sb-warn-text)", _rule(self.css, '.fc-vf-ck[data-state="pending"] > .fc-sb-i'))
 
-    def test_held_fork_and_automated_checks_card_use_status_tokens(self):
-        self.assertIn("var(--dt-destructive) 65%", _rule(self.css, '.fc-vf[data-held="fail"] > .fc-vf-fork'))
-        self.assertIn("var(--fc-sb-warn) 70%", _rule(self.css, '.fc-vf[data-held="pending"] > .fc-vf-fork'))
-        self.assertIn("display: none", _rule(self.css, ".fc-vf[data-held] > .fc-vf-fork .fc-vf-head"))
-        self.assertIn("border-style: dashed", _rule(self.css, '.fc-vf-node[data-state="held"]'))
-        self.assertIn("var(--fc-sb-success-text)", _rule(self.css, '.fc-vf-node[data-state="fast"] .fc-vf-sub'))
-        self.assertIn("var(--dt-destructive) 50%", _rule(self.css, '.fc-vf-checks[data-status="fail"]'))
-        self.assertIn("var(--fc-sb-warn) 52%", _rule(self.css, '.fc-vf-checks[data-status="pending"]'))
-        self.assertIn("border-style: dashed", _rule(self.css, '.fc-vf-checks[data-status="skipped"]'))
-        for state in ("attention", "needs_input", "human"):
-            self.assertIn("--fc-sb-unit-bg: color-mix(in srgb,", _rule(self.css, f'.fc-sb-unit[data-state="{state}"]'))
-        self.assertIn("min-width: 48px", _rule(self.css, ".fc-sb-hrow .fc-sb-k"))
-        self.assertNotIn(".fc-sb-flow", self.css)
-
-    def test_calm_running_cues_never_animate(self):
+    def test_calm_running_dots_breathe_instead_of_rotating(self):
         calm = _rule(self.css, '.fc-sb-dot[data-status="running"][data-calm="true"]')
-        self.assertIn("animation: none", calm)
-        self.assertIn("background: var(--ui-accent)", calm)
-        self.assertIn("animation: none", _rule(self.css, '.fc-sb-unit[data-open="true"] .fc-sb-spot .fc-sb-dot[data-status="running"]'))
-        self.assertIn("animation: none", _rule(self.css, ".fc-sb-rdot"))
+        self.assertIn("animation: fc-sb-breath", calm)
+        self.assertIn("background: var(--fc-sb-run)", calm)
 
-    def test_git_merge_icon_is_a_12px_stroke_svg(self):
-        self.assertRegex(self.src, r"merge: ['\"]M3 10\.5V4\.5a4\.5 4\.5 0 0 0 4\.5 4\.5")
-        self.assertRegex(self.src, r"['\"]data-icon['\"]: name\b")
-        self.assertIn("width: 12px; height: 12px", _rule(self.css, 'svg.fc-sb-i[data-icon="merge"]'))
+    def test_git_icons_are_semantic_16px_stroke_svgs(self):
+        self.assertIn("color: var(--fc-tone, var(--ui-text-tertiary))", _rule(self.css, ".fc-sb-git"))
+        self.assertRegex(self.src, r"['\"]data-git['\"]: \w+")
+        self.assertRegex(self.src, r"viewBox: ['\"]0 0 16 16['\"]")
 
-    def test_polish_narrow_pane_branch_cap_and_short_panel_summary(self):
-        self.assertIn("max-width: 38%", _rule(self.css, ".fc-sb-branch"))
-        self.assertIn("text-overflow: ellipsis", _rule(self.css, ".fc-sb-branch"))
-        self.assertRegex(self.src, r"return ['\"]Vendors disagree['\"]")
-        self.assertNotIn("Diff check · Vendors disagree", self.src)
-
-    def test_polish_superseded_history_rows_use_muted_x_icon(self):
+    def test_superseded_history_rows_use_muted_x_icon(self):
         self.assertRegex(self.src, r"sup \? (?:/\* @__PURE__ \*/ )?jsx\d*\(SbIcon, \{\s*name: ['\"]x['\"],\s*className: ['\"]fc-sb-i--sup['\"]\s*\}")
         self.assertIn("var(--ui-text-tertiary)", _rule(self.css, ".fc-sb-i--sup"))
+        self.assertRegex(self.src, r"return ['\"]Vendors disagree['\"]")
 
 
 if __name__ == "__main__":

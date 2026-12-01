@@ -63,11 +63,11 @@ Edit any registered repository's `default_branch`, `merge_policy`, `publish_poli
 
 ### Docked Right-Sidebar Tab & Settings
 
-Monitor active workstreams beside your chat transcript in the hideable **Factonio** tab docked next to **Files** — with live 4-stage pipeline bars, scope/status/phase filters, attention callouts, PR shortcuts, workstream mode badges (`refactor`, `perf`, `investigate · read-only`), opt-in `/arena` strips (candidate and judge vendors), high-rigor verification panel strips (consensus, vendor lanes and a disagreement callout), and expandable card detail drawers:
+Monitor active workstreams beside your chat transcript in the hideable **Factonio** tab docked next to **Files** — with a calm signal spine per delivery unit (Build, Automated Checks, Code | Behavior, Merge Gate / Publish PR / Merged), compact `All` / `Active` filters, semantic Git icons, attention callouts, PR shortcuts, workstream mode badges (`refactor`, `perf`, `investigate · read-only`), opt-in `/arena` strips (candidate and judge vendors), high-rigor verification panel strips (consensus, vendor lanes and a disagreement callout), and expandable card detail drawers:
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio Right Sidebar tab beside Files with a 3-row header (Scope and Phase select, All / Active / Needs action / Done tiles), a needs-input card with Reply in chat above a folded synthesized arena strip and an expanded disagreeing verification panel with Re-evaluate, a clickable report ready pill on an investigate workstream, and a Publish PR action on a locally verified card](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing the verification panel status above Phase Models, and Agent settings](docs/images/settings.png) |
+| ![Factonio Right Sidebar tab beside Files with a compact All / Active header and Dashboard button, a collapsible Phase 1 strip, delivery units on a static hairline spine (Build with a retry chip, Code and Behavior tiles, Merge Gate with a Git icon), one contextual detail strip with a needs-input card and Reply in chat, and an amber Ready to publish unit with a Publish PR action](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing the verification panel status above Phase Models, and Agent settings](docs/images/settings.png) |
 
 ## Quick start
 

@@ -29,6 +29,7 @@ export { verdictTone, sparkPoints, sparkPath, phaseDisplayLabel, resolvePageTab,
 export { safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView } from './pure/markdown'
 export { computeWorkstreamPanels, workstreamMode, computeWorkstreamArenas, isCompactArena, isCompactPanel } from './pure/panels'
 export { localVerification, publishEligibility, publishRequestBody } from './pure/publish'
+export { shouldShowPanelQuote } from './pure/sidebar'
 export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint } from './pure/repos'
 export { evidencePills, isRoutineDecision, isAttentionDecision, trailTier, decisionMatchesQuery, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, scanEvidence, validateDecisionDraft, humanDecisionBody, trailPath, designApprovalState, formatDecisionCountMeta } from './pure/trail'
 export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'

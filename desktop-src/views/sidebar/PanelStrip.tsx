@@ -31,20 +31,26 @@ function panelMissingCallout(p: StripPanel) {
     : null
 }
 
-function panelDissentCallout(p: StripPanel, full: string) {
+// With `showQuote` false a rejected lane card beside the strip already quotes the same reason.
+function dissentQuote(quote: string | null, showQuote: boolean) {
+  if (!quote) return null
+  return showQuote ? [': ', <q key="q">{quote}</q>] : <span key="above" className="fc-sb-quote-above">{' · reason above'}</span>
+}
+
+function panelDissentCallout(p: StripPanel, full: string, showQuote: boolean) {
   return p.hasDisagreement && p.dissent
-    ? <div key="dis" className="fc-sb-callout" data-tone="warn" data-kind="disagree" role="note">
+    ? <div key="dis" className="fc-sb-callout" data-tone="warn" data-kind="disagree" data-quote={showQuote ? undefined : 'above'} role="note">
       <Icon key="i" name="split" />
       <span key="b" className="fc-sb-callout-body" title={full}>
         <span key="k" className="fc-sb-kind">{'disagree'}</span>
         {p.dissent.lead}
-        {p.dissent.quote ? [': ', <q key="q">{p.dissent.quote}</q>] : null}
+        {dissentQuote(p.dissent.quote, showQuote)}
       </span>
     </div>
     : null
 }
 
-export function PanelStrip({ ctx, panel: p, tenant }: { ctx: PluginContext; panel: StripPanel; tenant: string }) {
+export function PanelStrip({ ctx, panel: p, tenant, showQuote = true }: { ctx: PluginContext; panel: StripPanel; tenant: string; showQuote?: boolean }) {
   const queryClient = useQueryClient()
   const [action, run] = useAction()
   const reeval = () => run(async () => {
@@ -68,7 +74,7 @@ export function PanelStrip({ ctx, panel: p, tenant }: { ctx: PluginContext; pane
       {p.lanes.map((l) => <VendorChip key={l.cardId} lane={l} mixed={mixed} />)}
     </div>
     {panelMissingCallout(p)}
-    {panelDissentCallout(p, full)}
+    {panelDissentCallout(p, full, showQuote)}
     {stripActs(ctx ? <ReevalButton key="re" label="verification panel" state={action} onRun={reeval} /> : null)}
     {ctx ? <ReevalMessage key="msg" state={action} onRun={reeval} what="panel" /> : null}
   </DiagStrip>

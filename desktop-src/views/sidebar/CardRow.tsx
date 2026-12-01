@@ -60,10 +60,11 @@ function cardStatusWord(c: Card, f: CardFlags) {
   return f.ask ? 'needs input' : f.rej ? 'rejected' : f.inc ? 'inconclusive' : c.status
 }
 
+// Spotlight rows drop the phase pill; a row with no vendor or verdict keeps a quiet phase label so its dot never sits alone.
 function cardPhaseTag(c: Card, hidePhaseTag: boolean) {
-  return hidePhaseTag ? null : <span className="fc-sb-tag" data-phase={barrierStr(c.phase) || undefined}>
-      {PHASE_LABEL[String(c.phase)] || barrierStr(c.phase) || 'other'}
-    </span>
+  const label = PHASE_LABEL[String(c.phase)] || barrierStr(c.phase) || 'other'
+  if (!hidePhaseTag) return <span className="fc-sb-tag" data-phase={barrierStr(c.phase) || undefined}>{label}</span>
+  return c.panel_vendor || c.arena_id || c.verdict ? null : <span className="fc-sb-spot-ph">{label}</span>
 }
 
 function cardVendorTag(c: Card) {

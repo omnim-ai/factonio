@@ -1,46 +1,35 @@
-import type { ChangeEvent } from 'react'
 import { host } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
-import { PHASE_FILTERS, PHASE_OPTIONS, ROUTE_PATH, STATUS_TILES } from '../../pure/constants'
+import { ROUTE_PATH } from '../../pure/constants'
 
-function Seg({ label, items, value, onSelect, fit }: { label: string; items: readonly (readonly [string, string])[]; value: string; onSelect: (value: string) => void; fit?: boolean }) {
-  return <div className={fit ? 'fc-sb-seg fc-sb-seg--fit' : 'fc-sb-seg'} role="group" aria-label={label}>
-    {items.map(([v, l]) =>
-      <button key={v} type="button" data-value={v} aria-pressed={value === v ? 'true' : 'false'} onClick={() => onSelect(v)}>
-        {l}
-      </button>
-    )}
-  </div>
+/** `All` / `Active` pill counts (workstreams) and the unresolved attention behind the hot dot. */
+export interface HeaderCounts {
+  all: number
+  active: number
+  hot: number
 }
 
-// Three rows: title + Dashboard · Scope + Phase select · four disjoint status tiles.
-export function SidebarHeader({ n, scope, setScope, status, setStatus, phase, setPhase }: { n: Readonly<Record<string, number>> | null; scope: string; setScope: (scope: string) => void; status: string; setStatus: (status: string) => void; phase: string; setPhase: (phase: string) => void }) {
-  const stat = ([v = '', l, tip]: readonly string[]) => {
-    const hot = v === 'attention' && !!n && Number(n.attention) > 0
-    return <button key={v} type="button" className="fc-sb-stat" data-value={v} aria-pressed={status === v ? 'true' : 'false'} data-hot={hot ? 'true' : undefined} title={tip} onClick={() => setStatus(status === v ? 'all' : v)}>
-      <span key="n" className="fc-sb-stat-n">{n ? String(n[v]) : '–'}</span>
-      <span key="l" className="fc-sb-stat-l">{l}</span>
-    </button>
-  }
+function pill(value: string, label: string, status: string, setStatus: (status: string) => void, n: number | null, hot = 0) {
+  const tip = hot ? `${hot} unresolved ${hot === 1 ? 'item needs' : 'items need'} attention` : undefined
+  return <button key={value} type="button" className="fc-sb-pill" data-value={value} aria-pressed={status === value ? 'true' : 'false'} data-hot={hot ? 'true' : undefined} title={tip} onClick={() => setStatus(value)}>
+    {label}
+    {hot ? <span key="h" className="fc-sb-hot" role="img" aria-label={tip} /> : null}
+    <span key="n" className="fc-sb-pill-n">{n == null ? '–' : String(n)}</span>
+  </button>
+}
+
+// One compact bar: `All` / `Active` workstream filters (an amber dot beside Active while attention is
+// unresolved, orthogonal to selection) and `Dashboard ↗` (label hidden at <= 270px, never clipped).
+export function SidebarHeader({ n, status, setStatus }: { n: HeaderCounts | null; status: string; setStatus: (status: string) => void }) {
   return <div className="fc-sb-head">
-    <div key="title" className="fc-sb-titlebar">
-      <h2 key="h" className="fc-sb-title">{'Factonio'}</h2>
-      <span key="sp" className="fc-sb-spacer" />
-      <button key="dash" type="button" className="fc-sb-btn" data-action="dashboard" title="Open the Factonio dashboard" onClick={() => host.navigate(ROUTE_PATH)}>
-        <Icon key="i" name="dash" />
-        {'Dashboard'}
-      </button>
+    <div key="f" className="fc-sb-filters" role="group" aria-label="Filter workstreams">
+      {pill('all', 'All', status, setStatus, n ? n.all : null)}
+      {pill('open', 'Active', status, setStatus, n ? n.active : null, n ? n.hot : 0)}
     </div>
-    <div key="filters" className="fc-sb-row2 fc-sb-filters">
-      <Seg key="scope" label="Scope" items={[['thread', 'This thread'], ['all', 'All sessions']]} value={scope} onSelect={setScope} />
-      <select key="phase" className="fc-sb-sel" data-filter="phase" aria-label="Filter by phase" title="Filter by phase" value={phase} onChange={(e: ChangeEvent<HTMLSelectElement>) => {
-              const v = e?.target?.value
-              if (PHASE_FILTERS.includes(v)) setPhase(v)
-            }}>
-        {PHASE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-      </select>
-    </div>
-    <div key="stats" className="fc-sb-stats" role="group" aria-label="Filter by status">{STATUS_TILES.map(stat)}</div>
+    <button key="dash" type="button" className="fc-sb-btn fc-sb-dash" data-action="dashboard" aria-label="Open the Factonio dashboard" title="Open the Factonio dashboard" onClick={() => host.navigate(ROUTE_PATH)}>
+      <span key="l" className="fc-sb-dash-l">{'Dashboard'}</span>
+      <span key="a" aria-hidden="true">{'↗'}</span>
+    </button>
   </div>
 }
 

@@ -1,15 +1,15 @@
-import type { PluginContext } from '@hermes/plugin-sdk'
-import { Icon, SbIcon, Spinner } from '../../components/Icons'
-import { sep } from '../../components/PrLink'
-import { domToken } from '../../pure/barrier'
+import { GitIcon, Icon } from '../../components/Icons'
+import { domToken, needsInput } from '../../pure/barrier'
+import { fmtDur } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
-import { flowHasRunningNode, spotlightCardTitle, statusBucket, unitAria } from '../../pure/workstreams'
+import { defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
+import type { UnitStage } from '../../pure/sidebar'
+import { isAttention, unitAria } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card } from '../../types/domain'
-import { ArenaStrip } from './ArenaStrip'
-import { PanelStrip } from './PanelStrip'
-import { RoundHistoryGroup } from './RoundHistoryGroup'
 import type { RenderCard } from './RoundHistoryGroup'
+import { UnitDetail } from './UnitDetail'
+import type { UnitUi } from './UnitDetail'
 import { UnitPipeline } from './UnitPipeline'
 
 type UnitModel = ReturnType<typeof partitionWorkstreamUnits>['units'][number]
@@ -17,76 +17,91 @@ type UnitRound = UnitModel['rounds'][number]
 type UnitPanel = ReturnType<typeof computeWorkstreamPanels>[number]
 type UnitArena = ReturnType<typeof computeWorkstreamArenas>[number]
 
-/** The slice of the sidebar state a delivery unit reads. */
-export interface UnitUi {
-  ctx: PluginContext
-  tenant: string
-  wsCards: Card[]
-  cardOpen: Readonly<Record<string, boolean>>
+export type { UnitUi } from './UnitDetail'
+
+export function unitRefText(unit: UnitModel) {
+  if (unit.kind === 'pr') return `#${unit.number}`
+  if (unit.kind === 'local') return unit.branch || 'local branch'
+  return unit.kind === 'card' ? 'pre-PR' : 'unlinked'
 }
 
-// An expanded running unit shows a calm dot: its flow chart's active node is the one live spinner.
-function unitStatusIcon(unit: UnitModel, open = false) {
-  if (unit.state === 'running') return open && flowHasRunningNode(unit.flow) ? <span className="fc-sb-rdot" aria-hidden="true" /> : <Spinner />
-  if (unit.state === 'merged') return <SbIcon name="merge" className="fc-sb-i--ok" />
-  if (unit.state === 'done') return <SbIcon name="check" className="fc-sb-i--ok" />
-  if (unit.state === 'attention') return <SbIcon name="x" className="fc-sb-i--bad" />
-  if (unit.state === 'needs_input') return <span className="fc-sb-adot" aria-hidden="true" />
-  if (unit.state === 'human') return <span className="fc-sb-idot" aria-hidden="true" />
-  return null
+// Folded rows read `<git> ref · title` on one line; an expanded header at <= 380px stacks a 2-line
+// title over the Git icon + ref (CSS container query), wider panes keep it compact on one line.
+// An untitled unit shows its ref once.
+function unitHead(unit: UnitModel, open: boolean, bodyId: string, onToggle: () => void) {
+  const ref = unitRefText(unit)
+  return <button type="button" className="fc-sb-unit-head" data-action="toggle-unit" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} aria-label={unitAria(unit)} title={unitAria(unit)} onClick={onToggle}>
+    <Icon key="c" name="chev" className="fc-sb-chev" />
+    <span key="m" className="fc-sb-unit-main">
+      {unit.title ? <span key="t" className="fc-sb-unit-title">{unit.title}</span> : null}
+      <span key="r" className="fc-sb-unit-refrow">
+        <GitIcon key="g" kind={unitGitKind(unit)} tone={unitGitTone(unit.tone)} />
+        <span key="r" className={unit.kind === 'pr' ? 'fc-sb-unit-ref' : 'fc-sb-unit-ref fc-sb-branch'} title={ref}>{ref}</span>
+      </span>
+    </span>
+    <span key="b" className="fc-sb-badge" data-tone={unit.tone}>{unit.badge}</span>
+  </button>
 }
 
-function unitRef(unit: UnitModel) {
-  if (unit.kind === 'pr') return <span className="fc-sb-unit-ref">{`#${unit.number}`}</span>
-  const text = unit.kind === 'local' ? unit.branch : unit.kind === 'card' ? 'pre-PR' : 'unlinked'
-  return <span className="fc-sb-branch" title={text ?? undefined}>{text}</span>
-}
-
-// Spotlight holds only the current round's open work; earlier rounds, finished or not, fold into history.
-function unitCardSplit(unit: UnitModel, current: UnitRound | undefined, wsCards: Card[], isHuman: (c: Card) => boolean) {
-  const vis = new Set(unit.visible)
-  const currentCards = new Set(current?.cards || [])
-  const spot = unit.cards.filter((c: Card) => vis.has(c) && currentCards.has(c) && (statusBucket(c, wsCards) !== 'done' || isHuman(c)))
-  const spotIds = new Set(spot.map((c: Card) => c.id))
-  const hist = unit.cards.filter((c: Card) => vis.has(c) && !spotIds.has(c.id))
-  return { spot, hist }
-}
-
-// The unit's panel strip shows only while one of its lanes belongs to the current round.
+// The unit's panel shows only while one of its lanes belongs to the current round.
 function currentRoundPanel(panel: UnitPanel | null, current: UnitRound | undefined) {
   return panel && panel.lanes.some((l) => current?.cards.some((c: Card) => c.id === l.cardId)) ? panel : null
 }
 
-export function DeliveryUnit({ wsKey, unit, ui, open, onToggle, histOpen, onHist, renderCard, isHuman, panel, arena }: { wsKey: string; unit: UnitModel; ui: UnitUi; open: boolean; onToggle: () => void; histOpen: boolean; onHist: () => void; renderCard: RenderCard; isHuman: (c: Card) => boolean; panel: UnitPanel | null; arena: UnitArena | null }) {
-  const bodyId = `fc-sb-unit-${domToken(wsKey)}-${domToken(unit.key)}`
+function latestDur(cards: readonly Card[], phase: string) {
+  const of = cards.filter((x: Card) => x.phase === phase)
+  const c = of[of.length - 1]
+  const s = c ? c.active_duration_seconds ?? c.elapsed_seconds : null
+  return typeof s === 'number' && Number.isFinite(s) ? fmtDur(s) : null
+}
+
+// An explicit choice (including '' for closed) wins; otherwise the stage that needs the user (a card
+// asking for input or rejected, or a rejected / blocked spine node such as a panel reject) opens.
+function selectedStage(choice: string | undefined, unit: UnitModel, current: readonly Card[], wsCards: Card[]): UnitStage | '' {
+  if (choice !== undefined) return isUnitStage(choice) ? choice : ''
+  const urgent = current.filter((c: Card) => needsInput(c) || isAttention(c, wsCards)).map((c: Card) => c.phase)
+  return defaultUnitStage([...urgent, ...flowUrgentPhases(unit.flow)], unit.checks ? unit.flow.checks : null, unit.publishReady)
+}
+
+export interface DeliveryUnitProps {
+  wsKey: string
+  unit: UnitModel
+  ui: UnitUi
+  open: boolean
+  onToggle: () => void
+  histOpen: boolean
+  onHist: () => void
+  renderCard: RenderCard
+  panel: UnitPanel | null
+  arena: UnitArena | null
+  stage: string | undefined
+  onStage: (stage: UnitStage | '') => void
+}
+
+function unitBody(p: DeliveryUnitProps, bodyId: string) {
+  const { unit, ui } = p
   const current = unit.rounds[unit.rounds.length - 1]
+  const currentCards = current?.cards || []
+  const currentIds = new Set(currentCards.map((c: Card) => c.id))
+  const hist = unit.cards.filter((c: Card) => !currentIds.has(c.id))
+  const panel = currentRoundPanel(p.panel, current)
+  const sel = selectedStage(p.stage, unit, currentCards, ui.wsCards)
+  const detailId = `${bodyId}-detail`
+  const pick = (s: UnitStage) => p.onStage(sel === s ? '' : s)
   const roundOf = new Map<string, number>(unit.rounds.flatMap((r: UnitRound) => r.cards.map((c: Card): [string, number] => [c.id, r.index])))
-  const { spot, hist } = unitCardSplit(unit, current, ui.wsCards, isHuman)
-  const showPanel = currentRoundPanel(panel, current)
-  const head = <button type="button" className="fc-sb-unit-head" data-action="toggle-unit" aria-expanded={open ? 'true' : 'false'} aria-controls={bodyId} aria-label={unitAria(unit)} title={unitAria(unit)} onClick={onToggle}>
-    <Icon key="c" name="chev" className="fc-sb-chev" />
-    <span key="i" className="fc-sb-unit-ico">{unitStatusIcon(unit, open)}</span>
-    <span key="r" className="fc-sb-unit-refwrap">{unitRef(unit)}</span>
-    {!open ? sep('s') : null}
-    <span key="t" className="fc-sb-unit-title">{unit.title}</span>
-    <span key="b" className="fc-sb-badge" data-tone={unit.tone}>{unit.badge}</span>
-  </button>
+  const durations = { build: latestDur(currentCards, 'implement'), code: latestDur(currentCards, 'verify-diff'), behavior: latestDur(currentCards, 'verify-blackbox') }
+  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist }
+  return <div key="body" className="fc-sb-unit-body" id={bodyId}>
+    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} />
+    {sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null}
+  </div>
+}
+
+export function DeliveryUnit(p: DeliveryUnitProps) {
+  const { unit, open } = p
+  const bodyId = `fc-sb-unit-${domToken(p.wsKey)}-${domToken(unit.key)}`
   return <div className="fc-sb-unit" data-unit={unit.key} data-kind={unit.kind} data-state={unit.state} data-open={String(open)}>
-    {head}
-    {open
-        ? <div key="body" className="fc-sb-unit-body" id={bodyId}>
-          <UnitPipeline key="flow" flow={unit.flow} checks={unit.checks} />
-          {spot.length || showPanel || arena
-                ? <div key="spot" className="fc-sb-spot">
-                  {[
-                      ...spot.map((c: Card) => renderCard(c, roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, titleOverride: spotlightCardTitle(c, unit, spot) })),
-                      arena ? <ArenaStrip key={`arena:${arena.arena_id}`} ctx={ui.ctx} arena={arena} /> : null,
-                      showPanel ? <PanelStrip key={`panel:${showPanel.id}`} ctx={ui.ctx} panel={showPanel} tenant={ui.tenant} /> : null
-                    ]}
-                </div>
-                : null}
-          {hist.length ? <RoundHistoryGroup key="hist" wsKey={wsKey} unit={unit} cards={hist} open={histOpen} onToggle={onHist} renderCard={renderCard} cardOpen={ui.cardOpen} /> : null}
-        </div>
-        : null}
+    {unitHead(unit, open, bodyId, p.onToggle)}
+    {open ? unitBody(p, bodyId) : null}
   </div>
 }

@@ -1,17 +1,59 @@
-import type { ReactElement } from 'react'
-import { LoopIcon, SB_ICON, SbIcon } from '../../components/Icons'
-import { CK_ICON, CK_SHIELD_MARK, CK_SR, CK_WORD, VF_ICON, VF_WORD, checkValues, flowAria, gateNodeView, pipelineChecks, retryPill, retryTitle } from '../../pure/pipeline'
-import type { UnitChecks, UnitFlow } from '../../types/domain'
+import type { MouseEvent, ReactNode } from 'react'
+import { GitIcon, SbIcon } from '../../components/Icons'
+import { CK_ICON, CK_SR, CK_WORD, VF_WORD, checkValues, flowAria, gateNodeView, pipelineChecks, retryTitle } from '../../pure/pipeline'
+import { checksTone, gateTone, laneMarks, retryChip, splitTone, stageTone } from '../../pure/sidebar'
+import type { GitKind, LaneMark, UnitStage } from '../../pure/sidebar'
+import type { PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
 
-// Vertical Delivery Unit pipeline (`.fc-vf`): Build → Automated Checks [Harness · Formal Check · CI] →
-// Code Check | Behavior Check → Merge Gate / Publish / Merged, with a left-gutter Retry rail. A CSS grid
-// capped at 420px; connectors are CSS strokes and triangles, so nothing scales with the pane width.
-const vfNodeIcon = (state: string) => (state === 'running' ? <span className="fc-vf-spin" aria-hidden="true" /> : <SbIcon name={VF_ICON[state] || 'check'} />)
+// A2 Calm Signal Spine (`.fc-vf`): a static 1.5px hairline rail down the left connecting Build (with
+// its `↻ n/m` Retry chip), optional Automated Checks [Harness · Formal Check · CI], the parallel
+// Code | Behavior split and Merge Gate / Publish PR / Merged. Every stage selects the one detail strip.
 
-function AiNode({ node, label, state }: { node: string; label: string; state: string }) {
-  return <div className="fc-vf-node" data-node={node} data-state={state}>
-    <span key="l" className="fc-vf-l">{vfNodeIcon(state)}{label}</span>
-    <span key="s" className="fc-vf-sub">{VF_WORD[state] || state}</span>
+/** What the spine reads beyond the flow: per-stage durations, panel lanes and the selection. */
+export interface SpineProps {
+  flow: UnitFlow
+  checks: UnitChecks | null | undefined
+  lanes: readonly PanelLane[]
+  durations: Readonly<Record<'build' | 'code' | 'behavior', string | null>>
+  git: GitKind
+  sel: string
+  detailId: string
+  onSelect: (stage: UnitStage) => void
+}
+
+export const BUILD_WORD: Readonly<Record<string, string>> = { done: 'done', running: 'running', attention: 'blocked', needs_input: 'needs reply' }
+
+const pick = (e: MouseEvent, run: () => void) => {
+  e?.stopPropagation?.()
+  run()
+}
+
+function stageBtn(p: SpineProps, stage: UnitStage, content: ReactNode, label: string) {
+  const on = p.sel === stage
+  return <button key="b" type="button" className="fc-vf-btn" data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={label} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
+    {content}
+  </button>
+}
+
+function retryButton(p: SpineProps, r: NonNullable<UnitFlow['retry']>) {
+  return <button key="r" type="button" className="fc-vf-retry" data-action="select-retry" data-state={r.state} aria-pressed={p.sel === 'history' ? 'true' : 'false'} aria-label={`${retryTitle(r)}. Show round history`} title={retryTitle(r)} onClick={(e: MouseEvent) => pick(e, () => p.onSelect('history'))}>
+    {retryChip(r)}
+  </button>
+}
+
+function buildStage(p: SpineProps) {
+  const { flow } = p
+  const r = flow.retry
+  const word = BUILD_WORD[flow.impl] || 'queued'
+  const dur = p.durations.build
+  const content = [
+    <span key="l" className="fc-vf-l">{'Build'}</span>,
+    dur ? <span key="d" className="fc-vf-meta">{dur}</span> : null,
+    r ? null : <span key="w" className="fc-vf-sub">{word}</span>
+  ]
+  return <div key="build" className="fc-vf-stage" data-node="build" data-state={flow.impl} data-tone={stageTone(flow.impl)}>
+    {stageBtn(p, 'build', content, `Build ${word}${dur ? `, ${dur}` : ''}`)}
+    {r ? retryButton(p, r) : null}
   </div>
 }
 
@@ -24,92 +66,63 @@ function CheckRow({ name, label, check, value }: { name: string; label: string; 
   </li>
 }
 
-function checksHead(c: UnitChecks) {
-  const word = c.fastPath ? [<SbIcon key="b" name="bolt" />, 'fast-path'] : CK_WORD[c.status]
-  return <div key="h" className="fc-vf-ck-head">
-    <svg className="fc-vf-ck-ico" viewBox="0 0 12 12" aria-hidden="true" focusable="false">
-      <path key="s" d={SB_ICON.shield} />
-      <path key="m" d={CK_SHIELD_MARK[c.fastPath ? 'fast' : c.status]} />
-    </svg>
-    <span key="k" className="fc-vf-ck-k">{'Automated Checks'}</span>
-    <span key="w" className="fc-vf-ck-word">{word}</span>
-  </div>
-}
-
-function checksWhy(c: UnitChecks) {
-  if (!c.lead) return null
-  return <p key="y" className="fc-vf-why" role={c.blocked ? 'status' : undefined}>
-    <b key="b">{c.lead}</b>
-    {c.reason ? ` · ${c.reason}` : null}
-  </p>
-}
-
-function AutomatedChecks({ checks: c }: { checks: UnitChecks }) {
+function checksStage(p: SpineProps, c: UnitChecks) {
   const v = checkValues(c)
-  return <div className="fc-vf-checks" data-status={c.status} data-fast={c.fastPath ? 'true' : undefined}>
-    {checksHead(c)}
+  const word = c.fastPath ? 'fast-path' : CK_WORD[c.status] || c.status
+  const content = [
+    <span key="l" className="fc-vf-l">{'Automated Checks'}</span>,
+    <span key="w" className="fc-vf-sub fc-vf-ck-word">{c.fastPath ? [<SbIcon key="b" name="bolt" />, word] : word}</span>
+  ]
+  return <div key="checks" className="fc-vf-stage fc-vf-checks" data-node="checks" data-status={c.status} data-fast={c.fastPath ? 'true' : undefined} data-tone={checksTone(c.status, c.fastPath)}>
+    {stageBtn(p, 'checks', content, `Automated Checks ${word}`)}
     <ul key="l" className="fc-vf-ck-list" aria-label="Automated Checks">
       <CheckRow key="h" name="harness" label="Harness" check={c.harness} value={v.harness} />
       <CheckRow key="f" name="formal" label="Formal Check" check={c.formal} value={c.formal.state} />
       <CheckRow key="c" name="ci" label="CI" check={c.ci} value={v.ci} />
     </ul>
-    {checksWhy(c)}
   </div>
 }
 
-function retryRail(r: NonNullable<UnitFlow['retry']>): ReactElement[] {
-  return [
-    <div key="rail" className="fc-vf-rail" data-from={r.from} aria-hidden="true">
-      <svg key="s" viewBox="0 0 10 100" preserveAspectRatio="none" focusable="false">
-        <path d="M10 0H5Q0 0 0 6V94Q0 100 5 100H10" />
-      </svg>
-      <span key="h" className="fc-vf-rhead" />
-    </div>,
-    <span key="pill" className="fc-vf-pill" title={retryTitle(r)}>
-      <LoopIcon key="i" />
-      {retryPill(r)}
-    </span>
-  ]
+function tileMeta(marks: readonly LaneMark[], word: string, dur: string | null): ReactNode {
+  if (!marks.length) return dur ? `${word} · ${dur}` : word
+  return marks.map((m, i) => <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone}>{`${m.vendor} `}<b>{m.mark}</b></span>)
 }
 
-const VF_LINK = <div key="link" className="fc-vf-link" aria-hidden="true"><span className="fc-vf-head" /></div>
+function tile(p: SpineProps, stage: 'code' | 'behavior', state: string, phase: string) {
+  const name = stage === 'code' ? 'Code' : 'Behavior'
+  const word = VF_WORD[state] || state
+  const on = p.sel === stage
+  return <button key={stage} type="button" className="fc-vf-tile" data-node={stage} data-state={state} data-tone={stageTone(state)} data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={`${name} Check ${word}`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
+    <span key="h" className="fc-vf-tile-h"><span className="fc-vf-l">{name}</span><span className="fc-vf-dot" aria-hidden="true" /></span>
+    <span key="m" className="fc-vf-tile-m">{tileMeta(laneMarks(p.lanes, phase), word, p.durations[stage])}</span>
+    {state === 'running' ? <span key="s" className="fc-vf-sweep" aria-hidden="true" /> : null}
+  </button>
+}
 
-const VF_FORK = <div key="fork" className="fc-vf-fork" aria-hidden="true">
-  <span key="b" className="fc-vf-bar" />
-  <span key="h1" className="fc-vf-head" />
-  <span key="h2" className="fc-vf-head" />
-</div>
-
-const VF_JOIN = <div key="join" className="fc-vf-join" aria-hidden="true">
-  <span key="b" className="fc-vf-bar" />
-  <span key="h" className="fc-vf-head" />
-</div>
-
-function gateNode(flow: UnitFlow) {
-  const g = gateNodeView(flow.gate)
-  return <div key="gate" className="fc-vf-node" data-node="gate" data-state={flow.gate.state}>
-    <span key="l" className="fc-vf-l"><SbIcon key="i" name={g.icon} />{g.label}</span>
-    {g.sub ? <span key="s" className="fc-vf-sub">{g.sub}</span> : null}
+function gateStage(p: SpineProps) {
+  const g = gateNodeView(p.flow.gate)
+  const tone = gateTone(p.flow.gate)
+  const content = [
+    <GitIcon key="g" kind={p.git} tone={tone === 'wait' ? 'muted' : tone} />,
+    <span key="l" className="fc-vf-l">{g.label}</span>,
+    g.sub ? <span key="s" className="fc-vf-sub">{g.sub}</span> : null
+  ]
+  return <div key="gate" className="fc-vf-stage" data-node="gate" data-state={p.flow.gate.state} data-tone={tone}>
+    {stageBtn(p, 'gate', content, g.sub ? `${g.label} ${g.sub}` : g.label)}
   </div>
 }
 
-export function UnitPipeline({ flow, checks }: { flow: UnitFlow; checks: UnitChecks | null | undefined }) {
-  const { ck, held } = pipelineChecks(flow, checks)
-  const r = flow.retry
-  const children = [
-    ...(r ? retryRail(r) : []),
-    <div key="build" className="fc-vf-node" data-node="build" data-state={flow.impl}><span className="fc-vf-l">{vfNodeIcon(flow.impl)}{'Build'}</span></div>,
-    VF_LINK,
-    ck ? <AutomatedChecks key="checks" checks={ck} /> : null,
-    VF_FORK,
-    <div key="ai" className="fc-vf-ai">
-      <AiNode key="code" node="code" label="Code Check" state={flow.diff} />
-      <AiNode key="behavior" node="behavior" label="Behavior Check" state={flow.bb} />
-    </div>,
-    VF_JOIN,
-    gateNode(flow)
-  ]
-  return <div className="fc-vf" role="group" data-retry={r ? r.state : undefined} data-held={held} aria-label={flowAria(flow, ck)}>
-    {children}
+export function UnitPipeline(p: SpineProps) {
+  const { ck, held } = pipelineChecks(p.flow, p.checks)
+  const r = p.flow.retry
+  return <div className="fc-vf" role="group" data-retry={r ? r.state : undefined} data-held={held} aria-label={flowAria(p.flow, ck)}>
+    {[
+      buildStage(p),
+      ck ? checksStage(p, ck) : null,
+      <div key="split" className="fc-vf-split" data-tone={splitTone(p.flow.diff, p.flow.bb)}>
+        {[tile(p, 'code', p.flow.diff, 'verify-diff'), tile(p, 'behavior', p.flow.bb, 'verify-blackbox')]}
+      </div>,
+      gateStage(p)
+    ]}
   </div>
 }
