@@ -10,9 +10,9 @@ Deliver one scoped, tested pull request ready for independent Verify.
 
 ## When to Use
 
-- Preloaded on `[build]` (legacy `[implement]`) Kanban Cards and Retries on Code Check or Behavior Check findings.
+- `[build]` (legacy `[implement]`) Kanban Cards and Retries on Code Check or Behavior Check findings.
 - Never merge pull requests unless told to; the Orchestrator runs the Merge Gate.
-- Long-form detail: [references/workflow-reference.md](references/workflow-reference.md) (`skill_view(name="factonio:build", file_path="references/workflow-reference.md")`).
+- Details: [references/workflow-reference.md](references/workflow-reference.md) (`skill_view(name="factonio:build", file_path="references/workflow-reference.md")`).
 
 ## Information Barrier
 
@@ -23,7 +23,7 @@ Deliver one scoped, tested pull request ready for independent Verify.
 
 ### 1. Orient in the Worktree
 
-Confirm `git status` and `git branch --show-current`; read the Unit, `spec.md`, and `AGENTS.md`/contributing guides; inspect existing code and tests before editing, matching conventions.
+Confirm `git status` and `git branch --show-current`; read the Unit, `spec.md`, and `AGENTS.md`/contributing guides; inspect existing code and tests first, matching conventions.
 
 **Scope before writing:** list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break for users; skip unrequested features, options, and abstractions.
 
@@ -38,7 +38,7 @@ Working rules: **Idempotency** (steps safe to re-run; check before creating anyt
 
 ### 2. Build and Verify Locally
 
-Write failing tests first; iterate on targeted tests, then run the full test, build, and lint suite before pushing.
+Write failing tests first; iterate on targeted tests, then the full test, build, and lint suite before pushing.
 
 **Smallest-complete-change ladder** (first rung that fully works): (1) skip if unnecessary, (2) reuse existing Repository helper/component/pattern, (3) stdlib/platform feature unless the Repository has its own, (4) installed dependency (never add a dependency for a few lines), (5) one readable line, (6) minimum working code.
 
@@ -50,7 +50,7 @@ Write failing tests first; iterate on targeted tests, then run the full test, bu
 
 ### 2a. Pre-PR Verification Contract
 
-Meet these Code Check rules before opening the PR:
+Code Check enforces:
 
 - **Pure Core vs Thin Shell:** decisions (validation, policy, state transitions) live in the pure core; adapters (CLI, HTTP, UI, DB, filesystem, subprocess) only gather inputs, call the core, and render. No shadow policy in adapters.
 - **DB/Schema invariants:** constraints, types, or one canonical validator; idempotent migrations.
@@ -80,7 +80,7 @@ Reread `git diff origin/<default_branch>...HEAD` and clean it:
 
 ### 2c. Stacked Units
 
-When the Card lists `Target base branch` (usually with `Stack parent PR`), use it as `<base>`: fetch it, diff/rebase against `origin/<base>...HEAD`, and open the PR with `gh pr create --base <base>`. Never target the default branch; the Orchestrator restacks via `factonio_restack_pr`.
+When the Card lists `Target base branch` (usually with `Stack parent PR`), use it as `<base>`: `git fetch origin <base>`, diff/rebase against `origin/<base>...HEAD`, and open the PR with `gh pr create --base <base>`. Never target the default branch; the Orchestrator restacks via `factonio_restack_pr`.
 
 ### 2d. Local-Only Delivery (`publish_policy: ask`)
 
@@ -92,10 +92,10 @@ With `Publish policy: ask`, nothing leaves this machine until a human approves:
 
 ### 3. Publish or Update the Pull Request
 
-Skip this for `publish_policy: ask` Cards (§2d).
+Skip for `publish_policy: ask` (§2d).
 
 1. Commit intended files; `git push -u origin HEAD`.
-2. If no PR exists, `gh pr create --base <base> --body-file <briefing.md>`; on a Retry push to the same branch and comment what changed.
+2. If no PR exists, `gh pr create --base <base> --body-file <briefing.md>`; on a Retry push to the same branch, comment what changed.
 3. Capture PR number, URL, and `head_sha` once via `factonio_pr_gate(repo, pr_number)`.
 4. **Never sleep-poll pending CI:** complete once pushed (orchestrator tracks pending CI). On CI failure (or CI-fix Retry), read `gh run view <id> --log-failed`, fix, push, complete.
 
@@ -126,7 +126,7 @@ Keep the PR body **at most 40 lines**. Drop any heading that would be empty.
 
 ### 3b. Triage PR Review Threads Skeptically
 
-Triage every unresolved thread into one bucket and reply:
+Bucket every unresolved thread and reply:
 
 - **`fix`:** a real, reproducible defect or Specification gap: fix, push, reply with the SHA.
 - **`dismiss`:** wrong, out of scope, or contrary to Repository conventions: reply with one line of evidence and resolve.
@@ -151,10 +151,11 @@ After **2 failed Retries against the same gate** or **2 consecutive rejections i
 Call `kanban_complete` with a concise `summary` stating what was skipped or not checked and any risk a reviewer must know, plus `metadata` (full payloads in the reference):
 
 - Published: `"phase": "implement"`, `"repo"`, `"pr_number"`, `"published_pr"`, `"head_sha"`, `"changed_files"`, `"checks_run"`.
-- Local-only: `"publish_policy": "ask"` plus `"branch"`, `"base_branch"`, `"head_sha"`, `"pr_title"`, `"pr_body"`, `"changed_files"`, and `"checks_run"` (no PR fields).
+- Local-only: `"publish_policy": "ask"` plus `"branch"`, `"base_branch"`, `"head_sha"`, `"pr_title"`, `"pr_body"`, `"changed_files"`, `"checks_run"` (no PR fields).
 
 ## Error Handling
 
 - **Merge conflicts:** rebase on `origin/<default_branch>`, re-run tests, push `--force-with-lease`.
 - **Missing secrets/services:** never fabricate output; block with `needs_input` and the exact blocker.
+- **Exceeded Retries:** run §3c, then block with `needs_input`.
 - **Base-branch defects:** do not block on defects your change did not reach or copy; note them.
