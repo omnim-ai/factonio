@@ -183,10 +183,13 @@ export function sidebarCardsRequest(sessionId: unknown): SidebarCardsRequest {
 // The sidebar's `All` / `Active` pills: `open` keeps every card that is not cleanly done.
 export const SIDEBAR_FILTERS = ['all', 'open']
 
-/** Cards the pane shows under a sidebar pill: `open` drops cleanly done cards, anything else keeps all. */
-export function sidebarCards(scoped: readonly Card[], byTenant: ReadonlyMap<string, LooseCard[]>, filter: string): Card[] {
+/**
+ * Cards the pane shows under a sidebar pill: `open` drops cleanly done cards, anything else keeps all.
+ * `held` tenants (all cards done, yet a unit is still held by a panel or Automated Checks) stay whole.
+ */
+export function sidebarCards(scoped: readonly Card[], byTenant: ReadonlyMap<string, LooseCard[]>, filter: string, held: ReadonlySet<string> = new Set()): Card[] {
   if (filter !== 'open') return [...scoped]
-  return scoped.filter(c => statusBucket(c, byTenant.get(c.tenant || '') || []) !== 'done')
+  return scoped.filter(c => held.has(c.tenant || '') || statusBucket(c, byTenant.get(c.tenant || '') || []) !== 'done')
 }
 
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)

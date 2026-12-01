@@ -6806,12 +6806,12 @@ function statusCounts(scoped, byTenant) {
 function filterCards(scoped, byTenant, status, phase) {
   return scoped.filter((c) => matchStatus(c, status, byTenant.get(c.tenant || "") || []) && matchPhase(c, phase));
 }
-function groupWorkstreams(byTenant, visible, repos) {
+function groupWorkstreams(byTenant, visible, repos, states) {
   const vis = groupBy(visible, (c) => c.tenant || "");
   const latest = (cs) => Math.max(0, ...cs.map((c) => c.started_at || c.created_at || 0));
   return [...vis].map(([t, cards]) => {
     const wsCards = byTenant.get(t) || [];
-    return { tenant: t, wsCards, visible: cards, state: wsState(wsCards), name: wsName(t, repos) };
+    return { tenant: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) };
   }).sort((a, b) => WS_RANK[a.state] - WS_RANK[b.state] || latest(b.wsCards) - latest(a.wsCards));
 }
 function sortCards(list, wsCards) {
@@ -6945,13 +6945,23 @@ function archiveErrorText(err) {
   const detail = barrierStr(String(err.detail ?? "").replace(ANSI_RE, "").trim());
   return `${err.status}: ${detail ? detail.slice(0, ARCHIVE_DETAIL_MAX) : "Request failed."}`;
 }
+function unitHold(u) {
+  if (fieldOf(u, "merged") === true)
+    return null;
+  const checks = fieldOf(u, "checks");
+  return fieldOf(u, "panelHold") || (fieldOf(checks, "blocked") === true ? fieldOf(checks, "status") : null);
+}
 function initiativeState(state, units) {
   if (state !== "completed")
     return state;
-  const holds = arrayOr(units).map((u) => fieldOf(u, "panelHold")).filter(Boolean);
+  const holds = arrayOr(units).map(unitHold).filter(Boolean);
   if (!holds.length)
     return state;
   return holds.some((h) => h !== "pending") ? "attention" : "active";
+}
+function effectiveWsState(wsCards, wsMeta, wsTrail) {
+  const units = partitionWorkstreamUnits(wsCards, wsCards, wsMeta, wsTrail, computeWorkstreamPanels(wsCards, wsTrail)).units;
+  return initiativeState(wsState(wsCards), units);
 }
 
 // desktop-src/pure/summaries.ts
@@ -9999,10 +10009,10 @@ function sidebarCardsRequest(sessionId) {
   return { enabled: true, queryKey: ["factonio", "cards", id], path: `/cards?session_id=${encodeURIComponent(id)}` };
 }
 var SIDEBAR_FILTERS = ["all", "open"];
-function sidebarCards(scoped, byTenant, filter) {
+function sidebarCards(scoped, byTenant, filter, held = new Set) {
   if (filter !== "open")
     return [...scoped];
-  return scoped.filter((c) => statusBucket(c, byTenant.get(c.tenant || "") || []) !== "done");
+  return scoped.filter((c) => held.has(c.tenant || "") || statusBucket(c, byTenant.get(c.tenant || "") || []) !== "done");
 }
 var capitalize2 = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 var initiativeBadge = (badge) => badge ? { tone: "warn", text: capitalize2(badge.text) } : null;
@@ -13992,6 +14002,16 @@ function Workstream({ ctx, ws: wsIn, ui }) {
 
 // desktop-src/views/sidebar/ThreadCardsPane.tsx
 import { jsx as jsx45, jsxs as jsxs42 } from "react/jsx-runtime";
+function workstreamStates(byTenant, data, trail) {
+  const states = { byTenant: new Map, held: new Set };
+  for (const [t, cs] of byTenant) {
+    const state = effectiveWsState(cs, workstreamMeta(data?.workstreams, t), workstreamTrail(trail, t).wsTrail);
+    states.byTenant.set(t, state);
+    if (state !== wsState(cs))
+      states.held.add(t);
+  }
+  return states;
+}
 var DISABLED_CARDS = { data: undefined, scoped: [], isError: false, loading: false };
 function paneCards(enabled, query) {
   if (!enabled)
@@ -14003,8 +14023,8 @@ function paneCards(enabled, query) {
   return { data, scoped, isError, loading };
 }
 function paneWorkstreams(a) {
-  const { ctx, scoped, byTenant, status, data } = a;
-  const visibleCards = sidebarCards(scoped, byTenant, status);
+  const { ctx, scoped, byTenant, states, status, data } = a;
+  const visibleCards = sidebarCards(scoped, byTenant, status, states.held);
   if (!visibleCards.length) {
     return /* @__PURE__ */ jsx45(SidebarEmpty, {
       icon: "filter",
@@ -14016,7 +14036,7 @@ function paneWorkstreams(a) {
   }
   const repos = [...new Set(scoped.filter((c) => c.pr?.repo).map((c) => c.pr.repo))];
   const ui = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas };
-  return groupWorkstreams(byTenant, visibleCards, repos).map((ws) => /* @__PURE__ */ jsx45(Workstream, {
+  return groupWorkstreams(byTenant, visibleCards, repos, states.byTenant).map((ws) => /* @__PURE__ */ jsx45(Workstream, {
     ctx,
     ws,
     ui
@@ -14052,11 +14072,12 @@ function staleCardsBanner(isError, dataUpdatedAt, hasData) {
     ]
   });
 }
-function headerCounts(loading, scoped, byTenant, data) {
+function headerCounts(loading, scoped, byTenant, states, data) {
   if (loading)
     return null;
-  const ws = workstreamFilterCounts([...byTenant.values()].map((cs) => wsState(cs)));
-  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) : 0;
+  const ws = workstreamFilterCounts([...states.byTenant.values()]);
+  const heldAttention = [...states.held].filter((t) => states.byTenant.get(t) === "attention").length;
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention + heldAttention) : 0;
   return { ...ws, hot };
 }
 function ThreadCardsPane({ ctx, visible = true }) {
@@ -14084,8 +14105,9 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const trail = sidebarTrail(trailQuery, useQueryClient());
   const { data, scoped, isError, loading } = paneCards(req.enabled, query);
   const byTenant = groupBy(scoped, (c) => c.tenant || "");
+  const states = workstreamStates(byTenant, data, trail);
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen };
-  const body = paneBody({ ctx, loading, scoped, byTenant, status, data, showAll: () => setStatus("all"), ui });
+  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus("all"), ui });
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null);
   return /* @__PURE__ */ jsxs42("div", {
     className: "fc-sb",
@@ -14093,7 +14115,7 @@ function ThreadCardsPane({ ctx, visible = true }) {
     "data-visible": String(!!visible),
     children: [
       /* @__PURE__ */ jsx45(SidebarHeader, {
-        n: headerCounts(loading, scoped, byTenant, data),
+        n: headerCounts(loading, scoped, byTenant, states, data),
         status,
         setStatus
       }),

@@ -7,14 +7,27 @@ import { Icon } from '../../components/Icons'
 import { CARDS_POLL_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
 import { SIDEBAR_FILTERS, hotAttention, sidebarCards, sidebarCardsRequest, workstreamFilterCounts } from '../../pure/sidebar'
-import { groupWorkstreams, statusCounts, wsState } from '../../pure/workstreams'
+import { effectiveWsState, groupWorkstreams, statusCounts, wsState } from '../../pure/workstreams'
 import type { Card, CardsPayload, TrailPayload } from '../../types/domain'
 import { SidebarEmpty, SidebarHeader, SidebarSkeleton } from './SidebarHeader'
 import type { HeaderCounts } from './SidebarHeader'
-import { Workstream } from './Workstream'
+import { Workstream, workstreamMeta, workstreamTrail } from './Workstream'
 import type { SidebarUi } from './Workstream'
 
 type OpenMap = Readonly<Record<string, boolean>>
+
+/** Each tenant's effective state and the tenants whose all-done cards are still held by a unit. */
+interface WsStates { byTenant: Map<string, string>; held: Set<string> }
+
+function workstreamStates(byTenant: Map<string, Card[]>, data: CardsPayload | undefined, trail: SidebarUi['trail']): WsStates {
+  const states: WsStates = { byTenant: new Map(), held: new Set() }
+  for (const [t, cs] of byTenant) {
+    const state = effectiveWsState(cs, workstreamMeta(data?.workstreams, t), workstreamTrail(trail, t).wsTrail)
+    states.byTenant.set(t, state)
+    if (state !== wsState(cs)) states.held.add(t)
+  }
+  return states
+}
 
 /** The filter / disclosure state the pane body renders from. */
 interface PaneBodyArgs {
@@ -22,6 +35,7 @@ interface PaneBodyArgs {
   loading: boolean
   scoped: Card[]
   byTenant: Map<string, Card[]>
+  states: WsStates
   status: string
   data: CardsPayload | undefined
   showAll: () => void
@@ -41,14 +55,14 @@ function paneCards(enabled: boolean, query: UseQueryResult<CardsPayload>) {
 }
 
 function paneWorkstreams(a: PaneBodyArgs): ReactNode {
-  const { ctx, scoped, byTenant, status, data } = a
-  const visibleCards = sidebarCards(scoped, byTenant, status)
+  const { ctx, scoped, byTenant, states, status, data } = a
+  const visibleCards = sidebarCards(scoped, byTenant, status, states.held)
   if (!visibleCards.length) {
     return <SidebarEmpty icon="filter" title="No active workstreams" text={`Every workstream in this scope is complete (${scoped.length} cards).`} cta="Show all" onCta={a.showAll} />
   }
   const repos = [...new Set(scoped.filter((c: Card) => c.pr?.repo).map((c: Card) => c.pr!.repo))]
   const ui: SidebarUi = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas }
-  return groupWorkstreams(byTenant, visibleCards, repos).map((ws: ReturnType<typeof groupWorkstreams>[number]) =>
+  return groupWorkstreams(byTenant, visibleCards, repos, states.byTenant).map((ws: ReturnType<typeof groupWorkstreams>[number]) =>
     <Workstream key={ws.tenant || '__ungrouped'} ctx={ctx} ws={ws} ui={ui} />
   )
 }
@@ -69,11 +83,13 @@ function staleCardsBanner(isError: boolean, dataUpdatedAt: number, hasData: bool
   return <div className="fc-sb-banner" role="status"><Icon name="attention" /><span>{text}</span></div>
 }
 
-function headerCounts(loading: boolean, scoped: Card[], byTenant: Map<string, Card[]>, data: CardsPayload | undefined): HeaderCounts | null {
+function headerCounts(loading: boolean, scoped: Card[], byTenant: Map<string, Card[]>, states: WsStates, data: CardsPayload | undefined): HeaderCounts | null {
   if (loading) return null
-  const ws = workstreamFilterCounts([...byTenant.values()].map((cs: Card[]) => wsState(cs)))
+  const ws = workstreamFilterCounts([...states.byTenant.values()])
+  // Held workstreams needing action have no attention card, so they add to the local count.
+  const heldAttention = [...states.held].filter(t => states.byTenant.get(t) === 'attention').length
   // With no cards in scope nothing can need attention, whatever the payload's counts say.
-  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) : 0
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention + heldAttention) : 0
   return { ...ws, hot }
 }
 
@@ -106,12 +122,13 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
 
   const { data, scoped, isError, loading } = paneCards(req.enabled, query)
   const byTenant = groupBy(scoped, (c: Card) => c.tenant || '')
+  const states = workstreamStates(byTenant, data, trail)
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen }
-  const body = paneBody({ ctx, loading, scoped, byTenant, status, data, showAll: () => setStatus('all'), ui })
+  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui })
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null)
 
   return <div className="fc-sb" data-scope="thread" data-visible={String(!!visible)}>
-    <SidebarHeader n={headerCounts(loading, scoped, byTenant, data)} status={status} setStatus={setStatus} />
+    <SidebarHeader n={headerCounts(loading, scoped, byTenant, states, data)} status={status} setStatus={setStatus} />
     {loading ? <div className="fc-sb-progress" role="progressbar" aria-label="Loading cards" /> : null}
     {banner}
     <div className="fc-sb-body" aria-busy={loading ? 'true' : 'false'}>{body}</div>

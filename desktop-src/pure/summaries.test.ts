@@ -374,6 +374,14 @@ describe('collapsedWorkstreamAttentionSubtitle', () => {
       expect(ws({ wsCards: [done], units: [prUnit({ activePanelIds: [], checks: failing }), prUnit()], panels: [dissent()] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
       expect(ws({ wsCards: [done], units: [prUnit()], panels: [dissent({ consensus: 'reject', hasDisagreement: false })] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
     })
+    test('a workstream held only by failing Automated Checks (no attention card) reads the checks lead as bad', () => {
+      const blocked = prUnit({ activePanelIds: [], checks: failing })
+      expect(ws({ wsCards: [done], units: [blocked] })).toEqual({ text: 'CI failed on the exact head', tone: 'bad' })
+      // Merged / passing, collapsed-open or no longer attention: zero subtitles.
+      for (const o of [{ open: true }, { state: 'completed' }, { units: [prUnit({ state: 'merged', merged: true, activePanelIds: [], checks: failing })] }, { units: [prUnit({ state: 'done', activePanelIds: [], checks: { status: 'pass', lead: 'ok' } })] }]) {
+        expect(ws({ wsCards: [done], units: [blocked], ...o })).toBeNull()
+      }
+    })
     test('ready summaries and raw block reasons keep priority over the fallbacks', () => {
       const units = [prUnit({ checks: failing })]
       expect(ws({ units, panels: [dissent()] })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })

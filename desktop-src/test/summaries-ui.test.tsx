@@ -317,6 +317,47 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
       expect(collapsedSubtitles(mountSidebar([impl, reject], meta({ deterministic_gates: [failing] })))).toEqual({ unit: ['AI checks held'], ws: ['AI checks held'] })
     })
 
+    describe('a Workstream held only by failing Automated Checks (Completed Build, unmerged PR, no blocked card)', () => {
+      const activePill = (tree: unknown) => {
+        const isPill = (n: HostNode) => hasCls('fc-sb-pill')(n) && n.props['data-value'] === 'open'
+        const p = get(tree, isPill)
+        return { hit: find(tree, isPill), n: normText(get(p, byCls('fc-sb-pill-n'))), hot: p.props['data-hot'] ?? null }
+      }
+      const sections = (tree: unknown) => findAll(tree, n => n.type === 'section' && typeof n.props['data-tenant'] === 'string').map(h => h.node.props['data-tenant'])
+
+      test('is attention, counts as Active with the hot dot, stays under Active and shows the checks lead collapsed', () => {
+        const m = mountSidebar([impl], meta({ deterministic_gates: [failing] }))
+        let tree = m.render()
+        expect([section(tree, T).props['data-state'], section(tree, T).props['data-open']]).toEqual(['attention', 'true'])
+        expect(subtitles(tree)).toEqual([])
+        expect([activePill(tree).n, activePill(tree).hot]).toEqual(['1', 'true'])
+        tree = toggleWs(m, tree, T)
+        expect(subtitles(section(tree, T)).map(s => [s.text, s.tone])).toEqual([['AI checks held', 'bad']])
+        fire(activePill(tree).hit)
+        tree = m.render()
+        expect(sections(tree)).toEqual([T])
+        expect(normText(tree as HostNode)).not.toContain('Every workstream in this scope is complete')
+      })
+
+      for (const [label, extra] of [
+        ['merged', { deterministic_gates: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }],
+        ['passing checks', { deterministic_gates: [{ ...failing, status: 'pass', ok: true, ci_gate: { policy: 'always', required: true, status: 'pass' }, counts: { ...counts, ci_passed: 1, ci_failed: 0 } }] }],
+      ] as const) {
+        test(`once ${label} it is completed: Active 0, zero subtitles, hidden under Active`, () => {
+          const m = mountSidebar([impl], meta(extra))
+          let tree = m.render()
+          expect([section(tree, T).props['data-state'], section(tree, T).props['data-open']]).toEqual(['completed', 'false'])
+          expect([activePill(tree).n, activePill(tree).hot]).toEqual(['0', null])
+          expect(subtitles(tree)).toEqual([])
+          expect(subtitles(toggleWs(m, tree, T))).toEqual([])
+          fire(activePill(m.render()).hit)
+          tree = m.render()
+          expect(sections(tree)).toEqual([])
+          expect(normText(tree as HostNode)).toContain('Every workstream in this scope is complete')
+        })
+      }
+    })
+
     test('a passed or superseded panel leaves the collapsed Unit and Workstream with zero subtitles', () => {
       const recorded = (panel: string, lanes: string[]) => ({ id: `d_${panel}`, tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result: 'pass', why: 'Panel', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: panel, lanes } })
       const passed = [impl, lane('t_68da', 'anthropic', 'pass'), lane('t_68do', 'openai', 'pass')]

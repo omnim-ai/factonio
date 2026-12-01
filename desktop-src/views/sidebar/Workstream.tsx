@@ -51,13 +51,13 @@ export interface SidebarUi {
   arenas: CardsPayload['arenas'] | undefined
 }
 
-function workstreamTrail(trail: SidebarUi['trail'], tenant: string) {
+export function workstreamTrail(trail: SidebarUi['trail'], tenant: string) {
   const wsTrail: TrailDecision[] = trail?.status === 'ready' ? trail.byTenant.get(tenant || '') || [] : []
   const trailRows = trail?.status === 'ready' ? wsTrail : null
   return { wsTrail, trailRows }
 }
 
-function workstreamMeta(workstreams: SidebarUi['workstreams'], tenant: string) {
+export function workstreamMeta(workstreams: SidebarUi['workstreams'], tenant: string) {
   return workstreams && typeof workstreams === 'object' && !Array.isArray(workstreams) ? workstreams[tenant || ''] : null
 }
 

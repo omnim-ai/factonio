@@ -243,6 +243,14 @@ describe('sidebar filters', () => {
     const ufix = card({ ...fix, id: 'ufix', tenant: null })
     expect(ids(sidebarCards([urej, ufix], new Map([['', [urej, ufix]]]), 'open'))).toEqual(['ufix'])
   })
+  test('`open` keeps every card of a held workstream (all done, yet a unit is still held)', () => {
+    const held = new Map<string, LooseCard[]>([['ws', [done]], ['', [blk]]])
+    expect(ids(sidebarCards([done, blk], held, 'open'))).toEqual(['blk'])
+    expect(ids(sidebarCards([done, blk], held, 'open', new Set(['ws'])))).toEqual(['done', 'blk'])
+    expect(ids(sidebarCards([done, blk], held, 'open', new Set(['other'])))).toEqual(['blk'])
+    const udone = card({ ...done, id: 'udone', tenant: null })
+    expect(ids(sidebarCards([udone], new Map([['', [udone]]]), 'open', new Set([''])))).toEqual(['udone'])
+  })
   test('`all` and retired or unknown values keep every card in a fresh array', () => {
     const scoped = [done, rej, fix, blk]
     for (const f of ['all', 'active', 'done', 'attention', '']) {

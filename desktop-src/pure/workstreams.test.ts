@@ -14,6 +14,7 @@ import {
   computeUnitFlow,
   computeUnitRounds,
   deliveryUnitKey,
+  effectiveWsState,
   filterCards,
   flowHasRunningNode,
   groupWorkstreams,
@@ -587,6 +588,19 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(mergedFail)).toEqual(['merged', 'ok', 'Merged', 'merged', true])
     expect(unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'fail', repo: 'acme/web' })] }).checks).toBeNull()
   })
+  test('Automated Checks alone lift an all-done workstream: fail needs action, pending stays active', () => {
+    const only = [i1]
+    const lifted = (meta: unknown) => effectiveWsState(only, meta, [])
+    expect(wsState(only)).toBe('completed')
+    expect(lifted({ deterministic_gates: [gate({ status: 'fail' })] })).toBe('attention')
+    expect(lifted({ deterministic_gates: [gate({ status: 'pending' })] })).toBe('active')
+    for (const meta of [{}, { deterministic_gates: [gate({ status: 'pass' })] }, { merged_prs: [7], deterministic_gates: [gate({ status: 'fail' })] }]) {
+      expect(lifted(meta)).toBe('completed')
+    }
+    // A workstream that is not all done keeps its card-derived state.
+    const running = [C({ ...i1, status: 'running' })]
+    expect(effectiveWsState(running, { deterministic_gates: [gate({ status: 'fail' })] }, [])).toBe('active')
+  })
   test('panel holds rank reject > inconclusive > pending', () => {
     const cards = [i1, vd({ panel_id: 'P' }), vd({ id: 'vd2', panel_id: 'P' }), vb({ panel_id: 'Q' })]
     const hold = (p: string | null, q: string | null) => {
@@ -908,6 +922,16 @@ describe('archiving', () => {
     expect(initiativeState('completed', [{ panelHold: null }, null])).toBe('completed')
     expect(initiativeState('completed', [{ panelHold: 'pending' }])).toBe('active')
     expect(initiativeState('completed', [{ panelHold: 'pending' }, { panelHold: 'inconclusive' }])).toBe('attention')
+    // Blocking Automated Checks of an unmerged unit hold it like a panel: fail needs action, pending is active.
+    const checks = (status: unknown, blocked: unknown = true) => ({ panelHold: null, merged: false, checks: { status, blocked } })
+    expect(initiativeState('completed', [checks('fail')])).toBe('attention')
+    expect(initiativeState('completed', [checks('pending')])).toBe('active')
+    expect(initiativeState('completed', [checks('pending'), checks('fail')])).toBe('attention')
+    expect(initiativeState('completed', [checks('pending'), { panelHold: 'pending' }])).toBe('active')
+    expect(initiativeState('active', [checks('fail')])).toBe('active')
+    for (const u of [checks('fail', false), checks('fail', 'true'), checks('pass', false), { ...checks('fail'), merged: true }, { ...checks('fail'), checks: null }, { panelHold: 'reject', merged: true }]) {
+      expect(initiativeState('completed', [u])).toBe('completed')
+    }
   })
 })
 
