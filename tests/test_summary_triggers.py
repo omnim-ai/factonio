@@ -54,6 +54,26 @@ def _enabled(model: Any = MODEL) -> Iterator[mock.MagicMock]:
         yield kick
 
 
+@contextlib.contextmanager
+def _real_drainer() -> Iterator[mock.MagicMock]:
+    """Summary slot configured with the real background drainer and a fast injected provider call."""
+    llm = mock.MagicMock(return_value=ATTN_OK)
+    with mock.patch("factonio.summaries.resolve_explicit_summary_model", return_value=MODEL), \
+            mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", return_value=MODEL), \
+            mock.patch("factonio.summaries.call_summary_llm", llm):
+        yield llm
+
+
+def _wait_status(home: Path, kind: str, entity_key: str, status: str, timeout_s: float = 10.0) -> list[str]:
+    """Poll (no dispatch tick, no HTTP read) until the row reaches ``status``; returns the observed statuses."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        seen = [r["status"] for r in _rows(home) if r["kind"] == kind and r["entity_key"] == entity_key]
+        if seen == [status] or time.monotonic() > deadline:
+            return seen
+        time.sleep(0.02)
+
+
 def _create_card(title: str, skill: str, *, tenant: str = "acme-svc-ws", assignee: str = "factonio") -> str:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
@@ -297,6 +317,20 @@ class TestArenaEvaluateTriggers(unittest.TestCase):
         _register(home)
         return _spawn()
 
+    def test_observer_enqueue_kicks_the_real_drainer_to_ready_without_a_tick(self):
+        from factonio.arena import evaluate_arena
+
+        with isolated_hermes_home() as home:
+            res = self._arena(home)
+            failed = res["candidate_task_ids"][0]
+            _set_status(failed, "failed")
+            with _real_drainer() as llm, \
+                    mock.patch("factonio.summary_hooks.kick_drainer_if_pending") as tick:
+                self.assertEqual(evaluate_arena(arena_id=res["arena_id"])["status"], "needs_attention")
+                self.assertEqual(_wait_status(home, "card_attention", failed, "ready"), ["ready"])
+            tick.assert_not_called()
+            self.assertEqual(llm.call_count, 1)
+
     def test_failed_candidate_queues_one_idempotent_attention_row_for_that_card(self):
         from factonio.arena import evaluate_arena
 
@@ -307,7 +341,7 @@ class TestArenaEvaluateTriggers(unittest.TestCase):
             with _enabled() as kick:
                 self.assertEqual(evaluate_arena(arena_id=res["arena_id"])["status"], "needs_attention")
                 evaluate_arena(arena_id=res["arena_id"])
-                kick.assert_not_called()
+                self.assertEqual(kick.call_count, 2)
             self.assertEqual([(r["kind"], r["entity_key"], r["status"]) for r in _rows(home)],
                              [("card_attention", failed, "pending")])
             fields = _input(home, "card_attention", failed)
@@ -426,7 +460,7 @@ class TestGateTriggers(unittest.TestCase):
 
 
 class TestKanbanSummaryHooks(unittest.TestCase):
-    def test_blocked_card_is_queued_by_card_id_without_kicking(self):
+    def test_blocked_card_is_queued_by_card_id_and_kicks_the_drainer(self):
         from factonio.summary_hooks import on_task_blocked
 
         with isolated_hermes_home() as home:
@@ -436,11 +470,27 @@ class TestKanbanSummaryHooks(unittest.TestCase):
                 digest = on_task_blocked(task_id=tid, assignee="factonio", board=None, run_id=1,
                                          reason="Which rate limit should I use?")
             self.assertIsNotNone(digest)
-            kick.assert_not_called()
+            kick.assert_called_once_with(db_path=None)
             self.assertEqual(_keys(home), [("card_attention", tid)])
             fields = _input(home, "card_attention", tid)
             self.assertEqual((fields["event"], fields["phase"], fields["reason"]),
                              ("blocked", "implement", "Which rate limit should I use?"))
+
+    def test_blocked_observer_enqueue_kicks_the_real_drainer_to_ready_without_a_tick(self):
+        from factonio.summary_hooks import on_task_blocked
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            tid = _create_card("[implement] Token bucket", "factonio:build")
+            with _real_drainer() as llm, \
+                    mock.patch("factonio.summary_hooks.kick_drainer_if_pending") as tick:
+                started = time.monotonic()
+                self.assertIsNotNone(on_task_blocked(task_id=tid, assignee="factonio", reason="Which limit?"))
+                self.assertLess(time.monotonic() - started, 5.0)
+                self.assertEqual(_wait_status(home, "card_attention", tid, "ready"), ["ready"])
+            tick.assert_not_called()
+            self.assertEqual(llm.call_count, 1)
+            self.assertIn("Build worker stopped responding", _rows(home)[0]["output_json"] or "")
 
     def test_hooks_ignore_other_assignees_and_are_silent_when_off(self):
         from factonio.summary_hooks import on_task_blocked, on_worker_exited

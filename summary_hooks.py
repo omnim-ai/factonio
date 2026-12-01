@@ -68,7 +68,7 @@ def _factonio_task(kwargs: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 def _enqueue_card_attention(task: Mapping[str, Any], event: str, **fields: Any) -> Optional[str]:
     slug = repo_slug_for_tenant(task.get("tenant"), sorted(list_repos()))
     payload = {"event": event, "title": task.get("title"), "phase": classify_phase(dict(task)), **fields}
-    return enqueue_best_effort("card_attention", str(task["id"]), payload, repo_slug=slug, kick=False)
+    return enqueue_best_effort("card_attention", str(task["id"]), payload, repo_slug=slug)
 
 
 def _guarded(handler: Any, kwargs: Mapping[str, Any]) -> Optional[str]:
@@ -157,7 +157,7 @@ def on_arena_evaluated(event: Mapping[str, Any]) -> None:
                             {"event": "arena_needs_attention", "title": event.get("title"), "phase": event.get("target"),
                              "role": role, "status": status, "arena_status": "needs_attention",
                              "advisories": advisories},
-                            repo_slug=event.get("repo_slug"), kick=False)
+                            repo_slug=event.get("repo_slug"))
 
 
 def on_dispatch_tick_drain(**kwargs: Any) -> None:
