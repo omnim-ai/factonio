@@ -91,6 +91,13 @@ class TestPluginRegistration(unittest.TestCase):
             # 4. CLI subcommand, dispatch tick hook, and retro blueprint registered
             self.assertIn("factonio", mgr._cli_commands)
             self.assertTrue(any(cb for cb in mgr._hooks.get("on_kanban_dispatch_tick", [])))
+            # plugin.yaml provides_hooks is in exact parity with the hooks the plugin registers.
+            registered = {name for name, cbs in mgr._hooks.items() if any(
+                "summary_hooks" in getattr(cb, "__module__", "") or "factonio" in getattr(cb, "__module__", "")
+                for cb in cbs)}
+            self.assertEqual(registered, set(manifest.provides_hooks))
+            self.assertEqual(set(manifest.provides_hooks), {"on_kanban_dispatch_tick", "kanban_task_blocked",
+                                                            "kanban_task_completed", "on_kanban_worker_exited"})
             self.assertIn("factonio:retro", mgr._automation_blueprints)
             self.assertIn("factonio:harness-audit", mgr._automation_blueprints)
 
@@ -159,7 +166,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
 
     def test_tools_hooks_and_identity_unchanged(self):
         manifest = self._manifest()
-        self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick"])
+        self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick", "kanban_task_blocked",
+                                                      "kanban_task_completed", "on_kanban_worker_exited"])
         self.assertEqual(len(manifest["provides_tools"]), 17)
         self.assertEqual(len(set(manifest["provides_tools"])), 17)
         for tool in ("factonio_start", "factonio_spawn_implement", "factonio_spawn_verify", "factonio_merge_pr",

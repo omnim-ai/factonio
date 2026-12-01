@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -19,7 +20,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .config import (
     PLUGIN_ID,
@@ -41,6 +42,8 @@ from .trail import contains_holdout_reference, record_transition
 from .validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from .validators import SLUG_RE, make_tenant, safe_tenant_dirname, stamp_token
 from .vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
+
+logger = logging.getLogger("factonio.arena")
 
 MANIFEST_NAME = "manifest.json"
 _DONE = "done"
@@ -615,6 +618,27 @@ def _subscribe_arena_tasks(conn: Any, task_ids: list[str], session_id: Optional[
     return all_subscribed
 
 
+# Observers of newly created Arena cards (e.g. the opt-in `factonio_summary` hooks). Each receives
+# ``{"repo_slug", "tenant", "new_tenant", "target", "title", "request", "cards": [(task_id, role), ...]}``
+# after the cards are committed; an observer failure never affects the Arena.
+SpawnListener = Callable[[dict[str, Any]], None]
+_SPAWN_LISTENERS: list[SpawnListener] = []
+
+
+def add_spawn_listener(listener: SpawnListener) -> None:
+    """Register ``listener`` once for every committed Arena candidate / judge card spawn."""
+    if listener not in _SPAWN_LISTENERS:
+        _SPAWN_LISTENERS.append(listener)
+
+
+def _notify_spawned(event: dict[str, Any]) -> None:
+    for listener in list(_SPAWN_LISTENERS):
+        try:
+            listener(event)
+        except Exception as exc:
+            logger.debug("arena spawn listener %r failed: %s", listener, exc)
+
+
 def spawn_arena(
     repo_spec: str,
     tenant: Optional[str],
@@ -651,6 +675,7 @@ def spawn_arena(
     panel, judge = spec["panel"], spec["judge"]
 
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
+    tenant_arg = tenant
     tenant = str(tenant or "").strip() or make_tenant(slug, label=short_title)
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = _arena_dir(tenant, arena_id)
@@ -733,6 +758,12 @@ def spawn_arena(
         },
         result="spawned",
     )
+    _notify_spawned({
+        "repo_slug": slug, "tenant": tenant, "new_tenant": not str(tenant_arg or "").strip(),
+        "target": canon_target, "title": short_title, "request": request_text,
+        "cards": [(c["task_id"], f"arena candidate ({c.get('vendor') or 'unknown'})") for c in candidates]
+        + ([(judge_task_id, "arena judge")] if judge_task_id else []),
+    })
 
     return {
         "ok": True,
@@ -1208,6 +1239,11 @@ def _maybe_spawn_deferred_judge(
         },
         result="spawned",
     )
+    _notify_spawned({
+        "repo_slug": str(repo["slug"]), "tenant": arena_tenant, "new_tenant": False, "target": target,
+        "title": str(manifest.get("title") or "arena"), "request": str(manifest.get("request") or ""),
+        "cards": [(judge_id, "arena judge")],
+    })
     return {
         "manifest": updated_manifest,
         "judge_rows": judge_rows,

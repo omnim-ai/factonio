@@ -32,6 +32,7 @@ files = [
     "formal_verification.py",
     "harness_profiles.py",
     "watchdog.py",
+    "summary_hooks.py",
     "profile_setup.py",
     "commands.py",
     "trail",

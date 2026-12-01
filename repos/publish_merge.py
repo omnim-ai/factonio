@@ -31,7 +31,7 @@ from .git_ops import (
     validate_remote,
     verify_commit,
 )
-from .pr_gate import comment_id, inspect_pr_gate, record_gate_row
+from .pr_gate import comment_id, enqueue_gate_hold, inspect_pr_gate, record_gate_row
 from .registry import registered_checkout
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -84,6 +84,9 @@ def _record_merge(
         },
         result=result, tenant=tenant, card_id=card_id, actor=actor,
     )
+    if result == "refused":
+        target = {**gate, "repo": gate.get("repo") or _canonical_repo(repo_spec), "pr_number": pr_number}
+        enqueue_gate_hold(repo_spec, target, decision="merge_pr", result=result, reason=why)
 
 
 def merge_pr(

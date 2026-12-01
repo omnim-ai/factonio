@@ -291,14 +291,16 @@
       "id": "summaries",
       "surface": "Opt-in summary names & attention summaries",
       "paths": [
-        "summaries/**"
+        "summaries/**",
+        "summary_hooks.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_summaries tests.test_mutation_hardening_core tests.test_architecture_invariants -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_summaries tests.test_summary_triggers tests.test_mutation_hardening_core tests.test_architecture_invariants -v'"
       ],
       "scenarios": [
         "With `factonio_summary` unset (`source: \"off\"`) nothing is enqueued, no LLM call is made and `summaries.db` is never created; readers open `summaries.db` `?mode=ro` and fail closed to `{}` on a missing, directory or corrupt file.",
-        "Model output is accepted only as strict JSON within the 55 / 80 / 320 character limits, single-line, holdout-free and prefix-free, re-checked again at read time; failed rows retry twice with backoff, then stay `failed` (tests.test_summaries)."
+        "Model output is accepted only as strict JSON within the 55 / 80 / 320 character limits, single-line, holdout-free and prefix-free, re-checked again at read time; failed rows retry twice with backoff, then stay `failed` (tests.test_summaries).",
+        "Lifecycle triggers, the `kanban_task_blocked` / `kanban_task_completed` / `on_kanban_worker_exited` / dispatch-tick hooks and Watchdog alert rewriting enqueue or call only while the slot is configured, never raise, and keep `raw_reason` beside the plain-English alert (tests.test_summary_triggers)."
       ]
     },
     {

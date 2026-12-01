@@ -48,6 +48,7 @@ metrics/                     Read-only SQLite metrics over `kanban.db`; `__init_
   cards.py                   Thread Cards (runs, parents, verdict counts) + workstream / arena enrichment
   card_summaries.py          Read-only opt-in `summaries.db` names / attention summaries on Thread Cards
 watchdog.py                  In-process `on_kanban_dispatch_tick` PID/side-effect liveness, phase-aware stall detection, bounded triage
+summary_hooks.py             Opt-in `factonio_summary` Kanban observers (blocked / reject verdict / worker exit) and drainer kick
 dashboard/
   manifest.json              Hermes Dashboard API discovery manifest
   plugin_api.py              FastAPI router mounted at `/api/plugins/factonio/*`
@@ -100,6 +101,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_recall_and_principles.py  Cross-workstream recall, crash pickup, core principles
   test_watchdog_metrics_api.py  Watchdog tick, metrics, Dashboard API (incl. strict session scoping), Units / unified Retries / Workstream closure; shared fast fixtures (cached `plugin_api` `TestClient`, template-backed `kanban.db` seeding, class-scoped read-only homes)
   test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage, Unit Retry caps
+  test_summary_triggers.py   Opt-in summary enqueue triggers, Kanban summary hooks + hook parity, Watchdog alert rewriting
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
   test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Black-Box harness + Implementation contract injection
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool
