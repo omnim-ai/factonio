@@ -49,7 +49,7 @@ FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
 PANEL_SYNC_COMMIT = "161e3bfb6fc16ddff6723ad8c6b4c912451975e4"
 FAST_PATH_CONFIG_REL = ".factonio/formal/fast_path_trace.json"
-FAST_PATH_SYNC_COMMIT = "054009e64be73c09651bd917815c82ded2c77662"
+FAST_PATH_SYNC_COMMIT = "1b38b36c96e6fe66b8567ed776d65a4cf9c64ee4"
 HAS_NPX = shutil.which("npx") is not None
 
 
