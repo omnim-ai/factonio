@@ -254,9 +254,10 @@ export function parseMutationArgs(rest: readonly string[], envBase: string | und
 }
 
 function gitEnv(): Record<string, string | undefined> {
-  // Repository-selecting variables (set inside git hooks) would override `cwd`.
+  // Repository-selecting variables (set inside git hooks) would override `cwd`;
+  // GIT_DIFF_OPTS overrides `-U0` and GIT_EXTERNAL_DIFF replaces the patch output.
   const env: Record<string, string | undefined> = { ...process.env };
-  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[key];
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF"]) delete env[key];
   return env;
 }
 
@@ -266,8 +267,11 @@ function git(args: readonly string[], cwd: string = ROOT): string {
   return proc.stdout.toString();
 }
 
+/** Raw-source diff flags: no binary (`-diff`) attribute, textconv, external driver or config may alter hunks. */
+const HUNK_DIFF_FLAGS = ["-U0", "--inter-hunk-context=0", "--text", "--no-textconv", "--no-ext-diff", "--no-color", "--no-relative", "--no-renames"];
+
 function changedLineTargets(file: string, mergeBase: string, root: string): string[] {
-  const diff = git(["--literal-pathspecs", "diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-renames", "--diff-filter=AMCR", mergeBase, "--", file], root);
+  const diff = git(["--literal-pathspecs", "diff", ...HUNK_DIFF_FLAGS, "--diff-filter=AMCR", mergeBase, "--", file], root);
   return formatMutateTargets(file, parseHunkRanges(diff));
 }
 
@@ -277,7 +281,7 @@ function changedLineTargets(file: string, mergeBase: string, root: string): stri
  */
 export function changedPureTargets(base: string, root: string = ROOT): string[] {
   const mergeBase = git(["merge-base", validateBaseRef(base), "HEAD"], root).trim();
-  const status = parseNameStatusZ(git(["diff", "--name-status", "-z", "--no-renames", "--diff-filter=ACMR", mergeBase, "--", "desktop-src/pure"], root));
+  const status = parseNameStatusZ(git(["diff", "--name-status", "-z", "--no-relative", "--no-renames", "--diff-filter=ACMR", mergeBase, "--", "desktop-src/pure"], root));
   const untracked = git(["ls-files", "-z", "--others", "--exclude-standard", "--", "desktop-src/pure"], root).split("\0");
   const onDisk = (p: string): boolean => existsSync(join(root, p));
   const full = new Set(pureTargets([...status.added, ...untracked]).filter(onDisk));

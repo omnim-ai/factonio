@@ -368,6 +368,7 @@ const edit = (n: number, changed: readonly number[]): string =>
   Array.from({ length: n }, (_, i) => (changed.includes(i + 1) ? `export const v${i + 1} = -${i + 1};\n` : `export const v${i + 1} = ${i + 1};\n`)).join("");
 
 const CARDS = "desktop-src/pure/cards.ts";
+const PROBE = "desktop-src/pure/probe.ts";
 
 /** A repo whose initial commit holds cards.ts (20 lines), a test file, and an api module. */
 function withRepo(body: (repo: string) => void): void {
@@ -410,6 +411,48 @@ describe("changedPureTargets (temporary git repos)", () => {
       sh(repo, "config", "diff.interHunkContext", "10");
       write(repo, CARDS, edit(20, [3, 10]));
       expect(changedPureTargets("HEAD", repo)).toEqual([`${CARDS}:3-3`, `${CARDS}:10-10`]);
+    });
+  });
+  test("binary (-diff) attributes and textconv drivers cannot hide changed lines", () => {
+    const setups: ((repo: string) => void)[] = [
+      repo => write(repo, ".gitattributes", "desktop-src/pure/*.ts -diff\n"),
+      repo => write(repo, ".gitattributes", "desktop-src/pure/*.ts binary\n"),
+      repo => {
+        write(repo, ".gitattributes", "desktop-src/pure/*.ts diff=hide\n");
+        sh(repo, "config", "diff.hide.textconv", "true");
+      },
+    ];
+    for (const setup of setups) {
+      withRepo(repo => {
+        write(repo, PROBE, "export const answer = 1;\n");
+        sh(repo, "add", "-A");
+        sh(repo, "commit", "-q", "-m", "probe");
+        setup(repo);
+        write(repo, PROBE, "export const answer = 2;\n");
+        expect(changedPureTargets("HEAD", repo)).toEqual([`${PROBE}:1-1`]);
+        chmodSync(join(repo, PROBE), 0o755);
+        write(repo, PROBE, "export const answer = 1;\n");
+        expect(changedPureTargets("HEAD", repo)).toEqual([]);
+      });
+    }
+  });
+  test("diff.relative, diff.external, diff.noprefix and GIT_DIFF_OPTS / GIT_EXTERNAL_DIFF stay isolated", () => {
+    withRepo(repo => {
+      for (const [key, value] of [["diff.relative", "true"], ["diff.external", "true"], ["diff.noprefix", "true"], ["diff.suppressBlankEmpty", "true"], ["diff.interHunkContext", "10"]] as const) {
+        sh(repo, "config", key, value);
+      }
+      const saved = { opts: process.env["GIT_DIFF_OPTS"], ext: process.env["GIT_EXTERNAL_DIFF"] };
+      process.env["GIT_DIFF_OPTS"] = "--unified=3";
+      process.env["GIT_EXTERNAL_DIFF"] = "true";
+      try {
+        write(repo, CARDS, edit(20, [3, 10]));
+        expect(changedPureTargets("HEAD", repo)).toEqual([`${CARDS}:3-3`, `${CARDS}:10-10`]);
+      } finally {
+        for (const [key, value] of [["GIT_DIFF_OPTS", saved.opts], ["GIT_EXTERNAL_DIFF", saved.ext]] as const) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
     });
   });
   test("merge-base, not the base tip: base-side edits are ignored", () => {
