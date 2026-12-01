@@ -81,9 +81,14 @@ export function resolveMergeMethod(repo: unknown, defaults: unknown): MergeMetho
 export const hasMergeMethod = (repo: unknown, defaults: unknown) =>
   Object.hasOwn(recordOr(repo), 'merge_method') || Object.hasOwn(recordOr(repo), 'effective_merge_method') || Object.hasOwn(recordOr(defaults), 'merge_method')
 
-export function mergeMethodHint(draft: { merge_method?: unknown }, defaults: RepoDefaults | null | undefined) {
+// What the Inherit option resolves to for this repository: its server effective method while it inherits
+// (an explicit `effective_merge_method: null` fails closed), else the global default once its own override is cleared.
+export const inheritedMergeMethod = (repo: unknown, defaults: unknown) =>
+  resolveMergeMethod(mergeMethodOf(recordOr(repo).merge_method) ? {} : repo, defaults).effective
+
+export function mergeMethodHint(draft: { merge_method?: unknown }, repo: unknown, defaults: RepoDefaults | null | undefined) {
   const own = mergeMethodOf(draft.merge_method)
-  const effective = own || resolveMergeMethod({}, defaults).effective
+  const effective = own || inheritedMergeMethod(repo, defaults)
   if (!effective) return 'The global merge method is invalid; pick a method for this repository.'
   return `${MERGE_METHOD_HINT[effective]}${own ? '' : ' (inherited)'}`
 }

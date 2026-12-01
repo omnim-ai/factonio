@@ -2064,9 +2064,10 @@ function resolveMergeMethod(repo, defaults) {
   return { value: null, inherited: true, effective: mergeMethodOf(source) };
 }
 var hasMergeMethod = (repo, defaults) => Object.hasOwn(recordOr(repo), "merge_method") || Object.hasOwn(recordOr(repo), "effective_merge_method") || Object.hasOwn(recordOr(defaults), "merge_method");
-function mergeMethodHint(draft, defaults) {
+var inheritedMergeMethod = (repo, defaults) => resolveMergeMethod(mergeMethodOf(recordOr(repo).merge_method) ? {} : repo, defaults).effective;
+function mergeMethodHint(draft, repo, defaults) {
   const own = mergeMethodOf(draft.merge_method);
-  const effective = own || resolveMergeMethod({}, defaults).effective;
+  const effective = own || inheritedMergeMethod(repo, defaults);
   if (!effective)
     return "The global merge method is invalid; pick a method for this repository.";
   return `${MERGE_METHOD_HINT[effective]}${own ? "" : " (inherited)"}`;
@@ -4954,7 +4955,7 @@ function rigorSelect(defaults) {
     ]
   });
 }
-function repoEdPolicyRow(field, select, { methodHint, defaults, branchRef, roundsRef }) {
+function repoEdPolicyRow(field, select, { methodHint, inheritMethod, branchRef, roundsRef }) {
   return /* @__PURE__ */ jsxs8("div", {
     className: "fc-ed-row fc-ed-row--5",
     "data-row": "policy",
@@ -4982,7 +4983,7 @@ function repoEdPolicyRow(field, select, { methodHint, defaults, branchRef, round
         name: "merge_method",
         label: "Merge method",
         hint: methodHint,
-        control: select(MERGE_METHOD_OPTIONS, `Inherit (${resolveMergeMethod({}, defaults).effective || "unknown"})`)
+        control: select(MERGE_METHOD_OPTIONS, `Inherit (${inheritMethod || "unknown"})`)
       }),
       field({
         name: "publish_policy",
@@ -5258,7 +5259,7 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
           className: "fc-ed-grid",
           disabled: saving,
           children: [
-            repoEdPolicyRow(field, select, { methodHint: mergeMethodHint(draft, defaults), defaults, branchRef, roundsRef }),
+            repoEdPolicyRow(field, select, { methodHint: mergeMethodHint(draft, repo, defaults), inheritMethod: inheritedMergeMethod(repo, defaults), branchRef, roundsRef }),
             repoEdDesignRow(field, select, hints, defaults),
             repoEdRebuildRow(field, rebuildRef)
           ]
@@ -13796,6 +13797,7 @@ export {
   humanDecisionBody,
   humanizeAuditCode,
   humanizeSnapshotSource,
+  inheritedMergeMethod,
   inlineTextSpans,
   inspectorRows,
   isAttentionDecision,

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { HarnessAuditView, HarnessBadgeView, LooseRepoDraft, Repo, RepoDefaults } from '../types/domain'
-import { HARNESS_ICON, ciPreGateHint, describeSaveError, formatHarnessAudit, hasMergeMethod, isMergeMethod, mergeMethodHint, repoDraftChanges, resolveMergeMethod, resolvePublishPolicy, rigorHint, seedRepoDraft, summarizeHarnessBadge, validateRepoDraft } from './repos'
+import { HARNESS_ICON, ciPreGateHint, describeSaveError, formatHarnessAudit, hasMergeMethod, inheritedMergeMethod, isMergeMethod, mergeMethodHint, repoDraftChanges, resolveMergeMethod, resolvePublishPolicy, rigorHint, seedRepoDraft, summarizeHarnessBadge, validateRepoDraft } from './repos'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1109, numRuns: 100 } as const
@@ -249,13 +249,32 @@ describe('merge method', () => {
     expect(hasMergeMethod({ merge_policy: 'auto' }, { merge_policy: 'auto' })).toBe(false)
   })
   test('mergeMethodHint: own, inherited and invalid', () => {
-    expect(mergeMethodHint({ merge_method: 'merge' }, null)).toBe('Merge keeps every PR commit behind a merge commit.')
-    expect(mergeMethodHint({ merge_method: 'rebase' }, { merge_method: null })).toBe('Rebase replays each PR commit onto the base branch.')
-    expect(mergeMethodHint({ merge_method: '' }, null)).toBe('Squash combines the PR into one commit on the base branch. (inherited)')
-    expect(mergeMethodHint({}, { merge_method: 'rebase' })).toBe('Rebase replays each PR commit onto the base branch. (inherited)')
-    expect(mergeMethodHint({ merge_method: 'bogus' }, { merge_method: 'merge' })).toBe('Merge keeps every PR commit behind a merge commit. (inherited)')
-    expect(mergeMethodHint({ merge_method: '' }, { merge_method: null })).toBe(MM_INVALID)
-    expect(mergeMethodHint({}, { merge_method: 'bogus' })).toBe(MM_INVALID)
+    expect(mergeMethodHint({ merge_method: 'merge' }, null, null)).toBe('Merge keeps every PR commit behind a merge commit.')
+    expect(mergeMethodHint({ merge_method: 'rebase' }, null, { merge_method: null })).toBe('Rebase replays each PR commit onto the base branch.')
+    expect(mergeMethodHint({ merge_method: '' }, null, null)).toBe('Squash combines the PR into one commit on the base branch. (inherited)')
+    expect(mergeMethodHint({}, null, { merge_method: 'rebase' })).toBe('Rebase replays each PR commit onto the base branch. (inherited)')
+    expect(mergeMethodHint({ merge_method: 'bogus' }, null, { merge_method: 'merge' })).toBe('Merge keeps every PR commit behind a merge commit. (inherited)')
+    expect(mergeMethodHint({ merge_method: '' }, null, { merge_method: null })).toBe(MM_INVALID)
+    expect(mergeMethodHint({}, null, { merge_method: 'bogus' })).toBe(MM_INVALID)
+  })
+  test('inheritedMergeMethod: inheriting repo uses its effective method; an override falls back to the global default', () => {
+    expect(inheritedMergeMethod({ merge_method: null, effective_merge_method: null }, { merge_method: 'squash' })).toBeNull()
+    expect(inheritedMergeMethod({ effective_merge_method: null }, {})).toBeNull()
+    expect(inheritedMergeMethod({ merge_method: null, effective_merge_method: 'merge' }, { merge_method: 'squash' })).toBe('merge')
+    expect(inheritedMergeMethod({ merge_method: 'rebase', effective_merge_method: 'rebase' }, { merge_method: 'merge' })).toBe('merge')
+    expect(inheritedMergeMethod({ merge_method: 'rebase', effective_merge_method: 'rebase' }, {})).toBe('squash')
+    expect(inheritedMergeMethod({ merge_method: 'rebase' }, { merge_method: null })).toBeNull()
+    expect(inheritedMergeMethod({}, {})).toBe('squash')
+    expect(inheritedMergeMethod(null, { merge_method: 'rebase' })).toBe('rebase')
+  })
+  test('mergeMethodHint: an explicit effective_merge_method null fails closed unless the draft picks a method', () => {
+    const repo = { merge_method: null, effective_merge_method: null }
+    for (const defaults of [{ merge_method: 'squash' }, {}]) {
+      expect(mergeMethodHint({ merge_method: '' }, repo, defaults)).toBe(MM_INVALID)
+      expect(mergeMethodHint({ merge_method: 'merge' }, repo, defaults)).toBe('Merge keeps every PR commit behind a merge commit.')
+    }
+    expect(mergeMethodHint({ merge_method: '' }, { merge_method: 'rebase', effective_merge_method: 'rebase' }, { merge_method: 'merge' })).toBe('Merge keeps every PR commit behind a merge commit. (inherited)')
+    expect(mergeMethodHint({}, { effective_merge_method: 'rebase' }, { merge_method: 'squash' })).toBe('Rebase replays each PR commit onto the base branch. (inherited)')
   })
   test('seedRepoDraft: inherit tokens seed empty, overrides verbatim', () => {
     for (const v of [null, '', 'inherit', ' INHERIT ']) expect(seedRepoDraft({ merge_method: v }, null).merge_method).toBe('')

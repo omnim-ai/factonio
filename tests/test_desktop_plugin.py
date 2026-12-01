@@ -1464,7 +1464,7 @@ async function runReposScenarios(report) {
   m = mountRepos({ data: { repos: MM_REPOS, defaults: MM_DEFAULTS }, client })
   tree = m.render()
   MM.read = { sub: subsOf(tree)[0], labels: mmLabels(tree, 'tozes-factonio'), cells: Object.fromEntries(MM_REPOS.map(x => [x.slug, mmCell(tree, x.slug)])) }
-  MM.exports = [typeof mod.resolveMergeMethod, typeof mod.mergeMethodHint]
+  MM.exports = [typeof mod.resolveMergeMethod, typeof mod.mergeMethodHint, typeof mod.inheritedMergeMethod]
   // Inherited repo: Inherit (squash), clean, then set merge.
   mmOpen('tozes-factonio')
   MM.opened = { ...mmState(tree), rows: readEditor(tree).rows, fieldOrder: readEditor(tree).fieldOrder }
@@ -1523,6 +1523,14 @@ async function runReposScenarios(report) {
   change(tree, 'merge_method', 'squash'); tree = m.render()
   MM.invalidPicked = mmState(tree)
   MM.invalidSaved = await mmSave()
+  // Only the repository's effective_merge_method is null (valid or omitted global default): still fails closed.
+  MM.effectiveNull = {}
+  for (const [k, defaults] of [['validDefault', MM_DEFAULTS], ['omittedDefault', REPO_DEFAULTS]]) {
+    mmOpen('tozes-factonio', MM_REPOS.map((x, j) => (j === 0 ? { ...x, merge_method: null, effective_merge_method: null } : x)), defaults)
+    const opened = { ...mmState(tree), cell: mmCell(tree, 'tozes-factonio') }
+    change(tree, 'merge_method', 'merge'); tree = m.render()
+    MM.effectiveNull[k] = { opened, picked: mmState(tree), saved: await mmSave() }
+  }
   // Older backend (no merge method keys): no Method row or defaults fragment; the editor inherits squash.
   mmOpen('tozes-factonio', REPOS, REPO_DEFAULTS)
   MM.legacy = { ...mmState(tree), sub: subsOf(tree)[0], labels: mmLabels(tree, 'tozes-factonio'), cell: mmCell(tree, 'tozes-factonio') }
@@ -6656,7 +6664,7 @@ class TestDesktopPlugin(unittest.TestCase):
 
     def test_repos_table_merge_method_override_vs_inherited(self):
         mm = self.report["repos"]["mergeMethod"]
-        self.assertEqual(mm["exports"], ["function", "function"])
+        self.assertEqual(mm["exports"], ["function", "function", "function"])
         r = mm["read"]
         self.assertEqual(r["sub"], "Global defaults: merge auto · method squash · publish ask · 3 retries · design hermes (ask) · rigor standard")
         self.assertEqual(r["labels"], ["Merge", "Method", "Publish", "Retries"])
@@ -6738,6 +6746,18 @@ class TestDesktopPlugin(unittest.TestCase):
         p = mm["invalidPicked"]
         self.assertEqual((p["value"], p["hint"], p["msg"]), ("squash", self._MM_SQUASH, "1 unsaved change · merge method"))
         self.assertEqual(mm["invalidSaved"]["rests"], self._mm_patch("tozes-factonio", {"merge_method": "squash"}))
+
+    def test_repo_editor_merge_method_effective_null_fails_closed(self):
+        # effective_merge_method: null alone (global default valid or omitted) must not read as squash.
+        for k, en in self.report["repos"]["mergeMethod"]["effectiveNull"].items():
+            with self.subTest(defaults=k):
+                o = en["opened"]
+                self.assertEqual(o["options"], [["", "Inherit (unknown)"], *self._MM_OPTIONS])
+                self.assertEqual((o["value"], o["hint"], o["save"]["disabled"]), ("", "The global merge method is invalid; pick a method for this repository.", True))
+                self.assertEqual(o["cell"]["text"], "— (inherited)")
+                p = en["picked"]
+                self.assertEqual((p["value"], p["hint"], p["msg"]), ("merge", self._MM_MERGE, "1 unsaved change · merge method"))
+                self.assertEqual(en["saved"]["rests"], self._mm_patch("tozes-factonio", {"merge_method": "merge"}))
 
     def test_repos_editor_styles_use_theme_tokens_only(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
