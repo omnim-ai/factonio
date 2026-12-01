@@ -105,15 +105,19 @@ jobs:
           exit 1
 
   tests:
-    name: Test suite on Hermes (pinned)
+    name: Test suite on Hermes (shard ${{ matrix.shard }}/4)
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           path: factonio
-          # Full history so `harness check --base <pr base sha>` can read the committed base harness.
+          # Full history so dogfood harness/git tests can inspect base commits.
           fetch-depth: 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -141,7 +145,7 @@ jobs:
         run: uv sync --locked --python 3.14 --group dev
       - name: Install coverage into the Hermes runtime
         run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.8.0
-      - name: Run Factonio test suite under coverage (isolated HERMES_HOME)
+      - name: Run Factonio test suite shard under coverage (isolated HERMES_HOME)
         working-directory: factonio
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
@@ -150,7 +154,63 @@ jobs:
         run: |
           mkdir -p "$COV_DIR"
           py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
-          "$py" tools/run_tests.py --coverage-dir "$COV_DIR" -v
+          "$py" tools/run_tests.py --shard "${{ matrix.shard }}/4" \
+            --coverage-dir "$COV_DIR" --coverage-shard "$COV_DIR/coverage.shard-${{ matrix.shard }}" -v
+      - name: Upload coverage shard
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: coverage-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/factonio-coverage/coverage.shard-${{ matrix.shard }}
+          retention-days: 1
+
+  harness:
+    name: Verify .factonio/ harness
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    needs: [tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: factonio
+          # Full history so `harness check --base <pr base sha>` can read the committed base harness.
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ env.HERMES_REF }}
+          path: hermes-agent
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: hermes-agent/uv.lock
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - name: Install Desktop TypeScript toolchain (devDependencies only)
+        working-directory: factonio
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Sync Hermes Agent runtime
+        working-directory: hermes-agent
+        run: uv sync --locked --python 3.14 --group dev
+      - name: Install coverage into the Hermes runtime
+        run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.8.0
+      - name: Download test coverage shards
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: coverage-shard-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/factonio-coverage
+      - name: Combine coverage shards to coverage.json
+        working-directory: factonio
+        env:
+          COV_DIR: ${{ runner.temp }}/factonio-coverage
+        run: |
+          py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
+          "$py" tools/run_tests.py --combine-coverage-dir "$COV_DIR" --coverage-json "$COV_DIR/coverage.json"
       - name: Formal model negative controls (broken Quint variant, forged JSONL trace)
         working-directory: factonio
         run: |
@@ -192,7 +252,7 @@ jobs:
     name: CI passed
     # Single required check for branch protection: passes when every job above succeeded or was cleanly skipped.
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    needs: [lint, media, tests]
+    needs: [lint, media, tests, harness]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -17,7 +17,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. It defi
 1. Keep changes scoped to the requested task and preserve unrelated local work.
 2. Prefer small, fail-closed contracts over custom mini-parsers, regex dialects, or graph engines when the spec does not require complex edge-case parsing. If a guard loops across fix rounds on adversarial corner cases, simplify and narrow the contract instead of layering exceptions.
 3. Never touch the user's real `~/.hermes` in tests — always wrap tests in `tests._env.isolated_hermes_home()`.
-4. Update affected docs if behavior, CLI flags, APIs, or workflows changed.
+4. Update affected docs if behavior, CLI flags, APIs, or workflows changed. Do not edit `.factonio/harness.json` or `.factonio/verify.md` on routine PRs unless adding/changing hooks, globs, or a covered `formal_spec` `sync_commit` (`stale_features` is advisory, avoiding cross-PR merge conflicts).
 5. Run all verification commands before reporting done:
    - `python3 tools/run_tests.py` (parallel clean-room runner across `tests/test_*.py`; works from any worktree; or `python3 -m unittest discover -s tests -v`)
    - `python3 -W error -m compileall -q .`
