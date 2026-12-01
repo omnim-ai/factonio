@@ -10,6 +10,7 @@ Patchable seams (``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import time
@@ -47,6 +48,8 @@ def _facade() -> ModuleType:
     """The `metrics` package facade: patchable seams resolve there at call time."""
     return sys.modules[__name__.rpartition(".")[0]]
 
+
+_REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
 
 _COUNT_KEYS = ("running", "blocked", "triage", "ready", "done", "todo", "review")
 
@@ -260,6 +263,13 @@ def _tenant_prefix_repo(tenant: str, repos: Mapping[str, Any]) -> Optional[Mappi
     return best[1]
 
 
+def _body_repo(card: Mapping[str, Any]) -> Optional[str]:
+    """The orchestrator-stamped ``- Repository: `owner/repo``` line of a card body, else ``None``."""
+    body = card.get("body")
+    match = _REPO_STAMP_RE.search(body) if isinstance(body, str) else None
+    return match.group(1).strip() if match else None
+
+
 def _resolve_repo_max_fix_rounds(
     tenant: str,
     cards_for_tenant: Sequence[Mapping[str, Any]],
@@ -267,14 +277,17 @@ def _resolve_repo_max_fix_rounds(
     repos: Mapping[str, Any],
     default_max: Any,
 ) -> Optional[int]:
-    """Fix-round budget of the tenant's registered repo (newest card target, trail slug, tenant prefix).
+    """Fix-round budget of the tenant's registered repo: the newest card whose PR / local target or
+    ``- Repository:`` stamp names a registered repo, else the trail slug, else the tenant prefix.
 
     ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
     (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
     """
-    card_repo = next((r for r in map(_card_repo, cards_for_tenant) if r), None)
+    card_infos = (
+        _registered_repo(needle, repos) for card in cards_for_tenant for needle in (_card_repo(card), _body_repo(card))
+    )
     info = (
-        _registered_repo(card_repo, repos)
+        next((i for i in card_infos if i is not None), None)
         or _registered_repo(trail_repo, repos)
         or _tenant_prefix_repo(tenant.lower(), repos)
     )
@@ -282,6 +295,11 @@ def _resolve_repo_max_fix_rounds(
         return None
     # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
     return resolve_repo_max_retries(info, default_max=default_max)
+
+
+def _repo_cards(snapshot: TenantSnapshot, page_cards: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
+    """Newest-first cards for repo inference: the full tenant snapshot (never the ``limit`` page) when readable."""
+    return list(reversed(snapshot[0])) if snapshot is not None else page_cards
 
 
 def _collect_card_prs_by_tenant(cards: Iterable[Mapping[str, Any]]) -> dict[str, set[tuple[str, int]]]:
@@ -400,9 +418,9 @@ def _resolve_workstreams(
             if not contains_holdout_reference(path):
                 entry["report_path"] = path
                 entry["report_exists"] = _report_exists(path)
-        tenant_cards = [c for c in cards if c.get("tenant") == tenant]
+        page_cards = [c for c in cards if c.get("tenant") == tenant]
         entry["max_fix_rounds"] = _resolve_repo_max_fix_rounds(
-            tenant, tenant_cards, trail_repos.get(tenant), repos, default_max
+            tenant, _repo_cards(snapshots[tenant], page_cards), trail_repos.get(tenant), repos, default_max
         )
         entry["max_retries"] = entry["max_fix_rounds"]
         entry["merged_prs"] = merged.get(tenant, [])

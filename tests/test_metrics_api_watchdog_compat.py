@@ -196,6 +196,48 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                     self.assertEqual(sorted(ws["merged_prs"], key=lambda m: m["number"]), expected)
                     self.assertEqual(set(ws["units"]), {"auth", "billing", "search"})
 
+    def test_retry_limit_independent_of_card_page(self):
+        now = time.time()
+        stamp = "- Repository: `acme/api` (`/src/api`)\n"
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_retries": 2}}, None)
+            _seed(db, [
+                {"id": "t_1", "tenant": "ws-retry", "unit": "auth", "runs": [_pr_meta(10), _pr_meta(10)]},
+                {"id": "t_2", "tenant": "ws-retry", "unit": "auth", "runs": [_pr_meta(10)]},
+                {"id": "t_3", "tenant": "ws-retry", "status": "blocked", "body": _unit_body("auth", stamp)},
+            ], now)
+            client = _client(_load_plugin_api("factonio_test_unit2_cards_retry_page"))
+            for limit in (1, 100):
+                with self.subTest(limit=limit):
+                    body = client.get(f"/api/plugins/factonio/cards?tenant=ws-retry&limit={limit}").json()
+                    self.assertEqual(body["cards"][0]["id"], "t_3")
+                    self.assertIsNone(body["cards"][0]["pr"])
+                    ws = body["workstreams"]["ws-retry"]
+                    self.assertEqual((ws["max_retries"], ws["max_fix_rounds"]), (2, 2))
+                    auth = ws["units"]["auth"]
+                    self.assertEqual((auth["executions"], auth["retries"]), (4, 3))
+                    self.assertEqual((auth["max_retries"], auth["retries_remaining"], auth["budget_exhausted"]),
+                                     (2, 0, True))
+
+    def test_retry_limit_from_body_repository_stamp_only(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "max_retries": 3}}, None)
+            _seed(db, [
+                {"id": "t_1", "tenant": "ws-x", "unit": "auth", "body": _unit_body("auth", "- Repository: `acme/api`\n")},
+                {"id": "t_2", "tenant": "ws-x", "body": "- Repository: `ghost/nope`\n"},
+                {"id": "t_3", "tenant": "ws-x", "body": "Repository: `acme/api` mentioned in prose\n"},
+            ], now)
+            for limit in (1, 100):
+                ws = metrics.thread_cards(db, tenant="ws-x", limit=limit)["workstreams"]["ws-x"]
+                self.assertEqual(ws["max_retries"], 3)
+            _seed(db, [{"id": "t_9", "tenant": "ws-y", "body": "- Repository: `ghost/nope`\n"}], now)
+            self.assertIsNone(metrics.thread_cards(db, tenant="ws-y")["workstreams"]["ws-y"]["max_retries"])
+
     def test_missing_db_for_queried_tenant(self):
         from factonio import metrics
 
@@ -287,6 +329,29 @@ class TestReworkUnits(unittest.TestCase):
             self.assertEqual((rework["avg_runs_per_implement_card"], rework["cards_with_rework"],
                               rework["first_pass_rate"]), (1.5, 1, 0.5))
             self.assertEqual((rework["units_total"], rework["total_retries"]), (2, 1))
+
+    def test_queued_repeat_build_cards_count_as_one_unit_with_a_retry(self):
+        from factonio import metrics
+
+        now = time.time()
+        cases = [
+            ([{"id": "t_q1", "unit": "auth", "status": "ready"}, {"id": "t_q2", "unit": "auth", "status": "ready"}],
+             {"units_total": 1, "units_with_retries": 1, "total_retries": 1, "cards_with_rework": 1,
+              "avg_executions_per_unit": 2, "avg_runs_per_implement_card": None}),
+            ([{"id": "t_q1", "unit": "auth", "status": "ready"}],
+             {"units_total": 0, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0,
+              "avg_executions_per_unit": None}),
+            ([{"id": "t_c1", "unit": "auth", "status": "cancelled"}, {"id": "t_q2", "unit": "auth", "status": "ready"}],
+             {"units_total": 0, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0}),
+        ]
+        for cards, expected in cases:
+            with self.subTest(cards=[c["id"] for c in cards]), isolated_hermes_home() as home:
+                db = home / "kanban.db"
+                _seed(db, cards, now)
+                rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
+                self.assertEqual({k: rework[k] for k in expected}, expected)
+                units = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]["units"]
+                self.assertEqual(sum(u["retries"] for u in units.values()), rework["total_retries"])
 
     def test_empty_board_has_additive_keys(self):
         from factonio import metrics

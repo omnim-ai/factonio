@@ -459,11 +459,11 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
 
 
 def _unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
-    """Executions per executed Build Unit: a stamped ``(tenant, unit)`` group with >= 1 run (every counted card in
-    it), else one Unit per unstamped Build card that ran (unstarted singletons never count)."""
+    """Executions per Build Unit: a stamped ``(tenant, unit)`` group that ran or holds repeat cards (every counted
+    card in it), else one Unit per unstamped Build card that ran (unstarted singletons never count)."""
     stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
     groups = summarize_unit_retries(stamped, runs_by_task)["by_unit"].values()
-    executions = [e["executions"] for e in groups if e["run_count"] > 0]
+    executions = [e["executions"] for e in groups if e["run_count"] > 0 or e["card_count"] > 1]
     stamped_ids = {t["id"] for t in stamped}
     executions += [len(runs_by_task[t["id"]]) for t in impl_tasks
                    if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
