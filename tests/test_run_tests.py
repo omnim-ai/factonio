@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -330,6 +331,60 @@ sleep 0.2
 rmdir "$LOG_DIR/busy"
 exit "${NPX_EXIT:-0}"
 """
+
+
+class TestEmptyModuleExitStatus(unittest.TestCase):
+    _EMPTY = (".\n----------------------------------------------------------------------\n"
+              "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n")
+
+    def test_effective_returncode_only_forgives_a_genuinely_empty_run(self):
+        self.assertEqual(rt.effective_returncode(5, self._EMPTY), 0)
+        self.assertEqual(rt.effective_returncode(5, self._EMPTY + "CoverageWarning: No data was collected\n"), 0)
+        for code, out in ((0, "Ran 2 tests in 0.1s\n\nOK\n"), (1, "Ran 1 test in 0s\n\nFAILED (failures=1)\n"),
+                          (1, self._EMPTY), (2, self._EMPTY), (-9, ""), (5, ""), (5, "NO TESTS RAN\n"),
+                          (5, "Ran 3 tests in 0s\n\nNO TESTS RAN\n"), (5, self._EMPTY + "Traceback (most recent call last):\n"),
+                          (5, "ERROR: x\n" + self._EMPTY), (5, self._EMPTY.replace("NO TESTS RAN", "OK")),
+                          (5, "NO TESTS RAN\nRan 0 tests in 0s\n\nOK\n")):
+            self.assertEqual(rt.effective_returncode(code, out), code, out)
+
+    def test_run_module_reports_a_python312_empty_run_as_passing_on_any_interpreter(self):
+        for code, out, expected in ((5, self._EMPTY, 0), (5, "", 5), (5, "ERROR: x\n" + self._EMPTY, 5)):
+            with mock.patch.object(rt.subprocess, "run", return_value=subprocess.CompletedProcess([], code, out)):
+                res = rt.run_module("python3", ROOT, "tests.test_zero", {})
+            self.assertEqual((res.returncode, res.tests_ran), (expected, 0), out)
+
+    def _repo(self, tmp: str) -> Path:
+        root = Path(tmp) / "checkout"
+        tests = root / "tests"
+        tests.mkdir(parents=True)
+        (root / "__init__.py").write_text("", encoding="utf-8")
+        (tests / "__init__.py").write_text("", encoding="utf-8")
+        _write_module(tests, "test_zero", "import unittest\nX = 1\n")
+        _write_module(tests, "test_plain", "import unittest\n" + _cases("P", 2))
+        _write_module(tests, "test_other", "import unittest\n" + _cases("O", 1) + _cases("Q", 1))
+        _write_module(tests, "test_exit5", "raise SystemExit(5)\n")
+        return root
+
+    def test_suite_with_an_empty_oversized_fallback_module_passes_in_full_and_every_shard(self):
+        expandable = frozenset({"tests.test_zero", "tests.test_other"})
+        mods = ["tests.test_zero", "tests.test_plain", "tests.test_other"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", expandable), \
+                mock.patch.object(rt, "warm_npx_cache"), mock.patch("sys.stdout", new_callable=io.StringIO):
+            root = self._repo(tmp)
+            self.assertEqual(rt.expand_targets(root, ["tests.test_zero"]), (["tests.test_zero"], {}))
+            self.assertEqual(rt.main(["--root", str(root), "-j", "3", *mods]), 0)
+            for n in (1, 2, 3, 4):
+                for i in range(1, n + 1):
+                    self.assertEqual(rt.main(["--root", str(root), "-j", "2", "--shard", f"{i}/{n}", *mods]), 0,
+                                     f"shard {i}/{n}")
+            code, res, _ = rt.run_suite(root, ["tests.test_zero"], workers=1)
+            self.assertEqual((code, res[0].returncode, res[0].tests_ran), (0, 0, 0))
+            # A real exit 5 without unittest's empty-run summary still fails the suite and its shard.
+            code, res, _ = rt.run_suite(root, ["tests.test_exit5", "tests.test_plain"], workers=2)
+            self.assertEqual(code, 1)
+            self.assertEqual({r.module: r.returncode for r in res}, {"tests.test_exit5": 5, "tests.test_plain": 0})
+            self.assertEqual(rt.main(["--root", str(root), "-j", "2", "tests.test_exit5", *mods]), 1)
+            self.assertEqual(list(root.rglob("__pycache__")), [])
 
 
 class TestNpxCacheWarmUp(unittest.TestCase):

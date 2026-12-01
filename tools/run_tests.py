@@ -39,6 +39,9 @@ from typing import Optional
 
 _RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+", re.MULTILINE)
 _MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+# Python 3.12+ `python -m unittest <module>` exits 5 ("NO TESTS RAN") for a module without tests.
+_NO_TESTS_EXIT = 5
+_FAILURE_LINE_RE = re.compile(r"^(?:FAILED|ERROR|Traceback)\b", re.MULTILINE)
 
 # Longest-running modules start at t=0 so tail latency stays bounded on 4-core CI runners.
 _PRIORITY_MODULES: tuple[str, ...] = (
@@ -154,6 +157,22 @@ def parse_ran_count(output: str) -> int:
     """Extract the module's unittest count from the final `Ran N tests in ...` line."""
     matches = list(_RAN_RE.finditer(output))
     return int(matches[-1].group(1)) if matches else 0
+
+
+def effective_returncode(returncode: int, output: str) -> int:
+    """Map unittest's exit 5 for a genuinely empty module to 0; every other status passes through.
+
+    Exit 5 only counts as success when the output's final ``Ran`` line reports 0 tests, a
+    ``NO TESTS RAN`` line follows it, and no ``FAILED`` / ``ERROR`` / ``Traceback`` line appears, so a
+    crash or ``SystemExit(5)`` (no ``Ran`` summary) still fails closed.
+    """
+    if returncode != _NO_TESTS_EXIT or _FAILURE_LINE_RE.search(output):
+        return returncode
+    matches = list(_RAN_RE.finditer(output))
+    if not matches or int(matches[-1].group(1)) != 0:
+        return returncode
+    tail = [line.strip() for line in output[matches[-1].end():].splitlines()]
+    return 0 if "NO TESTS RAN" in tail else returncode
 
 
 def _sort_key(root: Path, module: str) -> tuple[int, int, str]:
@@ -370,7 +389,7 @@ def run_module(
     output = proc.stdout or ""
     return ModuleResult(
         module=module,
-        returncode=proc.returncode,
+        returncode=effective_returncode(proc.returncode, output),
         tests_ran=parse_ran_count(output),
         duration_s=elapsed,
         output=output,
