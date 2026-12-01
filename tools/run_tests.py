@@ -2,8 +2,11 @@
 """Parallel clean-room unittest runner for Factonio.
 
 Pure stdlib (Python 3.12+). Runs each ``tests/test_*.py`` module in its own subprocess across a
-bounded worker pool, scheduling the slowest modules first so wall-clock time approaches the
-critical-path module instead of the serial sum.
+bounded worker pool, scheduling the slowest targets first so wall-clock time approaches the
+critical-path target instead of the serial sum. The oversized modules in ``_EXPAND_MODULES`` are
+split into one ``tests.<mod>.<TestCase>`` target per class (via ``unittest.TestLoader`` in one
+clean-room subprocess), falling back to the whole module whenever the split cannot be proven to
+cover exactly the same tests.
 
 Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, and puts a
 temporary ``factonio`` package symlink on ``PYTHONPATH`` so the suite runs cleanly from any git
@@ -17,6 +20,8 @@ With ``--coverage-dir DIR``, every worker runs under ``coverage run --parallel-m
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -46,6 +51,68 @@ _PRIORITY_MODULES: tuple[str, ...] = (
     "tests.test_generated_drift_restack",
 )
 _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_MODULES)}
+
+# Modules large enough to dominate a worker or CI shard on their own; split per TestCase class.
+_EXPAND_MODULES: frozenset[str] = frozenset({
+    "tests.test_verify_harness",
+    "tests.test_verification_stack_phase3",
+    "tests.test_verification_stack_phase4",
+    "tests.test_watchdog_metrics_api",
+})
+
+# Measured heaviest targets (classes of expanded modules and whole modules) start first; the rest
+# follow by estimated weight in order_targets.
+_PRIORITY_TARGETS: tuple[str, ...] = (
+    "tests.test_verification_stack_phase3.TestPhase3Dogfood",
+    "tests.test_blackbox_layer_a",
+    "tests.test_phase_3a_gate",
+    "tests.test_generated_drift_restack",
+    "tests.test_recall_and_principles",
+    "tests.test_fast_path_formal",
+    "tests.test_verification_stack_phase2",
+    "tests.test_arena",
+    "tests.test_verification_stack_phase4.TestSpawnVerificationFastPath",
+    "tests.test_orchestrator_unit_guards",
+    "tests.test_verify_harness.TestRepoDogfoodHarness",
+    "tests.test_verification_stack_phase1",
+    "tests.test_verify_harness.TestFrozenBaselinesAreRegularFiles",
+    "tests.test_verification_stack_phase4.TestFormalTraceCheckTool",
+    "tests.test_verification_stack_phase4.TestPanelConsensusDogfood",
+)
+_PRIORITY_TARGET_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_TARGETS)}
+_EXPAND_TIMEOUT_S = 120
+
+# Runs inside the clean-room subprocess: argv = [out_json_path, json_module_list]. A module maps to
+# its per-class targets, or to null (run whole) when it defines load_tests, has no classes, fails to
+# import/load, or its class counts do not sum to loadTestsFromModule's count.
+_EXPAND_SCRIPT = """
+import importlib, json, sys, unittest
+loader = unittest.TestLoader()
+def expand(name):
+    mod = importlib.import_module(name)
+    if callable(getattr(mod, "load_tests", None)):
+        return None
+    full = loader.loadTestsFromModule(mod).countTestCases()
+    seen, out = set(), []
+    for attr in dir(mod):
+        obj = getattr(mod, attr)
+        if isinstance(obj, type) and issubclass(obj, unittest.TestCase) and obj not in seen:
+            seen.add(obj)
+            cnt = loader.loadTestsFromTestCase(obj).countTestCases()
+            if cnt > 0:
+                out.append([name + "." + attr, cnt])
+    if full <= 0 or not out or sum(c for _, c in out) != full:
+        return None
+    return out
+result = {}
+for name in json.loads(sys.argv[2]):
+    try:
+        result[name] = expand(name)
+    except Exception:
+        result[name] = None
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(result, fh)
+"""
 
 
 @dataclass(frozen=True)
@@ -116,6 +183,112 @@ def discover_modules(root: Path, requested: Optional[list[str]] = None) -> list[
     return sorted(modules, key=lambda m: _sort_key(root, m))
 
 
+def order_targets(targets: list[str], sizes: dict[str, int], test_counts: dict[str, int]) -> list[str]:
+    """Order de-duplicated ``targets`` heaviest-first: known-slow priority targets, then by weight.
+
+    An unexpanded module weighs its file size (``sizes[module]``); an expanded class target weighs its
+    module's size pro-rated by its share of that module's tests, so classes and modules compare in one
+    unit. Ties break on the target name, keeping the order (and every ``--shard`` split) deterministic.
+    """
+    unique = list(dict.fromkeys(targets))
+    totals: dict[str, int] = {}
+    for target in unique:
+        if target in test_counts:
+            module = target.rsplit(".", 1)[0]
+            totals[module] = totals.get(module, 0) + test_counts[target]
+
+    def weight(target: str) -> int:
+        if target not in test_counts:
+            return sizes.get(target, 0)
+        module = target.rsplit(".", 1)[0]
+        return sizes.get(module, 0) * test_counts[target] // max(totals[module], 1)
+
+    fallback = len(_PRIORITY_TARGETS)
+    return sorted(unique, key=lambda t: (_PRIORITY_TARGET_RANK.get(t, fallback), -weight(t), t))
+
+
+def coverage_data_file(coverage_dir: Path, target: str) -> Path:
+    """Collision-free ``.coverage.*`` data file for one worker target.
+
+    Module targets keep the historical ``.coverage.<pkg>_<mod>`` name. Class targets (3+ parts) join
+    the extra parts with ``--`` (never part of a dotted identifier) and append an 8-char SHA-256 of the
+    full target, so ``tests.test_a.B`` can never collide with a module named ``tests.test_a_B``.
+    """
+    parts = target.split(".")
+    if len(parts) < 3:
+        return coverage_dir / f".coverage.{'_'.join(parts)}"
+    sha8 = hashlib.sha256(target.encode("utf-8")).hexdigest()[:8]
+    return coverage_dir / f".coverage.{parts[0]}_{parts[1]}--{'--'.join(parts[2:])}-{sha8}"
+
+
+def _parse_expansion(payload: object, module: str) -> Optional[list[tuple[str, int]]]:
+    entries = payload.get(module) if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    parsed: list[tuple[str, int]] = []
+    for entry in entries:
+        ok_shape = isinstance(entry, list) and len(entry) == 2
+        name, cnt = (entry[0], entry[1]) if ok_shape else (None, None)
+        if not (isinstance(name, str) and name.startswith(module + ".") and _MODULE_RE.fullmatch(name)):
+            return None
+        if type(cnt) is not int or cnt <= 0:
+            return None
+        parsed.append((name, cnt))
+    return parsed
+
+
+def _load_expansion(root: Path, modules: list[str], python_exe: str) -> object:
+    """Run the TestLoader script once in a clean-room subprocess; ``None`` on any failure."""
+    with tempfile.TemporaryDirectory(prefix="factonio-test-expand-") as tmp:
+        alias_dir = Path(tmp)
+        (alias_dir / "factonio").symlink_to(root.resolve(), target_is_directory=True)
+        out_path = alias_dir / "expansion.json"
+        try:
+            proc = subprocess.run(
+                [python_exe, "-c", _EXPAND_SCRIPT, str(out_path), json.dumps(modules)],
+                cwd=str(root), env=_build_env(alias_dir), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_EXPAND_TIMEOUT_S, check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            return json.loads(out_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+
+def expand_targets(
+    root: Path, modules: list[str], *, python_exe: str = sys.executable,
+) -> tuple[list[str], dict[str, int]]:
+    """Split ``_EXPAND_MODULES`` members of ``modules`` into per-class targets.
+
+    Returns ``(targets, test_counts)`` where ``test_counts`` maps each class target to its test count.
+    Any module whose split cannot be proven exact stays a single module target (fail closed).
+    """
+    candidates = [m for m in modules if m in _EXPAND_MODULES]
+    payload = _load_expansion(root, candidates, python_exe) if candidates else None
+    targets: list[str] = []
+    counts: dict[str, int] = {}
+    for module in modules:
+        expansion = _parse_expansion(payload, module) if module in _EXPAND_MODULES else None
+        if expansion is None:
+            targets.append(module)
+            continue
+        for name, cnt in expansion:
+            targets.append(name)
+            counts[name] = cnt
+    return targets, counts
+
+
+def _module_sizes(root: Path, modules: list[str]) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for module in modules:
+        try:
+            sizes[module] = (root / Path(*module.split(".")).with_suffix(".py")).stat().st_size
+        except OSError:
+            sizes[module] = 0
+    return sizes
+
+
 def _build_env(alias_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
     env.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
@@ -128,7 +301,7 @@ def _build_env(alias_dir: Path) -> dict[str, str]:
 def _worker_cmd(python_exe: str, module: str, coverage_dir: Optional[Path]) -> list[str]:
     if coverage_dir is None:
         return [python_exe, "-m", "unittest", module]
-    data_file = coverage_dir / f".coverage.{module.replace('.', '_')}"
+    data_file = coverage_data_file(coverage_dir, module)
     return [
         python_exe, "-m", "coverage", "run", "--parallel-mode",
         f"--data-file={data_file}", "--source=.", "-m", "unittest", module,
@@ -338,11 +511,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _resolve_target_modules(args: argparse.Namespace) -> list[str]:
+    shard = parse_shard(args.shard) if args.shard is not None else None
     modules = discover_modules(args.root, args.modules or None)
-    if args.shard is not None:
-        idx, count = parse_shard(args.shard)
-        modules = shard_modules(modules, idx, count)
-    return modules
+    targets, counts = expand_targets(args.root, modules)
+    ordered = order_targets(targets, _module_sizes(args.root, modules), counts)
+    return shard_modules(ordered, *shard) if shard is not None else ordered
 
 
 def main(argv: Optional[list[str]] = None) -> int:

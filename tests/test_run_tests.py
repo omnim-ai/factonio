@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -141,6 +142,158 @@ class TestRunTestsTool(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("OK", proc.stdout)
+
+
+def _write_module(tests_dir: Path, name: str, body: str) -> None:
+    (tests_dir / f"{name}.py").write_text(body, encoding="utf-8")
+
+
+def _cases(name: str, n: int) -> str:
+    return f"class {name}(unittest.TestCase):\n" + "".join(
+        f"    def test_{i}(self):\n        pass\n" for i in range(n)
+    )
+
+
+class TestClassLevelExpansion(unittest.TestCase):
+    def _repo(self, tmp: str) -> Path:
+        root = Path(tmp) / "checkout-not-named-factonio"
+        tests = root / "tests"
+        tests.mkdir(parents=True)
+        (root / "__init__.py").write_text("VALUE = 3\n", encoding="utf-8")
+        (tests / "__init__.py").write_text("", encoding="utf-8")
+        _write_module(tests, "test_multi", "import unittest\nimport factonio\nfrom tests.test_other import Other\n"
+                      + _cases("Big", 3) + _cases("Small", 1) + "class Empty(unittest.TestCase):\n    pass\n")
+        _write_module(tests, "test_other", "import unittest\n" + _cases("Other", 2))
+        _write_module(tests, "test_lt", "import unittest\n" + _cases("A", 1) + _cases("B", 1)
+                      + "def load_tests(loader, tests, pattern):\n    return tests\n")
+        _write_module(tests, "test_zero", "import unittest\nX = 1\n")
+        _write_module(tests, "test_broken", "import unittest\nraise ImportError('boom')\n")
+        _write_module(tests, "test_alias", "import unittest\n" + _cases("A", 2) + "Again = A\n")
+        _write_module(tests, "test_plain", "import unittest\n" + _cases("P", 1))
+        return root
+
+    _EXPANDABLE = frozenset({"tests.test_multi", "tests.test_lt", "tests.test_zero", "tests.test_broken",
+                             "tests.test_alias"})
+
+    def test_expand_targets_splits_classes_and_fails_closed_without_writing_the_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", self._EXPANDABLE):
+            root = self._repo(tmp)
+            mods = ["tests.test_multi", "tests.test_lt", "tests.test_zero", "tests.test_broken", "tests.test_alias",
+                    "tests.test_plain"]
+            with mock.patch.dict(os.environ, {"HERMES_DELEGATED_CHILD_CONTEXT": "1"}):
+                targets, counts = rt.expand_targets(root, mods)
+            # Imported classes count toward the importing module (as loadTestsFromModule does);
+            # zero-test classes are dropped; load_tests / no classes / import error / alias mismatch stay whole.
+            self.assertEqual(targets, ["tests.test_multi.Big", "tests.test_multi.Other", "tests.test_multi.Small",
+                                       "tests.test_lt", "tests.test_zero", "tests.test_broken", "tests.test_alias",
+                                       "tests.test_plain"])
+            self.assertEqual(counts, {"tests.test_multi.Big": 3, "tests.test_multi.Other": 2,
+                                      "tests.test_multi.Small": 1})
+            self.assertEqual(list(root.rglob("__pycache__")), [])
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["__init__.py", "tests"])
+
+    def test_expanded_class_targets_run_exactly_the_module_tests(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", self._EXPANDABLE):
+            root = self._repo(tmp)
+            targets, counts = rt.expand_targets(root, ["tests.test_multi"])
+            _, whole, _ = rt.run_suite(root, ["tests.test_multi"], workers=1)
+            code, split, _ = rt.run_suite(root, targets, workers=3)
+            self.assertEqual(code, 0)
+            self.assertEqual(sum(r.tests_ran for r in split), whole[0].tests_ran)
+            self.assertEqual(sum(counts.values()), whole[0].tests_ran)
+            self.assertEqual(list(root.rglob("__pycache__")), [])
+
+    def test_expand_targets_falls_back_to_modules_when_the_loader_cannot_run(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", self._EXPANDABLE):
+            root = self._repo(tmp)
+            mods = ["tests.test_plain", "tests.test_multi"]
+            self.assertEqual(rt.expand_targets(root, mods, python_exe=str(root / "missing-python")), (mods, {}))
+            self.assertEqual(rt.expand_targets(root, mods, python_exe="false"), (mods, {}))
+            # No candidate module: no subprocess at all (an unusable interpreter is never touched).
+            self.assertEqual(rt.expand_targets(root, ["tests.test_plain"], python_exe="false"),
+                             (["tests.test_plain"], {}))
+            with mock.patch.object(rt, "_EXPAND_TIMEOUT_S", 0.001):
+                self.assertEqual(rt.expand_targets(root, mods), (mods, {}))
+
+    def test_parse_expansion_rejects_malformed_payloads(self):
+        mod = "tests.test_m"
+        good = {mod: [["tests.test_m.A", 2]]}
+        self.assertEqual(rt._parse_expansion(good, mod), [("tests.test_m.A", 2)])
+        for bad in (None, [], "x", {mod: None}, {mod: []}, {mod: "x"}, {mod: [["tests.test_m.A"]]},
+                    {mod: [["tests.test_other.A", 1]]}, {mod: [["tests.test_m.A", 0]]},
+                    {mod: [["tests.test_m.A", True]]}, {mod: [["tests.test_m.A", 1.0]]},
+                    {mod: [["tests.test_m.A-x", 1]]}, {mod: [["tests.test_m.A", 1], "junk"]}):
+            self.assertIsNone(rt._parse_expansion(bad, mod), bad)
+
+    def test_real_oversized_modules_expand_and_priority_targets_exist(self):
+        modules = rt.discover_modules(ROOT)
+        targets, counts = rt.expand_targets(ROOT, modules)
+        self.assertTrue(rt._EXPAND_MODULES <= set(modules))
+        self.assertFalse(rt._EXPAND_MODULES & set(targets), "an oversized module silently fell back")
+        self.assertEqual(set(counts), {t for t in targets if t.rsplit(".", 1)[0] in rt._EXPAND_MODULES})
+        self.assertEqual(sorted(set(rt._PRIORITY_TARGETS) - set(targets)), [])
+        self.assertEqual(len(targets), len(set(targets)))
+
+
+class TestOrderingShardingAndCoverageNames(unittest.TestCase):
+    def test_order_targets_priority_then_pro_rated_weight_then_name(self):
+        heavy_cls = rt._PRIORITY_TARGETS[0]
+        heavy_mod = rt._PRIORITY_TARGETS[1]
+        targets = ["tests.test_x.Small", "tests.test_y", "tests.test_z", heavy_mod, "tests.test_x.Big",
+                   heavy_cls, "tests.test_y", "tests.test_w"]
+        sizes = {"tests.test_x": 1000, "tests.test_y": 500, "tests.test_z": 500, "tests.test_w": 900}
+        counts = {"tests.test_x.Small": 1, "tests.test_x.Big": 4, heavy_cls: 1}
+        ordered = rt.order_targets(targets, sizes, counts)
+        # Big = 1000*4/5 = 800, Small = 200; y/z tie at 500 and break on name.
+        self.assertEqual(ordered, [heavy_cls, heavy_mod, "tests.test_w", "tests.test_x.Big", "tests.test_y",
+                                   "tests.test_z", "tests.test_x.Small"])
+        self.assertEqual(rt.order_targets(list(reversed(targets)), sizes, counts), ordered)
+        self.assertEqual(rt.order_targets([], {}, {}), [])
+
+    def test_shards_partition_ordered_targets_without_drops_or_duplicates(self):
+        targets = [f"tests.test_m{i}" for i in range(9)] + [f"tests.test_big.C{i}" for i in range(23)]
+        counts = {t: (i % 5) + 1 for i, t in enumerate(targets[9:])}
+        sizes = {f"tests.test_m{i}": 100 * i for i in range(9)} | {"tests.test_big": 5000}
+        ordered = rt.order_targets(targets, sizes, counts)
+        self.assertEqual(sorted(ordered), sorted(targets))
+        for n in range(1, 8):
+            shards = [rt.shard_modules(ordered, i, n) for i in range(1, n + 1)]
+            flat = [t for shard in shards for t in shard]
+            self.assertEqual(len(flat), len(targets), n)
+            self.assertEqual(set(flat), set(targets), n)
+            self.assertLessEqual(max(map(len, shards)) - min(map(len, shards)), 1 if n > 1 else 0)
+
+    def test_resolve_target_modules_shards_cover_the_whole_expanded_suite(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(rt, "_EXPAND_MODULES", TestClassLevelExpansion._EXPANDABLE):
+            root = TestClassLevelExpansion()._repo(tmp)
+            full = rt._resolve_target_modules(rt.build_parser().parse_args(["--root", str(root)]))
+            self.assertIn("tests.test_multi.Big", full)
+            self.assertNotIn("tests.test_multi", full)
+            shards = [rt._resolve_target_modules(rt.build_parser().parse_args(["--root", str(root), "--shard",
+                                                                               f"{i}/3"])) for i in (1, 2, 3)]
+            flat = [t for shard in shards for t in shard]
+            self.assertEqual(sorted(flat), sorted(full))
+            self.assertEqual(len(flat), len(set(flat)))
+            self.assertEqual(list(root.rglob("__pycache__")), [])
+
+    def test_coverage_data_file_is_collision_free_and_matches_shard_glob(self):
+        cov = Path("/tmp/cov")
+        self.assertEqual(rt.coverage_data_file(cov, "tests.test_x"), cov / ".coverage.tests_test_x")
+        self.assertEqual(rt.coverage_data_file(cov, "single"), cov / ".coverage.single")
+        names = ["tests.test_a.B", "tests.test_a_B", "tests.test_a.b", "tests.test_a.B.c", "tests.test_a.B_c",
+                 "tests.test_a_B.c", "tests.test_a"]
+        files = [rt.coverage_data_file(cov, n) for n in names]
+        self.assertEqual(len({f.name.lower() for f in files}), len(names))
+        self.assertTrue(all(f.parent == cov and f.name.startswith(".coverage.") for f in files))
+        cls = rt.coverage_data_file(cov, "tests.test_a.B")
+        self.assertRegex(cls.name, r"^\.coverage\.tests_test_a--B-[0-9a-f]{8}$")
+        self.assertEqual(rt.coverage_data_file(cov, "tests.test_a.B"), cls)
+        self.assertIn(f"--data-file={cls}", rt._worker_cmd("/bin/py", "tests.test_a.B", cov))
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in files:
+                (Path(tmp) / f.name).write_text("x", encoding="utf-8")
+            self.assertEqual(len(rt._coverage_shard_files(Path(tmp))), len(names))
 
 
 if __name__ == "__main__":
