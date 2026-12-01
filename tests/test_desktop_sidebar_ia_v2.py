@@ -774,7 +774,8 @@ const strings = (node, out = []) => {
       if (unitNode(tree, i).node.props['data-open'] === 'true') tree = selectStage(m, tree, i, 'code')
     }
     return Object.fromEntries(findAll(tree, x => x.type === 'section').map(s => [s.node.props['data-tenant'], {
-      panelStrip: !!find(s.node, n => String(n.props.className || '').split(' ').includes('fc-sb-panel')),
+      // The full strip or, when every lane card renders above it, its flat inline footer.
+      panelStrip: !!find(s.node, n => String(n.props.className || '').split(' ').some(c => c === 'fc-sb-panel' || c === 'fc-sb-panel-foot')),
       panelIds: findAll(s.node, n => typeof n.props['data-panel'] === 'string').map(h => h.node.props['data-panel']),
     }]))
   }
@@ -1040,7 +1041,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         s = self.r["spot"]
         # A running unit stays calm: no detail strip opens by itself.
         self.assertIsNone(s["initial"])
-        self.assertIn("Build running; Code Check queued; Behavior Check queued", s["flow"])
+        self.assertIn("Build Running; Code Check Queued; Behavior Check Queued", s["flow"])
         self.assertEqual(s["stages"], {"build": ["build", ["i2"]], "code": ["code", []], "behavior": ["behavior", []], "gate": ["gate", []]})
         # Earlier rounds live only in round history, grouped by round.
         self.assertEqual(s["history"], [["Round 1", ["i1", "d1", "b1"]]])
@@ -1048,9 +1049,9 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
 
     def test_flow_reports_panel_pass_only_with_recorded_consensus(self):
         p = self.r["panelFlow"]
-        self.assertIn("Code Check queued", p["unrecorded"])
-        self.assertNotIn("Code Check passed", p["unrecorded"])
-        self.assertIn("Code Check passed", p["recorded"])
+        self.assertIn("Code Check Queued", p["unrecorded"])
+        self.assertNotIn("Code Check Passed", p["unrecorded"])
+        self.assertIn("Code Check Passed", p["recorded"])
 
     def test_disclosure_ids_are_unique_across_initiatives(self):
         ids = self.r["ids"]
@@ -1082,9 +1083,9 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
                     self.assertEqual(u["badge"], "Pending")
                     self.assertEqual(u["git"][1], "muted", "never the green done tone")
                     self.assertEqual(u["expanded"], "true")
-                    self.assertIn("Code Check queued", u["flow"])
-                    self.assertNotIn("Code Check passed", u["flow"])
-                    gate = "Publish PR waiting" if "-local-" in ws["tenant"] else "Merge Gate waiting"
+                    self.assertIn("Code Check Queued", u["flow"])
+                    self.assertNotIn("Code Check Passed", u["flow"])
+                    gate = "Publish PR Waiting" if "-local-" in ws["tenant"] else "Merge Gate Waiting"
                     self.assertIn(gate, u["flow"])
                     # Lane glyphs on the Code tile; the panel strip opens in the Code detail strip.
                     self.assertEqual(u["marks"], [["anthropic ✓", "ok"], ["openai ✓", "ok"]])
@@ -1101,8 +1102,8 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         loc = by["acme-api-local-pass"]["unit"]
         # Ready to publish: the amber human-action tone on badge and branch icon, never green.
         self.assertEqual((loc["state"], loc["badge"], loc["badgeTone"], loc["git"], loc["expanded"]), ("human", "Ready to publish", "warn", ["branch", "warn"], "true"))
-        self.assertIn("Code Check passed", loc["flow"])
-        self.assertIn("Publish PR ready", loc["flow"])
+        self.assertIn("Code Check Passed", loc["flow"])
+        self.assertIn("Publish PR Ready", loc["flow"])
         self.assertEqual(loc["stage"], "gate", "the Publish PR stage opens its detail strip by itself")
 
     def test_superseded_same_phase_panel_never_holds_rendered_unit(self):
@@ -1169,7 +1170,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertEqual(f["split"], ["code", "behavior"])
         self.assertEqual(f["checks"], 0, "no Automated Checks stage without a deterministic_verify receipt")
         self.assertEqual(f["labels"], ["Build", "Code", "Behavior", "Merge Gate"])
-        self.assertEqual(f["subs"], ["waiting"])
+        self.assertEqual(f["subs"], ["Waiting"])
         self.assertEqual(self.r["icons"]["merged"]["flow"]["labels"], ["Build", "Code", "Behavior", "Merged"])
         # The only SVG on the spine is the 16px semantic Git icon on the gate stage.
         self.assertEqual(f["svgs"], [["fc-sb-git", "0 0 16 16"]])
@@ -1207,7 +1208,7 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         # An untitled unit shows its ref once.
         self.assertEqual(v["head"], "#12 Building")
         self.assertEqual(v["unitAria"], ["PR #12, untitled, building, Retry 1"])
-        self.assertEqual(v["flowAria"], "Pipeline: Build running; Code Check queued; Behavior Check queued; Merge Gate waiting; Retry 1")
+        self.assertEqual(v["flowAria"], "Pipeline: Build Running; Code Check Queued; Behavior Check Queued; Merge Gate Waiting; Retry 1")
         self.assertEqual(v["implNode"], {"state": "running", "text": "Build ↻ 1"})
         kinds = {h["id"]: h for h in v["hist"]}
         self.assertEqual(kinds["bi1"]["kind"], "BUILD")
@@ -1223,16 +1224,16 @@ class TestSidebarIaV2Rendered(unittest.TestCase):
         self.assertEqual(p["drawers"], [True, True, True])
         leak = p["leak"]
         self.assertEqual((leak["title"], leak["attr"]), ("build", "build"))
-        self.assertEqual(leak["callouts"], ["needs input Blocked", "error Details withheld"])
+        self.assertEqual(leak["callouts"], ["Needs reply Blocked", "Error Details withheld"])
         self.assertEqual(leak["summary"], "Details withheld")
         rej = p["rej"]
         self.assertEqual(rej["title"], "behavior check")
-        self.assertEqual(rej["callouts"], ["rejected Details withheld"])
+        self.assertEqual(rej["callouts"], ["Rejected Details withheld"])
         self.assertEqual(sorted(rej["why"]), ["Clean why"])
         self.assertIn("Details withheld", rej["decisions"])
         clean = p["clean"]
         self.assertEqual((clean["title"], clean["attr"]), ("Clean title", "[implement] Clean title"))
-        self.assertEqual(clean["callouts"], ["needs input Clean question?"])
+        self.assertEqual(clean["callouts"], ["Needs reply Clean question?"])
         self.assertEqual(clean["summary"], "Clean summary")
         self.assertEqual(clean["why"], ["Clean why"])
 
@@ -1368,8 +1369,13 @@ class TestSidebarIaV2Styles(unittest.TestCase):
         self.assertIn("var(--dt-destructive) 65%", _rule(self.css, '.fc-vf[data-held="fail"] .fc-vf-split::before'))
         self.assertIn("var(--fc-sb-warn) 70%", _rule(self.css, '.fc-vf[data-held="pending"] .fc-vf-split::before'))
         self.assertIn("border-style: dashed", _rule(self.css, '.fc-vf-tile[data-state="held"]'))
-        self.assertIn("var(--dt-destructive)", _rule(self.css, '.fc-vf-ck[data-state="fail"] > .fc-sb-i'))
-        self.assertIn("var(--fc-sb-warn-text)", _rule(self.css, '.fc-vf-ck[data-state="pending"] > .fc-sb-i'))
+        self.assertIn("var(--dt-destructive)", _rule(self.css, '.fc-vf-ck[data-state="fail"] .fc-sb-i'))
+        self.assertIn("var(--fc-sb-accent-text)", _rule(self.css, '.fc-vf-ck[data-state="pending"] .fc-sb-i'))
+        # Only failing and pending pillars are tinted; the card itself never washes red.
+        self.assertIn("var(--dt-destructive) 8%", _rule(self.css, '.fc-vf-ck[data-state="fail"]'))
+        self.assertIn("var(--fc-sb-run) 7%", _rule(self.css, '.fc-vf-ck[data-state="pending"]'))
+        for sel in ('.fc-vf-checks', '.fc-vf-ck[data-state="pass"]', '.fc-vf-ck[data-state="skipped"]'):
+            self.assertNotRegex(" ".join(b for s, b in re.findall(r"([^{}]+)\{([^{}]*)\}", self.css) if sel in (x.strip() for x in s.split(","))), r"background:")
 
     def test_calm_running_dots_breathe_instead_of_rotating(self):
         calm = _rule(self.css, '.fc-sb-dot[data-status="running"][data-calm="true"]')

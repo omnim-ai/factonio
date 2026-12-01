@@ -91,9 +91,10 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   const roundOf = new Map<string, number>(unit.rounds.flatMap((r: UnitRound) => r.cards.map((c: Card): [string, number] => [c.id, r.index])))
   const durations = { build: latestDur(currentCards, 'implement'), code: latestDur(currentCards, 'verify-diff'), behavior: latestDur(currentCards, 'verify-blackbox') }
   const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist }
+  // The detail popover renders inline on the spine, directly beneath its selected stage.
+  const detail = sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null
   return <div key="body" className="fc-sb-unit-body" id={bodyId}>
-    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} />
-    {sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null}
+    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} detail={detail} />
   </div>
 }
 

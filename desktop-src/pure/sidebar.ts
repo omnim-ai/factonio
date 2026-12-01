@@ -1,7 +1,8 @@
 // A2 Calm Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
 // kind / tone, retry chip, lane glyphs, the shared Phase 1 / 1b strip and panel-quote dedup.
-import type { Card, FramingSteps, LooseCard, Unit, UnitFlow, UnitGate, WorkstreamUnits } from '../types/domain'
+import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
 import { arrayOr, fieldOf } from './barrier'
+import { posInt } from './cards'
 import { REJECT_VERDICTS } from './constants'
 import { statusBucket } from './workstreams'
 
@@ -28,12 +29,15 @@ export function splitTone(diff: unknown, bb: unknown): StageTone {
   return TONE_RANK[a] >= TONE_RANK[b] ? a : b
 }
 
-const CHECKS_TONE: Readonly<Record<string, StageTone>> = { pass: 'ok', fail: 'bad', pending: 'warn' }
+// Pending checks are running (blue sweep, `Running` pill); a blocked unit's amber hold lives on its Held callout.
+const CHECKS_TONE: Readonly<Record<string, StageTone>> = { pass: 'ok', fail: 'bad', pending: 'run' }
 
 export const checksTone = (status: unknown, fastPath: unknown): StageTone => (fastPath === true ? 'ok' : own(CHECKS_TONE, status) ?? 'wait')
 
-/** Merged reads green, a local branch ready to publish amber (human action), anything else waits. */
-export const gateTone = (gate: Pick<UnitGate, 'state'> | null | undefined): StageTone => (gate?.state === 'merged' ? 'ok' : gate?.state === 'ready' ? 'warn' : 'wait')
+const GATE_TONE: Readonly<Record<string, StageTone>> = { merged: 'ok', ready: 'warn', running: 'run' }
+
+/** Merged reads green, a local branch ready to publish amber (human action), a running gate blue, anything else waits. */
+export const gateTone = (gate: Pick<UnitGate, 'state'> | null | undefined): StageTone => own(GATE_TONE, gate?.state) ?? 'wait'
 
 const PHASE_STAGE: Readonly<Record<string, UnitStage>> = { implement: 'build', 'verify-diff': 'code', 'verify-blackbox': 'behavior' }
 
@@ -127,6 +131,9 @@ export function phase1Strip(framing: Pick<FramingSteps, 'define' | 'design'> | n
   return { items: framingItems(define, design), attn: design === 'awaiting' }
 }
 
+/** The framing strip runs (breathing dot + sweep) while any of its steps is running. */
+export const isFramingRunning = (items: readonly Phase1Item[]): boolean => items.some(i => i.tone === 'run')
+
 /** Sidebar `All` / `Active` pill counts: workstreams in scope and those not yet completed. */
 export function workstreamFilterCounts(states: unknown) {
   const all = arrayOr(states)
@@ -202,3 +209,40 @@ function phase1Open(part: WorkstreamUnits, wsCards: Card[]): boolean {
 export function spinePartition(part: WorkstreamUnits, wsCards: Card[]): WorkstreamUnits {
   return { ...part, framing: { ...part.framing, defaultOpen: phase1Open(part, wsCards) }, units: part.units.map(spineUnit) }
 }
+
+// The panel footer goes flat (no vendor chips, no nested strip) only when every lane card already
+// renders above it and no expected lane is missing; anything else keeps the full diagnostic strip.
+export function shouldInlinePanelFooter(panel: WorkstreamPanel | null | undefined, renderedCards: readonly Card[]): boolean {
+  if (!panel || !panel.lanes.length || panel.reason || panel.missingLaneIds?.length) return false
+  const ids = new Set(renderedCards.map(c => c.id))
+  return panel.lanes.every(l => ids.has(l.cardId))
+}
+
+const repoLow = (r: unknown) => (typeof r === 'string' ? r.trim().toLowerCase() : '')
+
+/** A spotlight card drops its PR chip when it points at the unit's own PR (shown once on the unit). */
+export function shouldHideCardPrLink(cardPr: PrRef | null | undefined, unit: { kind?: unknown; repo?: unknown; number?: unknown } | null | undefined): boolean {
+  if (unit?.kind !== 'pr' || !posInt(unit.number)) return false
+  const n = cardPr?.number
+  if (!posInt(n) || n !== unit.number) return false
+  const a = repoLow(cardPr?.repo)
+  const b = repoLow(unit.repo)
+  return !a || !b || a === b
+}
+
+const VERDICT_LABEL: Readonly<Record<string, string>> = {
+  pass: 'Passed', passed: 'Passed', reject: 'Rejected', rejected: 'Rejected', changes_requested: 'Rejected', inconclusive: 'Inconclusive',
+  pending: 'Pending', blocked: 'Blocked', held: 'Held', queued: 'Queued', running: 'Running', waiting: 'Waiting', skipped: 'Skipped', done: 'Done'
+}
+
+const firstUpper = (v: unknown) => (typeof v === 'string' ? capitalize(v.trim()) : '')
+
+/** A wire verdict as Title Case display copy (`reject` → `Rejected`); `data-verdict` keeps the wire value. */
+export const verdictLabel = (verdict: unknown): string => own(VERDICT_LABEL, typeof verdict === 'string' ? verdict.trim().toLowerCase() : verdict) ?? firstUpper(verdict)
+
+const KIND_LABEL: Readonly<Record<string, string>> = {
+  rejected: 'Rejected', 'needs input': 'Needs reply', needs_input: 'Needs reply', held: 'Held', error: 'Error', blocked: 'Blocked', triage: 'Triage', missing: 'Missing', disagree: 'Disagree'
+}
+
+/** A callout's calm Sentence case prefix (`needs_input` → `Needs reply`); `data-kind` keeps the wire key. */
+export const calloutKindLabel = (kind: unknown): string => own(KIND_LABEL, typeof kind === 'string' ? kind.trim().toLowerCase() : kind) ?? firstUpper(kind)

@@ -436,7 +436,7 @@ function expandDisclosures(m, tree, { cards = false } = {}) {
   throw new Error('expandDisclosures did not settle')
 }
 // Body reading order: cards, strips, detail strips, history disclosures and the trail strip (DOM order).
-const BODY_ITEMS = ['fc-sb-panel', 'fc-sb-hist', 'fc-sb-trail', 'fc-sb-frame', 'fc-sb-unit', 'fc-sb-detail']
+const BODY_ITEMS = ['fc-sb-panel', 'fc-sb-panel-foot', 'fc-sb-hist', 'fc-sb-trail', 'fc-sb-frame', 'fc-sb-unit', 'fc-sb-detail']
 function bodyItemsOf(node) {
   return findAll(node, n => n.type === 'article' || BODY_ITEMS.includes(String(n.props.className || '').split(' ')[0]))
     .map(h => {
@@ -701,10 +701,17 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   tree = m.render()
   pop.blockedDrawer = Object.fromEntries(findAll(find(art('t_4ab36a14').node, n => n.type === 'dl').node, n => n.type === 'dd').map(h => [h.node.props['data-field'], text(h.node).replace(/\s+/g, ' ').trim()]))
 
-  // PR link: https only, opens via ctx.os.openExternal, does not toggle the card.
+  // The unit-level PR link of the detail popover holding a spotlight card (its own chip is deduplicated).
+  const detailPrLink = (t, id) => {
+    const d = findAll(t, n => n.props.className === 'fc-sb-detail').find(h => find(h.node, n => n.type === 'article' && n.props['data-id'] === id))
+    const hit = d && findAll(d.node, n => n.type === 'a').find(h => !h.anc.some(x => x.type === 'article'))
+    return hit ? { node: hit.node, anc: [...d.anc, d.node, ...hit.anc] } : null
+  }
+  // PR link: https only, opens via ctx.os.openExternal, does not toggle the card. A spotlight card on
+  // its own unit's PR drops its chip; the detail popover links that PR once instead.
   tree = revealCard(m, tree, 't_a1b2c3e0')
-  const prHit = find(art('t_a1b2c3e0').node, n => n.type === 'a')
-  pop.prLink = { href: prHit.node.props.href, target: prHit.node.props.target, rel: prHit.node.props.rel, label: text(prHit.node).trim() }
+  const prHit = detailPrLink(tree, 't_a1b2c3e0')
+  pop.prLink = { cardChip: !!find(art('t_a1b2c3e0').node, n => n.type === 'a'), href: prHit.node.props.href, target: prHit.node.props.target, rel: prHit.node.props.rel, label: text(prHit.node).trim() }
   const prFire = fire(prHit)
   await tick()
   tree = m.render()
@@ -758,7 +765,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   m = mountPane({ focused: 'sess_demo' })
   tree = revealCard(m, m.render(), 't_a1b2c3e0')
   const fbArt = id => find(tree, n => n.type === 'article' && n.props['data-id'] === id)
-  fire(find(fbArt('t_a1b2c3e0').node, n => n.type === 'a'))
+  fire(detailPrLink(tree, 't_a1b2c3e0'))
   fire(find(fbArt('t_a1b2c3e0').node, byAttr('data-action', 'toggle-card'))); tree = m.render()
   const fcp = fire(find(fbArt('t_a1b2c3e0').node, byAttr('data-action', 'copy-id')))
   await Promise.all(fcp.results); await tick()
@@ -780,7 +787,7 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   const fart = find(tree, n => n.type === 'article' && n.props['data-id'] === 't_a1b2c3e0')
   const ff = fire(find(fart.node, byAttr('data-action', 'copy-id')))
   await Promise.all(ff.results)
-  fire(find(fart.node, n => n.type === 'a')); await tick(); await tick()
+  fire(detailPrLink(tree, 't_a1b2c3e0')); await tick(); await tick()
   fb.copyFailure = [...notifications]
   fb.openExternalFalseFallsBack = windowOpens.length
   globalThis.navigator = savedNav
@@ -2590,6 +2597,8 @@ async function runPolishScenarios(report) {
   const WS_PEND = 'omnim-ai-factonio-watchdog-liveness'
   const WS_REC = 'omnim-ai-factonio-recorded-panel'
   const WS_MISS = 'omnim-ai-factonio-shrunk-panel'
+  // The same disagreeing panel plus a still-running Behavior lane: a mixed-phase panel keeps the full strip.
+  const WS_DISM = 'omnim-ai-factonio-mixed-panel'
   const PR214 = { repo: 'omnim-ai/factonio', number: 214, url: 'https://github.com/omnim-ai/factonio/pull/214' }
   const PANEL_CARDS = [
     card({ id: 't_imp', tenant: WS_DIS, phase: 'implement', status: 'done', title: '[implement] index migration', pr: PR214, created_at: 100 }),
@@ -2604,12 +2613,41 @@ async function runPolishScenarios(report) {
     lane({ id: 't_r3', tenant: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'openai', verdict: 'pass', phase: 'verify-blackbox', created_at: 500 }),
     lane({ id: 't_r4', tenant: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'google', verdict: 'pass', phase: 'verify-blackbox', created_at: 500 }),
     lane({ id: 't_m0', tenant: WS_MISS, panel_id: 'vp_5e0d12', panel_vendor: 'openai', verdict: 'pass', created_at: 500 }),
-    lane({ id: 't_m1', tenant: WS_MISS, panel_id: 'vp_5e0d12', panel_vendor: 'google', verdict: 'pass', created_at: 500 })
+    lane({ id: 't_m1', tenant: WS_MISS, panel_id: 'vp_5e0d12', panel_vendor: 'google', verdict: 'pass', created_at: 500 }),
+    card({ id: 't_ximp', tenant: WS_DISM, phase: 'implement', status: 'done', title: '[implement] index migration', created_at: 100 }),
+    lane({ id: 't_9f2a', tenant: WS_DISM, panel_id: 'vp_9a4c2f', panel_vendor: 'google', provider: 'google', model: 'gemini-3-pro', verdict: 'reject', title: '[verify-diff] lane google', summary: 'migration drops idx_cards_tenant without a backfill; rollback leaves orphaned rows', created_at: 500 }),
+    lane({ id: 't_9f2b', tenant: WS_DISM, panel_id: 'vp_9a4c2f', panel_vendor: 'openai', provider: 'openai', model: 'gpt-5.4', verdict: 'pass', title: '[verify-diff] lane openai', created_at: 500 }),
+    lane({ id: 't_9f2c', tenant: WS_DISM, panel_id: 'vp_9a4c2f', panel_vendor: 'anthropic', provider: 'anthropic', model: 'claude-opus-5-5', verdict: 'inconclusive', title: '[verify-diff] lane anthropic', summary: 'Could not reproduce locally', created_at: 501 }),
+    lane({ id: 't_9f2d', tenant: WS_DISM, panel_id: 'vp_9a4c2f', panel_vendor: 'openai', provider: 'openai', model: 'gpt-5.4', verdict: null, status: 'running', title: '[verify-blackbox] lane openai', phase: 'verify-blackbox', created_at: 502 })
   ]
   const MISS_LANES = ['t_m0', 't_m1', 't_m2', 't_m3'].map(task_id => ({ task_id, status: 'done', verdict: 'pass' }))
   const PANEL_TRAIL = { decisions: [consensusRow(WS_REC, 'vp_3f71b0', 'pass'), consensusRow(WS_MISS, 'vp_5e0d12', 'pass', { lanes: MISS_LANES })], summary: { total: 2 }, filters: {} }
   const isPanelStrip = n => { const c = String(n.props?.className || '').split(/\s+/); return c.includes('fc-sb-panel') && !c.includes('fc-sb-arena') }
+  const isPanelFoot = n => n.props?.className === 'fc-sb-panel-foot'
+  const isAnyPanel = n => isPanelStrip(n) || isPanelFoot(n)
   const stripInit = {}
+  // Every lane card renders above the panel: the flat inline footer replaces the full strip.
+  const readFoot = (t, tenant) => {
+    const sec = find(t, n => n.type === 'section' && n.props['data-tenant'] === tenant)
+    const st = sec && find(sec.node, isPanelFoot)
+    if (!st) return null
+    const host = st.anc[st.anc.length - 1]
+    const wsCards = host.props.children.flat(Infinity).filter(Boolean)
+    return {
+      inline: st.node.props['data-inline'], label: st.node.props['aria-label'], role: st.node.props.role,
+      consensus: st.node.props['data-consensus'], disagree: st.node.props['data-disagree'],
+      summary: norm(find(st.node, cls('fc-sb-panel-foot-sum')).node),
+      recheck: !!find(st.node, byAttr('data-action', 're-evaluate')),
+      prLinks: findAll(st.node, n => n.type === 'a').map(h => [norm(h.node), h.node.props.href]),
+      nested: { vendors: findAll(st.node, cls('fc-sb-vendors')).length, strips: findAll(st.node, cls('fc-sb-strip-bar')).length, callouts: findAll(st.node, cls('fc-sb-callout')).length },
+      rawIds: text(st.node).match(/\b(?:vp|ar|t)_[a-z0-9_]+\b/gi) || [],
+      cardsOrder: wsCards.map(ch => String(ch.props?.className || ch.type).split(' ')[0]),
+      cardIds: wsCards.filter(ch => ch.type === 'article').map(ch => ch.props['data-id']),
+      cardPrChips: wsCards.filter(ch => ch.type === 'article').map(ch => findAll(ch, n => n.type === 'a').length),
+      footPr: (() => { const d = find(sec.node, cls('fc-sb-detail-f')); return d ? findAll(d.node, n => n.type === 'a').length : 0 })(),
+      bodyOrder: find(sec.node, cls('fc-sb-ws-body')).node.props.children.filter(Boolean).map(ch => ch.props.className || ch.type)
+    }
+  }
   const readStrip = (t, tenant) => {
     const sec = find(t, n => n.type === 'section' && n.props['data-tenant'] === tenant)
     const st = sec && find(sec.node, isPanelStrip)
@@ -2653,10 +2691,10 @@ async function runPolishScenarios(report) {
   const openPanels = t => {
     const count = findAll(t, n => n.props.className === 'fc-sb-unit').length
     for (let i = 0; i < count; i++) {
-      if (find(unitNode(t, i).node, isPanelStrip)) continue
+      if (find(unitNode(t, i).node, isAnyPanel)) continue
       for (const stage of ['code', 'behavior']) {
         t = expandDisclosures(m, selectStage(m, t, i, stage), { cards: true })
-        if (find(unitNode(t, i).node, isPanelStrip)) break
+        if (find(unitNode(t, i).node, isAnyPanel)) break
       }
     }
     return t
@@ -2672,8 +2710,11 @@ async function runPolishScenarios(report) {
   }
   S.sections = sectionsOf(tree).map(x => ({ tenant: x.tenant, state: x.state, units: x.units.map(u => ({ state: u.state, flow: u.flow })) }))
   S.header = headerOf(tree).pills
-  S.dis = readStrip(tree, WS_DIS)
+  S.dis = readFoot(tree, WS_DIS)
+  S.disStrip = readStrip(tree, WS_DIS)
+  S.disFull = readStrip(tree, WS_DISM)
   S.pend = readStrip(tree, WS_PEND)
+  S.pendFoot = readFoot(tree, WS_PEND)
   S.rec = readStrip(tree, WS_REC)
   S.miss = readStrip(tree, WS_MISS)
   tree = openDrawer(m, tree, 't_m0')
@@ -4224,7 +4265,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(len(tri["sections"]), 1)
         self.assertIn("t_tri_b", tri["sections"][0]["cards"])
         tags = {t["verdict"]: t for t in tri["verdictTags"]}
-        self.assertEqual(tags["inconclusive"]["text"], "inconclusive")
+        self.assertEqual(tags["inconclusive"]["text"], "Inconclusive")
         self.assertNotEqual(tags["inconclusive"]["tone"], "pass")
         self.assertEqual(tags["pass"]["tone"], "pass")
 
@@ -4705,12 +4746,12 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(u44["git"], ["pr", "warn"])
         # The fix-round implement card (no `pr`) joins PR #44 through its parent link, and its
         # Code / Behavior nodes reset to pending instead of showing the stale round-1 reject.
-        self.assertEqual(u44["flow"], "Pipeline: Build waiting for your reply; Code Check queued; Behavior Check queued; Merge Gate waiting; Retry 1")
+        self.assertEqual(u44["flow"], "Pipeline: Build Needs reply; Code Check Queued; Behavior Check Queued; Merge Gate Waiting; Retry 1")
         # The stage that needs the user opens its detail strip by itself.
         self.assertEqual((u44["stage"], u44["cards"]), ("build", ["t_4ab36a14"]))
         u42 = secs[1]["units"][0]
         self.assertEqual((u42["key"], u42["state"], u42["git"]), ("pr:tozes/factonio#42", "running", ["pr", "run"]))
-        self.assertEqual(u42["flow"], "Pipeline: Build queued; Code Check running; Behavior Check queued; Merge Gate waiting; Retry 1")
+        self.assertEqual(u42["flow"], "Pipeline: Build Queued; Code Check Running; Behavior Check Queued; Merge Gate Waiting; Retry 1")
         # A running unit stays calm: no detail strip until a stage is clicked.
         self.assertEqual((u42["stage"], u42["cards"]), (None, []))
         self.assertNotIn("/6 done", secs[0]["text"])
@@ -4735,7 +4776,7 @@ class TestDesktopPlugin(unittest.TestCase):
         pop = self.report["sidebar"]["populated"]
         code = pop["codeStage"]
         self.assertEqual(code["pressed"], "true")
-        self.assertEqual(code["detail"], "Code Check · running")
+        self.assertEqual(code["detail"], "Code Check · Running")
         self.assertEqual((code["unit"]["stage"], code["unit"]["cards"]), ("code", ["t_a1b2c3e0"]))
         # Clicking the selected stage again closes the strip; Build swaps in its own cards.
         self.assertIsNone(pop["codeStageToggledOff"])
@@ -4756,7 +4797,7 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = rows[0]["rows"][2]
         # Superseded reject: struck row with a muted X stroke icon, never the pending ring.
         self.assertEqual((sup["superseded"], sup["icon"]), ("true", "fc-sb-i fc-sb-i--sup"))
-        self.assertEqual(sup["text"], "BEHAVIOR reject Keyboard and theme acceptance run 16m 0s")
+        self.assertEqual(sup["text"], "BEHAVIOR Rejected Keyboard and theme acceptance run 16m 0s")
         self.assertEqual([r["icon"] for r in rows[0]["rows"][:2]], ["fc-sb-dot", "fc-sb-dot"])
         # A history row expands into its full card with the drawer open; the card toggle folds it back.
         self.assertEqual(pop["historyCard"], {"open": "true", "drawer": True})
@@ -4774,7 +4815,7 @@ class TestDesktopPlugin(unittest.TestCase):
         ])
         self.assertEqual(exp["count"], "3u")
         self.assertEqual(rec["header"]["pills"]["open"]["hot"], "true")  # the triage card needs attention
-        self.assertEqual(rec["ungroupedCallouts"], ["triage Waiting for triage"])
+        self.assertEqual(rec["ungroupedCallouts"], ["Triage Waiting for triage"])
         self.assertEqual(rec["ungroupedAnchors"], [], "non-https PR URLs never become links")
         self.assertEqual(rec["ungroupedUnits"], [["pr:evil/y#2", "http pr #2 Building", ["pr", "run"]]])
 
@@ -4782,25 +4823,25 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = self.report["sidebar"]["superseded"]
         # Targetless legacy verify cards share the `unlinked` lane; BB reflects the newest card.
         verify = {k: sup[k]["units"][1]["flow"] for k in ("rq", "rr", "rp", "rj")}
-        self.assertEqual(verify["rq"], "Pipeline: Build queued; Code Check passed; Behavior Check queued; Merge Gate waiting")
-        self.assertEqual(verify["rr"], "Pipeline: Build queued; Code Check passed; Behavior Check running; Merge Gate waiting")
-        self.assertEqual(verify["rp"], "Pipeline: Build queued; Code Check passed; Behavior Check passed; Merge Gate waiting")
-        self.assertEqual(verify["rj"], "Pipeline: Build queued; Code Check passed; Behavior Check rejected; Merge Gate waiting")
+        self.assertEqual(verify["rq"], "Pipeline: Build Queued; Code Check Passed; Behavior Check Queued; Merge Gate Waiting")
+        self.assertEqual(verify["rr"], "Pipeline: Build Queued; Code Check Passed; Behavior Check Running; Merge Gate Waiting")
+        self.assertEqual(verify["rp"], "Pipeline: Build Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting")
+        self.assertEqual(verify["rj"], "Pipeline: Build Queued; Code Check Passed; Behavior Check Rejected; Merge Gate Waiting")
         # A newer same-phase verify card supersedes the old reject inside its unit, so only an
         # unresolved latest reject keeps the workstream in attention.
         self.assertEqual(sup["rq"]["state"], "active")
         self.assertEqual(sup["rr"]["state"], "active")
         self.assertEqual(sup["rp"]["state"], "completed")
         self.assertEqual(sup["rj"]["state"], "attention")
-        self.assertIn("Code Check running", sup["tie"]["units"][0]["flow"])
+        self.assertIn("Code Check Running", sup["tie"]["units"][0]["flow"])
 
     def test_unit_flow_superseded_non_verify_cards(self):
         sup = self.report["sidebar"]["superseded"]
         # Unlinked pre-PR implement cards are separate lanes; each lane shows its own state.
         self.assertEqual([u["state"] for u in sup["ibr"]["units"]], ["needs_input", "running"])
-        self.assertIn("Build running", sup["ibr"]["units"][1]["flow"])
-        self.assertIn("Build done", sup["ibd"]["units"][1]["flow"])
-        self.assertIn("Build blocked", sup["irb"]["units"][1]["flow"])
+        self.assertIn("Build Running", sup["ibr"]["units"][1]["flow"])
+        self.assertIn("Build Done", sup["ibd"]["units"][1]["flow"])
+        self.assertIn("Build Blocked", sup["irb"]["units"][1]["flow"])
 
     def test_expandable_card_detail_drawer(self):
         pop = self.report["sidebar"]["populated"]
@@ -4829,7 +4870,8 @@ class TestDesktopPlugin(unittest.TestCase):
         pr = pop["prLink"]
         self.assertEqual(pr["href"], "https://github.com/tozes/factonio/pull/42")
         self.assertEqual(pr["rel"], "noopener noreferrer")
-        self.assertEqual(pr["label"], "factonio#42")
+        self.assertEqual(pr["label"], "#42")
+        self.assertFalse(pr["cardChip"], "a spotlight card on its unit's own PR drops its PR chip")
         self.assertTrue(pr["stopped"])
         self.assertTrue(pr["prevented"])
         self.assertEqual(pr["opened"], ["https://github.com/tozes/factonio/pull/42"])
@@ -4849,7 +4891,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(d["t_dm"]["text"], "2m 5s")
         self.assertEqual(d["t_dp"]["text"], "1m 5s")
         # The Build stage reads the same active-first duration.
-        self.assertEqual(self.report["sidebar"]["durationMeta"], {"card:t_dz": "Build 0s running", "card:t_dn": "Build 1h 0m running", "card:t_dm": "Build 2m 5s running", "card:t_dp": "Build 1m 5s running"})
+        self.assertEqual(self.report["sidebar"]["durationMeta"], {"card:t_dz": "Build 0s Running", "card:t_dn": "Build 1h 0m Running", "card:t_dm": "Build 2m 5s Running", "card:t_dp": "Build 1m 5s Running"})
 
     def test_card_rows_and_callouts(self):
         pop = self.report["sidebar"]["populated"]
@@ -4941,7 +4983,7 @@ class TestDesktopPlugin(unittest.TestCase):
         # The Publish PR stage opens its detail strip by itself with only the actionable card;
         # the trail strip closes the body.
         self.assertEqual(h["order"], ["fc-sb-unit", "fc-sb-detail", "card:t_pimpl", "fc-sb-trail"])
-        self.assertEqual(h["stage"], ["gate", "Publish PR · ready"])
+        self.assertEqual(h["stage"], ["gate", "Publish PR · Ready"])
         # The clean-pass panel strip folds inside the Code stage's detail strip.
         self.assertEqual(h["codeOrder"][:2], ["fc-sb-unit", "fc-sb-detail"])
         self.assertIn("fc-sb-panel", h["codeOrder"])
@@ -6574,49 +6616,67 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_sidebar_panel_strip_badges_and_disagreement_callout(self):
         sb = self.report["polish"]["sidebar"]
         dis = sb["dis"]
-        # Delivery-unit lanes; inside the stage detail strip, actionable cards sit above the panel strip.
+        # Every lane card of the panel renders above it, so the strip goes flat: one hairline footer with the
+        # summary, Re-check and the unit's single `#214` PR link (no vendor chips, nested strip or callouts).
         self.assertEqual(dis["bodyOrder"], ["fc-sb-unit"])
-        # The Code stage strip lists every current-round lane, then the panel strip.
-        self.assertEqual(dis["cardsOrder"], ["fc-sb-card", "fc-sb-card", "fc-sb-card", "fc-sb-panel"])
+        self.assertEqual(dis["cardsOrder"], ["fc-sb-card", "fc-sb-card", "fc-sb-card", "fc-sb-panel-foot"])
         self.assertEqual(dis["cardIds"], ["t_8f2a", "t_8f2b", "t_8f2c"])
-        self.assertEqual(dis["role"], "group")
+        self.assertIsNone(sb["disStrip"])
+        self.assertEqual((dis["inline"], dis["role"]), ("true", "group"))
         self.assertEqual(dis["label"], "Verification panel: reject, 3 of 3 lanes, lanes disagree")
-        self.assertEqual((dis["consensus"], dis["disagree"], dis["tone"]), ("reject", "true", "reject"))
-        self.assertEqual(dis["tag"], {"tone": "reject", "text": "reject"})
-        # Non-clean outcomes start expanded; the raw vp_* id lives only in the card drawer (DESIGN.md §5.6).
-        self.assertEqual((dis["init"]["compact"], dis["init"]["open"], dis["init"]["expanded"], dis["init"]["body"]), ("false", "true", "true", True))
-        # Polish tweak 3: no redundant phase prefix, so the bar never truncates at 280px.
+        self.assertEqual((dis["consensus"], dis["disagree"]), ("reject", "true"))
         self.assertEqual(dis["summary"], "Vendors disagree")
-        self.assertNotIn("vp_", dis["init"]["bar"])
-        self.assertEqual(dis["rawIds"], [])  # expanded strip body carries no vp_* / t_* id
-        self.assertEqual([v[:2] for v in dis["vendors"]], [["reject", "google"], ["pass", "openai"], ["inconclusive", "anthropic"]])
-        self.assertEqual(dis["vendors"][0][2], "code check · google/gemini-3-pro: reject")
-        co = dis["callout"]
+        self.assertTrue(dis["recheck"])
+        self.assertEqual(dis["prLinks"], [["#214", "https://github.com/omnim-ai/factonio/pull/214"]])
+        self.assertEqual(dis["nested"], {"vendors": 0, "strips": 0, "callouts": 0})
+        self.assertEqual(dis["rawIds"], [])
+        # Lane cards on the unit's own PR drop their PR chip, and the popover footer never repeats the link.
+        self.assertEqual((dis["cardPrChips"], dis["footPr"]), ([0, 0, 0], 0))
+        full = sb["disFull"]
+        # A mixed-phase panel (a Behavior lane outside this Code popover) keeps the full diagnostic strip.
+        self.assertEqual(full["cardsOrder"], ["fc-sb-card", "fc-sb-card", "fc-sb-card", "fc-sb-panel"])
+        self.assertEqual(full["cardIds"], ["t_9f2a", "t_9f2b", "t_9f2c"])
+        self.assertEqual(full["role"], "group")
+        self.assertEqual(full["label"], "Verification panel: reject, 3 of 4 lanes, lanes disagree")
+        self.assertEqual((full["consensus"], full["disagree"], full["tone"]), ("reject", "true", "reject"))
+        # The consensus tag reads Title Case; `data-consensus` keeps the wire value.
+        self.assertEqual(full["tag"], {"tone": "reject", "text": "Rejected"})
+        # Non-clean outcomes start expanded; the raw vp_* id lives only in the card drawer (DESIGN.md §5.6).
+        self.assertEqual((full["init"]["compact"], full["init"]["open"], full["init"]["expanded"], full["init"]["body"]), ("false", "true", "true", True))
+        # Polish tweak 3: no redundant phase prefix, so the bar never truncates at 280px.
+        self.assertEqual(full["summary"], "Vendors disagree")
+        self.assertNotIn("vp_", full["init"]["bar"])
+        self.assertEqual(full["rawIds"], [])  # expanded strip body carries no vp_* / t_* id
+        self.assertEqual([v[:2] for v in full["vendors"]], [["reject", "google · code check"], ["pass", "openai · code check"], ["inconclusive", "anthropic · code check"], ["pending", "openai · behavior check"]])
+        self.assertEqual(full["vendors"][0][2], "code check · google/gemini-3-pro: reject")
+        co = full["callout"]
         self.assertEqual((co["tone"], co["kind"], co["role"]), ("warn", "disagree", "note"))
         # The rejected google lane card beside the strip already quotes the reason verbatim, so the
         # strip points at it (`reason above`) instead of repeating it; the tooltip keeps the full quote.
         self.assertFalse(co["quote"])
-        self.assertEqual(co["text"], "disagree google reject vs openai pass, anthropic inconclusive · reason above")
+        self.assertEqual(co["text"], "Disagree google reject vs openai pass, anthropic inconclusive · reason above")
         self.assertEqual(co["title"], "google reject vs openai pass, anthropic inconclusive: “migration drops idx_cards_tenant without a backfill; rollback leaves orphaned rows”")
-        pend = sb["pend"]
-        self.assertEqual(pend["tag"], {"tone": "info", "text": "pending"})
+        # Both Behavior lanes render above the panel: a pending panel footer reads flat too.
+        pend = sb["pendFoot"]
+        self.assertIsNone(sb["pend"])
+        self.assertEqual((pend["inline"], pend["consensus"], pend["disagree"]), ("true", "pending", "false"))
         self.assertEqual(pend["summary"], "Pending · 1 of 2 lanes")
-        self.assertEqual((pend["init"]["compact"], pend["init"]["open"]), ("false", "true"))
-        self.assertEqual([v[0] for v in pend["vendors"]], ["pass", "pending"])
-        self.assertIsNone(pend["callout"])
+        self.assertEqual(pend["cardIds"], ["t_w2", "t_w3"])
+        self.assertEqual(pend["nested"], {"vendors": 0, "strips": 0, "callouts": 0})
+        self.assertEqual(pend["prLinks"], [])
         rec = sb["rec"]
-        self.assertEqual(rec["tag"], {"tone": "pass", "text": "pass"})
+        self.assertEqual(rec["tag"], {"tone": "pass", "text": "Passed"})
         # A clean pass folds to a 1-line summary strip (no body, no id) until expanded.
         self.assertEqual((rec["init"]["compact"], rec["init"]["open"], rec["init"]["expanded"], rec["init"]["body"]), ("true", "false", "false", False))
-        self.assertEqual(rec["init"]["bar"], "Panel Pass · 4 of 4 lanes agree pass")
+        self.assertEqual(rec["init"]["bar"], "Panel Pass · 4 of 4 lanes agree Passed")
         # Mixed diff + black-box lanes name the phase on each chip.
         self.assertEqual([v[1] for v in rec["vendors"]], ["openai · code check", "google · code check", "openai · behavior check", "google · behavior check"])
         # While /trail is still loading a pass is never claimed from /cards alone.
         self.assertEqual(sb["trailLoading"]["rec"]["consensus"], "pending")
         flows = {s["tenant"]: s["units"][0]["flow"] for s in sb["sections"]}
-        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "Pipeline: Build done; Code Check rejected; Behavior Check queued; Merge Gate waiting")
+        self.assertEqual(flows["omnim-ai-factonio-tenant-card-index"], "Pipeline: Build Done; Code Check Rejected; Behavior Check Queued; Merge Gate Waiting")
         # A panel short of expected lanes reads inconclusive (amber), never a silent pass.
-        self.assertIn("Code Check inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
+        self.assertIn("Code Check Inconclusive", flows["omnim-ai-factonio-shrunk-panel"])
         # No new polling endpoints: the pane only queries /cards and /trail.
         self.assertEqual(sb["paneQueries"]["cards"], ["factonio/cards/sess_demo"])
         self.assertEqual(sb["paneQueries"]["trail"], ["factonio/trail/200"])
@@ -6693,14 +6753,14 @@ class TestDesktopPlugin(unittest.TestCase):
         sb = self.report["polish"]["sidebar"]
         miss = sb["miss"]
         self.assertEqual(miss["consensus"], "inconclusive")
-        self.assertEqual(miss["tag"], {"tone": "warn", "text": "inconclusive"})
+        self.assertEqual(miss["tag"], {"tone": "warn", "text": "Inconclusive"})
         self.assertEqual(miss["summary"], "Missing lanes · 2 of 4 lanes decided")
         self.assertEqual(miss["label"], "Verification panel: inconclusive, 2 of 4 lanes, expected lanes missing")
         self.assertEqual((miss["init"]["compact"], miss["init"]["open"]), ("false", "true"))
         self.assertNotIn("t_m2", miss["init"]["bar"])
         co = miss["callout"]
         self.assertEqual((co["tone"], co["kind"], co["role"]), ("warn", "missing", "note"))
-        self.assertEqual(co["text"], "missing 2 expected lane(s) missing: t_m2, t_m3")
+        self.assertEqual(co["text"], "Missing 2 expected lane(s) missing: t_m2, t_m3")
         self.assertEqual(co["title"], "2 expected lane(s) missing: t_m2, t_m3; the panel cannot pass without every lane")
         self.assertEqual(sb["missDrawer"]["panel"], "vp_5e0d12 inconclusive")
         self.assertEqual(sb["missDrawer"]["missing"], "2 expected lane(s) missing: t_m2, t_m3")
@@ -6851,7 +6911,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(perf["bodyOrder"], ["fc-sb-frame", "fc-sb-unit"])
         # The design arena lives in the shared framing strip after its cards; the verify panel
         # strip sits in the unit's Code stage detail strip, after that stage's cards.
-        self.assertEqual(perf["cardsOrder"], ["fc-sb-frame", "card:t_p_j", "card:t_p_def", "card:t_p_c1", "card:t_p_c2", "fc-sb-arena", "fc-sb-unit", "fc-sb-detail", "card:t_p_v1", "fc-sb-panel"])
+        self.assertEqual(perf["cardsOrder"], ["fc-sb-frame", "card:t_p_j", "card:t_p_def", "card:t_p_c1", "card:t_p_c2", "fc-sb-arena", "fc-sb-unit", "fc-sb-detail", "card:t_p_v1", "fc-sb-panel-foot"])
         a = perf["arena"]
         self.assertEqual(a["role"], "group")
         self.assertEqual(a["label"], "Arena on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.")

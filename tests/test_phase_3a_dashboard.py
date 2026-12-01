@@ -390,8 +390,11 @@ const unit = (n, extra = {}) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}
       nodes: f ? findAll(f, n => typeof n.props['data-node'] === 'string').map(x => [x.node.props['data-node'], x.node.props['data-state']]) : [],
       checks: checks ? { status: checks.props['data-status'], fast: checks.props['data-fast'] ?? null,
         rows: findAll(checks, n => n.props.className === 'fc-vf-ck').map(x => [x.node.props['data-check'], x.node.props['data-state'], norm(x.node)]),
-        why: (() => { const w = find(u, n => n.props.className === 'fc-vf-why'); return w ? [norm(w.node), w.node.props.role ?? null] : null })(),
-        word: norm(find(checks, n => String(n.props.className || '').split(' ').includes('fc-vf-ck-word')).node) } : null,
+        // The blocking pillar's inline `Held` callout, else the calm lead note.
+        why: (() => { const w = find(u, n => String(n.props.className || '').split(' ').includes('fc-vf-ck-held')) || find(u, n => n.props.className === 'fc-vf-why'); return w ? [norm(w.node), w.node.props.role ?? null] : null })(),
+        word: norm(find(checks, n => n.props.className === 'fc-vf-ck-pill').node),
+        breakdown: findAll(u, n => n.props.className === 'fc-vf-ck-row').map(x => [x.node.props['data-check'], x.node.props['data-state'], find(x.node, n => n.props['data-action'] === 'toggle-check-pillar').node.props['aria-expanded'], norm(find(x.node, n => n.props.className === 'fc-vf-ck-row-btn').node)]),
+        sha: (() => { const s = find(u, n => n.props.className === 'fc-sb-detail-sha'); return s ? norm(s.node) : null })() } : null,
       spinners: findAll(u, n => ['fc-vf-spin', 'fc-sb-spin'].includes(n.props.className)).length,
       sweeps: findAll(u, n => n.props.className === 'fc-vf-sweep').length,
     }]
@@ -571,17 +574,24 @@ class TestAutomatedChecksDesktop(unittest.TestCase):
         self.assertEqual((blocked["state"], blocked["badge"], blocked["open"], blocked["held"]), ("attention", "Blocked", "true", "fail"))
         # The A2 spine puts the Automated Checks stage (status in `data-status`) between Build and the split.
         self.assertEqual(blocked["nodes"], [["build", "done"], ["checks", None], ["code", "held"], ["behavior", "held"], ["gate", "pending"]])
-        self.assertEqual(blocked["checks"]["rows"], [["harness", "fail", "Harness 2/3 : failed"], ["formal", "pass", "Formal Check pass : passed"],
-                                                     ["ci", "skipped", "CI skipped : skipped"]])
-        self.assertEqual(blocked["checks"]["why"], ["AI checks held · Harness failed (2/3 checks passed)", "status"])
-        self.assertEqual(blocked["checks"]["word"], "blocked")
-        self.assertIn("Automated Checks blocked; Code Check held; Behavior Check held; Merge Gate waiting", blocked["aria"])
+        self.assertEqual(blocked["checks"]["rows"], [["harness", "fail", "Harness 2/3 : failed"], ["formal", "pass", "Formal Passed : passed"],
+                                                     ["ci", "skipped", "CI Skipped : skipped"]])
+        # The inline breakdown: the blocking pillar starts expanded and carries the `Held` callout.
+        self.assertEqual(blocked["checks"]["breakdown"], [["harness", "fail", "true", "Harness 2/3"], ["formal", "pass", "false", "Formal Check Passed"],
+                                                          ["ci", "skipped", "false", "GitHub CI Skipped"]])
+        self.assertEqual(blocked["checks"]["why"], ["Held AI checks held · Harness failed (2/3 checks passed)", "status"])
+        self.assertEqual(blocked["checks"]["word"], "Blocked")
+        self.assertEqual(blocked["checks"]["sha"], "Head aaaaaaa")
+        self.assertIn("Automated Checks Blocked; Code Check Held; Behavior Check Held; Merge Gate Waiting", blocked["aria"])
         wait = u["pr:acme/api#88"]
-        self.assertEqual((wait["state"], wait["badge"], wait["held"], wait["checks"]["word"]), ("gate_wait", "Waiting on CI", "pending", "waiting on CI"))
-        self.assertEqual(wait["checks"]["rows"][2], ["ci", "pending", "CI waiting 4/6 : waiting"])
-        self.assertEqual(wait["checks"]["why"], ["Waiting on GitHub CI · 2 checks pending", "status"])
+        self.assertEqual((wait["state"], wait["badge"], wait["held"], wait["checks"]["word"]), ("gate_wait", "Waiting on CI", "pending", "Running"))
+        self.assertEqual(wait["checks"]["rows"][2], ["ci", "pending", "CI Waiting 4/6 : waiting"])
+        self.assertEqual(wait["checks"]["breakdown"][2], ["ci", "pending", "true", "GitHub CI Waiting 4/6"])
+        self.assertEqual(wait["checks"]["why"], ["Held Waiting on GitHub CI · 2 checks pending", "status"])
+        # Pending checks run: the Automated Checks stage wears the calm sweep.
+        self.assertEqual(wait["sweeps"], 1)
         fast = u["pr:acme/api#84"]
-        self.assertEqual((fast["state"], fast["held"], fast["checks"]["fast"], fast["checks"]["word"]), ("running", None, "true", "fast-path"))
+        self.assertEqual((fast["state"], fast["held"], fast["checks"]["fast"], fast["checks"]["word"]), ("running", None, "true", "Fast-path"))
         self.assertEqual(fast["nodes"], [["build", "done"], ["checks", None], ["code", "running"], ["behavior", "fast"], ["gate", "pending"]])
         self.assertEqual(fast["checks"]["why"], ["Behavior Check covered by Harness", None])
         # A2 calm spine: the running Code tile's 1px sweep is the unit's only live cue; nothing spins.

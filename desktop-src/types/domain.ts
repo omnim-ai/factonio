@@ -716,6 +716,23 @@ export interface UnitChecks {
   lead: string | null
   reason: string | null
   decisionId: string | null
+  /** The receipt's head commit, lower-cased hex (7-40 chars); null when absent or malformed. */
+  headSha: string | null
+}
+
+/** One of the three Automated Checks pillars. */
+export type CheckPillarKey = 'harness' | 'formal' | 'ci'
+
+/** One structured row of the Automated Checks breakdown (`checkPillarRows`). */
+export interface CheckPillarRow {
+  key: CheckPillarKey
+  label: string
+  state: string
+  value: string
+  tone: string
+  detail: string
+  heldLead: string | null
+  heldReason: string | null
 }
 
 /** The target a receipt is matched against (`resolveUnitPhase3a` unit input). */
