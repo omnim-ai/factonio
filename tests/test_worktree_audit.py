@@ -693,6 +693,185 @@ class TestWorktreeAudit(unittest.TestCase):
             (wt / "uv.lock").write_text("version = 1\n", encoding="utf-8")
             self.assertTrue(worktrees._is_regenerable_ignored("uv.lock", wt))
 
+    def test_match_regenerable_ignored_is_pure_and_segment_aware(self):
+        from factonio.repos import worktrees
+
+        match = worktrees._match_regenerable_ignored
+        for name in ("target", ".next", ".nuxt", ".turbo", ".gradle", ".svelte-kit", ".parcel-cache", ".cache",
+                     "coverage", "htmlcov", ".nox", ".zig-cache", "zig-out", ".dart_tool", ".angular", ".vite",
+                     "__pycache__", "node_modules", "pkg.egg-info"):
+            self.assertEqual(match(f"{name}/"), ("dir", (name,)), name)
+            self.assertEqual(match(f"apps/web/{name}/"), ("dir", ("apps", "web", name)), name)
+            self.assertEqual(match(f"{name}/sub/file.bin"), ("dir", (name,)), name)
+            # A non-directory leaf (regular file or symlink, reported without "/") never matches.
+            self.assertIsNone(match(name), name)
+            self.assertIsNone(match(f"apps/{name}"), name)
+        for name in ("tsconfig.tsbuildinfo", ".eslintcache", ".stylelintcache", "x.pyc", ".coverage", "uv.lock"):
+            self.assertEqual(match(name), ("file", (name,)), name)
+            self.assertEqual(match(f"apps/web/{name}"), ("file", ("apps", "web", name)), name)
+            self.assertIsNone(match(f"{name}/"), name)
+        for rel in (".env", ".env.local", "app.sqlite", "data.db", "dump.sql", "local-data/", "", "/", "../target/",
+                    "./.next/", "a/../target/", "tsconfig.tsbuildinfo/", "fake.tsbuildinfo/"):
+            self.assertIsNone(match(rel), rel)
+
+    def test_regenerable_guard_never_follows_symlinks(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            wt = Path(home) / "wt"
+            ext = Path(home) / "ext"
+            (ext / "target").mkdir(parents=True)
+            (ext / "secret.txt").write_text("s", encoding="utf-8")
+            (wt / "apps" / "web" / ".next").mkdir(parents=True)
+            (wt / "target").mkdir()
+            (wt / "tsconfig.tsbuildinfo").write_text("{}", encoding="utf-8")
+            (wt / ".nuxt").symlink_to(ext, target_is_directory=True)
+            (wt / ".eslintcache").symlink_to(ext / "secret.txt")
+            (wt / "link").symlink_to(ext, target_is_directory=True)
+            (wt / "coverage").write_text("not a dir", encoding="utf-8")
+            (wt / "real.tsbuildinfo").mkdir()
+            ok = worktrees._is_regenerable_ignored
+            for rel in ("apps/web/.next/", "target/", "tsconfig.tsbuildinfo"):
+                self.assertTrue(ok(rel, wt), rel)
+            (wt / "target" / ".eslintcache").symlink_to(ext / "secret.txt")
+            (wt / "target" / "sub").symlink_to(ext, target_is_directory=True)
+            (wt / "target" / "real").mkdir()
+            (wt / "target" / "real" / "obj.o").write_text("o", encoding="utf-8")
+            self.assertTrue(ok("target/real/obj.o", wt))
+            # Components AFTER an earlier matched regenerable prefix are validated too.
+            for rel in (".nuxt/", ".nuxt", ".eslintcache", "link/target/", "coverage/", "real.tsbuildinfo",
+                        "missing/.next/", "target", "target/.eslintcache", "target/sub", "target/sub/",
+                        "target/sub/secret.txt", "target/sub/target/", "target/real/obj.o/", "target/missing"):
+                self.assertFalse(ok(rel, wt), rel)
+
+    def test_polyglot_regenerable_outputs_are_safe_and_pruned(self):
+        from factonio import repos
+
+        with isolated_hermes_home() as home:
+            paths = _build_fixture(home)
+            _exclude(paths["main"], "target/", ".next/", ".turbo/", "coverage/", "*.tsbuildinfo", ".eslintcache",
+                     ".stylelintcache", "zig-out/", ".dart_tool/")
+            wt = paths["merged"]
+            for rel in ("target/debug/app", "apps/web/.next/cache/x", "packages/ui/.turbo/log", "coverage/lcov.info",
+                        "zig-out/bin/z", "mobile/.dart_tool/pkg", "tsconfig.tsbuildinfo", "apps/web/tsconfig.tsbuildinfo",
+                        ".eslintcache", ".stylelintcache"):
+                (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+                (wt / rel).write_text("regen\n", encoding="utf-8")
+
+            inv = repos._dirty_inventory(wt)
+            self.assertEqual((inv["dirty"], inv["tracked"], inv["ignored_data"]), ("clean", [], []), inv)
+            by_name = {Path(w["path"]).name: w for w in self._audit(paths)["worktrees"]}
+            self.assertEqual((by_name["merged"]["dirty"], by_name["merged"]["bucket"]), ("clean", "safe"))
+
+            with mock.patch.object(repos, "_run_gh", side_effect=_gh_ok):
+                res = repos.prune_safe_worktrees(str(paths["main"]))
+            self.assertIn("merged", {Path(r["path"]).name for r in res["removed"]})
+            self.assertFalse(wt.exists())
+            self.assertNotIn(str(wt), _worktree_paths(paths["main"]))
+
+    def _assert_held_and_survives(self, paths: dict[str, Path], wt: Path, keep: dict[Path, str]) -> None:
+        from factonio import repos
+
+        by_name = {Path(w["path"]).name: w for w in self._audit(paths)["worktrees"]}
+        self.assertEqual(by_name[wt.name]["bucket"], "hold-wip", by_name[wt.name])
+        with mock.patch.object(repos, "_run_gh", side_effect=_gh_ok):
+            res = repos.prune_safe_worktrees(str(paths["main"]))
+        self.assertNotIn(wt.name, {Path(r["path"]).name for r in res["removed"]})
+        self.assertEqual({Path(h["path"]).name: h for h in res["held"]}[wt.name]["bucket"], "hold-wip")
+        for path, content in keep.items():
+            self.assertEqual(path.read_text(encoding="utf-8"), content, path)
+
+    def test_polyglot_lookalikes_symlinks_and_local_data_hold_worktree(self):
+        from factonio import repos
+
+        cases = {
+            "local-data": (".env.local", "app.sqlite"),
+            "dir-lookalike": ("tsconfig.tsbuildinfo/", ".eslintcache/", ".stylelintcache/"),
+            "symlink-dir": (".next",),
+            "symlink-file": (".eslintcache",),
+            "symlink-ancestor": ("link",),
+        }
+        for case, expected in cases.items():
+            with self.subTest(case=case), isolated_hermes_home() as home:
+                paths = _build_fixture(home)
+                _exclude(paths["main"], ".env.*", "*.sqlite", "*.tsbuildinfo", ".eslintcache", ".stylelintcache",
+                         ".next", "target", "link")
+                wt = paths["merged"]
+                ext = Path(home) / "ext"
+                (ext / "target").mkdir(parents=True)
+                secret = ext / "secret.txt"
+                secret.write_text("only copy\n", encoding="utf-8")
+                keep = {secret: "only copy\n"}
+                if case == "local-data":
+                    for name in expected:
+                        (wt / name).write_text("only copy\n", encoding="utf-8")
+                        keep[wt / name] = "only copy\n"
+                elif case == "dir-lookalike":
+                    for name in expected:
+                        (wt / name).mkdir()
+                        (wt / name / "data.txt").write_text("only copy\n", encoding="utf-8")
+                        keep[wt / name / "data.txt"] = "only copy\n"
+                elif case == "symlink-dir":
+                    (wt / ".next").symlink_to(ext, target_is_directory=True)
+                elif case == "symlink-file":
+                    (wt / ".eslintcache").symlink_to(secret)
+                else:
+                    (wt / "link").symlink_to(ext, target_is_directory=True)
+                inv = repos._dirty_inventory(wt)
+                self.assertTrue(inv["dirty"].startswith("wip:"), inv)
+                self.assertEqual(sorted(inv["ignored_data"]), sorted(expected), inv)
+                self._assert_held_and_survives(paths, wt, keep)
+                self.assertTrue((ext / "target").is_dir())
+
+    def test_tracked_edit_inside_regenerable_dir_holds_worktree(self):
+        from factonio import repos
+
+        with isolated_hermes_home() as home:
+            paths = _build_fixture(home)
+            wt = paths["merged"]
+            (paths["main"] / "coverage").mkdir()
+            _commit(paths["main"], "coverage/README", "tracked\n")
+            _git(wt, "merge", "-q", "--ff-only", "main")
+            _git(paths["main"], "push", "-q", "origin", "main")
+            _git(wt, "push", "-q", "origin", "HEAD:feat-merged")
+            _git(paths["main"], "fetch", "-q", str(paths["origin"]), "+refs/heads/*:refs/remotes/origin/*")
+            (wt / "coverage" / "README").write_text("edited\n", encoding="utf-8")
+            _exclude(paths["main"], "coverage/")
+
+            inv = repos._dirty_inventory(wt)
+            self.assertEqual((inv["dirty"], inv["tracked"]), ("wip:1", ["coverage/README"]), inv)
+            self._assert_held_and_survives(paths, wt, {wt / "coverage" / "README": "edited\n"})
+
+    def test_symlink_beneath_real_regenerable_dir_holds_worktree(self):
+        from factonio import repos
+
+        for case in ("eslintcache-file", "dir-after-prefix"):
+            with self.subTest(case=case), isolated_hermes_home() as home:
+                paths = _build_fixture(home)
+                wt = paths["merged"]
+                (paths["main"] / "target").mkdir()
+                _commit(paths["main"], "target/README", "tracked\n")
+                _git(wt, "merge", "-q", "--ff-only", "main")
+                _git(paths["main"], "push", "-q", "origin", "main")
+                _git(wt, "push", "-q", "origin", "HEAD:feat-merged")
+                _git(paths["main"], "fetch", "-q", str(paths["origin"]), "+refs/heads/*:refs/remotes/origin/*")
+                _exclude(paths["main"], "target/*", "!target/README")
+                ext = Path(home) / "ext"
+                (ext / "target").mkdir(parents=True)
+                secret = ext / "secret.txt"
+                secret.write_text("only copy\n", encoding="utf-8")
+                if case == "eslintcache-file":
+                    link, expected = wt / "target" / ".eslintcache", "target/.eslintcache"
+                    link.symlink_to(secret)
+                else:
+                    link, expected = wt / "target" / "cache", "target/cache"
+                    link.symlink_to(ext, target_is_directory=True)
+
+                inv = repos._dirty_inventory(wt)
+                self.assertEqual((inv["dirty"], inv["ignored_data"]), ("wip:1", [expected]), inv)
+                self._assert_held_and_survives(paths, wt, {secret: "only copy\n"})
+                self.assertTrue(link.is_symlink())
+
     def test_tracked_uv_lock_edit_still_holds_worktree(self):
         from factonio import repos
 
