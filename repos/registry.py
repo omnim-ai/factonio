@@ -344,8 +344,34 @@ def _git_origin_owner_repo(path: Path) -> Optional[str]:
     return _parse_github_origin(proc.stdout or "")
 
 
-def _origin_matches(origin: Optional[str], full_repo: str) -> bool:
-    return isinstance(origin, str) and origin.lower() == full_repo.lower()
+def _same_repo(candidate: Any, full_repo: str) -> bool:
+    """Case-insensitive ``owner/repo`` identity; anything that is not a string never matches."""
+    return isinstance(candidate, str) and candidate.strip().lower() == full_repo.lower()
+
+
+def _assert_registry_identity(repos: dict[str, Any], slug: str, full_repo: str) -> None:
+    """Fail closed unless ``slug`` is free or held by ``full_repo``, and no other key holds ``full_repo``.
+
+    ``normalize_repo`` is many-to-one (``a-b/c`` and ``a/b-c`` share ``a-b-c``; long slugs truncate at 64), so a
+    matching key never proves identity: the stored ``repo`` must, and an unidentifiable occupant is refused.
+    """
+    if slug in repos:
+        entry = repos[slug]
+        stored = entry.get("repo") if isinstance(entry, dict) else None
+        if not _same_repo(stored, full_repo):
+            shown = stored.strip() if isinstance(stored, str) and stored.strip() else "an unidentifiable entry"
+            raise ValueError(
+                f"Registry slug {slug!r} is already registered to {shown!r}; refusing to register {full_repo}"
+            )
+    for other_slug, entry in repos.items():
+        if other_slug != slug and isinstance(entry, dict) and _same_repo(entry.get("repo"), full_repo):
+            raise ValueError(f"Repository {full_repo} is already registered under slug {other_slug!r}")
+
+
+def _assert_origin_consistent(checkout: Path, origin: Optional[str], full_repo: str) -> None:
+    """A checkout whose GitHub ``origin`` names another repository is never adopted (no clone would fix it)."""
+    if origin is not None and not _same_repo(origin, full_repo):
+        raise ValueError(f"Checkout path {checkout} has origin {origin}, not {full_repo}")
 
 
 def _canonical_path(path: Any) -> Path:
@@ -403,12 +429,12 @@ def choose_default_checkout_path(
     if saved is not None:
         return saved
     legacy = repos_root / name
-    if legacy_exists and _origin_matches(legacy_origin, full_repo) and not _claimed(legacy, other_registered_paths):
+    if legacy_exists and _same_repo(legacy_origin, full_repo) and not _claimed(legacy, other_registered_paths):
         return legacy
     qualified = repos_root / owner / name
     if _claimed(qualified, other_registered_paths):
         raise ValueError(f"Checkout path {qualified} is already registered to another Repository")
-    if qualified_exists and not _origin_matches(qualified_origin, full_repo):
+    if qualified_exists and not _same_repo(qualified_origin, full_repo):
         raise ValueError(f"Checkout path {qualified} is occupied by an unrelated checkout, directory or file")
     return qualified
 
@@ -442,7 +468,7 @@ def _resolve_checkout(
             "qualified_exists": qualified_exists, "qualified_origin": qualified_origin,
         }
     existing = repos.get(slug)
-    return choose_default_checkout_path(
+    checkout = choose_default_checkout_path(
         full_repo,
         repos_root,
         explicit_local_path=local_path,
@@ -450,6 +476,8 @@ def _resolve_checkout(
         other_registered_paths=_other_registered_paths(repos, slug),
         **probes,
     )
+    _assert_origin_consistent(checkout, _git_origin_owner_repo(checkout), full_repo)
+    return checkout
 
 
 def _assert_checkout_unclaimed(checkout: Path, repos: dict[str, Any], slug: str) -> None:
@@ -528,8 +556,8 @@ def add_repo(
     settings = load_settings(use_root=True)
 
     current_repos = list_repos()
-    raw_existing = current_repos.get(slug)
-    existing: dict[str, Any] = raw_existing if isinstance(raw_existing, dict) else {}
+    _assert_registry_identity(current_repos, slug, full_repo)
+    existing: dict[str, Any] = current_repos.get(slug) or {}
 
     # Validate every explicit argument before any side effects (clone, project, disk writes).
     max_fix_rounds, _ = resolve_retry_limit_pair(max_fix_rounds, max_retries, unset=_UNSET)
@@ -556,9 +584,9 @@ def add_repo(
     # landed during the (slow, unlocked) clone/inspect above are merged, not clobbered.
     with repos_store_lock():
         repos = list_repos()
+        _assert_registry_identity(repos, slug, full_repo)
         _assert_checkout_unclaimed(checkout, repos, slug)
-        raw_existing = repos.get(slug)
-        existing = raw_existing if isinstance(raw_existing, dict) else {}
+        existing = repos.get(slug) or {}
         policy, publish, rounds = _refresh_inherited_options(
             existing, options, merge_policy=merge_policy, publish_policy=publish_policy, max_fix_rounds=max_fix_rounds
         )

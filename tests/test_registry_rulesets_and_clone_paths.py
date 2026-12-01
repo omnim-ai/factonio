@@ -422,3 +422,133 @@ class TestAddRepoSymlinkAliases(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAddRepoRegistryIdentity(unittest.TestCase):
+    """A shared normalized slug never proves ``owner/repo`` identity; collisions fail closed before side effects."""
+
+    def _fake_gh(self, gh_calls: list[list[str]]):
+        def fake(args, **_kw):
+            gh_calls.append(list(args))
+            if args[:2] == ["repo", "clone"]:
+                _git_checkout(Path(args[3]), f"https://github.com/{args[2]}.git")
+            return _proc()
+        return fake
+
+    def _snapshot(self, root: Path) -> list[str]:
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
+
+    def _assert_refused(self, home: Path, full_repo: str, pattern: str, **kw: Any) -> None:
+        from factonio.repos import add_repo
+
+        root = (home.parent / "dev").resolve()
+        before_store, before_fs = _store(home), self._snapshot(root)
+        with mock.patch("factonio.repos._run_gh") as gh, mock.patch(
+            "factonio.repos.inspect_github_repo"
+        ) as inspect, mock.patch("factonio.repos.registry._ensure_hermes_project") as project, \
+                self.assertRaisesRegex(ValueError, pattern):
+            add_repo(full_repo, **kw)
+        gh.assert_not_called()
+        inspect.assert_not_called()
+        project.assert_not_called()
+        self.assertEqual(_store(home), before_store)
+        self.assertEqual(self._snapshot(root), before_fs)
+
+    def _register(self, full_repo: str) -> dict[str, Any]:
+        from factonio.repos import add_repo
+
+        gh_calls: list[list[str]] = []
+        with mock.patch("factonio.repos._run_gh", side_effect=self._fake_gh(gh_calls)), \
+                mock.patch("factonio.repos.registry._ensure_hermes_project", return_value=None):
+            return add_repo(full_repo, inspect_remote=False)
+
+    def test_colliding_slug_from_a_different_repository_is_refused(self):
+        from factonio.repos import normalize_repo
+
+        self.assertEqual(normalize_repo("a-b/c")[1], normalize_repo("a/b-c")[1])
+        with isolated_hermes_home() as home:
+            first = self._register("a-b/c")
+            for spec in ("a/b-c", "A/B-C", "a.b/c"):
+                with self.subTest(spec=spec):
+                    self._assert_refused(home, spec, "already registered to 'a-b/c'")
+                    self._assert_refused(home, spec, "already registered to 'a-b/c'", clone=False, inspect_remote=False)
+            self.assertEqual(_store(home), {"a-b-c": first["repo"]})
+            origin = subprocess.check_output(
+                ["git", "-C", first["repo"]["path"], "remote", "get-url", "origin"], text=True
+            ).strip()
+            self.assertEqual(origin, "https://github.com/a-b/c.git")
+
+    def test_truncated_long_slug_collision_is_refused(self):
+        from factonio.repos import normalize_repo
+
+        owner = "o" * 40
+        first, second = f"{owner}/{'n' * 30}-one", f"{owner}/{'n' * 30}-two"
+        self.assertEqual(normalize_repo(first)[1], normalize_repo(second)[1])
+        with isolated_hermes_home() as home:
+            self._register(first)
+            self._assert_refused(home, second, "already registered to")
+
+    def test_case_insensitive_same_repository_re_add_reuses_checkout(self):
+        with isolated_hermes_home() as home:
+            gh_calls: list[list[str]] = []
+            with mock.patch("factonio.repos._run_gh", side_effect=self._fake_gh(gh_calls)), \
+                    mock.patch("factonio.repos.registry._ensure_hermes_project", return_value=None):
+                from factonio.repos import add_repo
+
+                a = add_repo("org-a/app", inspect_remote=False)
+                again = add_repo("Org-A/App", inspect_remote=False)
+            self.assertFalse(again["cloned"])
+            self.assertEqual(again["repo"]["path"], a["repo"]["path"])
+            self.assertEqual(again["repo"]["repo"], "Org-A/App")
+            self.assertEqual(list(_store(home)), ["org-a-app"])
+            self.assertEqual(len([c for c in gh_calls if c[:2] == ["repo", "clone"]]), 1)
+
+    def test_unidentifiable_or_duplicate_registrations_fail_closed(self):
+        from factonio.config import list_repos, repos_store_lock, save_settings
+
+        corrupt = {"missing": {"path": "/x"}, "blank": {"repo": ""}, "non-str": {"repo": 7}, "non-dict": ["org-a/app"]}
+        for label, value in corrupt.items():
+            with self.subTest(label=label), isolated_hermes_home() as home:
+                with repos_store_lock():
+                    save_settings({"repos": {"org-a-app": value}})
+                self._assert_refused(home, "org-a/app", "unidentifiable")
+        with isolated_hermes_home() as home:
+            with repos_store_lock():
+                repos = list_repos()
+                repos["legacy-key"] = {"slug": "legacy-key", "repo": "ORG-A/app", "path": "/somewhere"}
+                save_settings({"repos": repos})
+            self._assert_refused(home, "org-a/app", "already registered under slug 'legacy-key'")
+
+    def test_saved_path_repointed_to_another_repository_is_not_adopted(self):
+        from factonio.config import list_repos, repos_store_lock, save_settings
+
+        with isolated_hermes_home() as home:
+            entry = self._register("org-a/app")["repo"]
+            foreign = (home.parent / "dev").resolve() / "elsewhere"
+            _git_checkout(foreign, "git@github.com:org-b/other.git")
+            with repos_store_lock():
+                repos = list_repos()
+                repos["org-a-app"] = {**entry, "path": str(foreign)}
+                save_settings({"repos": repos})
+            self._assert_refused(home, "org-a/app", "has origin org-b/other")
+            self._assert_refused(home, "org-a/app", "has origin org-b/other", local_path=str(foreign))
+
+    def test_slug_taken_by_another_repository_during_clone_is_rejected_under_lock(self):
+        from factonio.config import list_repos, repos_store_lock, save_settings
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            def racer(args, **_kw):
+                if args[:2] == ["repo", "clone"]:
+                    _git_checkout(Path(args[3]), f"https://github.com/{args[2]}.git")
+                    with repos_store_lock():
+                        repos = list_repos()
+                        repos["a-b-c"] = {"slug": "a-b-c", "repo": "a/b-c", "path": "/racer"}
+                        save_settings({"repos": repos})
+                return _proc()
+
+            with mock.patch("factonio.repos._run_gh", side_effect=racer), \
+                    mock.patch("factonio.repos.registry._ensure_hermes_project", return_value=None), \
+                    self.assertRaisesRegex(ValueError, "already registered to 'a/b-c'"):
+                add_repo("a-b/c", inspect_remote=False)
+            self.assertEqual(_store(home)["a-b-c"]["repo"], "a/b-c")
