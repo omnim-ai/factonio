@@ -1343,6 +1343,67 @@ class TestParallelHooks(unittest.TestCase):
             real = check_harness(str(repo), run_hooks=True, parallel_hooks=True)
             self.assertEqual(real["hook_results"]["ran"], 1, real["errors"])
 
+    def test_facade_exports_parallel_helpers(self):
+        from factonio import harness
+        from factonio.harness import resolve_parallel_hooks, summarize_hook_results
+
+        self.assertIs(resolve_parallel_hooks, harness.runtime.resolve_parallel_hooks)
+        self.assertIs(summarize_hook_results, harness.runtime.summarize_hook_results)
+        self.assertLessEqual({"resolve_parallel_hooks", "summarize_hook_results", "run_harness_hooks"},
+                             set(harness.__all__))
+
+    def test_hook_cache_env(self):
+        from factonio.harness.runtime import hook_cache_env
+
+        env = hook_cache_env({"PATH": "/bin"}, "/c/0")
+        self.assertEqual(env, {"PATH": "/bin", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/c/0/pycache",
+                               "MYPY_CACHE_DIR": "/c/0/mypy", "RUFF_CACHE_DIR": "/c/0/ruff"})
+        mine = {"MYPY_CACHE_DIR": "/mine", "PYTHONDONTWRITEBYTECODE": ""}
+        self.assertEqual({k: hook_cache_env(mine, "/c")[k] for k in mine}, mine)
+
+    def test_hooks_leave_no_bytecode_or_caches_in_the_checkout(self):
+        from factonio.harness import run_harness_hooks
+        from factonio.harness.layer_a import snapshot_layer_a_state
+
+        probe = 'printf "%s|%s|%s" "$PYTHONPYCACHEPREFIX" "$MYPY_CACHE_DIR" "$RUFF_CACHE_DIR"'
+        write_caches = (f'{shlex.quote(sys.executable)} -c "import os; d = os.environ[\'MYPY_CACHE_DIR\']; '
+                        "os.makedirs(d); open(os.path.join(d, 'cache.db'), 'w').close()\"")
+        hooks = [{"name": f"compile-{i}", "kind": "static_check",
+                  "command": f"{shlex.quote(sys.executable)} -W error -m compileall -q ."} for i in range(3)]
+        hooks += [{"name": "probe", "kind": "custom", "command": probe},
+                  {"name": "caches", "kind": "custom", "command": write_caches}]
+        for parallel in (False, True):
+            with self.subTest(parallel_hooks=parallel), isolated_hermes_home() as home:
+                repo = _make_repo(home)
+                before = snapshot_layer_a_state(repo, True)
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "MYPY_CACHE_DIR",
+                                    "RUFF_CACHE_DIR", "FACTONIO_PARALLEL_HOOKS")}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    res = run_harness_hooks(repo, hooks=[dict(h) for h in hooks], parallel_hooks=parallel)
+                self.assertEqual((res["ok"], res["passed"]), (True, 5), res["results"])
+                after = snapshot_layer_a_state(repo, True)
+                self.assertFalse(before["truncated"] or after["truncated"])
+                self.assertEqual(before["entries"], after["entries"])
+                dirs = res["results"][3]["stdout"].split("|")
+                self.assertEqual(len({str(Path(d).parent) for d in dirs}), 1, dirs)
+                self.assertFalse(str(Path(dirs[0]).parent).startswith(str(repo)))
+                self.assertFalse(os.path.lexists(Path(dirs[0]).parent.parent), "hook caches must be removed")
+
+    def test_tool_forwards_parallel_hooks(self):
+        from factonio.agent_tools import register_tools
+
+        with isolated_hermes_home() as home:
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            tool = ctx.tools["factonio_bootstrap_verify"]
+            self.assertEqual(tool["schema"]["parameters"]["properties"]["parallel_hooks"]["type"], "boolean")
+            for args, want in (({"parallel_hooks": True}, True), ({}, False)):
+                with self.subTest(args=args), mock.patch("factonio.agent_tools.check_harness",
+                                                         return_value={"ok": True}) as chk:
+                    tool["handler"]({"action": "check", "repo": str(home), "run_hooks": True, **args})
+                    self.assertIs(chk.call_args.kwargs["parallel_hooks"], want)
+
     def test_cli_parallel_hooks_flag_is_parsed_and_forwarded(self):
         run = TestSurfaces()._cli()
         for argv, want in ((("--parallel-hooks",), True), ((), False)):

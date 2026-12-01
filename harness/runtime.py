@@ -678,12 +678,23 @@ def summarize_hook_results(entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+HOOK_CACHE_ENV = (("PYTHONPYCACHEPREFIX", "pycache"), ("MYPY_CACHE_DIR", "mypy"), ("RUFF_CACHE_DIR", "ruff"))
+
+
+def hook_cache_env(env: dict[str, str], cache_dir: str) -> dict[str, str]:
+    """``env`` with bytecode and the mypy / Ruff caches redirected below ``cache_dir`` (values already in ``env``
+    win), so hooks — concurrent or not — leave none of them in the checkout."""
+    redirected = {var: os.path.join(cache_dir, sub) for var, sub in HOOK_CACHE_ENV}
+    return {"PYTHONDONTWRITEBYTECODE": "1", **redirected, **env}
+
+
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
-                  progress_cb: Optional[ProgressCallback]) -> dict[str, Any]:
+                  cache_dir: str, progress_cb: Optional[ProgressCallback]) -> dict[str, Any]:
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
+    env = hook_cache_env(hook_env(hook, base_ref) or dict(os.environ), cache_dir)
     started = time.monotonic()
-    res = facade()._run_command(hook["command"], root, hook_timeout, hook_env(hook, base_ref))
+    res = facade()._run_command(hook["command"], root, hook_timeout, env)
     duration = round(time.monotonic() - started, 3)
     emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": res["ok"] is True, "duration_s": duration})
     return {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
@@ -702,7 +713,8 @@ def run_harness_hooks(
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. ``base_ref``
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base. ``parallel_hooks``
-    (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order.
+    (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order. Each hook
+    gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards.
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
@@ -716,16 +728,18 @@ def run_harness_hooks(
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
     if parallel and progress_cb is not None:
         progress_cb = serialized_progress(progress_cb)
+    with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches:
 
-    def run(item: tuple[dict[str, Any], int]) -> dict[str, Any]:
-        return _execute_hook(item[0], root, item[1], base_ref, progress_cb)
+        def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
+            index, (hook, hook_timeout) = indexed
+            return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)), progress_cb)
 
-    if parallel:
-        workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            entries = list(pool.map(run, planned))
-    else:
-        entries = [run(item) for item in planned]
+        if parallel:
+            workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                entries = list(pool.map(run, enumerate(planned)))
+        else:
+            entries = [run(indexed) for indexed in enumerate(planned)]
     return summarize_hook_results(entries)
 
 
