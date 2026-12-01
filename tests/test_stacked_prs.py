@@ -6,7 +6,6 @@ import argparse
 import contextlib
 import io
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -17,38 +16,10 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import _commit, _git, _git_env, _proc, _trail_rows
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
-
-
-def _git(cwd: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
-    if check and proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
-    return proc.stdout.strip()
-
-
-def _git_env() -> contextlib.AbstractContextManager:
-    env = {
-        "GIT_AUTHOR_NAME": "Factonio Test", "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Factonio Test", "GIT_COMMITTER_EMAIL": "test@example.com",
-        "GIT_CONFIG_NOSYSTEM": "1",
-    }
-    return mock.patch.dict(os.environ, env)
-
-
-def _commit(repo: Path, files: dict[str, str], msg: str) -> str:
-    for name, content in files.items():
-        (repo / name).parent.mkdir(parents=True, exist_ok=True)
-        (repo / name).write_text(content, encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", msg)
-    return _git(repo, "rev-parse", "HEAD")
-
-
-def _proc(stdout: str = "", rc: int = 0, stderr: str = "") -> subprocess.CompletedProcess:
-    return subprocess.CompletedProcess(args=["gh"], returncode=rc, stdout=stdout, stderr=stderr)
 
 
 _LINES = "".join(f"line {i}\n" for i in range(1, 11))
@@ -191,12 +162,6 @@ def _checkout_state(repo: Path) -> tuple[str, str, str]:
 
 def _restack_dirs() -> set[str]:
     return {p.name for p in Path(tempfile.gettempdir()).glob("factonio-restack-*")}
-
-
-def _trail_rows(decision: str) -> list[dict]:
-    from factonio import trail
-
-    return [r for r in trail.query_decisions(limit=500) if r["decision"] == decision]
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")

@@ -1732,14 +1732,14 @@ _SHA = "ab" * 20
 
 
 def _cp_register(home: Path, *, git_repo: bool = False) -> Path:
-    from tests.test_local_publish_gate import _register
+    from tests._repo_fixtures import _register
 
     _fresh_kanban(home / "kanban.db")
     return _register(home, git_repo=git_repo)
 
 
 def _cp_complete(task_id: str, verdict, **meta) -> None:
-    from tests.test_local_publish_gate import _complete
+    from tests._repo_fixtures import _complete
 
     _complete(task_id, verdict, **meta)
 
@@ -1810,7 +1810,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
     def test_panel_round(self):
         from factonio.metrics import local_branch_verification_status as status
         from factonio.orchestrator import spawn_verification_pair
-        from tests.test_local_publish_gate import TWO_VENDORS
+        from tests._repo_fixtures import TWO_VENDORS
 
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
@@ -1938,7 +1938,7 @@ class TestPublishPrApi(unittest.TestCase):
                     self.assertEqual(client.post(f"{_CP}/publish-pr", json=self.OK).status_code, code)
 
     def test_real_head_drift_is_refused_before_push(self):
-        from tests.test_local_publish_gate import _git, _git_env
+        from tests._repo_fixtures import _git, _git_env
 
         with isolated_hermes_home() as home, _git_env():
             repo = _cp_register(home, git_repo=True)
@@ -2245,7 +2245,7 @@ class TestHarnessAuditApi(unittest.TestCase):
 class TestPanelAndArenaEvaluateApi(unittest.TestCase):
     def test_panel_evaluate(self):
         from factonio.orchestrator import spawn_verification_pair
-        from tests.test_local_publish_gate import TWO_VENDORS
+        from tests._repo_fixtures import TWO_VENDORS
 
         with isolated_hermes_home() as home:
             _cp_register(home)

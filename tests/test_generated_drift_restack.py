@@ -17,7 +17,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests.test_pr_gate_hardening import _git, _git_env
+from tests._repo_fixtures import _git, _git_env
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))

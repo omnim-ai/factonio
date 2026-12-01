@@ -17,6 +17,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import _set_repo_field, _store
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -45,18 +46,6 @@ def _register(home: Path, spec: str = REPO, **kw: Any) -> dict[str, Any]:
     local = home / "dev" / spec.split("/")[1]
     (local / ".git").mkdir(parents=True, exist_ok=True)
     return add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, **kw)
-
-
-def _store(home: Path) -> dict[str, Any]:
-    return json.loads((home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8"))
-
-
-def _set_raw(slug: str, **fields: Any) -> None:
-    from factonio.config import list_repos, save_repos_store
-
-    repos = list_repos()
-    repos[slug].update(fields)
-    save_repos_store(repos)
 
 
 def _pr_node(number: int = 21) -> dict[str, Any]:
@@ -356,11 +345,11 @@ class TestMergePrMethod(unittest.TestCase):
 
         for bad in (None, "", "octopus"):
             with self.subTest(stored=bad):
-                _set_raw("acme-sample", merge_method=bad)
+                _set_repo_field("acme-sample", merge_method=bad)
                 res, gh = self._merge()
                 self.assertEqual((res["ok"], res["merged"], gh.calls), (False, False, []))
                 self.assertIn("repos.acme-sample.merge_method", res["error"])
-        _set_raw("acme-sample", merge_method="merge")
+        _set_repo_field("acme-sample", merge_method="merge")
         res, gh = self._merge()
         self.assertEqual(gh.merge_flags(), ["--merge"], "a valid stored method bypasses the global default")
         from factonio.repos import update_repo
@@ -454,7 +443,7 @@ class TestAdapters(unittest.TestCase):
             code, text, _ = _cli("list")
             self.assertIn("merge_method=rebase", text)
 
-            _set_raw("acme-sample", merge_method="octopus")
+            _set_repo_field("acme-sample", merge_method="octopus")
             code, text, err = _cli("--json", "list")
             payload = json.loads(text)
             self.assertEqual((code, payload["ok"]), (1, False))
@@ -464,7 +453,7 @@ class TestAdapters(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("merge_method=invalid", text)
 
-            _set_raw("acme-sample", merge_method="rebase")
+            _set_repo_field("acme-sample", merge_method="rebase")
             save_settings({"default_merge_method": None})
             code, text, _ = _cli("status")
             self.assertEqual(code, 0)

@@ -9,10 +9,7 @@ bases, unavailable base refs, Unit-scoped holdouts, CLI/tool/API surfaces). Shar
 
 from __future__ import annotations
 
-import argparse
-import contextlib
 import copy
-import io
 import json
 import os
 import sys
@@ -41,8 +38,8 @@ from tests._phase3a import (
     _register_repo,
     _store,
 )
-from tests.test_local_publish_gate import SHA as PR_SHA
-from tests.test_local_publish_gate import TWO_VENDORS, _FakeCtx, _get_task, _task_count, _trail_rows
+from tests._repo_fixtures import SHA as PR_SHA
+from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
 
 OTHER_SHA = "b" * 40
 GREEN_GATE: dict[str, Any] = {
@@ -1076,28 +1073,6 @@ def _receipt_rows(tenant: str = TENANT) -> list[dict[str, Any]]:
     return _trail_rows("deterministic_verify", tenant)
 
 
-def _cli() -> Any:
-    from factonio.commands import register_cli
-
-    ctx = _FakeCtx()
-    register_cli(ctx, PLUGIN_ROOT)
-    entry = ctx.cli["factonio"]
-    parser = argparse.ArgumentParser(prog="hermes factonio")
-    entry["setup_fn"](parser)
-
-    def run(*argv: str) -> tuple[int, str, str]:
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                entry["handler_fn"](parser.parse_args(list(argv)))
-            except SystemExit as exc:
-                code = int(exc.code or 0)
-        return code, out.getvalue(), err.getvalue()
-
-    return run
-
-
 def _offline() -> Any:
     """No network: `add` registers with offline remote info instead of `gh api`."""
     from factonio.repos.registry import _offline_remote_info
@@ -1123,14 +1098,6 @@ class _GitFault:
 
     def patch(self) -> Any:
         return mock.patch("factonio.harness.run_git", side_effect=self)
-
-
-def _tools() -> dict[str, dict[str, Any]]:
-    from factonio.agent_tools import register_tools
-
-    ctx = _FakeCtx()
-    register_tools(ctx)
-    return ctx.tools
 
 
 class TestRunPhase3aLocal(unittest.TestCase):

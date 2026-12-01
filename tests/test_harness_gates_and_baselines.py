@@ -236,7 +236,7 @@ class TestPrGateFormalSpecGate(unittest.TestCase):
     def test_stale_required_formal_spec_at_pr_head_is_tier3_blocker(self):
         from factonio.harness import bootstrap_verify_harness
         from factonio.repos import add_repo, inspect_pr_gate
-        from tests.test_pr_gate_and_git import FakeGh, _git_env, _make_origin, _pr
+        from tests._repo_fixtures import FakeGh, _git_env, _make_origin, _pr
 
         with isolated_hermes_home() as home, _git_env():
             _, local, _ = _make_origin(home)
