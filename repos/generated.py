@@ -23,29 +23,47 @@ _STAGES = (b"0", b"1", b"2", b"3")
 IndexEntries = dict[bytes, tuple[bytes, bytes]]
 
 
-def parse_ls_files_stage_z(stdout: Any) -> Optional[tuple[IndexEntries, set[bytes]]]:
-    """Parse `git ls-files --stage -z` into stage-0 ``{path: (mode, object)}`` and the set of unmerged paths.
-
-    Malformed or non-bytes output returns ``None`` so callers fail closed; empty output is an empty index.
-    """
+def _stage_records(stdout: Any) -> Optional[list[tuple[bytes, bytes, bytes, bytes]]]:
+    """Split `git ls-files --stage -z` into ``(mode, object, stage, path)`` records; ``None`` when malformed."""
     if not isinstance(stdout, bytes):
         return None
     if not stdout:
-        return {}, set()
+        return []
     if not stdout.endswith(b"\0"):
         return None
-    stage0: IndexEntries = {}
-    unmerged: set[bytes] = set()
+    records: list[tuple[bytes, bytes, bytes, bytes]] = []
     for record in stdout[:-1].split(b"\0"):
         meta, sep, path = record.partition(b"\t")
         fields = meta.split(b" ")
         if not sep or not path or len(fields) != 3 or fields[2] not in _STAGES:
             return None
-        if fields[2] == b"0":
-            stage0[path] = (fields[0], fields[1])
-        else:
-            unmerged.add(path)
-    return stage0, unmerged
+        records.append((fields[0], fields[1], fields[2], path))
+    return records
+
+
+def parse_ls_files_stage_z(stdout: Any) -> Optional[tuple[IndexEntries, set[bytes]]]:
+    """Parse `git ls-files --stage -z` into stage-0 ``{path: (mode, object)}`` and the set of unmerged paths.
+
+    Malformed or non-bytes output returns ``None`` so callers fail closed; empty output is an empty index.
+    """
+    records = _stage_records(stdout)
+    if records is None:
+        return None
+    stage0 = {path: (mode, obj) for mode, obj, stage, path in records if stage == b"0"}
+    return stage0, {path for _, _, stage, path in records if stage != b"0"}
+
+
+def split_by_ours_stage(stdout: Any, conflicts: set[bytes]) -> Optional[tuple[set[bytes], set[bytes]]]:
+    """Partition ``conflicts`` into paths with and without a stage-2 (``ours``) entry in `ls-files --stage -z`.
+
+    A rebase's ``ours`` is the target base, so a path without stage 2 is one the target deleted (e.g. ``DU``).
+    Malformed output returns ``None`` so callers fail closed.
+    """
+    records = _stage_records(stdout)
+    if records is None:
+        return None
+    ours = {path for _, _, stage, path in records if stage == b"2"}
+    return conflicts & ours, conflicts - ours
 
 
 def parse_ls_files_v_z(stdout: Any) -> Optional[dict[bytes, bytes]]:
@@ -187,22 +205,29 @@ def snapshot_worktree(wt: Path) -> Optional[WorktreeSnapshot]:
     return WorktreeSnapshot(index[0], head, tags, others)
 
 
-def _hidden_change_error(wt: Path, before: WorktreeSnapshot) -> Optional[str]:
-    """Refuse a moved ``HEAD``, new assume-unchanged/skip-worktree flags or any new (even ignored) untracked file."""
+def _hidden_change_error(
+    wt: Path, before: WorktreeSnapshot, recreatable: frozenset[bytes]
+) -> tuple[Optional[str], set[bytes]]:
+    """Refuse a moved ``HEAD``, new assume-unchanged/skip-worktree flags or any new (even ignored) untracked file.
+
+    Only ``recreatable`` paths (generated conflict paths the target deleted and `git rm` cleared) may reappear
+    untracked; they are returned so the caller stages them.
+    """
     if _head(wt) != before.head:
-        return "rebuild changed HEAD"
+        return "rebuild changed HEAD", set()
     tags = _visibility_tags(wt)
     if tags is None:
-        return "cannot list index visibility flags after the rebuild"
+        return "cannot list index visibility flags after the rebuild", set()
     flagged = flags_changed(before.tags, tags)
     if flagged:
-        return f"rebuild set assume-unchanged/skip-worktree flags on: {display_paths(flagged)}"
+        return f"rebuild set assume-unchanged/skip-worktree flags on: {display_paths(flagged)}", set()
     others = _untracked_including_ignored(wt)
     if others is None:
-        return "cannot list untracked files after the rebuild"
-    if others - before.others:
-        return f"rebuild left untracked files: {display_paths(others - before.others)}"
-    return None
+        return "cannot list untracked files after the rebuild", set()
+    new = others - before.others
+    if new - recreatable:
+        return f"rebuild left untracked files: {display_paths(new - recreatable)}", set()
+    return None, new
 
 
 def _stage_generated_output(
@@ -233,11 +258,14 @@ def _stage_generated_output(
 
 def run_guarded_rebuild(
     wt: Path, target_ref: str, command: list[str], generated: set[bytes], *, resolve: frozenset[bytes] = frozenset(),
+    recreatable: frozenset[bytes] = frozenset(),
 ) -> tuple[Optional[str], bool]:
     """Run the operator rebuild in ``wt`` and stage only generated output; ``(error, index_changed)``.
 
     ``generated`` holds paths already classified generated at ``target_ref``; ``resolve`` holds unmerged
-    generated paths the rebuild must resolve (they are staged even when the rebuild left them untouched).
+    generated paths the rebuild must resolve (they are staged even when the rebuild left them untouched);
+    ``recreatable`` holds generated conflict paths already removed with `git rm`, the only paths allowed to
+    reappear as new untracked files (they are staged when recreated and stay deleted otherwise).
 
     Fails closed on a non-zero exit or timeout, a moved ``HEAD``, a new assume-unchanged/skip-worktree flag,
     any new untracked file (ignored ones included), a staged or unstaged non-generated change, or a remaining
@@ -249,10 +277,10 @@ def run_guarded_rebuild(
     proc = run_command(list(command), cwd=wt, timeout=REBUILD_TIMEOUT, text=False, capture_errors=True)
     if proc.returncode != 0:
         return f"generated_rebuild_command exited {proc.returncode}: {_tail(proc)}", False
-    error = _hidden_change_error(wt, before)
+    error, recreated = _hidden_change_error(wt, before, recreatable)
     if error is not None:
         return error, False
-    error, allowed = _stage_generated_output(wt, target_ref, before, generated | resolve, set(resolve))
+    error, allowed = _stage_generated_output(wt, target_ref, before, generated | resolve, set(resolve) | recreated)
     if error is not None:
         return error, False
     after = _index_entries(wt)
@@ -278,6 +306,25 @@ def _refusal(report: ConflictReport, checked: bool, command: Optional[list[str]]
     return None
 
 
+def _resolve_transiently(
+    wt: Path, conflicts: set[bytes]
+) -> tuple[Optional[str], frozenset[bytes], frozenset[bytes]]:
+    """Check out ``ours`` for conflicts that have it and `git rm` those the target deleted (no stage 2).
+
+    Returns ``(error, with_ours, removed)``; the rebuild then regenerates or keeps deleting the removed paths.
+    """
+    split = split_by_ours_stage(_git_z(wt, "ls-files", "--stage", "-z"), conflicts)
+    if split is None:
+        return "cannot read the unmerged index stages", frozenset(), frozenset()
+    ours, deleted = split
+    pathspec = ("--pathspec-from-file=-", "--pathspec-file-nul")
+    if ours and _git_z(wt, "checkout", "--ours", *pathspec, stdin=_nul_list(ours)) is None:
+        return "git checkout --ours of generated conflicts failed", frozenset(), frozenset()
+    if deleted and _git_z(wt, "rm", "-q", "--force", "--ignore-unmatch", *pathspec, stdin=_nul_list(deleted)) is None:
+        return "git rm of generated conflicts deleted by the target failed", frozenset(), frozenset()
+    return None, frozenset(ours), frozenset(deleted)
+
+
 def recover_generated_conflicts(
     wt: Path, target_ref: str, command: Optional[list[str]], report: ConflictReport
 ) -> Optional[str]:
@@ -297,10 +344,10 @@ def recover_generated_conflicts(
         refusal = _refusal(report, checked, command)
         if refusal is not None or not command:
             return refusal or "no generated_rebuild_command is configured"
-        if _git_z(wt, "checkout", "--ours", "--pathspec-from-file=-", "--pathspec-file-nul",
-                  stdin=_nul_list(conflicts)) is None:
-            return "git checkout --ours of generated conflicts failed"
-        error, _ = run_guarded_rebuild(wt, target_ref, command, conflicts, resolve=frozenset(conflicts))
+        error, ours, deleted = _resolve_transiently(wt, conflicts)
+        if error is not None:
+            return error
+        error, _ = run_guarded_rebuild(wt, target_ref, command, conflicts, resolve=ours, recreatable=deleted)
         if error is not None:
             return error
         if _continue_rebase(wt).returncode == 0:

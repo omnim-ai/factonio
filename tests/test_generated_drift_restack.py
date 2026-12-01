@@ -37,8 +37,10 @@ def _write(root: Path, files: dict[Any, str]) -> None:
         path.write_text(content, encoding="utf-8")
 
 
-def _commit(repo: Path, files: dict[Any, str], msg: str) -> str:
+def _commit(repo: Path, files: dict[Any, str], msg: str, delete: tuple[Any, ...] = ()) -> str:
     _write(repo, files)
+    for name in delete:
+        _git(repo, "rm", "-q", "-f", "--", os.fsdecode(name))
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", msg)
     return _git(repo, "rev-parse", "HEAD")
@@ -487,7 +489,14 @@ b = pathlib.Path("src/b.txt").read_text(encoding="utf-8").strip()
 body = f"{a}|{b}\\n" if mode == "single" else f"{a}\\n.\\n.\\n.\\n.\\n{b}\\n"
 if mode == "multi-v2":
     body += "// rebuilt\\n"
-pathlib.Path("dist/bundle.js").write_text(body, encoding="utf-8")
+pathlib.Path("dist").mkdir(exist_ok=True)
+if "no-bundle" not in extra:
+    pathlib.Path("dist/bundle.js").write_text(body, encoding="utf-8")
+if "weird" in extra:
+    with open(b"dist/sp ace\\xff.js", "w", encoding="utf-8") as fh:
+        fh.write(f"weird {a}|{b}\\n")
+if "dist-stray" in extra:
+    pathlib.Path("dist/extra.js").write_text("x\\n", encoding="utf-8")
 if "noisy" in extra:
     sys.stdout.buffer.write(b"build dist/weird-\\xff.js\\n")
     sys.stderr.buffer.write(b"warn \\xfe\\xff bytes\\n")
@@ -525,7 +534,8 @@ class GenRestackRepo:
     """Bare origin + `seed` clone + registered operator clone; PR #7 `feat` -> `main` with built `dist/bundle.js`."""
 
     def __init__(self, home: Path, *, pr: list[dict[str, str]], trunk: dict[str, str], mode: str = "single",
-                 pr_extra: Optional[dict[Any, str]] = None, trunk_extra: Optional[dict[Any, str]] = None) -> None:
+                 pr_extra: Optional[dict[Any, str]] = None, trunk_extra: Optional[dict[Any, str]] = None,
+                 base_extra: Optional[dict[Any, str]] = None, trunk_delete: tuple[Any, ...] = ()) -> None:
         self.home, self.mode = home, mode
         self.origin = home / "origin.git"
         _git(home, "init", "-q", "--bare", "-b", "main", str(self.origin))
@@ -533,7 +543,7 @@ class GenRestackRepo:
         _git(home, "clone", "-q", str(self.origin), str(self.seed))
         _git(self.seed, "symbolic-ref", "HEAD", "refs/heads/main")
         self.state = {"a": "A", "b": "B"}
-        _commit(self.seed, {".gitattributes": "dist/** linguist-generated=true\n", **self._files({})}, "init")
+        _commit(self.seed, {".gitattributes": "dist/** linguist-generated=true\n", **self._files({}, base_extra)}, "init")
         _git(self.seed, "push", "-q", "origin", "main")
         _git(self.seed, "checkout", "-q", "-b", "feat")
         for i, change in enumerate(pr):
@@ -541,7 +551,7 @@ class GenRestackRepo:
         _git(self.seed, "push", "-q", "origin", "feat")
         _git(self.seed, "checkout", "-q", "main")
         self.state = {"a": "A", "b": "B"}
-        self.main_head = _commit(self.seed, self._files(trunk, trunk_extra), "trunk")
+        self.main_head = _commit(self.seed, self._files(trunk, trunk_extra), "trunk", trunk_delete)
         _git(self.seed, "push", "-q", "origin", "main")
         self.local = home / "dev" / "sample"
         self.local.parent.mkdir(parents=True, exist_ok=True)
@@ -573,6 +583,11 @@ class GenRestackRepo:
 
     def show(self, rev: str, path: str) -> str:
         return _git(self.origin, "show", f"{rev}:{path}")
+
+    def tree(self, rev: str) -> list[bytes]:
+        out = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", rev], cwd=self.origin,
+                             capture_output=True, check=True).stdout
+        return sorted(p for p in out.split(b"\0") if p)
 
     def restack(self, old_base_sha: Optional[str] = None) -> tuple[dict[str, Any], Any]:
         from factonio.repos import restack_pr
@@ -859,6 +874,99 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
             self.assertEqual(res["generated_conflict_files"], sorted(["dist/bundle.js", shown]))
             self.assertIn(shown, res["generated_overlapping_files"])
             json.dumps(res)
+
+    def _du_repo(self, home: Path, *extra: str, weird: Optional[bytes] = None) -> GenRestackRepo:
+        """`main` deletes generated `dist/bundle.js` (and `weird`) that PR #7 modifies: a ``DU`` conflict."""
+        paths: tuple[Any, ...] = ("dist/bundle.js",) + ((weird,) if weird else ())
+        repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"}, trunk_extra={".gitignore": "*.junk\n"},
+                              base_extra={weird: "v1\n"} if weird else None,
+                              pr_extra={weird: "pr\n"} if weird else None, trunk_delete=paths)
+        repo.register(repo.command(None, *extra))
+        return repo
+
+    def test_modify_delete_generated_conflict_is_regenerated(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._du_repo(home)
+            self.assertNotIn(b"dist/bundle.js", repo.tree(repo.main_head))
+            snap = self._snapshot(repo)
+            res, gh = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                             (False, True, True))
+            self.assertEqual(res["generated_conflict_files"], ["dist/bundle.js"])
+            self.assertEqual((res["verdict_continuous"], res["reverify_required"], res["pushed"]), (False, True, True))
+            head = res["new_head_sha"]
+            self.assertEqual(repo.origin_ref("feat"), head)
+            self.assertEqual(_git(repo.origin, "rev-list", "--count", f"{repo.main_head}..{head}"), "1")
+            self.assertEqual(repo.show(head, "dist/bundle.js"), "A1|B2")
+            self.assertEqual((repo.show(head, "src/a.txt"), repo.show(head, "src/b.txt")), ("A1", "B2"))
+            from tests.test_stacked_prs import _checkout_state, _restack_dirs, _worktree_count
+
+            self.assertEqual(_checkout_state(repo.local), snap[0])
+            self.assertEqual((_worktree_count(repo.local), _restack_dirs() - snap[1]), (1, set()))
+            self.assertEqual(self._trail()["result"], "reverify_required")
+
+    def test_modify_delete_generated_conflict_can_stay_deleted(self):
+        with isolated_hermes_home() as home, _git_env():
+            repo = self._du_repo(home, "no-bundle")
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["generated_only_conflict"], res["reverify_required"], res["verdict_continuous"]),
+                             (True, True, False))
+            head = res["new_head_sha"]
+            self.assertEqual(repo.origin_ref("feat"), head)
+            self.assertNotIn(b"dist/bundle.js", repo.tree(head))
+            self.assertEqual(repo.show(head, "src/a.txt"), "A1")
+
+    def test_modify_delete_generated_conflict_guard_violations_fail_closed(self):
+        cases = {
+            "stray": "untracked files: ['stray.txt']",
+            "ignored": "untracked files: ['cache.junk']",
+            "dist-stray": "untracked files: ['dist/extra.js']",
+            "touch-src": "non-generated files: ['src/a.txt']",
+            "stage-src": "non-generated files: ['src/c.txt']",
+            "skip-worktree": "skip-worktree flags on: ['src/b.txt']",
+        }
+        for behavior, message in cases.items():
+            with self.subTest(behavior=behavior), isolated_hermes_home() as home, _git_env():
+                repo = self._du_repo(home, behavior)
+                snap = self._snapshot(repo)
+                res, gh = repo.restack()
+                self.assertFalse(res["ok"], res)
+                self.assertEqual((res["conflict"], res["generated_only_conflict"], res["generated_rebuilt"]),
+                                 (True, True, False))
+                self.assertIn(message, res["error"])
+                self.assertEqual((res["pushed"], repo.runs()), (False, 1))
+                self._assert_untouched(repo, snap, gh)
+
+    def test_non_utf8_modify_delete_generated_conflict_paths(self):
+        weird = b"dist/sp ace\xff.js"
+        for extra, present in ((("weird",), True), ((), False)):
+            with self.subTest(extra=extra), isolated_hermes_home() as home, _git_env():
+                repo = self._du_repo(home, *extra, weird=weird)
+                res, _ = repo.restack()
+                json.dumps(res)
+                self.assertTrue(res["ok"], res)
+                shown = weird.decode("utf-8", "replace")
+                self.assertEqual(res["generated_conflict_files"], sorted(["dist/bundle.js", shown]))
+                self.assertEqual((res["generated_only_conflict"], res["reverify_required"]), (True, True))
+                tree = repo.tree(res["new_head_sha"])
+                self.assertEqual(weird in tree, present)
+                self.assertIn(b"dist/bundle.js", tree)
+
+    def test_split_by_ours_stage(self):
+        from factonio.repos.generated import split_by_ours_stage
+
+        oid = b"0" * 40
+        stdout = b"".join(b"100644 " + oid + b" " + s + b"\t" + p + b"\0" for s, p in (
+            (b"0", b"src/a.txt"), (b"1", b"dist/du.js"), (b"3", b"dist/du.js"),
+            (b"1", b"dist/uu\xff.js"), (b"2", b"dist/uu\xff.js"), (b"3", b"dist/uu\xff.js"),
+        ))
+        conflicts = {b"dist/du.js", b"dist/uu\xff.js"}
+        self.assertEqual(split_by_ours_stage(stdout, conflicts), ({b"dist/uu\xff.js"}, {b"dist/du.js"}))
+        self.assertEqual(split_by_ours_stage(b"", conflicts), (set(), conflicts))
+        for bad in (stdout[:-1], stdout.decode("latin-1"), None, b"100644 x 9\tp\0"):
+            self.assertIsNone(split_by_ours_stage(bad, conflicts))
 
     def test_invalid_persisted_command_refuses_before_rebasing(self):
         from factonio.config import list_repos, save_settings
