@@ -315,8 +315,13 @@ class TestCalmSpineV2Styles(unittest.TestCase):
             self.assertIn(decl, bar)
         self.assertIn("background: var(--fc-tone)", _rule(self.css, '.fc-sb-detail[data-tone="bad"]::before'))
         caret = _rule(self.css, ".fc-sb-detail::after")
-        for decl in ("top: -5.5px", "left: 20px", "width: 9px", "height: 9px", "transform: rotate(45deg)", "border-left: 1px solid", "border-top: 1px solid"):
+        for decl in ("top: -5px", "left: 20px", "width: 8px", "height: 8px", "transform: rotate(45deg)", "border-left: 1px solid", "border-top: 1px solid",
+                     "background: var(--fc-detail-bg)", "clip-path: polygon(0 0, 100% 0, 100% 25%, 25% 100%, 0 100%)", "pointer-events: none"):
             self.assertIn(decl, caret)
+        self.assertNotIn("background: inherit", caret)
+        self.assertIn("--fc-detail-bg: linear-gradient(var(--ui-bg-card, transparent), var(--ui-bg-card, transparent)), var(--ui-bg-elevated, var(--ui-bg-sidebar))", d)
+        self.assertIn("background: var(--fc-detail-bg)", d)
+        self.assertIn("margin: 5px 0 1px", _rule(self.css, ".fc-vf > .fc-sb-detail"))
         self.assertIn("left: 22%", _rule(self.css, '.fc-sb-detail[data-stage="code"]::after'))
         self.assertIn("left: 72%", _rule(self.css, '.fc-sb-detail[data-stage="behavior"]::after'))
         narrow = _container(self.css, "@container fc-sb (max-width: 270px) {\n  .fc-sb-detail")
