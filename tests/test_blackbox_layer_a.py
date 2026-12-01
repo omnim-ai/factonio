@@ -324,6 +324,39 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             self.assertEqual((scope["mode"], scope["scoped_dir"]), ("bad", None))
             self.assertEqual(scope["errors"], ["2 scenario entry(ies) are symlinks, special files or unreadable"])
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses mode-000 permissions")
+    def test_unreadable_top_level_entry_fails_closed_with_zero_scripts(self):
+        from factonio.harness import resolve_holdout_scope, run_blackbox_layer_a
+        from factonio.vocabulary import contains_holdout_reference
+
+        bad = ["1 scenario entry(ies) are symlinks, special files or unreadable"]
+        for locked_rel, files in (("web", {"web/check_web_secret.py": _PASS}),
+                                  (".pytest_cache", {".pytest_cache/v_secret": "x"}),
+                                  ("__pycache__", {"__pycache__/x_secret.pyc": "x"}),
+                                  ("notes_secret.md", {"notes_secret.md": "x"})):
+            with self.subTest(locked=locked_rel), isolated_hermes_home() as home:
+                repo = _harnessed_repo(home)
+                marker = home / "ran.txt"
+                top = _scenarios(home, {"api/check_api.py": f"open({str(marker)!r}, 'w').write('x')\n", **files})
+                locked = top / locked_rel
+                locked.chmod(0)
+                try:
+                    scope = resolve_holdout_scope(top, unit="api")
+                    res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+                finally:
+                    locked.chmod(0o755)
+                self.assertEqual((scope["mode"], scope["scoped_dir"], scope["subdir"], scope["errors"]),
+                                 ("bad", None, None, bad))
+                self.assertEqual((res["ok"], res["executable_holdouts_ok"], res["layer_a_result"]["scripts_ok"],
+                                  res["layer_a_result"]["scripts_run"], res["holdout_scenarios"], res["errors"]),
+                                 (False, False, False, 0, [], bad))
+                self.assertFalse(marker.exists(), "no script may run when a top-level entry is unreadable")
+                dump = json.dumps(res)
+                for leak in (str(top), "secret", "web", "cache", "notes"):
+                    self.assertNotIn(leak, dump)
+                for public in (res["layer_a_result"], res["errors"], res["unit"], res["holdout_scenarios"]):
+                    self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
+
     def test_invalid_unit_raises_before_touching_disk(self):
         from factonio.harness import resolve_holdout_scope, run_blackbox_layer_a
 

@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import unittest
 from pathlib import Path
 from typing import Any, Optional
@@ -953,6 +954,32 @@ class TestUnitScopedPhase3a(unittest.TestCase):
             unpinned = run_phase_3a_local(str(repo), unit="cli", base_ref="refs/heads/main", holdout_dir=top)
             self.assertEqual((unpinned["local_layer_a"]["status"], unpinned["scenario_symptom_errors"]),
                              ("fail", [_UNIT_MISSING]))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses mode-000 permissions")
+    def test_local_runner_fails_closed_on_unreadable_top_level_entries(self):
+        from factonio.harness import run_phase_3a_local
+
+        bad = ["1 scenario entry(ies) are symlinks, special files or unreadable"]
+        for locked_rel in ("web", "__pycache__", "notes_secret.md"):
+            with self.subTest(locked=locked_rel), isolated_hermes_home() as home:
+                repo, _, head = _feature_repo(home)
+                marker = home / "ran.txt"
+                top = _holdout({"api/check_api.py": f"open({str(marker)!r}, 'w').write('x')\n",
+                                "web/check_web_secret.py": "print('web')\n", "__pycache__/x_secret.pyc": "x",
+                                "notes_secret.md": "x"})
+                locked = top / locked_rel
+                locked.chmod(0)
+                try:
+                    res = run_phase_3a_local(str(repo), unit="api", head_sha=head, base_ref="refs/heads/main",
+                                             holdout_dir=top)
+                finally:
+                    locked.chmod(0o755)
+                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["scripts_ok"],
+                                  res["local_layer_a"]["scripts_run"], res["scenarios"],
+                                  res["scenario_symptom_errors"]), ("fail", False, 0, [], bad))
+                self.assertFalse(marker.exists(), "no script may run when a top-level entry is unreadable")
+                for leak in (str(top), "secret", "web", "notes", "holdout"):
+                    self.assertNotIn(leak, json.dumps(res))
 
     def test_local_runner_validates_unit_before_any_repo_or_disk_access(self):
         from factonio.harness import run_phase_3a_local

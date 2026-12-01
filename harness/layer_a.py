@@ -65,13 +65,29 @@ def scenario_entry_kind(path: str) -> str:
     return "file"
 
 
+def _listable_entry_kind(path: str) -> str:
+    """`scenario_entry_kind`, except a directory that cannot be opened and listed (symlinks never followed) is ``bad``."""
+    kind = scenario_entry_kind(path)
+    if kind != "dir":
+        return kind
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.listdir(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return "bad"
+    return "dir"
+
+
 def _immediate_kinds(root: Path) -> Optional[dict[str, str]]:
-    """`scenario_entry_kind` of every immediate entry of ``root`` (no symlink followed); ``None`` if unlistable."""
+    """`_listable_entry_kind` of every immediate entry of ``root`` (no symlink followed); ``None`` if unlistable."""
     try:
         names = os.listdir(root)
     except OSError:
         return None
-    return {n: scenario_entry_kind(os.path.join(root, n)) for n in sorted(names)}
+    return {n: _listable_entry_kind(os.path.join(root, n)) for n in sorted(names)}
 
 
 def _unit_dir(root: Path, scope: dict[str, Any]) -> dict[str, Any]:
