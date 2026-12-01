@@ -42,6 +42,7 @@ from ..vocabulary import (
     VERIFY_PHASES,
     WORKER_PROFILE,
     contains_holdout_reference,
+    normalize_card_phase,
 )
 from .card_summaries import enrich_with_summaries, latest_run_starts
 
@@ -69,6 +70,15 @@ def _empty_counts() -> dict[str, int]:
 _UNIT_PHASES = frozenset({"implement", "verify-diff", "verify-blackbox"})
 _ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 _OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
+
+
+def _norm_phase(card: Mapping[str, Any]) -> Any:
+    """``card["phase"]`` with canonical / legacy spellings folded onto the internal key (raw value otherwise)."""
+    phase = card.get("phase")
+    try:
+        return normalize_card_phase(phase)
+    except ValueError:
+        return phase
 
 
 def _barrier_str(value: Any) -> Optional[str]:
@@ -105,7 +115,7 @@ def _can_inherit_parent(
     parent_unit = _unit_slug(parent)
     if active_unit and parent_unit and active_unit != parent_unit:
         return False
-    if node.get("phase") != "implement" or parent.get("phase") != "implement":
+    if _norm_phase(node) != "implement" or _norm_phase(parent) != "implement":
         return True
     if active_unit or parent_unit:
         return active_unit == parent_unit
@@ -124,7 +134,7 @@ def _next_unit_parent(
         parent = cards_by_id.get(str(pid))
         if (
             parent is not None
-            and parent.get("phase") in _UNIT_PHASES
+            and _norm_phase(parent) in _UNIT_PHASES
             and str(parent.get("id")) not in seen
             and _can_inherit_parent(node, parent, active_unit)
         ):
@@ -140,7 +150,7 @@ def _card_unit_key(card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[st
     ``_can_inherit_parent`` against the first ``unit`` slug on the walk. Non-unit phases get
     ``other:<phase>`` so they never share a unit with delivery cards.
     """
-    if card.get("phase") not in _UNIT_PHASES:
+    if _norm_phase(card) not in _UNIT_PHASES:
         return f"other:{card.get('phase')}"
     seen: set[str] = set()
     stack: list[tuple[Mapping[str, Any], Optional[Iterable[Any]], Optional[str]]] = [
@@ -161,7 +171,7 @@ def _card_unit_key(card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[st
             stack.append((parent, None, active_unit or _unit_slug(parent)))
             continue
         stack.pop()
-        if node.get("phase") == "implement":
+        if _norm_phase(node) == "implement":
             return f"card:{node.get('id')}"
     return "unlinked"
 
@@ -173,25 +183,67 @@ def _chrono_key(card: Mapping[str, Any]) -> tuple[float, str]:
     return (float(created), str(card.get("id")))
 
 
-def _is_superseded_verdict(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
-    """A reject / inconclusive is superseded by a strictly newer implement or same-phase card of its unit.
-
-    Panel peers (same ``panel_id``) never supersede each other.
-    """
-    if card.get("verdict") not in _OPEN_VERDICTS:
-        return False
+def _is_superseded_in_unit(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
+    """A strictly newer implement or same-phase card of ``card``'s unit exists (panel peers never count)."""
     panel_id = card.get("panel_id")
     mine = _chrono_key(card)
+    phases = ("implement", _norm_phase(card))
     return any(
         other.get("id") != card.get("id")
-        and other.get("phase") in ("implement", card.get("phase"))
+        and _norm_phase(other) in phases
         and _chrono_key(other) > mine
         and not (panel_id and other.get("panel_id") == panel_id)
         for other in unit_cards
     )
 
 
-def _tenant_unresolved_attention(tenant_cards: Sequence[Mapping[str, Any]]) -> int:
+def _is_superseded_verdict(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
+    """A reject / inconclusive is superseded by a strictly newer implement or same-phase card of its unit."""
+    return card.get("verdict") in _OPEN_VERDICTS and _is_superseded_in_unit(card, unit_cards)
+
+
+def _is_hard_block(card: Mapping[str, Any]) -> bool:
+    status = card.get("status")
+    return status == "triage" or (status == "blocked" and card.get("block_kind") != "needs_input")
+
+
+def _is_superseded_block(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
+    """A delivery-unit non-``needs_input`` block or triage card is superseded like a verdict.
+
+    ``needs_input`` blocks and shared framing cards (Define / Design) never are.
+    """
+    return _is_hard_block(card) and _norm_phase(card) in _UNIT_PHASES and _is_superseded_in_unit(card, unit_cards)
+
+
+def _parse_pr_unit_key(unit_key: str) -> Optional[tuple[str, int]]:
+    """``(repo_lower, number)`` of a ``pr:<repo_lower>#<n>`` unit key, else ``None``."""
+    if not unit_key.startswith("pr:"):
+        return None
+    repo, _, number = unit_key[3:].rpartition("#")
+    return (repo, int(number)) if number.isdigit() and int(number) >= 1 else None
+
+
+def _merged_pr_matches(entry: Any, repo: str, number: int) -> bool:
+    """A ``merged_prs`` entry names PR ``number``; a blank repo on either side matches within the tenant."""
+    if not isinstance(entry, Mapping) or _positive_int(entry.get("number")) != number:
+        return False
+    other = entry.get("repo")
+    other_repo = other.strip().lower() if isinstance(other, str) else ""
+    return not repo or not other_repo or other_repo == repo
+
+
+def _key_is_merged(unit_key: str, merged_prs: Iterable[Any]) -> bool:
+    ref = _parse_pr_unit_key(unit_key)
+    return ref is not None and any(_merged_pr_matches(entry, *ref) for entry in merged_prs)
+
+
+def _card_needs_attention(card: Mapping[str, Any], unit_cards: Sequence[Mapping[str, Any]]) -> bool:
+    if card.get("status") in _ATTENTION_STATUSES and not _is_superseded_block(card, unit_cards):
+        return True
+    return card.get("verdict") in _OPEN_VERDICTS and not _is_superseded_verdict(card, unit_cards)
+
+
+def _tenant_unresolved_attention(tenant_cards: Sequence[Mapping[str, Any]], merged_prs: Sequence[Any] = ()) -> int:
     by_id = {str(c.get("id")): c for c in tenant_cards}
     keyed = [(c, _card_unit_key(c, by_id)) for c in tenant_cards]
     units: dict[str, list[Mapping[str, Any]]] = {}
@@ -200,20 +252,24 @@ def _tenant_unresolved_attention(tenant_cards: Sequence[Mapping[str, Any]]) -> i
     return sum(
         1
         for card, key in keyed
-        if card.get("status") in _ATTENTION_STATUSES
-        or (card.get("verdict") in _OPEN_VERDICTS and not _is_superseded_verdict(card, units[key]))
+        if not _key_is_merged(key, merged_prs) and _card_needs_attention(card, units[key])
     )
 
 
-def _unresolved_attention_count(cards: Iterable[Mapping[str, Any]]) -> int:
+def _unresolved_attention_count(
+    cards: Iterable[Mapping[str, Any]], *, merged_prs_by_tenant: Optional[Mapping[str, Sequence[Any]]] = None
+) -> int:
     """Cards that are blocked, in triage, or carry an unresolved reject / inconclusive (each counted once).
 
-    Cards are grouped by ``tenant or ""``; ``cards`` are already non-archived (filtered in SQL).
+    Cards are grouped by ``tenant or ""``; ``cards`` are already non-archived (filtered in SQL). A
+    non-``needs_input`` block or triage card superseded inside its unit is resolved, and every card of a
+    PR unit confirmed merged in ``merged_prs_by_tenant`` (`GET /cards` ``merged_prs``) is settled.
     """
     by_tenant: dict[str, list[Mapping[str, Any]]] = {}
     for card in cards:
         by_tenant.setdefault(str(card.get("tenant") or ""), []).append(card)
-    return sum(_tenant_unresolved_attention(group) for group in by_tenant.values())
+    merged = merged_prs_by_tenant or {}
+    return sum(_tenant_unresolved_attention(group, merged.get(t) or ()) for t, group in by_tenant.items())
 
 
 def _active_duration_seconds(runs: list[dict[str, Any]], now_ts: float) -> Optional[int]:
@@ -516,6 +572,9 @@ def thread_cards(
     for card in result["cards"]:
         card["workstream_kind"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("kind")
     result["workstreams"] = workstreams
+    result["counts"]["unresolved_attention"] = _unresolved_attention_count(
+        result["cards"], merged_prs_by_tenant={t: entry.get("merged_prs") or () for t, entry in workstreams.items()}
+    )
     result["arenas"] = _arena_summaries(tenants, db_path)
     enrich_with_summaries(result["cards"], workstreams, run_starts)
     return result
@@ -713,7 +772,6 @@ def _build_thread_cards(
     counts["attention"] = (
         counts["blocked"] + counts["triage"] + counts["rejected"] + counts["inconclusive"]
     )
-    counts["unresolved_attention"] = _unresolved_attention_count(cards)
     counts["total"] = len(cards)
     return {"cards": cards, "counts": counts}
 
