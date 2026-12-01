@@ -237,8 +237,30 @@ def _key_is_merged(unit_key: str, merged_prs: Iterable[Any]) -> bool:
     return ref is not None and any(_merged_pr_matches(entry, *ref) for entry in merged_prs)
 
 
-def _card_needs_attention(card: Mapping[str, Any], unit_cards: Sequence[Mapping[str, Any]]) -> bool:
-    if card.get("status") in _ATTENTION_STATUSES and not _is_superseded_block(card, unit_cards):
+def _is_block_peer_slug(peer: Optional[str], mine: Optional[str], unlinked: bool) -> bool:
+    """May a card stamped ``peer`` supersede a hard block stamped ``mine`` (desktop ``isBlockPeerSlug``)?
+
+    ``unlinked`` is a sentinel, not a shared Unit: there only an equal explicit slug matches; elsewhere
+    distinct explicit slugs never do.
+    """
+    if unlinked:
+        return mine is not None and peer == mine
+    return peer is None or mine is None or peer == mine
+
+
+def _block_peers(
+    card: Mapping[str, Any], unit_key: str, unit_cards: Sequence[Mapping[str, Any]]
+) -> list[Mapping[str, Any]]:
+    """The cards that may supersede hard block ``card``: its unit, within explicit ``unit`` boundaries."""
+    mine = _unit_slug(card)
+    unlinked = unit_key == "unlinked"
+    return [other for other in unit_cards if _is_block_peer_slug(_unit_slug(other), mine, unlinked)]
+
+
+def _card_needs_attention(card: Mapping[str, Any], unit_key: str, unit_cards: Sequence[Mapping[str, Any]]) -> bool:
+    if card.get("status") in _ATTENTION_STATUSES and not _is_superseded_block(
+        card, _block_peers(card, unit_key, unit_cards)
+    ):
         return True
     return card.get("verdict") in _OPEN_VERDICTS and not _is_superseded_verdict(card, unit_cards)
 
@@ -252,7 +274,7 @@ def _tenant_unresolved_attention(tenant_cards: Sequence[Mapping[str, Any]], merg
     return sum(
         1
         for card, key in keyed
-        if not _key_is_merged(key, merged_prs) and _card_needs_attention(card, units[key])
+        if not _key_is_merged(key, merged_prs) and _card_needs_attention(card, key, units[key])
     )
 
 

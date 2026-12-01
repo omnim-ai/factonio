@@ -1079,6 +1079,30 @@ describe('superseded hard blocks and merged PR settlement', () => {
     expect(isAttention(blk, [i1, blk, other, branch])).toBe(true)
     expect(isAttention(blk, [i1, blk])).toBe(true)
   })
+  test('hard-block supersession never crosses explicit unit boundaries (unlinked is a sentinel)', () => {
+    const t = (id: string, o: Partial<Card>) => C({ id, phase: 'verify-diff', status: 'done', verdict: 'pass', parents: [], created_at: 9, ...o })
+    const aBlk = t('ab', { unit: 'alpha', status: 'blocked', block_kind: 'transient', verdict: null, created_at: 1 })
+    const aTri = t('at', { unit: 'Alpha', status: 'triage', verdict: null, created_at: 1 })
+    const bPass = t('bp', { unit: 'beta' })
+    for (const old of [aBlk, aTri]) {
+      const ws = [old, bPass]
+      expect(deliveryUnitKey(old, null)).toBe('unlinked')
+      expect([isUnresolvedBlock(old, ws), isAttention(old, ws), statusBucket(old, ws), wsState(ws)]).toEqual([true, true, 'attention', 'attention'])
+      // Unstamped cards in `unlinked` share no Unit: neither side supersedes the other.
+      expect(isAttention(old, [old, t('up', {})])).toBe(true)
+      expect(isAttention({ ...old, unit: null }, [{ ...old, unit: null }, t('up', {})])).toBe(true)
+      expect(isAttention({ ...old, unit: '  ' }, [{ ...old, unit: '  ' }, bPass])).toBe(true)
+      // Same-Unit Retry still supersedes (slugs compare trimmed and case-insensitively).
+      expect([isAttention(old, [old, t('ap', { unit: ' ALPHA ' })]), wsState([old, t('ap', { unit: 'alpha' })])]).toEqual([false, 'completed'])
+      expect(isAttention(old, [old, t('ac', { unit: 'alpha', phase: 'verify-code' })])).toBe(false)
+    }
+    // Inside a PR unit distinct explicit slugs never supersede; a legacy unstamped peer still does.
+    const pBlk = { ...blk, unit: 'alpha' }
+    expect(isAttention(pBlk, [i1, pBlk, { ...i2, unit: 'beta' }])).toBe(true)
+    expect(isAttention(pBlk, [i1, pBlk, { ...i2, unit: 'alpha' }])).toBe(false)
+    expect(isAttention(pBlk, [i1, pBlk, i2])).toBe(false)
+    expect(isAttention(blk, [i1, blk, { ...i2, unit: 'beta' }])).toBe(false)
+  })
   test('superseded hard blocks settle to done, so a later pass reads Passed', () => {
     const ws = [i1, blk, tri, i2, pass3]
     expect([statusBucket(blk, ws), statusBucket(tri, ws), statusBucket(ask, [i1, ask, i2])]).toEqual(['done', 'done', 'attention'])

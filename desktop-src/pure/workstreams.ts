@@ -38,9 +38,21 @@ export function isSupersededBlock(card: LooseCard, unitCards: unknown) {
   return isHardBlock(card) && isUnitCard(card) && arrayOr(unitCards).some(o => supersedes(o, card))
 }
 
+// May a card stamped `peer` supersede a hard block stamped `mine`? `unlinked` is a sentinel, not a
+// shared Unit: there only an equal explicit slug matches; elsewhere distinct explicit slugs never do.
+const isBlockPeerSlug = (peer: string | null, mine: string | null, unlinked: boolean) =>
+  unlinked ? mine !== null && peer === mine : peer === null || mine === null || peer === mine
+
+// The cards that may supersede hard block `c`: its delivery unit, within explicit `unit` boundaries.
+function blockPeersOf(c: Card, wsCards: LooseCards) {
+  const mine = unitSlug(c)
+  const unlinked = unitKeyOf(c, wsCards) === 'unlinked'
+  return unitCardsOf(c, wsCards).filter(o => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked))
+}
+
 // A block that still needs the user: any `needs_input`, or a hard block no newer round superseded.
 export function isUnresolvedBlock(c: LooseCard, wsCards: LooseCards) {
-  return needsInput(c) || (isHardBlock(c) && !isSupersededBlock(c, unitCardsOf(c, wsCards)))
+  return needsInput(c) || (isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards)))
 }
 
 export const isAttention = (c: Card, wsCards: LooseCards) => isUnresolvedBlock(c, wsCards) || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards)
@@ -149,10 +161,16 @@ function unitKeysOf(wsCards: LooseCards): UnitKeys {
   return keys
 }
 
+function unitKeyOf(c: LooseCard, wsCards: LooseCards) {
+  const list = Array.isArray(wsCards) ? wsCards : []
+  const keys = unitKeysOf(list)
+  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list))
+}
+
 function unitCardsOf(c: LooseCard, wsCards: LooseCards) {
   const list = Array.isArray(wsCards) ? wsCards : []
   const keys = unitKeysOf(list)
-  const k = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list))
+  const k = unitKeyOf(c, list)
   return list.filter(o => keys.get(o) === k)
 }
 

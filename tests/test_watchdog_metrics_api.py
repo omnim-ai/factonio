@@ -2552,6 +2552,37 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
             self.assertFalse(_is_superseded_block(card, [card, newer_build]))
         self.assertTrue(_is_superseded_block(blk, [blk, newer_build]))
 
+    def test_hard_block_supersession_keeps_explicit_unit_boundaries(self):
+        def blocked(unit, status="blocked"):
+            return {**_ua_card("t_a", "verify-diff", status=status, unit=unit, created=1), "block_kind": "transient"}
+
+        def passed(unit, phase="verify-diff", cid="t_p"):
+            return _ua_card(cid, phase, verdict="pass", unit=unit, created=9)
+
+        for status in ("blocked", "triage"):
+            alpha = blocked("alpha", status)
+            self.assertEqual(self._key(alpha, [alpha]), "unlinked")
+            # Distinct explicit slugs never supersede inside the `unlinked` sentinel ...
+            self.assertEqual(self._count([alpha, passed("beta")]), 1, status)
+            # ... nor do unstamped cards, stamped or not on the other side.
+            self.assertEqual(self._count([alpha, passed(None)]), 1, status)
+            self.assertEqual(self._count([blocked(None, status), passed(None)]), 1, status)
+            self.assertEqual(self._count([blocked("  ", status), passed("beta")]), 1, status)
+            # Same-Unit Retry still supersedes (trimmed, case-insensitive slugs).
+            self.assertEqual(self._count([alpha, passed(" ALPHA ")]), 0, status)
+            self.assertEqual(self._count([alpha, passed("alpha", phase="verify-code")]), 0, status)
+        # Inside a PR unit distinct explicit slugs never supersede; a legacy unstamped peer still does.
+        pr_blk = {**_ua_card("t_b", "verify-diff", status="blocked", pr=("a/b", 1), unit="alpha", created=1),
+                  "block_kind": "transient"}
+
+        def build(unit):
+            return _ua_card("t_i", "implement", pr=("a/b", 1), unit=unit, created=9)
+
+        self.assertEqual(self._count([pr_blk, build("beta")]), 1)
+        self.assertEqual(self._count([pr_blk, build("alpha")]), 0)
+        self.assertEqual(self._count([pr_blk, build(None)]), 0)
+        self.assertEqual(self._count([{**pr_blk, "unit": None}, build("beta")]), 0)
+
     def test_mixed_era_phases_normalize_identically(self):
         rej = _ua_card("t_r", "verify-code", verdict="reject", pr=("a/b", 1), created=10)
         legacy_pass = _ua_card("t_d", "verify-diff", verdict="pass", pr=("a/b", 1), created=20)

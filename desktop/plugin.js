@@ -6283,8 +6283,14 @@ var isHardBlock = (c) => isCardObj(c) && (c.status === "blocked" && !needsInput(
 function isSupersededBlock(card, unitCards) {
   return isHardBlock(card) && isUnitCard(card) && arrayOr(unitCards).some((o) => supersedes(o, card));
 }
+var isBlockPeerSlug = (peer, mine, unlinked) => unlinked ? mine !== null && peer === mine : peer === null || mine === null || peer === mine;
+function blockPeersOf(c, wsCards) {
+  const mine = unitSlug(c);
+  const unlinked = unitKeyOf(c, wsCards) === "unlinked";
+  return unitCardsOf(c, wsCards).filter((o) => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked));
+}
 function isUnresolvedBlock(c, wsCards) {
-  return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, unitCardsOf(c, wsCards));
+  return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards));
 }
 var isAttention = (c, wsCards) => isUnresolvedBlock(c, wsCards) || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards);
 function cardRank(c, wsCards) {
@@ -6373,10 +6379,15 @@ function unitKeysOf(wsCards) {
   }
   return keys;
 }
+function unitKeyOf(c, wsCards) {
+  const list = Array.isArray(wsCards) ? wsCards : [];
+  const keys = unitKeysOf(list);
+  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list));
+}
 function unitCardsOf(c, wsCards) {
   const list = Array.isArray(wsCards) ? wsCards : [];
   const keys = unitKeysOf(list);
-  const k = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list));
+  const k = unitKeyOf(c, list);
   return list.filter((o) => keys.get(o) === k);
 }
 function supersedes(o, card) {
