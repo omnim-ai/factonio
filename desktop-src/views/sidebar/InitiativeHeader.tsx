@@ -5,8 +5,8 @@ import { Icon } from '../../components/Icons'
 import { ModePill } from '../../components/PrLink'
 import { BADGED_MODES } from '../../pure/constants'
 import type { workstreamMode } from '../../pure/panels'
+import type { initiativeBadge } from '../../pure/sidebar'
 import { archiveErrorText } from '../../pure/workstreams'
-import type { wsBadge } from '../../pure/workstreams'
 import type { ApiError } from '../../types/domain'
 
 type HeaderMode = ReturnType<typeof workstreamMode>
@@ -82,7 +82,7 @@ function archiveToggleButton(archive: ArchiveTrigger | null) {
 
 // Chevron, title, a mode tag for non-feature workstreams, the unit count (`Nu`), the folded
 // attention badge and the Archive trigger (non-running workstreams only).
-export function InitiativeHeader({ ws, open, bodyId, badge, mode, unitCount, onToggle, archive }: { ws: HeaderWorkstream; open: boolean; bodyId: string; badge: ReturnType<typeof wsBadge>; mode: HeaderMode; unitCount: number; onToggle: () => void; archive: ArchiveTrigger | null }) {
+export function InitiativeHeader({ ws, open, bodyId, badge, mode, unitCount, onToggle, archive }: { ws: HeaderWorkstream; open: boolean; bodyId: string; badge: ReturnType<typeof initiativeBadge>; mode: HeaderMode; unitCount: number; onToggle: () => void; archive: ArchiveTrigger | null }) {
   const badged = !!mode.kind && BADGED_MODES.has(mode.kind)
   const title = [ws.tenant || 'Ungrouped', ws.name.repo].filter(Boolean).join(' · ')
   return [

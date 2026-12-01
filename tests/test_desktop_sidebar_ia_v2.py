@@ -436,7 +436,7 @@ class TestSidebarIaV2Core(unittest.TestCase):
         self.assertEqual(m["gate"], {"label": "Merged", "state": "merged"})
         self.assertEqual(m["fixLoop"]["state"], "muted")
         self.assertEqual(self.r["flowFirstPass"]["fixLoop"]["state"], "hidden")
-        self.assertEqual(self.r["flowLocal"]["gate"], {"label": "Publish PR", "state": "ready"})
+        self.assertEqual(self.r["flowLocal"]["gate"], {"label": "Publish", "state": "ready"})
         self.assertEqual(self.r["flowNaN"], {"count": 1, "max": None, "state": "active"})
 
     def test_panel_phase_without_recorded_consensus_fails_closed(self):
@@ -448,8 +448,8 @@ class TestSidebarIaV2Core(unittest.TestCase):
         for k in ("noPanels", "nullPanels", "lookupMiss", "unknownConsensus"):
             self.assertEqual(p[k], "pending", k)
         self.assertEqual(p["running"], "running")
-        self.assertEqual(p["localGatePending"], {"label": "Publish PR", "state": "pending"})
-        self.assertEqual(p["localGateRecorded"], {"label": "Publish PR", "state": "ready"})
+        self.assertEqual(p["localGatePending"], {"label": "Publish", "state": "pending"})
+        self.assertEqual(p["localGateRecorded"], {"label": "Publish", "state": "ready"})
 
     def test_unresolved_panel_consensus_never_reads_passed_or_complete(self):
         up = self.r["unitPanel"]
@@ -479,7 +479,7 @@ class TestSidebarIaV2Core(unittest.TestCase):
                          ("done", "Passed", True, None, "done", "pending"))
         loc = up["local"]["pass"]
         self.assertEqual((loc["state"], loc["badge"], loc["complete"], loc["hold"], loc["diff"], loc["gate"]),
-                         ("human", "Ready to publish", False, None, "done", "ready"))
+                         ("human", "Ready", False, None, "done", "ready"))
         merged = up["mergedPending"]
         self.assertEqual((merged["state"], merged["complete"], merged["hold"]), ("merged", True, None))
         self.assertEqual(up["wsState"], "completed")  # card buckets alone stay done; the initiative overrides
@@ -499,7 +499,7 @@ class TestSidebarIaV2Core(unittest.TestCase):
                         # Standard (non-panel) local publish still needs a Behavior Check pass too.
                         self.assertEqual((v["state"], v["badge"], v["gate"]), ("done", "Passed", "pending"))
                     else:
-                        self.assertEqual((v["state"], v["badge"], v["gate"]), ("human", "Ready to publish", "ready"))
+                        self.assertEqual((v["state"], v["badge"], v["gate"]), ("human", "Ready", "ready"))
             self.assertEqual(r["reject->pass"]["active"], ["vp_new"])
             self.assertEqual(r["panelReject->plainPass"]["active"], [])
 

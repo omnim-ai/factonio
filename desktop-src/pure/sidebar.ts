@@ -1,8 +1,9 @@
 // A2 Calm Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
 // kind / tone, retry chip, lane glyphs, the shared Phase 1 / 1b strip and panel-quote dedup.
-import type { FramingSteps, UnitFlow, UnitGate } from '../types/domain'
+import type { Card, FramingSteps, LooseCard, Unit, UnitFlow, UnitGate, WorkstreamUnits } from '../types/domain'
 import { arrayOr, fieldOf } from './barrier'
 import { REJECT_VERDICTS } from './constants'
+import { statusBucket } from './workstreams'
 
 /** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running. */
 export type StageTone = 'ok' | 'bad' | 'warn' | 'run' | 'wait'
@@ -150,4 +151,38 @@ export function shouldShowPanelQuote(panel: unknown, spotCards: unknown): boolea
     String(fieldOf(c, 'panel_id') ?? '') === id &&
     REJECT_VERDICTS.has(norm(fieldOf(c, 'verdict')).toLowerCase()) &&
     norm(fieldOf(c, 'summary')) === quote)
+}
+
+// The sidebar's `All` / `Active` pills: `open` keeps every card that is not cleanly done.
+export const SIDEBAR_FILTERS = ['all', 'open']
+
+/** Cards the pane shows under a sidebar pill: `open` drops cleanly done cards, anything else keeps all. */
+export function sidebarCards(scoped: readonly Card[], byTenant: ReadonlyMap<string, LooseCard[]>, filter: string): Card[] {
+  if (filter !== 'open') return [...scoped]
+  return scoped.filter(c => statusBucket(c, byTenant.get(c.tenant || '') || []) !== 'done')
+}
+
+const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
+/** Initiative badges are human actions: Sentence case and amber (`warn`). */
+export const initiativeBadge = (badge: { text: string } | null | undefined) => (badge ? { tone: 'warn', text: capitalize(badge.text) } : null)
+
+// A local branch's gate reads `Publish PR`; a unit waiting on its human wears the amber
+// `Ready to publish` badge (and Git icon), never the blue running tone.
+function spineUnit(u: Unit): Unit {
+  const gate = u.flow.gate.label === 'Publish' ? { ...u.flow.gate, label: 'Publish PR' } : u.flow.gate
+  const human = u.state === 'human'
+  return { ...u, tone: human ? 'warn' : u.tone, badge: human ? 'Ready to publish' : u.badge, flow: { ...u.flow, gate } }
+}
+
+// The Phase 1 strip folds once its shared cards are done, units or not; it stays open while a
+// shared card is in flight or Design awaits approval.
+function phase1Open(part: WorkstreamUnits, wsCards: Card[]): boolean {
+  if (part.units.length) return part.framing.defaultOpen
+  return part.framing.design === 'awaiting' || part.sharedCards.some(c => statusBucket(c, wsCards) !== 'done')
+}
+
+/** The A2 spine view of a workstream partition (`partitionWorkstreamUnits`). */
+export function spinePartition(part: WorkstreamUnits, wsCards: Card[]): WorkstreamUnits {
+  return { ...part, framing: { ...part.framing, defaultOpen: phase1Open(part, wsCards) }, units: part.units.map(spineUnit) }
 }

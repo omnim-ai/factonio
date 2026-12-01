@@ -156,10 +156,11 @@ export const WS_RANK: Readonly<Record<string, number>> = { attention: 0, active:
 // Same reject vocabulary as metrics.py `_REJECT_VERDICTS` (counts.rejected).
 export const REJECT_VERDICTS = new Set(['reject', 'fail', 'block', 'changes_requested'])
 
-// The sidebar's `All` / `Active` pills: `open` keeps every card that is not cleanly done.
-export const SIDEBAR_FILTERS = ['all', 'open']
+export const SCOPES = ['thread', 'all']
 
 export const STATUS_FILTERS = ['all', 'active', 'attention', 'done']
+
+export const PHASE_FILTERS = ['all', 'define', 'design', 'implement', 'verify']
 
 // --- Wave 5: workstream modes and /arena ------------------------------------
 export const WORKSTREAM_KINDS = new Set(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
@@ -174,8 +175,16 @@ export const MODE_TITLE: Readonly<Record<string, string>> = {
   investigate: 'Investigate mode · read-only: workers may not change the repository'
 }
 
+export const STATUS_TILES: [string, string, string][] = [['all', 'All', 'All cards in scope'], ['active', 'Active', 'Running, queued and in review'], ['attention', 'Needs action', 'Active blockers and human actions'], ['done', 'Done', 'Cleanly completed']]
+
+export const PHASE_OPTIONS: [string, string][] = [['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Build'], ['verify', 'Verify']]
+
 export const HIST_KIND: Readonly<Record<string, string>> = { implement: 'BUILD', 'verify-diff': 'CODE', 'verify-blackbox': 'BEHAVIOR' }
 
 export const HIST_NAME: Readonly<Record<string, string>> = { implement: 'Build', 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' }
+
+export const WS_GLYPH: Readonly<Record<string, string>> = { attention: 'attention', active: 'running', completed: 'check' }
+
+export const WS_TONE: Readonly<Record<string, string>> = { attention: 'attention', active: 'running', completed: 'done' }
 
 export const ARCHIVE_DETAIL_MAX = 160

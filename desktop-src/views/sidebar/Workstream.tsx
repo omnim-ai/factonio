@@ -7,6 +7,7 @@ import { BADGED_MODES } from '../../pure/constants'
 import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestFirst, panelOfUnit, workstreamMode } from '../../pure/panels'
 import { publishEligibility } from '../../pure/publish'
 import { designApprovalState } from '../../pure/trail'
+import { initiativeBadge, spinePartition } from '../../pure/sidebar'
 import { archiveWorkstreamPath, canArchiveWorkstream, initiativeState, partitionWorkstreamUnits, sortCards, wsBadge } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
 import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision } from '../../types/domain'
@@ -63,7 +64,7 @@ function workstreamMeta(workstreams: SidebarUi['workstreams'], tenant: string) {
 function workstreamParts(ws: WorkstreamGroup, ui: SidebarUi) {
   const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.tenant)
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
-  const part = partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail, panels)
+  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail, panels), ws.wsCards)
   return { wsTrail, trailRows, panels, part }
 }
 
@@ -238,7 +239,7 @@ export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: Work
     }
   }
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) })
-  const head = InitiativeHeader({ ws, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, unitCount: part.units.length, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign)), mode, unitCount: part.units.length, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned)
   if (closeStale) setArchiveOpen(false)
   if (showArchive) {

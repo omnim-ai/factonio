@@ -110,7 +110,6 @@ var PHASE_LABEL = { define: "define", design: "design", implement: "build", "ver
 var PHASE_RANK = { define: 0, design: 1, implement: 2, "verify-diff": 3, "verify-blackbox": 4, other: 5 };
 var WS_RANK = { attention: 0, active: 1, completed: 2 };
 var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
-var SIDEBAR_FILTERS = ["all", "open"];
 var STATUS_FILTERS = ["all", "active", "attention", "done"];
 var WORKSTREAM_KINDS = new Set(["feature", "bug", "quick", "refactor", "perf", "investigate"]);
 var BADGED_MODES = new Set(["refactor", "perf", "investigate"]);
@@ -7743,94 +7742,6 @@ function FactonioSettingsPage({ ctx }) {
   });
 }
 
-// desktop-src/pure/sidebar.ts
-var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
-var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
-var TONE_RANK = { ok: 0, wait: 1, run: 2, warn: 3, bad: 4 };
-var own = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
-var stageTone = (state) => own(STAGE_TONE, state) ?? "wait";
-function splitTone(diff, bb) {
-  const a = stageTone(diff);
-  const b = stageTone(bb);
-  return TONE_RANK[a] >= TONE_RANK[b] ? a : b;
-}
-var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "warn" };
-var checksTone = (status, fastPath) => fastPath === true ? "ok" : own(CHECKS_TONE, status) ?? "wait";
-var gateTone = (gate) => gate?.state === "merged" ? "ok" : gate?.state === "ready" ? "warn" : "wait";
-var PHASE_STAGE = { implement: "build", "verify-diff": "code", "verify-blackbox": "behavior" };
-var stageOfPhase = (phase) => own(PHASE_STAGE, phase) ?? null;
-var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
-function defaultUnitStage(urgentPhases, checksStatus, publishReady) {
-  for (const phase of arrayOr(urgentPhases)) {
-    const stage = stageOfPhase(phase);
-    if (stage)
-      return stage;
-  }
-  if (checksStatus === "fail")
-    return "checks";
-  return publishReady === true ? "gate" : "";
-}
-var URGENT_FLOW = new Set(["attention", "needs_input"]);
-function flowUrgentPhases(flow) {
-  if (!flow)
-    return [];
-  const nodes = [["implement", flow.impl], ["verify-diff", flow.diff], ["verify-blackbox", flow.bb]];
-  return nodes.filter(([, state]) => typeof state === "string" && URGENT_FLOW.has(state)).map(([phase]) => phase);
-}
-function unitGitKind(unit) {
-  if (unit?.merged === true)
-    return "merge";
-  return unit?.kind === "pr" ? "pr" : "branch";
-}
-var GIT_TONE = { ok: "ok", bad: "bad", warn: "warn", info: "run" };
-var unitGitTone = (badgeTone) => own(GIT_TONE, badgeTone) ?? "muted";
-var retryChip = (r) => `↻ ${r.n}${r.max ? `/${r.max}` : ""}`;
-var LANE_MARK = { pass: ["✓", "ok"], reject: ["✕", "bad"], inconclusive: ["?", "warn"] };
-function laneMarks(lanes, phase) {
-  return arrayOr(lanes).filter((l) => fieldOf(l, "phase") === phase).map((l) => {
-    const decided = fieldOf(l, "status") === "done" ? own(LANE_MARK, fieldOf(l, "bucket")) : undefined;
-    const [mark, tone] = decided ?? ["…", "run"];
-    return { vendor: String(fieldOf(l, "vendor") || "unknown"), mark, tone };
-  });
-}
-var STEP_TONE = { done: "ok", running: "run", attention: "bad", awaiting: "warn" };
-var stepTone = (state) => own(STEP_TONE, state) ?? "wait";
-function reportItem(define, reportExists) {
-  const ready = reportExists === true;
-  return { key: "report", label: ready ? "Report ready" : "Report pending", tone: ready ? "ok" : stepTone(define) };
-}
-function framingItems(define, design) {
-  const items = [];
-  if (define)
-    items.push({ key: "define", label: "Define", tone: stepTone(define) });
-  if (design && design !== "skipped")
-    items.push({ key: "design", label: design === "awaiting" ? "Design · needs approval" : "Design", tone: stepTone(design) });
-  return items;
-}
-function phase1Strip(framing, mode) {
-  const define = framing?.define ?? null;
-  const design = framing?.design ?? null;
-  if (mode?.kind === "investigate")
-    return { items: [reportItem(define, mode.reportExists)], attn: false };
-  return { items: framingItems(define, design), attn: design === "awaiting" };
-}
-function workstreamFilterCounts(states) {
-  const all = arrayOr(states);
-  return { all: all.length, active: all.filter((s) => s !== "completed").length };
-}
-var isCount = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
-var hotAttention = (backend, local) => isCount(backend) ? backend : isCount(local) ? local : 0;
-var norm = (v) => typeof v === "string" ? v.trim() : "";
-function shouldShowPanelQuote(panel, spotCards) {
-  const quote = norm(fieldOf(fieldOf(panel, "dissent"), "quote"));
-  if (!quote)
-    return false;
-  const id = String(fieldOf(panel, "id") ?? "");
-  if (!id)
-    return true;
-  return !arrayOr(spotCards).some((c) => String(fieldOf(c, "panel_id") ?? "") === id && REJECT_VERDICTS.has(norm(fieldOf(c, "verdict")).toLowerCase()) && norm(fieldOf(c, "summary")) === quote);
-}
-
 // desktop-src/pure/publish.ts
 function isLocalLaneFor(c, target, sha, repo) {
   if (!c)
@@ -8190,7 +8101,7 @@ function mergedVerifyFallback(rounds, phase, panels) {
 }
 function unitGate(unit, isMerged, panelHeld, ck) {
   if (unit?.kind === "local")
-    return { label: "Publish PR", state: unit.publishReady && !panelHeld && !ck?.blocked ? "ready" : "pending" };
+    return { label: "Publish", state: unit.publishReady && !panelHeld && !ck?.blocked ? "ready" : "pending" };
   return isMerged ? { label: "Merged", state: "merged" } : { label: "Merge Gate", state: "pending" };
 }
 function fixLoopOf(count, maxFixRounds, complete) {
@@ -8295,7 +8206,7 @@ function settledStatus(cards, f) {
 }
 function unitStatus(cards, wsCards, f) {
   if (f.human)
-    return { state: "human", tone: "warn", badge: "Ready to publish", word: "ready to publish" };
+    return { state: "human", tone: "info", badge: "Ready", word: "ready to publish" };
   if (cards.some(needsInput))
     return { state: "needs_input", tone: "warn", badge: "Needs reply", word: "needs your reply" };
   return attentionStatus(cards, wsCards) ?? settledStatus(cards, f);
@@ -8373,7 +8284,7 @@ function framingSteps(shared, wsCards, trailRows, hasUnits) {
   if (!designCards.length)
     design = hasUnits && define ? "skipped" : null;
   const busy = shared.some((c) => statusBucket(c, wsCards) !== "done");
-  return { define, design, defaultOpen: busy || design === "awaiting" };
+  return { define, design, defaultOpen: !hasUnits || busy || design === "awaiting" };
 }
 var defineTone = (define) => define === "done" ? "done" : define === "attention" ? "attention" : undefined;
 function framingSummary(framing) {
@@ -8475,8 +8386,6 @@ function statusBucket(c, wsCards) {
   return "active";
 }
 function matchStatus(c, f, wsCards) {
-  if (f === "open")
-    return statusBucket(c, wsCards) !== "done";
   return f === "all" || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards) === f;
 }
 function matchPhase(c, f) {
@@ -8600,11 +8509,11 @@ function unitAria(unit) {
 }
 function wsBadge(ws, canPublish, awaitsDesign) {
   if (ws.wsCards.some(needsInput))
-    return { tone: "warn", text: "Needs reply" };
+    return { tone: "warn", text: "needs reply" };
   if (ws.wsCards.some(canPublish))
-    return { tone: "warn", text: "Ready to publish" };
+    return { tone: "info", text: "ready to publish" };
   if (ws.wsCards.some(awaitsDesign))
-    return { tone: "warn", text: "Approve design" };
+    return { tone: "info", text: "approve design" };
   return null;
 }
 function idleCards(cards) {
@@ -8638,6 +8547,115 @@ function initiativeState(state, units) {
   if (!holds.length)
     return state;
   return holds.some((h) => h !== "pending") ? "attention" : "active";
+}
+
+// desktop-src/pure/sidebar.ts
+var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
+var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
+var TONE_RANK = { ok: 0, wait: 1, run: 2, warn: 3, bad: 4 };
+var own = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
+var stageTone = (state) => own(STAGE_TONE, state) ?? "wait";
+function splitTone(diff, bb) {
+  const a = stageTone(diff);
+  const b = stageTone(bb);
+  return TONE_RANK[a] >= TONE_RANK[b] ? a : b;
+}
+var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "warn" };
+var checksTone = (status, fastPath) => fastPath === true ? "ok" : own(CHECKS_TONE, status) ?? "wait";
+var gateTone = (gate) => gate?.state === "merged" ? "ok" : gate?.state === "ready" ? "warn" : "wait";
+var PHASE_STAGE = { implement: "build", "verify-diff": "code", "verify-blackbox": "behavior" };
+var stageOfPhase = (phase) => own(PHASE_STAGE, phase) ?? null;
+var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
+function defaultUnitStage(urgentPhases, checksStatus, publishReady) {
+  for (const phase of arrayOr(urgentPhases)) {
+    const stage = stageOfPhase(phase);
+    if (stage)
+      return stage;
+  }
+  if (checksStatus === "fail")
+    return "checks";
+  return publishReady === true ? "gate" : "";
+}
+var URGENT_FLOW = new Set(["attention", "needs_input"]);
+function flowUrgentPhases(flow) {
+  if (!flow)
+    return [];
+  const nodes = [["implement", flow.impl], ["verify-diff", flow.diff], ["verify-blackbox", flow.bb]];
+  return nodes.filter(([, state]) => typeof state === "string" && URGENT_FLOW.has(state)).map(([phase]) => phase);
+}
+function unitGitKind(unit) {
+  if (unit?.merged === true)
+    return "merge";
+  return unit?.kind === "pr" ? "pr" : "branch";
+}
+var GIT_TONE = { ok: "ok", bad: "bad", warn: "warn", info: "run" };
+var unitGitTone = (badgeTone) => own(GIT_TONE, badgeTone) ?? "muted";
+var retryChip = (r) => `↻ ${r.n}${r.max ? `/${r.max}` : ""}`;
+var LANE_MARK = { pass: ["✓", "ok"], reject: ["✕", "bad"], inconclusive: ["?", "warn"] };
+function laneMarks(lanes, phase) {
+  return arrayOr(lanes).filter((l) => fieldOf(l, "phase") === phase).map((l) => {
+    const decided = fieldOf(l, "status") === "done" ? own(LANE_MARK, fieldOf(l, "bucket")) : undefined;
+    const [mark, tone] = decided ?? ["…", "run"];
+    return { vendor: String(fieldOf(l, "vendor") || "unknown"), mark, tone };
+  });
+}
+var STEP_TONE = { done: "ok", running: "run", attention: "bad", awaiting: "warn" };
+var stepTone = (state) => own(STEP_TONE, state) ?? "wait";
+function reportItem(define, reportExists) {
+  const ready = reportExists === true;
+  return { key: "report", label: ready ? "Report ready" : "Report pending", tone: ready ? "ok" : stepTone(define) };
+}
+function framingItems(define, design) {
+  const items = [];
+  if (define)
+    items.push({ key: "define", label: "Define", tone: stepTone(define) });
+  if (design && design !== "skipped")
+    items.push({ key: "design", label: design === "awaiting" ? "Design · needs approval" : "Design", tone: stepTone(design) });
+  return items;
+}
+function phase1Strip(framing, mode) {
+  const define = framing?.define ?? null;
+  const design = framing?.design ?? null;
+  if (mode?.kind === "investigate")
+    return { items: [reportItem(define, mode.reportExists)], attn: false };
+  return { items: framingItems(define, design), attn: design === "awaiting" };
+}
+function workstreamFilterCounts(states) {
+  const all = arrayOr(states);
+  return { all: all.length, active: all.filter((s) => s !== "completed").length };
+}
+var isCount = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+var hotAttention = (backend, local) => isCount(backend) ? backend : isCount(local) ? local : 0;
+var norm = (v) => typeof v === "string" ? v.trim() : "";
+function shouldShowPanelQuote(panel, spotCards) {
+  const quote = norm(fieldOf(fieldOf(panel, "dissent"), "quote"));
+  if (!quote)
+    return false;
+  const id = String(fieldOf(panel, "id") ?? "");
+  if (!id)
+    return true;
+  return !arrayOr(spotCards).some((c) => String(fieldOf(c, "panel_id") ?? "") === id && REJECT_VERDICTS.has(norm(fieldOf(c, "verdict")).toLowerCase()) && norm(fieldOf(c, "summary")) === quote);
+}
+var SIDEBAR_FILTERS = ["all", "open"];
+function sidebarCards(scoped, byTenant, filter) {
+  if (filter !== "open")
+    return [...scoped];
+  return scoped.filter((c) => statusBucket(c, byTenant.get(c.tenant || "") || []) !== "done");
+}
+var capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+var initiativeBadge = (badge) => badge ? { tone: "warn", text: capitalize(badge.text) } : null;
+function spineUnit(u) {
+  const gate = u.flow.gate.label === "Publish" ? { ...u.flow.gate, label: "Publish PR" } : u.flow.gate;
+  const human = u.state === "human";
+  return { ...u, tone: human ? "warn" : u.tone, badge: human ? "Ready to publish" : u.badge, flow: { ...u.flow, gate } };
+}
+function phase1Open(part, wsCards) {
+  if (part.units.length)
+    return part.framing.defaultOpen;
+  return part.framing.design === "awaiting" || part.sharedCards.some((c) => statusBucket(c, wsCards) !== "done");
+}
+function spinePartition(part, wsCards) {
+  return { ...part, framing: { ...part.framing, defaultOpen: phase1Open(part, wsCards) }, units: part.units.map(spineUnit) };
 }
 
 // desktop-src/views/sidebar/SidebarHeader.tsx
@@ -11949,7 +11967,7 @@ function workstreamMeta(workstreams, tenant) {
 function workstreamParts(ws, ui) {
   const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.tenant);
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail);
-  const part = partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail, panels);
+  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail, panels), ws.wsCards);
   return { wsTrail, trailRows, panels, part };
 }
 function reportOpener(mode, tenant, open) {
@@ -12144,7 +12162,7 @@ function Workstream({ ctx, ws: wsIn, ui }) {
     }
   };
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => archiveOpen ? closeArchive() : setArchiveOpen(true) });
-  const head = InitiativeHeader({ ws, open, bodyId, badge: wsBadge(ws, canPublish, awaitsDesign), mode, unitCount: part.units.length, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
+  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign)), mode, unitCount: part.units.length, archive, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
   if (closeStale)
     setArchiveOpen(false);
@@ -12188,7 +12206,7 @@ function paneCards(query) {
 }
 function paneWorkstreams(a) {
   const { ctx, scoped, byTenant, status, data } = a;
-  const visibleCards = filterCards(scoped, byTenant, status, "all");
+  const visibleCards = sidebarCards(scoped, byTenant, status);
   if (!visibleCards.length) {
     return /* @__PURE__ */ jsx42(SidebarEmpty, {
       icon: "filter",

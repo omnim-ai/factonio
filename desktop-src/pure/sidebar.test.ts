@@ -2,8 +2,11 @@ import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import {
   UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, phase1Strip, retryChip,
-  shouldShowPanelQuote, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone, workstreamFilterCounts,
+  SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
+  workstreamFilterCounts,
 } from './sidebar'
+import { partitionWorkstreamUnits, wsBadge } from './workstreams'
+import type { Card, LooseCard, Unit, WorkstreamUnits } from '../types/domain'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1307, numRuns: 100 } as const
@@ -170,6 +173,7 @@ describe('workstreamFilterCounts / hotAttention', () => {
   test('counts workstreams that are not completed', () => {
     expect(workstreamFilterCounts(['attention', 'active', 'completed', 'completed'])).toEqual({ all: 4, active: 2 })
     expect(workstreamFilterCounts(null)).toEqual({ all: 0, active: 0 })
+    expect(workstreamFilterCounts(['active', 'completed', 'completed'])).toEqual({ all: 3, active: 1 })
   })
   test('backend count first, then local, else zero', () => {
     expect(hotAttention(3, 9)).toBe(3)
@@ -211,5 +215,123 @@ describe('shouldShowPanelQuote', () => {
     expect(shouldShowPanelQuote({ dissent: { quote: 'q' } }, [{ panel_id: 'vp_1', verdict: 'reject', summary: 'q' }])).toBe(true)
     expect(shouldShowPanelQuote({ dissent: { quote: 'q' } }, [{ verdict: 'reject', summary: 'q' }])).toBe(true)
     expect(shouldShowPanelQuote({ id: '', dissent: { quote: 'q' } }, [{ panel_id: '', verdict: 'reject', summary: 'q' }])).toBe(true)
+  })
+})
+
+const card = (o: Partial<Card> & { id: string }): Card => o as Card
+
+describe('sidebar filters', () => {
+  const PR = { repo: 'acme/api', number: 7 }
+  const rej = card({ id: 'rej', tenant: 'ws', phase: 'verify-diff', status: 'done', verdict: 'reject', created_at: 1, pr: PR })
+  const fix = card({ id: 'fix', tenant: 'ws', phase: 'implement', status: 'running', created_at: 2, pr: PR })
+  const done = card({ id: 'done', tenant: 'ws', phase: 'define', status: 'done', created_at: 0 })
+  const blk = card({ id: 'blk', phase: 'implement', status: 'blocked', created_at: 3 })
+  const byTenant = new Map<string, LooseCard[]>([['ws', [done, rej, fix]], ['', [blk]]])
+  const ids = (cs: readonly Card[]) => cs.map(c => c.id)
+  test('the pills are All and Active (`open`)', () => {
+    expect(SIDEBAR_FILTERS).toEqual(['all', 'open'])
+  })
+  test('`open` drops cleanly done cards, judged against their own workstream', () => {
+    // The reject is superseded by the newer Build in its own workstream, so it reads done.
+    expect(ids(sidebarCards([done, rej, fix, blk], byTenant, 'open'))).toEqual(['fix', 'blk'])
+    // Without its workstream the same reject is unresolved and stays visible.
+    expect(ids(sidebarCards([done, rej, fix, blk], new Map(), 'open'))).toEqual(['rej', 'fix', 'blk'])
+    // Untenanted cards are judged against the ungrouped (`''`) bucket.
+    const urej = card({ ...rej, id: 'urej', tenant: null })
+    const ufix = card({ ...fix, id: 'ufix', tenant: null })
+    expect(ids(sidebarCards([urej, ufix], new Map([['', [urej, ufix]]]), 'open'))).toEqual(['ufix'])
+  })
+  test('`all` and retired or unknown values keep every card in a fresh array', () => {
+    const scoped = [done, rej, fix, blk]
+    for (const f of ['all', 'active', 'done', 'attention', '']) {
+      const out = sidebarCards(scoped, byTenant, f)
+      expect(ids(out)).toEqual(['done', 'rej', 'fix', 'blk'])
+      expect(out).not.toBe(scoped)
+    }
+  })
+})
+
+describe('initiativeBadge', () => {
+  test('Sentence case, always the amber human-action tone', () => {
+    expect(initiativeBadge({ text: 'needs reply' })).toEqual({ tone: 'warn', text: 'Needs reply' })
+    expect(initiativeBadge({ text: 'ready to publish' })).toEqual({ tone: 'warn', text: 'Ready to publish' })
+    expect(initiativeBadge({ text: 'approve design' })).toEqual({ tone: 'warn', text: 'Approve design' })
+    expect(initiativeBadge({ text: '' })).toEqual({ tone: 'warn', text: '' })
+    expect(initiativeBadge(null)).toBeNull()
+    expect(initiativeBadge(undefined)).toBeNull()
+  })
+  test('wraps every wsBadge outcome', () => {
+    const ws = { wsCards: [card({ id: 'a', status: 'done' })] }
+    const yes = () => true
+    const no = () => false
+    expect(initiativeBadge(wsBadge(ws, yes, no))).toEqual({ tone: 'warn', text: 'Ready to publish' })
+    expect(initiativeBadge(wsBadge(ws, no, yes))).toEqual({ tone: 'warn', text: 'Approve design' })
+    expect(initiativeBadge(wsBadge(ws, no, no))).toBeNull()
+  })
+})
+
+describe('spinePartition', () => {
+  const SHA = 'a'.repeat(40)
+  const LT = { repo: 'acme/api', branch: 'feat/x', head_sha: SHA }
+  const local = (id: string, phase: string, o: Partial<Card> = {}) => card({ id, phase, status: 'done', verdict: 'pass', created_at: 2, local_target: LT, ...o })
+  const il = local('il', 'implement', { verdict: null, created_at: 1, title: 'Local' })
+  const def = card({ id: 'def', phase: 'define', status: 'done', created_at: 0 })
+  const part = (cards: Card[]) => partitionWorkstreamUnits(cards, null, {}, [], null)
+  const spine = (cards: Card[]) => spinePartition(part(cards), cards)
+  const status = (u: Unit | undefined) => [u?.state, u?.tone, u?.badge, u?.word, u?.flow.gate]
+  test('a locally verified branch reads amber `Ready to publish` with a `Publish PR` gate', () => {
+    const cards = [il, local('ld', 'verify-diff'), local('lb', 'verify-blackbox')]
+    const base = part(cards)
+    expect(status(base.units[0])).toEqual(['human', 'info', 'Ready', 'ready to publish', { label: 'Publish', state: 'ready' }])
+    const out = spinePartition(base, cards)
+    expect(status(out.units[0])).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', { label: 'Publish PR', state: 'ready' }])
+    // The shared model is untouched.
+    expect(status(base.units[0])).toEqual(['human', 'info', 'Ready', 'ready to publish', { label: 'Publish', state: 'ready' }])
+  })
+  test('an unverified local branch keeps its badge but its gate still reads `Publish PR`', () => {
+    const u = spine([il, local('ld', 'verify-diff')]).units[0]
+    expect(status(u)).toEqual(['done', 'ok', 'Passed', 'passed', { label: 'Publish PR', state: 'pending' }])
+  })
+  test('PR units keep their status, badge and gate', () => {
+    const pr = { repo: 'acme/api', number: 9 }
+    const cards = [card({ id: 'i', phase: 'implement', status: 'running', created_at: 1, pr })]
+    expect(status(spine(cards).units[0])).toEqual(status(part(cards).units[0]))
+    expect(spine(cards).units[0]?.flow.gate).toEqual({ label: 'Merge Gate', state: 'pending' })
+  })
+  test('a hand-built human unit outside the local kind still reads amber', () => {
+    const u = { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish', flow: { gate: { label: 'Merge Gate', state: 'pending' } } } as unknown as Unit
+    const base = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null, defaultOpen: true }, units: [u], prs: [], summary: [], summaryText: '', maxFixRounds: null } as WorkstreamUnits
+    const out = spinePartition(base, [])
+    expect(status(out.units[0])).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', { label: 'Merge Gate', state: 'pending' }])
+    expect(out.framing.defaultOpen).toBe(true)
+  })
+  test('without units the Phase 1 strip folds once every shared card is done', () => {
+    expect(part([def]).framing.defaultOpen).toBe(true)
+    expect(spine([def]).framing).toEqual({ define: 'done', design: null, defaultOpen: false })
+    expect(spine([]).framing).toEqual({ define: null, design: null, defaultOpen: false })
+    const running = card({ id: 'd', phase: 'define', status: 'running', created_at: 0 })
+    expect(spine([running]).framing).toEqual({ define: 'running', design: null, defaultOpen: true })
+    const blocked = card({ id: 'd', phase: 'define', status: 'blocked', created_at: 0 })
+    expect(spine([blocked]).framing.defaultOpen).toBe(true)
+    // A done Design without its approval row awaits approval and stays open.
+    const des = card({ id: 'des', phase: 'design', status: 'done', created_at: 5 })
+    expect(spine([def, des]).framing).toEqual({ define: 'done', design: 'awaiting', defaultOpen: true })
+  })
+  test('with units the shared framing decision is kept', () => {
+    const pr = { repo: 'acme/api', number: 9 }
+    const unitCard = card({ id: 'i', phase: 'implement', status: 'done', created_at: 1, pr })
+    const running = card({ id: 'd', phase: 'define', status: 'running', created_at: 0 })
+    expect(spine([def, unitCard]).framing.defaultOpen).toBe(part([def, unitCard]).framing.defaultOpen)
+    expect(spine([def, unitCard]).framing.defaultOpen).toBe(false)
+    expect(spine([running, unitCard]).framing.defaultOpen).toBe(true)
+    const built = part([def, unitCard])
+    expect(spinePartition({ ...built, framing: { ...built.framing, defaultOpen: true } }, [def, unitCard]).framing.defaultOpen).toBe(true)
+  })
+  test('everything else passes through', () => {
+    const cards = [def, il, local('ld', 'verify-diff'), local('lb', 'verify-blackbox')]
+    const base = part(cards)
+    const out = spinePartition(base, cards)
+    expect([out.sharedCards, out.sharedVisible, out.prs, out.summary, out.summaryText, out.maxFixRounds]).toEqual([base.sharedCards, base.sharedVisible, base.prs, base.summary, base.summaryText, base.maxFixRounds])
+    expect(out.units.map(u => [u.key, u.cards, u.rounds])).toEqual(base.units.map(u => [u.key, u.cards, u.rounds]))
   })
 })

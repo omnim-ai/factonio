@@ -396,8 +396,8 @@ describe('computeUnitFlow', () => {
   })
   test('local units gate on Publish', () => {
     const cards = [impl(), vd({ panel_id: 'P' }), vb()]
-    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pass')], false, null).gate).toEqual({ label: 'Publish PR', state: 'ready' })
-    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pending')], false, null).gate).toEqual({ label: 'Publish PR', state: 'pending' })
+    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pass')], false, null).gate).toEqual({ label: 'Publish', state: 'ready' })
+    expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pending')], false, null).gate).toEqual({ label: 'Publish', state: 'pending' })
     expect(computeUnitFlow({ kind: 'local', publishReady: true, cards: [impl(), vd(), vb({ panel_id: 'Q' })] }, [], false, null).gate.state).toBe('pending')
     expect(computeUnitFlow({ kind: 'local', publishReady: false, cards }, [panel('P', 'pass')], false, null).gate.state).toBe('pending')
     expect(computeUnitFlow({ kind: 'local', publishReady: true, cards }, [panel('P', 'pass')], true, null, ck({ blocked: true })).gate.state).toBe('pending')
@@ -427,7 +427,7 @@ describe('partitionWorkstreamUnits', () => {
   }
   const statusOf = (u: Unit) => [u.state, u.tone, u.badge, u.word, u.isComplete]
   test('empty and malformed workstreams', () => {
-    const empty = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null, defaultOpen: false }, units: [], prs: [], summary: [], summaryText: '', maxFixRounds: null }
+    const empty = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null, defaultOpen: true }, units: [], prs: [], summary: [], summaryText: '', maxFixRounds: null }
     expect(partitionWorkstreamUnits([], [], {}, [], null)).toEqual(empty)
     expect(partitionWorkstreamUnits(null, null, null, null, null)).toEqual(empty)
     expect(partitionWorkstreamUnits(bad<Card[]>('x'), null, { max_fix_rounds: 0 }, null, null)).toEqual(empty)
@@ -544,8 +544,8 @@ describe('partitionWorkstreamUnits', () => {
     const p = partitionWorkstreamUnits([il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], null, {}, [], null)
     const u = p.units[0] as Unit
     expect([u.key, u.kind, u.branch, u.number, u.repo, u.url, u.publishIds, u.publishReady]).toEqual(['local:feat/x', 'local', 'feat/x', null, '', null, ['il'], true])
-    expect(statusOf(u)).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', false])
-    expect(u.flow.gate).toEqual({ label: 'Publish PR', state: 'ready' })
+    expect(statusOf(u)).toEqual(['human', 'info', 'Ready', 'ready to publish', false])
+    expect(u.flow.gate).toEqual({ label: 'Publish', state: 'ready' })
     expect(p.prs).toEqual([])
     expect(p.summary).toEqual([{ text: '1 local branch' }, { text: 'verified' }])
     const unverified = unitOf([il, lv('ld', 'verify-diff')])
@@ -575,14 +575,14 @@ describe('partitionWorkstreamUnits', () => {
       const p = partitionWorkstreamUnits(cards, null, {}, trail, null)
       return [p.framing, p.summary]
     }
-    expect(framing([def])).toEqual([{ define: 'done', design: null, defaultOpen: false }, [{ text: 'Define done', tone: 'done' }]])
+    expect(framing([def])).toEqual([{ define: 'done', design: null, defaultOpen: true }, [{ text: 'Define done', tone: 'done' }]])
     expect(framing([C({ id: 'd', phase: 'define', status: 'running' })])).toEqual([{ define: 'running', design: null, defaultOpen: true }, [{ text: 'Define running', tone: undefined }]])
     expect(framing([C({ id: 'd', phase: 'define', status: 'todo' })])).toEqual([{ define: 'queued', design: null, defaultOpen: true }, [{ text: 'Define queued', tone: undefined }]])
     expect(framing([C({ id: 'd', phase: 'define', status: 'blocked' })])).toEqual([{ define: 'attention', design: null, defaultOpen: true }, [{ text: 'Define needs action', tone: 'attention' }]])
     const des = C({ id: 'des', phase: 'design', status: 'done', created_at: 2 })
     expect(framing([def, des])).toEqual([{ define: 'done', design: 'awaiting', defaultOpen: true }, [{ text: 'Design awaiting', tone: 'warn' }]])
-    expect(framing([def, des], null)).toEqual([{ define: 'done', design: 'done', defaultOpen: false }, [{ text: 'Define done', tone: 'done' }]])
-    expect(framing([des], [row({ decision: 'approve_design', card_id: 'des' })])).toEqual([{ define: null, design: 'done', defaultOpen: false }, []])
+    expect(framing([def, des], null)).toEqual([{ define: 'done', design: 'done', defaultOpen: true }, [{ text: 'Define done', tone: 'done' }]])
+    expect(framing([des], [row({ decision: 'approve_design', card_id: 'des' })])).toEqual([{ define: null, design: 'done', defaultOpen: true }, []])
     expect(framing([C({ id: 'des', phase: 'design', status: 'running' })])[0]).toEqual({ define: null, design: 'running', defaultOpen: true })
   })
   test('framing beside units: skipped design, busy shared cards open the strip', () => {
@@ -614,9 +614,6 @@ describe('status buckets', () => {
     expect(matchStatus(run, 'done', [])).toBe(false)
     expect(matchStatus(done, 'done', [])).toBe(true)
     expect(matchStatus(blk, 'attention', [])).toBe(true)
-    expect(matchStatus(run, 'open', [])).toBe(true)
-    expect(matchStatus(blk, 'open', [])).toBe(true)
-    expect(matchStatus(done, 'open', [])).toBe(false)
   })
   test('statusCounts and filterCards read each card in its own workstream', () => {
     const rej = C({ id: 'x', status: 'done', verdict: 'reject', phase: 'verify-diff', tenant: 't', created_at: 1, pr: { number: 1 } })
@@ -785,9 +782,9 @@ describe('card decorations', () => {
     const no = () => false
     const yes = () => true
     const ws = { wsCards: [C({ id: 'a', status: 'done' })] }
-    expect(wsBadge({ wsCards: [C({ id: 'a', status: 'blocked', block_kind: 'needs_input' })] }, yes, yes)).toEqual({ tone: 'warn', text: 'Needs reply' })
-    expect(wsBadge(ws, yes, yes)).toEqual({ tone: 'warn', text: 'Ready to publish' })
-    expect(wsBadge(ws, no, yes)).toEqual({ tone: 'warn', text: 'Approve design' })
+    expect(wsBadge({ wsCards: [C({ id: 'a', status: 'blocked', block_kind: 'needs_input' })] }, yes, yes)).toEqual({ tone: 'warn', text: 'needs reply' })
+    expect(wsBadge(ws, yes, yes)).toEqual({ tone: 'info', text: 'ready to publish' })
+    expect(wsBadge(ws, no, yes)).toEqual({ tone: 'info', text: 'approve design' })
     expect(wsBadge(ws, no, no)).toBeNull()
     expect(wsBadge({ wsCards: [] }, yes, yes)).toBeNull()
   })

@@ -4,10 +4,10 @@ import { usePersistedChoice } from '../../api/host'
 import { TRAIL_QUERY_KEY, sidebarTrail } from '../../api/queries'
 import { host, useQuery, useQueryClient, useState, useValue } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
-import { CARDS_POLL_MS, SIDEBAR_FILTERS, TRAIL_LIMIT } from '../../pure/constants'
+import { CARDS_POLL_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
-import { hotAttention, workstreamFilterCounts } from '../../pure/sidebar'
-import { filterCards, groupWorkstreams, statusCounts, wsState } from '../../pure/workstreams'
+import { SIDEBAR_FILTERS, hotAttention, sidebarCards, workstreamFilterCounts } from '../../pure/sidebar'
+import { groupWorkstreams, statusCounts, wsState } from '../../pure/workstreams'
 import type { Card, CardsPayload, TrailPayload } from '../../types/domain'
 import { SidebarEmpty, SidebarHeader, SidebarSkeleton } from './SidebarHeader'
 import type { HeaderCounts } from './SidebarHeader'
@@ -40,7 +40,7 @@ function paneCards(query: UseQueryResult<CardsPayload>) {
 
 function paneWorkstreams(a: PaneBodyArgs): ReactNode {
   const { ctx, scoped, byTenant, status, data } = a
-  const visibleCards = filterCards(scoped, byTenant, status, 'all')
+  const visibleCards = sidebarCards(scoped, byTenant, status)
   if (!visibleCards.length) {
     return <SidebarEmpty icon="filter" title="No active workstreams" text={`Every workstream in this scope is complete (${scoped.length} cards).`} cta="Show all" onCta={a.showAll} />
   }
