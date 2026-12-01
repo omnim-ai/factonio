@@ -949,12 +949,12 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-why b { font-weight: 600; color: var(--ui-text-primary); }
 
 /* the one contextual detail popover, inline beneath its spine stage: an upward caret, an inset accent bar */
-.fc-sb-detail { --fc-detail-edge: color-mix(in srgb, var(--fc-tone, var(--ui-stroke-primary, var(--ui-stroke-secondary))) 45%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); position: relative; overflow: visible; margin-left: 16px; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 7px 8px 7px 11px; border: 1px solid var(--fc-detail-edge); border-radius: 6px; background: var(--ui-bg-card, var(--ui-bg-elevated, var(--ui-bg-sidebar))); font-size: 11.5px; }
-.fc-vf > .fc-sb-detail { margin: 2px 0 1px; margin-left: 0; }
+.fc-sb-detail { --fc-detail-edge: color-mix(in srgb, var(--fc-tone, var(--ui-stroke-primary, var(--ui-stroke-secondary))) 45%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); position: relative; overflow: visible; margin-left: 16px; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 7px 8px 7px 11px; border: 1px solid var(--fc-detail-edge); border-radius: 6px; --fc-detail-bg: linear-gradient(var(--ui-bg-card, transparent), var(--ui-bg-card, transparent)), var(--ui-bg-elevated, var(--ui-bg-sidebar)); background: var(--fc-detail-bg); font-size: 11.5px; }
+.fc-vf > .fc-sb-detail { margin: 5px 0 1px; margin-left: 0; }
 .fc-sb-detail[data-tone="wait"] { --fc-detail-edge: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
 .fc-sb-detail::before { content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2.5px; border-radius: 2px; background: transparent; }
 .fc-sb-detail[data-tone="bad"]::before, .fc-sb-detail[data-tone="warn"]::before, .fc-sb-detail[data-tone="run"]::before, .fc-sb-detail[data-tone="ok"]::before { background: var(--fc-tone); }
-.fc-sb-detail::after { content: ""; position: absolute; top: -5.5px; left: 20px; width: 9px; height: 9px; box-sizing: border-box; transform: rotate(45deg); background: inherit; border-left: 1px solid var(--fc-detail-edge); border-top: 1px solid var(--fc-detail-edge); }
+.fc-sb-detail::after { content: ""; position: absolute; top: -5px; left: 20px; width: 8px; height: 8px; box-sizing: border-box; transform: rotate(45deg); background: var(--fc-detail-bg); border-left: 1px solid var(--fc-detail-edge); border-top: 1px solid var(--fc-detail-edge); clip-path: polygon(0 0, 100% 0, 100% 25%, 25% 100%, 0 100%); pointer-events: none; }
 .fc-sb-detail[data-stage="code"]::after { left: 22%; }
 .fc-sb-detail[data-stage="behavior"]::after { left: 72%; }
 @container fc-sb (max-width: 270px) {
