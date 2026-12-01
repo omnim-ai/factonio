@@ -407,7 +407,7 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
 class TestPanelSpawn(unittest.TestCase):
     STANDARD_KEYS = {
         "ok", "tenant", "repo", "pr_number", "verify_diff_task_id", "verify_blackbox_task_id", "diff_model",
-        "blackbox_model", "subscribed", "harness_present", "harness_path",
+        "blackbox_model", "verify_code_task_id", "verify_behavior_task_id", "code_model", "behavior_model", "subscribed", "harness_present", "harness_path",
         "target_mode", "branch", "base_branch", "head_sha", "blackbox_card_id", "blackbox_mode",
         "phase_3a_status", "phase_3a_decision_id", "phase_3a", "spawned_cards",
     }
@@ -424,8 +424,8 @@ class TestPanelSpawn(unittest.TestCase):
                              ("layer_a_and_b", res["verify_blackbox_task_id"]))
             self.assertEqual(_task_count(), 2)
             diff, bb = _get_task(res["verify_diff_task_id"]), _get_task(res["verify_blackbox_task_id"])
-            self.assertEqual(diff.title, "[verify:diff] acme/svc#5")
-            self.assertEqual(bb.title, "[verify:blackbox] acme/svc#5")
+            self.assertEqual(diff.title, "[verify:code] acme/svc#5")
+            self.assertEqual(bb.title, "[verify:behavior] acme/svc#5")
             for body in (diff.body, bb.body):
                 self.assertNotIn("Verification panel", body)
             self.assertNotIn(str(holdout_dir_path("t-std")), diff.body)
@@ -503,8 +503,8 @@ class TestPanelSpawn(unittest.TestCase):
                 stamp = f"- Verification panel: `{panel['panel_id']}` (rigor=`high`, vendor=`{vendor}`, model=`{label}`)"
                 diff, bb = _get_task(lane["verify_diff_task_id"]), _get_task(lane["verify_blackbox_task_id"])
                 with self.subTest(vendor=vendor):
-                    self.assertEqual(diff.title, f"[verify:diff] acme/svc#7 [panel:{vendor}]")
-                    self.assertEqual(bb.title, f"[verify:blackbox] acme/svc#7 [panel:{vendor}]")
+                    self.assertEqual(diff.title, f"[verify:code] acme/svc#7 [panel:{vendor}]")
+                    self.assertEqual(bb.title, f"[verify:behavior] acme/svc#7 [panel:{vendor}]")
                     for task in (diff, bb):
                         self.assertIn(stamp, task.body)
                         self.assertEqual((task.provider_override, task.model_override), (provider, model))

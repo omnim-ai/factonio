@@ -2473,7 +2473,7 @@ _HOOKS_INTRO = (
 )
 _HEADER_TAIL = [
     "",
-    "Black-box playbook for Factonio `[verify:blackbox]` cards and humans. Run every stage in order",
+    "Black-box playbook for Factonio `[verify:behavior]` cards and humans. Run every stage in order",
     "(Launch -> Doctor -> Drive -> Evidence -> Cleanup) against a fresh checkout of the change under test.",
     "This file describes how to run and observe the software; it is not implementation source.",
     "",

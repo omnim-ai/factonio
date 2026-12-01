@@ -101,11 +101,11 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertEqual(bb_task.skills, ["factonio:verify-behavior"])
 
             # Strict information barrier assertions:
-            # - Diff Check body MUST NOT contain the holdout directory path
+            # - Code Check body MUST NOT contain the holdout directory path
             self.assertNotIn(started["holdout_dir"], diff_task.body or "")
             # - Implementation body MUST NOT contain the holdout directory path
             self.assertNotIn(started["holdout_dir"], impl_task.body or "")
-            # - Black-Box Check body MUST contain holdout dir AND forbid reading git diff
+            # - Behavior Check body MUST contain holdout dir AND forbid reading git diff
             self.assertIn(started["holdout_dir"], bb_task.body or "")
             self.assertIn("NEVER run `git diff`", bb_task.body or "")
 
@@ -345,7 +345,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     self.assertEqual(res["acceptance_path"], str(acceptance_file_path(res["tenant"])))
                     with connect_closing() as conn:
                         body = kb.get_task(conn, res["task_id"]).body or ""
-                    self.assertIn(f"- Acceptance spec output path: `{res['acceptance_path']}`", body)
+                    self.assertIn(f"- Acceptance Contract output path: `{res['acceptance_path']}`", body)
                     self.assertIn("ONLY the Goals & Acceptance Criteria, the Non-goals", body)
                     self.assertIn("zero Technical approach", body)
                     self.assertFalse(Path(res["acceptance_path"]).exists())
@@ -383,7 +383,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     diffs, bbs = self._bodies(ver)
                     self.assertGreaterEqual(len(bbs), 1 if "panel" not in label else 2)
                     for bb in bbs:
-                        self.assertIn(f"- Acceptance spec: `{acceptance}` {self._BB_ACCEPTANCE_NOTE}", bb)
+                        self.assertIn(f"- Acceptance Contract: `{acceptance}` {self._BB_ACCEPTANCE_NOTE}", bb)
                         self.assertNotIn("spec.md", bb)
                     for diff in diffs:
                         self.assertIn(str(spec_file_path(tenant)), diff)
@@ -416,7 +416,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                         self.assertNotIn("acceptance_path", ver)
                         self.assertEqual(set(ver), set(baseline))
                         bb = self._bodies(ver)[1][0]
-                        self.assertIn(f"- Acceptance spec: `{spec_file_path(tenant)}` {self._BB_SPEC_NOTE}", bb)
+                        self.assertIn(f"- Acceptance Contract: `{spec_file_path(tenant)}` {self._BB_SPEC_NOTE}", bb)
                         self.assertNotIn("acceptance.md", bb)
                         self.assertEqual(bb, base_bb)
                     finally:
@@ -464,7 +464,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             impl = spawn_implementation_card("acme/acc", tenant, "Unit", "Body", session_id="s")
             with connect_closing() as conn:
                 body = kb.get_task(conn, impl["task_id"]).body or ""
-            self.assertIn(f"- Spec: `{spec_file_path(tenant)}`", body)
+            self.assertIn(f"- Specification: `{spec_file_path(tenant)}`", body)
             self.assertNotIn("acceptance.md", body)
 
 

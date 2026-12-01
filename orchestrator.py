@@ -82,7 +82,7 @@ from .validators import make_tenant as make_tenant  # public re-export
 from .validators import require_clean_str, safe_tenant_dirname, validate_git_ref_name, validate_pr_number
 from .validators import validate_unit_slug
 from .verification import aggregate_panel_verdicts as aggregate_panel_verdicts  # public re-export
-from .vocabulary import DETERMINISTIC_VERIFY_DECISION
+from .vocabulary import DETERMINISTIC_VERIFY_DECISION, canonical_glossary_phase
 from .verification import (
     BLACKBOX_MODE_LAYER_A_AND_B,
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
@@ -148,15 +148,15 @@ def _phase_model_kwargs(phase: str, repo_slug: str, subphase: Optional[str] = No
 
 
 def verification_gap_section(escaped_from: str) -> str:
-    """Required Definition-card section for regressions that escaped a passed Verification."""
+    """Required Define-card section for regressions that escaped a passed Verification."""
     return (
         f"## Verification Gap Analysis (required)\n"
         f"This regression escaped Verification card `{escaped_from}`. Before the task DAG, `spec.md` MUST include a "
         f"`## Verification Gap Analysis` section that analyzes BOTH independent verification lanes "
         f"(naming a single gate, or CI alone, is not sufficient):\n"
-        f"1. Why Diff Check missed the bug: the code-level check, edge case, or blast-radius invariant that "
+        f"1. Why Code Check missed the bug: the code-level check, edge case, or blast-radius invariant that "
         f"failed to catch it.\n"
-        f"2. Why Black-Box Check missed the bug: the observable behavior, acceptance criterion, or hidden scenario "
+        f"2. Why Behavior Check missed the bug: the observable behavior, acceptance criterion, or hidden scenario "
         f"gap that failed to catch it.\n"
         f"3. Proposes the cheapest durable structural prevention using the `/correct` enforcement ladder "
         f"Architecture -> Types -> Lint/CI check naming the fix -> Behavioral test -> Skill text last.\n"
@@ -178,7 +178,7 @@ def _bug_repro_contract(repro_dir: Optional[Path]) -> str:
         "3. Add `## Failing Regression Test` to `spec.md` with: the exact artifact path, the intended repo "
         "destination path, the exact run command, and the observed failing exit code plus a 1-line error "
         "signature on base.\n"
-        "4. This regression test is shared with Implementation and Diff Check; keep the hidden black-box bug "
+        "4. This regression test is shared with Build and Code Check; keep the hidden black-box bug "
         "checks distinct from it, and keep `spec.md` and the regression test free of `holdout/` references.\n"
         "5. Complete with `repro_test_path`, `repro_command`, and `repro_base_exit_code` in metadata.\n"
     )
@@ -196,7 +196,7 @@ def mode_contract_section(kind: str, *, report_path: Optional[Path] = None, repr
             "persisted data); add missing characterization tests first and prove they pass on the base.\n"
             "2. Pinned tests stay byte-for-byte unchanged through the refactor; editing or loosening one is a "
             "behavior change that needs explicit spec authorization.\n"
-            "3. Diff Check verifies zero unintended behavioral drift: same inputs give the same outputs, errors, "
+            "3. Code Check verifies zero unintended behavioral drift: same inputs give the same outputs, errors, "
             "and side effects before and after.\n"
         )
     if kind == "perf":
@@ -205,7 +205,7 @@ def mode_contract_section(kind: str, *, report_path: Optional[Path] = None, repr
         return (
             "## Performance Contract (benchmark-checklist)\n"
             "Answer every pre-optimization question (in `spec.md`, or in the PR body when Definition is skipped) "
-            "before proposing a change, and follow every measurement mantra. Diff Check compares before/after "
+            "before proposing a change, and follow every measurement mantra. Code Check compares before/after "
             "benchmarks on identical inputs, checks warmup and variance, and rejects any correctness regression.\n\n"
             f"### 7 Pre-Optimization Questions\n{questions}\n\n"
             f"### 7 Measurement Mantras\n{mantras}\n"
@@ -285,16 +285,16 @@ def _definition_recall(repo_ids: list[str], request: str, tenant: str) -> tuple[
 
 
 def _build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple[str, str]:
-    """``(title, body)`` of a direct (``skip_define`` / ``quick``) Implementation card."""
+    """``(title, body)`` of a direct (``skip_define`` / ``quick``) Build card."""
     repo = ctx["repo"]
     body = (
-        f"## Factonio Implementation Card\n"
+        f"## Factonio Build Card\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream tenant: `{ctx['tenant']}`\n"
         f"{_unit_line(ctx.get('unit'))}"
         f"- Merge policy: `{repo.get('merge_policy', 'ask')}`\n"
         f"- Publish policy: `{publish_policy}`\n"
-        f"- Max fix rounds: `{repo.get('max_fix_rounds', 3)}`\n"
+        f"- Max retries: `{repo.get('max_fix_rounds', 3)}`\n"
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Task\n{ctx['request'].strip()}\n\n"
         f"## Instructions\n"
@@ -316,15 +316,20 @@ def _build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tupl
     contract_section = _format_impl_verification_contract(ctx["repo_path"])
     if contract_section:
         body += "\n" + contract_section
-    return f"{ctx['escape_prefix']}[implement] {ctx['short_title']}", body
+    return f"{ctx['escape_prefix']}[build] {ctx['short_title']}", body
+
+
+def _mode_lines(kind: str) -> str:
+    """Canonical ``- Workstream Mode:`` field plus the ``- Mode:`` stamp `verification.parse_workstream_mode` reads."""
+    return f"- Workstream Mode: `{kind}`\n- Mode: `{kind}`\n"
 
 
 def _build_investigate_card(ctx: dict[str, Any], *, kind: str, report_path: Optional[Path]) -> tuple[str, str]:
     body = (
-        f"## Factonio Definition Card (read-only investigation)\n"
+        f"## Factonio Define Card (read-only investigation)\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream tenant: `{ctx['tenant']}`\n"
-        f"- Mode: `{kind}`\n"
+        f"{_mode_lines(kind)}"
         f"- Investigation report path: `{report_path}`\n"
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Request\n{ctx['request'].strip()}\n\n"
@@ -357,7 +362,7 @@ _PROSE_SCENARIO_INSTRUCTION = (
 
 def _acceptance_instructions(acceptance_path: Path) -> str:
     return (
-        f"Also write `{acceptance_path}`: the public acceptance contract Black-Box Verification reads instead of "
+        f"Also write `{acceptance_path}`: the public Acceptance Contract Behavior Check reads instead of "
         f"`spec.md`. It contains ONLY the Goals & Acceptance Criteria, the Non-goals, and the public Verification "
         f"commands / runnable contracts (zero Technical approach, zero `holdout/` references).\n"
     )
@@ -373,17 +378,17 @@ def _build_define_card(
     acceptance_path: Optional[Path],
     repro_dir: Optional[Path] = None,
 ) -> tuple[str, str]:
-    """``(title, body)`` of a Definition card (read-only ``investigate`` or spec-writing)."""
+    """``(title, body)`` of a Define card (read-only ``investigate`` or spec-writing)."""
     if acceptance_path is None:
         return _build_investigate_card(ctx, kind=kind, report_path=report_path)
     body = (
-        f"## Factonio Definition Card ({_DEFINE_MODE_LABELS.get(kind, 'feature definition')})\n"
+        f"## Factonio Define Card ({_DEFINE_MODE_LABELS.get(kind, 'feature definition')})\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream tenant: `{ctx['tenant']}`\n"
-        f"- Mode: `{kind}`\n"
-        f"- Spec output path: `{spec_path}`\n"
-        f"- Acceptance spec output path: `{acceptance_path}`\n"
-        f"- Hidden holdout directory: `{holdout_dir}`\n"
+        f"{_mode_lines(kind)}"
+        f"- Specification output path: `{spec_path}`\n"
+        f"- Acceptance Contract output path: `{acceptance_path}`\n"
+        f"- Hidden Holdout directory: `{holdout_dir}`\n"
         + (f"- Regression test artifact directory: `{repro_dir}`\n" if repro_dir is not None else "")
         + f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Request\n{ctx['request'].strip()}\n\n"
@@ -401,6 +406,11 @@ def _build_define_card(
     if ctx["escaped_from"]:
         body += "\n" + verification_gap_section(str(ctx["escaped_from"]))
     return f"{ctx['escape_prefix']}[define] {ctx['short_title']}", body
+
+
+def _trail_phase(phase: str) -> str:
+    """Canonical GLOSSARY.md phase written to `trail.db` (``implement`` -> ``build``); readers accept both."""
+    return canonical_glossary_phase(phase)
 
 
 def _unit_line(unit: Optional[str]) -> str:
@@ -592,7 +602,7 @@ def start_workstream(
         "start_workstream",
         tenant=tenant,
         repo_slug=slug,
-        phase=phase,
+        phase=_trail_phase(phase),
         card_id=task_id,
         why=short_title,
         evidence={
@@ -849,10 +859,10 @@ def _spawn_design_locked(repo: dict[str, Any], tenant: str, *, title: Optional[s
     brief_block = f"\n## Design Brief\n{brief.strip()}\n" if (brief and brief.strip()) else ""
 
     body = (
-        f"## Factonio Design Card (Phase 1b)\n"
+        f"## Factonio Design Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
         f"- Workstream tenant: `{tenant}`\n"
-        f"- Spec: `{spec_path}`\n"
+        f"- Specification: `{spec_path}`\n"
         f"- Design output directory: `{design_dir}`\n"
         f"- Design provider: `{design_info['effective']}` (configured: `{design_info['configured']}`)\n"
         f"- Approval policy: `{design_info['approval']}`\n"
@@ -1372,17 +1382,17 @@ def _spawn_implement_locked(
     contract_block = f"{contract_section}\n" if contract_section else ""
 
     body = (
-        f"## Factonio Implementation Card\n"
+        f"## Factonio Build Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
         f"- Workstream tenant: `{tenant}`\n"
         f"{_unit_line(clean_unit)}"
-        f"- Spec: `{spec_path}`\n"
+        f"- Specification: `{spec_path}`\n"
         f"{design_line}"
         f"- Default branch: `{repo.get('default_branch', 'main')}`\n"
         f"{stack_lines}"
         f"- Publish policy: `{publish_policy}`\n"
-        f"- Max fix rounds: `{resolve_repo_max_retries(repo) or 3}`\n\n"
-        f"## Work Unit\n{unit_body.strip()}\n"
+        f"- Max retries: `{resolve_repo_max_retries(repo) or 3}`\n\n"
+        f"## Unit\n{unit_body.strip()}\n"
         f"{stack_section}{local_section}\n"
         f"{repro_block}"
         f"{contract_block}"
@@ -1402,7 +1412,7 @@ def _spawn_implement_locked(
             branch_kwargs["branch_name"] = candidate
     branch_seeded = bool(branch_kwargs)
 
-    card_title = f"[implement] {unit_title.strip()}"[:120]
+    card_title = f"[build] {unit_title.strip()}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
     with connect_closing(board=board) as conn:
         task_id = kb.create_task(
@@ -1432,7 +1442,7 @@ def _spawn_implement_locked(
         "spawn_implement",
         tenant=tenant,
         repo_slug=slug,
-        phase="implement",
+        phase="build",
         card_id=task_id,
         why=unit_title.strip(),
         evidence={
@@ -1533,21 +1543,21 @@ def _diff_card_body(
     local: Optional[dict[str, str]] = None,
     unit_line: str = "",
 ) -> str:
-    # Diff Check: sees spec + approved design (if any) + PR diff; NEVER given holdout_dir.
+    # Code Check: sees spec + approved design (if any) + PR diff; NEVER given holdout_dir.
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
     design_note = f" and `{design_dir}`" if design_dir else ""
     if local is not None:
         branch, base, sha = local["branch"], local["base_branch"], local["head_sha"]
         cmds = _local_verify_commands(repo_path, local)
         return (
-            f"## Factonio Diff Verification Card (local branch target)\n"
+            f"## Factonio Code Check Card (local branch target)\n"
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
             f"{_local_target_lines(local)}"
             f"{sha_line}"
             f"- Workstream tenant: `{tenant}`\n"
             f"{unit_line}"
             f"{panel_line}"
-            f"- Spec: `{spec_path}`\n"
+            f"- Specification: `{spec_path}`\n"
             f"{design_line}\n"
             f"## Local Target (unpublished; no pull request)\n"
             f"1. Confirm this command prints exactly `{sha}` (expected_head_sha). Any other value is a `reject` "
@@ -1565,14 +1575,14 @@ def _diff_card_body(
             f"`repo: {full_repo}`, `branch: {branch}`, `base_branch: {base}`, `head_sha: {sha}`, and `findings: [...]`.\n"
         )
     return (
-        f"## Factonio Diff Verification Card\n"
+        f"## Factonio Code Check Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
         f"- Pull Request: `{pr_ref}`\n"
         f"{sha_line}"
         f"- Workstream tenant: `{tenant}`\n"
         f"{unit_line}"
         f"{panel_line}"
-        f"- Spec: `{spec_path}`\n"
+        f"- Specification: `{spec_path}`\n"
         f"{design_line}\n"
         f"## Information Barrier\n"
         f"Audit the PR diff (`gh pr diff {pr_number} --repo {full_repo}`) against `{spec_path}`"
@@ -1585,10 +1595,10 @@ def _diff_card_body(
 def _bb_acceptance_line(spec_path: Path, acceptance_path: Optional[Path]) -> str:
     if acceptance_path is not None:
         return (
-            f"- Acceptance spec: `{acceptance_path}` "
+            f"- Acceptance Contract: `{acceptance_path}` "
             f"(public Goals, Acceptance Criteria, Non-goals & Verification commands only)\n"
         )
-    return f"- Acceptance spec: `{spec_path}` (read ONLY the Goals & Acceptance Criteria sections)\n"
+    return f"- Acceptance Contract: `{spec_path}` (read ONLY the Goals & Acceptance Criteria sections)\n"
 
 
 _ACCEPTANCE_MAX_BYTES = 1 << 20
@@ -1645,7 +1655,7 @@ def _blackbox_card_body(
     acceptance_path: Optional[Path] = None,
     unit_line: str = "",
 ) -> str:
-    # Black-Box Check: sees acceptance criteria + approved design previews (if any) + holdout + built app;
+    # Behavior Check: sees acceptance criteria + approved design previews (if any) + holdout + built app;
     # FORBIDDEN from reading git diff or source files. A linked acceptance.md replaces spec.md entirely.
     acceptance_line = _bb_acceptance_line(spec_path, acceptance_path)
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
@@ -1654,7 +1664,7 @@ def _blackbox_card_body(
         branch, base, sha = local["branch"], local["base_branch"], local["head_sha"]
         cmds = _local_verify_commands(repo_path, local)
         return (
-            f"## Factonio Black-Box Verification Card (local branch target)\n"
+            f"## Factonio Behavior Check Card (local branch target)\n"
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
             f"{_local_target_lines(local)}"
             f"{sha_line}"
@@ -1663,7 +1673,7 @@ def _blackbox_card_body(
             f"{panel_line}"
             f"{acceptance_line}"
             f"{design_line}"
-            f"- Hidden holdout directory: `{holdout_dir}`\n"
+            f"- Hidden Holdout directory: `{holdout_dir}`\n"
             f"{hint_section}\n"
             f"## Local Target (unpublished; no pull request)\n"
             f"Build an isolated scratch checkout of the exact commit from the local repository (no network, no PR):\n"
@@ -1678,7 +1688,7 @@ def _blackbox_card_body(
             f"`branch: {branch}`, `base_branch: {base}`, `head_sha: {sha}`, `scenarios_run`, and `findings: [...]`.\n"
         )
     return (
-        f"## Factonio Black-Box Verification Card\n"
+        f"## Factonio Behavior Check Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
         f"- Pull Request: `{pr_ref}`\n"
         f"{sha_line}"
@@ -1687,7 +1697,7 @@ def _blackbox_card_body(
         f"{panel_line}"
         f"{acceptance_line}"
         f"{design_line}"
-        f"- Hidden holdout directory: `{holdout_dir}`\n"
+        f"- Hidden Holdout directory: `{holdout_dir}`\n"
         f"{hint_section}\n"
         f"## Information Barrier\n"
         f"Verify observable behavior only by building/running the PR branch in a fresh checkout or test harness "
@@ -1818,7 +1828,7 @@ def _mode_sections(mode: Optional[dict[str, Any]]) -> tuple[str, str]:
     diff = ("\n## Verification Mode\n"
             f"- Diff mode: `{mode['diff_mode']}`"
             + (" (earned fast path: run the Gate-Integrity + Intent pass from `factonio:verify-code`)\n" if fast
-               else " (run the full Diff Check)\n")
+               else " (run the full Code Check)\n")
             + _bullets([f"Escalation: {r}" for r in mode["diff_escalation_reasons"]]))
     layer_b = "required" if mode["blackbox_layer_b_required"] else "skipped (every prerequisite holds)"
     reasons = mode["diff_escalation_reasons"] + mode["blackbox_escalation_reasons"]
@@ -1993,6 +2003,25 @@ def _record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, A
     )
 
 
+def _verify_task_ids(code_id: Optional[str], behavior_id: Optional[str]) -> dict[str, Optional[str]]:
+    """Canonical Code Check / Behavior Check card ids plus the matching legacy keys (same values)."""
+    return {
+        "verify_code_task_id": code_id,
+        "verify_behavior_task_id": behavior_id,
+        "verify_diff_task_id": code_id,
+        "verify_blackbox_task_id": behavior_id,
+    }
+
+
+def _verify_models(code_model: Any, behavior_model: Any) -> dict[str, Any]:
+    """Canonical ``code_model`` / ``behavior_model`` plus the matching legacy ``diff_model`` / ``blackbox_model``."""
+    return {"code_model": code_model, "behavior_model": behavior_model,
+            "diff_model": code_model, "blackbox_model": behavior_model}
+
+
+_LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id", "verify_blackbox_task_id")
+
+
 def _blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
     if receipt is None:
         return {"blackbox_card_id": bb_id, "blackbox_mode": BLACKBOX_MODE_LAYER_A_AND_B}
@@ -2001,7 +2030,7 @@ def _blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) ->
 
 def _spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                            receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """One Diff + Black-Box pair, or only the Diff card when a deterministic Layer A ``receipt`` replaces Black-Box."""
+    """One Code Check + Behavior Check pair, or only Code Check when a deterministic Layer A ``receipt`` replaces it."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     diff_suffix, bb_suffix = _mode_sections(mode)
@@ -2015,24 +2044,22 @@ def _spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
         acceptance_path=ctx["acceptance_path"]) + bb_suffix
     _require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
     with connect_closing(board=ctx["board"]) as conn:
-        diff_id = _create_verify_card(ctx, conn, title=f"[verify:diff] {ctx['pr_ref']}", body=diff_body,
+        diff_id = _create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
                                       skill="factonio:verify-code", model=diff_model)
         if bb_model is not None and bb_body is not None:
-            bb_id = _create_verify_card(ctx, conn, title=f"[verify:blackbox] {ctx['pr_ref']}", body=bb_body,
+            bb_id = _create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']}", body=bb_body,
                                         skill="factonio:verify-behavior", model=bb_model)
         # A list, not a generator: every card is subscribed even after one subscription fails.
         subscribed = all([auto_subscribe_task(conn, tid, session_id=ctx["session_id"]) for tid in (diff_id, bb_id) if tid])
     fields = _blackbox_fields(bb_id, receipt)
     diff_mode = {"diff_mode": mode["diff_mode"]} if mode is not None else {}
     _record_spawn_verify(ctx, why=ctx["target_why"], evidence={
-        "verify_diff_task_id": diff_id, "verify_blackbox_task_id": bb_id, "rigor": "standard", **fields, **diff_mode,
+        **_verify_task_ids(diff_id, bb_id), "rigor": "standard", **fields, **diff_mode,
     })
     return {
         **_base_result(ctx, "standard"),
-        "verify_diff_task_id": diff_id,
-        "verify_blackbox_task_id": bb_id,
-        "diff_model": diff_model["resolved"],
-        "blackbox_model": bb_model["resolved"] if bb_model is not None else None,
+        **_verify_task_ids(diff_id, bb_id),
+        **_verify_models(diff_model["resolved"], bb_model["resolved"] if bb_model is not None else None),
         "subscribed": bool(subscribed),
         "panel": None,
         **fields,
@@ -2077,9 +2104,9 @@ def _spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], ent
     vendor = entry.get("vendor") or "unknown"
     model = _panel_lane_model(panel, entry)
     diff_body, bb_body = bodies
-    diff_id = _create_verify_card(ctx, conn, title=f"[verify:diff] {ctx['pr_ref']} [panel:{vendor}]", body=diff_body,
+    diff_id = _create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']} [panel:{vendor}]", body=diff_body,
                                   skill="factonio:verify-code", model=model)
-    bb_id = _create_verify_card(ctx, conn, title=f"[verify:blackbox] {ctx['pr_ref']} [panel:{vendor}]", body=bb_body,
+    bb_id = _create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']} [panel:{vendor}]", body=bb_body,
                                 skill="factonio:verify-behavior", model=model)
     subscribed = auto_subscribe_task(conn, diff_id, session_id=ctx["session_id"])
     subscribed = auto_subscribe_task(conn, bb_id, session_id=ctx["session_id"]) and subscribed
@@ -2088,15 +2115,14 @@ def _spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], ent
         "provider": entry.get("provider"),
         "model": entry["model"],
         "label": entry["label"],
-        "verify_diff_task_id": diff_id,
-        "verify_blackbox_task_id": bb_id,
+        **_verify_task_ids(diff_id, bb_id),
         "model_resolved": model["resolved"],
         "_subscribed": bool(subscribed),
     }
 
 
 def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """One Diff + Black-Box pair per panel member under a shared ``panel_id`` (rigor=high)."""
+    """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
@@ -2109,27 +2135,24 @@ def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Option
     # A list, not a generator: the private key is popped from every lane before aggregating.
     all_subscribed = all([bool(lane.pop("_subscribed")) for lane in lanes])
     first = lanes[0]
-    fields = _blackbox_fields(first["verify_blackbox_task_id"], None)
+    fields = _blackbox_fields(first["verify_behavior_task_id"], None)
     _record_spawn_verify(ctx, why=ctx["target_why"] + f"; high-rigor panel {panel_id} ({', '.join(panel['vendors'])})",
                          evidence={
-        "verify_diff_task_id": first["verify_diff_task_id"],
-        "verify_blackbox_task_id": first["verify_blackbox_task_id"],
+        **_verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
         **fields,
         "rigor": "high",
         "panel_id": panel_id,
         "vendors": list(panel["vendors"]),
         "panel_source": panel["source"],
         "panel_lanes": [
-            {k: lane[k] for k in ("vendor", "label", "verify_diff_task_id", "verify_blackbox_task_id")}
+            {k: lane[k] for k in ("vendor", "label", *_LANE_ID_KEYS)}
             for lane in lanes
         ],
     })
     return {
         **_base_result(ctx, "high"),
-        "verify_diff_task_id": first["verify_diff_task_id"],
-        "verify_blackbox_task_id": first["verify_blackbox_task_id"],
-        "diff_model": first["model_resolved"],
-        "blackbox_model": first["model_resolved"],
+        **_verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
+        **_verify_models(first["model_resolved"], first["model_resolved"]),
         "subscribed": bool(all_subscribed),
         "panel": {
             "panel_id": panel_id,
@@ -2457,7 +2480,7 @@ def _phase_3a_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, str]:
     pin = f"- Receipt: `{did}` (`deterministic_verify`, status `pass`) pinned to head `{receipt['head_sha']}`\n"
     record = f"Record `phase_3a_receipt: {did}` in your metadata.\n"
     if receipt.get("harness_present") is not True:
-        diff = title + pin + "- No verification harness: Phase 3a proved no tests, lint or type checks here; run the full Diff Check.\n"
+        diff = title + pin + "- No verification harness: Phase 3a proved no tests, lint or type checks here; run the full Code Check.\n"
         bb_rule = "- Nothing deterministic was proven locally; run Layer A and Layer B as usual. "
         return diff, title + pin + bb_rule + record
     proven = _p3a_proven_line(receipt)
@@ -2484,8 +2507,7 @@ def _p3a_blocked(gate: dict[str, Any]) -> dict[str, Any]:
         "phase_3a_reasons": list(gate["reasons"]),
         "phase_3a": _p3a_summary(gate),
         "spawned_cards": [],
-        "verify_diff_task_id": None,
-        "verify_blackbox_task_id": None,
+        **_verify_task_ids(None, None),
         "blackbox_card_id": None,
         "panel": None,
     }
@@ -2522,7 +2544,7 @@ def _p3a_spawn_inputs(gate: dict[str, Any], fast_path: Optional[Mapping[str, Any
 def _p3a_spawned(res: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:
     panel = res.get("panel") or {}
     lanes = panel.get("lanes") or [res]
-    ids = [lane.get(k) for lane in lanes for k in ("verify_diff_task_id", "verify_blackbox_task_id")]
+    ids = [lane.get(k) for lane in lanes for k in ("verify_code_task_id", "verify_behavior_task_id")]
     return {**res, "phase_3a_status": gate["status"], "phase_3a_decision_id": gate["decision_id"],
             "phase_3a": _p3a_summary(gate), "spawned_cards": [i for i in ids if i]}
 
@@ -2577,7 +2599,8 @@ def spawn_verification_pair(
     `## Black-Box Execution Layers` section (Layer A always required), and the result is returned as
     ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Layer B skipped, no
     escalation reason and a clean passing Layer A receipt, only the Diff card is created: the result and the
-    `spawn_verify` row carry ``blackbox_mode: layer_a_deterministic``, ``verify_blackbox_task_id`` /
+    `spawn_verify` row carry ``blackbox_mode: layer_a_deterministic``, ``verify_behavior_task_id`` /
+    ``verify_blackbox_task_id`` /
     ``blackbox_card_id`` ``None`` and the scrubbed ``layer_a_receipt``. Otherwise ``blackbox_mode`` is
     ``layer_a_and_b``.
 
@@ -2611,7 +2634,7 @@ def spawn_verification_pair(
         extra = {} if gate["ok"] else {"blocked_by": "deterministic_gate"}
         return {**gate, **extra, "deterministic_only": True, "phase_3a_decision_id": gate["decision_id"],
                 "phase_3a_receipt": gate["receipt"], "phase_3a_reasons": list(gate["reasons"]),
-                "spawned_cards": [], "verify_diff_task_id": None, "verify_blackbox_task_id": None}
+                "spawned_cards": [], **_verify_task_ids(None, None)}
     if not gate["ok"]:
         return _p3a_blocked(gate)
     pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])

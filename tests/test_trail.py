@@ -365,8 +365,8 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertIn("Architecture -> Types -> Lint/CI check naming the fix -> Behavioral test -> Skill text last", body)
             self.assertIn("analyzes BOTH independent verification lanes", body)
             self.assertIn("naming a single gate, or CI alone, is not sufficient", body)
-            self.assertIn("1. Why Diff Check missed the bug", body)
-            self.assertIn("2. Why Black-Box Check missed the bug", body)
+            self.assertIn("1. Why Code Check missed the bug", body)
+            self.assertIn("2. Why Behavior Check missed the bug", body)
             self.assertIn("fails against the original escaped failure before the fix", body)
             self.assertNotIn("Names the gate that should have caught it", body)
             tenant = started["tenant"]
@@ -384,7 +384,7 @@ class TestAutomaticTransitions(unittest.TestCase):
                     ("start_workstream", "define"),
                     ("escaped_regression", "escape"),
                     ("spawn_design", "design"),
-                    ("spawn_implement", "implement"),
+                    ("spawn_implement", "build"),
                     ("spawn_verify", "verify"),
                     ("skip_design", "design"),
                 ],

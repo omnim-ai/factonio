@@ -936,7 +936,7 @@ _UNIT_LAYOUT = {"api/check_api.py": "print('api')\n", "web/check_web.py": "print
 
 
 def _bb_holdout_line(body: str) -> str:
-    return next(line for line in body.splitlines() if line.startswith("- Hidden holdout directory:"))
+    return next(line for line in body.splitlines() if line.startswith("- Hidden Holdout directory:"))
 
 
 class TestUnitScopedPhase3a(unittest.TestCase):
@@ -1072,9 +1072,9 @@ class TestUnitScopedPhase3a(unittest.TestCase):
                                                   unit=unit, has_ui=True)
                     self.assertTrue(res["ok"], res)
                     bb = _get_task(res["verify_blackbox_task_id"]).body
-                    self.assertEqual(_bb_holdout_line(bb), f"- Hidden holdout directory: `{expected}`")
+                    self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{expected}`")
                     diff = _get_task(res["verify_diff_task_id"]).body
-                    self.assertNotIn("Hidden holdout directory", diff)
+                    self.assertNotIn("Hidden Holdout directory", diff)
                     self.assertNotIn(str(root), diff)
 
     def test_panel_and_pr_behavior_cards_are_scoped_too(self):
@@ -1091,9 +1091,9 @@ class TestUnitScopedPhase3a(unittest.TestCase):
             self.assertEqual((res["unit"], res["phase_3a"]["unit"], len(res["spawned_cards"])), ("web", "web", 4))
             for lane in res["panel"]["lanes"]:
                 bb = _get_task(lane["verify_blackbox_task_id"]).body
-                self.assertEqual(_bb_holdout_line(bb), f"- Hidden holdout directory: `{holdout_dir_path(TENANT) / 'web'}`")
+                self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(TENANT) / 'web'}`")
                 diff = _get_task(lane["verify_diff_task_id"]).body
-                self.assertNotIn("Hidden holdout directory", diff)
+                self.assertNotIn("Hidden Holdout directory", diff)
                 self.assertNotIn(str(holdout_dir_path(TENANT)), diff)
 
     def test_cli_verify_and_spawn_tool_forward_unit(self):

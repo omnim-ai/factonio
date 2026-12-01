@@ -98,12 +98,12 @@ class TestStartWorkstreamModes(unittest.TestCase):
                 self.assertIsNone(res["report_path"])
             feat_task = _task(feat["task_id"])
             self.assertEqual(feat_task.title, "[define] Add caching")
-            self.assertIn("## Factonio Definition Card (feature definition)", feat_task.body)
-            self.assertNotIn("Contract", feat_task.body)
+            self.assertIn("## Factonio Define Card (feature definition)", feat_task.body)
+            self.assertNotRegex(feat_task.body, r"(?m)^## .*Contract")
             bug_task = _task(bug["task_id"])
-            self.assertIn("## Factonio Definition Card (bug diagnosis)", bug_task.body)
+            self.assertIn("## Factonio Define Card (bug diagnosis)", bug_task.body)
             quick_task = _task(quick["task_id"])
-            self.assertEqual(quick_task.title, "[implement] Fix typo")
+            self.assertEqual(quick_task.title, "[build] Fix typo")
             self.assertEqual(quick_task.skills, ["factonio:build"])
 
     def test_unknown_kind_rejected_before_any_card(self):
@@ -174,7 +174,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
             perf = start_workstream("acme/sample", "Cache regex", kind="perf", skip_define=True, issue_number=11)
             self.assertEqual((ref["phase"], perf["phase"]), ("implement", "implement"))
             ref_task, perf_task = _task(ref["task_id"]), _task(perf["task_id"])
-            self.assertTrue(ref_task.title.startswith("[implement] "))
+            self.assertTrue(ref_task.title.startswith("[build] "))
             self.assertIn("## Refactor Contract (behavior preservation)", ref_task.body)
             self.assertIn("## Performance Contract (benchmark-checklist)", perf_task.body)
 
@@ -318,7 +318,7 @@ class TestStartCli(unittest.TestCase):
             self.assertEqual(code, 0)
             res = json.loads(out)
             self.assertEqual(res["phase"], "implement")
-            self.assertEqual(_task(res["task_id"]).title, "[escape] [implement] Short")
+            self.assertEqual(_task(res["task_id"]).title, "[escape] [build] Short")
 
     def test_start_text_output(self):
         with isolated_hermes_home() as home:

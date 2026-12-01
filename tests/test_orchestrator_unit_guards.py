@@ -190,7 +190,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             res = spawn_implementation_card(REPO, WS, "Unit A", "Do A", unit="API-Guards")
             body = _tasks()[res["task_id"]]["body"]
             self.assertIn(UNIT_STAMP, body)
-            self.assertIn("- Max fix rounds: `2`\n", body)
+            self.assertIn("- Max retries: `2`\n", body)
             self.assertEqual(res["unit"], "api-guards")
             ev = _rows("spawn_implement")[0]["evidence"]
             self.assertEqual(ev["unit"], "api-guards")
@@ -208,10 +208,10 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             repo = get_repo(REPO)
             with mock.patch("factonio.orchestrator.get_repo", return_value={**repo, "max_retries": 5}):
                 res = spawn_implementation_card(REPO, WS, "Unit A", "Do A")
-            self.assertIn("- Max fix rounds: `5`\n", _tasks()[res["task_id"]]["body"])
+            self.assertIn("- Max retries: `5`\n", _tasks()[res["task_id"]]["body"])
             with mock.patch("factonio.orchestrator.get_repo", return_value={**repo, "max_retries": None}):
                 res = spawn_implementation_card(REPO, WS, "Unit B", "Do B")
-            self.assertIn("- Max fix rounds: `3`\n", _tasks()[res["task_id"]]["body"])
+            self.assertIn("- Max retries: `3`\n", _tasks()[res["task_id"]]["body"])
 
     def test_invalid_inputs_fail_closed_before_side_effects(self):
         from factonio.config import get_root_hermes_home_path
