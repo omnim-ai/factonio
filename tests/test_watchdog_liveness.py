@@ -1,4 +1,4 @@
-"""Clean-room tests for watchdog PID/side-effect liveness, phase thresholds, and bounded triage."""
+"""Clean-room tests for watchdog PID/side-effect liveness, phase thresholds, bounded triage and Unit Retry caps."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -17,32 +18,20 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
+from tests.test_watchdog_metrics_api import (
+    _FakeCtx,
+    _kanban_conn,
+    _SeededHome,
+    _seed_unit_cards,
+    _write_registry,
+)
+
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Factonio Test",
     "GIT_AUTHOR_EMAIL": "test@example.invalid",
     "GIT_COMMITTER_NAME": "Factonio Test",
     "GIT_COMMITTER_EMAIL": "test@example.invalid",
 }
-
-
-class _FakeState:
-    def __init__(self) -> None:
-        self._data: dict = {}
-
-    def get(self, key: str, default=None):
-        return self._data.get(key, default)
-
-    def set(self, key: str, value) -> None:
-        self._data[key] = value
-
-
-class _FakeCtx:
-    def __init__(self) -> None:
-        self.state = _FakeState()
-        self.events: list[tuple[str, dict]] = []
-
-    def emit(self, name: str, payload: dict) -> None:
-        self.events.append((name, payload))
 
 
 def _add_task(
@@ -61,10 +50,8 @@ def _add_task(
     events: tuple[tuple[str, float], ...] = (),
     comments: tuple[tuple[str, str, float], ...] = (),
 ) -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
-
     beat = now - heartbeat_ago if heartbeat_ago is not None else None
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         conn.execute(
             """
             INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at,
@@ -94,7 +81,6 @@ def _add_task(
                 "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
                 (tid, author, body, now - ago),
             )
-        conn.commit()
 
 
 def _scan(db_path: Path, now: float, **kwargs):
@@ -469,8 +455,6 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.assertLessEqual(kwargs["max_tokens"], 256)
 
     def test_tick_persists_cooldowns_and_ignores_watchdog_comments_for_dedupe(self):
-        from hermes_cli.kanban_db_connect import connect_closing
-
         from factonio.watchdog import STATE_KEY_TRIAGE_COOLDOWNS, run_watchdog_tick
 
         with isolated_hermes_home() as home:
@@ -485,23 +469,21 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.assertEqual([a["kind"] for a in first["alerts"]], ["stale_running"])
             self.assertIn("t_a", ctx.state.get(STATE_KEY_TRIAGE_COOLDOWNS))
 
-            with connect_closing(db_path=db) as conn:
+            with _kanban_conn(db) as conn:
                 conn.execute(
                     "INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('t_a', 'factonio:watchdog', ?, ?)",
                     (first["alerts"][0]["reason"], now + 1),
                 )
-                conn.commit()
             second = run_watchdog_tick(ctx, now=now + 360, **kw)
             self.assertTrue(second["ran"])
             self.assertEqual(second["alerts"], [])
             self.assertEqual(len(triage.calls), 1)
 
-            with connect_closing(db_path=db) as conn:
+            with _kanban_conn(db) as conn:
                 conn.execute(
                     "INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('t_a', 'human', 'ping?', ?)",
                     (now - 3500,),
                 )
-                conn.commit()
             third = run_watchdog_tick(ctx, now=now + 720, **kw)
             self.assertEqual(len(third["alerts"]), 1)
 
@@ -530,8 +512,6 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.assertEqual(len(ctx.events), 2)
 
     def test_dedup_realerts_for_a_new_run(self):
-        from hermes_cli.kanban_db_connect import connect_closing
-
         from factonio.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
@@ -542,13 +522,12 @@ class TestWatchdogLiveness(unittest.TestCase):
             kw = dict(db_path_override=db, pid_alive_fn=lambda p: False, runs_root=home / "none")
             self.assertEqual(len(run_watchdog_tick(ctx, now=now, **kw)["alerts"]), 1)
             self.assertEqual(run_watchdog_tick(ctx, now=now + 360, **kw)["alerts"], [])
-            with connect_closing(db_path=db) as conn:
+            with _kanban_conn(db) as conn:
                 conn.execute(
                     "INSERT INTO task_runs (task_id, profile, status, started_at, worker_pid)"
                     " VALUES ('t_a', 'factonio', 'running', ?, 4243)",
                     (now + 400,),
                 )
-                conn.commit()
             third = run_watchdog_tick(ctx, now=now + 720, **kw)
             self.assertEqual([a["kind"] for a in third["alerts"]], ["dead_worker"])
 
@@ -733,6 +712,76 @@ class TestSilentStart(unittest.TestCase):
                                        runs_root=home / "none")
             self.assertTrue(result["ran"])
             self.assertEqual(result["alerts"], [])
+
+
+class TestWatchdogUnitRetries(_SeededHome):
+    """A blocked Unit-stamped Build card reaches `fix_cap_reached` on its Unit's unified Retries."""
+
+    @classmethod
+    def seed_home(cls, home: Path, now_ts: float) -> None:
+        _seed_unit_cards(home / "kanban.db", [
+            {"id": "t_u1", "unit": "auth", "runs": [{}, {}], "created": now_ts - 9000},
+            {"id": "t_u2", "unit": "auth", "status": "blocked", "runs": [{}], "failures": 1, "result": "stuck",
+             "created": now_ts - 8000},
+            {"id": "t_l", "body": "legacy\n", "status": "blocked", "runs": [{}], "failures": 1,
+             "created": now_ts - 8000},
+            {"id": "t_v", "unit": "solo", "status": "blocked", "runs": [{}], "failures": 0, "created": now_ts - 8000},
+        ], now_ts)
+
+    def _scan(self, **kw: Any) -> dict[str, dict]:
+        from factonio import watchdog
+
+        db = self.home / "kanban.db"
+        findings = watchdog.scan_stuck_cards(db, now=self.now_ts, pid_alive_fn=lambda pid: False,
+                                             runs_root=db.parent / "no-runs", **kw)
+        return {f["task_id"]: f for f in findings}
+
+    def test_unit_retries_reach_the_cap(self):
+        db = self.home / "kanban.db"
+        before = db.read_bytes()
+        found = self._scan(max_fix_rounds=2)
+        self.assertEqual(found["t_u2"]["kind"], "fix_cap_reached")
+        self.assertEqual(found["t_u2"]["reason"],
+                         "Blocked after 1 consecutive failures, 2 Unit retries (cap 2): stuck")
+        self.assertNotEqual(found.get("t_l", {}).get("kind"), "fix_cap_reached")
+        self.assertNotEqual(found.get("t_v", {}).get("kind"), "fix_cap_reached")
+        self.assertNotEqual(self._scan(max_fix_rounds=3).get("t_u2", {}).get("kind"), "fix_cap_reached")
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_legacy_reason_unchanged(self):
+        found = self._scan(max_fix_rounds=1)
+        self.assertEqual(found["t_l"]["reason"], "Blocked after 1 consecutive failures (cap 1): no reason")
+
+    def test_unknown_limit_fails_closed(self):
+        for bad in (None, 0, True, "3"):
+            with self.subTest(limit=bad):
+                found = self._scan(max_fix_rounds=bad)
+                self.assertEqual(found["t_u2"]["kind"], "fix_cap_reached")
+                self.assertIn("Retry limit unknown", found["t_u2"]["reason"])
+                self.assertEqual(found["t_l"]["kind"], "fix_cap_reached")
+                self.assertNotEqual(found.get("t_v", {}).get("kind"), "fix_cap_reached")
+
+    def test_unreadable_tenant_query_falls_back_to_failures(self):
+        with mock.patch("factonio.watchdog.query_tenant_cards", return_value=("unreadable", [], {})):
+            found = self._scan(max_fix_rounds=2)
+        self.assertNotEqual(found.get("t_u2", {}).get("kind"), "fix_cap_reached")
+
+    def test_tick_resolves_default_max_retries(self):
+        from factonio import watchdog
+
+        now = time.time()
+        cases = (({"default_max_retries": 5, "default_max_fix_rounds": 1}, False),
+                 ({"default_max_fix_rounds": 1}, True), (None, False), ({"default_max_retries": 0}, True))
+        for settings, capped in cases:
+            with self.subTest(settings=settings), isolated_hermes_home() as home:
+                db = home / "kanban.db"
+                _seed_unit_cards(db, [{"id": "t_l", "body": "x\n", "status": "blocked", "runs": [{}], "failures": 1,
+                                       "created": now - 60}], now)
+                _write_registry(home, None, settings)
+                out = watchdog.run_watchdog_tick(_FakeCtx(), now=now, db_path_override=db,
+                                                 pid_alive_fn=lambda pid: False, runs_root=home / "no-runs")
+                kinds = {a["task_id"]: a["kind"] for a in out["alerts"]}
+                self.assertEqual(kinds.get("t_l") == "fix_cap_reached", capped)
 
 
 if __name__ == "__main__":

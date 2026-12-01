@@ -180,12 +180,12 @@
         "repos/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_pr_gate_hardening tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_metrics_api_watchdog_compat -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_pr_gate_hardening tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api -v'"
       ],
       "scenarios": [
         "`pr-gate` queries live GitHub state and classifies blockers in priority tiers (conflicts/drift -> unresolved threads -> CI -> merge gates), respecting `overlap_rebase_policy`.",
         "`merge_pr`, `publish_pr`, `restack_pr`, `close_pr`, and `archive_workstream` verify exact `head_sha` / preconditions and fail closed with trail entries.",
-        "`add_repo` inherits an existing `max_retries`, else `max_fix_rounds`, else the strict global Retry default (persisted as `max_fix_rounds`); an invalid `max_retries` / default or unreadable `config.yaml` raises before any write (tests.test_metrics_api_watchdog_compat)"
+        "`add_repo` inherits an existing `max_retries`, else `max_fix_rounds`, else the strict global Retry default (persisted as `max_fix_rounds`); an invalid `max_retries` / default or unreadable `config.yaml` raises before any write (tests.test_watchdog_metrics_api)"
       ]
     },
     {
@@ -279,12 +279,12 @@
         "watchdog.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_trail tests.test_watchdog_liveness tests.test_watchdog_metrics_api tests.test_metrics_history tests.test_recall_and_principles tests.test_phase_3a_core tests.test_metrics_api_watchdog_compat -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_trail tests.test_watchdog_liveness tests.test_watchdog_metrics_api tests.test_metrics_history tests.test_recall_and_principles tests.test_phase_3a_core -v'"
       ],
       "scenarios": [
         "`trail.db` records append-only decisions and metric snapshots; `trail --audit` flags unclosed escalations and gate loosening.",
         "Watchdog ticks flag silent/blocked cards and deterministic verify receipts bind strictly to `(repo_slug, target, head_sha)`.",
-        "`thread_cards` adds per-card `unit` / `retries` and per-workstream `max_retries`, read-only `closed` / `closed_reason` and stamped-Unit `units` retry summaries (archived cards included; unreadable `kanban.db` -> `closed: false`, `units: {}`); `compute_metrics` `rework` counts repeat Build cards on one `(tenant, unit)` as Retries with additive `units_total` / `units_with_retries` / `total_retries` / `avg_retries_per_unit` / `avg_executions_per_unit`; the watchdog flags a blocked Unit-stamped Build card `fix_cap_reached` on its Unit's unified retries (tests.test_metrics_api_watchdog_compat)"
+        "`thread_cards` adds per-card `unit` / `retries` and per-workstream `max_retries`, read-only `closed` / `closed_reason` and stamped-Unit `units` retry summaries (archived cards included; unreadable `kanban.db` -> `closed: false`, `units: {}`); `compute_metrics` `rework` counts repeat Build cards on one `(tenant, unit)` as Retries with additive `units_total` / `units_with_retries` / `total_retries` / `avg_retries_per_unit` / `avg_executions_per_unit`; the watchdog flags a blocked Unit-stamped Build card `fix_cap_reached` on its Unit's unified retries (tests.test_watchdog_metrics_api, tests.test_watchdog_liveness)"
       ]
     },
     {
@@ -308,11 +308,11 @@
         "dashboard/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording tests.test_metrics_api_watchdog_compat -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
         "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /workstreams/{tenant}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
-        "`GET /repos` resolves `max_fix_rounds` via `max_retries` > `max_fix_rounds` > `default_max_retries` > `default_max_fix_rounds` > 3 (`null` when invalid or `config.yaml` is corrupt); `POST /trail/decisions` accepts the exact phase `build`, stored as `implement` (tests.test_metrics_api_watchdog_compat)"
+        "`GET /repos` resolves `max_fix_rounds` via `max_retries` > `max_fix_rounds` > `default_max_retries` > `default_max_fix_rounds` > 3 (`null` when invalid or `config.yaml` is corrupt); `POST /trail/decisions` accepts the exact phase `build`, stored as `implement` (tests.test_watchdog_metrics_api)"
       ]
     },
     {

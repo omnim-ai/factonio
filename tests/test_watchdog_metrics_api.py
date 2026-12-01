@@ -1,15 +1,28 @@
-"""Clean-room tests for watchdog tick detection, metrics aggregation, and dashboard API."""
+"""Clean-room tests for watchdog tick detection, metrics aggregation, and the Dashboard API.
+
+Also hosts the shared fast fixtures other metrics/watchdog suites import: one module-cached
+``dashboard/plugin_api.py`` + ``TestClient`` (the router resolves ``HERMES_HOME`` per request, never at
+import) and :func:`_kanban_conn`, which seeds a ``kanban.db`` from a cached schema template in one
+transaction instead of re-running the fsync-heavy schema init and one autocommit per ``INSERT``.
+"""
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import ModuleType
+from typing import Any, Iterator
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -21,6 +34,91 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
+
+_CACHE: dict[str, Any] = {}
+
+
+def _load_plugin_api(name: str = "factonio_test_plugin_api") -> ModuleType:
+    """The process-wide ``dashboard/plugin_api.py`` module (``name`` only labels the first load)."""
+    mod = _CACHE.get("plugin_api")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "dashboard" / "plugin_api.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _CACHE["plugin_api"] = mod
+    return mod
+
+
+def _client(mod: ModuleType) -> Any:
+    """A cached ``TestClient`` mounting ``mod.router`` under ``/api/plugins/factonio``."""
+    key = f"client:{id(mod)}"
+    if key not in _CACHE:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(mod.router, prefix="/api/plugins/factonio")
+        _CACHE[key] = (mod, TestClient(app))
+    return _CACHE[key][1]
+
+
+def _api() -> Any:
+    return _client(_load_plugin_api())
+
+
+def _kanban_template() -> Path:
+    """An initialized, empty ``kanban.db`` built once per process by Hermes's own ``connect``."""
+    path = _CACHE.get("kanban_template")
+    if path is None:
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        root = Path(tempfile.mkdtemp(prefix="factonio-kanban-template-"))
+        atexit.register(shutil.rmtree, root, True)
+        path = root / "kanban.db"
+        with isolated_hermes_home(), connect_closing(db_path=path) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _CACHE["kanban_template"] = path
+    return path
+
+
+def _fresh_kanban(db_path: Path) -> Path:
+    """Copy the schema template to ``db_path`` unless a board already exists there."""
+    if not db_path.exists():
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(_kanban_template(), db_path)
+    return db_path
+
+
+@contextlib.contextmanager
+def _kanban_conn(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Hermes ``connect_closing`` on a template-backed board, wrapping the seed in one transaction."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=_fresh_kanban(db_path)) as conn:
+        conn.execute("BEGIN")
+        yield conn
+        if conn.in_transaction:
+            conn.commit()
+
+
+class _SeededHome(unittest.TestCase):
+    """One ``isolated_hermes_home()`` per class, seeded once by ``seed_home`` and only read by the tests."""
+
+    home: Path
+    now_ts: float
+
+    @classmethod
+    def seed_home(cls, home: Path, now_ts: float) -> None:
+        raise NotImplementedError
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.home = cls.enterClassContext(isolated_hermes_home())
+        cls.now_ts = time.time()
+        cls.seed_home(cls.home, cls.now_ts)
+
 
 class _FakeState:
     def __init__(self) -> None:
@@ -43,9 +141,7 @@ class _FakeCtx:
 
 
 def _seed_kanban_db(db_path: Path, now_ts: float) -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         # 1. Done Definition card (120s)
         conn.execute(
             """
@@ -137,7 +233,6 @@ def _seed_kanban_db(db_path: Path, now_ts: float) -> None:
             """,
             (json.dumps(["factonio:define"]), now_ts - 100),
         )
-        conn.commit()
 
 
 class TestWatchdogMetricsAndApi(unittest.TestCase):
@@ -168,23 +263,11 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             self.assertEqual(third["alerts"], [])
 
     def test_metrics_and_dashboard_api_routes(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
         with isolated_hermes_home() as home:
             now_ts = time.time()
             _seed_kanban_db(home / "kanban.db", now_ts)
 
-            spec = importlib.util.spec_from_file_location(
-                "factonio_test_plugin_api", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
-            )
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-
-            app = FastAPI()
-            app.include_router(mod.router, prefix="/api/plugins/factonio")
-            client = TestClient(app)
+            client = _api()
 
             r_metrics = client.get("/api/plugins/factonio/metrics?range=30d")
             self.assertEqual(r_metrics.status_code, 200)
@@ -208,8 +291,6 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(resp.status_code, 200, f"Endpoint {ep} failed: {resp.text}")
 
     def test_repos_api_get_defaults_and_patch(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
         from unittest import mock
 
         from factonio.config import save_settings
@@ -221,15 +302,8 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
             save_settings({"design_approval": "ask"})
 
-            spec = importlib.util.spec_from_file_location(
-                "factonio_test_plugin_api_repos", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
-            )
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            app = FastAPI()
-            app.include_router(mod.router, prefix="/api/plugins/factonio")
-            client = TestClient(app)
+            mod = _load_plugin_api()
+            client = _client(mod)
             base = "/api/plugins/factonio"
             no_claude = {"claude_bin": None, "available": False}
 
@@ -320,9 +394,6 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(r.json()["repos"][0]["merge_policy"], "auto")
 
     def test_repos_api_publish_policy(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
         from factonio.config import list_repos, save_repos_store, save_settings
         from factonio.repos import add_repo
 
@@ -336,15 +407,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             save_repos_store(store)
             save_settings({"default_publish_policy": "ask"})
 
-            spec = importlib.util.spec_from_file_location(
-                "factonio_test_plugin_api_publish", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
-            )
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            app = FastAPI()
-            app.include_router(mod.router, prefix="/api/plugins/factonio")
-            client = TestClient(app)
+            client = _api()
             base = "/api/plugins/factonio"
             repos_json = home / "plugin-data" / "factonio" / "repos.json"
 
@@ -402,8 +465,6 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
 
 def _seed_enrichment_db(db_path: Path, now_ts: float) -> None:
     """Cards exercising enriched /cards metadata: recovery, rejects, live runs, statuses."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     def task(conn, tid, title, status, tenant, session, skill, created, **extra):
         cols = ["id", "title", "assignee", "status", "tenant", "session_id", "skills", "created_at", *extra]
         vals = [tid, title, "factonio", status, tenant, session, json.dumps([skill]), created, *extra.values()]
@@ -420,7 +481,7 @@ def _seed_enrichment_db(db_path: Path, now_ts: float) -> None:
             (tid, status, started, ended, outcome, json.dumps(metadata or {}), summary, error),
         )
 
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         # Implement card: run 1 crashed, run 2 completed cleanly; stale last_failure_error remains.
         task(conn, "t_rec", "[implement] Recovered", "done", "ws-a", "sess_a", "factonio:implement",
              now_ts - 1000, started_at=now_ts - 900, completed_at=now_ts - 500,
@@ -461,10 +522,9 @@ def _seed_enrichment_db(db_path: Path, now_ts: float) -> None:
         # Todo + review cards without runs.
         task(conn, "t_todo", "[implement] Later", "todo", "ws-c", "sess_c", "factonio:implement", now_ts - 140)
         task(conn, "t_rev", "[implement] In review", "review", "ws-c", "sess_c", "factonio:implement", now_ts - 130)
-        conn.commit()
 
 
-class TestCardsEnrichment(unittest.TestCase):
+class TestCardsEnrichment(_SeededHome):
     NEW_FIELDS = ("started_at", "session_id", "active_duration_seconds", "verdict", "summary",
                   "last_outcome", "last_error")
 
@@ -526,60 +586,44 @@ class TestCardsEnrichment(unittest.TestCase):
             "unresolved_attention": 4, "total": 9,
         })
 
+    @classmethod
+    def seed_home(cls, home: Path, now_ts: float) -> None:
+        _seed_enrichment_db(home / "kanban.db", now_ts)
+
     def test_thread_cards_enriched_fields_and_counts(self):
         from factonio import metrics
 
-        with isolated_hermes_home() as home:
-            now_ts = time.time()
-            db_path = home / "kanban.db"
-            _seed_enrichment_db(db_path, now_ts)
+        db_path = self.home / "kanban.db"
+        all_cards = metrics.thread_cards(db_path)
+        self._assert_enriched(all_cards, self.now_ts)
+        self._assert_all_counts(all_cards["counts"])
 
-            all_cards = metrics.thread_cards(db_path)
-            self._assert_enriched(all_cards, now_ts)
-            self._assert_all_counts(all_cards["counts"])
-
-            sess_a = metrics.thread_cards(db_path, session_id="sess_a")
-            self.assertEqual({c["id"] for c in sess_a["cards"]}, {"t_rec", "t_vd_rej", "t_vb_cr"})
-            self.assertEqual(sess_a["counts"]["rejected"], 2)
-            self.assertEqual(sess_a["counts"]["attention"], 2)
-            self.assertEqual(sess_a["counts"]["total"], 3)
+        sess_a = metrics.thread_cards(db_path, session_id="sess_a")
+        self.assertEqual({c["id"] for c in sess_a["cards"]}, {"t_rec", "t_vd_rej", "t_vb_cr"})
+        self.assertEqual(sess_a["counts"]["rejected"], 2)
+        self.assertEqual(sess_a["counts"]["attention"], 2)
+        self.assertEqual(sess_a["counts"]["total"], 3)
 
     def test_cards_api_enriched_fields_and_counts(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
+        client = _api()
+        r_all = client.get("/api/plugins/factonio/cards")
+        self.assertEqual(r_all.status_code, 200)
+        self._assert_enriched(r_all.json(), self.now_ts)
+        self._assert_all_counts(r_all.json()["counts"])
 
-        with isolated_hermes_home() as home:
-            now_ts = time.time()
-            _seed_enrichment_db(home / "kanban.db", now_ts)
+        r_b = client.get("/api/plugins/factonio/cards?session_id=sess_b")
+        self.assertEqual(r_b.status_code, 200)
+        body = r_b.json()
+        self.assertEqual({c["id"] for c in body["cards"]}, {"t_vb_ok", "t_live", "t_blk"})
+        self.assertEqual(body["counts"]["blocked"], 1)
+        self.assertEqual(body["counts"]["rejected"], 0)
+        self.assertEqual(body["counts"]["attention"], 1)
+        self.assertEqual(body["counts"]["total"], 3)
+        self.assertTrue(all(c["session_id"] == "sess_b" for c in body["cards"]))
 
-            spec = importlib.util.spec_from_file_location(
-                "factonio_test_plugin_api_enrich", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
-            )
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            app = FastAPI()
-            app.include_router(mod.router, prefix="/api/plugins/factonio")
-            client = TestClient(app)
-
-            r_all = client.get("/api/plugins/factonio/cards")
-            self.assertEqual(r_all.status_code, 200)
-            self._assert_enriched(r_all.json(), now_ts)
-            self._assert_all_counts(r_all.json()["counts"])
-
-            r_b = client.get("/api/plugins/factonio/cards?session_id=sess_b")
-            self.assertEqual(r_b.status_code, 200)
-            body = r_b.json()
-            self.assertEqual({c["id"] for c in body["cards"]}, {"t_vb_ok", "t_live", "t_blk"})
-            self.assertEqual(body["counts"]["blocked"], 1)
-            self.assertEqual(body["counts"]["rejected"], 0)
-            self.assertEqual(body["counts"]["attention"], 1)
-            self.assertEqual(body["counts"]["total"], 3)
-            self.assertTrue(all(c["session_id"] == "sess_b" for c in body["cards"]))
-
-            r_status = client.get("/api/plugins/factonio/status")
-            self.assertEqual(r_status.status_code, 200)
-            self.assertEqual(r_status.json()["counts"]["total"], 9)
+        r_status = client.get("/api/plugins/factonio/status")
+        self.assertEqual(r_status.status_code, 200)
+        self.assertEqual(r_status.json()["counts"]["total"], 9)
 
     def test_thread_cards_minimal_legacy_schema_and_missing_db(self):
         from factonio import metrics
@@ -631,8 +675,6 @@ class TestCardsEnrichment(unittest.TestCase):
 
 def _seed_tri_state_db(db_path: Path, now_ts: float) -> None:
     """Verification cards with pass / reject / inconclusive verdicts (metadata and run outcome)."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     rows = [
         # (id, title, status, skill, run outcome, metadata)
         ("t_d_pass", "[verify:diff] acme/api#1", "done", "factonio:verify-diff", "completed", {"verdict": "pass"}),
@@ -645,7 +687,7 @@ def _seed_tri_state_db(db_path: Path, now_ts: float) -> None:
         ("t_b_inc", "[verify:blackbox] acme/api#3", "done", "factonio:verify-blackbox", "completed",
          {"verdict": "inconclusive", "disclosed_limits": ["no browser"]}),
     ]
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         for i, (tid, title, status, skill, outcome, meta) in enumerate(rows):
             created = now_ts - 500 + i
             conn.execute(
@@ -662,10 +704,13 @@ def _seed_tri_state_db(db_path: Path, now_ts: float) -> None:
                 """,
                 (tid, outcome, created, created + 60, outcome, json.dumps(meta)),
             )
-        conn.commit()
 
 
-class TestTriStateVerdicts(unittest.TestCase):
+class TestTriStateVerdicts(_SeededHome):
+    @classmethod
+    def seed_home(cls, home: Path, now_ts: float) -> None:
+        _seed_tri_state_db(home / "kanban.db", now_ts)
+
     def _assert_metrics(self, m: dict) -> None:
         self.assertEqual(m["verification"]["diff"], {"pass": 1, "reject": 0, "inconclusive": 2, "pass_rate": 0.333})
         self.assertEqual(m["verification"]["blackbox"], {"pass": 1, "reject": 1, "inconclusive": 1, "pass_rate": 0.333})
@@ -696,67 +741,32 @@ class TestTriStateVerdicts(unittest.TestCase):
     def test_metrics_and_thread_cards_count_inconclusive(self):
         from factonio import metrics
 
-        with isolated_hermes_home() as home:
-            empty = metrics.compute_metrics(home / "missing.db")
-            self.assertEqual(empty["verification"]["diff"]["inconclusive"], 0)
-            self.assertEqual(empty["verification"]["blackbox"]["inconclusive"], 0)
-            self.assertEqual(metrics.thread_cards(home / "missing.db")["counts"]["inconclusive"], 0)
+        home = self.home
+        empty = metrics.compute_metrics(home / "missing.db")
+        self.assertEqual(empty["verification"]["diff"]["inconclusive"], 0)
+        self.assertEqual(empty["verification"]["blackbox"]["inconclusive"], 0)
+        self.assertEqual(metrics.thread_cards(home / "missing.db")["counts"]["inconclusive"], 0)
 
-            now_ts = time.time()
-            _seed_tri_state_db(home / "kanban.db", now_ts)
-            self._assert_metrics(metrics.compute_metrics(home / "kanban.db", now=now_ts))
-            self._assert_cards(metrics.thread_cards(home / "kanban.db"))
+        self._assert_metrics(metrics.compute_metrics(home / "kanban.db", now=self.now_ts))
+        self._assert_cards(metrics.thread_cards(home / "kanban.db"))
 
     def test_dashboard_api_passes_inconclusive_through(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
+        client = _api()
+        r = client.get("/api/plugins/factonio/metrics?range=7d")
+        self.assertEqual(r.status_code, 200)
+        self._assert_metrics(r.json())
+        r = client.get("/api/plugins/factonio/cards?tenant=ws-tri")
+        self.assertEqual(r.status_code, 200)
+        self._assert_cards(r.json())
+        r = client.get("/api/plugins/factonio/status")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["counts"]["inconclusive"], 3)
+        self.assertEqual(r.json()["counts"]["attention"], 5)
 
-        with isolated_hermes_home() as home:
-            _seed_tri_state_db(home / "kanban.db", time.time())
-            spec = importlib.util.spec_from_file_location(
-                "factonio_test_plugin_api_tri", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
-            )
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            app = FastAPI()
-            app.include_router(mod.router, prefix="/api/plugins/factonio")
-            client = TestClient(app)
-
-            r = client.get("/api/plugins/factonio/metrics?range=7d")
-            self.assertEqual(r.status_code, 200)
-            self._assert_metrics(r.json())
-            r = client.get("/api/plugins/factonio/cards?tenant=ws-tri")
-            self.assertEqual(r.status_code, 200)
-            self._assert_cards(r.json())
-            r = client.get("/api/plugins/factonio/status")
-            self.assertEqual(r.status_code, 200)
-            self.assertEqual(r.json()["counts"]["inconclusive"], 3)
-            self.assertEqual(r.json()["counts"]["attention"], 5)
-
-
-
-def _load_plugin_api(name: str):
-    spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "dashboard" / "plugin_api.py")
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _client(mod):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    app = FastAPI()
-    app.include_router(mod.router, prefix="/api/plugins/factonio")
-    return TestClient(app)
 
 
 def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
     """Workstream cards stamped the way `orchestrator.start_workstream` stamps them."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     from factonio.orchestrator import mode_contract_section
 
     def task(conn, tid, title, tenant, skill, created, body, status="done"):
@@ -766,7 +776,7 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
             (tid, title, status, tenant, json.dumps([skill]), created, body),
         )
 
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         task(conn, "t_legacy", "[define] Old work", "ws-legacy", "factonio:define", now_ts - 900,
              "## Factonio Definition Card\n- Workstream tenant: `ws-legacy`\n")
         task(conn, "t_legacy_impl", "[implement] Old impl", "ws-legacy", "factonio:implement", now_ts - 800, "body")
@@ -784,7 +794,6 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
         task(conn, "t_perf", "[implement] Speed", "ws-perf", "factonio:implement", now_ts - 400,
              "## Factonio Implementation Card\n\n" + mode_contract_section("perf"))
         task(conn, "t_trail", "[define] Trail wins", "ws-trail", "factonio:define", now_ts - 300, "- Mode: `feature`\n")
-        conn.commit()
 
 
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
@@ -917,8 +926,7 @@ class TestWorkstreamModes(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             data_dir = home / "plugin-data"
-            mod = _load_plugin_api("factonio_test_plugin_api_ro")
-            client = _client(mod)
+            client = _api()
             for url in ("/api/plugins/factonio/cards", "/api/plugins/factonio/cards?tenant=ws-x",
                         "/api/plugins/factonio/cards?session_id=s1"):
                 r = client.get(url)
@@ -938,7 +946,7 @@ class TestWorkstreamModes(unittest.TestCase):
             now_ts = time.time()
             _seed_mode_cards(home / "kanban.db", now_ts, home / "nowhere.md")
             trail.log_decision("start_workstream", tenant="ws-legacy", evidence={"kind": "quick"})
-            client = _client(_load_plugin_api("factonio_test_plugin_api_modes"))
+            client = _api()
             body = client.get("/api/plugins/factonio/cards?tenant=ws-legacy").json()
             self.assertEqual(body["workstreams"], {"ws-legacy": {"kind": "quick", "read_only": False, "report_path": None,
                                                                  "report_exists": False, **_UNENRICHED}})
@@ -950,9 +958,7 @@ class TestWorkstreamModes(unittest.TestCase):
 
 def _seed_pr_cards(db_path: Path, now_ts: float, cards: list[tuple[str, str, dict | None]]) -> None:
     """``(task_id, tenant, run metadata)`` implement cards; metadata ``repo`` / ``pr_number`` becomes ``card.pr``."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         for i, (tid, tenant, meta) in enumerate(cards):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body)"
@@ -965,7 +971,6 @@ def _seed_pr_cards(db_path: Path, now_ts: float, cards: list[tuple[str, str, dic
                     " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                     (tid, now_ts - 900, now_ts - 800, json.dumps(meta)),
                 )
-        conn.commit()
 
 
 def _write_registry(home: Path, repos: dict | None, settings: dict | None) -> None:
@@ -976,6 +981,16 @@ def _write_registry(home: Path, repos: dict | None, settings: dict | None) -> No
     if settings is not None:  # JSON is valid YAML
         cfg = {"plugins": {"entries": {"factonio": {"settings": settings}}}}
         (home / "config.yaml").write_text(json.dumps(cfg), encoding="utf-8")
+
+
+def _append_filler_decisions(db: Path, count: int) -> None:
+    """Append ``count`` ``tick`` rows in one transaction (``trail.log_decision`` commits once per row)."""
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        ts = conn.execute("SELECT MAX(ts) FROM decisions").fetchone()[0]
+        conn.executemany(
+            "INSERT INTO decisions(id, ts, tenant, decision, why) VALUES (?, ?, 'noise', 'tick', ?)",
+            [(f"d_{i:012x}", ts, f"filler {i}") for i in range(count)],
+        )
 
 
 class TestWorkstreamEnrichment(unittest.TestCase):
@@ -1099,8 +1114,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             trail.log_decision("start_workstream", tenant="ws-web", repo_slug="acme-web")
             self._merge(trail, 7, repo="acme/api")                     # blank tenant, stored under slug acme-api
             self._merge(trail, 6, tenant="acme-api-i1", result="refused")
-            for i in range(101):                                       # push the merge outside /trail's window
-                trail.log_decision("tick", tenant="noise", why=f"filler {i}")
+            _append_filler_decisions(trail.trail_db_path(), 101)       # push the merge outside /trail's window
             stores = [home / "plugin-data" / "factonio" / "repos.json", home / "config.yaml", trail.trail_db_path(),
                       home / "kanban.db"]
             before = [p.read_bytes() for p in stores]
@@ -1137,7 +1151,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             (data_dir / "trail.db").write_bytes(b"not sqlite" * 50)
             (home / "config.yaml").write_text(": : bad yaml [", encoding="utf-8")
             before = sorted((p.name, p.read_bytes()) for p in [*data_dir.iterdir(), home / "config.yaml"])
-            client = _client(_load_plugin_api("factonio_test_plugin_api_enrich"))
+            client = _api()
             r = client.get("/api/plugins/factonio/cards?tenant=acme-api-i1")
             self.assertEqual(r.status_code, 200, r.text)
             entry = r.json()["workstreams"]["acme-api-i1"]
@@ -1165,12 +1179,12 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
 
     _CARDS: list[tuple[str, str, dict | None]] = [("t_api", "acme-api-i1", {"repo": "acme/api", "pr_number": 7})]
 
-    def _both(self, home: Path, module: str) -> tuple[dict, dict]:
+    def _both(self, home: Path) -> tuple[dict, dict]:
         """``workstreams["acme-api-i1"]`` via ``thread_cards()`` and via HTTP ``GET /cards``."""
         from factonio import metrics
 
         direct = metrics.thread_cards(home / "kanban.db", tenant="acme-api-i1")["workstreams"]["acme-api-i1"]
-        r = _client(_load_plugin_api(module)).get("/api/plugins/factonio/cards?tenant=acme-api-i1")
+        r = _api().get("/api/plugins/factonio/cards?tenant=acme-api-i1")
         self.assertEqual(r.status_code, 200, r.text)
         return direct, r.json()["workstreams"]["acme-api-i1"]
 
@@ -1187,7 +1201,7 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
                                result="merged", evidence={"pr_number": 7})
             trail.log_decision("merge_pr", tenant="ws-other", repo_slug="", phase="merge", result="merged",
                                evidence={"pr_number": 9, "url": "https://github.com/acme/web/pull/9"})
-            for direct in self._both(home, "factonio_test_plugin_api_bigurl"):
+            for direct in self._both(home):
                 self.assertEqual(direct["merged_prs"], [{"repo": "acme/api", "number": 7}])
             out = trail.merged_prs_from_trail(["other-unrelated-workstream", "ws-other"])
             self.assertEqual(out, {"other-unrelated-workstream": [{"repo": None, "number": 7}],
@@ -1200,26 +1214,28 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
                  ("non-mapping root", b"- a\n- b\n"), ("non-mapping settings", b"plugins: [1]\n"),
                  ("explicit null default", b"plugins: {entries: {factonio: {settings: {default_max_fix_rounds: null}}}}\n"),
                  ("unreadable", None)]
-        for i, (label, raw) in enumerate(cases):
-            with self.subTest(label=label), isolated_hermes_home() as home:
-                _write_registry(home, {"acme-api": {"repo": "acme/api"}}, {"default_max_fix_rounds": 5})
-                _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
-                trail.log_decision("start_workstream", tenant="acme-api-i1", repo_slug="acme-api")
-                cfg = home / "config.yaml"
-                if raw is not None:
-                    cfg.write_bytes(raw)
-                before = cfg.read_bytes()
-                if raw is None:
-                    if os.geteuid() == 0:
+        with isolated_hermes_home() as home:
+            _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+            _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
+            trail.log_decision("start_workstream", tenant="acme-api-i1", repo_slug="acme-api")
+            cfg = home / "config.yaml"
+            for label, raw in cases:
+                with self.subTest(label=label):
+                    _write_registry(home, None, {"default_max_fix_rounds": 5})
+                    if raw is not None:
+                        cfg.write_bytes(raw)
+                    elif os.geteuid() == 0:
                         self.skipTest("root bypasses chmod 000")
-                    cfg.chmod(0)
-                try:
-                    for entry in self._both(home, f"factonio_test_plugin_api_badcfg_{i}"):
-                        self.assertIsNone(entry["max_fix_rounds"])
-                        self.assertEqual(entry["merged_prs"], [])
-                finally:
-                    cfg.chmod(0o600)
-                self.assertEqual(cfg.read_bytes(), before)
+                    before = cfg.read_bytes()
+                    if raw is None:
+                        cfg.chmod(0)
+                    try:
+                        for entry in self._both(home):
+                            self.assertIsNone(entry["max_fix_rounds"])
+                            self.assertEqual(entry["merged_prs"], [])
+                    finally:
+                        cfg.chmod(0o600)
+                    self.assertEqual(cfg.read_bytes(), before)
 
     # Fix round 2: safe YAML constructors raise ValueError / RecursionError, not only YAMLError.
     _CONSTRUCTOR_FAILURES = [("invalid date", "date: 2026-99-99\n"), ("invalid time", "t: 2026-01-01 25:00:00\n"),
@@ -1229,31 +1245,32 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
     def test_yaml_constructor_failures_fail_closed_for_cards(self):
         from factonio import config
 
-        for i, (label, raw) in enumerate(self._CONSTRUCTOR_FAILURES):
-            with self.subTest(label=label), isolated_hermes_home() as home:
-                _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
-                _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
-                cfg = home / "config.yaml"
-                cfg.write_text(raw, encoding="utf-8")
-                self.assertIsNone(config.read_plugin_settings_strict(cfg))
-                self.assertIsNone(config.read_plugin_settings_strict())
-                self.assertIsNone(config.resolve_default_max_fix_rounds())
-                for entry in self._both(home, f"factonio_test_plugin_api_ctor_{i}"):
-                    self.assertIsNone(entry["max_fix_rounds"])
-                self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
+        with isolated_hermes_home() as home:
+            _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+            _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
+            cfg = home / "config.yaml"
+            for label, raw in self._CONSTRUCTOR_FAILURES:
+                with self.subTest(label=label):
+                    cfg.write_text(raw, encoding="utf-8")
+                    self.assertIsNone(config.read_plugin_settings_strict(cfg))
+                    self.assertIsNone(config.read_plugin_settings_strict())
+                    self.assertIsNone(config.resolve_default_max_fix_rounds())
+                    for entry in self._both(home):
+                        self.assertIsNone(entry["max_fix_rounds"])
+                    self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
 
     def test_yaml_constructor_failures_keep_permissive_settings_consumers(self):
         from factonio import config
 
-        for i, (label, raw) in enumerate(self._CONSTRUCTOR_FAILURES):
-            with self.subTest(label=label), isolated_hermes_home() as home:
-                cfg = home / "config.yaml"
-                cfg.write_text(raw, encoding="utf-8")
-                self.assertEqual(config.load_settings(use_root=True), config.DEFAULT_SETTINGS)
-                r = _client(_load_plugin_api(f"factonio_test_plugin_api_ctor_models_{i}")).get(
-                    "/api/plugins/factonio/models")
-                self.assertEqual(r.status_code, 200, r.text)
-                self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
+        with isolated_hermes_home() as home:
+            cfg = home / "config.yaml"
+            for label, raw in self._CONSTRUCTOR_FAILURES:
+                with self.subTest(label=label):
+                    cfg.write_text(raw, encoding="utf-8")
+                    self.assertEqual(config.load_settings(use_root=True), config.DEFAULT_SETTINGS)
+                    r = _api().get("/api/plugins/factonio/models")
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
 
     def test_absent_config_yaml_uses_default_and_is_never_created(self):
         with isolated_hermes_home() as home:
@@ -1261,11 +1278,11 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
             _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
             cfg = home / "config.yaml"
             cfg.unlink(missing_ok=True)
-            for entry in self._both(home, "factonio_test_plugin_api_nocfg"):
+            for entry in self._both(home):
                 self.assertEqual(entry["max_fix_rounds"], 3)
             self.assertFalse(cfg.exists())
             _write_registry(home, None, {"other": 1})       # valid mapping, key omitted -> default
-            for entry in self._both(home, "factonio_test_plugin_api_nokey"):
+            for entry in self._both(home):
                 self.assertEqual(entry["max_fix_rounds"], 3)
 
     def test_explicit_null_repo_override_fails_closed(self):
@@ -1273,10 +1290,10 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
             _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
             _write_registry(home, {"acme-api": {"repo": "acme/api", "max_fix_rounds": None}},
                             {"default_max_fix_rounds": 4})
-            for entry in self._both(home, "factonio_test_plugin_api_nullrepo"):
+            for entry in self._both(home):
                 self.assertIsNone(entry["max_fix_rounds"])
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
-            for entry in self._both(home, "factonio_test_plugin_api_omitrepo"):
+            for entry in self._both(home):
                 self.assertEqual(entry["max_fix_rounds"], 4)
 
 
@@ -1403,7 +1420,7 @@ class TestHarnessSummary(unittest.TestCase):
             for spec, path in (("acme/good", good), ("acme/bad", bad), ("acme/plain", plain),
                                ("acme/nullhooks", nullhooks)):
                 add_repo(spec, local_path=str(path), clone=False, inspect_remote=False)
-            api = _load_plugin_api("factonio_test_plugin_api_harness")
+            api = _load_plugin_api()
             client = _client(api)
             base = "/api/plugins/factonio"
             no_claude = {"claude_bin": None, "available": False}
@@ -1435,16 +1452,13 @@ class TestHarnessSummary(unittest.TestCase):
 
 
 def _seed_arena_cards(db_path: Path, now_ts: float, bodies: dict[str, str], tenant: str = "ws-arena") -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         for i, (tid, body) in enumerate(bodies.items()):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body)"
                 " VALUES (?, ?, 'factonio', 'running', ?, 'sess_a', ?, ?, ?)",
                 (tid, f"[define] Arena card {i}", tenant, json.dumps(["factonio:define"]), now_ts - 100 + i, body),
             )
-        conn.commit()
 
 
 def _write_arena_manifest(home: Path, tenant: str, arena_id: str, manifest: object, *, raw: str | None = None) -> None:
@@ -1487,8 +1501,7 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
             ):
                 _write_arena_manifest(home, "ws-arena", bad_id, {"arena_id": bad_id, "created_at_ns": 1, **manifest})
 
-            r = _client(_load_plugin_api("factonio_test_plugin_api_arena_barrier")).get(
-                "/api/plugins/factonio/cards?tenant=ws-arena")
+            r = _api().get("/api/plugins/factonio/cards?tenant=ws-arena")
             self.assertEqual(r.status_code, 200, r.text)
             self.assertNotIn("holdout", r.text.lower())
             body = r.json()
@@ -1533,8 +1546,7 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
                 '{"arena_id": "ar_bbbbbbbbbb", "tenant": "ws-arena", "target": "define", "created_at_ns": 1e309}'))
             _write_arena_manifest(home, "ws-arena", "ar_cccccccccc", None, raw=(
                 '{"arena_id": "ar_cccccccccc", "tenant": "ws-arena", "target": "define", "created_at": -1e309}'))
-            r = _client(_load_plugin_api("factonio_test_plugin_api_arena_inf")).get(
-                "/api/plugins/factonio/cards?tenant=ws-arena")
+            r = _api().get("/api/plugins/factonio/cards?tenant=ws-arena")
             self.assertEqual(r.status_code, 200, r.text)
             arenas = r.json()["arenas"]
             self.assertEqual([(a["arena_id"], a["title"], a["created_at"]) for a in arenas], [("ar_aaaaaaaaaa", "Good", 5)])
@@ -1551,24 +1563,24 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
             ("false", False),
             ("null", None),
         )
-        for raw_cv, expected in cases:
-            with self.subTest(cross_vendor=raw_cv), isolated_hermes_home() as home:
-                aid = "ar_dddddddddd"
-                _seed_arena_cards(home / "kanban.db", time.time(), {
-                    "t_j1": _arena_stamp(aid, "judge", "define", "google"),
-                }, tenant="ws-cv")
-                _write_arena_manifest(home, "ws-cv", aid, None, raw=(
-                    '{"arena_id": "ar_dddddddddd", "tenant": "ws-cv", "target": "define", "created_at_ns": 7,'
-                    ' "candidates": [], "judge": {"task_id": "t_j1", "vendor": "google", "model": "gemini",'
-                    f' "cross_vendor": {raw_cv}}}}}'))
-                r = _client(_load_plugin_api("factonio_test_plugin_api_arena_cv")).get(
-                    "/api/plugins/factonio/cards?tenant=ws-cv")
-                self.assertEqual(r.status_code, 200, r.text)
-                self.assertNotIn("holdout", r.text.lower())
-                judge = r.json()["arenas"][0]["judge"]
-                self.assertEqual(judge, {"task_id": "t_j1", "status": "running", "vendor": "google",
-                                         "model": "gemini", "cross_vendor": expected})
-                self.assertIs(type(judge["cross_vendor"]), type(expected))
+        with isolated_hermes_home() as home:
+            aid = "ar_dddddddddd"
+            _seed_arena_cards(home / "kanban.db", time.time(), {
+                "t_j1": _arena_stamp(aid, "judge", "define", "google"),
+            }, tenant="ws-cv")
+            for raw_cv, expected in cases:
+                with self.subTest(cross_vendor=raw_cv):
+                    _write_arena_manifest(home, "ws-cv", aid, None, raw=(
+                        '{"arena_id": "ar_dddddddddd", "tenant": "ws-cv", "target": "define", "created_at_ns": 7,'
+                        ' "candidates": [], "judge": {"task_id": "t_j1", "vendor": "google", "model": "gemini",'
+                        f' "cross_vendor": {raw_cv}}}}}'))
+                    r = _api().get("/api/plugins/factonio/cards?tenant=ws-cv")
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertNotIn("holdout", r.text.lower())
+                    judge = r.json()["arenas"][0]["judge"]
+                    self.assertEqual(judge, {"task_id": "t_j1", "status": "running", "vendor": "google",
+                                             "model": "gemini", "cross_vendor": expected})
+                    self.assertIs(type(judge["cross_vendor"]), type(expected))
 
     def test_cards_arena_fields_reject_non_string_manifest_values(self):
         with isolated_hermes_home() as home:
@@ -1582,8 +1594,7 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
                 ' "repo": {"p": "holdout/r"}, "title": 1e309,'
                 ' "candidates": [{"slot": ["holdout"], "vendor": 1e309, "model": {"x": "holdout/m"}, "task_id": "t_c1"}],'
                 ' "judge": {"task_id": "t_j1", "vendor": ["holdout/v"], "label": 1e309, "cross_vendor": true}}'))
-            r = _client(_load_plugin_api("factonio_test_plugin_api_arena_typed")).get(
-                "/api/plugins/factonio/cards?tenant=ws-typed")
+            r = _api().get("/api/plugins/factonio/cards?tenant=ws-typed")
             self.assertEqual(r.status_code, 200, r.text)
             self.assertNotIn("holdout", r.text.lower())
             arena = r.json()["arenas"][0]
@@ -1615,7 +1626,7 @@ class TestTrailInformationBarrierApi(unittest.TestCase):
             )
             normal = trail.log_decision("merge", tenant="ws-t", phase="merge", actor="orchestrator", why="CI green",
                                         evidence={"pr": 7, "checks": ["unit", "lint"]})
-            client = _client(_load_plugin_api("factonio_test_plugin_api_trail_barrier"))
+            client = _api()
             base = "/api/plugins/factonio"
             listing = client.get(f"{base}/trail?tenant=ws-t")
             detail = client.get(f"{base}/trail/{leak['id']}")
@@ -1641,13 +1652,10 @@ _CP = "/api/plugins/factonio"
 _SHA = "ab" * 20
 
 
-def _cp_client(name: str):
-    return _client(_load_plugin_api(name))
-
-
 def _cp_register(home: Path, *, git_repo: bool = False) -> Path:
     from tests.test_local_publish_gate import _register
 
+    _fresh_kanban(home / "kanban.db")
     return _register(home, git_repo=git_repo)
 
 
@@ -1767,7 +1775,7 @@ class TestPublishPrApi(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _cp_register(home)
-            mod = _load_plugin_api("factonio_test_cp_publish_validation")
+            mod = _load_plugin_api()
             client = _client(mod)
             bad = [
                 None, [], "x",
@@ -1798,7 +1806,7 @@ class TestPublishPrApi(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _cp_register(home)
-            mod = _load_plugin_api("factonio_test_cp_publish_unverified")
+            mod = _load_plugin_api()
             client = _client(mod)
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")), \
                     mock.patch.object(sp, "run", side_effect=AssertionError("no subprocess")), \
@@ -1828,7 +1836,7 @@ class TestPublishPrApi(unittest.TestCase):
         with isolated_hermes_home() as home:
             _cp_register(home)
             self._verified(home)
-            mod = _load_plugin_api("factonio_test_cp_publish_verified")
+            mod = _load_plugin_api()
             client = _client(mod)
             published = {"ok": True, "published": True, "refused": False, "pr_number": 12,
                          "url": "https://github.com/acme/svc/pull/12", "head_sha": _SHA}
@@ -1863,7 +1871,7 @@ class TestPublishPrApi(unittest.TestCase):
             self._verified(home, sha=head)
             (repo / "new.txt").write_text("y\n", encoding="utf-8")
             _git(repo, "commit", "-q", "-am", "moved after verification")
-            client = _cp_client("factonio_test_cp_publish_drift")
+            client = _api()
             r = client.post(f"{_CP}/publish-pr", json={**self.OK, "expected_head_sha": head})
             self.assertEqual(r.status_code, 409, r.text)
             self.assertIn("drift", r.json()["detail"]["error"].lower())
@@ -1880,7 +1888,7 @@ class TestInvestigationReportApi(unittest.TestCase):
 
     def test_absent_present_truncated_and_scrubbed(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_report")
+            client = _api()
             r = client.get(f"{_CP}/workstreams/ws-inv/report")
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.json(), {"ok": True, "exists": False, "tenant": "ws-inv", "filename": "investigation.md",
@@ -1918,7 +1926,7 @@ class TestInvestigationReportApi(unittest.TestCase):
         import os as _os
 
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_report_confine")
+            client = _api()
             for tenant in ("..", ".hidden", "-x", "a..b", "holdout", "ws-holdout-1", "a%00b", "a%0Ab", "a b",
                            "x" * 129, "%2E%2E", "ws%5Cx", "ws~1"):
                 with self.subTest(tenant=tenant):
@@ -1950,7 +1958,7 @@ class TestInvestigationReportApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_report_dirfd")
+            client = _api()
             outside = home / "outside"
             (outside / "ws-a").mkdir(parents=True)
             (outside / "ws-a" / "investigation.md").write_text("OUTSIDE SECRET\n", encoding="utf-8")
@@ -1978,7 +1986,7 @@ class TestInvestigationReportApi(unittest.TestCase):
             (runs / "ws-a" / "investigation.md").write_text("inside\n", encoding="utf-8")
             self.assertEqual(client.get(f"{_CP}/workstreams/ws-a/report").json()["content"], "inside\n")
 
-            mod = _load_plugin_api("factonio_test_cp_report_swap")
+            mod = _load_plugin_api()
             real_open = _os.open
 
             def swapping_open(path, flags, *args, **kwargs):
@@ -1996,7 +2004,7 @@ class TestInvestigationReportApi(unittest.TestCase):
     def test_utf8_cap_path_redaction_and_post_redaction_cap(self):
         cap = 256 * 1024
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_report_utf8")
+            client = _api()
             run = self._runs(home) / "ws-u"
             run.mkdir(parents=True)
             report = run / "investigation.md"
@@ -2032,7 +2040,7 @@ class TestInvestigationReportApi(unittest.TestCase):
 
     def test_holdout_and_terminal_control_lines_redacted(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_report_ctrl")
+            client = _api()
             run = self._runs(home) / "ws-r"
             run.mkdir(parents=True)
             report = run / "investigation.md"
@@ -2060,7 +2068,7 @@ class TestInvestigationReportApi(unittest.TestCase):
             link = home.parent / "linked-home"
             link.symlink_to(real, target_is_directory=True)
             with mock.patch.dict(_os.environ, {"HERMES_HOME": str(link)}):
-                client = _cp_client("factonio_test_cp_report_home")
+                client = _api()
                 run = self._runs(link) / "ws-r"
                 run.mkdir(parents=True)
                 report = run / "investigation.md"
@@ -2082,7 +2090,7 @@ class TestInvestigationReportApi(unittest.TestCase):
 
     def test_ordinary_markdown_prose_preserved(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_report_prose")
+            client = _api()
             run = self._runs(home) / "ws-r"
             run.mkdir(parents=True)
             kept = ("# Investigation\n"
@@ -2106,7 +2114,7 @@ class TestHarnessAuditApi(unittest.TestCase):
         from tests.test_verify_harness import _commit_all, _index_fingerprint
 
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_harness")
+            client = _api()
             self.assertEqual(client.post(f"{_CP}/repos/acme-svc/harness/audit").status_code, 404)
             repo = _cp_register(home, git_repo=True)
             bootstrap_verify_harness("acme/svc")
@@ -2149,7 +2157,7 @@ class TestHarnessAuditApi(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _cp_register(home, git_repo=True)
-            client = _cp_client("factonio_test_cp_repos_ro")
+            client = _api()
             with mock.patch.object(sp, "run", side_effect=AssertionError("no subprocess")), \
                     mock.patch.object(sp, "Popen", side_effect=AssertionError("no subprocess")):
                 self.assertEqual(client.get(f"{_CP}/repos").status_code, 200)
@@ -2162,7 +2170,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _cp_register(home)
-            client = _cp_client("factonio_test_cp_panel")
+            client = _api()
             url = f"{_CP}/panels/evaluate"
             for payload in (None, [], {}, {"pr_number": 3, "branch": "feat/x"}, {"pr_number": True},
                             {"pr_number": "3"}, {"pr_number": 0}, {"pr_number": 2.0}, {"branch": ""},
@@ -2186,7 +2194,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
 
     def test_arena_evaluate_is_read_only_and_path_free(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_arena")
+            client = _api()
             url = f"{_CP}/arenas/evaluate"
             for payload in (None, [], {}, {"arena_id": "ar_1111111111", "spawn_judge": True}, {"arena_id": 5},
                             {"arena_id": "../ar_1"}, {"arena_id": "AR_11111111"}, {"tenant": "../x"},
@@ -2236,7 +2244,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
 
     def test_arena_evaluate_malformed_candidates_is_404_not_500(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_cp_arena_malformed")
+            client = _api()
             url = f"{_CP}/arenas/evaluate"
             for i, bad in enumerate((123, True, "c1", {"slot": "c1"})):
                 aid = f"ar_{i + 2}{i + 2}{i + 2}{i + 2}222222"
@@ -2257,9 +2265,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
 
 def _seed_archive_cards(db_path: Path, cards: list[tuple[str, str, str]]) -> None:
     """``(id, tenant, status)`` Factonio implement cards."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         for i, (card_id, tenant, status) in enumerate(cards):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) "
@@ -2273,7 +2279,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
 
     def test_validation_rejects_before_touching_kanban(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_archive_validation")
+            client = _api()
             url = f"{_CP}/workstreams/ws-a/archive"
             for body in (None, [], "x", 1, {}, {"confirmed": False}, {"confirmed": "true"}, {"confirmed": 1},
                          {"confirmed": True, "actor": "orchestrator"}, {"confirmed": True, "extra": 1},
@@ -2290,7 +2296,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
 
     def test_status_mapping_and_cards_disappear(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_archive_flow")
+            client = _api()
             board = home / "kanban.db"
             url = f"{_CP}/workstreams/ws-a/archive"
             r = client.post(url, json={"confirmed": True})
@@ -2322,7 +2328,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
 
     def test_corrupt_kanban_is_503_and_unchanged(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_archive_corrupt")
+            client = _api()
             board = home / "kanban.db"
             board.write_bytes(b"not sqlite" * 100)
             before = board.read_bytes()
@@ -2333,7 +2339,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
 
     def test_unreadable_kanban_path_is_503_without_host_paths(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_archive_dir")
+            client = _api()
             board = home / "kanban.db"
             for make in (board.mkdir, lambda: board.symlink_to(home / "missing-target.db")):
                 with self.subTest(make=make):
@@ -2350,7 +2356,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
 
     def test_holdout_text_is_scrubbed_from_responses(self):
         with isolated_hermes_home() as home:
-            client = _cp_client("factonio_test_archive_scrub")
+            client = _api()
             _seed_archive_cards(home / "kanban.db", [("t_holdout_x", "ws-a", "running")])
             r = client.post(f"{_CP}/workstreams/ws-a/archive", json={"confirmed": True})
             self.assertEqual(r.status_code, 409, r.text)
@@ -2563,8 +2569,6 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
 
 
 def _seed_unresolved_attention_db(db_path: Path, now_ts: float) -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
-
     rows = [
         # (id, title, status, skill, created offset, run metadata)
         ("t_i1", "[implement] Unit A", "done", "factonio:implement", 0, {"repo": "acme/api", "pr_number": 7}),
@@ -2577,7 +2581,7 @@ def _seed_unresolved_attention_db(db_path: Path, now_ts: float) -> None:
         ("t_arch", "[verify:diff] acme/api#10", "archived", "factonio:verify-diff", 60, {"verdict": "reject"}),
         ("t_arch_blk", "[implement] Archived", "archived", "factonio:implement", 61, None),
     ]
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         for tid, title, status, skill, offset, meta in rows:
             created = now_ts - 1000 + offset
             conn.execute(
@@ -2591,11 +2595,14 @@ def _seed_unresolved_attention_db(db_path: Path, now_ts: float) -> None:
                     " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                     (tid, created, created + 5, json.dumps(meta)),
                 )
-        conn.commit()
 
 
-class TestUnresolvedAttentionApi(unittest.TestCase):
+class TestUnresolvedAttentionApi(_SeededHome):
     """`counts.unresolved_attention` on `thread_cards`, `GET /cards` and `GET /status`."""
+
+    @classmethod
+    def seed_home(cls, home: Path, now_ts: float) -> None:
+        _seed_unresolved_attention_db(home / "kanban.db", now_ts)
 
     LEGACY_KEYS = ("running", "blocked", "triage", "ready", "done", "todo", "review",
                    "rejected", "inconclusive", "attention", "total")
@@ -2613,22 +2620,18 @@ class TestUnresolvedAttentionApi(unittest.TestCase):
     def test_thread_cards_and_empty_db(self):
         from factonio import metrics
 
-        with isolated_hermes_home() as home:
-            self.assertEqual(metrics.thread_cards(home / "missing.db")["counts"]["unresolved_attention"], 0)
-            _seed_unresolved_attention_db(home / "kanban.db", time.time())
-            self._assert_counts(metrics.thread_cards(home / "kanban.db")["counts"])
+        self.assertEqual(metrics.thread_cards(self.home / "missing.db")["counts"]["unresolved_attention"], 0)
+        self._assert_counts(metrics.thread_cards(self.home / "kanban.db")["counts"])
 
     def test_status_and_cards_endpoints_expose_unresolved_attention(self):
-        with isolated_hermes_home() as home:
-            _seed_unresolved_attention_db(home / "kanban.db", time.time())
-            client = _client(_load_plugin_api("factonio_test_plugin_api_unresolved_attention"))
-            r_status = client.get("/api/plugins/factonio/status")
-            self.assertEqual(r_status.status_code, 200, r_status.text)
-            self._assert_counts(r_status.json()["counts"])
-            r_cards = client.get("/api/plugins/factonio/cards?tenant=ws-ua")
-            self.assertEqual(r_cards.status_code, 200, r_cards.text)
-            self._assert_counts(r_cards.json()["counts"])
-            self.assertNotIn("t_arch", {c["id"] for c in r_cards.json()["cards"]})
+        client = _api()
+        r_status = client.get("/api/plugins/factonio/status")
+        self.assertEqual(r_status.status_code, 200, r_status.text)
+        self._assert_counts(r_status.json()["counts"])
+        r_cards = client.get("/api/plugins/factonio/cards?tenant=ws-ua")
+        self.assertEqual(r_cards.status_code, 200, r_cards.text)
+        self._assert_counts(r_cards.json()["counts"])
+        self.assertNotIn("t_arch", {c["id"] for c in r_cards.json()["cards"]})
 
     def test_unresolved_attention_adds_no_sql_queries(self):
         from unittest import mock
@@ -2651,26 +2654,18 @@ class TestUnresolvedAttentionApi(unittest.TestCase):
                 result = metrics.thread_cards(db_path)
             return statements, result["counts"]["unresolved_attention"]
 
-        with isolated_hermes_home() as home:
-            _seed_unresolved_attention_db(home / "kanban.db", time.time())
-            with_count, value = traced_run(home / "kanban.db")
-            with mock.patch.object(cards_mod, "_unresolved_attention_count", return_value=0):
-                without_count, stub = traced_run(home / "kanban.db")
-            self.assertEqual((value, stub), (3, 0))
-            self.assertTrue(with_count)
-            self.assertEqual(with_count, without_count)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        with_count, value = traced_run(self.home / "kanban.db")
+        with mock.patch.object(cards_mod, "_unresolved_attention_count", return_value=0):
+            without_count, stub = traced_run(self.home / "kanban.db")
+        self.assertEqual((value, stub), (3, 0))
+        self.assertTrue(with_count)
+        self.assertEqual(with_count, without_count)
 
 
 def _seed_session_scope_cards(db_path: Path, cards: list[tuple[str, str, str, str, str | None]],
                               subs: list[tuple[str, str]]) -> None:
     """``(id, assignee, status, tenant, session_id)`` cards plus ``(task_id, chat_id)`` notify subscriptions."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(db_path=db_path) as conn:
+    with _kanban_conn(db_path) as conn:
         for i, (card_id, assignee, status, tenant, session_id) in enumerate(cards):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at) "
@@ -2685,7 +2680,7 @@ def _seed_session_scope_cards(db_path: Path, cards: list[tuple[str, str, str, st
             )
 
 
-class TestCardsStrictSessionScope(unittest.TestCase):
+class TestCardsStrictSessionScope(_SeededHome):
     """`GET /cards?session_id=` never leaks another session's live workstream."""
 
     CARDS = [
@@ -2705,42 +2700,42 @@ class TestCardsStrictSessionScope(unittest.TestCase):
     ]
     SUBS = [("t_sub_arch", "sess_sub_old"), ("t_sub_live", "sess_sub_live"), ("t_sub_foreign", "sess_sub_foreign")]
 
+    @classmethod
+    def seed_home(cls, home: Path, now_ts: float) -> None:
+        _seed_session_scope_cards(home / "kanban.db", cls.CARDS, cls.SUBS)
+
     def _scoped_ids(self, client, session_id):
         r = client.get("/api/plugins/factonio/cards", params={"session_id": session_id})
         self.assertEqual(r.status_code, 200, r.text)
         return sorted(c["id"] for c in r.json()["cards"]), r.json()["counts"]["total"]
 
     def test_archived_and_foreign_tasks_never_seed_a_tenant(self):
-        with isolated_hermes_home() as home:
-            _seed_session_scope_cards(home / "kanban.db", self.CARDS, self.SUBS)
-            client = _client(_load_plugin_api("factonio_test_strict_session_scope"))
-            for session_id in ("sess_old", "sess_other", "sess_sub_old", "sess_sub_foreign", "sess_unknown"):
-                with self.subTest(session_id=session_id):
-                    self.assertEqual(self._scoped_ids(client, session_id), ([], 0))
-            # Live Factonio cards keep direct, tenant-sibling and subscription discovery.
-            self.assertEqual(self._scoped_ids(client, "sess_new"), (["t_new"], 1))
-            self.assertEqual(self._scoped_ids(client, "sess_b"), (["t_fact"], 1))
-            self.assertEqual(self._scoped_ids(client, "sess_sub_live"), (["t_sub_live", "t_sub_sib"], 2))
-            self.assertEqual(self._scoped_ids(client, "sess_z"), (["t_sub_live", "t_sub_sib"], 2))
+        client = _api()
+        for session_id in ("sess_old", "sess_other", "sess_sub_old", "sess_sub_foreign", "sess_unknown"):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(self._scoped_ids(client, session_id), ([], 0))
+        # Live Factonio cards keep direct, tenant-sibling and subscription discovery.
+        self.assertEqual(self._scoped_ids(client, "sess_new"), (["t_new"], 1))
+        self.assertEqual(self._scoped_ids(client, "sess_b"), (["t_fact"], 1))
+        self.assertEqual(self._scoped_ids(client, "sess_sub_live"), (["t_sub_live", "t_sub_sib"], 2))
+        self.assertEqual(self._scoped_ids(client, "sess_z"), (["t_sub_live", "t_sub_sib"], 2))
 
     def test_blank_session_id_fails_closed_but_omitted_lists_all(self):
-        with isolated_hermes_home() as home:
-            _seed_session_scope_cards(home / "kanban.db", self.CARDS, self.SUBS)
-            client = _client(_load_plugin_api("factonio_test_strict_session_blank"))
-            for blank in ("", " ", "\t \n"):
-                with self.subTest(session_id=blank):
-                    self.assertEqual(self._scoped_ids(client, blank), ([], 0))
-            r_all = client.get("/api/plugins/factonio/cards")
-            self.assertEqual(r_all.status_code, 200, r_all.text)
-            self.assertEqual(
-                sorted(c["id"] for c in r_all.json()["cards"]),
-                ["t_fact", "t_new", "t_sub_foreign_sib", "t_sub_live", "t_sub_new", "t_sub_sib"],
-            )
-            # A padded session ID scopes to the trimmed ID.
-            self.assertEqual(self._scoped_ids(client, "  sess_new "), (["t_new"], 1))
+        client = _api()
+        for blank in ("", " ", "\t \n"):
+            with self.subTest(session_id=blank):
+                self.assertEqual(self._scoped_ids(client, blank), ([], 0))
+        r_all = client.get("/api/plugins/factonio/cards")
+        self.assertEqual(r_all.status_code, 200, r_all.text)
+        self.assertEqual(
+            sorted(c["id"] for c in r_all.json()["cards"]),
+            ["t_fact", "t_new", "t_sub_foreign_sib", "t_sub_live", "t_sub_new", "t_sub_sib"],
+        )
+        # A padded session ID scopes to the trimmed ID.
+        self.assertEqual(self._scoped_ids(client, "  sess_new "), (["t_new"], 1))
 
 
-class TestCardsSessionAndTenantEdges(unittest.TestCase):
+class TestCardsSessionAndTenantEdges(_SeededHome):
     """`session_id` stays enforced next to `tenant`, and blank tenants never seed a session scope."""
 
     CARDS = [
@@ -2751,6 +2746,10 @@ class TestCardsSessionAndTenantEdges(unittest.TestCase):
         ("t_blank_r", "factonio", "running", "   ", "sess_r"),
     ]
 
+    @classmethod
+    def seed_home(cls, home: Path, now_ts: float) -> None:
+        _seed_session_scope_cards(home / "kanban.db", cls.CARDS, [])
+
     def _get(self, client, **params):
         r = client.get("/api/plugins/factonio/cards", params=params)
         self.assertEqual(r.status_code, 200, r.text)
@@ -2758,36 +2757,694 @@ class TestCardsSessionAndTenantEdges(unittest.TestCase):
         return sorted(c["id"] for c in body["cards"]), body
 
     def test_session_id_and_tenant_are_both_enforced(self):
-        with isolated_hermes_home() as home:
-            _seed_session_scope_cards(home / "kanban.db", self.CARDS, [])
-            client = _client(_load_plugin_api("factonio_test_session_and_tenant"))
-            ids, body = self._get(client, session_id="sess_a", tenant="ws-b")
-            self.assertEqual(ids, [])
-            self.assertEqual(body["counts"]["total"], 0)
-            self.assertEqual(body["workstreams"], {}, "a foreign tenant's context must not ride along")
-            self.assertEqual(body["arenas"], [])
-            self.assertEqual(self._get(client, session_id="sess_a", tenant="ws-a")[0], ["t_a"])
-            # A blank session_id fails closed even next to a tenant.
-            ids, body = self._get(client, session_id="  ", tenant="ws-a")
-            self.assertEqual((ids, body["workstreams"], body["arenas"]), ([], {}, []))
-            # Without session_id, tenant alone keeps its Dashboard contract.
-            ids, body = self._get(client, tenant="ws-b")
-            self.assertEqual(ids, ["t_b"])
-            self.assertIn("ws-b", body["workstreams"])
+        client = _api()
+        ids, body = self._get(client, session_id="sess_a", tenant="ws-b")
+        self.assertEqual(ids, [])
+        self.assertEqual(body["counts"]["total"], 0)
+        self.assertEqual(body["workstreams"], {}, "a foreign tenant's context must not ride along")
+        self.assertEqual(body["arenas"], [])
+        self.assertEqual(self._get(client, session_id="sess_a", tenant="ws-a")[0], ["t_a"])
+        # A blank session_id fails closed even next to a tenant.
+        ids, body = self._get(client, session_id="  ", tenant="ws-a")
+        self.assertEqual((ids, body["workstreams"], body["arenas"]), ([], {}, []))
+        # Without session_id, tenant alone keeps its Dashboard contract.
+        ids, body = self._get(client, tenant="ws-b")
+        self.assertEqual(ids, ["t_b"])
+        self.assertIn("ws-b", body["workstreams"])
 
     def test_blank_tenant_never_seeds_cross_session_siblings(self):
-        with isolated_hermes_home() as home:
-            _seed_session_scope_cards(home / "kanban.db", self.CARDS, [])
-            client = _client(_load_plugin_api("factonio_test_blank_tenant_seed"))
-            self.assertEqual(self._get(client, session_id="sess_q")[0], ["t_blank_q"])
-            self.assertEqual(self._get(client, session_id="sess_r")[0], ["t_blank_r"])
+        client = _api()
+        self.assertEqual(self._get(client, session_id="sess_q")[0], ["t_blank_q"])
+        self.assertEqual(self._get(client, session_id="sess_r")[0], ["t_blank_r"])
 
     def test_status_tool_with_explicit_tenant_ignores_the_calling_session(self):
-        with isolated_hermes_home() as home:
-            _seed_session_scope_cards(home / "kanban.db", self.CARDS, [])
-            from factonio import agent_tools
+        from factonio import agent_tools
 
-            res = agent_tools._tool_status({"tenant": "ws-b"}, session_id="sess_a")
-            self.assertEqual([c["id"] for c in res["cards"]], ["t_b"])
-            res = agent_tools._tool_status({}, session_id="sess_a")
-            self.assertEqual([c["id"] for c in res["cards"]], ["t_a"])
+        res = agent_tools._tool_status({"tenant": "ws-b"}, session_id="sess_a")
+        self.assertEqual([c["id"] for c in res["cards"]], ["t_b"])
+        res = agent_tools._tool_status({}, session_id="sess_a")
+        self.assertEqual([c["id"] for c in res["cards"]], ["t_a"])
+
+
+# --- Units, unified Retries and read-only Workstream closure (metrics, Dashboard API, repo registry) -------
+
+IMPL_SKILLS = json.dumps(["factonio:implement"])
+
+
+def _unit_body(unit: str | None, extra: str = "") -> str:
+    return (f"- Unit: `{unit}`\n" if unit is not None else "") + extra + "Implement the thing.\n"
+
+
+def _seed_unit_cards(db: Path, cards: list[dict[str, Any]], now: float) -> None:
+    """Implement cards: ``{id, tenant, status, unit|body, runs: [metadata...], created, failures}``."""
+    with _kanban_conn(db) as conn:
+        for i, c in enumerate(cards):
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body,"
+                " consecutive_failures, result) VALUES (?, ?, 'factonio', ?, ?, 'sess_u', ?, ?, ?, ?, ?)",
+                (c["id"], c.get("title", f"[implement] {c['id']}"), c.get("status", "done"), c.get("tenant", "ws-u"),
+                 c.get("skills", IMPL_SKILLS), c.get("created", now - 5000 + i),
+                 c.get("body", _unit_body(c.get("unit"))), c.get("failures", 0), c.get("result")),
+            )
+            for meta in c.get("runs", []):
+                conn.execute(
+                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                    " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                    (c["id"], now - 4000, now - 3900, json.dumps(meta)),
+                )
+
+
+def _pr_meta(number: int, repo: str = "acme/api") -> dict[str, Any]:
+    return {"repo": repo, "pr_number": number}
+
+
+class TestThreadCardUnitFields(unittest.TestCase):
+    def test_cards_carry_unit_and_retries_without_breaking_legacy(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [
+                {"id": "t_a", "unit": "auth-flow", "runs": [{}, {}, {}]},
+                {"id": "t_legacy", "body": "plain legacy body\n", "runs": [{}]},
+                {"id": "t_bad", "body": "- Unit: `Bad Slug`\n"},
+                {"id": "t_conflict", "body": "- Unit: `a`\n- Unit: `b`\n"},
+                {"id": "t_hold", "body": "- Unit: `holdout`\n", "runs": [{}, {}]},
+            ], now)
+            cards = {c["id"]: c for c in metrics.thread_cards(db, tenant="ws-u")["cards"]}
+            self.assertEqual((cards["t_a"]["unit"], cards["t_a"]["retries"], cards["t_a"]["runs"]), ("auth-flow", 2, 3))
+            self.assertEqual((cards["t_legacy"]["unit"], cards["t_legacy"]["retries"]), (None, 0))
+            self.assertEqual((cards["t_bad"]["unit"], cards["t_bad"]["retries"]), (None, 0))
+            self.assertIsNone(cards["t_conflict"]["unit"])
+            self.assertEqual((cards["t_hold"]["unit"], cards["t_hold"]["retries"]), (None, 1))
+
+    def test_cards_api_surfaces_unit_and_workstream_units(self):
+        now = time.time()
+        with isolated_hermes_home() as home:
+            _seed_unit_cards(home / "kanban.db", [{"id": "t_a", "unit": "u1", "runs": [{}, {}]}], now)
+            client = _api()
+            body = client.get("/api/plugins/factonio/cards?tenant=ws-u").json()
+            self.assertEqual(body["cards"][0]["unit"], "u1")
+            self.assertEqual(body["cards"][0]["retries"], 1)
+            ws = body["workstreams"]["ws-u"]
+            self.assertEqual(ws["units"]["u1"]["retries"], 1)
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (False, None))
+
+
+class TestWorkstreamUnitProjection(unittest.TestCase):
+    REPOS = {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_retries": 2, "max_fix_rounds": 5}}
+
+    def _merge(self, number: int, tenant: str = "ws-u") -> None:
+        from factonio import trail
+
+        trail.log_decision("merge_pr", tenant=tenant, repo_slug="acme/api", phase="merge",
+                           evidence={"pr_number": number}, result="merged")
+
+    def test_units_unify_repeat_build_cards_and_runs(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, self.REPOS, None)
+            _seed_unit_cards(db, [
+                {"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]},
+                {"id": "t_2", "unit": "auth", "status": "archived", "runs": [_pr_meta(7), {}]},
+                {"id": "t_3", "unit": "auth", "status": "cancelled"},  # never ran: excluded
+                {"id": "t_4", "unit": "billing", "status": "running", "runs": [_pr_meta(8)]},
+                {"id": "t_5", "body": "legacy\n", "runs": [_pr_meta(9)]},
+            ], now)
+            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            self.assertEqual((ws["max_fix_rounds"], ws["max_retries"]), (2, 2))
+            self.assertEqual(set(ws["units"]), {"auth", "billing"})
+            self.assertEqual(ws["units"]["auth"], {
+                "card_ids": ["t_1", "t_2"], "card_count": 2, "run_count": 3, "executions": 3, "retries": 2,
+                "max_retries": 2, "retries_remaining": 0, "budget_exhausted": True,
+            })
+            self.assertEqual(
+                {k: ws["units"]["billing"][k] for k in ("retries", "retries_remaining", "budget_exhausted")},
+                {"retries": 0, "retries_remaining": 2, "budget_exhausted": False},
+            )
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (False, None))
+
+    def test_closed_when_every_unit_merged_and_nothing_active(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, self.REPOS, None)
+            _seed_unit_cards(db, [
+                {"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]},
+                {"id": "t_2", "body": "legacy\n", "runs": [_pr_meta(9)]},
+            ], now)
+            self._merge(7)
+            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (False, None))  # PR 9 not merged yet
+            self._merge(9)
+            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
+            self.assertEqual(ws["units"]["auth"]["retries"], 0)
+
+    def test_no_stamps_no_units_and_read_only(self):
+        from factonio import metrics, trail
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [{"id": "t_1", "body": "legacy\n", "runs": [{}]}], now)
+            before = db.read_bytes()
+            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            self.assertEqual((ws["units"], ws["closed"], ws["max_retries"]), ({}, False, None))
+            self.assertEqual(db.read_bytes(), before)
+            self.assertFalse(trail.trail_db_path().exists())
+            self.assertFalse((home / "config.yaml").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
+
+    def test_unreadable_tenant_query_fails_closed(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, self.REPOS, None)
+            _seed_unit_cards(db, [{"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]}], now)
+            self._merge(7)
+            for state in ("unreadable", "missing"):
+                with self.subTest(state=state), \
+                        mock.patch("factonio.metrics.cards.query_tenant_cards", return_value=(state, [], {})):
+                    ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+                    self.assertEqual((ws["closed"], ws["closed_reason"], ws["units"]), (False, None, {}))
+            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
+
+    def test_closure_and_merges_independent_of_card_page(self):
+        from factonio import metrics, trail
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [
+                {"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]},
+                {"id": "t_2", "unit": "billing", "runs": [_pr_meta(8)]},
+                {"id": "t_3", "unit": "search", "runs": [_pr_meta(9)]},
+            ], now)
+            for number in (7, 8, 9):  # tenant-less rows: correlated only through a card's PR
+                trail.log_decision("merge_pr", repo_slug="acme/api", phase="merge",
+                                   evidence={"pr_number": number}, result="merged")
+            expected = [{"repo": "acme/api", "number": n} for n in (7, 8, 9)]
+            for limit in (1, 2, 100):
+                with self.subTest(limit=limit):
+                    out = metrics.thread_cards(db, tenant="ws-u", limit=limit)
+                    self.assertEqual(len(out["cards"]), min(limit, 3))
+                    ws = out["workstreams"]["ws-u"]
+                    self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
+                    self.assertEqual(sorted(ws["merged_prs"], key=lambda m: m["number"]), expected)
+                    self.assertEqual(set(ws["units"]), {"auth", "billing", "search"})
+
+    def test_retry_limit_independent_of_card_page(self):
+        now = time.time()
+        stamp = "- Repository: `acme/api` (`/src/api`)\n"
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_retries": 2}}, None)
+            _seed_unit_cards(db, [
+                {"id": "t_1", "tenant": "ws-retry", "unit": "auth", "runs": [_pr_meta(10), _pr_meta(10)]},
+                {"id": "t_2", "tenant": "ws-retry", "unit": "auth", "runs": [_pr_meta(10)]},
+                {"id": "t_3", "tenant": "ws-retry", "status": "blocked", "body": _unit_body("auth", stamp)},
+            ], now)
+            client = _api()
+            for limit in (1, 100):
+                with self.subTest(limit=limit):
+                    body = client.get(f"/api/plugins/factonio/cards?tenant=ws-retry&limit={limit}").json()
+                    self.assertEqual(body["cards"][0]["id"], "t_3")
+                    self.assertIsNone(body["cards"][0]["pr"])
+                    ws = body["workstreams"]["ws-retry"]
+                    self.assertEqual((ws["max_retries"], ws["max_fix_rounds"]), (2, 2))
+                    auth = ws["units"]["auth"]
+                    self.assertEqual((auth["executions"], auth["retries"]), (4, 3))
+                    self.assertEqual((auth["max_retries"], auth["retries_remaining"], auth["budget_exhausted"]),
+                                     (2, 0, True))
+
+    def test_local_target_retry_limit_independent_of_card_page(self):
+        from factonio import metrics
+
+        now = time.time()
+        handoff = {"publish_policy": "ask", "repo": "acme/api", "branch": "feat/auth",
+                   "base_branch": "main", "head_sha": "a" * 40}
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_fix_rounds": 7}}, None)
+            _seed_unit_cards(db, [
+                {"id": "t_local", "tenant": "zz-local", "unit": "auth", "runs": [handoff], "created": now - 500},
+                {"id": "t_newer", "tenant": "zz-local", "body": "Plain follow-up.\n", "created": now - 100},
+            ], now)
+            before = db.read_bytes()
+            pages = {limit: metrics.thread_cards(db, tenant="zz-local", limit=limit) for limit in (1, 100)}
+            self.assertEqual([c["id"] for c in pages[1]["cards"]], ["t_newer"])
+            local = {c["id"]: c for c in pages[100]["cards"]}["t_local"]
+            self.assertIsNone(local["pr"])
+            self.assertEqual(local["local_target"]["repo"], "acme/api")
+            ws = pages[1]["workstreams"]["zz-local"]
+            self.assertEqual(ws, pages[100]["workstreams"]["zz-local"])
+            self.assertEqual((ws["max_fix_rounds"], ws["max_retries"], ws["units"]["auth"]["max_retries"]), (7, 7, 7))
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_snapshot_rows_keep_both_card_targets(self):
+        from factonio.metrics import cards as metric_cards
+
+        now = time.time()
+        handoff = {"repo": "acme/api", "branch": "feat/x", "head_sha": "b" * 40}
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [
+                {"id": "t_pr", "tenant": "zz-t", "runs": [_pr_meta(7)]},
+                {"id": "t_loc", "tenant": "zz-t", "runs": [handoff]},
+            ], now)
+            snapshot = metric_cards._tenant_snapshot(db, "zz-t", "factonio")
+            assert snapshot is not None
+            rows = {r["id"]: r for r in snapshot[0]}
+            self.assertEqual((rows["t_pr"]["pr"]["number"], rows["t_pr"]["local_target"]), (7, None))
+            self.assertIsNone(rows["t_loc"]["pr"])
+            self.assertEqual(rows["t_loc"]["local_target"]["head_sha"], "b" * 40)
+
+    def test_investigation_mode_and_closure_independent_of_card_page(self):
+        from factonio import metrics, trail
+
+        now = time.time()
+        define = json.dumps(["factonio:define"])
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            report = home / "plugin-data" / "factonio" / "runs" / "ws-inv" / "investigation.md"
+            report.parent.mkdir(parents=True)
+            report.write_text("# Findings\n", encoding="utf-8")
+            _seed_unit_cards(db, [
+                {"id": "t_old", "tenant": "ws-inv", "skills": define, "title": "[define] [investigate] why slow",
+                 "body": "- Mode: `investigate`\nInvestigate.\n", "created": now - 500},
+                {"id": "t_new", "tenant": "ws-inv", "skills": define, "title": "[define] follow-up",
+                 "body": "Plain follow-up.\n", "created": now - 100},
+            ], now)
+            pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
+            self.assertEqual([c["id"] for c in pages[1]["cards"]], ["t_new"])
+            self.assertEqual(len(pages[100]["cards"]), 2)
+            ws = pages[1]["workstreams"]["ws-inv"]
+            self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
+            self.assertEqual((ws["kind"], ws["read_only"], ws["report_path"], ws["report_exists"]),
+                             ("investigate", True, str(report), True))
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "investigation_complete"))
+            self.assertEqual(pages[1]["cards"][0]["workstream_kind"], "investigate")
+
+            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"kind": "feature"})
+            pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
+            ws = pages[1]["workstreams"]["ws-inv"]
+            self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
+            self.assertEqual((ws["kind"], ws["read_only"], ws["report_path"], ws["report_exists"]),
+                             ("feature", False, None, False))
+            self.assertFalse(ws["closed"])
+
+    def test_retry_limit_from_body_repository_stamp_only(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, {"acme-api": {"repo": "acme/api", "max_retries": 3}}, None)
+            _seed_unit_cards(db, [
+                {"id": "t_1", "tenant": "ws-x", "unit": "auth", "body": _unit_body("auth", "- Repository: `acme/api`\n")},
+                {"id": "t_2", "tenant": "ws-x", "body": "- Repository: `ghost/nope`\n"},
+                {"id": "t_3", "tenant": "ws-x", "body": "Repository: `acme/api` mentioned in prose\n"},
+            ], now)
+            for limit in (1, 100):
+                ws = metrics.thread_cards(db, tenant="ws-x", limit=limit)["workstreams"]["ws-x"]
+                self.assertEqual(ws["max_retries"], 3)
+            _seed_unit_cards(db, [{"id": "t_9", "tenant": "ws-y", "body": "- Repository: `ghost/nope`\n"}], now)
+            self.assertIsNone(metrics.thread_cards(db, tenant="ws-y")["workstreams"]["ws-y"]["max_retries"])
+
+    def test_missing_db_for_queried_tenant(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            db = home / "nope" / "kanban.db"
+            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            self.assertEqual((ws["closed"], ws["units"]), (False, {}))
+            self.assertFalse(db.parent.exists())
+
+    def test_retry_limit_precedence_and_fail_closed(self):
+        from factonio import metrics
+
+        now = time.time()
+        cases = [
+            ({"max_retries": 4, "max_fix_rounds": 2}, None, 4),
+            ({"max_fix_rounds": 2}, None, 2),
+            ({}, {"default_max_retries": 6, "default_max_fix_rounds": 2}, 6),
+            ({}, {"default_max_fix_rounds": 2}, 2),
+            ({"max_retries": None, "max_fix_rounds": 2}, None, None),
+            ({"max_retries": 0}, None, None),
+            ({}, {"default_max_retries": "x", "default_max_fix_rounds": 2}, None),
+        ]
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [{"id": "t_1", "unit": "auth", "runs": [_pr_meta(7), {}]}], now)
+            for overrides, settings, expected in cases:
+                with self.subTest(overrides=overrides, settings=settings):
+                    (home / "config.yaml").unlink(missing_ok=True)
+                    _write_registry(home, {"acme-api": {"repo": "acme/api", **overrides}}, settings)
+                    ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+                    self.assertEqual((ws["max_fix_rounds"], ws["max_retries"]), (expected, expected))
+                    unit = ws["units"]["auth"]
+                    self.assertEqual(unit["max_retries"], expected)
+                    if expected is None:
+                        self.assertEqual((unit["retries_remaining"], unit["budget_exhausted"]), (None, None))
+
+    def test_corrupt_config_fails_closed(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+            (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
+            _seed_unit_cards(db, [{"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]}], now)
+            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            self.assertEqual((ws["max_fix_rounds"], ws["max_retries"], ws["units"]["auth"]["max_retries"]),
+                             (None, None, None))
+            self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), "plugins: [unclosed\n")
+
+
+class TestReworkUnits(unittest.TestCase):
+    def test_repeat_build_cards_count_as_unit_retries(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [
+                {"id": "t_a1", "unit": "auth", "runs": [{}]},
+                {"id": "t_a2", "unit": "auth", "runs": [{}, {}]},
+                {"id": "t_b1", "tenant": "ws-v", "unit": "auth", "runs": [{}]},  # same slug, other tenant
+                {"id": "t_l1", "body": "legacy\n", "runs": [{}]},
+                {"id": "t_l2", "body": "legacy\n"},  # never ran: not a Unit
+                {"id": "t_s1", "unit": "solo", "status": "todo"},  # stamped but never ran: not counted
+            ], now)
+            rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
+            self.assertEqual(rework, {
+                "avg_runs_per_implement_card": round(5 / 4, 2),
+                "cards_with_rework": 1,
+                "first_pass_rate": round(2 / 3, 3),
+                "units_total": 3,
+                "units_with_retries": 1,
+                "total_retries": 2,
+                "avg_retries_per_unit": round(2 / 3, 2),
+                "avg_executions_per_unit": round(5 / 3, 2),
+            })
+
+    def test_legacy_only_board_matches_per_card_counts(self):
+        from factonio import metrics
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [
+                {"id": "t_1", "body": "x\n", "runs": [{}, {}]},
+                {"id": "t_2", "body": "x\n", "runs": [{}]},
+                {"id": "t_3", "body": "x\n"},
+            ], now)
+            rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
+            self.assertEqual((rework["avg_runs_per_implement_card"], rework["cards_with_rework"],
+                              rework["first_pass_rate"]), (1.5, 1, 0.5))
+            self.assertEqual((rework["units_total"], rework["total_retries"]), (2, 1))
+
+    def test_queued_repeat_build_cards_count_as_one_unit_with_a_retry(self):
+        from factonio import metrics
+
+        now = time.time()
+        cases = [
+            ([{"id": "t_q1", "unit": "auth", "status": "ready"}, {"id": "t_q2", "unit": "auth", "status": "ready"}],
+             {"units_total": 1, "units_with_retries": 1, "total_retries": 1, "cards_with_rework": 1,
+              "avg_executions_per_unit": 2, "avg_runs_per_implement_card": None}),
+            ([{"id": "t_q1", "unit": "auth", "status": "ready"}],
+             {"units_total": 0, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0,
+              "avg_executions_per_unit": None}),
+            ([{"id": "t_c1", "unit": "auth", "status": "cancelled"}, {"id": "t_q2", "unit": "auth", "status": "ready"}],
+             {"units_total": 0, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0}),
+        ]
+        for cards, expected in cases:
+            with self.subTest(cards=[c["id"] for c in cards]), isolated_hermes_home() as home:
+                db = home / "kanban.db"
+                _seed_unit_cards(db, cards, now)
+                rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
+                self.assertEqual({k: rework[k] for k in expected}, expected)
+                units = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]["units"]
+                self.assertEqual(sum(u["retries"] for u in units.values()), rework["total_retries"])
+
+    def test_empty_board_has_additive_keys(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            rework = metrics.compute_metrics(home / "kanban.db", range_key="all")["rework"]
+            self.assertEqual(rework, {
+                "avg_runs_per_implement_card": None, "cards_with_rework": 0, "first_pass_rate": None,
+                "units_total": 0, "units_with_retries": 0, "total_retries": 0,
+                "avg_retries_per_unit": None, "avg_executions_per_unit": None,
+            })
+
+
+class TestLayerACanonicalKeys(unittest.TestCase):
+    def _rows(self, evidence: dict[str, Any]) -> list[dict[str, Any]]:
+        from factonio import metrics
+        from factonio.metrics import kpi
+
+        row = {"decision": "spawn_verify", "tenant": "ws", "evidence": {"blackbox_mode": "layer_a_deterministic",
+                                                                         **evidence}}
+        with mock.patch.object(metrics, "query_decisions", return_value=[row]):
+            return kpi._layer_a_rows(tenant=None, since=None, trail_db=None)
+
+    def test_rows_skip_canonical_behavior_task(self):
+        self.assertEqual(len(self._rows({"verify_code_task_id": "t_d"})), 1)
+        self.assertEqual(self._rows({"verify_code_task_id": "t_d", "verify_behavior_task_id": "t_b"}), [])
+        self.assertEqual(self._rows({"verify_diff_task_id": "t_d", "verify_blackbox_task_id": "t_b"}), [])
+
+    def test_row_verified_and_diff_cards_read_canonical_keys(self):
+        from factonio.metrics import kpi
+
+        sha = "a" * 40
+        card = {"id": "t_d", "title": "[verify:diff] x", "assignee": "factonio", "tenant": "ws",
+                "skills": json.dumps(["factonio:verify-diff"]), "result": None,
+                "body": f"- Local branch target: `feat` (base=`main`, head=`{sha}`)\n"}
+        receipt = {"ran": True, "ok": True}
+        base = {"layer_a_receipt": receipt, "branch": "feat", "base_branch": "main", "head_sha": sha,
+                "_row_tenant": "ws"}
+        diff_cards = {"t_d": card}
+        self.assertTrue(kpi._layer_a_row_verified({**base, "verify_code_task_id": "t_d"}, diff_cards))
+        self.assertTrue(kpi._layer_a_row_verified({**base, "verify_diff_task_id": "t_d"}, diff_cards))
+        self.assertFalse(kpi._layer_a_row_verified({**base, "verify_code_task_id": "t_x"}, diff_cards))
+        for key in ("behavior_card_id", "blackbox_card_id"):
+            self.assertFalse(kpi._layer_a_row_verified({**base, "verify_code_task_id": "t_d", key: "t_b"},
+                                                       diff_cards), key)
+        self.assertTrue(kpi._in_assignee_scope({"verify_code_task_id": "t_d"}, diff_cards, "factonio"))
+        self.assertFalse(kpi._in_assignee_scope({"verify_code_task_id": "t_d"}, diff_cards, "other"))
+
+    def test_diff_card_lookup_by_canonical_id(self):
+        from factonio.metrics import kpi
+
+        now = time.time()
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            _seed_unit_cards(db, [{"id": "t_d", "body": "x\n"}, {"id": "t_e", "body": "y\n"}], now)
+            found = kpi._layer_a_diff_cards(db, [{"verify_code_task_id": "t_d"}, {"verify_diff_task_id": "t_e"},
+                                                 {"verify_code_task_id": ""}, {"verify_code_task_id": 5}])
+            self.assertEqual(set(found), {"t_d", "t_e"})
+
+
+class TestDashboardRetryLimitsAndBuildPhase(unittest.TestCase):
+    def _repos(self, home: Path, repos: dict, settings: dict | None) -> dict:
+        _write_registry(home, repos, settings)
+        return _api().get("/api/plugins/factonio/repos").json()
+
+    def test_repo_defaults_and_serialized_limits(self):
+        repos = {
+            "a": {"repo": "acme/a", "max_retries": 7, "max_fix_rounds": 2},
+            "b": {"repo": "acme/b", "max_fix_rounds": 2},
+            "c": {"repo": "acme/c"},
+            "d": {"repo": "acme/d", "max_retries": 0, "max_fix_rounds": 2},
+        }
+        with isolated_hermes_home() as home:
+            body = self._repos(home, repos, {"default_max_retries": 5, "default_max_fix_rounds": 4})
+            self.assertEqual(set(body["defaults"]), {
+                "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "design_provider", "design_approval",
+                "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
+            })
+            self.assertEqual(body["defaults"]["max_fix_rounds"], 5)
+            got = {r["slug"]: r["max_fix_rounds"] for r in body["repos"]}
+            self.assertEqual(got, {"a": 7, "b": 2, "c": 5, "d": None})
+
+    def test_invalid_and_corrupt_defaults_fail_closed(self):
+        with isolated_hermes_home() as home:
+            body = self._repos(home, {"c": {"repo": "acme/c"}}, {"default_max_retries": None})
+            self.assertEqual((body["defaults"]["max_fix_rounds"], body["repos"][0]["max_fix_rounds"]), (None, None))
+        with isolated_hermes_home() as home:
+            body = self._repos(home, {"c": {"repo": "acme/c"}}, None)
+            self.assertEqual((body["defaults"]["max_fix_rounds"], body["repos"][0]["max_fix_rounds"]), (3, 3))
+            self.assertFalse((home / "config.yaml").exists())
+
+    def test_trail_decision_accepts_build_alias(self):
+        from factonio import trail
+
+        url = "/api/plugins/factonio/trail/decisions"
+        ok = {"decision": "approve_build", "why": "Looks right", "confirmed": True}
+        with isolated_hermes_home():
+            client = _api()
+            for bad in ("BUILD", "Build", "bogus", "verify-code", " build"):
+                with self.subTest(phase=bad):
+                    self.assertEqual(client.post(url, json={**ok, "phase": bad}).status_code, 422)
+            self.assertFalse(trail.trail_db_path().exists())
+            res = client.post(url, json={**ok, "phase": "build"})
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual(res.json()["decision"]["phase"], "implement")
+            res = client.post(url, json={**ok, "phase": "implement"})
+            self.assertEqual(res.json()["decision"]["phase"], "implement")
+            rows = trail.query_decisions(phase="build")
+            self.assertEqual(len(rows), 2)
+
+
+class TestRegistryRetryAliases(unittest.TestCase):
+    def _add(self, home: Path, **kw: Any) -> dict:
+        from factonio.repos import add_repo
+
+        local = home / "dev" / "sample"
+        (local / ".git").mkdir(parents=True, exist_ok=True)
+        return add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, **kw)["repo"]
+
+    def _seed_existing(self, home: Path, entry: dict) -> None:
+        store = home / "plugin-data" / "factonio" / "repos.json"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps({"acme-sample": {"slug": "acme-sample", "repo": "acme/sample", **entry}}))
+
+    def _store(self, home: Path) -> str:
+        return (home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8")
+
+    def test_settings_default_max_retries_on_add(self):
+        with isolated_hermes_home() as home:
+            _write_registry(home, None, {"default_max_retries": 6, "default_max_fix_rounds": 2})
+            self.assertEqual(self._add(home)["max_fix_rounds"], 6)
+        with isolated_hermes_home() as home:
+            _write_registry(home, None, {"default_max_fix_rounds": 2})
+            self.assertEqual(self._add(home)["max_fix_rounds"], 2)
+
+    def _effective(self, home: Path) -> tuple[int, int]:
+        """(resolver limit, ``GET /repos`` ``max_fix_rounds``) for the seeded repo."""
+        from factonio import config
+
+        body = _api().get("/api/plugins/factonio/repos").json()
+        served = {r["slug"]: r["max_fix_rounds"] for r in body["repos"]}["acme-sample"]
+        return config.resolve_repo_max_retries(config.get_repo("acme/sample")), served
+
+    def _stored(self, home: Path) -> dict:
+        return json.loads(self._store(home))["acme-sample"]
+
+    def test_existing_max_retries_wins_and_explicit_arg_wins(self):
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
+            entry = self._add(home)
+            self.assertEqual((entry["max_fix_rounds"], entry["max_retries"]), (4, 4))
+            self.assertEqual(self._effective(home), (4, 4))
+            entry = self._add(home, max_fix_rounds=5)
+            self.assertEqual(entry["max_fix_rounds"], 5)
+            self.assertNotIn("max_retries", self._stored(home))
+            self.assertEqual(self._effective(home), (5, 5))
+
+    def test_update_explicit_limit_clears_stale_max_retries(self):
+        from factonio.repos import update_repo
+
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
+            update_repo("acme-sample", merge_policy="ask")
+            self.assertEqual((self._stored(home)["max_retries"], self._stored(home)["merge_policy"]), (4, "ask"))
+            self.assertEqual(self._effective(home), (4, 4))
+            for bad in (0, -1, "bad", True, None):
+                with self.subTest(bad=bad):
+                    before = self._store(home)
+                    with self.assertRaises(ValueError):
+                        update_repo("acme-sample", max_fix_rounds=bad)
+                    self.assertEqual(self._store(home), before)
+            update_repo("acme-sample", max_fix_rounds=6)
+            self.assertEqual(self._stored(home)["max_fix_rounds"], 6)
+            self.assertNotIn("max_retries", self._stored(home))
+            self.assertEqual(self._effective(home), (6, 6))
+
+    def test_invalid_explicit_add_keeps_max_retries(self):
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {"max_retries": 4})
+            for bad in (0, -1, "bad", True):
+                with self.subTest(bad=bad):
+                    before = self._store(home)
+                    with self.assertRaises(ValueError):
+                        self._add(home, max_fix_rounds=bad)
+                    self.assertEqual(self._store(home), before)
+
+    def test_patch_explicit_limit_takes_effect(self):
+        from factonio import config
+
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
+            client = _api()
+            url = "/api/plugins/factonio/repos/acme-sample"
+            before = self._store(home)
+            res = client.patch(url, json={"max_fix_rounds": 0})
+            self.assertEqual(res.status_code, 422, res.text)
+            self.assertEqual(self._store(home), before)
+            res = client.patch(url, json={"merge_policy": "ask"})
+            self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 4))
+            self.assertEqual(self._stored(home)["max_retries"], 4)
+            res = client.patch(url, json={"max_fix_rounds": 8})
+            self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 8), res.text)
+            served = {r["slug"]: r["max_fix_rounds"] for r in client.get("/api/plugins/factonio/repos").json()["repos"]}
+            self.assertEqual(served["acme-sample"], 8)
+            self.assertEqual(config.resolve_repo_max_retries(config.get_repo("acme/sample")), 8)
+            self.assertNotIn("max_retries", self._stored(home))
+
+    def test_invalid_aliases_fail_closed_without_writes(self):
+        for existing, settings in (
+            ({"max_retries": None}, None),
+            ({"max_retries": 0, "max_fix_rounds": 2}, None),
+            ({"max_retries": True}, None),
+            ({}, {"default_max_retries": "3"}),
+            ({}, {"default_max_fix_rounds": 0}),
+            ({}, {"default_max_retries": None, "default_max_fix_rounds": 2}),
+        ):
+            with self.subTest(existing=existing, settings=settings), isolated_hermes_home() as home:
+                self._seed_existing(home, existing)
+                _write_registry(home, None, settings)
+                before = self._store(home)
+                with self.assertRaisesRegex(ValueError, "max_retries.* must be an integer >= 1"):
+                    self._add(home)
+                self.assertEqual(self._store(home), before)
+
+    def test_corrupt_config_fails_closed_only_when_inheriting(self):
+        with isolated_hermes_home() as home:
+            self._seed_existing(home, {})
+            (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
+            before = self._store(home)
+            with self.assertRaisesRegex(ValueError, "pass max_fix_rounds explicitly"):
+                self._add(home)
+            self.assertEqual(self._store(home), before)
+            self.assertEqual(self._add(home, max_fix_rounds=2)["max_fix_rounds"], 2)
+            self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), "plugins: [unclosed\n")
+
+    def test_refresh_reapplies_existing_max_retries(self):
+        from factonio.repos import registry
+
+        options = ("auto", "auto", 3)
+        refresh = registry._refresh_inherited_options
+        kw = {"merge_policy": None, "publish_policy": registry._UNSET}
+        self.assertEqual(refresh({"max_retries": 5, "max_fix_rounds": 2}, options, max_fix_rounds=registry._UNSET, **kw)[2], 5)
+        self.assertEqual(refresh({"max_fix_rounds": 2}, options, max_fix_rounds=registry._UNSET, **kw)[2], 2)
+        self.assertEqual(refresh({}, options, max_fix_rounds=registry._UNSET, **kw)[2], 3)
+        self.assertEqual(refresh({"max_retries": 5}, ("auto", "auto", 9), max_fix_rounds=9, **kw)[2], 9)
+        with self.assertRaises(ValueError):
+            refresh({"max_retries": -1}, options, max_fix_rounds=registry._UNSET, **kw)
+
+
+if __name__ == "__main__":
+    unittest.main()

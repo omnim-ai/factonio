@@ -36,7 +36,6 @@ _MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _PRIORITY_MODULES: tuple[str, ...] = (
     "tests.test_verify_harness",
     "tests.test_verification_stack_phase3",
-    "tests.test_watchdog_metrics_api",
     "tests.test_verification_stack_phase4",
     "tests.test_blackbox_layer_a",
     "tests.test_fast_path_formal",
@@ -44,6 +43,7 @@ _PRIORITY_MODULES: tuple[str, ...] = (
     "tests.test_phase_3a_gate",
     "tests.test_verification_stack_phase2",
     "tests.test_recall_and_principles",
+    "tests.test_watchdog_metrics_api",
     "tests.test_generated_drift_restack",
 )
 _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_MODULES)}

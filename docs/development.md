@@ -98,15 +98,15 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_pr_gate_and_git.py    Exact-HEAD PR gate and git helpers
   test_pr_gate_hardening.py  Gate pagination, retries, tiers, approval gates
   test_recall_and_principles.py  Cross-workstream recall, crash pickup, core principles
-  test_watchdog_metrics_api.py
-  test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage
+  test_watchdog_metrics_api.py  Watchdog tick, metrics, Dashboard API (incl. strict session scoping), Units / unified Retries / Workstream closure; shared fast fixtures (cached `plugin_api` `TestClient`, template-backed `kanban.db` seeding, class-scoped read-only homes)
+  test_watchdog_liveness.py   PID/side-effect liveness, phase thresholds, bounded triage, Unit Retry caps
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
   test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, `visual_diff` byte-identical + `max_diff` contract, read-only drift audit, CLI/tool/blueprint, Black-Box harness + Implementation contract injection
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool
   test_verify_panel.py       rigor/verify_panel config + vendor diversity, per-repo default_rigor (tool/CLI/API/doctor), high-rigor fan-out, fail-closed consensus, panel CLI/tool, additive metrics
   test_blackbox_layer_a.py   Deterministic Black-Box Layer A (`harness run-layer-a`, Repository checks only; hidden scenarios never executed), single-card fast path, local status / metrics consumers, Quint scaffold command, squash-merge provenance, hyphenated-checkout `uvx mypy`
   test_trail.py              trail.db store, transition hooks, CLI/API/tool, retro, cross-vendor warning
-  test_metrics_history.py    trail.db v1 -> v2 migration (incl. concurrent cold start), append-only metric_snapshots, capture hooks, `/metrics/history`, `metrics` CLI
+  test_metrics_history.py    trail.db v1 -> v2 migration (incl. concurrent cold start), append-only metric_snapshots, capture hooks, `/metrics/history`, `metrics` CLI, read-only `trail.db` GET paths, `metrics/` facade seams
   test_desktop_plugin.py     Node ESM smoke tests + Desktop SDK surface lint
 tools/
   check_repo_integrity.py    Manifest, skill frontmatter (runtime + contributor), and Markdown link verifier
