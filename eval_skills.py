@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from .config import infer_model_vendor
-from .vocabulary import CARD_PHASE_ALIASES
+from .vocabulary import CARD_PHASE_ALIASES, canonical_glossary_phase
 from .vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS
 from .vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
 
@@ -31,6 +31,10 @@ PHASES: tuple[str, ...] = (
     "define", "design", "implement", "verify-diff", "verify-blackbox", "verify-formal", "orchestrator",
 )
 EVAL_ACTIONS: tuple[str, ...] = ("ab", "audit", "bloat")
+_EVAL_PHASE_HELP = (
+    "Phase (define, design, build, verify-code, verify-behavior, verify-formal, orchestrator; legacy implement, "
+    "verify-diff and verify-blackbox are accepted); required for ab and audit."
+)
 SLOTS: tuple[str, str] = ("X", "Y")
 DEFAULT_SOFT_TOKENS = 3000
 DEFAULT_HARD_TOKENS = 4500
@@ -1933,7 +1937,7 @@ def add_eval_arguments(parser: argparse.ArgumentParser, *, json_default: Any = F
     parser.add_argument("action", choices=list(EVAL_ACTIONS), help="ab: blind A/B; audit: barrier leaks; bloat: skill size.")
     parser.add_argument("inputs", nargs="+",
                         help="ab: two candidate files; audit: transcript file(s); bloat: SKILL.md path(s) or skill directories.")
-    parser.add_argument("--phase", default=None, help=f"Phase ({', '.join(PHASES)}); required for ab and audit.")
+    parser.add_argument("--phase", default=None, help=_EVAL_PHASE_HELP)
     parser.add_argument("--seed", default=None, help="ab: deterministic blinding seed (default: content hash).")
     parser.add_argument("--label-a", default=None, help="ab: label of the first candidate (default: file name).")
     parser.add_argument("--label-b", default=None, help="ab: label of the second candidate (default: file name).")
@@ -2066,7 +2070,7 @@ def _run(args: Any) -> tuple[dict[str, Any], int]:
 def _render_audit(res: Mapping[str, Any]) -> str:
     lines = []
     for r in res["results"]:
-        lines.append(f"{'CLEAN' if r['clean'] else 'LEAK'}: {r['input']} ({r['phase']}, "
+        lines.append(f"{'CLEAN' if r['clean'] else 'LEAK'}: {r['input']} ({canonical_glossary_phase(r['phase'])}, "
                      f"{r['inspected_actions']} actions, {r['ignored_mentions']} quoted mentions ignored)")
         for f in r["findings"]:
             lines.append(f"  [{f['rule']}] {f['evidence']}")
@@ -2087,7 +2091,7 @@ def _render_bloat(res: Mapping[str, Any]) -> str:
 
 def _render_ab(res: Mapping[str, Any]) -> str:
     lines = [
-        f"Blind A/B {res['pair_id']} ({res['phase']}, {res['mode']}, seed={res['seed']}): "
+        f"Blind A/B {res['pair_id']} ({canonical_glossary_phase(res['phase'])}, {res['mode']}, seed={res['seed']}): "
         f"winner {res['winner']} -> {res['winner_label'] or '-'} ({res['decided_by']})",
         f"  Scores: X={res['scores']['X']} Y={res['scores']['Y']}"
         + (f" | disqualified: {', '.join(res['disqualified'])}" if res["disqualified"] else ""),

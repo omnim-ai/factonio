@@ -46,32 +46,32 @@ AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
     {
         "key": "factonio_define",
         "phase": "define",
-        "display_name": "Factonio: Definition",
-        "description": "Codebase exploration, spec and task DAG authoring, bug root-cause diagnosis, and hidden holdout checks.",
+        "display_name": "Factonio: Define",
+        "description": "Repository exploration, Specification, Acceptance Contract and Unit DAG authoring, bug root-cause diagnosis, and hidden Holdouts.",
     },
     {
         "key": "factonio_design",
         "phase": "design",
         "display_name": "Factonio: Design",
-        "description": "Optional UI/UX design subphase (Phase 1b): supervises interactive Claude Design (/design) or generates pure-Hermes HTML/CSS prototypes.",
+        "description": "Optional UI/UX Design Phase before Build: supervises interactive Claude Design (/design) or generates pure-Hermes HTML/CSS prototypes.",
     },
     {
         "key": "factonio_implement",
         "phase": "implement",
-        "display_name": "Factonio: Implementation",
-        "description": "Scoped coding, tests, PR creation, and bounded fix rounds inside isolated git worktrees.",
+        "display_name": "Factonio: Build",
+        "description": "Scoped code and tests for one Unit, PR creation, and bounded Retries inside an isolated Worktree.",
     },
     {
         "key": "factonio_verify",
         "phase": "verify",
-        "display_name": "Factonio: Verification",
-        "description": "Independent Diff Check and Black-Box Check on PRs (pick a different model/provider from Implementation).",
+        "display_name": "Factonio: Verify",
+        "description": "Independent Code Check and Behavior Check for each Unit (pick a different model/provider from Build).",
     },
     {
         "key": "factonio_watchdog",
         "phase": "watchdog",
         "display_name": "Factonio: Watchdog",
-        "description": "Optional low-cost model for ambiguous stall triage when deterministic tick checks flag a stuck card.",
+        "description": "Optional low-cost Watchdog model for ambiguous stall triage when deterministic tick checks flag a stuck Card.",
     },
 )
 

@@ -94,7 +94,7 @@ class TestUpdateCli(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("branch=develop", out)
             self.assertIn("merge=ask", out)
-            self.assertIn("fix_rounds=5", out)
+            self.assertIn("max_retries=5", out)
 
     def test_update_errors_exit_nonzero(self):
         with isolated_hermes_home() as home:
@@ -150,7 +150,7 @@ class TestUpdateRepoTool(unittest.TestCase):
         self.assertEqual(schema["parameters"]["required"], ["repo"])
         self.assertEqual(
             set(props),
-            {"repo", "merge_policy", "publish_policy", "max_fix_rounds", "default_branch", "design_provider",
+            {"repo", "merge_policy", "publish_policy", "max_fix_rounds", "max_retries", "default_branch", "design_provider",
              "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
              "generated_rebuild_command"},
         )
