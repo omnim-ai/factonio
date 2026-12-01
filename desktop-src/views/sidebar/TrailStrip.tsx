@@ -3,10 +3,11 @@ import type { SidebarTrail } from '../../api/queries'
 import { host } from '../../api/runtime'
 import { ariaBool } from '../../components/DiagStrip'
 import { Icon } from '../../components/Icons'
-import { WITHHELD, barrierStr, cardText, domSafe } from '../../pure/barrier'
+import { InlineSpans } from '../../components/InlineCode'
+import { barrierStr, domSafe } from '../../pure/barrier'
 import { ROUTE_PATH, TRAIL_SB_TONE } from '../../pure/constants'
 import { fmtTrailClock, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { decisionTitle, trailEvidencePills } from '../../pure/labels'
+import { decisionTitleSpans, inlineTextSpans, trailEvidencePills } from '../../pure/labels'
 import { resultTone } from '../../pure/trail'
 import type { Card, TrailDecision } from '../../types/domain'
 
@@ -56,9 +57,9 @@ function TrailItem({ d, why, hideCard }: { d: TrailDecision; why?: boolean; hide
   return <li className="fc-sb-trail-item" data-id={d.id} data-superseded={String(sup)}>
     {trailItemTop(d, sup)}
     <p className="fc-sb-trail-title" title={decision ?? undefined}>
-      {cardText(d.decision, '') === WITHHELD ? WITHHELD : decisionTitle(decision)}
+      <InlineSpans spans={decisionTitleSpans(d.decision)} />
     </p>
-    {whyText ? <p className="fc-sb-trail-why">{whyText}</p> : null}
+    {whyText ? <p className="fc-sb-trail-why"><InlineSpans spans={inlineTextSpans(whyText)} /></p> : null}
     {pills.length ? <div className="fc-sb-trail-ev">{chips}</div> : null}
   </li>
 }

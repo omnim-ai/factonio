@@ -5,9 +5,11 @@ import { useRef, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { ConfirmModal } from '../../components/ConfirmModal'
 import { Icon } from '../../components/Icons'
+import { InlineSpans } from '../../components/InlineCode'
+import { barrierStr, cardText } from '../../pure/barrier'
 import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, isDecisionPreset, isRiskyDecision, logDecisionDraft } from '../../pure/decisions'
 import { phaseDisplayLabel } from '../../pure/formatters'
-import { decisionTitle } from '../../pure/labels'
+import { decisionTitleSpans, inlineTextSpans } from '../../pure/labels'
 import { OPTIONAL_DECISION_FIELDS, humanDecisionBody, validateDecisionDraft } from '../../pure/trail'
 import type { ApiError, TrailDecision } from '../../types/domain'
 
@@ -56,10 +58,10 @@ function renderDecisionError(err: ApiError | null) {
 function renderSupersedeQuote(target: TrailDecision | null) {
   if (!target) return null
   return <blockquote key="q" className="fc-m-quote" data-target={target.id}>
-    <b>{decisionTitle(target.decision)}</b>
-    {` · ${target.phase ? phaseDisplayLabel(target.phase) : '—'} · ${target.result || '—'} · `}
+    <b><InlineSpans spans={decisionTitleSpans(target.decision)} /></b>
+    {` · ${target.phase ? phaseDisplayLabel(target.phase) : '—'} · ${cardText(target.result, '—') ?? '—'} · `}
     <code>{target.id}</code>
-    {target.why ? [<br key="br" />, target.why] : null}
+    {barrierStr(target.why) ? [<br key="br" />, <InlineSpans key="w" spans={inlineTextSpans(target.why)} />] : null}
   </blockquote>
 }
 

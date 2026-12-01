@@ -4,11 +4,12 @@ import { REPOS_QUERY_KEY } from '../../api/queries'
 import { host, useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
 import { AlertIcon } from '../../components/Icons'
 import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
-import { CI_PREGATE_OPTIONS, DESIGN_APPROVAL_OPTIONS, DESIGN_PROVIDER_OPTIONS, MERGE_POLICY_OPTIONS, PUBLISH_POLICY_OPTIONS, REPO_COLS, REPO_FIELD_LABELS, RIGOR_OPTIONS } from '../../pure/constants'
+import { CI_PREGATE_OPTIONS, DESIGN_APPROVAL_OPTIONS, DESIGN_PROVIDER_OPTIONS, MERGE_POLICY_OPTIONS, PUBLISH_POLICY_OPTIONS, REPO_FIELD_LABELS, RIGOR_OPTIONS } from '../../pure/constants'
 import { plural } from '../../pure/formatters'
 import { rigorFieldHint } from '../../pure/repoCells'
 import { ciPreGateHint, describeSaveError, repoDraftChanges, seedRepoDraft, validateRepoDraft } from '../../pure/repos'
 import type { Repo, RepoDefaults, RepoDraft, RepoField, ReposPayload } from '../../types/domain'
+import { RepoPanel } from './RepoPanel'
 
 type RepoSaveError = ReturnType<typeof describeSaveError>
 
@@ -339,22 +340,20 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
     ci: hasCiPreGate(repo, defaults) ? ciPreGateHint(draft, repo, defaults) : null
   }
   const label = repo.repo || repo.slug
-  return <tr className="fc-repo-ed" data-editing="true" data-slug={repo.slug}>
-    <td colSpan={REPO_COLS}>
-      <form className="fc-ed" id={editorId} aria-label={`Edit settings for ${label}`} aria-busy={saving ? 'true' : undefined} noValidate={true} onSubmit={submit} onKeyDown={(e: KeyboardEvent<HTMLFormElement>) => {
-          if (e?.key === 'Escape' && !saving) {
-            e.preventDefault?.()
-            e.stopPropagation?.()
-            cancel()
-          }
-        }}>
-        <fieldset className="fc-ed-grid" disabled={saving}>
-          {repoEdPolicyRow(field, select, branchRef, roundsRef)}
-          {repoEdDesignRow(field, select, hints, defaults)}
-          {repoEdRebuildRow(field, rebuildRef)}
-        </fieldset>
-        {repoEdFoot({ saving, count, errorCount, apiError, status, onCancel: cancel, onReset: () => { setEdits({}); setErrors({}); setApiError(null) } })}
-      </form>
-    </td>
-  </tr>
+  return <RepoPanel kind="Edit settings" label={label} slug={repo.slug} panel="editor">
+    <form className="fc-ed" id={editorId} aria-label={`Edit settings for ${label}`} aria-busy={saving ? 'true' : undefined} noValidate={true} onSubmit={submit} onKeyDown={(e: KeyboardEvent<HTMLFormElement>) => {
+        if (e?.key === 'Escape' && !saving) {
+          e.preventDefault?.()
+          e.stopPropagation?.()
+          cancel()
+        }
+      }}>
+      <fieldset className="fc-ed-grid" disabled={saving}>
+        {repoEdPolicyRow(field, select, branchRef, roundsRef)}
+        {repoEdDesignRow(field, select, hints, defaults)}
+        {repoEdRebuildRow(field, rebuildRef)}
+      </fieldset>
+      {repoEdFoot({ saving, count, errorCount, apiError, status, onCancel: cancel, onReset: () => { setEdits({}); setErrors({}); setApiError(null) } })}
+    </form>
+  </RepoPanel>
 }

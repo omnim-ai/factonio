@@ -7,7 +7,7 @@ export function TrailHeader({ headingRef, hasData, loading, audit, total, onLog 
     <div className="fc-trail-head-l">
       <h2 id="fc-trail-h" ref={headingRef}>{'Decision Trail'}</h2>
       <p className="fc-sec-sub">
-        {'Append-only decision ledger. Key decisions by default; routine gate ticks are folded.'}
+        {'Append-only decision ledger. Key Decisions hides routine gate ticks; All folds consecutive runs.'}
       </p>
     </div>
     <div className="fc-dh-status">

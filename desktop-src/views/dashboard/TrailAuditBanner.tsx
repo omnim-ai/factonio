@@ -1,5 +1,7 @@
 import { Icon } from '../../components/Icons'
+import { InlineSpans } from '../../components/InlineCode'
 import { AUDIT_KIND_LABEL } from '../../pure/constants'
+import { inlineTextSpans } from '../../pure/labels'
 import type { summarizeTrailAudit } from '../../pure/trail'
 
 /** GET /trail/audit view model (`summarizeTrailAudit`). */
@@ -27,7 +29,7 @@ export function TrailAuditBanner({ audit, hasData, open, onToggle, onShow }: { a
         ? <ul key="l" className="fc-dh-audit-list" id="fc-dh-audit-list">
           {audit.findings.map((f: TrailAuditFindingView, i: number) => <li key={`${f.decisionId}:${f.kind}:${i}`} className="fc-dh-audit-item" data-id={f.decisionId}>
               <span className="fc-chip" data-tone={f.severity === 'high' ? 'bad' : 'warn'}>{f.severity}</span>
-              <div><p>{f.message}</p><small>{`${f.label} · `}<code>{f.decisionId}</code></small></div>
+              <div><p><InlineSpans spans={inlineTextSpans(f.message)} /></p><small>{`${f.label} · `}<code>{f.decisionId}</code></small></div>
               <button type="button" className="fc-btn fc-btn--s" data-action="show-decision" data-id={f.decisionId} onClick={() => onShow(f.decisionId)}>
                 {'Show decision'}
                 <Icon key="c" name="chev" size={10} />

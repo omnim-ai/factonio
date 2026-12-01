@@ -9,8 +9,9 @@ import { DH_MAX_LIMIT, DH_PAGE, SIGNAL_PRESETS, TRAIL_LIMIT, TRAIL_PHASE_ORDER }
 import { fmtTrailClock, groupBy, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
+import { trailQueryPlan } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
-import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailPath, trailTier, trailWsLabel } from '../../pure/trail'
+import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailTier, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
 import { LogDecisionModal } from './LogDecisionModal'
@@ -25,14 +26,13 @@ type AuditQuery = UseQueryResult<TrailAuditPayload>
 type BaseMark = { key: string; stamp: unknown }
 type Refetchers = { auditQ: AuditQuery; signalQ: TrailQuery; signalOn: boolean }
 
-// Base / server-filtered / audit query keys for one scope, window and signal preset.
-function trailQueryKeys(scoped: string | null, limit: number, preset: string, qServer: string) {
+// Base / server-filtered / audit query keys for one scope and window; `signalKey` carries every active filter.
+function trailQueryKeys(scoped: string | null, limit: number, signalParts: readonly string[]) {
   const baseKey = scoped ? [...TRAIL_QUERY_KEY, 'tenant', scoped] : TRAIL_QUERY_KEY
   const queryKey = limit === TRAIL_LIMIT ? baseKey : [...baseKey, 'limit', limit]
-  const signalOn = preset !== 'all' || !!qServer
-  const signalKey = [...queryKey, 'signal', preset, ...(qServer ? ['q', qServer] : [])]
+  const signalKey = [...queryKey, 'signal', ...signalParts]
   const auditKey = ['factonio', 'trail', 'audit', scoped || 'all']
-  return { queryKey, signalOn, signalKey, auditKey }
+  return { queryKey, signalKey, auditKey }
 }
 
 // A newer stamp of the same base key (not the first observation of either) means a fresh base poll.
@@ -48,6 +48,11 @@ const isTruthyText = (v: string | null | undefined): v is string => !!v
 const trailBaseStamp = (query: TrailQuery) => Number(query?.dataUpdatedAt) || query?.data || null
 
 const activeSignalData = (signalOn: boolean, signalQ: TrailQuery) => (signalOn && !signalQ?.isError && signalQ?.data) || null
+
+// A server-filtered page still in flight: the ledger shows the skeleton rather than a false empty state.
+const isSignalPending = (signalOn: boolean, signalQ: TrailQuery) => signalOn && !signalQ?.isError && signalQ?.data == null
+
+const isLedgerLoading = (loading: boolean, hasData: boolean, visibleN: number, signalOn: boolean, signalQ: TrailQuery) => loading || (hasData && !visibleN && isSignalPending(signalOn, signalQ))
 
 const isEmptyLedger = (hasData: boolean, loadedN: number, scoped: string | null, signalN: number) => hasData && loadedN === 0 && !scoped && !signalN
 
@@ -83,15 +88,12 @@ function trailFilterChips(f: TrailViewFilters, wsLabel: (t: string) => string, m
   return chips.filter((c): c is TrailLedgerChip => !!c)
 }
 
-function trailAlert(query: TrailQuery, hasData: boolean, onRetry: () => unknown): ReactNode {
-  if (!query.isError) return null
-  const errStatus = describeSaveError(query.error).status
-  const updated = Number(query.dataUpdatedAt) || 0
-  return <div key="alert" className="fc-alert fc-trail-alert" role="alert">
+function trailAlertShell(key: string, error: unknown, lead: ReactNode, onRetry: () => unknown): ReactNode {
+  const errStatus = describeSaveError(error).status
+  return <div key={key} className="fc-alert fc-trail-alert" role="alert" data-alert={key}>
     <Icon name="attention" />
     <div className="fc-trail-alert-body">
-      <b>{hasData ? 'Couldn’t refresh the ledger.' : 'Couldn’t load the ledger.'}</b>
-      {hasData ? ` Showing data from ${updated ? fmtTrailClock(new Date(updated).toISOString()) : 'earlier'}.` : ''}
+      {lead}
       {errStatus
           ? [' ', <span key="r" className="fc-mono">{'GET /trail'}</span>, ' returned ', <span key="s" className="fc-mono">{String(errStatus)}</span>, '.']
           : ' The Decision Trail could not be reached.'}
@@ -102,6 +104,22 @@ function trailAlert(query: TrailQuery, hasData: boolean, onRetry: () => unknown)
       {'Retry'}
     </button>
   </div>
+}
+
+function trailAlert(query: TrailQuery, hasData: boolean, onRetry: () => unknown): ReactNode {
+  if (!query.isError) return null
+  const updated = Number(query.dataUpdatedAt) || 0
+  const lead = [
+    <b key="b">{hasData ? 'Couldn’t refresh the ledger.' : 'Couldn’t load the ledger.'}</b>,
+    hasData ? ` Showing data from ${updated ? fmtTrailClock(new Date(updated).toISOString()) : 'earlier'}.` : ''
+  ]
+  return trailAlertShell('alert', query.error, lead, onRetry)
+}
+
+// A failed server-filtered page: the ledger keeps the loaded rows and offers a retry of that page.
+function signalAlert(signalOn: boolean, signalQ: TrailQuery, onRetry: () => unknown): ReactNode {
+  if (!signalOn || !signalQ?.isError) return null
+  return trailAlertShell('signal-alert', signalQ.error, [<b key="b">{'Couldn’t load the filtered decisions.'}</b>, ' Showing loaded matches only.'], onRetry)
 }
 
 // While the first page loads, the ledger region is announced as busy.
@@ -124,24 +142,27 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   const { preset, q, qServer, repo, tenant, phase, showSup, scoped, limit, shown, pinned, modal } = s
   const queryClient = useQueryClient()
 
-  const { queryKey, signalOn, signalKey, auditKey } = trailQueryKeys(scoped, limit, preset, qServer)
+  const plan = trailQueryPlan({ scoped, tenant, repo, phase, limit, preset, q: qServer })
+  const { signalOn } = plan
+  const { queryKey, signalKey, auditKey } = trailQueryKeys(scoped, limit, plan.signalKey)
   const query = useQuery({
     queryKey,
-    queryFn: () => ctx.rest<TrailPayload>(trailPath({ tenant: scoped, limit })),
+    queryFn: () => ctx.rest<TrailPayload>(plan.basePath),
     refetchInterval: 30000
   })
-  // Server-side signal / keyword page beyond the base window; refreshed on key change or invalidation,
-  // never on a timer of its own (the base query's 30s interval stays the only one).
+  // Server-filtered page (signal, keyword, workstream, repository, phase) beyond the base window;
+  // refreshed on key change or invalidation, never on a timer of its own (the base query's 30s
+  // interval stays the only one, so the Workstream select keeps every `summary.by_tenant` option).
   const signalQ = useQuery({
     queryKey: signalKey,
-    queryFn: () => ctx.rest<TrailPayload>(trailPath({ tenant: scoped, limit, signal: preset, q: qServer })),
+    queryFn: () => ctx.rest<TrailPayload>(plan.signalPath),
     enabled: signalOn,
     staleTime: 30000,
     retry: false
   })
   const auditQ = useQuery({
     queryKey: auditKey,
-    queryFn: () => ctx.rest<TrailAuditPayload>(scoped ? `/trail/audit?tenant=${encodeURIComponent(scoped)}` : '/trail/audit'),
+    queryFn: () => ctx.rest<TrailAuditPayload>(plan.auditPath),
     staleTime: 30000,
     retry: false
   })
@@ -373,6 +394,8 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   }
 
   const alert = trailAlert(query, hasData, () => retryQuery(query, queryClient, queryKey))
+  const filterAlert = signalAlert(signalOn, signalQ, () => retryQuery(signalQ, queryClient, signalKey))
+  const ledgerLoading = isLedgerLoading(loading, hasData, visible.length, signalOn, signalQ)
 
   const rowProps = (d: TrailDecision): DecisionRowProps => ({
     ctx,
@@ -400,10 +423,10 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     chevRef: (el: HTMLButtonElement | null) => { s.chevEls.current[d.id] = el }
   })
 
-  const ledgerState = trailLedgerStateOf(loading, hasData, empty, visible.length)
+  const ledgerState = trailLedgerStateOf(ledgerLoading, hasData, empty, visible.length)
   const chips = ledgerState === 'filtered' ? trailFilterChips(filters, t => trailWsLabel(t, ghRepos), modeKind) : []
   const body = ledgerState
-    ? <div key="body" className="fc-dh-scroll" {...trailBusyAttrs(loading)}>
+    ? <div key="body" className="fc-dh-scroll" {...trailBusyAttrs(ledgerLoading)}>
       <TrailLedger state={ledgerState} visible={visible} shown={shown} limit={limit} total={total} loadedN={loaded.length} allN={all.length} folds={s.folds} reveal={s.reveal} chips={chips} rowProps={rowProps} onFold={(item: TrailFoldItem) => s.setFolds(cur => ({ ...cur, [item.key]: !(cur[item.key] || item.rows.some((r: TrailDecision) => r.id === s.reveal)) }))} onMore={(moreServer: boolean) => {
             s.setShown(shown + 50)
             if (moreServer) s.setLimit(Math.min(DH_MAX_LIMIT, limit + 50))
@@ -411,13 +434,14 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     </div>
     : null
 
-  return <section className="fc-sec fc-trail fc-dh" aria-labelledby="fc-trail-h" aria-busy={`${loading}`} data-state={trailSectionStateOf(loading, isError, hasData, empty, visible.length)} data-preset={preset}>
+  return <section className="fc-sec fc-trail fc-dh" aria-labelledby="fc-trail-h" aria-busy={`${ledgerLoading}`} data-state={trailSectionStateOf(ledgerLoading, isError, hasData, empty, visible.length)} data-preset={preset}>
     <TrailHeader key="head" headingRef={s.headingRef} hasData={hasData} loading={loading} audit={audit} total={total} onLog={() => s.setModal({ target: null })} />
     <TrailAuditBanner key="audit" audit={audit} hasData={hasData} open={s.auditOpen} onToggle={() => s.setAuditOpen(!s.auditOpen)} onShow={(id: string) => jumpTo(id, 'Filters cleared · showing the flagged decision')} />
     {alert}
+    {filterAlert}
     {empty
         ? null
-        : <TrailFilterBar key="bar" filters={filters} controlsOff={controlsOff} hasData={hasData} loading={loading} counts={{ visible: visible.length + revealedN, routineHidden: scope.routineHidden, supersededHidden, attnN: scope.attnN, scopeN: scope.n, phaseN: (p: string) => scope.phases.get(p) || 0 }} facets={facets} wsOptionLabel={wsOptionLabel} onPreset={onPreset} onQuery={s.onQuery} onFilter={onFilter} onShowSup={s.onShowSup} />}
+        : <TrailFilterBar key="bar" filters={filters} controlsOff={controlsOff} hasData={hasData} loading={ledgerLoading} counts={{ visible: visible.length + revealedN, routineHidden: scope.routineHidden, supersededHidden, attnN: scope.attnN, scopeN: scope.n, phaseN: (p: string) => scope.phases.get(p) || 0 }} facets={facets} wsOptionLabel={wsOptionLabel} onPreset={onPreset} onQuery={s.onQuery} onFilter={onFilter} onShowSup={s.onShowSup} />}
     {body}
     <p key="live" className="fc-trail-sr" aria-live="polite">{s.msg}</p>
     {modal

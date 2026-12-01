@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { EvidencePill, LocalVerification, TrailDecision, TrailFold } from '../types/domain'
-import { decisionTitle, humanizeEvidencePill, humanizeSnapshotSource, matchesTrailQuery, rewriteFixRound, routineFoldLabel, routineFoldText, splitVerificationBadges, trailEvidencePills, trailRowPredicate, trailScanEvidence } from './labels'
+import { decisionTitle, decisionTitleSpans, humanizeEvidencePill, inlineTextSpans, humanizeSnapshotSource, matchesTrailQuery, rewriteFixRound, routineFoldLabel, routineFoldText, splitVerificationBadges, trailEvidencePills, trailRowPredicate, trailScanEvidence } from './labels'
 import { evidencePills, humanDecision, scanEvidence } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
@@ -64,6 +64,54 @@ describe('decisionTitle', () => {
     // Only the exact canonical code is retitled.
     expect(decisionTitle('PR_GATE')).toBe(humanDecision('PR_GATE'))
   })
+  test('glossary codes, snake_case humanization, acronyms and IDs', () => {
+    const cases: Array<[string, string]> = [
+      ['panel_consensus', 'Panel consensus'], ['verify_diff', 'Code Check'], ['verify_blackbox', 'Behavior Check'], ['harness_drift', 'Harness drift'],
+      ['verify_diff_verdict', 'Code Check verdict'], ['verify_blackbox_verdict', 'Behavior Check verdict'],
+      ['ci_pre_gate', 'CI pre gate'], ['ui_api_sha_cli', 'UI API SHA CLI'], ['pr_review', 'PR review'], ['api', 'API'],
+      ['escape_gap_analysis_t_9e7cc799', 'Escape gap analysis t_9e7cc799'], ['t_9e7cc799_retro', 't_9e7cc799 retro'],
+      ['supersede_d_9fe3796cb0cb', 'Supersede d_9fe3796cb0cb'], ['rerun_pr_gate_for_t_abcdef12', 'Rerun Merge Gate for t_abcdef12'], ['pr_gate_wait', 'Merge Gate wait'],
+      ['fix_round_2', 'Retry 2'], ['bump_fix_rounds', 'Bump retries'], ['  spaced__out  ', 'Spaced out'],
+      ['cip_shape', 'Cip shape'], ['apis_ok', 'Apis ok'], ['x_t_12345', 'X t 12345'], ['t_xyz123', 'T xyz123'],
+      ['merge_pr', 'PR merged'], ['deterministic_verify', 'Automated checks'], ['verify_panel_consensus', 'Panel consensus']
+    ]
+    for (const [code, title] of cases) expect([code, decisionTitle(code)]).toEqual([code, title])
+  })
+  test('paired backticks become code spans; unpaired ones are dropped, never shown raw', () => {
+    expect(decisionTitleSpans('approve `foo_bar` now')).toEqual([{ code: false, text: 'Approve ' }, { code: true, text: 'foo_bar' }, { code: false, text: ' now' }])
+    expect(decisionTitleSpans('`npm test` failed_twice')).toEqual([{ code: true, text: 'npm test' }, { code: false, text: ' failed twice' }])
+    expect(decisionTitleSpans('unpaired ` tick')).toEqual([{ code: false, text: 'Unpaired tick' }])
+    expect(decisionTitleSpans('``')).toEqual([])
+    expect(decisionTitle('run `ci_pre_gate`')).toBe('Run ci_pre_gate')
+  })
+  test('holdout-mentioning codes are withheld; non-strings follow humanDecision', () => {
+    for (const code of ['holdout_peek', 'see `HOLDOUT/x`', 'hold\u200bout']) expect(decisionTitleSpans(code)).toEqual([{ code: false, text: 'Details withheld' }])
+    expect(decisionTitleSpans(null)).toEqual([])
+    expect(decisionTitleSpans(7)).toEqual([{ code: false, text: '7' }])
+    expect(decisionTitleSpans('   ')).toEqual([])
+  })
+  test('property: titles never show backticks, underscores outside IDs and code, or holdout text', () => {
+    const word = fc.constantFrom('pr', 'ci', 'gate', 'fix', 'round', 'holdout', 't_9e7cc799', '`', 'x', 'panel', 'consensus', '')
+    fc.assert(fc.property(fc.array(word, { maxLength: 8 }), fc.constantFrom('_', ' ', '__'), (words, sep) => {
+      const code = words.join(sep)
+      const spans = decisionTitleSpans(code)
+      const title = decisionTitle(code)
+      expect(title).toBe(spans.map(s => s.text).join(''))
+      expect(title.includes('`')).toBe(false)
+      expect(/holdout/i.test(title)).toBe(false)
+      const plain = spans.filter(s => !s.code).map(s => s.text.replace(/(?<![A-Za-z0-9])[td]_[0-9a-f]{6,}(?![A-Za-z0-9])/g, '')).join('')
+      expect(plain.includes('_')).toBe(false)
+      expect(spans.every(s => s.text.length > 0)).toBe(true)
+    }), FC)
+  })
+})
+
+describe('inlineTextSpans', () => {
+  test('free text keeps code spans; blank, non-string and holdout text yields nothing', () => {
+    expect(inlineTextSpans('run `make test` then `ship`')).toEqual([{ code: false, text: 'run ' }, { code: true, text: 'make test' }, { code: false, text: ' then ' }, { code: true, text: 'ship' }])
+    expect(inlineTextSpans('a ` b')).toEqual([{ code: false, text: 'a  b' }])
+    for (const v of ['', '  ', null, undefined, 3, 'the holdout scenario', '`HOLDOUT`']) expect(inlineTextSpans(v)).toEqual([])
+  })
 })
 
 describe('routine fold captions', () => {
@@ -98,6 +146,9 @@ describe('matchesTrailQuery', () => {
     expect(matchesTrailQuery(gate, 'holdout')).toBe(false)
     expect(matchesTrailQuery(row('h', { decision: 'holdout_peek' }), 'peek')).toBe(false)
     expect(matchesTrailQuery(row('h', { decision: 'holdout_peek' }), 'holdout peek')).toBe(false)
+    // The withheld stand-in title is never a search oracle for holdout codes.
+    expect(matchesTrailQuery(row('h', { decision: 'holdout_peek' }), 'withheld')).toBe(false)
+    expect(matchesTrailQuery(row('h', { decision: 'escape_gap_analysis_t_9e7cc799' }), 'gap analysis t_9e7')).toBe(true)
   })
 })
 

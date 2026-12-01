@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { TrailDecision } from '../types/domain'
-import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, formatDecisionCountMeta, groupRepoFilterOptions, inspectorRows, isDecisionPreset, isRiskyDecision, logDecisionDraft } from './decisions'
+import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, formatDecisionCountMeta, groupRepoFilterOptions, inspectorRows, isDecisionPreset, isRiskyDecision, logDecisionDraft, trailFilterPath, trailQueryPlan } from './decisions'
+import { trailPath } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 4402, numRuns: 150 } as const
@@ -125,5 +126,66 @@ describe('inspectorRows', () => {
   test('non-object evidence yields no evidence rows', () => {
     expect(inspectorRows({ id: 'd_3', evidence: ['a'] } as unknown as TrailDecision).evidence).toEqual([])
     expect(inspectorRows({ id: 'd_3', evidence: { flag: false, n: 0 } }).evidence.map(r => r.value)).toEqual(['false', '0'])
+  })
+})
+
+describe('trailFilterPath', () => {
+  test('repo and phase are appended, encoded; without them it is exactly trailPath', () => {
+    expect(trailFilterPath()).toBe('/trail?limit=200')
+    expect(trailFilterPath({ tenant: 'a b', limit: 5, signal: 'key', q: 'x&y' })).toBe(trailPath({ tenant: 'a b', limit: 5, signal: 'key', q: 'x&y' }))
+    expect(trailFilterPath({ tenant: 'ws', repo: 'o/r', phase: 'gate', limit: 200, signal: 'all', q: 'pr' })).toBe('/trail?tenant=ws&limit=200&q=pr&repo=o%2Fr&phase=gate')
+    expect(trailFilterPath({ repo: '', phase: null })).toBe('/trail?limit=200')
+    expect(trailFilterPath({ phase: 'merge' })).toBe('/trail?limit=200&phase=merge')
+    expect(trailFilterPath({ repo: 'r' })).toBe('/trail?limit=200&repo=r')
+  })
+  test('holdout-mentioning or blank filter values are never sent', () => {
+    expect(trailFilterPath({ tenant: 'holdout-ws', repo: 'HOLDOUT/x', phase: 'hold\u200bout', q: 'holdout scenario' })).toBe('/trail?limit=200')
+    expect(trailFilterPath({ tenant: '  ', q: ' ' })).toBe('/trail?limit=200')
+  })
+  test('property: every safe filter round-trips through the query string', () => {
+    const safe = fc.string({ minLength: 1, maxLength: 8 }).filter(v => !!v.trim() && !/holdout/i.test(v))
+    fc.assert(fc.property(safe, safe, safe, safe, (tenant, repo, phase, q) => {
+      const p = new URLSearchParams(trailFilterPath({ tenant, repo, phase, q, signal: 'attention', limit: 50 }).slice('/trail?'.length))
+      expect([p.get('tenant'), p.get('repo'), p.get('phase'), p.get('q'), p.get('signal'), p.get('limit')]).toEqual([tenant, repo, phase, q, 'attention', '50'])
+    }), FC)
+  })
+})
+
+describe('trailQueryPlan', () => {
+  test('unfiltered All view loads only the polled base page', () => {
+    const plan = trailQueryPlan({ preset: 'all' })
+    expect(plan).toEqual({ basePath: '/trail?limit=200', signalOn: false, signalPath: '/trail?limit=200', signalKey: ['all'], auditPath: '/trail/audit' })
+    expect(trailQueryPlan().signalOn).toBe(false)
+    expect(trailQueryPlan({ preset: '', tenant: '', repo: null }).signalOn).toBe(false)
+  })
+  test('any preset, search, other workstream, repository or phase filter adds the server-filtered page', () => {
+    expect(trailQueryPlan({ preset: 'key' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&signal=key' })
+    expect(trailQueryPlan({ preset: 'all', q: 'pr' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&q=pr' })
+    expect(trailQueryPlan({ preset: 'all', tenant: 'old-ws' })).toMatchObject({ signalOn: true, basePath: '/trail?limit=200', signalPath: '/trail?tenant=old-ws&limit=200' })
+    expect(trailQueryPlan({ preset: 'all', repo: 'o-r' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&repo=o-r' })
+    expect(trailQueryPlan({ preset: 'all', phase: 'gate' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&phase=gate' })
+    expect(trailQueryPlan({ preset: 'attention', tenant: 'ws', repo: 'r', phase: 'merge', q: 'x', limit: 250 })).toEqual({
+      basePath: '/trail?limit=250', signalOn: true, signalPath: '/trail?tenant=ws&limit=250&signal=attention&q=x&repo=r&phase=merge',
+      signalKey: ['attention', 'tenant', 'ws', 'repo', 'r', 'phase', 'merge', 'q', 'x'], auditPath: '/trail/audit'
+    })
+  })
+  test('a route-scoped workstream scopes the base page and audit; the same workstream filter adds nothing', () => {
+    const plan = trailQueryPlan({ scoped: 'w s', tenant: 'w s', preset: 'all' })
+    expect(plan).toMatchObject({ basePath: '/trail?tenant=w%20s&limit=200', signalOn: false, auditPath: '/trail/audit?tenant=w%20s' })
+    expect(plan.signalKey).toEqual(['all', 'tenant', 'w s'])
+    expect(trailQueryPlan({ preset: 'key', q: 'graphql' }).signalKey).toEqual(['key', 'q', 'graphql'])
+    expect(trailQueryPlan({ scoped: 'ws', preset: 'all' }).signalOn).toBe(false)
+    expect(trailQueryPlan({ scoped: 'ws', tenant: 'other', preset: 'all' })).toMatchObject({ signalOn: true, signalPath: '/trail?tenant=other&limit=200' })
+    expect(trailQueryPlan({ scoped: 'ws', preset: 'key' }).signalPath).toBe('/trail?tenant=ws&limit=200&signal=key')
+  })
+  test('property: distinct filter tuples get distinct keys; the base path ignores every filter', () => {
+    const v = fc.constantFrom('', 'a', 'b')
+    fc.assert(fc.property(v, v, v, v, v, v, v, v, (t1, r1, p1, q1, t2, r2, p2, q2) => {
+      const a = trailQueryPlan({ tenant: t1, repo: r1, phase: p1, q: q1, preset: 'all' })
+      const b = trailQueryPlan({ tenant: t2, repo: r2, phase: p2, q: q2, preset: 'all' })
+      expect(a.basePath).toBe('/trail?limit=200')
+      expect(JSON.stringify(a.signalKey) === JSON.stringify(b.signalKey)).toBe(t1 === t2 && r1 === r2 && p1 === p2 && q1 === q2)
+      expect(a.signalOn).toBe(!!(t1 || r1 || p1 || q1))
+    }), FC)
   })
 })

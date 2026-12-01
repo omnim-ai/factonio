@@ -924,6 +924,22 @@ function mountRepos({ data, client, tab = 'repositories' }) {
 }
 const activeTab = tree => find(tree, n => n.props.role === 'tabpanel')?.node.props['data-tab'] ?? null
 const reposSec = tree => find(tree, n => n.type === 'table' && String(n.props.className).includes('fc-repos'))
+const clsHas = c => n => String(n?.props?.className || '').split(/\s+/).includes(c)
+const reposSection = tree => find(tree, clsHas('fc-repos-sec'))
+const repoPanels = tree => { const sec = reposSection(tree); return sec ? findAll(sec.node, clsHas('fc-repo-panel')) : [] }
+// Where a Repositories panel sits: never inside the 990px scroll container, always a direct child of the section.
+const panelPlacement = (tree, node) => {
+  const sec = reposSection(tree).node
+  const scroll = find(sec, clsHas('fc-repos-scroll')).node
+  const head = find(node, clsHas('fc-repo-panel-h')).node
+  return {
+    inScroll: !!find(scroll, x => x === node),
+    sectionChild: [].concat(sec.props.children).flat(Infinity).includes(node),
+    kind: text(find(head, clsHas('fc-repo-panel-k')).node).trim(),
+    repo: text(find(head, clsHas('fc-repo-panel-t')).node).trim(),
+    cls: node.props.className
+  }
+}
 function readRepos(tree) {
   const tbl = reposSec(tree)
   if (!tbl) return null
@@ -962,7 +978,11 @@ function readRepos(tree) {
     }
   })
   const wrap = find(tree, n => n.props.className === 'fc-repos-wrap')
-  const order = findAll(find(tbl.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => (h.node.props.className === 'fc-repo-ed' ? 'editor:' : 'row:') + h.node.props['data-slug'])
+  // Table rows, then the full-width editor / audit panels that follow the scroll container.
+  const order = [
+    ...findAll(find(tbl.node, n => n.type === 'tbody').node, n => n.type === 'tr').map(h => 'row:' + h.node.props['data-slug']),
+    ...repoPanels(tree).map(h => `${h.node.props['data-panel']}:${h.node.props['data-slug']}`)
+  ]
   return {
     tableClass: tbl.node.props.className,
     wrapped: !!(wrap && find(wrap.node, n => n === tbl.node)),
@@ -973,9 +993,8 @@ function readRepos(tree) {
   }
 }
 function readEditor(tree) {
-  const tr = find(tree, n => n.type === 'tr' && n.props.className === 'fc-repo-ed')
+  const tr = find(tree, clsHas('fc-repo-ed'))
   if (!tr) return null
-  const td = tr.node.props.children
   const form = find(tr.node, n => n.type === 'form').node
   const fs = find(form, n => n.type === 'fieldset').node
   const fields = {}
@@ -1009,7 +1028,7 @@ function readEditor(tree) {
   return {
     slug: tr.node.props['data-slug'],
     editing: tr.node.props['data-editing'],
-    colSpan: td.props.colSpan,
+    placement: panelPlacement(tree, tr.node),
     formId: form.props.id,
     formLabel: form.props['aria-label'],
     busy: form.props['aria-busy'] || null,
@@ -1176,7 +1195,7 @@ async function runReposScenarios(report) {
   X.reopenedAfterEscape = readEditor(tree).fields.max_fix_rounds.value
   change(tree, 'default_branch', 'other'); tree = m.render()
   fire(editBtnHit(tree, 'tozes-factonio')); tree = m.render()
-  X.switched = { slug: readEditor(tree).slug, editors: findAll(tree, n => n.type === 'tr' && n.props.className === 'fc-repo-ed').length, order: readRepos(tree).order }
+  X.switched = { slug: readEditor(tree).slug, editors: findAll(tree, clsHas('fc-repo-ed')).length, order: readRepos(tree).order }
   fire(editBtnHit(tree, 'acme-cli-tools')); tree = m.render()
   X.switchedBackPristine = readEditor(tree).fields.default_branch.value
   fire(editBtnHit(tree, 'acme-cli-tools')); tree = m.render()
@@ -1467,7 +1486,9 @@ function readDhRow(h) {
     clock: norm(find(main, hasCls('fc-dh-time')).node),
     phase: norm(find(main, hasCls('fc-dh-phase')).node),
     actor: find(main, hasCls('fc-dh-actor')).node.props['data-actor'],
-    title: norm(find(main, n => n.type === 'h3').node.props.children.filter(c => !(c && typeof c === 'object' && hasCls('fc-dh-actor')(c)))),
+    title: norm(find(main, n => n.type === 'h3').node.props.children.filter(c => !(c && typeof c === 'object' && !Array.isArray(c) && hasCls('fc-dh-actor')(c)))),
+    titleCodes: findAll(find(main, n => n.type === 'h3').node, n => n.type === 'code').map(c => norm(c.node)),
+    whyCodes: (() => { const w = find(main, hasCls('fc-dh-why')); return w ? findAll(w.node, n => n.type === 'code').map(c => norm(c.node)) : [] })(),
     rawTitle: find(main, n => n.type === 'h3').node.props.title,
     result: norm(res),
     tone: res.props['data-tone'] ?? null,
@@ -1528,6 +1549,7 @@ function readTrail(tree) {
         options: findAll(h.node, n => n.type === 'option').map(o => [o.node.props.value, norm(o.node)]),
         groups: findAll(h.node, n => n.type === 'optgroup').map(g => [g.node.props.label, findAll(g.node, n => n.type === 'option').map(o => [o.node.props.value, norm(o.node), !!o.node.props.disabled])])
       }])),
+      presetHints: Object.fromEntries(findAll(bar.node, byAttr('data-action', 'preset')).map(h => [h.node.props['data-value'], h.node.props.title ?? null])),
       sup: (() => { const c = find(bar.node, byAttr('data-filter', 'sup')).node; return { checked: c.props.checked, disabled: !!c.props.disabled } })(),
       meta: norm(find(bar.node, byAttr('data-field', 'shown')).node)
     } : null,
@@ -2024,6 +2046,45 @@ async function runTrailScenarios(report) {
   tree = openCard(m, tree, 't_a1b2c3d4')
   sb.error.drawer = drawerDecisions(tree, 't_a1b2c3d4')
 
+  // Scale filtering: a workstream outside the loaded window, a repository and a phase each load their
+  // server-filtered page; the polled base page stays unscoped so every workstream stays selectable.
+  {
+    const S = T.scale = {}
+    const OLD = 'omnim-ai-older-workstream'
+    const oldRow = { id: 'd_old0000000a1', ts: '2026-10-01T10:00:00Z', decision: 'escape_gap_analysis_t_9e7cc799', phase: 'verify', actor: 'orchestrator', tenant: OLD, repo_slug: 'acme-api', result: 'pass', why: 'Ran `npm test` twice; stray ` tick', evidence: {} }
+    const base = { ...TRAIL_DATA, summary: { ...TRAIL_SUMMARY, by_tenant: { ...(TRAIL_SUMMARY.by_tenant || {}), [OLD]: 1 } } }
+    let sig = { data: undefined, isLoading: true, isError: false, isFetching: true }
+    const sigRefetch = []
+    trailState = opts => (opts.queryKey[2] === 'audit'
+      ? { data: AUDIT_CLEAN, isLoading: false, isError: false }
+      : opts.queryKey.includes('signal') ? sig : { data: base, isLoading: false, isError: false })
+    trailQueries.length = 0
+    m = mountDash(); tree = m.render()
+    trailPreset(tree, 'all'); tree = m.render()
+    S.wsOptions = readTrail(tree).bar.selects.tenant.options.map(o => o[0])
+    trailSelect(tree, 'tenant', OLD); tree = m.render()
+    const sigQ = trailQueries.filter(x => x.key.includes('signal')).slice(-1)[0]
+    m.rests.length = 0
+    await sigQ.fn()
+    S.pending = { state: readTrail(tree).state, busy: readTrail(tree).busy, skeletons: readTrail(tree).skeletons, box: readTrail(tree).box, key: sigQ.key, rest: m.rests.map(r => r.path), base: baseTrailQuery() }
+    sig = { data: { decisions: [oldRow], summary: { total: 1 }, filters: {} }, isLoading: false, isError: false }
+    tree = m.render()
+    const row = readTrail(tree).rows.find(r => r.id === oldRow.id)
+    S.loaded = { state: readTrail(tree).state, rows: readTrail(tree).rows.map(r => r.id), title: row.title, titleCodes: row.titleCodes, whyCodes: row.whyCodes, text: allStrings(dhSection(tree).node).filter(x => x.includes('`')) }
+    sig = { data: undefined, isLoading: false, isError: true, error: new Error('503: {"detail":"trail.db unreadable"}'), refetch: () => { sigRefetch.push(1); return Promise.resolve() } }
+    trailSelect(tree, 'tenant', ''); tree = m.render()
+    trailSelect(tree, 'repo', 'acme-web'); tree = m.render()
+    const failed = find(dhSection(tree).node, byAttr('data-alert', 'signal-alert'))
+    S.failed = { state: readTrail(tree).state, alert: failed ? norm(failed.node) : null, role: failed?.node.props.role ?? null, key: trailQueries.filter(x => x.key.includes('signal')).slice(-1)[0].key }
+    fire(find(failed.node, byAttr('data-action', 'retry'))); S.failed.refetches = sigRefetch.length
+    trailSelect(tree, 'repo', ''); tree = m.render()
+    trailPhase(tree, 'gate'); tree = m.render()
+    m.rests.length = 0
+    await trailQueries.filter(x => x.key.includes('signal')).slice(-1)[0].fn()
+    S.phase = { rest: m.rests.map(r => r.path) }
+    S.polling = [...new Set(trailQueries.filter(x => x.interval).map(x => x.key.join('/')))]
+  }
+
   trailState = { data: undefined, isLoading: true, isError: false }
   cardsState = { data: undefined, isLoading: true, isError: false }
   globalThis.__fcReposState = undefined
@@ -2099,7 +2160,8 @@ async function runTrailMemoScenarios(report) {
       recomputed: delta(snap),
       rows: readTrail(tree).rows.map(r => r.id),
       chainSame: rowProps[CHAINED].chain === chain0,
-      rowSame: rowProps[CHAINED].d === row0
+      rowSame: rowProps[CHAINED].d === row0,
+      signalKey: trailQueries.filter(x => x.key.includes('signal')).slice(-1)[0]?.key ?? null
     }
     // A new base-poll payload (fresh reference) recomputes the ledger transforms.
     snap = runs()
@@ -3195,7 +3257,7 @@ async function runControlPlaneScenarios(report) {
     ok: mod.validateDecisionDraft({ decision: 'override_gate', why: 'w', phase: 'retro', evidence: '{"a":1}' })
   }
   C.body = mod.humanDecisionBody({ decision: ' override_gate ', why: ' because ', phase: 'gate', result: '', repo: 'acme', tenant: '', card_id: 't_1', evidence: '{"pr_number":1}', actor: 'robot' }, { id: 'd_old' })
-  C.paths = [mod.trailPath({}), mod.trailPath({ tenant: 'a b', limit: 250, signal: 'key', q: 'x&y' }), mod.trailPath({ signal: 'all' })]
+  C.paths = [mod.trailPath({}), mod.trailPath({ tenant: 'a b', limit: 250, signal: 'key', q: 'x&y' }), mod.trailPath({ signal: 'all' }), mod.trailPath({ tenant: 'ws', repo: 'o/r', phase: 'gate', q: 'holdout' })]
 
   // Markdown: plain elements only, https links only.
   C.href = ['https://github.com/o/r/pull/1', 'http://x.test', 'javascript:alert(1)', 'JAVASCRIPT:alert(1)', 'data:text/html,x', '/etc/passwd', 'file:///etc/passwd', 'https://user:pw@x.test', 'https://x.test/holdout/a', ' https://ok.test/a '].map(mod.safeMarkdownHref)
@@ -3556,14 +3618,13 @@ async function runControlPlaneScenarios(report) {
   let rt = rm.render()
   const auditHit = (t, slug) => find(reposSec(t).node, n => n.type === 'button' && n.props['aria-label'] === `Audit harness for ${REPOS.find(x => x.slug === slug).repo}`)
   const rowOf = (t, slug) => find(reposSec(t).node, n => n.type === 'tr' && n.props['data-slug'] === slug && !hasCls('fc-au-row')(n))
-  const drawerOf = (t, slug) => find(reposSec(t).node, n => n.type === 'tr' && hasCls('fc-au-row')(n) && n.props['data-slug'] === slug)
+  const drawerOf = (t, slug) => repoPanels(t).find(h => hasCls('fc-au-panel')(h.node) && h.node.props['data-slug'] === slug)
   const readAu = (t, slug) => {
     const d = drawerOf(t, slug)
     if (!d) return null
-    const td = find(d.node, n => n.type === 'td').node
-    const box = find(td, hasCls('fc-au')).node
+    const box = find(d.node, hasCls('fc-au')).node
     return {
-      colSpan: td.props.colSpan, status: box.props['data-status'], id: box.props.id, label: box.props['aria-label'],
+      placement: panelPlacement(t, d.node), status: box.props['data-status'], id: box.props.id, label: box.props['aria-label'],
       chips: findAll(box, n => n.props['data-field'] && !['audit-note', 'audit-pass'].includes(n.props['data-field'])).map(h => [h.node.props['data-field'], norm(h.node), h.node.props['data-tone'] ?? null]),
       pass: (() => { const p = find(box, byAttr('data-field', 'audit-pass')); return p ? norm(p.node) : null })(),
       codes: findAll(box, n => n.type === 'li').flatMap(li => findAll(li.node, n => n.type === 'code').map(c => norm(c.node))),
@@ -3587,7 +3648,7 @@ async function runControlPlaneScenarios(report) {
   A.barrierPath = allStrings(drawerOf(rt, 'tozes-factonio').node).filter(x => x.includes('/home/tozes'))
   fire(auditHit(rt, 'acme-cli-tools')); await tick(); await tick(); rt = rm.render()
   A.missing = readAu(rt, 'acme-cli-tools')
-  A.rowOrder = findAll(reposSec(rt).node, n => n.type === 'tr' && n.props['data-slug']).map(h => `${h.node.props['data-slug']}${hasCls('fc-au-row')(h.node) ? ':audit' : ''}`)
+  A.rowOrder = readRepos(rt).order
   fire(find(drawerOf(rt, 'tozes-factonio').node, byAttr('data-action', 'close-audit'))); rt = rm.render()
   A.closed = { drawer: !!drawerOf(rt, 'tozes-factonio'), expanded: auditHit(rt, 'tozes-factonio').node.props['aria-expanded'] }
 
@@ -5148,7 +5209,15 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual((t["state"], t["busy"], t["preset"]), ("loading", "true", "key"))
         self.assertEqual(t["labelledBy"], "fc-trail-h")
         self.assertEqual(t["heading"], {"text": "Decision Trail", "id": "fc-trail-h"})
-        self.assertEqual(t["sub"], "Append-only decision ledger. Key decisions by default; routine gate ticks are folded.")
+        self.assertEqual(t["sub"], "Append-only decision ledger. Key Decisions hides routine gate ticks; All folds consecutive runs.")
+        # Preset tooltips match the subtitle and the `N routine hidden` meta: Key hides, All shows and folds.
+        hints = self.report["trail"]["dashboard"]["all"]["bar"]["presetHints"]
+        self.assertEqual(hints, {
+            "key": "Key Decisions: hides routine gate ticks (counted as routine hidden).",
+            "attention": "Flagged: only decisions that need attention.",
+            "all": "All: shows routine gate ticks, folding consecutive same-day runs into expandable groups.",
+        })
+        self.assertNotIn("folded", t["sub"])
         self.assertEqual(t["skeletons"], 5)
         self.assertTrue(t["srLoading"])
         self.assertTrue(t["scroll"])
@@ -5190,7 +5259,7 @@ class TestDesktopPlugin(unittest.TestCase):
         sup = d["supShown"]
         self.assertIn("d_9a1e4c0b2f31", self._rows(sup))
         self.assertEqual(self._row(sup, "d_9a1e4c0b2f31")["superseded"], "true")
-        self.assertEqual(self._row(sup, "d_9a1e4c0b2f31")["title"], "PR gate wait (superseded)")
+        self.assertEqual(self._row(sup, "d_9a1e4c0b2f31")["title"], "Merge Gate wait (superseded)")
         self.assertEqual(self._row(sup, "d_c4f08e2a91b7")["chain"]["expanded"], "true", "Show superseded opens chains")
         self.assertEqual(self._rows(d["search"]), ["d_f012c8a47b99"])
         self.assertEqual(d["searchServer"]["key"], ["factonio", "trail", 200, "signal", "all", "q", "graphql"])
@@ -5271,7 +5340,7 @@ class TestDesktopPlugin(unittest.TestCase):
         chain = d["chainOpen"]
         self.assertEqual((chain["text"], chain["expanded"]), ("Supersedes 1 prior decision · original → corrected", "true"))
         self.assertEqual([i["id"] for i in chain["items"]], ["d_9a1e4c0b2f31"])
-        self.assertIn("PR gate wait — inconclusive (superseded)", chain["items"][0]["text"])
+        self.assertIn("Merge Gate wait — inconclusive (superseded)", chain["items"][0]["text"])
         self.assertIn("→ corrected: pass at 5d17830", chain["items"][0]["text"])
         self.assertEqual(d["populated"]["rows"][2]["chain"]["expanded"], "false")
         self.assertEqual(d["selectNoToggle"], "false", "selecting text in a row never toggles it")
@@ -5358,7 +5427,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertTrue(s["trail"]["bar"]["sup"]["checked"], "a superseded target turns Show superseded on")
         self.assertEqual([(r["id"], r["expanded"]) for r in s["trail"]["rows"] if r["flash"] == "true"], [("d_9a1e4c0b2f31", "true")])
         self.assertEqual(s["scroll"], [["trail-d_9a1e4c0b2f31", {"block": "center", "behavior": "smooth"}]])
-        self.assertEqual(s["focus"], ["Collapse evidence for PR gate wait"])
+        self.assertEqual(s["focus"], ["Collapse evidence for Merge Gate wait"])
         # Older backend without /trail/audit: no banner, no clean pill, ledger unaffected.
         old = d["audit404"]
         self.assertIsNone(old["audit"])
@@ -5470,7 +5539,7 @@ class TestDesktopPlugin(unittest.TestCase):
         a = w["after"]
         self.assertEqual(a["rests"], [f"/trail/{w['original']}"])
         self.assertEqual([i["id"] for i in a["chain"]["items"]], [w["original"]])
-        self.assertIn("PR gate wait — inconclusive (superseded)", a["chain"]["items"][0]["text"])
+        self.assertIn("Merge Gate wait — inconclusive (superseded)", a["chain"]["items"][0]["text"])
         self.assertEqual(a["query"]["key"], ["factonio", "trail", 200])
         self.assertEqual(a["rows"], 60, "the ledger paginates the loaded window")
         self.assertEqual(lin["windowAgain"]["rests"], [], "a pinned prior needs no refetch")
@@ -5740,6 +5809,52 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn("useState(", body, "TrailSection view state lives in useTrailState")
         self.assertGreaterEqual(body.count("useMemo("), 8)
 
+    def test_trail_scale_filtering_loads_server_pages(self):
+        s = self.report["trail"]["scale"]
+        # The polled base page stays unscoped, so older workstreams from summary.by_tenant stay selectable.
+        self.assertIn("omnim-ai-older-workstream", s["wsOptions"])
+        self.assertEqual(s["polling"], ["factonio/trail/200"])
+        p = s["pending"]
+        self.assertEqual(p["base"], {"key": ["factonio", "trail", 200], "interval": 30000})
+        self.assertEqual(p["key"], ["factonio", "trail", 200, "signal", "all", "tenant", "omnim-ai-older-workstream"])
+        self.assertEqual(p["rest"], ["/trail?tenant=omnim-ai-older-workstream&limit=200"])
+        # In flight with zero local matches: skeleton, never a false "No decisions match".
+        self.assertEqual((p["state"], p["busy"], p["box"]), ("loading", "true", None))
+        self.assertGreater(p["skeletons"], 0)
+        # The returned rows merge into the ledger, titles humanized and backticks rendered as <code>.
+        ld = s["loaded"]
+        self.assertEqual((ld["state"], ld["rows"]), ("populated", ["d_old0000000a1"]))
+        self.assertEqual(ld["title"], "Escape gap analysis t_9e7cc799")
+        self.assertEqual(ld["whyCodes"], ["npm test"])
+        self.assertEqual(ld["text"], [], "no literal backtick reaches the ledger")
+        # A failed filtered page surfaces a retryable alert; the ledger falls back to loaded matches.
+        f = s["failed"]
+        self.assertEqual(f["key"], ["factonio", "trail", 200, "signal", "all", "repo", "acme-web"])
+        self.assertEqual(f["role"], "alert")
+        self.assertIn("Couldn’t load the filtered decisions.", f["alert"])
+        self.assertIn("GET /trail returned 503", f["alert"])
+        self.assertEqual(f["state"], "filtered")
+        self.assertEqual(f["refetches"], 1)
+        self.assertEqual(s["phase"]["rest"], ["/trail?limit=200&phase=gate"])
+
+    def test_modal_scrim_and_shadow_are_mode_aware_host_tokens(self):
+        styles = _styles_sheet(PLUGIN_JS.read_text(encoding="utf-8"))
+        self.assertNotRegex(styles, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(")
+        scrim = re.search(r"\.fc-m-scrim \{[^}]*\}", styles).group(0)
+        modal = re.search(r"\.fc-m \{[^}]*\}", styles).group(0)
+        ink = "color-mix(in srgb, var(--ui-text-primary) {}%, transparent)"
+        deep = "color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) {}%, transparent)"
+        mode = lambda light, dark: f"light-dark({ink.format(light)}, {deep.format(dark)})"
+        self.assertIn(f"background: {mode(42, 74)};", scrim)
+        self.assertIn(f"box-shadow: 0 18px 48px {mode(26, 68)}, 0 4px 12px {mode(14, 42)};", modal)
+        for rule in (scrim, modal):
+            self.assertNotRegex(rule, r"\b(black|white|gray|grey)\b")
+        # Inline code spans in decision titles / rationales use host tokens too.
+        self.assertIn(".fc-ic { padding: 0 4px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-tertiary) 14%, transparent); font-family: var(--dt-font-mono);", styles)
+        # Repository panels left the table: no sticky / container-width hacks remain.
+        self.assertNotIn("100cqi", styles)
+        self.assertNotIn("fc-au-row", styles)
+
     def test_trail_derived_transforms_memoized_across_unrelated_state(self):
         memo = self.report["trailMemo"]
         self.assertGreaterEqual(memo["slots"], 10)
@@ -5749,12 +5864,13 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(memo["modalClosed"], {"recomputed": 0, "open": None})
         self.assertEqual(memo["audit"], {"recomputed": 0, "expanded": "true", "chainSame": True})
         self.assertEqual(memo["rowOpen"], {"recomputed": 0, "expanded": "true"})
-        # A filter change only recomputes the filter-dependent slots; decisions + chains are reused.
+        # A phase filter loads its server-filtered page; merged rows keep the base row objects.
         phase = memo["phase"]
         self.assertEqual(phase["rows"], ["d_c4f08e2a91b7"])
-        self.assertTrue(phase["chainSame"] and phase["rowSame"])
+        self.assertTrue(phase["rowSame"])
+        self.assertEqual(phase["signalKey"], ["factonio", "trail", 200, "signal", "all", "phase", "verify"])
+        # The merged server page is new ledger input, so the ledger transforms rebuild once for it.
         self.assertGreater(phase["recomputed"], 0)
-        self.assertLess(phase["recomputed"], memo["slots"] // 2)
         # A fresh base-poll payload invalidates the ledger transforms and rebuilds the chain.
         poll = memo["poll"]
         self.assertFalse(poll["chainSame"])
@@ -5974,7 +6090,7 @@ class TestDesktopPlugin(unittest.TestCase):
     def test_repo_editor_opens_beneath_row_with_focus_and_fields(self):
         o = self.report["repos"]["lifecycle"]["opened"]
         ed = o["editor"]
-        self.assertEqual(o["table"]["order"], ["row:tozes-factonio", "editor:tozes-factonio", "row:acme-web-dashboard", "row:acme-cli-tools"])
+        self.assertEqual(o["table"]["order"], ["row:tozes-factonio", "row:acme-web-dashboard", "row:acme-cli-tools", "editor:tozes-factonio"])
         row = o["table"]["rows"][0]
         self.assertEqual(row["editing"], "true")
         self.assertEqual(row["edit"]["expanded"], "true")
@@ -5982,7 +6098,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(row["edit"]["controls"], ed["formId"])
         self.assertEqual(row["edit"]["label"], "Close", "the row's Edit button reads Close while its editor is open")
         self.assertEqual(ed["editing"], "true")
-        self.assertEqual(ed["colSpan"], 7)
+        # Full-width panel after the scroll container, labelled with its repository; never a table row.
+        self.assertEqual(ed["placement"], {"inScroll": False, "sectionChild": True, "kind": "Edit settings", "repo": "tozes/factonio", "cls": "fc-repo-panel fc-repo-ed"})
         self.assertEqual(ed["formLabel"], "Edit settings for tozes/factonio")
         self.assertTrue(ed["noValidate"])
         self.assertIsNone(ed["identity"], "the redundant `Editing <repo>` bar is gone")
@@ -6196,7 +6313,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(x["reopenedAfterEscape"], "2")
         self.assertEqual(x["switched"]["slug"], "tozes-factonio")
         self.assertEqual(x["switched"]["editors"], 1)
-        self.assertEqual(x["switched"]["order"][:2], ["row:tozes-factonio", "editor:tozes-factonio"])
+        self.assertEqual(x["switched"]["order"][-1], "editor:tozes-factonio")
         self.assertEqual(x["switchedBackPristine"], "release/v2")
         self.assertIsNone(x["toggleClosed"])
         self.assertEqual(x["rests"], [])
@@ -6306,7 +6423,9 @@ class TestDesktopPlugin(unittest.TestCase):
             '.fc-repos-wrap[data-more="true"]::after { opacity: 1; }',
             ".fc-repos { table-layout: fixed; min-width: 990px; }",
             ".fc-col-gates { width: 13%; }",  # Merge Gate label / value stack
-            "position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box;",
+            ".fc-repo-panel { margin-top: 10px; min-width: 0; max-width: 100%; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-left: 2px solid var(--ui-accent);",
+            '.fc-repos tr[data-editing="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }',
+            '.fc-repos tr[data-audit="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }',
             # One balanced track set for both editor rows: wide branch / provider, narrow retries / CI.
             ".fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }",
             '@container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }',
@@ -7135,7 +7254,8 @@ class TestDesktopPlugin(unittest.TestCase):
         # fix_round evidence reads in Retry terms; keys and raw titles stay canonical.
         self.assertEqual(c["retryScan"], [["pr_number", None, "PR #65", "Open omnim-ai/factonio#65"], ["fix_round", "retry", "2", "fix_round 2"], ["max_fix_rounds", "max retries", "3", "max_fix_rounds 3"]])
         self.assertEqual(c["retryQuery"], [True, True, True, True, False])
-        self.assertEqual(c["paths"], ["/trail?limit=200", "/trail?tenant=a%20b&limit=250&signal=key&q=x%26y", "/trail?limit=200"])
+        # The public helper also carries the repo / phase facets and never sends a holdout query.
+        self.assertEqual(c["paths"], ["/trail?limit=200", "/trail?tenant=a%20b&limit=250&signal=key&q=x%26y", "/trail?limit=200", "/trail?tenant=ws&limit=200&repo=o%2Fr&phase=gate"])
 
     def test_cp_human_decision_validation_and_body(self):
         c = self.report["cp"]
@@ -7321,7 +7441,7 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertNotIn(".git/index", a["note"])
         self.assertEqual(a["drawerButtons"], ["re-audit", "close-audit", "copy-command"])
         b = a["busy"]
-        self.assertEqual(b["drawer"]["colSpan"], 7)
+        self.assertEqual(b["drawer"]["placement"], {"inScroll": False, "sectionChild": True, "kind": "Harness audit", "repo": "tozes/factonio", "cls": "fc-repo-panel fc-au-panel"})
         self.assertEqual(b["drawer"]["status"], "busy")
         self.assertIn("read-only, no repository files touched", b["drawer"]["text"])
         self.assertEqual(b["btn"], {"disabled": True, "expanded": "true", "controls": "fc-repo-au-tozes-factonio"})
@@ -7351,7 +7471,8 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(a["barrierPath"], [], "repo_path is never rendered")
         self.assertEqual(a["missing"]["status"], "error")
         self.assertIn("409 · Local checkout missing.", a["missing"]["banner"])
-        self.assertEqual(a["rowOrder"], ["tozes-factonio", "tozes-factonio:audit", "acme-web-dashboard", "acme-cli-tools", "acme-cli-tools:audit"])
+        # Simultaneous audit panels follow the table in repository order.
+        self.assertEqual(a["rowOrder"], ["row:tozes-factonio", "row:acme-web-dashboard", "row:acme-cli-tools", "audit:tozes-factonio", "audit:acme-cli-tools"])
         self.assertEqual(a["closed"], {"drawer": False, "expanded": "false"})
 
     def test_cp_styles_tokens_only_and_design_rules(self):

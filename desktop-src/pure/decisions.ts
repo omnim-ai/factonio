@@ -1,8 +1,8 @@
 import type { DecisionDraft, TrailDecision } from '../types/domain'
-import { isPlainRecord, mentionsHoldout, safeEvidence } from './barrier'
-import { DECISION_PRESETS, HUMAN_DECISION_PHASES } from './constants'
+import { barrierStr, isPlainRecord, mentionsHoldout, safeEvidence } from './barrier'
+import { DECISION_PRESETS, HUMAN_DECISION_PHASES, TRAIL_LIMIT } from './constants'
 import { phaseDisplayLabel } from './formatters'
-import { decisionDraftFor } from './trail'
+import { decisionDraftFor, trailPath } from './trail'
 
 // --- Log decision form -----------------------------------------------------------------------
 
@@ -60,6 +60,63 @@ export function formatDecisionCountMeta({ shown, routineHidden, supersededHidden
     .filter(([n]) => countOrZero(n))
     .map(([n, label]) => `${countOrZero(n)} ${label}`)
   return `${countOrZero(shown)} shown${hidden.length ? ` · ${hidden.join(', ')} hidden` : ''}`
+}
+
+// --- Server-filtered trail queries -----------------------------------------------------------
+
+/** `GET /trail` filters: trail.ts `trailPath` plus the `repo` and `phase` facets. */
+export interface TrailFilterQuery {
+  tenant?: string | null | undefined
+  repo?: string | null | undefined
+  phase?: string | null | undefined
+  limit?: number | undefined
+  signal?: string | null | undefined
+  q?: string | null | undefined
+}
+
+// Holdout-mentioning filter values are never sent, so the server cannot act as a search oracle.
+const sendable = (v: string | null | undefined) => barrierStr(v) ?? ''
+
+const facetParam = (key: string, v: string | null | undefined) => (sendable(v) ? [`${key}=${encodeURIComponent(sendable(v))}`] : [])
+
+/** `trailPath` with `repo` and `phase` appended; without them (and for safe values) it is exactly `trailPath`'s. */
+export function trailFilterPath({ tenant, repo, phase, limit, signal, q }: TrailFilterQuery = {}) {
+  const base = trailPath({ tenant: sendable(tenant), limit, signal, q: sendable(q) })
+  return [base, ...facetParam('repo', repo), ...facetParam('phase', phase)].join('&')
+}
+
+/** Decision Trail view state that decides which `GET /trail` pages to load. */
+export interface TrailPlanInput {
+  scoped?: string | null | undefined
+  tenant?: string | null | undefined
+  repo?: string | null | undefined
+  phase?: string | null | undefined
+  limit?: number | undefined
+  preset?: string | null | undefined
+  q?: string | null | undefined
+}
+
+// The base page (scoped only by a route workstream) stays the polled source of every facet; any
+// preset, search, other workstream, repository or phase filter adds one server-filtered page.
+const orBlank = (v: string | null | undefined) => v || ''
+
+function planFilter({ scoped, tenant, repo, phase, q }: TrailPlanInput) {
+  return { tenant: orBlank(tenant) || orBlank(scoped), repo: orBlank(repo), phase: orBlank(phase), q: orBlank(q) }
+}
+
+export function trailQueryPlan(input: TrailPlanInput = {}) {
+  const { scoped, limit = TRAIL_LIMIT } = input
+  const signal = orBlank(input.preset) || 'all'
+  const filter = planFilter(input)
+  const signalOn = signal !== 'all' || [filter.repo, filter.phase, filter.q].some(Boolean) || filter.tenant !== orBlank(scoped)
+  return {
+    basePath: trailPath({ tenant: scoped, limit }),
+    signalOn,
+    signalPath: trailFilterPath({ ...filter, limit, signal }),
+    // Only set filters join the key (`[preset, 'q', text]`), labelled so distinct tuples never collide.
+    signalKey: [signal, ...Object.entries(filter).flatMap(([k, v]) => (v ? [k, v] : []))],
+    auditPath: scoped ? `/trail/audit?tenant=${encodeURIComponent(scoped)}` : '/trail/audit'
+  }
 }
 
 // --- Evidence inspector ----------------------------------------------------------------------

@@ -2,11 +2,12 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { copyText, openExternalUrl } from '../../api/host'
 import { Icon } from '../../components/Icons'
-import { barrierStr, domSafe, stripHoldout } from '../../pure/barrier'
+import { InlineSpans } from '../../components/InlineCode'
+import { barrierStr, cardText, domSafe, stripHoldout } from '../../pure/barrier'
 import { BADGED_MODES, TIER1_RESULTS } from '../../pure/constants'
 import { type InspectorRow, inspectorRows } from '../../pure/decisions'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
-import { decisionTitle, trailScanEvidence } from '../../pure/labels'
+import { decisionTitle, decisionTitleSpans, inlineTextSpans, trailScanEvidence } from '../../pure/labels'
 import { ROW_TONE, type buildSupersessionChains } from '../../pure/trail'
 import type { TrailDecision } from '../../types/domain'
 import type { TrailAuditFindingView } from './TrailAuditBanner'
@@ -21,6 +22,9 @@ type ClickEvent = ReactMouseEvent<HTMLElement>
 export const isBadgedMode = (kind: unknown): kind is string => typeof kind === 'string' && BADGED_MODES.has(kind)
 
 const stopClick = (e?: ClickEvent) => e?.stopPropagation?.()
+
+// A wire result as shown: `—` when absent, withheld when the information barrier drops it.
+const resultText = (r: unknown) => cardText(r, '—') ?? '—'
 
 function DhPill({ ctx, pill }: { ctx: PluginContext; pill: EvidencePill }) {
   const kids = [pill.label ? <span key="k" className="fc-chip-k">{pill.label}</span> : null, pill.text]
@@ -103,12 +107,15 @@ function SupersessionChain({ d, chain, open, loading, failed, onToggle }: { d: T
               ...chain.priors.map((p: TrailDecision) => <li key={p.id} className="fc-dh-chain-item" data-id={p.id}>
                 <span className="fc-mono">{fmtTrailClock(p.ts)}</span>
                 {' · '}
-                <s>{`${decisionTitle(p.decision)} — ${p.result || '—'}`}</s>
+                <s>
+                  <InlineSpans spans={decisionTitleSpans(p.decision)} />
+                  {` — ${resultText(p.result)}`}
+                </s>
                 <span className="fc-trail-sr">{' (superseded)'}</span>
-                {barrierStr(p.why) ? <span className="fc-dh-chain-why">{p.why}</span> : null}
+                {barrierStr(p.why) ? <span className="fc-dh-chain-why"><InlineSpans spans={inlineTextSpans(p.why)} /></span> : null}
                 <span className="fc-dh-chain-fix">
                   <span className="fc-dh-arrow">{'→ corrected:'}</span>
-                  {` ${d.result || '—'}`}
+                  {` ${resultText(d.result)}`}
                   {sha ? [' at ', <code key="s">{sha}</code>] : null}
                   {' · '}
                   <code>{p.id}</code>
@@ -171,9 +178,9 @@ function rowEvidenceScan(d: TrailDecision, gh: string | null, tier: number, find
   return tier === 3 ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3)
 }
 
-function renderRowTitle(d: TrailDecision, title: string, superseded: boolean, human: boolean) {
-  return <h3 className="fc-dh-title" title={d.decision ?? undefined}>
-    {title}
+function renderRowTitle(d: TrailDecision, superseded: boolean, human: boolean) {
+  return <h3 className="fc-dh-title" title={barrierStr(d.decision) ?? undefined}>
+    <InlineSpans spans={decisionTitleSpans(d.decision)} />
     {superseded ? <span key="sr" className="fc-trail-sr">{' (superseded)'}</span> : null}
     <span key="sep" className="fc-dh-actor-sep" aria-hidden="true" />
     <span key="a" className="fc-dh-actor" data-actor={d.actor || ''}>
@@ -253,7 +260,7 @@ function renderRowPhase(d: TrailDecision) {
 
 function renderRowEnd(d: TrailDecision, open: boolean, inspId: string, title: string, chevRef: DecisionRowProps['chevRef'], toggle: (e?: ClickEvent) => void) {
   return <div key="e" className="fc-dh-end">
-    <span className="fc-chip fc-dh-result" data-tone={ROW_TONE(d.result)}>{d.result || '—'}</span>
+    <span className="fc-chip fc-dh-result" data-tone={ROW_TONE(d.result)}>{resultText(d.result)}</span>
     <button type="button" className="fc-dh-chev" ref={chevRef} data-action="toggle-row" aria-expanded={`${!!open}`} aria-controls={inspId} aria-label={`${open ? 'Collapse' : 'Expand'} evidence for ${title}`} onClick={toggle}>
       <Icon name="chev" size={12} />
     </button>
@@ -292,8 +299,8 @@ export function DecisionRow(props: DecisionRowProps) {
       </div>
       {renderRowPhase(d)}
       <div key="b" className="fc-dh-body">
-        {renderRowTitle(d, title, superseded, human)}
-        {why ? <p className="fc-dh-why">{why}</p> : null}
+        {renderRowTitle(d, superseded, human)}
+        {why ? <p className="fc-dh-why"><InlineSpans spans={inlineTextSpans(why)} /></p> : null}
         {renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, inspId, onJump, onOpen })}
       </div>
       {renderRowEnd(d, open, inspId, title, chevRef, toggle)}
