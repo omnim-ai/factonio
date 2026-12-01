@@ -1,6 +1,7 @@
-"""Verification Stack Phase 3: the declarative `mutation` hook contract, `mutation_tools` capabilities and optional
-scaffolding, probe sensitivity proofs (`prove_probe_sensitivity`, `sensitivity_probes`, `init --prove`), the
-standalone `tools/mutation_check.py` differential mutator and the live Factonio dogfood."""
+"""The declarative `mutation` hook contract, `mutation_tools` capabilities and optional scaffolding, probe
+sensitivity proofs (`prove_probe_sensitivity`, `sensitivity_probes`, `init --prove`), the standalone
+`tools/mutation_check.py` differential mutator on synthetic fixtures, and Factonio's own `mutation-core` /
+`sensitivity_probes` manifest wiring (CI's `harness` job runs the live `mutation-core` hook on every PR)."""
 
 from __future__ import annotations
 
@@ -793,7 +794,7 @@ class TestMutationCheckFixRound1(unittest.TestCase):
                 self.assertEqual(_tool("--root", str(repo), "--files", bad)[0], 2, bad)
 
 
-class TestPhase3Dogfood(unittest.TestCase):
+class TestMutationManifestWiring(unittest.TestCase):
     def test_required_mutation_core_hook_and_manifest(self):
         from factonio.harness import validate_hooks, validate_sensitivity_probes
 
@@ -820,6 +821,18 @@ class TestPhase3Dogfood(unittest.TestCase):
         self.assertIn('desktop-src/components/', probes[-1]["negative_command"])
         self.assertIn("mutation-core", (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))
 
+    def test_all_sample_plans_mutants_in_every_pure_core_target(self):
+        # Plan only (no test runs): CI's `harness` job runs the live `mutation-core` hook on every PR.
+        manifest = mutation_check.load_manifest(PLUGIN_ROOT / ".factonio" / "mutation_manifest.json", PLUGIN_ROOT)
+        planned = mutation_check.plan_mutants(PLUGIN_ROOT, manifest["targets"], None)
+        selected = mutation_check.select_mutants(planned, manifest["max_mutants"])
+        self.assertEqual(len(selected), 60)
+        self.assertEqual(sorted({m["target"]["path"] for m in selected}), sorted(PURE_CORE_TARGETS))
+        for item in selected:
+            mutated = mutation_check.apply_mutation(item["source"], item["site"])
+            self.assertNotEqual(mutated, item["source"], item["target"]["path"])
+            compile(mutated, item["target"]["path"], "exec")
+
     def test_committed_sensitivity_probe_is_sensitive_and_read_only(self):
         from factonio.harness import prove_probe_sensitivity
 
@@ -830,28 +843,8 @@ class TestPhase3Dogfood(unittest.TestCase):
         self.assertTrue(res["sensitive"], res["errors"])
         self.assertEqual(res["negative_result"]["exit_code"], probe["exit_code"])
 
-    def test_mutation_check_kills_well_above_the_floor_on_the_pure_core(self):
-        code, report = _tool("--root", str(PLUGIN_ROOT), "--all")
-        self.assertEqual(code, 0, report.get("summary"))
-        self.assertTrue(report["baseline"]["ok"])
-        self.assertEqual(report["summary"]["total"], 60)
-        self.assertGreaterEqual(report["summary"]["kill_rate"], 90)
-        for path in PURE_CORE_TARGETS:
-            mine = [m for m in report["mutants"] if m["path"] == path]
-            self.assertTrue(mine, f"{path} is never sampled by --all")
-            killed = sum(1 for m in mine if m["status"] == "killed")
-            self.assertGreaterEqual(100 * killed / len(mine), 80, path)
 
-    def test_mutation_check_kills_well_above_the_floor_on_each_zero_io_target(self):
-        for path in PURE_CORE_TARGETS[3:]:
-            code, report = _tool("--root", str(PLUGIN_ROOT), "--files", path)
-            self.assertEqual(code, 0, (path, report.get("summary")))
-            summary = report["summary"]
-            self.assertEqual((summary["error"], summary["timed_out"], report["files"]), (0, 0, [path]))
-            self.assertGreaterEqual(summary["kill_rate"], 80, path)
-
-
-class TestPhase3SkillContracts(unittest.TestCase):
+class TestMutationSkillContracts(unittest.TestCase):
     def _skill(self, name: str) -> str:
         return (PLUGIN_ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
 

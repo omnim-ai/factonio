@@ -1,5 +1,5 @@
-"""Verification Stack Phase 2: stack profiles & capabilities, ratcheted scaffolding, `code_health` contract,
-the verify-blackbox executable-script allowlist and `tools/code_health_check.py`."""
+"""Stack profiles & capabilities, ratcheted scaffolding, the `code_health` hook contract and
+`tools/code_health_check.py`, the architecture template CLI, and the verify-blackbox executable-script allowlist."""
 
 from __future__ import annotations
 
@@ -1031,7 +1031,7 @@ class TestArchitectureTemplateCli(unittest.TestCase):
                 self.assertEqual(arch_template.main(["--root", str(repo), "--baseline", str(baseline)]), 2)
 
 
-class TestPhase2SkillContracts(unittest.TestCase):
+class TestVerificationSkillContracts(unittest.TestCase):
     def _skill(self, name: str) -> str:
         return (PLUGIN_ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
 
@@ -1043,7 +1043,7 @@ class TestPhase2SkillContracts(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertNotIn("Executable boundary scripts", text)
 
-    def test_verify_diff_adds_phase2_checks_and_keeps_contracts(self):
+    def test_verify_diff_adds_deterministic_checks_and_keeps_contracts(self):
         text = self._skill("verify-code")
         for needle in ("Deterministic Rungs First", "DB/Schema invariants", "No shadow policy in adapters",
                        "Gate & ratchet integrity", "Gate-Integrity Audit", "MUST KILL", "Certainty Ladder", "dropped"):
