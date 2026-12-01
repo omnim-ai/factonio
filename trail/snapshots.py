@@ -22,6 +22,7 @@ from .store import (
     iso,
     now_iso,
     parse_iso,
+    query_trail_ro,
     resolve_db_path,
     resolve_repo_slug,
     with_retry,
@@ -223,6 +224,12 @@ def _snapshot_store(db_path: Optional[Path]) -> Optional[Path]:
     return path if path.is_file() else None
 
 
+def _has_snapshot_table(conn: sqlite3.Connection) -> bool:
+    """A pre-v2 store has no `metric_snapshots` yet; read paths never migrate it, they read it as empty."""
+    sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metric_snapshots'"
+    return conn.execute(sql).fetchone() is not None
+
+
 def query_metric_snapshots(
     *,
     tenant: Optional[str] = None,
@@ -246,7 +253,10 @@ def query_metric_snapshots(
     if path is None:
         return []
     where_sql, params = _snapshot_filter_sql(tenant=tenant, repo=repo, source=source, since_ts=since_ts)
-    with closing(facade()._connect(path)) as conn:
+    # mode=ro: a query never creates, migrates, or re-journals (e.g. DELETE -> WAL) an existing store.
+    with closing(query_trail_ro(path)) as conn:
+        if not _has_snapshot_table(conn):
+            return []
         rows = conn.execute(
             f"SELECT * FROM metric_snapshots{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?",
             [*params, clamp_limit(limit)],
@@ -285,7 +295,9 @@ def summarize_metric_snapshots(
     if path is None:
         return _empty_snapshot_summary()
     where_sql, params = _snapshot_filter_sql(tenant=tenant, repo=repo, source=source, since_ts=since_ts)
-    with closing(facade()._connect(path)) as conn:
+    with closing(query_trail_ro(path)) as conn:
+        if not _has_snapshot_table(conn):
+            return _empty_snapshot_summary()
         rows = conn.execute(
             f"SELECT ts, source, repo_slug, tenant FROM metric_snapshots{where_sql}", params
         ).fetchall()

@@ -22,13 +22,21 @@ from .config import (
     get_root_hermes_home_path,
     list_repos,
     load_settings,
+    resolve_default_max_retries,
     resolve_initial_progress_minutes,
     resolve_phase_model,
     resolve_stale_heartbeat_minutes,
 )
 from .git_cli import parse_status_z, run_git_ro
-from .store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
-from .verification import classify_phase
+from .store_kanban import (
+    chunked_in_query,
+    open_kanban_ro,
+    query_tenant_cards,
+    resolve_kanban_db_path,
+    select_list,
+    table_columns,
+)
+from .verification import classify_phase, parse_unit_slug, summarize_unit_retries
 
 logger = logging.getLogger("factonio.watchdog")
 
@@ -451,6 +459,21 @@ def _collect_event_activity(
             out[key][e["task_id"]] = e["ts"]
 
 
+def _fix_cap_reason(failures: int, unit_retries: Optional[int], limit: Optional[int]) -> Optional[str]:
+    """Why a blocked card hit its Retry limit (consecutive failures or its Unit's unified retries), else None.
+
+    An unknown limit (invalid or unreadable config) fails closed: any failure or retry escalates.
+    """
+    used = f"{failures} consecutive failures"
+    if unit_retries is not None:
+        used += f", {unit_retries} Unit retries"
+    if limit is None:
+        return f"Blocked after {used} (Retry limit unknown)" if failures or unit_retries else None
+    if failures >= limit or (unit_retries or 0) >= limit:
+        return f"Blocked after {used} (cap {limit})"
+    return None
+
+
 def _blocked_finding(
     base: dict[str, Any],
     task: dict[str, Any],
@@ -458,16 +481,12 @@ def _blocked_finding(
     *,
     now_ts: float,
     blocked_s: int,
-    max_fix_rounds: int,
+    max_fix_rounds: Optional[int],
+    unit_retries: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
-    failures = int(task.get("consecutive_failures") or 0)
-    if failures >= max_fix_rounds:
-        return {
-            **base,
-            "kind": "fix_cap_reached",
-            "reason": f"Blocked after {failures} consecutive failures (cap {max_fix_rounds}): "
-            f"{task.get('result') or 'no reason'}",
-        }
+    cap = _fix_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_fix_rounds)
+    if cap is not None:
+        return {**base, "kind": "fix_cap_reached", "reason": f"{cap}: {task.get('result') or 'no reason'}"}
     if last_activity and (now_ts - float(last_activity)) >= blocked_s:
         mins = int((now_ts - float(last_activity)) // 60)
         return {
@@ -498,7 +517,7 @@ def scan_stuck_cards(
     stale_heartbeat_minutes: int = DEFAULT_STALE_HEARTBEAT_MINUTES,
     initial_progress_minutes: Any = DEFAULT_INITIAL_PROGRESS_MINUTES,
     blocked_reminder_minutes: int = 45,
-    max_fix_rounds: int = 3,
+    max_fix_rounds: Optional[int] = 3,
     assignee: str = WORKER_PROFILE,
     phase_overrides: Optional[dict[str, Any]] = None,
     pid_alive_fn: Optional[Callable[[int], Optional[bool]]] = None,
@@ -513,7 +532,8 @@ def scan_stuck_cards(
     Running cards are evaluated in strict order: dead PID, hard runtime cap, side-effect
     freshness against the full phase threshold, then the early ``silent_start`` window (no
     post-start side effect within ``initial_progress_minutes``; ``<= 0`` disables it). Ambiguous
-    stalls are optionally triaged by the ``factonio_watchdog`` model.
+    stalls are optionally triaged by the ``factonio_watchdog`` model. Blocked cards hit ``max_fix_rounds`` (``None``
+    = unknown, fail closed) on ``consecutive_failures`` or, for Unit-stamped Build cards, their Unit's unified retries.
     ``triage_cooldowns`` is mutated in place so callers can persist it between ticks.
     """
     now_ts = float(now if now is not None else time.time())
@@ -526,7 +546,7 @@ def scan_stuck_cards(
         "pid_probe": pid_alive_fn or _is_pid_alive,
         "blocked_s": max(60, int(blocked_reminder_minutes) * 60),
         "runs_root": Path(runs_root) if runs_root is not None else _default_runs_root(),
-        "max_fix_rounds": max_fix_rounds,
+        "max_fix_rounds": max_fix_rounds if type(max_fix_rounds) is int and max_fix_rounds >= 1 else None,
         "stale_heartbeat_minutes": stale_heartbeat_minutes,
         "initial_progress_minutes": initial_progress_minutes,
         "phase_overrides": phase_overrides,
@@ -537,6 +557,7 @@ def scan_stuck_cards(
     try:
         with closing(conn):
             rows, activity = _load_watched_cards(conn, assignee)
+            opts["unit_retries"] = _blocked_unit_retries(db_path, rows, assignee)
             for row in rows:
                 _evaluate_card(dict(row), activity, opts, findings, ambiguous)
     except sqlite3.Error as exc:
@@ -556,6 +577,32 @@ def scan_stuck_cards(
     return findings
 
 
+def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
+    """``{tenant: [(task_id, unit)]}`` for blocked Build cards stamped with a valid Unit."""
+    out: dict[str, list[tuple[Any, str]]] = {}
+    for row in rows:
+        task = dict(row)
+        unit = parse_unit_slug(task.get("body")) if task.get("status") == "blocked" and task.get("tenant") else None
+        if unit is not None and classify_phase(task) == "implement":
+            out.setdefault(str(task["tenant"]), []).append((task["id"], unit))
+    return out
+
+
+def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, int]:
+    """Unified Unit retries (``task_runs`` + repeat Build cards) per blocked Unit-stamped Build card, read-only.
+
+    A tenant whose cards cannot be read contributes nothing (``consecutive_failures`` still applies).
+    """
+    out: dict[Any, int] = {}
+    for tenant, targets in _blocked_unit_targets(rows).items():
+        status, tasks, runs = query_tenant_cards(db_path, tenant=tenant, assignee=assignee)
+        by_unit = summarize_unit_retries(tasks, runs)["by_unit"] if status == "ok" else {}
+        for task_id, unit in targets:
+            if unit in by_unit:
+                out[task_id] = by_unit[unit]["retries"]
+    return out
+
+
 def _load_watched_cards(conn: sqlite3.Connection, assignee: str) -> tuple[list[Any], dict[str, dict[Any, Any]]]:
     """Running / blocked / triage cards for ``assignee`` plus their batched side-effect inputs."""
     task_cols = table_columns(conn, "tasks")
@@ -568,7 +615,7 @@ def _load_watched_cards(conn: sqlite3.Connection, assignee: str) -> tuple[list[A
             "id", "title", "assignee", "status", "tenant", "session_id", "skills",
             "block_kind", "result", "consecutive_failures", "block_recurrences",
             "last_heartbeat_at", "started_at", "created_at", "worker_pid", "claim_lock",
-            "max_runtime_seconds", "workspace_path",
+            "max_runtime_seconds", "workspace_path", "body",
         ),
         task_cols,
     )
@@ -643,6 +690,7 @@ def _evaluate_card(
         blocked_finding = _blocked_finding(
             base, task, last_activity,
             now_ts=opts["now_ts"], blocked_s=opts["blocked_s"], max_fix_rounds=opts["max_fix_rounds"],
+            unit_retries=opts.get("unit_retries", {}).get(tid),
         )
         if blocked_finding is not None:
             findings.append(blocked_finding)
@@ -967,7 +1015,7 @@ def run_watchdog_tick(
         # Passed through raw: an explicit 0 must reach the resolver as the opt-out, not the default.
         initial_progress_minutes=settings.get("initial_progress_minutes", DEFAULT_INITIAL_PROGRESS_MINUTES),
         blocked_reminder_minutes=int(settings.get("blocked_reminder_minutes") or 45),
-        max_fix_rounds=int(settings.get("default_max_fix_rounds") or 3),
+        max_fix_rounds=resolve_default_max_retries(),
         phase_overrides=phase_overrides if isinstance(phase_overrides, dict) else None,
         pid_alive_fn=pid_alive_fn,
         triage_fn=triage_fn,

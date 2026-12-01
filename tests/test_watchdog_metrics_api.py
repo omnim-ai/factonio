@@ -787,7 +787,10 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 
 
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
-_UNENRICHED = {"max_fix_rounds": None, "merged_prs": [], "deterministic_gates": []}
+_UNENRICHED = {
+    "max_fix_rounds": None, "max_retries": None, "merged_prs": [], "deterministic_gates": [],
+    "closed": False, "closed_reason": None, "units": {},
+}
 _LEGACY_MODE = {"kind": None, "read_only": False, "report_path": None, "report_exists": False, **_UNENRICHED}
 
 
@@ -868,7 +871,8 @@ class TestWorkstreamModes(unittest.TestCase):
                                        "ws-perf", "ws-trail"})
             self.assertEqual(ws["ws-legacy"], _LEGACY_MODE)
             self.assertEqual(ws["ws-inv"], {"kind": "investigate", "read_only": True, "report_path": str(report),
-                                            "report_exists": True, **_UNENRICHED})
+                                            "report_exists": True, **_UNENRICHED,
+                                            "closed": True, "closed_reason": "investigation_complete"})
             fallback = runs_dir / "ws-inv-tag" / "investigation.md"
             self.assertEqual(ws["ws-inv-tag"], {"kind": "investigate", "read_only": True, "report_path": str(fallback),
                                                 "report_exists": False, **_UNENRICHED})

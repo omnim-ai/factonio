@@ -10,6 +10,7 @@ Patchable seams (``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import time
@@ -18,15 +19,19 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..store_kanban import chunked_in_query, load_runs_by_task
+from ..config import resolve_repo_max_retries
+from ..store_kanban import chunked_in_query, load_runs_by_task, query_tenant_cards
 from ..validators import OWNER_REPO_RE, SLUG_RE, safe_tenant_dirname
 from ..verification import (
     card_targets,
     card_verdict,
     classify_phase,
+    evaluate_workstream_closure,
     parse_arena_tag,
     parse_panel_tag,
+    parse_unit_slug,
     parse_workstream_mode,
+    summarize_unit_retries,
     text_or_none,
 )
 from ..vocabulary import (
@@ -43,6 +48,8 @@ def _facade() -> ModuleType:
     """The `metrics` package facade: patchable seams resolve there at call time."""
     return sys.modules[__name__.rpartition(".")[0]]
 
+
+_REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
 
 _COUNT_KEYS = ("running", "blocked", "triage", "ready", "done", "todo", "review")
 
@@ -256,6 +263,13 @@ def _tenant_prefix_repo(tenant: str, repos: Mapping[str, Any]) -> Optional[Mappi
     return best[1]
 
 
+def _body_repo(card: Mapping[str, Any]) -> Optional[str]:
+    """The orchestrator-stamped ``- Repository: `owner/repo``` line of a card body, else ``None``."""
+    body = card.get("body")
+    match = _REPO_STAMP_RE.search(body) if isinstance(body, str) else None
+    return match.group(1).strip() if match else None
+
+
 def _resolve_repo_max_fix_rounds(
     tenant: str,
     cards_for_tenant: Sequence[Mapping[str, Any]],
@@ -263,21 +277,29 @@ def _resolve_repo_max_fix_rounds(
     repos: Mapping[str, Any],
     default_max: Any,
 ) -> Optional[int]:
-    """Fix-round budget of the tenant's registered repo (newest card target, trail slug, tenant prefix).
+    """Fix-round budget of the tenant's registered repo: the newest card whose PR / local target or
+    ``- Repository:`` stamp names a registered repo, else the trail slug, else the tenant prefix.
 
     ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
     (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
     """
-    card_repo = next((r for r in map(_card_repo, cards_for_tenant) if r), None)
+    card_infos = (
+        _registered_repo(needle, repos) for card in cards_for_tenant for needle in (_card_repo(card), _body_repo(card))
+    )
     info = (
-        _registered_repo(card_repo, repos)
+        next((i for i in card_infos if i is not None), None)
         or _registered_repo(trail_repo, repos)
         or _tenant_prefix_repo(tenant.lower(), repos)
     )
     if info is None:
         return None
     # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
-    return _positive_int(info["max_fix_rounds"] if "max_fix_rounds" in info else default_max)
+    return resolve_repo_max_retries(info, default_max=default_max)
+
+
+def _repo_cards(snapshot: TenantSnapshot, page_cards: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
+    """Newest-first cards for repo inference: the full tenant snapshot (never the ``limit`` page) when readable."""
+    return list(reversed(snapshot[0])) if snapshot is not None else page_cards
 
 
 def _collect_card_prs_by_tenant(cards: Iterable[Mapping[str, Any]]) -> dict[str, set[tuple[str, int]]]:
@@ -315,29 +337,94 @@ def _registry_snapshot() -> tuple[dict[str, Any], Any]:
     return (repos if isinstance(repos, dict) else {}), default_max
 
 
+_UNIT_FIELDS = (
+    "card_ids", "card_count", "run_count", "executions", "retries", "max_retries", "retries_remaining",
+    "budget_exhausted",
+)
+
+
+TenantSnapshot = Optional[tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]]
+
+
+def _tenant_snapshot(db_path: Optional[Path], tenant: str, assignee: str) -> TenantSnapshot:
+    """``(rows with "pr" and "local_target", runs_by_task)`` for every card of ``tenant`` (archived included,
+    never paginated); both `card_targets` halves are kept so repo inference sees unpublished local Builds.
+
+    ``None`` when `kanban.db` is missing or unreadable (fail closed).
+    """
+    if db_path is None:
+        return None
+    status, tasks, runs = query_tenant_cards(db_path, tenant=tenant, assignee=assignee, open_ro=_facade()._open_ro)
+    if status != "ok":
+        return None
+    return [_snapshot_row(t, runs.get(t["id"], [])) for t in tasks], runs
+
+
+def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]]) -> dict[str, Any]:
+    pr, local_target = card_targets(task, runs)
+    return {**task, "pr": pr, "local_target": local_target}
+
+
+def _unit_projection(
+    snapshot: TenantSnapshot,
+    *,
+    kind: Optional[str],
+    report_exists: bool,
+    max_retries: Optional[int],
+    merged_prs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """``{closed, closed_reason, units}`` over a full tenant snapshot; ``None`` fails closed (never ``closed``)."""
+    if snapshot is None:
+        return {"closed": False, "closed_reason": None, "units": {}}
+    rows, runs = snapshot
+    closure = evaluate_workstream_closure(kind, rows, merged_prs, report_exists=report_exists)
+    by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries)["by_unit"]
+    return {
+        "closed": closure["closed"] is True,
+        "closed_reason": closure["reason"],
+        "units": {str(slug): {k: entry[k] for k in _UNIT_FIELDS} for slug, entry in by_unit.items()},
+    }
+
+
+def _tenant_card_mode(snapshot: TenantSnapshot, page_mode: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Card-stamped ``{kind, report_path}`` from every live card of the full tenant snapshot (never the
+    ``limit`` page); only an unreadable snapshot falls back to the displayed page's stamp."""
+    if snapshot is None:
+        return page_mode or {}
+    rows, runs = snapshot
+    live_newest_first = [r for r in reversed(rows) if r.get("status") != "archived"]
+    return next(iter(_stamp_card_modes(live_newest_first, runs).values()), {})
+
+
 def _resolve_workstreams(
     tenants: list[str],
     card_modes: Mapping[str, dict[str, Any]],
     *,
     trail_db: Optional[Path] = None,
     cards: Sequence[Mapping[str, Any]] = (),
+    db_path: Optional[Path] = None,
+    assignee: str = WORKER_PROFILE,
 ) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, merged_prs, deterministic_gates}}``.
+    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, max_retries, merged_prs,
+    deterministic_gates, closed, closed_reason, units}}``.
 
-    Strictly read-only (never mkdir, never creates `trail.db` / `repos.json` / `config.yaml`).
+    Strictly read-only (never mkdir, never creates `kanban.db` / `trail.db` / `repos.json` / `config.yaml`).
     """
     trail_modes = _facade().workstream_modes_from_trail(tenants, db_path=trail_db)
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
     repos, default_max = _registry_snapshot() if tenants else ({}, None)
     trail_repos = _facade().workstream_repos_from_trail(tenants, db_path=trail_db)
+    snapshots = {tenant: _tenant_snapshot(db_path, tenant, assignee) for tenant in tenants}
+    # Merge correlation spans every tenant card, so closure never depends on the displayed page (`limit`).
+    snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
     merged = _facade().merged_prs_from_trail(
-        tenants, card_prs_by_tenant=_collect_card_prs_by_tenant(cards), repo_aliases=_repo_aliases(repos),
-        db_path=trail_db,
+        tenants, card_prs_by_tenant=_collect_card_prs_by_tenant([*cards, *snapshot_rows]),
+        repo_aliases=_repo_aliases(repos), db_path=trail_db,
     )
     gates = _facade().deterministic_verify_from_trail(tenants, db_path=trail_db)
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
-        card = card_modes.get(tenant) or {}
+        card = _tenant_card_mode(snapshots[tenant], card_modes.get(tenant))
         kind = (trail_modes.get(tenant) or {}).get("kind") or card.get("kind")
         entry: dict[str, Any] = {"kind": kind, "read_only": False, "report_path": None, "report_exists": False}
         if kind == "investigate":
@@ -347,12 +434,17 @@ def _resolve_workstreams(
             if not contains_holdout_reference(path):
                 entry["report_path"] = path
                 entry["report_exists"] = _report_exists(path)
-        tenant_cards = [c for c in cards if c.get("tenant") == tenant]
+        page_cards = [c for c in cards if c.get("tenant") == tenant]
         entry["max_fix_rounds"] = _resolve_repo_max_fix_rounds(
-            tenant, tenant_cards, trail_repos.get(tenant), repos, default_max
+            tenant, _repo_cards(snapshots[tenant], page_cards), trail_repos.get(tenant), repos, default_max
         )
+        entry["max_retries"] = entry["max_fix_rounds"]
         entry["merged_prs"] = merged.get(tenant, [])
         entry["deterministic_gates"] = gates.get(tenant, [])
+        entry.update(_unit_projection(
+            snapshots[tenant], kind=kind, report_exists=entry["report_exists"],
+            max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
+        ))
         out[tenant] = entry
     return out
 
@@ -373,7 +465,9 @@ def thread_cards(
     """
     result, card_modes = _thread_card_rows(db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
     tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | ({tenant} if tenant else set()))
-    workstreams = _resolve_workstreams(tenants, card_modes, trail_db=trail_db, cards=result["cards"])
+    workstreams = _resolve_workstreams(
+        tenants, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee
+    )
     for card in result["cards"]:
         card["workstream_kind"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("kind")
     result["workstreams"] = workstreams
@@ -490,6 +584,8 @@ def _thread_card(
         "pr": pr_ref,
         "local_target": local_target,
         "runs": len(runs),
+        "retries": max(0, len(runs) - 1),
+        "unit": parse_unit_slug(r.get("body")),
         "elapsed_seconds": elapsed,
         "created_at": created,
         "completed_at": completed,

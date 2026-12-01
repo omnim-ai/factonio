@@ -29,6 +29,8 @@ from ..verification import (
     classify_phase,
     panel_lane,
     parse_panel_tag,
+    parse_unit_slug,
+    summarize_unit_retries,
     valid_layer_a_receipt,
 )
 from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
@@ -88,6 +90,17 @@ def _history_metrics(*, tenant: Optional[str], trail_db: Optional[Path] = None) 
     return {"snapshot_count": int(summary.get("total") or 0), "latest_ts": summary.get("latest_ts")}
 
 
+# `spawn_verify` evidence keys naming the Code Check / Behavior Check card: canonical first, then legacy.
+_CODE_TASK_KEYS = ("verify_code_task_id", "verify_diff_task_id")
+_BEHAVIOR_TASK_KEYS = ("verify_behavior_task_id", "verify_blackbox_task_id")
+_BEHAVIOR_CARD_KEYS = ("behavior_card_id", "blackbox_card_id")
+
+
+def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    """First non-``None`` evidence value among ``keys``."""
+    return next((ev[key] for key in keys if ev.get(key) is not None), None)
+
+
 def _layer_a_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
     """Active `spawn_verify` rows that replaced the Black-Box card with a deterministic Layer A (read-only);
     each is its evidence plus the row's ``tenant`` under ``_row_tenant``."""
@@ -100,15 +113,16 @@ def _layer_a_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Opti
     for r in rows:
         ev = r.get("evidence") or {}
         if (r.get("decision") == "spawn_verify" and ev.get("blackbox_mode") == BLACKBOX_MODE_LAYER_A_DETERMINISTIC
-                and ev.get("verify_blackbox_task_id") is None):
+                and _evidence_id(ev, _BEHAVIOR_TASK_KEYS) is None):
             out.append({**ev, "_row_tenant": r.get("tenant")})
     return out
 
 
 def _layer_a_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """The ``verify_diff_task_id`` cards the rows name, by id (read-only; unreadable -> none, so fail closed)."""
-    ids = sorted({ev["verify_diff_task_id"] for ev in rows if isinstance(ev.get("verify_diff_task_id"), str)
-                  and ev["verify_diff_task_id"]})
+    """The Code Check (``verify_code_task_id`` / ``verify_diff_task_id``) cards the rows name, by id (read-only;
+    unreadable -> none, so fail closed)."""
+    named = (_evidence_id(ev, _CODE_TASK_KEYS) for ev in rows)
+    ids = sorted({tid for tid in named if isinstance(tid, str) and tid})
     conn = _facade()._open_ro(db_path) if ids else None
     if conn is None:
         return {}
@@ -165,9 +179,9 @@ def _layer_a_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[s
     """A Layer A row counts as a pass only with a valid receipt, no Black-Box card, and a target that matches the
     named ``verify-diff`` card (same tenant) exactly, PR targets including the card's expected full HEAD SHA;
     anything else fails closed."""
-    if not valid_layer_a_receipt(ev.get("layer_a_receipt")) or ev.get("blackbox_card_id") is not None:
+    if not valid_layer_a_receipt(ev.get("layer_a_receipt")) or _evidence_id(ev, _BEHAVIOR_CARD_KEYS) is not None:
         return False
-    card = diff_cards.get(str(ev.get("verify_diff_task_id")))
+    card = diff_cards.get(str(_evidence_id(ev, _CODE_TASK_KEYS)))
     if card is None or classify_phase(card) != "verify-diff":
         return False
     if ev.get("_row_tenant") and card.get("tenant") != ev.get("_row_tenant"):
@@ -180,7 +194,7 @@ def _layer_a_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[s
 def _in_assignee_scope(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]], assignee: str) -> bool:
     """A Layer A row belongs to ``assignee`` unless its named Diff card exists under another assignee; a missing
     card stays in scope so a tampered receipt still counts as ``inconclusive`` (fail closed)."""
-    card = diff_cards.get(str(ev.get("verify_diff_task_id")))
+    card = diff_cards.get(str(_evidence_id(ev, _CODE_TASK_KEYS)))
     return card is None or card.get("assignee") == assignee
 
 
@@ -295,7 +309,7 @@ def _empty_kanban_metrics(range_key: str, tenant: Optional[str]) -> dict[str, An
             "diff": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
             "blackbox": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
         },
-        "rework": {"avg_runs_per_implement_card": None, "cards_with_rework": 0, "first_pass_rate": None},
+        "rework": _rework_block([], []),
         "escapes": {"count": 0, "verified_total": 0, "escape_rate": None},
         "verification_panels": _empty_panel_counts(),
     }
@@ -419,13 +433,41 @@ def _verification_block(verdicts: dict[str, dict[str, int]]) -> dict[str, Any]:
     return out
 
 
-def _rework_block(impl_run_counts: list[int]) -> dict[str, Any]:
-    impl_rework_cards = sum(1 for n in impl_run_counts if n > 1)
+def _ratio(numerator: int, denominator: int, digits: int) -> Optional[float]:
+    return round(numerator / denominator, digits) if denominator else None
+
+
+def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dict[str, Any]:
+    """Legacy per-card rework keys plus unified `Retry` keys over executed Build Units.
+
+    ``cards_with_rework`` / ``first_pass_rate`` count Units (a stamped ``(tenant, unit)`` group, else one card), so
+    they equal the legacy per-card counts when no Unit stamps exist.
+    """
+    retries = [max(0, n - 1) for n in unit_executions]
+    units_total = len(retries)
+    with_retries = sum(1 for n in retries if n > 0)
     return {
-        "avg_runs_per_implement_card": round(sum(impl_run_counts) / len(impl_run_counts), 2),
-        "cards_with_rework": impl_rework_cards,
-        "first_pass_rate": round((len(impl_run_counts) - impl_rework_cards) / len(impl_run_counts), 3),
+        "avg_runs_per_implement_card": _ratio(sum(impl_run_counts), len(impl_run_counts), 2),
+        "cards_with_rework": with_retries,
+        "first_pass_rate": _ratio(units_total - with_retries, units_total, 3),
+        "units_total": units_total,
+        "units_with_retries": with_retries,
+        "total_retries": sum(retries),
+        "avg_retries_per_unit": _ratio(sum(retries), units_total, 2),
+        "avg_executions_per_unit": _ratio(sum(unit_executions), units_total, 2),
     }
+
+
+def _unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
+    """Executions per Build Unit: a stamped ``(tenant, unit)`` group that ran or holds repeat cards (every counted
+    card in it), else one Unit per unstamped Build card that ran (unstarted singletons never count)."""
+    stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
+    groups = summarize_unit_retries(stamped, runs_by_task)["by_unit"].values()
+    executions = [e["executions"] for e in groups if e["run_count"] > 0 or e["card_count"] > 1]
+    stamped_ids = {t["id"] for t in stamped}
+    executions += [len(runs_by_task[t["id"]]) for t in impl_tasks
+                   if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
+    return executions
 
 
 def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
@@ -447,6 +489,7 @@ def _tally_metric_tasks(
     phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
     verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("diff", "blackbox")}
     impl_run_counts: list[int] = []
+    impl_tasks: list[dict[str, Any]] = []
     escape_count = 0
     panel_lanes: dict[str, list[dict[str, Any]]] = {}
 
@@ -465,8 +508,10 @@ def _tally_metric_tasks(
         if phase in phase_counts:
             _record_phase(phase_counts, phase_durations, phase, status, t, runs)
 
-        if phase == "implement" and runs:
-            impl_run_counts.append(len(runs))
+        if phase == "implement":
+            impl_tasks.append(t)
+            if runs:
+                impl_run_counts.append(len(runs))
 
         if phase in VERIFY_PHASES:
             _tally_verify_card(t, phase, status, runs, panel_lanes, verdicts)
@@ -475,6 +520,7 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
+        "unit_executions": _unit_executions(impl_tasks, runs_by_task),
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -517,8 +563,7 @@ def _compute_kanban_metrics(
             _fill_phases(empty["phases"], phase_durations, phase_counts)
             empty["verification"] = _verification_block(verdicts)
 
-            if impl_run_counts:
-                empty["rework"] = _rework_block(impl_run_counts)
+            empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"])
 
             verified_total = max(verdicts["diff"]["pass"], verdicts["blackbox"]["pass"])
             empty["escapes"] = {
