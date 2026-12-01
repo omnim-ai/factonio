@@ -5,8 +5,9 @@
 import { describe, expect, test } from 'bun:test'
 import type { HostNode } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, makeStorage, mountPage, mountPane, must, normText, selectStage } from './harness'
-import { resolveGateVerifyOnCi, resolveUnitPhase3a } from '../pure/checks'
+import { checkPillarRows, resolveGateVerifyOnCi, resolveUnitPhase3a } from '../pure/checks'
 import { trailEvidencePills, trailScanEvidence } from '../pure/labels'
+import { checkValues } from '../pure/pipeline'
 import { ciPreGateHint } from '../pure/repos'
 import { isAttentionDecision, trailTier } from '../pure/trail'
 import { computeUnitFlow, partitionWorkstreamUnits } from '../pure/workstreams'
@@ -105,6 +106,37 @@ describe('resolveUnitPhase3a', () => {
       { id: 'd_sup', decision: 'deterministic_verify', ts: '2027-04-01T00:00:00Z', is_superseded: true, evidence: { ...ev, status: 'pass' } },
     ]))
     expect([t.status, t.decisionId, t.fastPath, t.harness.n, t.reason]).toEqual(['fail', 'd_new', false, '2/2', 'Formal Check out of sync (1 of 2 stale)'])
+  })
+})
+
+describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
+  const allPass = counts({ harness_passed: 19, harness_total: 19, scripts_passed: 2, scripts_run: 2 })
+  const failing = gate({ pr_number: 1, status: 'fail', ok: false, local_layer_a: 'fail', local_layer_a_failed: ['cqs'], counts: allPass })
+  const { local_layer_a_failed: _dropped, ...legacy } = failing
+  const local = { status: 'fail', ran: true, ok: false, harness_valid: true, doctor_ok: false, hooks_ok: true, cqs_ok: true, formal_specs_in_sync: true }
+  const raw = { id: 'd_raw000000001', decision: 'deterministic_verify', ts: TS, evidence: {
+    target_mode: 'pr', pr_number: 1, head_sha: SHA, status: 'fail', harness_present: true, local_layer_a: local,
+    formal_spec: { status: 'pass', in_sync: true, hook_count: 1, stale_count: 0 }, ci_gate: { policy: 'auto', status: 'skipped' },
+    gate_loosening: { checked: true, loosened: false, findings: [] }, hook_results: Array.from({ length: 19 }, () => ({ ok: true })) } }
+  const views = {
+    cards: view(failing),
+    legacy: view(legacy),
+    trail: must(resolveUnitPhase3a(unit(1) as never, null, [raw]), 'trail fallback view'),
+  }
+
+  test('never reads as a contradictory N/N pass in any wire form', () => {
+    for (const v of Object.values(views)) {
+      const row = must(checkPillarRows(v)[0], 'Harness row')
+      expect([v.harness.state, v.harness.n, checkValues(v).harness, row.value]).toEqual(['fail', null, 'Failed', 'Failed'])
+      expect(String(v.reason)).not.toContain('19/19')
+      expect(row.detail).not.toContain('19 of 19 hooks passed')
+    }
+  })
+
+  test('names the failing sub-check when the backend reports it', () => {
+    expect(views.cards.reason).toContain('Code quality check failed')
+    expect(views.trail.reason).toContain('Doctor failed')
+    expect(views.legacy.reason).toContain('all 19 hooks passed')
   })
 })
 

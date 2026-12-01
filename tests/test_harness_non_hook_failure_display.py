@@ -17,9 +17,11 @@ import unittest
 from typing import Any
 
 from tests._env import isolated_hermes_home
-from tests.test_desktop_plugin import PLUGIN_JS
-from tests.test_desktop_sidebar_ia_v2 import PRELUDE
+from tests.test_desktop_plugin import PLUGIN_JS, SMOKE_SCRIPT
 from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+
+_CUT = "const mod = await import(process.env.FC_PLUGIN_URL)"
+PRELUDE = SMOKE_SCRIPT[: SMOKE_SCRIPT.index(_CUT)] + _CUT + "\n"
 
 BASE = "/api/plugins/factonio"
 SHA = "a" * 40
