@@ -79,16 +79,17 @@ def iso_utc(dt: datetime) -> str:
 
 
 def parse_iso_utc(value: Any) -> Optional[datetime]:
-    """An aware UTC datetime from an ISO-8601 string, else ``None`` (fail closed)."""
+    """An aware UTC datetime from an ISO-8601 string, else ``None`` (fail closed, never raises: an offset that pushes
+    the instant outside ``datetime``'s range, e.g. ``0001-01-01T00:00:00+01:00``, is rejected too)."""
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         return None
     text = value.strip()
     text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
         dt = datetime.fromisoformat(text)
-    except ValueError:
+        return (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    return (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
 
 
 def _clean_str(value: Any) -> bool:
@@ -490,13 +491,16 @@ def read_live_check_progress(tenants: Iterable[Any], *, now: Optional[datetime] 
 
 
 class LiveCheckTracker:
-    """Best-effort writer of one Phase 3a run's live snapshot: no method ever raises or changes the gate outcome."""
+    """Best-effort writer of one Phase 3a run's live snapshot: no method ever raises or changes the gate outcome.
+
+    ``snapshot`` only ever holds a state that normalizes (a candidate that does not is dropped before it replaces
+    it), and `clear` removes exactly the last snapshot this tracker successfully published."""
 
     def __init__(self, snapshot: dict[str, Any], *, clock: Callable[[], float] = time.monotonic) -> None:
         self.snapshot = snapshot
         self._clock = clock
         self._marks: dict[str, float] = {}
-        self._published = False
+        self._published: Optional[dict[str, Any]] = None
 
     @classmethod
     def start(cls, **target: Any) -> "LiveCheckTracker":
@@ -508,13 +512,26 @@ class LiveCheckTracker:
     def publish(self) -> None:
         try:
             write_live_check_progress(self.snapshot)
-            self._published = True
+            self._published = normalize_live_snapshot(self.snapshot)
         except (OSError, ValueError) as exc:
             logger.debug("factonio live progress: publish skipped: %s", exc)
 
+    def _accept(self, candidate: dict[str, Any]) -> bool:
+        """Replace ``snapshot`` with ``candidate`` only when it normalizes and keeps the same target file (fail
+        closed: a malformed, barrier-tainted or retargeting candidate never poisons the state or orphans a file)."""
+        clean, current = normalize_live_snapshot(candidate), normalize_live_snapshot(self.snapshot)
+        if clean is None or (current is not None and snapshot_key(clean) != snapshot_key(current)):
+            logger.debug("factonio live progress: malformed, barrier-tainted or retargeting update dropped")
+            return False
+        self.snapshot = candidate
+        return True
+
     def update(self, **fields: Any) -> None:
-        """Re-pin identity fields (e.g. the PR's live ``head_sha`` / ``base_branch``) and publish."""
-        self.snapshot = {**self.snapshot, **fields, "updated_at": _now_iso()}
+        """Re-pin identity fields (e.g. the PR's live ``head_sha`` / ``base_branch``) and publish; each field that
+        would not normalize (e.g. a barrier-tainted ``base_branch``) is dropped while the valid ones still apply."""
+        for key, value in fields.items():
+            self._accept({**self.snapshot, key: value})
+        self._accept({**self.snapshot, "updated_at": _now_iso()})
         self.publish()
 
     def pillar(self, name: str, state: str) -> None:
@@ -525,21 +542,22 @@ class LiveCheckTracker:
             self._marks.setdefault(name, now)
         elif name in self._marks:
             duration = round(now - self._marks.pop(name), 3)
-        self.snapshot = set_pillar(self.snapshot, name, state, _now_iso(), duration)
-        self.publish()
+        if self._accept(set_pillar(self.snapshot, name, state, _now_iso(), duration)):
+            self.publish()
 
     def progress(self, event: dict[str, Any]) -> None:
         """`harness` ``progress_cb``: apply one public progress event and publish."""
         try:
-            self.snapshot = apply_progress_event(self.snapshot, event, _now_iso())
+            candidate = apply_progress_event(self.snapshot, event, _now_iso())
         except (KeyError, TypeError, ValueError) as exc:
             logger.debug("factonio live progress: event ignored: %s", exc)
             return
-        self.publish()
+        if self._accept(candidate):
+            self.publish()
 
     def clear(self) -> None:
-        if self._published:
-            clear_live_check_progress(self.snapshot)
+        if self._published is not None:
+            clear_live_check_progress(self._published)
 
 
 def _now_iso() -> str:

@@ -13,6 +13,7 @@ from .layer_a import (
     classify_scenarios,
     harness_flags,
     hook_evidence,
+    optional_hook_evidence,
     public_error,
     remove_temp_dir,
     resolve_holdout_scope,
@@ -214,6 +215,7 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
         "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
         "required_hooks": required,
         "hook_results": results,
+        "optional_hook_results": optional_hook_evidence(chk),
         "public_errors": errors,
     }
 

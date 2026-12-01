@@ -423,10 +423,15 @@ def _is_layer_a_flag(key: Any) -> bool:
 def duration_or_none(value: Any) -> Optional[float]:
     """A finite non-negative wall-clock duration in seconds (rounded to milliseconds), else ``None``.
 
-    Fail closed: booleans, strings, ``NaN``, infinities and negative numbers are never durations."""
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    Total and fail closed: booleans, strings, ``NaN``, infinities, negative numbers and integers too large for a
+    float (e.g. a JSON ``10**400``) are never durations; never raises."""
+    if type(value) not in (int, float) or value < 0:
         return None
-    return round(float(value), 3)
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return round(seconds, 3) + 0.0 if math.isfinite(seconds) else None
 
 
 def timeout_or_none(value: Any) -> Optional[int]:

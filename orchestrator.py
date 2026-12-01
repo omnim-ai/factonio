@@ -2152,7 +2152,7 @@ def _spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Option
 
 _P3A_RECEIPT_FIELDS = (
     "harness_present", "local_layer_a", "formal_spec", "gate_loosening", "required_hooks", "hook_results",
-    "scenarios", "changed_files", "pure_core_globs", "has_ui", "public_errors",
+    "optional_hook_results", "scenarios", "changed_files", "pure_core_globs", "has_ui", "public_errors",
 )
 _P3A_SKIPPED_LOCAL: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 

@@ -466,5 +466,221 @@ class TestOrchestratorLifecycle(unittest.TestCase):
             self.assertIsInstance(res["receipt"]["duration_s"], float)
 
 
+class TestOversizedNumbersFailClosed(unittest.TestCase):
+    """A valid JSON integer beyond IEEE-754 float range (``10**400``) is malformed timing, never an exception."""
+
+    HUGE = 10 ** 400
+
+    def test_duration_or_none_is_total(self):
+        from factonio.vocabulary import duration_or_none
+
+        for bad in (self.HUGE, -self.HUGE, float("nan"), float("inf"), -1, True, "1", None):
+            self.assertIsNone(duration_or_none(bad), bad)
+        self.assertEqual(duration_or_none(10 ** 300), float(10 ** 300))
+        self.assertEqual(str(duration_or_none(-0.0)), "0.0")
+        self.assertEqual(str(duration_or_none(0.0001)), "0.0")
+
+    def test_parse_iso_utc_rejects_out_of_range_offsets(self):
+        from factonio.trail.live_progress import parse_iso_utc
+
+        for bad in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+            self.assertIsNone(parse_iso_utc(bad), bad)
+
+    def _plant(self, mutate: Any) -> None:
+        from factonio.trail.live_progress import LiveCheckTracker, live_checks_dir
+
+        tracker = LiveCheckTracker.start(
+            tenant="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
+            base_branch="main", head_sha=SHA, ci_policy="auto", ci_required=True)
+        tracker.pillar("ci", "running")
+        tracker.pillar("ci", "pass")
+        tracker.progress(_planned(("arch", "architecture", False, 60)))
+        tracker.progress({"event": "hook_started", "name": "arch"})
+        (path,) = live_checks_dir().iterdir()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mutate(data)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_reader_and_get_cards_ignore_an_oversized_duration(self):
+        from tests.test_phase_3a_dashboard import BASE
+        from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+
+        from factonio.trail.live_progress import read_live_check_progress
+
+        mutations = (
+            lambda d: d["pillars"]["ci"].update(duration_s=self.HUGE),
+            lambda d: d["hooks"][0].update(duration_s=self.HUGE),
+            lambda d: d["hooks"][0].update(timeout_s=self.HUGE, started_at="0001-01-01T00:00:00+01:00"),
+            lambda d: d.update(writer_pid=self.HUGE),
+            lambda d: d.update(updated_at="9999-12-31T23:59:59-01:00"),
+        )
+        for i, mutate in enumerate(mutations):
+            with self.subTest(i=i), isolated_hermes_home():
+                self._plant(mutate)
+                self.assertEqual(read_live_check_progress(["t1"]), {"t1": []})
+                client = _client(_load_plugin_api(f"factonio_test_p3a_overflow_{i}"))
+                resp = client.get(f"{BASE}/cards?tenant=t1")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["workstreams"]["t1"]["deterministic_gates"], [])
+
+    def test_validate_receipt_rejects_oversized_timings_without_raising(self):
+        from factonio.formal_verification import validate_deterministic_verify_receipt
+
+        kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7}
+        hooks = [{"name": "arch", "kind": "architecture", "ok": True}, {"name": "props", "kind": "property_test", "ok": True}]
+        timed = _receipt(hook_results=hooks)
+        self.assertEqual(validate_deterministic_verify_receipt(timed, **kw), (True, []))
+        for receipt in ({**timed, "duration_s": self.HUGE},
+                        {**timed, "local_layer_a": {**timed["local_layer_a"], "duration_s": self.HUGE}},
+                        {**timed, "hook_results": [{**hooks[0], "duration_s": self.HUGE}, hooks[1]]},
+                        {**timed, "optional_hook_results": [{"name": "lint", "ok": True, "duration_s": self.HUGE}]}):
+            ok, errors = validate_deterministic_verify_receipt(receipt, **kw)
+            self.assertFalse(ok)
+            self.assertTrue(any("duration_s" in e for e in errors), errors)
+        self.assertNotIn("duration_s", _receipt(duration_s=self.HUGE))
+
+
+TAINTED_BASE = "fix/holdout-barrier"
+
+
+def _tainted_base_gate(head: str) -> Any:
+    def gate(full_repo: str, pr: int, **kw: Any) -> dict[str, Any]:
+        return {"ok": True, "head_sha": head, "base_branch": TAINTED_BASE, "head_rollup_state": "SUCCESS",
+                "checks": {"passed": ["ci"], "failed": [], "pending": []}, "approval_gates": []}
+    return gate
+
+
+class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
+    """A field that does not normalize (a stacked PR's holdout-named base) never leaks the live snapshot file."""
+
+    def test_update_drops_invalid_fields_keeps_valid_ones_and_clear_removes_the_file(self):
+        from factonio.trail.live_progress import LiveCheckTracker, live_checks_dir, read_live_check_progress
+
+        with isolated_hermes_home():
+            tracker = LiveCheckTracker.start(
+                tenant="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
+                base_branch=None, head_sha=None, ci_policy="auto", ci_required=False)
+            tracker.update(head_sha=SHA, base_branch=TAINTED_BASE)
+            self.assertEqual((tracker.snapshot["head_sha"], tracker.snapshot["base_branch"]), (SHA, None))
+            tracker.update(pr_number=8)  # retargeting would orphan the published file: dropped
+            self.assertEqual(tracker.snapshot["pr_number"], 7)
+            tracker.pillar("harness", "running")
+            (entry,) = read_live_check_progress(["t1"])["t1"]
+            self.assertEqual((entry["head_sha"], entry["base_branch"], entry["local_layer_a"]), (SHA, None, "running"))
+            tracker.snapshot = {**tracker.snapshot, "base_branch": TAINTED_BASE}  # even a poisoned state clears
+            tracker.clear()
+            self.assertEqual(list(live_checks_dir().iterdir()), [])
+
+    def _assert_not_stuck_running(self, home: Any) -> None:
+        from tests.test_phase_3a_dashboard import BASE
+        from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+
+        from factonio.trail.live_progress import live_checks_dir
+
+        self.assertEqual(list(live_checks_dir().iterdir()), [])
+        client = _client(_load_plugin_api(f"factonio_test_p3a_tainted_{id(home)}"))
+        resp = client.get(f"{BASE}/cards?tenant={TENANT}")
+        self.assertEqual(resp.status_code, 200)
+        gates = resp.json()["workstreams"][TENANT]["deterministic_gates"]
+        self.assertFalse(any(g.get("live") or g.get("status") == "running" for g in gates), gates)
+
+    def test_run_with_a_holdout_named_stacked_base_leaks_nothing(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            res = run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, gate_verify_on_ci="never",
+                                           pr_gate_fn=_tainted_base_gate(head))
+            self.assertIn(res["status"], ("pass", "fail", "pending"))
+            self._assert_not_stuck_running(home)
+
+    def test_raising_run_with_a_holdout_named_stacked_base_leaks_nothing(self):
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home)
+            _register(repo)
+            with mock.patch("factonio.orchestrator._p3a_log", side_effect=RuntimeError("trail down")):
+                with self.assertRaises(RuntimeError):
+                    run_deterministic_verify("acme/svc", TENANT, 7, head_sha=head, gate_verify_on_ci="never",
+                                             pr_gate_fn=_tainted_base_gate(head))
+            self._assert_not_stuck_running(home)
+
+
+def _optional_hooks_repo(home: Any) -> tuple[Any, str]:
+    """``(repo, head_sha)``: like `_feature_repo` with two required plus one passing and one failing optional hook."""
+    from factonio.harness import bootstrap_verify_harness
+    from tests.test_verify_harness import _commit_all, _git, _write
+
+    repo = _make_repo(home)
+    res = bootstrap_verify_harness(str(repo), hooks=[
+        {"name": "arch", "kind": "architecture", "command": "true"},
+        {"name": "props", "kind": "property_test", "command": "true"},
+        {"name": "opt-ok", "kind": "static_check", "command": "true", "optional": True, "timeout": 30},
+        {"name": "opt-bad", "kind": "static_check", "command": "false", "optional": True, "timeout": 40},
+    ])
+    assert res["written"], res
+    _commit_all(repo, "harness")
+    _git(repo, "update-ref", "refs/remotes/origin/main", _git(repo, "rev-parse", "HEAD"))
+    _git(repo, "checkout", "-q", "-b", "feat")
+    _write(repo, "svc/core.py", "X = 1\n")
+    head = _commit_all(repo, "feature")
+    _git(repo, "checkout", "-q", "main")
+    return repo, head
+
+
+class TestOptionalHooksLiveToCompleted(unittest.TestCase):
+    def test_executed_optional_hooks_survive_into_the_completed_card_without_gating(self):
+        from tests.test_phase_3a_dashboard import BASE
+        from tests.test_watchdog_metrics_api import _client, _load_plugin_api
+
+        from factonio.formal_verification import derive_fast_path_from_receipt
+        from factonio.orchestrator import run_deterministic_verify
+
+        with isolated_hermes_home() as home:
+            repo, head = _optional_hooks_repo(home)
+            _register(repo)
+            observer = _Observer()
+            res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_layer_a_fn=observer)
+            self.assertEqual(res["status"], "pass")  # (a) a failing optional hook never fails the gate
+            live = {h["name"]: h for h in observer.seen[-1][0]["hooks"]}
+            self.assertEqual({n: (h["optional"], h["status"]) for n, h in live.items()},
+                             {"arch": (False, "pass"), "props": (False, "pass"), "opt-ok": (True, "pass"),
+                              "opt-bad": (True, "fail")})
+            receipt = res["receipt"]
+            self.assertEqual([h["name"] for h in receipt["hook_results"]], ["arch", "props"])
+            self.assertEqual([(h["name"], h["ok"]) for h in receipt["optional_hook_results"]],
+                             [("opt-ok", True), ("opt-bad", False)])
+            without = {k: v for k, v in receipt.items() if k != "optional_hook_results"}
+            self.assertEqual(derive_fast_path_from_receipt(receipt, rigor="standard"),
+                             derive_fast_path_from_receipt(without, rigor="standard"))
+            client = _client(_load_plugin_api("factonio_test_p3a_optional_hooks"))
+            (gate,) = client.get(f"{BASE}/cards?tenant={TENANT}").json()["workstreams"][TENANT]["deterministic_gates"]
+            self.assertEqual((gate["live"], gate["status"]), (False, "pass"))
+            # (b) the harness counts stay required-only
+            self.assertEqual((gate["counts"]["harness_passed"], gate["counts"]["harness_total"]), (2, 2))
+            # (c) the completed hooks keep every executed optional hook, typed and timed
+            done = {h["name"]: h for h in gate["hooks"]}
+            self.assertEqual(list(done), ["arch", "props", "opt-ok", "opt-bad"])
+            for name, status, timeout in (("opt-ok", "pass", 30), ("opt-bad", "fail", 40)):
+                self.assertEqual((done[name]["optional"], done[name]["status"], done[name]["timeout_s"]),
+                                 (True, status, timeout))
+                self.assertIsInstance(done[name]["duration_s"], float)
+                self.assertEqual((live[name]["timeout_s"], live[name]["status"]), (timeout, status))
+                self.assertIsInstance(live[name]["duration_s"], float)
+            self.assertFalse(done["arch"]["optional"])
+
+    def test_receipt_keeps_only_well_formed_optional_results_and_legacy_receipts_are_unchanged(self):
+        legacy = _receipt()
+        self.assertNotIn("optional_hook_results", legacy)
+        self.assertEqual(_receipt(optional_hook_results=[None, {"name": " x", "ok": True}, {"name": "y"}]), legacy)
+        rec = _receipt(optional_hook_results=[{"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1,
+                                               "timeout_s": 5, "stdout": "secret"}])
+        self.assertEqual(rec["optional_hook_results"],
+                         [{"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1.0, "timeout_s": 5}])
+        self.assertEqual((rec["status"], rec["ok"]), ("pass", True))
+
+
 if __name__ == "__main__":
     unittest.main()

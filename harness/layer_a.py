@@ -187,6 +187,14 @@ def _hook_timing(result: dict[str, Any]) -> dict[str, Any]:
     return {k: result[k] for k in ("kind", "duration_s", "timeout_s") if result.get(k) is not None}
 
 
+def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
+    """Timed ``{name, ok, kind, duration_s, timeout_s}`` of every executed optional hook (the Phase 3a receipt's
+    ``optional_hook_results``): display-only, kept out of ``hook_results`` so they never gate or earn a fast path."""
+    return [{"name": r["name"], "ok": bool(r.get("ok")), **_hook_timing(r)}
+            for r in ((chk.get("hook_results") or {}).get("results") or [])
+            if isinstance(r, dict) and r.get("optional") is True and r.get("name")]
+
+
 def public_error(text: str, hidden: tuple[str, ...]) -> str:
     for secret in hidden:
         text = text.replace(secret, "[scenario-dir]")

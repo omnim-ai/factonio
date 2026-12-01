@@ -769,22 +769,30 @@ def _public_name(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
 
 
+def _public_hook(res: Any, required: Mapping[str, Any], *, optional: bool) -> Optional[dict[str, Any]]:
+    if not isinstance(res, Mapping) or not _public_name(res.get("name")):
+        return None
+    req = required.get(res["name"], {})
+    kind = next((k for k in (res.get("kind"), req.get("kind")) if isinstance(k, str) and k in HOOK_KINDS), None)
+    return {"name": res["name"], "kind": kind, "optional": optional or req.get("optional") is True,
+            "status": "pass" if res.get("ok") is True else "fail",
+            "duration_s": duration_or_none(res.get("duration_s")), "timeout_s": timeout_or_none(res.get("timeout_s"))}
+
+
 def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results``; ``kind`` and
+    """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` then its
+    executed ``optional_hook_results`` (``optional: true``; a name already listed is not repeated); ``kind`` and
     ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed: no commands, output or errors."""
-    required_raw, results = ev.get("required_hooks"), ev.get("hook_results")
+    required_raw = ev.get("required_hooks")
     required = {h["name"]: h for h in (required_raw if isinstance(required_raw, list) else [])
                 if isinstance(h, Mapping) and _public_name(h.get("name"))}
-    out = []
-    for res in results if isinstance(results, list) else []:
-        if not isinstance(res, Mapping) or not _public_name(res.get("name")):
-            continue
-        req = required.get(res["name"], {})
-        kind = next((k for k in (res.get("kind"), req.get("kind")) if isinstance(k, str) and k in HOOK_KINDS), None)
-        out.append({"name": res["name"], "kind": kind, "optional": req.get("optional") is True,
-                    "status": "pass" if res.get("ok") is True else "fail",
-                    "duration_s": duration_or_none(res.get("duration_s")),
-                    "timeout_s": timeout_or_none(res.get("timeout_s"))})
+    out: list[dict[str, Any]] = []
+    for key, optional in (("hook_results", False), ("optional_hook_results", True)):
+        results = ev.get(key)
+        for res in results if isinstance(results, list) else []:
+            hook = _public_hook(res, required, optional=optional)
+            if hook is not None and all(h["name"] != hook["name"] for h in out):
+                out.append(hook)
     return out
 
 

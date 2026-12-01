@@ -873,19 +873,30 @@ def _timed_hook_results(hook_results: Any) -> list[Any]:
     return [_timed_hook_result(e) for e in hook_results] if isinstance(hook_results, (list, tuple)) else []
 
 
+def _list_or_empty(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
 def _bad_timing(holder: Any, key: str, normalize: Any) -> bool:
     return isinstance(holder, Mapping) and key in holder and normalize(holder[key]) is None
 
 
 def _timing_errors(receipt: Mapping[str, Any]) -> list[str]:
     """Optional timing keys may be absent (legacy receipts) but, when present, must be well typed."""
-    hooks = receipt.get("hook_results")
-    hook_holders = [(f"hook_results[{i}]", h) for i, h in enumerate(hooks if isinstance(hooks, list) else [])]
+    hook_holders = [(f"{key}[{i}]", h) for key in ("hook_results", "optional_hook_results")
+                    for i, h in enumerate(_list_or_empty(receipt.get(key)))]
     holders = [("receipt", receipt), *((k, receipt.get(k)) for k in _TIMED_SUB_GATES), *hook_holders]
     errors = [f"{label} duration_s must be a finite non-negative number"
               for label, holder in holders if _bad_timing(holder, "duration_s", _duration_or_none)]
     return errors + [f"{label} timeout_s must be a positive integer"
                      for label, holder in hook_holders if _bad_timing(holder, "timeout_s", _timeout_or_none)]
+
+
+def _optional_hook_errors(receipt: Mapping[str, Any]) -> list[str]:
+    """Absent ``optional_hook_results`` (legacy receipts) is fine; present, it must be a list of hook results."""
+    raw = receipt.get("optional_hook_results", [])
+    ok = isinstance(raw, list) and all(_valid_hook_result(r) for r in raw)
+    return [] if ok else ["optional_hook_results must be a list of hook results (canonical `name`, bool `ok`)"]
 
 
 def _opaque_scenarios(raw: Any) -> Optional[list[dict[str, Any]]]:
@@ -1038,6 +1049,7 @@ def build_deterministic_verify_evidence(
     has_ui: Optional[bool] = None,
     public_errors: Sequence[Any] = (),
     duration_s: Optional[float] = None,
+    optional_hook_results: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """The canonical schema-v1 ``deterministic_verify`` receipt (the `trail.db` row's evidence).
 
@@ -1050,6 +1062,9 @@ def build_deterministic_verify_evidence(
     Optional timings are additive: a finite non-negative ``duration_s`` (overall, and on the raw ``local_layer_a`` /
     ``formal_spec`` / ``ci_gate`` / ``hook_results`` entries) and a positive integer hook ``timeout_s`` are kept;
     absent or invalid timings are omitted, so a timing-free call yields the exact legacy receipt.
+    ``optional_hook_results`` (executed optional hooks: ``name`` / ``kind`` / ``ok`` plus timings) are display-only
+    and kept apart from ``hook_results``, so an optional hook never gates the receipt or the fast path; the key is
+    present only when at least one well-formed entry remains.
     """
     out: dict[str, Any] = {
         "schema_version": PHASE_3A_SCHEMA_VERSION,
@@ -1069,7 +1084,8 @@ def build_deterministic_verify_evidence(
         "public_errors": _str_list(public_errors),
     }
     out = _with_duration(out, {"duration_s": duration_s})
-    out = scrub_public(out)
+    optional = [e for e in _timed_hook_results(optional_hook_results) if _valid_hook_result(e)]
+    out = scrub_public({**out, "optional_hook_results": optional} if optional else out)
     fail, waiting = phase_3a_blocking_reasons(out)
     out["status"] = "fail" if fail else "pending" if waiting else "pass"
     out["ok"] = out["status"] == "pass"
@@ -1112,8 +1128,9 @@ def validate_deterministic_verify_receipt(
 ) -> tuple[bool, list[str]]:
     """``(ok, errors)``: whether ``receipt`` is a passing schema-v1 Phase 3a receipt for exactly this target and
     ``head_sha``. Fails closed on any schema, SHA, target, strict-flag, formal-spec, gate-loosening, CI (when
-    ``require_ci_pass``), present-but-malformed timing (``duration_s`` / hook ``timeout_s``) or hidden-scenario barrier
-    violation; absent timings (legacy receipts) are fine."""
+    ``require_ci_pass``), present-but-malformed timing (``duration_s`` / hook ``timeout_s``) or
+    ``optional_hook_results``, or hidden-scenario barrier violation; absent timings and optional hook results (legacy
+    receipts) are fine. Never raises on malformed values (e.g. a ``duration_s`` of ``10**400``)."""
     if not isinstance(receipt, Mapping):
         return False, ["receipt must be an object"]
     errors: list[str] = []
@@ -1127,6 +1144,7 @@ def validate_deterministic_verify_receipt(
         errors.append(f"receipt status is {receipt.get('status')!r}, not a passing gate")
     fail, waiting = phase_3a_blocking_reasons(receipt)
     errors += fail + waiting + _receipt_ci_errors(receipt, require_ci_pass is True) + _timing_errors(receipt)
+    errors += _optional_hook_errors(receipt)
     if not _barrier_clean(receipt):
         errors.append("receipt is not barrier-safe (hidden-scenario reference or unserializable value)")
     return not errors, errors
