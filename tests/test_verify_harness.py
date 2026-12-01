@@ -1363,7 +1363,7 @@ class TestParallelHooks(unittest.TestCase):
 
     def test_hooks_leave_no_bytecode_or_caches_in_the_checkout(self):
         from factonio.harness import run_harness_hooks
-        from factonio.harness.layer_a import snapshot_layer_a_state
+        from factonio.harness.runtime import snapshot_tree
 
         probe = 'printf "%s|%s|%s" "$PYTHONPYCACHEPREFIX" "$MYPY_CACHE_DIR" "$RUFF_CACHE_DIR"'
         write_caches = (f'{shlex.quote(sys.executable)} -c "import os; d = os.environ[\'MYPY_CACHE_DIR\']; '
@@ -1375,16 +1375,14 @@ class TestParallelHooks(unittest.TestCase):
         for parallel in (False, True):
             with self.subTest(parallel_hooks=parallel), isolated_hermes_home() as home:
                 repo = _make_repo(home)
-                before = snapshot_layer_a_state(repo, True)
+                before = snapshot_tree(repo)
                 env = {k: v for k, v in os.environ.items()
                        if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "MYPY_CACHE_DIR",
                                     "RUFF_CACHE_DIR", "FACTONIO_PARALLEL_HOOKS")}
                 with mock.patch.dict(os.environ, env, clear=True):
                     res = run_harness_hooks(repo, hooks=[dict(h) for h in hooks], parallel_hooks=parallel)
                 self.assertEqual((res["ok"], res["passed"]), (True, 5), res["results"])
-                after = snapshot_layer_a_state(repo, True)
-                self.assertFalse(before["truncated"] or after["truncated"])
-                self.assertEqual(before["entries"], after["entries"])
+                self.assertEqual(snapshot_tree(repo), before)
                 dirs = res["results"][3]["stdout"].split("|")
                 self.assertEqual(len({str(Path(d).parent) for d in dirs}), 1, dirs)
                 self.assertFalse(str(Path(dirs[0]).parent).startswith(str(repo)))
