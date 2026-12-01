@@ -1066,6 +1066,62 @@ class TestSummariesCoreMutants(unittest.TestCase):
         self.assertIsNone(sc.sanitize_served_entry("bogus", {"name": "N"}))
         self.assertIsNone(sc.sanitize_served_entry(None, {"name": "N"}))
 
+    def test_prepare_input_barrier_sees_the_full_field_before_truncation(self):
+        secret = "private prefix " + "x" * sc.MAX_INPUT_FIELD_CHARS + " see holdout/s1.md"
+        tail = ["ok"] * (sc.MAX_INPUT_LIST_ITEMS + 5) + ["holdout/s9.md"]
+        got = sc.prepare_summary_input("card_name", {"body": secret, "late": tail, "near": "y" * 1999 + " holdout"})
+        self.assertEqual(got["fields"], {"body": "[redacted]", "late": ["ok"] * sc.MAX_INPUT_LIST_ITEMS,
+                                         "near": "[redacted]"})
+        mixed = sc.prepare_summary_input("card_name", {"l": [float("nan")] * sc.MAX_INPUT_LIST_ITEMS + ["a", "b"]})
+        self.assertEqual(mixed["fields"], {"l": ["a", "b"]})
+        self.assertEqual(sc.prepare_summary_input("card_name", {"l": ("p", "holdout/x", "q")})["fields"],
+                         {"l": ["p", "[redacted]", "q"]})
+
+    def test_references_holdout_walks_every_key_and_value(self):
+        for clean in ({}, [], "", None, 5, {"a": ["b", {"c": 1.5}]}, ("x",)):
+            with self.subTest(clean=clean):
+                self.assertFalse(sc.references_holdout(clean))
+        for dirty in ("holdout/x", ["a", "holdout"], ("a", "holdout"), {"holdout": 1}, {"a": "holdout/x"},
+                      {"a": {"b": [{"c": "ho\u200bldout"}]}}, {"a": {"holdout/k": None}}):
+            with self.subTest(dirty=dirty):
+                self.assertTrue(sc.references_holdout(dirty))
+
+    def test_parsers_reject_restricted_references_anywhere_in_the_response(self):
+        name_ok, attn_ok = {"name": "Accepted label"}, {"headline": "H", "detail": "D."}
+        extras = ({"extra": "holdout/synthetic.md"}, {"holdout/synthetic.md": 1}, {"extra": {"deep": ["holdout"]}},
+                  {"extra": [{"holdout": True}]}, {"extra": "\u0068oldout/x"})
+        for extra in extras:
+            with self.subTest(extra=extra):
+                self.assertIsNone(sc.parse_name_output(json.dumps({**name_ok, **extra})))
+                self.assertIsNone(sc.parse_attention_output(json.dumps({**attn_ok, **extra})))
+                self.assertIsNone(sc.parse_summary_output("unit_name", json.dumps({**name_ok, **extra})))
+                self.assertIsNone(sc.parse_summary_output("gate_hold", json.dumps({**attn_ok, **extra})))
+        escaped = '{"name": "Accepted label", "x": "\\u0068oldout/s.md"}'
+        self.assertNotIn("holdout", escaped)
+        self.assertIsNone(sc.parse_name_output(escaped))
+        dup = '{"x": "holdout/a", "x": "fine", "name": "Accepted label", "headline": "H", "detail": "D."}'
+        self.assertNotIn("holdout", json.dumps(json.loads(dup)))
+        self.assertIsNone(sc.parse_name_output(dup))
+        self.assertIsNone(sc.parse_attention_output(dup))
+        self.assertEqual(sc.parse_name_output(dup.replace("holdout/a", "ok")), "Accepted label")
+        for wrapped in ('```json\n{"name": "Accepted label"}\n``` holdout', 'holdout/x\n{"name": "Accepted label"}'):
+            self.assertIsNone(sc.parse_name_output(wrapped))
+        fenced = '```json\n{"name": "Accepted label"}\n```\n'
+        self.assertEqual(sc.parse_name_output(fenced), "Accepted label")
+        self.assertIsNone(sc.parse_name_output(fenced.replace("```\n", "``` see holdout/a\n")))
+        self.assertIsNone(sc.parse_attention_output('```json\n{"headline": "H", "detail": "D."}\n``` holdout'))
+        self.assertEqual(sc.parse_attention_output(json.dumps({**attn_ok, "extra": {"n": [1, "ok"]}})), attn_ok)
+        self.assertIsNone(sc.parse_name_output("[" * 100_000 + "]" * 100_000))
+        self.assertIsNone(sc.parse_name_output('{"a":' * 100_000 + "1" + "}" * 100_000))
+
+    def test_sanitize_served_entry_checks_every_stored_key_and_value(self):
+        self.assertIsNone(sc.sanitize_served_entry("card_name", {"name": "N", "extra": "holdout/x"}))
+        self.assertIsNone(sc.sanitize_served_entry("card_name", {"name": "N", "holdout": "x"}))
+        attn = {"headline": "H", "detail": "D"}
+        self.assertIsNone(sc.sanitize_served_entry("gate_hold", {**attn, "x": {"y": ["holdout/z"]}}))
+        self.assertEqual(sc.sanitize_served_entry("gate_hold", {**attn, "x": {"y": ["z"]}}), attn)
+        self.assertEqual(sc.sanitize_served_entry("card_name", {"name": "N", "extra": "fine"}), "N")
+
     def test_retry_policy(self):
         self.assertEqual([sc.retry_backoff_seconds(n) for n in (1, 2, 3, 6)], [30.0, 60.0, 120.0, 600.0])
         for odd in (0, -1, None, True, 1.5):

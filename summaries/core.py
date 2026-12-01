@@ -14,7 +14,7 @@ import re
 import unicodedata
 from typing import Any, Mapping, Optional
 
-from ..vocabulary import contains_holdout_reference, fold_text, scrub_public
+from ..vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, fold_text, scrub_public
 
 NAME_KINDS: tuple[str, ...] = ("workstream_name", "unit_name", "card_name")
 ATTENTION_KINDS: tuple[str, ...] = ("card_attention", "panel_disagreement", "gate_hold", "watchdog_alert")
@@ -119,8 +119,11 @@ def validate_entity_key(entity_key: Any) -> str:
 
 
 def _clean_scalar(value: Any) -> Any:
-    """Folded, whitespace-collapsed, bounded text; finite numbers, booleans and ``None`` pass; else dropped."""
+    """Barrier-checked, then folded, whitespace-collapsed, bounded text; finite numbers, booleans and ``None``
+    pass; else dropped. The barrier sees the FULL string so truncation can never cut a reference off."""
     if isinstance(value, str):
+        if contains_holdout_reference(value):
+            return HOLDOUT_REDACTED
         return " ".join(fold_text(value).split())[:MAX_INPUT_FIELD_CHARS]
     if value is None or isinstance(value, (bool, int)):
         return value
@@ -134,8 +137,8 @@ _DROP = object()
 
 def _clean_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
-        items = [_clean_scalar(v) for v in value[:MAX_INPUT_LIST_ITEMS]]
-        return [v for v in items if v is not _DROP]
+        items = [v for v in (_clean_scalar(v) for v in value) if v is not _DROP]
+        return items[:MAX_INPUT_LIST_ITEMS]
     return _clean_scalar(value)
 
 
@@ -173,9 +176,27 @@ def build_summary_messages(prepared: Mapping[str, Any]) -> list[dict[str, str]]:
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
+def references_holdout(value: Any) -> bool:
+    """True when any string key, value or nested element of ``value`` references holdout (iterative walk)."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Mapping):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, str) and contains_holdout_reference(item):
+            return True
+    return False
+
+
 def _json_object(text: Any) -> Optional[dict[str, Any]]:
-    """The JSON object in ``text`` (optionally inside one ```json fence), else ``None``."""
-    if not isinstance(text, str):
+    """The JSON object in ``text`` (optionally inside one ```json fence), else ``None``.
+
+    Fails closed when the raw response or ANY decoded key/value references holdout, before fields are selected.
+    """
+    if not isinstance(text, str) or contains_holdout_reference(text):
         return None
     body = text.strip()
     fenced = _FENCE_RE.match(body)
@@ -183,9 +204,11 @@ def _json_object(text: Any) -> Optional[dict[str, Any]]:
         body = fenced.group(1)
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict) or references_holdout(data):
+        return None
+    return data
 
 
 def clean_line(value: Any, max_chars: int) -> Optional[str]:
@@ -243,6 +266,8 @@ def sanitize_served_entry(kind: Any, payload: Any) -> Any:
     try:
         name_kind = is_name_kind(kind)
     except ValueError:
+        return None
+    if references_holdout(payload):
         return None
     if name_kind:
         return clean_name(payload.get("name")) if isinstance(payload, Mapping) else None

@@ -22,7 +22,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 from factonio import summaries
-from factonio.summaries import store, worker
+from factonio.summaries import core, store, worker
 
 MODEL = {"phase": "summary", "provider": "openrouter", "model": "cheap-1", "source": "auxiliary.factonio_summary"}
 NAME_OK = json.dumps({"name": "Plain names for factory work"})
@@ -403,6 +403,48 @@ class TestSummaryWorker(_WaitsForIdleSlots):
             by_key = {r["entity_key"]: r for r in _rows(home)}
             self.assertEqual((by_key["t_3"]["status"], by_key["t_3"]["last_error"]),
                              ("pending", "invalid summary output"))
+
+    def test_restricted_reference_past_the_truncation_cap_never_reaches_the_model(self):
+        secret = "PRIVATE-PREFIX " + "x" * core.MAX_INPUT_FIELD_CHARS + " see holdout/s1.md"
+        late = ["fine"] * (core.MAX_INPUT_LIST_ITEMS + 3) + ["PRIVATE-TAIL holdout/s2.md"]
+        with isolated_hermes_home(), _enabled():
+            summaries.enqueue_summary("card_name", "t_1", {"title": "a", "body": secret, "notes": late}, now=0.0)
+            fake = _Recorder(reply=NAME_OK)
+            self.assertEqual(summaries.drain_pending_once(call_fn=fake, now=1.0)["ready"], 1)
+            sent = json.dumps([m for _model, msgs, _t in fake.calls for m in msgs])
+            self.assertEqual(len(fake.calls), 1)
+            self.assertNotIn("PRIVATE-PREFIX", sent)
+            self.assertNotIn("PRIVATE-TAIL", sent)
+            self.assertNotIn("holdout", sent.lower())
+            self.assertIn('\\"body\\":\\"[redacted]\\"', sent)
+
+    def test_responses_with_restricted_references_anywhere_never_become_ready(self):
+        replies = {
+            "t_1": json.dumps({"name": "Accepted label", "extra": "holdout/synthetic.md"}),
+            "t_2": json.dumps({"name": "Accepted label", "holdout/synthetic.md": 1}),
+            "t_3": json.dumps({"name": "Accepted label", "extra": {"nested": ["holdout"]}}),
+            "t_4": '```json\n{"name": "Accepted label", "x": "\\u0068oldout/s.md"}\n```',
+            "t_5": json.dumps({"headline": "H", "detail": "D.", "extra": "holdout/synthetic.md"}),
+            "t_6": json.dumps({"headline": "H", "detail": "D.", "extra": {"holdout": True}}),
+        }
+        with isolated_hermes_home() as home, _enabled():
+            for entity in ("t_1", "t_2", "t_3", "t_4"):
+                summaries.enqueue_summary("card_name", entity, {"title": entity}, now=0.0)
+            for entity in ("t_5", "t_6"):
+                summaries.enqueue_summary("card_attention", entity, {"error": entity}, now=0.0)
+
+            def reply(messages: list[dict[str, str]]) -> str:
+                return next(v for k, v in replies.items() if f'"{k}"' in messages[1]["content"])
+
+            counts = summaries.drain_pending_once(call_fn=_Recorder(reply=reply), now=1.0)
+            self.assertEqual((counts["claimed"], counts["ready"], counts["pending"]), (6, 0, 6))
+            self.assertEqual(summaries.read_ready("card_name"), {})
+            self.assertEqual(summaries.read_ready("card_attention"), {})
+            self.assertEqual({r["status"] for r in _rows(home)}, {"pending"})
+            self.assertTrue(all(r["output_json"] is None for r in _rows(home)))
+            with self.assertRaises(ValueError):
+                summaries.mark_ready("card_name", "t_1", _rows(home)[0]["input_digest"],
+                                     {"name": "Accepted label", "extra": "holdout/x"})
 
     def test_drain_errors_and_timeouts_retry_then_fail(self):
         with isolated_hermes_home() as home, _enabled():

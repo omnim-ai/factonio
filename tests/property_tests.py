@@ -1089,6 +1089,34 @@ class TestSummariesCoreProperties(unittest.TestCase):
         self.assertEqual(self.sc.sanitize_served_entry("watchdog_alert", got), got)
 
     @BOUNDED
+    @given(prefix=SAFE_TEXT, pad=st.integers(min_value=0, max_value=3 * summaries_core.MAX_INPUT_FIELD_CHARS),
+           ref=HOLDOUT_SPELLINGS, at=st.integers(min_value=0, max_value=summaries_core.MAX_INPUT_LIST_ITEMS + 10))
+    def test_restricted_reference_anywhere_redacts_the_whole_field(self, prefix: str, pad: int, ref: str,
+                                                                    at: int) -> None:
+        items = ["ok"] * (summaries_core.MAX_INPUT_LIST_ITEMS + 11)
+        items[at] = prefix + ref
+        prepared = self.sc.prepare_summary_input("card_name", {"body": prefix + "x" * pad + ref, "list": items})
+        redacted = vocabulary.HOLDOUT_REDACTED
+        expected = ["ok"] * summaries_core.MAX_INPUT_LIST_ITEMS
+        if at < summaries_core.MAX_INPUT_LIST_ITEMS:
+            expected[at] = redacted
+        self.assertEqual(prepared["fields"], {"body": redacted, "list": expected})
+
+    @BOUNDED
+    @given(key=st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS), value=st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS),
+           nested=st.booleans())
+    def test_parsers_reject_restricted_references_in_any_key_or_value(self, key: str, value: str,
+                                                                      nested: bool) -> None:
+        extra: Any = {key: {"n": [value]}} if nested else {key: value}
+        dirty = vocabulary.contains_holdout_reference(key) or vocabulary.contains_holdout_reference(value)
+        name = self.sc.parse_name_output(json.dumps({"name": "Accepted label", "z": extra}))
+        attn = self.sc.parse_attention_output(json.dumps({"headline": "H", "detail": "D.", "z": extra}))
+        self.assertEqual(name is None, dirty)
+        self.assertEqual(attn is None, dirty)
+        self.assertEqual(self.sc.sanitize_served_entry("card_name", {"name": "Accepted label", "z": extra}) is None,
+                         dirty)
+
+    @BOUNDED
     @given(attempts=st.integers(min_value=1, max_value=50))
     def test_retry_policy_is_bounded_and_monotone(self, attempts: int) -> None:
         delay = self.sc.retry_backoff_seconds(attempts)
