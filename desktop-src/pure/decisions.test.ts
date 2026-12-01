@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { TrailDecision } from '../types/domain'
-import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, formatDecisionCountMeta, groupRepoFilterOptions, inspectorRows, isDecisionPreset, isRiskyDecision, logDecisionDraft, trailFilterPath, trailQueryPlan } from './decisions'
+import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, formatDecisionCountMeta, groupRepoFilterOptions, inspectorRows, isDecisionPreset, isRiskyDecision, logDecisionDraft, mergeDecisionPages, trailFilterPath, trailQueryPlan, withFilteredPage } from './decisions'
 import { trailPath } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
@@ -186,6 +186,46 @@ describe('trailQueryPlan', () => {
       expect(a.basePath).toBe('/trail?limit=200')
       expect(JSON.stringify(a.signalKey) === JSON.stringify(b.signalKey)).toBe(t1 === t2 && r1 === r2 && p1 === p2 && q1 === q2)
       expect(a.signalOn).toBe(!!(t1 || r1 || p1 || q1))
+    }), FC)
+  })
+})
+
+describe('mergeDecisionPages / withFilteredPage', () => {
+  const row = (id: string, ts: string, decision = 'x') => ({ id, ts, decision, phase: 'verify' }) as TrailDecision
+  const a = row('d_a', '2026-10-03T00:00:00Z'), b = row('d_b', '2026-10-02T00:00:00Z'), c = row('d_c', '2026-10-01T00:00:00Z')
+
+  test('newest-first union by id; the first page carrying an id wins; id-less rows are dropped', () => {
+    const b2 = row('d_b', '2026-10-02T00:00:00Z', 'later copy')
+    const merged = mergeDecisionPages([[c, b], [b2, a, row('', '2026-10-04T00:00:00Z')]])
+    expect(merged.map(d => d.id)).toEqual(['d_a', 'd_b', 'd_c'])
+    expect(merged[1]).toBe(b)
+    expect(mergeDecisionPages([])).toEqual([])
+  })
+
+  test('a filtered page with no new id returns the base array itself', () => {
+    const base = mergeDecisionPages([[a, b]])
+    expect(withFilteredPage(base, [], [[a, b], []])).toBe(base)
+    expect(withFilteredPage(base, [b], [[a, b], [b]])).toBe(base)
+    expect(withFilteredPage(base, [row('', '2026-10-05T00:00:00Z')], [[a, b]])).toBe(base)
+  })
+
+  test('a filtered page with a new id rebuilds the merged ledger input', () => {
+    const base = mergeDecisionPages([[a, b]])
+    const next = withFilteredPage(base, [b, c], [[a, b], [b, c]])
+    expect(next).not.toBe(base)
+    expect(next.map(d => d.id)).toEqual(['d_a', 'd_b', 'd_c'])
+  })
+
+  test('property: identity is kept exactly when every page id is already in the base', () => {
+    const ids = fc.uniqueArray(fc.constantFrom('d_1', 'd_2', 'd_3', 'd_4', 'd_5'), { maxLength: 5 })
+    fc.assert(fc.property(ids, ids, (baseIds, pageIds) => {
+      const mk = (id: string) => row(id, `2026-10-0${id.slice(2)}T00:00:00Z`)
+      const base = mergeDecisionPages([baseIds.map(mk)])
+      const page = pageIds.map(mk)
+      const out = withFilteredPage(base, page, [baseIds.map(mk), page])
+      const covered = pageIds.every(id => baseIds.includes(id))
+      expect(out === base).toBe(covered)
+      expect(new Set(out.map(d => d.id))).toEqual(new Set([...baseIds, ...pageIds]))
     }), FC)
   })
 })

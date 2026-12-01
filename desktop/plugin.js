@@ -5892,6 +5892,18 @@ function trailQueryPlan(input = {}) {
     auditPath: scoped ? `/trail/audit?tenant=${encodeURIComponent(scoped)}` : "/trail/audit"
   };
 }
+function mergeDecisionPages(pages) {
+  const known = new Map;
+  for (const page of pages)
+    for (const d of page)
+      if (d.id && !known.has(d.id))
+        known.set(d.id, d);
+  return trailDecisions({ decisions: [...known.values()] });
+}
+function withFilteredPage(base, page, pages) {
+  const ids = new Set(base.map((d) => d.id));
+  return page.some((d) => d.id && !ids.has(d.id)) ? mergeDecisionPages(pages) : base;
+}
 var INSPECTOR_META = [
   ["id", "Decision ID"],
   ["decision", "Decision"],
@@ -7713,13 +7725,9 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
   const signalData = activeSignalData(signalOn, signalQ);
   const signalRows = useMemo(() => signalData ? trailDecisions(signalData) : [], [signalData]);
   const loaded = useMemo(() => trailDecisions(data), [data]);
-  const all = useMemo(() => {
-    const known = new Map;
-    for (const d of [...loaded, ...signalRows, ...Object.values(pinned)])
-      if (d && d.id && !known.has(d.id))
-        known.set(d.id, d);
-    return trailDecisions({ decisions: [...known.values()] });
-  }, [loaded, signalRows, pinned]);
+  const pinnedRows = useMemo(() => Object.values(pinned), [pinned]);
+  const baseAll = useMemo(() => mergeDecisionPages([loaded, pinnedRows]), [loaded, pinnedRows]);
+  const all = useMemo(() => withFilteredPage(baseAll, signalRows, [loaded, signalRows, pinnedRows]), [baseAll, loaded, signalRows, pinnedRows]);
   const supersededIds = useMemo(() => new Set([...all.filter((d) => d.is_superseded).map((d) => d.id), ...all.map((d) => d.supersedes_id).filter(Boolean)]), [all]);
   const isSup = (d) => supersededIds.has(d.id);
   const chainMap = useMemo(() => buildSupersessionChains(all), [all]);

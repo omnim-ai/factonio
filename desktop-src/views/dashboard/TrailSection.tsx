@@ -9,7 +9,7 @@ import { DH_MAX_LIMIT, DH_PAGE, SIGNAL_PRESETS, TRAIL_LIMIT, TRAIL_PHASE_ORDER }
 import { fmtTrailClock, groupBy, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { decisionTitle, trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
-import { trailQueryPlan } from '../../pure/decisions'
+import { mergeDecisionPages, trailQueryPlan, withFilteredPage } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
 import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailTier, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
@@ -197,11 +197,10 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   const signalData = activeSignalData(signalOn, signalQ)
   const signalRows = useMemo((): TrailDecision[] => (signalData ? trailDecisions(signalData) : []), [signalData])
   const loaded = useMemo((): TrailDecision[] => trailDecisions(data), [data])
-  const all = useMemo((): TrailDecision[] => {
-    const known = new Map<string, TrailDecision>()
-    for (const d of [...loaded, ...signalRows, ...Object.values(pinned)]) if (d && d.id && !known.has(d.id)) known.set(d.id, d)
-    return trailDecisions({ decisions: [...known.values()] })
-  }, [loaded, signalRows, pinned])
+  const pinnedRows = useMemo(() => Object.values(pinned), [pinned])
+  const baseAll = useMemo(() => mergeDecisionPages([loaded, pinnedRows]), [loaded, pinnedRows])
+  // A filtered page whose rows are all loaded already keeps `baseAll`, so chains and facets are reused.
+  const all = useMemo(() => withFilteredPage(baseAll, signalRows, [loaded, signalRows, pinnedRows]), [baseAll, loaded, signalRows, pinnedRows])
   const supersededIds = useMemo(() => new Set([...all.filter(d => d.is_superseded).map(d => d.id), ...all.map(d => d.supersedes_id).filter(Boolean)]), [all])
   const isSup = (d: TrailDecision) => supersededIds.has(d.id)
   const chainMap = useMemo(() => buildSupersessionChains(all), [all])

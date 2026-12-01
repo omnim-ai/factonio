@@ -2,7 +2,7 @@ import type { DecisionDraft, TrailDecision } from '../types/domain'
 import { barrierStr, isPlainRecord, mentionsHoldout, safeEvidence } from './barrier'
 import { DECISION_PRESETS, HUMAN_DECISION_PHASES, TRAIL_LIMIT } from './constants'
 import { phaseDisplayLabel } from './formatters'
-import { decisionDraftFor, trailPath } from './trail'
+import { decisionDraftFor, trailDecisions, trailPath } from './trail'
 
 // --- Log decision form -----------------------------------------------------------------------
 
@@ -117,6 +117,19 @@ export function trailQueryPlan(input: TrailPlanInput = {}) {
     signalKey: [signal, ...Object.entries(filter).flatMap(([k, v]) => (v ? [k, v] : []))],
     auditPath: scoped ? `/trail/audit?tenant=${encodeURIComponent(scoped)}` : '/trail/audit'
   }
+}
+
+/** Newest-first union of decision pages by id; the first page that carries an id wins. */
+export function mergeDecisionPages(pages: ReadonlyArray<readonly TrailDecision[]>): TrailDecision[] {
+  const known = new Map<string, TrailDecision>()
+  for (const page of pages) for (const d of page) if (d.id && !known.has(d.id)) known.set(d.id, d)
+  return trailDecisions({ decisions: [...known.values()] })
+}
+
+/** Ledger input with a server-filtered page merged in; `base` itself (same identity) when the page adds no new id. */
+export function withFilteredPage(base: readonly TrailDecision[], page: readonly TrailDecision[], pages: ReadonlyArray<readonly TrailDecision[]>): readonly TrailDecision[] {
+  const ids = new Set(base.map(d => d.id))
+  return page.some(d => d.id && !ids.has(d.id)) ? mergeDecisionPages(pages) : base
 }
 
 // --- Evidence inspector ----------------------------------------------------------------------

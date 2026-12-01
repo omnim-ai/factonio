@@ -2167,6 +2167,21 @@ async function runTrailMemoScenarios(report) {
       rowSame: rowProps[CHAINED].d === row0,
       signalKey: trailQueries.filter(x => x.key.includes('signal')).slice(-1)[0]?.key ?? null
     }
+    // A server-filtered page carrying a decision outside the loaded window is new ledger input.
+    snap = runs()
+    const freshRow = { ...row0, id: 'd_9f0e1d2c3b4a', ts: '2020-01-01T00:00:00Z', supersedes_id: undefined, is_superseded: false }
+    const freshPage = { ...TRAIL_DATA, decisions: [freshRow] }
+    const basePoll = trailState
+    trailState = opts => (opts.queryKey.includes('signal') ? { data: freshPage, isLoading: false, isError: false } : basePoll(opts))
+    rowProps = {}; tree = m.render()
+    M.newPage = {
+      recomputed: delta(snap),
+      newId: freshRow.id,
+      rows: readTrail(tree).rows.map(r => r.id),
+      chainSame: rowProps[CHAINED].chain === chain0,
+      rowSame: rowProps[CHAINED].d === row0,
+      signalKey: trailQueries.filter(x => x.key.includes('signal')).slice(-1)[0]?.key ?? null
+    }
     // A new base-poll payload (fresh reference) recomputes the ledger transforms.
     snap = runs()
     trailState = routeTrail({ ...TRAIL_DATA, decisions: [...TRAIL] }, AUDIT_FINDINGS)
@@ -5872,13 +5887,22 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(memo["modalClosed"], {"recomputed": 0, "open": None})
         self.assertEqual(memo["audit"], {"recomputed": 0, "expanded": "true", "chainSame": True})
         self.assertEqual(memo["rowOpen"], {"recomputed": 0, "expanded": "true"})
-        # A phase filter loads its server-filtered page; merged rows keep the base row objects.
+        # A phase filter loads its server-filtered page; a page of already-loaded decisions only
+        # recomputes the filter-dependent slots, so decisions + chains are reused.
         phase = memo["phase"]
         self.assertEqual(phase["rows"], ["d_c4f08e2a91b7"])
-        self.assertTrue(phase["rowSame"])
+        self.assertTrue(phase["chainSame"] and phase["rowSame"])
         self.assertEqual(phase["signalKey"], ["factonio", "trail", 200, "signal", "all", "phase", "verify"])
-        # The merged server page is new ledger input, so the ledger transforms rebuild once for it.
         self.assertGreater(phase["recomputed"], 0)
+        self.assertLess(phase["recomputed"], memo["slots"] // 2)
+        # A filtered page carrying a genuinely new decision rebuilds the ledger input once, bounded by the slots.
+        page = memo["newPage"]
+        self.assertEqual(page["signalKey"], phase["signalKey"])
+        self.assertIn(page["newId"], page["rows"])
+        self.assertTrue(page["rowSame"])
+        self.assertFalse(page["chainSame"])
+        self.assertGreater(page["recomputed"], phase["recomputed"])
+        self.assertLessEqual(page["recomputed"], memo["slots"])
         # A fresh base-poll payload invalidates the ledger transforms and rebuilds the chain.
         poll = memo["poll"]
         self.assertFalse(poll["chainSame"])
