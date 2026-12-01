@@ -12,7 +12,6 @@ The DB path is looked up through the `summaries` facade at call time (`summaries
 from __future__ import annotations
 
 import functools
-import json
 import logging
 import sqlite3
 import sys
@@ -123,11 +122,16 @@ def _reading(db_path: Optional[Path]) -> Iterator[Optional[sqlite3.Connection]]:
             conn.close()
 
 
-def _decode(kind: str, output_json: Any) -> Any:
+def _load_persisted(text: Any) -> Any:
+    """A persisted JSON column decoded strictly, or ``None`` when it is absent, malformed or too deeply nested."""
     try:
-        return core.sanitize_served_entry(kind, json.loads(output_json))
-    except (TypeError, ValueError):
+        return core.loads_strict(text)
+    except (TypeError, ValueError, RecursionError):
         return None
+
+
+def _decode(kind: str, output_json: Any) -> Any:
+    return core.sanitize_served_entry(kind, _load_persisted(output_json))
 
 
 _KEY_CHUNK = 500
@@ -318,10 +322,7 @@ def _insert_pending(kind: str, entity_key: str, digest: str, repo_slug: str, inp
 
 def _claimed(row: sqlite3.Row) -> Optional[dict[str, Any]]:
     """The leased row as a work item, or ``None`` when its stored input is not a JSON object."""
-    try:
-        prepared = json.loads(row["input_json"])
-    except (TypeError, ValueError):
-        return None
+    prepared = _load_persisted(row["input_json"])
     if not isinstance(prepared, dict):
         return None
     return {"kind": row["kind"], "entity_key": row["entity_key"], "input_digest": row["input_digest"],

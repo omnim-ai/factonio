@@ -191,10 +191,26 @@ def references_holdout(value: Any) -> bool:
     return False
 
 
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate JSON object member")
+    return data
+
+
+def loads_strict(text: Any) -> Any:
+    """``json.loads`` that rejects duplicate object members at any depth (``ValueError``).
+
+    Duplicates would let an overwritten member escape the barrier walk of the decoded value.
+    """
+    return json.loads(text, object_pairs_hook=_unique_members)
+
+
 def _json_object(text: Any) -> Optional[dict[str, Any]]:
     """The JSON object in ``text`` (optionally inside one ```json fence), else ``None``.
 
-    Fails closed when the raw response or ANY decoded key/value references holdout, before fields are selected.
+    Fails closed on duplicate members, or when the raw response or ANY decoded key/value references holdout,
+    before fields are selected.
     """
     if not isinstance(text, str) or contains_holdout_reference(text):
         return None
@@ -203,7 +219,7 @@ def _json_object(text: Any) -> Optional[dict[str, Any]]:
     if fenced:
         body = fenced.group(1)
     try:
-        data = json.loads(body)
+        data = loads_strict(body)
     except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or references_holdout(data):

@@ -1103,7 +1103,8 @@ class TestSummariesCoreMutants(unittest.TestCase):
         self.assertNotIn("holdout", json.dumps(json.loads(dup)))
         self.assertIsNone(sc.parse_name_output(dup))
         self.assertIsNone(sc.parse_attention_output(dup))
-        self.assertEqual(sc.parse_name_output(dup.replace("holdout/a", "ok")), "Accepted label")
+        self.assertIsNone(sc.parse_name_output(dup.replace("holdout/a", "ok")))
+        self.assertEqual(sc.parse_name_output(dup.replace('"x": "holdout/a", ', "")), "Accepted label")
         for wrapped in ('```json\n{"name": "Accepted label"}\n``` holdout', 'holdout/x\n{"name": "Accepted label"}'):
             self.assertIsNone(sc.parse_name_output(wrapped))
         fenced = '```json\n{"name": "Accepted label"}\n```\n'
@@ -1113,6 +1114,31 @@ class TestSummariesCoreMutants(unittest.TestCase):
         self.assertEqual(sc.parse_attention_output(json.dumps({**attn_ok, "extra": {"n": [1, "ok"]}})), attn_ok)
         self.assertIsNone(sc.parse_name_output("[" * 100_000 + "]" * 100_000))
         self.assertIsNone(sc.parse_name_output('{"a":' * 100_000 + "1" + "}" * 100_000))
+
+    def test_loads_strict_rejects_duplicate_members_at_any_depth(self):
+        self.assertEqual(sc.loads_strict('{"a": {"b": [{"c": 1}]}, "d": 2}'), {"a": {"b": [{"c": 1}]}, "d": 2})
+        self.assertEqual(sc.loads_strict('[{"a": 1}, {"a": 2}]'), [{"a": 1}, {"a": 2}])
+        for dup in ('{"a": 1, "a": 1}', '{"x": {"a": 1, "a": 2}}', '[{"y": [{"a": 1, "a": 2}]}]'):
+            with self.subTest(dup=dup), self.assertRaisesRegex(ValueError, "duplicate JSON object member"):
+                sc.loads_strict(dup)
+
+    def test_parsers_reject_escaped_restricted_values_hidden_by_duplicate_members(self):
+        name_dup = '{"name":"Accepted label","extra":"\\u0068oldout/synthetic.md","extra":"safe"}'
+        attn_dup = '{"headline":"H","detail":"D.","extra":"\\u0068oldout/synthetic.md","extra":"safe"}'
+        nested_name = '{"name":"Accepted label","x":{"y":[{"e":"\\u0068oldout/s.md","e":"safe"}]}}'
+        nested_attn = '{"headline":"H","detail":"D.","x":{"y":[{"e":"\\u0068oldout/s.md","e":"safe"}]}}'
+        for text in (name_dup, attn_dup, nested_name, nested_attn):
+            self.assertNotIn("holdout", text)
+        self.assertIsNone(sc.parse_name_output(name_dup))
+        self.assertIsNone(sc.parse_name_output(nested_name))
+        self.assertIsNone(sc.parse_attention_output(attn_dup))
+        self.assertIsNone(sc.parse_attention_output(nested_attn))
+        self.assertIsNone(sc.parse_summary_output("card_name", name_dup))
+        self.assertIsNone(sc.parse_summary_output("gate_hold", nested_attn))
+        self.assertIsNone(sc.parse_name_output('{"name":"Accepted label","name":"Accepted label"}'))
+        self.assertIsNone(sc.parse_name_output('```json\n{"name":"A","x":1,"x":1}\n```'))
+        self.assertEqual(sc.parse_name_output('{"name":"Accepted label","x":{"e":"safe"},"y":{"e":"safe"}}'),
+                         "Accepted label")
 
     def test_sanitize_served_entry_checks_every_stored_key_and_value(self):
         self.assertIsNone(sc.sanitize_served_entry("card_name", {"name": "N", "extra": "holdout/x"}))
