@@ -381,7 +381,7 @@ function makeOs() {
   return os
 }
 function mountPane({ storage, os, focused = null } = {}) {
-  host.state.focusedStoredSessionId = focused
+  if (host.state) host.state.focusedStoredSessionId = focused
   const regs = []
   const rests = []
   const ctx = { rest: async p => { rests.push(p); return { cards: [] } }, onDispose: () => {}, registerMany: items => regs.push(...items) }
@@ -577,6 +577,36 @@ async function runSidebarScenarios(report, registered, oldRegistered) {
   m = mountPane({ storage, focused: 'sess a&b=c' })
   tree = m.render()
   scope.encoded = { query: lastCardsQuery(), rests: await restOf(m) }
+  // Running every query fn directly, disabled ones included, never reaches `ctx.rest` while unfocused.
+  const forcedOf = async (mm) => { mm.rests.length = 0; for (const q of [...cardsQueries, ...trailQueries]) await q.fn(); return [...mm.rests] }
+  scope.forced = {}
+  for (const [name, focused] of [['unfocused', null], ['blank', ''], ['whitespace', ' \n ']]) {
+    trailQueries.length = 0
+    m = mountPane({ storage, focused })
+    m.render()
+    scope.forced[name] = await forcedOf(m)
+  }
+  // An older or minimal host without `host.state` reads as unfocused.
+  const savedState = host.state
+  delete host.state
+  trailQueries.length = 0
+  m = mountPane({ storage })
+  tree = m.render()
+  scope.noHostState = unscopedOf(tree, m, await forcedOf(m))
+  host.state = savedState
+  // No cards in scope: no hot dot, even when the payload's counts claim unresolved attention.
+  cardsState = { data: { cards: [], counts: { unresolved_attention: 3, attention: 2 } }, isLoading: false, isError: false }
+  m = mountPane({ storage, focused: 'sess_e0e0e0' })
+  scope.hotEmpty = headerOf(m.render()).pills
+  // Switching sessions in one mounted pane drops the previous session's workstreams at once.
+  cardsState = opts => (opts.queryKey[2] === 'sess_9c41e2' ? { data: { cards: CARDS }, isLoading: false, isError: false } : opts.queryKey[2] === 'sess_err' ? { data: undefined, isLoading: false, isError: true, dataUpdatedAt: 0 } : { data: { cards: [], counts: {} }, isLoading: false, isError: false })
+  m = mountPane({ storage, focused: 'sess_9c41e2' })
+  scope.switching = { populated: sectionsOf(m.render()).length }
+  for (const focused of ['sess_e0e0e0', null, '', '   ', 'sess_err']) {
+    host.state.focusedStoredSessionId = focused
+    tree = m.render()
+    scope.switching[String(focused)] = unscopedOf(tree, m, await restOf(m))
+  }
   cardsState = { data: { cards: CARDS }, isLoading: false, isError: false }
   // invalid persisted values fall back safely
   m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'bogus', 'sidebar.status': 42, 'sidebar.phase': 'nope' }), focused: 'sess_demo' })
@@ -4471,6 +4501,30 @@ class TestDesktopPlugin(unittest.TestCase):
         self.assertEqual(t["sections"], 0)
         self.assertEqual(t["empty"]["title"], "No Factonio cards yet")
         self.assertIsNone(t["empty"]["cta"])
+        for name, rests in sc["forced"].items():
+            self.assertEqual(rests, [], name)
+        nhs = sc["noHostState"]
+        self.assertEqual(nhs["rests"], [])
+        self.assertEqual(nhs["sections"], 0)
+        self.assertEqual(nhs["empty"]["title"], "No Factonio cards yet")
+        self.assertEqual((nhs["header"]["pills"]["all"]["n"], nhs["header"]["pills"]["open"]["n"]), ("0", "0"))
+        self.assertEqual(sc["hotEmpty"]["open"]["n"], "0")
+        self.assertIsNone(sc["hotEmpty"]["open"]["hot"])
+        self.assertFalse(sc["hotEmpty"]["open"]["dot"])
+        sw = sc["switching"]
+        self.assertGreater(sw["populated"], 0)
+        for name in ("sess_e0e0e0", "null", "", "   ", "sess_err"):
+            with self.subTest(switch_to=name):
+                u = sw[name]
+                self.assertEqual(u["sections"], 0)
+                self.assertEqual(u["empty"]["title"], "No Factonio cards yet")
+                self.assertEqual((u["header"]["pills"]["all"]["n"], u["header"]["pills"]["open"]["n"]), ("0", "0"))
+                self.assertFalse(u["progress"])
+                self.assertEqual(u["skeletons"], 0)
+                self.assertNotIn("/cards", u["rests"])
+                self.assertTrue(all(r.startswith("/cards?session_id=") for r in u["rests"]), u["rests"])
+        self.assertEqual(sw["null"]["rests"], [])
+        self.assertTrue(sw["sess_err"]["banner"])
         # Reserved characters in the session ID are URI-encoded.
         self.assertEqual(sc["encoded"]["query"]["key"], ["factonio", "cards", "sess a&b=c"])
         self.assertEqual(sc["encoded"]["rests"], ["/cards?session_id=sess%20a%26b%3Dc"])

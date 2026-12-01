@@ -210,6 +210,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, PALETTE_AREA, PANES_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREAS, TRANSCRIPT_DIRECTIVE_AREA, host, useQuery, useQueryClient, useValue } from "@hermes/plugin-sdk";
 
 // desktop-src/api/host.ts
+var NO_FOCUSED_SESSION = { get: () => null, subscribe: () => () => {
+  return;
+} };
+var focusedSessionAtom = () => host.state?.focusedStoredSessionId ?? NO_FOCUSED_SESSION;
 var prefersReducedMotion = () => {
   try {
     return !!globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
@@ -12736,10 +12740,11 @@ function headerCounts(loading, scoped, byTenant, data) {
   if (loading)
     return null;
   const ws = workstreamFilterCounts([...byTenant.values()].map((cs) => wsState(cs)));
-  return { ...ws, hot: hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) };
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) : 0;
+  return { ...ws, hot };
 }
 function ThreadCardsPane({ ctx, visible = true }) {
-  const sessionId = useValue(host.state.focusedStoredSessionId);
+  const sessionId = useValue(focusedSessionAtom());
   const [status, setStatus] = usePersistedChoice(ctx, "sidebar.status", SIDEBAR_FILTERS, "all");
   const [wsOpen, setWsOpen] = useState({});
   const [discOpen, setDiscOpen] = useState({});
@@ -12750,13 +12755,13 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const req = sidebarCardsRequest(sessionId);
   const query = useQuery({
     queryKey: [...req.queryKey],
-    queryFn: () => ctx.rest(req.path),
+    queryFn: () => req.path ? ctx.rest(req.path) : Promise.resolve({ cards: [] }),
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   });
   const trailQuery = useQuery({
     queryKey: TRAIL_QUERY_KEY,
-    queryFn: () => ctx.rest(`/trail?limit=${TRAIL_LIMIT}`),
+    queryFn: () => req.enabled ? ctx.rest(`/trail?limit=${TRAIL_LIMIT}`) : Promise.resolve({ decisions: [] }),
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   });

@@ -1,8 +1,8 @@
 import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
-import { usePersistedChoice } from '../../api/host'
+import { focusedSessionAtom, usePersistedChoice } from '../../api/host'
 import { TRAIL_QUERY_KEY, sidebarTrail } from '../../api/queries'
-import { host, useQuery, useQueryClient, useState, useValue } from '../../api/runtime'
+import { useQuery, useQueryClient, useState, useValue } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
 import { CARDS_POLL_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
@@ -72,12 +72,14 @@ function staleCardsBanner(isError: boolean, dataUpdatedAt: number, hasData: bool
 function headerCounts(loading: boolean, scoped: Card[], byTenant: Map<string, Card[]>, data: CardsPayload | undefined): HeaderCounts | null {
   if (loading) return null
   const ws = workstreamFilterCounts([...byTenant.values()].map((cs: Card[]) => wsState(cs)))
-  return { ...ws, hot: hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) }
+  // With no cards in scope nothing can need attention, whatever the payload's counts say.
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant).attention) : 0
+  return { ...ws, hot }
 }
 
 // Strictly scoped to the focused session; with none focused, no cards are requested at all.
 export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; visible?: boolean }) {
-  const sessionId = useValue(host.state.focusedStoredSessionId)
+  const sessionId = useValue(focusedSessionAtom())
   const [status, setStatus] = usePersistedChoice(ctx, 'sidebar.status', SIDEBAR_FILTERS, 'all')
   const [wsOpen, setWsOpen] = useState<OpenMap>({})
   const [discOpen, setDiscOpen] = useState<OpenMap>({})
@@ -89,13 +91,14 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   const req = sidebarCardsRequest(sessionId)
   const query = useQuery({
     queryKey: [...req.queryKey],
-    queryFn: () => ctx.rest<CardsPayload>(req.path!),
+    // Never calls `ctx.rest` without a scoped path, even when a disabled query is run directly.
+    queryFn: () => (req.path ? ctx.rest<CardsPayload>(req.path) : Promise.resolve<CardsPayload>({ cards: [] })),
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   })
   const trailQuery = useQuery({
     queryKey: TRAIL_QUERY_KEY,
-    queryFn: () => ctx.rest<TrailPayload>(`/trail?limit=${TRAIL_LIMIT}`),
+    queryFn: () => (req.enabled ? ctx.rest<TrailPayload>(`/trail?limit=${TRAIL_LIMIT}`) : Promise.resolve<TrailPayload>({ decisions: [] })),
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   })
