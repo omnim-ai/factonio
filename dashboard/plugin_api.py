@@ -89,7 +89,7 @@ _validators = importlib.import_module(f"{_PKG_NAME}.validators")
 _vocabulary = importlib.import_module(f"{_PKG_NAME}.vocabulary")
 
 router = APIRouter()
-Range = Literal["7d", "30d", "90d", "all"]
+Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]
 
 
 def _kanban_db() -> Path:

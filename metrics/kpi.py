@@ -42,6 +42,8 @@ def _facade() -> ModuleType:
 
 
 RANGE_SECONDS: dict[str, Optional[int]] = {
+    "1d": 1 * 86400,
+    "3d": 3 * 86400,
     "7d": 7 * 86400,
     "30d": 30 * 86400,
     "90d": 90 * 86400,

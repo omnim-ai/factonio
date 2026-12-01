@@ -445,11 +445,11 @@ describe('/factonio 3-tab IA', () => {
     let tree = m.render()
     const head = get(tree, n => n.type === 'header' && hasCls('fc-head')(n))
     expect(findAll(head, n => Boolean(n.props['data-range']) || n.props['className'] === 'fc-ranges')).toHaveLength(0)
-    expect(readTabhead(tree)).toEqual({ title: 'Last 30 days', ranges: [['7d', 'false'], ['30d', 'true'], ['90d', 'false'], ['all', 'false']] })
+    expect(readTabhead(tree)).toEqual({ title: 'Last 30 days', ranges: [['1d', 'false'], ['3d', 'false'], ['7d', 'false'], ['30d', 'true'], ['90d', 'false'], ['all', 'false']] })
     fire(find(get(tree, hasCls('fc-tabhead')), byAttr('data-range', '7d')))
     tree = m.render()
     const r7 = must(readTabhead(tree))
-    expect([r7.title, r7.ranges[0]]).toEqual(['Last 7 days', ['7d', 'true']])
+    expect([r7.title, r7.ranges[2]]).toEqual(['Last 7 days', ['7d', 'true']])
     expect(readTabhead(mountPage('repositories').render())).toBeNull()
   })
 

@@ -33,7 +33,7 @@ _SNAPSHOT_TEXT_MAX = 200
 
 
 def resolve_since(since: Any, *, now: Optional[datetime] = None) -> Optional[str]:
-    """Resolve ``since`` (``7d``/``30d``/``90d``/``<N>d``, ``all``, or ISO-8601) to a UTC `ts` bound.
+    """Resolve ``since`` (``1d``/``3d``/``7d``/``30d``/``90d``/``<N>d``, ``all``, or ISO-8601) to a UTC `ts` bound.
 
     ``None``, ``""`` and ``all`` mean unbounded (``None``). Raises ``ValueError`` otherwise.
     """
@@ -50,7 +50,7 @@ def resolve_since(since: Any, *, now: Optional[datetime] = None) -> Optional[str
         return iso(parse_iso(text))
     except (ValueError, OverflowError):
         raise ValueError(
-            f"Invalid since {since!r}: expected 7d, 30d, 90d, all, or an ISO-8601 timestamp"
+            f"Invalid since {since!r}: expected 1d, 3d, 7d, 30d, 90d, all, or an ISO-8601 timestamp"
         ) from None
 
 

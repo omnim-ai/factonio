@@ -125,8 +125,9 @@ describe('decision trail', () => {
     expect(C.AUDIT_SEVERITY).toEqual({ gate_loosening: 'high', unclosed_escalation: 'medium', weak_evidence: 'medium', missing_evidence: 'low' })
     expect(C.SIGNAL_PRESETS).toEqual([['key', 'Key Decisions'], ['attention', 'Flagged'], ['all', 'All']])
     expect(C.DECISION_PRESETS).toEqual(['approve_design', 'request_design_revision', 'override_gate', 'accept_risk', 'start_workstream'])
-    expect(C.RANGES).toEqual(['7d', '30d', '90d', 'all'])
-    expect(C.RANGE_LABEL).toEqual({ '7d': 'Last 7 days', '30d': 'Last 30 days', '90d': 'Last 90 days', all: 'All time' })
+    expect(C.RANGES).toEqual(['1d', '3d', '7d', '30d', '90d', 'all'])
+    expect(C.RANGE_LABEL).toEqual({ '1d': 'Last 24 hours', '3d': 'Last 3 days', '7d': 'Last 7 days', '30d': 'Last 30 days', '90d': 'Last 90 days', all: 'All time' })
+    for (const r of C.RANGES) expect(C.RANGE_LABEL[r]?.length ?? 0).toBeGreaterThan(0)
   })
 })
 

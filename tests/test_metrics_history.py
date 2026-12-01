@@ -809,6 +809,75 @@ def _flock_held_by_child(lock_path: Path):
         proc.stdout.close()
 
 
+class TestShortRangeHistoryAndCli(unittest.TestCase):
+    _AGES = (0.5, 2, 5)  # days: inside 1d, inside 3d, outside both
+
+    def _seed(self) -> list[dict[str, Any]]:
+        from factonio import trail
+
+        now = time.time()
+        return [
+            trail.record_metric_snapshot(
+                {"cards_total": i}, source="merge", repo_slug="acme/api", tenant="t1",
+                ts=time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(now - age * 86400)),
+            )
+            for i, age in enumerate(self._AGES)
+        ]
+
+    def test_resolve_since_short_ranges_and_hint(self):
+        from datetime import datetime, timezone
+
+        from factonio.trail.snapshots import resolve_since
+
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(resolve_since("1d", now=now), "2026-11-30T12:00:00.000000Z")
+        self.assertEqual(resolve_since("3d", now=now), "2026-11-28T12:00:00.000000Z")
+        with self.assertRaisesRegex(ValueError, r"Invalid since '2h': expected 1d, 3d, 7d, 30d, 90d, all, or an ISO-8601"):
+            resolve_since("2h", now=now)
+
+    def test_history_api_since_1d_3d_and_422_hint(self):
+        with isolated_hermes_home() as home:
+            _register(home, "acme/api")
+            seeded = self._seed()
+            client = _api_client("factonio_test_history_short_ranges")
+            base = "/api/plugins/factonio/metrics/history"
+            for since, want in (("1d", [0]), ("3d", [0, 1]), ("7d", [0, 1, 2])):
+                resp = client.get(base, params={"since": since, "limit": 100})
+                self.assertEqual(resp.status_code, 200, since)
+                self.assertEqual(sorted(s["cards_total"] for s in resp.json()["snapshots"]), want, since)
+                self.assertEqual(resp.json()["filters"]["since"], since)
+            self.assertEqual(len(seeded), 3)
+            bad = client.get(base, params={"since": "24h"})
+            self.assertEqual(bad.status_code, 422)
+            self.assertIn("1d, 3d, 7d, 30d, 90d, all", bad.text)
+
+    def test_cli_short_ranges_default_and_invalid(self):
+        with isolated_hermes_home() as home, _no_worker_env():
+            _register(home, "acme/api")
+            _seed_kanban_db(home / "kanban.db", time.time())
+            self._seed()
+            run = _cli()
+            code, out, _ = run("metrics", "--json")
+            self.assertEqual((code, json.loads(out)["range"]), (0, "30d"))
+            for r in ("1d", "3d"):
+                code, out, _ = run("metrics", "--range", r, "--json")
+                self.assertEqual((code, json.loads(out)["range"]), (0, r))
+            for flag, r, want in (("--since", "1d", 1), ("--since", "3d", 2), ("--range", "1d", 1), ("--range", "3d", 2)):
+                code, out, _ = run("metrics", "--history", flag, r, "--json")
+                self.assertEqual(code, 0, (flag, r))
+                self.assertEqual(json.loads(out)["summary"]["total"], want, (flag, r))
+            for bad in ("2d", "1D", " 1d", ""):
+                code, _, _ = run("metrics", "--range", bad)
+                self.assertNotEqual(code, 0, repr(bad))
+            code, _, err = run("metrics", "--history", "--since", "24h")
+            self.assertEqual(code, 1)
+            self.assertIn("1d, 3d, 7d, 30d, 90d, all", err)
+            code, out, _ = run("metrics", "--help")
+            self.assertEqual(code, 0)
+            self.assertIn("1d,3d,7d,30d,90d,all", out)
+            self.assertIn("history: 1d, 3d, 7d, 30d, 90d, all", " ".join(out.split()))
+
+
 @unittest.skipIf(sys.platform == "win32", "POSIX flock")
 class TestBestEffortLockBudget(unittest.TestCase):
     def test_held_trail_lock_never_stalls_capture_or_confirmed_merge(self):
