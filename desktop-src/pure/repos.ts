@@ -1,7 +1,7 @@
-import type { HarnessAuditView, HarnessBadgeView, LooseRepoDraft, Repo, RepoDefaults, RepoDraft, RepoDraftErrors, RepoPatchBody, SaveError } from '../types/domain'
+import type { HarnessAuditView, HarnessBadgeView, LooseRepoDraft, MergeMethodView, Repo, RepoDefaults, RepoDraft, RepoDraftErrors, RepoPatchBody, SaveError } from '../types/domain'
 import { arrayOr, barrierStr, fieldOf, isPlainRecord, mentionsHoldout, recordOr } from './barrier'
 import { isCiPreGate, resolveGateVerifyOnCi } from './checks'
-import { REPO_FIELD_ORDER, RIGOR_HINT } from './constants'
+import { MERGE_METHOD_HINT, MERGE_METHOD_OPTIONS, REPO_FIELD_ORDER, RIGOR_HINT } from './constants'
 import { plural } from './formatters'
 import { formatRebuildCommand, parseRebuildCommand, sameDraftValue } from './rebuildCmd'
 
@@ -61,10 +61,41 @@ export function resolvePublishPolicy(repo: Partial<Repo> | null | undefined, def
   return isPolicy(global) ? global : ''
 }
 
+export const isMergeMethod = (v: unknown): v is 'squash' | 'merge' | 'rebase' => typeof v === 'string' && MERGE_METHOD_OPTIONS.includes(v)
+
+const mergeMethodOf = (v: unknown) => (isMergeMethod(v) ? v : null)
+
+// A valid own override wins; otherwise the server's effective method, then the global default, then
+// `squash` only when every key is omitted (older backends). An explicit null / invalid value fails
+// closed to `effective: null` (unknown) and is never presented as squash.
+export function resolveMergeMethod(repo: unknown, defaults: unknown): MergeMethodView {
+  const r = recordOr(repo)
+  const value = mergeMethodOf(r.merge_method)
+  if (value) return { value, inherited: false, effective: value }
+  const d = recordOr(defaults)
+  const source = Object.hasOwn(r, 'effective_merge_method') ? r.effective_merge_method : Object.hasOwn(d, 'merge_method') ? d.merge_method : 'squash'
+  return { value: null, inherited: true, effective: mergeMethodOf(source) }
+}
+
+// Older backends never send the merge method keys: render nothing rather than an unknown method.
+export const hasMergeMethod = (repo: unknown, defaults: unknown) =>
+  Object.hasOwn(recordOr(repo), 'merge_method') || Object.hasOwn(recordOr(repo), 'effective_merge_method') || Object.hasOwn(recordOr(defaults), 'merge_method')
+
+export function mergeMethodHint(draft: { merge_method?: unknown }, defaults: RepoDefaults | null | undefined) {
+  const own = mergeMethodOf(draft.merge_method)
+  const effective = own || resolveMergeMethod({}, defaults).effective
+  if (!effective) return 'The global merge method is invalid; pick a method for this repository.'
+  return `${MERGE_METHOD_HINT[effective]}${own ? '' : ' (inherited)'}`
+}
+
+// '' / null / undefined / 'inherit' (any case, trimmed) all mean "inherit the global merge method".
+const inheritsMergeMethod = (v: unknown) => v == null || ['', 'inherit'].includes(String(v).trim().toLowerCase())
+
 export function seedRepoDraft(repo: Partial<Repo>, defaults: RepoDefaults | null | undefined): RepoDraft {
   return {
     default_branch: String(repo.default_branch ?? ''),
     merge_policy: String(repo.merge_policy ?? 'auto'),
+    merge_method: inheritsMergeMethod(repo.merge_method) ? '' : String(repo.merge_method),
     publish_policy: resolvePublishPolicy(repo, defaults),
     max_fix_rounds: repo.max_fix_rounds == null ? '' : String(repo.max_fix_rounds),
     design_provider: repo.design_provider ? String(repo.design_provider) : '',
@@ -77,7 +108,7 @@ export function seedRepoDraft(repo: Partial<Repo>, defaults: RepoDefaults | null
 
 const orNull = (v: unknown) => v || null
 
-// Normalized draft values used for change detection (trimmed text, '' overrides -> null,
+// Normalized draft values used for change detection (trimmed text, '' overrides -> null, merge method -> 'inherit',
 // safe-integer rounds compared numerically so '007' equals 7, the rebuild command as its parsed
 // argv so re-spacing is no change; invalid command text stays text so it reads as changed).
 function normalizeRepoDraft(d: LooseRepoDraft): Record<keyof RepoDraft, unknown> {
@@ -87,6 +118,8 @@ function normalizeRepoDraft(d: LooseRepoDraft): Record<keyof RepoDraft, unknown>
   return {
     default_branch: String(d.default_branch ?? '').trim(),
     merge_policy: String(d.merge_policy ?? ''),
+    // The backend clears an override only with 'inherit' (or null); '' is rejected with 422.
+    merge_method: inheritsMergeMethod(d.merge_method) ? 'inherit' : String(d.merge_method),
     publish_policy: String(d.publish_policy ?? ''),
     max_fix_rounds: Number.isSafeInteger(n) ? String(n) : rounds,
     design_provider: orNull(d.design_provider),

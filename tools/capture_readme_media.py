@@ -730,6 +730,7 @@ export function initialReposState() {
       design_approval: 'ask',
       default_rigor: 'standard',
       gate_verify_on_ci: 'auto',
+      merge_method: 'squash',
     },
     repos: [
       {
@@ -739,6 +740,8 @@ export function initialReposState() {
         path: '~/dev/factonio',
         default_branch: 'main',
         merge_policy: 'auto',
+        merge_method: null,
+        effective_merge_method: 'squash',
         publish_policy: 'auto',
         max_fix_rounds: 3,
         design_provider: null,
@@ -762,6 +765,8 @@ export function initialReposState() {
         path: '~/dev/payments-api',
         default_branch: 'main',
         merge_policy: 'ask',
+        merge_method: 'rebase',
+        effective_merge_method: 'rebase',
         publish_policy: 'ask',
         max_fix_rounds: 5,
         design_provider: 'off',
@@ -785,6 +790,8 @@ export function initialReposState() {
         path: '~/dev/web-console',
         default_branch: 'develop',
         merge_policy: 'auto',
+        merge_method: null,
+        effective_merge_method: 'squash',
         publish_policy: 'auto',
         max_fix_rounds: 3,
         design_provider: 'hermes',
@@ -1633,6 +1640,8 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
           repos: reposState.repos.map(r => {{
             if (r.slug !== slug) return r;
             const next = {{ ...r, ...body }};
+            if (next.merge_method === 'inherit') next.merge_method = null;
+            next.effective_merge_method = next.merge_method || reposState.defaults.merge_method;
             next.effective_design_provider = next.design_provider || reposState.defaults.design_provider;
             next.effective_design_approval = next.design_approval || reposState.defaults.design_approval;
             next.resolved_design_provider = next.effective_design_provider === 'auto' ? 'hermes' : next.effective_design_provider;
@@ -1696,13 +1705,13 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();
         }} else if (i === 2) {{
-          setCaption(3, 'Change Merge policy from auto → ask (wait for human sign-off before squash-merging)');
+          setCaption(3, 'Change Merge policy from auto → ask (wait for human sign-off before merging)');
           setControlValue('merge_policy', 'ask');
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();
         }} else if (i === 3) {{
-          setCaption(4, 'Switch Publish policy from auto → ask (keep verified work local until you approve the push)');
-          setControlValue('publish_policy', 'ask');
+          setCaption(4, 'Override Merge method: Inherit (squash) → rebase (keep each commit on a linear history)');
+          setControlValue('merge_method', 'rebase');
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();
         }} else if (i === 4) {{
@@ -1711,7 +1720,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();
         }} else if (i === 5) {{
-          setCaption(6, 'Save sends PATCH with only changed fields — table updates live with solid high-rigor override badge');
+          setCaption(6, 'Save sends PATCH with only changed fields — table updates live with solid rebase and high-rigor override badges');
           const saveBtn = document.querySelector('button[data-action="save-repo"]');
           if (saveBtn) saveBtn.click();
           await new Promise(r => setTimeout(r, 80));

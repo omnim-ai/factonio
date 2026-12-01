@@ -159,6 +159,8 @@ export interface RepoDefaults {
   default_rigor?: string | null
   /** CI pre-gate policy (`auto` | `always` | `never`); older backends omit it. */
   gate_verify_on_ci?: string | null
+  /** Global merge method (`squash` | `merge` | `rebase`); null when invalid, older backends omit it. */
+  merge_method?: string | null
 }
 
 /** Resolved provider/model for one phase (`resolve_all_phase_models`). */
@@ -182,6 +184,9 @@ export interface Repo {
   path?: string | null
   default_branch?: string | null
   merge_policy?: string | null
+  /** Per-repository merge method override; null or omitted when inherited. */
+  merge_method?: string | null
+  effective_merge_method?: string | null
   publish_policy?: string | null
   max_fix_rounds?: number | null
   design_provider?: string | null
@@ -209,6 +214,7 @@ export interface ReposPayload {
 export interface RepoDraft {
   default_branch: string
   merge_policy: string
+  merge_method: string
   publish_policy: string
   max_fix_rounds: string
   design_provider: string
@@ -747,6 +753,13 @@ export interface UnitCheckTarget {
 
 /** `resolveGateVerifyOnCi`: the repository's own CI pre-gate and the effective one (null = unknown). */
 export interface CiPreGateView {
+  value: string | null
+  inherited: boolean
+  effective: string | null
+}
+
+/** `resolveMergeMethod`: the repository's own merge method and the effective one (null = unknown). */
+export interface MergeMethodView {
   value: string | null
   inherited: boolean
   effective: string | null

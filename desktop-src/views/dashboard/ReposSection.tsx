@@ -7,7 +7,7 @@ import { domSafe } from '../../pure/barrier'
 import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
 import { CI_PREGATE_TITLES, POLICY_TITLES } from '../../pure/constants'
 import { plural } from '../../pure/formatters'
-import { HARNESS_ICON, describeSaveError, resolvePublishPolicy, summarizeHarnessBadge } from '../../pure/repos'
+import { HARNESS_ICON, describeSaveError, hasMergeMethod, resolveMergeMethod, resolvePublishPolicy, summarizeHarnessBadge } from '../../pure/repos'
 import { type InheritSource, designOffSource, hasMoreRight, rebuildCommandView, retriesView } from '../../pure/repoCells'
 import type { Repo, RepoDefaults, ReposPayload } from '../../types/domain'
 import { AuditDrawer } from './AuditDrawer'
@@ -75,6 +75,17 @@ function CiPreGateValue({ repo, defaults }: { repo: Repo; defaults: RepoDefaults
   </span>
 }
 
+// Clearable merge method: solid pill for a repository override, quiet text when inherited; an
+// unknown effective method fails closed to `—`.
+function MergeMethodValue({ repo, defaults }: { repo: Repo; defaults: RepoDefaults }) {
+  const m = resolveMergeMethod(repo, defaults)
+  if (!m.inherited) return <span className="fc-tag fc-tag--set" data-field="merge_method" data-src="set" title="Merge method · repository override">{m.effective}</span>
+  return <span className="fc-inh" data-field="merge_method" data-src="inherit" title={m.effective ? 'Merge method · inherited from global default' : 'Merge method · global default is invalid'}>
+    {m.effective ?? '—'}
+    <span key="sr" className="fc-sr">{' (inherited)'}</span>
+  </span>
+}
+
 function HarnessBadge({ harness, label, audit, auditId, onAudit }: { harness: Repo['harness']; label: string; audit: RepoAuditState | null; auditId: string; onAudit: () => void }) {
   const b = summarizeHarnessBadge(harness)
   const busy = audit?.status === 'busy'
@@ -122,12 +133,13 @@ const gateRow = (key: string, label: string, value: ReactElement) => [
   <span key={`${key}-v`} className="fc-gate-v">{value}</span>
 ]
 
-// Merge Gate stack: label / value rows on one grid, so merge, publish, retries and CI align across rows.
+// Merge Gate stack: label / value rows on one grid, so merge, method, publish, retries and CI align across rows.
 function repoGatesCell(r: Repo, defaults: RepoDefaults) {
   return <td key="gates" data-field="gates">
     <div className="fc-gate">
       {[
           ...gateRow('m', 'Merge', <PolicyValue field="merge_policy" value={r.merge_policy} />),
+          ...(hasMergeMethod(r, defaults) ? gateRow('mm', 'Method', <MergeMethodValue repo={r} defaults={defaults} />) : []),
           ...gateRow('p', 'Publish', <PolicyValue field="publish_policy" value={resolvePublishPolicy(r, defaults)} />),
           ...gateRow('r', 'Retries', <RetriesValue repo={r} defaults={defaults} />),
           ...(hasCiPreGate(r, defaults) ? gateRow('c', 'CI', <CiPreGateValue repo={r} defaults={defaults} />) : [])
@@ -217,11 +229,18 @@ function RepoRow({ repo: r, defaults, editing, busy, editorId, onEdit, buttonRef
 
 const repoMono = (v: string) => <b className="fc-mono">{v}</b>
 
+// Older backends omit the global merge method: say nothing rather than guess.
+function defaultsMergeMethod(defaults: RepoDefaults) {
+  if (!Object.hasOwn(defaults, 'merge_method')) return null
+  return [' · method ', <b key="mm" className="fc-mono">{resolveMergeMethod({}, defaults).effective || 'unknown'}</b>]
+}
+
 function repoDefaultsLine(defaults: RepoDefaults) {
   const roundsDefault = defaults.max_fix_rounds
   return <p className="fc-sec-sub" data-field="defaults">
     {'Global defaults: merge '}
     {repoMono(defaults.merge_policy || 'auto')}
+    {defaultsMergeMethod(defaults)}
     {' · publish '}
     {repoMono(resolvePublishPolicy({}, defaults) || 'unknown')}
     {' · '}
@@ -353,7 +372,7 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
           <tr>
             <th key="r" scope="col">{'Repository'}</th>
             <th key="b" scope="col">{'Branch'}</th>
-            <th key="g" scope="col" title="Merge policy · publish policy · max retries · CI pre-gate">{'Merge Gate'}</th>
+            <th key="g" scope="col" title="Merge policy · merge method · publish policy · max retries · CI pre-gate">{'Merge Gate'}</th>
             <th key="d" scope="col" title="Design provider · design approval">{'Design'}</th>
             <th key="g2" scope="col">{'Rigor'}</th>
             <th key="rb" scope="col" title="Generated-file rebuild command (restack)">{'Rebuild'}</th>

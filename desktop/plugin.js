@@ -11,6 +11,12 @@ var PAGE_TABS = ["overview", "decisions", "repositories"];
 var PAGE_TAB_LABELS = { overview: "Overview", decisions: "Decisions", repositories: "Repositories" };
 var MERGE_POLICY_OPTIONS = ["auto", "ask"];
 var PUBLISH_POLICY_OPTIONS = ["auto", "ask"];
+var MERGE_METHOD_OPTIONS = ["squash", "merge", "rebase"];
+var MERGE_METHOD_HINT = {
+  squash: "Squash combines the PR into one commit on the base branch.",
+  merge: "Merge keeps every PR commit behind a merge commit.",
+  rebase: "Rebase replays each PR commit onto the base branch."
+};
 var POLICY_TITLES = {
   merge_policy: { ask: "ask: waits for your approval to merge", auto: "auto: merges automatically" },
   publish_policy: { ask: "ask: waits for your approval to publish", auto: "auto: publishes automatically" }
@@ -22,10 +28,11 @@ var RIGOR_HINT = {
   standard: "Single cross-model code check + behavior check.",
   high: "Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement."
 };
-var REPO_FIELD_ORDER = ["default_branch", "merge_policy", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "generated_rebuild_command"];
+var REPO_FIELD_ORDER = ["default_branch", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "generated_rebuild_command"];
 var REPO_FIELD_LABELS = {
   default_branch: "default branch",
   merge_policy: "merge policy",
+  merge_method: "merge method",
   publish_policy: "publish policy",
   max_fix_rounds: "max retries",
   design_provider: "design provider",
@@ -448,9 +455,11 @@ var STYLES = `
 .fc-ed-grid { display: flex; flex-direction: column; gap: 12px; border: 0; margin: 0; padding: 0; min-width: 0; }
 .fc-ed-row { display: grid; gap: 12px 16px; min-width: 0; }
 .fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }
+.fc-ed-row--5 { grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.9fr) minmax(0, 1.15fr) minmax(0, 0.9fr) minmax(0, 0.75fr); }
 .fc-ed-row--1 { grid-template-columns: minmax(0, 1fr); }
 @container (max-width: 640px) { .fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }
+@container (max-width: 640px) { .fc-ed-row--5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fc-ed-row--5 > .fc-field[data-field="default_branch"] { grid-column: 1 / -1; } }
 .fc-ed-msg--dirty { color: var(--fc-warn-text); }
 .fc-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .fc-field label { font-size: 11.5px; font-weight: 500; color: var(--ui-text-primary); }
@@ -2043,10 +2052,31 @@ function resolvePublishPolicy(repo, defaults) {
     return "auto";
   return isPolicy(global) ? global : "";
 }
+var isMergeMethod = (v) => typeof v === "string" && MERGE_METHOD_OPTIONS.includes(v);
+var mergeMethodOf = (v) => isMergeMethod(v) ? v : null;
+function resolveMergeMethod(repo, defaults) {
+  const r = recordOr(repo);
+  const value = mergeMethodOf(r.merge_method);
+  if (value)
+    return { value, inherited: false, effective: value };
+  const d = recordOr(defaults);
+  const source = Object.hasOwn(r, "effective_merge_method") ? r.effective_merge_method : Object.hasOwn(d, "merge_method") ? d.merge_method : "squash";
+  return { value: null, inherited: true, effective: mergeMethodOf(source) };
+}
+var hasMergeMethod = (repo, defaults) => Object.hasOwn(recordOr(repo), "merge_method") || Object.hasOwn(recordOr(repo), "effective_merge_method") || Object.hasOwn(recordOr(defaults), "merge_method");
+function mergeMethodHint(draft, defaults) {
+  const own = mergeMethodOf(draft.merge_method);
+  const effective = own || resolveMergeMethod({}, defaults).effective;
+  if (!effective)
+    return "The global merge method is invalid; pick a method for this repository.";
+  return `${MERGE_METHOD_HINT[effective]}${own ? "" : " (inherited)"}`;
+}
+var inheritsMergeMethod = (v) => v == null || ["", "inherit"].includes(String(v).trim().toLowerCase());
 function seedRepoDraft(repo, defaults) {
   return {
     default_branch: String(repo.default_branch ?? ""),
     merge_policy: String(repo.merge_policy ?? "auto"),
+    merge_method: inheritsMergeMethod(repo.merge_method) ? "" : String(repo.merge_method),
     publish_policy: resolvePublishPolicy(repo, defaults),
     max_fix_rounds: repo.max_fix_rounds == null ? "" : String(repo.max_fix_rounds),
     design_provider: repo.design_provider ? String(repo.design_provider) : "",
@@ -2064,6 +2094,7 @@ function normalizeRepoDraft(d) {
   return {
     default_branch: String(d.default_branch ?? "").trim(),
     merge_policy: String(d.merge_policy ?? ""),
+    merge_method: inheritsMergeMethod(d.merge_method) ? "inherit" : String(d.merge_method),
     publish_policy: String(d.publish_policy ?? ""),
     max_fix_rounds: Number.isSafeInteger(n) ? String(n) : rounds,
     design_provider: orNull(d.design_provider),
@@ -4923,9 +4954,9 @@ function rigorSelect(defaults) {
     ]
   });
 }
-function repoEdPolicyRow(field, select, branchRef, roundsRef) {
+function repoEdPolicyRow(field, select, { methodHint, defaults, branchRef, roundsRef }) {
   return /* @__PURE__ */ jsxs8("div", {
-    className: "fc-ed-row fc-ed-row--4",
+    className: "fc-ed-row fc-ed-row--5",
     "data-row": "policy",
     children: [
       field({
@@ -4946,6 +4977,12 @@ function repoEdPolicyRow(field, select, branchRef, roundsRef) {
         label: "Merge policy",
         hint: "auto merges when checks pass; ask waits for you.",
         control: select(MERGE_POLICY_OPTIONS)
+      }),
+      field({
+        name: "merge_method",
+        label: "Merge method",
+        hint: methodHint,
+        control: select(MERGE_METHOD_OPTIONS, `Inherit (${resolveMergeMethod({}, defaults).effective || "unknown"})`)
       }),
       field({
         name: "publish_policy",
@@ -5221,7 +5258,7 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
           className: "fc-ed-grid",
           disabled: saving,
           children: [
-            repoEdPolicyRow(field, select, branchRef, roundsRef),
+            repoEdPolicyRow(field, select, { methodHint: mergeMethodHint(draft, defaults), defaults, branchRef, roundsRef }),
             repoEdDesignRow(field, select, hints, defaults),
             repoEdRebuildRow(field, rebuildRef)
           ]
@@ -5324,6 +5361,30 @@ function CiPreGateValue({ repo, defaults }) {
         className: "fc-sr",
         children: " (inherited)"
       }, "sr") : null
+    ]
+  });
+}
+function MergeMethodValue({ repo, defaults }) {
+  const m = resolveMergeMethod(repo, defaults);
+  if (!m.inherited)
+    return /* @__PURE__ */ jsx9("span", {
+      className: "fc-tag fc-tag--set",
+      "data-field": "merge_method",
+      "data-src": "set",
+      title: "Merge method · repository override",
+      children: m.effective
+    });
+  return /* @__PURE__ */ jsxs9("span", {
+    className: "fc-inh",
+    "data-field": "merge_method",
+    "data-src": "inherit",
+    title: m.effective ? "Merge method · inherited from global default" : "Merge method · global default is invalid",
+    children: [
+      m.effective ?? "—",
+      /* @__PURE__ */ jsx9("span", {
+        className: "fc-sr",
+        children: " (inherited)"
+      }, "sr")
     ]
   });
 }
@@ -5438,6 +5499,10 @@ function repoGatesCell(r, defaults) {
           field: "merge_policy",
           value: r.merge_policy
         })),
+        ...hasMergeMethod(r, defaults) ? gateRow("mm", "Method", /* @__PURE__ */ jsx9(MergeMethodValue, {
+          repo: r,
+          defaults
+        })) : [],
         ...gateRow("p", "Publish", /* @__PURE__ */ jsx9(PolicyValue, {
           field: "publish_policy",
           value: resolvePublishPolicy(r, defaults)
@@ -5593,6 +5658,14 @@ var repoMono = (v) => /* @__PURE__ */ jsx9("b", {
   className: "fc-mono",
   children: v
 });
+function defaultsMergeMethod(defaults) {
+  if (!Object.hasOwn(defaults, "merge_method"))
+    return null;
+  return [" · method ", /* @__PURE__ */ jsx9("b", {
+    className: "fc-mono",
+    children: resolveMergeMethod({}, defaults).effective || "unknown"
+  }, "mm")];
+}
 function repoDefaultsLine(defaults) {
   const roundsDefault = defaults.max_fix_rounds;
   return /* @__PURE__ */ jsxs9("p", {
@@ -5601,6 +5674,7 @@ function repoDefaultsLine(defaults) {
     children: [
       "Global defaults: merge ",
       repoMono(defaults.merge_policy || "auto"),
+      defaultsMergeMethod(defaults),
       " · publish ",
       repoMono(resolvePublishPolicy({}, defaults) || "unknown"),
       " · ",
@@ -5803,7 +5877,7 @@ function ReposSection({ ctx, reposQ }) {
                   }, "b"),
                   /* @__PURE__ */ jsx9("th", {
                     scope: "col",
-                    title: "Merge policy · publish policy · max retries · CI pre-gate",
+                    title: "Merge policy · merge method · publish policy · max retries · CI pre-gate",
                     children: "Merge Gate"
                   }, "g"),
                   /* @__PURE__ */ jsx9("th", {
@@ -13736,6 +13810,7 @@ export {
   isUnresolvedVerdict,
   localVerification,
   matchStatus,
+  mergeMethodHint,
   mergedVerifyFallback,
   panelMemberVendorPill,
   parseInlineCodeSpans,
@@ -13751,6 +13826,7 @@ export {
   repoDraftChanges,
   reportView,
   resolveGateVerifyOnCi,
+  resolveMergeMethod,
   resolvePageTab,
   resolveUnitPhase3a,
   retriesView,

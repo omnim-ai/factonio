@@ -4,10 +4,10 @@ import { REPOS_QUERY_KEY } from '../../api/queries'
 import { host, useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
 import { AlertIcon } from '../../components/Icons'
 import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
-import { CI_PREGATE_OPTIONS, DESIGN_APPROVAL_OPTIONS, DESIGN_PROVIDER_OPTIONS, MERGE_POLICY_OPTIONS, PUBLISH_POLICY_OPTIONS, REPO_FIELD_LABELS, RIGOR_OPTIONS } from '../../pure/constants'
+import { CI_PREGATE_OPTIONS, DESIGN_APPROVAL_OPTIONS, DESIGN_PROVIDER_OPTIONS, MERGE_METHOD_OPTIONS, MERGE_POLICY_OPTIONS, PUBLISH_POLICY_OPTIONS, REPO_FIELD_LABELS, RIGOR_OPTIONS } from '../../pure/constants'
 import { plural } from '../../pure/formatters'
 import { rigorFieldHint } from '../../pure/repoCells'
-import { ciPreGateHint, describeSaveError, repoDraftChanges, seedRepoDraft, validateRepoDraft } from '../../pure/repos'
+import { ciPreGateHint, describeSaveError, mergeMethodHint, repoDraftChanges, resolveMergeMethod, seedRepoDraft, validateRepoDraft } from '../../pure/repos'
 import type { Repo, RepoDefaults, RepoDraft, RepoField, ReposPayload } from '../../types/domain'
 import { RepoPanel, RepoPanelHead } from './RepoPanel'
 
@@ -105,8 +105,15 @@ function rigorSelect(defaults: RepoDefaults) {
   </select>
 }
 
-function repoEdPolicyRow(field: RepoFieldRenderer, select: RepoSelectFactory, branchRef: RefObject<HTMLInputElement | null>, roundsRef: RefObject<HTMLInputElement | null>) {
-  return <div key="r1" className="fc-ed-row fc-ed-row--4" data-row="policy">
+interface RepoEdPolicyCtx {
+  methodHint: ReactNode
+  defaults: RepoDefaults
+  branchRef: RefObject<HTMLInputElement | null>
+  roundsRef: RefObject<HTMLInputElement | null>
+}
+
+function repoEdPolicyRow(field: RepoFieldRenderer, select: RepoSelectFactory, { methodHint, defaults, branchRef, roundsRef }: RepoEdPolicyCtx) {
+  return <div key="r1" className="fc-ed-row fc-ed-row--5" data-row="policy">
     {field({
         name: 'default_branch',
         label: 'Default branch',
@@ -118,6 +125,12 @@ function repoEdPolicyRow(field: RepoFieldRenderer, select: RepoSelectFactory, br
         label: 'Merge policy',
         hint: 'auto merges when checks pass; ask waits for you.',
         control: select(MERGE_POLICY_OPTIONS)
+      })}
+    {field({
+        name: 'merge_method',
+        label: 'Merge method',
+        hint: methodHint,
+        control: select(MERGE_METHOD_OPTIONS, `Inherit (${resolveMergeMethod({}, defaults).effective || 'unknown'})`)
       })}
     {field({
         name: 'publish_policy',
@@ -350,7 +363,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
       }}>
       <RepoPanelHead kind="Edit settings" label={label} />
       <fieldset className="fc-ed-grid" disabled={saving}>
-        {repoEdPolicyRow(field, select, branchRef, roundsRef)}
+        {repoEdPolicyRow(field, select, { methodHint: mergeMethodHint(draft, defaults), defaults, branchRef, roundsRef })}
         {repoEdDesignRow(field, select, hints, defaults)}
         {repoEdRebuildRow(field, rebuildRef)}
       </fieldset>

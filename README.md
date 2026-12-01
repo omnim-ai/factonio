@@ -57,7 +57,7 @@ Track workstream throughput, Diff vs Black-Box pass rates, rework rate, post-mer
 
 ### Inline Repository Settings Editor
 
-Edit any registered repository's `default_branch`, `merge_policy`, `merge_method`, `publish_policy`, `max_fix_rounds`, `design_provider`, `design_approval`, or `default_rigor` directly in `/factonio` — clearly distinguishing inherited global defaults (`value · global`) from per-repo overrides:
+Edit any registered repository's `default_branch`, `merge_policy`, `merge_method`, `publish_policy`, `max_fix_rounds`, `design_provider`, `design_approval`, `default_rigor`, `gate_verify_on_ci`, or `generated_rebuild_command` directly in `/factonio` — inherited global defaults read as quiet text (choose `Inherit (…)` to clear an override), while per-repository overrides show as solid pills:
 
 ![Animated walkthrough of editing a registered repository inline on the Factonio Repositories tab](docs/images/demo-repo-editor.gif)
 
