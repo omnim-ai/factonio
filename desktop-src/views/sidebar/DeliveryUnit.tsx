@@ -4,7 +4,7 @@ import { fmtDur } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
 import type { UnitStage } from '../../pure/sidebar'
-import { collapsedUnitAttentionSubtitle, panelAttentionSummary, unitDisplayTitle, unitGateSummary } from '../../pure/summaries'
+import { collapsedUnitAttentionSubtitle, unitDisplayTitle, unitGateSummary, unitPanelAttentionSummaries } from '../../pure/summaries'
 import type { AttentionSubtitle } from '../../pure/summaries'
 import { isAttention, unitAria } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -79,6 +79,8 @@ export interface DeliveryUnitProps {
   onHist: () => void
   renderCard: RenderCard
   panel: UnitPanel | null
+  /** Every active governing panel of the unit (Code and Behavior Check each may have one). */
+  activePanels: readonly UnitPanel[]
   arena: UnitArena | null
   stage: string | undefined
   onStage: (stage: UnitStage | '') => void
@@ -104,17 +106,17 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   </div>
 }
 
-// Attention-only collapsed subtitle: ready summaries first, else the raw block reason / error, the
-// panel dissent lead or the Automated Checks lead.
+// Attention-only collapsed subtitle: ready summaries first, else the raw block reason / error, a
+// panel dissent lead or the Automated Checks lead (across all active panels, not just the newest).
 function unitSubtitle(p: DeliveryUnitProps): AttentionSubtitle | null {
   const meta = p.ui.meta
   return collapsedUnitAttentionSubtitle({
     open: p.open,
     unit: p.unit,
     wsCards: p.ui.wsCards,
-    panelSummary: panelAttentionSummary(meta?.panel_summaries, p.panel),
+    panelSummaries: unitPanelAttentionSummaries(meta?.panel_summaries, p.activePanels, p.unit),
     gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
-    fallbacks: [p.panel?.dissent?.lead, p.unit.checks?.lead]
+    fallbacks: [...p.activePanels.map(x => x.dissent?.lead), p.unit.checks?.lead]
   })
 }
 

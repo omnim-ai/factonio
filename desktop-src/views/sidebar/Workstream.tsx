@@ -8,7 +8,7 @@ import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestF
 import { publishEligibility } from '../../pure/publish'
 import { designApprovalState } from '../../pure/trail'
 import { initiativeBadge, spinePartition } from '../../pure/sidebar'
-import { collapsedWorkstreamAttentionSubtitle, workstreamDisplayName } from '../../pure/summaries'
+import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
 import { archiveWorkstreamPath, canArchiveWorkstream, initiativeState, partitionWorkstreamUnits, sortCards, wsBadge } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
 import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision } from '../../types/domain'
@@ -176,7 +176,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
     const ho = disc(`hist:${key}:${u.key}`, true)
     const sk = `stage:${key}:${u.key}`
     const onStage = (stage: string) => ui.setStageOpen({ ...ui.stageOpen, [sk]: stage })
-    return <DeliveryUnit key={`unit:${u.key}`} wsKey={key} unit={u} ui={unitUi} open={uo.open} onToggle={uo.toggle} histOpen={ho.open} onHist={ho.toggle} renderCard={renderCard} panel={panelOfUnit(panels, u)} arena={arenaOfCards(arenas, ids)} stage={ui.stageOpen[sk]} onStage={onStage} />
+    return <DeliveryUnit key={`unit:${u.key}`} wsKey={key} unit={u} ui={unitUi} open={uo.open} onToggle={uo.toggle} histOpen={ho.open} onHist={ho.toggle} renderCard={renderCard} panel={panelOfUnit(panels, u)} activePanels={unitActivePanels(panels, u)} arena={arenaOfCards(arenas, ids)} stage={ui.stageOpen[sk]} onStage={onStage} />
   })
   const fo = disc(`frame:${key}`, part.framing.defaultOpen)
   return <div key="body" className="fc-sb-ws-body" id={a.bodyId}>

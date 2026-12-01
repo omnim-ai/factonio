@@ -284,6 +284,19 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
     expect(wsSubtitles(m)).toEqual([['Choose Redis or Postgres', 'warn']])
   })
 
+  test('a newer passing Code panel never masks the older rejecting Behavior panel summary (collapsed Unit and Workstream)', () => {
+    const behavior = c({ id: 't_68b', phase: 'verify-blackbox', verdict: 'reject', title: '[verify:blackbox] acme/api#68', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_behavior', panel_vendor: 'openai', provider: 'openai', at: 2 })
+    const code = (id: string, vendor: string, s: number) => c({ id, phase: 'verify-diff', verdict: 'pass', title: '[verify:diff] acme/api#68', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_code', panel_vendor: vendor, provider: vendor, at: s })
+    const recorded = { id: 'd_code68', tenant: T, decision: 'verify_panel_consensus', phase: 'verify', result: 'pass', why: 'Panel', ts: '2026-11-30T00:00:00Z', evidence: { panel_id: 'vp_code', lanes: ['t_68c1', 't_68c2'] } }
+    const headline = 'Behavior Check found duplicate charges'
+    const m = mountSidebar([impl, behavior, code('t_68c1', 'google', 3), code('t_68c2', 'anthropic', 4)], meta({ panel_summaries: { vp_behavior: att(headline, 'The retry can charge a customer twice. Fix idempotency before merging.') } }), [recorded])
+    let tree = expandDisclosures(m, m.render())
+    fire(find(unitByKey(tree, 'pr:acme/api#68'), byAttr('data-action', 'toggle-unit')))
+    tree = m.render()
+    expect(subtitles(unitByKey(tree, 'pr:acme/api#68')).map(s => s.text)).toEqual([headline])
+    expect(subtitles(section(toggleWs(m, tree, T), T)).map(s => s.text)).toEqual([headline])
+  })
+
   test('Automated Checks stay deterministic', () => {
     const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
     const receipt = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }

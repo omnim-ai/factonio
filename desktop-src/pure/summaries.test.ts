@@ -4,7 +4,7 @@ import type { Card, TrailDecision, TrailFilters } from '../types/domain'
 import {
   MAX_DETAIL_CHARS, MAX_HEADLINE_CHARS, MAX_NAME_CHARS, SUMMARY_OFF_LABEL, attentionSummaryOf, cardDisplayTitle, clipLine,
   collapsedUnitAttentionSubtitle, collapsedWorkstreamAttentionSubtitle, currentPanelSummary, enhanceCardCallouts, formatSlotModelLabel, panelAttentionSummary,
-  matchesTrailQueryWithNames, rawDiagnostics, servedLine, summaryAt, trailWorkstreamLabel, unitGateSummary, workstreamNamesOf, unitDisplayTitle, unitStableKey, withNameSearch, workstreamDisplayName,
+  matchesTrailQueryWithNames, rawDiagnostics, servedLine, summaryAt, trailWorkstreamLabel, unitActivePanels, unitGateSummary, unitPanelAttentionSummaries, workstreamNamesOf, unitDisplayTitle, unitStableKey, withNameSearch, workstreamDisplayName,
 } from './summaries'
 
 // Deterministic: every property runs with a fixed seed.
@@ -202,6 +202,24 @@ describe('currentPanelSummary / panelAttentionSummary', () => {
   })
 })
 
+describe('unitActivePanels / unitPanelAttentionSummaries', () => {
+  const code = { id: 'vp_code', consensus: 'pass', hasDisagreement: false }
+  const behavior = { id: 'vp_behavior', consensus: 'reject', hasDisagreement: false }
+  const other = { id: 'vp_other', consensus: 'reject', hasDisagreement: false }
+  const sums = { vp_code: att('Code split'), vp_behavior: att('Behavior rejected'), vp_other: att('Other unit') }
+  const unit = { activePanelIds: ['vp_behavior', 'vp_code'] }
+  test('every active panel in panels order; other units\' panels never leak in', () => {
+    expect(unitActivePanels([code, other, behavior], unit)).toEqual([code, behavior])
+    for (const u of [{ activePanelIds: [] }, { activePanelIds: null }, {}]) expect(unitActivePanels([code, behavior], u)).toEqual([])
+  })
+  test('only current (rejecting / disagreeing) panels with a ready summary contribute', () => {
+    expect(unitPanelAttentionSummaries(sums, [code, other, behavior], unit)).toEqual([att('Behavior rejected')])
+    expect(unitPanelAttentionSummaries(sums, [{ ...code, hasDisagreement: true }, behavior], unit)).toEqual([att('Code split'), att('Behavior rejected')])
+    expect(unitPanelAttentionSummaries({ vp_code: att('Code split') }, [code, behavior], unit)).toEqual([])
+    expect(unitPanelAttentionSummaries(null, [code, behavior], unit)).toEqual([])
+  })
+})
+
 describe('enhanceCardCallouts', () => {
   const blocked = { tone: 'danger', kind: 'blocked', text: 'raw reason' }
   const error = { tone: 'danger', kind: 'error', text: 'raw error' }
@@ -258,7 +276,7 @@ describe('clipLine', () => {
 describe('collapsedUnitAttentionSubtitle', () => {
   const blockedCard = card({ id: 't_b', status: 'blocked', block_reason: 'Need the staging token', phase: 'implement' })
   const unit = (state: string, cards: Card[], tone: string | undefined = 'bad') => ({ state, tone, cards })
-  const sub = (o: Partial<Parameters<typeof collapsedUnitAttentionSubtitle>[0]>) => collapsedUnitAttentionSubtitle({ open: false, unit: unit('attention', [blockedCard]), wsCards: [blockedCard], panelSummary: null, gateSummary: null, fallbacks: [], ...o })
+  const sub = (o: Partial<Parameters<typeof collapsedUnitAttentionSubtitle>[0]>) => collapsedUnitAttentionSubtitle({ open: false, unit: unit('attention', [blockedCard]), wsCards: [blockedCard], panelSummaries: [], gateSummary: null, fallbacks: [], ...o })
   test('calm invariant: open, running, done, merged or queued units never get a subtitle', () => {
     expect(sub({ open: true })).toBeNull()
     for (const state of ['running', 'done', 'merged', 'queued', 'human', 'gate_wait']) expect(sub({ unit: unit(state, [blockedCard]) })).toBeNull()
@@ -267,8 +285,9 @@ describe('collapsedUnitAttentionSubtitle', () => {
     const w = card({ ...blockedCard, watchdog_alert: att('Worker stalled'), attention_summary: att('Blocked on token') })
     expect(sub({ unit: unit('attention', [w]), wsCards: [w] })).toEqual({ text: 'Worker stalled', tone: 'bad' })
     const a = card({ ...blockedCard, attention_summary: att('Blocked on token') })
-    expect(sub({ unit: unit('attention', [a]), wsCards: [a], panelSummary: att('Panel split') })).toEqual({ text: 'Blocked on token', tone: 'bad' })
-    expect(sub({ panelSummary: att('Panel split'), gateSummary: att('CI red') })).toEqual({ text: 'Panel split', tone: 'bad' })
+    expect(sub({ unit: unit('attention', [a]), wsCards: [a], panelSummaries: [att('Panel split')] })).toEqual({ text: 'Blocked on token', tone: 'bad' })
+    expect(sub({ panelSummaries: [att('Panel split'), att('Panel two')], gateSummary: att('CI red') })).toEqual({ text: 'Panel split', tone: 'bad' })
+    expect(sub({ panelSummaries: [null, att('Behavior rejected')], gateSummary: att('CI red') })).toEqual({ text: 'Behavior rejected', tone: 'bad' })
     expect(sub({ gateSummary: att('CI red') })).toEqual({ text: 'CI red', tone: 'bad' })
   })
   test('else the raw block reason, error or caller fallback; needs_input reads warn', () => {
@@ -327,6 +346,16 @@ describe('collapsedWorkstreamAttentionSubtitle', () => {
       expect(ws({ meta, units, panels: [rejected] })).toEqual({ text: 'Design paused: choose fallback', tone: 'warn' })
     }
     expect(ws({ meta, units: [prUnit({ state: 'needs_input' })], panels: [rejected] })).toEqual({ text: 'Vendors disagree on the old fix', tone: 'warn' })
+  })
+  test('every active governing panel contributes: a newer passing Code panel never masks a rejecting Behavior panel', () => {
+    const code = { id: 'vp_code', consensus: 'pass', hasDisagreement: false }
+    const behavior = { id: 'vp_behavior', consensus: 'reject', hasDisagreement: false }
+    const meta = { panel_summaries: { vp_behavior: att('Behavior Check found duplicate charges') } }
+    const units = [prUnit({ activePanelIds: ['vp_code', 'vp_behavior'] })]
+    const done = card({ id: 't_d', status: 'done' })
+    for (const panels of [[code, behavior], [behavior, code]]) {
+      expect(ws({ wsCards: [done], meta, units, panels })).toEqual({ text: 'Behavior Check found duplicate charges', tone: 'bad' })
+    }
   })
   test('a merged or calm unit gate summary never masks another unit\'s attention reason', () => {
     const meta = { gate_summaries: { 'a/b#1': att('Merge Gate held: CI is red') } }

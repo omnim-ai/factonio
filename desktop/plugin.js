@@ -7037,6 +7037,13 @@ function currentPanelSummary(panel, summary) {
 function panelAttentionSummary(panelSummaries, panel) {
   return panel ? currentPanelSummary(panel, summaryAt(panelSummaries, panel.id)) : null;
 }
+function unitActivePanels(panels, unit) {
+  const ids = unit.activePanelIds || [];
+  return panels.filter((x) => ids.includes(x.id));
+}
+function unitPanelAttentionSummaries(panelSummaries, panels, unit) {
+  return unitActivePanels(panels, unit).map((x) => panelAttentionSummary(panelSummaries, x)).filter((s) => s !== null);
+}
 function unitGateSummary(gateSummaries, unit) {
   const repo = token(unit.repo);
   if (unit.kind !== "pr" || unit.merged || !repo || !posInt(unit.number))
@@ -7072,14 +7079,13 @@ function collapsedUnitAttentionSubtitle(p) {
   if (p.open || !ATTENTION_UNIT_STATES.has(p.unit.state))
     return null;
   const cards = p.unit.cards.filter((c) => isAttention(c, p.wsCards));
-  const text = attentionHeadline(cards, [p.panelSummary, p.gateSummary], p.fallbacks);
+  const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], p.fallbacks);
   return text ? { text, tone: p.unit.tone === "bad" ? "bad" : "warn" } : null;
 }
 function currentWorkstreamSummaries(p) {
   const open = p.units.filter((u) => ATTENTION_UNIT_STATES.has(u.state));
-  const panelOf = (u) => p.panels.find((x) => (u.activePanelIds || []).includes(x.id));
   return [
-    ...open.map((u) => panelAttentionSummary(p.meta?.panel_summaries, panelOf(u))),
+    ...open.flatMap((u) => unitPanelAttentionSummaries(p.meta?.panel_summaries, p.panels, u)),
     ...open.map((u) => unitGateSummary(p.meta?.gate_summaries, u))
   ];
 }
@@ -12775,9 +12781,9 @@ function unitSubtitle(p) {
     open: p.open,
     unit: p.unit,
     wsCards: p.ui.wsCards,
-    panelSummary: panelAttentionSummary(meta?.panel_summaries, p.panel),
+    panelSummaries: unitPanelAttentionSummaries(meta?.panel_summaries, p.activePanels, p.unit),
     gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
-    fallbacks: [p.panel?.dissent?.lead, p.unit.checks?.lead]
+    fallbacks: [...p.activePanels.map((x) => x.dissent?.lead), p.unit.checks?.lead]
   });
 }
 function DeliveryUnit(p) {
@@ -13865,6 +13871,7 @@ function workstreamBody(a) {
       onHist: ho.toggle,
       renderCard,
       panel: panelOfUnit(panels, u),
+      activePanels: unitActivePanels(panels, u),
       arena: arenaOfCards(arenas, ids),
       stage: ui.stageOpen[sk],
       onStage

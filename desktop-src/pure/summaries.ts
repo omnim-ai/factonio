@@ -122,6 +122,17 @@ export function panelAttentionSummary(panelSummaries: unknown, panel: SummaryPan
   return panel ? currentPanelSummary(panel, summaryAt(panelSummaries, panel.id)) : null
 }
 
+/** Every active governing panel of a Unit (one per panel-tagged verify phase), in `panels` order. */
+export function unitActivePanels<P extends SummaryPanel>(panels: readonly P[], unit: { activePanelIds?: readonly string[] | null }): P[] {
+  const ids = unit.activePanelIds || []
+  return panels.filter(x => ids.includes(x.id))
+}
+
+/** The current summaries of all of a Unit's active panels: a passed panel never hides another's rejection. */
+export function unitPanelAttentionSummaries(panelSummaries: unknown, panels: readonly SummaryPanel[], unit: { activePanelIds?: readonly string[] | null }): AttentionLine[] {
+  return unitActivePanels(panels, unit).map(x => panelAttentionSummary(panelSummaries, x)).filter((s): s is AttentionLine => s !== null)
+}
+
 /** The Merge Gate hold summary of an unmerged PR unit (`<repo_lower>#<number>`). */
 export function unitGateSummary(gateSummaries: unknown, unit: { kind?: unknown; repo?: unknown; number?: unknown; merged?: unknown }): AttentionLine | null {
   const repo = token(unit.repo)
@@ -166,7 +177,7 @@ export interface UnitSubtitleInput {
   open: boolean
   unit: { state: string; tone: string | undefined; cards: readonly Card[] }
   wsCards: Card[]
-  panelSummary: unknown
+  panelSummaries: readonly unknown[]
   gateSummary: unknown
   fallbacks: readonly unknown[]
 }
@@ -175,7 +186,7 @@ export interface UnitSubtitleInput {
 export function collapsedUnitAttentionSubtitle(p: UnitSubtitleInput): AttentionSubtitle | null {
   if (p.open || !ATTENTION_UNIT_STATES.has(p.unit.state)) return null
   const cards = p.unit.cards.filter(c => isAttention(c, p.wsCards))
-  const text = attentionHeadline(cards, [p.panelSummary, p.gateSummary], p.fallbacks)
+  const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], p.fallbacks)
   return text ? { text, tone: p.unit.tone === 'bad' ? 'bad' : 'warn' } : null
 }
 
@@ -198,13 +209,12 @@ export interface WorkstreamSubtitleInput {
   panels: readonly SummaryPanel[]
 }
 
-// Only Units that currently need the user contribute: their active governing panel while it still
+// Only Units that currently need the user contribute: each active governing panel while it still
 // disagrees / rejects, and their unmerged Merge Gate hold. Passed, superseded and merged entries stay cached but unused.
 function currentWorkstreamSummaries(p: WorkstreamSubtitleInput): (AttentionLine | null)[] {
   const open = p.units.filter(u => ATTENTION_UNIT_STATES.has(u.state))
-  const panelOf = (u: WorkstreamSubtitleUnit) => p.panels.find(x => (u.activePanelIds || []).includes(x.id))
   return [
-    ...open.map(u => panelAttentionSummary(p.meta?.panel_summaries, panelOf(u))),
+    ...open.flatMap(u => unitPanelAttentionSummaries(p.meta?.panel_summaries, p.panels, u)),
     ...open.map(u => unitGateSummary(p.meta?.gate_summaries, u))
   ]
 }
