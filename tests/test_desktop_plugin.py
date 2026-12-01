@@ -6263,7 +6263,7 @@ class TestDesktopPlugin(unittest.TestCase):
             ".fc-repos-scroll { overflow-x: auto; max-width: 100%; }",
             '.fc-repos-wrap[data-more="true"]::after { opacity: 1; }',
             ".fc-repos { table-layout: fixed; min-width: 990px; }",
-            ".fc-col-gates { width: 17%; }",  # Merge Gate label / value stack
+            ".fc-col-gates { width: 13%; }",  # Merge Gate label / value stack
             "position: sticky; left: 0; max-width: 100cqi; box-sizing: border-box;",
             # One balanced track set for both editor rows: wide branch / provider, narrow retries / CI.
             ".fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }",
@@ -6719,9 +6719,10 @@ class TestDesktopPlugin(unittest.TestCase):
                        ".fc-col-rigor { width: 96px; }", ".fc-sb-panel", '.fc-sb-dot[data-status="inconclusive"]', '.fc-sb-card[data-attn="warn"]',
                        "@container (max-width: 700px)", ".fc-trend-skel span, .fc-vp-skel { animation: none !important; }"):
             self.assertIn(needed, styles)
-        # Percentage columns leave the remainder (beyond the fixed Branch / Rigor minimums) to Harness.
+        # Percentage columns leave the remainder (beyond the fixed Branch / Design / Rigor / Rebuild minimums)
+        # to Harness: at the 990px page width the Harness badge and Edit button stay fully visible.
         cols = re.findall(r"\.fc-col-[a-z]+ \{ width: (\d+)%; \}", styles)
-        self.assertEqual(sum(int(c) for c in cols), 35)
+        self.assertEqual(sum(int(c) for c in cols), 28)
         imports = _bundle_imports(source)
         self.assertTrue(imports, "expected the bundle's static imports")
         for imp in imports:
