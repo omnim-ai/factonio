@@ -916,7 +916,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_remove(sub: Any) -> Any:
-    p = sub.add_parser("remove", help="Unregister a repository from Factonio (keeps local files).")
+    p = sub.add_parser("remove", help="Unregister a Repository from Factonio (keeps local files).")
     p.add_argument("repo", help="Repository slug or 'owner/repo'.")
     return p
 
@@ -931,7 +931,7 @@ def _handle_remove(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _parser_list(sub: Any) -> Any:
-    return sub.add_parser("list", help="List registered Factonio repositories.")
+    return sub.add_parser("list", help="List registered Factonio Repositories.")
 
 
 def _repo_tags(r: dict[str, Any]) -> list[str]:
