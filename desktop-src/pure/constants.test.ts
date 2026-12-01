@@ -10,6 +10,8 @@ describe('routes, ids and numeric limits', () => {
     expect(C.ROUTE_PATH).toBe('/factonio')
     expect(C.PANE_ID).toBe('factonio:pane')
     expect(C.CARDS_POLL_MS).toBe(15000)
+    expect(C.LIVE_CHECKS_POLL_MS).toBe(3000)
+    expect(C.LIVE_TICK_MS).toBe(1000)
     expect(C.PLUGIN_SETTINGS_ROUTE).toBe('/settings?tab=plugins&plugin=factonio')
     expect(C.REPO_COLS).toBe(7)
     expect(C.TRAIL_LIMIT).toBe(200)

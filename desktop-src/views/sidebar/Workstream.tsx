@@ -9,7 +9,7 @@ import { publishEligibility } from '../../pure/publish'
 import { designApprovalState } from '../../pure/trail'
 import { initiativeBadge, spinePartition } from '../../pure/sidebar'
 import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
-import { archiveWorkstreamPath, canArchiveWorkstream, initiativeState, partitionWorkstreamUnits, sortCards, wsBadge } from '../../pure/workstreams'
+import { archiveWorkstreamPath, canArchiveWorkstream, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
 import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision } from '../../types/domain'
 import { CardRow } from './CardRow'
@@ -49,6 +49,8 @@ export interface SidebarUi {
   setTrailOpen: (next: OpenMap) => void
   workstreams: CardsPayload['workstreams'] | undefined
   arenas: CardsPayload['arenas'] | undefined
+  /** The 1s live-timer clock (ms since epoch) for Automated Checks timers. */
+  nowMs: number
 }
 
 export function workstreamTrail(trail: SidebarUi['trail'], tenant: string) {
@@ -170,7 +172,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   renderCard.toggle = toggleCard
 
   const unitUi: SidebarUi & UnitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) || null }
-  const units = part.units.filter((u: WsPart['units'][number]) => !filtering || u.visible.length).map((u: WsPart['units'][number]) => {
+  const units = part.units.filter((u: WsPart['units'][number]) => !filtering || isActiveUnit(u, ws.wsCards)).map((u: WsPart['units'][number]) => {
     const ids = new Set(u.cards.map((c: Card) => c.id))
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete)
     const ho = disc(`hist:${key}:${u.key}`, true)

@@ -7,15 +7,17 @@ import { PrLink } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import { domToken } from '../../pure/barrier'
 import { posInt } from '../../pure/cards'
-import { blockingCheckPillar, checkPillarRows } from '../../pure/checks'
-import { BUILD_WORD, CK_ICON, VF_WORD, checksWord, gateNodeView, retryTitle, wordOf } from '../../pure/pipeline'
+import { blockingCheckPillar, checkPillarRows, displayUnitChecks } from '../../pure/checks'
+import { checkTimer } from '../../pure/checkTimers'
+import type { CheckTimerView } from '../../pure/checkTimers'
+import { BUILD_WORD, CK_ICON, CK_SR, VF_WORD, checksWord, gateNodeView, retryTitle, wordOf } from '../../pure/pipeline'
 import { calloutKindLabel, cardsOfStage, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageOfPhase, stageTone } from '../../pure/sidebar'
 import type { StageTone, UnitStage } from '../../pure/sidebar'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { panelAttentionSummary, unitGateSummary } from '../../pure/summaries'
 import { spotlightCardTitle } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
-import type { Card, CheckPillarRow, UnitChecks, WorkstreamMeta } from '../../types/domain'
+import type { Card, CheckHook, CheckPillarRow, UnitChecks, WorkstreamMeta } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
 import { PanelStrip } from './PanelStrip'
 import { RoundHistoryGroup } from './RoundHistoryGroup'
@@ -33,6 +35,8 @@ export interface UnitUi {
   cardOpen: Readonly<Record<string, boolean>>
   /** The workstream's `GET /cards` meta (opt-in panel / gate summaries, unit names). */
   meta: WorkstreamMeta | null
+  /** The 1s live-timer clock (ms since epoch). */
+  nowMs: number
 }
 
 /** Everything one contextual detail popover renders from. */
@@ -100,22 +104,59 @@ function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | 
 const pillarBody = (row: CheckPillarRow, c: UnitChecks, id: string) =>
   row.heldLead ? heldCallout('held', c, row.heldLead, row.heldReason, id) : <p key="s" className="fc-vf-ck-row-sub" id={id}>{row.detail}</p>
 
-function PillarRow({ id, row, c, open, onToggle }: { id: string; row: CheckPillarRow; c: UnitChecks; open: boolean; onToggle: () => void }) {
+const slowAttr = (t: CheckTimerView) => (t.slow ? 'true' : undefined)
+
+const slowCue = (t: CheckTimerView) => (t.slow ? <span key="slow" className="fc-vf-slow-cue">{'Slow'}</span> : null)
+
+// `5/7 · 2m 18s`: the pillar value and, when timed, its live / final duration.
+function rowValue(row: CheckPillarRow, t: CheckTimerView) {
+  return <span key="v" className="fc-vf-ck-row-val">
+    {row.value}
+    {t.text ? [<span key="sep" className="fc-vf-ck-sep" aria-hidden="true">{' · '}</span>, <span key="d" className="fc-vf-ck-dur">{t.text}</span>] : null}
+  </span>
+}
+
+function PillarRow({ id, row, c, open, onToggle, nowMs }: { id: string; row: CheckPillarRow; c: UnitChecks; open: boolean; onToggle: () => void; nowMs: number }) {
   const subId = `${id}-${row.key}`
-  return <li className="fc-vf-ck-row" data-check={row.key} data-state={row.state} data-tone={row.tone}>
+  const t = checkTimer(c[row.key], row.state, nowMs)
+  return <li className="fc-vf-ck-row" data-check={row.key} data-state={row.state} data-tone={row.tone} data-slow={slowAttr(t)}>
     <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-pillar" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
       <SbIcon key="i" name={wordOf(CK_ICON, row.state) ?? 'dash'} />
       <span key="n" className="fc-vf-ck-row-name">{row.label}</span>
-      <span key="v" className="fc-vf-ck-row-val">{row.value}</span>
+      {slowCue(t)}
+      {rowValue(row, t)}
       <Icon key="c" name="chev" className="fc-sb-chev" />
     </button>
     {open ? pillarBody(row, c, subId) : null}
   </li>
 }
 
+// One read-only hook row: status icon, public name, `Slow` cue and live / final timer.
+function HookRow({ h, nowMs }: { h: CheckHook; nowMs: number }) {
+  const t = checkTimer(h, h.status, nowMs, h.timeoutS)
+  return <li className="fc-vf-hook" data-state={h.status} data-slow={slowAttr(t)}>
+    <SbIcon key="i" name={wordOf(CK_ICON, h.status) ?? 'dash'} />
+    <span key="n" className="fc-vf-hook-name" title={h.name}>{h.name}</span>
+    {slowCue(t)}
+    {t.text ? <span key="d" className="fc-vf-hook-dur">{t.text}</span> : null}
+    <span key="sr" className="fc-sr">{`: ${wordOf(CK_SR, h.status) ?? h.status}`}</span>
+  </li>
+}
+
+function hookList(c: UnitChecks, nowMs: number) {
+  if (!c.hooks.length) return null
+  return <div key="hooks" className="fc-vf-hooks-sec">
+    <h4 key="h" className="fc-vf-hooks-h">{'Hooks'}</h4>
+    <ul key="l" className="fc-vf-hooks" aria-label="Automated Checks hooks">
+      {c.hooks.map((h, i) => <HookRow key={`${i}:${h.name}`} h={h} nowMs={nowMs} />)}
+    </ul>
+  </div>
+}
+
 // Harness · Formal Check · GitHub CI disclosure rows; the blocking pillar starts expanded and carries the
 // `Held` callout. Blocked checks with no single blocking pillar fall back to one stage-level callout.
-function ChecksBreakdown({ id, c }: { id: string; c: UnitChecks }) {
+// The per-hook list follows whenever the run reported hooks.
+function ChecksBreakdown({ id, c, nowMs }: { id: string; c: UnitChecks; nowMs: number }) {
   const [choice, setChoice] = useState<Readonly<Record<string, boolean>>>({})
   const blocking = blockingCheckPillar(c)
   const rows = checkPillarRows(c)
@@ -125,20 +166,19 @@ function ChecksBreakdown({ id, c }: { id: string; c: UnitChecks }) {
     <ul key="rows" className="fc-vf-ck-rows" aria-label="Automated Checks breakdown">
       {rows.map(row => {
         const open = choice[row.key] ?? row.key === blocking
-        return <PillarRow key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} />
+        return <PillarRow key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} nowMs={nowMs} />
       })}
     </ul>
     {stageHeld}
     {why}
+    {hookList(c, nowMs)}
   </div>
 }
 
 function checksView(a: DetailArgs): DetailView {
-  const c = a.unit.checks
-  const body = c
-    ? <ChecksBreakdown key={`ck:${domToken(a.unit.key)}`} id={`fc-sb-ck-${domToken(a.wsKey)}-${domToken(a.unit.key)}`} c={c} />
-    : note('Harness, Formal Check and CI have not reported on this commit yet.')
-  return { title: `Automated Checks · ${checksWord(c) || 'Not run'}`, tone: checksTone(c?.status, c?.fastPath), body }
+  const c = displayUnitChecks(a.unit.checks)
+  const body = <ChecksBreakdown key={`ck:${domToken(a.unit.key)}`} id={`fc-sb-ck-${domToken(a.wsKey)}-${domToken(a.unit.key)}`} c={c} nowMs={a.ui.nowMs} />
+  return { title: `Automated Checks · ${checksWord(c) || c.status}`, tone: checksTone(c.status, c.fastPath), body }
 }
 
 const stagePanel = (a: DetailArgs, stage: 'code' | 'behavior') => (a.panel && a.panel.lanes.some(l => stageOfPhase(l.phase) === stage) ? a.panel : null)

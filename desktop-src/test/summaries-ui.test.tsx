@@ -388,12 +388,21 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
         }
       })
 
-      for (const [label, extra] of [
-        ['merged', { deterministic_gates: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }],
-        ['passing checks', { deterministic_gates: [{ ...failing, status: 'pass', ok: true, ci_gate: { policy: 'always', required: true, status: 'pass' }, counts: { ...counts, ci_passed: 1, ci_failed: 0 } }] }],
+      const passing = { deterministic_gates: [{ ...failing, status: 'pass', ok: true, ci_gate: { policy: 'always', required: true, status: 'pass' }, counts: { ...counts, ci_passed: 1, ci_failed: 0 } }] }
+      const verified = [impl, c({ id: 't_68v', phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check', pr: pr(68), parents: ['t_68i'], at: 2 }), c({ id: 't_68w', phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], at: 3 })]
+
+      test('passing checks on a Build-only round keep it Active (Queued, awaiting verify) with no hot dot', () => {
+        const tree = mountSidebar([impl], meta(passing)).render()
+        expect(section(tree, T).props['data-state']).toBe('active')
+        expect([activePill(tree).n, activePill(tree).hot]).toEqual(['1', null])
+      })
+
+      for (const [label, extra, cards] of [
+        ['merged', { deterministic_gates: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }, [impl]],
+        ['passing checks and verified', passing, verified],
       ] as const) {
         test(`once ${label} it is completed: Active 0, zero subtitles, hidden under Active`, () => {
-          const m = mountSidebar([impl], meta(extra))
+          const m = mountSidebar([...cards], meta(extra))
           let tree = m.render()
           expect([section(tree, T).props['data-state'], section(tree, T).props['data-open']]).toEqual(['completed', 'false'])
           expect([activePill(tree).n, activePill(tree).hot]).toEqual(['0', null])

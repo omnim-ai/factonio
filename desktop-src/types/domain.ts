@@ -737,20 +737,39 @@ export interface UnitFlow {
   retry: UnitRetry | null
 }
 
+/** Wall-clock timing of a check: ISO start while running, final seconds once finished (null = unknown). */
+export interface CheckTiming {
+  startedAt: string | null
+  durationS: number | null
+}
+
 /** One Automated Checks pillar (`n` is a `passed/total` ratio when counted). */
-export interface CheckPillar {
+export interface CheckPillar extends CheckTiming {
   state: string
   n: string | null
 }
 
-/** `resolveUnitPhase3a`: one Unit's scrubbed Automated Checks (`deterministic_verify`) view. */
-export interface UnitChecks {
+/** One public Harness / Formal hook of an Automated Checks run (no commands, paths or output). */
+export interface CheckHook extends CheckTiming {
+  name: string
+  kind: string | null
+  optional: boolean
+  /** `pending` / `running` / `pass` / `fail`. */
   status: string
+  timeoutS: number | null
+}
+
+/** `resolveUnitPhase3a`: one Unit's scrubbed Automated Checks (`deterministic_verify`) view. */
+export interface UnitChecks extends CheckTiming {
+  status: string
+  /** A live in-progress Phase 3a run (GET /cards `live: true`), not a completed receipt. */
+  live: boolean
   fastPath: boolean
   blocked: boolean
   harness: CheckPillar
-  formal: { state: string }
+  formal: CheckTiming & { state: string }
   ci: CheckPillar & { policy: string | null }
+  hooks: readonly CheckHook[]
   lead: string | null
   reason: string | null
   decisionId: string | null

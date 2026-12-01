@@ -38,10 +38,12 @@ describe('resolveUnitPhase3a', () => {
   test('pass, fast-path and local receipts', () => {
     const p = view(gate({ pr_number: 1, ci_gate: { policy: 'always', required: true, status: 'pass' }, counts: counts({ ci_passed: 6 }) }))
     expect([p.status, p.blocked, p.fastPath]).toEqual(['pass', false, false])
-    expect([p.harness, p.formal, p.ci] as unknown[]).toEqual([{ state: 'pass', n: '3/3' }, { state: 'pass' }, { state: 'pass', n: '6/6', policy: 'always' }])
+    const t0 = { startedAt: null, durationS: null } // older receipts carry no timings
+    expect([p.harness, p.formal, p.ci] as unknown[]).toEqual([{ state: 'pass', n: '3/3', ...t0 }, { state: 'pass', ...t0 }, { state: 'pass', n: '6/6', policy: 'always', ...t0 }])
+    expect([p.live, p.startedAt, p.durationS, p.hooks]).toEqual([false, null, null, []])
     expect([p.lead, p.reason, p.decisionId]).toEqual([null, null, 'd_aaaaaaaaaaaa'])
     const f = view(gate({ pr_number: 1, blackbox_mode: 'layer_a_deterministic' }))
-    expect([f.fastPath, f.harness.state, f.ci, f.lead]).toEqual([true, 'fast', { state: 'skipped', n: null, policy: 'auto' }, 'Behavior Check covered by Harness'])
+    expect([f.fastPath, f.harness.state, f.ci, f.lead]).toEqual([true, 'fast', { state: 'skipped', n: null, policy: 'auto', ...t0 }, 'Behavior Check covered by Harness'])
     const local = must(resolveUnitPhase3a({ kind: 'local', branch: 'feat/x', cards: [] } as never, [gate({ target_mode: 'local', pr_number: null, branch: 'feat/x', formal_spec: 'skipped' })]))
     expect([local.lead, local.reason]).toEqual(['Local branch', 'GitHub CI skipped'])
     // A failing receipt never earns the fast-path.
@@ -57,7 +59,7 @@ describe('resolveUnitPhase3a', () => {
     expect(harnessFail.reason).toBe('Harness failed (2/3 checks passed)')
     expect(formalFail.reason).toBe('Formal Check out of sync (1 of 1 stale)')
     expect(loosened.reason).toBe('Gate Loosening detected (1 finding)')
-    expect(loosened.harness).toEqual({ state: 'fail', n: null })
+    expect(loosened.harness).toEqual({ state: 'fail', n: null, startedAt: null, durationS: null })
     expect(ciFail.reason).toBe('GitHub CI failed (5/6 checks passed)')
     const w = view(gate({ pr_number: 1, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }))
     expect([w.status, w.blocked, w.lead, w.reason, w.ci.n]).toEqual(['pending', true, 'Waiting on GitHub CI', '2 checks pending', '4/6'])
@@ -183,7 +185,8 @@ describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workst
   const api = { repo: 'acme-api', repo_slug: 'acme-api', pr_number: 7 }
   const API = 'pr:acme/api#7'
   const WEB = 'pr:acme/web#7'
-  const clean = { state: 'done', badge: 'Passed', checks: null, fast: null, diff: 'pending', bb: 'pending' }
+  // A Build-only unit with no receipt awaits verify: Queued, never Passed.
+  const clean = { state: 'queued', badge: 'Queued', checks: null, fast: null, diff: 'pending', bb: 'pending' }
 
   test('receipts attach only to the repository they name', () => {
     const fail = partition(meta([gate({ ...api, status: 'fail', local_layer_a: 'fail' })]))

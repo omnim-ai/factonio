@@ -1,13 +1,17 @@
 import type { MouseEvent, ReactNode } from 'react'
 import { GitIcon, SbIcon } from '../../components/Icons'
+import { displayUnitChecks } from '../../pure/checks'
+import { checkTimer } from '../../pure/checkTimers'
+import type { CheckTimerView } from '../../pure/checkTimers'
 import { BUILD_WORD, CK_ICON, CK_SR, VF_WORD, checkValues, checksWord, detailAnchor, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryTitle, wordOf } from '../../pure/pipeline'
 import type { DetailAnchor } from '../../pure/pipeline'
 import { checksTone, gateTone, laneMarks, retryChip, splitTone, stageTone } from '../../pure/sidebar'
 import type { GitKind, LaneMark, UnitStage } from '../../pure/sidebar'
-import type { PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
+import type { CheckTiming, PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
 
 // A2 Calm Signal Spine (`.fc-vf`): a static 1.5px hairline rail down the left connecting Build (with
-// its `↻ n/m` Retry chip), optional Automated Checks [Harness · Formal · CI], the parallel Code |
+// its `↻ n/m` Retry chip), always-visible Automated Checks [Harness · Formal · CI] (`Queued` until a
+// run or receipt applies, with live / final timers), the parallel Code |
 // Behavior split and Merge Gate / Publish PR / Merged. Every stage selects the one detail popover,
 // which opens inline directly beneath that stage while the rail runs on past it.
 
@@ -22,6 +26,8 @@ export interface SpineProps {
   detailId: string
   onSelect: (stage: UnitStage) => void
   detail?: ReactNode
+  /** The 1s live-timer clock (ms since epoch). */
+  nowMs: number
 }
 
 const pick = (e: MouseEvent, run: () => void) => {
@@ -32,6 +38,8 @@ const pick = (e: MouseEvent, run: () => void) => {
 const sweep = (on: boolean) => (on ? <span key="sw" className="fc-vf-sweep-wrap" aria-hidden="true"><span className="fc-vf-sweep" /></span> : null)
 
 const running = (on: boolean) => (on ? 'true' : undefined)
+
+const slowAttr = (t: CheckTimerView) => (t.slow ? 'true' : undefined)
 
 function stageBtn(p: SpineProps, stage: UnitStage, content: ReactNode, label: string) {
   const on = p.sel === stage
@@ -64,14 +72,16 @@ function buildStage(p: SpineProps) {
   </div>
 }
 
-function CheckCell({ name, label, check, value }: { name: string; label: string; check: { state: string }; value: string }) {
-  return <li className="fc-vf-ck" data-check={name} data-state={check.state}>
+function CheckCell({ name, label, check, value, nowMs }: { name: string; label: string; check: CheckTiming & { state: string }; value: string; nowMs: number }) {
+  const t = checkTimer(check, check.state, nowMs)
+  return <li className="fc-vf-ck" data-check={name} data-state={check.state} data-slow={slowAttr(t)}>
     <span key="k" className="fc-vf-ck-k">
       <SbIcon key="i" name={wordOf(CK_ICON, check.state) ?? 'dash'} />
       <span key="t" className="t">{label}</span>
     </span>
     <span key="v" className="v">{value}</span>
-    <span key="sr" className="fc-sr">{`: ${wordOf(CK_SR, check.state) ?? check.state}`}</span>
+    {t.text ? <span key="d" className="fc-vf-ck-dur">{t.text}</span> : null}
+    <span key="sr" className="fc-sr">{`: ${wordOf(CK_SR, check.state) ?? check.state}${t.slow ? ', slow' : ''}`}</span>
   </li>
 }
 
@@ -80,16 +90,18 @@ function checksStage(p: SpineProps, c: UnitChecks) {
   const word = checksWord(c) || c.status
   const tone = checksTone(c.status, c.fastPath)
   const run = isStageRunning('checks', p.flow, c)
+  const t = checkTimer(c, c.status, p.nowMs)
   const content = [
     <span key="l" className="fc-vf-l">{'Automated Checks'}</span>,
+    t.text ? <span key="d" className="fc-vf-meta">{t.text}</span> : null,
     <span key="w" className="fc-vf-ck-pill" data-tone={tone}>{c.fastPath ? [<SbIcon key="b" name="bolt" />, word] : word}</span>
   ]
-  return <div key="checks" className="fc-vf-stage fc-vf-checks" data-node="checks" data-status={c.status} data-fast={c.fastPath ? 'true' : undefined} data-tone={tone} data-running={running(run)}>
-    {stageBtn(p, 'checks', content, `Automated Checks ${word}`)}
+  return <div key="checks" className="fc-vf-stage fc-vf-checks" data-node="checks" data-status={c.status} data-fast={c.fastPath ? 'true' : undefined} data-tone={tone} data-running={running(run)} data-slow={slowAttr(t)}>
+    {stageBtn(p, 'checks', content, `Automated Checks ${word}${t.text ? `, ${t.text}` : ''}${t.slow ? ', slow' : ''}`)}
     <ul key="g" className="fc-vf-ck-grid" aria-label="Automated Checks">
-      <CheckCell key="h" name="harness" label="Harness" check={c.harness} value={v.harness} />
-      <CheckCell key="f" name="formal" label="Formal" check={c.formal} value={v.formal} />
-      <CheckCell key="c" name="ci" label="CI" check={c.ci} value={v.ci} />
+      <CheckCell key="h" name="harness" label="Harness" check={c.harness} value={v.harness} nowMs={p.nowMs} />
+      <CheckCell key="f" name="formal" label="Formal" check={c.formal} value={v.formal} nowMs={p.nowMs} />
+      <CheckCell key="c" name="ci" label="CI" check={c.ci} value={v.ci} nowMs={p.nowMs} />
     </ul>
     {sweep(run)}
   </div>
@@ -130,13 +142,13 @@ function gateStage(p: SpineProps) {
 export function UnitPipeline(p: SpineProps) {
   const { ck, held } = pipelineChecks(p.flow, p.checks)
   const r = p.flow.retry
-  const anchor = p.detail ? detailAnchor(p.sel, !!ck) : null
+  const anchor = p.detail ? detailAnchor(p.sel, true) : null
   const after = (a: DetailAnchor) => (anchor === a ? p.detail : null)
   return <div className="fc-vf" role="group" data-retry={r ? r.state : undefined} data-held={held} aria-label={flowAria(p.flow, ck)}>
     {[
       buildStage(p),
       after('build'),
-      ck ? checksStage(p, ck) : null,
+      checksStage(p, displayUnitChecks(ck)),
       after('checks'),
       <div key="split" className="fc-vf-split" data-tone={splitTone(p.flow.diff, p.flow.bb)}>
         {[tile(p, 'code', p.flow.diff, 'verify-diff'), tile(p, 'behavior', p.flow.bb, 'verify-blackbox')]}

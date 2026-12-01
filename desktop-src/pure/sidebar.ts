@@ -32,7 +32,7 @@ export function splitTone(diff: unknown, bb: unknown): StageTone {
 }
 
 // Pending checks are running (blue sweep, `Running` pill); a blocked unit's amber hold lives on its Held callout.
-const CHECKS_TONE: Readonly<Record<string, StageTone>> = { pass: 'ok', fail: 'bad', pending: 'run' }
+const CHECKS_TONE: Readonly<Record<string, StageTone>> = { pass: 'ok', fail: 'bad', pending: 'run', running: 'run', queued: 'wait' }
 
 export const checksTone = (status: unknown, fastPath: unknown): StageTone => (fastPath === true ? 'ok' : own(CHECKS_TONE, status) ?? 'wait')
 

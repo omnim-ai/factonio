@@ -31,7 +31,7 @@ interface Element {
 // --- hooks ------------------------------------------------------------------------------------
 
 type Deps = readonly unknown[] | undefined
-interface DepsSlot { deps: Deps; value?: unknown }
+interface DepsSlot { deps: Deps; value?: unknown; cleanup?: (() => void) | undefined }
 
 const sameDeps = (a: Deps, b: Deps): boolean =>
   a !== undefined && b !== undefined && a.length === b.length && a.every((d, i) => Object.is(d, b[i]))
@@ -63,11 +63,18 @@ export class Hooks {
     return this.store.get(k) as { current: T }
   }
 
+  /** Re-run on a deps change, first calling the previous run's cleanup (unmount cleanups never run). */
   useEffect(fn: () => unknown, deps?: Deps): void {
     const k = this.slot()
     const prev = this.store.get(k) as DepsSlot | undefined
-    this.store.set(k, { deps })
-    if (prev === undefined || !sameDeps(deps, prev.deps)) this.pending.push(fn)
+    const slot: DepsSlot = { deps, cleanup: prev?.cleanup }
+    this.store.set(k, slot)
+    if (prev !== undefined && sameDeps(deps, prev.deps)) return
+    this.pending.push(() => {
+      slot.cleanup?.()
+      const out = fn()
+      slot.cleanup = typeof out === 'function' ? out as () => void : undefined
+    })
   }
 
   useMemo<T>(fn: () => T, deps?: Deps): T {
@@ -119,6 +126,7 @@ export interface RecordedQuery {
   readonly key: QueryKey
   readonly enabled: boolean
   readonly fn: UseQueryOptions<unknown>['queryFn']
+  readonly interval: UseQueryOptions<unknown>['refetchInterval']
 }
 
 export interface FakeQueryClient {
@@ -132,6 +140,8 @@ const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false 
 export const env = {
   hooks: new Hooks(),
   focused: null as string | null,
+  /** What `host.paneVisibility` reports for the right-sidebar pane. */
+  paneVisible: true,
   notifications: [] as unknown[],
   navigations: [] as string[],
   /** Answers by `queryKey[1]` (`cards`, `trail`, ...); anything else stays loading. */
@@ -153,7 +163,7 @@ export const host: Record<string, unknown> = {
   notify: (n: unknown) => { env.notifications.push(n); return 'n' },
   composer: { submit: () => true },
   revealPane: () => undefined,
-  paneVisibility: () => atom(() => true),
+  paneVisibility: () => atom(() => env.paneVisible),
   state: { focusedStoredSessionId: atom(() => env.focused), focusedSessionId: atom(() => env.focused) },
 }
 
@@ -170,7 +180,7 @@ export function patchHost(over: Record<string, unknown>): () => void {
 }
 
 function useQuery(opts: UseQueryOptions<unknown>): QueryResult {
-  env.queries.push({ key: opts.queryKey, enabled: opts.enabled !== false, fn: opts.queryFn })
+  env.queries.push({ key: opts.queryKey, enabled: opts.enabled !== false, fn: opts.queryFn, interval: opts.refetchInterval })
   const answer = env.queryData[String(opts.queryKey[1])]
   if (answer === undefined) return LOADING
   return typeof answer === 'function' ? answer(opts) : answer
