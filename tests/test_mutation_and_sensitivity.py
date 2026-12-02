@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import types
 import unittest
@@ -324,6 +325,22 @@ class TestSensitivityProbes(unittest.TestCase):
         for probes in ("x", {"a": 1}, [1], [PROBE, PROBE]):
             with self.assertRaises(ValueError, msg=probes):
                 validate_sensitivity_probes(probes)
+
+    def test_missing_negative_result_is_unrunnable_not_an_assert(self):
+        from factonio.harness.prove import sensitivity_verdict
+
+        verdict = sensitivity_verdict({"ok": True, "timed_out": False, "exit_code": 0}, None)
+        self.assertEqual((verdict["ok"], verdict["vacuous"], verdict["unrunnable"]), (False, False, True))
+        self.assertEqual(verdict["errors"],
+                         ["the negative control result is missing: it proves nothing (unrunnable probe)"])
+        child = ("import sys\nfrom factonio.harness.prove import sensitivity_verdict\n"
+                 "r = sensitivity_verdict({'ok': True, 'timed_out': False, 'exit_code': 0}, None)\n"
+                 "sys.exit(0 if sys.flags.optimize and r['unrunnable'] is True and r['ok'] is False else 1)\n")
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+        with isolated_hermes_home():
+            proc = subprocess.run([sys.executable, "-O", "-c", child], env=env, capture_output=True, text=True,
+                                  timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_prove_probe_sensitivity_flags_vacuous_and_unrunnable(self):
         from factonio.harness import prove_probe_sensitivity

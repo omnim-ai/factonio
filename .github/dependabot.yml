@@ -1,4 +1,4 @@
-# Weekly grouped update PRs for GitHub Actions.
+# Weekly grouped update PRs for GitHub Actions and the Bun Desktop toolchain (devDependencies).
 # A 7-day cooldown prevents freshly published or pulled releases from immediately opening PRs.
 version: 2
 updates:
@@ -13,3 +13,14 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: "ci"
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dev-dependencies:
+        dependency-type: "development"
+    commit-message:
+      prefix: "chore"

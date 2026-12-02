@@ -1,0 +1,53 @@
+# Factonio Threat Model
+
+This document names what Factonio protects, where trust changes hands, which inputs an attacker controls, and which controls enforce each security invariant. Report vulnerabilities through [SECURITY.md](SECURITY.md); domain terms follow [GLOSSARY.md](GLOSSARY.md).
+
+## Assets & Privileges
+
+| Asset | Why it matters |
+| --- | --- |
+| The OS user account and its `gh` authentication token | Kanban workers run as the OS user with `approvals.mode: off` ([`profile_setup.py`](profile_setup.py)), so a hijacked worker can push, open pull requests and run any command the user can. |
+| Registered Repositories and their default branches | The Merge Gate can merge verified pull requests; a bypass ships unreviewed code. |
+| `holdout/` scenarios | Hidden **Holdouts** keep **Behavior Check** honest; leaking them to **Build** or **Code Check** lets a **Unit** overfit the judge. |
+| `<HERMES_HOME>/plugin-data/factonio/repos.json` and settings | Per-Repository `publish_policy`, `merge_policy` and `merge_method` decide what reaches GitHub ([`config.py`](config.py)). |
+| `kanban.db` and the **Decision Trail** (`trail.db`) | Board state and the append-only record of every Merge Gate, publish and **Harness** decision ([`store_kanban.py`](store_kanban.py), [`trail/store.py`](trail/store.py)). |
+
+## Trust Boundaries
+
+1. **GitHub to Factonio.** Issues, pull request bodies, review threads, bot comments and CI logs cross from GitHub into Card bodies and worker prompts.
+2. **Target Repository to Mechanical Verification.** A Repository's `.factonio/` **Harness** (Doctor commands, hooks, **Formal Check** models) executes on this machine as the OS user.
+3. **Workers to the Merge Gate.** A **Build** worker's claims are untrusted until **Mechanical Verification** and **AI Verification** pass on the exact `head_sha`.
+4. **Define to every later Phase.** The **Information Barrier** separates `holdout/` from **Design**, **Build**, **Code Check** and **Formal Check**, and source code and diffs from **Behavior Check**.
+5. **Hermes Desktop to the local Dashboard API.** Requests to `/api/plugins/factonio/*` and the JSON they return cross between the browser renderer and the Python router.
+
+## Attacker-Controlled Inputs
+
+- **Target Repository `.factonio/` Harnesses:** hook commands, globs, baselines and formal model paths authored by anyone who can land a commit.
+- **Pull request diffs & review threads:** code, commit messages, PR text and review comments (including review bots) that may embed prompt injection.
+- **GitHub issues:** titles, bodies and labels triaged into new **Workstreams**.
+- **Kanban & Decision Trail SQLite rows:** Card bodies, comments and metadata written by workers that may echo untrusted text.
+- **Dashboard API requests:** query parameters and JSON bodies sent to the local router, plus any payload the Desktop UI renders.
+
+## Security Invariants & Controls
+
+| Invariant | Control |
+| --- | --- |
+| Every `git` / `gh` call is an argv list through one seam, never a shell string | [`git_cli.py`](git_cli.py); Ruff `S602` / `S604` / `S605` in [`pyproject.toml`](pyproject.toml) |
+| Boundary inputs are rejected, not coerced; every SHA check uses one `FULL_SHA_RE` | [`validators.py`](validators.py) |
+| Publish pushes exactly `<expected_head_sha>:refs/heads/<branch>` and merges only at the verified `head_sha` | [`repos/publish_merge.py`](repos/publish_merge.py), [`repos/pr_gate.py`](repos/pr_gate.py) |
+| Repository registration fails closed on slug, path or `origin` collisions | [`repos/registry.py`](repos/registry.py) |
+| Harness commands run in a throwaway copy at the exact `head_sha` and never write the registered Repository's `.git/`; receipts stay barrier-safe | [`harness/mechanical_verify.py`](harness/mechanical_verify.py) |
+| Weakened hooks, frozen baselines, stale formal models and vacuous probes are flagged as **Gate Loosening** | [`harness/loosening.py`](harness/loosening.py), [`harness/prove.py`](harness/prove.py) |
+| Issue text is quarantined as untrusted data (hash, excerpts, injection signals), never instructions | [`issues.py`](issues.py) |
+| Dashboard responses scrub `holdout` text, control characters and Hermes home paths; board reads go through the single read-only `kanban.db` opener; the module fails closed with `ImportError` when its package cannot load | [`dashboard/plugin_api.py`](dashboard/plugin_api.py), [`store_kanban.py`](store_kanban.py) |
+| Desktop UI narrows untrusted JSON, never renders HTML, and links only absolute `https://` URLs | [`desktop-src/pure/barrier.ts`](desktop-src/pure/barrier.ts), [`desktop-src/pure/markdown.ts`](desktop-src/pure/markdown.ts), [`desktop-src/api/host.ts`](desktop-src/api/host.ts) |
+| Bundled skills never leak `holdout/` across the Information Barrier | [`eval_skills.py`](eval_skills.py) (`audit_barrier_leaks`) |
+| Workflows use least-privilege tokens, SHA-pinned actions and no persisted credentials | [`.github/workflows/security.yml`](.github/workflows/security.yml) (zizmor, OpenSSF Scorecard), [`.github/dependabot.yml`](.github/dependabot.yml) |
+
+## Explicit Non-Goals
+
+- **No OS-level isolation.** Workers share the OS user account; the Information Barrier is an anti-bias safeguard, not a security boundary against a worker that deliberately traverses the filesystem.
+- **No protection from a trusted-but-malicious Repository.** Registering a Repository trusts its Harness commands to run locally.
+- **No defense against a compromised Hermes Agent, `gh`, `git` or OS account.** Those are part of the trusted computing base.
+- **No replacement for GitHub branch protection.** Keep required status checks and reviews enabled on `main` so GitHub enforces merge rules independently of Factonio.
+- **No LLM API keys in CI.** CI never exposes model credentials to pull requests from forks, so it runs no model-judged review.

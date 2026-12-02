@@ -6,7 +6,7 @@ Validates:
 - plugin.yaml `provides_hooks` in exact parity with the hooks `__init__.py` registers
 - dashboard/manifest.json structure
 - All bundled skills/*/SKILL.md YAML frontmatter
-- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, AGENTS.md, and docs/*.md
+- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md, and docs/*.md
 - Standalone reference templates (templates/*.py) exist and parse
 """
 
@@ -157,6 +157,7 @@ def check_markdown_links(errors: list[str]) -> None:
         REPO_ROOT / "GLOSSARY.md",
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / "THREAT_MODEL.md",
         REPO_ROOT / "AGENTS.md",
         *sorted((REPO_ROOT / "docs").rglob("*.md")),
         *sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md")),
