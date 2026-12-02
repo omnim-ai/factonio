@@ -1013,7 +1013,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("tests/test_architecture_invariants.py", row("Acyclic 5-layer import DAG")[0])
         self.assertIn("tests/test_unified_trail_recording.py", row("Unified domain trail recording")[0])
         self.assertIn("tests/test_dashboard_identity_and_settings.py", row("Atomic, locked `config.save_settings`")[0])
-        self.assertIn("tests/test_verify_harness.py", row("Simplified `visual_diff` gate")[0])
+        self.assertIn("tests/test_harness_gates_and_baselines.py", row("Simplified `visual_diff` gate")[0])
         self.assertIn("tests/test_eval_skills.py", row("Allowlist-first, fail-closed `eval_skills.py`")[0])
         # Desktop TypeScript (desktop-src/) verification stack: one row per gate, each naming its hook.
         self.assertIn("never hand-edit or hand-resolve `desktop/plugin.js`",
