@@ -175,14 +175,18 @@ function rawMechanicalCheckTokens(la: Wire, harnessPresent: boolean): Mechanical
   if (failed.has('ran')) return ['not_run']
   const found = new Set<string>(subCheckTokens(la, harnessPresent))
   for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS) if (failed.has(flag)) found.add(token)
-  for (const k of failed) if (!KNOWN_FLAGS.has(k)) found.add('other')
+  for (const k of failed) if (!KNOWN_FLAGS.has(k) || (k === 'cqs_ok' && !harnessPresent)) found.add('other')
   return ordered(found)
 }
 
-// A raw Mechanical Checks object listing failed sub-checks (or a malformed list) fails closed whatever its status.
+// A historical `cqs_ok` present but not exactly `true` (the receipt validator rejects it).
+const historicalCqsFailed = (v: unknown) => isPlainRecord(v) && Object.hasOwn(v, 'cqs_ok') && v.cqs_ok !== true
+
+// A raw Mechanical Checks object listing failed sub-checks (or a malformed list), or carrying a non-`true` historical
+// `cqs_ok`, fails closed whatever its status.
 const mechanicalChecksStatus = (v: unknown) => {
   const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, 'failed_sub_checks') ? v.failed_sub_checks : []
-  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 ? statusOf(v) : 'fail'
+  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 && !historicalCqsFailed(v) ? statusOf(v) : 'fail'
 }
 
 /** The failing non-hook Harness sub-checks of a failing receipt: GET /cards `mechanical_checks_failed`, else the raw

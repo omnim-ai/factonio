@@ -2002,13 +2002,14 @@ function rawMechanicalCheckTokens(la, harnessPresent) {
     if (failed.has(flag))
       found.add(token);
   for (const k of failed)
-    if (!KNOWN_FLAGS.has(k))
+    if (!KNOWN_FLAGS.has(k) || k === "cqs_ok" && !harnessPresent)
       found.add("other");
   return ordered(found);
 }
+var historicalCqsFailed = (v) => isPlainRecord(v) && Object.hasOwn(v, "cqs_ok") && v.cqs_ok !== true;
 var mechanicalChecksStatus = (v) => {
   const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, "failed_sub_checks") ? v.failed_sub_checks : [];
-  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 ? statusOf(v) : "fail";
+  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 && !historicalCqsFailed(v) ? statusOf(v) : "fail";
 };
 function mechanicalCheckFailedTokens(wire) {
   const g = canonicalWire(wire);

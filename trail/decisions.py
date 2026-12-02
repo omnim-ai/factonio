@@ -746,10 +746,16 @@ def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
     return canonical_or_legacy(ev, "mechanical_checks", "local_layer_a")
 
 
+def _historical_cqs_failed(local: Mapping[str, Any]) -> bool:
+    """A historical ``cqs_ok`` that is present but not exactly ``True`` (the receipt validator rejects it)."""
+    return "cqs_ok" in local and local["cqs_ok"] is not True
+
+
 def _mechanical_checks_status(local: Mapping[str, Any]) -> Optional[str]:
-    """The block's status, failed closed when it carries a non-empty or malformed ``failed_sub_checks`` (as the
-    receipt validator rejects it) even beside a contradictory ``pass``."""
-    if local.get("failed_sub_checks", []) != []:
+    """The block's status, failed closed when it carries a non-empty or malformed ``failed_sub_checks`` or a
+    historical ``cqs_ok`` other than exactly ``True`` (as the receipt validator rejects both) even beside a
+    contradictory ``pass``."""
+    if local.get("failed_sub_checks", []) != [] or _historical_cqs_failed(local):
         return "fail"
     return _status_of(local)
 
@@ -804,7 +810,7 @@ def _mechanical_checks_failed(ev: Mapping[str, Any]) -> list[str]:
     pairs = (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS) if harness_present else _MECHANICAL_CHECKS_COMMON_FLAGS
     found = {token for flag, token in pairs if flag in failed}
     found.update(_failed_sub_check_tokens(local, harness_present))
-    if failed - _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS:
+    if failed - _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS or (not harness_present and _historical_cqs_failed(local)):
         found.add("other")
     return [token for token in _MECHANICAL_CHECKS_TOKEN_ORDER if token in found]
 

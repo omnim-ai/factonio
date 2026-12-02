@@ -493,6 +493,40 @@ class TestHistoricalTrailRows(unittest.TestCase):
         self.assertEqual((clean["status"], clean["ok"], clean["mechanical_checks"], clean["mechanical_checks_failed"]),
                          ("pass", True, "pass", []))
 
+    def test_historical_cqs_ok_not_true_fails_closed_beside_contradictory_passing_flags(self):
+        from factonio import formal_verification as fv
+        from factonio import trail
+
+        def receipt(pr: int, present: bool, **flags: Any) -> dict[str, Any]:
+            row = _receipt(pr_number=pr)
+            checks = {k: v for k, v in row["mechanical_checks"].items() if k != "read_only_probes_ok"}
+            return {**row, "status": "pass", "ok": True, "harness_present": present,
+                    "mechanical_checks": {**checks, "status": "pass", "ok": True, "failed_sub_checks": [], **flags}}
+
+        cases: dict[int, tuple[dict[str, Any], tuple[Any, ...]]] = {}
+        for i, bad in enumerate((False, None, 0, 1, "true")):
+            cases[1 + 2 * i] = (receipt(1 + 2 * i, True, cqs_ok=bad), ("fail", False, "fail", ["read_only_probes"]))
+            cases[2 + 2 * i] = (receipt(2 + 2 * i, False, cqs_ok=bad), ("fail", False, "fail", ["other"]))
+        mixed = {"cqs_ok": False, "read_only_probes_ok": True}
+        cases[11] = (receipt(11, True, **mixed), ("fail", False, "fail", ["read_only_probes"]))
+        cases[12] = (receipt(12, False, **mixed), ("fail", False, "fail", ["other"]))
+        cases[13] = (receipt(13, True, cqs_ok=True), ("pass", True, "pass", []))
+        cases[14] = (receipt(14, False, cqs_ok=True), ("pass", True, "pass", []))
+        with isolated_hermes_home():
+            for pr, (row, want) in cases.items():
+                self.assertEqual(fv.validate_mechanical_verify_receipt(
+                    row, target_mode="pr", head_sha=SHA, pr_number=pr, base_branch="main")[0], want[1], pr)
+                _log_receipt(trail, row)
+                _log_legacy(trail, {**row, "pr_number": pr + 100})
+            client = _client(_load_plugin_api("factonio_test_mv_cards_historical_cqs_pass"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+        for pr, (_, want) in cases.items():
+            for got in (gates[pr], gates[pr + 100]):
+                self.assertEqual((got["status"], got["ok"], got["mechanical_checks"], got["mechanical_checks_failed"]),
+                                 want, pr)
+        self.assertNotIn("cqs", json.dumps(gates))
+
     def test_canonical_key_presence_wins_over_a_legacy_block(self):
         from factonio import trail
 

@@ -281,7 +281,7 @@ describe('non-hook Harness failures', () => {
     const old = (over: G, present: unknown = true): G => ({ mechanical_checks: { status: 'fail', ...legacy, ...over }, harness_present: present })
     for (const v of [false, null, 0, 1, 'true']) expect(mechanicalCheckFailedTokens(old({ cqs_ok: v }))).toEqual(['read_only_probes'])
     expect(mechanicalCheckFailedTokens(old({ cqs_ok: true, doctor_ok: false }))).toEqual(['doctor'])
-    expect(mechanicalCheckFailedTokens(old({ cqs_ok: false }, false))).toEqual([])
+    expect(mechanicalCheckFailedTokens(old({ cqs_ok: false }, false))).toEqual(['other'])
     expect(mechanicalCheckFailedTokens(raw({ cqs_ok: false }))).toEqual(['read_only_probes'])
     expect(mechanicalCheckFailedTokens(old({ failed_sub_checks: ['cqs', 'cqs_ok'] }))).toEqual(['read_only_probes'])
     expect(mechanicalCheckFailedTokens(old({ failed_sub_checks: ['cqs', 'cqs_ok'] }, false))).toEqual(['other'])
@@ -306,6 +306,24 @@ describe('non-hook Harness failures', () => {
     expect(resolve(pass(['cqs'], true, { cqs_ok: true }, 'local_layer_a'))).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'fail' }, reason: 'Read-only probe failed' })
     expect(resolve(pass(['cqs'], false))).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'skipped' }, reason: 'Non-hook Harness check failed' })
     expect(resolve(pass([]))).toMatchObject({ status: 'pass', blocked: false, harness: { state: 'pass' } })
+  })
+  test('historical cqs_ok other than exactly true fails closed beside contradictory passing flags (raw /trail rows)', () => {
+    const { read_only_probes_ok: _, ...legacy } = ALL_OK
+    const pass = (probe: G, present: unknown = true, key = 'mechanical_checks'): G =>
+      ({ [key]: { ...legacy, status: 'pass', ok: true, failed_sub_checks: [], ...probe }, harness_present: present })
+    const { mechanical_checks: _m, ...bare } = gate()
+    const resolve = (ev: G) => ok(resolveUnitMechanicalVerification(PR, null, [trailRow({ ...bare, ...ev, status: 'pass', ok: true })]))
+    const probes: G[] = [...[false, null, 0, 1, 'true'].map(v => ({ cqs_ok: v })), { cqs_ok: false, read_only_probes_ok: true }]
+    for (const key of ['mechanical_checks', 'local_layer_a']) {
+      for (const probe of probes) {
+        expect(mechanicalCheckFailedTokens(pass(probe, true, key))).toEqual(['read_only_probes'])
+        expect(mechanicalCheckFailedTokens(pass(probe, false, key))).toEqual(['other'])
+        expect(resolve(pass(probe, true, key))).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'fail' }, reason: 'Read-only probe failed' })
+        expect(resolve(pass(probe, false, key))).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'skipped' }, reason: 'Non-hook Harness check failed' })
+      }
+      expect(mechanicalCheckFailedTokens(pass({ cqs_ok: true }, true, key))).toEqual([])
+      expect(resolve(pass({ cqs_ok: true }, true, key))).toMatchObject({ status: 'pass', blocked: false, harness: { state: 'pass' } })
+    }
   })
   test('all hooks passed: Failed with the non-hook cause, never N/N', () => {
     const r = fail({ mechanical_checks_failed: ['read_only_probes'] })
