@@ -424,7 +424,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
                 out = json.loads(tools["factonio_pr_gate"]["handler"](
                     {"repo": "acme/sample", "pr_number": 21, "tenant": "acme-sample-i18", "card_id": "t_impl"}))
-            self.assertEqual(out["blocker_tier"], 3)
+            self.assertEqual(out["blocker_category"], "ci_failed")
             with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
                 tools["factonio_merge_pr"]["handler"](
                     {"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "zzz", "tenant": "acme-sample-i18"})
@@ -443,7 +443,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertEqual(gate_row["card_id"], "t_impl")
             self.assertIn("CI check failed", gate_row["why"])
             self.assertEqual(
-                (gate_row["evidence"]["checks_failed"], gate_row["evidence"]["blocker_tier"]), (1, 3)
+                (gate_row["evidence"]["checks_failed"], gate_row["evidence"]["blocker_category"]), (1, "ci_failed")
             )
             self.assertIn("HEAD mismatch", rows[1]["why"])
             self.assertEqual(rows[1]["evidence"]["expected_head_sha"], "zzz")
@@ -1003,6 +1003,71 @@ class TestTrailAudit(unittest.TestCase):
             # Opened mode=ro: the store itself is byte-identical (SQLite may add WAL sidecars only).
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
             self.assertEqual(len(trail.query_decisions(tenant="bulk", limit=trail.MAX_LIMIT)), trail.MAX_LIMIT)
+
+    def test_legacy_tier_pr_gate_rows_read_audit_render_and_recall_without_mutation(self):
+        import copy
+        import hashlib
+
+        from factonio import trail
+        from factonio.repos.pr_gate import resolve_blocker_category, resolve_highest_blocker_category
+
+        legacy_single = {"pr_number": 7, "head_sha": "a" * 40, "blocker_tier": 3,
+                         "checks_passed": 1, "checks_failed": 0, "checks_pending": 2}
+        legacy_stack = {"stack_pr_numbers": [7, 8], "order": [7, 8], "contiguous_ready_run": [7],
+                        "ceiling": {"pr_number": 8, "blocker_tier": 4, "blockers": ["PR is still a draft"]},
+                        "highest_blocker_tier": 4}
+        legacy_ready = {"stack_pr_numbers": [7, 8], "order": [7, 8], "contiguous_ready_run": [7, 8],
+                        "ceiling": None, "highest_blocker_tier": None}
+        with isolated_hermes_home():
+            for evidence, why, result in ((legacy_single, "Pending checks: ci", "blocked"),
+                                          (legacy_stack, "next_action=human_gate", "blocked"),
+                                          (legacy_ready, "All stacked PRs clear every merge gate tier", "ready")):
+                trail.log_decision("pr_gate", tenant="legacy", repo_slug="acme-sample", phase="gate",
+                                   why=why, evidence=evidence, result=result)
+            path = trail.trail_db_path()
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            rows = trail.query_decisions(tenant="legacy")[1:]
+            self.assertEqual([r["evidence"] for r in rows], [legacy_stack, legacy_single], "raw provenance as stored")
+            audit = trail.audit_trail_evidence(tenant="legacy")
+            self.assertTrue(audit["ok"] and audit["clean"], audit["findings"])
+            self.assertEqual(audit["inspected"], 3)
+            self.assertIn("blocker_tier=3", trail.render_trail_text(rows))
+            self.assertTrue(trail.render_trail_markdown(rows).startswith("## Decision Trail"))
+            recall = trail.recall_decisions(repo="acme-sample", query="pending checks")
+            self.assertTrue(recall["ok"])
+            self.assertEqual(recall["scanned"], 3)
+            snapshot = copy.deepcopy(rows)
+            self.assertEqual(resolve_blocker_category(rows[1]["evidence"]), "ci_pending")
+            self.assertEqual(resolve_highest_blocker_category(rows[0]["evidence"]), "human_approval")
+            self.assertIsNone(resolve_highest_blocker_category(legacy_ready))
+            self.assertEqual(resolve_blocker_category(rows[0]["evidence"]["ceiling"]), "human_approval")
+            self.assertEqual(rows, snapshot, "resolvers never mutate evidence")
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before, "reads never mutate trail.db")
+
+    def test_blocker_category_resolvers_cover_canonical_legacy_and_unknown(self):
+        from factonio.repos.pr_gate import BLOCKER_CATEGORIES, resolve_blocker_category, resolve_highest_blocker_category
+
+        for cat in BLOCKER_CATEGORIES:
+            self.assertEqual(resolve_blocker_category({"blocker_category": cat, "blocker_tier": 1}), cat)
+            self.assertEqual(resolve_highest_blocker_category({"highest_blocker_category": cat}), cat)
+        for tier, cat in ((1, "conflicts"), (2, "review_threads"), (3, "ci_failed"), (4, "human_approval")):
+            self.assertEqual(resolve_blocker_category({"blocker_tier": tier}), cat)
+            self.assertEqual(resolve_highest_blocker_category({"highest_blocker_tier": tier}), cat)
+        for key, cat in (("tier_1", "conflicts"), ("tier_2", "review_threads"), ("tier_3_failed", "ci_failed"),
+                         ("tier_4", "human_approval"), ("tier_3_pending", "ci_pending")):
+            self.assertEqual(resolve_highest_blocker_category({"highest_blocker_tier": key}), cat)
+        pending = {"blocker_tier": 3, "checks_failed": 0, "checks_pending": 1}
+        self.assertEqual(resolve_blocker_category(pending), "ci_pending")
+        self.assertEqual(resolve_blocker_category({**pending, "checks_failed": 1}), "ci_failed")
+        self.assertEqual(resolve_blocker_category({**pending, "checks_pending": 0}), "ci_failed")
+        self.assertEqual(resolve_blocker_category({**pending, "checks_pending": True}), "ci_failed")
+        for bad in ({}, {"blocker_tier": None}, {"blocker_tier": True}, {"blocker_tier": 0}, {"blocker_tier": 5},
+                    {"blocker_tier": 3.0}, {"blocker_tier": "3"}, {"blocker_category": "tier_1"},
+                    {"blocker_category": ["conflicts"]}):
+            self.assertIsNone(resolve_blocker_category(bad), bad)
+        for bad in ({}, {"highest_blocker_tier": False}, {"highest_blocker_tier": "tier_5"},
+                    {"highest_blocker_category": "CONFLICTS"}):
+            self.assertIsNone(resolve_highest_blocker_category(bad), bad)
 
     def test_unreadable_store_reports_error_not_clean(self):
         from factonio import trail

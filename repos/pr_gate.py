@@ -1,4 +1,4 @@
-"""GitHub GraphQL PR gate and stack gate: pagination, retry, tier classification, and trail recording."""
+"""GitHub GraphQL PR gate and stack gate: pagination, retry, blocker categories, and trail recording."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from ..config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
@@ -92,7 +92,7 @@ _CHECK_FAIL = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "STARTUP_
 _STATUS_FAIL = frozenset({"FAILURE", "ERROR"})
 _ROLLUP_FAIL = frozenset({"FAILURE", "ERROR"})
 _THREAD_SNIPPET_MAX = 200
-# Owner-approval gates are human (Tier 4) gates, never Tier 3 CI failures.
+# Owner-approval gates are `human_approval` gates, never `ci_failed` CI failures.
 _APPROVAL_GATE_CONCLUSIONS = frozenset({"ACTION_REQUIRED"})
 _APPROVAL_GATE_TOKENS = ("code review gate", "owner approval", "manual approval")
 _REVIEW_AUTOMATION_TOKENS = ("bugbot", "security review", "pr review automation", "review automation")
@@ -144,6 +144,56 @@ class GateQueryError(RuntimeError):
 
 
 _PENDING_CHECKS_PREFIX = "Pending checks: "
+# Merge Gate blocker categories in strict priority order; pending CI ranks after human approval.
+BLOCKER_CATEGORIES: tuple[str, ...] = (
+    "conflicts",
+    "review_threads",
+    "ci_failed",
+    "human_approval",
+    "ci_pending",
+)
+# Read-only mapping for historical `trail.db` rows written before the category rename.
+_LEGACY_TIER_TO_CATEGORY: dict[Any, str] = {
+    1: "conflicts", "tier_1": "conflicts",
+    2: "review_threads", "tier_2": "review_threads",
+    3: "ci_failed", "tier_3_failed": "ci_failed",
+    4: "human_approval", "tier_4": "human_approval",
+    "tier_3_pending": "ci_pending",
+}
+
+
+def _legacy_tier_category(value: Any) -> Optional[str]:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    return _LEGACY_TIER_TO_CATEGORY.get(value)
+
+
+def _count(evidence: Mapping[str, Any], key: str) -> int:
+    value = evidence.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def resolve_blocker_category(evidence: Mapping[str, Any]) -> Optional[str]:
+    """Canonical blocker category of a single-PR `pr_gate` evidence dict (canonical or legacy); never mutates.
+
+    Legacy ``blocker_tier`` 3 resolves to ``ci_pending`` only when no check failed and some are pending.
+    Missing or unknown values resolve to ``None`` (fail closed).
+    """
+    category = evidence.get("blocker_category")
+    if isinstance(category, str) and category in BLOCKER_CATEGORIES:
+        return category
+    resolved = _legacy_tier_category(evidence.get("blocker_tier"))
+    if resolved == "ci_failed" and _count(evidence, "checks_failed") == 0 and _count(evidence, "checks_pending") > 0:
+        return "ci_pending"
+    return resolved
+
+
+def resolve_highest_blocker_category(evidence: Mapping[str, Any]) -> Optional[str]:
+    """Canonical highest blocker category of a stack `pr_gate` evidence dict (canonical or legacy); never mutates."""
+    category = evidence.get("highest_blocker_category")
+    if isinstance(category, str) and category in BLOCKER_CATEGORIES:
+        return category
+    return _legacy_tier_category(evidence.get("highest_blocker_tier"))
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -560,7 +610,7 @@ def enqueue_gate_hold(repo_spec: str, gate: dict[str, Any], *, decision: str, re
         "gate_hold", f"{full_repo.lower()}#{pr_number}",
         {"decision": decision, "result": result, "reason": scrub_loosening_hints(reason, f"{decision} {result}"),
          "blockers": [scrub_loosening_hints(str(b), "merge gate blocker") for b in gate.get("blockers") or []],
-         "blocker_tier": gate.get("blocker_tier"), "pr_title": gate.get("title")},
+         "blocker_category": gate.get("blocker_category"), "pr_title": gate.get("title")},
         repo_slug=repo_spec,
     )
 
@@ -573,7 +623,7 @@ def _record_pr_gate(
     blockers = list(gate.get("blockers") or [])
     result = _gate_result(gate)
     why = (
-        "All merge gate tiers clear"
+        "All merge gate checks clear"
         if result == "ready"
         else ("; ".join(blockers) if blockers else str(gate.get("error") or "gate inspection failed"))
     )
@@ -582,7 +632,7 @@ def _record_pr_gate(
         evidence={
             "pr_number": int(pr_number),
             "head_sha": gate.get("head_sha"),
-            "blocker_tier": gate.get("blocker_tier"),
+            "blocker_category": gate.get("blocker_category"),
             "checks_passed": len(checks.get("passed") or []),
             "checks_failed": len(checks.get("failed") or []),
             "checks_pending": len(checks.get("pending") or []),
@@ -785,21 +835,21 @@ def _resolve_gate_overlap_policy(repo_entry: Optional[dict[str, Any]]) -> str:
         return "strict"
 
 
-def _gate_tier1(
-    tiers: dict[int, list[str]], mergeable_u: str, merge_state_u: str, trunk_drift: Optional[dict[str, Any]],
+def _gate_conflicts(
+    categories: dict[str, list[str]], mergeable_u: str, merge_state_u: str, trunk_drift: Optional[dict[str, Any]],
 ) -> None:
     if mergeable_u == "CONFLICTING" or merge_state_u in {"DIRTY", "CONFLICTING"}:
-        tiers[1].append("PR has merge conflicts")
+        categories["conflicts"].append("PR has merge conflicts")
     if trunk_drift and trunk_drift.get("ok") and trunk_drift.get("rebase_required"):
         files = trunk_drift.get("workflow_files") or trunk_drift.get("overlapping_files") or []
-        tiers[1].append(
+        categories["conflicts"].append(
             f"Trunk drift requires rebase ({trunk_drift.get('policy')}): "
             + (", ".join(files[:10]) if files else f"{trunk_drift.get('trunk_ref')} moved")
         )
 
 
-def _gate_tier3(
-    tiers: dict[int, list[str]],
+def _gate_ci(
+    categories: dict[str, list[str]],
     failed: list[str],
     pending: list[str],
     contexts_truncated: bool,
@@ -809,15 +859,15 @@ def _gate_tier3(
     formal_spec_gate: Optional[dict[str, Any]] = None,
 ) -> None:
     if formal_spec_gate and formal_spec_gate.get("blocking"):
-        tiers[3].extend(f"formal_spec gate: {f}" for f in formal_spec_gate.get("findings") or [])
+        categories["ci_failed"].extend(f"formal_spec gate: {f}" for f in formal_spec_gate.get("findings") or [])
     if failed:
-        tiers[3].append("Failed checks: " + ", ".join(failed))
-    if pending:
-        tiers[3].append(_PENDING_CHECKS_PREFIX + ", ".join(pending))
+        categories["ci_failed"].append("Failed checks: " + ", ".join(failed))
     if contexts_truncated:
-        tiers[3].append(f"Check contexts exceed {_PR_GATE_MAX_PAGES} pages; check status is incomplete")
+        categories["ci_failed"].append(f"Check contexts exceed {_PR_GATE_MAX_PAGES} pages; check status is incomplete")
     if merge_blocked_by_rollup:
-        tiers[3].append(f"Merge blocked with head statusCheckRollup={head_rollup_state}")
+        categories["ci_failed"].append(f"Merge blocked with head statusCheckRollup={head_rollup_state}")
+    if pending:
+        categories["ci_pending"].append(_PENDING_CHECKS_PREFIX + ", ".join(pending))
 
 
 def _is_merge_blocked_by_gate(
@@ -837,8 +887,8 @@ def _is_merge_blocked_by_gate(
     )
 
 
-def _gate_tier4(
-    tiers: dict[int, list[str]],
+def _gate_human_approval(
+    categories: dict[str, list[str]],
     state: Any,
     state_u: str,
     is_draft: bool,
@@ -848,15 +898,15 @@ def _gate_tier4(
     merge_blocked_by_gate: bool = False,
 ) -> None:
     if state_u != "OPEN":
-        tiers[4].append(f"PR state is {state}")
+        categories["human_approval"].append(f"PR state is {state}")
     if is_draft:
-        tiers[4].append("PR is still a draft")
+        categories["human_approval"].append("PR is still a draft")
     if review_decision_u in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
-        tiers[4].append(f"Review decision is {review_decision_u}")
+        categories["human_approval"].append(f"Review decision is {review_decision_u}")
     if approval_gates:
-        tiers[4].append("Approval gate required: " + ", ".join(approval_gates))
+        categories["human_approval"].append("Approval gate required: " + ", ".join(approval_gates))
     if merge_blocked_by_gate:
-        tiers[4].append("Merge blocked by branch protection, ruleset, or required review (mergeStateStatus=BLOCKED)")
+        categories["human_approval"].append("Merge blocked by branch protection, ruleset, or required review (mergeStateStatus=BLOCKED)")
 
 
 _GateQuery = tuple[dict[str, Any], list[Any], bool, Optional[dict[str, Any]], list[Any], bool]
@@ -888,17 +938,19 @@ def _inspect_pr_gate(
     """Inspect a GitHub PR's exact HEAD, merge state, review threads, and CI checks via GraphQL.
 
     Uses ``gh api graphql`` with cursor pagination for review threads and head-commit
-    check contexts (each capped at 20 pages of 100). Blockers are classified in strict
-    priority tiers: 1 merge conflicts / rebase-required trunk drift, 2 unresolved review
-    threads, 3 failing/pending CI, 4 merge gates (closed/merged, draft, changes or review
-    required, owner-approval gates, ``BLOCKED`` by branch protection/rulesets while CI is green).
+    check contexts (each capped at 20 pages of 100). Blockers are classified into
+    ``BLOCKER_CATEGORIES`` in strict priority order: ``conflicts`` (merge conflicts /
+    rebase-required trunk drift), ``review_threads`` (unresolved review threads), ``ci_failed``
+    (failing CI), ``human_approval`` (closed/merged, draft, changes or review required,
+    owner-approval gates, ``BLOCKED`` by branch protection/rulesets while CI is green), and
+    ``ci_pending`` (pending checks).
 
     ``trunk_drift`` is computed only when a registered local checkout resolves both
     ``<remote>/<base_branch>`` and the live head (``fetch=True`` fetches them first);
     otherwise it is ``None``. ``patch_continuity`` is computed when ``verified_head_sha``
     is supplied. ``formal_spec_gate`` is the read-only `check_formal_specs_at_commit` result at
     the head of an open PR whose checkout resolves it (else ``None``); blocking findings
-    (stale, dead-cover or unresolved required `formal_spec` hooks) are Tier 3 blockers.
+    (stale, dead-cover or unresolved required `formal_spec` hooks) are ``ci_failed`` blockers.
     """
     remote = validate_remote(remote)
     repo_entry = get_repo(repo_spec)
@@ -952,29 +1004,31 @@ def _inspect_pr_gate(
     # A BLOCKED/failing rollup is the approval gate's doing when every actual CI check is clean.
     rollup_from_approval = bool(approval_gates) and not failed and not pending and not contexts_truncated
 
-    tiers: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
-    _gate_tier1(tiers, mergeable_u, merge_state_u, trunk_drift)
+    categories: dict[str, list[str]] = {cat: [] for cat in BLOCKER_CATEGORIES}
+    _gate_conflicts(categories, mergeable_u, merge_state_u, trunk_drift)
     if unresolved_threads:
-        tiers[2].append(f"Unresolved review threads ({len(unresolved_threads)})")
+        categories["review_threads"].append(f"Unresolved review threads ({len(unresolved_threads)})")
     if threads_truncated:
-        tiers[2].append(f"Review threads exceed {_PR_GATE_MAX_PAGES} pages; unresolved count may be incomplete")
-    _gate_tier3(
-        tiers, failed, pending, contexts_truncated,
+        categories["review_threads"].append(
+            f"Review threads exceed {_PR_GATE_MAX_PAGES} pages; unresolved count may be incomplete"
+        )
+    _gate_ci(
+        categories, failed, pending, contexts_truncated,
         merge_blocked_by_rollup=(
             merge_state_u == "BLOCKED" and head_rollup_state in _ROLLUP_FAIL and not rollup_from_approval
         ),
         head_rollup_state=head_rollup_state,
         formal_spec_gate=formal_spec_gate,
     )
-    _gate_tier4(
-        tiers, state, state_u, is_draft, review_decision_u, approval_gates,
+    _gate_human_approval(
+        categories, state, state_u, is_draft, review_decision_u, approval_gates,
         merge_blocked_by_gate=_is_merge_blocked_by_gate(
             merge_state_u, failed, pending, contexts_truncated, head_rollup_state,
         ),
     )
 
-    blockers = [b for tier in (1, 2, 3, 4) for b in tiers[tier]]
-    blocker_tier = next((tier for tier in (1, 2, 3, 4) if tiers[tier]), None)
+    blockers = [b for cat in BLOCKER_CATEGORIES for b in categories[cat]]
+    blocker_category = next((cat for cat in BLOCKER_CATEGORIES if categories[cat]), None)
     checks_green = (
         not failed
         and not pending
@@ -1001,7 +1055,7 @@ def _inspect_pr_gate(
         "blockers": blockers,
         "review_decision": review_decision,
         "unresolved_threads": unresolved_threads,
-        "blocker_tier": blocker_tier,
+        "blocker_category": blocker_category,
         "head_rollup_state": head_rollup_state,
         "default_branch": default_branch,
         "is_stacked": bool(base_branch and base_branch != default_branch),
@@ -1013,28 +1067,28 @@ def _inspect_pr_gate(
         "overlap_rebase_policy": overlap_rebase_policy,
         "patch_continuity": patch_continuity,
         "formal_spec_gate": formal_spec_gate,
-        "blocker_tiers": {str(tier): list(tiers[tier]) for tier in (1, 2, 3, 4)},
+        "blocker_categories": {cat: list(categories[cat]) for cat in BLOCKER_CATEGORIES},
     }
 
 
 @dataclass(frozen=True)
-class StackTier:
-    """One stack-gate blocker bucket: summary key, gate tier number, and the stack's next action."""
+class StackBlockerCategory:
+    """One stack-gate blocker category: summary key, priority (1 = highest), and the stack's next action."""
 
     key: str
-    number: int
+    priority: int
     next_action: str
 
 
-# Tier-major order across a stack; pending checks rank after Tier 4 human gates.
-_STACK_TIERS: tuple[StackTier, ...] = (
-    StackTier("tier_1", 1, "resolve_conflicts_or_rebase"),
-    StackTier("tier_2", 2, "triage_review_threads"),
-    StackTier("tier_3_failed", 3, "fix_or_rerun_failed_ci"),
-    StackTier("tier_4", 4, "human_gate"),
-    StackTier("tier_3_pending", 3, "wait_for_pending_checks"),
+# Category-major order across a stack, mirroring ``BLOCKER_CATEGORIES``.
+_STACK_BLOCKER_CATEGORIES: tuple[StackBlockerCategory, ...] = (
+    StackBlockerCategory("conflicts", 1, "resolve_conflicts_or_rebase"),
+    StackBlockerCategory("review_threads", 2, "triage_review_threads"),
+    StackBlockerCategory("ci_failed", 3, "fix_or_rerun_failed_ci"),
+    StackBlockerCategory("human_approval", 4, "human_gate"),
+    StackBlockerCategory("ci_pending", 5, "wait_for_pending_checks"),
 )
-_STACK_TIER_BY_KEY = {tier.key: tier for tier in _STACK_TIERS}
+_STACK_CATEGORY_BY_KEY = {category.key: category for category in _STACK_BLOCKER_CATEGORIES}
 
 
 def _index_stack_heads(gates: dict[int, dict[str, Any]], numbers: list[int], warnings: list[str]) -> dict[str, int]:
@@ -1103,7 +1157,7 @@ def _record_stack_gate(
     result = _gate_result(stack)
     next_action = _as_dict(stack.get("next_action"))
     if result == "ready":
-        why = "All stacked PRs clear every merge gate tier"
+        why = "All stacked PRs clear every merge gate category"
     elif result == "error":
         why = str(stack.get("error") or "stack gate inspection failed")
     else:
@@ -1117,7 +1171,7 @@ def _record_stack_gate(
             "order": stack.get("order"),
             "contiguous_ready_run": stack.get("contiguous_ready_run"),
             "ceiling": stack.get("ceiling"),
-            "highest_blocker_tier": stack.get("highest_blocker_tier"),
+            "highest_blocker_category": stack.get("highest_blocker_category"),
         },
         result=result, tenant=tenant, card_id=card_id, actor=actor,
     )
@@ -1162,18 +1216,11 @@ def _validate_stack_numbers(pr_numbers: Any) -> list[int]:
 
 
 def _stack_gate_buckets(gate: dict[str, Any]) -> dict[str, list[Any]]:
-    bt = gate.get("blocker_tiers") or {}
-    tier3_failed = [b for b in (bt.get("3") or []) if not str(b).startswith("Pending checks:")]
-    tier3_pending = [b for b in (bt.get("3") or []) if str(b).startswith("Pending checks:")]
-    if gate.get("review_automation_running") and not tier3_pending:
-        tier3_pending = ["Review automation running: " + ", ".join(gate.get("pending_review_automations") or [])]
-    return {
-        "tier_1": list(bt.get("1") or []),
-        "tier_2": list(bt.get("2") or []),
-        "tier_3_failed": tier3_failed,
-        "tier_4": list(bt.get("4") or []),
-        "tier_3_pending": tier3_pending,
-    }
+    by_category = gate.get("blocker_categories") or {}
+    buckets = {cat: list(by_category.get(cat) or []) for cat in BLOCKER_CATEGORIES}
+    if gate.get("review_automation_running") and not buckets["ci_pending"]:
+        buckets["ci_pending"] = ["Review automation running: " + ", ".join(gate.get("pending_review_automations") or [])]
+    return buckets
 
 
 def _stack_pr_entry(n: int, position: int, gate: dict[str, Any]) -> dict[str, Any]:
@@ -1187,7 +1234,7 @@ def _stack_pr_entry(n: int, position: int, gate: dict[str, Any]) -> dict[str, An
         "head_sha": gate.get("head_sha"),
         "is_stacked": gate.get("is_stacked"),
         "ready_to_merge": bool(gate.get("ready_to_merge")),
-        "blocker_tier": gate.get("blocker_tier"),
+        "blocker_category": gate.get("blocker_category"),
         "blockers": list(gate.get("blockers") or []),
         "pending_checks": list(checks.get("pending") or []),
         "review_automation_running": bool(gate.get("review_automation_running")),
@@ -1200,15 +1247,15 @@ def _stack_pr_entry(n: int, position: int, gate: dict[str, Any]) -> dict[str, An
 def _collect_stack_prs(
     order: list[int], gates: dict[int, dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    tiers_summary: dict[str, list[dict[str, Any]]] = {tier.key: [] for tier in _STACK_TIERS}
+    categories_summary: dict[str, list[dict[str, Any]]] = {cat.key: [] for cat in _STACK_BLOCKER_CATEGORIES}
     prs: list[dict[str, Any]] = []
     for position, n in enumerate(order):
         gate = gates[n]
         for key, items in _stack_gate_buckets(gate).items():
             if items:
-                tiers_summary[key].append({"pr_number": n, "position": position, "blockers": items})
+                categories_summary[key].append({"pr_number": n, "position": position, "blockers": items})
         prs.append(_stack_pr_entry(n, position, gate))
-    return prs, tiers_summary
+    return prs, categories_summary
 
 
 def _contiguous_ready_run(prs: list[dict[str, Any]]) -> list[int]:
@@ -1224,7 +1271,7 @@ def _stack_ceiling(prs: list[dict[str, Any]], run: list[int]) -> Optional[dict[s
     if len(run) >= len(prs):
         return None
     top = prs[len(run)]
-    return {k: top[k] for k in ("pr_number", "blocker_tier", "blockers", "head_branch", "base_branch", "head_sha")}
+    return {k: top[k] for k in ("pr_number", "blocker_category", "blockers", "head_branch", "base_branch", "head_sha")}
 
 
 def _pending_frontier(prs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -1241,20 +1288,21 @@ def _pending_frontier(prs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
 
 
 def _stack_next_action(
-    tiers_summary: dict[str, list[dict[str, Any]]], active: list[str], cycle: bool, warnings: list[str], run: list[int]
+    categories_summary: dict[str, list[dict[str, Any]]],
+    active: list[str], cycle: bool, warnings: list[str], run: list[int],
 ) -> dict[str, Any]:
     if active:
         key = active[0]
-        first = tiers_summary[key][0]
+        first = categories_summary[key][0]
         return {
-            "action": _STACK_TIER_BY_KEY[key].next_action,
-            "tier": key,
+            "action": _STACK_CATEGORY_BY_KEY[key].next_action,
+            "category": key,
             "pr_number": first["pr_number"],
             "blockers": first["blockers"],
         }
     if cycle:
-        return {"action": "fix_stack_cycle", "tier": None, "pr_number": None, "blockers": warnings}
-    return {"action": "merge_bottom", "tier": None, "pr_number": run[0] if run else None, "blockers": []}
+        return {"action": "fix_stack_cycle", "category": None, "pr_number": None, "blockers": warnings}
+    return {"action": "merge_bottom", "category": None, "pr_number": run[0] if run else None, "blockers": []}
 
 
 def _inspect_stack_gate(
@@ -1265,11 +1313,11 @@ def _inspect_stack_gate(
     fetch: bool = False,
     remote: str = "origin",
 ) -> dict[str, Any]:
-    """Gate a whole PR stack bottom-to-top in tier-major order.
+    """Gate a whole PR stack bottom-to-top in category-major order.
 
-    Tier order across all PRs: Tier 1 conflicts/drift -> Tier 2 unresolved threads -> Tier 3 CI failures
-    -> Tier 4 human gates -> lowest pending frontier. ``contiguous_ready_run`` is the longest ready prefix
-    from the root, ``ceiling`` the first PR above it that blocks, and ``ready_to_merge`` is True only when
+    Category order across all PRs: ``conflicts`` (conflicts/drift) -> ``review_threads`` -> ``ci_failed``
+    -> ``human_approval`` -> ``ci_pending`` (lowest pending frontier). ``contiguous_ready_run`` is the
+    longest ready prefix from the root, ``ceiling`` the first PR above it that blocks, and ``ready_to_merge`` is True only when
     every PR in an acyclic stack is ready.
     """
     remote = validate_remote(remote)
@@ -1297,9 +1345,9 @@ def _inspect_stack_gate(
 
     order, warnings = _order_stack(gates, numbers)
     cycle = any(w.startswith("Stack cycle") for w in warnings)
-    prs, tiers_summary = _collect_stack_prs(order, gates)
+    prs, categories_summary = _collect_stack_prs(order, gates)
     run = _contiguous_ready_run(prs)
-    active = [tier.key for tier in _STACK_TIERS if tiers_summary[tier.key]]
+    active = [cat.key for cat in _STACK_BLOCKER_CATEGORIES if categories_summary[cat.key]]
     return {
         "ok": True,
         "repo": full_repo,
@@ -1308,12 +1356,12 @@ def _inspect_stack_gate(
         "cycle_detected": cycle,
         "warnings": warnings,
         "prs": prs,
-        "tiers_summary": tiers_summary,
+        "categories_summary": categories_summary,
         "lowest_pending_frontier": _pending_frontier(prs),
         "contiguous_ready_run": run,
         "ceiling": _stack_ceiling(prs, run),
-        "highest_blocker_tier": min((_STACK_TIER_BY_KEY[key].number for key in active), default=None),
-        "next_action": _stack_next_action(tiers_summary, active, cycle, warnings, run),
+        "highest_blocker_category": active[0] if active else None,
+        "next_action": _stack_next_action(categories_summary, active, cycle, warnings, run),
         "ready_to_merge": len(run) == len(prs) and not cycle,
         "gates": {str(n): gates[n] for n in order},
     }

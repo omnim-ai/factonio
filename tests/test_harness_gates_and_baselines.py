@@ -256,9 +256,9 @@ class TestPrGateFormalSpecGate(unittest.TestCase):
             self.assertEqual((ok["formal_spec_gate"]["checked"], ok["formal_spec_gate"]["blocking"]), (True, False))
             bad = gate(stale)
             self.assertFalse(bad["ready_to_merge"])
-            self.assertEqual(bad["blocker_tier"], 3)
+            self.assertEqual(bad["blocker_category"], "ci_failed")
             self.assertTrue(any(b.startswith("formal_spec gate: Stale required formal_spec 'model'")
-                                for b in bad["blocker_tiers"]["3"]))
+                                for b in bad["blocker_categories"]["ci_failed"]))
             self.assertTrue(bad["formal_spec_gate"]["blocking"])
             self.assertIsNone(gate("b" * 40)["formal_spec_gate"])  # head not in the local checkout
             self.assertIsNone(gate(stale, state="MERGED")["formal_spec_gate"])

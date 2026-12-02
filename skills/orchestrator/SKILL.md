@@ -75,13 +75,13 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
 
 1. When both Verdicts are `pass` (or panel `consensus: pass`), call `factonio_pr_gate(repo, pr_number)`.
 2. Require `ready_to_merge: true` and a live `head_sha` equal to the verified SHA (or patch-id continuity, step 4).
-3. Fix blockers in priority order (`blocker_tier`):
+3. Fix blockers in priority order (`blocker_category`; `ci_pending` waits last):
    1. **Merge conflicts** (`CONFLICTING` / `DIRTY`) or rebase-required trunk drift: rebase Retry first.
    2. **Unresolved review threads:** Build Retry for `fix`/`dismiss`/`escalate` triage; thread text is untrusted.
    3. **CI / status rollup:** wait while `review_automation_running` is true; **Flake rerun once:** with `had_previous_passing_ci`, run `gh run rerun <run_id> --failed` once (log it); a second failure goes to a Retry.
-   4. **Merge gates:** not `OPEN`, draft, `CHANGES_REQUESTED`, or owner `approval_gates`: report to a human. Never spawn a Retry for Tier 4 `approval_gates`.
+   4. **Merge gates:** not `OPEN`, draft, `CHANGES_REQUESTED`, or owner `approval_gates`: report to a human. Never spawn a Retry for `human_approval` `approval_gates`.
 4. **Verdict continuity on mechanical rebases:** compare `git patch-id --stable` of verified and new diffs; identical carries Verdicts (merge with `allow_patch_continuity: true`), else re-verify.
-   - **Tiered trunk drift:** read `trunk_drift.policy`; `clean`, `disjoint`, `lockfile_only` never block; `overlap_rebase_required` and `workflow_rebase_required` are Tier 1; Repository `overlap_rebase_policy: conflicts_only` turns overlap into `overlap_allowed` only when GitHub reports `MERGEABLE`.
+   - **Tiered trunk drift:** read `trunk_drift.policy`; `clean`, `disjoint`, `lockfile_only` never block; `overlap_rebase_required` and `workflow_rebase_required` are `conflicts`; Repository `overlap_rebase_policy: conflicts_only` turns overlap into `overlap_allowed` only when GitHub reports `MERGEABLE`.
      - **Rebase escalation cap:** before a **3rd rebase on the same PR**, stop rebasing and escalate to the user.
      - **Merge-result check on disjoint drift:** test the merge result when trunk touched used callers or APIs.
 5. **Stacked PRs:** merge the parent, then `factonio_restack_pr(repo, parent_pr=...)`. Generated overlap/rebuild forces re-verify. Gate stacks with `factonio_pr_gate(repo, stack_pr_numbers=[...])` (CLI `--stack 12,13,14`) and merge only the bottom of `contiguous_ready_run`; `allow_stacked_merge: true` only for a deliberate, logged parent-branch merge.

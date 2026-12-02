@@ -139,8 +139,8 @@ The **Repository** rule that decides whether **Build** opens a pull request auto
 _Avoid_: Push policy, PR policy
 
 **Merge Gate**:
-The live pre-merge check that blocks a **Unit** unless CI, review threads, trunk alignment, approvals, and **Verify** all pass on the exact commit.
-_Avoid_: PR gate, release check
+The live pre-merge check that blocks a **Unit** unless CI, review threads, trunk alignment, approvals, and **Verify** all pass on the exact commit. Blockers fall into semantic categories in priority order: `conflicts`, `review_threads`, `ci_failed`, `human_approval`, `ci_pending`.
+_Avoid_: PR gate, release check, Tier 1–4
 
 **Decision Trail**:
 The append-only ledger of factory transitions, **Verdicts**, overrides, and human approvals across **Workstreams**.

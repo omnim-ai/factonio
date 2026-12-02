@@ -308,7 +308,7 @@ class TestEvaluateOverlapRebaseDrift(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
 class TestOverlapRebasePolicyGate(unittest.TestCase):
-    """Real git drift plus a fake GitHub GraphQL node: waiver, fail-closed Tier 1, Tiers 2-4 and exact-HEAD merge."""
+    """Real git drift plus a fake GitHub GraphQL node: waiver, fail-closed conflicts, other categories and exact-HEAD merge."""
 
     def _setup(self, home: Path, policy: Any = "conflicts_only", trunk: dict[str, str] | None = None) -> Repo:
         repo = Repo(home)
@@ -334,7 +334,7 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             repo = self._setup(home)
             gate = self._gate(repo)
             self.assertTrue(gate["ready_to_merge"], gate["blockers"])
-            self.assertIsNone(gate["blocker_tier"])
+            self.assertIsNone(gate["blocker_category"])
             self.assertEqual(gate["overlap_rebase_policy"], "conflicts_only")
             drift = gate["trunk_drift"]
             self.assertEqual(
@@ -352,25 +352,25 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             audit = trail.audit_trail_evidence()
             self.assertEqual(audit["counts"]["gate_loosening"], 0, audit["findings"])
 
-    def test_strict_default_and_invalid_config_keep_tier_1(self):
+    def test_strict_default_and_invalid_config_keep_conflicts(self):
         with isolated_hermes_home() as home, _git_env():
             repo = self._setup(home, policy=None)
             gate = self._gate(repo)
-            self.assertEqual((gate["overlap_rebase_policy"], gate["blocker_tier"]), ("strict", 1))
+            self.assertEqual((gate["overlap_rebase_policy"], gate["blocker_category"]), ("strict", "conflicts"))
             self.assertEqual(gate["blockers"], ["Trunk drift requires rebase (overlap_rebase_required): a.txt"])
             self.assertFalse(gate["trunk_drift"]["overlap_waived"])
             for bad in (None, "", "loose", 7):
                 with self.subTest(bad=bad):
                     _set_raw_policy(bad)
                     gate = self._gate(repo)
-                    self.assertEqual((gate["overlap_rebase_policy"], gate["blocker_tier"]), ("strict", 1))
+                    self.assertEqual((gate["overlap_rebase_policy"], gate["blocker_category"]), ("strict", "conflicts"))
                     self.assertFalse(gate["ready_to_merge"])
             from factonio.repos import update_repo
 
             update_repo("acme-sample", overlap_rebase_policy=None)
             _write_root_config(home, CORRUPT_CONFIGS[1])
             gate = self._gate(repo)
-            self.assertEqual((gate["overlap_rebase_policy"], gate["blocker_tier"]), ("strict", 1))
+            self.assertEqual((gate["overlap_rebase_policy"], gate["blocker_category"]), ("strict", "conflicts"))
 
     def test_conflicts_only_still_blocks_conflicts_workflows_and_unknown(self):
         with isolated_hermes_home() as home, _git_env():
@@ -386,7 +386,7 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             for fields, policy in cases:
                 with self.subTest(fields=fields):
                     gate = self._gate(repo, **fields)
-                    self.assertEqual(gate["blocker_tier"], 1)
+                    self.assertEqual(gate["blocker_category"], "conflicts")
                     self.assertFalse(gate["ready_to_merge"])
                     drift = gate["trunk_drift"]
                     self.assertEqual((drift["policy"], drift["rebase_required"], drift["overlap_waived"]),
@@ -396,7 +396,7 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             repo = self._setup(home, trunk={".github/workflows/ci.yml": "on: pull_request\n", "a.txt": "trunk\n"})
             gate = self._gate(repo)
             self.assertEqual(gate["trunk_drift"]["policy"], "workflow_rebase_required")
-            self.assertEqual(gate["blocker_tier"], 1)
+            self.assertEqual(gate["blocker_category"], "conflicts")
             self.assertFalse(gate["trunk_drift"]["overlap_waived"])
 
     def test_conflicts_only_blocks_generated_only_overlap_on_clean_mergeable_pr(self):
@@ -404,7 +404,7 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             repo = self._setup(home, trunk={".gitattributes": "a.txt linguist-generated=true\n", "a.txt": "trunk\n"})
             gate = self._gate(repo)
             self.assertFalse(gate["ready_to_merge"])
-            self.assertEqual(gate["blocker_tier"], 1)
+            self.assertEqual(gate["blocker_category"], "conflicts")
             self.assertEqual(gate["blockers"], ["Trunk drift requires rebase (generated_rebase_required): a.txt"])
             drift = gate["trunk_drift"]
             self.assertEqual(
@@ -413,27 +413,27 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             )
             self.assertEqual(drift["generated_overlapping_files"], ["a.txt"])
 
-    def test_waiver_keeps_tiers_2_to_4(self):
+    def test_waiver_keeps_other_categories(self):
         thread = {"isResolved": False, "isOutdated": False, "path": "a.txt", "line": 1,
                   "comments": {"nodes": [{"author": {"login": "rev"}, "body": "fix", "databaseId": 5, "url": "u"}]}}
         cases = [
-            ({"threads": [thread]}, 2),
+            ({"threads": [thread]}, "review_threads"),
             ({"contexts": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED",
-                            "conclusion": "FAILURE"}], "rollup_state": "FAILURE"}, 3),
+                            "conclusion": "FAILURE"}], "rollup_state": "FAILURE"}, "ci_failed"),
             ({"contexts": [{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS",
-                            "conclusion": None}], "rollup_state": "PENDING"}, 3),
-            ({"isDraft": True}, 4),
-            ({"reviewDecision": "CHANGES_REQUESTED"}, 4),
-            ({"state": "CLOSED"}, 4),
+                            "conclusion": None}], "rollup_state": "PENDING"}, "ci_pending"),
+            ({"isDraft": True}, "human_approval"),
+            ({"reviewDecision": "CHANGES_REQUESTED"}, "human_approval"),
+            ({"state": "CLOSED"}, "human_approval"),
         ]
         with isolated_hermes_home() as home, _git_env():
             repo = self._setup(home)
-            for fields, tier in cases:
-                with self.subTest(tier=tier, fields=sorted(fields)):
+            for fields, category in cases:
+                with self.subTest(category=category, fields=sorted(fields)):
                     gate = self._gate(repo, **fields)
                     self.assertFalse(gate["ready_to_merge"])
-                    self.assertEqual(gate["blocker_tier"], tier)
-                    self.assertEqual(gate["blocker_tiers"]["1"], [])
+                    self.assertEqual(gate["blocker_category"], category)
+                    self.assertEqual(gate["blocker_categories"]["conflicts"], [])
 
     def test_merge_pr_merges_waived_overlap_only_on_exact_head(self):
         from factonio.repos import merge_pr
