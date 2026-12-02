@@ -313,6 +313,38 @@ class TestStoreKanban(unittest.TestCase):
         conn.close()
 
 
+class TestAutoSubscribe(unittest.TestCase):
+    def _subs(self, conn: sqlite3.Connection) -> list[tuple]:
+        return [tuple(r) for r in conn.execute(
+            "SELECT platform, chat_id, thread_id, notifier_profile FROM kanban_notify_subs ORDER BY platform, chat_id")]
+
+    def test_subscribes_the_calling_session_once_through_public_hermes_apis(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.store_kanban import auto_subscribe_task
+
+        gateway = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "c1",
+                   "HERMES_SESSION_THREAD_ID": "7", "HERMES_SESSION_PROFILE": "owner"}
+        with isolated_hermes_home() as home, mock.patch.dict(sys.modules, {"tools.kanban_tools": None}), \
+                connect_closing(db_path=home / "kanban.db") as conn:
+            conn.execute("INSERT INTO tasks (id, title, assignee, status, created_at) VALUES ('t_1', 'x', 'a', 'ready', 1)")
+            self.assertFalse(auto_subscribe_task(conn, "t_1"), "CLI / cron: no session, no row")
+            with mock.patch.dict(os.environ, {"HERMES_SESSION_ID": "cli-1"}):
+                self.assertFalse(auto_subscribe_task(conn, "t_1"), "HERMES_SESSION_ID is never a target")
+            with mock.patch.dict(os.environ, gateway):
+                self.assertTrue(auto_subscribe_task(conn, "t_1"))
+                self.assertTrue(auto_subscribe_task(conn, "t_1"), "idempotent")
+            with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "tui-key"}):
+                self.assertTrue(auto_subscribe_task(conn, "t_1"))
+            self.assertTrue(auto_subscribe_task(conn, "t_1", session_id="sess-9"), "explicit session_id fallback")
+            self.assertEqual(self._subs(conn), [("local", "sess-9", "", "default"), ("telegram", "c1", "7", "owner"),
+                                                ("tui", "tui-key", "", "default")])
+            (home / "config.yaml").write_text("kanban:\n  auto_subscribe_on_create: false\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "other"}):
+                self.assertFalse(auto_subscribe_task(conn, "t_1"), "kanban.auto_subscribe_on_create: false")
+            self.assertEqual(len(self._subs(conn)), 3)
+
+
 class TestVerificationExtract(unittest.TestCase):
     def test_metrics_and_orchestrator_re_export_verification(self):
         from factonio import metrics, orchestrator, verification
