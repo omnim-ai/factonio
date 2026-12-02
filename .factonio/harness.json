@@ -627,6 +627,7 @@
       "GET /models",
       "GET /repos",
       "GET /repos/{slug}",
+      "GET /repos/{slug}/harness/approval",
       "GET /status",
       "GET /trail",
       "GET /trail/audit",
@@ -636,6 +637,7 @@
       "POST /arenas/evaluate",
       "POST /panels/evaluate",
       "POST /publish-pr",
+      "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
       "POST /trail/decisions",
       "POST /workstreams/{tenant}/archive"

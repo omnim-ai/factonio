@@ -39,6 +39,7 @@ from tests._harness_fixtures import (
     _index_fingerprint,
     _make_repo,
     _write,
+    approval_stubbed,
     harness_cli,
 )
 
@@ -53,7 +54,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 # Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
 from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
 
-setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
+setUpModule, tearDownModule = approval_stubbed(start_legacy_gate_stub), stop_legacy_gate_stub
 
 
 class TestDetectRepoProfile(unittest.TestCase):
@@ -692,8 +693,7 @@ class TestSurfaces(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
-            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                                       "verify-trace", "run-layer-a"])
+            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "verify-trace", "run-layer-a"])
             for key in ("repo", "force", "dry_run", "hooks", "base_ref", "run_doctor", "run_hooks"):
                 self.assertIn(key, props)
             handler = tool["handler"]
@@ -1949,7 +1949,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 # -- `harness/` package: facade parity, call-time seam resolution and alternate package roots ----------
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "cqs", "loosening", "check", "layer_a", "phase_3a", "prove",
-              "audit")
+              "audit", "approval")
 
 
 PUBLIC = (

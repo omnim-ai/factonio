@@ -770,6 +770,18 @@ def archive_workstream_route(tenant: str, payload: Any = Body(None), profile: Op
     raise HTTPException(status_code=code, detail=_scrub_public(detail))
 
 
+def _registered_checkout(slug: str) -> tuple[str, str]:
+    """``(registered slug, checkout path)`` of ``slug`` (404 unregistered, 409 missing local checkout)."""
+    entry = _config.get_repo(slug)
+    if not isinstance(entry, dict) or not entry.get("slug"):
+        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {slug!r} is not registered."))
+    repo_slug = str(entry["slug"])
+    path = entry.get("path")
+    if not (isinstance(path, str) and path.strip() and Path(path).expanduser().is_dir()):
+        raise HTTPException(status_code=409, detail=f"Local checkout for {repo_slug} is missing.")
+    return repo_slug, path
+
+
 @router.post("/repos/{slug}/harness/audit")
 def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Read-only `.factonio/` drift audit of a registered checkout, logged as `harness_audit` (actor human)."""
@@ -778,13 +790,7 @@ def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[s
     base_ref = _require_clean_str(body, "base_ref")
     if base_ref is not None and (base_ref.startswith("-") or any(ch.isspace() for ch in base_ref)):
         raise _unprocessable("base_ref must not start with '-' or contain whitespace.")
-    entry = _config.get_repo(slug)
-    if not isinstance(entry, dict) or not entry.get("slug"):
-        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {slug!r} is not registered."))
-    repo_slug = str(entry["slug"])
-    path = entry.get("path")
-    if not (isinstance(path, str) and path.strip() and Path(path).expanduser().is_dir()):
-        raise HTTPException(status_code=409, detail=f"Local checkout for {repo_slug} is missing.")
+    repo_slug, path = _registered_checkout(slug)
     try:
         audit = _harness.audit_harness(repo_slug, base_ref=base_ref, actor="human")
     except ValueError as exc:
@@ -795,6 +801,42 @@ def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[s
         raise _unprocessable(_scrub_public(message)) from exc
     out = {k: v for k, v in audit.items() if k != "repo_path"}
     return _scrub_public({**out, "ok": bool(out.get("ok", True)), "slug": repo_slug})
+
+
+def _approval_public(res: dict[str, Any], repo_slug: str) -> dict[str, Any]:
+    return _scrub_public({**{k: v for k, v in res.items() if k != "repo_path"}, "slug": repo_slug})
+
+
+@router.get("/repos/{slug}/harness/approval")
+def get_repo_harness_approval(slug: str, profile: Optional[str] = Query(None)):
+    """Read-only: the live `.factonio/` command digest and command list vs the owner-approved digest."""
+    repo_slug, _ = _registered_checkout(slug)
+    try:
+        res = _harness.get_harness_approval_status(repo_slug)
+    except ValueError as exc:
+        raise _unprocessable(_scrub_public(str(exc))) from exc
+    return _approval_public(res, repo_slug)
+
+
+@router.post("/repos/{slug}/harness/approve")
+def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Approve the exact live command digest (``expected_digest`` must match it) or ``revoke`` the approval;
+    explicit human confirmation, recorded with actor ``human``."""
+    body = _require_json_object(payload)
+    _reject_unknown_keys(body, ("confirmed", "expected_digest", "revoke"))
+    _require_confirmed(body)
+    revoke = _require_strict_bool(body, "revoke", default=False)
+    digest = _require_clean_str(body, "expected_digest")
+    if revoke == (digest is not None):
+        raise _unprocessable("Send exactly one of expected_digest (the live digest you reviewed) or revoke: true.")
+    repo_slug, _ = _registered_checkout(slug)
+    try:
+        res = _harness.approve_harness(repo_slug, revoke=bool(revoke), expected_digest=digest, actor="human")
+    except ValueError as exc:
+        raise _unprocessable(_scrub_public(str(exc))) from exc
+    if res.get("refused"):
+        raise HTTPException(status_code=409, detail=_approval_public(res, repo_slug))
+    return _approval_public(res, repo_slug)
 
 
 _PUBLISH_FIELDS = (

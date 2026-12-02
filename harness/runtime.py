@@ -39,6 +39,7 @@ from ..git_cli import (
     run_git_ro,
 )
 from ..vocabulary import HOOK_KINDS
+from .approval import enforce_harness_approval
 from .markdown import effective_hooks_and_phases, split_sections
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
@@ -813,8 +814,13 @@ def run_harness_hooks(
     base_ref: Optional[str] = None,
     progress_cb: Optional[ProgressCallback] = None,
     parallel_hooks: bool = False,
+    approval_key: Optional[str] = None,
+    approval: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. ``base_ref``
+    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. Fails closed
+    (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
+    (default: the checkout's key) and every selected hook command, explicit ``hooks`` included; ``approval`` is a
+    verdict the caller already holds (`enforce_harness_approval`). ``base_ref``
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base. ``parallel_hooks``
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order. Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards.
@@ -826,6 +832,7 @@ def run_harness_hooks(
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     hook_list = selected_hooks(root, hooks, kinds)
+    enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list)
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
     emit_progress(progress_cb, {"event": "hooks_planned", "hooks": [_hook_public(h, t) for h, t in planned]})
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
@@ -846,7 +853,11 @@ def run_harness_hooks(
     return summarize_hook_results(entries)
 
 
-def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT) -> dict[str, Any]:
+def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,
+                       approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None
+                       ) -> dict[str, Any]:
+    """Run Doctor ``commands`` in ``root`` after the owner-approval check of `run_harness_hooks`."""
+    enforce_harness_approval(root, approval=approval, approval_key=approval_key, doctor_commands=commands)
     results = [facade()._run_command(cmd, root, timeout) for cmd in commands]
     return {"ok": all(r["ok"] for r in results), "ran": len(results), "results": results}
 

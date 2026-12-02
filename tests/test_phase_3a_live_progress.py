@@ -19,6 +19,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
+from tests._harness_fixtures import approval_stub
 from tests._phase3a import LAYER_A, SHA, TENANT, _ci, _feature_repo, _receipt, _register_repo
 from tests.test_verify_harness import _make_repo
 
@@ -344,7 +345,8 @@ class TestHarnessProgress(unittest.TestCase):
     def test_run_harness_hooks_emits_public_events_and_timings(self):
         from factonio.harness import run_harness_hooks
 
-        with isolated_hermes_home() as home:
+        # Explicit hooks on a harness-less checkout: the subject is progress events, not owner approval.
+        with isolated_hermes_home() as home, approval_stub():
             repo = _make_repo(home)
             hooks = [{"name": "ok-hook", "kind": "architecture", "command": "true", "timeout": 30},
                      {"name": "bad-hook", "kind": "static_check", "command": "false", "optional": True}]

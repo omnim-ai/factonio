@@ -25,21 +25,12 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 
 from factonio import formal_verification as fv
 from factonio import vocabulary
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write
-from tests._phase3a import (
-    FORMAL,
-    LAYER_A,
-    SHA,
-    TENANT,
-    _ci,
-    _feature_repo,
-    _receipt,
-    _register,
-    _register_repo,
-    _store,
-)
+from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write, start_approval_stub
+from tests._phase3a import FORMAL, LAYER_A, SHA, TENANT, _ci, _feature_repo, _receipt, _register, _register_repo, _store
 from tests._repo_fixtures import SHA as PR_SHA
 from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
+
+setUpModule = start_approval_stub
 
 OTHER_SHA = "b" * 40
 GREEN_GATE: dict[str, Any] = {
@@ -1157,7 +1148,7 @@ class TestPhase3aParallelHooks(unittest.TestCase):
         seen: list[dict[str, Any]] = []
 
         def spy(repo_spec: str, **kwargs: Any) -> dict[str, Any]:
-            seen.append({k: v for k, v in kwargs.items() if k != "base_ref"})
+            seen.append({k: v for k, v in kwargs.items() if k not in ("base_ref", "approval_key")})
             return real(repo_spec, **kwargs)
 
         def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_cqs: bool, base_ref: Any,

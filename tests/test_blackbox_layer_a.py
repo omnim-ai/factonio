@@ -19,7 +19,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _harnessed_repo, _rendezvous_repo
+from tests._harness_fixtures import _harnessed_repo, _rendezvous_repo, approve_test_repo
 from tests.test_verify_harness import TestSurfaces, _commit_all, _copy_tracked_checkout, _make_repo, _write
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -231,6 +231,7 @@ class TestRunBlackboxLayerA(unittest.TestCase):
             repo = _make_repo(home)
             bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": "false"}])
             _commit_all(repo, "harness")
+            approve_test_repo(repo)
             res = run_blackbox_layer_a(str(repo), holdout_dir=_scenarios(home, {"x.md": "x"}))
             self.assertEqual((res["ok"], res["hooks_ok"], res["layer_a_result"]["hooks_ok"]), (False, False, False))
             self.assertEqual(res["hook_results"], [{"name": "arch", "ok": False}])
@@ -331,7 +332,7 @@ class TestLayerAParallelHooks(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["layer_a_result"], PASSING_RECEIPT)
         self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_cqs": True, "base_ref": None,
-                                 "parallel_hooks": True}, {"fixed": True}])
+                                 "parallel_hooks": True, "approval_key": f"path:{repo.resolve()}"}, {"fixed": True}])
 
 
 class TestUnitScopedHoldoutDirs(unittest.TestCase):
@@ -1000,6 +1001,7 @@ class TestHyphenatedCheckout(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _copy_tracked_checkout(PLUGIN_ROOT, home / "work" / "factonio-audit")
+            approve_test_repo(repo)
             env = {k: v for k, v in os.environ.items() if k != "MYPY_CACHE_DIR"}
             proc = subprocess.run(["uvx", "mypy"], cwd=repo, capture_output=True, text=True, env=env, check=False)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

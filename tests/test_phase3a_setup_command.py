@@ -18,9 +18,11 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._harness_fixtures import _make_repo
+from tests._harness_fixtures import _make_repo, start_approval_stub
 from tests.test_blackbox_layer_a import _harnessed_repo
 from tests.test_verify_harness import _commit_all, _git, _write
+
+setUpModule = start_approval_stub
 
 TENANT = "t-setup"
 PY = sys.executable

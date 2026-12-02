@@ -11,15 +11,17 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..validators import validate_full_sha
+from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
+from .cqs import read_only_commands
 from .layer_a import (
     classify_scenarios,
     harness_flags,
     hook_evidence,
     optional_hook_evidence,
-    parallel_hooks_kwargs,
     public_error,
     remove_temp_dir,
     resolve_holdout_scope,
+    supported_kwargs,
 )
 from .loosening import existed_at
 from .runtime import (
@@ -43,6 +45,7 @@ from .schema import (
     safe_ref,
     sanitize_mutation_paths,
     scrub_worktree_paths,
+    str_feature_map,
     validate_manifest,
     validate_setup_command,
     validate_setup_timeout,
@@ -432,11 +435,13 @@ def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> 
 
 
 def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
-                    progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
-    """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``."""
+                    progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None
+                    ) -> dict[str, Any]:
+    """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``,
+    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path)."""
     checker = facade().check_harness
     chk = checker(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
-                  progress_cb=progress_cb, **parallel_hooks_kwargs(checker))
+                  progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True)
     removed = _removed_harness_files(work, base_ref)
@@ -523,6 +528,20 @@ def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: t
             f"files such as dependencies): {paths}")
 
 
+def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[tuple[list[str], int | float]],
+                      approval_key: Optional[str]) -> Optional[str]:
+    """Why the owner has not approved what Phase 3a would run in ``work`` (``setup_command``, Doctor, every hook and
+    CQS command) under the registered checkout's ``approval_key``, or ``None`` when approved."""
+    try:
+        verdict = require_harness_approved(
+            work, approval_key=approval_key, setup_command=plan[0] if plan else None,
+            doctor_commands=info["phases"].get("doctor") or [], hooks=info["hooks"],
+            cqs_commands=read_only_commands(str_feature_map(info["manifest"])))
+    except HarnessApprovalError as exc:
+        return str(exc)
+    return None if verdict["approved"] else str(verdict["error"])
+
+
 def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float], public: tuple[PathSpellings, PathSpellings]
                ) -> tuple[dict[str, Any], Optional[str]]:
     """``(setup receipt, public error or None)``: runs ``setup_command`` once in ``work`` with ``shell=False`` (its
@@ -572,6 +591,14 @@ def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gat
     return result
 
 
+def _unapproved(result: dict[str, Any], why: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+    """Fail closed before ``setup_command``, Doctor, hooks and CQS: the owner has not approved their digest."""
+    result["local_layer_a"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
+    result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
+    result["public_errors"] = [public_error(why, hidden)]
+    return result
+
+
 def _base_moved(work: Path, base_ref: str, base_sha: str, who: str) -> Optional[str]:
     """Why ``who`` retargeted the base pinned in the clone (so gate loosening would compare against the wrong
     commit), or ``None`` while ``base_ref`` still resolves to ``base_sha``."""
@@ -582,11 +609,12 @@ def _base_moved(work: Path, base_ref: str, base_sha: str, who: str) -> Optional[
 
 def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
                      scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
-                     worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
+                     worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None,
+                     approval_key: Optional[str] = None) -> dict[str, Any]:
     """`_run_checks` plus the ``git_advisories`` of the pristine checkout (inspected before any repository command
     runs); their remediation hints are appended to ``public_errors`` only when Phase 3a already failed."""
     advisories = _detect_git_advisories(work)
-    result = _run_checks(root, work, sha, refs, scenario_info, worktree_paths, progress_cb)
+    result = _run_checks(root, work, sha, refs, scenario_info, worktree_paths, progress_cb, approval_key)
     result["git_advisories"] = advisories
     if result["local_layer_a"]["ok"] is not True and result["public_errors"]:
         result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *advisories["hints"]]))
@@ -595,14 +623,19 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
                 scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
-                worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
-    """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone, base_sha)``."""
+                worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None,
+                approval_key: Optional[str] = None) -> dict[str, Any]:
+    """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone, base_sha)``. Nothing
+    runs in ``work`` unless the owner approved its command digest under ``approval_key``."""
     scenarios, hidden = scenario_info
     root_base, base_ref, base_sha = refs
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
     result.update(ran=True, changed_files=_changed_files(root, root_base, sha), pure_core_globs=_pure_core_globs(info))
     plan = _setup_plan(info)
+    unapproved = _approval_failure(work, info, plan, approval_key) if info.get("mode") != "absent" else None
+    if unapproved is not None:
+        return _unapproved(result, unapproved, hidden)
     if plan is not None:  # before Doctor, hooks, CQS and gate loosening, so they all see the prepared worktree
         result["setup"], why = _run_setup(work, sha, plan, (worktree_paths, hidden))
         moved = _base_moved(work, base_ref, base_sha, "setup_command")
@@ -612,7 +645,7 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
             return _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
     flags: dict[str, bool] = {}
     if info.get("mode") != "absent":
-        harness = _harness_result(work, base_ref, hidden, progress_cb)
+        harness = _harness_result(work, base_ref, hidden, progress_cb, approval_key)
         flags = harness.pop("flags")
         result.update(harness)
     else:
@@ -655,12 +688,15 @@ def run_phase_3a_local(
     checkout or base pin always fails closed. Only a non-git checkout cannot be pinned: ``skipped`` without a harness,
     else ``fail``. ``unit`` (validated first, before any repo, git or disk access) scopes the inventory to
     ``holdout_dir/<unit>/`` via `resolve_holdout_scope`.
+    The harness at ``head_sha`` runs only when the owner approved its command digest under the registered
+    checkout's approval key (`resolve_approval_key`); otherwise Phase 3a fails closed before ``setup_command``.
     ``progress_cb`` (optional, best effort) receives the public per-hook progress events of `run_harness_hooks`; a run
     that checked out the commit records its monotonic wall ``duration_s`` on ``local_layer_a``.
     """
     clean_unit = optional_unit_slug(unit)
     validate_timeout(timeout)
     root: Path = resolve_repo(repo_spec)["path"]
+    approval_key = resolve_approval_key(repo_spec)
     scenario_info = _scenarios(holdout_dir, unit=clean_unit)
     scenarios = scenario_info[0]
     is_git = _git_toplevel(root)
@@ -689,7 +725,7 @@ def run_phase_3a_local(
     worktree_paths = _worktree_paths(tmp, wt)
     try:
         result = _run_in_worktree(root, wt, sha, (ref, pinned, base_sha), scenario_info, worktree_paths,
-                                  progress_cb)
+                                  progress_cb, approval_key)
     finally:
         cleaned = _remove_checkout(tmp)
     result["local_layer_a"]["duration_s"] = round(time.monotonic() - started, 3)

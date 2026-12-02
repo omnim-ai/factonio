@@ -30,6 +30,7 @@ from unittest import mock
 
 from tests import test_verify_harness
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import approve_test_repo
 from tests.test_verify_harness import (
     _commit_all,
     _copy_tracked_checkout,
@@ -852,6 +853,7 @@ class TestTraceConfigHookMetadata(unittest.TestCase):
             path.write_text(json.dumps({k: v for k, v in manifest.items() if k != "hooks"}), encoding="utf-8")
             md_hook = discover_harness(repo)["hooks"][0]
             self.assertEqual(md_hook["trace_config"], TRACE_CFG)
+            approve_test_repo(repo)
             res = run_harness_hooks(repo, hooks=[hook])
             self.assertEqual(res["results"][0]["stdout"], f"{TRACE_CFG}|unset")
 

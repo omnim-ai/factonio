@@ -1,0 +1,481 @@
+"""Owner approval of a Repository's auto-executed `.factonio/` commands, pinned by a canonical SHA-256 digest.
+
+Pure core: `extract_harness_commands` (the 6 auto-executed command sources, never metadata), the canonical
+`compute_harness_command_digest` and `evaluate_approval_match`. Thin shell: one active approved digest per
+Repository key in ``<HERMES_HOME>/plugin-data/factonio/harness_approvals.json`` (outside every git repository;
+locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` approvals, the owner-only
+`approve_harness` and the fail-closed `require_harness_approved` / `enforce_harness_approval` guards that run before
+any Doctor command, hook, `mutation_proof`, sensitivity probe, CQS command or ``setup_command`` executes.
+
+Deliberately imports only `config`, `git_cli` and `harness.markdown` (never `harness.runtime` / `harness.schema`) so
+it stays more stable than every harness module that depends on it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import tempfile
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
+
+try:  # POSIX cross-process advisory locking; absent on Windows.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock only)
+    fcntl = None  # type: ignore[assignment]
+
+from ..config import PLUGIN_ID, get_repo, get_root_hermes_home_path, is_worker_profile, list_repos
+from ..git_cli import run_git_ro
+from .markdown import effective_hooks_and_phases, split_sections
+
+APPROVAL_SCHEMA_VERSION = 1
+APPROVALS_FILE = "harness_approvals.json"
+# `harness.schema` owns these names; they are repeated here to keep this module off the schema dependency.
+_HARNESS_JSON_REL = ".factonio/harness.json"
+_VERIFY_MD_REL = ".factonio/verify.md"
+_DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_ACTORS = ("cli", "human")
+COMMAND_SOURCES = ("setup_command", "doctor", "hooks", "mutation_proofs", "sensitivity_probes", "cqs_commands")
+OWNER_ONLY_ERROR = ("Harness approval is owner-only: run `hermes factonio harness approve` outside the factonio worker "
+                    "profile and outside any Kanban worker run (HERMES_KANBAN_TASK).")
+
+
+class HarnessApprovalError(PermissionError, ValueError):
+    """The owner has not approved (or has revoked) the exact `.factonio/` commands that were about to run."""
+
+
+# --- pure core --------------------------------------------------------------------------------------------------
+
+
+def _commands_of(items: Any, key: str) -> list[Any]:
+    """``item[key]`` of every dict item carrying it (manifest order)."""
+    if not isinstance(items, list):
+        return []
+    return [item[key] for item in items if isinstance(item, dict) and key in item]
+
+
+def _mutation_proofs(hooks: list[dict[str, Any]]) -> list[Any]:
+    proofs = [h.get("mutation_proof") for h in hooks]
+    return [p["command"] for p in proofs if isinstance(p, dict) and "command" in p]
+
+
+def _cqs_commands(feature_map: Any) -> list[Any]:
+    """Every string command of every ``read_only: true`` feature (exactly what `run_cqs_checks` executes)."""
+    if not isinstance(feature_map, list):
+        return []
+    out: list[Any] = []
+    for feat in feature_map:
+        if isinstance(feat, dict) and feat.get("read_only") is True and isinstance(feat.get("commands"), list):
+            out.extend(c for c in feat["commands"] if isinstance(c, str))
+    return out
+
+
+def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
+                             ) -> dict[str, Any]:
+    """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
+    ``command``, every ``mutation_proof.command``, every sensitivity probe ``command`` / ``negative_command`` pair
+    and every ``read_only: true`` feature command. Hooks and Doctor follow the same per-field harness.json /
+    verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
+    ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
+    Evidence / Cleanup prose, ...) is never part of the result."""
+    raw = manifest if isinstance(manifest, dict) else None
+    sections = split_sections(verify_md_text) if isinstance(verify_md_text, str) else None
+    hooks, phases = effective_hooks_and_phases(raw, sections)
+    data = raw or {}
+    probes = data.get("sensitivity_probes")
+    return {
+        "setup_command": data.get("setup_command"),
+        "doctor": list(phases.get("doctor") or []),
+        "hooks": _commands_of(hooks, "command"),
+        "mutation_proofs": _mutation_proofs(hooks),
+        "sensitivity_probes": [{"command": p.get("command"), "negative_command": p.get("negative_command")}
+                               for p in (probes if isinstance(probes, list) else []) if isinstance(p, dict)],
+        "cqs_commands": _cqs_commands(data.get("feature_map")),
+    }
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def compute_harness_command_digest(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
+                                   ) -> tuple[str, dict[str, Any]]:
+    """``(sha256_hex, commands)`` over the canonical JSON of `extract_harness_commands` (sorted keys, compact
+    separators, ASCII), so the digest only moves when an auto-executed command does."""
+    commands = extract_harness_commands(manifest, verify_md_text)
+    payload = _canonical({"schema_version": APPROVAL_SCHEMA_VERSION, **commands})
+    return hashlib.sha256(payload.encode("ascii")).hexdigest(), commands
+
+
+def command_key(command: Any) -> str:
+    """Canonical identity of one command (a shell string and an argv list never collide)."""
+    return _canonical(command)
+
+
+def approved_command_keys(commands: Any) -> frozenset[str]:
+    """`command_key` of every command in an `extract_harness_commands` result (``frozenset()`` when malformed)."""
+    if not isinstance(commands, dict):
+        return frozenset()
+    flat: list[Any] = [commands.get("setup_command")] if commands.get("setup_command") is not None else []
+    for key in ("doctor", "hooks", "mutation_proofs", "cqs_commands"):
+        flat.extend(commands.get(key) or [])
+    for probe in commands.get("sensitivity_probes") or []:
+        if isinstance(probe, dict):
+            flat.extend([probe.get("command"), probe.get("negative_command")])
+    return frozenset(command_key(c) for c in flat)
+
+
+def evaluate_approval_match(live_digest: str, record: Any, *, required_commands: Optional[Iterable[Any]] = None
+                            ) -> tuple[bool, Optional[str]]:
+    """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, and every one of
+    ``required_commands`` (when given) must belong to the approved command set."""
+    digest = record.get("digest") if isinstance(record, dict) else None
+    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+        return False, "no owner approval is recorded"
+    if digest != live_digest:
+        return False, f"the commands changed since the owner approved digest {digest[:12]}"
+    if required_commands is not None:
+        approved = approved_command_keys(record.get("commands"))
+        missing = [c for c in required_commands if command_key(c) not in approved]
+        if missing:
+            return False, f"{len(missing)} command(s) to run are not in the approved command set"
+    return True, None
+
+
+def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
+                      hooks: Optional[Iterable[Any]] = None, cqs_commands: Optional[Iterable[Any]] = None,
+                      setup_command: Any = None, extra_commands: Optional[Iterable[Any]] = None
+                      ) -> Optional[list[Any]]:
+    """Every command an entrypoint is about to run (hook dicts contribute their ``command``), or None when the
+    caller named none (a digest-only check)."""
+    groups = (doctor_commands, [h.get("command") for h in hooks or [] if isinstance(h, dict)] if hooks is not None
+              else None, cqs_commands, [setup_command] if setup_command is not None else None, extra_commands)
+    if all(g is None for g in groups):
+        return None
+    return [c for g in groups if g is not None for c in g]
+
+
+# --- thin I/O shell ---------------------------------------------------------------------------------------------
+
+
+def approvals_store_path() -> Path:
+    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / APPROVALS_FILE
+
+
+_STORE_THREAD_LOCK = threading.RLock()
+_STORE_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def approval_store_lock() -> Iterator[None]:
+    """Re-entrant in-process lock plus an exclusive ``fcntl.flock`` on the sibling ``harness_approvals.json.lock``,
+    serializing read-modify-write transactions across threads and processes."""
+    with _STORE_THREAD_LOCK:
+        depth = getattr(_STORE_LOCK_STATE, "depth", 0)
+        if depth > 0:
+            _STORE_LOCK_STATE.depth = depth + 1
+            try:
+                yield
+            finally:
+                _STORE_LOCK_STATE.depth -= 1
+            return
+        lock_path = approvals_store_path().with_name(APPROVALS_FILE + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            _STORE_LOCK_STATE.depth = 1
+            try:
+                yield
+            finally:
+                _STORE_LOCK_STATE.depth = 0
+        finally:
+            os.close(fd)  # closing the only descriptor releases the flock
+
+
+def _load_store(*, strict: bool) -> dict[str, Any]:
+    """The ``approvals`` mapping; a missing store is empty. A corrupt store reads as empty (nothing approved), and
+    ``strict`` (writers) refuses it instead of silently overwriting it."""
+    path = approvals_store_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it "
+                             "and re-approve") from exc
+        return {}
+    approvals = data.get("approvals") if isinstance(data, dict) else None
+    if isinstance(approvals, dict):
+        return dict(approvals)
+    if strict:
+        raise ValueError(f"{APPROVALS_FILE} has no approvals object; fix or remove it and re-approve")
+    return {}
+
+
+def _write_store(approvals: dict[str, Any]) -> None:
+    path = approvals_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"schema_version": APPROVAL_SCHEMA_VERSION, "approvals": approvals}, indent=2,
+                         sort_keys=True) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=f".{APPROVALS_FILE}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load_approval_record(approval_key: str) -> Optional[dict[str, Any]]:
+    """The active approval of ``approval_key`` (read-only; None when absent or the store is unreadable)."""
+    record = _load_store(strict=False).get(approval_key)
+    return dict(record) if isinstance(record, dict) else None
+
+
+def _registered(spec: str) -> Optional[dict[str, Any]]:
+    try:
+        entry = get_repo(spec)
+    except Exception:  # an unreadable registry means "not registered", never a crash
+        return None
+    return entry if isinstance(entry, dict) and entry.get("slug") else None
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.expanduser().resolve()
+    except (OSError, RuntimeError):
+        return path.expanduser().absolute()
+
+
+def _slug_for_path(path: Path) -> Optional[str]:
+    try:
+        repos = list_repos()
+    except Exception:  # an unreadable registry means "not registered", never a crash
+        return None
+    for slug, info in sorted(repos.items()):
+        raw = info.get("path") if isinstance(info, dict) else None
+        if isinstance(raw, str) and raw.strip() and _resolved(Path(raw)) == path:
+            return str(slug)
+    return None
+
+
+def resolve_approval_key(repo_spec_or_path: Any) -> str:
+    """``repo:<slug>`` for a registered Repository (slug, ``owner/repo`` or its canonical checkout path), else
+    ``path:<resolved path>``."""
+    spec = str(repo_spec_or_path or "").strip()
+    if not spec:
+        raise ValueError("repo is required (registered slug, 'owner/repo', or a local path)")
+    entry = _registered(spec)
+    if entry is not None:
+        return f"repo:{entry['slug']}"
+    path = _resolved(Path(spec))
+    slug = _slug_for_path(path)
+    return f"repo:{slug}" if slug else f"path:{path}"
+
+
+def _resolve_target(repo_spec: Any) -> tuple[Path, str, str]:
+    """``(checkout, approval_key, repo label)`` of a registered Repository or an existing local directory."""
+    spec = str(repo_spec or "").strip()
+    entry = _registered(spec) if spec else None
+    if entry is not None and entry.get("path"):
+        path = _resolved(Path(str(entry["path"])))
+        if not path.is_dir():
+            raise ValueError(f"Registered repo {spec!r} has no local checkout at {path}")
+        return path, f"repo:{entry['slug']}", str(entry.get("repo") or entry["slug"])
+    if spec and Path(spec).expanduser().is_dir():
+        return _resolved(Path(spec)), resolve_approval_key(spec), _resolved(Path(spec)).name
+    raise ValueError(f"Repository {spec!r} is neither registered with Factonio nor an existing local directory.")
+
+
+def _parse_manifest(text: Optional[str]) -> Optional[dict[str, Any]]:
+    """The harness.json object, or None when absent or not a JSON object (discovery then falls back to verify.md)."""
+    if text is None:
+        return None
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _read_file(path: Path) -> Optional[str]:
+    if not path.is_file():
+        return None
+    try:
+        return path.read_bytes().decode("utf-8", errors="replace")
+    except OSError as exc:
+        raise HarnessApprovalError(f"{path.name} is unreadable ({type(exc).__name__}); refusing to run its "
+                                   "commands") from exc
+
+
+def read_live_harness(repo_path: str | Path) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """``(manifest, verify_md_text)`` of the checkout's `.factonio/` files (None = absent; an unreadable file
+    raises `HarnessApprovalError`)."""
+    root = Path(repo_path).expanduser()
+    md = _read_file(root / _VERIFY_MD_REL)
+    return _parse_manifest(_read_file(root / _HARNESS_JSON_REL)), md
+
+
+def _valid_ref(ref: Any) -> str:
+    if not isinstance(ref, str) or not ref.strip() or ref.startswith("-") or ":" in ref \
+            or any(ch.isspace() or ch == "\0" for ch in ref):
+        raise ValueError(f"ref must be a single git ref or commit (no leading '-', ':' or whitespace); got {ref!r}")
+    return ref
+
+
+def _show(repo_path: Path, commit: str, rel: str) -> Optional[str]:
+    proc = run_git_ro(["show", "--no-textconv", f"{commit}:{rel}"], cwd=repo_path, text=False, capture_errors=True)
+    return proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else None
+
+
+def read_harness_at_ref(repo_path: str | Path, ref: str) -> tuple[Optional[dict[str, Any]], Optional[str], str]:
+    """``(manifest, verify_md_text, commit)`` of `.factonio/` committed at ``ref``, read strictly read-only with
+    `git show` (no checkout, index or ref is touched). ``ValueError`` when ``ref`` does not name a commit."""
+    root = Path(repo_path).expanduser()
+    ref = _valid_ref(ref)
+    proc = run_git_ro(["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=root, capture_errors=True)
+    commit = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not commit:
+        raise ValueError(f"ref {ref!r} does not resolve to a commit in {root}")
+    return _parse_manifest(_show(root, commit, _HARNESS_JSON_REL)), _show(root, commit, _VERIFY_MD_REL), commit
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_approve_args(actor: Any, revoke: bool, ref: Any, expected_digest: Any) -> None:
+    if actor not in _ACTORS:
+        raise ValueError(f"actor must be one of {', '.join(_ACTORS)}; got {actor!r}")
+    if actor == "cli" and is_worker_profile():
+        raise HarnessApprovalError(OWNER_ONLY_ERROR)
+    if revoke and (ref is not None or expected_digest is not None):
+        raise ValueError("revoke clears the active approval; it takes no ref or expected_digest")
+    if expected_digest is not None and not (isinstance(expected_digest, str) and _DIGEST_RE.match(expected_digest)):
+        raise ValueError("expected_digest must be a 64-character lowercase hex SHA-256 digest")
+
+
+def _store_approval(approval_key: str, record: Optional[dict[str, Any]]) -> Optional[str]:
+    """Replace (or, with ``record`` None, clear) the single active approval; returns the previous digest."""
+    with approval_store_lock():
+        approvals = _load_store(strict=True)
+        previous = approvals.pop(approval_key, None)
+        if record is not None:
+            approvals[approval_key] = record
+        _write_store(approvals)
+    return previous.get("digest") if isinstance(previous, dict) else None
+
+
+def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
+                    expected_digest: Optional[str] = None, actor: str = "cli") -> dict[str, Any]:
+    """Owner-only: approve the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
+    `git show`) as the Repository's single active digest, or ``revoke`` it. The ``cli`` actor is refused inside the
+    factonio worker profile or a Kanban worker run; ``expected_digest`` (Dashboard) must equal the digest being
+    approved, else nothing is written (``refused``)."""
+    _validate_approve_args(actor, revoke, ref, expected_digest)
+    path, key, label = _resolve_target(repo_spec)
+    base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor}
+    if revoke:
+        previous = _store_approval(key, None)
+        return {**base, "ok": True, "approved": False, "revoked": True, "previous_digest": previous}
+    manifest, md, commit = read_harness_at_ref(path, ref) if ref is not None else (*read_live_harness(path), None)
+    if manifest is None and md is None:
+        raise ValueError(f"No {_VERIFY_MD_REL} or {_HARNESS_JSON_REL} to approve"
+                         + (f" at {ref}" if ref is not None else ""))
+    digest, commands = compute_harness_command_digest(manifest, md)
+    out = {**base, "digest": digest, "commands": commands, "ref": ref, "commit": commit}
+    if expected_digest is not None and expected_digest != digest:
+        return {**out, "ok": False, "approved": False, "refused": True,
+                "error": "expected_digest does not match the harness commands; review the current list and retry"}
+    record = {"digest": digest, "commands": commands, "approved_at": _now_iso(), "actor": actor, "ref": ref,
+              "commit": commit}
+    previous = _store_approval(key, record)
+    return {**out, "ok": True, "approved": True, "revoked": False, "previous_digest": previous,
+            "approved_at": record["approved_at"]}
+
+
+def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:
+    """Read-only: the live digest and command list vs the active approved digest (nothing is written or run)."""
+    path, key, label = _resolve_target(repo_spec)
+    manifest, md = read_live_harness(path)
+    digest, commands = compute_harness_command_digest(manifest, md)
+    record = load_approval_record(key) or {}
+    approved, reason = evaluate_approval_match(digest, record)
+    return {
+        "ok": True, "repo": label, "repo_path": str(path), "approval_key": key,
+        "present": manifest is not None or md is not None, "live_digest": digest, "commands": commands,
+        "approved": approved, "reason": reason, "approved_digest": record.get("digest"),
+        "approved_commands": record.get("commands"), "approved_at": record.get("approved_at"),
+        "approved_by": record.get("actor"), "approved_ref": record.get("ref"),
+    }
+
+
+def approval_error(approval_key: str, live_digest: str, reason: Optional[str]) -> str:
+    return (f"Harness commands are not approved by the owner ({reason or 'not approved'}; key {approval_key}, live "
+            f"digest {live_digest[:12]}): nothing was executed. Review the command list, then run `hermes factonio "
+            "harness approve <repo>` as the owner (outside the factonio worker profile) or approve it in the "
+            "Dashboard.")
+
+
+def require_harness_approved(
+    repo_path: str | Path, *, approval_key: Optional[str] = None, manifest: Optional[dict[str, Any]] = None,
+    verify_md_text: Optional[str] = None, doctor_commands: Optional[Iterable[Any]] = None,
+    hooks: Optional[Iterable[Any]] = None, cqs_commands: Optional[Iterable[Any]] = None, setup_command: Any = None,
+    extra_commands: Optional[Iterable[Any]] = None,
+) -> dict[str, Any]:
+    """Fail-closed approval verdict before any repository command runs: the live digest of ``manifest`` /
+    ``verify_md_text`` (default: the checkout's `.factonio/` files) must equal the active approval of
+    ``approval_key`` (default `resolve_approval_key(repo_path)`), and every command about to run must be in the
+    approved set. Nothing to run is trivially approved. Read-only."""
+    key = approval_key or resolve_approval_key(repo_path)
+    required = required_commands(doctor_commands=doctor_commands, hooks=hooks, cqs_commands=cqs_commands,
+                                 setup_command=setup_command, extra_commands=extra_commands)
+    if required is not None and not required:
+        return {"approved": True, "approval_key": key, "live_digest": None, "approved_digest": None,
+                "commands": None, "error": None}
+    if manifest is None and verify_md_text is None:
+        manifest, verify_md_text = read_live_harness(repo_path)
+    digest, _ = compute_harness_command_digest(manifest, verify_md_text)
+    record = load_approval_record(key) or {}
+    approved, reason = evaluate_approval_match(digest, record, required_commands=required)
+    return {"approved": approved, "approval_key": key, "live_digest": digest,
+            "approved_digest": record.get("digest"), "commands": record.get("commands") if approved else None,
+            "error": None if approved else approval_error(key, digest, reason)}
+
+
+def enforce_harness_approval(repo_path: str | Path, *, approval: Optional[dict[str, Any]] = None,
+                             **kwargs: Any) -> dict[str, Any]:
+    """`require_harness_approved`, raising `HarnessApprovalError` unless approved. A caller that already holds an
+    approved verdict passes it as ``approval``: only its command set is re-checked against the commands to run."""
+    if approval is None:
+        verdict = require_harness_approved(repo_path, **kwargs)
+    else:
+        verdict = _recheck(approval, kwargs)
+    if verdict["approved"] is not True:
+        raise HarnessApprovalError(verdict["error"] or "harness commands are not approved")
+    return verdict
+
+
+def _recheck(approval: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    required = required_commands(**{k: kwargs.get(k) for k in ("doctor_commands", "hooks", "cqs_commands",
+                                                               "setup_command", "extra_commands")})
+    if approval.get("approved") is not True or (required is not None and not required):
+        return approval
+    record = {"digest": approval.get("approved_digest"), "commands": approval.get("commands")}
+    ok, reason = evaluate_approval_match(str(approval.get("live_digest")), record, required_commands=required)
+    if ok:
+        return approval
+    key, digest = str(approval.get("approval_key")), str(approval.get("live_digest"))
+    return {**approval, "approved": False, "error": approval_error(key, digest, reason)}

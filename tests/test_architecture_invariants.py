@@ -628,7 +628,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles"),
-    **_domain("harness", "blackbox_layer_a", "code_health_and_profiles", "harness_gates_and_baselines",
+    **_domain("harness", "blackbox_layer_a", "code_health_and_profiles", "harness_approval", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mutation_and_sensitivity",
               "phase3a_git_edges", "phase3a_setup_command", "polyglot_adaptability", "verify_harness"),
     **_domain("issue-intake", "issue_intake"),
@@ -658,9 +658,9 @@ SINGLE_PR_TEST_RATCHET: dict[str, int] = {
 }
 MAX_PYTHON_TEST_LOC = 2000
 LARGE_TEST_FILE_RATCHET: dict[str, int] = {
-    "tests/test_deterministic_verify_gate.py": 2312,
+    "tests/test_deterministic_verify_gate.py": 2303,
     "tests/test_eval_skills.py": 2045,
-    "tests/test_harness_gates_and_baselines.py": 3924,
+    "tests/test_harness_gates_and_baselines.py": 3917,
     "tests/test_mutation_hardening_core.py": 3478,
     "tests/test_verify_harness.py": 2117,
     "tests/test_watchdog_metrics_api.py": 3622,
