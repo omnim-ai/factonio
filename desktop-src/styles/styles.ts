@@ -178,7 +178,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-r1 > .fc-sb-mode, .fc-sb-ws-r1 > .fc-sb-badge { flex: none; }
 /* Collapsed Row 2: indented to the title's left axis; progress (or framing copy), breakdown and quiet mode. */
 .fc-sb-ws-r2 { display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 17px; }
-.fc-sb-ws-prog { flex: 0 1 auto; display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.fc-sb-ws-prog { flex: none; display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .fc-sb-ws-segs { flex: none; display: inline-flex; align-items: center; gap: 2px; }
 .fc-sb-ws-seg { flex: none; width: 12px; height: 4px; border-radius: 2px; background: var(--fc-sb-seg-track); }
 .fc-sb-ws-seg[data-tone="ok"], .fc-sb-ws-seg[data-tone="bad"], .fc-sb-ws-seg[data-tone="warn"], .fc-sb-ws-seg[data-tone="run"] { background: var(--fc-tone); }
@@ -188,9 +188,9 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-frac { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-sb-ws-frac > b { font-weight: 600; color: var(--ui-text-primary); }
 .fc-sb-ws-frac[data-all-done="true"] > b { color: var(--fc-sb-success-text); }
-.fc-sb-ws-phase-note { min-width: 0; font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-ws-r2-right { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 11px; }
-.fc-sb-ws-breakdown { font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); white-space: nowrap; }
+.fc-sb-ws-phase-note { flex: 1 1 auto; min-width: 0; font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-ws-r2-right { flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: auto; display: inline-flex; align-items: center; gap: 11px; }
+.fc-sb-ws-breakdown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); white-space: nowrap; }
 @container fc-sb (max-width: 370px) { .fc-sb-ws-breakdown { display: none; } }
 @container fc-sb (max-width: 285px) { .fc-sb-ws-seg { width: 9px; } .fc-sb-ws-unit-word { display: none; } }
 /* Calm running sweep: an inset 1.5px bottom line on collapsed running rows only. */

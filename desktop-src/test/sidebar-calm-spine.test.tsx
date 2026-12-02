@@ -351,4 +351,14 @@ describe('collapsed Two-Line Signal Header', () => {
     expect(css).toMatch(/prefers-reduced-motion: reduce\) \{[^@]*\.fc-sb \.fc-sb-ws-sweep::after, \.fc-sb \.fc-sb-badge > \.fc-sb-sdot \{ animation: none; \}/)
     expect(css.match(/\.fc-sb-ws[-\w]*[^{]*\{[^}]*ui-accent/g)).toBeNull()
   })
+
+  test('collapsed Row 2 reserves the progress width; only the breakdown and phase note shrink and ellipsize', () => {
+    const rule = (sel: string) => STYLES.match(new RegExp(`\\n${sel.replace(/[.-]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] ?? ''
+    expect(rule('.fc-sb-ws-prog')).toContain('flex: none;')
+    expect(rule('.fc-sb-ws-r2-right')).toContain('flex: 0 1 auto; min-width: 0; overflow: hidden;')
+    expect(rule('.fc-sb-ws-breakdown')).toContain('flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;')
+    expect(rule('.fc-sb-ws-breakdown')).toContain('white-space: nowrap;')
+    expect(rule('.fc-sb-ws-phase-note')).toContain('flex: 1 1 auto; min-width: 0;')
+    expect(rule('.fc-sb-mode')).toContain('flex: none;')
+  })
 })
