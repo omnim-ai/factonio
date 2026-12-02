@@ -1869,12 +1869,12 @@ class TestFixRound4PR57MinimalExecuteCode(TestFixRoundPR57AllowlistTightening):
 
 
 class TestSkillContractRubric(unittest.TestCase):
-    """Phase 3a no-duplicate-work and `.factonio/formal/` gate-integrity contracts in bundled skills."""
+    """Mechanical Verification no-duplicate-work and `.factonio/formal/` gate-integrity contracts in bundled skills."""
 
     CONTRACT_SKILLS = {
-        "verify-code": ["phase_3a_no_rerun", "formal_gate_integrity"],
-        "verify-behavior": ["phase_3a_layer_b_only"],
-        "orchestrator": ["phase_3a_deterministic_gate"],
+        "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity"],
+        "verify-behavior": ["exploratory_checks_only"],
+        "orchestrator": ["mechanical_verification_gate"],
     }
 
     @staticmethod

@@ -96,8 +96,8 @@ Zero Technical approach, internal names, Task DAG, or `holdout/` content. On div
 
 Write 2 to 5 Holdout scenarios under `holdout/` as prose `.md` files (e.g. `holdout/01-happy-path.md`), each with **Setup**, **Action**, **Expected result**, and **Failure signal**, focused on edge cases, failure modes, and integration seams.
 
-- **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed (Phase 3a runs only Repository checks). Any Holdout means Behavior Check runs. Executable `mode: bug` proof lives in `repro/`.
-- **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads, and expected output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
+- **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed (Mechanical Verification runs only Repository checks). Any Holdout means Behavior Check runs. Executable `mode: bug` proof lives in `repro/`.
+- **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads and output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
 - **Per-Unit scoping for multi-PR DAGs:** with >1 Unit, put each Unit's scenarios in `holdout/<unit-slug>/` (= `units[].slug`); that Unit's Behavior Check reads only them.
 
 ### 3b. Verification Gap Analysis (Escaped Regressions)

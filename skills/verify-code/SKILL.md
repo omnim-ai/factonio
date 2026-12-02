@@ -23,11 +23,11 @@ Audit a pull request's diff against the Specification before merge.
 
 ## Deterministic Rungs First
 
-Mechanical properties are enforced by the Repository's `.factonio/` hooks (`static_check`, `architecture`, `code_health`, `property_test`): read their result in CI or `hermes factonio harness check <repo> --run-hooks --json` not by eye (a failing required hook alone is a `reject`); spend the review on Specification fidelity, semantics, blast radius and items 10, 12-14.
+The Repository's `.factonio/` hooks (`static_check`, `architecture`, `code_health`, `property_test`) enforce mechanical properties: read their result in CI or `hermes factonio harness check <repo> --run-hooks --json`, not by eye (a failing required hook alone is a `reject`); review Specification fidelity, semantics, blast radius and items 10, 12-14.
 
-### Phase 3a Receipt: No Duplicate Deterministic Work
+### Mechanical Verification Receipt: No Duplicate Deterministic Work
 
-When the Card carries a `## Phase 3a Deterministic Gate` receipt section (`d_<id>`) pinned to the exact target `head_sha` you confirmed in item 1, the zero-LLM gate already proved that commit: **DO NOT re-run** the full unit test suite, `ruff`, `mypy`, `compileall`, or the `code_health`, `mutation`, `property_test` and `formal_spec` hooks. Run only **targeted reproduction commands** for a specific newly suspected defect or counterexample. A receipt for another SHA, or none, proves nothing: review normally. Report `phase_3a_receipt` (`d_<id>` or `null`).
+When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` you confirmed in item 1, zero-LLM Mechanical Verification already proved that commit: **DO NOT re-run** the full unit test suite, `ruff`, `mypy`, `compileall`, or the `code_health`, `mutation`, `property_test` and `formal_spec` hooks. Run only **targeted reproduction commands** for a specific newly suspected defect or counterexample. A receipt for another SHA, or none, proves nothing: review normally. Report `mechanical_verify_receipt` (`d_<id>` or `null`).
 
 ## Earned Fast Path (`## Verification Mode`)
 
@@ -38,9 +38,9 @@ When the Card says `Diff mode: \`fast_path\``, every prerequisite passed fail-cl
 A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number.
 
 - **Exact HEAD check:** `git -C <repo_path> rev-parse refs/heads/<branch>` must equal `expected_head_sha`, else `kanban_block(kind="needs_input", ...)` quoting both SHAs.
-- **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>` (`git -C <repo_path> log <base_ref>..<head_sha>` for context).
+- **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>` (`git -C <repo_path> log <base_ref>..<head_sha>` too).
 - **Skip `gh pr diff` and `factonio_pr_gate`:** there is no PR yet. Never push, open a PR, or call `factonio_publish_pr`.
-- Otherwise unchanged: run tests (only targeted repros under a pinned Phase 3a receipt) in a scratch Worktree at `<head_sha>` (never the Build worker's), apply the whole checklist, and never search for, open, or read any `holdout/` directory. Report `branch`, `base_branch`, and `head_sha` (with `pr_number: null`).
+- Otherwise unchanged: run tests (only targeted repros under a pinned receipt) in a scratch Worktree at `<head_sha>` (never the Build worker's), apply the whole checklist, and never search for, open, or read any `holdout/` directory. Report `branch`, `base_branch`, and `head_sha` (with `pr_number: null`).
 
 ## Review Checklist
 
@@ -89,7 +89,7 @@ Complete with `kanban_complete`: a short `summary` and this `metadata` shape (fu
 ```json
 {
   "phase": "verify-diff", "verdict": "pass", "repo": "owner/repo", "pr_number": 42,
-  "head_sha": "<40-char commit sha>", "gate_integrity": "clean", "phase_3a_receipt": "d_<id>",
+  "head_sha": "<40-char commit sha>", "gate_integrity": "clean", "mechanical_verify_receipt": "d_<id>",
   "blast_radius": [{"change": "...", "safe_because": "...", "proof": "<command -> output>", "level": 4}],
   "dropped": [{"hypothesis": "...", "cleared_because": "..."}],
   "findings": [{"severity": "blocking", "location": "src/x.py:84", "issue": "...", "repro": "<command -> output>", "attribution": "introduced by PR", "fix": "..."}]

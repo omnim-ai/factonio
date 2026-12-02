@@ -140,7 +140,7 @@ Focus scenarios on edge cases, failure modes, and integration seams that unit te
 
 Guardrails that keep Behavior Check Verdicts decisive:
 
-- Prose only, never executable: Holdouts are `.md` files. Never write `.py`, `.js`, `.mjs`, `.cjs` or `.sh` scripts under `holdout/`: nothing there is ever executed, and Phase 3a runs only deterministic Repository checks. A Unit with any Holdout always needs Behavior Check (the earned fast path skips it only when zero Holdouts exist). Executable regression proof for `mode: bug` belongs in `repro/`, never `holdout/`.
+- Prose only, never executable: Holdouts are `.md` files. Never write `.py`, `.js`, `.mjs`, `.cjs` or `.sh` scripts under `holdout/`: nothing there is ever executed, and Mechanical Verification runs only deterministic Repository checks. A Unit with any Holdout always needs Behavior Check (the earned fast path skips it only when zero Holdouts exist). Executable regression proof for `mode: bug` belongs in `repro/`, never `holdout/`.
 - Strictly public-surface observable: every scenario must be exercisable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping source code; Behavior Check cannot do that and would return `inconclusive`.
 - Per-Unit scoping for multi-PR DAGs: a Task DAG with more than one Unit puts each Unit's scenarios in its own directory, `holdout/<unit-slug>/`, named exactly as `units[].slug`. The Unit's Behavior Check card (`spawn_verification_pair(..., unit=...)`, `hermes factonio verify --unit`) is then pointed at `holdout/<unit-slug>/`, so unimplemented future Units never fail or go `inconclusive` there. A single-Unit DAG keeps the flat layout. Inside a unit directory, scenarios may still carry a first line `Unit: <unit-slug>` for readers.
 
@@ -152,7 +152,7 @@ Guardrails that keep Behavior Check Verdicts decisive:
   (single unit: flat)           (multi-unit: one directory per units[].slug)
   ```
 
-  Scoping is deterministic: with a unit, `holdout/<unit-slug>/` is used alone when it exists and a flat directory (no subdirectories other than hidden or `__pycache__` / `node_modules` caches) is used whole. Phase 3a only lists the directory read-only to count Holdouts; a missing unit directory or any top-level symlink, special or unreadable entry leaves the inventory unclassified, which always requires Behavior Check.
+  Scoping is deterministic: with a unit, `holdout/<unit-slug>/` is used alone when it exists and a flat directory (no subdirectories other than hidden or `__pycache__` / `node_modules` caches) is used whole. Mechanical Verification only lists the directory read-only to count Holdouts; a missing unit directory or any top-level symlink, special or unreadable entry leaves the inventory unclassified, which always requires Behavior Check.
 
 Write each scenario precisely enough that Behavior Check can drive it through the public CLI, HTTP API, or UI without guessing: exact commands, payloads, and expected observable output. Anchor scenarios strictly to public boundaries (never private helpers or file layout) so `refactor` mode keeps them valid.
 

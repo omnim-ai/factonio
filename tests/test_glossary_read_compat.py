@@ -29,6 +29,7 @@ from factonio import config, store_kanban, validators, verification, vocabulary
 
 NON_STRINGS: tuple[Any, ...] = (None, True, False, 0, 1, 3.5, b"build", ["build"], {"phase": "build"})
 RETIRED = ("Implementation", "Definition", "Diff Check", "Black-Box", "Phase 1b", "Phase 3a", "Phase 3b",
+           "Deterministic Gate", "Automated Checks", "Layer A", "Layer B",
            "fix round", "repair loop", "work unit", "verify panel", "decision trail")
 INVALID = (None, True, False, 0, -1, 1.5, "3", "abc", [3])
 
@@ -1002,6 +1003,36 @@ class TestConfigAndEvalCopy(unittest.TestCase):
                 self.assertEqual(code, 0)
             res = eval_skills.audit_barrier_leaks([], phase="build")
             self.assertEqual(res["phase"], "implement")
+
+    TRACK1_RETIRED = re.compile(r"(?i)\bphase 3[ab]\b|deterministic gate|automated checks|\blayer[- ][ab]\b")
+    TRACK1_AVOID = {"Mechanical Verification": ("Phase 3a", "Deterministic Gate", "Automated Checks"),
+                    "AI Verification": ("Phase 3b",), "Mechanical Checks": ("Layer A",), "Exploratory Checks": ("Layer B",)}
+
+    def test_track1_retired_verification_aliases_blocked_outside_glossary_avoid_lists(self):
+        import factonio
+        from factonio.eval_skills import score_skill_contract
+
+        glossary = (PLUGIN_ROOT / "GLOSSARY.md").read_text(encoding="utf-8")
+        for term, aliases in self.TRACK1_AVOID.items():
+            avoid = glossary.split(f"**{term}**:\n", 1)[1].split("\n\n", 1)[0].split("_Avoid_:", 1)[1]
+            for alias in aliases:
+                self.assertIn(alias, avoid, term)
+        rels = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", ".factonio/verify.md", ".factonio/harness.json"]
+        rels += [p.relative_to(PLUGIN_ROOT).as_posix() for p in (PLUGIN_ROOT / "docs").rglob("*.md")]
+        rels += [p.relative_to(PLUGIN_ROOT).as_posix() for p in (PLUGIN_ROOT / "skills").rglob("*.md")]
+        texts = {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8") for rel in rels}
+        texts["ORCHESTRATOR_PROMPT_SECTION"] = factonio.ORCHESTRATOR_PROMPT_SECTION
+        texts["skill contracts"] = json.dumps([c["missing"] for skill in factonio.SKILL_NAMES
+                                                for c in score_skill_contract(skill, "")["checks"]])
+        code_span = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
+        for rel, text in texts.items():
+            with self.subTest(surface=rel):
+                self.assertEqual(self.TRACK1_RETIRED.findall(code_span.sub("", text)), [])
+        contracts = texts["skill contracts"]
+        for stale in ("phase_3a", "layer_a", "deterministic_verify", "Phase 3", "Layer B"):
+            self.assertNotIn(stale, contracts)
+        self.assertTrue(self.TRACK1_RETIRED.search("a Layer-B skip under the phase 3a receipt"))
+        self.assertIsNone(self.TRACK1_RETIRED.search(code_span.sub("", "Layer 2, `Automated checks`, Phase 1b Design")))
 
 
 class TestDashboardPatchAlias(unittest.TestCase):

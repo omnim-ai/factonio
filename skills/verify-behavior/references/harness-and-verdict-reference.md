@@ -6,13 +6,13 @@ Supporting detail for `skills/verify-behavior/SKILL.md`. The skill is the operat
 
 A Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` multi-vendor Verification Panel. The barrier and Harness instructions apply unchanged to every lane. Do not read, wait for, or echo other lanes' Cards or Verdicts; return your own `pass`/`reject`/`inconclusive`. Any lane's `reject` or `inconclusive` blocks the panel consensus.
 
-## Layer B only when a Phase 3a receipt is present (long form)
+## Exploratory Checks only when a Mechanical Verification receipt is present (long form)
 
-Verify runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before this Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (Layer A: Repository checks only; nothing under `holdout/` is ever executed), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `deterministic_verify` receipt in `trail.db` (opaque `scenario-NN` Holdout counts only). **Phase 3b (AI Verification)** is this Card and the Code Check Card; they are spawned only after Phase 3a passed.
+Verify runs in two stages. **Mechanical Verification** is zero-LLM: before this Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (Mechanical Checks: Repository checks only; nothing under `holdout/` is ever executed), applies the remote CI pre-gate when `gate_verify_on_ci` requires it, and records an immutable, barrier-safe `mechanical_verify` receipt in `trail.db` (opaque `scenario-NN` Holdout counts only). **AI Verification** is this Card and the Code Check Card; they are spawned only after Mechanical Verification passed.
 
-When the Card carries a `## Phase 3a Deterministic Gate` section naming a receipt `d_<id>` and the same `head_sha` you checked out:
+When the Card carries a `## Mechanical Verification Receipt` section naming a receipt `d_<id>` and the same `head_sha` you checked out:
 
-| Already proven by Phase 3a (DO NOT re-run) | Still your job (Layer B) |
+| Already proven by Mechanical Verification (DO NOT re-run) | Still your job (Exploratory Checks) |
 | --- | --- |
 | Doctor commands | build and launch the artifact you drive |
 | every `.factonio/` hook (`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`) | prose scenarios and acceptance criteria that need judgment |
@@ -21,9 +21,9 @@ When the Card carries a `## Phase 3a Deterministic Gate` section naming a receip
 | CQS read-only checks and `gate_loosening` | anything the receipt does not list as proven |
 
 - The receipt proves Repository checks only; every prose Holdout still runs here. Cite the receipt id instead of re-running the checks it proved.
-- **Earned fast path:** when zero Holdouts exist and every prerequisite holds (`blackbox_mode: layer_a_deterministic`), no Behavior Check Card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a Card, Layer B is required.
-- The receipt proves nothing when its `head_sha` differs from your checkout, when the section is absent, or when it reports anything other than a pass: run the full procedure (Layer A and Layer B).
-- Report `phase_3a_receipt` as the `d_<id>` you relied on, or `null`.
+- **Earned fast path:** when zero Holdouts exist and every prerequisite holds (`blackbox_mode: mechanical_only`), no Behavior Check Card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a Card, Exploratory Checks are required.
+- The receipt proves nothing when its `head_sha` differs from your checkout, when the section is absent, or when it reports anything other than a pass: run the full procedure (Mechanical Checks and Exploratory Checks).
+- Report `mechanical_verify_receipt` as the `d_<id>` you relied on, or `null`.
 
 ## Isolated checkout (long form)
 
@@ -116,12 +116,12 @@ Before each scenario, establish the preconditions a real user or caller would ha
 - Findings summarize only the observable behavioral failure (input, observed vs expected behavior); never paste scenario text, file names, or paths.
 - Probe sensitivity: for `rigor: high` lanes (and any acceptance command with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true` first. A `vacuous` probe (fault still exits `0`) or an `unrunnable` probe (`126`/`127`/timeout) proves nothing: never count it green or pad it with assertions; report it `inconclusive` and flag it for removal.
 
-## Layer A / Layer B
+## Mechanical Checks / Exploratory Checks (`## Behavior Check Execution`)
 
-- Layer A (Repository Harness Drive/hooks and acceptance commands) always runs: in Phase 3a when a receipt is pinned to `head_sha`, otherwise on this Card.
-- `Layer B ... skipped`: zero Holdouts exist and no escalation boundary was touched, so exploratory checks may be skipped; say so under `disclosed_limits`.
-- `Layer B ... required` (or no section): run every scenario.
-- A Layer A failure is a `reject` either way.
+- Mechanical Checks (Repository Harness Drive/hooks and acceptance commands) always run: in Mechanical Verification when a receipt is pinned to `head_sha`, otherwise on this Card.
+- `Exploratory Checks ...: skipped`: zero Holdouts exist and no escalation boundary was touched, so Exploratory Checks may be skipped; say so under `disclosed_limits`.
+- `Exploratory Checks ...: required` (or no section): run every scenario.
+- A Mechanical Checks failure is a `reject` either way.
 
 ## Verdict detail
 
@@ -142,7 +142,7 @@ Before each scenario, establish the preconditions a real user or caller would ha
   "head_sha": "<40-char commit sha>",
   "scenarios_run": 3,
   "scenarios_passed": 3,
-  "phase_3a_receipt": null,
+  "mechanical_verify_receipt": null,
   "disclosed_limits": [
     "verified-unreachable: payment webhook scenario — `curl -X POST .../webhook` -> 401 (STRIPE_TEST_KEY unavailable in worker environment)."
   ],
