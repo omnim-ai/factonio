@@ -22,7 +22,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 

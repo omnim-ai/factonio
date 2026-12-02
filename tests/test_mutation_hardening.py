@@ -870,76 +870,76 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
 GOOD_RECEIPT = {"ran": True, "ok": True, "scripts_ok": True, "scripts_run": 0}
 
 
-def _layer_a_row(trail: Path, *, diff_id: str = "d1", tenant: str = "ten", decision: str = "spawn_verify",
+def _mechanical_checks_row(trail: Path, *, diff_id: str = "d1", tenant: str = "ten", decision: str = "spawn_verify",
                  supersedes_id: Optional[str] = None, **over: Any) -> str:
     from factonio.trail import log_decision
 
-    evidence = {"blackbox_mode": "layer_a_deterministic", "verify_diff_task_id": diff_id,
+    evidence = {"blackbox_mode": "mechanical_only", "verify_diff_task_id": diff_id,
                 "verify_blackbox_task_id": None, "blackbox_card_id": None, "branch": "feat", "base_branch": "main",
-                "head_sha": SHA, "layer_a_receipt": dict(GOOD_RECEIPT), **over}
+                "head_sha": SHA, "mechanical_checks_receipt": dict(GOOD_RECEIPT), **over}
     return str(log_decision(decision, tenant=tenant, phase="verify", evidence=evidence, db_path=trail,
                             supersedes_id=supersedes_id)["id"])
 
 
-class TestLayerAReceiptHardening(unittest.TestCase):
-    def test_valid_layer_a_receipt(self):
-        from factonio.verification import valid_layer_a_receipt
+class TestMechanicalChecksReceiptHardening(unittest.TestCase):
+    def test_valid_mechanical_checks_receipt(self):
+        from factonio.verification import valid_mechanical_checks_receipt
 
-        self.assertTrue(valid_layer_a_receipt(GOOD_RECEIPT))
-        self.assertTrue(valid_layer_a_receipt({"ran": True, "ok": True, "count": 0, "note": ""}))
+        self.assertTrue(valid_mechanical_checks_receipt(GOOD_RECEIPT))
+        self.assertTrue(valid_mechanical_checks_receipt({"ran": True, "ok": True, "count": 0, "note": ""}))
         for bad in (None, [], "ok", {"ok": True}, {"ran": True}, {"ran": 1, "ok": True}, {"ran": True, "ok": 1},
                     {"ran": False, "ok": True}, {"ran": True, "ok": False}, {**GOOD_RECEIPT, "scripts_ok": False},
                     {**GOOD_RECEIPT, "repo_clean": None}, {**GOOD_RECEIPT, "note": "see holdout/s1.md"},
                     {**GOOD_RECEIPT, "holdout_count": 2}):
-            self.assertFalse(valid_layer_a_receipt(bad), bad)
+            self.assertFalse(valid_mechanical_checks_receipt(bad), bad)
 
 
-class TestStrictLayerAFlagHardening(unittest.TestCase):
+class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
     MALFORMED = (0, 1, "yes", "true", [], {}, False, None)
 
-    def test_layer_a_failed_flags(self):
-        from factonio.vocabulary import LAYER_A_BOOL_FLAGS, LEGACY_LAYER_A_BOOL_FLAGS, layer_a_failed_flags
+    def test_mechanical_check_failed_flags(self):
+        from factonio.vocabulary import MECHANICAL_CHECK_BOOL_FLAGS, LEGACY_MECHANICAL_CHECK_BOOL_FLAGS, mechanical_check_failed_flags
 
-        self.assertEqual(LAYER_A_BOOL_FLAGS, frozenset({
+        self.assertEqual(MECHANICAL_CHECK_BOOL_FLAGS, frozenset({
             "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"}))
-        self.assertEqual(LEGACY_LAYER_A_BOOL_FLAGS, frozenset({"repo_clean"}))
-        self.assertEqual(layer_a_failed_flags({flag: True for flag in LAYER_A_BOOL_FLAGS | LEGACY_LAYER_A_BOOL_FLAGS}),
+        self.assertEqual(LEGACY_MECHANICAL_CHECK_BOOL_FLAGS, frozenset({"repo_clean"}))
+        self.assertEqual(mechanical_check_failed_flags({flag: True for flag in MECHANICAL_CHECK_BOOL_FLAGS | LEGACY_MECHANICAL_CHECK_BOOL_FLAGS}),
                          [])
-        self.assertEqual(layer_a_failed_flags({}), [])
-        legacy = ["scripts_ok", "executable_holdouts_ok", *LEGACY_LAYER_A_BOOL_FLAGS]
+        self.assertEqual(mechanical_check_failed_flags({}), [])
+        legacy = ["scripts_ok", "executable_holdouts_ok", *LEGACY_MECHANICAL_CHECK_BOOL_FLAGS]
         for value in self.MALFORMED:
-            for flag in sorted(LAYER_A_BOOL_FLAGS) + legacy + ["custom_ok"]:
-                self.assertEqual(layer_a_failed_flags({"ran": True, flag: value}), [flag], (flag, value))
-        self.assertEqual(layer_a_failed_flags({"z_ok": 0, "repo_clean": "yes", "a_ok": [], "ran": True}),
+            for flag in sorted(MECHANICAL_CHECK_BOOL_FLAGS) + legacy + ["custom_ok"]:
+                self.assertEqual(mechanical_check_failed_flags({"ran": True, flag: value}), [flag], (flag, value))
+        self.assertEqual(mechanical_check_failed_flags({"z_ok": 0, "repo_clean": "yes", "a_ok": [], "ran": True}),
                          ["a_ok", "repo_clean", "z_ok"])
         non_flags = {"scripts_run": 0, "scripts_passed": 1, "note": "", "okay": 0, "ok_count": 0, "_ok_": 0, 7: 0,
                      ("x_ok",): 0}
-        self.assertEqual(layer_a_failed_flags(non_flags), [])
+        self.assertEqual(mechanical_check_failed_flags(non_flags), [])
 
-    def test_valid_layer_a_receipt_requires_exact_true_flags(self):
-        from factonio.verification import valid_layer_a_receipt
+    def test_valid_mechanical_checks_receipt_requires_exact_true_flags(self):
+        from factonio.verification import valid_mechanical_checks_receipt
 
-        self.assertTrue(valid_layer_a_receipt({**GOOD_RECEIPT, "scripts_passed": 0, "custom_ok": True}))
+        self.assertTrue(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "scripts_passed": 0, "custom_ok": True}))
         for value in self.MALFORMED:
             for flag in ("cqs_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
                          "harness_valid", "executable_holdouts_ok", "custom_ok", "ran", "ok"):
-                self.assertFalse(valid_layer_a_receipt({**GOOD_RECEIPT, flag: value}), (flag, value))
-        self.assertFalse(valid_layer_a_receipt({**GOOD_RECEIPT, "note": None}))
-        self.assertFalse(valid_layer_a_receipt({**GOOD_RECEIPT, "count": False}))
+                self.assertFalse(valid_mechanical_checks_receipt({**GOOD_RECEIPT, flag: value}), (flag, value))
+        self.assertFalse(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "note": None}))
+        self.assertFalse(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "count": False}))
 
-    def test_fast_path_layer_a_reasons_name_every_failed_flag(self):
-        from factonio.formal_verification import _layer_a_reasons
+    def test_fast_path_mechanical_checks_reasons_name_every_failed_flag(self):
+        from factonio.formal_verification import _mechanical_checks_reasons
 
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "scripts_passed": 0}), [])
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
-                         ["Black-Box Layer A sub-check(s) failed: cqs_ok, note, repo_clean"])
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "scripts_ok": False, "count": False}),
-                         ["Black-Box Layer A sub-check(s) failed: count, scripts_ok"])
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "ok": 1}), ["Black-Box Layer A did not run cleanly"])
-        self.assertEqual(_layer_a_reasons([True]), ["Black-Box Layer A has not run"])
+        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "scripts_passed": 0}), [])
+        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
+                         ["Mechanical Checks sub-check(s) failed: cqs_ok, note, repo_clean"])
+        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "scripts_ok": False, "count": False}),
+                         ["Mechanical Checks sub-check(s) failed: count, scripts_ok"])
+        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "ok": 1}), ["Mechanical Checks did not run cleanly"])
+        self.assertEqual(_mechanical_checks_reasons([True]), ["Mechanical Checks have not run"])
 
 
-class TestDeterministicLayerAStatusHardening(unittest.TestCase):
+class TestMechanicalOnlyStatusHardening(unittest.TestCase):
     def _board(self, home: Path, cards: list[tuple[str, list[str], str, Optional[str]]]) -> Path:
         db = home / "kanban.db"
         tasks = [{"id": tid, "skills": skills, "status": status, "body": _local_body()} for tid, skills, status, _ in cards]
@@ -955,20 +955,20 @@ class TestDeterministicLayerAStatusHardening(unittest.TestCase):
             plain = _status(db, trail_db=trail)
             self.assertEqual((plain["verified"], plain["consensus"]), (False, "pending"))
             self.assertNotIn("blackbox_mode", plain)
-            _layer_a_row(trail)
+            _mechanical_checks_row(trail)
             res = _status(db, trail_db=trail, tenant="ten")
             self.assertEqual((res["verified"], res["mode"], res["consensus"], res["blackbox_mode"]),
-                             (True, "standard", "pass", "layer_a_deterministic"))
-            self.assertEqual(res["reason"], f"verify-diff and deterministic Black-Box Layer A passed at {SHA}.")
+                             (True, "standard", "pass", "mechanical_only"))
+            self.assertEqual(res["reason"], f"verify-diff and Mechanical Checks passed at {SHA}.")
             self.assertTrue(_status(db, trail_db=trail)["verified"])
             self.assertFalse(_status(db, trail_db=trail, tenant="other")["verified"])
 
     def test_rows_that_do_not_apply_are_ignored(self):
-        for over in ({"decision": "spawn_other"}, {"blackbox_mode": "layer_a_and_b"}, {"diff_id": "zz"},
+        for over in ({"decision": "spawn_other"}, {"blackbox_mode": "full"}, {"diff_id": "zz"},
                      {"tenant": "elsewhere"}):
             with self.subTest(over), isolated_hermes_home() as home:
                 db, trail = self._diff_only(home)
-                _layer_a_row(trail, **over)
+                _mechanical_checks_row(trail, **over)
                 res = _status(db, trail_db=trail, tenant="ten")
                 self.assertEqual((res["verified"], res["consensus"]), (False, "pending"), over)
                 self.assertNotIn("blackbox_mode", res)
@@ -976,53 +976,53 @@ class TestDeterministicLayerAStatusHardening(unittest.TestCase):
 
     def test_mismatched_or_malformed_rows_fail_closed(self):
         for over in ({"branch": "other"}, {"base_branch": "dev"}, {"head_sha": SHA2}, {"verify_blackbox_task_id": "b9"},
-                     {"blackbox_card_id": "b9"}, {"layer_a_receipt": None}, {"layer_a_receipt": {**GOOD_RECEIPT,
+                     {"blackbox_card_id": "b9"}, {"mechanical_checks_receipt": None}, {"mechanical_checks_receipt": {**GOOD_RECEIPT,
                                                                                                  "ok": False}}):
             with self.subTest(over), isolated_hermes_home() as home:
                 db, trail = self._diff_only(home)
-                _layer_a_row(trail, **over)
+                _mechanical_checks_row(trail, **over)
                 res = _status(db, trail_db=trail)
                 self.assertEqual((res["verified"], res["consensus"], res["blackbox_mode"]),
-                                 (False, "pending", "layer_a_deterministic"), over)
-                self.assertEqual(res["reason"], "Deterministic Black-Box Layer A receipt is missing, malformed, "
+                                 (False, "pending", "mechanical_only"), over)
+                self.assertEqual(res["reason"], "Mechanical Checks receipt is missing, malformed, "
                                  "mismatched or not passing: the target cannot be verified without a Black-Box card.")
 
     def test_superseded_rows_and_unreadable_trail(self):
         with isolated_hermes_home() as home:
             db, trail = self._diff_only(home)
-            prior = _layer_a_row(trail)
-            _layer_a_row(trail, decision="correction", supersedes_id=prior)
+            prior = _mechanical_checks_row(trail)
+            _mechanical_checks_row(trail, decision="correction", supersedes_id=prior)
             self.assertFalse(_status(db, trail_db=trail)["verified"])
         with isolated_hermes_home() as home:
             db, trail = self._diff_only(home)
-            bad = _layer_a_row(trail, layer_a_receipt=None)
-            _layer_a_row(trail, supersedes_id=bad)
+            bad = _mechanical_checks_row(trail, mechanical_checks_receipt=None)
+            _mechanical_checks_row(trail, supersedes_id=bad)
             self.assertTrue(_status(db, trail_db=trail)["verified"])
         with isolated_hermes_home() as home:
             db, trail = self._diff_only(home)
             trail.write_text("garbage", encoding="utf-8")
             self.assertEqual(_status(db, trail_db=trail)["consensus"], "pending")
 
-    def test_layer_a_never_overrides_blackbox_cards_or_incomplete_cards(self):
+    def test_mechanical_checks_never_overrides_blackbox_cards_or_incomplete_cards(self):
         with isolated_hermes_home() as home:
             db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "running", None)])
-            _layer_a_row(home / "trail.db")
+            _mechanical_checks_row(home / "trail.db")
             res = _status(db, trail_db=home / "trail.db")
             self.assertEqual((res["verified"], res["consensus"]), (False, "pending"))
             self.assertNotIn("blackbox_mode", res)
         with isolated_hermes_home() as home:
             db = self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "reject")])
-            _layer_a_row(home / "trail.db")
+            _mechanical_checks_row(home / "trail.db")
             self.assertEqual(_status(db, trail_db=home / "trail.db")["consensus"], "reject")
         with isolated_hermes_home() as home:
             db = self._board(home, [("d1", DIFF, "running", None)])
-            _layer_a_row(home / "trail.db")
+            _mechanical_checks_row(home / "trail.db")
             res = _status(db, trail_db=home / "trail.db")
-            self.assertEqual((res["verified"], res["blackbox_mode"]), (False, "layer_a_deterministic"))
+            self.assertEqual((res["verified"], res["blackbox_mode"]), (False, "mechanical_only"))
             self.assertEqual(res["reason"], "Local verification incomplete: missing a done explicit pass for verify-diff.")
         with isolated_hermes_home() as home:
             db = self._board(home, [("d1", DIFF, "done", "pass"), ("d2", DIFF, "done", None)])
-            _layer_a_row(home / "trail.db")
+            _mechanical_checks_row(home / "trail.db")
             res = _status(db, trail_db=home / "trail.db")
             self.assertEqual(res["reason"], "Local verification incomplete: a card is not done with an explicit pass.")
 
@@ -1055,8 +1055,19 @@ class TestQuintVocabularyHardening(unittest.TestCase):
         self.assertEqual(vocabulary.QUINT_PACKAGE, "@informalsystems/quint@0.35.0")
         self.assertEqual(vocabulary.QUINT_BACKEND, "typescript")
         self.assertEqual(vocabulary.QUINT_RUN_COMMAND, "npx --yes @informalsystems/quint@0.35.0 run --backend typescript")
-        self.assertEqual((vocabulary.BLACKBOX_MODE_LAYER_A_AND_B, vocabulary.BLACKBOX_MODE_LAYER_A_DETERMINISTIC),
-                         ("layer_a_and_b", "layer_a_deterministic"))
+        self.assertEqual((vocabulary.BEHAVIOR_CHECK_MODE_FULL, vocabulary.BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY),
+                         ("full", "mechanical_only"))
+
+    def test_historical_names_and_presence_checked_lookup(self):
+        from factonio import vocabulary
+
+        self.assertEqual(vocabulary.MECHANICAL_VERIFY_DECISIONS, ("mechanical_verify", "deterministic_verify"))
+        self.assertEqual(vocabulary.BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, ("mechanical_only", "layer_a_deterministic"))
+        pick = vocabulary.canonical_or_legacy
+        self.assertIsNone(pick({"new": None, "old": 1}, "new", "old", 2))
+        self.assertEqual((pick({"new": 0, "old": 1}, "new", "old"), pick({"old": 1}, "new", "old", 2)), (0, 1))
+        self.assertEqual((pick({"old": None}, "new", "old", 2), pick({}, "new", "old", 2), pick({}, "new", "old")),
+                         (None, 2, None))
 
 
 class TestGlossaryAliasHardening(unittest.TestCase):
@@ -1133,11 +1144,11 @@ class TestGlossaryAliasHardening(unittest.TestCase):
         from factonio import verification as ver
 
         ok = {"branch": "b", "base_branch": "m", "head_sha": SHA}
-        self.assertTrue(ver._layer_a_row_matches(ok, branch="b", base_branch="m", sha=SHA))
-        self.assertTrue(ver._layer_a_row_matches({**ok, "behavior_card_id": None}, branch="b", base_branch="m", sha=SHA))
+        self.assertTrue(ver._mechanical_checks_row_matches(ok, branch="b", base_branch="m", sha=SHA))
+        self.assertTrue(ver._mechanical_checks_row_matches({**ok, "behavior_card_id": None}, branch="b", base_branch="m", sha=SHA))
         for key in ("verify_behavior_task_id", "behavior_card_id", "verify_blackbox_task_id", "blackbox_card_id"):
-            self.assertFalse(ver._layer_a_row_matches({**ok, key: ""}, branch="b", base_branch="m", sha=SHA), key)
-        self.assertFalse(ver._layer_a_row_matches(ok, branch="b", base_branch="m", sha=SHA2))
+            self.assertFalse(ver._mechanical_checks_row_matches({**ok, key: ""}, branch="b", base_branch="m", sha=SHA), key)
+        self.assertFalse(ver._mechanical_checks_row_matches(ok, branch="b", base_branch="m", sha=SHA2))
         self.assertEqual(ver._evidence_id({"a": None, "b": 0}, ("a", "b")), 0)
         self.assertEqual(ver._evidence_id({"a": "x", "b": "y"}, ("a", "b")), "x")
         self.assertIsNone(ver._evidence_id({}, ("a",)))

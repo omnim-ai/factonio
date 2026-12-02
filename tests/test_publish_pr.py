@@ -15,8 +15,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+# AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import (
     SHA,
     SHA256,

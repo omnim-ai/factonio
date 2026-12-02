@@ -1,13 +1,13 @@
-"""Shared seam for tests that predate the Phase 3a deterministic gate.
+"""Shared seam for tests that predate the Mechanical Verification.
 
-`spawn_verification_pair` runs `orchestrator.run_deterministic_verify` before creating any card. Suites whose subject
+`spawn_verification_pair` runs `orchestrator.run_mechanical_verify` before creating any card. Suites whose subject
 is card content, panel fan-out or metrics (mock checkouts with fake SHAs, no live GitHub) stub that gate to
-``skipped`` so they keep exercising exactly the Phase 3b behavior they pin. The gate itself is covered end to end
-(real git worktrees, CI pre-gate matrix, receipts, fail-fast, stamps) in `tests/test_deterministic_verify_gate.py`.
+``skipped`` so they keep exercising exactly the AI Verification behavior they pin. The gate itself is covered end to end
+(real git worktrees, CI pre-gate matrix, receipts, fail-fast, stamps) in `tests/test_mechanical_verify_gate.py`.
 
 It also holds the receipt / CI pre-gate / registry and real-git feature-branch builders shared by
-`tests/test_deterministic_verify_gate.py`, `tests/test_phase_3a_dashboard.py` and
-`tests/test_phase_3a_live_progress.py`.
+`tests/test_mechanical_verify_gate.py`, `tests/test_mechanical_verify_dashboard.py` and
+`tests/test_mechanical_verify_live_progress.py`.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ HOOKS = [
 ]
 HOOK_RESULTS = [{"name": "arch", "kind": "architecture", "ok": True, "stdout": "x"},
                 {"name": "props", "kind": "property_test", "ok": True}]
-LAYER_A = {"status": "pass", "ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
+MECHANICAL_CHECKS = {"status": "pass", "ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
            "cqs_ok": True, "formal_specs_in_sync": True}
 FORMAL = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1, "stale_count": 0, "errors": []}
 
@@ -42,14 +42,14 @@ def _receipt(**over: Any) -> dict[str, Any]:
 
     kwargs: dict[str, Any] = {
         "target_mode": "pr", "repo": "acme/sample", "head_sha": SHA.upper(), "pr_number": 7, "base_branch": "main",
-        "base_ref": "origin/main", "harness_present": True, "local_layer_a": LAYER_A, "formal_spec": FORMAL,
+        "base_ref": "origin/main", "harness_present": True, "mechanical_checks": MECHANICAL_CHECKS, "formal_spec": FORMAL,
         "ci_gate": _ci(), "gate_loosening": {"checked": True, "loosened": False, "findings": []},
         "required_hooks": HOOKS, "hook_results": HOOK_RESULTS,
         "scenarios": [{"name": "holdout/s1.py", "executable": True}, {"name": "holdout/s2.py", "executable": True}],
         "changed_files": ["validators.py"], "pure_core_globs": ["validators.py"], "has_ui": False,
     }
     kwargs.update(over)
-    return fv.build_deterministic_verify_evidence(**kwargs)
+    return fv.build_mechanical_verify_evidence(**kwargs)
 
 
 def _register(home: Path, **kw: Any) -> dict[str, Any]:
@@ -65,9 +65,9 @@ def _store(home: Path) -> dict[str, Any]:
     return json.loads((home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8"))
 
 
-def skipped_phase_3a(repo_spec: str, tenant: str, pr_number: Optional[int] = None, **kwargs: Any) -> dict[str, Any]:
+def skipped_mechanical_verify(repo_spec: str, tenant: str, pr_number: Optional[int] = None, **kwargs: Any) -> dict[str, Any]:
     return {
-        "ok": True, "status": "skipped", "phase_3a_status": "skipped", "decision_id": None, "receipt": None,
+        "ok": True, "status": "skipped", "mechanical_verify_status": "skipped", "decision_id": None, "receipt": None,
         "reused": False, "reasons": [], "public_errors": [],
         "verification_mode": None, "tenant": tenant, "pr_number": pr_number, "head_sha": kwargs.get("head_sha"),
         "gate_verify_on_ci": kwargs.get("gate_verify_on_ci"),
@@ -78,8 +78,8 @@ _ACTIVE: list[Any] = []
 
 
 def start_legacy_gate_stub() -> None:
-    """``setUpModule`` for a legacy suite: Phase 3a reports ``skipped`` (no receipt, no stamp)."""
-    patcher = mock.patch("factonio.orchestrator.run_deterministic_verify", side_effect=skipped_phase_3a)
+    """``setUpModule`` for a legacy suite: Mechanical Verification reports ``skipped`` (no receipt, no stamp)."""
+    patcher = mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify)
     patcher.start()
     _ACTIVE.append(patcher)
 
@@ -89,7 +89,7 @@ def stop_legacy_gate_stub() -> None:
     _ACTIVE.pop().stop()
 
 
-TENANT = "t-p3a"
+TENANT = "t-mv"
 
 
 def _feature_repo(home: Path, *, harness: bool = True, globs: Optional[list[str]] = None) -> tuple[Path, str, str]:

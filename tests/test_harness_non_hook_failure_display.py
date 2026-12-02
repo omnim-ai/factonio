@@ -1,9 +1,9 @@
 """Regression test for failing Harness display when all hooks pass (N/N) but a non-hook sub-check fails.
 
-Exercises the public GET /cards HTTP API (``deterministic_gates``) on a failing receipt where all 19 hooks
+Exercises the public GET /cards HTTP API (``mechanical_verifications``) on a failing receipt where all 19 hooks
 pass (``hooks_ok: true``) while ``cqs_ok: false``, plus a historical schema-v1 receipt carrying script counts.
-The Desktop half (``resolveUnitPhase3a``, ``checkValues``, ``checkPillarRows``) lives in
-``desktop-src/test/phase3a-dashboard.test.tsx``.
+The Desktop half (``resolveUnitMechanicalVerify``, ``checkValues``, ``checkCheckGroupRows``) lives in
+``desktop-src/test/mechanical-verify-dashboard.test.tsx``.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ def _build_non_hook_fail_receipt() -> dict[str, Any]:
     hooks = [{"name": f"hook-{i}", "kind": "static_check", "optional": False} for i in range(19)]
     hook_results = [{"name": f"hook-{i}", "kind": "static_check", "ok": True} for i in range(19)]
     ci_gate = fv.evaluate_ci_pre_gate(policy="auto", rigor="standard", target_mode="pr")
-    return fv.build_deterministic_verify_evidence(
+    return fv.build_mechanical_verify_evidence(
         target_mode="pr",
         repo="acme/sample",
         head_sha=SHA,
@@ -32,7 +32,7 @@ def _build_non_hook_fail_receipt() -> dict[str, Any]:
         base_branch="main",
         base_ref="origin/main",
         harness_present=True,
-        local_layer_a={
+        mechanical_checks={
             "status": "fail",
             "ran": True,
             "ok": False,
@@ -59,7 +59,7 @@ def _build_non_hook_fail_receipt() -> dict[str, Any]:
 
 
 class TestHarnessNonHookFailureDisplay(unittest.TestCase):
-    def test_backend_cards_exposes_allowlisted_layer_a_failures_and_script_counts(self):
+    def test_backend_cards_exposes_allowlisted_mechanical_checks_failures_and_script_counts(self):
         from factonio import trail
 
         with isolated_hermes_home():
@@ -68,7 +68,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
             historical = {
                 **receipt,
                 "pr_number": 43,
-                "local_layer_a": {
+                "mechanical_checks": {
                     "status": "fail",
                     "ran": True,
                     "ok": False,
@@ -85,27 +85,27 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
             }
             for evidence in (receipt, historical):
                 trail.log_decision(
-                    "deterministic_verify",
+                    "mechanical_verify",
                     tenant="t1",
                     repo_slug="acme-sample",
                     phase="verify",
-                    why="Automated checks on exact head",
+                    why="Mechanical Verification on exact head",
                     evidence=evidence,
                     result=evidence["status"],
                 )
             client = _client(_load_plugin_api("factonio_test_repro_non_hook_fail"))
             body = client.get(f"{BASE}/cards?tenant=t1").json()
-            gates = {g["pr_number"]: g for g in body["workstreams"]["t1"]["deterministic_gates"]}
+            gates = {g["pr_number"]: g for g in body["workstreams"]["t1"]["mechanical_verifications"]}
             self.assertEqual(sorted(gates), [42, 43])
             gate = gates[42]
 
             self.assertEqual(gate["status"], "fail")
-            self.assertEqual(gate["local_layer_a"], "fail")
+            self.assertEqual(gate["mechanical_checks"], "fail")
             self.assertEqual(gate["counts"]["harness_passed"], 19)
             self.assertEqual(gate["counts"]["harness_total"], 19)
             self.assertNotIn("scripts_passed", gate["counts"])
             self.assertNotIn("scripts_run", gate["counts"])
-            self.assertEqual(gate.get("local_layer_a_failed"), ["cqs"])
+            self.assertEqual(gate.get("mechanical_checks_failed"), ["cqs"])
 
             old = gates[43]
             self.assertEqual(old["status"], "fail")
@@ -113,7 +113,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
             self.assertEqual(old["counts"]["harness_total"], 19)
             self.assertEqual(old["counts"].get("scripts_passed"), 1)
             self.assertEqual(old["counts"].get("scripts_run"), 2)
-            self.assertEqual(old.get("local_layer_a_failed"), ["scripts", "repo_clean"])
+            self.assertEqual(old.get("mechanical_checks_failed"), ["scripts", "repo_clean"])
 
 
 if __name__ == "__main__":  # pragma: no cover

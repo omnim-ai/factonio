@@ -47,9 +47,9 @@ from factonio import formal_verification as fv
 TOOL = PLUGIN_ROOT / "tools" / "formal_trace_check.py"
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
-PANEL_SYNC_COMMIT = "161e3bfb6fc16ddff6723ad8c6b4c912451975e4"
+PANEL_SYNC_COMMIT = "51aa571684c6ec9171dfe5fd655a278c941d59c8"
 FAST_PATH_CONFIG_REL = ".factonio/formal/fast_path_trace.json"
-FAST_PATH_SYNC_COMMIT = "e855f7d8254f0ed91f5b2f4d5ded3c9888f19bbe"
+FAST_PATH_SYNC_COMMIT = "51aa571684c6ec9171dfe5fd655a278c941d59c8"
 HAS_NPX = shutil.which("npx") is not None
 
 
@@ -124,8 +124,8 @@ ARTIFACTS = ("fast_path.qnt", "fast_path_broken.qnt", "fast_path_trace.json", "f
 # The env a CI step exports for the panel hook; it must never leak into the fast-path replay.
 CLEAN_ENV = {"FACTONIO_FORMAL_TRACE_JSONL": "", "FACTONIO_FAST_PATH_TRACE_JSONL": ""}
 FINAL_MODES = {
-    "earned_fast_path_skips_layer_b": ("fast_path", False),
-    "holdout_keeps_diff_fast_path_requires_layer_b": ("fast_path", True),
+    "earned_fast_path_skips_exploratory_checks": ("fast_path", False),
+    "holdout_keeps_diff_fast_path_requires_exploratory_checks": ("fast_path", True),
     "subflag_bad_and_high_rigor_escalate_to_full": ("full", True),
     "duplicate_hook_clears_rungs_and_escalates": ("full", True),
     "high_risk_file_escalates_even_when_glob_covered": ("full", True),
@@ -196,7 +196,7 @@ def _fast_path_jobs(inputs: dict[str, Path]) -> dict[str, tuple[tuple[str, ...],
         "fp_override": (replay, {**CLEAN_ENV, "FACTONIO_FAST_PATH_TRACE_JSONL": str(inputs["fast_path"])}),
         "fp_override_panel": (replay, {**CLEAN_ENV, "FACTONIO_FAST_PATH_TRACE_JSONL": str(inputs["panel"])}),
         "fp_broken": (("--spec", ".factonio/formal/fast_path_broken.qnt", "--module", "fast_path_broken"), CLEAN_ENV),
-        "fp_nonvacuity": (("--invariant", "never_skips_layer_b"), CLEAN_ENV),
+        "fp_nonvacuity": (("--invariant", "never_skips_exploratory_checks"), CLEAN_ENV),
     }
 
 
@@ -565,7 +565,7 @@ def _eligible(**over: Any) -> dict[str, Any]:
         "enabled": True, "rigor": "standard", "changed_files": ["validators.py", "formal_verification.py"],
         "pure_core_globs": ["validators.py", "vocabulary.py", "formal_verification.py"], "required_hooks": hooks,
         "hook_results": [{"name": n, "ok": True} for n in ("arch", "props", "lint")],
-        "layer_a_result": {"ran": True, "ok": True, "hooks_ok": True, "detail": "7 hooks"},
+        "mechanical_checks_result": {"ran": True, "ok": True, "hooks_ok": True, "detail": "7 hooks"},
         "holdout_scenarios": [], "has_ui": False,
         "formal_specs_in_sync": True, **over,
     }
@@ -610,7 +610,7 @@ _BAD_HOOK_EVIDENCE: dict[str, dict[str, Any]] = {
 class TestEarnedFastPath(unittest.TestCase):
     def test_covered_pure_core_change_earns_the_fast_path(self):
         res = fv.evaluate_verification_fast_path(**_eligible())
-        self.assertEqual((res["diff_mode"], res["blackbox_layer_a_required"], res["blackbox_layer_b_required"]),
+        self.assertEqual((res["diff_mode"], res["mechanical_checks_required"], res["exploratory_checks_required"]),
                          ("fast_path", True, False))
         self.assertEqual((res["diff_escalation_reasons"], res["blackbox_escalation_reasons"]), ([], []))
         self.assertEqual(res["covered_pure_core_files"], ["validators.py", "formal_verification.py"])
@@ -619,7 +619,7 @@ class TestEarnedFastPath(unittest.TestCase):
         self.assertTrue(res["fast_path_enabled"])
         self.assertIn(res["diff_mode"], fv.VERIFICATION_MODES)
 
-    def test_every_diff_escalation_forces_full_diff_and_layer_b(self):
+    def test_every_diff_escalation_forces_full_diff_and_exploratory_checks(self):
         triggers = {
             "disabled": {"enabled": False},
             "truthy enabled": {"enabled": 1},
@@ -654,57 +654,57 @@ class TestEarnedFastPath(unittest.TestCase):
             "optional rung only": {"required_hooks": [{"name": "arch", "kind": "architecture"},
                                                       {"name": "props", "kind": "property_test", "optional": True}]},
             "truthy ok": {"hook_results": [{"name": n, "ok": 1} for n in ("arch", "props", "lint")]},
-            "layer a missing": {"layer_a_result": None},
-            "layer a not run": {"layer_a_result": {"ran": False, "ok": True}},
-            "layer a failed": {"layer_a_result": {"ran": True, "ok": False}},
-            "layer a sub-flag": {"layer_a_result": {"ran": True, "ok": True, "hooks_ok": False}},
-            "legacy layer a sub-flag": {"layer_a_result": {"ran": True, "ok": True, "repo_clean": False}},
+            "layer a missing": {"mechanical_checks_result": None},
+            "layer a not run": {"mechanical_checks_result": {"ran": False, "ok": True}},
+            "layer a failed": {"mechanical_checks_result": {"ran": True, "ok": False}},
+            "layer a sub-flag": {"mechanical_checks_result": {"ran": True, "ok": True, "hooks_ok": False}},
+            "legacy layer a sub-flag": {"mechanical_checks_result": {"ran": True, "ok": True, "repo_clean": False}},
         }
         for label, over in triggers.items():
             res = fv.evaluate_verification_fast_path(**_eligible(**over))
             self.assertEqual(res["diff_mode"], "full", label)
             self.assertTrue(res["diff_escalation_reasons"], label)
-            self.assertTrue(res["blackbox_layer_a_required"], label)
-            self.assertTrue(res["blackbox_layer_b_required"], label)
+            self.assertTrue(res["mechanical_checks_required"], label)
+            self.assertTrue(res["exploratory_checks_required"], label)
 
-    def test_blackbox_escalation_requires_layer_b_but_keeps_the_diff_fast_path(self):
+    def test_blackbox_escalation_requires_exploratory_checks_but_keeps_the_diff_fast_path(self):
         for scenarios in (None, [{"executable": False}], [{"executable": True}], [{"executable": True}, {}],
                           [{"executable": "yes"}], "x"):
             res = fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=scenarios))
             self.assertEqual(res["diff_mode"], "fast_path", scenarios)
-            self.assertTrue(res["blackbox_layer_b_required"], scenarios)
+            self.assertTrue(res["exploratory_checks_required"], scenarios)
             self.assertTrue(res["blackbox_escalation_reasons"], scenarios)
         self.assertFalse(fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=[]))[
-            "blackbox_layer_b_required"])
+            "exploratory_checks_required"])
 
     def test_malformed_duplicate_or_conflicting_hook_evidence_escalates(self):
         for label, over in _BAD_HOOK_EVIDENCE.items():
             res = fv.evaluate_verification_fast_path(**_eligible(**over))
             self.assertEqual(res["diff_mode"], "full", label)
-            self.assertIs(res["blackbox_layer_b_required"], True, label)
+            self.assertIs(res["exploratory_checks_required"], True, label)
             self.assertTrue(res["diff_escalation_reasons"], label)
             self.assertEqual(res["active_rungs"], [], label)
         res = fv.evaluate_verification_fast_path(**_eligible(**_BAD_HOOK_EVIDENCE["conflicting results"]))
         self.assertIn("1 hook result(s) failed: lint", res["diff_escalation_reasons"])
         self.assertIn("duplicate hook result name(s): lint", res["diff_escalation_reasons"])
 
-    def test_malformed_holdout_scenario_or_layer_a_escalates(self):
+    def test_malformed_holdout_scenario_or_mechanical_checks_escalates(self):
         for scenarios in ([["executable"]], [None], [{}, "scenario-02"]):
             res = fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=scenarios))
             self.assertEqual(res["blackbox_escalation_reasons"], ["malformed holdout scenario entry"], scenarios)
-            self.assertIs(res["blackbox_layer_b_required"], True, scenarios)
+            self.assertIs(res["exploratory_checks_required"], True, scenarios)
         for scenarios in ([{"executable": 1}], [{"executable": None}], [{}]):
             res = fv.evaluate_verification_fast_path(**_eligible(holdout_scenarios=scenarios))
-            self.assertEqual(res["blackbox_escalation_reasons"], ["1 holdout scenario(s) require Layer B"], scenarios)
-            self.assertIs(res["blackbox_layer_b_required"], True, scenarios)
-        for layer_a in ({"ran": 1, "ok": True}, {"ran": True, "ok": "yes"}, {"ran": True, "ok": True, "x": None},
+            self.assertEqual(res["blackbox_escalation_reasons"], ["1 holdout scenario(s) require Exploratory Checks"], scenarios)
+            self.assertIs(res["exploratory_checks_required"], True, scenarios)
+        for mechanical_checks in ({"ran": 1, "ok": True}, {"ran": True, "ok": "yes"}, {"ran": True, "ok": True, "x": None},
                         [("ran", True)]):
-            res = fv.evaluate_verification_fast_path(**_eligible(layer_a_result=layer_a))
-            self.assertEqual((res["diff_mode"], res["blackbox_layer_b_required"]), ("full", True), layer_a)
+            res = fv.evaluate_verification_fast_path(**_eligible(mechanical_checks_result=mechanical_checks))
+            self.assertEqual((res["diff_mode"], res["exploratory_checks_required"]), ("full", True), mechanical_checks)
 
     def test_defaults_run_full_verification(self):
         res = fv.evaluate_verification_fast_path()
-        self.assertEqual((res["diff_mode"], res["blackbox_layer_a_required"], res["blackbox_layer_b_required"],
+        self.assertEqual((res["diff_mode"], res["mechanical_checks_required"], res["exploratory_checks_required"],
                           res["fast_path_enabled"]), ("full", True, True, False))
 
     def test_high_risk_categories_and_glob_semantics(self):
@@ -978,7 +978,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             res, diff, bb = self._spawn(home)
             self.assertNotIn("verification_mode", res)
             self.assertNotIn("## Verification Mode", diff.body)
-            self.assertNotIn("## Black-Box Execution Layers", bb.body)
+            self.assertNotIn("## Behavior Check Execution", bb.body)
             res_none, diff_none, bb_none = self._spawn(home, register=False, fast_path=None)
             self.assertNotIn("verification_mode", res_none)
             self.assertEqual((diff.body, bb.body), (diff_none.body, bb_none.body))
@@ -988,16 +988,16 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             evidence = _eligible(holdout_scenarios=[{"executable": False, "name": "secret-scenario"}])
             res, diff, bb = self._spawn(home, fast_path=evidence)
             mode = res["verification_mode"]
-            self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("fast_path", True))
+            self.assertEqual((mode["diff_mode"], mode["exploratory_checks_required"]), ("fast_path", True))
             self.assertIn("## Verification Mode\n- Diff mode: `fast_path`", diff.body)
             self.assertIn("Gate-Integrity + Intent", diff.body)
             for reason in mode["blackbox_escalation_reasons"]:
                 self.assertNotIn(reason, diff.body)
                 self.assertIn(reason, bb.body)
             self.assertNotIn("secret-scenario", diff.body + bb.body)
-            self.assertNotIn("Layer B", diff.body)
-            self.assertIn("## Black-Box Execution Layers\n- Layer A (Repository Harness Drive & deterministic hooks): "
-                          "required\n- Layer B (prose / exploratory scenarios): required", bb.body)
+            self.assertNotIn("Exploratory Checks", diff.body)
+            self.assertIn("## Behavior Check Execution\n- Mechanical Checks (Repository Harness Drive & deterministic hooks): "
+                          "required\n- Exploratory Checks (prose / exploratory scenarios): required", bb.body)
 
     def test_escalation_and_rigor_override(self):
         with isolated_hermes_home() as home:
@@ -1006,14 +1006,14 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             self.assertEqual(res["verification_mode"]["diff_mode"], "full")
             self.assertIn("- Diff mode: `full` (run the full Code Check)", diff.body)
             self.assertIn("Escalation: 1 high-risk file(s) touched (public_api)", diff.body)
-            self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
+            self.assertIn("Exploratory Checks (prose / exploratory scenarios): required", bb.body)
         with isolated_hermes_home() as home:
-            # A Layer A receipt naming holdout earns Layer B skipped, but never the deterministic single card.
+            # A Mechanical Checks receipt naming holdout earns Exploratory Checks skipped, but never the deterministic single card.
             leaky = {"ran": True, "ok": True, "detail": "holdout/s1.md"}
-            res, _, bb = self._spawn(home, fast_path=_eligible(layer_a_result=leaky))
-            self.assertEqual(res["verification_mode"]["blackbox_layer_b_required"], False)
-            self.assertEqual(res["blackbox_mode"], "layer_a_and_b")
-            self.assertIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
+            res, _, bb = self._spawn(home, fast_path=_eligible(mechanical_checks_result=leaky))
+            self.assertEqual(res["verification_mode"]["exploratory_checks_required"], False)
+            self.assertEqual(res["blackbox_mode"], "full")
+            self.assertIn("Exploratory Checks (prose / exploratory scenarios): skipped", bb.body)
         with isolated_hermes_home() as home:
             from factonio.orchestrator import spawn_verification_pair
             from tests._repo_fixtures import _register
@@ -1031,12 +1031,12 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
                 with self.subTest(label):
                     res, diff, bb = self._spawn(home, register=pr == 100, pr=pr, fast_path=_eligible(**over))
                     mode = res["verification_mode"]
-                    self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
+                    self.assertEqual((mode["diff_mode"], mode["exploratory_checks_required"]), ("full", True))
                     self.assertTrue(mode["diff_escalation_reasons"])
                     self.assertIn("- Diff mode: `full` (run the full Code Check)", diff.body)
                     self.assertNotIn("`fast_path`", diff.body)
-                    self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
-                    self.assertNotIn("Layer B (prose / exploratory scenarios): skipped", bb.body)
+                    self.assertIn("Exploratory Checks (prose / exploratory scenarios): required", bb.body)
+                    self.assertNotIn("Exploratory Checks (prose / exploratory scenarios): skipped", bb.body)
 
 
 class TestPanelConsensusManifestWiring(unittest.TestCase):
@@ -1096,8 +1096,8 @@ class TestFastPathTraceEmission(unittest.TestCase):
 
     def test_final_states_cover_escalation_and_earned_fast_path(self):
         final = {r["trace_id"]: r["state"] for r in _records()}
-        self.assertEqual({k: (v["diff_mode"], v["blackbox_layer_b_required"]) for k, v in final.items()}, FINAL_MODES)
-        self.assertTrue(all(v["blackbox_layer_a_required"] for v in final.values()))
+        self.assertEqual({k: (v["diff_mode"], v["exploratory_checks_required"]) for k, v in final.items()}, FINAL_MODES)
+        self.assertTrue(all(v["mechanical_checks_required"] for v in final.values()))
         dup = final["duplicate_hook_clears_rungs_and_escalates"]
         self.assertEqual((dup["active_rungs"], dup["hook_evidence_ok"], dup["missing_required_hook_count"]),
                          ([], False, 1))
@@ -1108,30 +1108,30 @@ class TestFastPathTraceEmission(unittest.TestCase):
 
     def test_states_are_the_real_evaluate_verification_fast_path_outputs(self):
         records = {r["trace_id"]: r for r in _records() if r["seq"] == 7}
-        earned = records["earned_fast_path_skips_layer_b"]["state"]
+        earned = records["earned_fast_path_skips_exploratory_checks"]["state"]
         real = fv.evaluate_verification_fast_path(
             enabled=True, rigor="standard", changed_files=["validators.py", "formal_verification.py"],
             pure_core_globs=["validators.py", "vocabulary.py", "formal_verification.py"],
             required_hooks=[{"name": "h1", "kind": "architecture", "optional": False},
                             {"name": "h2", "kind": "property_test", "optional": False}],
             hook_results=[{"name": "h1", "ok": True}, {"name": "h2", "ok": True}],
-            layer_a_result={"ran": True, "ok": True, "hooks_ok": True},
+            mechanical_checks_result={"ran": True, "ok": True, "hooks_ok": True},
             holdout_scenarios=[])
-        self.assertEqual({k: earned[k] for k in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",
-                                                 "blackbox_layer_b_required", "active_rungs")},
-                         {k: real[k] for k in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",
-                                               "blackbox_layer_b_required", "active_rungs")})
+        self.assertEqual({k: earned[k] for k in ("fast_path_enabled", "diff_mode", "mechanical_checks_required",
+                                                 "exploratory_checks_required", "active_rungs")},
+                         {k: real[k] for k in ("fast_path_enabled", "diff_mode", "mechanical_checks_required",
+                                               "exploratory_checks_required", "active_rungs")})
         init = _records()[0]["state"]
         default = fv.evaluate_verification_fast_path()
-        self.assertEqual((init["diff_mode"], init["fast_path_enabled"], init["blackbox_layer_b_required"]),
-                         (default["diff_mode"], default["fast_path_enabled"], default["blackbox_layer_b_required"]))
+        self.assertEqual((init["diff_mode"], init["fast_path_enabled"], init["exploratory_checks_required"]),
+                         (default["diff_mode"], default["fast_path_enabled"], default["exploratory_checks_required"]))
 
     def test_forged_trace_differs_from_real_code_only_in_the_claimed_outputs(self):
         forged = [json.loads(line) for line in (FORMAL / "fast_path_invalid_trace.jsonl").read_text(
             encoding="utf-8").splitlines()]
         self.assertEqual(len(forged), 7)
         last = forged[-1]["state"]
-        self.assertEqual((last["layer_a_status"], last["diff_mode"], last["blackbox_layer_b_required"]),
+        self.assertEqual((last["mechanical_checks_status"], last["diff_mode"], last["exploratory_checks_required"]),
                          ("subflag_bad", "fast_path", False))
         cfg = _fast_path_config()
         fv.parse_and_validate_trace("\n".join(json.dumps(r) for r in forged), allowed_events=cfg["event_actions"],

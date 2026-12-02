@@ -75,20 +75,20 @@ PANEL_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, str]], ...]], ...] 
 # results are: pass -> one passing result, fail -> one failing result, missing -> none, duplicate -> two passing.
 _STANDARD_GATE: dict[str, Any] = {"enable": True, "level": "standard", "ui_change": False, "specs_in_sync": True}
 FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], ...] = (
-    ("earned_fast_path_skips_layer_b", (
+    ("earned_fast_path_skips_exploratory_checks", (
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "pure_core"}),
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "property_test", "outcome": "pass"}),
-        ("set_layer_a", {"status": "passed"}),
+        ("set_mechanical_checks", {"status": "passed"}),
         ("set_holdouts", {"status": "none"}),
     )),
-    ("holdout_keeps_diff_fast_path_requires_layer_b", (
+    ("holdout_keeps_diff_fast_path_requires_exploratory_checks", (
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "pure_core"}),
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "formal_spec", "outcome": "pass"}),
-        ("set_layer_a", {"status": "passed"}),
+        ("set_mechanical_checks", {"status": "passed"}),
         ("set_holdouts", {"status": "none"}),
         ("set_holdouts", {"status": "has_holdouts"}),
     )),
@@ -98,9 +98,9 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "mutation", "outcome": "pass"}),
         ("set_holdouts", {"status": "none"}),
-        ("set_layer_a", {"status": "not_clean"}),
-        ("set_layer_a", {"status": "subflag_bad"}),
-        ("set_layer_a", {"status": "passed"}),
+        ("set_mechanical_checks", {"status": "not_clean"}),
+        ("set_mechanical_checks", {"status": "subflag_bad"}),
+        ("set_mechanical_checks", {"status": "passed"}),
         ("set_gate", {**_STANDARD_GATE, "level": "high"}),
         ("set_gate", {**_STANDARD_GATE, "level": "bogus"}),
         ("set_gate", {**_STANDARD_GATE, "ui_change": True, "specs_in_sync": False}),
@@ -108,7 +108,7 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
     ("duplicate_hook_clears_rungs_and_escalates", (
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "pure_core"}),
-        ("set_layer_a", {"status": "passed"}),
+        ("set_mechanical_checks", {"status": "passed"}),
         ("set_holdouts", {"status": "none"}),
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "property_test", "outcome": "missing"}),
@@ -119,7 +119,7 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
         ("set_files", {"scope": "uncovered"}),
         ("record_hook", {"kind": "architecture", "outcome": "pass"}),
         ("record_hook", {"kind": "mutation", "outcome": "pass"}),
-        ("set_layer_a", {"status": "passed"}),
+        ("set_mechanical_checks", {"status": "passed"}),
         ("set_holdouts", {"status": "none"}),
         ("set_gate", _STANDARD_GATE),
         ("set_files", {"scope": "high_risk"}),
@@ -135,7 +135,7 @@ FAST_PATH_FILES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "uncovered": (("orchestrator.py",), ("validators.py",)),
     "high_risk": ((".factonio/harness.json",), ("**",)),
 }
-FAST_PATH_LAYER_A: dict[str, Optional[dict[str, bool]]] = {
+FAST_PATH_MECHANICAL_CHECKS: dict[str, Optional[dict[str, bool]]] = {
     "not_run": None,
     "not_clean": {"ran": True, "ok": False},
     "subflag_bad": {"ran": True, "ok": True, "hooks_ok": False},
@@ -147,7 +147,7 @@ FAST_PATH_HOLDOUTS: dict[str, Optional[tuple[dict[str, str], ...]]] = {
 }
 _HOOK_RESULTS: dict[str, tuple[bool, ...]] = {"pass": (True,), "fail": (False,), "missing": (), "duplicate": (True, True)}
 _GATE_INPUTS = {"enable": "gate_enabled", "level": "rigor", "ui_change": "has_ui", "specs_in_sync": "formal_sync"}
-_SCALAR_EVENTS = {"set_files": ("scope", "file_scope"), "set_layer_a": ("status", "layer_a_status"),
+_SCALAR_EVENTS = {"set_files": ("scope", "file_scope"), "set_mechanical_checks": ("status", "mechanical_checks_status"),
                   "set_holdouts": ("status", "holdout_status")}
 
 
@@ -218,7 +218,7 @@ def emit_panel_traces() -> str:
 def _fast_path_inputs() -> dict[str, Any]:
     """The `evaluate_verification_fast_path` defaults, mirrored by `fast_path.qnt`'s `init`."""
     return {"gate_enabled": False, "rigor": "standard", "has_ui": False, "formal_sync": True, "file_scope": "none",
-            "outcomes": [], "hooks": [], "results": [], "layer_a_status": "not_run", "holdout_status": "unclassified"}
+            "outcomes": [], "hooks": [], "results": [], "mechanical_checks_status": "not_run", "holdout_status": "unclassified"}
 
 
 def _fast_path_hook_step(inputs: dict[str, Any], kind: str, outcome: str) -> None:
@@ -240,12 +240,12 @@ def _apply_fast_path_step(inputs: dict[str, Any], event: str, args: dict[str, An
 
 def _evaluate_fast_path(fv: types.ModuleType, inputs: dict[str, Any]) -> dict[str, Any]:
     changed, globs = FAST_PATH_FILES[inputs["file_scope"]]
-    layer_a = FAST_PATH_LAYER_A[inputs["layer_a_status"]]
+    mechanical_checks = FAST_PATH_MECHANICAL_CHECKS[inputs["mechanical_checks_status"]]
     holdouts = FAST_PATH_HOLDOUTS[inputs["holdout_status"]]
     result: dict[str, Any] = fv.evaluate_verification_fast_path(
         enabled=inputs["gate_enabled"], rigor=inputs["rigor"], changed_files=list(changed),
         pure_core_globs=list(globs), required_hooks=[dict(h) for h in inputs["hooks"]],
-        hook_results=[dict(r) for r in inputs["results"]], layer_a_result=None if layer_a is None else dict(layer_a),
+        hook_results=[dict(r) for r in inputs["results"]], mechanical_checks_result=None if mechanical_checks is None else dict(mechanical_checks),
         holdout_scenarios=None if holdouts is None else [dict(h) for h in holdouts],
         has_ui=inputs["has_ui"], formal_specs_in_sync=inputs["formal_sync"])
     return result
@@ -255,13 +255,13 @@ def _fast_path_state(inputs: dict[str, Any], result: dict[str, Any]) -> dict[str
     outcomes = inputs["outcomes"]
     return {
         **{key: inputs[key] for key in ("gate_enabled", "rigor", "has_ui", "formal_sync", "file_scope",
-                                        "layer_a_status", "holdout_status")},
+                                        "mechanical_checks_status", "holdout_status")},
         "hook_count": len(outcomes),
         "hook_evidence_ok": all(o in ("pass", "missing") for o in outcomes),
         "missing_required_hook_count": outcomes.count("missing"),
         "active_rungs": list(result["active_rungs"]),
-        **{key: result[key] for key in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",
-                                        "blackbox_layer_b_required")},
+        **{key: result[key] for key in ("fast_path_enabled", "diff_mode", "mechanical_checks_required",
+                                        "exploratory_checks_required")},
     }
 
 

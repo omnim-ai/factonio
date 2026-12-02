@@ -1,4 +1,4 @@
-"""Black-box Layer A: the deterministic Repository checks plus a read-only, barrier-safe hidden scenario inventory."""
+"""Mechanical Checks: the deterministic Repository checks plus a read-only, barrier-safe hidden scenario inventory."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from .schema import (
 )
 
 
-LAYER_A_MAX_ENTRIES = 200
+MECHANICAL_CHECKS_MAX_ENTRIES = 200
 
 
 def parallel_hooks_kwargs(checker: Any) -> dict[str, Any]:
@@ -42,7 +42,7 @@ def parallel_hooks_kwargs(checker: Any) -> dict[str, Any]:
 def validate_scenario_dir(holdout_dir: Any) -> Path:
     """The resolved scenario directory; ``ValueError`` (never naming the path) unless it is a real directory."""
     if isinstance(holdout_dir, bool) or not isinstance(holdout_dir, (str, os.PathLike)) or not str(holdout_dir).strip():
-        raise ValueError("run-layer-a requires a non-empty scenario directory path")
+        raise ValueError("run-mechanical-checks requires a non-empty scenario directory path")
     raw = Path(holdout_dir).expanduser()
     if raw.is_symlink() or not raw.is_dir():
         raise ValueError("the scenario directory must be an existing real directory (not a symlink or a file)")
@@ -125,7 +125,7 @@ def resolve_holdout_scope(holdout_dir: str | Path, *, unit: Optional[str] = None
 
 def walk_scenarios(top: Path) -> tuple[list[str], list[str]]:
     """Sorted relative POSIX paths of the regular files under ``top`` (no symlinks followed, at most
-    `LAYER_A_MAX_ENTRIES` entries) and barrier-safe errors for symlinks, special or unreadable entries."""
+    `MECHANICAL_CHECKS_MAX_ENTRIES` entries) and barrier-safe errors for symlinks, special or unreadable entries."""
     files: list[str] = []
     errors: list[str] = []
     walk_errors: list[OSError] = []
@@ -135,8 +135,8 @@ def walk_scenarios(top: Path) -> tuple[list[str], list[str]]:
         sub = os.path.relpath(dirpath, top).replace(os.sep, "/")
         prefix = "" if sub == "." else f"{sub}/"
         seen += len(dirnames) + len(filenames)
-        if seen > LAYER_A_MAX_ENTRIES:
-            return files, [*errors, f"scenario directory exceeds {LAYER_A_MAX_ENTRIES} entries"]
+        if seen > MECHANICAL_CHECKS_MAX_ENTRIES:
+            return files, [*errors, f"scenario directory exceeds {MECHANICAL_CHECKS_MAX_ENTRIES} entries"]
         kinds = {n: scenario_entry_kind(os.path.join(dirpath, n)) for n in [*dirnames, *filenames]}
         bad = sum(1 for kind in kinds.values() if kind == "bad")
         if bad:
@@ -185,7 +185,7 @@ def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
 
 def hook_evidence(chk: dict[str, Any], *, timings: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """``(required_hooks, hook_results)`` fast-path evidence from a `check_harness` result; with ``timings`` (the
-    Phase 3a receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known."""
+    Mechanical Verification receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known."""
     required = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in (chk.get("hooks") or [])
                 if isinstance(h, dict) and not h.get("optional", False) and h.get("name") and h.get("kind")]
     results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {})}
@@ -200,7 +200,7 @@ def _hook_timing(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
-    """Timed ``{name, ok, kind, duration_s, timeout_s}`` of every executed optional hook (the Phase 3a receipt's
+    """Timed ``{name, ok, kind, duration_s, timeout_s}`` of every executed optional hook (the Mechanical Verification receipt's
     ``optional_hook_results``): display-only, kept out of ``hook_results`` so they never gate or earn a fast path."""
     return [{"name": r["name"], "ok": bool(r.get("ok")), **_hook_timing(r)}
             for r in ((chk.get("hook_results") or {}).get("results") or [])
@@ -215,7 +215,7 @@ def public_error(text: str, hidden: tuple[str, ...]) -> str:
 
 def _inventory(holdout_dir: Optional[str | Path], unit: Optional[str]
                ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
-    """``(holdout_scenarios, hidden)``: the read-only prose inventory, or ``None`` (unclassified, so Layer B is
+    """``(holdout_scenarios, hidden)``: the read-only prose inventory, or ``None`` (unclassified, so Exploratory Checks are
     required) without a directory or when the unit scope or the walk fails. ``ValueError`` on an invalid directory."""
     if holdout_dir is None:
         return None, ()
@@ -229,7 +229,7 @@ def _inventory(holdout_dir: Optional[str | Path], unit: Optional[str]
     return (None if errors else scenarios), hidden
 
 
-def run_blackbox_layer_a(
+def run_mechanical_checks(
     repo_spec: str,
     *,
     holdout_dir: Optional[str | Path] = None,
@@ -237,7 +237,7 @@ def run_blackbox_layer_a(
     timeout: int = DEFAULT_HOOK_TIMEOUT,
     unit: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Deterministic, zero-LLM Black-Box Layer A: `check_harness` (schema, Doctor, every hook, CQS, formal specs,
+    """Deterministic, zero-LLM Mechanical Checks: `check_harness` (schema, Doctor, every hook, CQS, formal specs,
     ``base_ref`` gate loosening). Nothing in ``holdout_dir`` is ever executed.
 
     The optional ``holdout_dir`` is only listed read-only (`resolve_holdout_scope` + `walk_scenarios`, scoped to
@@ -245,7 +245,7 @@ def run_blackbox_layer_a(
     no directory, an unresolvable unit scope or a walk error leaves it ``None`` (unclassified), which always requires
     Behavior Check without failing the Repository checks. The result carries ``unit`` only when scoped.
 
-    The receipt is barrier-safe: no path, file name or scenario prose reaches any field. ``layer_a_result`` and
+    The receipt is barrier-safe: no path, file name or scenario prose reaches any field. ``mechanical_checks_result`` and
     ``holdout_scenarios`` / ``required_hooks`` / ``hook_results`` / ``formal_specs_in_sync`` are the
     `spawn_verification_pair(fast_path=...)` evidence. ``ValueError`` on an invalid timeout, unit or directory."""
     validate_timeout(timeout)
@@ -264,7 +264,7 @@ def run_blackbox_layer_a(
         **{k: flags[k] for k in ("doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")},
         "required_hooks": required_hooks,
         "hook_results": hook_results,
-        "layer_a_result": {"ran": True, "ok": ok, **flags},
+        "mechanical_checks_result": {"ran": True, "ok": ok, **flags},
         "holdout_scenarios": scenarios,
         "errors": [public_error(str(e), hidden) for e in chk.get("errors") or []],
         **({} if clean_unit is None else {"unit": clean_unit}),

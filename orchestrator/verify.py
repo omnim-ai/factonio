@@ -1,4 +1,4 @@
-"""Phase 3b Verify orchestration: standard Verify pairs and high-rigor panels."""
+"""AI Verification Verify orchestration: standard Verify pairs and high-rigor panels."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..store_kanban import resolve_calling_session_id
 from ..trail import record_transition, scrub_public
 from ..validators import is_full_sha
-from ..verification import BLACKBOX_MODE_LAYER_A_AND_B, BLACKBOX_MODE_LAYER_A_DETERMINISTIC, valid_layer_a_receipt
+from ..verification import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
     has_design_artifacts,
@@ -40,19 +40,19 @@ from .verify_cards import (
     verify_models,
     verify_task_ids,
 )
-from .phase3a import p3a_blocked, p3a_spawn_inputs, p3a_spawned, p3a_summary, phase_3a_sections
+from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 
 
-def scrub_layer_a_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """The fast-path `layer_a_result` as a public-safe receipt, or ``None`` unless it is clean and passing."""
-    raw = fast_path.get("layer_a_result") if isinstance(fast_path, Mapping) else None
-    if not isinstance(raw, Mapping) or not valid_layer_a_receipt(raw):
+def scrub_mechanical_checks_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """The fast-path `mechanical_checks_result` as a public-safe receipt, or ``None`` unless it is clean and passing."""
+    raw = fast_path.get("mechanical_checks_result") if isinstance(fast_path, Mapping) else None
+    if not isinstance(raw, Mapping) or not valid_mechanical_checks_receipt(raw):
         return None
     receipt = scrub_public(dict(raw))
-    return receipt if valid_layer_a_receipt(receipt) else None
+    return receipt if valid_mechanical_checks_receipt(receipt) else None
 
 
-def deterministic_layer_a(
+def mechanical_only_receipt(
     panel: Optional[dict[str, Any]], rigor: str, mode: Optional[dict[str, Any]], fast_path: Optional[Mapping[str, Any]],
     head_sha: Any,
 ) -> Optional[dict[str, Any]]:
@@ -60,11 +60,11 @@ def deterministic_layer_a(
     The target must be bound to a full ``head_sha`` (stamped on the Diff card), so a PR without one keeps both."""
     if panel is not None or rigor != "standard" or mode is None or not is_full_sha(head_sha):
         return None
-    if mode["diff_mode"] != "fast_path" or mode["blackbox_layer_b_required"] is not False:
+    if mode["diff_mode"] != "fast_path" or mode["exploratory_checks_required"] is not False:
         return None
     if mode["diff_escalation_reasons"] or mode["blackbox_escalation_reasons"]:
         return None
-    return scrub_layer_a_receipt(fast_path)
+    return scrub_mechanical_checks_receipt(fast_path)
 
 
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
@@ -98,7 +98,7 @@ def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: 
     """Everything both card bodies, the `spawn_verify` row and the result share for one verification target."""
     full_repo, repo_path = str(repo["repo"]), str(repo["path"])
     pr_ref = f"{full_repo}@{local['branch']}" if local else f"{full_repo}#{pr}"
-    stamps = phase_3a_sections(gate)
+    stamps = mechanical_verify_sections(gate)
     proven = bool(stamps[0]) and mapping_or_empty((gate or {}).get("receipt")).get("harness_present") is True
     hint_section, harness_section = verify_harness_hint(repo_path, local, run_hint, proven)
     target_why = (
@@ -123,8 +123,8 @@ def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: 
         "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
         "target_why": target_why,
         "unit": unit,
-        "p3a_stamps": stamps,
-        "p3a_evidence": {"phase_3a_decision_id": gate.get("decision_id"), "phase_3a": p3a_summary(gate)} if gate else {},
+        "mv_stamps": stamps,
+        "mv_evidence": {"mechanical_verify_decision_id": gate.get("decision_id"), "mechanical_verify": mv_summary(gate)} if gate else {},
         "diff_forge": diff_forge_kwargs(repo),
         "common": {
             "full_repo": full_repo,
@@ -170,7 +170,7 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
         phase="verify",
         card_id=ctx["impl_card_id"] or "",
         why=why,
-        evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("p3a_evidence", {}),
+        evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                   "harness_present": ctx["harness_present"],
                   **acceptance_result(ctx["acceptance_path"]), **unit_field(ctx.get("unit"))},
         result="spawned",
@@ -185,17 +185,17 @@ LANE_MODEL_KEYS = ("code_model", "behavior_model", "diff_model", "blackbox_model
 
 def blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
     if receipt is None:
-        return {"blackbox_card_id": bb_id, "blackbox_mode": BLACKBOX_MODE_LAYER_A_AND_B}
-    return {"blackbox_card_id": None, "blackbox_mode": BLACKBOX_MODE_LAYER_A_DETERMINISTIC, "layer_a_receipt": receipt}
+        return {"blackbox_card_id": bb_id, "blackbox_mode": BEHAVIOR_CHECK_MODE_FULL}
+    return {"blackbox_card_id": None, "blackbox_mode": BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, "mechanical_checks_receipt": receipt}
 
 
 def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                           receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """One Code Check + Behavior Check pair, or only Code Check when a deterministic Layer A ``receipt`` replaces it."""
+    """One Code Check + Behavior Check pair, or only Code Check when a Mechanical Checks ``receipt`` replaces it."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     diff_suffix, bb_suffix = mode_sections(mode)
-    diff_suffix, bb_suffix = ctx["p3a_stamps"][0] + diff_suffix, ctx["p3a_stamps"][1] + bb_suffix
+    diff_suffix, bb_suffix = ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix
     diff_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_diff")
     bb_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_blackbox")
     bb_id: Optional[str] = None
@@ -292,7 +292,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
 
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
     diff_suffix, bb_suffix = mode_sections(mode)
-    suffixes = (ctx["p3a_stamps"][0] + diff_suffix, ctx["p3a_stamps"][1] + bb_suffix)
+    suffixes = (ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
     bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
     require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
     with connect_closing(board=ctx["board"]) as conn:
@@ -349,20 +349,20 @@ def spawn_verification_pair(
     board: Optional[str] = None,
     fast_path: Optional[Mapping[str, Any]] = None,
     gate_verify_on_ci: Optional[str] = None,
-    deterministic_only: bool = False,
+    mechanical_only: bool = False,
     has_ui: Optional[bool] = None,
-    run_layer_a_fn: Any = None,
+    run_mechanical_checks_fn: Any = None,
     pr_gate_fn: Any = None,
     unit: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Run the Phase 3a deterministic gate, then spawn isolated parallel Verification cards (Diff + Black-Box).
+    """Run the Mechanical Verification, then spawn isolated parallel Verification cards (Diff + Black-Box).
 
-    Phase 3a (`run_deterministic_verify`: zero LLM, synchronous, fail closed) always runs or reuses a passing
-    ``head_sha``-pinned ``deterministic_verify`` receipt first, for every rigor and target. ``deterministic_only``
+    Mechanical Verification (`run_mechanical_verify`: zero LLM, synchronous, fail closed) always runs or reuses a passing
+    ``head_sha``-pinned ``mechanical_verify`` receipt first, for every rigor and target. ``mechanical_only``
     returns its result without creating any card. A ``fail`` or ``pending`` gate creates **zero** cards and returns
-    ``ok: False``, ``blocked_by: "deterministic_gate"``, ``phase_3a_status``, ``phase_3a_receipt``,
-    ``phase_3a_reasons`` and ``public_errors``. On ``pass`` every Diff and
-    Black-Box card carries a `## Phase 3a Deterministic Gate Receipt` section (pinned ``head_sha``, receipt id, proven
+    ``ok: False``, ``blocked_by: "mechanical_verification"``, ``mechanical_verify_status``, ``mechanical_verify_receipt``,
+    ``mechanical_verify_reasons`` and ``public_errors``. On ``pass`` every Diff and
+    Black-Box card carries a `## Mechanical Verification Receipt` section (pinned ``head_sha``, receipt id, proven
     checks, do-not-re-run instruction) and, unless the caller passes ``fast_path``, the earned fast path is derived
     from the receipt.
 
@@ -380,16 +380,16 @@ def spawn_verification_pair(
 
     ``fast_path`` (or the receipt-derived evidence) feeds `formal_verification.evaluate_verification_fast_path`
     (evaluated at the effective rigor): Diff cards get a `## Verification Mode` section, Black-Box cards a
-    `## Black-Box Execution Layers` section (Layer A always required), and the result is returned as
-    ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Layer B skipped, no
-    escalation reason and a clean passing Layer A receipt, only the Diff card is created: the result and the
-    `spawn_verify` row carry ``blackbox_mode: layer_a_deterministic``, ``verify_behavior_task_id`` /
+    `## Behavior Check Execution` section (Mechanical Checks always required), and the result is returned as
+    ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Exploratory Checks skipped, no
+    escalation reason and a clean passing Mechanical Checks receipt, only the Diff card is created: the result and the
+    `spawn_verify` row carry ``blackbox_mode: mechanical_only``, ``verify_behavior_task_id`` /
     ``verify_blackbox_task_id`` /
-    ``blackbox_card_id`` ``None`` and the scrubbed ``layer_a_receipt``. Otherwise ``blackbox_mode`` is
-    ``layer_a_and_b``.
+    ``blackbox_card_id`` ``None`` and the scrubbed ``mechanical_checks_receipt``. Otherwise ``blackbox_mode`` is
+    ``full``.
 
     ``unit`` (validated before any side effect) stamps ``- Unit:`` on every Diff and Black-Box card and is returned
-    and recorded in the ``spawn_verify`` row additively. It also scopes Phase 3a and points every Black-Box card's
+    and recorded in the ``spawn_verify`` row additively. It also scopes Mechanical Verification and points every Black-Box card's
     hidden scenario directory at ``holdout/<unit>`` when that directory exists (Diff cards stay holdout-blind).
     """
     clean_unit = optional_unit(unit)
@@ -404,29 +404,29 @@ def spawn_verification_pair(
     if fast_path is not None:
         verification_mode(fast_path, effective_rigor)
     panel: Optional[dict[str, Any]] = None
-    if effective_rigor == "high" and not deterministic_only:
+    if effective_rigor == "high" and not mechanical_only:
         panel = resolve_verify_panel(repo_slug=slug, override=panel_models)
         if not panel["valid"]:
             raise ValueError(panel["warning"])
     ui = has_ui if has_ui is not None else (True if has_design_artifacts(tenant) else None)
-    gate = facade().run_deterministic_verify(
+    gate = facade().run_mechanical_verify(
         repo_spec, tenant, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
-        rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_layer_a_fn=run_layer_a_fn,
+        rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_mechanical_checks_fn=run_mechanical_checks_fn,
         pr_gate_fn=pr_gate_fn, unit=clean_unit,
     )
-    if deterministic_only:
-        extra = {} if gate["ok"] else {"blocked_by": "deterministic_gate"}
-        return {**gate, **extra, "deterministic_only": True, "phase_3a_decision_id": gate["decision_id"],
-                "phase_3a_receipt": gate["receipt"], "phase_3a_reasons": list(gate["reasons"]),
+    if mechanical_only:
+        extra = {} if gate["ok"] else {"blocked_by": "mechanical_verification"}
+        return {**gate, **extra, "mechanical_only": True, "mechanical_verify_decision_id": gate["decision_id"],
+                "mechanical_verify_receipt": gate["receipt"], "mechanical_verify_reasons": list(gate["reasons"]),
                 "spawned_cards": [], **verify_task_ids(None, None)}
     if not gate["ok"]:
-        return p3a_blocked(gate)
+        return mv_blocked(gate)
     pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
-    mode, evidence = p3a_spawn_inputs(gate, fast_path, effective_rigor)
+    mode, evidence = mv_spawn_inputs(gate, fast_path, effective_rigor)
     ctx = verify_context(repo, tenant, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
                          unit=clean_unit)
     if panel is not None:
-        return p3a_spawned(spawn_panel_verify(ctx, panel, mode), gate)
-    receipt = deterministic_layer_a(panel, effective_rigor, mode, evidence, pinned)
-    return p3a_spawned(spawn_standard_verify(ctx, mode, receipt), gate)
+        return mv_spawned(spawn_panel_verify(ctx, panel, mode), gate)
+    receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
+    return mv_spawned(spawn_standard_verify(ctx, mode, receipt), gate)

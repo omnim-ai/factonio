@@ -1,4 +1,4 @@
-"""Phase 3a local runner: the zero-LLM deterministic gate on a throwaway private alternates-backed clone of an exact
+"""Mechanical Verification local runner: the zero-LLM Mechanical Verification on a throwaway private alternates-backed clone of an exact
 commit."""
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..validators import validate_full_sha
-from .layer_a import (
+from .mechanical_checks import (
     classify_scenarios,
     harness_flags,
     hook_evidence,
@@ -49,7 +49,7 @@ from .schema import (
     validate_timeout,
 )
 
-_SKIPPED_LAYER_A: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
+_SKIPPED_MECHANICAL_CHECKS: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 _HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
 _STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
                        *(("-c", "core.filemode=true") if os.name == "posix" else ()))
@@ -59,7 +59,7 @@ _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
     ("diff", "--cached", "--name-only", "-z", "HEAD", "--"),
     ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--", HARNESS_DIR_NAME),
 )
-_FAILED_CLOSED = "Phase 3a failed closed before Doctor, hooks and CQS"
+_FAILED_CLOSED = "Mechanical Verification failed closed before Doctor, hooks and CQS"
 _NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 PathSpellings = tuple[str, ...]
 MAX_SUBMODULE_SCAN = 50
@@ -93,7 +93,7 @@ def _scenarios(holdout_dir: Any, *, unit: Optional[str] = None
                ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
     """``(scenarios, hidden)`` from a read-only listing (nothing is executed): an absent directory has no
     scenarios (``[]``); an invalid directory, an unresolvable ``unit`` scope (`resolve_holdout_scope`) or a walk error
-    is unclassified (``None``, so Behavior Check is required) and never fails Phase 3a itself."""
+    is unclassified (``None``, so Behavior Check is required) and never fails Mechanical Verification itself."""
     if holdout_dir is None or not os.path.lexists(os.path.expanduser(str(holdout_dir))):
         return [], ()
     hidden = tuple(dict.fromkeys([str(holdout_dir), str(Path(holdout_dir).expanduser())]))
@@ -114,7 +114,7 @@ def _unpinned_result(root: Path, scenarios: Optional[list[dict[str, Any]]], why:
     harness_present = bool(discover_harness(root).get("present"))
     result = _base_result(harness_present=False, scenarios=scenarios)
     if harness_present:
-        result["local_layer_a"] = {**_SKIPPED_LAYER_A, "status": "fail", "ok": False}
+        result["mechanical_checks"] = {**_SKIPPED_MECHANICAL_CHECKS, "status": "fail", "ok": False}
         result["public_errors"] = [why]
         result["harness_present"] = True
         result["formal_spec"] = {"status": "fail", "in_sync": False, "checked": False, "errors": []}
@@ -124,7 +124,7 @@ def _unpinned_result(root: Path, scenarios: Optional[list[dict[str, Any]]], why:
 def _pin_failure(root: Path, scenarios: Optional[list[dict[str, Any]]], why: str) -> dict[str, Any]:
     """A real git checkout whose exact commit could not be checked out: always ``fail``, harness or not."""
     result = _base_result(harness_present=bool(discover_harness(root).get("present")), scenarios=scenarios)
-    result["local_layer_a"] = {**_SKIPPED_LAYER_A, "status": "fail", "ok": False}
+    result["mechanical_checks"] = {**_SKIPPED_MECHANICAL_CHECKS, "status": "fail", "ok": False}
     result["public_errors"] = [why]
     result["formal_spec"] = {"status": "fail", "in_sync": False, "checked": False, "errors": []}
     return result
@@ -134,7 +134,7 @@ def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, An
     return {
         "ran": False,
         "harness_present": harness_present,
-        "local_layer_a": dict(_SKIPPED_LAYER_A),
+        "mechanical_checks": dict(_SKIPPED_MECHANICAL_CHECKS),
         "formal_spec": {"status": "skipped", "in_sync": True, "checked": False, "hook_count": 0, "stale_count": 0,
                         "errors": []},
         "gate_loosening": {"checked": False, "loosened": False, "findings": []},
@@ -203,15 +203,15 @@ def format_git_advisory_hints(advisories: Mapping[str, Any]) -> list[str]:
     hints: list[str] = []
     uninit = _sorted_strs(advisories.get("uninitialized_submodules"))
     if uninit:
-        hints.append(f"Git submodules are not initialized in the offline Phase 3a clone ({_preview(uninit)}): "
-                     "Phase 3a never fetches submodules, so vendor what the failing check needs or make the check "
+        hints.append(f"Git submodules are not initialized in the offline Mechanical Verification clone ({_preview(uninit)}): "
+                     "Mechanical Verification never fetches submodules, so vendor what the failing check needs or make the check "
                      "and setup_command tolerate empty submodule directories.")
     lfs = _sorted_strs(advisories.get("lfs_pointer_paths"))
     if lfs:
         count = _pointer_count(advisories.get("lfs_pointer_count"), lfs)
         at_least = "at least " if advisories.get("lfs_scan_truncated") is True else ""
-        hints.append(f"{at_least}{count} tracked file(s) are unsmudged Git LFS pointers in the offline Phase 3a clone "
-                     f"({_preview(lfs)}): Phase 3a never runs git lfs pull, so keep files the failing check reads "
+        hints.append(f"{at_least}{count} tracked file(s) are unsmudged Git LFS pointers in the offline Mechanical Verification clone "
+                     f"({_preview(lfs)}): Mechanical Verification never runs git lfs pull, so keep files the failing check reads "
                      "out of LFS or make the check and setup_command skip LFS assets.")
     return hints
 
@@ -371,7 +371,7 @@ def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, st
     a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. The temp dir is returned
     even when ``ok`` is False, so the caller rolls back the partial clone."""
     base_ref, base_sha, base_sym = base
-    tmp = Path(tempfile.mkdtemp(prefix="factonio-phase3a-wt-"))
+    tmp = Path(tempfile.mkdtemp(prefix="factonio-mechanical-verify-wt-"))
     wt = tmp / "wt"
     if not (_clone_git([*_NO_HOOKS, "init", "-q", f"--object-format={_object_format(root)}", "--", str(wt)], tmp, 60)
             and _borrow_objects(common_dir, wt / ".git")
@@ -565,7 +565,7 @@ def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> 
 
 def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gate: dict[str, Any]) -> dict[str, Any]:
     """Fail closed before Doctor, hooks and CQS, still reporting what setup loosened (read-only)."""
-    result["local_layer_a"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
+    result["mechanical_checks"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
     result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
     result["gate_loosening"] = gate
     result["public_errors"] = [public_error(why, hidden), *(gate["findings"] if gate["loosened"] else [])]
@@ -584,11 +584,11 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
                      scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
                      worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
     """`_run_checks` plus the ``git_advisories`` of the pristine checkout (inspected before any repository command
-    runs); their remediation hints are appended to ``public_errors`` only when Phase 3a already failed."""
+    runs); their remediation hints are appended to ``public_errors`` only when Mechanical Verification already failed."""
     advisories = _detect_git_advisories(work)
     result = _run_checks(root, work, sha, refs, scenario_info, worktree_paths, progress_cb)
     result["git_advisories"] = advisories
-    if result["local_layer_a"]["ok"] is not True and result["public_errors"]:
+    if result["mechanical_checks"]["ok"] is not True and result["public_errors"]:
         result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *advisories["hints"]]))
     return result
 
@@ -623,11 +623,11 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
         result["gate_loosening"].update(loosened=True, findings=[*result["gate_loosening"]["findings"], moved])
     ok = all(flags.values()) and not result["public_errors"]
     status = "skipped" if not flags and not result["public_errors"] else "pass" if ok else "fail"
-    result["local_layer_a"] = {"status": status, "ran": True, "ok": ok, **flags}
+    result["mechanical_checks"] = {"status": status, "ran": True, "ok": ok, **flags}
     return result
 
 
-def run_phase_3a_local(
+def run_mechanical_verify_local(
     repo_spec: str,
     *,
     head_sha: Optional[str] = None,
@@ -637,7 +637,7 @@ def run_phase_3a_local(
     unit: Optional[str] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> dict[str, Any]:
-    """Phase 3a local checks of exactly ``head_sha`` in a throwaway private clone of the registered checkout.
+    """Mechanical Verification local checks of exactly ``head_sha`` in a throwaway private clone of the registered checkout.
 
     The clone (a `git init` repository borrowing the registered git common dir's objects through
     ``objects/info/alternates`` plus its ``shallow`` list, hooks disabled, detached at ``head_sha``, ``base_ref``
@@ -649,14 +649,14 @@ def run_phase_3a_local(
     ``base_ref`` (so a harness removed since the base fails closed). In a git checkout an unset, invalid or unresolvable ``base_ref`` always fails closed,
     before any harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Nothing in
     ``holdout_dir`` is ever executed: it is only listed read-only into opaque ``scenario-NN`` prose labels (``None``
-    when unclassifiable, which requires Behavior Check). Returns `formal_verification.build_deterministic_verify_evidence`
+    when unclassifiable, which requires Behavior Check). Returns `formal_verification.build_mechanical_verify_evidence`
     keyword fields; ``public_errors``, ``gate_loosening.findings`` and ``formal_spec.errors`` never name hidden
     scenarios or the temp clone. In a git checkout a missing ``head_sha``, an unavailable commit or a failed clone,
     checkout or base pin always fails closed. Only a non-git checkout cannot be pinned: ``skipped`` without a harness,
     else ``fail``. ``unit`` (validated first, before any repo, git or disk access) scopes the inventory to
     ``holdout_dir/<unit>/`` via `resolve_holdout_scope`.
     ``progress_cb`` (optional, best effort) receives the public per-hook progress events of `run_harness_hooks`; a run
-    that checked out the commit records its monotonic wall ``duration_s`` on ``local_layer_a``.
+    that checked out the commit records its monotonic wall ``duration_s`` on ``mechanical_checks``.
     """
     clean_unit = optional_unit_slug(unit)
     validate_timeout(timeout)
@@ -665,7 +665,7 @@ def run_phase_3a_local(
     scenarios = scenario_info[0]
     is_git = _git_toplevel(root)
     if head_sha is None:
-        why = "head_sha is required to pin Phase 3a to an exact commit"
+        why = "head_sha is required to pin Mechanical Verification to an exact commit"
         return (_pin_failure if is_git else _unpinned_result)(root, scenarios, why)
     sha = validate_full_sha(head_sha, "head_sha")
     if not is_git:
@@ -676,7 +676,7 @@ def run_phase_3a_local(
     base_sha = resolve_commit(root, ref) if ref else None
     if ref is None or base_sha is None:
         why = (f"base_unresolved: base ref {base_ref or '(none)'!r} cannot be resolved in the checkout, so gate "
-               f"loosening cannot be checked against the base; Phase 3a fails closed")
+               f"loosening cannot be checked against the base; Mechanical Verification fails closed")
         return _pin_failure(root, scenarios, why)
     common_dir = git_common_dir(root)
     if common_dir is None:
@@ -692,10 +692,10 @@ def run_phase_3a_local(
                                   progress_cb)
     finally:
         cleaned = _remove_checkout(tmp)
-    result["local_layer_a"]["duration_s"] = round(time.monotonic() - started, 3)
+    result["mechanical_checks"]["duration_s"] = round(time.monotonic() - started, 3)
     if not cleaned:
-        result["public_errors"].append("Phase 3a worktree cleanup failed.")
-        result["local_layer_a"].update(status="fail", ok=False)
+        result["public_errors"].append("Mechanical Verification worktree cleanup failed.")
+        result["mechanical_checks"].update(status="fail", ok=False)
     return _scrub_worktree_paths(result, worktree_paths, scenario_info[1])
 
 

@@ -7,7 +7,7 @@ append-only, enforced by SQLite triggers; a correction is a new row whose
 `metric_snapshots` time series, so factory KPIs survive `kanban.db` archival or reset.
 
 This package is the public facade over `store` (schema, migration, locking, retry budget),
-`decisions`, `audit`, `snapshots`, `recall`, `render` and `live_progress` (atomic live Phase 3a progress
+`decisions`, `audit`, `snapshots`, `recall`, `render` and `live_progress` (atomic live Mechanical Verification progress
 snapshots outside `trail.db`). It is also the single home of every
 patchable seam: the submodules look `_connect`, `_open`, `_open_trail_ro`, `log_decision`,
 `trail_db_path`, `audit_trail_evidence` and the `_BUSY_TIMEOUT_MS` / `_DURABLE_DEADLINE_S` /
@@ -70,8 +70,8 @@ from ..vocabulary import (  # re-exports: barrier helpers and trail vocabularies
 from .audit import audit_trail_evidence as audit_trail_evidence
 from .decisions import (
     MAX_QUERY_CHARS as MAX_QUERY_CHARS,
-    deterministic_verify_from_trail as deterministic_verify_from_trail,
-    find_deterministic_verify_receipt as find_deterministic_verify_receipt,
+    mechanical_verify_from_trail as mechanical_verify_from_trail,
+    find_mechanical_verify_receipt as find_mechanical_verify_receipt,
     get_decision as get_decision,
     log_decision as log_decision,
     logger as logger,
@@ -171,8 +171,8 @@ __all__ = [
     "audit_trail_evidence",
     "best_effort",
     "contains_holdout_reference",
-    "deterministic_verify_from_trail",
-    "find_deterministic_verify_receipt",
+    "mechanical_verify_from_trail",
+    "find_mechanical_verify_receipt",
     "flatten_metrics",
     "fold_text",
     "fold_text_plain",

@@ -28,7 +28,7 @@ from .harness import (
     check_harness,
     prove_probe_sensitivity,
     prove_red_before_green,
-    run_blackbox_layer_a,
+    run_mechanical_checks,
     show_harness,
     verify_formal_trace,
 )
@@ -127,7 +127,7 @@ _MODEL_ENTRY_SCHEMA: dict[str, Any] = {
 
 _GATE_VERIFY_ON_CI_HELP = (
     "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' requires green CI before a high-Rigor "
-    "Verification Panel on PRs, 'always' before every PR Verify, 'never' runs only the local deterministic gate (CI "
+    "Verification Panel on PRs, 'always' before every PR Verify, 'never' runs only the local Mechanical Verification (CI "
     "stays enforced at the Merge Gate)."
 )
 
@@ -518,7 +518,7 @@ def _tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         session_id=kwargs.get("session_id"),
         fast_path=args.get("fast_path"),
         gate_verify_on_ci=args.get("gate_verify_on_ci"),
-        deterministic_only=_strict_bool(args.get("deterministic_only", False), "deterministic_only"),
+        mechanical_only=_strict_bool(args.get("mechanical_only", False), "mechanical_only"),
         has_ui=args.get("has_ui"),
         **_passthrough(args, "unit"),
     )
@@ -536,10 +536,10 @@ _FAST_PATH_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Optional earned fast-path evidence for formal_verification.evaluate_verification_fast_path (omit for full "
-        "verification). The harness fields come from factonio_bootstrap_verify(action='run-layer-a'). At "
-        "rigor=standard, a fast_path Code Check mode with Layer B skipped (zero hidden scenarios: holdout_scenarios "
-        "is []), no escalation and a clean passing layer_a_result spawns only the Code Check Card "
-        "(blackbox_mode: layer_a_deterministic)."
+        "verification). The harness fields come from factonio_bootstrap_verify(action='run-mechanical-checks'). At "
+        "rigor=standard, a fast_path Code Check mode with Exploratory Checks skipped (zero hidden scenarios: holdout_scenarios "
+        "is []), no escalation and a clean passing mechanical_checks_result spawns only the Code Check Card "
+        "(blackbox_mode: mechanical_only)."
     ),
     "properties": {
         "enabled": {"type": "boolean", "description": "Opt in to the fast path (anything but true escalates)."},
@@ -551,10 +551,10 @@ _FAST_PATH_SCHEMA: dict[str, Any] = {
             "optional": {"type": "boolean"}}}, "description": "Declared hooks ({name, kind, optional})."},
         "hook_results": {"type": "array", "items": {**_HOOK_EVIDENCE_ITEMS, "properties": {
             "name": {"type": "string"}, "ok": {"type": "boolean"}}}, "description": "Hook results ({name, ok})."},
-        "layer_a_result": {"type": "object", "description": "run-layer-a layer_a_result receipt (ran, ok, ...)."},
+        "mechanical_checks_result": {"type": "object", "description": "run-mechanical-checks mechanical_checks_result receipt (ran, ok, ...)."},
         "holdout_scenarios": {"type": "array", "items": {"type": "object", "properties": {
             "name": {"type": "string"}, "executable": {"type": "boolean"}}},
-            "description": "Opaque read-only prose inventory from run-layer-a ({name, executable: false}); any "
+            "description": "Opaque read-only prose inventory from run-mechanical-checks ({name, executable: false}); any "
                            "entry, or omitting it (unclassified), requires Behavior Check."},
         "has_ui": {"type": "boolean", "description": "True when the change touches UI (forces full verification)."},
         "formal_specs_in_sync": {"type": "boolean", "description": "Every formal_spec hook is in sync."},
@@ -572,12 +572,12 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
         "rigor='high' (or the Repository's default_rigor) instead fans out one Code Check + Behavior Check pair per "
         "member of a multi-vendor Verification Panel under a shared panel_id, failing closed unless it spans >= 2 vendor "
         "families; aggregate the lanes with factonio_evaluate_panel. Optional fast_path evidence (from "
-        "factonio_bootstrap_verify action=run-layer-a) can earn a fast_path Code Check and, at rigor=standard with a "
-        "clean passing Layer A receipt and zero Holdouts, replace the Behavior Check Card with the deterministic Layer A "
-        "(blackbox_mode: layer_a_deterministic). The zero-LLM deterministic gate always runs (or reuses a "
-        "passing head_sha-pinned deterministic_verify receipt) first: on fail or pending it spawns zero Cards "
-        "(blocked_by: deterministic_gate); on pass it derives the earned fast path from the receipt and stamps it "
-        "on every Card. deterministic_only=true runs the deterministic gate without spawning Cards."
+        "factonio_bootstrap_verify action=run-mechanical-checks) can earn a fast_path Code Check and, at rigor=standard with a "
+        "clean passing Mechanical Checks receipt and zero Holdouts, replace the Behavior Check Card with the Mechanical Checks "
+        "(blackbox_mode: mechanical_only). The zero-LLM Mechanical Verification always runs (or reuses a "
+        "passing head_sha-pinned mechanical_verify receipt) first: on fail or pending it spawns zero Cards "
+        "(blocked_by: mechanical_verification); on pass it derives the earned fast path from the receipt and stamps it "
+        "on every Card. mechanical_only=true runs the Mechanical Verification without spawning Cards."
     ),
     parameters={
         "type": "object",
@@ -626,10 +626,10 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
                 "description": "rigor=high: explicit Verification Panel members overriding the configured verify_panel.",
             },
             "fast_path": _FAST_PATH_SCHEMA,
-            "deterministic_only": {
+            "mechanical_only": {
                 "type": "boolean",
                 "default": False,
-                "description": "Run (or reuse) only the deterministic gate and log its receipt; spawn no Cards.",
+                "description": "Run (or reuse) only the Mechanical Verification and log its receipt; spawn no Cards.",
             },
             "gate_verify_on_ci": {
                 "type": "string",
@@ -1033,8 +1033,8 @@ def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
                                timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
 
 
-def _harness_run_layer_a(repo: str, args: dict[str, Any]) -> dict[str, Any]:
-    return run_blackbox_layer_a(repo, holdout_dir=args.get("holdout_dir"), base_ref=args.get("base_ref") or None,
+def _harness_run_mechanical_checks(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    return run_mechanical_checks(repo, holdout_dir=args.get("holdout_dir"), base_ref=args.get("base_ref") or None,
                                 timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT), **_unit_arg(args))
 
 
@@ -1061,7 +1061,7 @@ _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "prove-red": _harness_prove_red,
     "prove-sensitivity": _harness_prove_sensitivity,
     "verify-trace": _harness_verify_trace,
-    "run-layer-a": _harness_run_layer_a,
+    "run-mechanical-checks": _harness_run_mechanical_checks,
 }
 
 
@@ -1092,17 +1092,17 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "runs cmd (positive control, must exit 0) and negative_cmd (faulted, must exit a real nonzero code; exit 0 "
         "is vacuous, 126/127/timeout unrunnable) in place without writing to the Repository; verify-trace validates a "
         "schema-v1 JSONL boundary trace (trace_path) against a formal trace config (config_path) and replays it "
-        "with pinned Quint `--backend typescript` in a temp dir; run-layer-a runs the deterministic zero-LLM "
-        "Layer A Repository checks (check with Doctor, hooks, CQS, formal specs and gate loosening; nothing in the "
+        "with pinned Quint `--backend typescript` in a temp dir; run-mechanical-checks runs the zero-LLM "
+        "Mechanical Checks Repository checks (check with Doctor, hooks, CQS, formal specs and gate loosening; nothing in the "
         "optional holdout_dir is ever executed, only listed read-only) and returns barrier-safe fast_path evidence "
-        "(layer_a_result, holdout_scenarios with opaque names, required_hooks, hook_results). Behavior Check "
+        "(mechanical_checks_result, holdout_scenarios with opaque names, required_hooks, hook_results). Behavior Check "
         "Cards receive the Harness automatically."
     ),
     parameters={
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                                  "verify-trace", "run-layer-a"],
+                                                  "verify-trace", "run-mechanical-checks"],
                        "default": "init"},
             "repo": {"type": "string", "description": "Registered Repository slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
@@ -1213,13 +1213,13 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                            "(relative paths resolve against the Repository)."},
             "spec_path": {"type": "string",
                           "description": "verify-trace: override the config's Repository-relative `.qnt` spec_path."},
-            "holdout_dir": {"type": "string", "description": "run-layer-a (optional): hidden scenario directory, only "
+            "holdout_dir": {"type": "string", "description": "run-mechanical-checks (optional): hidden scenario directory, only "
                             "listed read-only (never executed) into an opaque prose inventory."},
-            "unit": {"type": "string", "description": "run-layer-a: Unit slug (lowercase kebab-case); list only "
+            "unit": {"type": "string", "description": "run-mechanical-checks: Unit slug (lowercase kebab-case); list only "
                      "holdout_dir/<unit>/ (a flat holdout_dir whole; an unresolvable scope leaves the inventory "
                      "unclassified)."},
             "timeout": {"type": "integer", "minimum": 1,
-                        "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
+                        "description": "prove-red / prove-sensitivity / verify-trace / run-mechanical-checks: per-run timeout "
                         "in seconds."},
             "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},

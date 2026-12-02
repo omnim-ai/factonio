@@ -1,9 +1,9 @@
-"""Automated Checks (``deterministic_verify``) and CI pre-gate on the Dashboard HTTP API.
+"""Mechanical Verification (``mechanical_verify``) and CI pre-gate on the Dashboard HTTP API.
 
 ``GET /repos`` / ``PATCH /repos/{slug}`` ``gate_verify_on_ci`` (set, clear, 422 without mutating ``repos.json``)
-and the read-only, barrier-scrubbed ``workstreams[tenant].deterministic_gates`` on ``GET /cards``. The Desktop
+and the read-only, barrier-scrubbed ``workstreams[tenant].mechanical_verifications`` on ``GET /cards``. The Desktop
 half (pure contracts, rendered pipeline, Repositories CI pre-gate field, Decision Trail pills) lives in
-``desktop-src/test/phase3a-dashboard.test.tsx`` (``bun run desktop:test``).
+``desktop-src/test/mechanical-verify-dashboard.test.tsx`` (``bun run desktop:test``).
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import unittest
 from typing import Any
 
 from tests._env import isolated_hermes_home
-from tests._phase3a import SHA, _ci, _receipt, _register, _store
+from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _ci, _receipt, _register, _store
 from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
 BASE = "/api/plugins/factonio"
@@ -29,7 +29,7 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            client = self._client("factonio_test_p3a_repos_get")
+            client = self._client("factonio_test_mv_repos_get")
             body = client.get(f"{BASE}/repos").json()
             self.assertEqual(body["defaults"]["gate_verify_on_ci"], "auto")
             repo = body["repos"][0]
@@ -43,7 +43,7 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
     def test_patch_sets_and_clears_the_override(self):
         with isolated_hermes_home() as home:
             _register(home)
-            client = self._client("factonio_test_p3a_repos_patch")
+            client = self._client("factonio_test_mv_repos_patch")
             r = client.patch(f"{BASE}/repos/acme-sample", json={"gate_verify_on_ci": "always"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["repo"]["gate_verify_on_ci"], r.json()["repo"]["effective_gate_verify_on_ci"]),
@@ -60,7 +60,7 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
     def test_invalid_values_are_422_and_never_touch_repos_json(self):
         with isolated_hermes_home() as home:
             _register(home)
-            client = self._client("factonio_test_p3a_repos_422")
+            client = self._client("factonio_test_mv_repos_422")
             client.patch(f"{BASE}/repos/acme-sample", json={"gate_verify_on_ci": "always"})
             path = home / "plugin-data" / "factonio" / "repos.json"
             before = path.read_bytes()
@@ -81,25 +81,25 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
                 data = json.loads(path.read_text(encoding="utf-8"))
                 data["acme-sample"]["gate_verify_on_ci"] = corrupt
                 path.write_text(json.dumps(data), encoding="utf-8")
-                repo = self._client(f"factonio_test_p3a_corrupt_{corrupt!s}").get(f"{BASE}/repos").json()["repos"][0]
+                repo = self._client(f"factonio_test_mv_corrupt_{corrupt!s}").get(f"{BASE}/repos").json()["repos"][0]
                 self.assertIsNone(repo["gate_verify_on_ci"], corrupt)
                 self.assertIsNone(repo["effective_gate_verify_on_ci"], corrupt)
             save_settings({"default_gate_verify_on_ci": ""})
-            body = self._client("factonio_test_p3a_corrupt_default").get(f"{BASE}/repos").json()
+            body = self._client("factonio_test_mv_corrupt_default").get(f"{BASE}/repos").json()
             self.assertIsNone(body["defaults"]["gate_verify_on_ci"])
 
 
 def _log_receipt(trail: Any, receipt: dict[str, Any], tenant: str = "t1", repo_slug: str = "acme-sample") -> dict[str, Any]:
-    return trail.log_decision("deterministic_verify", tenant=tenant, repo_slug=repo_slug, phase="verify",
-                              why="Automated checks on the exact head", evidence=receipt, result=receipt["status"])
+    return trail.log_decision("mechanical_verify", tenant=tenant, repo_slug=repo_slug, phase="verify",
+                              why="Mechanical Verification on the exact head", evidence=receipt, result=receipt["status"])
 
 
-class TestCardsDeterministicGates(unittest.TestCase):
+class TestCardsMechanicalVerifications(unittest.TestCase):
     def test_absent_trail_is_never_created(self):
         with isolated_hermes_home() as home:
-            client = _client(_load_plugin_api("factonio_test_p3a_cards_absent"))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_absent"))
             body = client.get(f"{BASE}/cards?tenant=t1").json()
-            self.assertEqual(body["workstreams"]["t1"]["deterministic_gates"], [])
+            self.assertEqual(body["workstreams"]["t1"]["mechanical_verifications"], [])
             from factonio import trail
 
             self.assertFalse(trail.trail_db_path().exists())
@@ -121,20 +121,20 @@ class TestCardsDeterministicGates(unittest.TestCase):
             _log_receipt(trail, _receipt(pr_number=9, ci_gate=gate))
             db = trail.trail_db_path()
             mtime = db.stat().st_mtime_ns
-            client = _client(_load_plugin_api("factonio_test_p3a_cards_gates"))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_gates"))
             gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
-                     ["deterministic_gates"]}
+                     ["mechanical_verifications"]}
             self.assertEqual(db.stat().st_mtime_ns, mtime)
             self.assertEqual(set(gates), {7, 8, 9})
             ok = gates[7]
-            self.assertEqual((ok["status"], ok["local_layer_a"], ok["formal_spec"], ok["ci_gate"]["status"]),
+            self.assertEqual((ok["status"], ok["mechanical_checks"], ok["formal_spec"], ok["ci_gate"]["status"]),
                              ("pass", "pass", "pass", "skipped"))
             self.assertEqual((ok["head_sha"], ok["gate_loosening"], ok["formal_in_sync"], ok["blackbox_mode"]),
                              (SHA, False, True, None))
             self.assertEqual(ok["counts"], {"harness_passed": 2, "harness_total": 2, "formal_hooks": 1, "formal_stale": 0,
                                             "ci_passed": 0, "ci_failed": 0, "ci_pending": 0,
                                             "gate_loosening_findings": 0})
-            self.assertEqual(ok["local_layer_a_failed"], [])
+            self.assertEqual(ok["mechanical_checks_failed"], [])
             bad = gates[8]
             self.assertEqual((bad["status"], bad["decision_id"], bad["gate_loosening"], bad["formal_in_sync"]),
                              ("fail", fail_row["id"], True, False))
@@ -151,28 +151,28 @@ class TestCardsDeterministicGates(unittest.TestCase):
     def test_same_number_prs_in_distinct_repositories_keep_separate_receipts(self):
         from factonio import trail
 
-        fast = {"blackbox_mode": "layer_a_deterministic", "verify_blackbox_task_id": None}
+        fast = {"blackbox_mode": "mechanical_only", "verify_blackbox_task_id": None}
         pending = _ci(policy="always", pr_gate_result={"ok": True, "head_sha": SHA, "head_rollup_state": "PENDING",
                                                          "checks": {"passed": [], "failed": [], "pending": ["b"]},
                                                          "approval_gates": []}, expected_head_sha=SHA)
-        cases = {"fail": _receipt(local_layer_a={"status": "fail"}), "pending": _receipt(ci_gate=pending), "pass": _receipt()}
+        cases = {"fail": _receipt(mechanical_checks={"status": "fail"}), "pending": _receipt(ci_gate=pending), "pass": _receipt()}
         for status, api_receipt in cases.items():
             with self.subTest(status=status), isolated_hermes_home():
                 web = _log_receipt(trail, _receipt(), repo_slug="acme-web")
-                _log_receipt(trail, _receipt(local_layer_a={"status": "fail"}), repo_slug="acme/api")
+                _log_receipt(trail, _receipt(mechanical_checks={"status": "fail"}), repo_slug="acme/api")
                 api = _log_receipt(trail, api_receipt, repo_slug="acme-api")
                 # Unpinned by id but on the same full SHA: under a repo-blind key it would fast-path acme-web too.
                 trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-api", phase="verify", why="spawned",
                                    evidence={"pr_number": 7, "head_sha": SHA, **fast}, result="spawned")
-                client = _client(_load_plugin_api(f"factonio_test_p3a_xrepo_{status}"))
-                cards_gates = client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["deterministic_gates"]
-                for gates in (trail.deterministic_verify_from_trail(["t1"])["t1"], cards_gates):
+                client = _client(_load_plugin_api(f"factonio_test_mv_xrepo_{status}"))
+                cards_gates = client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["mechanical_verifications"]
+                for gates in (trail.mechanical_verify_from_trail(["t1"])["t1"], cards_gates):
                     by_repo = {g["repo_slug"]: g for g in gates}
                     self.assertEqual(set(by_repo), {"acme-api", "acme-web"})
                     self.assertEqual({g["pr_number"] for g in gates}, {7})
                     self.assertEqual((by_repo["acme-api"]["decision_id"], by_repo["acme-api"]["status"]), (api["id"], status))
                     self.assertEqual(by_repo["acme-api"]["blackbox_mode"],
-                                     "layer_a_deterministic" if status == "pass" else None)
+                                     "mechanical_only" if status == "pass" else None)
                     self.assertEqual((by_repo["acme-web"]["decision_id"], by_repo["acme-web"]["status"],
                                       by_repo["acme-web"]["blackbox_mode"]), (web["id"], "pass", None))
 
@@ -182,23 +182,23 @@ class TestCardsDeterministicGates(unittest.TestCase):
         with isolated_hermes_home():
             row = _log_receipt(trail, _receipt())
             _log_receipt(trail, _receipt(pr_number=8))
-            _log_receipt(trail, _receipt(pr_number=10, local_layer_a={"status": "fail"}))
-            spawn = {"blackbox_mode": "layer_a_deterministic", "verify_blackbox_task_id": None}
+            _log_receipt(trail, _receipt(pr_number=10, mechanical_checks={"status": "fail"}))
+            spawn = {"blackbox_mode": "mechanical_only", "verify_blackbox_task_id": None}
             trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="spawned",
-                               evidence={"pr_number": 7, "phase_3a_decision_id": row["id"], **spawn}, result="spawned")
+                               evidence={"pr_number": 7, "mechanical_verify_decision_id": row["id"], **spawn}, result="spawned")
             trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="spawned",
-                               evidence={"pr_number": 8, "blackbox_mode": "layer_a_and_b"}, result="spawned")
+                               evidence={"pr_number": 8, "blackbox_mode": "full"}, result="spawned")
             trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="spawned",
                                evidence={"pr_number": 10, "head_sha": SHA, **spawn}, result="spawned")
             trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="spawned",
                                evidence={"pr_number": 9, "head_sha": "c" * 40, **spawn}, result="spawned")
-            out = {g["pr_number"]: g["blackbox_mode"] for g in trail.deterministic_verify_from_trail(["t1"])["t1"]}
-            self.assertEqual(out, {7: "layer_a_deterministic", 8: None, 10: None})
+            out = {g["pr_number"]: g["blackbox_mode"] for g in trail.mechanical_verify_from_trail(["t1"])["t1"]}
+            self.assertEqual(out, {7: "mechanical_only", 8: None, 10: None})
 
     def test_fast_path_requires_receipt_id_or_full_matching_head_sha(self):
         from factonio import trail
 
-        fast = {"blackbox_mode": "layer_a_deterministic", "verify_blackbox_task_id": None}
+        fast = {"blackbox_mode": "mechanical_only", "verify_blackbox_task_id": None}
         spawns: dict[int, dict[str, Any]] = {
             21: {},  # no head_sha, no receipt id
             22: {"head_sha": None},
@@ -206,21 +206,21 @@ class TestCardsDeterministicGates(unittest.TestCase):
             24: {"head_sha": "   "},
             25: {"head_sha": "b" * 40},  # another commit
             26: {"head_sha": SHA[:12]},  # abbreviated
-            27: {"phase_3a_decision_id": "d_000000000000"},  # another receipt
-            28: {"head_sha": SHA, "phase_3a_decision_id": "d_000000000000"},  # id mismatch wins over SHA
+            27: {"mechanical_verify_decision_id": "d_000000000000"},  # another receipt
+            28: {"head_sha": SHA, "mechanical_verify_decision_id": "d_000000000000"},  # id mismatch wins over SHA
             31: {"head_sha": SHA},
             32: {"head_sha": SHA.upper()},
         }
         with isolated_hermes_home():
             rows = {pr: _log_receipt(trail, _receipt(pr_number=pr)) for pr in [*spawns, 30]}
-            spawns[30] = {"phase_3a_decision_id": rows[30]["id"]}
+            spawns[30] = {"mechanical_verify_decision_id": rows[30]["id"]}
             for pr, extra in spawns.items():
                 trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="spawned",
                                    evidence={"pr_number": pr, **fast, **extra}, result="spawned")
-            out = {g["pr_number"]: g["blackbox_mode"] for g in trail.deterministic_verify_from_trail(["t1"])["t1"]}
+            out = {g["pr_number"]: g["blackbox_mode"] for g in trail.mechanical_verify_from_trail(["t1"])["t1"]}
         unpinned = {pr: None for pr in range(21, 29)}
-        self.assertEqual(out, {**unpinned, 30: "layer_a_deterministic", 31: "layer_a_deterministic",
-                               32: "layer_a_deterministic"})
+        self.assertEqual(out, {**unpinned, 30: "mechanical_only", 31: "mechanical_only",
+                               32: "mechanical_only"})
 
 
 _FLAGS_OK = {"ran": True, "ok": False, "harness_valid": True, "doctor_ok": True, "hooks_ok": True, "cqs_ok": True,
@@ -229,12 +229,12 @@ _FLAGS_OK = {"ran": True, "ok": False, "harness_valid": True, "doctor_ok": True,
 
 def _raw_gate(pr: int, local: Any, harness_present: bool = True) -> dict[str, Any]:
     return {"target_mode": "pr", "pr_number": pr, "head_sha": SHA, "status": "fail", "harness_present": harness_present,
-            "local_layer_a": local, "gate_loosening": {"checked": True, "loosened": False, "findings": []},
+            "mechanical_checks": local, "gate_loosening": {"checked": True, "loosened": False, "findings": []},
             "hook_results": [{"name": "h", "ok": True}]}
 
 
-class TestCardsLayerAFailures(unittest.TestCase):
-    """`local_layer_a_failed` and `counts.scripts_*` on GET /cards gate summaries: allowlisted tokens only."""
+class TestCardsMechanicalChecksFailures(unittest.TestCase):
+    """`mechanical_checks_failed` and `counts.scripts_*` on GET /cards gate summaries: allowlisted tokens only."""
 
     CASES: tuple[tuple[Any, bool, list[str]], ...] = (
         ({**_FLAGS_OK, "status": "fail", "cqs_ok": False}, True, ["cqs"]),
@@ -264,13 +264,13 @@ class TestCardsLayerAFailures(unittest.TestCase):
 
         for receipt in receipts:
             _log_receipt(trail, receipt)
-        return {g["pr_number"]: g for g in trail.deterministic_verify_from_trail(["t1"])["t1"]}
+        return {g["pr_number"]: g for g in trail.mechanical_verify_from_trail(["t1"])["t1"]}
 
     def test_tokens_are_allowlisted_ordered_and_fail_closed(self):
         with isolated_hermes_home():
             gates = self._gates([_raw_gate(i + 1, local, present) for i, (local, present, _) in enumerate(self.CASES)])
             for i, (local, present, want) in enumerate(self.CASES):
-                self.assertEqual(gates[i + 1]["local_layer_a_failed"], want, (local, present))
+                self.assertEqual(gates[i + 1]["mechanical_checks_failed"], want, (local, present))
             text = json.dumps(gates)
             for leaked in ("lint_ok", "secret_path", "executable_holdouts_ok", "holdout", "doctor_ok", "cqs_ok"):
                 self.assertNotIn(leaked, text)
@@ -293,7 +293,7 @@ class TestCardsLayerAFailures(unittest.TestCase):
 
 
 def _live_snapshot(started: Any, **over: Any) -> dict[str, Any]:
-    from factonio.trail.live_progress import apply_progress_event, iso_utc, new_live_snapshot, set_pillar
+    from factonio.trail.live_progress import apply_progress_event, iso_utc, new_live_snapshot, set_check_group
 
     now = iso_utc(started)
     kw: dict[str, Any] = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
@@ -301,15 +301,15 @@ def _live_snapshot(started: Any, **over: Any) -> dict[str, Any]:
                           "ci_required": False, "writer_pid": os.getpid(), "now_iso": now}
     kw.update(over)
     snap = new_live_snapshot(**kw)
-    snap = set_pillar(snap, "ci", "skipped", now)
-    snap = set_pillar(snap, "harness", "running", now)
+    snap = set_check_group(snap, "ci", "skipped", now)
+    snap = set_check_group(snap, "harness", "running", now)
     snap = apply_progress_event(snap, {"event": "hooks_planned", "hooks": [
         {"name": "arch", "kind": "architecture", "optional": False, "timeout_s": 120},
         {"name": "model", "kind": "formal_spec", "optional": False, "timeout_s": 600}]}, now)
     return apply_progress_event(snap, {"event": "hook_started", "name": "arch"}, now)
 
 
-class TestCardsAutomatedChecksTimings(unittest.TestCase):
+class TestCardsMechanicalVerificationTimings(unittest.TestCase):
     def test_completed_receipts_expose_timings_and_legacy_receipts_null_them(self):
         from factonio import trail
 
@@ -318,22 +318,22 @@ class TestCardsAutomatedChecksTimings(unittest.TestCase):
                        {"name": "props", "kind": "property_test", "ok": False, "duration_s": 2.25, "timeout_s": 600}]
         with isolated_hermes_home():
             _log_receipt(trail, _receipt(pr_number=7, duration_s=10.5, hook_results=timed_hooks,
-                                         local_layer_a={"status": "pass", "duration_s": 8.0},
+                                         mechanical_checks={"status": "pass", "duration_s": 8.0},
                                          ci_gate={**_ci(), "duration_s": 0.5}))
             _log_receipt(trail, _receipt(pr_number=8))
-            client = _client(_load_plugin_api("factonio_test_p3a_cards_timings"))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_timings"))
             gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
-                     ["deterministic_gates"]}
+                     ["mechanical_verifications"]}
             timed, legacy = gates[7], gates[8]
             self.assertEqual((timed["live"], timed["duration_s"]), (False, 10.5))
-            self.assertEqual(timed["pillar_durations"], {"harness": 8.0, "formal": None, "ci": 0.5})
+            self.assertEqual(timed["check_group_durations"], {"harness": 8.0, "formal": None, "ci": 0.5})
             self.assertEqual(timed["hooks"], [
                 {"name": "arch", "kind": "architecture", "optional": False, "status": "pass", "duration_s": 1.5,
                  "timeout_s": 120},
                 {"name": "props", "kind": "property_test", "optional": False, "status": "fail", "duration_s": 2.25,
                  "timeout_s": 600}])
             self.assertEqual((legacy["live"], legacy["duration_s"]), (False, None))
-            self.assertEqual(legacy["pillar_durations"], {"harness": None, "formal": None, "ci": None})
+            self.assertEqual(legacy["check_group_durations"], {"harness": None, "formal": None, "ci": None})
             self.assertEqual([(h["name"], h["status"], h["duration_s"], h["timeout_s"]) for h in legacy["hooks"]],
                              [("arch", "pass", None, None), ("props", "pass", None, None)])
             text = json.dumps(gates)
@@ -347,9 +347,9 @@ class TestCardsAutomatedChecksTimings(unittest.TestCase):
         from factonio.trail.live_progress import live_checks_dir, write_live_check_progress
 
         with isolated_hermes_home():
-            client = _client(_load_plugin_api("factonio_test_p3a_cards_live"))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_live"))
             body = client.get(f"{BASE}/cards?tenant=t1").json()
-            self.assertEqual(body["workstreams"]["t1"]["deterministic_gates"], [])
+            self.assertEqual(body["workstreams"]["t1"]["mechanical_verifications"], [])
             self.assertFalse(live_checks_dir().exists())
             _log_receipt(trail, _receipt(pr_number=7))
             _log_receipt(trail, _receipt(pr_number=8))
@@ -357,24 +357,173 @@ class TestCardsAutomatedChecksTimings(unittest.TestCase):
             write_live_check_progress(_live_snapshot(now))
             write_live_check_progress(_live_snapshot(now - timedelta(hours=1), pr_number=8))  # orphaned + older
             write_live_check_progress(_live_snapshot(now, repo="acme-web", repo_slug="acme-web"))
-            gates = client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["deterministic_gates"]
+            gates = client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["mechanical_verifications"]
             by_key = {(g["repo_slug"], g["pr_number"]): g for g in gates}
             self.assertEqual(set(by_key), {("acme-sample", 7), ("acme-sample", 8), ("acme-web", 7)})
             live = by_key[("acme-sample", 7)]
             self.assertEqual((live["live"], live["status"], live["ok"], live["decision_id"], live["duration_s"]),
                              (True, "running", False, None, None))
-            self.assertEqual((live["local_layer_a"], live["formal_spec"], live["ci_gate"]["status"]),
+            self.assertEqual((live["mechanical_checks"], live["formal_spec"], live["ci_gate"]["status"]),
                              ("running", "queued", "skipped"))
             self.assertEqual([(h["name"], h["status"]) for h in live["hooks"]], [("arch", "running"), ("model", "pending")])
-            self.assertEqual(live["pillars"]["harness"]["state"], "running")
+            self.assertEqual(live["check_groups"]["harness"]["state"], "running")
             self.assertEqual((by_key[("acme-sample", 8)]["live"], by_key[("acme-sample", 8)]["status"]), (False, "pass"))
             self.assertTrue(by_key[("acme-web", 7)]["live"])
             # the run finished: its newer receipt beats the leftover snapshot
-            _log_receipt(trail, _receipt(pr_number=7, local_layer_a={"status": "fail"}))
-            client2 = _client(_load_plugin_api("factonio_test_p3a_cards_live_after"))
-            gates = client2.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["deterministic_gates"]
+            _log_receipt(trail, _receipt(pr_number=7, mechanical_checks={"status": "fail"}))
+            client2 = _client(_load_plugin_api("factonio_test_mv_cards_live_after"))
+            gates = client2.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]["mechanical_verifications"]
             by_key = {(g["repo_slug"], g["pr_number"]): g for g in gates}
             self.assertEqual((by_key[("acme-sample", 7)]["live"], by_key[("acme-sample", 7)]["status"]), (False, "fail"))
+
+
+def _legacy_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    """A receipt as a pre-rename writer persisted it (``local_layer_a`` instead of ``mechanical_checks``)."""
+    return {("local_layer_a" if k == "mechanical_checks" else k): v for k, v in receipt.items()}
+
+
+def _log_legacy(trail: Any, receipt: dict[str, Any]) -> dict[str, Any]:
+    return trail.log_decision("deterministic_verify", tenant="t1", repo_slug="acme-sample", phase="verify",
+                              why="Phase 3a on the exact head", evidence=_legacy_receipt(receipt),
+                              result=receipt["status"])
+
+
+def _as_status(checks: Any) -> Any:
+    return checks.get("status") if isinstance(checks, dict) else None
+
+
+class TestHistoricalTrailRows(unittest.TestCase):
+    """Pre-rename `trail.db` rows project to `GET /cards` exactly like canonical rows (zero drift)."""
+
+    @staticmethod
+    def _strip(gate: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in gate.items() if k not in ("decision_id", "ts", "pr_number")}
+
+    def test_legacy_rows_project_identically_and_fail_closed(self):
+        from factonio import trail
+
+        failing = {**_FLAGS_OK, "status": "fail", "ok": False, "cqs_ok": False, "scripts_ok": False, "duration_s": 3.0}
+        variants = {
+            1: {}, 2: {"mechanical_checks": failing},
+            3: {"mechanical_checks": {**MECHANICAL_CHECKS, "duration_s": 8.0}, "duration_s": 9.5},
+        }
+        with isolated_hermes_home():
+            for pr, over in variants.items():
+                _log_receipt(trail, _receipt(pr_number=pr, **over))
+                _log_legacy(trail, _receipt(pr_number=pr + 10, **over))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_legacy"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+            self.assertEqual(set(gates), {1, 2, 3, 11, 12, 13})
+            for pr in variants:
+                self.assertEqual(self._strip(gates[pr + 10]), self._strip(gates[pr]), pr)
+            self.assertEqual((gates[12]["status"], gates[12]["mechanical_checks"], gates[12]["mechanical_checks_failed"]),
+                             ("fail", "fail", ["cqs", "scripts"]))
+            self.assertEqual(gates[13]["check_group_durations"], {"harness": 8.0, "formal": None, "ci": None})
+            text = json.dumps(gates)
+            for retired in ("local_layer_a", "deterministic", "pillar", "layer_a"):
+                self.assertNotIn(retired, text)
+
+    def test_canonical_key_presence_wins_over_a_legacy_block(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            row = _receipt(pr_number=5)
+            mixed = {**row, "mechanical_checks": None, "local_layer_a": dict(MECHANICAL_CHECKS)}
+            trail.log_decision("deterministic_verify", tenant="t1", repo_slug="acme-sample", phase="verify",
+                               why="mixed", evidence=mixed, result="pass")
+            gate = trail.mechanical_verify_from_trail(["t1"])["t1"][0]
+            self.assertEqual((gate["mechanical_checks"], gate["check_group_durations"]["harness"]), (None, None))
+
+    def test_outer_pass_never_survives_non_passing_mechanical_checks(self):
+        from factonio import trail
+
+        failed = {**MECHANICAL_CHECKS, "status": "fail", "ok": False, "doctor_ok": False}
+        bad = (None, {}, False, "pass", failed, {**MECHANICAL_CHECKS, "status": "pending"})
+        with isolated_hermes_home():
+            want: dict[int, str] = {}
+            for i, (checks, stale, decision) in enumerate(
+                    (c, s, d) for c in bad for s in (False, True) for d in ("mechanical_verify", "deterministic_verify")):
+                ev = {**_receipt(pr_number=i + 1), "mechanical_checks": checks}
+                if stale:
+                    ev["local_layer_a"] = dict(MECHANICAL_CHECKS)
+                trail.log_decision(decision, tenant="t1", repo_slug="acme-sample", phase="verify", why="tampered",
+                                   evidence=ev, result="pass")
+                want[i + 1] = "pending" if _as_status(checks) == "pending" else "fail"
+            _log_legacy(trail, _receipt(pr_number=90))
+            trail.log_decision("deterministic_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="x",
+                               evidence={**_legacy_receipt(_receipt(pr_number=91)), "local_layer_a": failed}, result="pass")
+            want[91] = "fail"
+            _log_receipt(trail, _receipt(pr_number=92))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_outer_pass"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+            for pr, status in want.items():
+                self.assertEqual((gates[pr]["status"], gates[pr]["ok"]), (status, False), (pr, gates[pr]))
+            self.assertEqual(gates[3]["mechanical_checks"], None)
+            self.assertEqual((gates[17]["mechanical_checks"], gates[17]["mechanical_checks_failed"]), ("fail", ["doctor"]))
+            for pr in (90, 92):
+                self.assertEqual((gates[pr]["status"], gates[pr]["ok"], gates[pr]["mechanical_checks"]),
+                                 ("pass", True, "pass"), pr)
+
+    def test_no_harness_skipped_checks_keep_a_pass_and_harnessed_or_untyped_skips_fail_closed(self):
+        from factonio import trail
+
+        skipped = {**MECHANICAL_CHECKS, "status": "skipped", "ran": False}
+        cases = {1: (False, "pass", True), 2: (True, "fail", False), 3: (None, "fail", False),
+                 4: ("false", "fail", False)}
+        with isolated_hermes_home():
+            for pr, (present, _, _) in cases.items():
+                ev = {**_receipt(pr_number=pr), "mechanical_checks": skipped, "status": "pass", "ok": True}
+                if present is None:
+                    ev.pop("harness_present")
+                else:
+                    ev["harness_present"] = present
+                _log_receipt(trail, ev)
+            no_harness = {**_receipt(pr_number=11), "harness_present": False, "mechanical_checks": skipped,
+                          "status": "pass", "ok": True}
+            _log_legacy(trail, no_harness)
+            cases[11] = (False, "pass", True)
+            client = _client(_load_plugin_api("factonio_test_mv_cards_no_harness_skip"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+            for pr, (_, status, ok) in cases.items():
+                self.assertEqual((gates[pr]["status"], gates[pr]["ok"], gates[pr]["mechanical_checks"]),
+                                 (status, ok, "skipped"), (pr, gates[pr]))
+
+    def test_legacy_spawn_rows_pin_the_fast_path_and_lookup_finds_legacy_receipts(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            legacy = _log_legacy(trail, _receipt(pr_number=7))
+            _log_legacy(trail, _receipt(pr_number=8))
+            _log_receipt(trail, _receipt(pr_number=9))
+            for pr, ev in ((7, {"phase_3a_decision_id": legacy["id"]}), (8, {"phase_3a_decision_id": "d_000000000000"}),
+                           (9, {"head_sha": SHA})):
+                trail.log_decision("spawn_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="spawned",
+                                   evidence={"pr_number": pr, "blackbox_mode": "layer_a_deterministic", **ev},
+                                   result="spawned")
+            out = {g["pr_number"]: g["blackbox_mode"] for g in trail.mechanical_verify_from_trail(["t1"])["t1"]}
+            self.assertEqual(out, {7: "mechanical_only", 8: None, 9: "mechanical_only"})
+            found = trail.find_mechanical_verify_receipt(tenant="t1", repo_slug="acme-sample", target_mode="pr",
+                                                         head_sha=SHA, pr_number=7, base_branch="main")
+            self.assertEqual((found["id"], found["decision"]), (legacy["id"], "deterministic_verify"))
+            newer = _log_receipt(trail, _receipt(pr_number=7))
+            found = trail.find_mechanical_verify_receipt(tenant="t1", repo_slug="acme-sample", target_mode="pr",
+                                                         head_sha=SHA, pr_number=7, base_branch="main")
+            self.assertEqual((found["id"], found["decision"]), (newer["id"], "mechanical_verify"))
+
+    def test_legacy_blocking_receipts_stay_non_enacting_in_the_audit(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            loosened = {"checked": True, "loosened": True, "findings": [{"kind": "threshold"}]}
+            ids = [log(trail, _receipt(pr_number=pr, gate_loosening=loosened))["id"]
+                   for pr, log in ((1, _log_receipt), (2, _log_legacy))]
+            findings = trail.audit_trail_evidence(tenant="t1")["findings"]
+            kinds = [sorted(f["kind"] for f in findings if f["decision_id"] == i) for i in ids]
+            self.assertEqual(kinds[0], kinds[1], findings)
+            self.assertNotIn("gate_loosening", kinds[1])
 
 
 if __name__ == "__main__":  # pragma: no cover

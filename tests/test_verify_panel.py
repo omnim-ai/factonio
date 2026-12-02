@@ -18,8 +18,8 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+# AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -409,7 +409,7 @@ class TestPanelSpawn(unittest.TestCase):
         "ok", "tenant", "repo", "pr_number", "verify_diff_task_id", "verify_blackbox_task_id", "diff_model",
         "blackbox_model", "verify_code_task_id", "verify_behavior_task_id", "code_model", "behavior_model", "subscribed", "harness_present", "harness_path",
         "target_mode", "branch", "base_branch", "head_sha", "blackbox_card_id", "blackbox_mode",
-        "phase_3a_status", "phase_3a_decision_id", "phase_3a", "spawned_cards",
+        "mechanical_verify_status", "mechanical_verify_decision_id", "mechanical_verify", "spawned_cards",
     }
 
     def test_standard_rigor_unchanged(self):
@@ -421,7 +421,7 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertEqual(set(res), self.STANDARD_KEYS | {"rigor", "panel"})
             self.assertEqual((res["rigor"], res["panel"]), ("standard", None))
             self.assertEqual((res["blackbox_mode"], res["blackbox_card_id"]),
-                             ("layer_a_and_b", res["verify_blackbox_task_id"]))
+                             ("full", res["verify_blackbox_task_id"]))
             self.assertEqual(_task_count(), 2)
             diff, bb = _get_task(res["verify_diff_task_id"]), _get_task(res["verify_blackbox_task_id"])
             self.assertEqual(diff.title, "[verify:code] acme/svc#5")
@@ -433,8 +433,8 @@ class TestPanelSpawn(unittest.TestCase):
             row = _trail_rows("spawn_verify", "t-std")[0]
             self.assertEqual(row["evidence"]["rigor"], "standard")
             self.assertEqual((row["evidence"]["blackbox_mode"], row["evidence"]["blackbox_card_id"]),
-                             ("layer_a_and_b", res["verify_blackbox_task_id"]))
-            self.assertNotIn("layer_a_receipt", row["evidence"])
+                             ("full", res["verify_blackbox_task_id"]))
+            self.assertNotIn("mechanical_checks_receipt", row["evidence"])
             self.assertNotIn("panel_id", row["evidence"])
 
     def test_high_rigor_fails_closed(self):

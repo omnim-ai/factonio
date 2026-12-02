@@ -30,8 +30,8 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+# AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -877,7 +877,7 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
 _UNENRICHED = {
-    "max_fix_rounds": None, "max_retries": None, "merged_prs": [], "deterministic_gates": [],
+    "max_fix_rounds": None, "max_retries": None, "merged_prs": [], "mechanical_verifications": [],
     "closed": False, "closed_reason": None, "units": {}, "planned_units": None,
     # Opt-in `summaries.db` fields: empty while no summary row exists.
     "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
@@ -3382,15 +3382,15 @@ class TestReworkUnits(unittest.TestCase):
             })
 
 
-class TestLayerACanonicalKeys(unittest.TestCase):
+class TestMechanicalChecksCanonicalKeys(unittest.TestCase):
     def _rows(self, evidence: dict[str, Any]) -> list[dict[str, Any]]:
         from factonio import metrics
         from factonio.metrics import kpi
 
-        row = {"decision": "spawn_verify", "tenant": "ws", "evidence": {"blackbox_mode": "layer_a_deterministic",
+        row = {"decision": "spawn_verify", "tenant": "ws", "evidence": {"blackbox_mode": "mechanical_only",
                                                                          **evidence}}
         with mock.patch.object(metrics, "query_decisions", return_value=[row]):
-            return kpi._layer_a_rows(tenant=None, since=None, trail_db=None)
+            return kpi._mechanical_checks_rows(tenant=None, since=None, trail_db=None)
 
     def test_rows_skip_canonical_behavior_task(self):
         self.assertEqual(len(self._rows({"verify_code_task_id": "t_d"})), 1)
@@ -3405,14 +3405,14 @@ class TestLayerACanonicalKeys(unittest.TestCase):
                 "skills": json.dumps(["factonio:verify-diff"]), "result": None,
                 "body": f"- Local branch target: `feat` (base=`main`, head=`{sha}`)\n"}
         receipt = {"ran": True, "ok": True}
-        base = {"layer_a_receipt": receipt, "branch": "feat", "base_branch": "main", "head_sha": sha,
+        base = {"mechanical_checks_receipt": receipt, "branch": "feat", "base_branch": "main", "head_sha": sha,
                 "_row_tenant": "ws"}
         diff_cards = {"t_d": card}
-        self.assertTrue(kpi._layer_a_row_verified({**base, "verify_code_task_id": "t_d"}, diff_cards))
-        self.assertTrue(kpi._layer_a_row_verified({**base, "verify_diff_task_id": "t_d"}, diff_cards))
-        self.assertFalse(kpi._layer_a_row_verified({**base, "verify_code_task_id": "t_x"}, diff_cards))
+        self.assertTrue(kpi._mechanical_checks_row_verified({**base, "verify_code_task_id": "t_d"}, diff_cards))
+        self.assertTrue(kpi._mechanical_checks_row_verified({**base, "verify_diff_task_id": "t_d"}, diff_cards))
+        self.assertFalse(kpi._mechanical_checks_row_verified({**base, "verify_code_task_id": "t_x"}, diff_cards))
         for key in ("behavior_card_id", "blackbox_card_id"):
-            self.assertFalse(kpi._layer_a_row_verified({**base, "verify_code_task_id": "t_d", key: "t_b"},
+            self.assertFalse(kpi._mechanical_checks_row_verified({**base, "verify_code_task_id": "t_d", key: "t_b"},
                                                        diff_cards), key)
         self.assertTrue(kpi._in_assignee_scope({"verify_code_task_id": "t_d"}, diff_cards, "factonio"))
         self.assertFalse(kpi._in_assignee_scope({"verify_code_task_id": "t_d"}, diff_cards, "other"))
@@ -3424,7 +3424,7 @@ class TestLayerACanonicalKeys(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
             _seed_unit_cards(db, [{"id": "t_d", "body": "x\n"}, {"id": "t_e", "body": "y\n"}], now)
-            found = kpi._layer_a_diff_cards(db, [{"verify_code_task_id": "t_d"}, {"verify_diff_task_id": "t_e"},
+            found = kpi._mechanical_checks_diff_cards(db, [{"verify_code_task_id": "t_d"}, {"verify_diff_task_id": "t_e"},
                                                  {"verify_code_task_id": ""}, {"verify_code_task_id": 5}])
             self.assertEqual(set(found), {"t_d", "t_e"})
 

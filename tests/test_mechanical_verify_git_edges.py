@@ -1,4 +1,4 @@
-"""Phase 3a read-only Git submodule and unsmudged Git LFS pointer advisories: the pure parsers / builders, the
+"""Mechanical Verification read-only Git submodule and unsmudged Git LFS pointer advisories: the pure parsers / builders, the
 bounded offline probe of the throwaway clone, `public_errors` hints only on failure, symlink safety, scan bounds and
 barrier scrubbing."""
 
@@ -13,7 +13,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests.test_phase3a_setup_command import _CloneCase, _py, _setup_repo
+from tests.test_mechanical_verify_setup_command import _CloneCase, _py, _setup_repo
 from tests.test_verify_harness import _commit_all, _git, _write
 
 OID = "oid sha256:" + "4d7a2146" * 8
@@ -22,10 +22,10 @@ KEYS = {"checked", "submodules_present", "submodule_paths", "uninitialized_submo
         "lfs_pointer_paths", "lfs_pointer_count", "lfs_scan_truncated", "hints"}
 
 
-def _p3a() -> Any:
-    from factonio.harness import phase_3a
+def _mv() -> Any:
+    from factonio.harness import mechanical_verify
 
-    return phase_3a
+    return mechanical_verify
 
 
 def _stage(*entries: tuple[str, str]) -> str:
@@ -37,7 +37,7 @@ def _advisories(**over: Any) -> dict[str, Any]:
                           "uninitialized_submodules": (), "lfs_pointer_paths": (), "lfs_pointer_count": 0,
                           "lfs_scan_truncated": False}
     kw.update(over)
-    return _p3a().build_git_advisories(**kw)
+    return _mv().build_git_advisories(**kw)
 
 
 def _add_edges(repo: Path, home: Path, *, lfs_path: str = "assets/model.bin") -> str:
@@ -57,17 +57,17 @@ def _add_edges(repo: Path, home: Path, *, lfs_path: str = "assets/model.bin") ->
 
 class TestPureHelpers(unittest.TestCase):
     def test_parse_gitlink_paths(self):
-        p3a = _p3a()
+        mv = _mv()
         out = _stage(("100644", "a.py"), ("160000", "vendor/z sub"), ("160000", "lib\tx"), ("120000", "ln"),
                      ("100755", "run.sh"), ("160000", "vendor/a"))
-        self.assertEqual(p3a.parse_gitlink_paths(out), ["lib\tx", "vendor/a", "vendor/z sub"])
+        self.assertEqual(mv.parse_gitlink_paths(out), ["lib\tx", "vendor/a", "vendor/z sub"])
         conflicted = "160000 " + "ab" * 20 + " 1\tm\0" + "160000 " + "cd" * 20 + " 2\tm\0"
-        self.assertEqual(p3a.parse_gitlink_paths(conflicted), ["m"])
+        self.assertEqual(mv.parse_gitlink_paths(conflicted), ["m"])
         for junk in ("", "\0\0", "160000 x 0 no-tab\0", "160000 x 0\t\0", "1600000 x 0\tp\0"):
-            self.assertEqual(p3a.parse_gitlink_paths(junk), [], junk)
+            self.assertEqual(mv.parse_gitlink_paths(junk), [], junk)
 
     def test_is_lfs_pointer_bytes(self):
-        ok = _p3a().is_lfs_pointer_bytes
+        ok = _mv().is_lfs_pointer_bytes
         self.assertTrue(ok(POINTER.encode()))
         self.assertTrue(ok(f"version https://git-lfs.github.com/spec/v1\nsize 3\n{OID}".encode()))
         pad = POINTER.encode()
@@ -94,7 +94,7 @@ class TestPureHelpers(unittest.TestCase):
         self.assertTrue(ok(bytearray(POINTER.encode())))
 
     def test_build_git_advisories_fixed_keys_and_determinism(self):
-        p3a = _p3a()
+        mv = _mv()
         empty = _advisories(checked=False)
         self.assertEqual(set(empty), KEYS)
         self.assertEqual(empty, {"checked": False, "submodules_present": False, "submodule_paths": [],
@@ -107,7 +107,7 @@ class TestPureHelpers(unittest.TestCase):
                           uninitialized_submodules=("b",), lfs_pointer_paths=pointers, lfs_pointer_count=25)
         self.assertEqual((adv["submodules_present"], adv["submodule_paths"], adv["uninitialized_submodules"]),
                          (True, ["a", "b"], ["b"]))
-        self.assertEqual(adv["lfs_pointer_paths"], sorted(pointers)[:p3a.MAX_LFS_POINTER_PATHS])
+        self.assertEqual(adv["lfs_pointer_paths"], sorted(pointers)[:mv.MAX_LFS_POINTER_PATHS])
         self.assertEqual((adv["lfs_pointer_count"], adv["lfs_pointers_detected"]), (25, True))
         self.assertEqual(adv, _advisories(has_gitmodules=True, submodule_paths=["a", "b"], uninitialized_submodules=["b"],
                                           lfs_pointer_paths=sorted(pointers), lfs_pointer_count=25))
@@ -121,12 +121,12 @@ class TestPureHelpers(unittest.TestCase):
             self.assertFalse(_advisories(lfs_scan_truncated=truthy)["lfs_scan_truncated"])
 
     def test_format_git_advisory_hints(self):
-        fmt = _p3a().format_git_advisory_hints
+        fmt = _mv().format_git_advisory_hints
         adv = _advisories(uninitialized_submodules=["vendor/sub"], submodule_paths=["vendor/sub"],
                           lfs_pointer_paths=["a.bin"], lfs_pointer_count=1)
         self.assertEqual(adv["hints"], fmt(adv))
         sub_hint, lfs_hint = adv["hints"]
-        self.assertIn("Git submodules are not initialized in the offline Phase 3a clone (vendor/sub)", sub_hint)
+        self.assertIn("Git submodules are not initialized in the offline Mechanical Verification clone (vendor/sub)", sub_hint)
         self.assertIn("never fetches submodules", sub_hint)
         self.assertTrue(lfs_hint.startswith("1 tracked file(s) are unsmudged Git LFS pointers"), lfs_hint)
         self.assertIn("(a.bin)", lfs_hint)
@@ -155,7 +155,7 @@ class TestProbe(unittest.TestCase):
         return repo
 
     def test_bounds_on_submodule_and_lfs_scans(self):
-        p3a = _p3a()
+        mv = _mv()
         with isolated_hermes_home() as home:
             repo = self._repo(home)
             for i in range(25):
@@ -165,32 +165,32 @@ class TestProbe(unittest.TestCase):
             _commit_all(repo, "files")
             for name in ("libs/a", "libs/b"):
                 _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'ab' * 20},{name}")
-            adv = p3a._detect_git_advisories(repo)
+            adv = mv._detect_git_advisories(repo)
             self.assertEqual((adv["checked"], adv["submodules_present"], adv["submodule_paths"],
                               adv["uninitialized_submodules"]), (True, True, ["libs/a", "libs/b"],
                                                                  ["libs/a", "libs/b"]))
             self.assertEqual(adv["lfs_pointer_paths"], [f"lfs/{i:02d}.bin" for i in range(20)])
             self.assertEqual((adv["lfs_pointer_count"], adv["lfs_scan_truncated"]), (25, False))
             # sorted scan order: README.md, big.bin, lfs/00.bin, lfs/01.bin, lfs/02.bin | lfs/03.bin ... small.bin
-            with mock.patch.object(p3a, "MAX_LFS_SCAN_FILES", 5), mock.patch.object(p3a, "MAX_SUBMODULE_SCAN", 1):
-                adv = p3a._detect_git_advisories(repo)
+            with mock.patch.object(mv, "MAX_LFS_SCAN_FILES", 5), mock.patch.object(mv, "MAX_SUBMODULE_SCAN", 1):
+                adv = mv._detect_git_advisories(repo)
             self.assertEqual(adv["uninitialized_submodules"], ["libs/a"])
             self.assertEqual((adv["lfs_pointer_count"], adv["lfs_scan_truncated"]), (3, True))
             self.assertTrue(adv["hints"][1].startswith("at least 3 "), adv["hints"])
 
     def test_initialized_submodule_directory_is_not_flagged(self):
-        p3a = _p3a()
+        mv = _mv()
         with isolated_hermes_home() as home:
             repo = self._repo(home)
             _commit_all(repo, "base")
             _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'ab' * 20},libs/full")
             _write(repo, "libs/full/x.py", "1\n")
-            adv = p3a._detect_git_advisories(repo)
+            adv = mv._detect_git_advisories(repo)
             self.assertEqual((adv["submodule_paths"], adv["uninitialized_submodules"], adv["hints"]),
                              (["libs/full"], [], []))
 
     def test_symlinks_are_never_followed(self):
-        p3a = _p3a()
+        mv = _mv()
         with isolated_hermes_home() as home:
             outside = home / "outside"
             outside.mkdir()
@@ -200,47 +200,47 @@ class TestProbe(unittest.TestCase):
             repo = self._repo(home)
             os.symlink(outside / "p.bin", repo / "link.bin")
             _commit_all(repo, "symlink")
-            adv = p3a._detect_git_advisories(repo)
+            adv = mv._detect_git_advisories(repo)
             self.assertEqual((adv["lfs_pointer_count"], adv["lfs_pointer_paths"]), (0, []))
             # a symlinked parent directory (never produced by checkout, but never trusted either)
             os.symlink(outside, repo / "via")
-            self.assertFalse(p3a._lfs_pointer_at(os.path.realpath(repo), "via/p.bin"))
-            self.assertTrue(p3a._lfs_pointer_at(os.path.realpath(outside), "p.bin"))
-            self.assertTrue(p3a._submodule_uninitialized(str(repo / "via" / "full")) is False)
+            self.assertFalse(mv._lfs_pointer_at(os.path.realpath(repo), "via/p.bin"))
+            self.assertTrue(mv._lfs_pointer_at(os.path.realpath(outside), "p.bin"))
+            self.assertTrue(mv._submodule_uninitialized(str(repo / "via" / "full")) is False)
             os.symlink(outside / "full", repo / "sublink")
-            self.assertTrue(p3a._submodule_uninitialized(str(repo / "sublink")), "a symlink is not followed")
-            self.assertTrue(p3a._submodule_uninitialized(str(repo / "missing")))
-            self.assertTrue(p3a._submodule_uninitialized(str(repo / "README.md")))
+            self.assertTrue(mv._submodule_uninitialized(str(repo / "sublink")), "a symlink is not followed")
+            self.assertTrue(mv._submodule_uninitialized(str(repo / "missing")))
+            self.assertTrue(mv._submodule_uninitialized(str(repo / "README.md")))
             os.mkfifo(repo / "fifo.bin")
-            self.assertFalse(p3a._lfs_pointer_at(os.path.realpath(repo), "fifo.bin"))
-            self.assertFalse(p3a._lfs_pointer_at(os.path.realpath(repo), "nope.bin"))
+            self.assertFalse(mv._lfs_pointer_at(os.path.realpath(repo), "fifo.bin"))
+            self.assertFalse(mv._lfs_pointer_at(os.path.realpath(repo), "nope.bin"))
 
     def test_carriage_return_and_newline_filenames_keep_exact_bytes(self):
-        p3a = _p3a()
+        mv = _mv()
         with isolated_hermes_home() as home:
             repo = self._repo(home)
             _write(repo, "asset\r.bin", POINTER)
             _write(repo, "line\nfeed.bin", POINTER)
             _write(repo, "crlf\r\n.bin", POINTER)
             _commit_all(repo, "control-character names")
-            adv = p3a._detect_git_advisories(repo)
+            adv = mv._detect_git_advisories(repo)
             self.assertEqual((adv["checked"], adv["lfs_pointers_detected"], adv["lfs_pointer_count"]), (True, True, 3))
             self.assertEqual(adv["lfs_pointer_paths"], ["asset\r.bin", "crlf\r\n.bin", "line\nfeed.bin"])
             self.assertFalse(any("asset\n.bin" in h for h in adv["hints"]))
 
     def test_git_failure_or_undecodable_listing_is_unchecked(self):
-        p3a = _p3a()
+        mv = _mv()
         with isolated_hermes_home() as home:
             repo = self._repo(home)
             failed = subprocess.CompletedProcess([], 128, "", "boom")
             unchecked = _advisories(checked=False)
-            with mock.patch.object(p3a.facade(), "_git_ro", return_value=failed):
-                self.assertEqual(p3a._detect_git_advisories(repo), unchecked)
-            with mock.patch.object(p3a.facade(), "_git_ro", side_effect=UnicodeDecodeError("utf-8", b"", 0, 1, "x")):
-                self.assertEqual(p3a._detect_git_advisories(repo), unchecked)
+            with mock.patch.object(mv.facade(), "_git_ro", return_value=failed):
+                self.assertEqual(mv._detect_git_advisories(repo), unchecked)
+            with mock.patch.object(mv.facade(), "_git_ro", side_effect=UnicodeDecodeError("utf-8", b"", 0, 1, "x")):
+                self.assertEqual(mv._detect_git_advisories(repo), unchecked)
 
 
-class TestPhase3aGitEdges(_CloneCase):
+class TestMechanicalVerifyGitEdges(_CloneCase):
     """End to end on real submodule + LFS pointer repositories in the private throwaway clone."""
 
     def _edge_repo(self, name: str, **kw: Any) -> tuple[Path, str]:
@@ -269,7 +269,7 @@ class TestPhase3aGitEdges(_CloneCase):
         hook = {"name": "needs-assets", "kind": "static_check", "command": _py("import sys; sys.exit(3)")}
         repo, head = self._edge_repo("hook", hooks=[hook])
         res = self._phase(repo, head)
-        self.assertEqual(res["local_layer_a"]["status"], "fail")
+        self.assertEqual(res["mechanical_checks"]["status"], "fail")
         self._assert_advisories(res)
         hints = res["git_advisories"]["hints"]
         self.assertEqual(res["public_errors"][-2:], hints)
@@ -284,8 +284,8 @@ class TestPhase3aGitEdges(_CloneCase):
         head = _add_edges(repo, home, lfs_path="assets/asset\r.bin")
         res = self._phase(repo, head)
         adv = res["git_advisories"]
-        self.assertEqual(res["local_layer_a"]["status"], "fail")
-        public_path = _p3a().public_error("assets/asset\r.bin", ())  # public text redaction still applies
+        self.assertEqual(res["mechanical_checks"]["status"], "fail")
+        public_path = _mv().public_error("assets/asset\r.bin", ())  # public text redaction still applies
         self.assertEqual((adv["lfs_pointers_detected"], adv["lfs_pointer_count"], adv["lfs_pointer_paths"]),
                          (True, 1, [public_path]))
         self.assertIn(public_path, adv["hints"][-1])
@@ -294,7 +294,7 @@ class TestPhase3aGitEdges(_CloneCase):
     def test_failing_setup_command_appends_hints(self):
         repo, head = self._edge_repo("setup", setup_command=_py("import sys; sys.exit(4)"))
         res = self._phase(repo, head)
-        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("fail", "fail"))
+        self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
         self.assertIn("exit", res["public_errors"][0])
         self.assertEqual(res["public_errors"][1:], res["git_advisories"]["hints"])
 
@@ -308,15 +308,15 @@ class TestPhase3aGitEdges(_CloneCase):
         hook = {"name": "red", "kind": "static_check", "command": _py("import sys; sys.exit(3)")}
         repo, head = _setup_repo(self.home / "plain", hooks=[hook])
         res = self._phase(repo, head)
-        self.assertEqual(res["local_layer_a"]["status"], "fail")
+        self.assertEqual(res["mechanical_checks"]["status"], "fail")
         self.assertEqual(res["git_advisories"], _advisories())
         self.assertFalse(any("Git LFS" in e or "submodule" in e for e in res["public_errors"]))
 
     def test_pin_failure_reports_unchecked_advisories(self):
         repo, _ = _setup_repo(self.home / "pin")
-        from factonio.harness import run_phase_3a_local
+        from factonio.harness import run_mechanical_verify_local
 
-        res = run_phase_3a_local(str(repo), head_sha="f" * 40, base_ref="refs/heads/main")
+        res = run_mechanical_verify_local(str(repo), head_sha="f" * 40, base_ref="refs/heads/main")
         self.assertEqual(res["git_advisories"], _advisories(checked=False))
 
 
@@ -334,15 +334,15 @@ class TestBarrierScrubbing(_CloneCase):
         self.assertNotIn("scenario-assets", public)
 
     def test_scrub_replaces_temp_clone_and_hidden_spellings(self):
-        p3a = _p3a()
-        result = p3a._base_result(harness_present=True, scenarios=[])
+        mv = _mv()
+        result = mv._base_result(harness_present=True, scenarios=[])
         result["git_advisories"] = _advisories(
-            submodule_paths=["/tmp/factonio-phase3a-wt-x/wt/v"], uninitialized_submodules=["/secret/dir/u"],
-            lfs_pointer_paths=["/tmp/factonio-phase3a-wt-x/wt/a.bin"], lfs_pointer_count=1)
-        out = p3a._scrub_worktree_paths(result, ("/tmp/factonio-phase3a-wt-x/wt", "factonio-phase3a-wt-x"),
+            submodule_paths=["/tmp/factonio-mechanical-verify-wt-x/wt/v"], uninitialized_submodules=["/secret/dir/u"],
+            lfs_pointer_paths=["/tmp/factonio-mechanical-verify-wt-x/wt/a.bin"], lfs_pointer_count=1)
+        out = mv._scrub_worktree_paths(result, ("/tmp/factonio-mechanical-verify-wt-x/wt", "factonio-mechanical-verify-wt-x"),
                                         ("/secret/dir",))
         text = json.dumps(out["git_advisories"])
-        self.assertNotIn("factonio-phase3a-wt-x", text)
+        self.assertNotIn("factonio-mechanical-verify-wt-x", text)
         self.assertNotIn("/secret/dir", text)
         self.assertEqual(out["git_advisories"]["submodule_paths"], ["[worktree]/v"])
         self.assertEqual(out["git_advisories"]["uninitialized_submodules"], ["[scenario-dir]/u"])
