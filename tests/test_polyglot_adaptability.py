@@ -345,6 +345,29 @@ class TestCiWorkingDirectoryScope(unittest.TestCase):
                    "      - run: python3 tools/verify.py\n")
         self.assertEqual(self._drive_outputs({".github/workflows/ci.yml": dynamic}), ([], []))
 
+    def test_gitlab_before_script_context_change_fails_closed(self) -> None:
+        """A sourced setup script or a quote-split ``c""d`` in ``before_script`` moves the real CI job into the failing
+        backend suite, so Drive must not run the passing root suite instead."""
+        suites = {"tools/verify.py": "print('ROOT_SUITE')\n", "backend/tools/verify.py": "raise SystemExit('BACKEND_FAIL')\n",
+                  "ci/enter.sh": "cd backend\n"}
+        script = "test:\n  script:\n    - python3 tools/verify.py\n"
+        for before, ci in (("before_script:\n  - . ci/enter.sh\n", ". ci/enter.sh"),
+                           ("before_script:\n  - 'c\"\"d backend'\n", 'c""d backend'),
+                           ("default:\n  before_script:\n    - . ci/enter.sh\n", ". ci/enter.sh")):
+            with self.subTest(before=before):
+                files = {**suites, ".gitlab-ci.yml": before + script}
+                drive, outputs, _, ci_code = _verify_drive(files, f"{ci}\npython3 tools/verify.py\n")
+                self.assertEqual(ci_code, 1)
+                self.assertEqual((drive, outputs), ([], []))
+
+    def test_gitlab_safe_install_before_script_keeps_script_commands(self) -> None:
+        from factonio.harness_profiles import extract_gitlab_ci_commands
+
+        text = ("before_script:\n  - pip install -r requirements.txt\n  - bundle install\n"
+                "test:\n  script:\n    - python3 tools/verify.py\n")
+        self.assertEqual(extract_gitlab_ci_commands(text), ["python3 tools/verify.py"])
+        self.assertEqual(self._drive_outputs({".gitlab-ci.yml": text}), (["python3 tools/verify.py"], ["ROOT_TEST_SUITE"]))
+
     def test_non_string_shell_or_working_directory_skips_steps(self) -> None:
         """A list / mapping ``shell:`` or ``working-directory:`` at step, job or workflow level never raises: only the
         affected steps are skipped (fail closed)."""

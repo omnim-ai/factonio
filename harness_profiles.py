@@ -811,8 +811,6 @@ _CI_INSTALL_RE = re.compile(
     r"|dotnet[ \t]+restore|mix[ \t]+deps\.get|mvn[ \t]+dependency:resolve|gradle[ \t]+dependencies)(?:[ \t].*)?")
 _CD_RE = re.compile(r"cd[ \t]+(\S+)")
 _SCOPED_RE = re.compile(r"cd[ \t]+(\S+)[ \t]+&&[ \t]+(\S.*)", re.DOTALL)
-# A working-directory change or control flow the extractor cannot follow: stop reading the block (fail closed).
-_CWD_CHANGE_RE = re.compile(r"(?:\A|[\s;&|(){}`])(?:cd|pushd|popd)(?=[\s;&|(){}`]|\Z)")
 # Multiline CI text is read only as flat one-command lines: any grouping / function / redirection / pipeline / list /
 # expansion metacharacter, or a control / definition / exit first word, ends the block (fail closed, no shell parser).
 _SHELL_METACHARS = frozenset("{}()<>;&|`$")
@@ -876,9 +874,9 @@ def scoped_command_body(command: str) -> Optional[str]:
 
 
 def _flat_command(command: str) -> bool:
-    """``command`` is one flat simple command: closed quotes, no `_SHELL_METACHARS`, no working directory change
-    and no `_SHELL_STOP_WORDS` first word."""
-    if _SHELL_METACHARS.intersection(command) or _CWD_CHANGE_RE.search(command):
+    """``command`` is one flat simple command: closed quotes, no `_SHELL_METACHARS` and no `_SHELL_STOP_WORDS`
+    first word."""
+    if _SHELL_METACHARS.intersection(command):
         return False
     try:
         words = shlex.split(command)
@@ -1029,29 +1027,51 @@ def _script_text(value: Any, depth: int = 0) -> Optional[str]:
     return None if None in parts else "\n".join(p for p in parts if p is not None)
 
 
-def _gitlab_moves_cwd(doc: Mapping[Any, Any]) -> bool:
-    """A ``before_script`` (top level, ``default:``, any job or hidden template) is malformed or changes directory."""
-    for node in (doc, *(v for v in doc.values() if isinstance(v, dict))):
-        if "before_script" in node:
-            text = _script_text(node["before_script"])
-            if text is None or _CWD_CHANGE_RE.search(text):
-                return True
-    return False
+_SAFE_PREREQUISITE_RES = (_SAFE_SET_RE, _ECHO_RE, _CI_INSTALL_RE)
+
+
+def _safe_prerequisite(line: str) -> bool:
+    """``line`` is blank, a comment, or a `_flat_command` fully matching `_SAFE_PREREQUISITE_RES` (a literal command
+    name, so never ``cd``, ``source`` / ``.``, ``c""d`` or any unknown command)."""
+    if not line or line.startswith("#"):
+        return True
+    return _flat_command(line) and any(regex.fullmatch(line) for regex in _SAFE_PREREQUISITE_RES)
+
+
+def _gitlab_before_script_safe(value: Any) -> bool:
+    """A GitLab ``before_script`` value is absent (None) or a `_script_text` of only `_safe_prerequisite` POSIX lines
+    (no `_NON_POSIX_LINE_CHARS`, no ``\\`` at all): a strict positive allowlist that cannot change shell context."""
+    if value is None:
+        return True
+    text = _script_text(value)
+    if text is None or "\\" in text:
+        return False
+    lines = _script_lines(text)
+    return bool(lines) and all(_safe_prerequisite(line) for line in _joined_lines(lines))
+
+
+def _gitlab_context_safe(doc: Mapping[Any, Any]) -> bool:
+    """No ``include:`` (an included file can add ``default: before_script:``) and every ``before_script`` (top level,
+    ``default:``, any job or hidden template) is `_gitlab_before_script_safe`."""
+    nodes = (doc, *(v for v in doc.values() if isinstance(v, dict)))
+    return "include" not in doc and all(_gitlab_before_script_safe(node.get("before_script")) for node in nodes)
 
 
 def _gitlab_scripts(doc: Mapping[Any, Any]) -> Iterable[tuple[Optional[str], Any]]:
+    """Each non-hidden job's ``("", script)``; a job with ``extends:`` (it can inherit any ``before_script``) gets a
+    None scope and is skipped."""
     for name, job in doc.items():
         if isinstance(name, str) and not name.startswith(".") and name not in _GITLAB_RESERVED and isinstance(job, dict):
-            yield "", _script_text(job.get("script"))
+            yield (None if "extends" in job else ""), _script_text(job.get("script"))
 
 
 def extract_gitlab_ci_commands(text: Any) -> list[str]:
     """Unique ``.gitlab-ci.yml`` job ``script:`` commands in order from the safely loaded file (strings or nested
-    string lists, every YAML scalar style decoded by the loader). Hidden ``.templates`` and ``before_script:`` /
-    ``after_script:`` are never extracted, and a ``before_script:`` that changes directory, like unloadable or
-    oversized YAML, yields nothing (fail closed)."""
+    string lists, every YAML scalar style decoded by the loader). Hidden ``.templates``, jobs with ``extends:`` and
+    ``before_script:`` / ``after_script:`` are never extracted; an ``include:``, a ``before_script:`` outside the
+    `_gitlab_before_script_safe` allowlist, or unloadable or oversized YAML yields nothing (fail closed)."""
     doc = _load_yaml_mapping(text)
-    return [] if doc is None or _gitlab_moves_cwd(doc) else _ci_commands(_gitlab_scripts(doc))
+    return _ci_commands(_gitlab_scripts(doc)) if doc is not None and _gitlab_context_safe(doc) else []
 
 
 def _just_recipe(line: str) -> Optional[str]:

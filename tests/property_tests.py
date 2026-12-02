@@ -1558,7 +1558,7 @@ class TestPolyglotProperties(unittest.TestCase):
     @BOUNDED
     @given(before=st.lists(NAME, min_size=1, max_size=4), script=st.lists(NAME, min_size=1, max_size=4))
     def test_gitlab_before_and_after_script_never_leak(self, before: list[str], script: list[str]) -> None:
-        hidden = [f"make setup-{b}" for b in before]
+        hidden = [f"pip install setup-{b}" for b in before]
         text = ("before_script:\n" + "".join(f"  - {h}\n" for h in hidden) + "job:\n  script:\n"
                 + "".join(f"    - make run-{s}\n" for s in script) + "  after_script:\n"
                 + "".join(f"    - {h}\n" for h in hidden))

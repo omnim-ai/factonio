@@ -466,11 +466,13 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
                           "make lint", "go test", "dotnet test", "cargo clippy", "ruff check .", "make n1", "make n2",
                           "make n3", "make w --strict", "make a"])
         self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nafter_script: make\n"), [])
-        self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nt:\n  script: make test\n"),
+        self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - bundle install\nt:\n  script: make test\n"),
                          ["make test"])
+        self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\nt:\n  script: make test\n"), ["make test"])
         for before in ("before_script:\n  - cd backend\n", "d:\n  before_script: pushd x\n",
-                       "d:\n  before_script:\n    - |\n      make\n      cd x\n", "default:\n  before_script: [cd a]\n",
-                       ".tmpl:\n  before_script: popd\n", "before_script: 1\n", "d:\n  before_script: [make, 2]\n"):
+                       "d:\n  before_script:\n    - |\n      echo\n      cd x\n", "default:\n  before_script: [cd a]\n",
+                       ".tmpl:\n  before_script: popd\n", "before_script: 1\n", "d:\n  before_script: [echo, 2]\n",
+                       "before_script: [make]\n", "include: ci.yml\n", "before_script: '. ci/enter.sh'\n"):
             with self.subTest(before=before):
                 self.assertEqual(hp.extract_gitlab_ci_commands(before + "t:\n  script: make test\n"), [])
                 self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script: make test\n" + before), [])
@@ -479,6 +481,20 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         for bad in (None, "t:\n  script: [unclosed\n", "- t\n", "t:\n  script: make\nt:\n  script: make b\n"):
             with self.subTest(bad=bad):
                 self.assertEqual(hp.extract_gitlab_ci_commands(bad), [])
+
+    def test_gitlab_before_script_safe(self) -> None:
+        safe = hp._gitlab_before_script_safe
+        for ok in (None, "", [], "set -eu", "echo hi", "pip install -r requirements.txt", ["# note", "", "  echo a  "],
+                   [["bundle install"], "npm ci"]):
+            self.assertTrue(safe(ok), ok)
+        for bad in (1, ["echo", 2], "cd backend", ". ci/enter.sh", "source x", 'c""d backend', "make",
+                    "pip install x; cd a", '"echo" hi', "echo 'open", "pip install \\\n  x", "echo \\ x",
+                    "echo a\rcd b", "echo\u2028cd b", "set -n", "true", "set -eu\ncd b"):
+            self.assertFalse(safe(bad), bad)
+        gl = hp.extract_gitlab_ci_commands
+        self.assertEqual(gl("a:\n  extends: .t\n  script: make a\nb:\n  script: make b\n"), ["make b"])
+        self.assertEqual(gl("a:\n  script: make a\n  before_script: [echo]\ndefault: {before_script: [uv sync]}\n"),
+                         ["make a"])
 
     def test_script_text(self) -> None:
         st = hp._script_text
