@@ -103,6 +103,8 @@ from .audit import (
     classify_harness_drift as classify_harness_drift,
 )
 from .runtime import (
+    SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
+    minimal_subprocess_env as minimal_subprocess_env,
     run_git as run_git,
 )
 

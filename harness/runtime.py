@@ -31,7 +31,13 @@ try:
 except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
     tomllib = None  # type: ignore[assignment]
 
-from ..git_cli import is_git_repo, run_git as run_git, run_git_ro
+from ..git_cli import (
+    SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
+    is_git_repo,
+    minimal_subprocess_env as minimal_subprocess_env,
+    run_git as run_git,
+    run_git_ro,
+)
 from ..vocabulary import HOOK_KINDS
 from .markdown import effective_hooks_and_phases, split_sections
 from .schema import (
@@ -625,7 +631,10 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
 
 def run_command_default(command: Any, cwd: Path, timeout: int | float,
                         env: Optional[dict[str, str]] = None) -> dict[str, Any]:
+    """Run a target-repository ``command``; ``env=None`` means `minimal_subprocess_env()`, never the full parent env."""
     started = time.monotonic()
+    if env is None:
+        env = minimal_subprocess_env()
     shell = isinstance(command, str)
     # A dedicated session/process group lets a timeout kill every descendant, not just `/bin/sh`.
     isolation: dict[str, Any] = (
@@ -683,8 +692,8 @@ HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
-def hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> Optional[dict[str, str]]:
-    """The hook's environment: declared thresholds reach the committed command as `FACTONIO_*` variables."""
+def hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> dict[str, str]:
+    """The hook's minimal environment: declared thresholds reach the committed command as `FACTONIO_*` variables."""
     extra: dict[str, str] = {}
     if "max_diff" in hook:
         extra["FACTONIO_MAX_DIFF"] = repr(hook["max_diff"])
@@ -695,7 +704,7 @@ def hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> Optional[dict[str
             extra[var] = hook[key] if isinstance(hook[key], str) else repr(hook[key])
     if hook["kind"] in ("code_health", "mutation"):
         extra["FACTONIO_CHANGED_ONLY"] = "1" if hook.get("changed_only", True) else "0"
-    return {**os.environ, **extra} if extra else None
+    return minimal_subprocess_env(extra)
 
 
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
@@ -786,7 +795,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   cache_dir: str, progress_cb: Optional[ProgressCallback]) -> dict[str, Any]:
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
-    env = hook_cache_env(hook_env(hook, base_ref) or dict(os.environ), cache_dir)
+    env = hook_cache_env(hook_env(hook, base_ref), cache_dir)
     started = time.monotonic()
     res = facade()._run_command(hook["command"], root, hook_timeout, env)
     duration = round(time.monotonic() - started, 3)

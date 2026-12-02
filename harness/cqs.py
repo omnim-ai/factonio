@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from .runtime import discover_harness, facade, is_git_repo_path, path_fingerprint
+from .runtime import discover_harness, facade, is_git_repo_path, minimal_subprocess_env, path_fingerprint
 from .schema import DEFAULT_HOOK_TIMEOUT, MAX_SCAN_FILES, any_match, could_prefix_match, str_feature_map, str_list
 
 
@@ -83,8 +83,7 @@ def cqs_digest(res: dict[str, Any]) -> tuple[Any, ...]:
 
 def cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int) -> dict[str, Any]:
     """Run ``command`` twice between snapshots; a query must succeed, change nothing and answer identically."""
-    env = dict(os.environ)
-    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env = minimal_subprocess_env({"PYTHONDONTWRITEBYTECODE": "1"})
     s0 = snapshot_cqs_state(root, watch, is_git)
     r1 = facade()._run_command(command, root, timeout, env)
     s1 = snapshot_cqs_state(root, watch, is_git)
