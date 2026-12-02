@@ -15,7 +15,7 @@ from ..git_cli import git_err, run_gh, run_git
 from ..validators import (
     DEFAULT_GITHUB_HOST,
     FULL_SHA_RE,
-    is_local_repo_name,
+    is_local_only_entry,
     validate_default_branch,
     validate_github_host,
 )
@@ -36,6 +36,10 @@ def run_gh_default(
     return run_gh(args, cwd=cwd, timeout=timeout, host=host)
 
 
+# One local-only predicate shared with `config.resolve_publish_policy`, so the two can never diverge.
+is_local_only_repo = is_local_only_entry
+
+
 def repo_host(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
     """The registry entry's validated GitHub Enterprise host, or ``None`` for ``github.com`` / no host.
 
@@ -46,13 +50,6 @@ def repo_host(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
         return None
     host = validate_github_host(raw, "repos.host")
     return None if host == DEFAULT_GITHUB_HOST else host
-
-
-def is_local_only_repo(entry: Optional[Mapping[str, Any]]) -> bool:
-    """A registry entry flagged ``local_only`` or named ``local/<name>`` (never reachable through ``gh``)."""
-    if not isinstance(entry, Mapping):
-        return False
-    return entry.get("local_only") is True or is_local_repo_name(entry.get("repo"))
 
 
 def local_only_error(entry: Mapping[str, Any], op: str) -> str:

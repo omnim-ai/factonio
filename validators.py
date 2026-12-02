@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from .vocabulary import contains_holdout_reference
 
@@ -54,6 +54,7 @@ _REPO_URL_RE = re.compile(
     r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
 )
 _LOCAL_NAME_JUNK_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_URL_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 
 
 def validate_github_host(value: Any, field: str = "host") -> str:
@@ -104,6 +105,22 @@ def is_local_repo_name(full_repo: Any) -> bool:
     """True for a valid ``local/<name>`` registry identity (owner compared case-insensitively)."""
     match = OWNER_REPO_RE.match(full_repo) if isinstance(full_repo, str) else None
     return match is not None and match.group(1).lower() == LOCAL_REPO_OWNER
+
+
+def is_local_only_entry(entry: Any) -> bool:
+    """A registry entry flagged ``local_only`` or named ``local/<name>`` (never reachable through ``gh``)."""
+    return isinstance(entry, Mapping) and (entry.get("local_only") is True or is_local_repo_name(entry.get("repo")))
+
+
+def is_network_remote_url(url: Any) -> bool:
+    """Whether git reaches ``url`` over the network: any ``<scheme>://`` except ``file://``, or SCP-like
+    ``[user@]host:path`` (a ``:`` before any ``/``, git's own rule). Filesystem paths are not network remotes."""
+    raw = url.strip() if isinstance(url, str) else ""
+    scheme = _URL_SCHEME_RE.match(raw)
+    if scheme is not None:
+        return scheme.group(1).lower() != "file"
+    head, colon, _ = raw.partition(":")
+    return bool(colon and head) and "/" not in head
 
 
 def derive_local_repo_name(path_name: Any) -> tuple[str, str]:

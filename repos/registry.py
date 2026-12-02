@@ -29,7 +29,9 @@ from ..config import (
 from ..validators import (
     LOCAL_REPO_OWNER,
     derive_local_repo_name,
+    DEFAULT_GITHUB_HOST,
     is_local_repo_name,
+    is_network_remote_url,
     normalize_repo,
     parse_repo_spec,
     resolve_retry_limit_pair,
@@ -392,10 +394,18 @@ def _git_origin_owner_repo(path: Path, host: Optional[str] = None) -> Optional[s
 
 
 def _assert_origin_on_host(checkout: Path, host: Optional[str]) -> None:
-    """A GitHub Enterprise checkout's ``origin`` (when it has one) must live on exactly ``host``."""
-    url = _git_origin_url(checkout) if host is not None else None
-    if url is not None and _parse_github_origin(url, host=host) is None:
-        raise ValueError(f"Checkout path {checkout} has origin {url!r}, which is not a repository on {host}")
+    """A checkout's network ``origin`` must live on exactly ``host`` (github.com when ``None``).
+
+    A GitHub Enterprise checkout's ``origin`` (when it has one) must always parse on ``host``; on github.com a
+    filesystem-path origin (e.g. a local bare mirror) stays allowed, but any foreign or lookalike forge is refused.
+    """
+    url = _git_origin_url(checkout)
+    if url is None or (host is None and not is_network_remote_url(url)):
+        return
+    if _parse_github_origin(url, host=host) is None:
+        raise ValueError(
+            f"Checkout path {checkout} has origin {url!r}, which is not a repository on {host or DEFAULT_GITHUB_HOST}"
+        )
 
 
 def _same_repo(candidate: Any, full_repo: str) -> bool:
@@ -410,12 +420,19 @@ def _stored_host(entry: Any) -> Optional[str]:
     return None if not host or host == "github.com" else host
 
 
-def _assert_registry_identity(repos: dict[str, Any], slug: str, full_repo: str, host: Optional[str] = None) -> None:
-    """Fail closed unless ``slug`` is free or held by ``full_repo`` on ``host``, and no other key holds ``full_repo``.
+def _forge_name(host: Optional[str], local_only: bool) -> str:
+    return "local-only" if local_only else host or DEFAULT_GITHUB_HOST
+
+
+def _assert_registry_identity(
+    repos: dict[str, Any], slug: str, full_repo: str, host: Optional[str] = None, local_only: bool = False,
+) -> None:
+    """Fail closed unless ``slug`` is free or held by ``full_repo`` on the same forge, and no other key holds it.
 
     ``normalize_repo`` is many-to-one (``a-b/c`` and ``a/b-c`` share ``a-b-c``; long slugs truncate at 64), so a
     matching key never proves identity: the stored ``repo`` must, and an unidentifiable occupant is refused. The
-    same ``owner/repo`` on another host (github.com vs. a GitHub Enterprise host) is a different repository.
+    same ``owner/repo`` on another forge (local-only, github.com or a GitHub Enterprise host) is a different
+    repository.
     """
     if slug in repos:
         entry = repos[slug]
@@ -425,10 +442,12 @@ def _assert_registry_identity(repos: dict[str, Any], slug: str, full_repo: str, 
             raise ValueError(
                 f"Registry slug {slug!r} is already registered to {shown!r}; refusing to register {full_repo}"
             )
-        if _stored_host(entry) != host:
+        stored_local = is_local_only_repo(entry)
+        if stored_local != local_only or _stored_host(entry) != host:
             raise ValueError(
                 f"Registry slug {slug!r} is already registered to {full_repo} on "
-                f"{_stored_host(entry) or 'github.com'}; refusing to register it on {host or 'github.com'}"
+                f"{_forge_name(_stored_host(entry), stored_local)}; refusing to register it on "
+                f"{_forge_name(host, local_only)}"
             )
     for other_slug, entry in repos.items():
         if other_slug != slug and isinstance(entry, dict) and _same_repo(entry.get("repo"), full_repo):
@@ -628,6 +647,10 @@ def resolve_add_identity(
         full_repo, slug = _resolve_local_identity(spec, local_path, host)
         return full_repo, slug, None, True
     full_repo, slug, resolved_host = parse_repo_spec(spec, host=host)
+    if is_local_repo_name(full_repo):
+        raise ValueError(
+            f"the '{LOCAL_REPO_OWNER}/' owner is reserved for local-only repositories; refusing remote {spec!r}"
+        )
     return full_repo, slug, resolved_host, False
 
 
@@ -721,7 +744,7 @@ def add_repo(
     settings = load_settings(use_root=True)
 
     current_repos = list_repos()
-    _assert_registry_identity(current_repos, slug, full_repo, host)
+    _assert_registry_identity(current_repos, slug, full_repo, host, local_only)
     existing: dict[str, Any] = current_repos.get(slug) or {}
 
     # Validate every explicit argument before any side effects (clone, project, disk writes).
@@ -751,7 +774,7 @@ def add_repo(
     # landed during the (slow, unlocked) clone/inspect above are merged, not clobbered.
     with repos_store_lock():
         repos = list_repos()
-        _assert_registry_identity(repos, slug, full_repo, host)
+        _assert_registry_identity(repos, slug, full_repo, host, local_only)
         _assert_checkout_unclaimed(checkout, repos, slug)
         existing = repos.get(slug) or {}
         policy, publish, rounds = _refresh_inherited_options(

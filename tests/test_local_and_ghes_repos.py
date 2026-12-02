@@ -232,6 +232,10 @@ class TestLocalPublishPolicy(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     resolve_publish_policy(repo=entry, override=bad)
             self.assertEqual(resolve_publish_policy(repo={"local_only": "yes", "publish_policy": "auto"}), "auto")
+            # The `local/` name alone is local-only, exactly as `is_local_only_repo` classifies it (no split-brain).
+            self.assertEqual(resolve_publish_policy(repo={"repo": "Local/app", "publish_policy": "auto"}), "ask")
+            with self.assertRaises(ValueError):
+                resolve_publish_policy(repo={"repo": "local/app"}, override="auto")
 
 
 class TestLocalRegistration(unittest.TestCase):
@@ -341,6 +345,52 @@ class TestLocalRegistration(unittest.TestCase):
             self.assertNotIn("repo", schema.get("required", []))
             self.assertEqual(schema["properties"]["local_only"]["type"], "boolean")
             self.assertEqual(schema["properties"]["host"]["type"], "string")
+
+
+class TestForgeIdentitySeparation(unittest.TestCase):
+    def test_remote_local_owner_never_overwrites_or_registers(self):
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            repo = _local_git(home)
+            gh = _NoGh()
+            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos.inspect_github_repo", gh):
+                add_repo("local/app", local_path=str(repo))
+                before = _store(home)
+                for spec, kwargs in (
+                    ("https://github.com/local/app", dict(publish_policy="auto")),
+                    ("https://github.com/Local/app", {}),
+                    (f"https://{GHE}/local/app", {}),
+                    (f"git@{GHE}:local/other.git", {}),
+                    ("local/app", dict(host=GHE)),
+                ):
+                    with self.subTest(spec=spec, kwargs=kwargs), self.assertRaises(ValueError):
+                        add_repo(spec, local_path=str(repo), clone=False, inspect_remote=False, **kwargs)
+            self.assertEqual(gh.calls, [])
+            self.assertEqual(_store(home), before)
+            self.assertIs(before["local-app"]["local_only"], True)
+
+    def test_registry_identity_separates_local_github_and_ghes(self):
+        from factonio.repos.registry import _assert_registry_identity
+
+        repos = {
+            "local-app": {"repo": "local/app", "local_only": True},
+            "acme-app": {"repo": "acme/app"},
+            "acme-svc": {"repo": "acme/svc", "host": GHE},
+            "acme-flag": {"repo": "acme/flag", "local_only": True},
+        }
+        _assert_registry_identity(repos, "local-app", "local/app", None, True)
+        _assert_registry_identity(repos, "acme-app", "acme/app", None, False)
+        _assert_registry_identity(repos, "acme-svc", "acme/svc", GHE, False)
+        _assert_registry_identity(repos, "acme-flag", "acme/flag", None, True)
+        for slug, full, host, local, msg in (
+            ("local-app", "local/app", None, False, "on local-only; refusing to register it on github.com"),
+            ("acme-app", "acme/app", None, True, "on github.com; refusing to register it on local-only"),
+            ("acme-svc", "acme/svc", None, True, f"on {GHE}; refusing to register it on local-only"),
+            ("acme-flag", "acme/flag", None, False, "on local-only; refusing to register it on github.com"),
+        ):
+            with self.subTest(slug=slug, local=local), self.assertRaisesRegex(ValueError, msg):
+                _assert_registry_identity(repos, slug, full, host, local)
 
 
 class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
@@ -525,16 +575,44 @@ class TestGhesRegistration(unittest.TestCase):
                 dict(repo_spec="acme/app", host="bad host", local_path=str(ghe_origin)),
                 dict(repo_spec="acme/app", host=GHE, local_path=str(gh_origin)),
                 dict(repo_spec="acme/app", host=GHE, local_path=str(gitlab)),
+                dict(repo_spec="acme/app", local_path=str(lookalike)),
             )
             with mock.patch("factonio.repos._run_gh", _NoGh()):
                 for kwargs in cases:
                     with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                         add_repo(**kwargs, clone=False, inspect_remote=False)
                 self.assertEqual(_store(home), {})
-                add_repo("acme/app", local_path=str(lookalike), clone=False, inspect_remote=False)  # not github: adopted
+                add_repo("acme/app", local_path=str(gh_origin), clone=False, inspect_remote=False)
                 with self.assertRaisesRegex(ValueError, "on github.com; refusing to register it on " + GHE):
                     add_repo("acme/app", host=GHE, local_path=str(ghe_origin), clone=False, inspect_remote=False)
             self.assertNotIn("host", _store(home)["acme-app"])
+
+    def test_default_host_refuses_foreign_network_origins(self):
+        from factonio.repos import add_repo
+
+        foreign = ("https://github.com.evil/acme/app.git", "https://gitlab.com/acme/app.git",
+                   f"git@{GHE}:acme/app.git", "git@github.com.evil:acme/app.git", "github.com.evil:acme/app.git",
+                   "ssh://git@gitlab.com/acme/app")
+        with isolated_hermes_home() as home:
+            good = _local_git(home, "good", origin="https://github.com/acme/app.git")
+            mirror = _local_git(home, "mirror", origin=str(home / "bare.git"))
+            bad = [_local_git(home, f"bad{i}", origin=url) for i, url in enumerate(foreign)]
+            with mock.patch("factonio.repos._run_gh", _NoGh()):
+                for repo in bad:
+                    with self.subTest(fresh=repo.name), self.assertRaisesRegex(ValueError, "not a repository on github"):
+                        add_repo("acme/app", local_path=str(repo), clone=False, inspect_remote=False)
+                self.assertEqual(_store(home), {})
+                add_repo("acme/app", local_path=str(good), clone=False, inspect_remote=False)
+                before = _store(home)
+                for repo in bad:
+                    with self.subTest(again=repo.name), self.assertRaisesRegex(ValueError, "not a repository on github"):
+                        add_repo("acme/app", local_path=str(repo), clone=False, inspect_remote=False)
+                self.assertEqual(_store(home), before)
+                entry = add_repo("acme/mirror", local_path=str(mirror), clone=False, inspect_remote=False)["repo"]
+                code, _, _ = _cli()("add", "acme/app", "--path", str(bad[0]), "--no-clone", "--json")
+            self.assertEqual(entry["path"], str(mirror.resolve()))  # filesystem-path origins stay adoptable
+            self.assertNotEqual(code, 0)
+            self.assertEqual(_store(home)["acme-app"]["path"], str(good.resolve()))
 
     def test_cli_host_flag(self):
         with isolated_hermes_home() as home:

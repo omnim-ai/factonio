@@ -242,6 +242,27 @@ class TestForgeIdentityHardening(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cannot derive a local repository name"):
                 derive_local_repo_name(bad)
 
+    def test_local_only_entry(self):
+        from factonio.validators import is_local_only_entry
+
+        self.assertTrue(is_local_only_entry({"local_only": True}))
+        self.assertTrue(is_local_only_entry({"repo": "LOCAL/x", "local_only": False}))
+        for entry in (None, ["local/x"], {}, {"local_only": 1, "repo": "a/x"}, {"repo": "a/local"}):
+            with self.subTest(entry=entry):
+                self.assertFalse(is_local_only_entry(entry))
+
+    def test_network_remote_url(self):
+        from factonio.validators import is_network_remote_url
+
+        for url in ("https://h.io/a/b", "HTTP://h.io/a", "ssh://git@h.io/a", "git://h.io/a", "git+ssh://h/a",
+                    " git@h.io:a/b ", "h.io:a/b", "ext::sh -c x", "a:"):
+            with self.subTest(url=url):
+                self.assertTrue(is_network_remote_url(url))
+        for url in ("/srv/a.git", "../a.git", "./h:a", "a/b:c", "file:///srv/a.git", "FILE:///a", ":a", "a.git",
+                    "", None, 7):
+            with self.subTest(url=url):
+                self.assertFalse(is_network_remote_url(url))
+
 
 class TestVocabularyHardening(unittest.TestCase):
     def test_fold_and_holdout_detection(self):
