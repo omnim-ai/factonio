@@ -39,7 +39,7 @@
       "bun run desktop:health",
       "bun run desktop:mutation -- --all",
       "uv run --with pyyaml python tools/check_repo_integrity.py",
-      "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
+      "uv run --with hypothesis==6.131.9 --with ruamel.yaml==0.18.16 python3 -m unittest tests/property_tests.py -v",
       "python3 tools/code_health_check.py --json",
       "python3 tools/mutation_check.py --all --json",
       "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
@@ -426,7 +426,7 @@
     {
       "name": "property-tests",
       "kind": "property_test",
-      "command": "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v",
+      "command": "uv run --with hypothesis==6.131.9 --with ruamel.yaml==0.18.16 python3 -m unittest tests/property_tests.py -v",
       "optional": false,
       "description": "Deterministic Hypothesis properties over the pure core (validators, vocabulary, trail.render, harness, harness_profiles, verification, formal_verification); no .hypothesis/ files."
     },

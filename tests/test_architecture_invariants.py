@@ -475,7 +475,7 @@ class TestQualityFloor(unittest.TestCase):
         hooks = {h["name"]: h for h in manifest["hooks"]}
         prop = hooks["property-tests"]
         self.assertEqual((prop["kind"], prop["optional"]), ("property_test", False))
-        self.assertEqual(prop["command"], "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v")
+        self.assertEqual(prop["command"], "uv run --with hypothesis==6.131.9 --with ruamel.yaml==0.18.16 python3 -m unittest tests/property_tests.py -v")
         # Not `test_*.py`: plain `unittest discover -s tests` stays free of third-party dependencies.
         self.assertTrue((ROOT / "tests" / "property_tests.py").is_file())
         health = hooks["code-health"]

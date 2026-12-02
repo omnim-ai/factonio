@@ -51,7 +51,7 @@ bun run desktop:test
 bun run desktop:health
 bun run desktop:mutation -- --all
 uv run --with pyyaml python tools/check_repo_integrity.py
-uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v
+uv run --with hypothesis==6.131.9 --with ruamel.yaml==0.18.16 python3 -m unittest tests/property_tests.py -v
 python3 tools/code_health_check.py --json
 python3 tools/mutation_check.py --all --json
 python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json
@@ -117,7 +117,7 @@ Repo-defined checks (`static_check`, `architecture`, `code_health`, `property_te
 - **ruff-static** (`static_check`, required): `uvx ruff check .`
 - **mypy-core** (`static_check`, required): `uvx mypy`
 - **architecture-invariants** (`architecture`, required): `python3 -m unittest tests/test_architecture_invariants.py -v`
-- **property-tests** (`property_test`, required): `uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v`
+- **property-tests** (`property_test`, required): `uv run --with hypothesis==6.131.9 --with ruamel.yaml==0.18.16 python3 -m unittest tests/property_tests.py -v`
 - **code-health** (`code_health`, required): `python3 tools/code_health_check.py` [max_crap: `10`; max_clone_percent: `5`; changed_only: `true`]
 - **mutation-core** (`mutation`, required): `python3 tools/mutation_check.py` [changed_only: `true`; manifest_path: `.factonio/mutation_manifest.json`; min_kill_rate: `80`; max_mutants: `60`]
 - **panel-consensus-formal** (`formal_spec`, required): `python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json` [covers: `verification.py`; sync_commit: `161e3bfb6fc16ddff6723ad8c6b4c912451975e4`; bounds: `<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42`; mutation_proof: `python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json`; trace_config: `.factonio/formal/panel_consensus_trace.json`]

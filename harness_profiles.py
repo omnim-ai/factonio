@@ -769,13 +769,17 @@ def detect_subdir_polyglot(file_set: Iterable[str], workspaces: Iterable[str] = 
 
 
 # ---------------------------------------------------------------------------
-# Bounded CI command extraction (GitHub Actions `run:`, GitLab `script:`, justfile recipes), no YAML dependency
+# Bounded CI command extraction (GitHub Actions `run:`, GitLab `script:` via a safe YAML load, justfile recipes)
 # ---------------------------------------------------------------------------
 
 MAX_CI_LINES = 2000
-_RUN_KEY_RE = re.compile(r"[ \t]*(?:-[ \t]+)?run:(?:[ \t]+(.*))?")
-_GITLAB_SCRIPT_RE = re.compile(r"([ \t]*)(before_)?script:(?:[ \t]+(.*))?")
-_BLOCK_HEADER_RE = re.compile(r"([|>])(?:[-+]?[1-9]?|[1-9][-+])(?:[ \t]+#.*)?")
+MAX_CI_CHARS = 131_072
+# Decoded size cap (every node counts 1 plus its length), so YAML aliases cannot amplify the bounded input.
+MAX_CI_EXPANDED = 4 * MAX_CI_CHARS
+_MAX_SCRIPT_DEPTH = 10
+_POSIX_SHELLS = frozenset({"bash", "sh"})
+_GITLAB_RESERVED = frozenset({"stages", "variables", "default", "workflow", "include", "image", "services", "cache",
+                              "before_script", "after_script", "types"})
 # Allowlist of CI `run:` commands suitable for black-box Drive verification.
 # A positive allowlist prevents provisioning, package-manager, privileged, and
 # shell-boilerplate steps from leaking into generated verification plans.
@@ -815,60 +819,12 @@ _SHELL_METACHARS = frozenset("{}()<>;&|`$")
 _SHELL_STOP_WORDS = frozenset({
     "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function",
     "trap", "eval", "exec", "alias", "source", ".", "exit", "return", "env"})
-_WORKDIR_RE = re.compile(r"[ \t]*(?:-[ \t]+)?working-directory:[ \t]*(.*)")
 _JUST_RECIPE_RE = re.compile(r"@?([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]+[^:\n]*)?:(?!=)")
 _JUST_KEYWORDS = frozenset({"alias", "set", "export", "import", "mod"})
 
 
 def _ci_lines(text: Any) -> list[str]:
     return text.splitlines()[:MAX_CI_LINES] if isinstance(text, str) else []
-
-
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
-
-
-def _unquote(value: str) -> str:
-    text = value.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        return text[1:-1].strip()
-    return text
-
-
-def _block_scalar(lines: list[str], start: int, parent: int, folded: bool) -> tuple[list[str], int]:
-    """``(lines, next index)`` of the block scalar starting at ``start`` whose parent node sits at column
-    ``parent``: its lines lose the block indentation, and a folded (``>``) block joins each paragraph of
-    non-indented lines with spaces."""
-    body: list[str] = []
-    indent: Optional[int] = None
-    index = start
-    while index < len(lines):
-        line = lines[index]
-        if line.strip():
-            col = _indent(line)
-            if col <= parent or (indent is not None and col < indent):
-                break
-            indent = col if indent is None else indent
-            body.append(line[indent:])
-        else:
-            body.append("")
-        index += 1
-    return (_fold(body) if folded else body), index
-
-
-def _fold(body: list[str]) -> list[str]:
-    out: list[str] = []
-    paragraph: list[str] = []
-    for line in body:
-        if line and line[0] not in " \t":
-            paragraph.append(line)
-            continue
-        if paragraph:
-            out.append(" ".join(paragraph))
-            paragraph = []
-        if line:
-            out.append(line)
-    return out + ([" ".join(paragraph)] if paragraph else [])
 
 
 def _safe_continuation(text: str) -> bool:
@@ -963,119 +919,125 @@ def _extend_unique(out: list[str], items: Iterable[str]) -> None:
     out.extend(item for item in dict.fromkeys(items) if item not in out)
 
 
-def _scalar_or_block(lines: list[str], index: int, value: str, parent: int) -> tuple[list[str], int]:
-    """The lines of one YAML value: a ``|`` / ``>`` block scalar (any chomping / indentation indicator) read from
-    ``index`` on, else the unquoted one-line scalar."""
-    header = _BLOCK_HEADER_RE.fullmatch(value)
-    if header is None:
-        return [_unquote(value)], index
-    return _block_scalar(lines, index, parent, header.group(1) == ">")
+def _yaml_loader() -> Optional[Callable[[str], Any]]:
+    """The pure-Python ruamel safe loader the Hermes runtime ships, or None when it is not installed. Never its C
+    loader: libyaml overflows the C stack on deeply nested input, where the pure loader raises RecursionError."""
+    try:
+        from ruamel.yaml import YAML
+    except ImportError:
+        return None
+    return YAML(typ="safe", pure=True).load
 
 
-def _key_col(line: str) -> int:
-    return len(line) - len(line.lstrip(" \t-"))
+def _expanded_size_ok(doc: Any) -> bool:
+    """``doc`` decodes (aliases counted at every use) to at most `MAX_CI_EXPANDED`; iterative, so neither deep
+    nesting nor a self-referencing alias can exhaust the stack."""
+    stack, size = [doc], 0
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            node = [*node.keys(), *node.values()]
+        size += 1 + (len(node) if isinstance(node, (list, str)) else 0)
+        if size > MAX_CI_EXPANDED:
+            return False
+        if isinstance(node, list):
+            stack.extend(node)
+    return True
 
 
-def _step_item(line: str, col: int) -> bool:
-    """``line`` starts the ``- key:`` sequence item whose keys sit at column ``col``."""
-    return line.lstrip().startswith("-") and _indent(line) < col
+def _load_yaml_mapping(text: Any) -> Optional[dict[Any, Any]]:
+    """The YAML mapping ``text`` decodes to, or None (fail closed) when it is not a string within `MAX_CI_CHARS` /
+    `MAX_CI_LINES`, no YAML loader is installed, or it does not load as one bounded mapping."""
+    if not isinstance(text, str) or len(text) > MAX_CI_CHARS or len(text.splitlines()) > MAX_CI_LINES:
+        return None
+    load = _yaml_loader()
+    if load is None:
+        return None
+    try:
+        doc = load(text)
+    except Exception:  # untrusted text: any loader failure (YAMLError, RecursionError, ...) fails closed
+        return None
+    return doc if isinstance(doc, dict) and _expanded_size_ok(doc) else None
 
 
-def _outside_step(line: str, col: int) -> bool:
-    stripped = line.strip()
-    return bool(stripped) and not stripped.startswith("#") and _indent(line) < col
+def _ci_commands(scripts: Iterable[tuple[Optional[str], Any]]) -> list[str]:
+    """Unique `_shell_commands` of each ``(cwd, script)`` string; a None ``cwd`` (unsafe scope) skips its script."""
+    out: list[str] = []
+    for cwd, script in scripts:
+        if cwd is not None and isinstance(script, str):
+            _extend_unique(out, _shell_commands(script.splitlines(), cwd))
+    return out
 
 
-def _step_range(lines: list[str], index: int, col: int) -> range:
-    """Line indices of the step mapping whose ``run:`` key sits at column ``col`` on line ``index``."""
-    start = index
-    while start > 0 and not _step_item(lines[start], col) and not (
-            _outside_step(lines[start - 1], col) and not _step_item(lines[start - 1], col)):
-        start -= 1
-    end = index + 1
-    while end < len(lines) and not _outside_step(lines[end], col):
-        end += 1
-    return range(start, end)
+def _gha_scope(settings: Any, cwd: Optional[str]) -> Optional[str]:
+    """The directory a GitHub Actions ``defaults.run`` / step mapping ``settings`` runs in on top of ``cwd``, or None
+    when ``cwd`` is, ``settings`` is not a mapping, its ``shell`` is not POSIX ``bash`` / ``sh`` or its
+    ``working-directory`` is not a literal `scoped_directory`."""
+    if cwd is None or not isinstance(settings, dict) or settings.get("shell", "sh") not in _POSIX_SHELLS:
+        return None
+    if "working-directory" not in settings:
+        return cwd
+    target = settings["working-directory"]
+    return scoped_directory("", target) if isinstance(target, str) else None
 
 
-def _step_workdir(lines: list[str], index: int, col: int) -> tuple[Optional[int], str]:
-    """``(line index, directory)`` of the step's ``working-directory:`` sibling key (``(None, "")`` without one);
-    the directory is ``""`` when unsafe (`scoped_directory`)."""
-    for j in _step_range(lines, index, col):
-        match = _WORKDIR_RE.fullmatch(lines[j].rstrip())
-        if match is not None and _key_col(lines[j]) == col:
-            return j, scoped_directory("", _unquote(match.group(1))) or ""
-    return None, ""
+def _defaults_run(node: Mapping[Any, Any]) -> Any:
+    defaults = node.get("defaults", {})
+    return defaults.get("run", {}) if isinstance(defaults, dict) else None
+
+
+def _gha_steps(doc: Mapping[Any, Any]) -> Iterable[tuple[Optional[str], Any]]:
+    jobs = doc.get("jobs")
+    root = _gha_scope(_defaults_run(doc), "")
+    for job in jobs.values() if isinstance(jobs, dict) else ():
+        steps = job.get("steps") if isinstance(job, dict) else None
+        if isinstance(steps, list):
+            cwd = _gha_scope(_defaults_run(job), root)
+            yield from ((_gha_scope(step, cwd), step.get("run")) for step in steps if isinstance(step, dict))
 
 
 def extract_workflow_run_commands(text: Any) -> list[str]:
-    """Unique GitHub Actions ``run:`` commands in order: one-line values and ``|`` / ``|-`` / ``|+`` / ``>`` /
-    ``>-`` / ``>+`` block scalars line by line (bounded to `MAX_CI_LINES`), scoped to a safe literal step
-    ``working-directory:``. A step with an unsafe one is skipped, and any other ``working-directory`` (``defaults:``,
-    ``with:``) drops the whole workflow (fail closed)."""
-    lines = _ci_lines(text)
-    out: list[str] = []
-    seen: set[int] = set()
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        match = _RUN_KEY_RE.fullmatch(line.rstrip())
-        index += 1
-        if match is None:
-            continue
-        key_col = _key_col(line)
-        workdir_line, cwd = _step_workdir(lines, index - 1, key_col)
-        commands, index = _scalar_or_block(lines, index, (match.group(1) or "").strip(), key_col)
-        if workdir_line is not None:
-            seen.add(workdir_line)
-            commands = commands if cwd else []
-        _extend_unique(out, _shell_commands(commands, cwd))
-    if any("working-directory" in line for j, line in enumerate(lines) if j not in seen):
-        return []
-    return out
+    """Unique GitHub Actions step ``run:`` commands in order from the safely loaded workflow (every YAML scalar style
+    decoded by the loader), each scoped to its step / job / workflow ``working-directory``. A step whose scope is
+    unsafe or whose ``shell`` is not ``bash`` / ``sh`` is skipped; unloadable or oversized YAML yields nothing."""
+    doc = _load_yaml_mapping(text)
+    return [] if doc is None else _ci_commands(_gha_steps(doc))
 
 
-def _gitlab_sequence(lines: list[str], index: int, col: int) -> tuple[list[str], int]:
-    """``(commands, next index)`` of the ``- item`` sequence under a ``script:`` key at column ``col``."""
-    commands: list[str] = []
-    while index < len(lines):
-        line = lines[index]
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and (
-                _indent(line) < col or (_indent(line) == col and not stripped.startswith("-"))):
-            break
-        index += 1
-        if stripped == "-" or stripped.startswith("- "):
-            items, index = _scalar_or_block(lines, index, stripped[1:].strip(), _indent(line))
-            commands += items
-    return commands, index
+def _script_text(value: Any, depth: int = 0) -> Optional[str]:
+    """A GitLab script value (a string, or a list nesting strings up to `_MAX_SCRIPT_DEPTH` deep) as newline-joined
+    text, or None when anything else is in it."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list) or depth >= _MAX_SCRIPT_DEPTH:
+        return None
+    parts = [_script_text(item, depth + 1) for item in value]
+    return None if None in parts else "\n".join(p for p in parts if p is not None)
 
 
-def _gitlab_script(lines: list[str], index: int, col: int, value: str) -> tuple[list[str], int]:
-    if value.startswith("["):
-        return [item for item in _yaml_flow_items(value) or [] if item], index
-    if value and not value.startswith("#"):
-        return _scalar_or_block(lines, index, value, col)
-    return _gitlab_sequence(lines, index, col)
+def _gitlab_moves_cwd(doc: Mapping[Any, Any]) -> bool:
+    """A ``before_script`` (top level, ``default:``, any job or hidden template) is malformed or changes directory."""
+    for node in (doc, *(v for v in doc.values() if isinstance(v, dict))):
+        if "before_script" in node:
+            text = _script_text(node["before_script"])
+            if text is None or _CWD_CHANGE_RE.search(text):
+                return True
+    return False
+
+
+def _gitlab_scripts(doc: Mapping[Any, Any]) -> Iterable[tuple[Optional[str], Any]]:
+    for name, job in doc.items():
+        if isinstance(name, str) and not name.startswith(".") and name not in _GITLAB_RESERVED and isinstance(job, dict):
+            yield "", _script_text(job.get("script"))
 
 
 def extract_gitlab_ci_commands(text: Any) -> list[str]:
-    """Unique ``.gitlab-ci.yml`` job ``script:`` commands in order (a one-line value, a flow list or a ``- item``
-    sequence with ``- |`` / ``- >`` blocks); ``before_script:`` / ``after_script:`` commands are never extracted,
-    and a ``before_script:`` that changes directory drops the whole file (fail closed)."""
-    lines = _ci_lines(text)
-    out: list[str] = []
-    index = 0
-    while index < len(lines):
-        match = _GITLAB_SCRIPT_RE.fullmatch(lines[index].rstrip())
-        index += 1
-        if match is None:
-            continue
-        commands, index = _gitlab_script(lines, index, len(match.group(1)), (match.group(3) or "").strip())
-        if match.group(2) and any(_CWD_CHANGE_RE.search(c) for c in commands):
-            return []
-        _extend_unique(out, [] if match.group(2) else _shell_commands(commands))
-    return out
+    """Unique ``.gitlab-ci.yml`` job ``script:`` commands in order from the safely loaded file (strings or nested
+    string lists, every YAML scalar style decoded by the loader). Hidden ``.templates`` and ``before_script:`` /
+    ``after_script:`` are never extracted, and a ``before_script:`` that changes directory, like unloadable or
+    oversized YAML, yields nothing (fail closed)."""
+    doc = _load_yaml_mapping(text)
+    return [] if doc is None or _gitlab_moves_cwd(doc) else _ci_commands(_gitlab_scripts(doc))
 
 
 def _just_recipe(line: str) -> Optional[str]:

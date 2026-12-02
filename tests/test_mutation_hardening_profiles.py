@@ -11,6 +11,8 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT.parent) not in sys.path:
@@ -282,13 +284,6 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
     def test_helpers(self) -> None:
         self.assertEqual(hp._ci_lines(None), [])
         self.assertEqual(len(hp._ci_lines("x\n" * (hp.MAX_CI_LINES + 5))), hp.MAX_CI_LINES)
-        self.assertEqual(hp._indent("   a "), 3)
-        self.assertEqual(hp._indent("\ta"), 0)
-        for raw, expected in (('"a b"', "a b"), ("'x'", "x"), ('"', '"'), ("'a\"", "'a\""), (" plain ", "plain"),
-                              ('" s "', "s"), ("''", "")):
-            self.assertEqual(hp._unquote(raw), expected, raw)
-        self.assertEqual(hp._fold(["a", "b", "", "  keep", "c", ""]), ["a b", "  keep", "c"])
-        self.assertEqual(hp._fold([]), [])
         self.assertEqual(hp._shell_commands(["make \\", "  a", "", "# c", "set -e", "echo x", "pytest \\"]),
                          ["make a"])
         skipped = ["set -e", "set -u", "set -x", "set -eu", "set -eux", "set -o pipefail", "set -euo pipefail",
@@ -360,104 +355,133 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(hp.scoped_command_body(command), expected)
 
-    def test_step_range_and_workdir(self) -> None:
-        lines = ["steps:", "  - name: a", "    # c", "", "    working-directory: backend", "    run: |",
-                 "      make", "  - run: x", "    working-directory: ../up", "  - working-directory: web",
-                 "    with:", "      - item", "    run: y", "  - run: z", "other: 1"]
-        self.assertEqual(hp._step_range(lines, 5, 4), range(1, 7))
-        self.assertEqual(hp._step_range(lines, 7, 4), range(7, 9))
-        self.assertEqual(hp._step_range(lines, 12, 4), range(9, 13))
-        self.assertEqual(hp._step_range(lines, 13, 4), range(13, 14))
-        self.assertEqual(hp._step_range(["run: a"], 0, 0), range(0, 1))
-        self.assertEqual(hp._step_workdir(lines, 5, 4), (4, "backend"))
-        self.assertEqual(hp._step_workdir(lines, 7, 4), (8, ""))
-        self.assertEqual(hp._step_workdir(lines, 12, 4), (9, "web"))
-        self.assertEqual(hp._step_workdir(lines, 13, 4), (None, ""))
-        self.assertEqual(hp._step_workdir(["- run: a", "    working-directory: b"], 0, 2), (None, ""))
-        self.assertTrue(hp._step_item("  - a", 4))
-        self.assertFalse(hp._step_item("    - a", 4))
-        self.assertFalse(hp._step_item("  a", 4))
-        self.assertTrue(hp._outside_step("  a", 4))
-        self.assertFalse(hp._outside_step("  # a", 4))
-        self.assertFalse(hp._outside_step("    a", 4))
-        self.assertFalse(hp._outside_step("   ", 4))
-        self.assertEqual(hp._key_col("    - - run: x"), 8)
+    def test_yaml_loader_and_bounds(self) -> None:
+        loader = hp._yaml_loader()
+        self.assertEqual((loader.__self__.typ, loader.__self__.pure), (["safe"], True))
+        with mock.patch.dict(sys.modules, {"ruamel.yaml": None}):
+            self.assertIsNone(hp._yaml_loader())
+        load = hp._load_yaml_mapping
+        self.assertEqual(load("a: 1\nb: [x, y]\n"), {"a": 1, "b": ["x", "y"]})
+        for bad in (None, 1, b"a: 1", "", "x", "- a", "a: [", "a: 1\na: 2\n", "a: !!python/name:os.system x",
+                    "a: " + "[" * 3000 + "]" * 3000):
+            with self.subTest(bad=bad if not isinstance(bad, str) else bad[:20]):
+                self.assertIsNone(load(bad))
+        chars = "a: " + "x" * (hp.MAX_CI_CHARS - 3)
+        self.assertEqual(len(load(chars)["a"]), hp.MAX_CI_CHARS - 3)
+        self.assertIsNone(load(chars + "x"))
+        lines = "#\n" * (hp.MAX_CI_LINES - 1) + "a: 1"
+        self.assertEqual(load(lines), {"a": 1})
+        self.assertIsNone(load("#\n" + lines))
+        with mock.patch.object(hp, "_yaml_loader", return_value=None):
+            self.assertIsNone(load("a: 1"))
+        with mock.patch.object(hp, "MAX_CI_EXPANDED", 6):
+            self.assertIsNone(load("a: b"))
+        bomb = "a: &a [x, x, x, x, x, x, x, x]\n" + "".join(
+            f"{n}: &{n} [{', '.join([f'*{p}'] * 8)}]\n" for p, n in zip("abcdefgh", "bcdefghi", strict=True))
+        self.assertIsNone(load(bomb + "t:\n  script: *i\n"))
+        self.assertEqual(hp.extract_gitlab_ci_commands(bomb + "t:\n  script: make a\n"), [])
 
-    def test_workflow_working_directory(self) -> None:
-        text = (
-            "jobs:\n  t:\n    steps:\n      - name: a\n        working-directory: backend\n        run: |\n"
-            "          make verify\n      - run: make lint\n        working-directory: \"web\"\n"
-            "      - working-directory: ${{ matrix.dir }}\n        run: make bad\n      - run: make root\n"
-            "      - run: |\n          cd backend\n          make verify\n          cd ..\n          make after\n"
-            "steps:\n- run: make x\n  working-directory: a\n- run: make y\n"
-        )
-        self.assertEqual(hp.extract_workflow_run_commands(text),
-                         ["cd backend && make verify", "cd web && make lint", "make root", "cd a && make x", "make y"])
-        for wrapper in ("defaults:\n  run:\n    working-directory: backend\n",
-                        "defaults: {run: {working-directory: backend}}\n",
-                        "      - uses: a/b@v1\n        with:\n          working-directory: x\n"):
-            with self.subTest(wrapper=wrapper):
-                self.assertEqual(hp.extract_workflow_run_commands(wrapper + "      - run: make test\n"), [])
+    def test_expanded_size(self) -> None:
+        cases = (({"a": "b"}, 7), ([1, 2], 5), ("abc", 4), (None, 1), ({}, 1), ([["x"]], 6))
+        for doc, size in cases:
+            with self.subTest(doc=doc):
+                with mock.patch.object(hp, "MAX_CI_EXPANDED", size):
+                    self.assertTrue(hp._expanded_size_ok(doc))
+                with mock.patch.object(hp, "MAX_CI_EXPANDED", size - 1):
+                    self.assertFalse(hp._expanded_size_ok(doc))
+        loop: list[Any] = []
+        loop.append(loop)
+        self.assertFalse(hp._expanded_size_ok(loop))
+        self.assertTrue(hp._expanded_size_ok("x" * (hp.MAX_CI_EXPANDED - 1)))
+
+    def test_gha_scope(self) -> None:
+        for settings, cwd, expected in (
+                ({}, "", ""), ({}, "a", "a"), ({"shell": "bash"}, "a", "a"), ({"shell": "sh"}, "", ""),
+                ({"shell": "pwsh"}, "a", None), ({"shell": "python"}, "", None), ({"shell": "bash -e {0}"}, "", None),
+                ({}, None, None), ("x", "", None), (None, "", None), ({"working-directory": "web/"}, "a", "web"),
+                ({"working-directory": "../x"}, "", None), ({"working-directory": 1}, "", None),
+                ({"working-directory": "${{ matrix.d }}"}, "", None), ({"working-directory": "web"}, None, None),
+                ({"working-directory": "web", "shell": "cmd"}, "", None)):
+            with self.subTest(settings=settings, cwd=cwd):
+                self.assertEqual(hp._gha_scope(settings, cwd), expected)
+        for node, expected in (({}, {}), ({"defaults": None}, None), ({"defaults": {}}, {}),
+                               ({"defaults": {"run": 1}}, 1), ({"defaults": {"run": {"shell": "sh"}}}, {"shell": "sh"})):
+            self.assertEqual(hp._defaults_run(node), expected)
+        self.assertEqual(hp._ci_commands([("", "make a"), (None, "make b"), ("x", 1), ("x", "make c\nmake a"),
+                                          ("", "make a")]), ["make a", "cd x && make c", "cd x && make a"])
         out = ["a"]
         hp._extend_unique(out, ["b", "a", "b", "c"])
         self.assertEqual(out, ["a", "b", "c"])
 
-    def test_block_scalar(self) -> None:
-        lines = ["    a", "", "      b", "  c", "    d"]
-        self.assertEqual(hp._block_scalar(lines, 0, 2, False), (["a", "", "  b"], 3))
-        self.assertEqual(hp._block_scalar(lines, 0, 1, False), (["a", "", "  b"], 3))
-        self.assertEqual(hp._block_scalar(lines, 4, 3, False), (["d"], 5))
-        self.assertEqual(hp._block_scalar(lines, 4, 4, False), ([], 4))
-        self.assertEqual(hp._block_scalar(["  x", "  y", "", "  z"], 0, 0, True), (["x y", "z"], 4))
-        self.assertEqual(hp._scalar_or_block(["  q"], 0, "'v'", 0), (["v"], 0))
-        self.assertEqual(hp._scalar_or_block(["  q"], 0, "|-", 0), (["q"], 1))
-        for header in ("|", "|-", "|+", ">", ">-", ">+", "|2", "|2-", "|-2", "> # c"):
-            self.assertIsNotNone(hp._BLOCK_HEADER_RE.fullmatch(header), header)
-        for header in ("|x", "||", "| x", "|0", ">--"):
-            self.assertIsNone(hp._BLOCK_HEADER_RE.fullmatch(header), header)
-
     def test_workflow_run_commands(self) -> None:
         text = (
-            "jobs:\n  t:\n    steps:\n      - run: echo hi\n      - run: \"pytest -q\"\n"
-            "      - name: m\n        run: |\n          set -e\n          npm run lint \\\n            --fix\n\n"
-            "          python3 -m unittest\n      - run: >-\n          cargo\n          test\n\n          go vet ./...\n"
-            "      - run: ${{ x }}\n      - run: |+ # c\n          tsc --noEmit\n    prerun: no\n"
-            "      - run: pytest -q\n"
+            "on: push\ndefaults:\n  run:\n    working-directory: backend\njobs:\n  t:\n    steps:\n"
+            "      - run: echo hi\n      - run: \"pytest -q\"\n      - name: m\n        run: |\n          set -e\n"
+            "          npm run lint \\\n            --fix\n\n          python3 -m unittest\n"
+            "      - run: >-\n          cargo\n          test\n\n          go vet ./...\n      - run: ${{ x }}\n"
+            "      - run: |+ # c\n          tsc --noEmit\n      - uses: a/b@v1\n        with:\n"
+            "          working-directory: x\n      - run: make root\n        working-directory: web\n"
+            "      - run: python3 tools/x.py\n        shell: python\n      - run: make wrapped\n          plain\n"
+            "      - run: [make list]\n      - 1\n"
+            "  u:\n    defaults:\n      run:\n        working-directory: ${{ matrix.dir }}\n    steps:\n"
+            "      - run: make skipped\n      - run: make api\n        working-directory: api\n"
+            "  v: 1\n  w:\n    steps: make x\n  x:\n    defaults:\n      run:\n        shell: bash\n    steps:\n"
+            "      - run: make x\nsteps:\n  - run: make top\n"
         )
-        self.assertEqual(hp.extract_workflow_run_commands(text),
-                         ["pytest -q", "npm run lint --fix", "python3 -m unittest", "cargo test", "go vet ./...",
-                          "tsc --noEmit"])
-        self.assertEqual(hp.extract_workflow_run_commands(None), [])
-        self.assertEqual(hp.extract_workflow_run_commands("run:\nrun:x\n  run: |\n"), [])
-        capped = "x\n" * (hp.MAX_CI_LINES - 1) + "- run: make test\n"
-        self.assertEqual(hp.extract_workflow_run_commands(capped), ["make test"])
-        self.assertEqual(hp.extract_workflow_run_commands("x\n" + capped), [])
+        self.assertEqual(hp.extract_workflow_run_commands(text), [
+            "cd backend && pytest -q", "cd backend && npm run lint --fix", "cd backend && python3 -m unittest",
+            "cd backend && cargo test", "cd backend && go vet ./...", "cd backend && tsc --noEmit", "cd web && make root",
+            "cd backend && make wrapped plain", "cd backend && make x"])
+        self.assertEqual(hp.extract_workflow_run_commands("jobs:\n  t:\n    steps:\n      - run: make test\n"),
+                         ["make test"])
+        for bad in (None, "jobs: [\n", "jobs: 1\n", "jobs:\n  t: 1\n", "defaults: 1\njobs:\n  t:\n    steps:\n"
+                    "      - run: make test\n", "jobs:\n  t:\n    defaults: {run: {shell: pwsh}}\n    steps:\n"
+                    "      - run: make test\n"):
+            with self.subTest(bad=bad):
+                self.assertEqual(hp.extract_workflow_run_commands(bad), [])
 
     def test_gitlab_ci_commands(self) -> None:
         text = (
-            "before_script:\n  - bundle install\ntest:\n  script:\n    - bundle exec rspec\n    # note\n"
-            "    - \"mix test\"\n    - |\n      cmake --build build\n      ctest\n    -\n  after_script:\n"
-            "    - curl x\nlint:\n  script: vendor/bin/phpstan analyse\nflow:\n  script: [make lint, \"go test\"]\n"
-            "blk:\n  script: >\n    dotnet\n    test\nodd:\n  script:\n  - cargo clippy\n  variables: {}\n"
-            "c:\n  script: # comment\n    - ruff check .\nend:\n  script:\n    - make a\nz: 1\n"
+            "stages: [test]\nvariables:\n  script: make var\nbefore_script:\n  - bundle install\ntest:\n  script:\n"
+            "    - bundle exec rspec\n    # note\n    - \"mix test\"\n    - |\n      cmake --build build\n      ctest\n"
+            "  after_script:\n    - curl x\nlint:\n  script: vendor/bin/phpstan analyse\nflow:\n"
+            "  script: [make lint, \"go test\"]\nblk:\n  script: >\n    dotnet\n    test\nodd:\n  script:\n"
+            "  - cargo clippy\n  variables: {}\nc:\n  script: # comment\n    - ruff check .\n.tmpl:\n"
+            "  script: make hidden\n1:\n  script: make one\nnested:\n  script: [[make n1, [make n2]], make n3]\n"
+            "nulled:\n  script:\n    - make null\n    -\nwrapped:\n  script:\n    - make w\n      --strict\n"
+            "none:\n  stage: x\nend:\n  script:\n    - make a\nz: 1\n"
         )
         self.assertEqual(hp.extract_gitlab_ci_commands(text),
                          ["bundle exec rspec", "mix test", "cmake --build build", "ctest", "vendor/bin/phpstan analyse",
-                          "make lint", "go test", "dotnet test", "cargo clippy", "ruff check .", "make a"])
+                          "make lint", "go test", "dotnet test", "cargo clippy", "ruff check .", "make n1", "make n2",
+                          "make n3", "make w --strict", "make a"])
         self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nafter_script: make\n"), [])
         self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nt:\n  script: make test\n"),
                          ["make test"])
         for before in ("before_script:\n  - cd backend\n", "d:\n  before_script: pushd x\n",
-                       "d:\n  before_script:\n    - |\n      make\n      cd x\n"):
+                       "d:\n  before_script:\n    - |\n      make\n      cd x\n", "default:\n  before_script: [cd a]\n",
+                       ".tmpl:\n  before_script: popd\n", "before_script: 1\n", "d:\n  before_script: [make, 2]\n"):
             with self.subTest(before=before):
                 self.assertEqual(hp.extract_gitlab_ci_commands(before + "t:\n  script: make test\n"), [])
                 self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script: make test\n" + before), [])
         self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script:\n    - cd backend\n    - make verify\n"),
                          ["cd backend && make verify"])
-        self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script: [unclosed\n"), [])
-        self.assertEqual(hp._gitlab_sequence(["  - a", "  - b", " x", "  - c"], 0, 2), (["a", "b"], 2))
-        self.assertEqual(hp._gitlab_sequence(["    - a", "  k: v"], 0, 2), (["a"], 1))
-        self.assertEqual(hp._gitlab_sequence(["    - a", "      more", "    - b"], 0, 2), (["a", "b"], 3))
+        for bad in (None, "t:\n  script: [unclosed\n", "- t\n", "t:\n  script: make\nt:\n  script: make b\n"):
+            with self.subTest(bad=bad):
+                self.assertEqual(hp.extract_gitlab_ci_commands(bad), [])
+
+    def test_script_text(self) -> None:
+        st = hp._script_text
+        self.assertEqual(st("a\nb"), "a\nb")
+        self.assertEqual(st(["a", ["b", ["c"]], "", "d"]), "a\nb\nc\n\nd")
+        self.assertEqual(st([]), "")
+        for bad in (None, 1, {"a": "b"}, ["a", None], [["a", 1]], ("a",)):
+            self.assertIsNone(st(bad), bad)
+        deep: Any = "x"
+        for _ in range(hp._MAX_SCRIPT_DEPTH):
+            deep = [deep]
+        self.assertEqual(st(deep), "x")
+        self.assertIsNone(st([deep]))
 
     def test_justfile_targets(self) -> None:
         text = ("set shell := [\"bash\", \"-c\"]\nalias t := test\nexport FOO := \"1\"\nv := \"1\"\nx:=\"y\"\n# c\n"

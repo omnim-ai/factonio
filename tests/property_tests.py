@@ -1,7 +1,8 @@
 """Hypothesis property tests over Factonio's pure-core invariants (the required `property-tests` hook).
 
-Run with ``uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v``. The file is not
-named ``test_*.py``, so plain ``python3 -m unittest discover -s tests`` stays free of third-party dependencies.
+Run with ``uv run --with hypothesis==6.131.9 --with ruamel.yaml==0.18.16 python3 -m unittest tests/property_tests.py
+-v`` (ruamel: the YAML loader the CI extractors need). The file is not named ``test_*.py``, so plain
+``python3 -m unittest discover -s tests`` stays free of third-party dependencies.
 Every test uses bounded, derandomized settings with ``database=None`` and Hypothesis' storage directory (its
 constants cache) lives in a temporary directory: reruns are identical and no ``.hypothesis/`` directory is written
 to the working tree.
@@ -1527,9 +1528,8 @@ POLY_MANIFEST = st.sampled_from(["uv.lock", "pyproject.toml", "package.json", "p
 
 class TestPolyglotProperties(unittest.TestCase):
     @BOUNDED
-    @given(lines=st.lists(CI_LINE, max_size=30), extra=st.lists(CI_LINE, max_size=5))
-    def test_ci_parsers_are_bounded_unique_and_clean(self, lines: list[str], extra: list[str]) -> None:
-        cap = harness_profiles.MAX_CI_LINES
+    @given(lines=st.lists(CI_LINE, max_size=30))
+    def test_ci_parsers_are_bounded_unique_and_clean(self, lines: list[str]) -> None:
         text = "\n".join(lines)
         for parse in (harness_profiles.extract_workflow_run_commands, harness_profiles.extract_gitlab_ci_commands):
             out = parse(text)
@@ -1537,11 +1537,23 @@ class TestPolyglotProperties(unittest.TestCase):
             for cmd in out:
                 self.assertTrue(cmd and cmd == cmd.strip() and "\n" not in cmd and "${{" not in cmd)
                 self.assertFalse(cmd.startswith("#"))
-            padded = "\n".join(["x"] * cap + extra)
-            self.assertEqual(parse(padded), parse("\n".join(["x"] * cap)))
+            self.assertEqual(parse(text + "\n#" * harness_profiles.MAX_CI_LINES), [])
         recipes = harness_profiles.extract_justfile_targets(text)
         self.assertEqual(len(recipes), len(set(recipes)))
         self.assertFalse(any(r.startswith("_") or r in ("alias", "set", "export") for r in recipes))
+
+    @BOUNDED
+    @given(words=st.lists(NAME, min_size=1, max_size=4),
+           style=st.sampled_from(["plain", "wrapped", "single", "double", "literal", "folded"]))
+    def test_every_yaml_scalar_style_keeps_the_whole_command(self, words: list[str], style: str) -> None:
+        cmd = " ".join(["make", *words])
+        pad = "\n" + " " * 10
+        rendered = {"plain": cmd, "wrapped": pad.join(cmd.split(" ")), "single": f"'{cmd}'", "double": f'"{cmd}"',
+                    "literal": "|" + pad + cmd, "folded": ">-" + pad + pad.join(cmd.split(" "))}[style]
+        gha = f"jobs:\n  t:\n    steps:\n      - run: {rendered}\n"
+        gitlab = f"t:\n  script:\n    - {rendered}\n"
+        self.assertEqual(harness_profiles.extract_workflow_run_commands(gha), [cmd])
+        self.assertEqual(harness_profiles.extract_gitlab_ci_commands(gitlab), [cmd])
 
     @BOUNDED
     @given(before=st.lists(NAME, min_size=1, max_size=4), script=st.lists(NAME, min_size=1, max_size=4))

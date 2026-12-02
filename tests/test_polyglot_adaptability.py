@@ -326,7 +326,10 @@ class TestCiWorkingDirectoryScope(unittest.TestCase):
         return _verify_drive({**self.SUITES, **files})[:2]
 
     def test_multiline_cd_and_working_directory_target_backend(self) -> None:
+        defaults = ("defaults:\n  run:\n    working-directory: backend\njobs:\n  t:\n    steps:\n"
+                    "      - run: python3 tools/verify.py\n")
         for name, files in (("github", {".github/workflows/ci.yml": SCOPED_WORKFLOW}),
+                            ("github defaults", {".github/workflows/ci.yml": defaults}),
                             ("gitlab", {".gitlab-ci.yml": SCOPED_GITLAB})):
             with self.subTest(ci=name):
                 drive, outputs = self._drive_outputs(files)
@@ -338,9 +341,9 @@ class TestCiWorkingDirectoryScope(unittest.TestCase):
         self.assertEqual((drive, outputs), ([], []))
         before = "default:\n  before_script:\n    - cd backend\ntest:\n  script:\n    - python3 tools/verify.py\n"
         self.assertEqual(self._drive_outputs({".gitlab-ci.yml": before}), ([], []))
-        defaults = ("defaults:\n  run:\n    working-directory: backend\njobs:\n  t:\n    steps:\n"
-                    "      - run: python3 tools/verify.py\n")
-        self.assertEqual(self._drive_outputs({".github/workflows/ci.yml": defaults}), ([], []))
+        dynamic = ("defaults:\n  run:\n    working-directory: ${{ matrix.dir }}\njobs:\n  t:\n    steps:\n"
+                   "      - run: python3 tools/verify.py\n")
+        self.assertEqual(self._drive_outputs({".github/workflows/ci.yml": dynamic}), ([], []))
 
 
 MULTILINE_TEXT_SCRIPTS = {
@@ -399,6 +402,30 @@ class TestCiMultilineShellText(unittest.TestCase):
                     drive, outputs, ci_stdout, ci_code = _verify_drive({**self.SUITES, **files}, script)
                     self.assertEqual((ci_code, ci_stdout), ci_result)
                     self.assertEqual((drive, outputs), ([], []))
+
+    def test_wrapped_plain_scalars_keep_every_argument(self) -> None:
+        """Negative control: YAML folds a wrapped plain scalar into one command, so Drive must run it with every
+        argument CI runs (never a truncated ``python3 tools/verify.py``); malformed YAML extracts nothing."""
+        suites = {"tools/verify.py": "import sys\nprint('STRICT' if '--strict' in sys.argv else 'DEFAULT')\n"}
+        wrapped = {"github": {".github/workflows/ci.yml": "on: push\njobs:\n  t:\n    steps:\n"
+                              "      - run: python3 tools/verify.py\n          --strict\n"},
+                   "gitlab": {".gitlab-ci.yml": "test:\n  script:\n    - python3 tools/verify.py\n      --strict\n"}}
+        from ruamel.yaml import YAML
+
+        decoded = {"github": lambda doc: doc["jobs"]["t"]["steps"][0]["run"], "gitlab": lambda doc: doc["test"]["script"][0]}
+        for ci, files in wrapped.items():
+            with self.subTest(ci=ci):
+                ci_script = decoded[ci](YAML(typ="safe", pure=True).load(next(iter(files.values()))))
+                drive, outputs, ci_stdout, ci_code = _verify_drive({**suites, **files}, ci_script)
+                self.assertEqual((ci_code, ci_stdout), (0, "STRICT"))
+                self.assertEqual((drive, outputs), (["python3 tools/verify.py --strict"], ["STRICT"]))
+        malformed = {"github": {".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: python3 tools/verify.py\n"
+                                "     bad: [\n"},
+                     "gitlab": {".gitlab-ci.yml": "test:\n  script:\n    - python3 tools/verify.py\n"
+                                "test:\n  script: [make\n"}}
+        for ci, files in malformed.items():
+            with self.subTest(ci=ci, malformed=True):
+                self.assertEqual(_verify_drive({**suites, **files})[:2], ([], []))
 
     def test_shell_controls_and_unknown_commands_end_the_block(self) -> None:
         """``set -n`` (noexec), ``false`` under errexit and an unknown command keep CI from running the suite, so
