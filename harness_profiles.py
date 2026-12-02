@@ -65,7 +65,7 @@ STACK_PROFILES: tuple[StackProfile, ...] = (
     StackProfile("cpp", "C / C++", ("cpp",), ("CMakeLists.txt", "meson.build")),
     StackProfile("generic", "Generic fallback", (), ()),
 )
-TIER2_STACKS: tuple[str, ...] = ("jvm", "dotnet", "ruby", "php", "elixir", "cpp")
+OPTIONAL_HOOK_STACKS: tuple[str, ...] = ("jvm", "dotnet", "ruby", "php", "elixir", "cpp")
 # Non-hidden `harness.schema.SKIP_DIRS` (vendored / build output): never a polyglot subproject.
 _VENDOR_DIRS = frozenset({
     "node_modules", "venv", "env", "__pycache__", "dist", "build", "target", "vendor", "coverage", "site-packages",
@@ -169,7 +169,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("mutation_tools", "gremlins", "go", "gremlins", "gremlins unleash", (".gremlins.yaml", ".gremlins.yml")),
     CapabilitySpec("mutation_tools", "cargo-mutants", "rust", "cargo-mutants", "cargo mutants --in-place",
                    (".cargo/mutants.toml", "mutants.toml")),
-    # Tier-2 stacks: same 7 categories; every hook scaffolded from them stays optional.
+    # Optional-hook stacks: same 7 categories; every hook scaffolded from them stays optional.
     CapabilitySpec("code_health_tools", "spotbugs", "jvm", "mvn", f"{_MAVEN} spotbugs:check",
                    ("spotbugs-exclude.xml",), probe=_mentions(_JVM_BUILD, "spotbugs")),
     CapabilitySpec("code_health_tools", "checkstyle", "jvm", "mvn", f"{_MAVEN} checkstyle:check",
@@ -1450,8 +1450,8 @@ def _generic_hooks() -> list[dict[str, Any]]:
     ]
 
 
-# Tier-2 native hooks: (stack, hook, kind, capability category, capability, fallback command, description).
-_TIER2_HOOKS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
+# Optional-hook stack native hooks: (stack, hook, kind, capability category, capability, fallback command, description).
+_OPTIONAL_STACK_HOOKS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
     ("jvm", "lint-jvm", "static_check", "code_health_tools", "checkstyle", f"{_MAVEN} checkstyle:check",
      "Checkstyle rules over the JVM sources."),
     ("jvm", "property-tests-jvm", "property_test", "property_frameworks", "jqwik", f"{_MAVEN} test",
@@ -1470,10 +1470,10 @@ _TIER2_HOOKS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
 )
 
 
-def _tier2_hooks(profile: Mapping[str, Any], stacks: list[str]) -> list[dict[str, Any]]:
-    """Always-optional native hooks of the matched Tier-2 stacks (a configured capability's command wins)."""
+def _optional_stack_hooks(profile: Mapping[str, Any], stacks: list[str]) -> list[dict[str, Any]]:
+    """Always-optional native hooks of the matched optional-hook stacks (a configured capability's command wins)."""
     hooks: list[dict[str, Any]] = []
-    for stack, name, kind, category, cap_name, fallback, description in _TIER2_HOOKS:
+    for stack, name, kind, category, cap_name, fallback, description in _OPTIONAL_STACK_HOOKS:
         if stack in stacks:
             cap = _caps(profile, category, cap_name)
             command = str(cap["command"]) if cap.get("configured") and cap.get("command") else fallback
@@ -1507,5 +1507,5 @@ def scaffold_hooks_for_profile(
         hooks += _go_hooks(profile)
     if "rust" in stacks:
         hooks += _rust_hooks(profile)
-    hooks = (hooks or _generic_hooks()) + _tier2_hooks(profile, stacks)
+    hooks = (hooks or _generic_hooks()) + _optional_stack_hooks(profile, stacks)
     return hooks + [_code_health_hook(), _mutation_hook(profile, file_set)], planned

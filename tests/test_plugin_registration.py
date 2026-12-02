@@ -279,7 +279,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn('skill_view(name="factonio:design", file_path="references/design-reference.md")', prose)
         ref = self._read("skills/design/references/design-reference.md")
         self._assert_all_in(ref, (
-            "## Information Barrier Reminder", "## `claude-design` PTY Procedure (Mode A)", '"Stop"', '"Notification"',
+            "## Information Barrier Reminder", "## `claude-design` Provider PTY Procedure", '"Stop"', '"Notification"',
             '"/design consent"', "## `.design-brief.md` Template", "## Binding `DESIGN.md` Template", "## Flow",
             "## Feature Word List", "## Component Decision Path", "## State Matrix",
             "## Acceptance Criteria -> Behavior Map", "## Non-Goals", "## Pre-Completion Drift & Slop Self-Audit Checklist",

@@ -12,7 +12,7 @@ from ..harness_profiles import (
     LOCAL_INSTALL_PATHS,
     STACK_PROFILES,
     STACK_DOC_NAMES,
-    TIER2_STACKS,
+    OPTIONAL_HOOK_STACKS,
     detect_capabilities,
     detect_node_package_manager,
     detect_python_setup_command,
@@ -266,7 +266,7 @@ def profile_other_manifests(root: Path, file_set: set[str], manifests: list[str]
         add_cmd("build", "go build ./...")
         add_cmd("test", "go test ./...")
 
-    profile_tier2_manifests(root, file_set, manifests, add_stack, add_cmd)
+    profile_optional_stack_manifests(root, file_set, manifests, add_stack, add_cmd)
 
     if "Makefile" in file_set:
         manifests.append("Makefile")
@@ -301,13 +301,13 @@ def load_stack_doc(path: Path) -> Any:
     return load_toml(path) if path.suffix == ".toml" else read_text(path, CAPABILITY_TEXT_BYTES)
 
 
-def profile_tier2_manifests(root: Path, file_set: set[str], manifests: list[str], add_stack: Any,
+def profile_optional_stack_manifests(root: Path, file_set: set[str], manifests: list[str], add_stack: Any,
                             add_cmd: Any) -> None:
     """Root JVM / .NET / Ruby / PHP / Elixir / C++ manifests: stack token and setup / build / test / lint."""
     root_names = {f for f in file_set if "/" not in f} | dir_markers(file_set, "")
     docs = {name: load_stack_doc(root / name) for name in STACK_DOC_NAMES if name in root_names}
     for profile in STACK_PROFILES:
-        found = matched_manifests(profile, root_names) if profile.id in TIER2_STACKS else []
+        found = matched_manifests(profile, root_names) if profile.id in OPTIONAL_HOOK_STACKS else []
         if not found:
             continue
         manifests.extend(m for m in found if m not in manifests)
@@ -436,8 +436,8 @@ def _texts(root: Path, rels: list[str]) -> str:
     return "\n".join(read_text(root / rel, CAPABILITY_TEXT_BYTES) for rel in sorted(rels)[:MAX_CAPABILITY_TEXTS])
 
 
-def tier2_capability_manifests(root: Path, file_set: set[str]) -> dict[str, Any]:
-    """Bounded Tier-2 manifest texts (root and 1-level subprojects) for the capability probes."""
+def optional_stack_capability_manifests(root: Path, file_set: set[str]) -> dict[str, Any]:
+    """Bounded optional-hook stack manifest texts (root and 1-level subprojects) for the capability probes."""
     def named(*names: str) -> list[str]:
         return [f for f in file_set if f.count("/") <= 1 and f.rsplit("/", 1)[-1] in names]
 
@@ -456,7 +456,7 @@ def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, An
     """Pre-read manifests for `harness_profiles.detect_capabilities` (missing or malformed files read empty)."""
     golangci = next((n for n in (".golangci.yml", ".golangci.yaml", ".golangci.toml") if n in file_set), None)
     return {
-        **tier2_capability_manifests(root, file_set),
+        **optional_stack_capability_manifests(root, file_set),
         "pyproject": pyproject,
         "package_json": load_json(root / "package.json"),
         "cargo_toml": load_toml(root / "Cargo.toml"),
