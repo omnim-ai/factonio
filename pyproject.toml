@@ -2,7 +2,14 @@
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E9", "F", "B", "C901"]
+select = [
+    "E9", "F", "B", "C901",
+    # flake8-bandit (S): every rule with zero findings on main; `S320` is removed upstream.
+    "S104", "S106", "S107", "S113", "S201", "S202", "S301", "S302", "S303", "S304", "S305", "S306",
+    "S307", "S308", "S310", "S312", "S313", "S314", "S315", "S316", "S317", "S318", "S319", "S321",
+    "S323", "S324", "S501", "S502", "S503", "S504", "S505", "S506", "S507", "S508", "S509", "S601",
+    "S602", "S604", "S605", "S606", "S609", "S610", "S611", "S612", "S701", "S702", "S704",
+]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

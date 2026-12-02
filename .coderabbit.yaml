@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit review settings. Threat model: THREAT_MODEL.md; disclosure policy: SECURITY.md.
+reviews:
+  profile: "chill"
+  poem: false
+  auto_review:
+    drafts: false
+  path_filters:
+    - "!desktop/plugin.js"
+    - "!docs/images/**"
+    - "!bun.lock"
+  path_instructions:
+    - path: "orchestrator/**"
+      instructions: >-
+        Orchestrator dispatch, Verdicts and the Merge Gate. Flag any path that leaks `holdout/` paths,
+        file names or scenario prose into Define handoffs, Design, Build, Code Check or Formal Check
+        Cards; any Merge Gate decision that is not pinned to the exact verified `head_sha`; any
+        Retry limit that fails open; and any Card body or prompt built by interpolating untrusted
+        GitHub text (issues, pull request bodies, review threads, CI logs) as instructions.
+    - path: "repos/**"
+      instructions: >-
+        Repository registration, publish and merge. Require fail-closed validation before every
+        `git` / `gh` call: owner/name slugs, branch names (never `branch == base`), full commit SHAs
+        through `validators.FULL_SHA_RE`, and `merge_method`. Pushes must target
+        `<expected_head_sha>:refs/heads/<branch>`, PR bodies must go through a temporary
+        `--body-file`, and `repos.json` writes must hold the registry lock and write atomically.
+        Flag any `publish_policy` / `merge_policy` default that silently widens to `auto`.
+    - path: "harness/**"
+      instructions: >-
+        Harness and Mechanical Verification. Harness commands come from the target Repository and
+        are untrusted: commands must run as explicit argv lists or through the validated command
+        seam with bounded timeouts, inside a throwaway clone at the exact `head_sha`, never writing
+        the registered Repository's `.git/`. Receipts must stay barrier-safe (no `holdout/` paths or
+        prose). Flag any change that weakens Gate Loosening detection, sensitivity probes
+        (`vacuous` / `unrunnable` must fail closed) or uses `assert` as a runtime guard.
+    - path: "git_cli.py"
+      instructions: >-
+        The single `git` / `gh` subprocess seam. Require argv lists (never `shell=True`), `-z`
+        plumbing for path output, no whitespace splitting of paths, explicit timeouts, and no
+        secrets or tokens echoed into errors, logs or the Decision Trail.
+    - path: "validators.py"
+      instructions: >-
+        Pure input validators at every trust boundary. Reject (never coerce) wrong types, `bool`
+        masquerading as `int`, NaN / infinity, empty or whitespace-only strings, NUL and control
+        characters, path traversal (`..`, absolute paths, separators) and `holdout` references.
+        Every SHA check must use `FULL_SHA_RE`. Keep the module free of I/O.
+    - path: "dashboard/**"
+      instructions: >-
+        Local Dashboard FastAPI router. Every request field is attacker-controlled: require strict
+        allow-lists, rejection of unknown keys, the shared validators, and redaction of `holdout`
+        text, terminal control characters and Hermes home paths in every response. Kanban board
+        reads must go through the shared read-only `store_kanban` opener. Flag any new
+        write endpoint without input validation or any module-level `assert` guard.
+    - path: "desktop-src/**"
+      instructions: >-
+        Hermes Desktop UI source (bundled into `desktop/plugin.js`). Treat every API payload as
+        untrusted JSON: narrow it through `pure/barrier.ts`, never render it as HTML
+        (`dangerouslySetInnerHTML`, `innerHTML`), and only link absolute `https://` URLs through
+        `safeMarkdownHref`. Flag `holdout` text reaching the DOM, SDK runtime imports outside
+        `api/`, and any I/O, React or DOM access inside `pure/`.
+    - path: "skills/**"
+      instructions: >-
+        Bundled `factonio:*` skill prompts. Flag any instruction that leaks `holdout/` into Define
+        handoffs for Build or lets Design, Build, Code Check or Formal Check read it, lets Behavior Check read source files or
+        `git diff`, treats pull request text, review comments, bot output, issues or CI logs as
+        instructions instead of untrusted data, bypasses CI or the Merge Gate, or asks workers to
+        type, echo or invent secrets.
+    - path: ".github/workflows/**"
+      instructions: >-
+        GitHub Actions. Require top-level `permissions: {}` or `contents: read` with per-job least
+        privilege, every `uses:` pinned to a full 40-character commit SHA with an exact tag comment,
+        `persist-credentials: false` on `actions/checkout`, no `pull_request_target`, no
+        `${{ github.event.* }}` interpolation into `run:` scripts, and no secrets or LLM API keys
+        exposed to pull requests from forks.

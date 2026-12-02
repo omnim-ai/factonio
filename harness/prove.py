@@ -644,7 +644,9 @@ def sensitivity_verdict(positive: dict[str, Any], negative: Optional[dict[str, A
         why = "timed out" if positive["timed_out"] else f"exit {positive['exit_code']}"
         return {"ok": False, "vacuous": False, "unrunnable": False,
                 "errors": [f"the positive control does not pass ({why}); fix it before proving sensitivity"]}
-    assert negative is not None
+    if negative is None:
+        return {"ok": False, "vacuous": False, "unrunnable": True,
+                "errors": ["the negative control result is missing: it proves nothing (unrunnable probe)"]}
     code = negative["exit_code"]
     if negative["timed_out"] or code is None or code in ENV_EXIT_CODES:
         why = "timed out" if negative["timed_out"] else f"exit {code}"

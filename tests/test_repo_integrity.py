@@ -144,6 +144,15 @@ class TestCheckSkillFile(_TmpRepo):
         ])
 
 
+class TestCheckMarkdownLinks(_TmpRepo):
+    def test_threat_model_links_are_checked(self) -> None:
+        self.write("SECURITY.md", "[model](THREAT_MODEL.md)\n")
+        self.write("THREAT_MODEL.md", "[ok](SECURITY.md) [gone](missing/file.py)\n")
+        errors: list[str] = []
+        integrity.check_markdown_links(errors)
+        self.assertEqual(errors, ["Broken local link in THREAT_MODEL.md: 'missing/file.py'"])
+
+
 class TestMain(unittest.TestCase):
     def run_main(self, root: Path) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()

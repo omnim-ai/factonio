@@ -131,6 +131,37 @@ class TestDashboardPackageIdentity(unittest.TestCase):
             self.assertIs(first._config, second._config)
             self.assertIs(sys.modules["factonio"], foreign, "a foreign checkout is never replaced")
 
+    def test_unresolvable_package_spec_fails_closed_with_import_error(self):
+        mod = _load_plugin_api("factonio_test_identity_unbindable")
+        name = "factonio_test_unbindable_pkg"
+        no_loader = importlib.util.spec_from_loader(name, loader=None)
+        for spec in (None, no_loader):
+            with self.subTest(spec=spec), \
+                    mock.patch("importlib.util.spec_from_file_location", return_value=spec):
+                with self.assertRaisesRegex(ImportError, "Could not load Factonio package"):
+                    mod._bind_package(name)
+                self.assertEqual([k for k in sys.modules if k == name or k.startswith(name + ".")], [])
+
+    def test_unresolvable_package_spec_fails_closed_under_python_optimize(self):
+        child = (
+            "import importlib.util, sys\n"
+            "from unittest import mock\n"
+            "assert False, 'asserts must be stripped under -O'\n"
+            f"spec = importlib.util.spec_from_file_location('api_o', {str(PLUGIN_ROOT / 'dashboard' / 'plugin_api.py')!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            "with mock.patch('importlib.util.spec_from_file_location', return_value=None):\n"
+            "    try:\n"
+            "        mod._bind_package('factonio_o_pkg')\n"
+            "    except ImportError:\n"
+            "        sys.exit(0 if 'factonio_o_pkg' not in sys.modules else 3)\n"
+            "sys.exit(2)\n"
+        )
+        with isolated_hermes_home():
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+            proc = subprocess.run([sys.executable, "-O", "-c", child], env=env, capture_output=True, text=True,
+                                  timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 class TestDashboardKanbanDb(unittest.TestCase):
     def test_kanban_db_matches_store_resolver_and_honors_env(self):

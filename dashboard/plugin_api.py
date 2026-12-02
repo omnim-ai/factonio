@@ -40,7 +40,8 @@ def _bind_package(name: str) -> None:
     spec = importlib.util.spec_from_file_location(
         name, _PLUGIN_ROOT / "__init__.py", submodule_search_locations=[str(_PLUGIN_ROOT)]
     )
-    assert spec is not None and spec.loader is not None
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load Factonio package {name!r} from {_PLUGIN_ROOT / '__init__.py'}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     try:
