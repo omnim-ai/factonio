@@ -2173,10 +2173,8 @@ class TestSurfaces(unittest.TestCase):
         verify = tools["factonio_spawn_verify"]["schema"]["parameters"]["properties"]
         self.assertEqual(verify["deterministic_only"]["type"], "boolean")
         self.assertEqual(verify["gate_verify_on_ci"]["enum"], ["auto", "always", "never"])
-        add = tools["factonio_add_repo"]["schema"]["parameters"]["properties"]
-        self.assertEqual(add["gate_verify_on_ci"]["enum"], ["auto", "always", "never"])
-        update = tools["factonio_update_repo"]["schema"]["parameters"]["properties"]
-        self.assertEqual(update["gate_verify_on_ci"]["enum"], ["auto", "always", "never", "inherit"])
+        for tool in ("factonio_add_repo", "factonio_update_repo"):  # owner-only: removed from agent schemas
+            self.assertNotIn("gate_verify_on_ci", tools[tool]["schema"]["parameters"]["properties"])
         self.assertNotIn("skip_phase_3a", verify)
 
     def test_add_update_status_tools(self):
@@ -2185,16 +2183,13 @@ class TestSurfaces(unittest.TestCase):
         tools = _tools()
         with isolated_hermes_home() as home, _offline():
             repo, _, head = _feature_repo(home)
-            add = tools["factonio_add_repo"]["handler"]
-            json.loads(add({"repo": "acme/svc", "local_path": str(repo), "clone": False, "gate_verify_on_ci": "always"}))
-            self.assertEqual(get_repo("acme/svc")["gate_verify_on_ci"], "always")
-            upd = tools["factonio_update_repo"]["handler"]
-            json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": "never"}))
-            self.assertEqual(get_repo("acme/svc")["gate_verify_on_ci"], "never")
-            json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": "inherit"}))
+            add, upd = tools["factonio_add_repo"]["handler"], tools["factonio_update_repo"]["handler"]
+            base = {"repo": "acme/svc", "local_path": str(repo), "clone": False}
+            self.assertIn("Owner-only", json.loads(add({**base, "gate_verify_on_ci": "always"}))["error"])
+            json.loads(add(base))
+            for value in ("never", "inherit", ""):
+                self.assertIn("Owner-only", json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": value}))["error"])
             self.assertNotIn("gate_verify_on_ci", get_repo("acme/svc"))
-            bad = json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": ""}))
-            self.assertIn("error", bad)
             status = json.loads(tools["factonio_status"]["handler"]({}))
             self.assertEqual(status["settings_gate_verify_on_ci"], "auto")
             spawn = tools["factonio_spawn_verify"]["handler"]

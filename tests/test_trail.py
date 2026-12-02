@@ -20,6 +20,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -425,12 +426,13 @@ class TestAutomaticTransitions(unittest.TestCase):
                 out = json.loads(tools["factonio_pr_gate"]["handler"](
                     {"repo": "acme/sample", "pr_number": 21, "tenant": "acme-sample-i18", "card_id": "t_impl"}))
             self.assertEqual(out["blocker_tier"], 3)
-            with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
+            with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)), auto_policy_gate():
                 tools["factonio_merge_pr"]["handler"](
                     {"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "zzz", "tenant": "acme-sample-i18"})
-            with mock.patch("factonio.repos._run_gh", _FakeGh(green)):
-                with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18", "HERMES_KANBAN_TASK": "t_w"}):
-                    tools["factonio_merge_pr"]["handler"]({"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "abc"})
+            with mock.patch("factonio.repos._run_gh", _FakeGh(green)), auto_policy_gate():
+                with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18"}):
+                    tools["factonio_merge_pr"]["handler"]({"repo": "acme/sample", "pr_number": 21,
+                                                           "expected_head_sha": "abc", "card_id": "t_w"})
 
             rows = list(reversed(trail.query_decisions(tenant="acme-sample-i18")))
             self.assertEqual([(r["decision"], r["phase"], r["result"]) for r in rows], [
@@ -447,7 +449,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             )
             self.assertIn("HEAD mismatch", rows[1]["why"])
             self.assertEqual(rows[1]["evidence"]["expected_head_sha"], "zzz")
-            self.assertEqual((rows[2]["actor"], rows[2]["card_id"]), ("worker", "t_w"))
+            self.assertEqual((rows[2]["actor"], rows[2]["card_id"]), ("orchestrator", "t_w"))
 
 
 def _gh_pr_fixture(*, head_sha: str, passed: list[str], failed: list[str]) -> dict[str, Any]:

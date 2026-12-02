@@ -393,5 +393,53 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
                              404)
 
 
+class TestMergePrRoute(unittest.TestCase):
+    """Confirmation-gated owner `POST /merge-pr` (actor human): strict validation and 404 / 409 / 502 / 200."""
+
+    def test_validation_status_codes_and_end_to_end_merge(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio import trail
+        from factonio.dashboard import plugin_api
+        from factonio.repos import add_repo
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
+
+        with isolated_hermes_home() as home:
+            (home / "dev" / "sample" / ".git").mkdir(parents=True)
+            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            post = TestClient(app).post
+            url = "/api/plugins/factonio/merge-pr"
+            good = {"confirmed": True, "repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA.upper()}
+            gh = FakeGh(_pr())
+            with mock.patch("factonio.repos._run_gh", gh):
+                for bad in ({**good, "confirmed": "true"}, {k: v for k, v in good.items() if k != "confirmed"},
+                            {**good, "actor": "orchestrator"}, {**good, "pr_number": "12"}, {**good, "pr_number": True},
+                            {**good, "expected_head_sha": "abc123"}, {**good, "method": "octopus"},
+                            {**good, "delete_branch": "no"}, {**good, "repo": "a\x00b"}, ["not", "an", "object"]):
+                    with self.subTest(bad=bad):
+                        self.assertEqual(post(url, json=bad).status_code, 422)
+                self.assertEqual(post(url, json={**good, "repo": "nope/missing"}).status_code, 404)
+                self.assertEqual(gh.calls, [])
+                drift = post(url, json={**good, "expected_head_sha": "b" * 40})
+                self.assertEqual((drift.status_code, drift.json()["detail"]["refused"]), (409, True))
+            with mock.patch("factonio.repos._run_gh", FakeGh(_pr(), merge_rc=1)):
+                self.assertEqual(post(url, json=good).status_code, 502)
+            merged_view = {"state": "MERGED", "mergedAt": "2026-12-01T12:00:00Z", "baseRefName": "main"}
+            gh = FakeGh(_pr(), readback=merged_view)
+            with mock.patch("factonio.repos._run_gh", gh):
+                res = post(url, json={**good, "method": "rebase", "delete_branch": False})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(res.json()["merged"])
+            merge_call = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
+            self.assertIn("--rebase", merge_call)
+            self.assertNotIn("--delete-branch", merge_call)
+            rows = [r for r in trail.query_decisions(limit=20) if r["decision"] == "merge_pr"]
+            self.assertEqual(rows[0]["actor"], "human")
+            self.assertEqual(rows[0]["evidence"]["expected_head_sha"], HEAD_SHA)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -51,7 +51,7 @@ def _resolve_merge_method_or_refuse(repo_spec: str, method: Any) -> str | dict[s
     try:
         return resolve_merge_method(repo_slug=repo_spec, override=method)
     except ValueError as exc:
-        return {"ok": False, "merged": False, "queued": False, "error": str(exc)}
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "error": str(exc)}
 
 
 def _record_merge(
@@ -240,6 +240,7 @@ def _merge_refusal(
             "ok": False,
             "merged": False,
             "queued": False,
+            "refused": True,
             "error": (
                 f"PR #{int(pr_number)} is stacked on {gate.get('base_branch')!r} "
                 f"(default branch {gate.get('default_branch')!r}); merge the stack bottom-up and restack, "
@@ -257,6 +258,7 @@ def _merge_refusal(
                 "ok": False,
                 "merged": False,
                 "queued": False,
+            "refused": True,
                 "error": (
                     f"HEAD mismatch: expected {expected_head_sha}, live PR is at {gate.get('head_sha')}{detail}"
                 ),
@@ -268,6 +270,7 @@ def _merge_refusal(
             "ok": False,
             "merged": False,
             "queued": False,
+            "refused": True,
             "error": "PR failed merge gate: " + "; ".join(gate.get("blockers") or []),
             "gate": gate,
         }

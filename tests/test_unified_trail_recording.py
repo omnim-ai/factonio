@@ -18,6 +18,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -238,7 +239,7 @@ class TestMergeParity(_Base):
     def test_merge_records_exactly_one_merge_row_and_no_gate_row(self):
         from factonio.repos import merge_pr
 
-        with mock.patch("factonio.repos._run_gh", FakeGh()):
+        with mock.patch("factonio.repos._run_gh", FakeGh()), auto_policy_gate():
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, tenant=TENANT, card_id="t_m", actor="orchestrator")
             tool = _tool("factonio_merge_pr")({"repo": REPO, "pr_number": 21, "expected_head_sha": SHA_A, "tenant": TENANT})
         self.assertTrue(res["merged"] and tool["merged"])

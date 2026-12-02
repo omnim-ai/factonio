@@ -109,6 +109,28 @@ class TestCheckHookParity(_TmpRepo):
         self.assertEqual(errors, [])
 
 
+class TestCheckDashboardManifest(_TmpRepo):
+    def run_check(self, version: str) -> list[str]:
+        self.write("plugin.yaml", VALID_MANIFEST)
+        self.write("dashboard/manifest.json", '{"name": "factonio", "version": "%s"}' % version)
+        self.write("dashboard/plugin_api.py", "")
+        errors: list[str] = []
+        integrity.check_dashboard_manifest(errors)
+        return errors
+
+    def test_version_must_match_plugin_yaml(self) -> None:
+        self.assertEqual(self.run_check("1.0.0"), [])
+        self.assertEqual(self.run_check("0.9.9"),
+                         ["dashboard/manifest.json version '0.9.9' != plugin.yaml version '1.0.0'"])
+
+    def test_live_release_versions_agree(self) -> None:
+        import json
+
+        dashboard = json.loads((PLUGIN_ROOT / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
+        plugin = integrity.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+        self.assertEqual((plugin["version"], dashboard["version"]), ("0.4.1", "0.4.1"))
+
+
 class TestCheckSkillFile(_TmpRepo):
     def run_check(self, text: str | None, expected: str = "build") -> list[str]:
         path = self.root / "skills" / "build" / "SKILL.md"

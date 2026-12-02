@@ -34,6 +34,7 @@ from tests._repo_fixtures import (
     _proc,
     _status,
     _thread,
+    auto_policy_gate,
 )
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -1299,6 +1300,11 @@ class TestStackGate(unittest.TestCase):
 
 
 class TestCliAndTools(unittest.TestCase):
+    def setUp(self) -> None:
+        gate = auto_policy_gate()  # exercise the merge domain behind factonio_merge_pr
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def _cli(self, prs: dict[int, dict], *argv: str) -> tuple[int, str]:
         from factonio.commands import register_cli
 
@@ -1404,7 +1410,7 @@ class TestCliAndTools(unittest.TestCase):
             with mock.patch("factonio.repos._run_gh", gh):
                 refused = json.loads(handler({"repo": "acme/sample", "pr_number": 11}))
                 forced = json.loads(handler({"repo": "acme/sample", "pr_number": 11, "allow_stacked_merge": True}))
-            self.assertFalse(refused["ok"])
+            self.assertEqual((refused["ok"], refused["refused"]), (False, True))
             self.assertIn("stacked", refused["error"])
             self.assertTrue(forced["merged"], forced)
 
@@ -1419,6 +1425,11 @@ class TestMergeTrailAudit(unittest.TestCase):
     """Cross-unit: refused merges must not read as gate loosening in `trail --audit`."""
 
     CTX = {"repo": "acme/sample", "tenant": "demo-stack", "card_id": "t_demo", "actor": "orchestrator"}
+
+    def setUp(self) -> None:
+        gate = auto_policy_gate()  # exercise the merge domain behind factonio_merge_pr
+        gate.start()
+        self.addCleanup(gate.stop)
 
     def _handler(self):
         from factonio.agent_tools import register_tools

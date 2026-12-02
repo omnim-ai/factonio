@@ -367,7 +367,7 @@ class TestMergePrMethod(unittest.TestCase):
     def test_merge_tool_passes_method_raw(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_method="rebase")
+        update_repo(REPO, merge_method="rebase", merge_policy="auto")
         schema = _Ctx()
         from factonio.agent_tools import register_tools
 
@@ -506,6 +506,202 @@ def _cli_parse_only(*argv: str) -> None:
     ctx.cli["factonio"]["setup_fn"](parser)
     with contextlib.redirect_stderr(io.StringIO()):
         parser.parse_args(list(argv))
+
+
+class TestPolicyGate(unittest.TestCase):
+    """`pre_tool_call` enforcement of merge_policy / publish_policy: ask with one-shot escalation tokens."""
+
+    def setUp(self) -> None:
+        from factonio import agent_tools
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(isolated_hermes_home())
+        stack.enter_context(_no_worker_env())
+        stack.enter_context(mock.patch.object(agent_tools, "ESCALATION_TOKENS", agent_tools.EscalationTokens()))
+        _register(self.home)
+        self.gate = agent_tools
+        self.hook = agent_tools.make_pre_tool_call_hook(None)
+        self.merge_args = {"repo": REPO, "pr_number": 21, "expected_head_sha": SHA}
+        self.publish_args = {"repo": REPO, "branch": "feat/a", "expected_head_sha": SHA, "title": "Add a"}
+
+    def _session(self, *, off: bool = False, yolo: bool = False, human: bool = True) -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        for name, value in (("_approvals_off", off), ("_yolo_active", yolo), ("_interactive_human", human)):
+            stack.enter_context(mock.patch.object(self.gate, name, return_value=value))
+        return stack
+
+    def _merge_tool(self, args: dict[str, Any]) -> tuple[dict[str, Any], FakeGh]:
+        gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh):
+            return _tool("factonio_merge_pr")(args), gh
+
+    def test_pure_decision_table(self):
+        decide = self.gate.decide_policy_gate
+        base = {"is_worker": False, "policy": "ask", "approvals_off": False, "yolo": False, "interactive_human": True}
+        self.assertEqual(decide(**base), "approve")
+        self.assertEqual(decide(**{**base, "policy": "auto", "interactive_human": False}), "allow")
+        for key, value in (("is_worker", True), ("approvals_off", True), ("yolo", True), ("interactive_human", False),
+                           ("policy", "bogus")):
+            with self.subTest(key=key):
+                want = "approve" if key == "policy" else "block"
+                self.assertEqual(decide(**{**base, key: value}), want)
+        self.assertEqual(decide(**{**base, "is_worker": True, "policy": "auto"}), "block")
+
+    def test_other_tools_fast_return_none_without_any_policy_work(self):
+        with mock.patch.object(self.gate, "is_worker_profile", side_effect=AssertionError("not fast")):
+            for name in ("terminal", "factonio_pr_gate", "factonio_add_repo", ""):
+                self.assertIsNone(self.hook(tool_name=name, args={"repo": REPO}, task_id="t", session_id="s"))
+
+    def test_worker_profile_always_blocks_hook_and_handler(self):
+        from factonio.repos import update_repo
+
+        update_repo(REPO, merge_policy="auto", publish_policy="auto")
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), self._session():
+            for tool, args in (("factonio_merge_pr", self.merge_args), ("factonio_publish_pr", self.publish_args)):
+                with self.subTest(tool=tool):
+                    out = self.hook(tool_name=tool, args=args)
+                    self.assertEqual(out["action"], "block")
+                    self.assertIn("worker", out["message"])
+            res, gh = self._merge_tool(self.merge_args)
+        self.assertEqual((res["ok"], gh.calls), (False, []))
+        self.assertIn("owner-only", res["error"])
+
+    def test_auto_policy_runs_ungated_and_unknown_or_broken_policy_is_ask(self):
+        from factonio.repos import update_repo
+
+        update_repo(REPO, merge_policy="auto")
+        self.assertIsNone(self.hook(tool_name="factonio_merge_pr", args=self.merge_args))
+        res, gh = self._merge_tool(self.merge_args)
+        self.assertTrue(res["merged"], res)
+        effective = self.gate.effective_tool_policy
+        (self.home / "config.yaml").write_text(
+            "plugins:\n  entries:\n    factonio:\n      settings:\n        default_merge_policy: auto\n"
+            "        default_publish_policy: auto\n", encoding="utf-8")
+        for tool in ("factonio_merge_pr", "factonio_publish_pr"):
+            for repo in ("nope/missing", None, "", 7):
+                with self.subTest(tool=tool, repo=repo):
+                    self.assertEqual(effective(tool, repo), "ask")
+        _set_repo_field("acme-sample", publish_policy="sometimes", merge_policy=None)
+        self.assertEqual((effective("factonio_publish_pr", REPO), effective("factonio_merge_pr", REPO)), ("ask", "ask"))
+
+    def test_ask_blocks_when_no_human_can_approve(self):
+        for session in ({"off": True}, {"yolo": True}, {"human": False}):
+            for tool, args, surface in (("factonio_merge_pr", self.merge_args, "hermes factonio merge-pr"),
+                                        ("factonio_publish_pr", self.publish_args, "hermes factonio publish-pr")):
+                with self.subTest(session=session, tool=tool), self._session(**session):
+                    out = self.hook(tool_name=tool, args=args)
+                    self.assertEqual(out["action"], "block")
+                    self.assertIn(surface, out["message"])
+                    self.assertIn("Dashboard", out["message"])
+        res, gh = self._merge_tool(self.merge_args)
+        self.assertEqual((res["ok"], gh.calls), (False, []))
+
+    def test_interactive_ask_approves_once_for_the_exact_call(self):
+        with self._session():
+            out = self.hook(tool_name="factonio_merge_pr", args={**self.merge_args, "repo": "acme-sample",
+                                                                 "expected_head_sha": SHA.upper()})
+        self.assertEqual(out["action"], "approve")
+        self.assertEqual(out["rule_key"], f"factonio_merge_pr:acme-sample:21@{SHA}")
+        for part in ("acme-sample", "#21", SHA, "squash"):
+            self.assertIn(part, out["message"])
+        res, gh = self._merge_tool(self.merge_args)  # owner/repo spelling + lowercase SHA bind to the same key
+        self.assertTrue(res["merged"], res)
+        res, gh = self._merge_tool(self.merge_args)  # one-shot
+        self.assertEqual((res["ok"], gh.calls), (False, []))
+        self.assertIn("one-shot", res["error"])
+
+    def test_tokens_never_replay_across_pr_sha_or_method(self):
+        with self._session():
+            self.assertEqual(self.hook(tool_name="factonio_merge_pr", args=self.merge_args)["action"], "approve")
+        for tampered in ({"pr_number": 22}, {"expected_head_sha": "b" * 40}, {"method": "merge"},
+                         {"repo": "acme/other"}, {"expected_head_sha": None}):
+            with self.subTest(tampered=tampered):
+                res, gh = self._merge_tool({**self.merge_args, **tampered})
+                self.assertEqual((res["ok"], gh.calls), (False, []))
+        res, _ = self._merge_tool(self.merge_args)
+        self.assertTrue(res["merged"], res)
+
+    def test_missing_binding_inputs_block_the_hook(self):
+        with self._session():
+            for args in ({"repo": REPO, "pr_number": 21}, {**self.merge_args, "expected_head_sha": "abc123"},
+                         {**self.merge_args, "pr_number": True}, {**self.merge_args, "method": "octopus"},
+                         {**self.merge_args, "repo": "nope/missing"}, None):
+                with self.subTest(args=args):
+                    self.assertEqual(self.hook(tool_name="factonio_merge_pr", args=args)["action"], "block")
+            for bad in ({"title": " padded"}, {"title": "two\nlines"}, {"branch": ""}, {"title": None}):
+                with self.subTest(bad=bad):
+                    out = self.hook(tool_name="factonio_publish_pr", args={**self.publish_args, **bad})
+                    self.assertEqual(out["action"], "block")
+
+    def test_publish_token_binds_branch_sha_and_title(self):
+        publish = _tool("factonio_publish_pr")
+        with self._session():
+            out = self.hook(tool_name="factonio_publish_pr", args=self.publish_args)
+        self.assertEqual(out["rule_key"], f"factonio_publish_pr:acme-sample:feat/a@{SHA}")
+        self.assertIn("'Add a'", out["message"])
+        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
+            self.assertFalse(publish({**self.publish_args, "title": "Other"})["ok"])
+            self.assertFalse(publish({**self.publish_args, "branch": "feat/b"})["ok"])
+            fake.assert_not_called()
+            self.assertTrue(publish(self.publish_args)["published"])
+            self.assertFalse(publish(self.publish_args)["ok"])
+            self.assertEqual(fake.call_count, 1)
+
+    def test_tokens_expire_and_are_thread_safe(self):
+        import threading
+
+        now = [100.0]
+        tokens = self.gate.EscalationTokens(ttl=600.0, clock=lambda: now[0])
+        key = ("factonio_merge_pr", "acme-sample", "21", SHA, "squash")
+        tokens.mint(key)
+        now[0] += 600.0
+        self.assertFalse(tokens.consume(key))
+        tokens.mint(key)
+        now[0] += 599.0
+        wins: list[bool] = []
+        threads = [threading.Thread(target=lambda: wins.append(tokens.consume(key))) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(wins), [False] * 7 + [True])
+
+    def test_hook_fails_closed_on_internal_error(self):
+        with mock.patch.object(self.gate, "policy_gate_directive", side_effect=RuntimeError("boom")):
+            out = self.hook(tool_name="factonio_merge_pr", args=self.merge_args)
+        self.assertEqual(out["action"], "block")
+
+    def test_session_probes_use_public_hermes_signals_and_fail_closed(self):
+        gate = self.gate
+        for approvals, off in (({"mode": False}, True), ({"mode": "off"}, True), ({"mode": "manual"}, False),
+                               ({"mode": "Smart"}, False), ({}, False), ({"mode": "bogus"}, True), ("x", True)):
+            with self.subTest(approvals=approvals), \
+                    mock.patch("hermes_cli.config.load_config_readonly", return_value={"approvals": approvals}):
+                self.assertIs(gate._approvals_off(), off)
+        with mock.patch("hermes_cli.config.load_config_readonly", side_effect=OSError("unreadable")):
+            self.assertTrue(gate._approvals_off())
+        clean = {k: "" for k in ("HERMES_YOLO_MODE", "HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK",
+                                 "HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION", "HERMES_SESSION_PLATFORM")}
+        with mock.patch.dict(os.environ, clean):
+            self.assertFalse(gate._yolo_active())
+            self.assertFalse(gate._interactive_human())
+            with mock.patch("tools.approval.is_current_session_yolo_enabled", return_value=True):
+                self.assertTrue(gate._yolo_active())
+            with mock.patch("tools.approval.is_current_session_yolo_enabled", side_effect=RuntimeError):
+                self.assertTrue(gate._yolo_active())
+            for env, human in (({"HERMES_YOLO_MODE": "1"}, None), ({"HERMES_INTERACTIVE": "1"}, True),
+                               ({"HERMES_INTERACTIVE": "1", "HERMES_CRON_SESSION": "1"}, False),
+                               ({"HERMES_EXEC_ASK": "1", "HERMES_SESSION_PLATFORM": "webhook"}, False),
+                               ({"HERMES_SESSION_PLATFORM": "telegram"}, True)):
+                with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                    if human is None:
+                        self.assertTrue(gate._yolo_active())
+                    else:
+                        self.assertIs(gate._interactive_human(), human)
+            with mock.patch.dict(os.environ, {"HERMES_INTERACTIVE": "1"}), \
+                    mock.patch("gateway.session_finite.finite_turn_required", return_value=True):
+                self.assertFalse(gate._interactive_human())
 
 
 if __name__ == "__main__":

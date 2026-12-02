@@ -64,10 +64,13 @@ from .git_ops import (
 from .pr_gate import inspect_pr_gate, inspect_stack_gate
 from .publish_merge import merge_pr, publish_pr
 from .registry import (
+    AGENT_EDITABLE_REPO_FIELDS,
     EDITABLE_REPO_FIELDS,
+    OWNER_ONLY_REPO_FIELDS,
     RepoNotFoundError,
     add_repo,
     inspect_github_repo,
+    owner_only_fields_error,
     remove_repo,
     update_repo,
 )
@@ -75,7 +78,9 @@ from .restack import inspect_pr_patch_id, restack_pr, restack_stack
 from .worktrees import audit_worktrees, prune_safe_worktrees
 
 __all__ = [
+    "AGENT_EDITABLE_REPO_FIELDS",
     "EDITABLE_REPO_FIELDS",
+    "OWNER_ONLY_REPO_FIELDS",
     "WORKTREE_BUCKETS",
     "RepoNotFoundError",
     "add_repo",
@@ -90,6 +95,7 @@ __all__ = [
     "inspect_stack_gate",
     "merge_pr",
     "normalize_repo",
+    "owner_only_fields_error",
     "parse_status_z",
     "prune_safe_worktrees",
     "publish_pr",

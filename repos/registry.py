@@ -67,6 +67,30 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "generated_rebuild_command",
 )
 
+# Safety/policy fields only the owner may set (owner CLI and Dashboard `PATCH /repos/{slug}`); agent tools and
+# worker-profile CLI runs refuse them. Every other EDITABLE_REPO_FIELDS entry stays agent-editable.
+OWNER_ONLY_REPO_FIELDS: frozenset[str] = frozenset({
+    "merge_policy", "publish_policy", "generated_rebuild_command", "gate_verify_on_ci", "overlap_rebase_policy",
+    "default_rigor", "design_approval",
+})
+AGENT_EDITABLE_REPO_FIELDS: tuple[str, ...] = (
+    "merge_method", "max_fix_rounds", "max_retries", "default_branch", "design_provider",
+)
+
+
+def owner_only_fields_error(fields: Any) -> Optional[str]:
+    """Actionable refusal naming the owner-only fields present in ``fields`` (``None`` when there are none)."""
+    found = sorted(OWNER_ONLY_REPO_FIELDS.intersection(fields))
+    if not found:
+        return None
+    return (
+        f"Owner-only field(s) {', '.join(found)} cannot be set by an agent or from the factonio worker profile: "
+        "the owner sets them with `hermes factonio add|update <repo>` (outside the worker profile) or the "
+        "Dashboard Repository settings (PATCH /repos/{slug}). Agent-editable fields: "
+        f"{', '.join(AGENT_EDITABLE_REPO_FIELDS)}."
+    )
+
+
 # Fields whose `None` (inherit) value removes the per-repo override instead of storing null.
 CLEARABLE_REPO_FIELDS = frozenset(
     {
