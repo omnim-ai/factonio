@@ -466,6 +466,31 @@ class TestHistoricalTrailRows(unittest.TestCase):
                 self.assertEqual((gates[pr]["status"], gates[pr]["ok"], gates[pr]["mechanical_checks"]),
                                  ("pass", True, "pass"), pr)
 
+    def test_no_harness_skipped_checks_keep_a_pass_and_harnessed_or_untyped_skips_fail_closed(self):
+        from factonio import trail
+
+        skipped = {**MECHANICAL_CHECKS, "status": "skipped", "ran": False}
+        cases = {1: (False, "pass", True), 2: (True, "fail", False), 3: (None, "fail", False),
+                 4: ("false", "fail", False)}
+        with isolated_hermes_home():
+            for pr, (present, _, _) in cases.items():
+                ev = {**_receipt(pr_number=pr), "mechanical_checks": skipped, "status": "pass", "ok": True}
+                if present is None:
+                    ev.pop("harness_present")
+                else:
+                    ev["harness_present"] = present
+                _log_receipt(trail, ev)
+            no_harness = {**_receipt(pr_number=11), "harness_present": False, "mechanical_checks": skipped,
+                          "status": "pass", "ok": True}
+            _log_legacy(trail, no_harness)
+            cases[11] = (False, "pass", True)
+            client = _client(_load_plugin_api("factonio_test_mv_cards_no_harness_skip"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+            for pr, (_, status, ok) in cases.items():
+                self.assertEqual((gates[pr]["status"], gates[pr]["ok"], gates[pr]["mechanical_checks"]),
+                                 (status, ok, "skipped"), (pr, gates[pr]))
+
     def test_legacy_spawn_rows_pin_the_fast_path_and_lookup_finds_legacy_receipts(self):
         from factonio import trail
 
