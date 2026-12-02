@@ -533,7 +533,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "recall_and_principles", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness",
               "watchdog_metrics_api"),
     **_domain("orchestrator", "define_executable_tests", "deterministic_verify_gate", "orchestrator_and_repos",
-              "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
+              "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests"),
     **_domain("repos", "close_archive", "generated_drift_restack", "merge_method_and_ask_defaults",
