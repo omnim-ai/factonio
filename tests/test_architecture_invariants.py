@@ -617,6 +617,9 @@ _FILE_CALLS = frozenset({"Path", "pathlib.Path", "open", "io.open", "os.path.joi
 LIVE_ROOT_NAMES = frozenset({"PLUGIN_ROOT", "ROOT", "REPO_ROOT"})
 _LIVE_ROOT_STRINGS = frozenset({".", "./"})
 _DOGFOOD_TOOLS = ("mutation_check.py", "formal_trace_check.py")
+_DOGFOOD_MAIN_RECEIVERS = frozenset({"mutation_check", "formal_trace_check", "tool"})
+_ARGV_KEYWORDS = frozenset({"args", "command", "cmd"})
+_SHELL_SEPARATORS = re.compile(r"&&|\|\||[;&|\n]")
 
 
 def _dotted(node: ast.AST) -> str:
@@ -636,6 +639,22 @@ def _call_strings(call: ast.Call) -> list[str]:
     return [s for arg in [*call.args, *(k.value for k in call.keywords)] for s in _strings(arg)]
 
 
+def _arg(call: ast.Call, keywords: frozenset[str]) -> ast.AST | None:
+    """The first positional argument, else the first keyword argument named in ``keywords``."""
+    return call.args[0] if call.args else next((k.value for k in call.keywords if k.arg in keywords), None)
+
+
+def _argv_nodes(call: ast.Call) -> list[ast.AST]:
+    """Positional arguments plus the ``args=`` / ``command=`` / ``cmd=`` argv keyword of a process call."""
+    return [*call.args, *(k.value for k in call.keywords if k.arg in _ARGV_KEYWORDS)]
+
+
+def _shell_runs_node(command: str) -> bool:
+    """Some shell segment (split on ``;``, ``&&``, ``||``, ``|``, ``&``, newline) executes ``node``."""
+    heads = (seg.split()[0] for seg in _SHELL_SEPARATORS.split(command) if seg.split())
+    return any(head == "node" or head.endswith("/node") for head in heads)
+
+
 def _is_bundle(text: str) -> bool:
     return text == "plugin.js" or text.endswith("/plugin.js")
 
@@ -650,18 +669,16 @@ def _bundle_path(node: ast.AST) -> bool:
         return any(isinstance(side, ast.Constant) and isinstance(side.value, str) and _is_bundle(side.value)
                    for side in (node.left, node.right))
     if isinstance(node, ast.Call) and _dotted(node.func) in _FILE_CALLS:
-        return any(_is_bundle(s) for arg in node.args for s in _strings(arg))
+        return any(_is_bundle(s) for s in _call_strings(node))
     return False
 
 
 def _spawns_node(call: ast.Call) -> bool:
     """A process call whose argv[0] is ``node`` (or ``.../node``), or a shell string running ``node``."""
-    argv = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "args"), None)
+    argv = _arg(call, _ARGV_KEYWORDS)
     if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts:
         argv = argv.elts[0]
-    if not (isinstance(argv, ast.Constant) and isinstance(argv.value, str)):
-        return False
-    return any(tok == "node" or tok.endswith("/node") for tok in argv.value.split())
+    return isinstance(argv, ast.Constant) and isinstance(argv.value, str) and _shell_runs_node(argv.value)
 
 
 def _bundle_process(call: ast.Call) -> bool:
@@ -702,7 +719,7 @@ def _process_dogfood(call: ast.Call) -> bool:
         return False
     cwd = next((k.value for k in call.keywords if k.arg == "cwd"), None)
     live_tokens = any(set(s.split()) & _LIVE_ROOT_STRINGS for s in _call_strings(call))
-    return cwd is None or _live_root(cwd) or any(_live_root(a) for a in call.args) or live_tokens
+    return cwd is None or _live_root(cwd) or any(_live_root(a) for a in _argv_nodes(call)) or live_tokens
 
 
 def _keyword_true(call: ast.Call, name: str) -> bool:
@@ -713,14 +730,15 @@ def _in_process_dogfood(call: ast.Call) -> bool:
     """``check_harness(live, run_hooks=True)``, ``run_harness_hooks(live)``, ``os.chdir(live)``, ``x.main(live)``
     and CLI ``run("harness", "check", live, "--run-hooks")``."""
     name = _dotted(call.func)
-    first = call.args[0] if call.args else None
+    first = _arg(call, frozenset({"repo_spec", "repo_path", "path"}))
     last = name.rsplit(".", 1)[-1]
     if last == "check_harness":
         return _keyword_true(call, "run_hooks") and _live_root(first)
     if last == "run_harness_hooks" or name == "os.chdir":
         return _live_root(first)
-    if last == "main" and isinstance(call.func, ast.Attribute):
-        return any(_live_root(a) for a in call.args)
+    if isinstance(call.func, ast.Attribute) and last == "main":
+        receiver = _dotted(call.func.value).rsplit(".", 1)[-1]
+        return receiver in _DOGFOOD_MAIN_RECEIVERS and any(_live_root(a) for a in [*call.args, *call.keywords])
     cli = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
     return {"harness", "--run-hooks"} <= set(cli) and any(_live_root(a) for a in call.args)
 
@@ -828,6 +846,14 @@ _BUNDLE_VIOLATIONS = (
     'os.popen("node -v")',
     'NODE = shutil.which("node")',
     'subprocess.check_call(args=["node", "x.js"])',
+    'subprocess.run(args=["node", "--check", str(js)])',
+    'f = open(file="desktop/plugin.js")',
+    'subprocess.run("node; echo done", shell=True)',
+    'subprocess.run("echo hi&&node x.js", shell=True)',
+    'subprocess.run(args="true || node -v", shell=True)',
+    'subprocess.run("ls | node -", shell=True)',
+    'subprocess.run("sleep 1 & /usr/local/bin/node x.js", shell=True)',
+    'os.system(command="echo a\\nnode x.js")',
 )
 _DOGFOOD_VIOLATIONS = (
     'subprocess.run([sys.executable, "tools/mutation_check.py"])',
@@ -845,6 +871,12 @@ _DOGFOOD_VIOLATIONS = (
     'os.chdir(PLUGIN_ROOT)',
     'def run(*argv, cwd: Path = PLUGIN_ROOT):\n    pass',
     'def run(*argv, cwd=REPO_ROOT):\n    pass',
+    'check_harness(repo_spec=str(ROOT), run_hooks=True)',
+    'run_harness_hooks(repo_path=PLUGIN_ROOT)',
+    'subprocess.run(args=["hermes", "factonio", "harness", "check", str(ROOT), "--run-hooks"], cwd=fixture)',
+    'subprocess.run(args=[sys.executable, "tools/mutation_check.py", str(PLUGIN_ROOT)], cwd=tmp)',
+    'formal_trace_check.main(argv=["--root", str(ROOT)])',
+    'os.chdir(path=REPO_ROOT)',
 )
 _CLEAN_SOURCE = '''
 self.assertIn("node --check desktop/plugin.js", transcript)
@@ -867,6 +899,15 @@ manifest = json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text())
 cfg = PLUGIN_ROOT / ".factonio" / "formal" / "panel_consensus_trace.json"
 shutil.which("npx")
 subprocess.run(["npx", "quint", "--version"])
+subprocess.run("echo node", shell=True)
+subprocess.run(args="echo node; nodemon --version | grep node", shell=True)
+subprocess.run(args=["git", "log", "node"])
+f = open(file="desktop/README.md")
+unrelated.main([str(ROOT)])
+parser.main(argv=[str(PLUGIN_ROOT)])
+check_harness(repo_spec=str(fixture), run_hooks=True)
+run_harness_hooks(repo_path=tmp)
+subprocess.run(args=["hermes", "factonio", "harness", "check", str(fixture), "--run-hooks"], cwd=fixture)
 def run(*argv, cwd: Path, tmp: str = ""):
     pass
 '''
@@ -874,7 +915,9 @@ def run(*argv, cwd: Path, tmp: str = ""):
 
 class TestTestRuntimeAndDogfoodBoundaries(unittest.TestCase):
     def test_desktop_plugin_test_stays_within_its_loc_cap(self):
-        self.assertLessEqual(_loc(ROOT / DESKTOP_PLUGIN_TEST), MAX_DESKTOP_PLUGIN_TEST_LOC)
+        loc = _loc(ROOT / DESKTOP_PLUGIN_TEST)
+        self.assertLessEqual(loc, MAX_DESKTOP_PLUGIN_TEST_LOC,
+                             f"{DESKTOP_PLUGIN_TEST}: {loc} LOC exceeds its {MAX_DESKTOP_PLUGIN_TEST_LOC} LOC cap")
         self.assertNotEqual(_scan_desktop_bundle_refs((ROOT / DESKTOP_PLUGIN_TEST).read_text(encoding="utf-8")), [],
                             "the scanner sees the Desktop suite's real bundle checks")
 
