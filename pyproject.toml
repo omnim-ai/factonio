@@ -39,7 +39,7 @@ files = [
     "summaries",
     "repos",
     "harness",
-    "orchestrator.py",
+    "orchestrator",
     "__init__.py",
     "agent_tools.py",
     "issues.py",
