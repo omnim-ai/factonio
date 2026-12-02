@@ -1546,11 +1546,11 @@ class TestPolyglotProperties(unittest.TestCase):
     @BOUNDED
     @given(before=st.lists(NAME, min_size=1, max_size=4), script=st.lists(NAME, min_size=1, max_size=4))
     def test_gitlab_before_and_after_script_never_leak(self, before: list[str], script: list[str]) -> None:
-        hidden = [f"setup-{b}" for b in before]
+        hidden = [f"make setup-{b}" for b in before]
         text = ("before_script:\n" + "".join(f"  - {h}\n" for h in hidden) + "job:\n  script:\n"
-                + "".join(f"    - run-{s}\n" for s in script) + "  after_script:\n"
+                + "".join(f"    - make run-{s}\n" for s in script) + "  after_script:\n"
                 + "".join(f"    - {h}\n" for h in hidden))
-        self.assertEqual(harness_profiles.extract_gitlab_ci_commands(text), list(dict.fromkeys(f"run-{s}" for s in script)))
+        self.assertEqual(harness_profiles.extract_gitlab_ci_commands(text), list(dict.fromkeys(f"make run-{s}" for s in script)))
 
     @BOUNDED
     @given(layout=st.dictionaries(DIR_NAME, st.lists(POLY_MANIFEST, min_size=1, max_size=3), max_size=6),
