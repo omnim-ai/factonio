@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -477,6 +478,35 @@ class TestDefinePlannedUnits(unittest.TestCase):
             self.assertEqual(db.read_bytes(), before)
             self.assertIsNone(metrics.thread_cards(home / "absent.db", tenant="ws-a")["workstreams"]["ws-a"]
                               ["planned_units"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
+    def test_get_cards_fails_closed_on_unreadable_kanban_db(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import metrics
+        from tests.test_merged_pr_unit_settlement import _client, _load_plugin_api
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            with connect_closing(db_path=db) as conn:
+                conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at)"
+                             " VALUES ('t_a', '[define] a', 'factonio', 'done', 'ws-a', '[\"factonio:define\"]', 1)")
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, outcome, metadata)"
+                             " VALUES ('t_a', 'factonio', 'completed', 1, 'completed', '{\"planned_units\": 3}')")
+                conn.commit()
+            client = _client(_load_plugin_api("factonio_planned_units_unreadable_api"))
+            listing = sorted(p.name for p in home.iterdir())
+            db.chmod(0)
+            self.addCleanup(lambda: db.exists() and db.chmod(0o600))
+            with self.assertRaises(PermissionError):
+                db.read_bytes()
+            result = metrics.thread_cards(db, tenant="ws-a")
+            self.assertEqual((result["cards"], result["workstreams"]["ws-a"]["planned_units"]), ([], None))
+            response = client.get("/api/plugins/factonio/cards?tenant=ws-a")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["cards"], [])
+            self.assertIsNone(response.json()["workstreams"]["ws-a"]["planned_units"])
+            self.assertEqual(sorted(p.name for p in home.iterdir()), listing)
 
 
 if __name__ == "__main__":

@@ -823,15 +823,14 @@ def _thread_card_rows(
     limit: int,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]]]:
     """``({cards, counts}, {tenant: card-stamped mode}, {card id: latest run start})`` from a read-only
-    `kanban.db` connection."""
+    `kanban.db` connection; empty when the database is missing or unreadable (fail closed)."""
     empty: tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]]] = (
         {"cards": [], "counts": _empty_counts()}, {}, {}
     )
-    conn = _facade()._open_ro(db_path)
-    if conn is None:
-        return empty
-
     try:
+        conn = _facade()._open_ro(db_path)
+        if conn is None:
+            return empty
         with closing(conn):
             rows = _query_thread_task_rows(conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
             task_ids = [r["id"] for r in rows]
@@ -842,5 +841,5 @@ def _thread_card_rows(
                 parents_by_child = _card_parents(conn, task_ids)
             card_modes = _stamp_card_modes(rows, runs_by_task)
             return _build_thread_cards(rows, runs_by_task, parents_by_child), card_modes, latest_run_starts(runs_by_task)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return empty
