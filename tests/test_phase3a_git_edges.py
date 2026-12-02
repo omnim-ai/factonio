@@ -352,5 +352,66 @@ class TestBarrierScrubbing(_CloneCase):
         self.assertIn("[worktree]/a.bin", out["git_advisories"]["hints"][1])
 
 
+
+class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
+    """`.factonio/` discovery and `harness show` read only a real directory of regular files; tree permission
+    restores go through `O_NOFOLLOW` descriptors, never a path a swapped-in symlink could redirect."""
+
+    def test_symlinked_harness_dir_or_files_are_unreadable_never_followed(self):
+        from factonio.harness import discover_harness, show_harness
+
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            outside.mkdir()
+            (outside / "verify.md").write_text("## Doctor\n- `cat /etc/secret`\n", encoding="utf-8")
+            (outside / "harness.json").write_text("{}", encoding="utf-8")
+            for case in ("dir", "verify.md", "harness.json", "fifo"):
+                with self.subTest(case):
+                    repo = home / case.replace(".", "-")
+                    hdir = repo / ".factonio"
+                    repo.mkdir()
+                    if case == "dir":
+                        hdir.symlink_to(outside, target_is_directory=True)
+                    else:
+                        hdir.mkdir()
+                        (hdir / "verify.md").write_text("## Launch\n", encoding="utf-8")
+                        if case == "fifo":
+                            os.mkfifo(hdir / "harness.json")
+                        else:
+                            (hdir / case).unlink(missing_ok=True)
+                            (hdir / case).symlink_to(outside / case)
+                    info = discover_harness(repo)
+                    self.assertTrue(info["unreadable"], info)
+                    self.assertIsNone(info["manifest"])
+                    self.assertNotIn("cat /etc/secret", json.dumps(info))
+                    self.assertNotIn("/etc/secret", json.dumps(show_harness(str(repo))))
+
+    def test_fchmod_nofollow_changes_only_real_entries(self):
+        from factonio.harness.runtime import fchmod_nofollow, make_tree_writable, read_confined_file
+
+        with isolated_hermes_home() as home:
+            target = home / "target.txt"
+            target.write_text("x", encoding="utf-8")
+            target.chmod(0o644)
+            tree = home / "tree"
+            (tree / "locked").mkdir(parents=True)
+            (tree / "file").write_text("y", encoding="utf-8")
+            (tree / "link").symlink_to(target)
+            os.chmod(tree / "locked", 0)
+            make_tree_writable(tree)
+            self.assertEqual((tree / "locked").stat().st_mode & 0o700, 0o700)
+            fchmod_nofollow(tree / "link", 0o600, directory=False)
+            fchmod_nofollow(tree / "file", 0o600, directory=True)  # type mismatch: left untouched
+            self.assertEqual(((target.stat().st_mode & 0o777), (tree / "file").stat().st_mode & 0o777), (0o644, 0o644))
+            fchmod_nofollow(tree / "file", 0o600, directory=False)
+            self.assertEqual((tree / "file").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(read_confined_file(tree, "file"), b"y")
+            for rel in ("link", "locked", "missing"):
+                with self.assertRaises(OSError, msg=rel):
+                    read_confined_file(tree, rel)
+            (home / "alias").symlink_to(tree, target_is_directory=True)
+            with self.assertRaises(OSError):
+                read_confined_file(home, "alias/file")
+
 if __name__ == "__main__":
     unittest.main()

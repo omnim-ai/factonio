@@ -87,6 +87,8 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
     manifest_errors: list[str] = []
     globs = find_dead_globs(root, None)
     if info["manifest_error"]:
+        # Blocking: a corrupt harness.json must never fall back to running verify.md's commands.
+        manifest_errors = [info["manifest_error"]]
         errors.append(info["manifest_error"])
     elif info["manifest"] is not None:
         manifest_errors = validate_manifest(info["manifest"])
@@ -122,6 +124,14 @@ def check_approval(root: Path, info: dict[str, Any], runs: tuple[bool, bool, boo
         return {"approved": False, "approval_key": approval_key, "error": str(exc)}
 
 
+def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
+    """Why no repository command may run (checked before owner approval), or None: a malformed or corrupt
+    harness.json, or a gate loosened vs the base (a loosened gate executes zero commands)."""
+    if manifest_errors:
+        return "harness.json is malformed"
+    return "the harness gate is loosened vs the base" if gate["loosened"] else None
+
+
 def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
     run_cqs: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
@@ -150,8 +160,9 @@ def check_harness(
     doctor = None
     hooks_res = None
     cqs = None
-    if manifest_errors and (run_doctor or run_hooks or run_cqs):
-        warnings.append("Skipped Doctor commands, hooks and CQS checks: harness.json is malformed")
+    skipped = execution_blocker(manifest_errors, gate)
+    if skipped and (run_doctor or run_hooks or run_cqs):
+        warnings.append(f"Skipped Doctor commands, hooks and CQS checks: {skipped}")
         run_doctor = run_hooks = run_cqs = False
     # Unresolved sync_commits and malformed verify.md hooks are harness gaps too, but they must not mask a real
     # hook failure.
@@ -194,7 +205,7 @@ def check_harness(
         "dead_globs": globs["dead"],
         "scan_truncated": globs["scan_truncated"],
         "unverified_globs": globs["unverified"],
-        "manifest_errors": ([info["manifest_error"]] if info["manifest_error"] else []) + manifest_errors,
+        "manifest_errors": manifest_errors,
         "hooks": info["hooks"],
         "errors": errors,
         "warnings": warnings,

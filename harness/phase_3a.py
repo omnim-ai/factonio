@@ -63,6 +63,9 @@ _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
     ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--", HARNESS_DIR_NAME),
 )
 _FAILED_CLOSED = "Phase 3a failed closed before Doctor, hooks and CQS"
+_UNCOMPARABLE_BEFORE_RUN = f"before anything ran (broken git metadata or an unreadable {HARNESS_DIR_NAME}/)"
+_GATE_LOOSENED_BEFORE_RUN = (f"The {HARNESS_DIR_NAME}/ gate is loosened vs the base: Phase 3a failed closed before "
+                             "setup_command, Doctor, hooks and CQS")
 _NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 PathSpellings = tuple[str, ...]
 MAX_SUBMODULE_SCAN = 50
@@ -561,15 +564,16 @@ def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float], public
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}"
 
 
-def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
+                     stage: str = f"after setup_command broke git metadata or made {HARNESS_DIR_NAME}/ unreadable"
+                     ) -> dict[str, Any]:
     """Gate loosening of ``work`` against ``ref``; loosened (fail closed) when setup broke ``work``'s git metadata
     (e.g. deleted or re-initialised ``.git``) or permissions so ``ref`` can no longer be compared. The exception text
     names the temp worktree path, so it is never surfaced."""
     try:
         loosening = facade().detect_harness_gate_loosening(work, ref)
     except (ValueError, OSError):
-        why = (f"Gate loosening: could not compare {HARNESS_DIR_NAME}/ against {ref} after setup_command broke git "
-               f"metadata or made {HARNESS_DIR_NAME}/ unreadable")
+        why = f"Gate loosening: could not compare {HARNESS_DIR_NAME}/ against {ref} {stage}"
         return {"checked": False, "loosened": True, "findings": [public_error(why, hidden)]}
     return _gate(loosening, _removed_harness_files(work, ref), hidden)
 
@@ -632,6 +636,9 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
     result.update(ran=True, changed_files=_changed_files(root, root_base, sha), pure_core_globs=_pure_core_globs(info))
+    gate = _ref_tamper_gate(work, base_ref, hidden, stage=_UNCOMPARABLE_BEFORE_RUN)
+    if gate["loosened"]:  # before approval and setup_command: a loosened gate runs zero repository commands
+        return _setup_failed(result, _GATE_LOOSENED_BEFORE_RUN, hidden, gate)
     plan = _setup_plan(info)
     unapproved = _approval_failure(work, info, plan, approval_key) if info.get("mode") != "absent" else None
     if unapproved is not None:

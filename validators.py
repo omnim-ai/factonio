@@ -20,13 +20,13 @@ FULL_SHA_LOWER_PATTERN = r"[0-9a-f]{40}|[0-9a-f]{64}"
 SLUG_RE = re.compile(r"[^a-z0-9-]+")
 SAFE_TENANT_RE = SLUG_RE
 TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-ARENA_ID_RE = re.compile(r"^ar_[0-9a-f]{6,32}$")
-UNIT_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+ARENA_ID_RE = re.compile(r"\Aar_[0-9a-f]{6,32}\Z")
+UNIT_SLUG_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
 
 _GITHUB_URL_RE = re.compile(
-    r"^(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+    r"\A(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?\Z"
 )
-OWNER_REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+OWNER_REPO_RE = re.compile(r"\A([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\Z")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 RunGit = Callable[..., Any]  # (args, *, cwd) -> CompletedProcess
@@ -35,26 +35,33 @@ RunGit = Callable[..., Any]  # (args, *, cwd) -> CompletedProcess
 def normalize_repo(repo_spec: str) -> tuple[str, str]:
     """Normalize `owner/repo` or GitHub URL into (`owner/repo`, `slug`)."""
     raw = (repo_spec or "").strip()
-    m = _GITHUB_URL_RE.match(raw) or OWNER_REPO_RE.match(raw)
-    if not m:
+    m = _GITHUB_URL_RE.fullmatch(raw) or OWNER_REPO_RE.fullmatch(raw)
+    if not m or _CONTROL_CHARS_RE.search(repo_spec):
         raise ValueError(
             f"Invalid GitHub repository {repo_spec!r}; expected 'owner/repo' or a GitHub HTTPS/SSH URL."
         )
-    owner, name = m.group(1), m.group(2)
-    full = f"{owner}/{name}"
-    slug = SLUG_RE.sub("-", f"{owner}-{name}".lower()).strip("-")[:64]
-    return full, slug
+    return _checked_repo(m.group(1), m.group(2), repo_spec)
+
+
+def _checked_repo(owner: str, name: str, repo_spec: Any) -> tuple[str, str]:
+    """``(owner/name, slug)``; ``.`` / ``..`` segments, a leading ``-`` or an empty slug raise ``ValueError``."""
+    if any(part in (".", "..") or part.startswith("-") for part in (owner, name)):
+        raise ValueError(f"Invalid repository {repo_spec!r}: '.', '..' and names starting with '-' are not repository names")
+    slug = _slug_for(owner, name)
+    if not slug:
+        raise ValueError(f"Invalid repository {repo_spec!r}: it has no letters or digits for a slug")
+    return f"{owner}/{name}", slug
 
 
 DEFAULT_GITHUB_HOST = "github.com"
 LOCAL_REPO_OWNER = "local"
 _HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _REPO_URL_RE = re.compile(
-    r"^(?:https?://(?P<http_host>[^/@]+)/|git@(?P<scp_host>[^/:@]+):|ssh://git@(?P<ssh_host>[^/:@]+)/)"
-    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+    r"\A(?:https?://(?P<http_host>[^/@]+)/|git@(?P<scp_host>[^/:@]+):|ssh://git@(?P<ssh_host>[^/:@]+)/)"
+    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/?\Z"
 )
 _LOCAL_NAME_JUNK_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_URL_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+_URL_SCHEME_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*)://")
 
 
 def validate_github_host(value: Any, field: str = "host") -> str:
@@ -85,8 +92,8 @@ def parse_repo_spec(repo_spec: str, *, host: Optional[str] = None) -> tuple[str,
     explicit host must agree with a URL's host (fail closed on a mismatch); a URL host is compared lowercased.
     """
     explicit = None if host is None else validate_github_host(host)
-    raw = repo_spec.strip() if isinstance(repo_spec, str) else ""
-    url = _REPO_URL_RE.match(raw)
+    raw = repo_spec.strip() if isinstance(repo_spec, str) and not _CONTROL_CHARS_RE.search(repo_spec) else ""
+    url = _REPO_URL_RE.fullmatch(raw)
     if url is None:
         full, slug = normalize_repo(raw)
         resolved = explicit
@@ -95,9 +102,7 @@ def parse_repo_spec(repo_spec: str, *, host: Optional[str] = None) -> tuple[str,
         url_host = validate_github_host(url_host.lower() if url_host.isascii() else url_host)
         if explicit is not None and explicit != url_host:
             raise ValueError(f"host {explicit!r} conflicts with the repository URL host {url_host!r}")
-        full, slug, resolved = f"{url['owner']}/{url['name']}", _slug_for(url["owner"], url["name"]), url_host
-    if any(part in (".", "..") for part in full.split("/")):
-        raise ValueError(f"Invalid repository {repo_spec!r}: '.' and '..' are not repository names")
+        (full, slug), resolved = _checked_repo(url["owner"], url["name"], repo_spec), url_host
     return full, slug, None if resolved == DEFAULT_GITHUB_HOST else resolved
 
 
@@ -110,7 +115,7 @@ def has_local_owner(full_repo: Any) -> bool:
 def is_local_repo_name(full_repo: Any) -> bool:
     """True for a valid ``local/<name>`` registry identity: owner compared case-insensitively, and a name that is
     neither ``.`` nor ``..`` and has at least one letter or digit (so its slug never collapses to ``local``)."""
-    match = OWNER_REPO_RE.match(full_repo) if isinstance(full_repo, str) else None
+    match = OWNER_REPO_RE.fullmatch(full_repo) if isinstance(full_repo, str) else None
     return (
         match is not None
         and match.group(1).lower() == LOCAL_REPO_OWNER
@@ -266,17 +271,19 @@ def resolve_model_phase_selector(phase: Any) -> tuple[str, Optional[str]]:
 
 
 def validate_default_branch(value: Any) -> str:
+    """A plain branch name (surrounding spaces trimmed): never a refspec (``:``, leading ``+``), an option (leading
+    ``-``), a range (``..``), whitespace, or a control / C1 / line-separator character (even a trailing newline)."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"default_branch must be a non-empty branch name; got {value!r}")
+    if _CONTROL_CHARS_RE.search(value):
+        raise ValueError(f"default_branch must not contain control characters; got {value!r}")
     branch = value.strip()
-    if branch.startswith("-"):
-        raise ValueError(f"default_branch must not start with '-'; got {value!r}")
-    if ".." in branch:
-        raise ValueError(f"default_branch must not contain '..'; got {value!r}")
+    if branch[0] in "-+":
+        raise ValueError(f"default_branch must not start with '-' or '+'; got {value!r}")
+    if ".." in branch or ":" in branch:
+        raise ValueError(f"default_branch must not contain '..' or ':'; got {value!r}")
     if any(ch.isspace() for ch in branch):
         raise ValueError(f"default_branch must not contain whitespace; got {value!r}")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in branch):
-        raise ValueError(f"default_branch must not contain control characters; got {value!r}")
     return branch
 
 

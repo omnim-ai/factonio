@@ -346,16 +346,20 @@ def _repos_store_path() -> Path:
 
 
 def _read_repos_store() -> dict[str, dict[str, Any]]:
+    """The durable ``repos.json`` registry (``{}`` when absent). An existing but unreadable, non-JSON or non-object
+    store raises ``ValueError`` (fail closed) so a read-modify-write can never replace it with an empty registry."""
     import json
 
     path = _repos_store_path()
-    if not path.is_file():
+    if not os.path.lexists(path):
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return dict(data) if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"repository registry {path.name} is unreadable or not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"repository registry {path.name} must contain a JSON object")
+    return dict(data)
 
 
 _REPOS_STORE_THREAD_LOCK = threading.RLock()
@@ -388,7 +392,7 @@ def repos_store_lock() -> Iterator[None]:
 
         lock_path = _repos_store_lock_path()
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             if _fcntl is not None:
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
@@ -502,7 +506,7 @@ def settings_lock(config_path: Optional[Path] = None) -> Iterator[None]:
             return
 
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(key, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(key, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             if _fcntl is not None:
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
@@ -972,7 +976,11 @@ def resolve_rigor(*, repo_slug: Optional[str] = None, override: Optional[str] = 
             per_repo = _normalize_rigor(repo.get("default_rigor"), source=field)
             if per_repo:
                 return per_repo
-    configured = _normalize_rigor(load_settings(use_root=True).get("default_rigor"), source="settings.default_rigor")
+    settings = read_plugin_settings_strict()
+    if settings is None:
+        raise ValueError("config.yaml is unreadable or invalid: cannot resolve settings.default_rigor (refusing to "
+                         "fall back to 'standard')")
+    configured = _normalize_rigor(settings.get("default_rigor"), source="settings.default_rigor")
     return configured or "standard"
 
 

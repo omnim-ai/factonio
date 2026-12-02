@@ -606,7 +606,8 @@ class TestGhesRegistration(unittest.TestCase):
 
         foreign = ("https://github.com.evil/acme/app.git", "https://gitlab.com/acme/app.git",
                    f"git@{GHE}:acme/app.git", "git@github.com.evil:acme/app.git", "github.com.evil:acme/app.git",
-                   "ssh://git@gitlab.com/acme/app")
+                   "ssh://git@gitlab.com/acme/app", "ssh://github.com/acme/app", "https://github.com/acme",
+                   "https://github.com/../app.git", "https://github.com/-acme/app.git", "https://github.com/acme/app?x")
         with isolated_hermes_home() as home:
             good = _local_git(home, "good", origin="https://github.com/acme/app.git")
             mirror = _local_git(home, "mirror", origin=str(home / "bare.git"))
@@ -633,8 +634,7 @@ class TestGhesRegistration(unittest.TestCase):
         from factonio.repos.registry import _parse_github_origin
 
         ok = ("https://alice@github.com/acme/app.git", "https://alice:tok@GitHub.com/acme/app.git",
-              "git://github.com/acme/app.git", "ssh://alice@github.com:22/acme/app", "ssh://github.com/acme/app",
-              "github.com:acme/app.git")
+              "git://github.com/acme/app.git", "ssh://alice@github.com:22/acme/app", "github.com:acme/app.git")
         with isolated_hermes_home() as home:
             repos = [_local_git(home, f"ok{i}", origin=url) for i, url in enumerate(ok)]
             with mock.patch("factonio.repos._run_gh", _NoGh()):

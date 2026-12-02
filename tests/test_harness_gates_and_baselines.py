@@ -1590,11 +1590,11 @@ class TestGateLoosening(unittest.TestCase):
             res = detect_harness_gate_loosening(repo)
             self.assertEqual(_index_fingerprint(repo), before_index)
             self.assertEqual(_git(repo, "status", "--porcelain"), before_status)
-            self.assertEqual(set(res), {"checked", "loosened", "base_ref", "base_commit", "baseline_source",
-                                        "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands",
-                                        "loosened_visual_hooks", "loosened_formal_hooks", "loosened_code_health_hooks",
-                                        "loosened_mutation_hooks", "removed_sensitivity_probes",
-                                        "visual_baseline_changes", "findings"})
+            self.assertEqual(set(res), {
+                "checked", "loosened", "base_ref", "base_commit", "baseline_source", "findings", "removed_required_hooks",
+                "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks", "loosened_formal_hooks",
+                "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
+                "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "visual_baseline_changes"})
             self.assertTrue(res["checked"] and res["loosened"])
             self.assertEqual(res["removed_required_hooks"], ["lint"])
             self.assertEqual(res["downgraded_hooks"], ["types"])
@@ -3209,9 +3209,9 @@ class TestVisualDiffByteIdenticalCommandAndMaxDiff(unittest.TestCase):
             self.assertEqual(audit_harness(str(repo))["severity"], "clean")
 
             self._set_hook(repo, max_diff=0.5)  # raising it really turns the check green...
+            self.assertEqual(run_harness_hooks(str(repo))["failed_required"], [])
             chk = check_harness(str(repo), run_hooks=True)
-            self.assertEqual(chk["hook_results"]["failed_required"], [])
-            self.assertFalse(chk["valid"])  # ...and is gate loosening
+            self.assertEqual((chk["valid"], chk["hook_results"]), (False, None))  # ...is gate loosening: nothing runs
             self.assertEqual(chk["gate_loosening"]["loosened_visual_hooks"], ["pixels"])
             self.assertTrue(any("raises `max_diff` from 0.05 to 0.5" in f for f in chk["gate_loosening"]["findings"]))
             audit = audit_harness(str(repo))
@@ -3237,9 +3237,9 @@ class TestVisualDiffByteIdenticalCommandAndMaxDiff(unittest.TestCase):
             # adding one to an unthresholded committed hook would override the script's own default via
             # FACTONIO_MAX_DIFF, so it is gate loosening even though the check now passes
             self._set_hook(repo, max_diff=999999)
+            self.assertEqual(run_harness_hooks(str(repo))["failed_required"], [])
             chk = check_harness(str(repo), run_hooks=True)
-            self.assertEqual(chk["hook_results"]["failed_required"], [])
-            self.assertFalse(chk["valid"])
+            self.assertEqual((chk["valid"], chk["hook_results"]), (False, None))
             self.assertEqual(chk["gate_loosening"]["loosened_visual_hooks"], ["pixels"])
             self.assertTrue(any("adds `max_diff` (999999)" in f for f in chk["gate_loosening"]["findings"]))
             audit = audit_harness(str(repo))
@@ -3809,7 +3809,7 @@ class TestFixRound23MaxDiffDirectionAndUniformSymlinkScan(unittest.TestCase):
     )
 
     def test_lowered_minimum_similarity_threshold_is_gate_loosening_end_to_end(self):
-        from factonio.harness import audit_harness, check_harness
+        from factonio.harness import audit_harness, check_harness, run_harness_hooks
 
         with isolated_hermes_home() as home:
             repo = self._repo(home, "svc", {"ssim.py": self._SSIM_CHECK, "snapshots/home.png": "png-v1\n"}, {},
@@ -3818,9 +3818,9 @@ class TestFixRound23MaxDiffDirectionAndUniformSymlinkScan(unittest.TestCase):
             self.assertEqual(committed["hook_results"]["failed_required"], ["pixels"])
             self.assertFalse(committed["gate_loosening"]["loosened"], committed["gate_loosening"])
             TestFixRound2VisualGuardAndHarnessGaps._set_command(repo, "python3 ssim.py --threshold 0.90")
+            self.assertEqual(run_harness_hooks(str(repo))["failed_required"], [])  # the edit really turns it green...
             chk = check_harness(str(repo), run_hooks=True)
-            self.assertEqual(chk["hook_results"]["failed_required"], [])  # the edit really turns it green...
-            self.assertFalse(chk["valid"])  # ...and is reported as loosening
+            self.assertEqual((chk["valid"], chk["hook_results"]), (False, None))  # ...is loosening: nothing runs
             self.assertTrue(chk["gate_loosening"]["loosened"], chk["gate_loosening"])
             self.assertTrue(any("byte-identical" in f for f in chk["gate_loosening"]["findings"]), chk["gate_loosening"])
             self.assertEqual(audit_harness(str(repo))["severity"], "stale")

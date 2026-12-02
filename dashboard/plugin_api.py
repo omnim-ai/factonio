@@ -184,10 +184,19 @@ def _require_confirmed(payload: dict[str, Any]) -> None:
         raise _unprocessable("confirmed must be the JSON boolean true for this action.")
 
 
+def _registered_repos() -> dict[str, dict[str, Any]]:
+    """`config.list_repos`, or HTTP 503 when ``repos.json`` is corrupt (never shown as an empty registry)."""
+    try:
+        return _config.list_repos()
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail="repository registry (repos.json) is unreadable or corrupt") \
+            from exc
+
+
 @router.get("/status")
 def status(profile: Optional[str] = Query(None)):
     """High-level status pill and readiness summary."""
-    repos = _config.list_repos()
+    repos = _registered_repos()
     cards = _metrics.thread_cards(_kanban_db(), limit=200)
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
@@ -330,7 +339,7 @@ def repos(profile: Optional[str] = Query(None)):
     """Registered repositories with explicit/effective settings plus global defaults."""
     settings = _config.load_settings(use_root=True)
     items = []
-    for slug, info in sorted(_config.list_repos().items()):
+    for slug, info in sorted(_registered_repos().items()):
         if not isinstance(info, dict):
             continue
         items.append(_serialize_repo(slug, info, settings))

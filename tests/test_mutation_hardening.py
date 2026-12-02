@@ -114,6 +114,42 @@ class TestValidatorsHardening(unittest.TestCase):
             validate_branch_field("-x", "base_branch")
         self.assertEqual(validate_branch_field("dev", "base_branch"), "dev")
 
+    def test_default_branch_refuses_refspecs_and_trailing_controls(self):
+        from factonio.validators import validate_default_branch
+
+        for bad, why in (("main:evil", "':'"), ("+main", "start with"), ("+", "start with"), ("a..", "'..'"),
+                         ("main\n", "control"), ("main\r", "control"), (" main\t", "control"),
+                         ("ma\x85in", "control"), ("ma\x9fin", "control"), ("ma\u2028in", "control"),
+                         ("ma\u2029in", "control"), ("ma\u3000in", "whitespace")):
+            with self.assertRaisesRegex(ValueError, why, msg=repr(bad)):
+                validate_default_branch(bad)
+        self.assertEqual(validate_default_branch("re+lease/a-b"), "re+lease/a-b")
+
+    def test_anchored_identifier_regexes_refuse_trailing_newlines(self):
+        from factonio import validators as v
+
+        for rx, good in ((v.ARENA_ID_RE, "ar_abcdef"), (v.UNIT_SLUG_RE, "a-1"), (v.OWNER_REPO_RE, "a/b")):
+            self.assertTrue(rx.match(good), rx.pattern)
+            for bad in (good + "\n", "\n" + good, good + "\nx"):
+                self.assertIsNone(rx.match(bad), (rx.pattern, bad))
+        self.assertFalse(v.is_local_repo_name("local/x\n"))
+
+    def test_normalize_repo_refuses_dot_dash_and_empty_segments(self):
+        from factonio.validators import normalize_repo, parse_repo_spec
+
+        self.assertEqual(normalize_repo(" https://github.com/a-b/c.d.git "), ("a-b/c.d", "a-b-c-d"))
+        self.assertEqual(normalize_repo("a/b-"), ("a/b-", "a-b"))
+        for bad in ("../b", "a/..", "./b", "a/.", "-a/b", "a/-b", "https://github.com/-a/b", "git@github.com:a/-b",
+                    "_/_", "a/b\n", "a/b/c", "", "a"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                normalize_repo(bad)
+        with self.assertRaisesRegex(ValueError, "no letters or digits"):
+            normalize_repo("_/.-")
+        for bad in ("https://h.io/-a/b", "https://h.io/a/-b", "ssh://git@h.io/_/_", "https://h.io/a/b\n"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                parse_repo_spec(bad)
+        self.assertEqual(parse_repo_spec("https://h.io/a-/b_"), ("a-/b_", "a--b", "h.io"))
+
     def test_git_ref_name(self):
         from factonio.validators import validate_git_ref_name
 

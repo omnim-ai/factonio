@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import tempfile
@@ -21,6 +22,7 @@ from .config import (
     resolve_rigor,
     resolve_verify_panel,
     save_settings,
+    settings_lock,
 )
 from .git_cli import run_command
 
@@ -62,7 +64,20 @@ def _write_yaml(path: Path, data: dict[str, Any]) -> None:
 
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(safe_dump(data, sort_keys=False), encoding="utf-8")
+    text = safe_dump(data, sort_keys=False)
+    with settings_lock(target):
+        fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
 
 _EPHEMERAL_SEGMENTS: tuple[tuple[str, ...], ...] = (("kanban", "workspaces"), (".worktrees",), ("cache", "scratch"))

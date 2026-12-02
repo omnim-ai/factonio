@@ -519,6 +519,34 @@ class TestRestack(unittest.TestCase):
             self.assertEqual(gh.edits(), [])
             self.assertEqual(_worktree_count(fx.local), 1)
 
+    def test_refspec_and_option_injection_is_refused_before_any_git_call(self):
+        from factonio.repos import restack_pr
+        from factonio.repos import git_ops
+
+        bad = ("+refs/heads/main:refs/heads/x", "abc:def", "HEAD", "main", "a" * 39, "a" * 40 + ":x", "-" + "a" * 40,
+               "g" * 40, "")
+        with isolated_hermes_home(), mock.patch("factonio.repos._run_gh") as gh, \
+                mock.patch("factonio.repos._run_git") as git:
+            for value in bad:
+                for kwargs in ({"old_base_sha": value}, {"verified_head_sha": value}):
+                    with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "full 40- or 64-character"):
+                        restack_pr("acme/sample", 7, **kwargs)
+        gh.assert_not_called()
+        git.assert_not_called()
+        calls: list[list[str]] = []
+
+        def fake_git(args: list[str], **_: Any) -> Any:
+            calls.append(list(args))
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        with mock.patch("factonio.repos._run_git", fake_git):
+            git_ops.fetch_refspec(Path("."), "origin", "+refs/heads/a:refs/remotes/origin/a")
+            git_ops.verify_commit(Path("."), "refs/heads/a")
+            git_ops.sync_local_default_branch(Path("."), "main")
+        self.assertEqual(calls[0], ["fetch", "--no-tags", "--", "origin", "+refs/heads/a:refs/remotes/origin/a"])
+        self.assertEqual(calls[1], ["rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/a^{commit}"])
+        self.assertEqual(calls[2][:2], ["rev-parse", "--abbrev-ref"])
+
     def test_restack_stack_restacks_every_open_child(self):
         from factonio.repos import restack_stack
 

@@ -123,7 +123,7 @@ class TestValidateUnitSlug(unittest.TestCase):
     def test_field_name_in_error(self):
         with self.assertRaisesRegex(ValueError, "^unit_slug "):
             validators.validate_unit_slug(None, field="unit_slug")
-        with self.assertRaisesRegex(ValueError, r"\^\[a-z0-9\]"):
+        with self.assertRaisesRegex(ValueError, r"\\A\[a-z0-9\]"):
             validators.validate_unit_slug("Bad Slug")
 
 

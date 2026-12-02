@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -39,6 +40,7 @@ MAX_SCAN_FILES = 4000
 MAX_DEPTH = 8
 MAX_OUTPUT_CHARS = 4000
 DEFAULT_HOOK_TIMEOUT = 120
+MAX_HOOK_TIMEOUT = 3600
 
 SKIP_DIRS = frozenset({
     ".git", ".hg", ".svn", HARNESS_DIR_NAME, ".worktrees", "node_modules", ".venv", "venv", "env",
@@ -100,37 +102,105 @@ def str_list(value: Any) -> list[str]:
     return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
-def glob_to_regex(pattern: str) -> re.Pattern[str]:
+# `glob_to_regex` refuses more `*` / `**` / `**/` runs than this: each one is a backtracking point of the regex, so
+# `*a*a*a...b` against a long path is a ReDoS. `glob_matches` never needs the cap (see `_nfa_glob_match`).
+MAX_GLOB_WILDCARDS = 8
+# Globs with at most this many star runs match through the C regex engine (polynomial of this degree at worst).
+_REGEX_SAFE_STARS = 2
+_GLOB_TOKEN_RE = re.compile(r"\*\*/|\*\*|\*|\?|[^*?]", re.DOTALL)
+_GLOB_REGEX = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+_STAR_TOKENS = frozenset({"*", "**", "**/"})
+
+
+def _merge_stars(prev: str, tok: str) -> Optional[str]:
+    """The one star token matching what the adjacent ``prev`` + ``tok`` match (None when they must stay apart)."""
+    if prev not in _STAR_TOKENS or tok not in _STAR_TOKENS:
+        return None
+    if "**" in (prev, tok):
+        return "**"
+    return prev if prev == tok else None
+
+
+@functools.lru_cache(maxsize=1024)
+def glob_tokens(pattern: str) -> tuple[str, ...]:
+    """A glob as `*` / `**` / `**/` / `?` / single-character tokens; a trailing `/` adds `**` (everything below), and
+    adjacent star runs collapse into the one token matching the same paths (`***`, `**/**/` and `**/**` included)."""
     pat = pattern.strip()
     if pat.startswith("./"):
         pat = pat[2:]
     out: list[str] = []
-    i = 0
-    while i < len(pat):
-        ch = pat[i]
-        if pat.startswith("**/", i):
-            out.append("(?:.*/)?")
-            i += 3
-        elif pat.startswith("**", i):
-            out.append(".*")
-            i += 2
-        elif ch == "*":
-            out.append("[^/]*")
-            i += 1
-        elif ch == "?":
-            out.append("[^/]")
-            i += 1
+    for tok in [*_GLOB_TOKEN_RE.findall(pat), *(["**"] if pat.endswith("/") else [])]:
+        merged = _merge_stars(out[-1], tok) if out else None
+        if merged is None:
+            out.append(tok)
         else:
-            out.append(re.escape(ch))
+            out[-1] = merged
+    return tuple(out)
+
+
+def _star_count(tokens: Sequence[str]) -> int:
+    return sum(tok in _STAR_TOKENS for tok in tokens)
+
+
+@functools.lru_cache(maxsize=1024)
+def _tokens_regex(tokens: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(r"\A" + "".join(_GLOB_REGEX.get(tok) or re.escape(tok) for tok in tokens) + r"\Z", re.DOTALL)
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """`*` (one segment), `?`, `**` / `**/` (any depth) and a trailing `/` (everything below) as an anchored regex that
+    matches newlines like any other character; more than `MAX_GLOB_WILDCARDS` star runs raise ``ValueError``."""
+    tokens = glob_tokens(pattern)
+    if _star_count(tokens) > MAX_GLOB_WILDCARDS:
+        raise ValueError(f"glob {pattern!r} has more than {MAX_GLOB_WILDCARDS} wildcards")
+    return _tokens_regex(tokens)
+
+
+def _glob_closure(tokens: Sequence[str], states: set[int]) -> set[int]:
+    """``states`` plus every state reachable by letting star tokens match nothing (a negative state ``~i`` is inside
+    a started `**/` run and has no such shortcut: it must still reach a `/`)."""
+    out = set(states)
+    for i in sorted(s for s in states if s >= 0):
+        while i < len(tokens) and tokens[i] in _STAR_TOKENS:
             i += 1
-    if pat.endswith("/"):
-        out.append(".*")
-    return re.compile(r"\A" + "".join(out) + r"\Z")
+            out.add(i)
+    return out
+
+
+def _glob_step(tokens: Sequence[str], states: set[int], ch: str) -> set[int]:
+    nxt: set[int] = set()
+    for state in states:
+        i = ~state if state < 0 else state
+        tok = tokens[i] if i < len(tokens) else ""
+        if tok == "**/":
+            nxt.add(~i)
+            if ch == "/":
+                nxt.add(i + 1)
+        elif tok == "**" or (tok == "*" and ch != "/"):
+            nxt.add(i)
+        elif (tok == "?" and ch != "/") or (tok not in _GLOB_REGEX and tok == ch):
+            nxt.add(i + 1)
+    return _glob_closure(tokens, nxt)
+
+
+def _nfa_glob_match(tokens: Sequence[str], path: str) -> bool:
+    """Linear-time (path length x glob length) simulation of the glob, never backtracking."""
+    states = _glob_closure(tokens, {0})
+    for ch in path:
+        states = _glob_step(tokens, states, ch)
+        if not states:
+            return False
+    return len(tokens) in states
 
 
 def glob_matches(pattern: str, rel_path: str) -> bool:
-    """True when a POSIX-relative path matches a feature-map glob (`*`, `?`, `**`)."""
-    return bool(glob_to_regex(pattern).fullmatch(rel_path.replace(os.sep, "/")))
+    """True when a POSIX-relative path matches a feature-map glob (`*`, `?`, `**`); never raises and never backtracks
+    exponentially: a glob with many star runs is simulated linearly instead of compiled to a regex."""
+    tokens = glob_tokens(pattern)
+    path = rel_path.replace(os.sep, "/")
+    if _star_count(tokens) <= _REGEX_SAFE_STARS:
+        return _tokens_regex(tokens).fullmatch(path) is not None
+    return _nfa_glob_match(tokens, path)
 
 
 def any_match(patterns: Iterable[str], rel_path: str) -> bool:
@@ -233,10 +303,10 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
         raise ValueError(f"hooks[{idx}].optional must be a boolean")
     hook: dict[str, Any] = {"name": name, "kind": kind, "command": command, "optional": optional}
     if raw.get("timeout") is not None:
-        timeout = raw["timeout"]
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
-            raise ValueError(f"hooks[{idx}].timeout must be a positive integer (seconds)")
-        hook["timeout"] = timeout
+        try:
+            hook["timeout"] = validate_timeout(raw["timeout"])
+        except ValueError:
+            raise ValueError(f"hooks[{idx}].timeout must be an integer from 1 to {MAX_HOOK_TIMEOUT} (seconds)") from None
     if raw.get("description"):
         hook["description"] = str(raw["description"])
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
@@ -504,8 +574,9 @@ def str_feature_map(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def validate_timeout(timeout: Any) -> int:
-    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
-        raise ValueError(f"timeout must be a positive integer (seconds); got {timeout!r}")
+    """A real ``int`` (never ``bool``) number of seconds in ``[1, MAX_HOOK_TIMEOUT]``."""
+    if type(timeout) is not int or not 1 <= timeout <= MAX_HOOK_TIMEOUT:
+        raise ValueError(f"timeout must be an integer from 1 to {MAX_HOOK_TIMEOUT} (seconds); got {timeout!r}")
     return timeout
 
 
@@ -740,8 +811,11 @@ def manifest_metadata_errors(manifest: dict[str, Any]) -> list[str]:
     setup_command / setup_timeout."""
     errors = surfaces_errors(manifest.get("discovered_surfaces")) + setup_command_errors(manifest)
     base_commit = manifest.get("base_commit")
-    if base_commit is not None and not isinstance(base_commit, str):
-        errors.append("harness.json `base_commit` must be a string or null")
+    if base_commit is not None:
+        try:
+            validate_full_sha(base_commit, "base_commit")
+        except ValueError as exc:
+            errors.append(f"harness.json `base_commit` must be a full commit SHA or null: {exc}")
     if "stack" in manifest and not is_str_list(manifest["stack"]):
         errors.append("harness.json `stack` must be a list of strings")
     try:
@@ -821,6 +895,7 @@ ENV_EXIT_CODES = frozenset({126, 127})
 GATE_LIST_KEYS: tuple[str, ...] = (
     "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
     "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
+    "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes",
 )
 
 

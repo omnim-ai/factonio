@@ -55,7 +55,6 @@ from .schema import (
     SKIP_DIRS,
     VERIFY_MD_NAME,
     glob_matches,
-    glob_to_regex,
     is_str_list,
     schema_deprecation_error,
     str_list,
@@ -206,18 +205,17 @@ def verify_unmatched_globs_git(
     proc = facade()._git_ro(repo_path, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
     if proc.returncode != 0:
         return set(), False
-    pending = {p: glob_to_regex(p) for p in dict.fromkeys(patterns)}
+    pending = list(dict.fromkeys(patterns))
     matched: set[str] = set()
     for rel in proc.stdout.split("\0"):
         if not pending:
             break
         if not rel or any(part in skip_dirs for part in rel.split("/")[:-1]):
             continue
-        hits = [p for p, rx in pending.items() if rx.fullmatch(rel)]
+        hits = [p for p in pending if glob_matches(p, rel)]
         if hits and path_exists(repo_path / rel):
             matched.update(hits)
-            for p in hits:
-                del pending[p]
+            pending = [p for p in pending if p not in matched]
     return matched, True
 
 
@@ -333,15 +331,36 @@ def remove_path(path: Path) -> None:
         path.unlink()
 
 
+def fchmod_nofollow(path: str | Path, mode: int, *, directory: bool, add: bool = False) -> None:
+    """``chmod`` the real directory / regular file at ``path`` through an ``O_NOFOLLOW`` descriptor checked with
+    `os.fstat`, so a symlink swapped in after an `lstat` (TOCTOU) is never followed and a type mismatch (symlink,
+    special file) is left untouched. ``add`` ORs ``mode`` into the current permission bits. On Linux the descriptor
+    is ``O_PATH`` (works on a ``chmod 000`` entry) and is changed through its ``/proc/self/fd`` link, which names
+    exactly the opened inode; elsewhere it is a read-only descriptor changed with `os.fchmod`."""
+    o_path = getattr(os, "O_PATH", 0)
+    flags = (o_path or os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not (stat.S_ISDIR if directory else stat.S_ISREG)(st.st_mode):
+            return
+        new = (stat.S_IMODE(st.st_mode) | mode) if add else mode
+        if o_path:
+            os.chmod(f"/proc/self/fd/{fd}", new)
+        else:
+            os.fchmod(fd, new)
+    finally:
+        os.close(fd)
+
+
 def make_tree_writable(top: Path) -> None:
     """``chmod u+rwx`` ``top`` and every real directory below it (symlinks are never followed or chmodded)."""
-    os.chmod(top, stat.S_IMODE(os.lstat(top).st_mode) | 0o700)
+    fchmod_nofollow(top, 0o700, directory=True, add=True)
     for dirpath, dirnames, _ in os.walk(top, followlinks=False):
         for name in dirnames:
             path = os.path.join(dirpath, name)
-            mode = os.lstat(path).st_mode
-            if stat.S_ISDIR(mode):
-                os.chmod(path, stat.S_IMODE(mode) | 0o700)
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                fchmod_nofollow(path, 0o700, directory=True, add=True)
 
 
 def restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any, ...]]) -> None:
@@ -352,7 +371,7 @@ def restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any
     elif want[0] == "file":
         if current != want:
             atomic_write(path, want[1])
-        os.chmod(path, want[2])
+        fchmod_nofollow(path, want[2], directory=False)
 
 
 def restore_tree(top: Path, snap: TreeSnapshot) -> None:
@@ -394,7 +413,7 @@ def _restore_dir_modes(top: Path, snap: dict[str, tuple[Any, ...]]) -> None:
     """Restore directory modes last and deepest first, so a read-only directory never blocks its children."""
     for rel, want in sorted(snap.items(), key=lambda kv: kv[0].count("/") + bool(kv[0]), reverse=True):
         if want[0] == "dir":
-            os.chmod(top / rel, want[1])
+            fchmod_nofollow(top / rel, want[1], directory=True)
 
 
 def git_common_dir(root: Path) -> Optional[Path]:
@@ -430,26 +449,49 @@ def path_is_file(path: Path) -> bool:
 
 
 _ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
-UNREADABLE_HARNESS_ERROR = f"{HARNESS_DIR_NAME}/ harness files are unreadable (permission or I/O error)"
-UNREADABLE_MANIFEST_ERROR = f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME} is unreadable (permission or I/O error)"
+UNREADABLE_HARNESS_ERROR = (f"{HARNESS_DIR_NAME}/ harness files are unreadable (permission or I/O error, a symlink or a "
+                            "non-regular file)")
+UNREADABLE_MANIFEST_ERROR = (f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME} is unreadable (permission or I/O error, a symlink or a "
+                             "non-regular file)")
 
 
 def _stat_regular(path: Path) -> tuple[bool, bool]:
-    """``(is_regular_file, unreadable)`` via `os.stat` (follows symlinks like `Path.is_file`), identically on Python
-    3.11-3.14: a missing path or ancestor is absent, any other `OSError` (e.g. ``EACCES``) is unreadable."""
+    """``(is_regular_file, unreadable)`` via `os.lstat` (never following a symlink), identically on Python 3.11-3.14:
+    a missing path or ancestor is absent; a symlink, directory or special file, or any other `OSError` (e.g.
+    ``EACCES``), is unreadable (fail closed)."""
     try:
-        return stat.S_ISREG(os.stat(path).st_mode), False
+        mode = os.lstat(path).st_mode
     except OSError as exc:
         return False, exc.errno not in _ABSENT_ERRNOS
+    return (True, False) if stat.S_ISREG(mode) else (False, True)
+
+
+def _harness_dir_bad(hdir: Path) -> bool:
+    """True when ``hdir`` exists but is not a real directory (e.g. a symlink out of the repository) or cannot be
+    `lstat`-ed; a missing ``hdir`` is fine (no harness)."""
+    try:
+        return not stat.S_ISDIR(os.lstat(hdir).st_mode)
+    except OSError as exc:
+        return exc.errno not in _ABSENT_ERRNOS
 
 
 def _read_harness_file(path: Path) -> Optional[str]:
-    """Up to `MAX_FILE_BYTES` of ``path`` decoded as UTF-8, or None when reading it raises `OSError`."""
+    """Up to `MAX_FILE_BYTES` of the regular file ``path`` decoded as UTF-8, or None when it is a symlink or not a
+    regular file (``O_NOFOLLOW`` + `os.fstat` on the opened descriptor, so a swap after `lstat` is caught) or reading
+    it raises `OSError`."""
     try:
-        with path.open("rb") as fh:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
             data = fh.read(MAX_FILE_BYTES)
     except OSError:
         return None
+    finally:
+        os.close(fd)
     return data.decode("utf-8", errors="replace")
 
 
@@ -485,8 +527,9 @@ def _read_harness_files(hdir: Path, verify_md: Path, harness_json: Path) -> dict
     """Permission-safe stat and read of both harness files: ``has_md`` / ``has_json`` / ``md_text`` / ``manifest`` /
     ``manifest_error`` / ``unreadable`` (any stat or read `OSError`, or an unlistable / unsearchable directory under
     ``hdir``, reported with a relative, path-free error)."""
-    has_md, md_bad = _stat_regular(verify_md)
-    has_json, json_bad = _stat_regular(harness_json)
+    dir_bad = _harness_dir_bad(hdir)
+    has_md, md_bad = (False, True) if dir_bad else _stat_regular(verify_md)
+    has_json, json_bad = (False, dir_bad) if dir_bad else _stat_regular(harness_json)
     md_text = _read_harness_file(verify_md) if has_md else ""
     json_text = _read_harness_file(harness_json) if has_json else None
     md_bad = md_bad or md_text is None or _harness_tree_unreadable(hdir)
@@ -600,7 +643,7 @@ def show_harness(repo_spec: str) -> dict[str, Any]:
     """Return discovered harness metadata, parsed `harness.json`, and `verify.md` content."""
     target = resolve_repo(repo_spec)
     info = discover_harness(target["path"])
-    content = read_text(Path(info["verify_md"])) if info["verify_md"] else None
+    content = _read_harness_file(Path(info["verify_md"])) if info["verify_md"] else None
     return {
         "ok": bool(info["present"]),
         "repo": target["repo"],
@@ -885,6 +928,29 @@ def path_fingerprint(path: Path) -> tuple[Any, ...]:
     except OSError as exc:
         return ("error", exc.errno)
     return ("reg", stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, digest.hexdigest())
+
+
+def read_confined_file(root: Path, rel: str, limit: Optional[int] = None) -> bytes:
+    """Bytes (up to ``limit``) of the regular file at the normalized repo-relative ``rel`` below the real ``root``,
+    opened one component at a time with ``O_NOFOLLOW`` relative to its parent's descriptor: every ancestor must be a
+    real directory and the leaf a regular file (`os.fstat`), so a symlink anywhere below ``root`` or a swap after a
+    check never leads outside it. ``OSError`` otherwise; callers validate ``rel`` (`validate_repo_file_path`)."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | nofollow
+    *parents, leaf = rel.split("/")
+    fd = os.open(os.path.realpath(root), dir_flags)
+    try:
+        for comp in parents:
+            child = os.open(comp, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        file_fd = os.open(leaf, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise OSError(errno.EINVAL, f"{rel} is not a regular file")
+        return fh.read() if limit is None else fh.read(limit)
 
 
 def is_real_file_under(base: Path, rel: str, leaf: Callable[[int], bool] = stat.S_ISREG) -> bool:

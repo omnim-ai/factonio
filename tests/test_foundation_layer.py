@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -180,6 +181,29 @@ class TestGitCli(unittest.TestCase):
         self.assertEqual((seen[2][1]["input"], seen[2][1]["timeout"], seen[2][1]["check"]), ("patch", 5, False))
         explicit = git_cli.run_gh(["auth"], runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 3, "", "x"))
         self.assertEqual(explicit.returncode, 3)
+
+    def test_github_com_calls_scrub_an_ambient_gh_host(self):
+        from factonio import git_cli
+
+        envs: list[Any] = []
+
+        def runner(argv, **kwargs):
+            envs.append(kwargs.get("env"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"GH_HOST": "evil.example.com"}):
+            for host in (None, "github.com", "GitHub.com", ""):
+                git_cli.run_gh(["api", "user"], runner=runner, host=host)
+            git_cli.run_gh(["api", "user"], runner=runner, host="ghe.example.com")
+            self.assertEqual(os.environ["GH_HOST"], "evil.example.com")  # the parent env is never mutated
+        for env in envs[:4]:
+            self.assertIsInstance(env, dict)
+            self.assertNotIn("GH_HOST", env)
+        self.assertEqual(envs[4]["GH_HOST"], "ghe.example.com")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GH_HOST", None)
+            git_cli.run_gh(["api", "user"], runner=runner)
+        self.assertIsNone(envs[5])
 
     def test_capture_errors_never_raises(self):
         from factonio import git_cli
