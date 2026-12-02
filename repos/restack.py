@@ -27,6 +27,11 @@ from .git_ops import (
     fetch_branch,
     fetch_pull_head,
     fetch_refspec,
+    gh_call_kwargs,
+    gh_repo_arg,
+    is_local_only_repo,
+    local_only_error,
+    repo_host,
     validate_git_ref,
     validate_remote,
     verify_commit,
@@ -91,9 +96,12 @@ def _fetch_patch_id_refs(
         fetch_pull_head(cwd, remote, int(pr_number))
 
 
-def _gh_pr_view(full_repo: str, pr_number: int, fields: str) -> Optional[dict[str, Any]]:
+def _gh_pr_view(full_repo: str, pr_number: int, fields: str, host: Optional[str] = None) -> Optional[dict[str, Any]]:
     try:
-        proc = _facade._run_gh(["pr", "view", str(int(pr_number)), "--repo", full_repo, "--json", fields])
+        proc = _facade._run_gh(
+            ["pr", "view", str(int(pr_number)), "--repo", gh_repo_arg(full_repo, host), "--json", fields],
+            **gh_call_kwargs(host),
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -121,9 +129,9 @@ def _resolve_explicit_old_base(cwd: Path, remote: str, old_base_sha: str) -> tup
 
 
 def _resolve_parent_pr_base(
-    cwd: Path, full_repo: str, remote: str, parent_pr: int
+    cwd: Path, full_repo: str, remote: str, parent_pr: int, host: Optional[str] = None,
 ) -> Optional[tuple[Optional[str], str]]:
-    parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state") or {}
+    parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host) or {}
     oid = str(parent.get("headRefOid") or "")
     sha = oid and _verify_or_fetch_commit(cwd, oid, lambda: fetch_pull_head(cwd, remote, parent_pr))
     return (sha, f"parent_pr #{int(parent_pr)}") if sha else None
@@ -148,11 +156,14 @@ def _resolve_old_base(
     parent_pr: Optional[int],
     old_base_branch: Optional[str],
     target_base: str,
+    host: Optional[str] = None,
 ) -> tuple[Optional[str], str]:
     """Commit the PR's own commits were stacked on: explicit sha -> parent PR head -> old base branch."""
     if old_base_sha:
         return _resolve_explicit_old_base(cwd, remote, old_base_sha)
-    from_parent = _resolve_parent_pr_base(cwd, full_repo, remote, parent_pr) if parent_pr is not None else None
+    from_parent = (
+        _resolve_parent_pr_base(cwd, full_repo, remote, parent_pr, host) if parent_pr is not None else None
+    )
     return (
         from_parent
         or _resolve_old_branch_base(cwd, remote, old_base_branch, target_base)
@@ -320,6 +331,7 @@ def _restack_publish(
     full_repo: str,
     old_base_branch: Any,
     target_base: str,
+    host: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     if not dry_run and push and not result["noop"]:
         pushed = _facade._run_git(
@@ -332,7 +344,8 @@ def _restack_publish(
         result["pushed"] = True
     if not dry_run and retarget and old_base_branch != target_base:
         edit = _facade._run_gh(
-            ["pr", "edit", str(pr_number), "--repo", full_repo, "--base", target_base], timeout=60
+            ["pr", "edit", str(pr_number), "--repo", gh_repo_arg(full_repo, host), "--base", target_base],
+            **gh_call_kwargs(host, timeout=60),
         )
         if edit.returncode != 0:
             detail = (edit.stderr or edit.stdout or f"gh exit {edit.returncode}").strip()
@@ -360,6 +373,7 @@ def _restack_in_worktree(
     old_base_branch: Any,
     target_base: str,
     rebuild_cmd: Optional[list[str]] = None,
+    host: Optional[str] = None,
 ) -> dict[str, Any]:
     added = _facade._run_git(["worktree", "add", "--detach", str(wt), old_head], cwd=cwd, timeout=120)
     if added.returncode != 0:
@@ -391,7 +405,7 @@ def _restack_in_worktree(
     stop = _restack_publish(
         finish, result, wt, head_branch=head_branch, old_head=old_head, new_head=new_head, remote=remote,
         push=push, retarget=retarget, dry_run=dry_run, pr_number=pr_number, full_repo=full_repo,
-        old_base_branch=old_base_branch, target_base=target_base,
+        old_base_branch=old_base_branch, target_base=target_base, host=host,
     )
     if stop is not None:
         return stop
@@ -515,6 +529,7 @@ def restack_pr(
         return finish(error=gate_error)
     try:
         rebuild_cmd = resolve_generated_rebuild_command(entry)
+        host = repo_host(entry)
     except ValueError as exc:
         return finish(error=str(exc))
     cwd = checkout
@@ -532,7 +547,7 @@ def restack_pr(
     try:
         old_base_commit, source = _resolve_old_base(
             cwd, full_repo, remote=remote, old_base_sha=old_base_sha, parent_pr=parent_pr,
-            old_base_branch=str(old_base_branch) if old_base_branch else None, target_base=target_base,
+            old_base_branch=str(old_base_branch) if old_base_branch else None, target_base=target_base, host=host,
         )
     except (ValueError, RuntimeError) as exc:
         return finish(error=str(exc))
@@ -549,7 +564,7 @@ def restack_pr(
             finish, result, cwd, wt, old_head=old_head, old_base_commit=old_base_commit, target_ref=target_ref,
             head_branch=head_branch, remote=remote, push=push, retarget=retarget, dry_run=dry_run,
             pr_number=pr_number, full_repo=full_repo, old_base_branch=old_base_branch, target_base=target_base,
-            rebuild_cmd=rebuild_cmd,
+            rebuild_cmd=rebuild_cmd, host=host,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return finish(error=str(exc))
@@ -557,12 +572,14 @@ def restack_pr(
         _cleanup_restack_worktree(cwd, tmp_root, wt)
 
 
-def _list_open_child_prs(full_repo: str, from_branch: str) -> tuple[Optional[str], list[int]]:
+def _list_open_child_prs(
+    full_repo: str, from_branch: str, host: Optional[str] = None,
+) -> tuple[Optional[str], list[int]]:
     """Open PR numbers targeting ``from_branch``, or an error message."""
     proc = _facade._run_gh([
-        "pr", "list", "--repo", full_repo, "--base", from_branch, "--state", "open",
+        "pr", "list", "--repo", gh_repo_arg(full_repo, host), "--base", from_branch, "--state", "open",
         "--json", "number,headRefName,headRefOid,baseRefName", "--limit", "100",
-    ])
+    ], **gh_call_kwargs(host))
     if proc.returncode != 0:
         return f"gh pr list failed: {(proc.stderr or proc.stdout or '').strip()[:200]}", []
     try:
@@ -606,15 +623,18 @@ def restack_stack(
         "ok": False, "repo": full_repo, "parent_pr": parent_pr, "from_branch": from_branch,
         "new_base": new_base, "results": [],
     }
+    if is_local_only_repo(entry):
+        return {**out, "local_only": True, "error": local_only_error(entry or {}, "restack")}
+    host = repo_host(entry)
     if parent_pr is not None:
-        parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state")
+        parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host)
         if parent is None:
             return {**out, "error": f"cannot read parent PR #{parent_pr}"}
         _apply_parent_stack_defaults(parent, out, kwargs)
     from_branch, new_base = out["from_branch"], out["new_base"]
     if not from_branch:
         raise ValueError("restack_stack needs parent_pr or from_branch")
-    list_error, numbers = _list_open_child_prs(full_repo, from_branch)
+    list_error, numbers = _list_open_child_prs(full_repo, from_branch, host)
     if list_error is not None:
         return {**out, "error": list_error}
     results = [

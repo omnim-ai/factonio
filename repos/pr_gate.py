@@ -19,6 +19,11 @@ from .git_ops import (
     assess_trunk_drift,
     fetch_branch,
     fetch_pull_head,
+    gh_api_args,
+    gh_call_kwargs,
+    is_local_only_repo,
+    local_only_error,
+    repo_host,
     validate_git_ref,
     validate_remote,
     verify_commit,
@@ -172,9 +177,9 @@ def _build_gate_graphql_args(full_repo: str, pr_number: int, cursors: dict[str, 
     return args
 
 
-def _run_gate_graphql(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_gate_graphql(args: list[str], host: Optional[str] = None) -> subprocess.CompletedProcess[str]:
     try:
-        return _facade._run_gh(args)
+        return _facade._run_gh(gh_api_args(args, host), **gh_call_kwargs(host))
     except FileNotFoundError as exc:
         raise GateQueryError(f"gh api graphql failed: {exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
@@ -217,8 +222,10 @@ def _extract_pr_node(payload: dict[str, Any], full_repo: str, pr_number: int) ->
     return pr
 
 
-def _gate_graphql_once(full_repo: str, pr_number: int, cursors: dict[str, Optional[str]]) -> dict[str, Any]:
-    proc = _run_gate_graphql(_build_gate_graphql_args(full_repo, pr_number, cursors))
+def _gate_graphql_once(
+    full_repo: str, pr_number: int, cursors: dict[str, Optional[str]], host: Optional[str] = None,
+) -> dict[str, Any]:
+    proc = _run_gate_graphql(_build_gate_graphql_args(full_repo, pr_number, cursors), host)
     return _extract_pr_node(_parse_gate_graphql_payload(proc), full_repo, pr_number)
 
 
@@ -228,9 +235,10 @@ def gate_graphql(
     *,
     max_attempts: Optional[int] = None,
     sleep_fn: Optional[Any] = None,
+    host: Optional[str] = None,
     **cursors: Optional[str],
 ) -> dict[str, Any]:
-    """Run one PR gate GraphQL page and return the `pullRequest` node.
+    """Run one PR gate GraphQL page and return the `pullRequest` node (``host``: GitHub Enterprise, else github.com).
 
     Retryable failures (transport/timeouts, 429/5xx/rate limits, invalid JSON) are retried with capped
     exponential backoff (``GRAPHQL_RETRY.base_delay_s`` doubling up to ``max_delay_s``) for at most
@@ -242,7 +250,7 @@ def gate_graphql(
     attempt = 1
     while True:
         try:
-            return _gate_graphql_once(full_repo, pr_number, cursors)
+            return _gate_graphql_once(full_repo, pr_number, cursors, host)
         except GateQueryError as exc:
             if not exc.retryable or attempt >= attempts:
                 raise
@@ -661,11 +669,13 @@ def inspect_pr_gate(
     return gate
 
 
-def _paginate_threads(full_repo: str, pr_number: int, data: dict[str, Any]) -> tuple[list[Any], bool]:
+def _paginate_threads(
+    full_repo: str, pr_number: int, data: dict[str, Any], host: Optional[str] = None,
+) -> tuple[list[Any], bool]:
     threads, threads_more, threads_cursor = _connection(data.get("reviewThreads"))
     pages = 1
     while threads_more and threads_cursor and pages < _PR_GATE_MAX_PAGES:
-        page = gate_graphql(full_repo, pr_number, threadsCursor=threads_cursor)
+        page = gate_graphql(full_repo, pr_number, threadsCursor=threads_cursor, **gh_call_kwargs(host))
         nodes, threads_more, threads_cursor = _connection(page.get("reviewThreads"))
         threads.extend(nodes)
         pages += 1
@@ -673,12 +683,12 @@ def _paginate_threads(full_repo: str, pr_number: int, data: dict[str, Any]) -> t
 
 
 def _paginate_contexts(
-    full_repo: str, pr_number: int, rollup: Optional[dict[str, Any]],
+    full_repo: str, pr_number: int, rollup: Optional[dict[str, Any]], host: Optional[str] = None,
 ) -> tuple[list[Any], bool]:
     contexts, ctx_more, ctx_cursor = _connection((rollup or {}).get("contexts"))
     pages = 1
     while ctx_more and ctx_cursor and pages < _PR_GATE_MAX_PAGES:
-        page = gate_graphql(full_repo, pr_number, contextsCursor=ctx_cursor)
+        page = gate_graphql(full_repo, pr_number, contextsCursor=ctx_cursor, **gh_call_kwargs(host))
         nodes, ctx_more, ctx_cursor = _connection((_head_rollup(page) or {}).get("contexts"))
         contexts.extend(nodes)
         pages += 1
@@ -753,13 +763,14 @@ def _refresh_unknown_mergeable(
     merge_state_u: str,
     raw_mergeable: Any,
     raw_merge_state: Any,
+    host: Optional[str] = None,
 ) -> tuple[str, str, Any, Any]:
     """Re-query GitHub once when `conflicts_only` hits transient `mergeable=UNKNOWN` on an overlap PR."""
     if not _should_retry_mergeable(overlap_rebase_policy, trunk_drift, mergeable_u):
         return mergeable_u, merge_state_u, raw_mergeable, raw_merge_state
     _facade._graphql_sleep(_MERGEABLE_RETRY_DELAY_S)
     try:
-        refreshed = gate_graphql(full_repo, pr_number)
+        refreshed = gate_graphql(full_repo, pr_number, **gh_call_kwargs(host))
     except (GateQueryError, OSError, subprocess.SubprocessError):
         return mergeable_u, merge_state_u, raw_mergeable, raw_merge_state
     new_m, new_s = refreshed.get("mergeable"), refreshed.get("mergeStateStatus")
@@ -848,6 +859,23 @@ def _gate_tier4(
         tiers[4].append("Merge blocked by branch protection, ruleset, or required review (mergeStateStatus=BLOCKED)")
 
 
+_GateQuery = tuple[dict[str, Any], list[Any], bool, Optional[dict[str, Any]], list[Any], bool]
+
+
+def _query_gate(full_repo: str, pr_number: int, host: Optional[str]) -> _GateQuery | str:
+    """``(data, threads, threads_truncated, rollup, contexts, contexts_truncated)`` or the error message."""
+    try:
+        data = gate_graphql(full_repo, pr_number, **gh_call_kwargs(host))
+        threads, threads_truncated = _paginate_threads(full_repo, pr_number, data, host)
+        rollup = _head_rollup(data)
+        contexts, contexts_truncated = _paginate_contexts(full_repo, pr_number, rollup, host)
+    except GateQueryError as exc:
+        return str(exc)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"gh api graphql failed: {exc}"
+    return data, threads, threads_truncated, rollup, contexts, contexts_truncated
+
+
 def _inspect_pr_gate(
     repo_spec: str,
     pr_number: int,
@@ -875,19 +903,14 @@ def _inspect_pr_gate(
     remote = validate_remote(remote)
     repo_entry = get_repo(repo_spec)
     full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
-
-    def _error(message: str) -> dict[str, Any]:
-        return {"ok": False, "repo": full_repo, "pr_number": int(pr_number), "error": message}
-
-    try:
-        data = gate_graphql(full_repo, pr_number)
-        threads, threads_truncated = _paginate_threads(full_repo, pr_number, data)
-        rollup = _head_rollup(data)
-        contexts, contexts_truncated = _paginate_contexts(full_repo, pr_number, rollup)
-    except GateQueryError as exc:
-        return _error(str(exc))
-    except (OSError, subprocess.SubprocessError) as exc:
-        return _error(f"gh api graphql failed: {exc}")
+    if is_local_only_repo(repo_entry):
+        return {"ok": False, "repo": full_repo, "pr_number": int(pr_number), "local_only": True,
+                "error": local_only_error(repo_entry or {}, "the PR gate")}
+    host = repo_host(repo_entry)
+    queried = _query_gate(full_repo, int(pr_number), host)
+    if isinstance(queried, str):
+        return {"ok": False, "repo": full_repo, "pr_number": int(pr_number), "error": queried}
+    data, threads, threads_truncated, rollup, contexts, contexts_truncated = queried
 
     unresolved_threads = [
         _normalize_thread(n) for n in threads if isinstance(n, dict) and not n.get("isResolved")
@@ -919,7 +942,7 @@ def _inspect_pr_gate(
         full_repo, int(pr_number),
         overlap_rebase_policy=overlap_rebase_policy, trunk_drift=trunk_drift,
         mergeable_u=mergeable_u, merge_state_u=merge_state_u,
-        raw_mergeable=data.get("mergeable"), raw_merge_state=data.get("mergeStateStatus"),
+        raw_mergeable=data.get("mergeable"), raw_merge_state=data.get("mergeStateStatus"), host=host,
     )
     trunk_drift = evaluate_overlap_rebase_drift(
         trunk_drift, overlap_rebase_policy=overlap_rebase_policy, mergeable_u=mergeable_u, merge_state_u=merge_state_u,

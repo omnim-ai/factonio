@@ -12,6 +12,7 @@ from ..config import holdout_dir_path
 from ..formal_verification import evaluate_verification_fast_path
 from ..git_cli import run_git
 from ..harness import HOOK_KINDS, REQUIRED_SECTIONS, resolve_holdout_scope
+from ..repos.git_ops import gh_repo_arg, is_local_only_repo, repo_host
 from ..validators import (
     require_clean_str,
     stamp_token,
@@ -76,6 +77,8 @@ def diff_card_body(
     panel_line: str = "",
     local: Optional[dict[str, str]] = None,
     unit_line: str = "",
+    local_only: bool = False,
+    gh_repo: Optional[str] = None,
 ) -> str:
     # Code Check: sees spec + approved design (if any) + PR diff; NEVER given holdout_dir.
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
@@ -83,6 +86,15 @@ def diff_card_body(
     if local is not None:
         branch, base, sha = local["branch"], local["base_branch"], local["head_sha"]
         cmds = local_verify_commands(repo_path, local)
+        diff_step = (
+            f"2. This is a local-only repository (no remote): audit the diff against `refs/heads/{base}` only "
+            f"(never `git fetch` or `origin/`):\n{shell_block(cmds['diff_local'])}"
+            if local_only else
+            f"2. Audit the diff against `origin/{base}` when that remote-tracking ref exists (fetch it first):\n"
+            f"{shell_block(cmds['fetch_base'] + chr(10) + cmds['diff_remote'])}"
+            f"   otherwise against `refs/heads/{base}`:\n"
+            f"{shell_block(cmds['diff_local'])}"
+        )
         return (
             f"## Factonio Code Check Card (local branch target)\n"
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
@@ -97,10 +109,7 @@ def diff_card_body(
             f"1. Confirm this command prints exactly `{sha}` (expected_head_sha). Any other value is a `reject` "
             f"with finding `head_drift`; never verify a moving tip.\n"
             f"{shell_block(cmds['rev_parse'])}"
-            f"2. Audit the diff against `origin/{base}` when that remote-tracking ref exists (fetch it first):\n"
-            f"{shell_block(cmds['fetch_base'] + chr(10) + cmds['diff_remote'])}"
-            f"   otherwise against `refs/heads/{base}`:\n"
-            f"{shell_block(cmds['diff_local'])}"
+            f"{diff_step}"
             f"3. There is no PR: skip `gh pr diff`, `factonio_pr_gate` and GitHub CI. Do not push, create branches "
             f"or edit the checkout; run probes in a scratch clone.\n\n"
             f"## Information Barrier\n"
@@ -119,11 +128,16 @@ def diff_card_body(
         f"- Specification: `{spec_path}`\n"
         f"{design_line}\n"
         f"## Information Barrier\n"
-        f"Audit the PR diff (`gh pr diff {pr_number} --repo {full_repo}`) against `{spec_path}`"
+        f"Audit the PR diff (`gh pr diff {pr_number} --repo {gh_repo or full_repo}`) against `{spec_path}`"
         f"{design_note}. "
         f"Do not inspect any `holdout/` directory. Return structured metadata with `verdict: pass|reject`, "
         f"`pr_number: {pr_number}`, `repo: {full_repo}`, and `findings: [...]`.\n"
     )
+
+
+def diff_forge_kwargs(repo: Mapping[str, Any]) -> dict[str, Any]:
+    """Code Check card kwargs for the repository's forge: local-only diffs and the GitHub Enterprise ``--repo``."""
+    return {"local_only": is_local_only_repo(repo), "gh_repo": gh_repo_arg(str(repo["repo"]), repo_host(repo))}
 
 
 def bb_acceptance_line(spec_path: Path, acceptance_path: Optional[Path]) -> str:
@@ -293,6 +307,11 @@ def resolve_verify_target(
     if pr_number is None and branch is None:
         raise ValueError("Pass pr_number (PR target) or branch + head_sha (unpublished local branch target).")
     if pr_number is not None:
+        if is_local_only_repo(repo):
+            raise ValueError(
+                f"{repo.get('repo')} is a local-only repository with no pull requests; pass branch + head_sha "
+                "(an unpublished local branch target) instead of pr_number."
+            )
         if base_branch is not None:
             raise ValueError("base_branch applies only to a local branch target; the PR defines its own base.")
         return validate_pr_number(pr_number), None

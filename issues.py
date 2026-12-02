@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .config import get_repo
+from .repos.git_ops import gh_api_args, gh_call_kwargs, is_local_only_repo, local_only_error, repo_host
 from .git_cli import is_git_repo, run_gh, run_git_ro
 from .harness import (
     HARNESS_DIR_NAME,
@@ -112,9 +113,11 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # ---------------------------------------------------------------------------
 
 
-def _run_gh(args: list[str], *, cwd: Optional[Path] = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def _run_gh(
+    args: list[str], *, cwd: Optional[Path] = None, timeout: int = 30, host: Optional[str] = None,
+) -> subprocess.CompletedProcess[str]:
     """`gh` seam (patched by tests as ``factonio.issues._run_gh``)."""
-    return run_gh(args, cwd=cwd, timeout=timeout)
+    return run_gh(args, cwd=cwd, timeout=timeout, host=host)
 
 
 def _git_ro(repo_path: Path, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -972,8 +975,8 @@ def evaluate_existing_fix_verification(
 # ---------------------------------------------------------------------------
 
 
-def _gh_json(args: list[str], what: str) -> Any:
-    proc = _run_gh(args, timeout=60)
+def _gh_json(args: list[str], what: str, host: Optional[str] = None) -> Any:
+    proc = _run_gh(gh_api_args(args, host), **gh_call_kwargs(host, timeout=60))
     if proc.returncode != 0:
         raise RuntimeError(f"gh failed to {what}: {(proc.stderr or proc.stdout or '').strip()[:300]}")
     try:
@@ -982,8 +985,8 @@ def _gh_json(args: list[str], what: str) -> Any:
         raise RuntimeError(f"gh returned invalid JSON while trying to {what}: {exc}") from None
 
 
-def fetch_issue(full_repo: str, number: int) -> dict[str, Any]:
-    data = _gh_json(["api", f"repos/{full_repo}/issues/{int(number)}"], f"read issue #{number}")
+def fetch_issue(full_repo: str, number: int, *, host: Optional[str] = None) -> dict[str, Any]:
+    data = _gh_json(["api", f"repos/{full_repo}/issues/{int(number)}"], f"read issue #{number}", host)
     if not isinstance(data, dict):
         raise RuntimeError(f"gh returned no issue object for #{number}")
     if data.get("pull_request"):
@@ -992,7 +995,7 @@ def fetch_issue(full_repo: str, number: int) -> dict[str, Any]:
 
 
 def _fetch_open_issue_pages(
-    full_repo: str, *, labels: Optional[Sequence[str]] = None, limit: Optional[int] = None
+    full_repo: str, *, labels: Optional[Sequence[str]] = None, limit: Optional[int] = None, host: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Open issues oldest first plus `truncated` (the `_MAX_ISSUE_PAGES` safety cap was hit with more pages
     left). The REST issues endpoint also returns pull requests, so pages are always requested at the maximum
@@ -1007,7 +1010,7 @@ def _fetch_open_issue_pages(
     out: list[dict[str, Any]] = []
     truncated = False
     for page in range(1, _MAX_ISSUE_PAGES + 1):
-        data = _gh_json(["api", f"{base}&page={page}"], "list open issues")
+        data = _gh_json(["api", f"{base}&page={page}"], "list open issues", host)
         if not isinstance(data, list):
             raise RuntimeError("gh returned no issue list")
         out.extend(i for i in data if isinstance(i, dict) and not i.get("pull_request"))
@@ -1018,10 +1021,10 @@ def _fetch_open_issue_pages(
 
 
 def fetch_open_issues(
-    full_repo: str, *, labels: Optional[Sequence[str]] = None, limit: Optional[int] = None
+    full_repo: str, *, labels: Optional[Sequence[str]] = None, limit: Optional[int] = None, host: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Up to `limit` open issues (oldest first; every open issue up to the safety cap when `limit` is None)."""
-    return _fetch_open_issue_pages(full_repo, labels=labels, limit=limit)[0]
+    return _fetch_open_issue_pages(full_repo, labels=labels, limit=limit, host=host)[0]
 
 
 _CLOSING_REFS_SELECTION = "pageInfo { hasNextPage endCursor } nodes { number url repository { nameWithOwner } }"
@@ -1111,7 +1114,9 @@ def _closing_refs_page(conn: Any) -> Optional[tuple[list[Mapping[str, Any]], Opt
     return nodes, cursor
 
 
-def _all_closing_refs(full_repo: str, pr: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], bool]:
+def _all_closing_refs(
+    full_repo: str, pr: Mapping[str, Any], host: Optional[str] = None,
+) -> tuple[list[Mapping[str, Any]], bool]:
     """Every `closingIssuesReferences` entry of one open PR, plus `complete`.
 
     The first page comes inline with the open-PR query; later pages use per-PR follow-up queries, at most
@@ -1129,7 +1134,7 @@ def _all_closing_refs(full_repo: str, pr: Mapping[str, Any]) -> tuple[list[Mappi
         args = ["api", "graphql", "-f", f"query={_PR_CLOSING_REFS_QUERY}", "-f", f"owner={owner}",
                 "-f", f"name={name}", "-F", f"pr={number}", "-f", f"cursor={cursor}"]
         try:
-            data = _gh_json(args, f"list closing issue references of PR #{number}")
+            data = _gh_json(args, f"list closing issue references of PR #{number}", host)
         except RuntimeError:
             return refs, False
         if not isinstance(data, dict) or data.get("errors"):
@@ -1143,12 +1148,12 @@ def _all_closing_refs(full_repo: str, pr: Mapping[str, Any]) -> tuple[list[Mappi
     return refs, cursor is None
 
 
-def _fetch_open_pr_page(owner: str, name: str, cursor: Optional[str]) -> Mapping[str, Any]:
+def _fetch_open_pr_page(owner: str, name: str, cursor: Optional[str], host: Optional[str] = None) -> Mapping[str, Any]:
     """One open-PR GraphQL page's `pullRequests` connection; a failed call or missing `nodes` list raises."""
     args = ["api", "graphql", "-f", f"query={_OPEN_PRS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}"]
     if cursor:
         args += ["-f", f"cursor={cursor}"]
-    data = _gh_json(args, "list open pull requests")
+    data = _gh_json(args, "list open pull requests", host)
     if not isinstance(data, dict) or data.get("errors"):
         raise RuntimeError("gh returned no pull request list" + (f": {data.get('errors')}"[:300] if isinstance(data, dict) else ""))
     conn = _graphql_repository(data).get("pullRequests")
@@ -1158,7 +1163,7 @@ def _fetch_open_pr_page(owner: str, name: str, cursor: Optional[str]) -> Mapping
 
 
 def _collect_open_pr_nodes(
-    full_repo: str, nodes: list[Any], out: list[dict[str, Any]], partial_refs: list[Any]
+    full_repo: str, nodes: list[Any], out: list[dict[str, Any]], partial_refs: list[Any], host: Optional[str] = None,
 ) -> int:
     """Append each valid node (with its complete closing references) to ``out``; return the malformed count."""
     malformed = 0
@@ -1166,7 +1171,7 @@ def _collect_open_pr_nodes(
         if not _valid_open_pr_node(node):
             malformed += 1
             continue
-        refs, complete = _all_closing_refs(full_repo, node)
+        refs, complete = _all_closing_refs(full_repo, node, host)
         if not complete:
             partial_refs.append(node.get("number"))
         out.append({**node, "closingIssuesReferences": refs})
@@ -1199,7 +1204,9 @@ def _format_incomplete_prs(incomplete: Optional[str], malformed_nodes: int, part
     return incomplete
 
 
-def _fetch_open_pr_pages(full_repo: str, *, max_pages: Optional[int] = None) -> tuple[list[dict[str, Any]], Optional[str]]:
+def _fetch_open_pr_pages(
+    full_repo: str, *, max_pages: Optional[int] = None, host: Optional[str] = None,
+) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Every open PR via GraphQL cursor pagination, each with its complete `closingIssuesReferences` list, plus
     `incomplete`: None when the walk is complete, else why linked-PR detection cannot be trusted (open-PR page
     cap hit with `hasNextPage` still true, malformed outer `pageInfo`, or a PR whose closing references could not
@@ -1212,18 +1219,20 @@ def _fetch_open_pr_pages(full_repo: str, *, max_pages: Optional[int] = None) -> 
     cursor: Optional[str] = None
     incomplete: Optional[str] = None
     for page in range(1, cap + 1):
-        conn = _fetch_open_pr_page(owner, name, cursor)
-        malformed_nodes += _collect_open_pr_nodes(full_repo, conn["nodes"], out, partial_refs)
+        conn = _fetch_open_pr_page(owner, name, cursor, host)
+        malformed_nodes += _collect_open_pr_nodes(full_repo, conn["nodes"], out, partial_refs, host)
         cursor, incomplete, stop = _advance_pr_cursor(conn, page, cap)
         if stop:
             break
     return out, _format_incomplete_prs(incomplete, malformed_nodes, partial_refs)
 
 
-def fetch_open_prs(full_repo: str, *, max_pages: Optional[int] = None) -> list[dict[str, Any]]:
+def fetch_open_prs(
+    full_repo: str, *, max_pages: Optional[int] = None, host: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """Every open PR (GraphQL-paginated) with complete closing references; raises when a safety page cap or an
     incomplete closing-reference page would silently drop PRs or linked issues."""
-    prs, incomplete = _fetch_open_pr_pages(full_repo, max_pages=max_pages)
+    prs, incomplete = _fetch_open_pr_pages(full_repo, max_pages=max_pages, host=host)
     if incomplete:
         raise RuntimeError(f"open-PR enumeration ({len(prs)} PRs) is incomplete: {incomplete}")
     return prs
@@ -1234,7 +1243,8 @@ def fetch_open_prs(full_repo: str, *, max_pages: Optional[int] = None) -> list[d
 # ---------------------------------------------------------------------------
 
 
-def _resolve_target(repo_spec: str, repo_path: Optional[str | Path]) -> tuple[str, str, Optional[Path]]:
+def _resolve_target(repo_spec: str, repo_path: Optional[str | Path]) -> tuple[str, str, Optional[Path], Optional[str]]:
+    """``(full_repo, slug, checkout, host)``; a local-only repository has no issues to read (``ValueError``)."""
     spec = str(repo_spec or "").strip()
     if not spec:
         raise ValueError("repo is required (registered slug or 'owner/repo')")
@@ -1243,6 +1253,9 @@ def _resolve_target(repo_spec: str, repo_path: Optional[str | Path]) -> tuple[st
         entry = get_repo(spec)
     except Exception:
         entry = None
+    if is_local_only_repo(entry or {"repo": spec}):
+        raise ValueError(local_only_error(entry or {"repo": spec}, "GitHub issue intake"))
+    host = repo_host(entry)
     full = str((entry or {}).get("repo") or spec)
     full, slug = normalize_repo(full)
     path: Optional[Path] = Path(repo_path).expanduser() if repo_path else None
@@ -1250,7 +1263,7 @@ def _resolve_target(repo_spec: str, repo_path: Optional[str | Path]) -> tuple[st
         path = Path(str(entry["path"])).expanduser()
     if path is not None and not path.is_dir():
         path = None
-    return full, slug, path
+    return full, slug, path, host
 
 
 def _is_closed(issue: Mapping[str, Any]) -> bool:
@@ -1442,14 +1455,14 @@ def triage_repo_issues(
         isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0
     ):
         raise ValueError("issue_number must be a positive integer")
-    full, slug, path = _resolve_target(repo_spec, repo_path)
+    full, slug, path, host = _resolve_target(repo_spec, repo_path)
 
     wanted_labels = _str_items(labels)
     stl_outside_filter: list[int] = []
     if issue_number is not None:
-        targets = [fetch_issue(full, int(issue_number))]
-    open_issues, issues_truncated = _fetch_open_issue_pages(full)
-    open_prs, pr_dedup_reason = _fetch_open_pr_pages(full)
+        targets = [fetch_issue(full, int(issue_number), host=host)]
+    open_issues, issues_truncated = _fetch_open_issue_pages(full, host=host)
+    open_prs, pr_dedup_reason = _fetch_open_pr_pages(full, host=host)
     pr_dedup_truncated = pr_dedup_reason is not None
     if issue_number is None:
         wanted = {w.casefold() for w in wanted_labels}

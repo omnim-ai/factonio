@@ -198,6 +198,51 @@ class TestValidatorsHardening(unittest.TestCase):
                 resolve_model_phase_selector(bad)
 
 
+class TestForgeIdentityHardening(unittest.TestCase):
+    def test_validate_github_host_boundaries(self):
+        from factonio.validators import validate_github_host
+
+        exact = ("a" * 61 + ".") * 4 + "b"  # 4 * 62 + 1 = 249 chars
+        limit = exact + ".cde"  # 253 chars: the RFC-1123 maximum
+        self.assertEqual(len(limit), 253)
+        self.assertEqual(validate_github_host(limit), limit)
+        self.assertEqual(validate_github_host("a.b"), "a.b")
+        self.assertEqual(validate_github_host("a" * 63 + ".io"), "a" * 63 + ".io")
+        for bad in (limit + "f", "ab", "a" * 64 + ".io", "holdout.corp.io", 5):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^host must be a lowercase hostname"):
+                validate_github_host(bad)
+
+    def test_parse_repo_spec_branches(self):
+        from factonio.validators import parse_repo_spec
+
+        self.assertEqual(parse_repo_spec("a/b"), ("a/b", "a-b", None))
+        self.assertEqual(parse_repo_spec("a/b", host="h.io"), ("a/b", "a-b", "h.io"))
+        self.assertEqual(parse_repo_spec("a/b", host="github.com"), ("a/b", "a-b", None))
+        self.assertEqual(parse_repo_spec("https://h.io/A/B.git"), ("A/B", "a-b", "h.io"))
+        self.assertEqual(parse_repo_spec("https://h.io/a/b", host="h.io"), ("a/b", "a-b", "h.io"))
+        self.assertEqual(parse_repo_spec("git@github.com:a/b"), ("a/b", "a-b", None))
+        with self.assertRaisesRegex(ValueError, "conflicts with the repository URL host 'h.io'"):
+            parse_repo_spec("https://h.io/a/b", host="x.io")
+        for spec in ("./b", "a/.", "https://h.io/../b", "https://h.io/a/.."):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "are not repository names"):
+                parse_repo_spec(spec)
+        with self.assertRaises(ValueError):
+            parse_repo_spec("https://H\u212a.io/a/b")  # non-ASCII hosts are never case-folded into ASCII
+
+    def test_local_names(self):
+        from factonio.validators import derive_local_repo_name, is_local_repo_name
+
+        self.assertTrue(is_local_repo_name("local/x"))
+        self.assertFalse(is_local_repo_name("other/x"))
+        self.assertFalse(is_local_repo_name("local"))
+        self.assertFalse(is_local_repo_name(None))
+        self.assertEqual(derive_local_repo_name("x"), ("local/x", "local-x"))
+        self.assertEqual(derive_local_repo_name("-a b-"), ("local/a-b", "local-a-b"))
+        for bad in ("", "-", "my-holdout"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cannot derive a local repository name"):
+                derive_local_repo_name(bad)
+
+
 class TestVocabularyHardening(unittest.TestCase):
     def test_fold_and_holdout_detection(self):
         from factonio.vocabulary import contains_holdout_reference, fold_text, fold_text_plain, has_holdout_reference

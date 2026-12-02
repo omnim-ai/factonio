@@ -46,6 +46,74 @@ def normalize_repo(repo_spec: str) -> tuple[str, str]:
     return full, slug
 
 
+DEFAULT_GITHUB_HOST = "github.com"
+LOCAL_REPO_OWNER = "local"
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_REPO_URL_RE = re.compile(
+    r"^(?:https?://(?P<http_host>[^/@]+)/|git@(?P<scp_host>[^/:@]+):|ssh://git@(?P<ssh_host>[^/:@]+)/)"
+    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+_LOCAL_NAME_JUNK_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def validate_github_host(value: Any, field: str = "host") -> str:
+    """A strict lowercase RFC-1123 FQDN (at least two labels, <= 253 chars); anything else raises ``ValueError``.
+
+    Schemes, paths, ports, user info, whitespace, control characters, uppercase, ``..``, leading/trailing
+    ``.`` or ``-`` and Information Barrier references are refused, never normalized away.
+    """
+    labels = value.split(".") if isinstance(value, str) else []
+    if (
+        len(labels) < 2
+        or len(value) > 253
+        or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
+        or contains_holdout_reference(value)
+    ):
+        raise ValueError(f"{field} must be a lowercase hostname such as 'github.example.com'; got {value!r}")
+    return value
+
+
+def _slug_for(owner: str, name: str) -> str:
+    return SLUG_RE.sub("-", f"{owner}-{name}".lower()).strip("-")[:64]
+
+
+def parse_repo_spec(repo_spec: str, *, host: Optional[str] = None) -> tuple[str, str, Optional[str]]:
+    """``(owner/repo, slug, host)`` for ``owner/repo`` or an HTTPS / SCP-SSH / ``ssh://`` URL on any valid host.
+
+    The returned host is ``None`` for ``github.com`` so default-host callers stay byte-for-byte unchanged. An
+    explicit host must agree with a URL's host (fail closed on a mismatch); a URL host is compared lowercased.
+    """
+    explicit = None if host is None else validate_github_host(host)
+    raw = repo_spec.strip() if isinstance(repo_spec, str) else ""
+    url = _REPO_URL_RE.match(raw)
+    if url is None:
+        full, slug = normalize_repo(raw)
+        resolved = explicit
+    else:
+        url_host = str(url.group("http_host") or url.group("scp_host") or url.group("ssh_host"))
+        url_host = validate_github_host(url_host.lower() if url_host.isascii() else url_host)
+        if explicit is not None and explicit != url_host:
+            raise ValueError(f"host {explicit!r} conflicts with the repository URL host {url_host!r}")
+        full, slug, resolved = f"{url['owner']}/{url['name']}", _slug_for(url["owner"], url["name"]), url_host
+    if any(part in (".", "..") for part in full.split("/")):
+        raise ValueError(f"Invalid repository {repo_spec!r}: '.' and '..' are not repository names")
+    return full, slug, None if resolved == DEFAULT_GITHUB_HOST else resolved
+
+
+def is_local_repo_name(full_repo: Any) -> bool:
+    """True for a valid ``local/<name>`` registry identity (owner compared case-insensitively)."""
+    match = OWNER_REPO_RE.match(full_repo) if isinstance(full_repo, str) else None
+    return match is not None and match.group(1).lower() == LOCAL_REPO_OWNER
+
+
+def derive_local_repo_name(path_name: Any) -> tuple[str, str]:
+    """``("local/<name>", "local-<name>")`` from a checkout directory leaf; ``ValueError`` when nothing safe remains."""
+    name = _LOCAL_NAME_JUNK_RE.sub("-", path_name if isinstance(path_name, str) else "").strip("-.")
+    if not name or contains_holdout_reference(name):
+        raise ValueError(f"cannot derive a local repository name from {path_name!r}; pass repo='local/<name>'")
+    return f"{LOCAL_REPO_OWNER}/{name}", _slug_for(LOCAL_REPO_OWNER, name)
+
+
 def make_tenant(repo_slug: str, *, issue_number: Optional[int] = None, label: Optional[str] = None) -> str:
     """Generate a clean kebab-case Kanban tenant slug for a workstream."""
     base = SLUG_RE.sub("-", repo_slug.lower()).strip("-")

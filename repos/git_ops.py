@@ -9,20 +9,71 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from ..git_cli import git_err, run_gh, run_git
-from ..validators import FULL_SHA_RE, validate_default_branch
+from ..validators import (
+    DEFAULT_GITHUB_HOST,
+    FULL_SHA_RE,
+    is_local_repo_name,
+    validate_default_branch,
+    validate_github_host,
+)
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
 
+LOCAL_ONLY_ERROR = (
+    "{repo} is a local-only repository (no GitHub remote): {op} is unavailable; verify a local branch with "
+    "branch + head_sha instead"
+)
+
 
 def run_gh_default(
-    args: list[str], *, cwd: Optional[Path] = None, timeout: int = 30
+    args: list[str], *, cwd: Optional[Path] = None, timeout: int = 30, host: Optional[str] = None
 ) -> subprocess.CompletedProcess[str]:
     """Default `gh` runner, bound as the facade seam ``factonio.repos._run_gh``."""
-    return run_gh(args, cwd=cwd, timeout=timeout)
+    return run_gh(args, cwd=cwd, timeout=timeout, host=host)
+
+
+def repo_host(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The registry entry's validated GitHub Enterprise host, or ``None`` for ``github.com`` / no host.
+
+    A present but malformed ``host`` raises ``ValueError`` (fail closed) instead of falling back to github.com.
+    """
+    raw = entry.get("host") if isinstance(entry, Mapping) else None
+    if raw is None:
+        return None
+    host = validate_github_host(raw, "repos.host")
+    return None if host == DEFAULT_GITHUB_HOST else host
+
+
+def is_local_only_repo(entry: Optional[Mapping[str, Any]]) -> bool:
+    """A registry entry flagged ``local_only`` or named ``local/<name>`` (never reachable through ``gh``)."""
+    if not isinstance(entry, Mapping):
+        return False
+    return entry.get("local_only") is True or is_local_repo_name(entry.get("repo"))
+
+
+def local_only_error(entry: Mapping[str, Any], op: str) -> str:
+    return LOCAL_ONLY_ERROR.format(repo=entry.get("repo") or entry.get("slug") or "repository", op=op)
+
+
+def gh_repo_arg(full_repo: str, host: Optional[str]) -> str:
+    """``--repo`` / ``gh repo`` argument: ``HOST/OWNER/REPO`` on GitHub Enterprise, else ``OWNER/REPO``."""
+    return f"{host}/{full_repo}" if host else full_repo
+
+
+def gh_api_args(args: list[str], host: Optional[str]) -> list[str]:
+    """``gh api`` argv with ``--hostname <host>`` on GitHub Enterprise (unchanged for github.com)."""
+    if not host or not args or args[0] != "api":
+        return list(args)
+    return ["api", "--hostname", host, *args[1:]]
+
+
+def gh_call_kwargs(host: Optional[str], **kwargs: Any) -> dict[str, Any]:
+    """``_run_gh`` keyword arguments; ``host`` is omitted when ``None`` so fixed-signature seams keep working."""
+    return {**kwargs, "host": host} if host is not None else dict(kwargs)
 
 
 def run_git_default(

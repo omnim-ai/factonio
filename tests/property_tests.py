@@ -1446,5 +1446,73 @@ class TestPhase3aPublicDiagnosticsProperties(unittest.TestCase):
             self.assertIn(path, out)
 
 
+HOST_LABEL = st.from_regex(r"[a-z0-9](?:[a-z0-9-]{0,10}[a-z0-9])?", fullmatch=True)
+OWNER_NAME = st.from_regex(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,10}", fullmatch=True).filter(
+    lambda s: s not in (".", "..") and not s.endswith(".git"))
+
+
+class TestForgeIdentityProperties(unittest.TestCase):
+    """`validate_github_host` / `parse_repo_spec` / local names: idempotent, fail closed, host-preserving."""
+
+    @BOUNDED
+    @given(labels=st.lists(HOST_LABEL, min_size=2, max_size=5))
+    def test_valid_hosts_are_fixed_points(self, labels: list[str]) -> None:
+        host = ".".join(labels)
+        if vocabulary.contains_holdout_reference(host):
+            return
+        self.assertEqual(validators.validate_github_host(host), host)
+
+    @BOUNDED
+    @given(text=st.text(max_size=40))
+    def test_any_accepted_host_is_a_lowercase_fqdn(self, text: str) -> None:
+        try:
+            host = validators.validate_github_host(text)
+        except ValueError:
+            return
+        self.assertEqual(host, text)
+        self.assertTrue(host.isascii() and host == host.lower() and "." in host and len(host) <= 253)
+        self.assertFalse(any(c in host for c in "/:@ \t\n") or ".." in host)
+
+    @BOUNDED
+    @given(labels=st.lists(HOST_LABEL, min_size=2, max_size=4), owner=OWNER_NAME, name=OWNER_NAME,
+           form=st.sampled_from(["https://{h}/{o}/{n}", "http://{h}/{o}/{n}/", "git@{h}:{o}/{n}.git",
+                                 "ssh://git@{h}/{o}/{n}"]))
+    def test_url_forms_round_trip_owner_repo_and_host(self, labels: list[str], owner: str, name: str,
+                                                       form: str) -> None:
+        host = ".".join(labels)
+        if vocabulary.contains_holdout_reference(host):
+            return
+        full, slug, got = validators.parse_repo_spec(form.format(h=host, o=owner, n=name))
+        self.assertEqual(full, f"{owner}/{name}")
+        self.assertEqual(got, None if host == "github.com" else host)
+        self.assertEqual(validators.parse_repo_spec(full, host=host), (full, slug, got))
+        other = "x" + host
+        with self.assertRaises(ValueError):
+            validators.parse_repo_spec(form.format(h=host, o=owner, n=name), host=other)
+
+    @BOUNDED
+    @given(spec=st.text(max_size=40), host=st.one_of(st.none(), st.text(max_size=20)))
+    def test_parse_repo_spec_never_returns_github_com_or_an_invalid_host(self, spec: str, host: Any) -> None:
+        try:
+            full, _slug, got = validators.parse_repo_spec(spec, host=host)
+        except ValueError:
+            return
+        self.assertRegex(full, validators.OWNER_REPO_RE)
+        self.assertNotEqual(got, "github.com")
+        if got is not None:
+            self.assertEqual(validators.validate_github_host(got), got)
+
+    @BOUNDED
+    @given(text=st.text(max_size=30))
+    def test_derived_local_names_are_local_and_idempotent(self, text: str) -> None:
+        try:
+            full, slug = validators.derive_local_repo_name(text)
+        except ValueError:
+            return
+        self.assertTrue(validators.is_local_repo_name(full))
+        self.assertEqual(validators.derive_local_repo_name(full.split("/", 1)[1]), (full, slug))
+        self.assertEqual(validators.normalize_repo(full), (full, slug))
+
+
 if __name__ == "__main__":
     unittest.main()
