@@ -406,7 +406,7 @@ class TestArchitectureBaselineProperties(unittest.TestCase):
         order = [p.id for p in harness_profiles.STACK_PROFILES]
         self.assertTrue(profiles)
         self.assertEqual(profiles, sorted(profiles, key=order.index))
-        self.assertEqual(profiles == ["generic"], not set(stack) & {"python", "node", "go", "rust"})
+        self.assertEqual(profiles == ["generic"], not set(stack) & {"python", "node", "go", "rust", "ruby"})
 
 
 WS_CHARS = st.text(alphabet="ab./\\*?[]!# '\"\x00\x1f-", max_size=24)
@@ -1512,6 +1512,73 @@ class TestForgeIdentityProperties(unittest.TestCase):
         self.assertTrue(validators.is_local_repo_name(full))
         self.assertEqual(validators.derive_local_repo_name(full.split("/", 1)[1]), (full, slug))
         self.assertEqual(validators.normalize_repo(full), (full, slug))
+
+
+CI_LINE = st.one_of(
+    st.sampled_from(["- run: |", "  - run: >-", "run: pytest -q", "    make test", "", "  # c", "      set -e",
+                     "  script:", "  before_script:", "    - npm test", "    - |", "      cargo test \\", "x: ${{ y }}"]),
+    st.text(alphabet="abc -|>:#\\\"'\t", max_size=16))
+DIR_NAME = st.one_of(SEGMENT, st.text(alphabet="ab .-_'$*\\\n\x00/", min_size=1, max_size=8),
+                     st.sampled_from(["tests", "node_modules", ".git", "-rf", "my app", "it's"]))
+POLY_MANIFEST = st.sampled_from(["uv.lock", "pyproject.toml", "package.json", "pnpm-lock.yaml", "go.mod", "Cargo.toml",
+                                 "pom.xml", "App.csproj", "Gemfile", "composer.json", "mix.exs", "CMakeLists.txt",
+                                 "README.md"])
+
+
+class TestPolyglotProperties(unittest.TestCase):
+    @BOUNDED
+    @given(lines=st.lists(CI_LINE, max_size=30), extra=st.lists(CI_LINE, max_size=5))
+    def test_ci_parsers_are_bounded_unique_and_clean(self, lines: list[str], extra: list[str]) -> None:
+        cap = harness_profiles.MAX_CI_LINES
+        text = "\n".join(lines)
+        for parse in (harness_profiles.extract_workflow_run_commands, harness_profiles.extract_gitlab_ci_commands):
+            out = parse(text)
+            self.assertEqual(len(out), len(set(out)))
+            for cmd in out:
+                self.assertTrue(cmd and cmd == cmd.strip() and "\n" not in cmd and "${{" not in cmd)
+                self.assertFalse(cmd.startswith("#"))
+            padded = "\n".join(["x"] * cap + extra)
+            self.assertEqual(parse(padded), parse("\n".join(["x"] * cap)))
+        recipes = harness_profiles.extract_justfile_targets(text)
+        self.assertEqual(len(recipes), len(set(recipes)))
+        self.assertFalse(any(r.startswith("_") or r in ("alias", "set", "export") for r in recipes))
+
+    @BOUNDED
+    @given(before=st.lists(NAME, min_size=1, max_size=4), script=st.lists(NAME, min_size=1, max_size=4))
+    def test_gitlab_before_and_after_script_never_leak(self, before: list[str], script: list[str]) -> None:
+        hidden = [f"setup-{b}" for b in before]
+        text = ("before_script:\n" + "".join(f"  - {h}\n" for h in hidden) + "job:\n  script:\n"
+                + "".join(f"    - run-{s}\n" for s in script) + "  after_script:\n"
+                + "".join(f"    - {h}\n" for h in hidden))
+        self.assertEqual(harness_profiles.extract_gitlab_ci_commands(text), list(dict.fromkeys(f"run-{s}" for s in script)))
+
+    @BOUNDED
+    @given(layout=st.dictionaries(DIR_NAME, st.lists(POLY_MANIFEST, min_size=1, max_size=3), max_size=6),
+           root=st.lists(POLY_MANIFEST, max_size=3))
+    def test_subdir_commands_are_scoped_to_safe_directories(self, layout: dict[str, list[str]],
+                                                           root: list[str]) -> None:
+        files = set(root) | {f"{d}/{m}" for d, ms in layout.items() for m in ms}
+        out = harness_profiles.detect_subdir_polyglot(files, list(layout))
+        self.assertEqual([e["dir"] for e in out], sorted(e["dir"] for e in out))
+        self.assertLessEqual(len(out), harness_profiles.MAX_POLYGLOT_DIRS)
+        for entry in out:
+            directory = entry["dir"]
+            self.assertEqual(harness_profiles._safe_subdir(directory), directory)
+            self.assertFalse(any(ord(c) < 32 for c in directory) or directory.startswith(("-", ".")))
+            prefix = f"cd {harness_profiles.posix_quote(directory)} && "
+            for cmds in entry["commands"].values():
+                self.assertTrue(all(c.startswith(prefix) for c in cmds))
+            self.assertTrue(entry["stack_profiles"])
+        profiles = harness_profiles.detect_stack_profiles([], files)
+        order = [p.id for p in harness_profiles.STACK_PROFILES]
+        self.assertEqual(profiles, sorted(profiles, key=order.index))
+
+    @BOUNDED
+    @given(word=st.text(alphabet=st.characters(blacklist_characters="\x00"), min_size=1, max_size=20))
+    def test_posix_quote_round_trips_through_a_posix_shell_lexer(self, word: str) -> None:
+        import shlex
+
+        self.assertEqual(shlex.split(f"cd {harness_profiles.posix_quote(word)}"), ["cd", word])
 
 
 if __name__ == "__main__":

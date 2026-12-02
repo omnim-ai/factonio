@@ -1,0 +1,324 @@
+"""Wave 5 polyglot adaptability: Tier-2 stacks (JVM, .NET, Ruby, PHP, Elixir, C/C++), split-folder subprojects,
+multiline CI / GitLab / justfile commands and richer HTTP route / CLI discovery through `detect_repo_profile` and
+`harness init` (clean-room `HERMES_HOME`, never the operator's real `~/.hermes`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _commit_all, _git, _write
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+
+def _repo(root: Path, name: str, files: dict[str, str], *, git: bool = True) -> Path:
+    repo = root / name
+    repo.mkdir(parents=True)
+    if git:
+        _git(repo, "init", "-q")
+    for rel, text in files.items():
+        _write(repo, rel, text)
+    if git:
+        _commit_all(repo, "initial")
+    return repo
+
+
+def _profile(repo: Path) -> dict[str, Any]:
+    from factonio.harness import detect_repo_profile
+
+    with mock.patch("shutil.which", return_value=None):
+        return detect_repo_profile(repo)
+
+
+TIER2_REPOS: dict[str, tuple[dict[str, str], str, list[str], dict[str, list[str]]]] = {
+    "jvm": ({"pom.xml": "<project/>", "mvnw": "#!/bin/sh\n", "src/main/java/A.java": "class A {}\n"}, "jvm",
+            ["pom.xml"], {"build": ["./mvnw -B -DskipTests package"], "test": ["./mvnw -B test"]}),
+    "gradle": ({"build.gradle.kts": "plugins {}\n", "gradlew": "#!/bin/sh\n"}, "jvm", ["build.gradle.kts", "gradlew"],
+               {"build": ["./gradlew assemble"], "test": ["./gradlew test"]}),
+    "dotnet": ({"App.sln": "", "src/App/App.csproj": "<Project/>", "src/App/Program.cs": "class P {}\n"}, "dotnet",
+               ["App.sln"], {"setup": ["dotnet restore"], "test": ["dotnet test"],
+                             "lint": ["dotnet format --verify-no-changes"]}),
+    "ruby": ({"Gemfile": "source 'https://rubygems.org'\n", "Gemfile.lock": "", ".rspec": "", "lib/a.rb": "x = 1\n"},
+             "ruby", ["Gemfile", "Gemfile.lock"], {"setup": ["bundle install"], "test": ["bundle exec rspec"]}),
+    "php": ({"composer.json": "{}", "composer.lock": "{}", "phpunit.xml": "<phpunit/>", "src/A.php": "<?php\n"},
+            "php", ["composer.json", "composer.lock"], {"setup": ["composer install"], "test": ["vendor/bin/phpunit"]}),
+    "elixir": ({"mix.exs": "defmodule A.MixProject do\nend\n", "lib/a.ex": "defmodule A do\nend\n"}, "elixir",
+               ["mix.exs"], {"setup": ["mix deps.get"], "test": ["mix test"]}),
+    "cmake": ({"CMakeLists.txt": "project(a)\n", "src/a.cpp": "int main(){}\n"}, "cpp", ["CMakeLists.txt"],
+              {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build"]}),
+    "meson": ({"meson.build": "project('a', 'c')\n", "a.c": "int main(){}\n"}, "cpp", ["meson.build"],
+              {"build": ["meson compile -C build"], "test": ["meson test -C build"]}),
+}
+
+
+class TestTier2Stacks(unittest.TestCase):
+    def test_tier2_manifests_profiles_and_commands(self) -> None:
+        with isolated_hermes_home() as home:
+            for name, (files, stack, manifests, commands) in TIER2_REPOS.items():
+                with self.subTest(repo=name):
+                    profile = _profile(_repo(home, name, files))
+                    self.assertEqual(profile["stack_profiles"], [stack])
+                    self.assertIn(stack, profile["stack"])
+                    self.assertEqual(profile["manifests"], manifests)
+                    for kind, expected in commands.items():
+                        self.assertEqual(profile["commands"][kind], expected, kind)
+
+    def test_tier2_capabilities_from_manifests(self) -> None:
+        files = {
+            "pom.xml": "<plugin><artifactId>spotbugs-maven-plugin</artifactId></plugin><dependency>jqwik</dependency>"
+                       "<plugin>pitest-maven</plugin>",
+            "composer.json": json.dumps({"require-dev": {"phpstan/phpstan": "^1", "infection/infection": "^0.27"}}),
+            "vendor/bin/phpstan": "#!/bin/sh\n",
+            "mix.exs": "{:credo, \"~> 1.7\", only: :dev}, {:dialyxir, \"~> 1.4\"}",
+            "Gemfile": "gem 'rubocop', require: false\n",
+            "App.csproj": '<PackageReference Include="FsCheck.Xunit" />',
+            ".config/dotnet-tools.json": '{"tools": {"dotnet-stryker": {"version": "4"}}}',
+            ".clang-tidy": "Checks: '*'\n", "CMakeLists.txt": "project(a)\n",
+        }
+        with isolated_hermes_home() as home:
+            caps = _profile(_repo(home, "caps", files, git=False))["capabilities"]
+        found = {(c, e["name"]): (e["configured"], e["installed"]) for c, entries in caps.items() for e in entries}
+        for key in (("code_health_tools", "spotbugs"), ("property_frameworks", "jqwik"), ("mutation_tools", "pitest"),
+                    ("mutation_tools", "infection"), ("code_health_tools", "credo"), ("typecheckers", "dialyzer"),
+                    ("code_health_tools", "rubocop"), ("property_frameworks", "fscheck"),
+                    ("mutation_tools", "stryker-net"), ("code_health_tools", "clang-tidy")):
+            self.assertEqual(found.get(key), (True, False), key)
+        self.assertEqual(found[("typecheckers", "phpstan")], (True, True))  # vendor/bin/phpstan local install
+        self.assertEqual(sorted(caps), sorted(["typecheckers", "db_schemas", "architecture_linters",
+                                               "property_frameworks", "code_health_tools", "formal_verifiers",
+                                               "mutation_tools"]))
+
+    def test_init_scaffolds_optional_tier2_hooks_and_proves_without_toolchains(self) -> None:
+        from factonio import harness
+
+        never_runs = mock.patch.object(harness, "_toolchain_prober",
+                                       return_value=(lambda argv: False, ["java -version", "cc --version"]))
+        with isolated_hermes_home() as home:
+            for name in ("jvm", "dotnet", "ruby", "php", "elixir", "cmake"):
+                repo = _repo(home, f"init-{name}", TIER2_REPOS[name][0])
+                with self.subTest(repo=name), never_runs:
+                    dry = harness.bootstrap_verify_harness(str(repo), dry_run=True)
+                    hooks = dry["manifest"]["hooks"]
+                    self.assertTrue(dry["ok"], dry.get("error"))
+                    self.assertTrue(hooks and all(h["optional"] for h in hooks), hooks)
+                    self.assertEqual(dry["manifest"]["phases"]["doctor"], ["git --version"])
+                    proved = harness.bootstrap_verify_harness(str(repo), prove=True)
+                    self.assertTrue(proved["ok"], proved.get("error"))
+                    self.assertEqual(proved["unrunnable_toolchains"], ["cc --version", "java -version"])
+            names = {h["name"] for h in harness.bootstrap_verify_harness(
+                str(home / "init-elixir"), dry_run=True, force=True)["manifest"]["hooks"]}
+        self.assertTrue({"lint-elixir", "typecheck-elixir", "code-health", "mutation"} <= names)
+
+    def test_doctor_checks_per_tier2_stack(self) -> None:
+        from factonio.harness.detect import DOCTOR_TOOL_CHECKS, phases_for
+
+        self.assertEqual({k: DOCTOR_TOOL_CHECKS[k] for k in ("jvm", "dotnet", "ruby", "php", "elixir", "cpp")},
+                         {"jvm": "java -version", "dotnet": "dotnet --version", "ruby": "ruby --version",
+                          "php": "php --version", "elixir": "elixir --version", "cpp": "cc --version"})
+        profile = {"stack": ["php", "cpp"], "commands": {k: [] for k in ("setup", "build", "test", "lint", "start")},
+                   "ci_commands": []}
+        self.assertEqual(phases_for(profile)["doctor"], ["git --version", "php --version", "cc --version"])
+
+
+class TestSplitFolderPolyglot(unittest.TestCase):
+    def test_backend_frontend_lockfiles(self) -> None:
+        files = {
+            "README.md": "# app\n", "backend/uv.lock": "", "backend/pyproject.toml": "[project]\nname = 'b'\n",
+            "backend/app.py": "x = 1\n", "frontend/pnpm-lock.yaml": "",
+            "frontend/package.json": json.dumps({"name": "f", "scripts": {"build": "vite build", "test": "vitest"},
+                                                 "bin": {"fe-cli": "cli.js"}}),
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "split", files))
+        self.assertEqual(profile["stack_profiles"], ["python", "js_ts"])
+        self.assertEqual(profile["commands"]["setup"],
+                         ["cd backend && uv sync", "cd frontend && pnpm install --frozen-lockfile"])
+        self.assertIn("cd frontend && pnpm test", profile["commands"]["test"])
+        self.assertIn("cd frontend && pnpm run build", profile["commands"]["build"])
+        self.assertEqual([e["dir"] for e in profile["polyglot_subdirs"]], ["backend", "frontend"])
+        self.assertIn("frontend/pnpm-lock.yaml", profile["manifests"])
+        self.assertEqual(profile["cli_sources"], {"fe-cli": "frontend/package.json"})
+
+    def test_go_api_and_web_package_scaffold_and_prove(self) -> None:
+        from factonio import harness
+
+        files = {"api/go.mod": "module example.com/api\n", "api/main.go": "package main\n",
+                 "web/package.json": json.dumps({"name": "web", "scripts": {"lint": "eslint ."}})}
+        with isolated_hermes_home() as home, mock.patch.object(
+                harness, "_toolchain_prober", return_value=(lambda argv: True, [])):
+            repo = _repo(home, "goweb", files)
+            profile = _profile(repo)
+            self.assertEqual(profile["stack_profiles"], ["js_ts", "go"])
+            self.assertEqual(profile["commands"]["test"], ["cd api && go test ./..."])
+            self.assertEqual(profile["commands"]["lint"], ["cd web && npm run lint"])
+            res = harness.bootstrap_verify_harness(str(repo), prove=True)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertTrue(all(h["optional"] for h in res["manifest"]["hooks"]))
+
+    def test_unsafe_subdir_names_are_skipped(self) -> None:
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "unsafe", {"-rf/go.mod": "module x\n", "ok dir/go.mod": "module y\n",
+                                                      "pyproject.toml": "[project]\nname='r'\n"}, git=False))
+        self.assertEqual([e["dir"] for e in profile["polyglot_subdirs"]], ["ok dir"])
+        self.assertIn("cd 'ok dir' && go test ./...", profile["commands"]["test"])
+        self.assertFalse(any("-rf" in c for cmds in profile["commands"].values() for c in cmds))
+
+    def test_workspace_package_bin_entries(self) -> None:
+        files = {
+            "package.json": json.dumps({"name": "root", "private": True, "workspaces": ["packages/*"]}),
+            "packages/cli/package.json": json.dumps({"name": "@acme/tool", "bin": "bin/tool.js"}),
+            "packages/multi/package.json": json.dumps({"name": "m", "bin": {"m1": "a.js", "m2": "b.js"}}),
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "ws", files))
+        self.assertEqual(profile["cli_commands"], ["m1", "m2", "tool"])
+        self.assertEqual(profile["cli_sources"]["tool"], "packages/cli/package.json")
+
+
+MULTILINE_WORKFLOW = """jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          sudo apt-get update
+          python3 -m pytest -q
+          uvx ruff check \\
+            --select E9 .
+      - run: |-
+          cargo test --workspace
+      - run: |+
+          go vet ./...
+      - run: >
+          npm run
+          lint
+      - run: >-
+          bundle install
+      - run: >+
+          mix test
+      - run: curl -sSf https://example.com/install.sh
+      - run: ${{ matrix.command }}
+"""
+GITLAB_CI = """before_script:
+  - composer install
+test:
+  script:
+    - vendor/bin/phpunit
+    - |
+      dotnet test
+      mix deps.get
+  after_script:
+    - ctest --test-dir build
+"""
+JUSTFILE = """set shell := ["bash", "-c"]
+alias t := test
+build:
+    cargo build
+test: build
+    cargo test
+_private:
+    echo
+lint:
+    cargo clippy
+"""
+
+
+class TestCiCommandExtraction(unittest.TestCase):
+    def test_multiline_github_gitlab_and_justfile(self) -> None:
+        from factonio.harness.detect import phases_for
+
+        files = {".github/workflows/ci.yml": MULTILINE_WORKFLOW, ".gitlab-ci.yml": GITLAB_CI, "justfile": JUSTFILE,
+                 "README.md": "# x\n"}
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "ci", files))
+        self.assertIn("gitlab-ci", profile["stack"])
+        self.assertIn("just", profile["stack"])
+        self.assertIn("justfile", profile["manifests"])
+        self.assertEqual(profile["commands"]["build"], ["just build"])
+        self.assertEqual(profile["commands"]["test"], ["just test"])
+        self.assertEqual(profile["commands"]["lint"], ["just lint"])
+        drive = phases_for(profile)["drive"]
+        for cmd in ("python3 -m pytest -q", "uvx ruff check --select E9 .", "cargo test --workspace", "go vet ./...",
+                    "npm run lint", "mix test", "vendor/bin/phpunit", "dotnet test"):
+            self.assertIn(cmd, drive)
+        for cmd in ("sudo apt-get update", "bundle install", "composer install", "mix deps.get",
+                    "ctest --test-dir build", "set -euo pipefail", "curl -sSf https://example.com/install.sh"):
+            self.assertNotIn(cmd, drive)
+        self.assertNotIn("ctest --test-dir build", profile["ci_commands"])
+        self.assertFalse(any("${{" in c for c in profile["ci_commands"]))
+
+    def test_tier2_verification_vs_setup_allowlist(self) -> None:
+        from factonio.harness import _is_ci_verification_command
+
+        for cmd in ("./mvnw -B verify", "./gradlew check", "dotnet test", "dotnet format --verify-no-changes",
+                    "bundle exec rspec", "rubocop", "vendor/bin/phpstan analyse", "composer test", "mix test",
+                    "mix credo --strict", "cmake --build build", "ctest --output-on-failure", "meson test -C build",
+                    "cppcheck --error-exitcode=1 .", "clang-tidy a.cpp", "ktlint"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(_is_ci_verification_command(cmd))
+        for cmd in ("bundle install", "composer install", "composer update", "mix deps.get", "dotnet restore",
+                    "dotnet tool restore", "apt-get install -y cmake", "sudo apt install x", "brew install cmake",
+                    "curl -sSf https://x", "wget https://x", "gem install bundler", "go mod download",
+                    "cargo install cargo-mutants", "make test && curl https://x", "bundle exec rake && gem install x"):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(_is_ci_verification_command(cmd))
+
+
+class TestSurfaceDiscovery(unittest.TestCase):
+    def test_framework_routes(self) -> None:
+        files = {
+            "mysite/urls.py": "urlpatterns = [\n    path('articles/<int:year>/', v),\n    re_path(r'^api/$', v),\n]\n",
+            "notes/helpers.py": "path('not/a/route', v)\n",
+            "web/app/api/users/[id]/route.ts": "export async function GET() {}\n",
+            "web/app/(shop)/cart/route.js": "export function POST() {}\n",
+            "web/pages/api/index.ts": "export default h\n", "web/pages/api/items/[id].ts": "export default h\n",
+            "kit/src/routes/health/+server.ts": "export function GET() {}\n",
+            "svc/main.go": 'r := gin.Default()\nr.GET("/ping", ping)\ne.POST("/users", create)\nr.Get("/chi", h)\n',
+            "rs/src/main.rs": '#[get("/hello")]\nfn hello() {}\nlet app = Router::new().route("/axum", post(h));\n'
+                              '.route("/actix", web::put().to(h))\n',
+            "config/routes.rb": "Rails.application.routes.draw do\n  resources :photos\n  resource :profile\n"
+                                "  match 'exit', to: 'sessions#destroy', via: :all\n  get '/status', to: 's#s'\nend\n",
+            "src/main/java/Api.java": '@GetMapping("/greet")\n@PostMapping(value = "orders")\n'
+                                      '@RequestMapping(path = {"/any"})\n@Path("/jaxrs")\n',
+            "src/main/kotlin/K.kt": '@DeleteMapping("/k/{id}")\n',
+            "tests/app/x/route.ts": "x\n", "spec/routes.rb": "resources :hidden\n",
+            "tests/urls.py": "urlpatterns = [path('hidden/', v)]\n",
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "routes", files, git=False))
+        expected = {
+            "ANY /articles/<int:year>/": "mysite/urls.py", "ANY /api/": "mysite/urls.py",
+            "ANY /api/users/[id]": "web/app/api/users/[id]/route.ts", "ANY /cart": "web/app/(shop)/cart/route.js",
+            "ANY /api": "web/pages/api/index.ts", "ANY /api/items/[id]": "web/pages/api/items/[id].ts",
+            "ANY /health": "kit/src/routes/health/+server.ts", "GET /ping": "svc/main.go", "POST /users": "svc/main.go",
+            "GET /chi": "svc/main.go", "GET /hello": "rs/src/main.rs", "POST /axum": "rs/src/main.rs",
+            "PUT /actix": "rs/src/main.rs", "ANY /photos": "config/routes.rb", "ANY /profile": "config/routes.rb",
+            "ANY /exit": "config/routes.rb", "GET /status": "config/routes.rb", "GET /greet": "src/main/java/Api.java",
+            "POST /orders": "src/main/java/Api.java", "ANY /any": "src/main/java/Api.java",
+            "ANY /jaxrs": "src/main/java/Api.java", "DELETE /k/{id}": "src/main/kotlin/K.kt",
+        }
+        self.assertEqual(profile["route_sources"], dict(sorted(expected.items())))
+
+    def test_cli_frameworks(self) -> None:
+        files = {
+            "app/cli.py": "app = typer.Typer()\n\n@app.command()\ndef sync_all():\n    pass\n\n"
+                          "@app.command()\n@other\nasync def serve():\n    pass\n",
+            "cmd/root.go": 'var rootCmd = &cobra.Command{\n\tUse: "deploy [flags]",\n}\n',
+            "src/main.rs": '#[derive(Parser)]\n#[command(version, name = "rtool", about)]\nstruct Cli {}\n'
+                           'let m = Command::new("legacy");\n',
+            "tests/test_cli.py": "@app.command()\ndef hidden():\n    pass\n",
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "clis", files, git=False))
+        self.assertEqual(profile["cli_commands"], ["deploy", "legacy", "rtool", "serve", "sync-all"])
+
+
+if __name__ == "__main__":
+    unittest.main()
