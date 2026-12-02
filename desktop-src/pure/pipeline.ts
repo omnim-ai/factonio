@@ -1,11 +1,11 @@
-// Vertical Delivery Unit pipeline (`.fc-vf`) words: Build → Automated Checks [Harness · Formal Check · CI]
-// → Code Check | Behavior Check → Merge Gate / Publish / Merged, with a Retry rail. GLOSSARY copy only,
+// Vertical Delivery Unit pipeline (`.fc-vf`) words: Build → Deterministic Gate [Harness · Formal Check · CI]
+// → Verify [Code Check | Behavior Check] → Merge Gate / Publish / Merged, with a Retry rail. GLOSSARY copy only,
 // in one Title Case vocabulary (`Done`, `Passed`, `Rejected`, `Blocked`, `Running`, `Waiting`, ...).
 import type { UnitChecks, UnitFlow, UnitGate } from '../types/domain'
 
 export const VF_WORD: Readonly<Record<string, string>> = { done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive' }
 
-export const VF_ICON: Readonly<Record<string, string>> = { done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring' }
+export const VF_ICON: Readonly<Record<string, string>> = { done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring', running: 'ring' }
 
 export const BUILD_WORD: Readonly<Record<string, string>> = { done: 'Done', running: 'Running', attention: 'Blocked', needs_input: 'Needs reply', queued: 'Queued', pending: 'Queued' }
 
@@ -38,19 +38,33 @@ export function gateNodeView(gate: UnitGate): GateNodeView {
   return { label: gate.label, icon: 'ring', sub: wordOf(GATE_SUB, gate.state) ?? 'Waiting' }
 }
 
-/** The Automated Checks status pill: `Queued` / `Running` / `Blocked` / `Passed` / `Fast-path` / `Skipped`. */
+/** The Deterministic Gate status pill: `Queued` / `Running` / `Blocked` / `Passed` / `Fast-path` / `Skipped`. */
 export const checksWord = (checks: Pick<UnitChecks, 'status' | 'fastPath'> | null | undefined): string | null =>
   (checks ? (checks.fastPath ? 'Fast-path' : wordOf(CK_WORD, checks.status) ?? null) : null)
 
+const VERIFY_PRIORITY: readonly (readonly [string, string])[] = [['attention', 'Rejected'], ['needs_input', 'Inconclusive'], ['running', 'Running'], ['held', 'Held']]
+
+const passed = (state: unknown) => state === 'done' || state === 'fast'
+
+/**
+ * The unified Verify pill over Code | Behavior, symmetric and fail-closed: the more urgent lane wins
+ * (`Rejected` > `Inconclusive` > `Running` > `Held`), `Passed` only when both lanes passed or were
+ * covered by Harness, else `Queued`.
+ */
+export function verifyWord(diff: unknown, bb: unknown): string {
+  for (const [state, word] of VERIFY_PRIORITY) if (diff === state || bb === state) return word
+  return passed(diff) && passed(bb) ? 'Passed' : 'Queued'
+}
+
 const retryWord = (r: UnitFlow['retry']) => (r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ''}` : null)
 
-// The Automated Checks stage is always on the spine: no receipt reads `Queued`.
+// The Deterministic Gate stage is always on the spine: no receipt reads `Queued`.
 export function flowAria(flow: UnitFlow, checks: UnitChecks | null) {
   const ck = checksWord(checks) ?? 'Queued'
   const g = gateNodeView(flow.gate)
   return [
     `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
-    `Automated Checks ${ck}`,
+    `Deterministic Gate ${ck}`,
     `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
     `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
     g.sub ? `${g.label} ${g.sub}` : g.label,
@@ -58,7 +72,7 @@ export function flowAria(flow: UnitFlow, checks: UnitChecks | null) {
   ].filter(Boolean).join('; ')
 }
 
-// The receipt shown only when the flow carries Automated Checks; `held` names the Code / Behavior
+// The receipt shown only when the flow carries a Deterministic Gate; `held` names the Code / Behavior
 // fork as blocked (`fail`) or waiting (`pending`) while either AI check is held.
 export function pipelineChecks(flow: UnitFlow, checks: UnitChecks | null | undefined) {
   const ck = checks && flow.checks ? checks : null
@@ -103,12 +117,17 @@ export function checkValues(c: UnitChecks) {
 
 // A running stage wears the breathing dot and the bottom sweep. Fast-path checks never run; queued
 // checks have not started.
+const RUNNING: Readonly<Record<string, (flow: UnitFlow, checks: UnitChecks | null | undefined) => boolean>> = {
+  build: f => f.impl === 'running',
+  checks: (_f, c) => (c?.status === 'running' || c?.status === 'pending') && !c.fastPath,
+  code: f => f.diff === 'running',
+  behavior: f => f.bb === 'running',
+  verify: f => f.diff === 'running' || f.bb === 'running',
+  gate: f => f.gate.state === 'running'
+}
+
 export function isStageRunning(stage: string, flow: UnitFlow, checks: UnitChecks | null | undefined): boolean {
-  if (stage === 'build') return flow.impl === 'running'
-  if (stage === 'checks') return (checks?.status === 'running' || checks?.status === 'pending') && !checks.fastPath
-  if (stage === 'code') return flow.diff === 'running'
-  if (stage === 'behavior') return flow.bb === 'running'
-  return stage === 'gate' && flow.gate.state === 'running'
+  return Object.hasOwn(RUNNING, stage) ? RUNNING[stage]!(flow, checks) : false
 }
 
 /** Where the inline detail opens on the spine: directly beneath its stage (`split` for Code | Behavior). */
@@ -116,13 +135,13 @@ export type DetailAnchor = 'build' | 'checks' | 'split' | 'gate'
 
 const ANCHOR: Readonly<Record<string, DetailAnchor>> = { build: 'build', history: 'build', checks: 'checks', code: 'split', behavior: 'split', gate: 'gate' }
 
-// `checks` without an Automated Checks stage falls back to the end of the spine (after the gate).
+// `checks` without a Deterministic Gate stage falls back to the end of the spine (after the gate).
 export function detailAnchor(sel: unknown, hasChecks: boolean): DetailAnchor | null {
   const a = typeof sel === 'string' && Object.hasOwn(ANCHOR, sel) ? ANCHOR[sel]! : null
   return a === 'checks' && !hasChecks ? 'gate' : a
 }
 
 export const retryTitle = (r: NonNullable<UnitFlow['retry']>) =>
-  `${retryWord(r)} · sent back by ${r.from === 'checks' ? 'Automated Checks' : 'Code Check or Behavior Check'}`
+  `${retryWord(r)} · sent back by ${r.from === 'checks' ? 'Deterministic Gate' : 'Code Check or Behavior Check'}`
 
 export const retryPill = (r: NonNullable<UnitFlow['retry']>) => `Retry ${r.n}${r.max ? `/${r.max}` : ''}`

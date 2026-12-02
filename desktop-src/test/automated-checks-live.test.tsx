@@ -1,4 +1,4 @@
-// Sidebar always-visible Automated Checks: live / final timers, hook popover and the pre-verify badge.
+// Sidebar always-visible Deterministic Gate: live / final timers, hook popover and the pre-verify badge.
 //
 // Renders the sidebar pane with a pinned `Date.now` and a recording `setInterval`, and checks: the
 // stage shows `Queued` before any run and after a Retry reset, `Running` with live stage / pillar /
@@ -73,7 +73,7 @@ const slowOf = (n: HostNode) => n.props['data-slow'] ?? null
 const hasCue = (n: HostNode) => find(n, byCls('fc-vf-slow-cue')) !== null
 
 function stageView(u: HostNode) {
-  const s = must(find(u, hasCls('fc-vf-checks')), 'Automated Checks stage').node
+  const s = must(find(u, hasCls('fc-vf-checks')), 'Deterministic Gate stage').node
   return {
     status: s.props['data-status'], tone: s.props['data-tone'], running: s.props['data-running'] ?? null, slow: slowOf(s),
     pill: textOf(s, 'fc-vf-ck-pill'), meta: textOf(s, 'fc-vf-meta'), sweeps: findAll(s, byCls('fc-vf-sweep-wrap')).length,
@@ -139,8 +139,8 @@ interface Rendered {
 
 function spineOrder(tree: unknown): unknown[] {
   const spine = must(find(unitByKey(tree, key(140)), byCls('fc-vf')), 'spine').node
-  const top = (n: HostNode) => ['fc-vf-stage', 'fc-vf-split'].includes(String(n.props['className'] ?? '').split(' ')[0] ?? '')
-  return findAll(spine, top).filter(h => !h.anc.some(top)).map(h => h.node.props['data-node'] ?? 'split')
+  const top = (n: HostNode) => String(n.props['className'] ?? '').split(' ')[0] === 'fc-vf-stage'
+  return findAll(spine, top).filter(h => !h.anc.some(top)).map(h => h.node.props['data-node'])
 }
 
 function renderAll(): Rendered {
@@ -194,9 +194,9 @@ afterAll(() => {
   env.paneVisible = true
 })
 
-describe('rendered Automated Checks stage', () => {
-  test('always sits between Build and the Code | Behavior split', () => {
-    expect(r.order).toEqual(['build', 'checks', 'split', 'gate'])
+describe('rendered Deterministic Gate stage', () => {
+  test('always sits between Build and the unified Verify card', () => {
+    expect(r.order).toEqual(['build', 'checks', 'verify', 'gate'])
   })
 
   test('a pre-verify unit reads Queued with muted pillars and no timers', () => {
@@ -205,9 +205,9 @@ describe('rendered Automated Checks stage', () => {
     const s = u.stage
     expect([s.status, s.tone, s.running, s.slow, s.pill, s.meta, s.sweeps]).toEqual(['queued', 'wait', null, null, 'Queued', null, 0])
     expect(s.cells).toEqual([['harness', 'queued', 'Queued', null, null], ['formal', 'queued', 'Queued', null, null], ['ci', 'queued', 'Queued', null, null]])
-    expect(u.aria).toContain('Automated Checks Queued')
+    expect(u.aria).toContain('Deterministic Gate Queued')
     const p = u.pop
-    expect([p.stage, p.title]).toEqual(['checks', 'Automated Checks · Queued'])
+    expect([p.stage, p.title]).toEqual(['checks', 'Deterministic Gate · Queued'])
     expect(p.rows.map(row => row.slice(0, 3))).toEqual([['harness', 'queued', 'Queued'], ['formal', 'queued', 'Queued'], ['ci', 'queued', 'Queued']])
     expect([p.hooksList, p.hooks, p.sha]).toEqual([null, [], null])
   })
@@ -225,19 +225,19 @@ describe('rendered Automated Checks stage', () => {
     expect([s.status, s.tone, s.running, s.pill, s.meta, s.sweeps]).toEqual(['running', 'run', 'true', 'Running', '2m 18s', 1])
     // A running stage past 60s wears the calm amber highlight.
     expect(s.slow).toBe('true')
-    expect(s.label).toBe('Automated Checks Running, 2m 18s, slow')
+    expect(s.label).toBe('Deterministic Gate Running, 2m 18s, slow')
     expect(s.cells).toEqual([['harness', 'running', '5/7', '2m 18s', 'true'], ['formal', 'queued', 'Queued', null, null], ['ci', 'queued', 'Queued', null, null]])
-    expect(u.aria).toContain('Automated Checks Running')
+    expect(u.aria).toContain('Deterministic Gate Running')
   })
 
   test('the live popover lists hooks with timers and slow cues', () => {
     const p = r.units.live.pop
-    expect(p.title).toBe('Automated Checks · Running')
+    expect(p.title).toBe('Deterministic Gate · Running')
     expect(p.rows[0]).toEqual(['harness', 'running', '5/7 · 2m 18s', 'true', true])
     // Name, Slow cue and value share one wrapping group so a narrow pane reflows the timing, not the name.
     expect(p.groups[0]).toEqual(['fc-vf-ck-row-name', 'fc-vf-slow-cue', 'fc-vf-ck-row-val'])
     expect(p.hooksHeading).toBe('Hooks')
-    expect(p.hooksList).toEqual(['ul', 'Automated Checks hooks'])
+    expect(p.hooksList).toEqual(['ul', 'Deterministic Gate hooks'])
     expect(p.hooks).toEqual([
       ['li', 'pass', 'ruff-static', '3s', null, false],
       ['li', 'running', 'mutation-core-with-a-very-long-public-hook-name', '1m 35s', 'true', true],
@@ -247,7 +247,7 @@ describe('rendered Automated Checks stage', () => {
     expect(p.sha).toBe('Head abcdef0')
   })
 
-  test('Automated Checks stay read-only', () => {
+  test('Deterministic Gate stay read-only', () => {
     const allowed = new Set(['toggle-check-pillar', 'close-detail', 'open-history'])
     for (const name of Object.keys(UNITS) as UnitName[]) {
       expect(r.units[name].pop.buttons.filter(b => !allowed.has(String(b)))).toEqual([])
@@ -313,7 +313,7 @@ function rule(selector: string): string {
   return bodies.join(' ')
 }
 
-describe('Automated Checks styles', () => {
+describe('Deterministic Gate styles', () => {
   test('the slow highlight uses amber tokens without touching calm spine invariants', () => {
     expect(STYLES.includes('/* Sidebar A2 Calm Signal Spine (DESIGN.md')).toBe(true)
     expect(rule('.fc-vf-ck[data-slow="true"]')).toContain('var(--fc-sb-warn)')
@@ -322,7 +322,7 @@ describe('Automated Checks styles', () => {
     expect(rule('.fc-vf-checks')).not.toContain('background')
     expect(CSS).not.toContain('.fc-vf-checks[data-tone')
     expect(rule('.fc-sb .fc-vf-checks[data-slow="true"]')).not.toContain('background')
-    expect(rule('.fc-vf-stage[data-tone="wait"]:not(.fc-vf-checks)')).toContain('border-style: dashed')
+    expect(rule('.fc-vf-stage[data-tone="wait"]:not(.fc-vf-checks):not(.fc-vf-verify)')).toContain('border-style: dashed')
   })
 
   test('the hook list is compact, scrollable and ellipsizes long names', () => {

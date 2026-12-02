@@ -448,12 +448,12 @@ function runningStatus(running: Card): UnitStatusView {
 }
 
 function checksHoldStatus(checks: string | null): UnitStatusView | null {
-  if (checks === 'fail') return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'automated checks blocked' }
+  if (checks === 'fail') return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'deterministic gate blocked' }
   if (checks === 'pending') return { state: 'gate_wait', tone: 'warn', badge: 'Waiting on CI', word: 'waiting on GitHub CI' }
   return null
 }
 
-const VERIFYING: UnitStatusView = { state: 'running', tone: 'info', badge: 'Verifying', word: 'running automated checks' }
+const VERIFYING: UnitStatusView = { state: 'running', tone: 'info', badge: 'Verifying', word: 'running deterministic gate' }
 
 // Status once nothing needs the user: Automated Checks / panel holds, running, passed or queued.
 // A Unit with only a finished Build reads `Queued` (awaiting verify), never `Passed`.

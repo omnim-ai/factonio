@@ -94,7 +94,7 @@ describe('stage detail strips', () => {
     const first = must(unitsOf(tree)[0])
     // A running unit stays calm: no detail strip opens by itself.
     expect(first.stage).toBeNull()
-    expect(String(first.flow)).toContain('Build Running; Automated Checks Queued; Code Check Queued; Behavior Check Queued')
+    expect(String(first.flow)).toContain('Build Running; Deterministic Gate Queued; Code Check Queued; Behavior Check Queued')
     const seen = new Set<string>()
     const stages: Record<string, unknown> = {}
     for (const s of ['build', 'code', 'behavior', 'gate']) {
@@ -438,11 +438,11 @@ describe('calm running unit', () => {
     c({ id: 'sd', tenant: T, phase: 'verify-diff', status: 'running', title: '[verify-diff] sd', pr: p, parents: ['si'], at: 2 }),
     c({ id: 'sb', tenant: T, phase: 'verify-blackbox', status: 'ready', title: '[verify-blackbox] sb', pr: p, parents: ['si'], at: 3 }),
   ]
-  // Running cues: the tile's 1px sweep + breathing dot only; never a rotating spinner.
+  // Running cues: the Verify card's 1px sweep + breathing dot only; never a rotating spinner.
   const live = (node: HostNode) => ({
     sweeps: findAll(node, byCls('fc-vf-sweep')).length,
     spins: findAll(node, n => /(?:^|\s)fc-(?:sb-|vf-)?spin(?:\s|$)/.test(String(n.props['className'] ?? ''))).length,
-    runTiles: findAll(node, n => n.props['className'] === 'fc-vf-tile' && n.props['data-tone'] === 'run').map(h => h.node.props['data-node']),
+    runCells: findAll(node, n => n.props['className'] === 'fc-vf-cell' && n.props['data-tone'] === 'run').map(h => h.node.props['data-node']),
   })
   const unitView = (tree: unknown) => {
     const u = get(tree, byCls('fc-sb-unit'))
@@ -455,8 +455,8 @@ describe('calm running unit', () => {
     let tree = m.render()
     const e = unitView(tree)
     expect(e.open).toBe('true')
-    // Only the running Code tile animates (1px sweep + breathing dot); nothing rotates.
-    expect(e.unit).toEqual({ sweeps: 1, spins: 0, runTiles: ['code'] })
+    // Only the running Code cell animates (1px sweep + breathing dot); nothing rotates.
+    expect(e.unit).toEqual({ sweeps: 1, spins: 0, runCells: ['code'] })
     expect([e.git, e.badge]).toEqual([['pr', 'run'], 'Verifying'])
     tree = selectStage(m, tree, 0, 'code')
     const dots = findAll(get(tree, byCls('fc-sb-detail')), byCls('fc-sb-dot')).map(h => [h.node.props['data-status'], h.node.props['data-calm'] ?? null, h.node.props['aria-label']])
@@ -468,7 +468,7 @@ describe('calm running unit', () => {
     fire(find(m.render(), byAttr('data-action', 'toggle-unit')))
     const f = unitView(m.render())
     expect(f.open).toBe('false')
-    expect(f.unit).toEqual({ sweeps: 0, spins: 0, runTiles: [] })
+    expect(f.unit).toEqual({ sweeps: 0, spins: 0, runCells: [] })
     expect([f.git, f.badge]).toEqual([['pr', 'run'], 'Verifying'])
   })
 })
@@ -498,7 +498,8 @@ describe('merged and passed units', () => {
       nodes: findAll(f, n => typeof n.props['data-node'] === 'string').map(h => [h.node.props['data-node'], h.node.props['data-state'], h.node.props['data-tone']]),
       chip: optText(f, byCls('fc-vf-retry')),
       grid: kids.map(ch => ch.props['data-node'] ?? ch.props['className']),
-      split: findAll(get(f, byCls('fc-vf-split')), n => typeof n.props['data-node'] === 'string').map(h => h.node.props['data-node']),
+      split: findAll(get(f, byCls('fc-vf-vf-grid')), n => typeof n.props['data-node'] === 'string').map(h => h.node.props['data-node']),
+      cells: findAll(f, byCls('fc-vf-cell')).map(h => normText(get(h.node, byCls('t')))),
       checks: findAll(f, hasClass('fc-vf-checks')).length,
       labels: findAll(f, byCls('fc-vf-l')).map(h => normText(h.node)),
       subs: findAll(f, hasClass('fc-vf-sub')).map(h => normText(h.node)),
@@ -513,11 +514,11 @@ describe('merged and passed units', () => {
     expect(headGit(tree, 90)).toEqual(['merge', 'ok'])
     expect(headGit(tree, 91)).toEqual(['pr', 'ok'])
     const m90 = flowOf(unitByKey(tree, 'pr:acme/api#90'))
-    // A rebase-only merged unit keeps its verified checks; Automated Checks always shows (Queued without a receipt).
-    expect(m90.nodes).toEqual([['build', 'done', 'ok'], ['checks', undefined, 'wait'], ['code', 'done', 'ok'], ['behavior', 'done', 'ok'], ['gate', 'merged', 'ok']])
+    // A rebase-only merged unit keeps its verified checks; Deterministic Gate always shows (Queued without a receipt).
+    expect(m90.nodes).toEqual([['build', 'done', 'ok'], ['checks', undefined, 'wait'], ['verify', undefined, 'ok'], ['code', 'done', 'ok'], ['behavior', 'done', 'ok'], ['gate', 'merged', 'ok']])
     expect(m90.gate).toEqual(['merge', 'ok'])
     const p91 = flowOf(unitByKey(tree, 'pr:acme/api#91'))
-    expect(p91.nodes[4]).toEqual(['gate', 'pending', 'wait'])
+    expect(p91.nodes[5]).toEqual(['gate', 'pending', 'wait'])
     expect(p91.gate).toEqual(['pr', 'muted'])
   })
 
@@ -533,20 +534,21 @@ describe('merged and passed units', () => {
     expect(findAll(hist, byCls('fc-sb-detail')).map(h => normText(get(h.node, byCls('fc-sb-detail-t'))))).toEqual(['Retry 2'])
   })
 
-  test('the spine reads Build, then the parallel split, then the gate', () => {
+  test('the spine reads Build, then the unified Verify card, then the gate', () => {
     const { tree } = open()
     const f = flowOf(unitByKey(tree, 'pr:acme/api#91'))
     expect([f.type, f.role, f.retry, f.held]).toEqual(['div', 'group', 'muted', null])
-    expect(f.grid).toEqual(['build', 'checks', 'fc-vf-split', 'gate'])
+    expect(f.grid).toEqual(['build', 'checks', 'verify', 'gate'])
     expect(f.split).toEqual(['code', 'behavior'])
-    // Automated Checks always shows, Queued without a deterministic_verify receipt.
+    // Deterministic Gate always shows, Queued without a deterministic_verify receipt.
     expect(f.checks).toBe(1)
-    expect(f.labels).toEqual(['Build', 'Automated Checks', 'Code', 'Behavior', 'Merge Gate'])
+    expect(f.labels).toEqual(['Build', 'Deterministic Gate', 'Verify', 'Merge Gate'])
+    expect(f.cells).toEqual(['Code', 'Behavior'])
     expect(f.subs).toEqual(['Waiting'])
-    expect(flowOf(unitByKey(tree, 'pr:acme/api#90')).labels).toEqual(['Build', 'Automated Checks', 'Code', 'Behavior', 'Merged'])
-    // The spine's SVGs: the 12px pillar icons of the (Queued) Automated Checks grid and the 16px
-    // semantic Git icon on the gate stage.
-    expect(f.svgs).toEqual([...Array(3).fill(['fc-sb-i', '0 0 12 12']), ['fc-sb-git', '0 0 16 16']])
+    expect(flowOf(unitByKey(tree, 'pr:acme/api#90')).labels).toEqual(['Build', 'Deterministic Gate', 'Verify', 'Merged'])
+    // The spine's SVGs: the 12px pillar icons of the (Queued) Deterministic Gate grid, the 12px
+    // Code | Behavior cell icons and the 16px semantic Git icon on the gate stage.
+    expect(f.svgs).toEqual([...Array(5).fill(['fc-sb-i', '0 0 12 12']), ['fc-sb-git', '0 0 16 16']])
   })
 
   test('a pre-PR next unit renders as its own unit beside the merged previous unit', () => {
@@ -593,7 +595,7 @@ describe('display vocabulary', () => {
     expect(normText(get(unit, byCls('fc-sb-unit-head')))).toBe('#12 Building')
     expect(findAll(unit, n => typeof n.props['aria-label'] === 'string' && String(n.props['aria-label']).startsWith('PR #12')).map(h => h.node.props['aria-label']))
       .toEqual(['PR #12, untitled, building, Retry 1'])
-    expect(flow.props['aria-label']).toBe('Pipeline: Build Running; Automated Checks Queued; Code Check Queued; Behavior Check Queued; Merge Gate Waiting; Retry 1')
+    expect(flow.props['aria-label']).toBe('Pipeline: Build Running; Deterministic Gate Queued; Code Check Queued; Behavior Check Queued; Merge Gate Waiting; Retry 1')
     const impl = get(flow, byAttr('data-node', 'build'))
     expect({ state: impl.props['data-state'], text: normText(impl) }).toEqual({ state: 'running', text: 'Build ↻ 1' })
     const histTree = expandDisclosures(m, selectStage(m, tree, 0, 'history'))

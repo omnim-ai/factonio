@@ -350,12 +350,12 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
       expect(collapsedSubtitles(mountSidebar(cards, meta({})))).toEqual({ unit: ['openai reject vs anthropic pass'], ws: ['openai reject vs anthropic pass'] })
     })
 
-    test('failing Automated Checks show their lead on the collapsed Workstream', () => {
+    test('failing Deterministic Gate show their lead on the collapsed Workstream', () => {
       const reject = c({ id: 't_68r', phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Code Check', pr: pr(68), parents: ['t_68i'], at: 2, summary: 'Retry loop re-captures without the idempotency key.' })
       expect(collapsedSubtitles(mountSidebar([impl, reject], meta({ deterministic_gates: [failing] })))).toEqual({ unit: ['AI checks held'], ws: ['AI checks held'] })
     })
 
-    describe('a Workstream held only by failing Automated Checks (Completed Build, unmerged PR, no blocked card)', () => {
+    describe('a Workstream held only by failing Deterministic Gate (Completed Build, unmerged PR, no blocked card)', () => {
       const activePill = (tree: unknown) => {
         const isPill = (n: HostNode) => hasCls('fc-sb-pill')(n) && n.props['data-value'] === 'open'
         const p = get(tree, isPill)
@@ -427,7 +427,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
     })
   })
 
-  test('Automated Checks stay deterministic', () => {
+  test('Deterministic Gate stay deterministic', () => {
     const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
     const receipt = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
     const m = mountSidebar(cards, meta({ deterministic_gates: [receipt], gate_summaries: { 'acme/api#68': att('Gate held', 'Detail.') }, panel_summaries: { vp_3c19e0: att('Split', 'Detail.') } }))

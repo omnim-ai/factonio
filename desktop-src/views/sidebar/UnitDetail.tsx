@@ -149,7 +149,7 @@ function hookList(c: UnitChecks, nowMs: number) {
   if (!c.hooks.length) return null
   return <div key="hooks" className="fc-vf-hooks-sec">
     <h4 key="h" className="fc-vf-hooks-h">{'Hooks'}</h4>
-    <ul key="l" className="fc-vf-hooks" aria-label="Automated Checks hooks">
+    <ul key="l" className="fc-vf-hooks" aria-label="Deterministic Gate hooks">
       {c.hooks.map((h, i) => <HookRow key={`${i}:${h.name}`} h={h} nowMs={nowMs} />)}
     </ul>
   </div>
@@ -165,7 +165,7 @@ function ChecksBreakdown({ id, c, nowMs }: { id: string; c: UnitChecks; nowMs: n
   const stageHeld = c.blocked && !blocking ? heldCallout('stage-held', c, c.lead || 'AI checks held', c.reason) : null
   const why = !c.blocked && c.lead ? <p key="why" className="fc-vf-why"><b key="b">{c.lead}</b>{c.reason ? ` · ${c.reason}` : null}</p> : null
   return <div key="ck" className="fc-vf-ck-detail">
-    <ul key="rows" className="fc-vf-ck-rows" aria-label="Automated Checks breakdown">
+    <ul key="rows" className="fc-vf-ck-rows" aria-label="Deterministic Gate breakdown">
       {rows.map(row => {
         const open = choice[row.key] ?? row.key === blocking
         return <PillarRow key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} nowMs={nowMs} />
@@ -180,7 +180,7 @@ function ChecksBreakdown({ id, c, nowMs }: { id: string; c: UnitChecks; nowMs: n
 function checksView(a: DetailArgs): DetailView {
   const c = displayUnitChecks(a.unit.checks)
   const body = <ChecksBreakdown key={`ck:${domToken(a.unit.key)}`} id={`fc-sb-ck-${domToken(a.wsKey)}-${domToken(a.unit.key)}`} c={c} nowMs={a.ui.nowMs} />
-  return { title: `Automated Checks · ${checksWord(c) || c.status}`, tone: checksTone(c.status, c.fastPath), body }
+  return { title: `Deterministic Gate · ${checksWord(c) || c.status}`, tone: checksTone(c.status, c.fastPath), body }
 }
 
 const stagePanel = (a: DetailArgs, stage: 'code' | 'behavior') => (a.panel && a.panel.lanes.some(l => stageOfPhase(l.phase) === stage) ? a.panel : null)
@@ -247,7 +247,7 @@ const VIEWS: Readonly<Record<UnitStage, (a: DetailArgs) => DetailView>> = {
 }
 
 // The footer: one `#N ↗` unit PR link (unless the body already links it), the 7-char head commit of
-// the Automated Checks receipt, and `Full log ▸` into round history.
+// the Deterministic Gate receipt, and `Full log ▸` into round history.
 const footSha = (stage: UnitStage, args: DetailArgs) => (stage === 'checks' ? args.unit.checks?.headSha ?? null : null)
 
 function detailFoot(stage: UnitStage, v: DetailView, args: DetailArgs, onSelect: (stage: UnitStage | '') => void) {

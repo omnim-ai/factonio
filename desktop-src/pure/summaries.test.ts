@@ -404,13 +404,13 @@ describe('collapsedWorkstreamAttentionSubtitle', () => {
     const done = card({ id: 't_d', status: 'done' })
     const dissent = (o: Record<string, unknown> = {}) => ({ id: 'vp_a', consensus: 'pass', hasDisagreement: true, dissent: { lead: 'openai reject vs anthropic pass' }, ...o })
     const failing = { status: 'fail', lead: 'CI failed on the exact head' }
-    test('a current panel dissent lead, then a failing Automated Checks lead', () => {
+    test('a current panel dissent lead, then a failing Deterministic Gate lead', () => {
       expect(ws({ wsCards: [done], units: [prUnit()], panels: [dissent()] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
       expect(ws({ wsCards: [done], units: [prUnit({ state: 'needs_input', activePanelIds: [], checks: failing })] })).toEqual({ text: 'CI failed on the exact head', tone: 'bad' })
       expect(ws({ wsCards: [done], units: [prUnit({ activePanelIds: [], checks: failing }), prUnit()], panels: [dissent()] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
       expect(ws({ wsCards: [done], units: [prUnit()], panels: [dissent({ consensus: 'reject', hasDisagreement: false })] })).toEqual({ text: 'openai reject vs anthropic pass', tone: 'bad' })
     })
-    test('a workstream held only by failing Automated Checks (no attention card) reads the checks lead as bad', () => {
+    test('a workstream held only by failing Deterministic Gate (no attention card) reads the checks lead as bad', () => {
       const blocked = prUnit({ activePanelIds: [], checks: failing })
       expect(ws({ wsCards: [done], units: [blocked] })).toEqual({ text: 'CI failed on the exact head', tone: 'bad' })
       // Merged / passing, collapsed-open or no longer attention: zero subtitles.
