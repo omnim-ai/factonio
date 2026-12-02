@@ -289,9 +289,11 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
             self.assertEqual(hp._unquote(raw), expected, raw)
         self.assertEqual(hp._fold(["a", "b", "", "  keep", "c", ""]), ["a b", "  keep", "c"])
         self.assertEqual(hp._fold([]), [])
-        self.assertEqual(hp._shell_commands(["a \\", "  b", "", "# c", "set -e", "echo x", "x ${{ y }}", "z \\"]),
-                         ["a b", "z"])
-        self.assertEqual(hp._shell_commands(["setup.sh", "true", "make"]), ["setup.sh", "make"])
+        self.assertEqual(hp._shell_commands(["a \\", "  b", "", "# c", "set -e", "echo x", "z \\"]), ["a b", "z"])
+        boilerplate = ["set -euo pipefail", "echo x", "printf x", "export A=1", "shopt -s globstar", "true", "false", ":"]
+        self.assertEqual(hp._shell_commands(["setup.sh", *boilerplate, "make"]), ["setup.sh", "make"])
+        self.assertEqual(hp._shell_commands(["settle", "echoes", "exporter", "truely", "falsey", "::x", "make"]),
+                         ["settle", "echoes", "exporter", "truely", "falsey", "::x", "make"])
         self.assertEqual(hp._joined_lines(["a \\", " b ", "c"]), ["a b", "c", ""])
 
     def test_shell_working_directory(self) -> None:
@@ -299,13 +301,18 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         self.assertEqual(sc(["cd backend", "make verify", "cd api/", "pytest", "# c", "echo x"]),
                          ["cd backend && make verify", "cd backend/api && pytest"])
         self.assertEqual(sc(["make"], "x y"), ["cd 'x y' && make"])
-        self.assertEqual(sc(["iffy", "cdk deploy", "abcd x", "format-cd x", "x${{ y }}", "fix"]),
-                         ["iffy", "cdk deploy", "abcd x", "format-cd x", "fix"])
+        self.assertEqual(sc(["iffy", "cdk deploy", "abcd x", "format-cd x", "fix", "make -k 'a b' \"c d\" x=1 #c"]),
+                         ["iffy", "cdk deploy", "abcd x", "format-cd x", "fix", "make -k 'a b' \"c d\" x=1 #c"])
         stops = ["cd ..", "cd", "cd -", "cd ~/x", "cd /abs", "cd $DIR", "cd 'my dir'", "cd .git",
                  "cd backend # c", "cd backend && make", "pushd x", "popd", "(cd x; make)", "{ make; }", "if x; then",
                  "for x in a; do", "while true; do", "until x; do", "case x in", "select x in a", "function f",
                  "make && cd x", "echo `cd x`", "x;cd y", "a|cd b", "$(cd x)", "x\tcd",
-                 "cat <<EOF", "cat > f <<-'E'", "x <<< y", "echo $((1<<2))", "echo \"a", "echo 'a"]
+                 "cat <<EOF", "cat > f <<-'E'", "x <<< y", "echo $((1<<2))", "echo \"a", "echo 'a",
+                 "verify_later() {", "f ()", "}", ")", "x ${{ y }}", "x${{ y }}", "echo $HOME", "a > f", "a < f",
+                 "a 2>&1", "a &", "a || b", "a | b", "a;", "x `y`", "'('", *[f"{word} x" for word in (
+                     "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac",
+                     "select", "function", "trap", "eval", "exec", "alias", "source", ".", "exit", "return", "env")],
+                 "then", "fi", "exit"]
         for stop in stops:
             with self.subTest(stop=stop):
                 self.assertEqual(sc(["make a", stop, "make b"]), ["make a"])

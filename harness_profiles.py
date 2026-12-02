@@ -776,13 +776,17 @@ MAX_CI_LINES = 2000
 _RUN_KEY_RE = re.compile(r"[ \t]*(?:-[ \t]+)?run:(?:[ \t]+(.*))?")
 _GITLAB_SCRIPT_RE = re.compile(r"([ \t]*)(before_)?script:(?:[ \t]+(.*))?")
 _BLOCK_HEADER_RE = re.compile(r"([|>])(?:[-+]?[1-9]?|[1-9][-+])(?:[ \t]+#.*)?")
-_SHELL_BOILERPLATE_RE = re.compile(
-    r"(?:set|echo|printf|export|source|shopt|trap|exit|then|else|elif|fi|do|done|esac|true|false|[:.}])(?:[\s;]|\Z)")
+_SHELL_BOILERPLATE_RE = re.compile(r"(?:set|echo|printf|export|shopt|true|false|:)(?:\s|\Z)")
 _CD_RE = re.compile(r"cd[ \t]+(\S+)")
 _SCOPED_RE = re.compile(r"cd[ \t]+(\S+)[ \t]+&&[ \t]+(\S.*)", re.DOTALL)
 # A working-directory change or control flow the extractor cannot follow: stop reading the block (fail closed).
 _CWD_CHANGE_RE = re.compile(r"(?:\A|[\s;&|(){}`])(?:cd|pushd|popd)(?=[\s;&|(){}`]|\Z)")
-_SHELL_CONTROL_RE = re.compile(r"(?:if|for|while|until|case|select|function)(?:[\s;]|\Z)|[({]")
+# Multiline CI text is read only as flat one-command lines: any grouping / function / redirection / pipeline / list /
+# expansion metacharacter, or a control / definition / exit first word, ends the block (fail closed, no shell parser).
+_SHELL_METACHARS = frozenset("{}()<>;&|`$")
+_SHELL_STOP_WORDS = frozenset({
+    "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function",
+    "trap", "eval", "exec", "alias", "source", ".", "exit", "return", "env"})
 _WORKDIR_RE = re.compile(r"[ \t]*(?:-[ \t]+)?working-directory:[ \t]*(.*)")
 _JUST_RECIPE_RE = re.compile(r"@?([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]+[^:\n]*)?:(?!=)")
 _JUST_KEYWORDS = frozenset({"alias", "set", "export", "import", "mod"})
@@ -871,29 +875,28 @@ def scoped_command_body(command: str) -> Optional[str]:
     return match.group(2) if scoped_directory("", match.group(1)) is not None else None
 
 
-def _spans_lines(command: str) -> bool:
-    """``command`` opens shell text that continues on later lines: a heredoc (any ``<<``) or an unclosed quote."""
-    if "<<" in command:
-        return True
+def _flat_command(command: str) -> bool:
+    """``command`` is one flat simple command: closed quotes, no `_SHELL_METACHARS`, no working directory change
+    and no `_SHELL_STOP_WORDS` first word."""
+    if _SHELL_METACHARS.intersection(command) or _CWD_CHANGE_RE.search(command):
+        return False
     try:
-        shlex.split(command)
+        words = shlex.split(command)
     except ValueError:
-        return True
-    return False
+        return False
+    return words[0] not in _SHELL_STOP_WORDS
 
 
 def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:
-    """Shell lines (``\\`` continuations joined) minus blanks, comments, ``${{ }}`` expressions and boilerplate,
-    each run from ``cwd`` (``cd <dir> && <cmd>``). A literal safe ``cd <dir>`` line moves ``cwd``; any other working
-    directory change (unsafe / dynamic ``cd``, ``pushd`` / ``popd``, ``cd`` inside a command), control flow
-    (``if`` / ``for`` / ``while`` / ``case``, subshell, group) or multi-line text (heredoc, unclosed quote) ends the
-    block: later lines are never relocated or run as commands."""
+    """Flat shell lines (``\\`` continuations joined) minus blanks, comments and boilerplate (``set`` / ``echo`` /
+    ``export`` ...), each run from ``cwd`` (``cd <dir> && <cmd>``). A literal safe ``cd <dir>`` line moves ``cwd``;
+    the first other line that is not a `_flat_command` (unsafe / dynamic ``cd``, ``pushd``, control flow, function,
+    group, subshell, redirection, heredoc, pipeline, ``&&`` / ``;`` list, ``$`` / ``${{ }}`` expansion, unclosed
+    quote, ``exit`` ...) ends the block: later lines are never relocated or run as commands."""
     out: list[str] = []
     for command in _joined_lines(lines):
         if not command or command.startswith("#"):
             continue
-        if _spans_lines(command):
-            break
         cd = _CD_RE.fullmatch(command)
         if cd is not None:
             moved = scoped_directory(cwd, cd.group(1))
@@ -901,9 +904,9 @@ def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:
                 break
             cwd = moved
             continue
-        if _SHELL_CONTROL_RE.match(command) or _CWD_CHANGE_RE.search(command):
+        if not _flat_command(command):
             break
-        if "${{" not in command and not _SHELL_BOILERPLATE_RE.match(command):
+        if not _SHELL_BOILERPLATE_RE.match(command):
             out.append(f"cd {posix_quote(cwd)} && {command}" if cwd else command)
     return out
 

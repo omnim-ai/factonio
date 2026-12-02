@@ -348,6 +348,11 @@ MULTILINE_TEXT_SCRIPTS = {
     "quoted heredoc": "cat > generated.sh <<'EOF'\npython3 tools/verify.py\nEOF\necho GENERATED_ONLY\n",
     "tab heredoc": "cat > generated.sh <<-\"EOF\"\npython3 tools/verify.py\nEOF\necho GENERATED_ONLY\n",
     "unclosed quote": "echo \"GENERATED_ONLY\npython3 tools/verify.py\n\"\n",
+    "uncalled function": "verify_later() {\n  python3 tools/verify.py\n}\necho GENERATED_ONLY\n",
+    "skipped group": "true || {\n  python3 tools/verify.py\n}\necho GENERATED_ONLY\n",
+    "skipped subshell": "true || (\n  python3 tools/verify.py\n)\necho GENERATED_ONLY\n",
+    "conditional": "if false; then\n  python3 tools/verify.py\nfi\necho GENERATED_ONLY\n",
+    "early exit": "echo GENERATED_ONLY\nexit 0\npython3 tools/verify.py\n",
 }
 
 
@@ -359,11 +364,12 @@ def _ci_files(script: str) -> dict[str, dict[str, str]]:
 
 
 class TestCiMultilineShellText(unittest.TestCase):
-    """Negative control: heredoc bodies and multi-line quoted text are data CI never runs, so they never reach Drive."""
+    """Negative control: heredoc / quoted text, uncalled function bodies, skipped groups and dead code after ``exit``
+    are never run by CI, so they never reach Drive."""
 
     SUITES = {"tools/verify.py": "print('VERIFY_SUITE_RAN')\n"}
 
-    def test_heredoc_and_unclosed_quote_bodies_never_reach_drive(self) -> None:
+    def test_dormant_shell_text_never_reaches_drive(self) -> None:
         for name, script in MULTILINE_TEXT_SCRIPTS.items():
             for ci, files in _ci_files(script).items():
                 with self.subTest(script=name, ci=ci):
