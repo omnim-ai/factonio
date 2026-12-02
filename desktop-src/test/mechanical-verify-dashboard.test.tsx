@@ -9,7 +9,7 @@ import { checkGroupRows, resolveGateVerifyOnCi, resolveUnitMechanicalVerificatio
 import { trailEvidencePills, trailScanEvidence } from '../pure/labels'
 import { checkValues } from '../pure/pipeline'
 import { ciPreGateHint } from '../pure/repos'
-import { isAttentionDecision, trailTier } from '../pure/trail'
+import { isAttentionDecision, trailImportance } from '../pure/trail'
 import { computeUnitFlow, partitionWorkstreamUnits } from '../pure/workstreams'
 
 type Rec = Record<string, unknown>
@@ -288,8 +288,8 @@ describe('Decision Trail pills', () => {
     expect(trailScanEvidence(row('pending', ev) as never, null, 3).top.map(p => p.key)).toEqual(['pr_number', 'harness', 'formal', 'ci'])
     const json = JSON.stringify(pills)
     for (const leaked of ['holdout', 'exploded', 'a.py', 'schema_version', 'acme/api"', 'scripts_run']) expect([leaked, json.includes(leaked)]).toEqual([leaked, false])
-    expect(['pass', 'fail', 'pending'].map(r => [trailTier(row(r, ev) as never, null), isAttentionDecision(row(r, ev) as never, null)]))
-      .toEqual([[2, false], [1, true], [2, false]])
+    expect(['pass', 'fail', 'pending'].map(r => [trailImportance(row(r, ev) as never, null), isAttentionDecision(row(r, ev) as never, null)]))
+      .toEqual([['key', false], ['attention', true], ['key', false]])
   })
 })
 

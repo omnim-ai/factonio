@@ -6,7 +6,7 @@ import {
   OPTIONAL_DECISION_FIELDS, ROW_TONE, buildSupersessionChains, decisionDraftFor, decisionMatchesQuery, designApprovalState, evidencePills,
   foldRoutineDecisions, foldText, formatDecisionCountMeta, groupTrailRows, humanDecision, humanDecisionBody, isAttentionDecision,
   isRoutineDecision, resultTone, scanEvidence, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailGithubRepo, trailPath,
-  trailTier, trailWsLabel, validateDecisionDraft
+  trailImportance, trailWsLabel, validateDecisionDraft
 } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
@@ -369,7 +369,7 @@ describe('trailWsLabel', () => {
   })
 })
 
-describe('routine / attention / tier', () => {
+describe('routine / attention / importance', () => {
   const routine = dec('r', { decision: 'pr_gate', actor: 'bot', phase: 'gate', result: 'pass' })
   test('isRoutineDecision', () => {
     expect(isRoutineDecision(routine)).toBe(true)
@@ -400,20 +400,20 @@ describe('routine / attention / tier', () => {
     expect(isAttentionDecision({ ...m, result: 'FAIL' }, undefined)).toBe(true)
     expect(isAttentionDecision({ ...m, result: 'needs_input' }, new Set())).toBe(true)
   })
-  test('trailTier', () => {
+  test('trailImportance', () => {
     const m = dec('m', { decision: 'merge_pr', phase: 'merge', result: 'merged' })
-    expect(trailTier(null, null)).toBe(2)
-    expect(trailTier(m, null)).toBe(2)
-    expect(trailTier(routine, null)).toBe(3)
-    expect(trailTier(routine, new Set(['r']))).toBe(1)
-    expect(trailTier(routine, {} as unknown as Set<unknown>)).toBe(3)
-    expect(trailTier({ ...m, phase: 'ESCAPE' }, null)).toBe(1)
-    expect(trailTier({ ...m, phase: 'watchdog' }, null)).toBe(1)
-    expect(trailTier({ ...m, result: 'Inconclusive' }, null)).toBe(1)
-    expect(trailTier({ ...routine, result: 'fail' }, null)).toBe(1)
-    expect(trailTier({ ...m, result: 'blocked' }, null)).toBe(2)
-    expect(trailTier({ ...m, decision: 'override_gate' }, null)).toBe(1)
-    expect(trailTier({ ...m, decision: 'Gate_Policy_Change' }, null)).toBe(1)
+    expect(trailImportance(null, null)).toBe('key')
+    expect(trailImportance(m, null)).toBe('key')
+    expect(trailImportance(routine, null)).toBe('routine')
+    expect(trailImportance(routine, new Set(['r']))).toBe('attention')
+    expect(trailImportance(routine, {} as unknown as Set<unknown>)).toBe('routine')
+    expect(trailImportance({ ...m, phase: 'ESCAPE' }, null)).toBe('attention')
+    expect(trailImportance({ ...m, phase: 'watchdog' }, null)).toBe('attention')
+    expect(trailImportance({ ...m, result: 'Inconclusive' }, null)).toBe('attention')
+    expect(trailImportance({ ...routine, result: 'fail' }, null)).toBe('attention')
+    expect(trailImportance({ ...m, result: 'blocked' }, null)).toBe('key')
+    expect(trailImportance({ ...m, decision: 'override_gate' }, null)).toBe('attention')
+    expect(trailImportance({ ...m, decision: 'Gate_Policy_Change' }, null)).toBe('attention')
   })
 })
 

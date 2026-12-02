@@ -122,7 +122,7 @@ export const ROUTINE_KEEP_RESULTS = new Set(['proof_failed', 'product_regression
 
 export const ATTENTION_RESULTS = new Set(['fail', 'reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete'])
 
-export const TIER1_RESULTS = new Set(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
+export const ATTENTION_IMPORTANCE_RESULTS = new Set(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
 
 export const AUDIT_KINDS = ['gate_loosening', 'unclosed_escalation', 'weak_evidence', 'missing_evidence']
 

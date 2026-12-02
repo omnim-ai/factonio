@@ -5,12 +5,12 @@ import { Icon } from '../../components/Icons'
 import { InlineSpans } from '../../components/InlineCode'
 import { barrierStr, cardText, domSafe, stripHoldout } from '../../pure/barrier'
 import { isMechanicalVerifyDecision } from '../../pure/checks'
-import { BADGED_MODES, TIER1_RESULTS } from '../../pure/constants'
+import { ATTENTION_IMPORTANCE_RESULTS, BADGED_MODES } from '../../pure/constants'
 import { type InspectorRow, inspectorRows } from '../../pure/decisions'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { decisionTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, trailScanEvidence } from '../../pure/labels'
 import { ROW_TONE, type buildSupersessionChains } from '../../pure/trail'
-import type { TrailDecision } from '../../types/domain'
+import type { TrailDecision, TrailImportance } from '../../types/domain'
 import type { TrailAuditFindingView } from './TrailAuditBanner'
 
 type EvidencePill = ReturnType<typeof trailScanEvidence>['top'][number]
@@ -141,7 +141,7 @@ export interface DecisionRowProps {
   ctx: PluginContext
   d: TrailDecision
   gh: string | null
-  tier: number
+  importance: TrailImportance
   findings: TrailAuditFindingView[]
   open: boolean
   tab: string
@@ -165,13 +165,13 @@ export interface DecisionRowProps {
   chevRef: (el: HTMLButtonElement | null) => void
 }
 
-// Tier-1 rows get a red accent for hard failures / gate loosening, amber otherwise; other tiers none.
-// A Mechanical Verification receipt waiting on GitHub CI stays amber outside the Attention tier too.
+// Attention rows get a red accent for hard failures / gate loosening, amber otherwise; other rows none.
+// A Mechanical Verification receipt waiting on GitHub CI stays amber outside Attention too.
 const waitingOnCi = (d: TrailDecision) => isMechanicalVerifyDecision(d.decision) && low(d.result) === 'pending'
 
-function decisionAccent(d: TrailDecision, tier: number, findings: TrailAuditFindingView[]) {
-  if (tier !== 1) return waitingOnCi(d) ? 'warn' : undefined
-  const hardFail = ['escape', 'watchdog'].includes(low(d.phase)) || TIER1_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision))
+function decisionAccent(d: TrailDecision, importance: TrailImportance, findings: TrailAuditFindingView[]) {
+  if (importance !== 'attention') return waitingOnCi(d) ? 'warn' : undefined
+  const hardFail = ['escape', 'watchdog'].includes(low(d.phase)) || ATTENTION_IMPORTANCE_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision))
   return hardFail || findings.some(f => f.kind === 'gate_loosening') ? 'bad' : 'warn'
 }
 
@@ -181,8 +181,8 @@ function supersededByOf(d: TrailDecision, superseded: boolean) {
 }
 
 // Collapsed rows stay scannable: 2 evidence pills after an audit / superseded badge, else 3.
-function rowEvidenceScan(d: TrailDecision, gh: string | null, tier: number, findingsN: number, supBy: string | null): EvidenceScan {
-  return tier === 3 ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3)
+function rowEvidenceScan(d: TrailDecision, gh: string | null, importance: TrailImportance, findingsN: number, supBy: string | null): EvidenceScan {
+  return importance === 'routine' ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3)
 }
 
 function renderRowTitle(d: TrailDecision, superseded: boolean, human: boolean) {
@@ -284,12 +284,12 @@ function renderRowChain(p: DecisionRowProps) {
 }
 
 export function DecisionRow(props: DecisionRowProps) {
-  const { ctx, d, gh, tier, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props
+  const { ctx, d, gh, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props
   const human = low(d.actor) === 'human'
-  const accent = decisionAccent(d, tier, findings)
+  const accent = decisionAccent(d, importance, findings)
   const title = decisionTitle(d.decision)
   const supBy = supersededByOf(d, superseded)
-  const scan = rowEvidenceScan(d, gh, tier, findings.length, supBy)
+  const scan = rowEvidenceScan(d, gh, importance, findings.length, supBy)
   const why = barrierStr(d.why)
   const inspId = `insp-${domSafe(d.id)}`
   const toggle = (e?: ClickEvent) => {
@@ -301,7 +301,7 @@ export function DecisionRow(props: DecisionRowProps) {
   const onOpen = () => {
     if (!open) onToggle(d.id)
   }
-  return <li className="fc-dh-row" id={`trail-${domSafe(d.id)}`} ref={rowRef} data-id={d.id} data-tier={String(tier)} data-accent={accent} data-human={human && tier !== 1 ? 'true' : undefined} data-superseded={String(!!superseded)} data-flash={String(!!flash)} aria-expanded={`${!!open}`}>
+  return <li className="fc-dh-row" id={`trail-${domSafe(d.id)}`} ref={rowRef} data-id={d.id} data-importance={importance} data-accent={accent} data-human={human && importance !== 'attention' ? 'true' : undefined} data-superseded={String(!!superseded)} data-flash={String(!!flash)} aria-expanded={`${!!open}`}>
     <div key="main" className="fc-dh-main" onClick={toggle}>
       <div key="t" className="fc-dh-time">
         <time dateTime={d.ts ?? undefined} title={d.ts ?? undefined}>{fmtTrailClock(d.ts)}</time>

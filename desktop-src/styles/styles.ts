@@ -536,11 +536,11 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-dh-row { position: relative; border-bottom: 1px solid var(--ui-stroke-tertiary); scroll-margin: 40px; transition: background-color 160ms ease; }
 .fc-dh-main { display: grid; grid-template-columns: 52px 78px minmax(0, 1fr) auto; gap: 2px 12px; align-items: start; padding: 10px 14px; cursor: pointer; }
 .fc-dh-main:hover { background: var(--ui-row-hover-background); }
-.fc-dh-row[data-tier="1"]::before, .fc-dh-row[data-human="true"]::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--dt-destructive); }
+.fc-dh-row[data-importance="attention"]::before, .fc-dh-row[data-human="true"]::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--dt-destructive); }
 .fc-dh-row[data-accent="warn"]::before { background: var(--fc-warn); }
 .fc-dh-row[data-human="true"]::before { background: var(--ui-accent); }
-.fc-dh-row[data-tier="1"] .fc-dh-title { font-weight: 600; }
-.fc-dh-row[data-tier="3"] .fc-dh-title { font-weight: 400; color: var(--ui-text-secondary); }
+.fc-dh-row[data-importance="attention"] .fc-dh-title { font-weight: 600; }
+.fc-dh-row[data-importance="routine"] .fc-dh-title { font-weight: 400; color: var(--ui-text-secondary); }
 .fc-dh-row[data-superseded="true"] .fc-dh-title { color: var(--ui-text-secondary); text-decoration: line-through; text-decoration-color: var(--ui-text-tertiary); }
 .fc-dh-row[data-flash="true"] { background: color-mix(in srgb, var(--ui-accent) 13%, transparent); }
 .fc-dh-row[aria-expanded="true"] > .fc-dh-main { background: var(--ui-row-active-background); }

@@ -136,6 +136,9 @@ export interface CardsPayload {
 // Decision trail (`GET /trail`, `GET /trail/audit`, `POST /trail/decisions`)
 // ---------------------------------------------------------------------------------------------
 
+/** Decision Trail row importance (DESIGN.md §1.6): Attention, Key, or Routine. */
+export type TrailImportance = 'attention' | 'key' | 'routine'
+
 /** Free-form decision evidence (`evidence_json`). */
 export type Evidence = Dict<JsonValue>
 

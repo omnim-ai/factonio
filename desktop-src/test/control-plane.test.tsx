@@ -18,7 +18,7 @@ import { formatHarnessAudit } from '../pure/repos'
 import { matchesTrailQuery as decisionMatchesQuery, trailScanEvidence as scanEvidence } from '../pure/labels'
 import {
   buildSupersessionChains, designApprovalState, foldRoutineDecisions, groupTrailRows, humanDecisionBody, isAttentionDecision,
-  isRoutineDecision, summarizeTrailAudit, trailTier, validateDecisionDraft,
+  isRoutineDecision, summarizeTrailAudit, trailImportance, validateDecisionDraft,
 } from '../pure/trail'
 import type { TrailListItem } from '../types/domain'
 
@@ -56,7 +56,7 @@ describe('control-plane pure helpers (smoke parity)', () => {
   beforeAll(() => { process.env['TZ'] = 'UTC' })
   afterAll(() => { if (prevTz === undefined) Reflect.deleteProperty(process.env, 'TZ'); else process.env['TZ'] = prevTz })
 
-  test('routine decisions fold per day; day groups label Today / Yesterday; routine, attention and tiers classify', () => {
+  test('routine decisions fold per day; day groups label Today / Yesterday; routine, attention and importance classify', () => {
     expect(foldIds(foldRoutineDecisions(ROWS as never))).toEqual(['a', '[3:bcd|2/1/0|pr_gate]', 'e', 'f', 'g', 'h', 'i'])
     expect(foldRoutineDecisions(null)).toEqual([])
     const groups = groupTrailRows(ROWS as never, Date.parse('2026-11-27T18:00:00Z')).map(g => ({ key: g.key, label: g.label, count: g.count, items: foldIds(g.items) }))
@@ -77,8 +77,8 @@ describe('control-plane pure helpers (smoke parity)', () => {
       reject: attention({ decision: 'verify', result: 'reject' }),
       pass: attention({ decision: 'verify', result: 'pass' }),
     }).toEqual({ watchdog: true, superseded: false, audit: true, routineBlocked: false, reject: true, pass: false })
-    const tiers = [row('x', 'z', { phase: 'escape', decision: 'escape_detected' }), row('flagged', 'z', { decision: 'merge_pr' }), row('x', 'z', { decision: 'override_gate', actor: 'human' }), row('x', 'z'), row('x', 'z', { decision: 'merge_pr' })]
-    expect(tiers.map(d => trailTier(d as never, ids))).toEqual([1, 1, 1, 3, 2])
+    const importance = [row('x', 'z', { phase: 'escape', decision: 'escape_detected' }), row('flagged', 'z', { decision: 'merge_pr' }), row('x', 'z', { decision: 'override_gate', actor: 'human' }), row('x', 'z'), row('x', 'z', { decision: 'merge_pr' })]
+    expect(importance.map(d => trailImportance(d as never, ids))).toEqual(['attention', 'attention', 'attention', 'routine', 'key'])
   })
 
   test('supersession chains are transitive and cycle-safe', () => {

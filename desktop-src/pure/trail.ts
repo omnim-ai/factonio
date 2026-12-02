@@ -1,7 +1,7 @@
-import type { AuditFindingView, Card, AuditSummary, DecisionDraft, DecisionDraftErrors, Evidence, EvidencePill, HumanDecisionBody, LooseDecisionDraft, SupersessionChainView, TrailDayGroup, TrailDecision, TrailFilters, TrailFold, TrailListItem } from '../types/domain'
+import type { AuditFindingView, Card, AuditSummary, DecisionDraft, DecisionDraftErrors, Evidence, EvidencePill, HumanDecisionBody, LooseDecisionDraft, SupersessionChainView, TrailDayGroup, TrailDecision, TrailFilters, TrailFold, TrailImportance, TrailListItem } from '../types/domain'
 import { GH_SLUG, barrierStr, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout, withCanonicalKey } from './barrier'
 import { isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, statusOf } from './checks'
-import { ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, TENANT_SLUG_RE, TIER1_RESULTS, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
+import { ATTENTION_IMPORTANCE_RESULTS, ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, TENANT_SLUG_RE, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
 import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, normalizeWirePhase, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
 
 type Decision = TrailDecision | null | undefined
@@ -309,11 +309,11 @@ export function isAttentionDecision(d: Decision, auditIds: AuditIds): boolean {
   return phase === 'escape' || phase === 'watchdog' || ATTENTION_RESULTS.has(low(d.result))
 }
 
-// 1 Attention, 2 Key, 3 Routine (DESIGN.md §1.6).
-export function trailTier(d: Decision, auditIds: AuditIds): 1 | 2 | 3 {
-  if (!d) return 2
-  if (auditIds?.has?.(d.id) || ['escape', 'watchdog'].includes(low(d.phase)) || TIER1_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision))) return 1
-  return isRoutineDecision(d) ? 3 : 2
+// Attention, Key, or Routine (DESIGN.md §1.6).
+export function trailImportance(d: Decision, auditIds: AuditIds): TrailImportance {
+  if (!d) return 'key'
+  if (auditIds?.has?.(d.id) || ['escape', 'watchdog'].includes(low(d.phase)) || ATTENTION_IMPORTANCE_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision))) return 'attention'
+  return isRoutineDecision(d) ? 'routine' : 'key'
 }
 
 // Case-insensitive keyword match over the public row text. A query naming holdout never matches,

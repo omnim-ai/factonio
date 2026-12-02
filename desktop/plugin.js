@@ -98,7 +98,7 @@ var TRAIL_KNOWN_EVIDENCE = new Set(["pr_number", "head_sha", "patch_id", "tests_
 var ROUTINE_DECISIONS = new Set(["pr_gate", "bootstrap_verify"]);
 var ROUTINE_KEEP_RESULTS = new Set(["proof_failed", "product_regression", "error", "refused", "escalated"]);
 var ATTENTION_RESULTS = new Set(["fail", "reject", "blocked", "escalated", "needs_input", "inconclusive", "conflict", "proof_failed", "refused", "error", "stalled", "dead_worker", "stop_the_line", "product_regression", "changes_requested", "fix_incomplete"]);
-var TIER1_RESULTS = new Set(["fail", "reject", "product_regression", "refused", "proof_failed", "stalled", "inconclusive"]);
+var ATTENTION_IMPORTANCE_RESULTS = new Set(["fail", "reject", "product_regression", "refused", "proof_failed", "stalled", "inconclusive"]);
 var AUDIT_KINDS = ["gate_loosening", "unclosed_escalation", "weak_evidence", "missing_evidence"];
 var AUDIT_KIND_LABEL = { gate_loosening: "gate loosening", missing_evidence: "missing evidence", weak_evidence: "weak evidence", unclosed_escalation: "unclosed escalation" };
 var AUDIT_SEVERITY = { gate_loosening: "high", unclosed_escalation: "medium", weak_evidence: "medium", missing_evidence: "low" };
@@ -921,11 +921,11 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-dh-row { position: relative; border-bottom: 1px solid var(--ui-stroke-tertiary); scroll-margin: 40px; transition: background-color 160ms ease; }
 .fc-dh-main { display: grid; grid-template-columns: 52px 78px minmax(0, 1fr) auto; gap: 2px 12px; align-items: start; padding: 10px 14px; cursor: pointer; }
 .fc-dh-main:hover { background: var(--ui-row-hover-background); }
-.fc-dh-row[data-tier="1"]::before, .fc-dh-row[data-human="true"]::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--dt-destructive); }
+.fc-dh-row[data-importance="attention"]::before, .fc-dh-row[data-human="true"]::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--dt-destructive); }
 .fc-dh-row[data-accent="warn"]::before { background: var(--fc-warn); }
 .fc-dh-row[data-human="true"]::before { background: var(--ui-accent); }
-.fc-dh-row[data-tier="1"] .fc-dh-title { font-weight: 600; }
-.fc-dh-row[data-tier="3"] .fc-dh-title { font-weight: 400; color: var(--ui-text-secondary); }
+.fc-dh-row[data-importance="attention"] .fc-dh-title { font-weight: 600; }
+.fc-dh-row[data-importance="routine"] .fc-dh-title { font-weight: 400; color: var(--ui-text-secondary); }
 .fc-dh-row[data-superseded="true"] .fc-dh-title { color: var(--ui-text-secondary); text-decoration: line-through; text-decoration-color: var(--ui-text-tertiary); }
 .fc-dh-row[data-flash="true"] { background: color-mix(in srgb, var(--ui-accent) 13%, transparent); }
 .fc-dh-row[aria-expanded="true"] > .fc-dh-main { background: var(--ui-row-active-background); }
@@ -2890,12 +2890,12 @@ function isAttentionDecision(d, auditIds) {
   const phase = low(d.phase);
   return phase === "escape" || phase === "watchdog" || ATTENTION_RESULTS.has(low(d.result));
 }
-function trailTier(d, auditIds) {
+function trailImportance(d, auditIds) {
   if (!d)
-    return 2;
-  if (auditIds?.has?.(d.id) || ["escape", "watchdog"].includes(low(d.phase)) || TIER1_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision)))
-    return 1;
-  return isRoutineDecision(d) ? 3 : 2;
+    return "key";
+  if (auditIds?.has?.(d.id) || ["escape", "watchdog"].includes(low(d.phase)) || ATTENTION_IMPORTANCE_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision)))
+    return "attention";
+  return isRoutineDecision(d) ? "routine" : "key";
 }
 function decisionMatchesQuery(d, q) {
   const needle = String(q ?? "").trim().toLowerCase();
@@ -7637,18 +7637,18 @@ function SupersessionChain({ d, chain, open, loading, failed, onToggle }) {
   });
 }
 var waitingOnCi = (d) => isMechanicalVerifyDecision(d.decision) && low(d.result) === "pending";
-function decisionAccent(d, tier, findings) {
-  if (tier !== 1)
+function decisionAccent(d, importance, findings) {
+  if (importance !== "attention")
     return waitingOnCi(d) ? "warn" : undefined;
-  const hardFail = ["escape", "watchdog"].includes(low(d.phase)) || TIER1_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision));
+  const hardFail = ["escape", "watchdog"].includes(low(d.phase)) || ATTENTION_IMPORTANCE_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision));
   return hardFail || findings.some((f) => f.kind === "gate_loosening") ? "bad" : "warn";
 }
 function supersededByOf(d, superseded) {
   const by = d.superseded_by;
   return superseded && Array.isArray(by) && by.length ? String(by[0]) : null;
 }
-function rowEvidenceScan(d, gh, tier, findingsN, supBy) {
-  return tier === 3 ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3);
+function rowEvidenceScan(d, gh, importance, findingsN, supBy) {
+  return importance === "routine" ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3);
 }
 function renderRowTitle(d, superseded, human) {
   return /* @__PURE__ */ jsxs10("h3", {
@@ -7829,12 +7829,12 @@ function renderRowChain(p) {
   }, "chain");
 }
 function DecisionRow(props) {
-  const { ctx, d, gh, tier, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
+  const { ctx, d, gh, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
   const human = low(d.actor) === "human";
-  const accent = decisionAccent(d, tier, findings);
+  const accent = decisionAccent(d, importance, findings);
   const title = decisionTitle(d.decision);
   const supBy = supersededByOf(d, superseded);
-  const scan = rowEvidenceScan(d, gh, tier, findings.length, supBy);
+  const scan = rowEvidenceScan(d, gh, importance, findings.length, supBy);
   const why = barrierStr(d.why);
   const inspId = `insp-${domSafe(d.id)}`;
   const toggle = (e) => {
@@ -7853,9 +7853,9 @@ function DecisionRow(props) {
     id: `trail-${domSafe(d.id)}`,
     ref: rowRef,
     "data-id": d.id,
-    "data-tier": String(tier),
+    "data-importance": importance,
     "data-accent": accent,
-    "data-human": human && tier !== 1 ? "true" : undefined,
+    "data-human": human && importance !== "attention" ? "true" : undefined,
     "data-superseded": String(!!superseded),
     "data-flash": String(!!flash),
     "aria-expanded": `${!!open}`,
@@ -9437,7 +9437,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     ctx,
     d,
     gh: trailGithubRepo(d.repo_slug, ghBySlug),
-    tier: trailTier(d, audit.ids),
+    importance: trailImportance(d, audit.ids),
     findings: audit.byId.get(d.id) || [],
     open: !!s.open[d.id],
     tab: s.tabs[d.id] || "fields",
@@ -14780,9 +14780,9 @@ export {
   summarizeHarnessBadge,
   summarizeTrailAudit,
   trailFilterPath,
+  trailImportance,
   trailFilterPath as trailPath,
   trailQueryPlan,
-  trailTier,
   validateDecisionDraft,
   validateRepoDraft,
   verdictLabel,
