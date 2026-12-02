@@ -610,7 +610,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`review_automation_running`",
             "`had_previous_passing_ci`",
             "gh run rerun <run_id> --failed",
-            "Never spawn a Retry for Tier 4 `approval_gates`",
+            "Never spawn a Retry for `human_approval` `approval_gates`",
             "`trunk_drift.policy`",
             "`overlap_rebase_required`",
             "`workflow_rebase_required`",

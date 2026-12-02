@@ -123,7 +123,7 @@ config_schema:
     choices: [strict, conflicts_only]
     default: strict
     label: "Default Merge Gate trunk-overlap policy"
-    description: "strict blocks the Merge Gate at Tier 1 whenever trunk and the PR touched the same file (overlap_rebase_required); conflicts_only allows that overlap only when GitHub reports the PR MERGEABLE and not DIRTY/CONFLICTING. Actual conflicts, workflow_rebase_required and unknown mergeability always block."
+    description: "strict blocks the Merge Gate under the conflicts category whenever trunk and the PR touched the same file (overlap_rebase_required); conflicts_only allows that overlap only when GitHub reports the PR MERGEABLE and not DIRTY/CONFLICTING. Actual conflicts, workflow_rebase_required and unknown mergeability always block."
   verify_panel:
     type: list
     default: []

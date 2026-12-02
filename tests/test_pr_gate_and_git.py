@@ -1,4 +1,4 @@
-"""Clean-room tests for the GraphQL PR gate (pagination, retries, blocker tiers, approval gates, review automation,
+"""Clean-room tests for the GraphQL PR gate (pagination, retries, blocker categories, approval gates, review automation,
 flake signal, review-bot threads), merge readback/local sync, git patch helpers, tiered trunk drift, patch
 continuity and the stack gate."""
 
@@ -43,7 +43,7 @@ LEGACY_KEYS = (
     "ok", "repo", "pr_number", "url", "title", "state", "is_draft", "head_branch", "head_sha",
     "base_branch", "mergeable", "merge_state_status", "checks", "checks_green", "ready_to_merge", "blockers",
 )
-NEW_KEYS = ("review_decision", "unresolved_threads", "blocker_tier", "head_rollup_state")
+NEW_KEYS = ("review_decision", "unresolved_threads", "blocker_category", "head_rollup_state")
 
 
 def _gate(fixture: dict, **kwargs: Any) -> dict:
@@ -74,7 +74,7 @@ class TestGraphqlPrGate(unittest.TestCase):
             self.assertTrue(gate["ready_to_merge"])
             self.assertTrue(gate["checks_green"])
             self.assertEqual(gate["blockers"], [])
-            self.assertIsNone(gate["blocker_tier"])
+            self.assertIsNone(gate["blocker_category"])
             self.assertEqual(gate["review_decision"], "APPROVED")
             self.assertEqual(gate["unresolved_threads"], [])
             self.assertEqual(gate["head_rollup_state"], "SUCCESS")
@@ -101,7 +101,7 @@ class TestGraphqlPrGate(unittest.TestCase):
             self.assertEqual(gate["checks"]["pending"], ["slow", "coverage"])
             self.assertFalse(gate["checks_green"])
             self.assertEqual(gate["head_rollup_state"], "FAILURE")
-            self.assertEqual(gate["blocker_tier"], 3)
+            self.assertEqual(gate["blocker_category"], "ci_failed")
             cursors = [FakeGh._fields(c).get("contextsCursor") for c in fake.calls]
             self.assertEqual(cursors, [None, "ctx-1", "ctx-2"])
 
@@ -134,7 +134,7 @@ class TestGraphqlPrGate(unittest.TestCase):
             self.assertTrue(last["body"].startswith("Line one needs work x"))
             self.assertTrue(last["body"].endswith("..."))
             self.assertEqual(threads[0]["body"], "Please fix")
-            self.assertEqual(gate["blocker_tier"], 2)
+            self.assertEqual(gate["blocker_category"], "review_threads")
             self.assertEqual(gate["blockers"], ["Unresolved review threads (51)"])
             self.assertFalse(gate["ready_to_merge"])
             cursors = [FakeGh._fields(c).get("threadsCursor") for c in fake.calls]
@@ -151,54 +151,54 @@ class TestGraphqlPrGate(unittest.TestCase):
             self.assertEqual(len(fake.calls), 20)
             self.assertEqual(len(gate["checks"]["passed"]), 20)
             self.assertFalse(gate["ready_to_merge"])  # incomplete check list never reads as green
-            self.assertEqual(gate["blocker_tier"], 3)
+            self.assertEqual(gate["blocker_category"], "ci_failed")
 
-    def test_each_blocker_tier_in_isolation(self):
+    def test_each_blocker_category_in_isolation(self):
         cases = {
-            1: _pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY"),
-            2: _pr(thread_pages=[_page([_thread("T1")])]),
-            3: _pr(context_pages=[_page([_check("ci", "TIMED_OUT")])], rollup_state="FAILURE"),
-            4: _pr(isDraft=True),
+            "conflicts": _pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY"),
+            "review_threads": _pr(thread_pages=[_page([_thread("T1")])]),
+            "ci_failed": _pr(context_pages=[_page([_check("ci", "TIMED_OUT")])], rollup_state="FAILURE"),
+            "human_approval": _pr(isDraft=True),
         }
         expected = {
-            1: ["PR has merge conflicts"],
-            2: ["Unresolved review threads (1)"],
-            3: ["Failed checks: ci (timed_out)"],
-            4: ["PR is still a draft"],
+            "conflicts": ["PR has merge conflicts"],
+            "review_threads": ["Unresolved review threads (1)"],
+            "ci_failed": ["Failed checks: ci (timed_out)"],
+            "human_approval": ["PR is still a draft"],
         }
         with isolated_hermes_home():
-            for tier, fx in cases.items():
+            for category, fx in cases.items():
                 gate = _gate(fx)
-                self.assertEqual(gate["blocker_tier"], tier)
-                self.assertEqual(gate["blockers"], expected[tier])
+                self.assertEqual(gate["blocker_category"], category)
+                self.assertEqual(gate["blockers"], expected[category])
                 self.assertFalse(gate["ready_to_merge"])
-            # Tier 1 via mergeStateStatus alone.
-            self.assertEqual(_gate(_pr(mergeStateStatus="DIRTY"))["blocker_tier"], 1)
-            # Tier 3 via pending checks.
+            # conflicts via mergeStateStatus alone.
+            self.assertEqual(_gate(_pr(mergeStateStatus="DIRTY"))["blocker_category"], "conflicts")
+            # ci_pending via pending checks.
             self.assertEqual(
                 _gate(_pr(context_pages=[_page([_check("ci", None, "QUEUED")])], rollup_state="PENDING"))["blockers"],
                 ["Pending checks: ci"],
             )
-            # Tier 3: BLOCKED + head rollup ERROR even with no individual contexts.
+            # ci_failed: BLOCKED + head rollup ERROR even with no individual contexts.
             gate = _gate(_pr(mergeStateStatus="BLOCKED", context_pages=[_page([])], rollup_state="ERROR"))
-            self.assertEqual(gate["blocker_tier"], 3)
+            self.assertEqual(gate["blocker_category"], "ci_failed")
             self.assertEqual(gate["blockers"], ["Merge blocked with head statusCheckRollup=ERROR"])
             self.assertFalse(gate["checks_green"])
-            # BLOCKED with green CI (branch protection / ruleset / required review) is a Tier 4 gate, not CI.
+            # BLOCKED with green CI (branch protection / ruleset / required review) is a human_approval gate, not CI.
             gate = _gate(_pr(mergeStateStatus="BLOCKED"))
-            self.assertEqual(gate["blocker_tier"], 4)
+            self.assertEqual(gate["blocker_category"], "human_approval")
             self.assertEqual(gate["blockers"], [
                 "Merge blocked by branch protection, ruleset, or required review (mergeStateStatus=BLOCKED)",
             ])
             self.assertTrue(gate["checks_green"])
             self.assertFalse(gate["ready_to_merge"])
-            # REVIEW_REQUIRED is a Tier 4 review gate with green CI.
+            # REVIEW_REQUIRED is a human_approval review gate with green CI.
             gate = _gate(_pr(reviewDecision="REVIEW_REQUIRED"))
-            self.assertEqual(gate["blocker_tier"], 4)
+            self.assertEqual(gate["blocker_category"], "human_approval")
             self.assertEqual(gate["blockers"], ["Review decision is REVIEW_REQUIRED"])
             self.assertTrue(gate["checks_green"])
             self.assertFalse(gate["ready_to_merge"])
-            # Tier 4 gates.
+            # human_approval gates.
             self.assertEqual(_gate(_pr(state="MERGED"))["blockers"], ["PR state is MERGED"])
             self.assertEqual(
                 _gate(_pr(reviewDecision="CHANGES_REQUESTED"))["blockers"],
@@ -206,7 +206,7 @@ class TestGraphqlPrGate(unittest.TestCase):
             )
             self.assertIsNone(_gate(_pr(reviewDecision=None))["review_decision"])
 
-    def test_blockers_are_ordered_tier_1_to_4(self):
+    def test_blockers_are_ordered_by_category(self):
         fx = _pr(
             state="CLOSED",
             isDraft=True,
@@ -219,27 +219,27 @@ class TestGraphqlPrGate(unittest.TestCase):
         )
         with isolated_hermes_home():
             gate = _gate(fx)
-        self.assertEqual(gate["blocker_tier"], 1)
+        self.assertEqual(gate["blocker_category"], "conflicts")
         self.assertEqual(gate["blockers"], [
             "PR has merge conflicts",
             "Unresolved review threads (2)",
             "Failed checks: lint (failure)",
-            "Pending checks: test",
             "Merge blocked with head statusCheckRollup=FAILURE",
             "PR state is CLOSED",
             "PR is still a draft",
             "Review decision is CHANGES_REQUESTED",
+            "Pending checks: test",
         ])
-        # Without conflicts the highest-priority tier becomes 2, then 3, then 4.
+        # Without conflicts the highest-priority category becomes review_threads, then ci_failed, then human_approval.
         with isolated_hermes_home():
             fx["pr"]["mergeable"] = "MERGEABLE"
-            self.assertEqual(_gate(fx)["blocker_tier"], 2)
+            self.assertEqual(_gate(fx)["blocker_category"], "review_threads")
             fx["thread_pages"] = [_page([])]
-            self.assertEqual(_gate(fx)["blocker_tier"], 3)
+            self.assertEqual(_gate(fx)["blocker_category"], "ci_failed")
             fx["context_pages"] = [_page([_check("ci")])]
             fx["rollup_state"] = "SUCCESS"
             gate = _gate(fx)
-            self.assertEqual(gate["blocker_tier"], 4)
+            self.assertEqual(gate["blocker_category"], "human_approval")
             self.assertTrue(gate["checks_green"])
 
     def test_errors_return_clean_failure(self):
@@ -316,7 +316,7 @@ class TestPrGateCli(unittest.TestCase):
             blocked = _pr(reviewDecision=None, thread_pages=[_page([_thread("T1"), _thread("T2")])])
             code, out = self._run(blocked, "pr-gate", "acme/sample", "12")
             self.assertEqual(code, 1)
-            self.assertIn("BLOCKED (tier 2): acme/sample#12", out)
+            self.assertIn("BLOCKED (review_threads): acme/sample#12", out)
             self.assertIn("Review: decision=NONE unresolved_threads=2", out)
             self.assertIn("Blocker: Unresolved review threads (2)", out)
 
@@ -330,7 +330,7 @@ class TestPrGateCli(unittest.TestCase):
             code, out = self._run(_pr(mergeable="CONFLICTING"), "--json", "pr-gate", "acme/sample", "12")
             self.assertEqual(code, 1)
             data = json.loads(out)
-            self.assertEqual(data["blocker_tier"], 1)
+            self.assertEqual(data["blocker_category"], "conflicts")
             for key in (*LEGACY_KEYS, *NEW_KEYS):
                 self.assertIn(key, data)
             code, out = self._run(_pr(), "--json", "pr-gate", "acme/sample", "12")
@@ -597,7 +597,7 @@ class TestPatchIdAndTrunkDrift(unittest.TestCase):
 
 
 class TestApprovalGatesAndAutomation(unittest.TestCase):
-    def test_action_required_and_code_review_gate_are_tier_4_not_ci(self):
+    def test_action_required_and_code_review_gate_are_human_approval_not_ci(self):
         node = _pr_node(
             contexts=[_check("ci"), _check("Code Review Gate", "FAILURE"), _check("deploy-approval", "ACTION_REQUIRED")],
             rollup_state="FAILURE",
@@ -609,12 +609,12 @@ class TestApprovalGatesAndAutomation(unittest.TestCase):
         self.assertEqual(gate["checks"], {"passed": ["ci"], "failed": [], "pending": []})
         self.assertEqual(gate["approval_gates"], ["Code Review Gate", "deploy-approval"])
         self.assertTrue(gate["checks_green"])
-        self.assertEqual(gate["blocker_tier"], 4)
+        self.assertEqual(gate["blocker_category"], "human_approval")
         self.assertEqual(gate["blockers"], ["Approval gate required: Code Review Gate, deploy-approval"])
-        self.assertEqual(gate["blocker_tiers"], {"1": [], "2": [], "3": [], "4": gate["blockers"]})
+        self.assertEqual(gate["blocker_categories"], {"conflicts": [], "review_threads": [], "ci_failed": [], "human_approval": gate["blockers"], "ci_pending": []})
         self.assertFalse(gate["ready_to_merge"])
 
-    def test_passing_approval_check_stays_passed_and_real_ci_failure_stays_tier_3(self):
+    def test_passing_approval_check_stays_passed_and_real_ci_failure_stays_ci_failed(self):
         with isolated_hermes_home():
             ok = _gate_node(_pr_node(contexts=[_check("ci"), _check("Owner Approval"), _status("Manual Approval")]))
             self.assertEqual(ok["checks"]["passed"], ["ci", "Owner Approval", "Manual Approval"])
@@ -629,13 +629,13 @@ class TestApprovalGatesAndAutomation(unittest.TestCase):
             self.assertEqual(mixed["checks"]["failed"], ["ci (failure)"])
             self.assertEqual(mixed["approval_gates"], ["code review gate"])
             self.assertFalse(mixed["checks_green"])
-            self.assertEqual(mixed["blocker_tier"], 3)
+            self.assertEqual(mixed["blocker_category"], "ci_failed")
             self.assertIn("Merge blocked with head statusCheckRollup=FAILURE", mixed["blockers"])
             self.assertIn("Approval gate required: code review gate", mixed["blockers"])
 
-            # Empty contexts + BLOCKED + ERROR rollup is still a Tier 3 CI blocker.
+            # Empty contexts + BLOCKED + ERROR rollup is still a ci_failed CI blocker.
             empty = _gate_node(_pr_node(contexts=[], rollup_state="ERROR", mergeStateStatus="BLOCKED"))
-            self.assertEqual(empty["blocker_tier"], 3)
+            self.assertEqual(empty["blocker_category"], "ci_failed")
             self.assertFalse(empty["checks_green"])
 
     def test_pending_review_automation_detected(self):
@@ -647,7 +647,7 @@ class TestApprovalGatesAndAutomation(unittest.TestCase):
             self.assertTrue(gate["review_automation_running"])
             self.assertEqual(gate["pending_review_automations"], ["Cursor Bugbot", "Security Review"])
             self.assertEqual(gate["checks"]["pending"], ["Cursor Bugbot", "Security Review"])
-            self.assertEqual(gate["blocker_tier"], 3)
+            self.assertEqual(gate["blocker_category"], "ci_pending")
 
             done = _gate_node(_pr_node(contexts=[_check("ci"), _check("Cursor Bugbot"), _check("PR Review Automation", "NEUTRAL")]))
             self.assertFalse(done["review_automation_running"])
@@ -658,7 +658,7 @@ class TestApprovalGatesAndAutomation(unittest.TestCase):
 _GATE_BLOCKED = "Merge blocked by branch protection, ruleset, or required review (mergeStateStatus=BLOCKED)"
 
 
-class TestTier4ReviewAndBranchProtection(unittest.TestCase):
+class TestHumanApprovalReviewAndBranchProtection(unittest.TestCase):
     def test_merge_blocked_by_gate_predicate(self):
         from factonio.repos.pr_gate import _is_merge_blocked_by_gate as blocked
 
@@ -673,35 +673,37 @@ class TestTier4ReviewAndBranchProtection(unittest.TestCase):
         self.assertFalse(blocked("BLOCKED", [], [], False, "FAILURE"))
         self.assertFalse(blocked("BLOCKED", [], [], False, "ERROR"))
 
-    def test_gate_tier4_appends_in_fixed_order(self):
-        from factonio.repos.pr_gate import _gate_tier4
+    def test_gate_human_approval_appends_in_fixed_order(self):
+        from factonio.repos.pr_gate import BLOCKER_CATEGORIES, _gate_human_approval
 
-        tiers: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
-        _gate_tier4(tiers, "CLOSED", "CLOSED", True, "REVIEW_REQUIRED", ["Owner Approval"], merge_blocked_by_gate=True)
-        self.assertEqual(tiers[4], [
+        categories: dict[str, list[str]] = {cat: [] for cat in BLOCKER_CATEGORIES}
+        _gate_human_approval(
+            categories, "CLOSED", "CLOSED", True, "REVIEW_REQUIRED", ["Owner Approval"], merge_blocked_by_gate=True,
+        )
+        self.assertEqual(categories["human_approval"], [
             "PR state is CLOSED",
             "PR is still a draft",
             "Review decision is REVIEW_REQUIRED",
             "Approval gate required: Owner Approval",
             _GATE_BLOCKED,
         ])
-        self.assertEqual((tiers[1], tiers[2], tiers[3]), ([], [], []))
+        self.assertEqual([categories[c] for c in BLOCKER_CATEGORIES if c != "human_approval"], [[], [], [], []])
         for decision in ("APPROVED", "", "COMMENTED", "review_required"):
-            tiers = {1: [], 2: [], 3: [], 4: []}
-            _gate_tier4(tiers, "OPEN", "OPEN", False, decision, [])
-            self.assertEqual(tiers[4], [], decision)
+            categories = {cat: [] for cat in BLOCKER_CATEGORIES}
+            _gate_human_approval(categories, "OPEN", "OPEN", False, decision, [])
+            self.assertEqual(categories["human_approval"], [], decision)
 
-    def test_review_required_is_tier_4_with_green_checks(self):
+    def test_review_required_is_human_approval_with_green_checks(self):
         with isolated_hermes_home():
             gate = _gate_node(_pr_node(reviewDecision="REVIEW_REQUIRED", mergeStateStatus="BLOCKED"))
-        self.assertEqual(gate["blocker_tier"], 4)
+        self.assertEqual(gate["blocker_category"], "human_approval")
         self.assertTrue(gate["checks_green"])
         self.assertFalse(gate["ready_to_merge"])
         self.assertEqual(gate["review_decision"], "REVIEW_REQUIRED")
         self.assertEqual(gate["blockers"], ["Review decision is REVIEW_REQUIRED", _GATE_BLOCKED])
-        self.assertEqual(gate["blocker_tiers"], {"1": [], "2": [], "3": [], "4": gate["blockers"]})
+        self.assertEqual(gate["blocker_categories"], {"conflicts": [], "review_threads": [], "ci_failed": [], "human_approval": gate["blockers"], "ci_pending": []})
 
-    def test_green_ci_blocked_is_tier_4_and_failing_ci_blocked_stays_tier_3(self):
+    def test_green_ci_blocked_is_human_approval_and_failing_ci_blocked_stays_ci_failed(self):
         with isolated_hermes_home():
             green = _gate_node(_pr_node(contexts=[_check("ci")], mergeStateStatus="BLOCKED"))
             failed = _gate_node(_pr_node(contexts=[_check("ci", "FAILURE")], rollup_state="FAILURE", mergeStateStatus="BLOCKED"))
@@ -709,27 +711,27 @@ class TestTier4ReviewAndBranchProtection(unittest.TestCase):
                                      mergeStateStatus="BLOCKED"))
             review_and_failed = _gate_node(_pr_node(contexts=[_check("ci", "FAILURE")], rollup_state="FAILURE",
                                                mergeStateStatus="BLOCKED", reviewDecision="REVIEW_REQUIRED"))
-        self.assertEqual((green["blocker_tier"], green["blockers"]), (4, [_GATE_BLOCKED]))
+        self.assertEqual((green["blocker_category"], green["blockers"]), ("human_approval", [_GATE_BLOCKED]))
         self.assertTrue(green["checks_green"])
         self.assertFalse(green["ready_to_merge"])
 
-        self.assertEqual(failed["blocker_tier"], 3)
+        self.assertEqual(failed["blocker_category"], "ci_failed")
         self.assertEqual(failed["blockers"], [
             "Failed checks: ci (failure)", "Merge blocked with head statusCheckRollup=FAILURE",
         ])
         self.assertFalse(failed["checks_green"])
 
-        self.assertEqual((pending["blocker_tier"], pending["blockers"]), (3, ["Pending checks: ci"]))
+        self.assertEqual((pending["blocker_category"], pending["blockers"]), ("ci_pending", ["Pending checks: ci"]))
         self.assertFalse(pending["checks_green"])
 
-        self.assertEqual(review_and_failed["blocker_tier"], 3)
-        self.assertEqual(review_and_failed["blocker_tiers"]["4"], ["Review decision is REVIEW_REQUIRED"])
+        self.assertEqual(review_and_failed["blocker_category"], "ci_failed")
+        self.assertEqual(review_and_failed["blocker_categories"]["human_approval"], ["Review decision is REVIEW_REQUIRED"])
 
     def test_approval_gate_with_failing_rollup_has_no_duplicate_blocked_blocker(self):
         with isolated_hermes_home():
             gate = _gate_node(_pr_node(contexts=[_check("ci"), _check("Owner Approval", "ACTION_REQUIRED")],
                                   rollup_state="FAILURE", mergeStateStatus="BLOCKED"))
-        self.assertEqual(gate["blocker_tier"], 4)
+        self.assertEqual(gate["blocker_category"], "human_approval")
         self.assertTrue(gate["checks_green"])
         self.assertEqual(gate["blockers"], ["Approval gate required: Owner Approval"])
 
@@ -754,7 +756,7 @@ class TestFlakeSignalAndThreads(unittest.TestCase):
                 history=[("b" * 40, "SUCCESS"), ("c" * 40, None), (HEAD_SHA, "FAILURE")],
             ))
             self.assertTrue(flaky["had_previous_passing_ci"])
-            self.assertEqual(flaky["blocker_tier"], 3)
+            self.assertEqual(flaky["blocker_category"], "ci_failed")
             # Only the head itself passed: not a flake signal.
             head_only = _gate_node(_pr_node(history=[("b" * 40, "FAILURE"), (HEAD_SHA, "SUCCESS")]))
             self.assertFalse(head_only["had_previous_passing_ci"])
@@ -921,7 +923,7 @@ class TestTieredTrunkDrift(unittest.TestCase):
             self.assertEqual(stale["trunk_drift"]["policy"], "clean")
             self.assertTrue(stale["ready_to_merge"])
             self.assertEqual(drifted["trunk_drift"]["policy"], "overlap_rebase_required")
-            self.assertEqual(drifted["blocker_tier"], 1)
+            self.assertEqual(drifted["blocker_category"], "conflicts")
             self.assertEqual(drifted["blockers"], ["Trunk drift requires rebase (overlap_rebase_required): a.txt"])
             self.assertFalse(drifted["ready_to_merge"])
             self.assertIsNone(skipped["trunk_drift"])
@@ -1009,7 +1011,7 @@ class TestTieredTrunkDrift(unittest.TestCase):
                     gate = inspect_pr_gate("acme/sample", 12)
                 self.assertEqual(gate["trunk_drift"]["policy"], policy)
                 self.assertEqual(gate["ready_to_merge"], not rebase)
-                self.assertEqual(gate["blocker_tier"], 1 if rebase else None)
+                self.assertEqual(gate["blocker_category"], "conflicts" if rebase else None)
                 if rebase:
                     self.assertEqual(gate["blockers"], [f"Trunk drift requires rebase (workflow_rebase_required): {workflow}"])
 
@@ -1055,7 +1057,7 @@ class TestTieredTrunkDrift(unittest.TestCase):
                     gate = inspect_pr_gate("acme/sample", 12)
                 self.assertEqual(gate["trunk_drift"]["policy"], policy)
                 self.assertFalse(gate["ready_to_merge"])
-                self.assertEqual(gate["blocker_tier"], 1)
+                self.assertEqual(gate["blocker_category"], "conflicts")
                 self.assertEqual(gate["blockers"], [f"Trunk drift requires rebase ({policy}): {blocker_path}"])
 
                 views = {12: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "main"}}
@@ -1113,7 +1115,7 @@ class TestTieredTrunkDrift(unittest.TestCase):
             self.assertIsNotNone(gate["trunk_drift"], gate)
             self.assertEqual(gate["trunk_drift"]["policy"], "overlap_rebase_required")
             self.assertEqual(gate["trunk_drift"]["overlapping_files"], ["b.txt"])
-            self.assertEqual(gate["blocker_tier"], 1)
+            self.assertEqual(gate["blocker_category"], "conflicts")
             self.assertFalse(gate["ready_to_merge"])
             self.assertEqual(_git(repo.local, "rev-parse", "refs/factonio/pull/12/head"), fork_head)
 
@@ -1197,13 +1199,15 @@ class TestStackGate(unittest.TestCase):
         self.assertTrue(res["ready_to_merge"])
         self.assertEqual(res["contiguous_ready_run"], [10, 11, 12])
         self.assertIsNone(res["ceiling"])
-        self.assertIsNone(res["highest_blocker_tier"])
+        self.assertIsNone(res["highest_blocker_category"])
         self.assertIsNone(res["lowest_pending_frontier"])
         self.assertEqual(res["next_action"]["action"], "merge_bottom")
         self.assertEqual(res["next_action"]["pr_number"], 10)
-        self.assertEqual(set(res["tiers_summary"]), {"tier_1", "tier_2", "tier_3_failed", "tier_4", "tier_3_pending"})
+        self.assertEqual(
+            list(res["categories_summary"]), ["conflicts", "review_threads", "ci_failed", "human_approval", "ci_pending"],
+        )
 
-    def test_tier_major_order_across_stack(self):
+    def test_category_major_order_across_stack(self):
         prs = _stack_prs(
             p10={"isDraft": True},
             p11={"contexts": [_check("ci", None, "QUEUED")], "rollup_state": "PENDING"},
@@ -1211,12 +1215,12 @@ class TestStackGate(unittest.TestCase):
         )
         with isolated_hermes_home():
             res = self._stack(prs, [10, 11, 12])
-        # Tier 1 on the tip outranks the bottom's Tier 4 and the middle's pending checks.
-        self.assertEqual(res["next_action"]["tier"], "tier_1")
+        # conflicts on the tip outrank the bottom's human_approval and the middle's pending checks.
+        self.assertEqual(res["next_action"]["category"], "conflicts")
         self.assertEqual(res["next_action"]["pr_number"], 12)
-        self.assertEqual(res["highest_blocker_tier"], 1)
-        self.assertEqual([e["pr_number"] for e in res["tiers_summary"]["tier_4"]], [10])
-        self.assertEqual([e["pr_number"] for e in res["tiers_summary"]["tier_3_pending"]], [11])
+        self.assertEqual(res["highest_blocker_category"], "conflicts")
+        self.assertEqual([e["pr_number"] for e in res["categories_summary"]["human_approval"]], [10])
+        self.assertEqual([e["pr_number"] for e in res["categories_summary"]["ci_pending"]], [11])
         frontier = res["lowest_pending_frontier"]
         self.assertEqual(frontier["pr_number"], 11)
         self.assertEqual(frontier["pending_checks"], ["ci"])
@@ -1228,7 +1232,7 @@ class TestStackGate(unittest.TestCase):
         self.assertEqual(res["contiguous_ready_run"], [])
         ceiling = res["ceiling"]
         self.assertEqual(ceiling["pr_number"], 10)
-        self.assertEqual(ceiling["blocker_tier"], 4)
+        self.assertEqual(ceiling["blocker_category"], "human_approval")
         self.assertEqual(ceiling["blockers"], ["PR is still a draft"])
         self.assertEqual((ceiling["head_branch"], ceiling["base_branch"], ceiling["head_sha"]), ("s/1", "main", "1" * 40))
         self.assertFalse(res["ready_to_merge"])
@@ -1240,7 +1244,7 @@ class TestStackGate(unittest.TestCase):
         )
         with isolated_hermes_home():
             res = self._stack(prs, [10, 11, 12])
-        self.assertEqual((res["next_action"]["tier"], res["next_action"]["pr_number"]), ("tier_3_failed", 12))
+        self.assertEqual((res["next_action"]["category"], res["next_action"]["pr_number"]), ("ci_failed", 12))
         self.assertEqual(res["lowest_pending_frontier"]["pr_number"], 10)
 
         # Ready prefix then a ceiling.
@@ -1248,20 +1252,22 @@ class TestStackGate(unittest.TestCase):
             res = self._stack(_stack_prs(p12={"reviewDecision": "CHANGES_REQUESTED"}), [10, 11, 12])
         self.assertEqual(res["contiguous_ready_run"], [10, 11])
         self.assertEqual(res["ceiling"]["pr_number"], 12)
-        self.assertEqual(res["ceiling"]["blocker_tier"], 4)
+        self.assertEqual(res["ceiling"]["blocker_category"], "human_approval")
         self.assertIsNone(res["lowest_pending_frontier"])
         self.assertEqual(res["next_action"]["action"], "human_gate")
 
-        # REVIEW_REQUIRED and green-CI BLOCKED are Tier 4 human gates, never CI reruns.
+        # REVIEW_REQUIRED and green-CI BLOCKED are human_approval gates, never CI reruns.
         for fields in ({"reviewDecision": "REVIEW_REQUIRED"}, {"mergeStateStatus": "BLOCKED"}):
             with isolated_hermes_home():
                 res = self._stack(_stack_prs(p11=fields), [10, 11, 12])
             self.assertEqual(res["contiguous_ready_run"], [10], fields)
-            self.assertEqual((res["ceiling"]["pr_number"], res["ceiling"]["blocker_tier"]), (11, 4), fields)
-            self.assertEqual(res["highest_blocker_tier"], 4, fields)
-            self.assertEqual([e["pr_number"] for e in res["tiers_summary"]["tier_4"]], [11], fields)
-            self.assertEqual(res["tiers_summary"]["tier_3_failed"], [], fields)
-            self.assertEqual((res["next_action"]["action"], res["next_action"]["tier"]), ("human_gate", "tier_4"), fields)
+            self.assertEqual((res["ceiling"]["pr_number"], res["ceiling"]["blocker_category"]), (11, "human_approval"), fields)
+            self.assertEqual(res["highest_blocker_category"], "human_approval", fields)
+            self.assertEqual([e["pr_number"] for e in res["categories_summary"]["human_approval"]], [11], fields)
+            self.assertEqual(res["categories_summary"]["ci_failed"], [], fields)
+            self.assertEqual(
+                (res["next_action"]["action"], res["next_action"]["category"]), ("human_gate", "human_approval"), fields,
+            )
 
         # Review automation alone makes a PR the pending frontier.
         bot = _check("Cursor Bugbot", None, "IN_PROGRESS")
@@ -1346,12 +1352,13 @@ class TestCliAndTools(unittest.TestCase):
             self.assertEqual(code, 1)
             data = json.loads(out)
             self.assertEqual(data["ceiling"]["pr_number"], 11)
-            self.assertEqual(data["ceiling"]["blocker_tier"], 4)
+            self.assertEqual(data["ceiling"]["blocker_category"], "human_approval")
             self.assertIsNone(data["lowest_pending_frontier"])
 
             pending = _stack_prs(p11={"contexts": [_check("ci", None, "QUEUED")], "rollup_state": "PENDING"})
             code, out = self._cli(pending, "pr-gate", "acme/sample", "--stack", "10,11,12")
             self.assertEqual(code, 1)
+            self.assertIn("BLOCKED (ci_pending): acme/sample stack #10 -> #11 -> #12", out)
             self.assertIn("Ready run: #10; ceiling: #11; pending frontier: #11", out)
             self.assertEqual(data["contiguous_ready_run"], [10])
 
@@ -1366,7 +1373,7 @@ class TestCliAndTools(unittest.TestCase):
             node = _pr_node(10, contexts=[_check("ci"), _check("Code Review Gate", "ACTION_REQUIRED")])
             code, out = self._cli({10: node}, "pr-gate", "acme/sample", "10")
             self.assertEqual(code, 1)
-            self.assertIn("BLOCKED (tier 4)", out)
+            self.assertIn("BLOCKED (human_approval)", out)
             self.assertIn("Approval gates: Code Review Gate", out)
 
     def test_tool_schemas_and_stack_handler(self):

@@ -221,7 +221,7 @@ _ADD_REPO_TOOL = ToolSpec(
                 "type": "string",
                 "enum": ["strict", "conflicts_only"],
                 "description": (
-                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap at Tier 1; 'conflicts_only' "
+                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap under `conflicts`; 'conflicts_only' "
                     "allows overlap only when GitHub reports MERGEABLE."
                 ),
             },
@@ -311,7 +311,7 @@ _UPDATE_REPO_TOOL = ToolSpec(
                 "type": "string",
                 "enum": ["strict", "conflicts_only", "inherit"],
                 "description": (
-                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap at Tier 1; 'conflicts_only' "
+                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap under `conflicts`; 'conflicts_only' "
                     "allows overlap only when GitHub reports MERGEABLE; 'inherit' clears it."
                 ),
             },
@@ -835,9 +835,11 @@ _PR_GATE_TOOL = ToolSpec(
     name="factonio_pr_gate",
     description=(
         "Check a GitHub PR's live HEAD SHA, draft/mergeable status, and CI status checks via `gh`. "
-        "Always run before reporting a PR ready or merging. Reports Tier 4 `approval_gates`, "
-        "`review_automation_running`, `had_previous_passing_ci` (flake signal), tiered `trunk_drift` and "
-        "`patch_continuity`; pass `stack_pr_numbers` to gate a whole stack bottom-to-top in tier-major order."
+        "Always run before reporting a PR ready or merging. Reports `blocker_category` (priority order "
+        "`conflicts`, `review_threads`, `ci_failed`, `human_approval`, `ci_pending`), `human_approval` "
+        "`approval_gates`, `review_automation_running`, `had_previous_passing_ci` (flake signal), tiered "
+        "`trunk_drift` and `patch_continuity`; pass `stack_pr_numbers` to gate a whole stack bottom-to-top in "
+        "blocker-category order."
     ),
     parameters={
         "type": "object",

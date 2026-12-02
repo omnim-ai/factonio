@@ -180,7 +180,7 @@ class TestPrGateParity(_Base):
                 out = _tool("factonio_pr_gate")({"repo": REPO, "pr_number": 21})
         self.assertFalse(gate["ready_to_merge"])
         self.assertEqual(code, 1, "a blocked gate still exits 1")
-        self.assertEqual(out["blocker_tier"], 3)
+        self.assertEqual(out["blocker_category"], "ci_failed")
 
         domain, cli, tool = _rows("pr_gate")
         self.assertTrue(TRAIL_KEYS <= set(domain))
@@ -191,7 +191,7 @@ class TestPrGateParity(_Base):
             ("blocked", "gate", "acme-sample", "Failed checks: unit (failure)"),
         )
         self.assertEqual(domain["evidence"], {
-            "pr_number": 21, "head_sha": SHA_A, "blocker_tier": 3,
+            "pr_number": 21, "head_sha": SHA_A, "blocker_category": "ci_failed",
             "checks_passed": 1, "checks_failed": 1, "checks_pending": 0,
         })
         self.assertEqual((domain["tenant"], domain["card_id"], domain["actor"]), (TENANT, "t_dom", "orchestrator"))
@@ -220,7 +220,7 @@ class TestPrGateParity(_Base):
         self.assertEqual(len(rows), 3, "one row per stack call, none for the per-PR inspections")
         for row in rows:
             self.assertEqual((row["result"], row["phase"]), ("ready", "gate"))
-            self.assertEqual(row["why"], "All stacked PRs clear every merge gate tier")
+            self.assertEqual(row["why"], "All stacked PRs clear every merge gate category")
             self.assertEqual(row["evidence"]["stack_pr_numbers"], [22, 21])
             self.assertEqual(row["evidence"]["order"], [21, 22])
         self.assertEqual([r["tenant"] for r in rows], [TENANT, "", TENANT])
