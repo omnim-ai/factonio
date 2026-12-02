@@ -109,7 +109,7 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
 }
 
 // Attention-only collapsed subtitle: ready summaries first, else the raw block reason / error, a
-// panel dissent lead or the Automated Checks lead (across all active panels, not just the newest).
+// panel dissent lead or the Mechanical Verification lead (across all active panels, not just the newest).
 function unitSubtitle(p: DeliveryUnitProps): AttentionSubtitle | null {
   const meta = p.ui.meta
   return collapsedUnitAttentionSubtitle({

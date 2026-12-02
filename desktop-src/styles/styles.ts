@@ -890,7 +890,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 
 .fc-sb-i[data-icon="ring"] path { stroke-dasharray: 2 1.7; }
 
-/* Mechanical Verification: a header + status pill over a 3-column Harness · Formal · CI pillar grid */
+/* Mechanical Verification: a header + status pill over a 3-column Harness · Formal · CI check group grid */
 .fc-vf-checks { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
 .fc-vf-checks > .fc-vf-btn { width: 100%; min-height: var(--vf-head-h); padding: 5px 8px; flex-wrap: wrap; row-gap: 3px; }
 .fc-vf-ck-pill { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; border: 1px solid color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 34%, transparent); background: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 12%, transparent); color: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 70%, var(--ui-text-primary)); }
@@ -914,7 +914,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck[data-state="queued"] .fc-sb-i, .fc-vf-ck[data-state="queued"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
 .fc-vf-ck-dur { padding-left: 14px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 9.5px; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-vf-ck[data-state="fail"] .fc-vf-ck-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
-/* slow-running: a calm amber wash on the running pillar, never on finished or queued ones */
+/* slow-running: a calm amber wash on the running check group, never on finished or queued ones */
 .fc-vf-ck[data-slow="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
 .fc-vf-ck[data-slow="true"] .fc-sb-i, .fc-vf-ck[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-ck[data-slow="true"] .t { color: var(--ui-text-primary); }
@@ -973,7 +973,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck-row + .fc-vf-ck-row { border-top: 1px solid var(--ui-stroke-tertiary); padding-top: 5px; }
 .fc-vf-ck-row-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; padding: 1px 2px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
 .fc-vf-ck-row-btn:hover { background: var(--ui-row-hover-background); }
-/* Name, Slow cue and value wrap as a group: on a narrow pane the timing reflows to a second line, never squeezing the pillar name. */
+/* Name, Slow cue and value wrap as a group: on a narrow pane the timing reflows to a second line, never squeezing the check group name. */
 .fc-vf-ck-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 5px; row-gap: 2px; }
 .fc-vf-ck-row-name { flex: 0 0 auto; max-width: 100%; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-vf-ck-row-val { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; }
@@ -989,7 +989,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck-row[data-slow="true"] > .fc-vf-ck-row-btn { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
 .fc-vf-ck-row[data-slow="true"] .fc-sb-i, .fc-vf-ck-row[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-slow-cue { flex: none; display: inline-flex; align-items: center; height: 15px; padding: 0 5px; border-radius: 999px; font-size: 9.5px; font-weight: 600; background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); color: var(--fc-sb-warn-text); white-space: nowrap; }
-/* per-hook breakdown: a compact, read-only, scrollable list beneath the pillar rows */
+/* per-hook breakdown: a compact, read-only, scrollable list beneath the check group rows */
 .fc-vf-hooks-sec { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 6px 0 3px; border-top: 1px solid var(--ui-stroke-tertiary); }
 .fc-vf-hooks-h { margin: 0; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ui-text-tertiary); }
 .fc-vf-hooks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; min-width: 0; max-height: 180px; overflow-y: auto; scrollbar-width: thin; }

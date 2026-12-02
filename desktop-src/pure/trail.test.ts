@@ -38,6 +38,7 @@ describe('resultTone / ROW_TONE', () => {
 describe('humanDecision', () => {
   test('known titles, humanized fallbacks and PR casing', () => {
     expect(humanDecision('pr_gate')).toBe('PR gate check')
+    expect(humanDecision('mechanical_verify')).toBe('Automated checks')
     expect(humanDecision('deterministic_verify')).toBe('Automated checks')
     expect(humanDecision('implement_spawn')).toBe('Implement spawn')
     expect(humanDecision('pr_merged')).toBe('PR merged')
@@ -59,7 +60,7 @@ describe('humanDecision', () => {
       ['verify_diff_verdict', 'Code check verdict'], ['verify_blackbox_verdict', 'Behavior check verdict'], ['verify_panel_consensus', 'Panel consensus'],
       ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'], ['spawn_implement', 'Spawn build'],
       ['arena_synthesis', 'Arena synthesis'], ['gate_policy_change', 'Gate policy change'], ['override_gate', 'Human gate override'],
-      ['close_pr', 'PR closed'], ['archive_workstream', 'Workstream archived'], ['deterministic_verify', 'Automated checks']
+      ['close_pr', 'PR closed'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks']
     ]
     for (const [code, title] of titles) expect(humanDecision(code)).toBe(title)
   })
@@ -291,9 +292,9 @@ describe('evidencePills: skill eval', () => {
 })
 
 describe('evidencePills: automated checks', () => {
-  const full: Evidence = { pr_number: 9, local_layer_a: 'pass', formal_spec: { status: 'fail' }, ci_gate: { status: 'pending', policy: 'auto' }, blackbox_mode: 'layer_a_deterministic', head_sha: '0123456789', extra: 'x' }
+  const full: Evidence = { pr_number: 9, mechanical_checks: 'pass', formal_spec: { status: 'fail' }, ci_gate: { status: 'pending', policy: 'auto' }, blackbox_mode: 'mechanical_only', head_sha: '0123456789', extra: 'x' }
   test('fixed order: target, Harness, Formal, CI, Fast-path, Commit', () => {
-    expect(evidencePills(ev('deterministic_verify', full), 'a/b')).toEqual([
+    expect(evidencePills(ev('mechanical_verify', full), 'a/b')).toEqual([
       { key: 'pr_number', text: 'PR #9', href: 'https://github.com/a/b/pull/9', title: 'Open a/b#9' },
       { key: 'harness', label: 'Harness', text: 'pass', tone: 'ok', title: 'Harness pass' },
       { key: 'formal', label: 'Formal', text: 'fail', tone: 'bad', title: 'Formal Check fail' },
@@ -301,26 +302,26 @@ describe('evidencePills: automated checks', () => {
       { key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' },
       { key: 'head_sha', text: '0123456', title: 'Commit' }
     ])
-    expect(evidencePills(ev('deterministic_verify', { pr_number: 9 }), null)).toEqual([{ key: 'pr_number', text: 'PR #9', href: null, title: 'PR #9' }])
+    expect(evidencePills(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual([{ key: 'pr_number', text: 'PR #9', href: null, title: 'PR #9' }])
   })
   test('branch fallback and partial receipts', () => {
-    const b = { pr_number: 0, branch: 'f'.repeat(50), base_branch: 'main', local_layer_a: 'skipped', ci_gate: 'skipped', formal_spec: 'weird' }
-    expect(evidencePills(ev('deterministic_verify', b), 'a/b')).toEqual([
+    const b = { pr_number: 0, branch: 'f'.repeat(50), base_branch: 'main', mechanical_checks: 'skipped', ci_gate: 'skipped', formal_spec: 'weird' }
+    expect(evidencePills(ev('mechanical_verify', b), 'a/b')).toEqual([
       { key: 'branch', text: `${'f'.repeat(48)} → main`, title: `Branch ${'f'.repeat(50)} → main` },
       { key: 'harness', label: 'Harness', text: 'skipped', tone: 'muted', title: 'Harness skipped' },
       { key: 'ci', label: 'CI', text: 'skipped', tone: 'muted', title: 'GitHub CI skipped' }
     ])
-    expect(evidencePills(ev('deterministic_verify', { branch: 'f', base_branch: 5 }), null)).toEqual([{ key: 'branch', text: 'f', title: 'Branch f' }])
-    expect(evidencePills(ev('deterministic_verify', { pr_number: '3', branch: 'f' }), null)).toEqual([{ key: 'pr_number', text: 'PR #3', href: null, title: 'PR #3' }])
-    expect(evidencePills(ev('deterministic_verify', { pr_number: -1, branch: '' }), null)).toEqual([])
-    expect(evidencePills(ev('deterministic_verify', { pr_number: 1.5, branch: 5 }), null)).toEqual([])
-    expect(evidencePills(ev('deterministic_verify', { blackbox_mode: 'other', head_sha: 5 }), null)).toEqual([])
-    expect(evidencePills(ev('deterministic_verify', { head_sha: '' }), null)).toEqual([])
+    expect(evidencePills(ev('mechanical_verify', { branch: 'f', base_branch: 5 }), null)).toEqual([{ key: 'branch', text: 'f', title: 'Branch f' }])
+    expect(evidencePills(ev('mechanical_verify', { pr_number: '3', branch: 'f' }), null)).toEqual([{ key: 'pr_number', text: 'PR #3', href: null, title: 'PR #3' }])
+    expect(evidencePills(ev('mechanical_verify', { pr_number: -1, branch: '' }), null)).toEqual([])
+    expect(evidencePills(ev('mechanical_verify', { pr_number: 1.5, branch: 5 }), null)).toEqual([])
+    expect(evidencePills(ev('mechanical_verify', { blackbox_mode: 'other', head_sha: 5 }), null)).toEqual([])
+    expect(evidencePills(ev('mechanical_verify', { head_sha: '' }), null)).toEqual([])
   })
   test('CI pre-gate suffix only with a status and a known policy', () => {
-    expect(evidencePills(ev('deterministic_verify', { ci_gate: { status: 'pass', policy: 'bogus' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'pass', tone: 'ok', title: 'GitHub CI pass' }])
-    expect(evidencePills(ev('deterministic_verify', { ci_gate: { status: 'fail', policy: 'never' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'fail', tone: 'bad', title: 'GitHub CI fail · CI pre-gate never' }])
-    expect(evidencePills(ev('deterministic_verify', { ci_gate: { policy: 'auto' } }), null)).toEqual([])
+    expect(evidencePills(ev('mechanical_verify', { ci_gate: { status: 'pass', policy: 'bogus' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'pass', tone: 'ok', title: 'GitHub CI pass' }])
+    expect(evidencePills(ev('mechanical_verify', { ci_gate: { status: 'fail', policy: 'never' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'fail', tone: 'bad', title: 'GitHub CI fail · CI pre-gate never' }])
+    expect(evidencePills(ev('mechanical_verify', { ci_gate: { policy: 'auto' } }), null)).toEqual([])
   })
 })
 
@@ -346,14 +347,14 @@ describe('scanEvidence', () => {
     expect(scanEvidence(null, null)).toEqual({ top: [], more: 0 })
   })
   test('automated checks keep their fixed order with one extra slot', () => {
-    const d = ev('deterministic_verify', { pr_number: 9, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: 'pass', blackbox_mode: 'layer_a_deterministic', head_sha: 'abc' })
+    const d = ev('mechanical_verify', { pr_number: 9, mechanical_checks: 'pass', formal_spec: 'pass', ci_gate: 'pass', blackbox_mode: 'mechanical_only', head_sha: 'abc' })
     const s = scanEvidence(d, null)
     expect(s.top.map(p => p.key)).toEqual(['pr_number', 'harness', 'formal', 'ci'])
     expect(s.more).toBe(2)
     const s2 = scanEvidence(d, null, 2)
     expect(s2.top.map(p => p.key)).toEqual(['pr_number', 'harness', 'formal'])
     expect(s2.more).toBe(3)
-    expect(scanEvidence(ev('deterministic_verify', { pr_number: 9 }), null)).toEqual({ top: [{ key: 'pr_number', text: 'PR #9', href: null, title: 'PR #9' }], more: 0 })
+    expect(scanEvidence(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual({ top: [{ key: 'pr_number', text: 'PR #9', href: null, title: 'PR #9' }], more: 0 })
   })
 })
 
@@ -776,5 +777,27 @@ describe('designApprovalState', () => {
     expect(designApprovalState({ ...card, created_at: null }, [impl(null)], [])).toBeNull()
     expect(designApprovalState(card, [impl(null)], [])).toBe('awaiting')
     expect(designApprovalState(card, [impl(200)], [row('ap', 'approve_design', '2026-01-01T00:00:00Z')])).toBe('approved')
+  })
+})
+
+describe('historical deterministic_verify rows', () => {
+  const LEGACY_KEYS: Readonly<Record<string, string>> = { mechanical_checks: 'local_layer_a' }
+  const legacy = (e: Evidence): Evidence => Object.fromEntries(Object.entries(e).map(([k, v]) => [LEGACY_KEYS[k] ?? k, v === 'mechanical_only' ? 'layer_a_deterministic' : v]))
+  const receipts: Evidence[] = [
+    { pr_number: 9, mechanical_checks: 'pass', formal_spec: { status: 'fail' }, ci_gate: { status: 'pending', policy: 'auto' }, blackbox_mode: 'mechanical_only', head_sha: '0123456789', extra: 'x' },
+    { branch: 'feat', base_branch: 'main', mechanical_checks: { status: 'fail', repo_clean: false }, ci_gate: 'skipped' }
+  ]
+  test('pills and scan evidence match the canonical mechanical_verify rows exactly', () => {
+    for (const e of receipts) {
+      expect(evidencePills(ev('deterministic_verify', legacy(e)), 'a/b')).toEqual(evidencePills(ev('mechanical_verify', e), 'a/b'))
+      expect(scanEvidence(ev('deterministic_verify', legacy(e)), null)).toEqual(scanEvidence(ev('mechanical_verify', e), null))
+    }
+    expect(evidencePills(ev('deterministic_verify', { blackbox_mode: 'layer_a_and_b' }), null)).toEqual([])
+  })
+  test('a present canonical mechanical_checks wins over local_layer_a, even when malformed', () => {
+    const harness = (e: Evidence) => evidencePills(ev('mechanical_verify', e), null).filter(p => p.key === 'harness').map(p => p.text)
+    expect(harness({ mechanical_checks: 'fail', local_layer_a: 'pass' })).toEqual(['fail'])
+    expect(harness({ mechanical_checks: null, local_layer_a: 'pass' })).toEqual([])
+    expect(harness({ local_layer_a: { status: 'skipped' } })).toEqual(['skipped'])
   })
 })

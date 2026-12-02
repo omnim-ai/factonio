@@ -49,7 +49,7 @@ export interface SidebarUi {
   setTrailOpen: (next: OpenMap) => void
   workstreams: CardsPayload['workstreams'] | undefined
   arenas: CardsPayload['arenas'] | undefined
-  /** The 1s live-timer clock (ms since epoch) for Automated Checks timers. */
+  /** The 1s live-timer clock (ms since epoch) for Mechanical Verification timers. */
   nowMs: number
 }
 

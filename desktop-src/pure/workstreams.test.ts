@@ -541,22 +541,22 @@ describe('partitionWorkstreamUnits', () => {
     expect(ids(partitionWorkstreamUnits(cards, null, {}, [], null).units[0]?.visible ?? [])).toEqual(['i1', 'vd', 'vb'])
   })
   test('pre-verify: a finished Build alone reads Queued, Verifying while live checks run, never Passed', () => {
-    const LIVE = { target_mode: 'pr', pr_number: 7, repo_slug: 'acme-api', live: true, status: 'running', ok: false, harness_present: true, ts: '2027-01-01T00:00:00Z', started_at: '2027-01-01T00:00:00Z', local_layer_a: 'running', formal_spec: 'queued', ci_gate: { status: 'queued' }, gate_loosening: false }
+    const LIVE = { target_mode: 'pr', pr_number: 7, repo_slug: 'acme-api', live: true, status: 'running', ok: false, harness_present: true, ts: '2027-01-01T00:00:00Z', started_at: '2027-01-01T00:00:00Z', mechanical_checks: 'running', formal_spec: 'queued', ci_gate: { status: 'queued' }, gate_loosening: false }
     const pre = unitOf([i1])
     expect(statusOf(pre)).toEqual(['queued', undefined, 'Queued', 'awaiting verify', false])
     expect(pre.checks).toBeNull()
-    const live = unitOf([i1], { deterministic_gates: [LIVE] })
+    const live = unitOf([i1], { mechanical_verifications: [LIVE] })
     expect(statusOf(live)).toEqual(['running', 'info', 'Verifying', 'running mechanical verification', false])
     expect([live.checks?.live, live.checks?.status, live.checks?.blocked, live.flow.diff, live.flow.bb]).toEqual([true, 'running', false, 'pending', 'pending'])
     // a merged unit stays Merged even with a stale live entry; verified units still pass
-    expect(statusOf(unitOf([i1], { merged_prs: [7], deterministic_gates: [LIVE] }))).toEqual(['merged', 'ok', 'Merged', 'merged', true])
+    expect(statusOf(unitOf([i1], { merged_prs: [7], mechanical_verifications: [LIVE] }))).toEqual(['merged', 'ok', 'Merged', 'merged', true])
     // ...and its workstream stays completed (never reopened as active by the stale live gate)
-    expect(effectiveWsState([i1], { merged_prs: [7], deterministic_gates: [LIVE] }, [])).toBe('completed')
-    expect(effectiveWsState([i1], { merged_prs: [8], deterministic_gates: [LIVE] }, [])).toBe('active')
+    expect(effectiveWsState([i1], { merged_prs: [7], mechanical_verifications: [LIVE] }, [])).toBe('completed')
+    expect(effectiveWsState([i1], { merged_prs: [8], mechanical_verifications: [LIVE] }, [])).toBe('active')
     expect(statusOf(unitOf([i1, vd(), vb()]))).toEqual(['done', 'ok', 'Passed', 'passed', true])
     expect(statusOf(unitOf([i1, vd()]))).toEqual(['done', 'ok', 'Passed', 'passed', true])
     // a non-live `running` status fails closed to a held pending receipt, never Verifying
-    const notLive = unitOf([i1], { deterministic_gates: [{ ...LIVE, live: false }] })
+    const notLive = unitOf([i1], { mechanical_verifications: [{ ...LIVE, live: false }] })
     expect([notLive.checks?.live, notLive.checks?.status, notLive.badge]).toEqual([false, 'pending', 'Waiting on CI'])
     // verify cards of an older round do not verify the new Retry round; its Retry rail stays active
     const i2 = C({ id: 'i2', phase: 'implement', status: 'done', created_at: 9, pr: PR, parents: ['i1'] })
@@ -564,11 +564,11 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(retry)).toEqual(['queued', undefined, 'Queued', 'awaiting verify', false])
     expect([retry.flow.fixLoop.state, retry.flow.retry?.state]).toEqual(['active', 'active'])
     // a running live check on an otherwise passing unit keeps it incomplete; a pending panel reads Verifying
-    expect(statusOf(unitOf([i1, vd(), vb()], { deterministic_gates: [LIVE] }))).toEqual(['running', 'info', 'Verifying', 'running mechanical verification', false])
-    expect(unitOf([i1, vd({ panel_id: 'P' })], { deterministic_gates: [LIVE] }, [panel('P', 'pending')]).badge).toBe('Verifying')
+    expect(statusOf(unitOf([i1, vd(), vb()], { mechanical_verifications: [LIVE] }))).toEqual(['running', 'info', 'Verifying', 'running mechanical verification', false])
+    expect(unitOf([i1, vd({ panel_id: 'P' })], { mechanical_verifications: [LIVE] }, [panel('P', 'pending')]).badge).toBe('Verifying')
     expect(unitOf([i1, vd({ panel_id: 'P' })], {}, [panel('P', 'pending')]).badge).toBe('Pending')
     // a running card still wins over a live check
-    expect(unitOf([C({ ...i1, status: 'running' })], { deterministic_gates: [LIVE] }).badge).toBe('Building')
+    expect(unitOf([C({ ...i1, status: 'running' })], { mechanical_verifications: [LIVE] }).badge).toBe('Building')
   })
   test('merged, rejected, retried and running PR units', () => {
     const merged = partitionWorkstreamUnits([i1, vd(), vb()], null, { merged_prs: [7], max_fix_rounds: 3 }, [], null)
@@ -611,33 +611,33 @@ describe('partitionWorkstreamUnits', () => {
   })
   const gate = (o: Record<string, unknown>) => ({ target_mode: 'pr', pr_number: 7, repo: 'acme/api', harness_present: true, ...o })
   test('Mechanical Verification holds an otherwise passing unit', () => {
-    const fail = unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'fail' })] })
+    const fail = unitOf([i1, vd(), vb()], { mechanical_verifications: [gate({ status: 'fail' })] })
     expect(statusOf(fail)).toEqual(['attention', 'bad', 'Blocked', 'mechanical verification blocked', false])
     expect([fail.checks?.status, fail.flow.checks]).toEqual(['fail', 'fail'])
-    const pend = partitionWorkstreamUnits([i1, vd(), vb()], null, { deterministic_gates: [gate({ status: 'pending' })] }, [], null)
+    const pend = partitionWorkstreamUnits([i1, vd(), vb()], null, { mechanical_verifications: [gate({ status: 'pending' })] }, [], null)
     expect(statusOf(pend.units[0] as Unit)).toEqual(['gate_wait', 'warn', 'Waiting on CI', 'waiting on GitHub CI', false])
     expect(pend.summaryText).toBe('1 PR · 1 active')
-    const ok = unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'pass' })] })
+    const ok = unitOf([i1, vd(), vb()], { mechanical_verifications: [gate({ status: 'pass' })] })
     expect(statusOf(ok)).toEqual(['done', 'ok', 'Passed', 'passed', true])
-    const mergedFail = unitOf([i1, vd(), vb()], { merged_prs: [7], deterministic_gates: [gate({ status: 'fail' })] })
+    const mergedFail = unitOf([i1, vd(), vb()], { merged_prs: [7], mechanical_verifications: [gate({ status: 'fail' })] })
     expect(statusOf(mergedFail)).toEqual(['merged', 'ok', 'Merged', 'merged', true])
-    expect(unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'fail', repo: 'acme/web' })] }).checks).toBeNull()
+    expect(unitOf([i1, vd(), vb()], { mechanical_verifications: [gate({ status: 'fail', repo: 'acme/web' })] }).checks).toBeNull()
   })
   test('Mechanical Verification alone lifts an all-done workstream: fail needs action, pending stays active', () => {
     const only = [i1]
     const lifted = (meta: unknown) => effectiveWsState(only, meta, [])
     expect(wsState(only)).toBe('completed')
-    expect(lifted({ deterministic_gates: [gate({ status: 'fail' })] })).toBe('attention')
-    expect(lifted({ deterministic_gates: [gate({ status: 'pending' })] })).toBe('active')
+    expect(lifted({ mechanical_verifications: [gate({ status: 'fail' })] })).toBe('attention')
+    expect(lifted({ mechanical_verifications: [gate({ status: 'pending' })] })).toBe('active')
     // A Build-only round awaits verification (pre-verify `Queued`): it stays active until verified or merged.
-    for (const meta of [{}, { deterministic_gates: [gate({ status: 'pass' })] }]) {
+    for (const meta of [{}, { mechanical_verifications: [gate({ status: 'pass' })] }]) {
       expect(lifted(meta)).toBe('active')
       expect(effectiveWsState([i1, vd(), vb()], meta, [])).toBe('completed')
     }
-    expect(lifted({ merged_prs: [7], deterministic_gates: [gate({ status: 'fail' })] })).toBe('completed')
+    expect(lifted({ merged_prs: [7], mechanical_verifications: [gate({ status: 'fail' })] })).toBe('completed')
     // A workstream that is not all done keeps its card-derived state.
     const running = [C({ ...i1, status: 'running' })]
-    expect(effectiveWsState(running, { deterministic_gates: [gate({ status: 'fail' })] }, [])).toBe('active')
+    expect(effectiveWsState(running, { mechanical_verifications: [gate({ status: 'fail' })] }, [])).toBe('active')
   })
   test('panel holds rank reject > inconclusive > pending', () => {
     const cards = [i1, vd({ panel_id: 'P' }), vd({ id: 'vd2', panel_id: 'P' }), vb({ panel_id: 'Q' })]
@@ -680,7 +680,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(p.summary).toEqual([{ text: '1 local branch' }, { text: 'verified' }])
     const unverified = unitOf([il, lv('ld', 'verify-diff')])
     expect([unverified.publishIds, unverified.state]).toEqual([[], 'done'])
-    const pending = unitOf([il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], { deterministic_gates: [{ target_mode: 'local', branch: 'feat/x', repo: 'acme/api', status: 'pending', harness_present: true }] })
+    const pending = unitOf([il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], { mechanical_verifications: [{ target_mode: 'local', branch: 'feat/x', repo: 'acme/api', status: 'pending', harness_present: true }] })
     expect([pending.state, pending.checks?.status, pending.flow.gate.state]).toEqual(['human', 'pending', 'pending'])
   })
   test('pre-PR, unlinked, multiple units and summaries', () => {

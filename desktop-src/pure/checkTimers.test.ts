@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import { SLOW_CAP_S, SLOW_DEFAULT_S, checkTimer, durationOrNull, elapsedSeconds, hasLiveChecks, isSlowCheck, isoOrNull, slowThresholdS, timeoutOrNull } from './checkTimers'
+import { SLOW_CAP_S, SLOW_DEFAULT_S, checkTimer, durationOrNull, elapsedSeconds, hasLiveChecks, isSlowCheck, isoOrNull, slowThresholdS, timeoutOrNull, workstreamMechanicalVerifications } from './checkTimers'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1120, numRuns: 100 } as const
@@ -83,20 +83,20 @@ describe('slow-running threshold', () => {
 })
 
 describe('hasLiveChecks', () => {
-  const ws = (gates: unknown) => ({ t: { deterministic_gates: gates } })
+  const ws = (gates: unknown) => ({ t: { mechanical_verifications: gates } })
   test('true only for a live running gate', () => {
     expect(hasLiveChecks(ws([{ live: true, status: 'running' }]))).toBe(true)
-    expect(hasLiveChecks({ a: { deterministic_gates: [] }, b: { deterministic_gates: [{ live: false }, { live: true, status: 'running' }] } })).toBe(true)
+    expect(hasLiveChecks({ a: { mechanical_verifications: [] }, b: { mechanical_verifications: [{ live: false }, { live: true, status: 'running' }] } })).toBe(true)
     for (const g of [{ live: true, status: 'pass' }, { live: 'true', status: 'running' }, { status: 'running' }, null, 'x', [{ live: true, status: 'running' }]]) expect(hasLiveChecks(ws([g]))).toBe(false)
-    for (const w of [null, undefined, [], 'x', 5, { t: null }, { t: { deterministic_gates: 'x' } }, ws({ live: true, status: 'running' })]) expect(hasLiveChecks(w)).toBe(false)
+    for (const w of [null, undefined, [], 'x', 5, { t: null }, { t: { mechanical_verifications: 'x' } }, ws({ live: true, status: 'running' })]) expect(hasLiveChecks(w)).toBe(false)
   })
   test('a stale live gate of an already-merged PR never keeps the ticker running', () => {
     const LIVE = { live: true, status: 'running', pr_number: 7, repo_slug: 'acme-api' }
-    const merged = (m: unknown, g: unknown = LIVE) => hasLiveChecks({ t: { merged_prs: m, deterministic_gates: [g] } })
+    const merged = (m: unknown, g: unknown = LIVE) => hasLiveChecks({ t: { merged_prs: m, mechanical_verifications: [g] } })
     for (const m of [[7], [{ number: 7 }], [{ number: 7, repo: 'acme/api' }], [{ number: 7, repo: 'Acme-API' }], [8, 7]]) expect(merged(m)).toBe(false)
     for (const m of [[], [8], ['7'], [{ number: 8 }], [{ number: '7' }], [{ number: 7, repo: 'acme/web' }], 'x', null, [null]]) expect(merged(m)).toBe(true)
     // the merge only silences its own gate: a sibling's live run (or a branch gate) still ticks
-    expect(hasLiveChecks({ t: { merged_prs: [7], deterministic_gates: [LIVE, { ...LIVE, pr_number: 8 }] } })).toBe(true)
+    expect(hasLiveChecks({ t: { merged_prs: [7], mechanical_verifications: [LIVE, { ...LIVE, pr_number: 8 }] } })).toBe(true)
     expect(merged([7], { live: true, status: 'running', branch: 'feat' })).toBe(true)
     expect(merged([7], { live: true, status: 'running', pr_number: 7, repo: 'acme/api' })).toBe(false)
     expect(merged([{ number: 7, repo: 'acme/api' }], { live: true, status: 'running', pr_number: 7, repo: 'acme/web', repo_slug: 'acme-api' })).toBe(false)
@@ -117,5 +117,20 @@ describe('checkTimer', () => {
     expect(checkTimer(t(S0, 600), 'fail', T + 9e6, 1)).toEqual({ text: '10m 0s', slow: false })
     expect(checkTimer(t(null, null), 'pass', T)).toEqual({ text: null, slow: false })
     expect(checkTimer(t(null, null), 'pending', T)).toEqual({ text: null, slow: false })
+  })
+})
+
+describe('workstreamMechanicalVerifications', () => {
+  const G = [{ live: true, status: 'running' }]
+  test('reads mechanical_verifications, else the historical deterministic_gates (presence-checked)', () => {
+    expect(workstreamMechanicalVerifications({ mechanical_verifications: G, deterministic_gates: [] })).toBe(G)
+    expect(workstreamMechanicalVerifications({ deterministic_gates: G })).toBe(G)
+    expect(workstreamMechanicalVerifications({ mechanical_verifications: null, deterministic_gates: G })).toBeNull()
+    expect(workstreamMechanicalVerifications(Object.create({ deterministic_gates: G }))).toBeUndefined()
+    for (const m of [null, undefined, 'x', 5, {}]) expect(workstreamMechanicalVerifications(m)).toBeUndefined()
+  })
+  test('hasLiveChecks sees live runs on historical workstream payloads only when the canonical key is absent', () => {
+    expect(hasLiveChecks({ t: { deterministic_gates: G } })).toBe(true)
+    expect(hasLiveChecks({ t: { mechanical_verifications: [], deterministic_gates: G } })).toBe(false)
   })
 })

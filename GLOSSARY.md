@@ -71,7 +71,7 @@ The **Phase** that writes code and tests for one **Unit** inside an isolated **W
 _Avoid_: Implement, implementation, coding
 
 **Verify**:
-The **Phase** that judges a **Unit** through isolated **Code Check** and **Behavior Check** passes, plus **Formal Check** upkeep when formal models exist.
+The **Phase** that judges a **Unit** through **Mechanical Verification** and then **AI Verification** (isolated **Code Check** and **Behavior Check** passes), plus **Formal Check** upkeep when formal models exist.
 _Avoid_: QA, testing phase
 
 **Specification**:
@@ -92,12 +92,28 @@ _Avoid_: Isolation boundary, blind wall
 
 ### Verification and quality
 
+**Mechanical Verification**:
+The deterministic first stage of **Verify** that runs the **Harness**, **Formal Check** sync, and the CI pre-gate on the exact commit of a **Unit**, and holds **AI Verification** until it passes.
+_Avoid_: Phase 3a, Deterministic Gate, Automated Checks
+
+**AI Verification**:
+The model-judged second stage of **Verify**: the **Code Check** and **Behavior Check** pair, or a **Verification Panel**, that starts only after **Mechanical Verification** passes.
+_Avoid_: Phase 3b
+
+**Mechanical Checks**:
+The deterministic part of a **Behavior Check** that runs the **Harness** and hidden verification scripts without model judgment.
+_Avoid_: Layer A, Black-Box Layer A
+
+**Exploratory Checks**:
+The model-driven part of a **Behavior Check** that exercises the running product against the **Acceptance Contract** and **Holdouts** after the **Mechanical Checks**.
+_Avoid_: Layer B
+
 **Code Check**:
-The **Verify** pass that inspects code changes against the **Specification** and blocks **Gate Loosening**. It stays blind to **Holdouts** and the **Harness**.
+The **AI Verification** pass that inspects code changes against the **Specification** and blocks **Gate Loosening**. It stays blind to **Holdouts** and the **Harness**.
 _Avoid_: Diff check, white-box check, code review
 
 **Behavior Check**:
-The **Verify** pass that tests the output of a **Unit** against the **Acceptance Contract**, **Holdouts**, and the **Harness**. It stays blind to source code and diffs.
+The **AI Verification** pass that tests the output of a **Unit** against the **Acceptance Contract**, **Holdouts**, and the **Harness** through **Mechanical Checks** and then **Exploratory Checks**. It stays blind to source code and diffs.
 _Avoid_: Black-box check, QA, acceptance test
 
 **Formal Check**:
@@ -121,7 +137,7 @@ An opt-in contest where multiple model vendors produce competing **Define** or *
 _Avoid_: Bake-off, tournament, ensemble
 
 **Harness**:
-A **Repository**'s committed playbook and executable checks that launch, exercise, and guard the product during **Behavior Check** and **Build**.
+A **Repository**'s committed playbook and executable checks that launch, exercise, and guard the product during **Mechanical Verification**, **Behavior Check**, and **Build**.
 _Avoid_: Test suite, verify playbook
 
 **Gate Loosening**:

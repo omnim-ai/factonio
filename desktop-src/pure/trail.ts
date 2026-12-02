@@ -1,6 +1,6 @@
 import type { AuditFindingView, Card, AuditSummary, DecisionDraft, DecisionDraftErrors, Evidence, EvidencePill, HumanDecisionBody, LooseDecisionDraft, SupersessionChainView, TrailDayGroup, TrailDecision, TrailFilters, TrailFold, TrailListItem } from '../types/domain'
-import { GH_SLUG, barrierStr, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout } from './barrier'
-import { isCheckStatus, isCiPreGate, statusOf } from './checks'
+import { GH_SLUG, barrierStr, canonicalField, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout } from './barrier'
+import { isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, statusOf } from './checks'
 import { ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, TENANT_SLUG_RE, TIER1_RESULTS, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
 import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, normalizeWirePhase, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
 
@@ -19,7 +19,7 @@ const DECISION_TITLES: Readonly<Record<string, string>> = {
   harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_implement: 'Spawn build',
   arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override',
   close_pr: 'PR closed', archive_workstream: 'Workstream archived',
-  deterministic_verify: 'Automated checks'
+  mechanical_verify: 'Automated checks', deterministic_verify: 'Automated checks'
 }
 
 // "pr_merged" -> "PR merged"
@@ -237,7 +237,7 @@ function otherEvidencePills(e: Evidence, used: Set<string>, out: EvidencePill[])
   }
 }
 
-// `deterministic_verify` (Automated checks) pills, in order: PR or branch → base, Harness, Formal, CI,
+// `mechanical_verify` (Automated checks) pills, in order: PR or branch → base, Harness, Formal, CI,
 // Fast-path, short SHA. Only enums and the target reach a pill; the receipt's objects never fall through.
 const AC_TONE: Readonly<Record<string, string>> = { pass: 'ok', fail: 'bad', pending: 'warn', skipped: 'muted' }
 
@@ -262,14 +262,14 @@ const acCiPolicy = (e: Evidence) => {
   return statusOf(e.ci_gate) !== undefined && isCiPreGate(policy) ? ` · CI pre-gate ${policy}` : ''
 }
 
-function automatedChecksPills(e: Evidence, gh: string | null | undefined): EvidencePill[] {
+function mechanicalVerifyPills(e: Evidence, gh: string | null | undefined): EvidencePill[] {
   const out = [
     acTargetPill(e, gh),
-    acStatusPill('harness', 'Harness', 'Harness', e.local_layer_a),
+    acStatusPill('harness', 'Harness', 'Harness', canonicalField(e, 'mechanical_checks', 'local_layer_a')),
     acStatusPill('formal', 'Formal', 'Formal Check', e.formal_spec),
     acStatusPill('ci', 'CI', 'GitHub CI', e.ci_gate, acCiPolicy(e))
   ].filter((p): p is EvidencePill => !!p)
-  if (e.blackbox_mode === 'layer_a_deterministic') out.push({ key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' })
+  if (isMechanicalOnlyMode(e.blackbox_mode)) out.push({ key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' })
   if (typeof e.head_sha === 'string' && e.head_sha) out.push({ key: 'head_sha', text: e.head_sha.slice(0, 7), title: 'Commit' })
   return out
 }
@@ -277,7 +277,7 @@ function automatedChecksPills(e: Evidence, gh: string | null | undefined): Evide
 // Ordered evidence pills: { key, text, label?, tone?, href?, title }.
 export function evidencePills(d: Decision, gh: string | null | undefined): EvidencePill[] {
   const e = safeEvidence(decisionEvidence(d))
-  if (d?.decision === 'deterministic_verify') return automatedChecksPills(e, gh)
+  if (isMechanicalVerifyDecision(d?.decision)) return mechanicalVerifyPills(e, gh)
   const out: EvidencePill[] = []
   deliveryPills(e, gh, out)
   signalPills(e, out)
@@ -531,7 +531,7 @@ const scanRank = (key: string) => {
 export function scanEvidence(d: Decision, gh: string | null | undefined, max = 3): { top: EvidencePill[]; more: number } {
   const pills = evidencePills(d, gh)
   // Automated checks keep their fixed order: the target plus Harness, Formal and CI stay visible.
-  if (d?.decision === 'deterministic_verify') return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) }
+  if (isMechanicalVerifyDecision(d?.decision)) return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) }
   const ranked = [...pills].sort((a, b) => scanRank(a.key) - scanRank(b.key))
   const top = ranked.slice(0, max)
   const covered = new Set(top.map(p => p.key))

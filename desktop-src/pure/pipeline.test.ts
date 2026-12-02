@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { UnitChecks, UnitFlow, UnitRetry } from '../types/domain'
-import { BUILD_WORD, CK_ICON, CK_SHIELD_MARK, CK_SR, CK_WORD, PILLAR_WORD, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, wordOf, flowAria, gateNodeView, isFailingRatio, isStageRunning, parseRatio, pipelineChecks, retryPill, retryTitle, verifyWord } from './pipeline'
+import { BUILD_WORD, CK_ICON, CK_SHIELD_MARK, CK_SR, CK_WORD, CHECK_GROUP_WORD, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, wordOf, flowAria, gateNodeView, isFailingRatio, isStageRunning, parseRatio, pipelineChecks, retryPill, retryTitle, verifyWord } from './pipeline'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1104, numRuns: 100 } as const
@@ -24,7 +24,7 @@ describe('word tables', () => {
   test('are pinned exactly', () => {
     expect(VF_WORD).toEqual({ done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive' })
     expect(BUILD_WORD).toEqual({ done: 'Done', running: 'Running', attention: 'Blocked', needs_input: 'Needs reply', queued: 'Queued', pending: 'Queued' })
-    expect(PILLAR_WORD).toEqual({ pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
+    expect(CHECK_GROUP_WORD).toEqual({ pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
     expect(VF_ICON).toEqual({ done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring', running: 'ring' })
     expect(CK_WORD).toEqual({ pass: 'Passed', fail: 'Blocked', pending: 'Running', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
     expect(CK_ICON).toEqual({ pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring' })

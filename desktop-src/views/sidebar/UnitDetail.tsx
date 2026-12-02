@@ -7,7 +7,7 @@ import { PrLink } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import { domToken } from '../../pure/barrier'
 import { posInt } from '../../pure/cards'
-import { blockingCheckPillar, checkPillarRows, displayUnitChecks } from '../../pure/checks'
+import { blockingCheckGroup, checkGroupRows, displayUnitChecks } from '../../pure/checks'
 import { checkTimer } from '../../pure/checkTimers'
 import type { CheckTimerView } from '../../pure/checkTimers'
 import { BUILD_WORD, CK_ICON, CK_SR, VF_WORD, checksWord, gateNodeView, retryTitle, wordOf } from '../../pure/pipeline'
@@ -17,7 +17,7 @@ import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pur
 import { panelAttentionSummary, unitGateSummary } from '../../pure/summaries'
 import { spotlightCardTitle } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
-import type { Card, CheckHook, CheckPillarRow, UnitChecks, WorkstreamMeta } from '../../types/domain'
+import type { Card, CheckHook, CheckGroupRow, UnitChecks, WorkstreamMeta } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
 import { PanelStrip } from './PanelStrip'
 import { RoundHistoryGroup } from './RoundHistoryGroup'
@@ -100,27 +100,27 @@ function heldCallout(key: string, c: UnitChecks, lead: string, reason: string | 
   </div>
 }
 
-// An expanded pillar shows its `Held` callout when it blocks the checks, else its one-line summary.
-const pillarBody = (row: CheckPillarRow, c: UnitChecks, id: string) =>
+// An expanded check group shows its `Held` callout when it blocks the checks, else its one-line summary.
+const checkGroupBody = (row: CheckGroupRow, c: UnitChecks, id: string) =>
   row.heldLead ? heldCallout('held', c, row.heldLead, row.heldReason, id) : <p key="s" className="fc-vf-ck-row-sub" id={id}>{row.detail}</p>
 
 const slowAttr = (t: CheckTimerView) => (t.slow ? 'true' : undefined)
 
 const slowCue = (t: CheckTimerView) => (t.slow ? <span key="slow" className="fc-vf-slow-cue">{'Slow'}</span> : null)
 
-// `5/7 · 2m 18s`: the pillar value and, when timed, its live / final duration.
-function rowValue(row: CheckPillarRow, t: CheckTimerView) {
+// `5/7 · 2m 18s`: the check group value and, when timed, its live / final duration.
+function rowValue(row: CheckGroupRow, t: CheckTimerView) {
   return <span key="v" className="fc-vf-ck-row-val">
     {row.value}
     {t.text ? [<span key="sep" className="fc-vf-ck-sep" aria-hidden="true">{' · '}</span>, <span key="d" className="fc-vf-ck-dur">{t.text}</span>] : null}
   </span>
 }
 
-function PillarRow({ id, row, c, open, onToggle, nowMs }: { id: string; row: CheckPillarRow; c: UnitChecks; open: boolean; onToggle: () => void; nowMs: number }) {
+function CheckGroupRowView({ id, row, c, open, onToggle, nowMs }: { id: string; row: CheckGroupRow; c: UnitChecks; open: boolean; onToggle: () => void; nowMs: number }) {
   const subId = `${id}-${row.key}`
   const t = checkTimer(c[row.key], row.state, nowMs)
   return <li className="fc-vf-ck-row" data-check={row.key} data-state={row.state} data-tone={row.tone} data-slow={slowAttr(t)}>
-    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-pillar" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
+    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-group" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
       <SbIcon key="i" name={wordOf(CK_ICON, row.state) ?? 'dash'} />
       <span key="m" className="fc-vf-ck-row-main">
         <span key="n" className="fc-vf-ck-row-name">{row.label}</span>
@@ -129,7 +129,7 @@ function PillarRow({ id, row, c, open, onToggle, nowMs }: { id: string; row: Che
       </span>
       <Icon key="c" name="chev" className="fc-sb-chev" />
     </button>
-    {open ? pillarBody(row, c, subId) : null}
+    {open ? checkGroupBody(row, c, subId) : null}
   </li>
 }
 
@@ -155,20 +155,20 @@ function hookList(c: UnitChecks, nowMs: number) {
   </div>
 }
 
-// Harness · Formal Check · GitHub CI disclosure rows; the blocking pillar starts expanded and carries the
-// `Held` callout. Blocked checks with no single blocking pillar fall back to one stage-level callout.
+// Harness · Formal Check · GitHub CI disclosure rows; the blocking check group starts expanded and carries the
+// `Held` callout. Blocked checks with no single blocking check group fall back to one stage-level callout.
 // The per-hook list follows whenever the run reported hooks.
 function ChecksBreakdown({ id, c, nowMs }: { id: string; c: UnitChecks; nowMs: number }) {
   const [choice, setChoice] = useState<Readonly<Record<string, boolean>>>({})
-  const blocking = blockingCheckPillar(c)
-  const rows = checkPillarRows(c)
+  const blocking = blockingCheckGroup(c)
+  const rows = checkGroupRows(c)
   const stageHeld = c.blocked && !blocking ? heldCallout('stage-held', c, c.lead || 'AI checks held', c.reason) : null
   const why = !c.blocked && c.lead ? <p key="why" className="fc-vf-why"><b key="b">{c.lead}</b>{c.reason ? ` · ${c.reason}` : null}</p> : null
   return <div key="ck" className="fc-vf-ck-detail">
     <ul key="rows" className="fc-vf-ck-rows" aria-label="Mechanical Verification breakdown">
       {rows.map(row => {
         const open = choice[row.key] ?? row.key === blocking
-        return <PillarRow key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} nowMs={nowMs} />
+        return <CheckGroupRowView key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} nowMs={nowMs} />
       })}
     </ul>
     {stageHeld}

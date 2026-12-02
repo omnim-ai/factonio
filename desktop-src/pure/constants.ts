@@ -7,7 +7,7 @@ export const PANE_ID = 'factonio:pane'
 
 export const CARDS_POLL_MS = 15000
 
-// While a live Automated Checks run is visible: a faster GET /cards poll and the 1s timer tick.
+// While a live Mechanical Verification run is visible: a faster GET /cards poll and the 1s timer tick.
 export const LIVE_CHECKS_POLL_MS = 3000
 
 export const LIVE_TICK_MS = 1000

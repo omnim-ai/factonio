@@ -4,6 +4,7 @@ import { copyText, openExternalUrl } from '../../api/host'
 import { Icon } from '../../components/Icons'
 import { InlineSpans } from '../../components/InlineCode'
 import { barrierStr, cardText, domSafe, stripHoldout } from '../../pure/barrier'
+import { isMechanicalVerifyDecision } from '../../pure/checks'
 import { BADGED_MODES, TIER1_RESULTS } from '../../pure/constants'
 import { type InspectorRow, inspectorRows } from '../../pure/decisions'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
@@ -165,8 +166,8 @@ export interface DecisionRowProps {
 }
 
 // Tier-1 rows get a red accent for hard failures / gate loosening, amber otherwise; other tiers none.
-// An Automated Checks receipt waiting on GitHub CI stays amber outside the Attention tier too.
-const waitingOnCi = (d: TrailDecision) => d.decision === 'deterministic_verify' && low(d.result) === 'pending'
+// A Mechanical Verification receipt waiting on GitHub CI stays amber outside the Attention tier too.
+const waitingOnCi = (d: TrailDecision) => isMechanicalVerifyDecision(d.decision) && low(d.result) === 'pending'
 
 function decisionAccent(d: TrailDecision, tier: number, findings: TrailAuditFindingView[]) {
   if (tier !== 1) return waitingOnCi(d) ? 'warn' : undefined
