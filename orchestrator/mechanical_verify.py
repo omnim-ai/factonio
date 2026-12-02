@@ -57,7 +57,7 @@ def fetch_pr_commit(repo_path: str, pr: int, sha: str, base: str) -> None:
         run_git(["fetch", "--no-tags", "origin", f"refs/pull/{pr}/head", f"+refs/heads/{base}:refs/remotes/origin/{base}"],
                 cwd=repo_path, timeout=300, capture_errors=True)
     except Exception as exc:
-        facade().logger.warning("factonio phase 3a: fetching PR #%s failed: %s", pr, exc)
+        facade().logger.warning("factonio mechanical verify: fetching PR #%s failed: %s", pr, exc)
 
 
 def safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
@@ -169,18 +169,20 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
         tenant=t["tenant"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
         pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"], unit=t["unit"],
     )
-    receipt = canonical_receipt(row["evidence"] if row is not None else {})
+    raw = row["evidence"] if row is not None else {}
+    receipt = canonical_receipt(raw)
     if row is None or mapping_or_empty(receipt).get("unit") != t["unit"]:
         return None  # defense in depth: never reuse another unit's (or an unscoped) receipt
     kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
           "base_branch": t["base_branch"]}
-    if validate_mechanical_verify_receipt(receipt, **kw, require_ci_pass=t["ci_required"])[0]:
+    # Validate the raw stored row (not its canonical view) so a stray legacy block is barrier-checked too.
+    if validate_mechanical_verify_receipt(raw, **kw, require_ci_pass=t["ci_required"])[0]:
         return str(row["id"]), receipt, False
-    if ci is None or ci["status"] != "pass" or not isinstance(receipt, Mapping):
+    if ci is None or ci["status"] != "pass" or not isinstance(raw, Mapping):
         return None
     if mapping_or_empty(receipt.get("mechanical_checks")).get("ran") is not True:
         return None  # a CI-blocked receipt never ran its local checks: run them now
-    local_only = {**receipt, "ci_gate": {**mapping_or_empty(receipt.get("ci_gate")), "status": "skipped", "ok": True}}
+    local_only = {**raw, "ci_gate": {**mapping_or_empty(raw.get("ci_gate")), "status": "skipped", "ok": True}}
     local_only.update(status="pass", ok=True)
     if not validate_mechanical_verify_receipt(local_only, **kw)[0]:
         return None

@@ -813,8 +813,17 @@ def _check_group_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
     return {group: duration_or_none(_as_mapping(block).get("duration_s")) for group, block in blocks}
 
 
+def _consistent_status(status: Any, mechanical_checks: Optional[str]) -> Any:
+    """A receipt's outer ``status``, degraded from ``pass`` unless its resolved Mechanical Checks also passed
+    (``pending`` stays ``pending``; failed, absent or malformed checks fail closed)."""
+    if status != "pass" or mechanical_checks == "pass":
+        return status
+    return "pending" if mechanical_checks == "pending" else "fail"
+
+
 def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
-    status = ev["status"]
+    mechanical_checks = _status_of(_mechanical_checks(ev))
+    status = _consistent_status(ev["status"], mechanical_checks)
     raw_ci = ev.get("ci_gate")
     ci: Mapping[str, Any] = raw_ci if isinstance(raw_ci, Mapping) else {}
     policy = ci.get("policy")
@@ -832,7 +841,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "status": status,
         "ok": status == "pass" and ev.get("ok") is True,
         "harness_present": ev.get("harness_present") is True,
-        "mechanical_checks": _status_of(_mechanical_checks(ev)),
+        "mechanical_checks": mechanical_checks,
         "mechanical_checks_failed": _mechanical_checks_failed(ev),
         "formal_spec": _status_of(ev.get("formal_spec")),
         "ci_gate": {

@@ -388,6 +388,10 @@ def _log_legacy(trail: Any, receipt: dict[str, Any]) -> dict[str, Any]:
                               result=receipt["status"])
 
 
+def _as_status(checks: Any) -> Any:
+    return checks.get("status") if isinstance(checks, dict) else None
+
+
 class TestHistoricalTrailRows(unittest.TestCase):
     """Pre-rename `trail.db` rows project to `GET /cards` exactly like canonical rows (zero drift)."""
 
@@ -430,6 +434,37 @@ class TestHistoricalTrailRows(unittest.TestCase):
                                why="mixed", evidence=mixed, result="pass")
             gate = trail.mechanical_verify_from_trail(["t1"])["t1"][0]
             self.assertEqual((gate["mechanical_checks"], gate["check_group_durations"]["harness"]), (None, None))
+
+    def test_outer_pass_never_survives_non_passing_mechanical_checks(self):
+        from factonio import trail
+
+        failed = {**MECHANICAL_CHECKS, "status": "fail", "ok": False, "doctor_ok": False}
+        bad = (None, {}, False, "pass", failed, {**MECHANICAL_CHECKS, "status": "pending"})
+        with isolated_hermes_home():
+            want: dict[int, str] = {}
+            for i, (checks, stale, decision) in enumerate(
+                    (c, s, d) for c in bad for s in (False, True) for d in ("mechanical_verify", "deterministic_verify")):
+                ev = {**_receipt(pr_number=i + 1), "mechanical_checks": checks}
+                if stale:
+                    ev["local_layer_a"] = dict(MECHANICAL_CHECKS)
+                trail.log_decision(decision, tenant="t1", repo_slug="acme-sample", phase="verify", why="tampered",
+                                   evidence=ev, result="pass")
+                want[i + 1] = "pending" if _as_status(checks) == "pending" else "fail"
+            _log_legacy(trail, _receipt(pr_number=90))
+            trail.log_decision("deterministic_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="x",
+                               evidence={**_legacy_receipt(_receipt(pr_number=91)), "local_layer_a": failed}, result="pass")
+            want[91] = "fail"
+            _log_receipt(trail, _receipt(pr_number=92))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_outer_pass"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+            for pr, status in want.items():
+                self.assertEqual((gates[pr]["status"], gates[pr]["ok"]), (status, False), (pr, gates[pr]))
+            self.assertEqual(gates[3]["mechanical_checks"], None)
+            self.assertEqual((gates[17]["mechanical_checks"], gates[17]["mechanical_checks_failed"]), ("fail", ["doctor"]))
+            for pr in (90, 92):
+                self.assertEqual((gates[pr]["status"], gates[pr]["ok"], gates[pr]["mechanical_checks"]),
+                                 ("pass", True, "pass"), pr)
 
     def test_legacy_spawn_rows_pin_the_fast_path_and_lookup_finds_legacy_receipts(self):
         from factonio import trail

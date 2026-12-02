@@ -1125,6 +1125,21 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         for bad in (None, [], "receipt"):
             self.assertEqual(canonical_receipt(bad), {})
 
+    def test_reuse_validates_the_raw_row_including_a_stray_legacy_block(self):
+        from factonio.orchestrator import mechanical_verify as mv
+        from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
+
+        t = {"tenant": "t1", "slug": "acme-sample", "target_mode": "pr", "head_sha": SHA, "pr": 7, "branch": None,
+             "base_branch": "main", "unit": None, "ci_required": False}
+        clean = {**_receipt(), "unit": None}
+        tainted = {**clean, "local_layer_a": {**MECHANICAL_CHECKS, "note": "holdout/a.py"}}
+        for ev, ci, reused in ((clean, None, True), (tainted, None, False), (tainted, {"status": "pass"}, False)):
+            with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "evidence": ev}):
+                got = mv.mv_reuse(t, ci)
+            self.assertEqual(got is not None, reused, (ev is tainted, ci))
+        kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
+        self.assertFalse(mv.validate_mechanical_verify_receipt(tainted, **kw)[0])
+
     def test_legacy_live_snapshot_check_groups_normalize_identically(self):
         from factonio.trail.live_progress import new_live_snapshot, normalize_live_snapshot, set_check_group
 
