@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import shlex
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -48,19 +49,34 @@ class StackProfile:
 
 STACK_PROFILES: tuple[StackProfile, ...] = (
     StackProfile("python", "Python", ("python",),
-                 ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile")),
-    StackProfile("js_ts", "JavaScript / TypeScript", ("node",), ("package.json", "tsconfig.json", "pnpm-workspace.yaml")),
+                 ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "Pipfile.lock", "uv.lock",
+                  "poetry.lock")),
+    StackProfile("js_ts", "JavaScript / TypeScript", ("node",),
+                 ("package.json", "tsconfig.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "yarn.lock", "bun.lock",
+                  "bun.lockb", "package-lock.json")),
     StackProfile("go", "Go", ("go",), ("go.mod", "go.work")),
     StackProfile("rust", "Rust", ("rust",), ("Cargo.toml",)),
+    StackProfile("jvm", "JVM (Java / Kotlin)", ("jvm",),
+                 ("pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")),
+    StackProfile("dotnet", ".NET", ("dotnet",), ("*.sln", "*.csproj", "*.fsproj")),
+    StackProfile("ruby", "Ruby", ("ruby",), ("Gemfile", "Gemfile.lock", "*.gemspec")),
+    StackProfile("php", "PHP", ("php",), ("composer.json", "composer.lock")),
+    StackProfile("elixir", "Elixir", ("elixir",), ("mix.exs", "mix.lock")),
+    StackProfile("cpp", "C / C++", ("cpp",), ("CMakeLists.txt", "meson.build")),
     StackProfile("generic", "Generic fallback", (), ()),
 )
+TIER2_STACKS: tuple[str, ...] = ("jvm", "dotnet", "ruby", "php", "elixir", "cpp")
+# Non-hidden `harness.schema.SKIP_DIRS` (vendored / build output): never a polyglot subproject.
+_VENDOR_DIRS = frozenset({
+    "node_modules", "venv", "env", "__pycache__", "dist", "build", "target", "vendor", "coverage", "site-packages",
+})
 
 
 @dataclass(frozen=True)
 class CapabilitySpec:
     """One detectable tool: configured when a path pattern, a declared dependency or ``probe`` matches;
-    installed when ``binary`` is on ``PATH`` or a repo-local ``installs`` path (``node_modules/...``) exists.
-    A package runner such as ``npx`` never counts as the tool itself."""
+    installed when ``binary`` is on ``PATH`` or a repo-local ``installs`` path (``node_modules/...``,
+    ``vendor/bin/...``) exists. A package runner such as ``npx`` never counts as the tool itself."""
 
     category: str
     name: str
@@ -89,6 +105,15 @@ def _has_text(key: str, needle: str) -> Callable[[Mapping[str, Any]], bool]:
 
 def _has_key(key: str, *path: str) -> Callable[[Mapping[str, Any]], bool]:
     return lambda m: _dig(m.get(key), *path) is not None
+
+
+def _mentions(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]], bool]:
+    """Case-insensitive ``needle`` in any of the pre-read manifest texts ``keys`` (build files, Gemfile, mix.exs)."""
+    return lambda m: any(needle in str(m.get(k) or "").lower() for k in keys)
+
+
+_JVM_BUILD = ("pom_xml", "gradle_build")
+_MAVEN = "mvn -B"
 
 
 CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
@@ -144,6 +169,37 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("mutation_tools", "gremlins", "go", "gremlins", "gremlins unleash", (".gremlins.yaml", ".gremlins.yml")),
     CapabilitySpec("mutation_tools", "cargo-mutants", "rust", "cargo-mutants", "cargo mutants --in-place",
                    (".cargo/mutants.toml", "mutants.toml")),
+    # Tier-2 stacks: same 7 categories; every hook scaffolded from them stays optional.
+    CapabilitySpec("code_health_tools", "spotbugs", "jvm", "mvn", f"{_MAVEN} spotbugs:check",
+                   ("spotbugs-exclude.xml",), probe=_mentions(_JVM_BUILD, "spotbugs")),
+    CapabilitySpec("code_health_tools", "checkstyle", "jvm", "mvn", f"{_MAVEN} checkstyle:check",
+                   ("checkstyle.xml", "config/checkstyle/checkstyle.xml"), probe=_mentions(_JVM_BUILD, "checkstyle")),
+    CapabilitySpec("code_health_tools", "ktlint", "jvm", "ktlint", "ktlint", probe=_mentions(_JVM_BUILD, "ktlint")),
+    CapabilitySpec("property_frameworks", "jqwik", "jvm", "mvn", f"{_MAVEN} test", probe=_mentions(_JVM_BUILD, "jqwik")),
+    CapabilitySpec("mutation_tools", "pitest", "jvm", "mvn", f"{_MAVEN} org.pitest:pitest-maven:mutationCoverage",
+                   probe=_mentions(_JVM_BUILD, "pitest")),
+    CapabilitySpec("code_health_tools", "dotnet-format", "dotnet", "dotnet", "dotnet format --verify-no-changes",
+                   (".editorconfig",)),
+    CapabilitySpec("property_frameworks", "fscheck", "dotnet", "dotnet", "dotnet test",
+                   probe=_mentions(("dotnet_proj",), "fscheck")),
+    CapabilitySpec("mutation_tools", "stryker-net", "dotnet", "dotnet-stryker", "dotnet stryker",
+                   ("stryker-config.json",), probe=_mentions(("dotnet_tools",), "dotnet-stryker")),
+    CapabilitySpec("code_health_tools", "rubocop", "ruby", "rubocop", "bundle exec rubocop", (".rubocop.yml",),
+                   probe=_mentions(("gemfile",), "rubocop")),
+    CapabilitySpec("typecheckers", "phpstan", "php", "phpstan", "vendor/bin/phpstan analyse",
+                   ("phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"), ("phpstan/phpstan",),
+                   installs=("vendor/bin/phpstan",)),
+    CapabilitySpec("typecheckers", "psalm", "php", "psalm", "vendor/bin/psalm", ("psalm.xml", "psalm.xml.dist"),
+                   ("vimeo/psalm",), installs=("vendor/bin/psalm",)),
+    CapabilitySpec("mutation_tools", "infection", "php", "infection", "vendor/bin/infection",
+                   ("infection.json", "infection.json5", "infection.json.dist", "infection.json5.dist"),
+                   ("infection/infection",), installs=("vendor/bin/infection",)),
+    CapabilitySpec("typecheckers", "dialyzer", "elixir", "mix", "mix dialyzer", probe=_mentions(("mix_exs",), "dialyxir")),
+    CapabilitySpec("code_health_tools", "credo", "elixir", "mix", "mix credo --strict", (".credo.exs",),
+                   probe=_mentions(("mix_exs",), ":credo")),
+    CapabilitySpec("code_health_tools", "clang-tidy", "cpp", "clang-tidy", "run-clang-tidy -p build", (".clang-tidy",)),
+    CapabilitySpec("code_health_tools", "cppcheck", "cpp", "cppcheck", "cppcheck --error-exitcode=1 --quiet .",
+                   (".cppcheck", "cppcheck.cfg")),
 )
 LOCAL_INSTALL_PATHS: tuple[str, ...] = tuple(sorted({p for spec in CAPABILITY_SPECS for p in spec.installs}))
 
@@ -167,10 +223,12 @@ def _strings(value: Any) -> list[str]:
 
 
 def _dependency_names(manifests: Mapping[str, Any]) -> set[str]:
-    """Lower-cased dependency names declared by pyproject, requirements, package.json, Cargo.toml and go.mod."""
+    """Lower-cased dependency names declared by pyproject, requirements, package.json, Cargo.toml, composer.json
+    and go.mod."""
     pyproject = manifests.get("pyproject") or {}
     pkg = manifests.get("package_json") or {}
     cargo = manifests.get("cargo_toml") or {}
+    composer = manifests.get("composer_json") or {}
     groups = [*(_dig(pyproject, "project", "optional-dependencies") or {}).values(),
               *(_dig(pyproject, "dependency-groups") or {}).values()]
     tables = [
@@ -178,6 +236,7 @@ def _dependency_names(manifests: Mapping[str, Any]) -> set[str]:
         _dig(pyproject, "tool", "poetry", "group", "dev", "dependencies"), *groups,
         pkg.get("dependencies"), pkg.get("devDependencies"), cargo.get("dependencies"),
         cargo.get("dev-dependencies"), _dig(cargo, "workspace", "dependencies"),
+        _dig(composer, "require"), _dig(composer, "require-dev"),
         str(manifests.get("requirements") or "").splitlines(),
     ]
     specs = [s for table in tables for s in _strings(table)]
@@ -186,12 +245,38 @@ def _dependency_names(manifests: Mapping[str, Any]) -> set[str]:
     return names
 
 
+def manifest_names(file_set: Iterable[str]) -> dict[str, set[str]]:
+    """File names by directory: ``""`` for the root plus every 1-level subdirectory that is not hidden, a
+    top-level test directory or a vendored / build-output directory."""
+    out: dict[str, set[str]] = {"": set()}
+    for rel in file_set:
+        head, sep, tail = rel.partition("/")
+        if not sep:
+            out[""].add(rel)
+        elif "/" not in tail and _is_project_dir(head):
+            out.setdefault(head, set()).add(tail)
+    return out
+
+
+def _is_project_dir(name: str) -> bool:
+    return bool(name) and name[0] not in ".-" and name not in _TEST_DIRS and name not in _VENDOR_DIRS
+
+
+def matched_manifests(profile: StackProfile, names: Iterable[str]) -> list[str]:
+    """Sorted ``names`` that are a manifest of ``profile`` (``*.ext`` patterns match by suffix)."""
+    exact = {m for m in profile.manifests if not m.startswith("*")}
+    suffixes = tuple(m[1:] for m in profile.manifests if m.startswith("*"))
+    return sorted(n for n in names if n in exact or (n.endswith(suffixes) and n not in suffixes))
+
+
 def detect_stack_profiles(stack: Iterable[str], file_set: set[str]) -> list[str]:
-    """Matched profile ids in `STACK_PROFILES` order, or ``["generic"]`` when none match."""
+    """Matched profile ids in `STACK_PROFILES` order, or ``["generic"]`` when none match: a stack token, a root
+    manifest (``*.sln`` style patterns included) or one in a 1-level project subdirectory (`manifest_names`)."""
     tokens = set(stack)
+    names = set().union(*manifest_names(file_set).values())
     matched = [
         p.id for p in STACK_PROFILES
-        if p.id != "generic" and (tokens & set(p.stack_tokens) or file_set & set(p.manifests))
+        if p.id != "generic" and (tokens & set(p.stack_tokens) or matched_manifests(p, names))
     ]
     return matched or ["generic"]
 
@@ -508,6 +593,569 @@ def discover_workspace_packages(
 
 
 # ---------------------------------------------------------------------------
+# Per-stack commands and split-folder polyglot subprojects, pure over the inventory and pre-read manifests
+# ---------------------------------------------------------------------------
+
+COMMAND_KINDS: tuple[str, ...] = ("setup", "build", "test", "lint")
+MAX_POLYGLOT_DIRS = 50
+LOCKFILES: frozenset[str] = frozenset({
+    *(name for name, _ in NODE_LOCKFILES), *(name for name, _ in PYTHON_SETUP_LOCKFILES if name != "Pipfile"),
+    "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock", "mix.lock", "packages.lock.json",
+})
+_SAFE_SHELL_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+_Commands = dict[str, list[str]]
+
+
+TEST_DIR_MARKERS: tuple[str, ...] = ("tests/", "spec/")
+_GEM_RE = re.compile(r"""^[ \t]*gem[ \t(]+['"]([A-Za-z0-9_.-]+)['"]""", re.MULTILINE)
+
+
+def dir_markers(file_set: Iterable[str], directory: str) -> set[str]:
+    """`TEST_DIR_MARKERS` (``tests/``, ``spec/``) that hold a file under ``directory`` (``""``: the root)."""
+    prefix = f"{directory}/" if directory else ""
+    return {m for m in TEST_DIR_MARKERS if any(rel.startswith(prefix + m) for rel in file_set)}
+
+
+def _doc_text(docs: Mapping[str, Any], name: str) -> str:
+    value = docs.get(name)
+    return value if isinstance(value, str) else ""
+
+
+def _python_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    setup = detect_python_setup_command(names)
+    pytest = bool(names & {"pytest.ini", "conftest.py"}) or "pytest" in _dependency_names(
+        {"pyproject": docs.get("pyproject.toml")})
+    test = "python3 -m pytest -q" if pytest else "python3 -m unittest discover -s tests -q"
+    return {"setup": [setup] if setup else [], "build": ["python3 -W error -m compileall -q ."],
+            "test": [test] if pytest or "tests/" in names else []}
+
+
+def _node_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    pkg = docs.get("package.json")
+    manager, locked = detect_node_package_manager(names, pkg)
+    scripts = _dig(pkg, "scripts")
+    scripts = scripts if isinstance(scripts, dict) else {}
+    out: _Commands = {"setup": [node_setup_command(manager, locked)]}
+    for script in ("build", "test", "lint"):
+        out[script] = [node_script_command(manager, script)] if script in scripts else []
+    return out
+
+
+def _jvm_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    if "pom.xml" in names:
+        tool = "./mvnw -B" if "mvnw" in names else _MAVEN
+        return {"build": [f"{tool} -DskipTests package"], "test": [f"{tool} test"]}
+    tool = "./gradlew" if "gradlew" in names else "gradle"
+    return {"build": [f"{tool} assemble"], "test": [f"{tool} test"]}
+
+
+def _cpp_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    if "CMakeLists.txt" in names:
+        return {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build --output-on-failure"]}
+    return {"setup": ["meson setup build"], "build": ["meson compile -C build"], "test": ["meson test -C build"]}
+
+
+def _ruby_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    gems = {gem.split("-")[0].lower() for gem in _GEM_RE.findall(_doc_text(docs, "Gemfile"))}
+    rspec = bool(names & {".rspec", "spec/"}) or "rspec" in gems
+    return {"setup": ["bundle install"] if "Gemfile" in names else [],
+            "test": ["bundle exec rspec" if rspec else "bundle exec rake test"],
+            "lint": ["bundle exec rubocop"] if ".rubocop.yml" in names or "rubocop" in gems else []}
+
+
+def _php_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    deps = _dependency_names({"composer_json": docs.get("composer.json")})
+    phpunit = bool(names & {"phpunit.xml", "phpunit.xml.dist"}) or "phpunit/phpunit" in deps
+    phpstan = bool(names & {"phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"}) or "phpstan/phpstan" in deps
+    return {"setup": ["composer install"], "test": ["vendor/bin/phpunit"] if phpunit else [],
+            "lint": ["vendor/bin/phpstan analyse"] if phpstan else []}
+
+
+def _elixir_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    credo = ".credo.exs" in names or ":credo" in _doc_text(docs, "mix.exs")
+    return {"setup": ["mix deps.get"], "build": ["mix compile"], "test": ["mix test"],
+            "lint": ["mix format --check-formatted", *(["mix credo"] if credo else [])]}
+
+
+def _fixed(**commands: str) -> Callable[[set[str], Mapping[str, Any]], _Commands]:
+    return lambda names, docs: {kind: [cmd] for kind, cmd in commands.items()}
+
+
+_STACK_COMMANDS: dict[str, Callable[[set[str], Mapping[str, Any]], _Commands]] = {
+    "python": _python_commands, "js_ts": _node_commands,
+    "go": _fixed(build="go build ./...", test="go test ./..."), "rust": _fixed(build="cargo build", test="cargo test"),
+    "jvm": _jvm_commands,
+    "dotnet": _fixed(setup="dotnet restore", build="dotnet build", test="dotnet test",
+                     lint="dotnet format --verify-no-changes"),
+    "ruby": _ruby_commands, "php": _php_commands,
+    "elixir": _elixir_commands,
+    "cpp": _cpp_commands,
+}
+
+
+def stack_commands(stack_id: str, names: Iterable[str], docs: Optional[Mapping[str, Any]] = None) -> _Commands:
+    """``{setup, build, test, lint}`` commands of one stack profile for a directory holding ``names`` (plus its
+    `dir_markers`; ``docs``: its pre-read `STACK_DOC_NAMES` by file name), or ``{}`` when no manifest of it is there."""
+    profile = next((p for p in STACK_PROFILES if p.id == stack_id), None)
+    name_set = set(names)
+    if profile is None or stack_id not in _STACK_COMMANDS or not matched_manifests(profile, name_set):
+        return {}
+    raw = _STACK_COMMANDS[stack_id](name_set, docs or {})
+    return {kind: list(raw.get(kind) or []) for kind in COMMAND_KINDS}
+
+
+STACK_DOC_NAMES: tuple[str, ...] = ("package.json", "pyproject.toml", "Gemfile", "composer.json", "mix.exs")
+
+
+def posix_quote(word: str) -> str:
+    """``word`` unchanged when it is a plain shell word, else single-quoted for any POSIX shell."""
+    if _SAFE_SHELL_WORD.fullmatch(word):
+        return word
+    return "'" + word.replace("'", "'\"'\"'") + "'"
+
+
+def _safe_subdir(directory: Any) -> Optional[str]:
+    """A canonical relative project directory, or None when it could escape, hide or inject (control
+    characters, ``..``, absolute, backslash, glob characters, a hidden / ``-`` / test / vendored segment)."""
+    clean = _sanitize_pattern(directory, literal=True)
+    if clean is None or clean != directory:
+        return None
+    parts = clean.split("/")
+    if parts[0] in _TEST_DIRS or any(p[0] in ".-" or p in _VENDOR_DIRS for p in parts):
+        return None
+    return clean
+
+
+def _dir_names(file_set: Iterable[str], directory: str) -> set[str]:
+    prefix = directory + "/"
+    return {rel[len(prefix):] for rel in file_set if rel.startswith(prefix) and "/" not in rel[len(prefix):]}
+
+
+def _subdir_entry(directory: str, names: set[str], root_stacks: set[str],
+                  manifests: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    stacks = [p for p in STACK_PROFILES if p.id != "generic" and matched_manifests(p, names)]
+    if not stacks or not ({p.id for p in stacks} - root_stacks or names & LOCKFILES):
+        return None
+    docs = {name: manifests.get(f"{directory}/{name}") for name in STACK_DOC_NAMES}
+    scoped: _Commands = {kind: [] for kind in COMMAND_KINDS}
+    for profile in stacks:
+        for kind, commands in stack_commands(profile.id, names, docs).items():
+            scoped[kind] += [f"cd {posix_quote(directory)} && {cmd}" for cmd in commands]
+    found = sorted({f"{directory}/{m}" for p in stacks for m in matched_manifests(p, names)})
+    return {"dir": directory, "stack_profiles": [p.id for p in stacks], "manifests": found, "commands": scoped}
+
+
+def detect_subdir_polyglot(file_set: Iterable[str], workspaces: Iterable[str] = (),
+                           subdir_manifests: Optional[Mapping[str, Any]] = None) -> list[dict[str, Any]]:
+    """Split-folder subprojects (``backend/uv.lock`` + ``frontend/pnpm-lock.yaml``): every safe 1-level
+    project directory or discovered workspace whose manifests / lockfiles add a stack absent at the root, or
+    that carries its own lockfile, with ``cd <dir> && <cmd>`` scoped commands. Sorted by directory, capped at
+    `MAX_POLYGLOT_DIRS`; unsafe directory names are skipped (fail closed)."""
+    files = set(file_set)
+    by_dir = manifest_names(files)
+    root_names = by_dir.pop("")
+    root_stacks = {p.id for p in STACK_PROFILES if matched_manifests(p, root_names)}
+    for ws in workspaces:
+        safe = _safe_subdir(ws)
+        if safe is not None and safe not in by_dir:
+            by_dir[safe] = _dir_names(files, safe)
+    out: list[dict[str, Any]] = []
+    for directory in sorted(d for d in by_dir if _safe_subdir(d) is not None):
+        names = by_dir[directory] | dir_markers(files, directory)
+        entry = _subdir_entry(directory, names, root_stacks, subdir_manifests or {})
+        if entry is not None:
+            out.append(entry)
+    return out[:MAX_POLYGLOT_DIRS]
+
+
+# ---------------------------------------------------------------------------
+# Bounded CI command extraction (GitHub Actions `run:`, GitLab `script:` via a safe YAML load, justfile recipes)
+# ---------------------------------------------------------------------------
+
+MAX_CI_LINES = 2000
+MAX_CI_CHARS = 131_072
+# Decoded size cap (every node counts 1 plus its length), so YAML aliases cannot amplify the bounded input.
+MAX_CI_EXPANDED = 4 * MAX_CI_CHARS
+_MAX_SCRIPT_DEPTH = 10
+_POSIX_SHELLS = frozenset({"bash", "sh"})
+_GITLAB_RESERVED = frozenset({"stages", "variables", "default", "workflow", "include", "image", "services", "cache",
+                              "before_script", "after_script", "types"})
+# Allowlist of CI `run:` commands suitable for black-box Drive verification.
+# A positive allowlist prevents provisioning, package-manager, privileged, and
+# shell-boilerplate steps from leaking into generated verification plans.
+# Each executable name must end at a blank or the end of the text (`(?![^ \t])`, never `\b`): `pytest=1`,
+# `pytest-x` or `pytest:y` is a different word to the shell.
+CI_VERIFY_RE = re.compile(
+    r"\A(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)|(?:env(?:\s+-u\s+\S+)*\s+))*"
+    r"(?:(?:pytest|"
+    r"python3?(?:\s+-W\s+\S+)*\s+-m\s+(?:pytest|unittest|compileall|mypy|flake8|ruff|black|isort|pylint|doctest)|"
+    r"uv\s+run|uvx|ruff|mypy|pyright|flake8|pylint|black|isort|"
+    r"npm\s+(?:test|run)|npx|pnpm\s+(?:test|run|exec)|yarn\s+(?:test|run)|bun\s+(?:test|run|x)|"
+    r"node\s+(?:--check|--test)|vitest|jest|playwright|eslint|tsc|prettier|"
+    r"cargo\s+(?:test|check|clippy|fmt|build)|go\s+(?:test|vet|build)|"
+    r"make(?:\s+(?:test|check|lint|verify|build))?|just|ctest|"
+    r"mvn|\./mvnw|\./gradlew|gradle|ktlint|dotnet\s+(?:test|build|format|stryker)|"
+    r"bundle\s+exec|rspec|rubocop|rake\s+(?:test|spec)|"
+    r"composer\s+(?:test|validate|run-script|run)|vendor/bin/(?:phpunit|phpstan|psalm|infection|pest)|"
+    r"phpunit|phpstan|psalm|mix\s+(?:test|format|credo|compile|dialyzer)|"
+    r"cmake\s+--build|meson\s+(?:test|compile)|clang-tidy|run-clang-tidy|cppcheck|shellcheck)(?![^ \t])|"
+    r"python3?(?:\s+-W\s+\S+)*\s+(?:tools|scripts|tests)/|\./(?:scripts|tools|bin)/)",
+    re.IGNORECASE,
+)
+# Strict positive allowlist of the flat lines a multiline CI block may carry besides `CI_VERIFY_RE` commands and
+# literal safe `cd <dir>`: harmless errexit / nounset / xtrace / pipefail `set`, `echo` (both skipped) and known
+# package installs (kept). Any other line (`set -n`, `false`, `true`, `export`, an unknown command ...) ends the block.
+_SAFE_SET_RE = re.compile(r"set(?:[ \t]+-(?:[eux]+|[eux]*o[ \t]+pipefail))+")
+_ECHO_RE = re.compile(r"echo(?:[ \t].*)?")
+_CI_INSTALL_RE = re.compile(
+    r"(?:uv[ \t]+sync|(?:python3?[ \t]+-m[ \t]+)?pip3?[ \t]+install|npm[ \t]+(?:ci|install)"
+    r"|(?:pnpm|yarn|bundle|composer|poetry)[ \t]+install|go[ \t]+mod[ \t]+download|cargo[ \t]+fetch"
+    r"|dotnet[ \t]+restore|mix[ \t]+deps\.get|mvn[ \t]+dependency:resolve|gradle[ \t]+dependencies)(?:[ \t].*)?")
+_CD_RE = re.compile(r"cd[ \t]+(\S+)")
+_SCOPED_RE = re.compile(r"cd[ \t]+(\S+)[ \t]+&&[ \t]+(\S.*)", re.DOTALL)
+# Multiline CI text is read only as flat one-command lines: any grouping / function / redirection / pipeline / list /
+# expansion metacharacter, or a control / definition / exit first word, ends the block (fail closed, no shell parser).
+_SHELL_METACHARS = frozenset("{}()<>;&|`$")
+_UNLITERAL_HEAD_CHARS = frozenset("='\"\\")
+_SHELL_STOP_WORDS = frozenset({
+    "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function",
+    "trap", "eval", "exec", "alias", "source", ".", "exit", "return", "env"})
+_JUST_RECIPE_RE = re.compile(r"@?([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]+[^:\n]*)?:(?!=)")
+_JUST_KEYWORDS = frozenset({"alias", "set", "export", "import", "mod"})
+
+
+def _ci_lines(text: Any) -> list[str]:
+    return text.splitlines()[:MAX_CI_LINES] if isinstance(text, str) else []
+
+
+def _safe_continuation(text: str) -> bool:
+    """``text`` (a line minus its trailing ``\\``) ends in an unescaped blank outside any quote or comment, so POSIX
+    ``sh`` removing the backslash-newline keeps the same word break as joining the lines."""
+    if text[-1:] not in (" ", "\t") or text.rstrip().endswith("\\") or "#" in text:
+        return False
+    try:
+        shlex.split(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _joined_lines(lines: Iterable[str]) -> list[str]:
+    """The stripped lines with each `_safe_continuation` ``\\`` joined to the next line (whole-line comments never
+    continue). Any other trailing ``\\`` (adjacent-token ``a\\``, escaped ``\\\\``, quoted, commented or dangling at
+    the end) is never repaired into another command: the block ends there."""
+    joined: list[str] = []
+    pending = ""
+    for raw in lines:
+        text = pending + raw.lstrip(" \t")
+        if text.startswith("#") or not text.endswith("\\"):
+            joined.append(text.strip(" \t"))
+            pending = ""
+            continue
+        pending = text[:-1]
+        if not _safe_continuation(pending):
+            return joined
+    return joined
+
+
+def scoped_directory(cwd: str, target: str) -> Optional[str]:
+    """The directory a literal ``cd <target>`` from ``cwd`` (``""``: the root) enters, or None unless it is a plain
+    shell word naming a `_safe_subdir` (no ``..``, ``$VAR``, ``-``, ``~``, absolute, quoted or hidden path)."""
+    target = target.rstrip("/")
+    if not _SAFE_SHELL_WORD.fullmatch(target):
+        return None
+    return _safe_subdir(f"{cwd}/{target}" if cwd else target)
+
+
+def scoped_command_body(command: str) -> Optional[str]:
+    """``command`` without a leading ``cd <safe dir> && `` scope (unchanged when it has none), or None when that
+    scope is unsafe (`scoped_directory`)."""
+    match = _SCOPED_RE.fullmatch(command)
+    if match is None:
+        return command
+    return match.group(2) if scoped_directory("", match.group(1)) is not None else None
+
+
+def _flat_command(command: str) -> bool:
+    """``command`` is one flat simple command: closed quotes, no `_SHELL_METACHARS`, and a literal first word (no
+    ``=`` assignment prefix, quote or ``\\`` escape, so the regex sees the word the shell runs) outside
+    `_SHELL_STOP_WORDS`."""
+    if _SHELL_METACHARS.intersection(command):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    head = command.split()[0]
+    return not _UNLITERAL_HEAD_CHARS.intersection(head) and words[0] not in _SHELL_STOP_WORDS
+
+
+def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:
+    """Flat install / `CI_VERIFY_RE` shell lines (``\\`` continuations joined), each run from ``cwd``
+    (``cd <dir> && <cmd>``); blanks, comments and `_SAFE_SET_RE` / ``echo`` lines are skipped and a literal safe
+    ``cd <dir>`` line moves ``cwd``. The first other line ends the block (later lines are never relocated or run):
+    one that is not a `_flat_command` (unsafe / dynamic ``cd``, ``pushd``, control flow, function, group, subshell,
+    redirection, heredoc, pipeline, ``&&`` / ``;`` list, ``$`` / ``${{ }}`` expansion, unclosed quote, ``exit`` ...)
+    or any flat command outside the allowlist (``set -n``, ``false``, ``true``, ``export``, unknown commands ...)."""
+    out: list[str] = []
+    for command in _joined_lines(lines):
+        if not command or command.startswith("#"):
+            continue
+        cd = _CD_RE.fullmatch(command)
+        if cd is not None:
+            moved = scoped_directory(cwd, cd.group(1))
+            if moved is None:
+                break
+            cwd = moved
+            continue
+        if not _flat_command(command):
+            break
+        if _SAFE_SET_RE.fullmatch(command) or _ECHO_RE.fullmatch(command):
+            continue
+        if not (_CI_INSTALL_RE.fullmatch(command) or CI_VERIFY_RE.match(command)):
+            break
+        out.append(f"cd {posix_quote(cwd)} && {command}" if cwd else command)
+    return out
+
+
+def _extend_unique(out: list[str], items: Iterable[str]) -> None:
+    out.extend(item for item in dict.fromkeys(items) if item not in out)
+
+
+def _yaml_loader() -> Optional[Callable[[str], Any]]:
+    """The pure-Python ruamel safe loader the Hermes runtime ships, or None when it is not installed. Never its C
+    loader: libyaml overflows the C stack on deeply nested input, where the pure loader raises RecursionError."""
+    try:
+        from ruamel.yaml import YAML
+    except ImportError:
+        return None
+    return YAML(typ="safe", pure=True).load
+
+
+def _expanded_size_ok(doc: Any) -> bool:
+    """``doc`` decodes (aliases counted at every use) to at most `MAX_CI_EXPANDED`; iterative, so neither deep
+    nesting nor a self-referencing alias can exhaust the stack."""
+    stack, size = [doc], 0
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            node = [*node.keys(), *node.values()]
+        size += 1 + (len(node) if isinstance(node, (list, str)) else 0)
+        if size > MAX_CI_EXPANDED:
+            return False
+        if isinstance(node, list):
+            stack.extend(node)
+    return True
+
+
+def _load_yaml_mapping(text: Any) -> Optional[dict[Any, Any]]:
+    """The YAML mapping ``text`` decodes to, or None (fail closed) when it is not a string within `MAX_CI_CHARS` /
+    `MAX_CI_LINES`, no YAML loader is installed, or it does not load as one bounded mapping."""
+    if not isinstance(text, str) or len(text) > MAX_CI_CHARS or len(text.splitlines()) > MAX_CI_LINES:
+        return None
+    load = _yaml_loader()
+    if load is None:
+        return None
+    try:
+        doc = load(text)
+    except Exception:  # untrusted text: any loader failure (YAMLError, RecursionError, ...) fails closed
+        return None
+    return doc if isinstance(doc, dict) and _expanded_size_ok(doc) else None
+
+
+# Characters POSIX ``sh`` never reads as a line break, but ``str.splitlines()`` / Unicode ``strip()`` would: escaped
+# CR, other C0 controls, DEL, NEL and the Unicode line / paragraph separators.
+_NON_POSIX_LINE_CHARS = frozenset(chr(c) for c in range(32) if chr(c) not in "\n\t") | frozenset("\x7f\x85\u2028\u2029")
+
+
+def _script_lines(script: str) -> list[str]:
+    """``script``'s lines split strictly at POSIX ``\\n`` line breaks (one final ``\\n`` ends the last line), or
+    ``[]`` (fail closed) when it holds any `_NON_POSIX_LINE_CHARS` (YAML already normalised real CRLF line ends)."""
+    return [] if _NON_POSIX_LINE_CHARS.intersection(script) else script.removesuffix("\n").split("\n")
+
+
+def _ci_commands(scripts: Iterable[tuple[Optional[str], Any]]) -> list[str]:
+    """Unique `_shell_commands` of each ``(cwd, script)`` string; a None ``cwd`` (unsafe scope) skips its script."""
+    out: list[str] = []
+    for cwd, script in scripts:
+        if cwd is not None and isinstance(script, str):
+            _extend_unique(out, _shell_commands(_script_lines(script), cwd))
+    return out
+
+
+def _gha_scope(settings: Any, cwd: Optional[str]) -> Optional[str]:
+    """The directory a GitHub Actions ``defaults.run`` / step mapping ``settings`` runs in on top of ``cwd``, or None
+    when ``cwd`` is, ``settings`` is not a mapping, its ``shell`` is not POSIX ``bash`` / ``sh`` or its
+    ``working-directory`` is not a literal `scoped_directory` (a non-string ``shell`` / ``working-directory`` too)."""
+    if cwd is None or not isinstance(settings, dict):
+        return None
+    shell = settings.get("shell", "sh")
+    if not isinstance(shell, str) or shell not in _POSIX_SHELLS:
+        return None
+    if "working-directory" not in settings:
+        return cwd
+    target = settings["working-directory"]
+    return scoped_directory("", target) if isinstance(target, str) else None
+
+
+def _defaults_run(node: Mapping[Any, Any]) -> Any:
+    defaults = node.get("defaults", {})
+    return defaults.get("run", {}) if isinstance(defaults, dict) else None
+
+
+def _gha_steps(doc: Mapping[Any, Any]) -> Iterable[tuple[Optional[str], Any]]:
+    jobs = doc.get("jobs")
+    root = _gha_scope(_defaults_run(doc), "")
+    for job in jobs.values() if isinstance(jobs, dict) else ():
+        steps = job.get("steps") if isinstance(job, dict) else None
+        if isinstance(steps, list):
+            cwd = _gha_scope(_defaults_run(job), root)
+            yield from ((_gha_scope(step, cwd), step.get("run")) for step in steps if isinstance(step, dict))
+
+
+def extract_workflow_run_commands(text: Any) -> list[str]:
+    """Unique GitHub Actions step ``run:`` commands in order from the safely loaded workflow (every YAML scalar style
+    decoded by the loader), each scoped to its step / job / workflow ``working-directory``. A step whose scope is
+    unsafe or whose ``shell`` is not ``bash`` / ``sh`` is skipped; unloadable or oversized YAML yields nothing."""
+    doc = _load_yaml_mapping(text)
+    return [] if doc is None else _ci_commands(_gha_steps(doc))
+
+
+def _script_text(value: Any, depth: int = 0) -> Optional[str]:
+    """A GitLab script value (a string, or a list nesting strings up to `_MAX_SCRIPT_DEPTH` deep) as newline-joined
+    text, or None when anything else is in it."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list) or depth >= _MAX_SCRIPT_DEPTH:
+        return None
+    parts = [_script_text(item, depth + 1) for item in value]
+    return None if None in parts else "\n".join(p for p in parts if p is not None)
+
+
+_SAFE_PREREQUISITE_RES = (_SAFE_SET_RE, _ECHO_RE, _CI_INSTALL_RE)
+
+
+def _safe_prerequisite(line: str) -> bool:
+    """``line`` is blank, a comment, or a `_flat_command` fully matching `_SAFE_PREREQUISITE_RES` (a literal command
+    name, so never ``cd``, ``source`` / ``.``, ``c""d`` or any unknown command)."""
+    if not line or line.startswith("#"):
+        return True
+    return _flat_command(line) and any(regex.fullmatch(line) for regex in _SAFE_PREREQUISITE_RES)
+
+
+def _gitlab_before_script_safe(value: Any) -> bool:
+    """A GitLab ``before_script`` value is absent (None) or a `_script_text` of only `_safe_prerequisite` POSIX lines
+    (no `_NON_POSIX_LINE_CHARS`, no ``\\`` at all): a strict positive allowlist that cannot change shell context."""
+    if value is None:
+        return True
+    text = _script_text(value)
+    if text is None or "\\" in text:
+        return False
+    lines = _script_lines(text)
+    return bool(lines) and all(_safe_prerequisite(line) for line in _joined_lines(lines))
+
+
+def _gitlab_context_safe(doc: Mapping[Any, Any]) -> bool:
+    """No ``include:`` (an included file can add ``default: before_script:``) and every ``before_script`` (top level,
+    ``default:``, any job or hidden template) is `_gitlab_before_script_safe`."""
+    nodes = (doc, *(v for v in doc.values() if isinstance(v, dict)))
+    return "include" not in doc and all(_gitlab_before_script_safe(node.get("before_script")) for node in nodes)
+
+
+def _gitlab_scripts(doc: Mapping[Any, Any]) -> Iterable[tuple[Optional[str], Any]]:
+    """Each non-hidden job's ``("", script)``; a job with ``extends:`` (it can inherit any ``before_script``) gets a
+    None scope and is skipped."""
+    for name, job in doc.items():
+        if isinstance(name, str) and not name.startswith(".") and name not in _GITLAB_RESERVED and isinstance(job, dict):
+            yield (None if "extends" in job else ""), _script_text(job.get("script"))
+
+
+def extract_gitlab_ci_commands(text: Any) -> list[str]:
+    """Unique ``.gitlab-ci.yml`` job ``script:`` commands in order from the safely loaded file (strings or nested
+    string lists, every YAML scalar style decoded by the loader). Hidden ``.templates``, jobs with ``extends:`` and
+    ``before_script:`` / ``after_script:`` are never extracted; an ``include:``, a ``before_script:`` outside the
+    `_gitlab_before_script_safe` allowlist, or unloadable or oversized YAML yields nothing (fail closed)."""
+    doc = _load_yaml_mapping(text)
+    return _ci_commands(_gitlab_scripts(doc)) if doc is not None and _gitlab_context_safe(doc) else []
+
+
+def _just_recipe(line: str) -> Optional[str]:
+    match = _JUST_RECIPE_RE.match(line)
+    name = match.group(1) if match else None
+    return None if name is None or name.startswith("_") or name in _JUST_KEYWORDS else name
+
+
+def extract_justfile_targets(text: Any) -> list[str]:
+    """Public ``justfile`` recipe names in order: no assignments (``:=``), ``alias`` / ``set`` / ``export``
+    lines, ``_private`` recipes or recipes marked ``[private]``."""
+    out: list[str] = []
+    private = False
+    for line in _ci_lines(text):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or line[0] in " \t":
+            continue
+        if stripped.startswith("["):
+            private = private or "private" in stripped
+            continue
+        name, hidden, private = _just_recipe(line), private, False
+        if name is not None and not hidden and name not in out:
+            out.append(name)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# File-based HTTP routes (Next.js App / Pages API routers, SvelteKit endpoints)
+# ---------------------------------------------------------------------------
+
+_NEXT_EXTS = frozenset({"ts", "tsx", "js", "jsx", "mjs", "cjs"})
+
+
+def _url(segments: list[str]) -> str:
+    """``/a/[id]`` from route segments, dropping ``(group)`` and ``@slot`` segments."""
+    kept = [s for s in segments if not (s.startswith("(") and s.endswith(")")) and not s.startswith("@")]
+    return "/" + "/".join(kept)
+
+
+def _next_app_route(parts: list[str], stem: str, ext: str) -> Optional[str]:
+    if "app" not in parts[:-1] or stem != "route" or ext not in _NEXT_EXTS:
+        return None
+    return _url(parts[parts.index("app") + 1:-1])
+
+
+def _next_pages_route(parts: list[str], stem: str, ext: str) -> Optional[str]:
+    starts = [i for i in range(len(parts) - 2) if parts[i] == "pages" and parts[i + 1] == "api"]
+    if not starts or ext not in _NEXT_EXTS:
+        return None
+    segments = parts[starts[0] + 1:-1] + ([] if stem == "index" else [stem])
+    return _url(segments)
+
+
+def _svelte_route(parts: list[str], stem: str, ext: str) -> Optional[str]:
+    starts = [i for i in range(len(parts) - 2) if parts[i] == "src" and parts[i + 1] == "routes"]
+    if not starts or stem != "+server" or ext not in ("ts", "js"):
+        return None
+    return _url(parts[starts[0] + 2:-1])
+
+
+def discover_file_routes(files: Iterable[str]) -> dict[str, str]:
+    """``{"ANY /path": source file}`` for file-system routers: Next.js App Router ``app/**/route.<ext>``, Next.js
+    Pages API ``pages/api/**`` (``/index`` stripped) and SvelteKit ``src/routes/**/+server.{ts,js}``. Test
+    directories and ``_private`` segments are ignored; the first sorted file wins a route."""
+    routes: dict[str, str] = {}
+    for rel in sorted(files):
+        parts = rel.split("/")
+        stem, dot, ext = parts[-1].rpartition(".")
+        if not dot or parts[0] in _TEST_DIRS or any(p.startswith("_") for p in parts):
+            continue
+        for find in (_next_app_route, _next_pages_route, _svelte_route):
+            path = find(parts, stem, ext)
+            if path is not None:
+                routes.setdefault(f"ANY {path}", rel)
+                break
+    return routes
+
+
+# ---------------------------------------------------------------------------
 # Python architecture baseline (ADP / Pure Core / SDP), pure AST over pre-read sources
 # ---------------------------------------------------------------------------
 
@@ -701,7 +1349,8 @@ def _code_health_hook() -> dict[str, Any]:
 # Stack -> fallback mutation template when no mutation tool is configured (always scaffolded optional).
 _MUTATION_TEMPLATES: dict[str, str] = {
     "python": "mutmut run", "js_ts": "npx --no-install stryker run", "go": "gremlins unleash",
-    "rust": "cargo mutants --in-place",
+    "rust": "cargo mutants --in-place", "jvm": f"{_MAVEN} org.pitest:pitest-maven:mutationCoverage",
+    "dotnet": "dotnet stryker", "php": "vendor/bin/infection",
 }
 
 
@@ -801,6 +1450,37 @@ def _generic_hooks() -> list[dict[str, Any]]:
     ]
 
 
+# Tier-2 native hooks: (stack, hook, kind, capability category, capability, fallback command, description).
+_TIER2_HOOKS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
+    ("jvm", "lint-jvm", "static_check", "code_health_tools", "checkstyle", f"{_MAVEN} checkstyle:check",
+     "Checkstyle rules over the JVM sources."),
+    ("jvm", "property-tests-jvm", "property_test", "property_frameworks", "jqwik", f"{_MAVEN} test",
+     "jqwik properties run by the build's test task."),
+    ("dotnet", "format-dotnet", "static_check", "code_health_tools", "dotnet-format",
+     "dotnet format --verify-no-changes", "dotnet format verification (no pending edits)."),
+    ("dotnet", "property-tests-dotnet", "property_test", "property_frameworks", "fscheck", "dotnet test",
+     "FsCheck properties run by dotnet test."),
+    ("ruby", "lint-ruby", "static_check", "code_health_tools", "rubocop", "bundle exec rubocop", "RuboCop offenses."),
+    ("php", "typecheck-php", "static_check", "typecheckers", "phpstan", "vendor/bin/phpstan analyse",
+     "PHPStan static analysis."),
+    ("elixir", "lint-elixir", "static_check", "code_health_tools", "credo", "mix credo --strict", "Credo checks."),
+    ("elixir", "typecheck-elixir", "static_check", "typecheckers", "dialyzer", "mix dialyzer", "Dialyzer analysis."),
+    ("cpp", "lint-cpp", "static_check", "code_health_tools", "cppcheck", "cppcheck --error-exitcode=1 --quiet .",
+     "cppcheck static analysis."),
+)
+
+
+def _tier2_hooks(profile: Mapping[str, Any], stacks: list[str]) -> list[dict[str, Any]]:
+    """Always-optional native hooks of the matched Tier-2 stacks (a configured capability's command wins)."""
+    hooks: list[dict[str, Any]] = []
+    for stack, name, kind, category, cap_name, fallback, description in _TIER2_HOOKS:
+        if stack in stacks:
+            cap = _caps(profile, category, cap_name)
+            command = str(cap["command"]) if cap.get("configured") and cap.get("command") else fallback
+            hooks.append(_native(name, kind, command, _ready(cap), description))
+    return hooks
+
+
 def scaffold_hooks_for_profile(
     profile: Mapping[str, Any],
     *,
@@ -827,4 +1507,5 @@ def scaffold_hooks_for_profile(
         hooks += _go_hooks(profile)
     if "rust" in stacks:
         hooks += _rust_hooks(profile)
-    return (hooks or _generic_hooks()) + [_code_health_hook(), _mutation_hook(profile, file_set)], planned
+    hooks = (hooks or _generic_hooks()) + _tier2_hooks(profile, stacks)
+    return hooks + [_code_health_hook(), _mutation_hook(profile, file_set)], planned

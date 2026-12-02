@@ -531,7 +531,7 @@ class TestHarnessProfilesHelpersHardening(unittest.TestCase):
         self.assertEqual(list(hp.LOCAL_INSTALL_PATHS), sorted(set(hp.LOCAL_INSTALL_PATHS)))
         self.assertIn("node_modules/.bin/tsc", hp.LOCAL_INSTALL_PATHS)
         self.assertIn("node_modules/fast-check/package.json", hp.LOCAL_INSTALL_PATHS)
-        self.assertEqual(len(hp.STACK_PROFILES), 5)
+        self.assertEqual(len(hp.STACK_PROFILES), 11)
 
 
 class TestHarnessProfilesDetectHardening(unittest.TestCase):
@@ -543,7 +543,7 @@ class TestHarnessProfilesDetectHardening(unittest.TestCase):
             ([], {"go.mod"}, ["go"]),
             (["rust", "node"], {"pyproject.toml"}, ["python", "js_ts", "rust"]),
             ([], {"package.json", "Cargo.toml", "setup.cfg", "go.mod"}, ["python", "js_ts", "go", "rust"]),
-            (["ruby"], {"Gemfile"}, ["generic"]),
+            (["ruby"], {"Gemfile"}, ["ruby"]),
         ]
         for stack, files, expected in cases:
             with self.subTest(stack=stack, files=files):

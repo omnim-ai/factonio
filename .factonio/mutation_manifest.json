@@ -10,9 +10,9 @@
     {"path": "vocabulary.py", "tests": ["tests.test_mutation_hardening"]},
     {"path": "verification.py", "tests": ["tests.test_mutation_hardening"]},
     {"path": "formal_verification.py", "tests": ["tests.test_mutation_hardening_core"]},
-    {"path": "harness_profiles.py", "tests": ["tests.test_mutation_hardening_core"]},
+    {"path": "harness_profiles.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles"]},
     {"path": "trail/render.py", "tests": ["tests.test_mutation_hardening_core"]},
-    {"path": "harness/schema.py", "tests": ["tests.test_mutation_hardening_core"]},
+    {"path": "harness/schema.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles"]},
     {"path": "harness/markdown.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "summaries/core.py", "tests": ["tests.test_mutation_hardening_core"]}
   ]

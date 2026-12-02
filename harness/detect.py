@@ -5,21 +5,34 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..harness_profiles import (
+    CI_VERIFY_RE,
     LOCAL_INSTALL_PATHS,
+    STACK_PROFILES,
+    STACK_DOC_NAMES,
+    TIER2_STACKS,
     detect_capabilities,
     detect_node_package_manager,
     detect_python_setup_command,
     detect_stack_profiles,
+    detect_subdir_polyglot,
+    dir_markers,
+    discover_file_routes,
     discover_workspace_packages,
+    extract_gitlab_ci_commands,
+    extract_justfile_targets,
+    extract_workflow_run_commands,
+    matched_manifests,
     node_script_command,
     node_setup_command,
     parse_cargo_workspaces,
     parse_go_work_uses,
     parse_package_json_workspaces,
     parse_pnpm_workspace_yaml,
+    scoped_command_body,
+    stack_commands,
 )
 from .runtime import facade, list_repo_files, load_json, load_toml, path_is_file, read_text
 from .schema import LANG_BY_EXT, SCAN_EXTS, SOURCE_EXTS, TEST_DIRS, as_dict, slug_id, unique_id
@@ -37,69 +50,135 @@ JS_ROUTE_RE = re.compile(
     re.IGNORECASE,
 )
 GO_ROUTE_RE = re.compile(r"\b(?:HandleFunc|Handle)\(\s*\"([^\"]+)\"")
+# Gin `r.GET`, Echo `e.POST`, Chi `r.Get` (and `Any`) with a literal absolute path.
+GO_FRAMEWORK_ROUTE_RE = re.compile(
+    r"\b[A-Za-z_]\w*\.(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Any|Get|Post|Put|Patch|Delete|Head|Options)"
+    r"\(\s*\"(/[^\"]*)\"")
 RUBY_ROUTE_RE = re.compile(rf"^\s*({HTTP_VERBS})\s+[\"']([^\"']+)[\"']", re.MULTILINE)
+RAILS_RESOURCES_RE = re.compile(r"^\s*resources?\s+:(\w+)", re.MULTILINE)
+RAILS_MATCH_RE = re.compile(r"^\s*match\s+[\"']([^\"']+)[\"']", re.MULTILINE)
+DJANGO_PATH_RE = re.compile(r"(?<![\w.])(?:re_)?path\(\s*[rbuf]?[\"']\^?([^\"'$]*)\$?[\"']")
+RUST_ATTR_ROUTE_RE = re.compile(rf"#\[\s*(?:\w+::)*({HTTP_VERBS})\(\s*\"(/[^\"]*)\"")
+RUST_AXUM_ROUTE_RE = re.compile(rf"\.route\(\s*\"(/[^\"]*)\"\s*,\s*(?:\w+::)*({HTTP_VERBS}|any)\(")
+SPRING_ROUTE_RE = re.compile(
+    r"@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:(?:value|path)\s*=\s*)?[{\[]?\s*\"([^\"]*)\"")
+JAXRS_PATH_RE = re.compile(r"@Path\(\s*(?:value\s*=\s*)?\"([^\"]*)\"")
 METHODS_RE = re.compile(r"methods\s*=\s*[\[(]([^\])]*)[\])]")
 ADD_PARSER_RE = re.compile(r"\.add_parser\(\s*[rbuf]?[\"']([^\"']+)[\"']")
 CLICK_RE = re.compile(r"@\s*[A-Za-z_][\w.]*\.command\(\s*(?:name\s*=\s*)?[\"']([^\"']+)[\"']")
+# Typer / Click `@app.command()` without a name: the function name, `_` -> `-`.
+TYPER_RE = re.compile(r"@\s*[A-Za-z_][\w.]*\.command\(\s*\)[ \t]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async\s+)?def\s+(\w+)")
+COBRA_USE_RE = re.compile(r"\bUse:\s*\"([A-Za-z0-9][\w.-]*)")
+CLAP_RE = re.compile(r"#\[(?:command|clap)\([^\]]*?\bname\s*=\s*\"([^\"]+)\"|\bCommand::new\(\s*\"([^\"]+)\"")
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", re.MULTILINE)
-WORKFLOW_RUN_RE = re.compile(r"^[ \t]*-?[ \t]*run:[ \t]*(?![|>\s])(.+?)[ \t]*$", re.MULTILINE)
-# Allowlist of CI `run:` commands suitable for black-box Drive verification.
-# A positive allowlist prevents provisioning, package-manager, privileged, and
-# shell-boilerplate steps from leaking into generated verification plans.
-CI_VERIFY_RE = re.compile(
-    r"\A(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)|(?:env(?:\s+-u\s+\S+)*\s+))*"
-    r"(?:pytest\b|"
-    r"python3?(?:\s+-W\s+\S+)*(?:\s+-m\s+(?:pytest|unittest|compileall|mypy|flake8|ruff|black|isort|pylint|doctest)\b|\s+(?:tools|scripts|tests)/)|"
-    r"uv\s+run\b|uvx\b|ruff\b|mypy\b|pyright\b|flake8\b|pylint\b|black\b|isort\b|"
-    r"npm\s+(?:test|run)\b|npx\b|pnpm\s+(?:test|run|exec)\b|yarn\s+(?:test|run)\b|bun\s+(?:test|run|x)\b|"
-    r"node\s+(?:--check|--test)\b|vitest\b|jest\b|playwright\b|eslint\b|tsc\b|prettier\b|"
-    r"cargo\s+(?:test|check|clippy|fmt|build)\b|go\s+(?:test|vet|build)\b|"
-    r"make(?:\s+(?:test|check|lint|verify|build))?\b|just\b|ctest\b|"
-    r"mvn\b|\./gradlew\b|gradle\b|dotnet\s+(?:test|build|format)\b|"
-    r"bundle\s+exec\b|rspec\b|mix\s+(?:test|format|credo)\b|phpunit\b|shellcheck\b|"
-    r"\./(?:scripts|tools|bin)/)",
-    re.IGNORECASE,
+# Make / just targets that become build / test / lint / start commands.
+TARGET_KINDS: tuple[tuple[str, str], ...] = (
+    ("build", "build"), ("test", "test"), ("check", "test"), ("lint", "lint"), ("run", "start"),
 )
+JUSTFILES: tuple[str, ...] = ("justfile", "Justfile", ".justfile")
 CI_SETUP_SUBCMD_RE = re.compile(
-    r"(?:\A|\s)(?:pip\s+install|npm\s+(?:ci|install)|uv\s+sync|(?:pnpm|yarn|bun|poetry|pipenv)\s+install)\b",
+    r"(?:\A|\s)(?:pip\s+install|npm\s+(?:ci|install)|uv\s+sync|(?:pnpm|yarn|bun|poetry|pipenv)\s+install"
+    r"|bundle\s+install|gem\s+install|composer\s+(?:install|update|require)|mix\s+deps\.get"
+    r"|dotnet\s+(?:restore|tool\s+(?:install|restore))|apt-get|apt\s+install|brew\s+install|curl|wget"
+    r"|go\s+(?:mod\s+download|install|get)|cargo\s+install)\b",
     re.IGNORECASE,
 )
 
 
 def is_ci_verification_command(cmd: str) -> bool:
     """Return True only for verification/test/lint/build CI steps."""
-    text = cmd.strip()
+    text = scoped_command_body(cmd.strip())
     if not text or not CI_VERIFY_RE.match(text):
         return False
     return CI_SETUP_SUBCMD_RE.search(text) is None
 
 
-def routes_in(text: str, ext: str) -> list[str]:
-    if ext == ".py":
-        return _py_routes_in(text)
-    if ext in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}:
-        return [f"{verb.upper()} {path}" for verb, path in JS_ROUTE_RE.findall(text) if path.startswith("/")]
-    if ext == ".go":
-        return [pattern if " " in pattern else f"ANY {pattern}" for pattern in GO_ROUTE_RE.findall(text)]
-    if ext == ".rb":
-        return [f"{verb.upper()} {path}" for verb, path in RUBY_ROUTE_RE.findall(text)]
-    return []
+def _slash(path: str) -> str:
+    return path if path.startswith("/") else "/" + path
+
+
+def _js_routes_in(text: str) -> list[str]:
+    return [f"{verb.upper()} {path}" for verb, path in JS_ROUTE_RE.findall(text) if path.startswith("/")]
+
+
+def _go_routes_in(text: str) -> list[str]:
+    routes = [pattern if " " in pattern else f"ANY {pattern}" for pattern in GO_ROUTE_RE.findall(text)]
+    return routes + [f"{verb.upper()} {path}" for verb, path in GO_FRAMEWORK_ROUTE_RE.findall(text)]
+
+
+def _ruby_routes_in(text: str) -> list[str]:
+    """Sinatra / Rails verb routes, Rails ``resources :x`` / ``resource :x`` and ``match "..."``."""
+    routes = [f"{verb.upper()} {path}" for verb, path in RUBY_ROUTE_RE.findall(text)]
+    routes += [f"ANY /{name}" for name in RAILS_RESOURCES_RE.findall(text)]
+    return routes + [f"ANY {_slash(path)}" for path in RAILS_MATCH_RE.findall(text)]
+
+
+def _rust_routes_in(text: str) -> list[str]:
+    """Rocket / Actix ``#[get("/x")]`` attributes and Axum / Actix ``.route("/x", get(...))``."""
+    routes = [f"{verb.upper()} {path}" for verb, path in RUST_ATTR_ROUTE_RE.findall(text)]
+    return routes + [f"{verb.upper()} {path}" for path, verb in RUST_AXUM_ROUTE_RE.findall(text)]
+
+
+def _jvm_routes_in(text: str) -> list[str]:
+    """Spring ``@GetMapping("/x")`` style mappings (``@RequestMapping`` is ANY) and JAX-RS ``@Path``."""
+    routes = [f"{'ANY' if verb == 'Request' else verb.upper()} {_slash(path)}"
+              for verb, path in SPRING_ROUTE_RE.findall(text)]
+    return routes + [f"ANY {_slash(path)}" for path in JAXRS_PATH_RE.findall(text)]
 
 
 def _py_routes_in(text: str) -> list[str]:
-    """FastAPI-style ``@app.<verb>(path)`` and Flask ``@app.route(path, methods=[...])`` routes."""
+    """FastAPI-style ``@app.<verb>(path)``, Flask ``@app.route(path, methods=[...])`` and Django ``path()`` /
+    ``re_path()`` routes (in a module declaring ``urlpatterns``)."""
     routes = [f"{verb.upper()} {path}" for verb, path in PY_ROUTE_RE.findall(text)]
     for path, rest in PY_FLASK_RE.findall(text):
         m = METHODS_RE.search(rest)
         methods = re.findall(r"[\"']([A-Za-z]+)[\"']", m.group(1)) if m else ["GET"]
         routes.extend(f"{meth.upper()} {path}" for meth in methods)
+    if "urlpatterns" in text:
+        routes.extend(f"ANY {_slash(path)}" for path in DJANGO_PATH_RE.findall(text))
     return routes
 
 
+_ROUTE_SCANNERS: dict[str, Callable[[str], list[str]]] = {
+    ".py": _py_routes_in, ".go": _go_routes_in, ".rb": _ruby_routes_in, ".rs": _rust_routes_in,
+    **{ext: _js_routes_in for ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")},
+    **{ext: _jvm_routes_in for ext in (".java", ".kt", ".kts")},
+}
+
+
+def routes_in(text: str, ext: str) -> list[str]:
+    scanner = _ROUTE_SCANNERS.get(ext)
+    return scanner(text) if scanner else []
+
+
+def _py_cli_in(text: str) -> list[str]:
+    typer = [name.replace("_", "-") for name in TYPER_RE.findall(text)]
+    return [*ADD_PARSER_RE.findall(text), *CLICK_RE.findall(text), *typer]
+
+
+def _cobra_cli_in(text: str) -> list[str]:
+    return COBRA_USE_RE.findall(text)
+
+
+def _clap_cli_in(text: str) -> list[str]:
+    return [attr or new for attr, new in CLAP_RE.findall(text)]
+
+
+_CLI_SCANNERS: dict[str, Callable[[str], list[str]]] = {".py": _py_cli_in, ".go": _cobra_cli_in, ".rs": _clap_cli_in}
+
+
 def cli_in(text: str, ext: str) -> list[str]:
-    if ext != ".py":
-        return []
-    return [*ADD_PARSER_RE.findall(text), *CLICK_RE.findall(text)]
+    """argparse / Click / Typer subcommands, Cobra ``Use:`` names and clap command names."""
+    scanner = _CLI_SCANNERS.get(ext)
+    return scanner(text) if scanner else []
+
+
+def package_bin_names(pkg: dict[str, Any]) -> list[str]:
+    """CLI names a ``package.json`` ``bin`` declares (a string ``bin`` is named after the package)."""
+    bin_field = pkg.get("bin")
+    if isinstance(bin_field, str) and pkg.get("name"):
+        return [str(pkg["name"]).split("/")[-1]]
+    return [str(name) for name in bin_field] if isinstance(bin_field, dict) else []
 
 
 def profile_python_manifests(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
@@ -136,12 +215,8 @@ def profile_package_json(root: Path, file_set: set[str], manifests: list[str], e
     manifests.append("package.json")
     entrypoints.append("package.json")
     add_stack("node")
-    bin_field = pkg.get("bin")
-    if isinstance(bin_field, str) and pkg.get("name"):
-        cli_commands.setdefault(str(pkg["name"]).split("/")[-1], "package.json")
-    elif isinstance(bin_field, dict):
-        for name in bin_field:
-            cli_commands.setdefault(str(name), "package.json")
+    for name in package_bin_names(pkg):
+        cli_commands.setdefault(name, "package.json")
     scripts = as_dict(pkg.get("scripts"))
     manager, locked = detect_node_package_manager(file_set, pkg)
     add_cmd("setup", node_setup_command(manager, locked))
@@ -191,23 +266,86 @@ def profile_other_manifests(root: Path, file_set: set[str], manifests: list[str]
         add_cmd("build", "go build ./...")
         add_cmd("test", "go test ./...")
 
-    if "Gemfile" in file_set:
-        manifests.append("Gemfile")
-        add_stack("ruby")
+    profile_tier2_manifests(root, file_set, manifests, add_stack, add_cmd)
 
     if "Makefile" in file_set:
         manifests.append("Makefile")
         entrypoints.append("Makefile")
         add_stack("make")
-        targets = set(MAKE_TARGET_RE.findall(read_text(root / "Makefile")))
-        for target, kind in (("build", "build"), ("test", "test"), ("check", "test"), ("lint", "lint"), ("run", "start")):
-            if target in targets:
-                add_cmd(kind, f"make {target}")
+        add_target_commands("make", MAKE_TARGET_RE.findall(read_text(root / "Makefile")), add_cmd)
+
+    justfile = next((name for name in JUSTFILES if name in file_set), None)
+    if justfile:
+        manifests.append(justfile)
+        entrypoints.append(justfile)
+        add_stack("just")
+        add_target_commands("just", extract_justfile_targets(read_text(root / justfile)), add_cmd)
 
     if "plugin.yaml" in file_set:
         manifests.append("plugin.yaml")
         entrypoints.append("plugin.yaml")
         add_stack("hermes-plugin")
+
+
+def add_target_commands(runner: str, targets: list[str], add_cmd: Any) -> None:
+    """``make <target>`` / ``just <target>`` for the standard build / test / check / lint / run targets."""
+    for target, kind in TARGET_KINDS:
+        if target in targets:
+            add_cmd(kind, f"{runner} {target}")
+
+
+def load_stack_doc(path: Path) -> Any:
+    """One pre-read `STACK_DOC_NAMES` file: parsed JSON / TOML, else bounded text."""
+    if path.suffix == ".json":
+        return load_json(path)
+    return load_toml(path) if path.suffix == ".toml" else read_text(path, CAPABILITY_TEXT_BYTES)
+
+
+def profile_tier2_manifests(root: Path, file_set: set[str], manifests: list[str], add_stack: Any,
+                            add_cmd: Any) -> None:
+    """Root JVM / .NET / Ruby / PHP / Elixir / C++ manifests: stack token and setup / build / test / lint."""
+    root_names = {f for f in file_set if "/" not in f} | dir_markers(file_set, "")
+    docs = {name: load_stack_doc(root / name) for name in STACK_DOC_NAMES if name in root_names}
+    for profile in STACK_PROFILES:
+        found = matched_manifests(profile, root_names) if profile.id in TIER2_STACKS else []
+        if not found:
+            continue
+        manifests.extend(m for m in found if m not in manifests)
+        add_stack(profile.stack_tokens[0])
+        for kind, commands in stack_commands(profile.id, root_names, docs).items():
+            for cmd in commands:
+                add_cmd(kind, cmd)
+
+
+def profile_workspace_bins(root: Path, file_set: set[str], workspaces: list[str], cli_commands: dict[str, str]) -> None:
+    """CLI names declared by the ``bin`` entries of workspace / polyglot subproject ``package.json`` files."""
+    for ws in workspaces:
+        rel = f"{ws}/package.json"
+        if rel in file_set:
+            for name in package_bin_names(load_json(root / rel)):
+                cli_commands.setdefault(name, rel)
+
+
+MAX_POLYGLOT_DOCS = 100
+
+
+def profile_polyglot_subdirs(root: Path, file_set: set[str], workspaces: list[str], manifests: list[str],
+                             add_stack: Any, add_cmd: Any) -> list[dict[str, Any]]:
+    """Split-folder subprojects (`harness_profiles.detect_subdir_polyglot`) over a bounded set of pre-read
+    subdirectory `STACK_DOC_NAMES` files; their manifests, stacks and scoped commands join the profile."""
+    dirs = sorted({rel.split("/", 1)[0] for rel in file_set if rel.count("/") == 1} | set(workspaces))
+    rels = [f"{d}/{n}" for d in dirs for n in STACK_DOC_NAMES if f"{d}/{n}" in file_set][:MAX_POLYGLOT_DOCS]
+    docs: dict[str, Any] = {rel: load_stack_doc(root / rel) for rel in rels}
+    tokens = {p.id: p.stack_tokens[0] for p in STACK_PROFILES if p.stack_tokens}
+    subdirs = detect_subdir_polyglot(file_set, workspaces, docs)
+    for entry in subdirs:
+        manifests.extend(m for m in entry["manifests"] if m not in manifests)
+        for stack_id in entry["stack_profiles"]:
+            add_stack(tokens[stack_id])
+        for kind, commands in entry["commands"].items():
+            for cmd in commands:
+                add_cmd(kind, cmd)
+    return subdirs
 
 
 def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], cargo: dict[str, Any],
@@ -230,15 +368,24 @@ def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], carg
     return sorted(workspaces)
 
 
-def profile_ci_commands(root: Path, workflows: list[str]) -> list[str]:
+MAX_CI_COMMANDS = 25
+GITLAB_CI = ".gitlab-ci.yml"
+
+
+def profile_ci_commands(root: Path, workflows: list[str], gitlab: bool, add_stack: Any) -> list[str]:
+    """Unique GitHub Actions ``run:`` (multiline blocks included) and GitLab ``script:`` commands, bounded; adds the
+    ``github-actions`` / ``gitlab-ci`` stack tokens."""
+    found = [extract_workflow_run_commands(read_text(root / wf)) for wf in workflows]
+    stacks = ["github-actions"] if workflows else []
+    if gitlab:
+        found.append(extract_gitlab_ci_commands(read_text(root / GITLAB_CI)))
+        stacks.append("gitlab-ci")
+    for stack in stacks:
+        add_stack(stack)
     ci_commands: list[str] = []
-    for wf in workflows:
-        for cmd in WORKFLOW_RUN_RE.findall(read_text(root / wf)):
-            cmd = cmd.strip()
-            if len(cmd) >= 2 and cmd[0] == cmd[-1] and cmd[0] in "\"'":
-                cmd = cmd[1:-1].strip()
-            if cmd and "${{" not in cmd and cmd not in ci_commands and len(ci_commands) < 25:
-                ci_commands.append(cmd)
+    for cmd in (c for batch in found for c in batch):
+        if cmd not in ci_commands and len(ci_commands) < MAX_CI_COMMANDS:
+            ci_commands.append(cmd)
     return ci_commands
 
 
@@ -260,6 +407,8 @@ def profile_scan_sources(root: Path, files: list[str], routes: dict[str, str], c
             routes.setdefault(route, rel)
         for cmd in cli_in(text, ext):
             cli_commands.setdefault(cmd, rel)
+    for route, source in discover_file_routes(files).items():
+        routes.setdefault(route, source)
     return source_files
 
 
@@ -278,10 +427,36 @@ def profile_python_defaults(files: list[str], pyproject: dict[str, Any], add_cmd
     add_cmd("build", "python3 -W error -m compileall -q .")
 
 
+MAX_CAPABILITY_TEXTS = 20
+CAPABILITY_TEXT_BYTES = 64 * 1024
+
+
+def _texts(root: Path, rels: list[str]) -> str:
+    """Bounded concatenation of up to `MAX_CAPABILITY_TEXTS` files (`CAPABILITY_TEXT_BYTES` each)."""
+    return "\n".join(read_text(root / rel, CAPABILITY_TEXT_BYTES) for rel in sorted(rels)[:MAX_CAPABILITY_TEXTS])
+
+
+def tier2_capability_manifests(root: Path, file_set: set[str]) -> dict[str, Any]:
+    """Bounded Tier-2 manifest texts (root and 1-level subprojects) for the capability probes."""
+    def named(*names: str) -> list[str]:
+        return [f for f in file_set if f.count("/") <= 1 and f.rsplit("/", 1)[-1] in names]
+
+    return {
+        "pom_xml": _texts(root, named("pom.xml")),
+        "gradle_build": _texts(root, named("build.gradle", "build.gradle.kts")),
+        "dotnet_proj": _texts(root, [f for f in file_set if f.count("/") <= 1 and f.endswith((".csproj", ".fsproj"))]),
+        "dotnet_tools": _texts(root, [f for f in (".config/dotnet-tools.json",) if f in file_set]),
+        "gemfile": _texts(root, named("Gemfile")),
+        "composer_json": load_json(root / "composer.json"),
+        "mix_exs": _texts(root, named("mix.exs")),
+    }
+
+
 def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, Any]) -> dict[str, Any]:
     """Pre-read manifests for `harness_profiles.detect_capabilities` (missing or malformed files read empty)."""
     golangci = next((n for n in (".golangci.yml", ".golangci.yaml", ".golangci.toml") if n in file_set), None)
     return {
+        **tier2_capability_manifests(root, file_set),
         "pyproject": pyproject,
         "package_json": load_json(root / "package.json"),
         "cargo_toml": load_toml(root / "Cargo.toml"),
@@ -323,14 +498,15 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
     cargo = profile_cargo(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
     profile_other_manifests(root, file_set, manifests, entrypoints, add_stack, add_cmd)
     workspaces = profile_workspaces(root, file_set, pkg, cargo, manifests)
+    root_tested = bool(commands["test"])  # subproject `cd <dir> && ...` tests never replace root Python defaults
+    polyglot = profile_polyglot_subdirs(root, file_set, workspaces, manifests, add_stack, add_cmd)
+    profile_workspace_bins(root, file_set, sorted({*workspaces, *(e["dir"] for e in polyglot)}), cli_commands)
 
     workflows = sorted(f for f in files if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", f))
-    ci_commands = profile_ci_commands(root, workflows)
-    if workflows:
-        add_stack("github-actions")
+    ci_commands = profile_ci_commands(root, workflows, GITLAB_CI in file_set, add_stack)
 
     source_files = profile_scan_sources(root, files, routes, cli_commands, add_stack)
-    if "python" in stack and not commands["test"]:
+    if "python" in stack and not root_tested:
         profile_python_defaults(files, pyproject, add_cmd)
     profile_entrypoint_files(files, entrypoints)
     stack_profiles = detect_stack_profiles(stack, file_set)
@@ -356,6 +532,7 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         "stack_profiles": stack_profiles,
         "capabilities": capabilities,
         "workspaces": workspaces,
+        "polyglot_subdirs": polyglot,
     }
 
 
@@ -409,7 +586,9 @@ def build_feature_map(profile: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 DOCTOR_TOOL_CHECKS = {"python": "python3 --version", "node": "node --version", "rust": "cargo --version",
-                       "go": "go version"}
+                      "go": "go version", "jvm": "java -version", "dotnet": "dotnet --version",
+                      "ruby": "ruby --version", "php": "php --version", "elixir": "elixir --version",
+                      "cpp": "cc --version"}
 
 
 def phases_for(profile: dict[str, Any]) -> dict[str, list[str]]:

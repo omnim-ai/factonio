@@ -47,14 +47,19 @@ SKIP_DIRS = frozenset({
 })
 # Top-level test directories: their files feed the `tests` feature but never route/CLI discovery.
 TEST_DIRS = frozenset({"tests", "test", "spec", "__tests__"})
-SCAN_EXTS = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb"})
+SCAN_EXTS = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".java", ".kt", ".kts",
+})
 SOURCE_EXTS = SCAN_EXTS | frozenset({
-    ".java", ".kt", ".kts", ".swift", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".sh",
+    ".swift", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".cs", ".fs", ".php", ".sh",
     ".vue", ".svelte", ".scala", ".ex", ".exs", ".lua", ".dart",
 })
 LANG_BY_EXT = {
     ".py": "python", ".js": "node", ".mjs": "node", ".cjs": "node", ".ts": "node", ".tsx": "node",
     ".jsx": "node", ".go": "go", ".rs": "rust", ".rb": "ruby",
+    ".java": "jvm", ".kt": "jvm", ".kts": "jvm", ".cs": "dotnet", ".fs": "dotnet", ".php": "php",
+    ".ex": "elixir", ".exs": "elixir",
+    ".c": "cpp", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".h": "cpp", ".hpp": "cpp",
 }
 ID_RE = re.compile(r"[^a-z0-9]+")
 

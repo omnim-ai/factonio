@@ -49,7 +49,7 @@ def _mut(**meta: Any) -> dict[str, Any]:
 FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80, "max_mutants": 60,
         "changed_only": True}
 # Manifest order: the 3 SQLite-fixture targets (tests.test_mutation_hardening), then the 5 zero-I/O ones
-# (tests.test_mutation_hardening_core).
+# (tests.test_mutation_hardening_core, plus tests.test_mutation_hardening_profiles for the polyglot targets).
 PURE_CORE_TARGETS = ["validators.py", "vocabulary.py", "verification.py", "formal_verification.py",
                      "harness_profiles.py", "trail/render.py", "harness/schema.py", "harness/markdown.py",
                      "summaries/core.py"]
@@ -807,9 +807,12 @@ class TestMutationManifestWiring(unittest.TestCase):
         self.assertEqual([t["path"] for t in mutants["targets"]], PURE_CORE_TARGETS)
         self.assertEqual({k: mutants[k] for k in ("min_kill_rate", "max_mutants", "workers", "per_mutant_timeout_s")},
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
+        polyglot = {"harness_profiles.py", "harness/schema.py"}
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
-                         {p: ["tests.test_mutation_hardening" if p in PURE_CORE_TARGETS[:3]
-                              else "tests.test_mutation_hardening_core"] for p in PURE_CORE_TARGETS})
+                         {p: ["tests.test_mutation_hardening"] if p in PURE_CORE_TARGETS[:3]
+                          else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
+                                                                         if p in polyglot else [])]
+                          for p in PURE_CORE_TARGETS})
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],
                          ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity",

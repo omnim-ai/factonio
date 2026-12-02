@@ -475,7 +475,7 @@ class TestQualityFloor(unittest.TestCase):
         hooks = {h["name"]: h for h in manifest["hooks"]}
         prop = hooks["property-tests"]
         self.assertEqual((prop["kind"], prop["optional"]), ("property_test", False))
-        self.assertEqual(prop["command"], "uv run --with hypothesis==6.131.9 python3 -m unittest tests/property_tests.py -v")
+        self.assertEqual(prop["command"], "uv run --with hypothesis==6.131.9 --with ruamel.yaml==0.18.16 python3 -m unittest tests/property_tests.py -v")
         # Not `test_*.py`: plain `unittest discover -s tests` stays free of third-party dependencies.
         self.assertTrue((ROOT / "tests" / "property_tests.py").is_file())
         health = hooks["code-health"]
@@ -524,10 +524,11 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("eval", "eval_skills"),
     **_domain("formal-verification", "formal_verification"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
-              "glossary_read_compat", "mutation_hardening", "mutation_hardening_core"),
+              "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
+              "mutation_hardening_profiles"),
     **_domain("harness", "blackbox_layer_a", "code_health_and_profiles", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mutation_and_sensitivity",
-              "phase3a_git_edges", "phase3a_setup_command", "verify_harness"),
+              "phase3a_git_edges", "phase3a_setup_command", "polyglot_adaptability", "verify_harness"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "merged_pr_unit_settlement", "metrics_history", "pre_pr_sequential_unit_folding",
               "recall_and_principles", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness",
