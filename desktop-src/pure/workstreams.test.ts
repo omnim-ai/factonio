@@ -468,7 +468,7 @@ describe('computeUnitFlow', () => {
     expect(computeUnitFlow({ cards: [i1, d1, i2] }, null, false, null, fail).retry?.from).toBe('verify')
     expect(computeUnitFlow({ cards: [i1, i2], isComplete: true }, null, false, null).fixLoop.state).toBe('muted')
   })
-  test('Deterministic Gate hold lane-less checks and earn the Behavior fast-path', () => {
+  test('Mechanical Verification holds lane-less checks and earns the Behavior fast-path', () => {
     expect(computeUnitFlow({ cards: [impl()] }, null, false, null, ck({ fastPath: true }))).toEqual({ ...EMPTY, impl: 'done', bb: 'fast', checks: 'pass' })
     expect(computeUnitFlow({ cards: [impl(), vb()] }, null, false, null, ck({ fastPath: true })).bb).toBe('done')
     expect(computeUnitFlow({ cards: [impl(), vd()] }, null, false, null, ck({ status: 'pending', blocked: true }))).toEqual({ ...EMPTY, impl: 'done', diff: 'done', bb: 'held', checks: 'pending' })
@@ -546,7 +546,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(pre)).toEqual(['queued', undefined, 'Queued', 'awaiting verify', false])
     expect(pre.checks).toBeNull()
     const live = unitOf([i1], { deterministic_gates: [LIVE] })
-    expect(statusOf(live)).toEqual(['running', 'info', 'Verifying', 'running deterministic gate', false])
+    expect(statusOf(live)).toEqual(['running', 'info', 'Verifying', 'running mechanical verification', false])
     expect([live.checks?.live, live.checks?.status, live.checks?.blocked, live.flow.diff, live.flow.bb]).toEqual([true, 'running', false, 'pending', 'pending'])
     // a merged unit stays Merged even with a stale live entry; verified units still pass
     expect(statusOf(unitOf([i1], { merged_prs: [7], deterministic_gates: [LIVE] }))).toEqual(['merged', 'ok', 'Merged', 'merged', true])
@@ -564,7 +564,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(retry)).toEqual(['queued', undefined, 'Queued', 'awaiting verify', false])
     expect([retry.flow.fixLoop.state, retry.flow.retry?.state]).toEqual(['active', 'active'])
     // a running live check on an otherwise passing unit keeps it incomplete; a pending panel reads Verifying
-    expect(statusOf(unitOf([i1, vd(), vb()], { deterministic_gates: [LIVE] }))).toEqual(['running', 'info', 'Verifying', 'running deterministic gate', false])
+    expect(statusOf(unitOf([i1, vd(), vb()], { deterministic_gates: [LIVE] }))).toEqual(['running', 'info', 'Verifying', 'running mechanical verification', false])
     expect(unitOf([i1, vd({ panel_id: 'P' })], { deterministic_gates: [LIVE] }, [panel('P', 'pending')]).badge).toBe('Verifying')
     expect(unitOf([i1, vd({ panel_id: 'P' })], {}, [panel('P', 'pending')]).badge).toBe('Pending')
     // a running card still wins over a live check
@@ -610,9 +610,9 @@ describe('partitionWorkstreamUnits', () => {
     expect([t.repo, t.url, t.title]).toEqual(['', null, ''])
   })
   const gate = (o: Record<string, unknown>) => ({ target_mode: 'pr', pr_number: 7, repo: 'acme/api', harness_present: true, ...o })
-  test('Deterministic Gate hold an otherwise passing unit', () => {
+  test('Mechanical Verification holds an otherwise passing unit', () => {
     const fail = unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'fail' })] })
-    expect(statusOf(fail)).toEqual(['attention', 'bad', 'Blocked', 'deterministic gate blocked', false])
+    expect(statusOf(fail)).toEqual(['attention', 'bad', 'Blocked', 'mechanical verification blocked', false])
     expect([fail.checks?.status, fail.flow.checks]).toEqual(['fail', 'fail'])
     const pend = partitionWorkstreamUnits([i1, vd(), vb()], null, { deterministic_gates: [gate({ status: 'pending' })] }, [], null)
     expect(statusOf(pend.units[0] as Unit)).toEqual(['gate_wait', 'warn', 'Waiting on CI', 'waiting on GitHub CI', false])
@@ -623,7 +623,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(mergedFail)).toEqual(['merged', 'ok', 'Merged', 'merged', true])
     expect(unitOf([i1, vd(), vb()], { deterministic_gates: [gate({ status: 'fail', repo: 'acme/web' })] }).checks).toBeNull()
   })
-  test('Deterministic Gate alone lift an all-done workstream: fail needs action, pending stays active', () => {
+  test('Mechanical Verification alone lifts an all-done workstream: fail needs action, pending stays active', () => {
     const only = [i1]
     const lifted = (meta: unknown) => effectiveWsState(only, meta, [])
     expect(wsState(only)).toBe('completed')
@@ -978,7 +978,7 @@ describe('archiving', () => {
     expect(initiativeState('completed', [{ panelHold: null }, null])).toBe('completed')
     expect(initiativeState('completed', [{ panelHold: 'pending' }])).toBe('active')
     expect(initiativeState('completed', [{ panelHold: 'pending' }, { panelHold: 'inconclusive' }])).toBe('attention')
-    // Blocking Deterministic Gate of an unmerged unit hold it like a panel: fail needs action, pending is active.
+    // Blocking Mechanical Verification of an unmerged unit holds it like a panel: fail needs action, pending is active.
     const checks = (status: unknown, blocked: unknown = true) => ({ panelHold: null, merged: false, checks: { status, blocked } })
     expect(initiativeState('completed', [checks('fail')])).toBe('attention')
     expect(initiativeState('completed', [checks('pending')])).toBe('active')

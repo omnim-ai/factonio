@@ -1,5 +1,5 @@
-// Vertical Delivery Unit pipeline (`.fc-vf`) words: Build → Deterministic Gate [Harness · Formal Check · CI]
-// → Verify [Code Check | Behavior Check] → Merge Gate / Publish / Merged, with a Retry rail. GLOSSARY copy only,
+// Vertical Delivery Unit pipeline (`.fc-vf`) words: Build → Mechanical Verification [Harness · Formal Check · CI]
+// → AI Verification [Code Check | Behavior Check] → Merge Gate / Publish / Merged, with a Retry rail. GLOSSARY copy only,
 // in one Title Case vocabulary (`Done`, `Passed`, `Rejected`, `Blocked`, `Running`, `Waiting`, ...).
 import type { UnitChecks, UnitFlow, UnitGate } from '../types/domain'
 
@@ -38,7 +38,7 @@ export function gateNodeView(gate: UnitGate): GateNodeView {
   return { label: gate.label, icon: 'ring', sub: wordOf(GATE_SUB, gate.state) ?? 'Waiting' }
 }
 
-/** The Deterministic Gate status pill: `Queued` / `Running` / `Blocked` / `Passed` / `Fast-path` / `Skipped`. */
+/** The Mechanical Verification status pill: `Queued` / `Running` / `Blocked` / `Passed` / `Fast-path` / `Skipped`. */
 export const checksWord = (checks: Pick<UnitChecks, 'status' | 'fastPath'> | null | undefined): string | null =>
   (checks ? (checks.fastPath ? 'Fast-path' : wordOf(CK_WORD, checks.status) ?? null) : null)
 
@@ -58,13 +58,13 @@ export function verifyWord(diff: unknown, bb: unknown): string {
 
 const retryWord = (r: UnitFlow['retry']) => (r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ''}` : null)
 
-// The Deterministic Gate stage is always on the spine: no receipt reads `Queued`.
+// The Mechanical Verification stage is always on the spine: no receipt reads `Queued`.
 export function flowAria(flow: UnitFlow, checks: UnitChecks | null) {
   const ck = checksWord(checks) ?? 'Queued'
   const g = gateNodeView(flow.gate)
   return [
     `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
-    `Deterministic Gate ${ck}`,
+    `Mechanical Verification ${ck}`,
     `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
     `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
     g.sub ? `${g.label} ${g.sub}` : g.label,
@@ -72,7 +72,7 @@ export function flowAria(flow: UnitFlow, checks: UnitChecks | null) {
   ].filter(Boolean).join('; ')
 }
 
-// The receipt shown only when the flow carries a Deterministic Gate; `held` names the Code / Behavior
+// The receipt shown only when the flow carries Mechanical Verification; `held` names the Code / Behavior
 // fork as blocked (`fail`) or waiting (`pending`) while either AI check is held.
 export function pipelineChecks(flow: UnitFlow, checks: UnitChecks | null | undefined) {
   const ck = checks && flow.checks ? checks : null
@@ -135,13 +135,13 @@ export type DetailAnchor = 'build' | 'checks' | 'split' | 'gate'
 
 const ANCHOR: Readonly<Record<string, DetailAnchor>> = { build: 'build', history: 'build', checks: 'checks', code: 'split', behavior: 'split', gate: 'gate' }
 
-// `checks` without a Deterministic Gate stage falls back to the end of the spine (after the gate).
+// `checks` without a Mechanical Verification stage falls back to the end of the spine (after the gate).
 export function detailAnchor(sel: unknown, hasChecks: boolean): DetailAnchor | null {
   const a = typeof sel === 'string' && Object.hasOwn(ANCHOR, sel) ? ANCHOR[sel]! : null
   return a === 'checks' && !hasChecks ? 'gate' : a
 }
 
 export const retryTitle = (r: NonNullable<UnitFlow['retry']>) =>
-  `${retryWord(r)} · sent back by ${r.from === 'checks' ? 'Deterministic Gate' : 'Code Check or Behavior Check'}`
+  `${retryWord(r)} · sent back by ${r.from === 'checks' ? 'Mechanical Verification' : 'Code Check or Behavior Check'}`
 
 export const retryPill = (r: NonNullable<UnitFlow['retry']>) => `Retry ${r.n}${r.max ? `/${r.max}` : ''}`

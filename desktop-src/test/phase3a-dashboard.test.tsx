@@ -1,4 +1,4 @@
-// Deterministic Gate (`deterministic_verify`) and the CI pre-gate on the Desktop UI: the pure
+// Mechanical Verification (`deterministic_verify`) and the CI pre-gate on the Desktop UI: the pure
 // `resolveUnitPhase3a` / `computeUnitFlow` / `resolveGateVerifyOnCi` / `ciPreGateHint` / Decision Trail
 // pill contracts, the rendered sidebar pipeline (`.fc-vf`) and the Repositories CI pre-gate field, all
 // with GLOSSARY copy only. The Dashboard HTTP API half stays in tests/test_phase_3a_dashboard.py.
@@ -31,7 +31,7 @@ const gate = (o: Rec): Rec => ({
 })
 const unit = (n: number) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}`, phase: 'implement', pr: pr(n), at: 1 })] })
 const resolve = (g: Rec) => resolveUnitPhase3a(unit(1) as never, [g])
-const view = (g: Rec) => must(resolve(g), 'Deterministic Gate view')
+const view = (g: Rec) => must(resolve(g), 'Mechanical Verification view')
 const bare = (o: Rec) => gate({ pr_number: 1, harness_present: false, local_layer_a: 'skipped', formal_spec: 'skipped', ...o })
 
 describe('resolveUnitPhase3a', () => {
@@ -74,7 +74,7 @@ describe('resolveUnitPhase3a', () => {
     }
     const ci = (status: string) => ({ policy: 'always', required: true, status })
     const held = [
-      [bare({ status: 'fail', ok: false, local_layer_a: 'fail' }), ['fail', true, 'skipped', 'AI checks held', 'Deterministic Gate failed']],
+      [bare({ status: 'fail', ok: false, local_layer_a: 'fail' }), ['fail', true, 'skipped', 'AI checks held', 'Mechanical Verification failed']],
       [bare({ status: 'fail', ok: false, ci_gate: ci('fail'), counts: counts({ ci_passed: 5, ci_failed: 1 }) }), ['fail', true, 'skipped', 'AI checks held', 'GitHub CI failed (5/6 checks passed)']],
       [bare({ status: 'pending', ok: false, ci_gate: ci('pending'), counts: counts({ ci_passed: 4, ci_pending: 2 }) }), ['pending', true, 'skipped', 'Waiting on GitHub CI', '2 checks pending']],
       [bare({ ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_pending: 1 }) }), ['pending', true, 'skipped', 'Waiting on GitHub CI', '1 check pending']],
@@ -214,7 +214,7 @@ describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workst
   })
 })
 
-describe('computeUnitFlow with Deterministic Gate', () => {
+describe('computeUnitFlow with Mechanical Verification', () => {
   const cards = [c({ id: 'fi', phase: 'implement', pr: pr(3), at: 1 })]
   const checks = (g: Rec) => resolveUnitPhase3a({ kind: 'pr', number: 3, cards } as never, [g])
   const flow = (g: Rec, merged = false) => computeUnitFlow({ cards } as never, [], merged, 3, checks(g))
@@ -362,7 +362,7 @@ describe('rendered sidebar pipeline', () => {
     }
     const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
     let tree = expandDisclosures(m, m.render())
-    // The Deterministic Gate breakdown lives in the stage's detail strip: select it on each unit.
+    // The Mechanical Verification breakdown lives in the stage's detail strip: select it on each unit.
     const n = findAll(tree, byCls('fc-sb-unit')).length
     for (let i = 0; i < n; i++) tree = selectStage(m, tree, i, 'checks')
     return { tree, units: Object.fromEntries(findAll(tree, byCls('fc-sb-unit')).map(h => [String(h.node.props['data-unit']), readUnit(h.node)])) }
@@ -372,14 +372,14 @@ describe('rendered sidebar pipeline', () => {
     const b = must(render().units['pr:acme/api#85'])
     const bc = must(b.checks)
     expect([b.state, b.badge, b.open, b.held]).toEqual(['attention', 'Blocked', 'true', 'fail'])
-    // The A2 spine puts the Deterministic Gate stage (status in `data-status`) between Build and the split.
+    // The A2 spine puts the Mechanical Verification stage (status in `data-status`) between Build and the split.
     expect(b.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'held'], ['behavior', 'held'], ['gate', 'pending']])
     expect(bc.rows).toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed'], ['ci', 'skipped', 'CI Skipped : skipped']])
     // The inline breakdown: the blocking pillar starts expanded and carries the `Held` callout.
     expect(bc.breakdown).toEqual([['harness', 'fail', 'true', 'Harness 2/3'], ['formal', 'pass', 'false', 'Formal Check Passed'], ['ci', 'skipped', 'false', 'GitHub CI Skipped']])
     expect(bc.why).toEqual(['Held AI checks held · Harness failed (2/3 checks passed)', 'status'])
     expect([bc.word, bc.sha]).toEqual(['Blocked', 'Head aaaaaaa'])
-    expect(b.aria).toContain('Deterministic Gate Blocked; Code Check Held; Behavior Check Held; Merge Gate Waiting')
+    expect(b.aria).toContain('Mechanical Verification Blocked; Code Check Held; Behavior Check Held; Merge Gate Waiting')
   })
 
   test('pending CI waits with a calm sweep', () => {

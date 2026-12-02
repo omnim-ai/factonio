@@ -48,37 +48,37 @@ describe('flowAria', () => {
   test('all build words and no checks / no retry', () => {
     const cases: [string, string][] = [['done', 'Done'], ['running', 'Running'], ['attention', 'Blocked'], ['needs_input', 'Needs reply'], ['queued', 'Queued'], ['pending', 'Queued'], ['weird', 'weird']]
     for (const [impl, word] of cases) {
-      expect(flowAria(flow({ impl }), null)).toBe(`Pipeline: Build ${word}; Deterministic Gate Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting`)
+      expect(flowAria(flow({ impl }), null)).toBe(`Pipeline: Build ${word}; Mechanical Verification Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting`)
     }
   })
   test('VF words for code and behavior checks, unknown passes through', () => {
-    expect(flowAria(flow({ diff: 'fast', bb: 'attention' }), null)).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Covered by Harness; Behavior Check Rejected; Merge Gate Waiting')
-    expect(flowAria(flow({ diff: 'needs_input', bb: 'held' }), null)).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Inconclusive; Behavior Check Held; Merge Gate Waiting')
-    expect(flowAria(flow({ diff: 'pending', bb: 'zzz' }), null)).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Queued; Behavior Check zzz; Merge Gate Waiting')
+    expect(flowAria(flow({ diff: 'fast', bb: 'attention' }), null)).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Covered by Harness; Behavior Check Rejected; Merge Gate Waiting')
+    expect(flowAria(flow({ diff: 'needs_input', bb: 'held' }), null)).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Inconclusive; Behavior Check Held; Merge Gate Waiting')
+    expect(flowAria(flow({ diff: 'pending', bb: 'zzz' }), null)).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Queued; Behavior Check zzz; Merge Gate Waiting')
   })
-  test('deterministic gate words', () => {
+  test('mechanical verification words', () => {
     const base = '; Code Check Passed; Behavior Check Passed; Merge Gate Waiting'
-    expect(flowAria(flow(), checks())).toBe(`Pipeline: Build Done; Deterministic Gate Passed${base}`)
-    expect(flowAria(flow(), checks({ status: 'fail', fastPath: true }))).toBe(`Pipeline: Build Done; Deterministic Gate Fast-path${base}`)
-    expect(flowAria(flow(), checks({ status: 'fail' }))).toBe(`Pipeline: Build Done; Deterministic Gate Blocked${base}`)
-    expect(flowAria(flow(), checks({ status: 'pending' }))).toBe(`Pipeline: Build Done; Deterministic Gate Running${base}`)
-    expect(flowAria(flow(), checks({ status: 'skipped' }))).toBe(`Pipeline: Build Done; Deterministic Gate Skipped${base}`)
-    expect(flowAria(flow(), checks({ status: 'unknown' }))).toBe(`Pipeline: Build Done; Deterministic Gate Queued${base}`)
-    expect(flowAria(flow(), checks({ status: 'queued' }))).toBe(`Pipeline: Build Done; Deterministic Gate Queued${base}`)
-    expect(flowAria(flow(), checks({ status: 'running', live: true }))).toBe(`Pipeline: Build Done; Deterministic Gate Running${base}`)
+    expect(flowAria(flow(), checks())).toBe(`Pipeline: Build Done; Mechanical Verification Passed${base}`)
+    expect(flowAria(flow(), checks({ status: 'fail', fastPath: true }))).toBe(`Pipeline: Build Done; Mechanical Verification Fast-path${base}`)
+    expect(flowAria(flow(), checks({ status: 'fail' }))).toBe(`Pipeline: Build Done; Mechanical Verification Blocked${base}`)
+    expect(flowAria(flow(), checks({ status: 'pending' }))).toBe(`Pipeline: Build Done; Mechanical Verification Running${base}`)
+    expect(flowAria(flow(), checks({ status: 'skipped' }))).toBe(`Pipeline: Build Done; Mechanical Verification Skipped${base}`)
+    expect(flowAria(flow(), checks({ status: 'unknown' }))).toBe(`Pipeline: Build Done; Mechanical Verification Queued${base}`)
+    expect(flowAria(flow(), checks({ status: 'queued' }))).toBe(`Pipeline: Build Done; Mechanical Verification Queued${base}`)
+    expect(flowAria(flow(), checks({ status: 'running', live: true }))).toBe(`Pipeline: Build Done; Mechanical Verification Running${base}`)
   })
   test('gate variants and retry', () => {
-    expect(flowAria(flow({ gate: { label: 'Publish', state: 'merged' } }), null)).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Passed; Behavior Check Passed; Merged')
-    expect(flowAria(flow({ gate: { label: 'Publish', state: 'ready' }, retry: retry(2, 3) }), null)).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Passed; Behavior Check Passed; Publish Ready; Retry 2 of 3')
-    expect(flowAria(flow({ retry: retry(1, null) }), null)).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
-    expect(flowAria(flow({ retry: retry(1, 0) }), null)).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
+    expect(flowAria(flow({ gate: { label: 'Publish', state: 'merged' } }), null)).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Passed; Behavior Check Passed; Merged')
+    expect(flowAria(flow({ gate: { label: 'Publish', state: 'ready' }, retry: retry(2, 3) }), null)).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Passed; Behavior Check Passed; Publish Ready; Retry 2 of 3')
+    expect(flowAria(flow({ retry: retry(1, null) }), null)).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
+    expect(flowAria(flow({ retry: retry(1, 0) }), null)).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Passed; Behavior Check Passed; Merge Gate Waiting; Retry 1')
   })
   test('property: segments start with the fixed prefix and contain no empty parts', () => {
     const word = fc.constantFrom('done', 'running', 'held', 'fast', 'x')
     fc.assert(fc.property(word, word, word, fc.boolean(), (impl, diff, bb, withChecks) => {
       const parts = flowAria(flow({ impl, diff, bb }), withChecks ? checks() : null).split('; ')
       expect(parts.length).toBe(5)
-      expect(parts[1]).toBe(withChecks ? 'Deterministic Gate Passed' : 'Deterministic Gate Queued')
+      expect(parts[1]).toBe(withChecks ? 'Mechanical Verification Passed' : 'Mechanical Verification Queued')
       expect(parts[0]?.startsWith('Pipeline: Build ')).toBe(true)
       expect(parts.every(p => p.length > 0)).toBe(true)
     }), FC)
@@ -181,7 +181,7 @@ describe('checksWord', () => {
   test('wordOf reads own keys only', () => {
     expect(wordOf(VF_WORD, 'done')).toBe('Passed')
     for (const k of ['toString', 'constructor', '', null, 1]) expect(wordOf(VF_WORD, k)).toBeUndefined()
-    expect(flowAria(flow({ impl: 'toString', diff: 'constructor' }), null)).toBe('Pipeline: Build toString; Deterministic Gate Queued; Code Check constructor; Behavior Check Passed; Merge Gate Waiting')
+    expect(flowAria(flow({ impl: 'toString', diff: 'constructor' }), null)).toBe('Pipeline: Build toString; Mechanical Verification Queued; Code Check constructor; Behavior Check Passed; Merge Gate Waiting')
   })
 })
 
@@ -277,7 +277,7 @@ describe('detailAnchor', () => {
 
 describe('retry labels', () => {
   test('title names the sender', () => {
-    expect(retryTitle(retry(2, 3, 'checks'))).toBe('Retry 2 of 3 · sent back by Deterministic Gate')
+    expect(retryTitle(retry(2, 3, 'checks'))).toBe('Retry 2 of 3 · sent back by Mechanical Verification')
     expect(retryTitle(retry(1, null, 'verify'))).toBe('Retry 1 · sent back by Code Check or Behavior Check')
   })
   test('pill is compact', () => {

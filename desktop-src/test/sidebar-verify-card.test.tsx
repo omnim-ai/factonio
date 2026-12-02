@@ -1,5 +1,5 @@
-// Rendered unified Verify card: Code | Behavior live inside one `.fc-vf-stage.fc-vf-verify` that
-// mirrors the Deterministic Gate card (header + combined pill over a 2-column grid of clickable cells),
+// Rendered unified AI Verification card: Code | Behavior live inside one `.fc-vf-stage.fc-vf-verify` that
+// mirrors the Mechanical Verification card (header + combined pill over a 2-column grid of clickable cells),
 // and the spine rail / dots share one CSS geometry so every dot centre sits on the rail.
 import { describe, expect, test } from 'bun:test'
 import { STYLES } from '../styles/styles'
@@ -57,7 +57,7 @@ const open = () => {
 const unit = (tree: unknown, n: number) => unitByKey(tree, `pr:acme/api#${n}`)
 
 function verifyOf(u: HostNode) {
-  const card = get(u, hasCls('fc-vf-verify'), 'Verify card')
+  const card = get(u, hasCls('fc-vf-verify'), 'AI Verification card')
   const head = get(card, byCls('fc-vf-head'), 'Verify head')
   const pill = get(head, byCls('fc-vf-ck-pill'), 'Verify pill')
   const flow = get(u, byCls('fc-vf'), 'spine')
@@ -81,8 +81,8 @@ function verifyOf(u: HostNode) {
   }
 }
 
-describe('unified Verify card anatomy', () => {
-  test('one bordered stage between the Deterministic Gate and the gate, never a detached split', () => {
+describe('unified AI Verification card anatomy', () => {
+  test('one bordered stage between Mechanical Verification and the gate, never a detached split', () => {
     const { tree } = open()
     const u = unit(tree, 1)
     const flow = get(u, byCls('fc-vf'))
@@ -90,9 +90,9 @@ describe('unified Verify card anatomy', () => {
     expect(findAll(flow, top).filter(h => !h.anc.some(top)).map(h => h.node.props['data-node'])).toEqual(['build', 'checks', 'verify', 'gate'])
     expect(findAll(tree, n => /fc-vf-(?:split|tile)/.test(String(n.props['className'] ?? '')))).toEqual([])
     const v = verifyOf(u)
-    expect([v.cls, v.node, v.title]).toEqual(['fc-vf-stage fc-vf-verify', 'verify', 'Verify'])
+    expect([v.cls, v.node, v.title]).toEqual(['fc-vf-stage fc-vf-verify', 'verify', 'AI Verification'])
     const grid = get(v.card, byCls('fc-vf-vf-grid'))
-    expect([grid.props['role'], grid.props['aria-label']]).toEqual(['group', 'Verify'])
+    expect([grid.props['role'], grid.props['aria-label']]).toEqual(['group', 'AI Verification'])
     expect(v.cells.map(x => [x.type, x.action, x.stage, x.name])).toEqual([['button', 'select-stage', 'code', 'Code'], ['button', 'select-stage', 'behavior', 'Behavior']])
   })
 
@@ -133,7 +133,7 @@ describe('unified Verify card anatomy', () => {
 })
 
 describe('Verify cells select their own detail', () => {
-  test('each cell toggles its Code / Behavior Check popover inline beneath the Verify card', () => {
+  test('each cell toggles its Code / Behavior Check popover inline beneath the AI Verification card', () => {
     const m = mount()
     let tree = expandDisclosures(m, m.render())
     for (const stage of ['code', 'behavior']) {
@@ -203,7 +203,7 @@ describe('spine geometry and Verify styles', () => {
     expect(Math.abs(dotCenter - railCenter)).toBeLessThanOrEqual(0.5)
   })
 
-  test('the Verify card mirrors the Deterministic Gate card with uniform 1px borders', () => {
+  test('the AI Verification card mirrors the Mechanical Verification card with uniform 1px borders', () => {
     for (const decl of ['flex-direction: column', 'padding: 0', 'gap: 0']) expect(rule('.fc-vf-verify')).toContain(decl)
     expect(rule('.fc-vf-head')).toContain('min-height: var(--vf-head-h)')
     const grid = rule('.fc-vf-vf-grid')
@@ -219,12 +219,15 @@ describe('spine geometry and Verify styles', () => {
     expect(STYLES).not.toMatch(/fc-vf-(?:split|tile|dot)\b/)
   })
 
-  test('narrow panes stack the Verify grid and wrap the Deterministic Gate header', () => {
+  test('narrow panes stack the AI Verification grid; both stage headers always wrap', () => {
     const narrow = container(265)
     expect(narrow).toContain('.fc-vf-vf-grid { grid-template-columns: minmax(0, 1fr); }')
     expect(narrow).toContain('.fc-vf-cell + .fc-vf-cell { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }')
     expect(narrow).toContain('.fc-sb-detail[data-stage="code"]::after, .fc-sb-detail[data-stage="behavior"]::after { left: 20px; }')
-    expect(container(300)).toContain('.fc-vf-checks > .fc-vf-btn { flex-wrap: wrap;')
+    // The longer Mechanical / AI Verification labels wrap their timer and pill at every width, not only <= 300px.
+    for (const head of ['.fc-vf-checks > .fc-vf-btn', '.fc-vf-head']) for (const decl of ['flex-wrap: wrap', 'row-gap: 3px']) expect(rule(head)).toContain(decl)
+    expect(container(300)).toContain('.fc-vf-checks .fc-vf-meta { font-size: 10px; }')
+    expect(container(300)).not.toContain('flex-wrap')
   })
 
   test('the narrow left-aligned caret override follows the equally specific desktop caret rules', () => {

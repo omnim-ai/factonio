@@ -1258,15 +1258,15 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-stage[data-running="true"]::before, .fc-sb-frame[data-running="true"] [data-tone="run"] > .fc-sb-sdot { animation: fc-sb-breath 1.9s ease-in-out infinite; }
 .fc-vf-sweep::after { content: ""; position: absolute; inset: 0; width: 38%; background: var(--fc-sb-run); animation: fc-sb-sweep 1.8s ease-in-out infinite; }
 .fc-vf-stage[data-node="gate"] .fc-sb-git { margin-right: -1px; }
-/* AI checks held by a blocked Deterministic Gate: the Verify dot tinted by why they wait */
+/* AI checks held by a blocked Mechanical Verification: the AI Verification dot tinted by why they wait */
 .fc-vf[data-held="fail"] .fc-vf-verify::before { border-color: color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
 .fc-vf[data-held="pending"] .fc-vf-verify::before { border-color: color-mix(in srgb, var(--fc-sb-warn) 70%, transparent); }
 
 .fc-sb-i[data-icon="ring"] path { stroke-dasharray: 2 1.7; }
 
-/* Deterministic Gate: a header + status pill over a 3-column Harness · Formal · CI pillar grid */
+/* Mechanical Verification: a header + status pill over a 3-column Harness · Formal · CI pillar grid */
 .fc-vf-checks { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
-.fc-vf-checks > .fc-vf-btn { width: 100%; min-height: var(--vf-head-h); padding: 5px 8px; }
+.fc-vf-checks > .fc-vf-btn { width: 100%; min-height: var(--vf-head-h); padding: 5px 8px; flex-wrap: wrap; row-gap: 3px; }
 .fc-vf-ck-pill { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; border: 1px solid color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 34%, transparent); background: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 12%, transparent); color: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 70%, var(--ui-text-primary)); }
 .fc-vf-ck-pill .fc-sb-i { width: 10px; height: 10px; }
 .fc-vf-ck-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); min-width: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; overflow: hidden; }
@@ -1297,9 +1297,9 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-checks[data-slow="true"] .fc-vf-meta { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-checks[data-slow="true"] .fc-vf-sweep { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); }
 .fc-vf-checks[data-slow="true"] .fc-vf-sweep::after { background: var(--fc-sb-warn); }
-/* Verify: the Deterministic Gate anatomy, a header + combined pill over a 2-column Code | Behavior grid */
+/* AI Verification: the Mechanical Verification anatomy, a header + combined pill over a 2-column Code | Behavior grid */
 .fc-vf-verify { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
-.fc-vf-head { width: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: var(--vf-head-h); padding: 5px 8px; box-sizing: border-box; }
+.fc-vf-head { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; row-gap: 3px; min-width: 0; min-height: var(--vf-head-h); padding: 5px 8px; box-sizing: border-box; }
 .fc-vf-vf-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); min-width: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; overflow: hidden; }
 .fc-vf-cell { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 5px 7px 6px; border: 0; border-radius: 0; background: transparent; font-size: 10.5px; text-align: left; cursor: pointer; }
 .fc-vf-cell + .fc-vf-cell { border-left: 1px solid var(--ui-stroke-tertiary); }
@@ -1325,7 +1325,6 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-cell[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 11%, var(--ui-bg-card, transparent)); box-shadow: inset 0 -2px 0 var(--fc-tone, var(--ui-text-primary)); }
 .fc-vf-verify:has(.fc-vf-cell[aria-pressed="true"]) { border-color: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 55%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); }
 @container fc-sb (max-width: 300px) {
-  .fc-vf-checks > .fc-vf-btn { flex-wrap: wrap; row-gap: 3px; }
   .fc-vf-checks .fc-vf-meta { font-size: 10px; }
 }
 @container fc-sb (max-width: 265px) {
@@ -1341,7 +1340,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
   .fc-vf-cell-k { margin-right: auto; }
   .fc-vf-cell-m { padding-left: 0; justify-content: flex-end; }
 }
-/* the Deterministic Gate breakdown inside its detail popover */
+/* the Mechanical Verification breakdown inside its detail popover */
 .fc-vf-ck-detail { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .fc-vf-ck-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .fc-vf-ck-row { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 2px 0; }
@@ -1788,7 +1787,7 @@ function flowAria(flow, checks) {
   const g = gateNodeView(flow.gate);
   return [
     `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
-    `Deterministic Gate ${ck}`,
+    `Mechanical Verification ${ck}`,
     `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
     `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
     g.sub ? `${g.label} ${g.sub}` : g.label,
@@ -1842,7 +1841,7 @@ function detailAnchor(sel, hasChecks) {
   const a = typeof sel === "string" && Object.hasOwn(ANCHOR, sel) ? ANCHOR[sel] : null;
   return a === "checks" && !hasChecks ? "gate" : a;
 }
-var retryTitle = (r) => `${retryWord(r)} · sent back by ${r.from === "checks" ? "Deterministic Gate" : "Code Check or Behavior Check"}`;
+var retryTitle = (r) => `${retryWord(r)} · sent back by ${r.from === "checks" ? "Mechanical Verification" : "Code Check or Behavior Check"}`;
 
 // desktop-src/pure/checks.ts
 var CHECK_STATUSES = new Set(["pass", "fail", "pending", "skipped"]);
@@ -2050,7 +2049,7 @@ function failReason(n, harness, formal, ci) {
     return formalFailText(n);
   if (ci.state === "fail")
     return failedText("GitHub CI", ci.n);
-  return n.harnessFailed.length > 0 ? layerAReason(n) : "Deterministic Gate failed";
+  return n.harnessFailed.length > 0 ? layerAReason(n) : "Mechanical Verification failed";
 }
 function gateReason(n, status, harness, formal, ci) {
   if (status === "fail")
@@ -6788,12 +6787,12 @@ function runningStatus(running) {
 }
 function checksHoldStatus(checks) {
   if (checks === "fail")
-    return { state: "attention", tone: "bad", badge: "Blocked", word: "deterministic gate blocked" };
+    return { state: "attention", tone: "bad", badge: "Blocked", word: "mechanical verification blocked" };
   if (checks === "pending")
     return { state: "gate_wait", tone: "warn", badge: "Waiting on CI", word: "waiting on GitHub CI" };
   return null;
 }
-var VERIFYING = { state: "running", tone: "info", badge: "Verifying", word: "running deterministic gate" };
+var VERIFYING = { state: "running", tone: "info", badge: "Verifying", word: "running mechanical verification" };
 function settledStatus(cards, f) {
   const held = checksHoldStatus(f.checks);
   if (held)
@@ -12515,7 +12514,7 @@ function hookList(c, nowMs) {
       }, "h"),
       /* @__PURE__ */ jsx37("ul", {
         className: "fc-vf-hooks",
-        "aria-label": "Deterministic Gate hooks",
+        "aria-label": "Mechanical Verification hooks",
         children: c.hooks.map((h, i) => /* @__PURE__ */ jsx37(HookRow, {
           h,
           nowMs
@@ -12543,7 +12542,7 @@ function ChecksBreakdown({ id, c, nowMs }) {
     children: [
       /* @__PURE__ */ jsx37("ul", {
         className: "fc-vf-ck-rows",
-        "aria-label": "Deterministic Gate breakdown",
+        "aria-label": "Mechanical Verification breakdown",
         children: rows.map((row) => {
           const open = choice[row.key] ?? row.key === blocking;
           return /* @__PURE__ */ jsx37(PillarRow, {
@@ -12569,7 +12568,7 @@ function checksView(a) {
     c,
     nowMs: a.ui.nowMs
   }, `ck:${domToken(a.unit.key)}`);
-  return { title: `Deterministic Gate · ${checksWord(c) || c.status}`, tone: checksTone(c.status, c.fastPath), body };
+  return { title: `Mechanical Verification · ${checksWord(c) || c.status}`, tone: checksTone(c.status, c.fastPath), body };
 }
 var stagePanel = (a, stage) => a.panel && a.panel.lanes.some((l) => stageOfPhase(l.phase) === stage) ? a.panel : null;
 var emptyVerifyNote = (state) => note(state === "fast" ? "Covered by the Harness fast-path." : "Not started in this round yet.");
@@ -12852,7 +12851,7 @@ function checksStage(p, c) {
   const content = [
     /* @__PURE__ */ jsx38("span", {
       className: "fc-vf-l",
-      children: "Deterministic Gate"
+      children: "Mechanical Verification"
     }, "l"),
     t.text ? /* @__PURE__ */ jsx38("span", {
       className: "fc-vf-meta",
@@ -12875,10 +12874,10 @@ function checksStage(p, c) {
     "data-running": running(run),
     "data-slow": slowAttr2(t),
     children: [
-      stageBtn(p, "checks", content, `Deterministic Gate ${word}${t.text ? `, ${t.text}` : ""}${t.slow ? ", slow" : ""}`),
+      stageBtn(p, "checks", content, `Mechanical Verification ${word}${t.text ? `, ${t.text}` : ""}${t.slow ? ", slow" : ""}`),
       /* @__PURE__ */ jsxs36("ul", {
         className: "fc-vf-ck-grid",
-        "aria-label": "Deterministic Gate",
+        "aria-label": "Mechanical Verification",
         children: [
           /* @__PURE__ */ jsx38(CheckCell, {
             name: "harness",
@@ -12979,7 +12978,7 @@ function verifyStage(p) {
         children: [
           /* @__PURE__ */ jsx38("span", {
             className: "fc-vf-l",
-            children: "Verify"
+            children: "AI Verification"
           }, "l"),
           /* @__PURE__ */ jsx38("span", {
             className: "fc-vf-ck-pill",
@@ -12991,7 +12990,7 @@ function verifyStage(p) {
       /* @__PURE__ */ jsx38("div", {
         className: "fc-vf-vf-grid",
         role: "group",
-        "aria-label": "Verify",
+        "aria-label": "AI Verification",
         children: [verifyCell(p, "code", diff, "verify-diff"), verifyCell(p, "behavior", bb, "verify-blackbox")]
       }, "g"),
       sweep(run)
