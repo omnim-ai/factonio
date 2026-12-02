@@ -1635,14 +1635,14 @@ def score_rubric_compliance(transcript: Any, *, phase: str, audit: Optional[Mapp
 # --- Skill contract rubric -------------------------------------------------------------
 
 # Exact phrases each bundled SKILL.md must keep so its verification contract cannot silently
-# erode in a trim: Phase 3a no-rerun / Layer-B-only rules and the `.factonio/formal/` audit.
+# erode in a trim: Mechanical Verification no-rerun / Exploratory-Checks-only rules and the `.factonio/formal/` audit.
 _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
     "verify-diff": (
-        ("phase_3a_no_rerun", "Never re-runs deterministic checks a pinned Phase 3a receipt proved", (
-            "### Phase 3a Receipt: No Duplicate Deterministic Work", "`## Phase 3a Deterministic Gate`",
+        ("mechanical_verify_no_rerun", "Never re-runs deterministic checks a pinned Mechanical Verification receipt proved", (
+            "### Mechanical Verification Receipt: No Duplicate Deterministic Work", "`## Mechanical Verification Receipt`",
             "exact target `head_sha`", "**DO NOT re-run** the full unit test suite, `ruff`, `mypy`, `compileall`",
             "`code_health`, `mutation`, `property_test` and `formal_spec` hooks",
-            "**targeted reproduction commands**", "`phase_3a_receipt`",
+            "**targeted reproduction commands**", "`mechanical_verify_receipt`",
         )),
         ("formal_gate_integrity", "Audits .factonio/formal/ edits in the Gate-Integrity Audit", (
             "**`.factonio/formal/` audit:**", "`formal_spec` hook in `.factonio/harness.json`",
@@ -1652,20 +1652,20 @@ _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
         )),
     ),
     "verify-blackbox": (
-        ("phase_3a_layer_b_only", "Runs only Layer B checks under a pinned Phase 3a receipt", (
-            "## Layer B Only When Phase 3a Receipt Present", "`## Phase 3a Deterministic Gate`",
+        ("exploratory_checks_only", "Runs only Exploratory Checks under a pinned Mechanical Verification receipt", (
+            "## Exploratory Checks Only When Mechanical Verification Receipt Present", "`## Mechanical Verification Receipt`",
             "exact target `head_sha`",
             "**DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS",
-            "ONLY the non-deterministic **Layer B** checks", "UI/visual fidelity",
-            "`blackbox_mode: layer_a_deterministic`", "Behavior Check is skipped entirely", "`phase_3a_receipt`",
+            "ONLY the non-deterministic **Exploratory Checks**", "UI/visual fidelity",
+            "`blackbox_mode: mechanical_only`", "Behavior Check is skipped entirely", "`mechanical_verify_receipt`",
         )),
     ),
     "orchestrator": (
-        ("phase_3a_deterministic_gate", "Runs the zero-LLM Phase 3a gate before Phase 3b AI Verification", (
-            "**Phase 3a (Deterministic Gate, zero-LLM):**", "local Harness + Formal Check at the exact `head_sha`",
-            "`gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`)", "`deterministic_verify` receipt",
-            "fails fast with zero cards", "**Phase 3b (AI Verification):**", "Layer B only",
-            "neither repeats Phase 3a checks", "derived from the passing receipt",
+        ("mechanical_verification_gate", "Runs zero-LLM Mechanical Verification before AI Verification", (
+            "**Mechanical Verification (zero-LLM):**", "local Harness + Formal Check at the exact `head_sha`",
+            "`gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`)", "`mechanical_verify` receipt",
+            "fails fast with zero cards", "**AI Verification:**", "Exploratory Checks only",
+            "neither repeats Mechanical Verification checks", "derived from the passing receipt",
         )),
     ),
 }

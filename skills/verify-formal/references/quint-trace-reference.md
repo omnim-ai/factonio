@@ -77,4 +77,4 @@ hermes factonio harness verify-trace . --config .factonio/formal/panel_consensus
 
 - `mutation_proof.verified_commit` and `sensitivity_probes[*].verified_commit` are provenance receipts: the commit a proof last ran at. A squash merge may leave them unreachable (the pre-squash branch commit is gone); `harness check` and `harness audit` stay valid because receipts are never resolved.
 - `sync_commit` is a live contract: it must resolve to a reachable commit, or `harness check` fails closed (`valid: false`, `unresolved_sync_commits`) and `harness audit` reports `drifted: true` / `harness_gap`. After a covered file changes, advance `sync_commit` to the commit that finalized it, as the PR's final Harness commit, and merge with a merge commit (not squash) so it stays reachable.
-- The deterministic Behavior Check Layer A (`harness run-layer-a`) needs `formal_specs_in_sync`, so a stale or unresolved `sync_commit` also blocks the single-card fast path.
+- Mechanical Checks (`harness run-mechanical-checks`) need `formal_specs_in_sync`, so a stale or unresolved `sync_commit` also blocks the single-card fast path.

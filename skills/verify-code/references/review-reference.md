@@ -13,11 +13,11 @@ Mechanical properties are already enforced by the Repository's `.factonio/` hook
 
 Read their result in CI or `hermes factonio harness check <repo> --run-hooks --json` instead of re-reviewing them by eye; a failing required hook is a `reject` on its own. Spend the review on what those rungs cannot see: Specification fidelity, semantics, blast radius, data invariants, policy placement and gate integrity (checklist items 12-14).
 
-## Phase 3a receipt: no duplicate deterministic work (long form)
+## Mechanical Verification receipt: no duplicate deterministic work (long form)
 
-Verify runs in two stages. **Phase 3a (Deterministic Gate)** is zero-LLM: before any Code Check or Behavior Check Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (plus the remote CI pre-gate when `gate_verify_on_ci` requires it) and records an immutable `deterministic_verify` receipt in `trail.db`. **Phase 3b (AI Verification)** is this Card and the Behavior Check Card; they run only after Phase 3a passed.
+Verify runs in two stages. **Mechanical Verification** is zero-LLM: before any Code Check or Behavior Check Card exists, the Orchestrator runs the local Harness and Formal Check on the exact `head_sha` in a detached Worktree (plus the remote CI pre-gate when `gate_verify_on_ci` requires it) and records an immutable `mechanical_verify` receipt in `trail.db`. **AI Verification** is this Card and the Behavior Check Card; they run only after Mechanical Verification passed.
 
-When your Card carries a `## Phase 3a Deterministic Gate` section naming a receipt `d_<id>` and the same `head_sha` you confirmed live (checklist item 1):
+When your Card carries a `## Mechanical Verification Receipt` section naming a receipt `d_<id>` and the same `head_sha` you confirmed live (checklist item 1):
 
 | Already proven on `head_sha` (DO NOT re-run) | Still your job |
 | --- | --- |
@@ -29,7 +29,7 @@ When your Card carries a `## Phase 3a Deterministic Gate` section naming a recei
 
 Targeted commands stay allowed and expected for a specific newly suspected defect or counterexample: one failing test, a probe script, a base-vs-PR repro (item 8), or a ladder-level-4 blast-radius proof. Re-running a whole suite "to be safe" duplicates proven work and burns the Card's turns.
 
-The receipt proves nothing when its `head_sha` differs from the live head, when the section is absent, or when it reports anything other than a pass: then review normally, running the suite yourself. Report `phase_3a_receipt` as the `d_<id>` you relied on, or `null`.
+The receipt proves nothing when its `head_sha` differs from the live head, when the section is absent, or when it reports anything other than a pass: then review normally, running the suite yourself. Report `mechanical_verify_receipt` as the `d_<id>` you relied on, or `null`.
 
 ## Earned fast path prerequisites
 
@@ -39,7 +39,7 @@ The receipt proves nothing when its `head_sha` differs from the live head, when 
 - only pure-core files changed, no high-risk paths;
 - required `architecture` + property/mutation/formal hooks green;
 - formal specs in sync;
-- Behavior Check Layer A clean.
+- Mechanical Checks clean.
 
 The **Gate-Integrity + Intent** pass confirms the diff touches only the listed pure-core files and no `.factonio/`, CI, dependency, schema, auth or public-API path, that no hook, threshold or test was weakened (checklist items 12-14), and that the change matches the Specification intent. Any doubt, or a mismatch with the Card's claims, escalates to the full checklist. `Diff mode: full` (or no section) means the full review.
 

@@ -24,7 +24,7 @@ orchestrator/                Workstream lifecycle, Kanban DAG creation, holdout/
   build.py                   Phase 2 Build Card spawning (including stacked Units)
   verify_cards.py            Verify target validation, Code Check / Behavior Check card bodies, verification mode sections
   mechanical_verify.py       Mechanical Verification (local Mechanical Checks + CI pre-gate, receipts)
-  verify.py                  Phase 3b Verify orchestration: standard Verify pairs and high-rigor panels
+  verify.py                  AI Verification Verify orchestration: standard Verify pairs and high-rigor panels
   panel.py                   High-rigor panel consensus evaluation and Workstream status
 arena.py                     Opt-in Arena: cross-vendor Define/Design candidate fan-out, dependent judge, read-only progress
 profile_setup.py             Dedicated headless `factonio` profile initializer and `doctor` diagnostics
@@ -54,7 +54,7 @@ trail/                       Append-only SQLite `trail.db` package; `__init__.py
   recall.py                  Read-only cross-workstream `trail --recall`
   render.py                  CLI text and Markdown renderers
 metrics/                     Read-only SQLite metrics over `kanban.db`; `__init__.py` is the facade and seam home
-  kpi.py                     Phase timings, pass rates, rework, escapes, Layer A tallies + best-effort snapshot capture
+  kpi.py                     Phase timings, pass rates, rework, escapes, mechanical-only tallies + best-effort snapshot capture
   cards.py                   Thread Cards (runs, parents, verdict counts) + workstream / arena enrichment
   card_summaries.py          Read-only opt-in `summaries.db` names / attention summaries on Thread Cards
 watchdog.py                  In-process `on_kanban_dispatch_tick` PID/side-effect liveness, phase-aware stall detection, bounded triage
@@ -81,8 +81,8 @@ skills/
   define/SKILL.md            Phase 1 Define: Repository exploration, Specification (spec.md) + Unit DAG, Acceptance Contract, hidden holdout/ Holdouts
   design/SKILL.md            Phase 1b Design: flow-first, Repository-grounded design (binding `DESIGN.md`, rendered desktop + narrow self-audit) via Claude Design `/design` PTY or pure-Hermes HTML/CSS previews
   build/SKILL.md             Phase 2 Build: scoped Worktree coding, tests, PR creation, Retries
-  verify-code/SKILL.md       Phase 3b Code Check: diff & Specification review, no re-run of Phase 3a checks (blind to holdout/)
-  verify-behavior/SKILL.md   Phase 3b Behavior Check: Layer B artifact & Holdout execution (blind to git diff)
+  verify-code/SKILL.md       AI Verification Code Check: diff & Specification review, no re-run of Mechanical Verification checks (blind to holdout/)
+  verify-behavior/SKILL.md   AI Verification Behavior Check: Exploratory Checks on the artifact & Holdouts (blind to git diff)
   verify-formal/SKILL.md     Formal Check: Quint/TLA+ models, real-trace replay & drift upkeep (blind to holdout/)
   <skill>/references/*.md    Progressive-disclosure detail (templates, long-form walkthroughs, full JSON examples) loaded via `skill_view(name="factonio:<skill>", file_path="references/<file>.md")`; not counted as skills, so every `SKILL.md` stays under the 3,000-token soft budget (`status: "ok"`)
 tests/                       29 `test_*.py` modules (992 tests), all inside `isolated_hermes_home()`
@@ -210,9 +210,9 @@ On a merge or rebase conflict in `desktop/plugin.js`, take either side of the bu
 | Mutation gate (all 9 Pure Core modules) | `python3 tools/mutation_check.py --all --json` (or `--files <module>` / `--base origin/main`) | Python 3.12+ |
 | Formal models (Quint, `--backend typescript`) | `python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json` and `python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json` | Node 22+ (`npx`) |
 
-### Phase 3a Deterministic Verification Gate
+### Mechanical Verification
 
-Verify runs in two stages (see [docs/architecture.md](architecture.md)): the zero-LLM **Phase 3a Deterministic Verification Gate** (Harness + Formal Check on the exact `head_sha`, plus the remote CI pre-gate chosen by `gate_verify_on_ci`: `auto` | `always` | `never`, default `auto`) records a `deterministic_verify` receipt in `trail.db`, and only then **Phase 3b AI Verify** spawns Code Check and Behavior Check Cards that never repeat its checks. The same local checks are what you run before opening a PR (`harness check . --run-doctor --run-hooks --run-cqs` and `harness audit .`, plus the table above), so a green local pre-flight means Phase 3a should pass. When editing the Verify skills (`skills/verify-code/`, `skills/verify-behavior/`, `skills/verify-formal/`), keep their Phase 3a contracts intact: `python3 -m unittest tests.test_eval_skills.TestSkillContractRubric` checks every bundled `SKILL.md` against `eval_skills.score_skill_contract` and the 3,000-token soft budget.
+Verify runs in two stages (see [docs/architecture.md](architecture.md)): the zero-LLM **Mechanical Verification** (Harness + Formal Check on the exact `head_sha`, plus the remote CI pre-gate chosen by `gate_verify_on_ci`: `auto` | `always` | `never`, default `auto`) records a `mechanical_verify` receipt in `trail.db`, and only then **AI Verification** spawns Code Check and Behavior Check Cards that never repeat its checks. The same local checks are what you run before opening a PR (`harness check . --run-doctor --run-hooks --run-cqs` and `harness audit .`, plus the table above), so a green local pre-flight means Mechanical Verification should pass. When editing the Verify skills (`skills/verify-code/`, `skills/verify-behavior/`, `skills/verify-formal/`), keep their Mechanical Verification contracts intact: `python3 -m unittest tests.test_eval_skills.TestSkillContractRubric` checks every bundled `SKILL.md` against `eval_skills.score_skill_contract` and the 3,000-token soft budget.
 
 ### Mutation and formal gates
 

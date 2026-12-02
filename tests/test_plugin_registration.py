@@ -143,6 +143,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
     }
     # Retired internal / non-glossary phrasing that must not reappear in user-facing copy.
     RETIRED = ("Implementation", "Definition", "Diff Check", "Black-Box", "Phase 1b", "Phase 3a", "Phase 3b",
+               "Deterministic Gate", "Automated Checks", "Layer A", "Layer B",
                "fix rounds", "review/QA", "verification checks", "verify panel")
 
     def _manifest(self) -> dict:
@@ -377,7 +378,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         section4 = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 4b.", 1)[0]
         self._assert_all_in(section4, (
             "**Formal upkeep:**", "`stale_formal_specs`", "`factonio:verify-formal`", "**Earned fast path:**",
-            "`fast_path`", "`evaluate_verification_fast_path`", "Layer A always runs",
+            "`fast_path`", "`evaluate_verification_fast_path`", "Mechanical Checks always run",
         ), "orchestrator 4")
         merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
         for needle in ("fast_path", "verify-formal", "Repo Verification Contract", "acceptance.md"):
@@ -507,39 +508,39 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "verify-formal" / "SKILL.md")
         self.assertLess(res["estimated_tokens"], 3000)
 
-    def test_verify_diff_phase_3a_receipt_and_formal_gate_integrity(self):
+    def test_verify_diff_mechanical_verify_receipt_and_formal_gate_integrity(self):
         from factonio.eval_skills import score_skill_contract
 
         text = self._read("skills/verify-code/SKILL.md")
         self.assertEqual(score_skill_contract("verify-code", text)["failed"], [])
         # The no-rerun contract precedes the checklist; the formal audit lives inside item 10.
-        self.assertLess(text.index("### Phase 3a Receipt: No Duplicate Deterministic Work"),
+        self.assertLess(text.index("### Mechanical Verification Receipt: No Duplicate Deterministic Work"),
                         text.index("## Review Checklist"))
         checklist = text.split("## Review Checklist", 1)[1].split("\n## ", 1)[0]
         item10 = checklist.split("10. **Gate-Integrity Audit (mandatory):**", 1)[1].split("11. **Mode-specific", 1)[0]
         self.assertIn("**`.factonio/formal/` audit:**", item10)
-        self.assertIn('"phase_3a_receipt"', text.split("## Output Format", 1)[1])
+        self.assertIn('"mechanical_verify_receipt"', text.split("## Output Format", 1)[1])
         ref = self._read("skills/verify-code/references/review-reference.md")
         self._assert_all_in(ref, (
-            "## Phase 3a receipt: no duplicate deterministic work (long form)",
+            "## Mechanical Verification receipt: no duplicate deterministic work (long form)",
             "### `.factonio/formal/` Gate-Integrity Audit", "`sensitivity_probes`", "`sync_commit` bump without matching proof",
             "can_advance_sync_commit", "targeted",
         ), "verify-diff reference")
         self.assertNotIn("holdout", ref)
 
-    def test_verify_blackbox_layer_b_only_under_phase_3a_receipt(self):
+    def test_verify_behavior_exploratory_checks_only_under_mechanical_verify_receipt(self):
         from factonio.eval_skills import score_skill_contract
 
         text = self._read("skills/verify-behavior/SKILL.md")
         self.assertEqual(score_skill_contract("verify-behavior", text)["failed"], [])
-        heading = "## Layer B Only When Phase 3a Receipt Present"
+        heading = "## Exploratory Checks Only When Mechanical Verification Receipt Present"
         self.assertLess(text.index("## Strict Information Barrier"), text.index(heading))
         self.assertLess(text.index(heading), text.index("## Procedure"))
-        self.assertIn("`phase_3a_receipt`", text.split("## Output Format", 1)[1])
+        self.assertIn("`mechanical_verify_receipt`", text.split("## Output Format", 1)[1])
         ref = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md")
         self._assert_all_in(ref, (
-            "## Layer B only when a Phase 3a receipt is present (long form)", "DO NOT re-run",
-            "`blackbox_mode: layer_a_deterministic`", "`scenario-NN`", "`phase_3a_receipt`",
+            "## Exploratory Checks only when a Mechanical Verification receipt is present (long form)", "DO NOT re-run",
+            "`blackbox_mode: mechanical_only`", "`scenario-NN`", "`mechanical_verify_receipt`",
         ), "verify-blackbox reference")
 
     def test_orchestrator_two_stage_verification_and_prompt(self):
@@ -549,38 +550,38 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         text = self._read("skills/orchestrator/SKILL.md")
         self.assertEqual(score_skill_contract("orchestrator", text)["failed"], [])
         section4 = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 4b.", 1)[0]
-        self.assertLess(section4.index("**Phase 3a (Deterministic Gate, zero-LLM):**"),
-                        section4.index("**Phase 3b (AI Verification):**"))
+        self.assertLess(section4.index("**Mechanical Verification (zero-LLM):**"),
+                        section4.index("**AI Verification:**"))
         local = text.split("### 4b.", 1)[1].split("### 5.", 1)[0]
         self.assertIn("CI pre-gate `skipped`", local)
         merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
-        for needle in ("Phase 3a", "gate_verify_on_ci", "deterministic_verify"):
+        for needle in ("Mechanical Verification", "gate_verify_on_ci", "mechanical_verify"):
             self.assertNotIn(needle, merge_gate)
         ref = self._read("skills/orchestrator/references/workflow-reference.md")
         self._assert_all_in(ref, (
-            "### Two-stage Verify: Phase 3a Deterministic Gate, then Phase 3b AI Verification",
+            "### Two-stage Verify: Mechanical Verification, then AI Verification",
             "| `gate_verify_on_ci` | `rigor: standard` PR | `rigor: high` PR | Local branch (`publish_policy: ask`) |",
             "| `auto` (default) |", "| `always` |", "| `never` |", "`formal_verification.evaluate_ci_pre_gate`",
-            "`derive_fast_path_from_receipt`", "`scenario_symptom_errors`", "`deterministic_verify` rows",
-            "there is no knob to skip Phase 3a",
-            "Phase 3a then inventories (read-only, never executing anything) only `holdout/<unit-slug>/`",
+            "`derive_fast_path_from_receipt`", "`scenario_symptom_errors`", "`mechanical_verify` rows",
+            "there is no knob to skip Mechanical Verification",
+            "Mechanical Verification then inventories (read-only, never executing anything) only `holdout/<unit-slug>/`",
             "leaves the scenarios unclassified (`null`) without failing the Repository checks",
             "Behavior Check stays mandatory whenever the inventory is non-empty or unclassified",
         ), "orchestrator reference")
-        for stale in ("Phase 3a then runs only", "fails closed with `unit_scenarios_missing`"):
+        for stale in ("Mechanical Verification then runs only", "fails closed with `unit_scenarios_missing`"):
             self.assertNotIn(stale, ref)
         prompt = factonio.ORCHESTRATOR_PROMPT_SECTION
         self.assertLess(len(prompt), 2900)
-        self._assert_all_in(prompt, ("Phase 3a Deterministic Gate", "`gate_verify_on_ci`", "auto|always|never",
-                                     "never repeat its checks"), "orchestrator prompt Phase 3a")
+        self._assert_all_in(prompt, ("zero-LLM Mechanical Verification", "AI Verification", "`gate_verify_on_ci`",
+                                     "auto|always|never", "never repeat its checks"), "orchestrator prompt verification")
 
     def test_verify_diff_and_blackbox_fast_path_layer_sections(self):
         diff = self._read("skills/verify-code/SKILL.md")
         self._assert_all_in(diff, ("## Earned Fast Path (`## Verification Mode`)", "**Gate-Integrity + Intent**",
                                    "escalates to the full checklist"), "verify-diff fast path")
         bb = self._read("skills/verify-behavior/SKILL.md")
-        self._assert_all_in(bb, ("**Layer A / Layer B split (`## Black-Box Execution Layers`):**",
-                                 "Layer A (Repository Harness Drive/hooks", "always runs", "`disclosed_limits`"),
+        self._assert_all_in(bb, ("**Mechanical Checks / Exploratory Checks split (`## Behavior Check Execution`):**",
+                                 "Mechanical Checks (Repository Harness Drive/hooks", "always run", "`disclosed_limits`"),
                             "verify-blackbox layers")
 
     def test_orchestrator_merge_gate_rigor(self):
@@ -1154,7 +1155,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             with self.subTest(skill=skill):
                 res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
                 self.assertEqual(res["status"], "ok", res)
-                self.assertLessEqual(res["estimated_tokens"], 3000)
+                self.assertLessEqual(res["estimated_tokens"], 2850)
+                self.assertLessEqual(res["chars"], 11400)
                 self.assertFalse(res.get("over_budget"))
                 prose = self._FENCED_BLOCK.sub("", self._read(f"skills/{skill}/SKILL.md"))
                 views = self._SKILL_VIEW_REF.findall(prose)
@@ -1176,6 +1178,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
     # `[verify:blackbox]`, `--repo` or `owner/repo` stay legal in backticks and fenced blocks.
     RETIRED_PROSE = re.compile(
         r"(?i:black-?box|diff check|diff verification|fix[- ]rounds?|work units?|verify panel)|"
+        r"(?i:\bphase 3[ab]\b|deterministic gate|automated checks|\blayer[- ][ab]\b)|"
         r"\bImplementation\b|\bDefinition\b|\b[Rr]epo(?:s|'s)?\b"
     )
     CODE_SPAN = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
@@ -1186,12 +1189,15 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
     def test_retired_prose_guard_catches_every_casing(self):
         for retired in ("Attack the Premise (Fix-Round Circuit Breaker)", "## Worked Example (Repo-Agnostic)",
                         "## Repo design system", "the repo's tokens", "per-repo override", "Strictly black-box",
-                        "read the Work Unit", "a Blackbox pass", "Fix Rounds left", "Diff Check"):
+                        "read the Work Unit", "a Blackbox pass", "Fix Rounds left", "Diff Check",
+                        "## Layer B Only When Phase 3a Receipt Present", "the phase 3b cards", "Deterministic Gate",
+                        "while Automated Checks run", "Layer A always runs", "a Layer-B skip"):
             with self.subTest(retired=retired):
                 self.assertTrue(self.RETIRED_PROSE.search(self._prose(retired)), retired)
         for canonical in ("Attack the Premise (Retry Circuit Breaker)", "## Worked Example (Repository-Agnostic)",
                           "per-Repository override", "`--repo <owner/repo>`", "`[verify:blackbox]`",
-                          "a single-implementation interface"):
+                          "a single-implementation interface", "Mechanical Verification", "Exploratory Checks",
+                          "`deterministic_verify`", "`Automated checks`", "Layer 2", "Phase 1b Design"):
             with self.subTest(canonical=canonical):
                 self.assertIsNone(self.RETIRED_PROSE.search(self._prose(canonical)), canonical)
 

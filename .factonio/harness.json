@@ -76,7 +76,7 @@
         "Plugin loads in an isolated HERMES_HOME and `hermes factonio --help` lists every subcommand.",
         "`plugin.yaml` declares every `factonio_*` tool, hook, and bundled skill with matching config_schema defaults.",
         "`ORCHESTRATOR_PROMPT_SECTION` stays under 2,900 characters.",
-        "`ORCHESTRATOR_PROMPT_SECTION` (still < 2,900 chars) names the zero-LLM Phase 3a Deterministic Gate before parallel Code Check and Behavior Check and the `gate_verify_on_ci` `auto|always|never` CI pre-gate, editable like `default_rigor` (tests.test_plugin_registration)"
+        "`ORCHESTRATOR_PROMPT_SECTION` (still < 2,900 chars) names the zero-LLM Mechanical Verification before parallel Code Check and Behavior Check and the `gate_verify_on_ci` `auto|always|never` CI pre-gate, editable like `default_rigor` (tests.test_plugin_registration)"
       ]
     },
     {
@@ -219,7 +219,7 @@
       ],
       "scenarios": [
         "Quint formal specs under `.factonio/formal/` (`panel_consensus.qnt`, `panel_consensus_broken.qnt`, `panel_consensus_trace.json`, `panel_consensus_invalid_trace.jsonl`, `fast_path.qnt`, `fast_path_broken.qnt`, `fast_path_trace.json`, `fast_path_invalid_trace.jsonl`) pass model checks, broken-variant negative controls, and live JSONL trace replay.",
-        "Earned fast-path eligibility fails closed unless rigor is `standard`, no UI is touched, formal specs are in sync, Layer A passed, and zero holdouts exist."
+        "Earned fast-path eligibility fails closed unless rigor is `standard`, no UI is touched, formal specs are in sync, Mechanical Checks passed, and zero holdouts exist."
       ]
     },
     {
@@ -267,7 +267,7 @@
       "scenarios": [
         "`eval ab` blinds candidate identities, models, vendors, card IDs, and home paths deterministically by seed.",
         "`audit_barrier_leaks` fails closed on `holdout/` leaks in build/design/verify-code and source/diff reads in verify-behavior.",
-        "`score_skill_contract(skill, text)` checks a bundled SKILL.md for its exact verification-contract phrases (`verify-code`: `phase_3a_no_rerun`, `formal_gate_integrity`; `verify-behavior`: `phase_3a_layer_b_only`; `orchestrator`: `phase_3a_deterministic_gate`) and lists each failed check's `missing` phrases; dropping or softening any phrase fails only that check, phases without a contract are `ok`, unknown phases and non-string text raise `ValueError` (tests.test_eval_skills TestSkillContractRubric)"
+        "`score_skill_contract(skill, text)` checks a bundled SKILL.md for its exact verification-contract phrases (`verify-code`: `mechanical_verify_no_rerun`, `formal_gate_integrity`; `verify-behavior`: `exploratory_checks_only`; `orchestrator`: `mechanical_verification_gate`) and lists each failed check's `missing` phrases; dropping or softening any phrase fails only that check, phases without a contract are `ok`, unknown phases and non-string text raise `ValueError` (tests.test_eval_skills TestSkillContractRubric)"
       ]
     },
     {
@@ -357,7 +357,7 @@
       ],
       "scenarios": [
         "Every bundled `SKILL.md` has valid frontmatter, stays within the skill bloat budget, and enforces the `holdout/` information barrier and verification contracts.",
-        "verify-code carries `### Phase 3a Receipt: No Duplicate Deterministic Work` (no full suite / `ruff` / `mypy` / `compileall` / `code_health` / `mutation` / `property_test` / `formal_spec` re-runs on a receipt pinned to the exact `head_sha`; targeted repros only) and a `.factonio/formal/` audit inside Gate-Integrity item 10; verify-behavior carries `## Layer B Only When Phase 3a Receipt Present`; orchestrator section 4 runs Phase 3a (zero-LLM Harness + Formal Check + `gate_verify_on_ci` CI pre-gate, `deterministic_verify` receipt, fail-fast) before Phase 3b; every SKILL.md stays <= 3,000 tokens (tests.test_eval_skills, tests.test_plugin_registration)"
+        "verify-code carries `### Mechanical Verification Receipt: No Duplicate Deterministic Work` (no full suite / `ruff` / `mypy` / `compileall` / `code_health` / `mutation` / `property_test` / `formal_spec` re-runs on a receipt pinned to the exact `head_sha`; targeted repros only) and a `.factonio/formal/` audit inside Gate-Integrity item 10; verify-behavior carries `## Exploratory Checks Only When Mechanical Verification Receipt Present`; orchestrator section 4 runs Mechanical Verification (zero-LLM Harness + Formal Check + `gate_verify_on_ci` CI pre-gate, `mechanical_verify` receipt, fail-fast) before AI Verification; every SKILL.md stays <= 3,000 tokens (tests.test_eval_skills, tests.test_plugin_registration)"
       ]
     },
     {
@@ -377,7 +377,7 @@
       ],
       "scenarios": [
         "`tools/check_repo_integrity.py`, `ruff`, and `mypy` pass across the repository, including local Markdown links under `docs/`.",
-        "README, docs/architecture.md, docs/development.md and SECURITY.md document the Phase 3a Deterministic Verification Gate (Harness + Formal Check on the exact `head_sha`, `deterministic_verify` receipt, fail-fast), the `gate_verify_on_ci` `auto` / `always` / `never` CI pre-gate matrix and zero-duplicate Phase 3b AI Verification, with every local doc link resolving (`tools/check_repo_integrity.py`)"
+        "README, docs/architecture.md, docs/development.md and SECURITY.md document the Mechanical Verification (Harness + Formal Check on the exact `head_sha`, `mechanical_verify` receipt, fail-fast), the `gate_verify_on_ci` `auto` / `always` / `never` CI pre-gate matrix and zero-duplicate AI Verification, with every local doc link resolving (`tools/check_repo_integrity.py`)"
       ]
     },
     {
@@ -391,7 +391,7 @@
       ],
       "scenarios": [
         "Full unittest suite passes in isolated `HERMES_HOME` from any checkout or worktree path.",
-        "tests.test_eval_skills.TestSkillContractRubric and tests.test_plugin_registration pin the Phase 3a no-rerun, Layer-B-only and `.factonio/formal/` gate-integrity skill contracts, the orchestrator two-stage flow and `gate_verify_on_ci` matrix in references, the prompt's Phase 3a mention under 2,900 chars, and the 3,000-token soft budget for every bundled SKILL.md"
+        "tests.test_eval_skills.TestSkillContractRubric and tests.test_plugin_registration pin the Mechanical Verification no-rerun, Exploratory-Checks-only and `.factonio/formal/` gate-integrity skill contracts, the orchestrator two-stage flow and `gate_verify_on_ci` matrix in references, the prompt's Mechanical Verification mention under 2,900 chars, and the 3,000-token soft budget for every bundled SKILL.md"
       ]
     }
   ],
