@@ -649,6 +649,7 @@ class TestGhesPropagation(unittest.TestCase):
 
     def test_malformed_persisted_host_fails_closed(self):
         from factonio.repos import inspect_pr_gate, publish_pr
+        from factonio.repos.worktrees import _list_prs_by_branch
 
         with isolated_hermes_home() as home:
             _ghes_entry(home)
@@ -659,6 +660,9 @@ class TestGhesPropagation(unittest.TestCase):
                     inspect_pr_gate("acme-app", 1, record_trail=False)
                 pub = publish_pr("acme-app", "feat/x", expected_head_sha="c" * 40, title="T")
                 self.assertEqual((pub["refused"], pub["pushed"]), (True, False))
+                prs, error = _list_prs_by_branch("acme/app")
+                self.assertEqual(prs, {})
+                self.assertIn("repos.host must be a lowercase hostname", str(error))
             self.assertEqual(gh.calls, [])
 
 
