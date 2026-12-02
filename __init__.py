@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
 from .commands import register_cli
-from .config import AUX_TASK_SPECS, PLUGIN_ID, WORKER_PROFILE
+from .config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
 from .agent_tools import register_tools
 from .arena import add_evaluate_listener, add_spawn_listener
+from .summaries import set_plugin_llm
 from .summary_hooks import (
     on_arena_evaluated,
     on_arena_spawned,
@@ -189,14 +189,7 @@ def _register_prompt_section(ctx: Any) -> None:
     """Slim orchestrator prompt section (only on interactive/non-worker sessions)."""
 
     def _prompt_section(session_info: Any) -> str:
-        if os.environ.get("HERMES_KANBAN_TASK"):
-            return ""
-        try:
-            if ctx.profile_name() == WORKER_PROFILE:
-                return ""
-        except Exception:
-            pass
-        return ORCHESTRATOR_PROMPT_SECTION
+        return "" if is_worker_profile(ctx) else ORCHESTRATOR_PROMPT_SECTION
 
     ctx.register_system_prompt_section(
         f"{PLUGIN_ID}-routing",
@@ -251,6 +244,7 @@ def _register_blueprints(ctx: Any) -> None:
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, CLI, watchdog, summary hooks, and blueprints."""
     _register_auxiliary_tasks(ctx)
+    set_plugin_llm(getattr(ctx, "llm", None))
     _register_skills(ctx)
     _register_prompt_section(ctx)
     register_tools(ctx)
