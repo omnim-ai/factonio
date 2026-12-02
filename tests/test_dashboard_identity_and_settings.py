@@ -156,8 +156,8 @@ class TestDashboardPackageIdentity(unittest.TestCase):
             "        sys.exit(0 if 'factonio_o_pkg' not in sys.modules else 3)\n"
             "sys.exit(2)\n"
         )
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
         with isolated_hermes_home():
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
             proc = subprocess.run([sys.executable, "-O", "-c", child], env=env, capture_output=True, text=True,
                                   timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)

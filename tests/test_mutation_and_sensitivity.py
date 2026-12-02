@@ -336,8 +336,8 @@ class TestSensitivityProbes(unittest.TestCase):
         child = ("import sys\nfrom factonio.harness.prove import sensitivity_verdict\n"
                  "r = sensitivity_verdict({'ok': True, 'timed_out': False, 'exit_code': 0}, None)\n"
                  "sys.exit(0 if sys.flags.optimize and r['unrunnable'] is True and r['ok'] is False else 1)\n")
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
         with isolated_hermes_home():
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
             proc = subprocess.run([sys.executable, "-O", "-c", child], env=env, capture_output=True, text=True,
                                   timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)

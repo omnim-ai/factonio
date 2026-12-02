@@ -42,7 +42,7 @@ This document names what Factonio protects, where trust changes hands, which inp
 | Dashboard responses scrub `holdout` text, control characters and Hermes home paths; board reads go through the single read-only `kanban.db` opener; the module fails closed with `ImportError` when its package cannot load | [`dashboard/plugin_api.py`](dashboard/plugin_api.py), [`store_kanban.py`](store_kanban.py) |
 | Desktop UI narrows untrusted JSON, never renders HTML, and links only absolute `https://` URLs | [`desktop-src/pure/barrier.ts`](desktop-src/pure/barrier.ts), [`desktop-src/pure/markdown.ts`](desktop-src/pure/markdown.ts), [`desktop-src/api/host.ts`](desktop-src/api/host.ts) |
 | Bundled skills never leak `holdout/` across the Information Barrier | [`eval_skills.py`](eval_skills.py) (`audit_barrier_leaks`) |
-| Workflows use least-privilege tokens, SHA-pinned actions and no persisted credentials | [`.github/workflows/security.yml`](.github/workflows/security.yml) (zizmor, OpenSSF Scorecard), [`.github/dependabot.yml`](.github/dependabot.yml) |
+| Hardened workflows use least-privilege tokens, SHA-pinned actions and `persist-credentials: false` checkouts; `ci.yml` checkout hardening is a tracked follow-up | [`.github/workflows/security.yml`](.github/workflows/security.yml) (zizmor, OpenSSF Scorecard), [`.github/workflows/hermes-upstream.yml`](.github/workflows/hermes-upstream.yml), [`.github/dependabot.yml`](.github/dependabot.yml) |
 
 ## Explicit Non-Goals
 
