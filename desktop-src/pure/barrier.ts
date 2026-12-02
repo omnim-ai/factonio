@@ -21,6 +21,15 @@ export const canonicalField = (v: unknown, key: string, legacy: string): unknown
   return Object.hasOwn(r, key) ? r[key] : Object.hasOwn(r, legacy) ? r[legacy] : undefined
 }
 
+/** `r` with the renamed wire key selected by `canonicalField` and stored under `key`, `legacy` dropped.
+ *  Select before redaction: scrubbing a present canonical value must never resurrect the legacy one. */
+export function withCanonicalKey<T>(r: Readonly<Record<string, T>>, key: string, legacy: string): Record<string, T> {
+  const out: Record<string, T> = { ...r }
+  delete out[legacy]
+  if (Object.hasOwn(r, key) || Object.hasOwn(r, legacy)) out[key] = canonicalField(r, key, legacy) as T
+  return out
+}
+
 /** `Array.isArray(v) ? v : []`. */
 export const arrayOr = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : [])
 

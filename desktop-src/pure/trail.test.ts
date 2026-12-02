@@ -800,4 +800,18 @@ describe('historical deterministic_verify rows', () => {
     expect(harness({ mechanical_checks: null, local_layer_a: 'pass' })).toEqual([])
     expect(harness({ local_layer_a: { status: 'skipped' } })).toEqual(['skipped'])
   })
+  test('a canonical mechanical_checks removed by redaction never resurrects a legacy pass', () => {
+    const tainted: Evidence[] = [
+      { pr_number: 9, mechanical_checks: { status: 'fail', detail: 'see holdout/s1.md' }, local_layer_a: 'pass', formal_spec: 'pass' },
+      { pr_number: 9, mechanical_checks: 'HOLDOUT', local_layer_a: { status: 'pass' }, formal_spec: 'pass' },
+      { pr_number: 9, mechanical_checks: { status: 'fail', n: [[[[[[[['x']]]]]]]] }, local_layer_a: 'pass', formal_spec: 'pass' }
+    ]
+    for (const decision of ['mechanical_verify', 'deterministic_verify']) {
+      for (const e of tainted) {
+        const pills = evidencePills(ev(decision, e), null)
+        expect(pills.map(p => p.key)).toEqual(['pr_number', 'formal'])
+        expect(scanEvidence(ev(decision, e), null).top.some(p => p.key === 'harness')).toBe(false)
+      }
+    }
+  })
 })

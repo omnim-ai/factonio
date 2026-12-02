@@ -1,5 +1,5 @@
 import type { AuditFindingView, Card, AuditSummary, DecisionDraft, DecisionDraftErrors, Evidence, EvidencePill, HumanDecisionBody, LooseDecisionDraft, SupersessionChainView, TrailDayGroup, TrailDecision, TrailFilters, TrailFold, TrailListItem } from '../types/domain'
-import { GH_SLUG, barrierStr, canonicalField, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout } from './barrier'
+import { GH_SLUG, barrierStr, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout, withCanonicalKey } from './barrier'
 import { isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, statusOf } from './checks'
 import { ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, TENANT_SLUG_RE, TIER1_RESULTS, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
 import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, normalizeWirePhase, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
@@ -265,7 +265,7 @@ const acCiPolicy = (e: Evidence) => {
 function mechanicalVerifyPills(e: Evidence, gh: string | null | undefined): EvidencePill[] {
   const out = [
     acTargetPill(e, gh),
-    acStatusPill('harness', 'Harness', 'Harness', canonicalField(e, 'mechanical_checks', 'local_layer_a')),
+    acStatusPill('harness', 'Harness', 'Harness', e.mechanical_checks),
     acStatusPill('formal', 'Formal', 'Formal Check', e.formal_spec),
     acStatusPill('ci', 'CI', 'GitHub CI', e.ci_gate, acCiPolicy(e))
   ].filter((p): p is EvidencePill => !!p)
@@ -276,8 +276,8 @@ function mechanicalVerifyPills(e: Evidence, gh: string | null | undefined): Evid
 
 // Ordered evidence pills: { key, text, label?, tone?, href?, title }.
 export function evidencePills(d: Decision, gh: string | null | undefined): EvidencePill[] {
+  if (isMechanicalVerifyDecision(d?.decision)) return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), 'mechanical_checks', 'local_layer_a')), gh)
   const e = safeEvidence(decisionEvidence(d))
-  if (isMechanicalVerifyDecision(d?.decision)) return mechanicalVerifyPills(e, gh)
   const out: EvidencePill[] = []
   deliveryPills(e, gh, out)
   signalPills(e, out)

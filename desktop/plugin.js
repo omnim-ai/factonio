@@ -142,6 +142,13 @@ var canonicalField = (v, key, legacy) => {
   const r = recordOr(v);
   return Object.hasOwn(r, key) ? r[key] : Object.hasOwn(r, legacy) ? r[legacy] : undefined;
 };
+function withCanonicalKey(r, key, legacy) {
+  const out = { ...r };
+  delete out[legacy];
+  if (Object.hasOwn(r, key) || Object.hasOwn(r, legacy))
+    out[key] = canonicalField(r, key, legacy);
+  return out;
+}
 var arrayOr = (v) => Array.isArray(v) ? v : [];
 var HOLDOUT_RE = /holdout/i;
 var ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -2837,7 +2844,7 @@ var acCiPolicy = (e) => {
 function mechanicalVerifyPills(e, gh) {
   const out = [
     acTargetPill(e, gh),
-    acStatusPill("harness", "Harness", "Harness", canonicalField(e, "mechanical_checks", "local_layer_a")),
+    acStatusPill("harness", "Harness", "Harness", e.mechanical_checks),
     acStatusPill("formal", "Formal", "Formal Check", e.formal_spec),
     acStatusPill("ci", "CI", "GitHub CI", e.ci_gate, acCiPolicy(e))
   ].filter((p) => !!p);
@@ -2848,9 +2855,9 @@ function mechanicalVerifyPills(e, gh) {
   return out;
 }
 function evidencePills(d, gh) {
-  const e = safeEvidence(decisionEvidence(d));
   if (isMechanicalVerifyDecision(d?.decision))
-    return mechanicalVerifyPills(e, gh);
+    return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), gh);
+  const e = safeEvidence(decisionEvidence(d));
   const out = [];
   deliveryPills(e, gh, out);
   signalPills(e, out);
