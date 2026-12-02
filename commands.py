@@ -17,6 +17,7 @@ from .config import (
     DESIGN_PROVIDERS,
     OPT_IN_PHASES,
     check_cross_model_warning,
+    is_worker_profile,
     list_repos,
     resolve_all_phase_models,
     resolve_phase_model,
@@ -65,6 +66,8 @@ from .repos import (
     close_pr,
     inspect_pr_gate,
     inspect_stack_gate,
+    merge_pr,
+    owner_only_fields_error,
     prune_safe_worktrees,
     publish_pr,
     remove_repo,
@@ -86,7 +89,7 @@ from .trail import (
     render_trail_text,
     trail_payload,
 )
-from .validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector
+from .validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector, validate_full_sha
 from .vocabulary import CLOSE_PR_REASONS, canonical_glossary_phase
 
 
@@ -859,6 +862,21 @@ def _max_retries_label(r: dict[str, Any]) -> str:
     return str(limit) if limit is not None else "invalid"
 
 
+def _refuse_owner_only_in_worker(fields: Any, as_json: bool) -> None:
+    """Worker-profile CLI runs never set ``OWNER_ONLY_REPO_FIELDS``; the owner CLI keeps every field."""
+    error = owner_only_fields_error(fields) if is_worker_profile() else None
+    if error:
+        _emit_error_and_exit(error, as_json)
+
+
+def _refuse_in_worker(command: str, as_json: bool) -> None:
+    if is_worker_profile():
+        _emit_error_and_exit(
+            f"`hermes factonio {command}` is owner-only: run it outside the factonio worker profile and outside any "
+            "Kanban worker run (HERMES_KANBAN_TASK).", as_json,
+        )
+
+
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     policy_kwargs = {
         k: getattr(args, k)
@@ -870,6 +888,8 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
         policy_kwargs.update(_rebuild_command_kwargs(args))
+        _refuse_owner_only_in_worker([*policy_kwargs, *(["merge_policy"] if args.merge_policy is not None else [])],
+                                     as_json)
         res = add_repo(
             args.repo,
             local_path=args.local_path,
@@ -963,6 +983,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     kwargs.update(_retry_limit_kwargs(args))
     try:
         kwargs.update(_rebuild_command_kwargs(args))
+        _refuse_owner_only_in_worker(kwargs, as_json)
         res = update_repo(args.repo, **kwargs)
     except (RepoNotFoundError, ValueError) as exc:
         _emit_error_and_exit(exc, as_json)
@@ -1496,6 +1517,7 @@ def _print_publish(res: dict[str, Any]) -> None:
 
 
 def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _refuse_in_worker("publish-pr", as_json)
     res = publish_pr(
         args.repo,
         args.branch,
@@ -1515,6 +1537,53 @@ def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
     else:
         _print_publish(res)
     _exit_unless(res.get("published"))
+
+
+def _parser_merge_pr(sub: Any) -> Any:
+    p = sub.add_parser(
+        "merge-pr",
+        help="Owner-only: merge a verified PR at its exact HEAD SHA through the Merge Gate (any merge_policy).",
+    )
+    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
+    p.add_argument("pr_number", type=int, help="GitHub pull request number.")
+    p.add_argument("--expected-head-sha", required=True, help="Full commit SHA the Code Check and Behavior Check passed on.")
+    p.add_argument("--method", choices=list(MERGE_METHODS), default=None,
+                   help="Merge method (default: the Repository's merge_method, then settings.default_merge_method).")
+    p.add_argument("--keep-branch", action="store_true", help="Keep the head branch after merging.")
+    p.add_argument("--allow-patch-continuity", action="store_true",
+                   help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
+    p.add_argument("--allow-stacked-merge", action="store_true", help="Merge a stacked PR into its parent branch.")
+    p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
+    p.add_argument("--tenant", default=None, help="Workstream tenant for the Decision Trail.")
+    p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
+    return p
+
+
+def _print_merge(res: dict[str, Any], repo: str, pr_number: int) -> None:
+    if res.get("merged") or res.get("queued"):
+        state = "Merged" if res.get("merged") else "Queued"
+        print(f"{state} {repo}#{pr_number} at {res.get('head_sha')} ({res.get('method')})")
+        return
+    print(f"Refused: {res.get('error')}", file=sys.stderr)
+
+
+def _handle_merge_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _refuse_in_worker("merge-pr", as_json)
+    try:
+        res = merge_pr(
+            args.repo, args.pr_number, expected_head_sha=validate_full_sha(args.expected_head_sha),
+            method=args.method, delete_branch=not args.keep_branch,
+            allow_patch_continuity=bool(args.allow_patch_continuity),
+            allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch),
+            tenant=args.tenant, card_id=args.card_id, actor="cli",
+        )
+    except (RepoNotFoundError, ValueError) as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_merge(res, args.repo, args.pr_number)
+    _exit_unless(res.get("merged") or res.get("queued"))
 
 
 def _parser_close_pr(sub: Any) -> Any:
@@ -2009,6 +2078,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("pr-gate", _parser_pr_gate, _handle_pr_gate),
     CommandSpec("restack", _parser_restack, _handle_restack),
     CommandSpec("publish-pr", _parser_publish_pr, _handle_publish_pr),
+    CommandSpec("merge-pr", _parser_merge_pr, _handle_merge_pr),
     CommandSpec("close-pr", _parser_close_pr, _handle_close_pr),
     CommandSpec("archive", _parser_archive, _handle_archive),
     CommandSpec("worktrees", _parser_worktrees, _handle_worktrees),
@@ -2026,7 +2096,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 }
 
 _USAGE = (
-    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|pr-gate|publish-pr|close-pr|archive"
+    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|pr-gate|publish-pr|merge-pr|close-pr|archive"
     "|restack|worktrees"
     "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
 )
@@ -2057,7 +2127,8 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, publish-pr, close-pr, archive, restack, worktrees, harness, "
+            "(init, add, update, models, start, status, verify, panel, publish-pr, merge-pr, close-pr, archive, restack, worktrees, "
+            "harness, "
             "eval, issues, "
             "trail, metrics, arena, doctor)."
         ),

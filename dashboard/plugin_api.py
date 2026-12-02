@@ -911,6 +911,46 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     raise HTTPException(status_code=409 if res.get("refused") else 502, detail=public)
 
 
+_MERGE_FIELDS = (
+    "repo", "pr_number", "expected_head_sha", "method", "delete_branch", "allow_patch_continuity",
+    "allow_stacked_merge", "fetch", "tenant", "card_id", "confirmed",
+)
+
+
+@router.post("/merge-pr")
+def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Merge a verified PR at its exact HEAD SHA through the Merge Gate (explicit human confirmation, actor human)."""
+    body = _require_json_object(payload)
+    _reject_unknown_keys(body, _MERGE_FIELDS)
+    _require_confirmed(body)
+    repo = _require_clean_str(body, "repo", required=True)
+    pr_number = _require_strict_pos_int(body, "pr_number")
+    if pr_number is None:
+        raise _unprocessable("pr_number is required.")
+    entry = _config.get_repo(str(repo))
+    if not isinstance(entry, dict) or not entry.get("slug"):
+        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
+    sha_raw = _require_clean_str(body, "expected_head_sha", required=True)
+    if not _validators.is_full_sha(sha_raw or ""):
+        raise _unprocessable("expected_head_sha must be a full 40- or 64-character hex commit SHA.")
+    method = _require_clean_str(body, "method")
+    if method is not None and method not in _config.MERGE_METHODS:
+        raise _unprocessable(f"method must be one of {', '.join(_config.MERGE_METHODS)}.")
+    flags = {k: bool(_require_strict_bool(body, k, default=d)) for k, d in (
+        ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False))}
+    tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
+    card_id = _require_clean_str(body, "card_id")
+    res = _repos.merge_pr(
+        str(entry["slug"]), pr_number, expected_head_sha=str(sha_raw).lower(), method=method,
+        tenant=tenant, card_id=card_id, actor="human", **flags,
+    )
+    public = _scrub_public(res)
+    if res.get("merged") or res.get("queued"):
+        return public
+    refused = res.get("refused") or res.get("local_only")
+    raise HTTPException(status_code=409 if refused else 502, detail=public)
+
+
 @router.post("/panels/evaluate")
 def evaluate_panel(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Re-aggregate a verification panel from read-only `kanban.db`; logs a terminal consensus once."""

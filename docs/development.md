@@ -8,7 +8,7 @@ This guide covers Repository layout, local development against Hermes Agent, run
 __init__.py                  Plugin entrypoint: registers aux models, skills, tools, CLI, watchdog, blueprint
 plugin.yaml                  Hermes plugin manifest (v2) and config_schema
 agent_tools.py               17 agent-callable tools (`factonio_*`) as a declarative `ToolSpec` registry (`TOOL_SPECS`), including `factonio_log_decision`, `factonio_bootstrap_verify`, `factonio_restack_pr`, `factonio_evaluate_panel` and `factonio_spawn_arena` / `factonio_evaluate_arena`
-commands.py                  CLI subcommands as a declarative `CommandSpec` registry (`COMMAND_SPECS`: `hermes factonio init|add|update|remove|list|models|start|status|panel|pr-gate|restack|publish-pr|worktrees|trail|metrics|harness|issues|eval|doctor|arena`)
+commands.py                  CLI subcommands as a declarative `CommandSpec` registry (`COMMAND_SPECS`: `hermes factonio init|add|update|remove|list|models|start|status|panel|pr-gate|restack|publish-pr|merge-pr|worktrees|trail|metrics|harness|issues|eval|doctor|arena`)
 vocabulary.py                Layer 0 canonical vocabularies (canonical + legacy phase aliases) + Holdout barrier / Gate Loosening text helpers (stdlib only)
 validators.py                Layer 0 validators: single `FULL_SHA_RE`, Repository/tenant/branch/PR checks, `normalize_repo`, `make_tenant`
 git_cli.py                   Layer 0 `git` / `gh` subprocess seam (`run_git`, `run_git_ro`, `run_gh`, injectable runner)

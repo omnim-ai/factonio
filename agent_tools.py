@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -13,12 +17,16 @@ from .config import (
     GATE_VERIFY_ON_CI_POLICIES,
     PLUGIN_ID,
     check_cross_model_warning,
+    get_repo,
+    is_worker_profile,
     list_repos,
     resolve_all_phase_models,
     MERGE_METHODS,
     resolve_design_provider,
+    resolve_merge_method,
+    resolve_merge_policy,
+    resolve_publish_policy,
     strict_merge_method,
-    strict_overlap_rebase_policy,
 )
 from .harness import (
     DEFAULT_HOOK_TIMEOUT,
@@ -42,17 +50,19 @@ from .orchestrator import (
     workstream_status,
 )
 from .repos import (
-    EDITABLE_REPO_FIELDS,
+    AGENT_EDITABLE_REPO_FIELDS,
     add_repo,
     inspect_pr_gate,
     inspect_stack_gate,
     merge_pr,
+    owner_only_fields_error,
     publish_pr,
     restack_pr,
     restack_stack,
     update_repo,
 )
 from .trail import log_decision
+from .validators import is_full_sha, validate_default_branch
 
 
 def _json_ok(payload: dict[str, Any]) -> str:
@@ -138,37 +148,29 @@ _MAX_FIX_ROUNDS_HELP = "Max Retries per Unit before escalating (persisted key; a
 _MAX_RETRIES_HELP = "Alias of max_fix_rounds; passing both with different values fails closed."
 
 
+def _refuse_owner_only_fields(args: dict[str, Any]) -> None:
+    """Agents never set the safety/policy fields in ``OWNER_ONLY_REPO_FIELDS`` (even to ``null``)."""
+    error = owner_only_fields_error(args)
+    if error:
+        raise ValueError(error)
+
+
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    # An omitted publish_policy / overlap_rebase_policy / merge_method / gate_verify_on_ci / Retry limit inherits; a
-    # present one (even null) is forwarded raw so add_repo fails closed on null, invalid or conflicting values. An
-    # explicit overlap_rebase_policy or merge_method must be a concrete value (null/"inherit" clear only on update),
-    # checked here before add_repo touches gh or disk.
-    policy_kwargs = {
-        k: args[k]
-        for k in ("publish_policy", "overlap_rebase_policy", "merge_method", "gate_verify_on_ci",
-                  "generated_rebuild_command", "max_fix_rounds", "max_retries")
-        if k in args
-    }
-    if "overlap_rebase_policy" in policy_kwargs:
-        strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
+    _refuse_owner_only_fields(args)
+    # An omitted merge_method / Retry limit inherits; a present one (even null) is forwarded raw so add_repo fails
+    # closed on null, invalid or conflicting values. An explicit merge_method must be a concrete value (null /
+    # "inherit" clear only on update), checked here before add_repo touches gh or disk.
+    policy_kwargs = {k: args[k] for k in ("merge_method", "max_fix_rounds", "max_retries") if k in args}
     if "merge_method" in policy_kwargs:
         strict_merge_method(policy_kwargs["merge_method"], source="merge_method")
     forge_kwargs = {k: args[k] for k in ("host", "local_only") if args.get(k) is not None}
     return add_repo(
         args.get("repo"),
         local_path=args.get("local_path"),
-        merge_policy=args.get("merge_policy"),
         clone=bool(args.get("clone", True)),
         **policy_kwargs,
         **forge_kwargs,
     )
-
-
-_REBUILD_COMMAND_HELP = (
-    "Operator-owned argv (no shell) that rebuilds linguist-generated files when a restack hits a conflict "
-    "in generated files only; e.g. ['bun', 'run', 'build:desktop']. Never read from the PR branch."
-)
-_REBUILD_COMMAND_ITEMS: dict[str, Any] = {"type": "string", "minLength": 1}
 
 
 _ADD_REPO_TOOL = ToolSpec(
@@ -206,40 +208,12 @@ _ADD_REPO_TOOL = ToolSpec(
                     "publish_policy 'ask', and refuses PR, merge, restack and issue operations."
                 ),
             },
-            "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "Merge Gate policy."},
-            "publish_policy": {
-                "type": "string",
-                "enum": ["auto", "ask"],
-                "description": (
-                    "Publish Policy: 'auto' lets Build push and open PRs; 'ask' keeps each Unit on "
-                    "verified local branches until factonio_publish_pr."
-                ),
-            },
-            "overlap_rebase_policy": {
-                "type": "string",
-                "enum": ["strict", "conflicts_only"],
-                "description": (
-                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap at Tier 1; 'conflicts_only' "
-                    "allows overlap only when GitHub reports MERGEABLE."
-                ),
-            },
             "merge_method": {
                 "type": "string", "enum": list(MERGE_METHODS), "description": _MERGE_METHOD_HELP + " Omit to inherit.",
             },
             "max_fix_rounds": {"type": "integer", "minimum": 1, "description": _MAX_FIX_ROUNDS_HELP},
             "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
             "clone": {"type": "boolean", "default": True, "description": "Clone via gh if not present locally."},
-            "gate_verify_on_ci": {
-                "type": "string",
-                "enum": list(GATE_VERIFY_ON_CI_POLICIES),
-                "description": _GATE_VERIFY_ON_CI_HELP + " Omit to inherit the global default.",
-            },
-            "generated_rebuild_command": {
-                "type": "array",
-                "items": _REBUILD_COMMAND_ITEMS,
-                "minItems": 1,
-                "description": _REBUILD_COMMAND_HELP + " Omit for none.",
-            },
         },
     },
     handler=_tool_add_repo,
@@ -248,11 +222,12 @@ _ADD_REPO_TOOL = ToolSpec(
 
 def _tool_update_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     updates = {k: v for k, v in args.items() if k != "repo"}
-    unknown = sorted(set(updates) - set(EDITABLE_REPO_FIELDS))
+    _refuse_owner_only_fields(updates)
+    unknown = sorted(set(updates) - set(AGENT_EDITABLE_REPO_FIELDS))
     if unknown:
         raise ValueError(
             f"Unknown or immutable field(s): {', '.join(unknown)}. "
-            f"Editable fields: {', '.join(EDITABLE_REPO_FIELDS)}"
+            f"Editable fields: {', '.join(AGENT_EDITABLE_REPO_FIELDS)}"
         )
     return update_repo(str(args["repo"]), **updates)
 
@@ -261,29 +236,20 @@ _UPDATE_REPO_TOOL = ToolSpec(
     name="factonio_update_repo",
     description=(
         "Update settings of an already-registered Factonio Repository. Only fields you pass are changed: "
-        "merge_policy, merge_method, publish_policy, max_fix_rounds (alias max_retries), default_branch, design_provider, "
-        "design_approval, default_rigor, overlap_rebase_policy, gate_verify_on_ci, generated_rebuild_command. Pass "
-        "'inherit' (or null) for merge_method/design_provider/design_approval/default_rigor/overlap_rebase_policy/"
-        "gate_verify_on_ci to clear the "
-        "per-Repository override and use the global default; null clears generated_rebuild_command."
+        "merge_method, max_fix_rounds (alias max_retries), default_branch, design_provider. Pass 'inherit' (or null) "
+        "for merge_method/design_provider to clear the per-Repository override and use the global default. The "
+        "owner-only policy fields (merge_policy, publish_policy, design_approval, default_rigor, overlap_rebase_policy, "
+        "gate_verify_on_ci, generated_rebuild_command) are refused: the owner sets them with `hermes factonio update` "
+        "or the Dashboard."
     ),
     parameters={
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "Merge Gate policy."},
             "merge_method": {
                 "type": "string",
                 "enum": [*MERGE_METHODS, "inherit"],
                 "description": _MERGE_METHOD_HELP + " 'inherit' (or null) clears it.",
-            },
-            "publish_policy": {
-                "type": "string",
-                "enum": ["auto", "ask"],
-                "description": (
-                    "Publish Policy: 'auto' lets Build push and open PRs; 'ask' keeps each Unit on "
-                    "verified local branches until factonio_publish_pr."
-                ),
             },
             "max_fix_rounds": {"type": "integer", "minimum": 1, "description": _MAX_FIX_ROUNDS_HELP},
             "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
@@ -292,37 +258,6 @@ _UPDATE_REPO_TOOL = ToolSpec(
                 "type": "string",
                 "enum": [*DESIGN_PROVIDERS, "inherit"],
                 "description": "Design Phase provider override; 'inherit' clears it.",
-            },
-            "design_approval": {
-                "type": "string",
-                "enum": ["ask", "auto", "inherit"],
-                "description": "Design approval override; 'inherit' clears it.",
-            },
-            "default_rigor": {
-                "type": "string",
-                "enum": ["standard", "high", "inherit"],
-                "description": (
-                    "Rigor override: 'high' runs a multi-vendor Verification Panel; 'inherit' clears it."
-                ),
-            },
-            "overlap_rebase_policy": {
-                "type": "string",
-                "enum": ["strict", "conflicts_only", "inherit"],
-                "description": (
-                    "Merge Gate trunk-overlap policy: 'strict' blocks any overlap at Tier 1; 'conflicts_only' "
-                    "allows overlap only when GitHub reports MERGEABLE; 'inherit' clears it."
-                ),
-            },
-            "gate_verify_on_ci": {
-                "type": "string",
-                "enum": [*GATE_VERIFY_ON_CI_POLICIES, "inherit"],
-                "description": _GATE_VERIFY_ON_CI_HELP + " 'inherit' clears the override.",
-            },
-            "generated_rebuild_command": {
-                "type": ["array", "null"],
-                "items": _REBUILD_COMMAND_ITEMS,
-                "minItems": 1,
-                "description": _REBUILD_COMMAND_HELP + " null clears it.",
             },
         },
         "required": ["repo"],
@@ -865,7 +800,336 @@ _PR_GATE_TOOL = ToolSpec(
 )
 
 
+# --- merge_policy / publish_policy "ask": pre_tool_call gate and post-consent one-shot authorizations ----------
+
+POLICY_GATED_TOOLS: tuple[str, ...] = ("factonio_merge_pr", "factonio_publish_pr")
+ESCALATION_TTL_SECONDS = 600.0
+_POLICY_FIELD = {"factonio_merge_pr": "merge_policy", "factonio_publish_pr": "publish_policy"}
+_OWNER_SURFACE = {
+    "factonio_merge_pr": (
+        "`hermes factonio merge-pr <repo> <pr_number> --expected-head-sha <sha>` or the Dashboard (POST /merge-pr)"
+    ),
+    "factonio_publish_pr": (
+        "`hermes factonio publish-pr <repo> <branch> --expected-head-sha <sha> --title <title>` or the Dashboard "
+        "(POST /publish-pr)"
+    ),
+}
+_UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+# Every effect-bearing input of one gated call, normalized identically in the hook and the handler:
+# merge:   (tool, slug, pr_number, head_sha, method, delete_branch, allow_patch_continuity, allow_stacked_merge, fetch)
+# publish: (tool, slug, branch, head_sha, base_branch, title, body, draft, remote)
+EscalationKey = tuple[Any, ...]
+_MERGE_FLAGS: tuple[tuple[str, bool], ...] = (
+    ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False),
+)
+_APPROVING_CHOICES = frozenset({"once", "session", "always"})
+_MAX_PENDING_ESCALATIONS = 32
+
+
+def decide_policy_gate(
+    *, is_worker: bool, policy: str, approvals_off: bool, yolo: bool, interactive_human: bool,
+) -> str:
+    """Pure ``pre_tool_call`` decision for a policy-gated tool: ``"allow"``, ``"block"`` or ``"approve"``.
+
+    Workers are always blocked; only an explicit ``"auto"`` policy runs ungated; ``"ask"`` escalates to the human
+    approval gate only when a human can really answer it (approvals on, no YOLO, an interactive session).
+    """
+    if is_worker:
+        return "block"
+    if policy == "auto":
+        return "allow"
+    if approvals_off or yolo or not interactive_human:
+        return "block"
+    return "approve"
+
+
+def _truthy(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _TRUTHY
+
+
+def _registered_entry(repo: Any) -> Optional[dict[str, Any]]:
+    try:
+        entry = get_repo(repo) if isinstance(repo, str) and repo.strip() else None
+    except Exception:
+        return None
+    return entry if isinstance(entry, dict) and entry.get("slug") else None
+
+
+def effective_tool_policy(tool_name: str, repo: Any) -> str:
+    """The registered Repository's effective merge/publish policy; ``"ask"`` on any error or unregistered repo."""
+    entry = _registered_entry(repo)
+    if entry is None:
+        return "ask"
+    try:
+        if tool_name == "factonio_merge_pr":
+            policy = resolve_merge_policy(repo_slug=str(entry["slug"]), repo=entry)
+        else:
+            policy = resolve_publish_policy(repo_slug=str(entry["slug"]), repo=entry)
+    except Exception:
+        return "ask"
+    return "auto" if policy == "auto" else "ask"
+
+
+def _exact_line(value: Any) -> Optional[str]:
+    """A non-blank single-line string with no surrounding whitespace or control characters, else ``None``."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    return None if any(ord(ch) < 32 or ord(ch) == 0x7F for ch in value) else value
+
+
+def _strict_flag(args: dict[str, Any], name: str, default: bool) -> bool:
+    """A boolean argument (``default`` only when absent); any non-boolean, ``null`` included, raises."""
+    if name not in args:
+        return default
+    value = args[name]
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+def _merge_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+    number = _strict_int(args.get("pr_number"), "pr_number")
+    if number is None:
+        return None
+    method = resolve_merge_method(repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
+    return (str(number), method, *(_strict_flag(args, name, default) for name, default in _MERGE_FLAGS))
+
+
+def _publish_base(entry: dict[str, Any], args: dict[str, Any]) -> Optional[str]:
+    """The base branch ``publish_pr`` targets: the explicit ``base_branch`` or the registered default branch."""
+    if args.get("base_branch") is None:
+        return validate_default_branch(str(entry.get("default_branch") or "main"))
+    return _exact_line(args.get("base_branch"))
+
+
+def _publish_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+    """``body_file`` is refused under ``ask``: its content could change between approval and the push."""
+    body = args.get("body")
+    if args.get("body_file") is not None or not isinstance(body, (str, type(None))):
+        return None
+    branch, title, base = _exact_line(args.get("branch")), _exact_line(args.get("title")), _publish_base(entry, args)
+    remote = _exact_line(args["remote"]) if "remote" in args else "origin"
+    if not (branch and title and base and remote):
+        return None
+    return (branch, base, title, body or "", _strict_flag(args, "draft", False), remote)
+
+
+def escalation_key(tool_name: str, args: Any) -> Optional[EscalationKey]:
+    """Canonical binding of every effect-bearing input of a gated call, shared by the hook and the handler;
+    ``None`` (fail closed) when any input is missing or invalid: unregistered repo, non-full ``expected_head_sha``,
+    bad PR number, merge method or non-boolean flag (merge), or a bad branch, title, base, body, remote, draft or
+    any ``body_file`` (publish)."""
+    if tool_name not in POLICY_GATED_TOOLS or not isinstance(args, dict):
+        return None
+    entry = _registered_entry(args.get("repo"))
+    sha = args.get("expected_head_sha")
+    if entry is None or not is_full_sha(sha):
+        return None
+    binding = _merge_binding if tool_name == "factonio_merge_pr" else _publish_binding
+    try:
+        bound = binding(entry, args)
+    except (TypeError, ValueError):
+        return None
+    if bound is None:
+        return None
+    return (tool_name, str(entry["slug"]), bound[0], str(sha).lower(), *bound[1:])
+
+
+def escalation_rule_key(key: EscalationKey) -> str:
+    """Per-invocation Hermes ``rule_key``: ``<tool>:<slug>:<target>@<sha>:<action digest>:<nonce>``.
+
+    The SHA-256 digest binds every call parameter and the fresh nonce makes each prompt unique, so a ``session``
+    or ``always`` answer can never be replayed from Hermes's approval cache for a later call.
+    """
+    digest = hashlib.sha256(json.dumps(list(key), separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    return f"{key[0]}:{key[1]}:{key[2]}@{key[3]}:{digest}:{secrets.token_hex(12)}"
+
+
+# Pending prompts are NEVER authorizing; only `post_approval_response` with a human approval arms a one-shot
+# entry in `_AUTHORIZED_ESCALATIONS`, which only `require_policy_clearance` consumes.
+_ESCALATION_LOCK = threading.Lock()
+_PENDING_ESCALATIONS: dict[str, tuple[EscalationKey, float]] = {}
+_AUTHORIZED_ESCALATIONS: list[tuple[EscalationKey, float]] = []
+
+
+def _clock() -> float:
+    return time.monotonic()
+
+
+def _register_pending_escalation(pattern_key: str, key: EscalationKey) -> None:
+    with _ESCALATION_LOCK:
+        now = _clock()
+        for stale in [k for k, (_, expires_at) in _PENDING_ESCALATIONS.items() if now > expires_at]:
+            del _PENDING_ESCALATIONS[stale]
+        while len(_PENDING_ESCALATIONS) >= _MAX_PENDING_ESCALATIONS:
+            del _PENDING_ESCALATIONS[next(iter(_PENDING_ESCALATIONS))]
+        _PENDING_ESCALATIONS[pattern_key] = (key, now + ESCALATION_TTL_SECONDS)
+
+
+def post_approval_response(*, pattern_key: Any = "", choice: Any = "", decided_by: Any = "", **_: Any) -> None:
+    """``post_approval_response`` hook: resolve a pending escalation at most once, arming a one-shot authorization
+    only for an unexpired human ``once`` / ``session`` / ``always`` answer (never an ``aux_llm`` decision); deny,
+    timeout, cancellation, notify failure and every other outcome discard it."""
+    if not isinstance(pattern_key, str) or pattern_key not in _PENDING_ESCALATIONS:
+        return
+    with _ESCALATION_LOCK:
+        pending = _PENDING_ESCALATIONS.pop(pattern_key, None)
+        if pending is None:
+            return
+        now = _clock()
+        human = str(decided_by or "").strip().lower() != "aux_llm"
+        if isinstance(choice, str) and choice in _APPROVING_CHOICES and human and now <= pending[1]:
+            _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
+            _AUTHORIZED_ESCALATIONS.append(pending)
+
+
+def consume_authorized_escalation(key: EscalationKey) -> bool:
+    """``True`` exactly once per human-approved escalation of ``key``, and only before it expires."""
+    with _ESCALATION_LOCK:
+        now = _clock()
+        _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
+        for entry in _AUTHORIZED_ESCALATIONS:
+            if entry[0] == key:
+                _AUTHORIZED_ESCALATIONS.remove(entry)
+                return True
+    return False
+
+
+def _approvals_off() -> bool:
+    """``approvals.mode`` is ``off`` (YAML ``off`` loads as ``False``); unreadable or unknown values fail closed."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        approvals = load_config_readonly().get("approvals") or {}
+        mode = approvals.get("mode", "manual") if isinstance(approvals, dict) else None
+    except Exception:
+        return True
+    return not (isinstance(mode, str) and mode.strip().lower() in ("manual", "smart"))
+
+
+def _yolo_active() -> bool:
+    """``HERMES_YOLO_MODE``, a session ``/yolo``, or an unattended ``hermes -z`` turn; errors fail closed."""
+    if _truthy(os.environ.get("HERMES_YOLO_MODE")):
+        return True
+    try:
+        from gateway.session_finite import unattended_turn
+        from tools.approval import is_current_session_yolo_enabled
+
+        return bool(is_current_session_yolo_enabled()) or bool(unattended_turn())
+    except Exception:
+        return True
+
+
+def _unattended_session() -> bool:
+    from gateway.session_context import get_session_env
+    from gateway.session_finite import finite_turn_required
+
+    if finite_turn_required() is True:
+        return True
+    if _truthy(get_session_env("HERMES_SINGLE_QUERY_SESSION")) or _truthy(get_session_env("HERMES_CRON_SESSION")):
+        return True
+    return get_session_env("HERMES_SESSION_PLATFORM").strip().lower() in _UNATTENDED_PLATFORMS
+
+
+def _interactive_human() -> bool:
+    """A human can answer an approval prompt now: never in single-query, cron or unattended-platform sessions;
+    otherwise a local interactive session, a viewer turn with an approver, or the CLI/gateway ask markers."""
+    try:
+        if _unattended_session():
+            return False
+        from gateway.session_context import get_session_env
+        from tools.approval_context import is_local_interactive_session, is_viewer_turn_with_approver
+
+        if is_local_interactive_session() or is_viewer_turn_with_approver():
+            return True
+        markers = ("HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK")
+        return any(_truthy(os.environ.get(m)) for m in markers) or bool(get_session_env("HERMES_SESSION_PLATFORM").strip())
+    except Exception:
+        return False
+
+
+def _approval_message(key: EscalationKey) -> str:
+    """The prompt shows exactly what the escalation key binds."""
+    if key[0] == "factonio_merge_pr":
+        _, slug, target, sha, method, *flags = key
+        shown = ", ".join(f"{name}={value}" for (name, _), value in zip(_MERGE_FLAGS, flags, strict=True))
+        return f"Merge PR #{target} in {slug} at head {sha} with method {method} ({shown}); merge_policy is ask."
+    _, slug, branch, sha, base, title, body, draft, remote = key
+    return (f"Publish branch {branch} of {slug} at head {sha} to remote {remote} as a PR to base_branch {base} "
+            f"titled {title!r} (draft={draft}, body: {len(body)} chars); publish_policy is ask.")
+
+
+def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
+    """``pre_tool_call`` directive for ``factonio_merge_pr`` / ``factonio_publish_pr`` (``None`` for every other
+    tool or an explicit ``auto`` policy): ``block`` in workers and whenever no human can approve an ``ask`` call,
+    else ``approve`` with a per-invocation ``rule_key`` and a NON-authorizing pending escalation for the exact call
+    (only a human approval seen by ``post_approval_response`` arms it)."""
+    if tool_name not in POLICY_GATED_TOOLS:
+        return None
+    surface, field = _OWNER_SURFACE[tool_name], _POLICY_FIELD[tool_name]
+    repo = args.get("repo") if isinstance(args, dict) else None
+    is_worker = is_worker_profile(ctx)
+    decision = decide_policy_gate(
+        is_worker=is_worker, policy=effective_tool_policy(tool_name, repo),
+        approvals_off=_approvals_off(), yolo=_yolo_active(), interactive_human=_interactive_human(),
+    )
+    if decision == "allow":
+        return None
+    if decision == "block":
+        reason = ("is owner-only and refused in the factonio worker profile and Kanban worker runs"
+                  if is_worker else
+                  f"needs human approval ({field}: ask) but this session has approvals off, YOLO active, or no "
+                  "interactive human to approve it")
+        return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}. The owner runs {surface}."}
+    key = escalation_key(tool_name, args)
+    if key is None:
+        return {"action": "block", "message": (
+            f"BLOCKED: {tool_name} under {field}: ask needs a registered repo, a full 40/64-hex expected_head_sha "
+            "and a valid PR number, merge method and boolean flags (merge) or single-line branch, title, base_branch "
+            "and remote, a boolean draft and an inline body instead of body_file (publish).")}
+    rule_key = escalation_rule_key(key)
+    _register_pending_escalation(f"plugin_rule:{rule_key}", key)
+    return {"action": "approve", "message": _approval_message(key), "rule_key": rule_key}
+
+
+def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:
+    """The ``pre_tool_call`` hook ``register`` binds to ``ctx`` (fast ``None`` for non-gated tools)."""
+
+    def pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[dict[str, Any]]:
+        if tool_name not in POLICY_GATED_TOOLS:
+            return None
+        try:
+            return policy_gate_directive(ctx, tool_name, args)
+        except Exception as exc:
+            return {"action": "block", "message": f"BLOCKED: {tool_name} policy gate failed closed: {exc}"}
+
+    return pre_tool_call
+
+
+def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> None:
+    """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers, and under an ``ask`` policy consume the
+    one-shot authorization a human approval armed for exactly this call (missing, denied, expired, reused or
+    mismatched authorizations fail closed)."""
+    surface = _OWNER_SURFACE[tool_name]
+    if is_worker_profile():
+        raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
+                              f"worker runs; the owner runs {surface}.")
+    if effective_tool_policy(tool_name, args.get("repo")) == "auto":
+        return
+    key = escalation_key(tool_name, args)
+    if key is None or not consume_authorized_escalation(key):
+        raise PermissionError(
+            f"{tool_name} refused: {_POLICY_FIELD[tool_name]} is ask and no matching human approval was granted "
+            f"for this exact call (repo, target, head SHA and every method/title/flag argument; approvals are one-shot "
+            f"and expire after "
+            f"{int(ESCALATION_TTL_SECONDS)}s). The owner runs {surface}."
+        )
+
+
 def _tool_merge_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    require_policy_clearance("factonio_merge_pr", args)
     return merge_pr(
         str(args["repo"]),
         int(args["pr_number"]),
@@ -929,6 +1193,7 @@ _MERGE_PR_TOOL = ToolSpec(
 
 
 def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    require_policy_clearance("factonio_publish_pr", args)
     ctx_args = _trail_context(args)
     # Pass raw values: publish_pr validates and records a refused trail row for bad input.
     return publish_pr(

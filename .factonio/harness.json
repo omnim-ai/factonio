@@ -313,7 +313,7 @@
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
-        "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /workstreams/{tenant}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
+        "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /merge-pr`, `POST /workstreams/{tenant}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
         "`GET /repos` resolves `max_fix_rounds` via `max_retries` > `max_fix_rounds` > `default_max_retries` > `default_max_fix_rounds` > 3 (`null` when invalid or `config.yaml` is corrupt); `POST /trail/decisions` accepts the exact phase `build`, stored as `implement` (tests.test_watchdog_metrics_api)"
       ]
     },
@@ -635,6 +635,7 @@
       "GET /workstreams/{tenant}/report",
       "PATCH /repos/{slug}",
       "POST /arenas/evaluate",
+      "POST /merge-pr",
       "POST /panels/evaluate",
       "POST /publish-pr",
       "POST /repos/{slug}/harness/approve",
@@ -653,6 +654,7 @@
       "init",
       "issues",
       "list",
+      "merge-pr",
       "metrics",
       "models",
       "panel",

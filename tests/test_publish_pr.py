@@ -36,6 +36,7 @@ from tests._repo_fixtures import (
     _task_count,
     _tools,
     _trail_rows,
+    auto_policy_gate,
 )
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -629,6 +630,11 @@ def _run_cli(*argv: str) -> tuple[int, str, str]:
 
 
 class TestPublishToolAndCli(unittest.TestCase):
+    def setUp(self) -> None:
+        gate = auto_policy_gate()
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def test_tools_registered_with_manifest_parity(self):
         import hermes_yaml as yaml
         from factonio.agent_tools import register_tools
@@ -641,22 +647,26 @@ class TestPublishToolAndCli(unittest.TestCase):
         self.assertEqual(schema["required"], ["repo", "branch", "expected_head_sha", "title"])
         self.assertTrue({"body", "body_file", "base_branch", "draft", "remote", "tenant", "card_id"}
                         <= set(schema["properties"]))
-        for tool in ("factonio_add_repo", "factonio_update_repo"):
-            props = ctx.tools[tool]["schema"]["parameters"]["properties"]
-            self.assertEqual(props["publish_policy"]["enum"], ["auto", "ask"])
+        for tool in ("factonio_add_repo", "factonio_update_repo"):  # owner-only field
+            self.assertNotIn("publish_policy", ctx.tools[tool]["schema"]["parameters"]["properties"])
 
         handler = ctx.tools["factonio_publish_pr"]["handler"]
+        args = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": "a" * 40, "title": "T", "body": "B",
+                "draft": True, "card_id": "t_card"}
         with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as pub, \
-                mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker", "HERMES_TENANT": "ten"}):
-            res = json.loads(handler({"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": "a" * 40,
-                                      "title": "T", "body": "B", "draft": True}))
+                isolated_hermes_home(), mock.patch.dict(os.environ, {"HERMES_TENANT": "ten"}):
+            res = json.loads(handler(args))
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                refused = json.loads(handler(args))
         self.assertTrue(res["published"])
+        self.assertIn("owner-only", refused["error"])
+        self.assertEqual(pub.call_count, 1)
         self.assertEqual(pub.call_args.args, ("acme/sample", "feat/x"))
         kw = pub.call_args.kwargs
         self.assertEqual(
             (kw["expected_head_sha"], kw["title"], kw["body"], kw["draft"], kw["remote"], kw["tenant"],
              kw["card_id"], kw["actor"]),
-            ("a" * 40, "T", "B", True, "origin", "ten", "t_worker", "worker"),
+            ("a" * 40, "T", "B", True, "origin", "ten", "t_card", "orchestrator"),
         )
 
     def test_publish_tool_passes_raw_input_so_publish_pr_refuses(self):
@@ -689,33 +699,10 @@ class TestPublishToolAndCli(unittest.TestCase):
             self.assertEqual(len(rows), len(cases))
             self.assertEqual({r["result"] for r in rows}, {"refused"})
 
-        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": False}) as pub:
+        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": False}) as pub, isolated_hermes_home():
             handler(dict(good))
         kw = pub.call_args.kwargs
         self.assertEqual((kw["base_branch"], kw["remote"]), (None, "origin"))
-
-    def test_add_and_update_tools_persist_publish_policy(self):
-        from factonio.agent_tools import register_tools
-
-        with isolated_hermes_home() as home:
-            ctx = _FakeCtx()
-            register_tools(ctx)
-            local = home / "dev" / "sample"
-            (local / ".git").mkdir(parents=True)
-            with mock.patch("factonio.repos.inspect_github_repo", return_value={
-                "repo": "acme/sample", "url": "https://github.com/acme/sample", "default_branch": "main",
-                "required_checks": [], "has_required_checks": False,
-            }):
-                res = json.loads(ctx.tools["factonio_add_repo"]["handler"](
-                    {"repo": "acme/sample", "local_path": str(local), "publish_policy": "ask", "clone": False}
-                ))
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(_store(home)["acme-sample"]["publish_policy"], "ask")
-            res = json.loads(ctx.tools["factonio_update_repo"]["handler"]({"repo": "acme-sample", "publish_policy": "auto"}))
-            self.assertEqual(res["updated_fields"], ["publish_policy"])
-            res = json.loads(ctx.tools["factonio_update_repo"]["handler"]({"repo": "acme-sample", "publish_policy": None}))
-            self.assertFalse(res["ok"])
-            self.assertEqual(_store(home)["acme-sample"]["publish_policy"], "auto")
 
     def test_cli_add_update_list_show_publish_policy(self):
         with isolated_hermes_home() as home:
@@ -747,15 +734,18 @@ class TestPublishToolAndCli(unittest.TestCase):
             code, out, _ = _run_cli("list")
             self.assertIn("publish=ask", out)
 
-    def test_add_tool_explicit_null_fails_closed_and_omitted_inherits(self):
-        from factonio.agent_tools import register_tools
+    def test_add_explicit_null_fails_closed_and_omitted_inherits(self):
+        from factonio.repos import add_repo
+
+        def handler(kw: dict[str, Any]) -> str:  # owner-only publish_policy: exercised on the owner domain path
+            try:
+                return json.dumps(add_repo(kw.pop("repo"), **kw))
+            except ValueError as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
 
         stub_remote = {"repo": "acme/sample", "url": "https://github.com/acme/sample", "default_branch": "main",
                        "required_checks": [], "has_required_checks": False}
         with isolated_hermes_home() as home, mock.patch("factonio.repos.inspect_github_repo", return_value=stub_remote):
-            ctx = _FakeCtx()
-            register_tools(ctx)
-            handler = ctx.tools["factonio_add_repo"]["handler"]
             local = home / "dev" / "sample"
             (local / ".git").mkdir(parents=True)
             args = {"repo": "acme/sample", "local_path": str(local), "clone": False}

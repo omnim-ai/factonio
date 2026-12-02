@@ -494,9 +494,9 @@ class TestCaptureAndMetrics(unittest.TestCase):
 class TestMilestoneHooks(unittest.TestCase):
     def test_confirmed_merge_captures_snapshot_and_queued_merge_does_not(self):
         from factonio import trail
-        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr, auto_policy_gate
 
-        with isolated_hermes_home() as home, _no_worker_env():
+        with isolated_hermes_home() as home, _no_worker_env(), auto_policy_gate():
             _register(home, "acme/sample")
             _seed_kanban_db(home / "kanban.db", time.time())
             tools = _tools()

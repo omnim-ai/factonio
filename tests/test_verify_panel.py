@@ -309,11 +309,10 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
             _register(home)
             store = home / "plugin-data" / "factonio" / "repos.json"
             handler = _tools()["factonio_update_repo"]["handler"]
-            res = json.loads(handler({"repo": "acme/svc", "default_rigor": "high"}))
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(json.loads(store.read_text())["acme-svc"]["default_rigor"], "high")
-            res = json.loads(handler({"repo": "acme/svc", "default_rigor": "ultra"}))
-            self.assertFalse(res["ok"])
+            for value in ("high", "ultra"):  # owner-only: agents never set default_rigor
+                res = json.loads(handler({"repo": "acme/svc", "default_rigor": value}))
+                self.assertIn("Owner-only field(s) default_rigor", res["error"])
+            self.assertNotIn("default_rigor", json.loads(store.read_text())["acme-svc"])
 
             run = _cli()
             code, out, _ = run("update", "acme-svc", "--default-rigor", "inherit", "--json")
