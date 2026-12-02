@@ -58,7 +58,7 @@ const row = (id: string, over: Partial<TrailDecision> = {}): TrailDecision => ({
 describe('decisionTitle', () => {
   test('pr_gate reads as the Merge Gate; every other code keeps its trail title', () => {
     expect(decisionTitle('pr_gate')).toBe('Merge Gate check')
-    for (const code of ['merge_pr', 'bootstrap_verify', 'deterministic_verify', 'custom_code', 'toString', 'hasOwnProperty', '', null, undefined, 0]) {
+    for (const code of ['merge_pr', 'bootstrap_verify', 'mechanical_verify', 'custom_code', 'toString', 'hasOwnProperty', '', null, undefined, 0]) {
       expect(decisionTitle(code)).toBe(humanDecision(code))
     }
     // Only the exact canonical code is retitled.
@@ -73,7 +73,7 @@ describe('decisionTitle', () => {
       ['supersede_d_9fe3796cb0cb', 'Supersede d_9fe3796cb0cb'], ['rerun_pr_gate_for_t_abcdef12', 'Rerun Merge Gate for t_abcdef12'], ['pr_gate_wait', 'Merge Gate wait'],
       ['fix_round_2', 'Retry 2'], ['bump_fix_rounds', 'Bump retries'], ['  spaced__out  ', 'Spaced out'],
       ['cip_shape', 'Cip shape'], ['apis_ok', 'Apis ok'], ['x_t_12345', 'X t 12345'], ['t_xyz123', 'T xyz123'],
-      ['merge_pr', 'PR merged'], ['deterministic_verify', 'Automated checks'], ['verify_panel_consensus', 'Panel consensus']
+      ['merge_pr', 'PR merged'], ['mechanical_verify', 'Automated checks'], ['verify_panel_consensus', 'Panel consensus']
     ]
     for (const [code, title] of cases) expect([code, decisionTitle(code)]).toEqual([code, title])
   })

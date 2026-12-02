@@ -1,5 +1,5 @@
 // Decision History on the /factonio Decisions tab (TrailSection): query keys and polling, loading,
-// signal presets / search / grouped phase filter, rows, tiers and evidence pills, the evidence
+// signal presets / search / grouped phase filter, rows, importance and evidence pills, the evidence
 // inspector and supersession chain, filters and no-match, Build vocabulary, jump-to-correction, the
 // audit attention banner, routine folding, the Log Human Decision modal, empty / error states and the
 // `?tenant=` deep link. Ported from the Python TestDesktopPlugin `test_trail_dashboard_*` suite.
@@ -234,7 +234,7 @@ const readRowMain = (main: HostNode) => {
 function readRow(h: Hit) {
   const r = h.node
   return {
-    id: r.props['data-id'], domId: r.props['id'], tier: r.props['data-tier'], accent: prop(r, 'data-accent'), human: prop(r, 'data-human'),
+    id: r.props['data-id'], domId: r.props['id'], importance: r.props['data-importance'], accent: prop(r, 'data-accent'), human: prop(r, 'data-human'),
     superseded: r.props['data-superseded'], flash: r.props['data-flash'], expanded: r.props['aria-expanded'],
     inFold: h.anc.some(hasCls('fc-dh-foldrows')),
     ...readRowMain(get(r, hasCls('fc-dh-main'))),
@@ -491,7 +491,7 @@ describe('Decision Trail signal presets, search and grouped phase filter', () =>
   })
 })
 
-describe('Decision Trail populated rows, tiers and evidence', () => {
+describe('Decision Trail populated rows, importance and evidence', () => {
   test('header, day group, window footer and the default Key Decisions rows', () => {
     const { tree } = populated()
     const s = section(tree)
@@ -508,10 +508,10 @@ describe('Decision Trail populated rows, tiers and evidence', () => {
     expect(rowIds(tree)).toEqual(['d_f012c8a47b99', 'd_7e30f91b5c04', 'd_c4f08e2a91b7', 'd_2d67a4e8f012', 'd_11aa82b90c3e', 'd_6f19b3d28e45', 'd_4b81e2c0a119'])
   })
 
-  test('a merged row: humanized title, raw tooltip, tone, tier, ids and linked evidence pills', () => {
+  test('a merged row: humanized title, raw tooltip, tone, importance, ids and linked evidence pills', () => {
     const merged = row(populated().tree, 'd_f012c8a47b99')
     expect([merged.phase, merged.actor, merged.title, merged.rawTitle]).toEqual(['merge', 'orchestrator', 'PR merged', 'pr_merged'])
-    expect([merged.result, merged.tone, merged.tier]).toEqual(['merged', 'ok', '2'])
+    expect([merged.result, merged.tone, merged.importance]).toEqual(['merged', 'ok', 'key'])
     expect(merged.domId).toBe('trail-d_f012c8a47b99')
     expect(merged.datetime).toBe('2026-11-25T16:40:00.000000Z')
     expect(merged.pills.map(p => [p.ev, p.text, p.tone, p.href])).toEqual([
@@ -539,12 +539,12 @@ describe('Decision Trail populated rows, tiers and evidence', () => {
     expect(row(tree, 'd_c4f08e2a91b7').expanded).toBe('true')
   })
 
-  test('tier 1 escapes and stalls carry the destructive accent; humans get the accent rail; Build vocabulary', () => {
+  test('attention escapes and stalls carry the destructive accent; humans get the accent rail; Build vocabulary', () => {
     const tree = populated().tree
     const escape = row(tree, 'd_7e30f91b5c04')
-    expect([escape.tier, escape.accent]).toEqual(['1', 'bad'])
+    expect([escape.importance, escape.accent]).toEqual(['attention', 'bad'])
     const stall = row(tree, 'd_2d67a4e8f012')
-    expect([stall.tier, stall.tone]).toEqual(['1', 'bad'])
+    expect([stall.importance, stall.tone]).toEqual(['attention', 'bad'])
     expect(row(tree, 'd_6f19b3d28e45').human).toBe('true')
     expect(row(tree, 'd_4b81e2c0a119').tone).toBe('warn')
     const spawn = row(tree, 'd_11aa82b90c3e')
@@ -742,7 +742,7 @@ describe('Decision Trail attention banner and Show decision', () => {
     expect(a.cats).toEqual([['gate_loosening', 'gate loosening 1', 'bad'], ['weak_evidence', 'weak evidence 1', 'warn'], ['missing_evidence', 'missing evidence 1', 'warn']])
     expect(a.items).toEqual([])
     const flagged = row(tree, 'd_f012c8a47b99')
-    expect([flagged.tier, flagged.accent]).toEqual(['1', 'bad'])
+    expect([flagged.importance, flagged.accent]).toEqual(['attention', 'bad'])
     expect(flagged.pills.filter(p => p.ev === 'audit').map(p => p.text)).toEqual(['audit · gate loosening'])
     // After an audit badge only 2 scan pills stay; the rest fold into "+N more".
     expect(flagged.pills.filter(p => p.ev !== 'audit').map(p => p.text)).toEqual(['PR #12', '5d17830', '+1 more'])
@@ -782,7 +782,7 @@ describe('Decision Trail attention banner and Show decision', () => {
     expect(audit(tree)).toBeNull()
     expect(auditClean(tree)).toBeNull()
     expect(rows(tree).length).toBe(7)
-    expect(row(tree, 'd_f012c8a47b99').tier).toBe('2')
+    expect(row(tree, 'd_f012c8a47b99').importance).toBe('key')
   })
 })
 
@@ -796,7 +796,7 @@ describe('Decision Trail routine folding', () => {
     tickRow(8, { result: 'proof_failed' }),
   ]
 
-  test('Key hides routine ticks; All folds consecutive pr_gate runs; a fold expands into tier-3 rows', () => {
+  test('Key hides routine ticks; All folds consecutive pr_gate runs; a fold expands into routine rows', () => {
     setTrail(routeTrail({ decisions: ROUTINE, summary: { total: ROUTINE.length, active: ROUTINE.length, superseded: 0, by_tenant: { [W2]: ROUTINE.length } } }, AUDIT_CLEAN))
     const m = mountDash()
     let tree = m.render()
@@ -809,7 +809,7 @@ describe('Decision Trail routine folding', () => {
     tree = m.render()
     expect(folds(tree)).toEqual([{ key: 'fold:d_rt01', expanded: 'false', text: 'gate 4 routine Merge Gate checks · 3 passed, 1 blocked · 17:34–17:52 Expand', phase: 'gate', rows: [] }])
     expect(rowIds(tree)).toEqual(['d_rk01', 'd_rk02', 'd_rt07', 'd_rt08'])
-    expect(row(tree, 'd_rt07').tier).toBe('3')
+    expect(row(tree, 'd_rt07').importance).toBe('routine')
     fire(inSec(tree, byAttr('data-action', 'toggle-fold')))
     tree = m.render()
     const fold = must(folds(tree)[0], 'fold')
@@ -817,7 +817,7 @@ describe('Decision Trail routine folding', () => {
     expect(fold.rows).toEqual(['d_rt01', 'd_rt02', 'd_rt03', 'd_rt04'])
     const folded = fold.rows.map(id => row(tree, String(id)))
     expect(folded.every(r => r.inFold)).toBe(true)
-    // pr_gate rows use Merge Gate terminology; tier-3 rows carry no scan pills.
+    // pr_gate rows use Merge Gate terminology; routine rows carry no scan pills.
     expect([...new Set(folded.map(r => r.title))]).toEqual(['Merge Gate check'])
     expect(folded.every(r => r.pills.length === 0)).toBe(true)
   })

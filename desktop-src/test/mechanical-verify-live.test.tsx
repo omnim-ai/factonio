@@ -1,7 +1,7 @@
 // Sidebar always-visible Mechanical Verification: live / final timers, hook popover and the pre-verify badge.
 //
 // Renders the sidebar pane with a pinned `Date.now` and a recording `setInterval`, and checks: the
-// stage shows `Queued` before any run and after a Retry reset, `Running` with live stage / pillar /
+// stage shows `Queued` before any run and after a Retry reset, `Running` with live stage / check group /
 // hook timers and the calm amber slow highlight while a live run executes, final durations once
 // finished (omitted on older backends), the read-only per-hook list, the `Queued` / `Verifying`
 // header badge, the 1s clock + 3s poll only while a live run is visible, and the token-only styles.
@@ -21,11 +21,11 @@ const c = (o: Rec & { at?: number }): Rec => ({ ...base, tenant: T, status: 'don
 const hook = (o: Rec = {}): Rec => ({ name: 'ruff-static', kind: 'static_check', optional: false, status: 'pass', started_at: null, duration_s: 3, timeout_s: 120, ...o })
 const liveGate = (o: Rec): Rec => ({
   decision_id: null, live: true, ts: ago(138), started_at: ago(138), updated_at: ago(1), repo: 'acme/api', repo_slug: 'acme-api', target_mode: 'pr', branch: null,
-  base_branch: 'main', head_sha: 'abcdef0123', status: 'running', ok: false, harness_present: true, local_layer_a: 'running', formal_spec: 'queued',
+  base_branch: 'main', head_sha: 'abcdef0123', status: 'running', ok: false, harness_present: true, mechanical_checks: 'running', formal_spec: 'queued',
   ci_gate: { policy: 'auto', required: false, status: 'queued' }, gate_loosening: false, formal_in_sync: true, blackbox_mode: null,
   counts: { harness_passed: 5, harness_total: 7 }, duration_s: null,
-  pillars: { harness: { state: 'running', started_at: ago(138), duration_s: null }, formal: { state: 'queued', started_at: null, duration_s: null }, ci: { state: 'queued', started_at: null, duration_s: null } },
-  pillar_durations: { harness: null, formal: null, ci: null },
+  check_groups: { harness: { state: 'running', started_at: ago(138), duration_s: null }, formal: { state: 'queued', started_at: null, duration_s: null }, ci: { state: 'queued', started_at: null, duration_s: null } },
+  check_group_durations: { harness: null, formal: null, ci: null },
   hooks: [
     hook(),
     hook({ name: 'mutation-core-with-a-very-long-public-hook-name', kind: 'mutation', status: 'running', started_at: ago(95), duration_s: null, timeout_s: 180 }),
@@ -36,9 +36,9 @@ const liveGate = (o: Rec): Rec => ({
 })
 const doneGate = (o: Rec): Rec => ({
   decision_id: 'd_aaaaaaaaaaaa', live: false, ts: '2027-03-01T00:05:00Z', repo: 'acme/api', repo_slug: 'acme-api', target_mode: 'pr', branch: null,
-  base_branch: 'main', head_sha: 'ABCDEF0123456789', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass',
+  base_branch: 'main', head_sha: 'ABCDEF0123456789', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'pass',
   ci_gate: { policy: 'auto', required: false, status: 'skipped' }, gate_loosening: false, formal_in_sync: true, blackbox_mode: null,
-  counts: { harness_passed: 3, harness_total: 3 }, duration_s: 138.4, pillar_durations: { harness: 96, formal: 42, ci: null },
+  counts: { harness_passed: 3, harness_total: 3 }, duration_s: 138.4, check_group_durations: { harness: 96, formal: 42, ci: null },
   hooks: [hook({ duration_s: 300, timeout_s: 60 }), hook({ name: 'panel-consensus-formal', kind: 'formal_spec', duration_s: 42 })],
   ...o,
 })
@@ -57,8 +57,8 @@ const cards = [
 const gates = [
   liveGate({ pr_number: 142 }),
   doneGate({ pr_number: 139 }),
-  doneGate({ pr_number: 137, decision_id: 'd_bbbbbbbbbbbb', duration_s: null, pillar_durations: undefined, hooks: undefined }),
-  doneGate({ pr_number: 143, decision_id: 'd_cccccccccccc', status: 'fail', local_layer_a: 'fail' }),
+  doneGate({ pr_number: 137, decision_id: 'd_bbbbbbbbbbbb', duration_s: null, check_group_durations: undefined, hooks: undefined }),
+  doneGate({ pr_number: 143, decision_id: 'd_cccccccccccc', status: 'fail', mechanical_checks: 'fail' }),
 ]
 const UNITS = { pre: 140, live: 142, passed: 139, legacy: 137, retry: 143 } as const
 type UnitName = keyof typeof UNITS
@@ -118,7 +118,7 @@ const realClearInterval = globalThis.clearInterval
 
 function mountWith(g: Rec[]): Mounted {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: g } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: g } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -156,11 +156,11 @@ function renderAll(): Rendered {
     units[name] = unitView(unitByKey(tree, key(n)))
   }
   tree = selectStage(m, tree, key(140), 'checks')
-  fire(find(unitByKey(tree, key(140)), n => n.props['data-action'] === 'toggle-check-pillar' && n.props['data-check'] === 'formal'))
+  fire(find(unitByKey(tree, key(140)), n => n.props['data-action'] === 'toggle-check-group' && n.props['data-check'] === 'formal'))
   tree = m.render()
   const preOpened = popView(unitByKey(tree, key(140))).subs
   // Leaving the live run (the workstream no longer reports it) stops the clock and the fast poll.
-  env.queryData['cards'] = { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates.slice(1) } } }, isLoading: false, isError: false }
+  env.queryData['cards'] = { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: gates.slice(1) } } }, isLoading: false, isError: false }
   m.render()
   m.render()
   const after = { queries: cardsIntervals(), intervals: [...intervals], cleared: [...cleared] }
@@ -199,7 +199,7 @@ describe('rendered Mechanical Verification stage', () => {
     expect(r.order).toEqual(['build', 'checks', 'verify', 'gate'])
   })
 
-  test('a pre-verify unit reads Queued with muted pillars and no timers', () => {
+  test('a pre-verify unit reads Queued with muted check groups and no timers', () => {
     const u = r.units.pre
     expect(u.head).toEqual([null, 'Queued', 'queued', 'true'])
     const s = u.stage
@@ -212,8 +212,8 @@ describe('rendered Mechanical Verification stage', () => {
     expect([p.hooksList, p.hooks, p.sha]).toEqual([null, [], null])
   })
 
-  test('expanding a queued pillar row reads Waiting to start', () => {
-    // No queued pillar starts expanded.
+  test('expanding a queued check group row reads Waiting to start', () => {
+    // No queued check group starts expanded.
     expect(r.units.pre.pop.subs).toEqual([])
     expect(r.preOpened).toEqual(['Waiting to start'])
   })
@@ -248,7 +248,7 @@ describe('rendered Mechanical Verification stage', () => {
   })
 
   test('Mechanical Verification stays read-only', () => {
-    const allowed = new Set(['toggle-check-pillar', 'close-detail', 'open-history'])
+    const allowed = new Set(['toggle-check-group', 'close-detail', 'open-history'])
     for (const name of Object.keys(UNITS) as UnitName[]) {
       expect(r.units[name].pop.buttons.filter(b => !allowed.has(String(b)))).toEqual([])
     }
@@ -335,7 +335,7 @@ describe('Mechanical Verification styles', () => {
     expect(rule('.fc-vf-ck-dur')).toContain('tabular-nums')
   })
 
-  test('a narrow popover wraps pillar timing below the name instead of truncating it', () => {
+  test('a narrow popover wraps check group timing below the name instead of truncating it', () => {
     const main = rule('.fc-vf-ck-row-main')
     for (const decl of ['flex: 1 1 auto', 'min-width: 0', 'flex-wrap: wrap']) expect(main).toContain(decl)
     const name = rule('.fc-vf-ck-row-name')

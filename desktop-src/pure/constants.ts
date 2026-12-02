@@ -7,7 +7,7 @@ export const PANE_ID = 'factonio:pane'
 
 export const CARDS_POLL_MS = 15000
 
-// While a live Automated Checks run is visible: a faster GET /cards poll and the 1s timer tick.
+// While a live Mechanical Verification run is visible: a faster GET /cards poll and the 1s timer tick.
 export const LIVE_CHECKS_POLL_MS = 3000
 
 export const LIVE_TICK_MS = 1000
@@ -122,7 +122,7 @@ export const ROUTINE_KEEP_RESULTS = new Set(['proof_failed', 'product_regression
 
 export const ATTENTION_RESULTS = new Set(['fail', 'reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete'])
 
-export const TIER1_RESULTS = new Set(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
+export const ATTENTION_IMPORTANCE_RESULTS = new Set(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
 
 export const AUDIT_KINDS = ['gate_loosening', 'unclosed_escalation', 'weak_evidence', 'missing_evidence']
 

@@ -11,7 +11,7 @@ export const BUILD_WORD: Readonly<Record<string, string>> = { done: 'Done', runn
 
 export const CK_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fail: 'Blocked', pending: 'Running', skipped: 'Skipped', queued: 'Queued', running: 'Running' }
 
-export const PILLAR_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' }
+export const CHECK_GROUP_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' }
 
 export const CK_ICON: Readonly<Record<string, string>> = { pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring' }
 
@@ -80,11 +80,11 @@ export function pipelineChecks(flow: UnitFlow, checks: UnitChecks | null | undef
   return { ck, held: ck?.blocked && aiHeld ? ck.status : undefined }
 }
 
-const pillarWord = (state: string) => wordOf(PILLAR_WORD, state) ?? state
+const checkGroupWord = (state: string) => wordOf(CHECK_GROUP_WORD, state) ?? state
 
 const RATIO = /^(\d+)\/(\d+)$/
 
-/** A `passed/total` pillar ratio as two integers; null when absent or malformed. */
+/** A `passed/total` check group ratio as two integers; null when absent or malformed. */
 export function parseRatio(n: unknown): [number, number] | null {
   const m = typeof n === 'string' ? RATIO.exec(n) : null
   return m ? [Number(m[1]), Number(m[2])] : null
@@ -98,9 +98,9 @@ export function isFailingRatio(n: unknown): n is string {
 
 // A failing Harness shows its ratio only when hooks actually failed: an all-passed `N/N` reads `Failed`.
 function harnessValue(h: UnitChecks['harness']) {
-  if (h.state === 'skipped' || h.state === 'queued') return pillarWord(h.state)
+  if (h.state === 'skipped' || h.state === 'queued') return checkGroupWord(h.state)
   if (h.state === 'fail') return isFailingRatio(h.n) ? h.n : 'Failed'
-  return h.n || (h.state === 'fast' ? 'Passed' : pillarWord(h.state))
+  return h.n || (h.state === 'fast' ? 'Passed' : checkGroupWord(h.state))
 }
 
 function ciValue(ci: UnitChecks['ci']) {
@@ -109,10 +109,10 @@ function ciValue(ci: UnitChecks['ci']) {
   return ci.n ? `${word} ${ci.n}` : word
 }
 
-// Pillar values in Title Case: Harness reads its `passed/total` ratio (or its state word), Formal its
+// Check group values in Title Case: Harness reads its `passed/total` ratio (or its state word), Formal its
 // state word, CI its state word plus ratio (`Passed 6/6`, `Waiting 4/6`).
 export function checkValues(c: UnitChecks) {
-  return { harness: harnessValue(c.harness), formal: pillarWord(c.formal.state), ci: ciValue(c.ci) }
+  return { harness: harnessValue(c.harness), formal: checkGroupWord(c.formal.state), ci: ciValue(c.ci) }
 }
 
 // A running stage wears the breathing dot and the bottom sweep. Fast-path checks never run; queued

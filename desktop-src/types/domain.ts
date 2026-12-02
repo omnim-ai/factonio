@@ -101,7 +101,9 @@ export interface WorkstreamMeta {
   read_only?: boolean | null
   report_path?: string | null
   report_exists?: boolean | null
-  /** Newest Automated Checks receipt per target (barrier-scrubbed; older backends omit it). */
+  /** Newest Mechanical Verification receipt per target (barrier-scrubbed; older backends omit it). */
+  mechanical_verifications?: JsonValue[] | null
+  /** Historical name of `mechanical_verifications`, read only when the canonical key is absent. */
   deterministic_gates?: JsonValue[] | null
   /** Opt-in `factonio_summary` fields (absent or empty while the slot is Off). */
   display_name?: string | null
@@ -133,6 +135,9 @@ export interface CardsPayload {
 // ---------------------------------------------------------------------------------------------
 // Decision trail (`GET /trail`, `GET /trail/audit`, `POST /trail/decisions`)
 // ---------------------------------------------------------------------------------------------
+
+/** Decision Trail row importance (DESIGN.md §1.6): Attention, Key, or Routine. */
+export type TrailImportance = 'attention' | 'key' | 'routine'
 
 /** Free-form decision evidence (`evidence_json`). */
 export type Evidence = Dict<JsonValue>
@@ -717,7 +722,7 @@ export interface UnitFixLoop {
   state: 'hidden' | 'muted' | 'active'
 }
 
-/** The Retry rail of a unit's pipeline: sent back by Code / Behavior Check or Automated Checks. */
+/** The Retry rail of a unit's pipeline: sent back by Code / Behavior Check or Mechanical Verification. */
 export interface UnitRetry {
   n: number
   max: number | null
@@ -725,14 +730,14 @@ export interface UnitRetry {
   from: 'verify' | 'checks'
 }
 
-/** `computeUnitFlow`: Build -> Automated Checks -> Code Check | Behavior Check -> Gate node states. */
+/** `computeUnitFlow`: Build -> Mechanical Verification -> Code Check | Behavior Check -> Gate node states. */
 export interface UnitFlow {
   impl: string
   diff: string
   bb: string
   gate: UnitGate
   fixLoop: UnitFixLoop
-  /** The Unit's Automated Checks status, or null when no receipt applies. */
+  /** The Unit's Mechanical Verification status, or null when no receipt applies. */
   checks: string | null
   retry: UnitRetry | null
 }
@@ -743,13 +748,13 @@ export interface CheckTiming {
   durationS: number | null
 }
 
-/** One Automated Checks pillar (`n` is a `passed/total` ratio when counted). */
-export interface CheckPillar extends CheckTiming {
+/** One Mechanical Verification check group (`n` is a `passed/total` ratio when counted). */
+export interface CheckGroup extends CheckTiming {
   state: string
   n: string | null
 }
 
-/** One public Harness / Formal hook of an Automated Checks run (no commands, paths or output). */
+/** One public Harness / Formal hook of a Mechanical Verification run (no commands, paths or output). */
 export interface CheckHook extends CheckTiming {
   name: string
   kind: string | null
@@ -759,16 +764,16 @@ export interface CheckHook extends CheckTiming {
   timeoutS: number | null
 }
 
-/** `resolveUnitPhase3a`: one Unit's scrubbed Automated Checks (`deterministic_verify`) view. */
+/** `resolveUnitMechanicalVerification`: one Unit's scrubbed Mechanical Verification (`mechanical_verify`) view. */
 export interface UnitChecks extends CheckTiming {
   status: string
-  /** A live in-progress Phase 3a run (GET /cards `live: true`), not a completed receipt. */
+  /** A live in-progress Mechanical Verification run (GET /cards `live: true`), not a completed receipt. */
   live: boolean
   fastPath: boolean
   blocked: boolean
-  harness: CheckPillar
+  harness: CheckGroup
   formal: CheckTiming & { state: string }
-  ci: CheckPillar & { policy: string | null }
+  ci: CheckGroup & { policy: string | null }
   hooks: readonly CheckHook[]
   lead: string | null
   reason: string | null
@@ -777,12 +782,12 @@ export interface UnitChecks extends CheckTiming {
   headSha: string | null
 }
 
-/** One of the three Automated Checks pillars. */
-export type CheckPillarKey = 'harness' | 'formal' | 'ci'
+/** One of the three Mechanical Verification check groups. */
+export type CheckGroupKey = 'harness' | 'formal' | 'ci'
 
-/** One structured row of the Automated Checks breakdown (`checkPillarRows`). */
-export interface CheckPillarRow {
-  key: CheckPillarKey
+/** One structured row of the Mechanical Verification breakdown (`checkGroupRows`). */
+export interface CheckGroupRow {
+  key: CheckGroupKey
   label: string
   state: string
   value: string
@@ -792,7 +797,7 @@ export interface CheckPillarRow {
   heldReason: string | null
 }
 
-/** The target a receipt is matched against (`resolveUnitPhase3a` unit input). */
+/** The target a receipt is matched against (`resolveUnitMechanicalVerification` unit input). */
 export interface UnitCheckTarget {
   kind?: unknown
   number?: unknown

@@ -1,19 +1,19 @@
-// Mechanical Verification (`deterministic_verify`) and the CI pre-gate on the Desktop UI: the pure
-// `resolveUnitPhase3a` / `computeUnitFlow` / `resolveGateVerifyOnCi` / `ciPreGateHint` / Decision Trail
+// Mechanical Verification (`mechanical_verify`) and the CI pre-gate on the Desktop UI: the pure
+// `resolveUnitMechanicalVerification` / `computeUnitFlow` / `resolveGateVerifyOnCi` / `ciPreGateHint` / Decision Trail
 // pill contracts, the rendered sidebar pipeline (`.fc-vf`) and the Repositories CI pre-gate field, all
-// with GLOSSARY copy only. The Dashboard HTTP API half stays in tests/test_phase_3a_dashboard.py.
+// with GLOSSARY copy only. The Dashboard HTTP API half stays in tests/test_mechanical_verify_dashboard.py.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, makeStorage, mountPage, mountPane, must, normText, selectStage } from './harness'
-import { checkPillarRows, resolveGateVerifyOnCi, resolveUnitPhase3a } from '../pure/checks'
+import { checkGroupRows, resolveGateVerifyOnCi, resolveUnitMechanicalVerification } from '../pure/checks'
 import { trailEvidencePills, trailScanEvidence } from '../pure/labels'
 import { checkValues } from '../pure/pipeline'
 import { ciPreGateHint } from '../pure/repos'
-import { isAttentionDecision, trailTier } from '../pure/trail'
+import { isAttentionDecision, trailImportance } from '../pure/trail'
 import { computeUnitFlow, partitionWorkstreamUnits } from '../pure/workstreams'
 
 type Rec = Record<string, unknown>
-// User-facing wording only: contract identifiers such as `resolveUnitPhase3a` / `layer_a_deterministic` stay.
+// User-facing wording only: contract identifiers such as `resolveUnitMechanicalVerification` / `mechanical_only` stay.
 const FORBIDDEN_COPY = /layer\s*a\b|layer\s*b\b|phase\s*3a\b|phase\s*3b\b/i
 const T = 'acme-api-checks'
 const TS = '2027-03-01T00:00:00Z'
@@ -25,16 +25,16 @@ const c = (o: Rec & { at?: number }): Rec => ({ ...base, tenant: T, status: 'don
 const counts = (o: Rec = {}) => ({ harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o })
 const gate = (o: Rec): Rec => ({
   decision_id: 'd_aaaaaaaaaaaa', ts: TS, repo: 'acme-api', target_mode: 'pr', branch: null, base_branch: 'main',
-  head_sha: SHA, status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass',
+  head_sha: SHA, status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'pass',
   ci_gate: { policy: 'auto', required: false, status: 'skipped' }, gate_loosening: false, formal_in_sync: true,
   counts: counts(), blackbox_mode: null, ...o,
 })
 const unit = (n: number) => ({ kind: 'pr', number: n, cards: [c({ id: `i${n}`, phase: 'implement', pr: pr(n), at: 1 })] })
-const resolve = (g: Rec) => resolveUnitPhase3a(unit(1) as never, [g])
+const resolve = (g: Rec) => resolveUnitMechanicalVerification(unit(1) as never, [g])
 const view = (g: Rec) => must(resolve(g), 'Mechanical Verification view')
-const bare = (o: Rec) => gate({ pr_number: 1, harness_present: false, local_layer_a: 'skipped', formal_spec: 'skipped', ...o })
+const bare = (o: Rec) => gate({ pr_number: 1, harness_present: false, mechanical_checks: 'skipped', formal_spec: 'skipped', ...o })
 
-describe('resolveUnitPhase3a', () => {
+describe('resolveUnitMechanicalVerification', () => {
   test('pass, fast-path and local receipts', () => {
     const p = view(gate({ pr_number: 1, ci_gate: { policy: 'always', required: true, status: 'pass' }, counts: counts({ ci_passed: 6 }) }))
     expect([p.status, p.blocked, p.fastPath]).toEqual(['pass', false, false])
@@ -42,16 +42,16 @@ describe('resolveUnitPhase3a', () => {
     expect([p.harness, p.formal, p.ci] as unknown[]).toEqual([{ state: 'pass', n: '3/3', ...t0 }, { state: 'pass', ...t0 }, { state: 'pass', n: '6/6', policy: 'always', ...t0 }])
     expect([p.live, p.startedAt, p.durationS, p.hooks]).toEqual([false, null, null, []])
     expect([p.lead, p.reason, p.decisionId]).toEqual([null, null, 'd_aaaaaaaaaaaa'])
-    const f = view(gate({ pr_number: 1, blackbox_mode: 'layer_a_deterministic' }))
+    const f = view(gate({ pr_number: 1, blackbox_mode: 'mechanical_only' }))
     expect([f.fastPath, f.harness.state, f.ci, f.lead]).toEqual([true, 'fast', { state: 'skipped', n: null, policy: 'auto', ...t0 }, 'Behavior Check covered by Harness'])
-    const local = must(resolveUnitPhase3a({ kind: 'local', branch: 'feat/x', cards: [] } as never, [gate({ target_mode: 'local', pr_number: null, branch: 'feat/x', formal_spec: 'skipped' })]))
+    const local = must(resolveUnitMechanicalVerification({ kind: 'local', branch: 'feat/x', cards: [] } as never, [gate({ target_mode: 'local', pr_number: null, branch: 'feat/x', formal_spec: 'skipped' })]))
     expect([local.lead, local.reason]).toEqual(['Local branch', 'GitHub CI skipped'])
     // A failing receipt never earns the fast-path.
-    expect(view(gate({ pr_number: 1, status: 'fail', blackbox_mode: 'layer_a_deterministic' })).fastPath).toBe(false)
+    expect(view(gate({ pr_number: 1, status: 'fail', blackbox_mode: 'mechanical_only' })).fastPath).toBe(false)
   })
 
   test('fail and wait reasons use GLOSSARY phrases', () => {
-    const harnessFail = view(gate({ pr_number: 1, status: 'fail', local_layer_a: 'fail', counts: counts({ harness_passed: 2 }) }))
+    const harnessFail = view(gate({ pr_number: 1, status: 'fail', mechanical_checks: 'fail', counts: counts({ harness_passed: 2 }) }))
     const formalFail = view(gate({ pr_number: 1, status: 'fail', formal_spec: 'fail', formal_in_sync: false, counts: counts({ formal_stale: 1 }) }))
     const loosened = view(gate({ pr_number: 1, status: 'fail', gate_loosening: true, counts: counts({ gate_loosening_findings: 1 }) }))
     const ciFail = view(gate({ pr_number: 1, status: 'fail', ci_gate: { policy: 'always', required: true, status: 'fail' }, counts: counts({ ci_passed: 5, ci_failed: 1 }) }))
@@ -63,7 +63,7 @@ describe('resolveUnitPhase3a', () => {
     expect(ciFail.reason).toBe('GitHub CI failed (5/6 checks passed)')
     const w = view(gate({ pr_number: 1, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }))
     expect([w.status, w.blocked, w.lead, w.reason, w.ci.n]).toEqual(['pending', true, 'Waiting on GitHub CI', '2 checks pending', '4/6'])
-    const n = view(gate({ pr_number: 1, harness_present: false, local_layer_a: 'skipped', formal_spec: 'skipped' }))
+    const n = view(gate({ pr_number: 1, harness_present: false, mechanical_checks: 'skipped', formal_spec: 'skipped' }))
     expect([n.status, n.harness.state, n.lead, n.reason]).toEqual(['skipped', 'skipped', 'No Harness in this repository', 'AI checks run directly'])
   })
 
@@ -74,7 +74,7 @@ describe('resolveUnitPhase3a', () => {
     }
     const ci = (status: string) => ({ policy: 'always', required: true, status })
     const held = [
-      [bare({ status: 'fail', ok: false, local_layer_a: 'fail' }), ['fail', true, 'skipped', 'AI checks held', 'Mechanical Verification failed']],
+      [bare({ status: 'fail', ok: false, mechanical_checks: 'fail' }), ['fail', true, 'skipped', 'AI checks held', 'Mechanical Verification failed']],
       [bare({ status: 'fail', ok: false, ci_gate: ci('fail'), counts: counts({ ci_passed: 5, ci_failed: 1 }) }), ['fail', true, 'skipped', 'AI checks held', 'GitHub CI failed (5/6 checks passed)']],
       [bare({ status: 'pending', ok: false, ci_gate: ci('pending'), counts: counts({ ci_passed: 4, ci_pending: 2 }) }), ['pending', true, 'skipped', 'Waiting on GitHub CI', '2 checks pending']],
       [bare({ ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_pending: 1 }) }), ['pending', true, 'skipped', 'Waiting on GitHub CI', '1 check pending']],
@@ -91,21 +91,21 @@ describe('resolveUnitPhase3a', () => {
   })
 
   test('fails closed: unknown status, another PR, a newer Build, and the older-backend trail fallback', () => {
-    const u = view(gate({ pr_number: 1, status: 'bogus', local_layer_a: 'bogus' }))
+    const u = view(gate({ pr_number: 1, status: 'bogus', mechanical_checks: 'bogus' }))
     expect([u.status, u.blocked, u.harness.state]).toEqual(['pending', true, 'pending'])
     expect(resolve(gate({ pr_number: 2 }))).toBeNull()
     // A Build newer than the receipt has not been checked yet.
     expect(resolve(gate({ pr_number: 1, ts: '2020-01-01T00:00:00Z', status: 'fail' }))).toBeNull()
-    // Older backend: no deterministic_gates, the newest active /trail receipt row is the fallback (never fast).
+    // Older backend: no mechanical_verifications, the newest active /trail receipt row is the fallback (never fast).
     const ev = {
-      target_mode: 'pr', pr_number: 1, head_sha: SHA, status: 'fail', harness_present: true, local_layer_a: { status: 'pass' },
+      target_mode: 'pr', pr_number: 1, head_sha: SHA, status: 'fail', harness_present: true, mechanical_checks: { status: 'pass' },
       formal_spec: { status: 'fail', in_sync: false, hook_count: 2, stale_count: 1 }, ci_gate: { policy: 'auto', status: 'skipped' },
-      gate_loosening: { checked: true, loosened: false, findings: [] }, hook_results: [{ ok: true }, { ok: true }], blackbox_mode: 'layer_a_deterministic',
+      gate_loosening: { checked: true, loosened: false, findings: [] }, hook_results: [{ ok: true }, { ok: true }], blackbox_mode: 'mechanical_only',
     }
-    const t = must(resolveUnitPhase3a(unit(1) as never, null, [
-      { id: 'd_old', decision: 'deterministic_verify', ts: '2027-02-01T00:00:00Z', evidence: { ...ev, status: 'pass' } },
-      { id: 'd_new', decision: 'deterministic_verify', ts: TS, evidence: ev },
-      { id: 'd_sup', decision: 'deterministic_verify', ts: '2027-04-01T00:00:00Z', is_superseded: true, evidence: { ...ev, status: 'pass' } },
+    const t = must(resolveUnitMechanicalVerification(unit(1) as never, null, [
+      { id: 'd_old', decision: 'mechanical_verify', ts: '2027-02-01T00:00:00Z', evidence: { ...ev, status: 'pass' } },
+      { id: 'd_new', decision: 'mechanical_verify', ts: TS, evidence: ev },
+      { id: 'd_sup', decision: 'mechanical_verify', ts: '2027-04-01T00:00:00Z', is_superseded: true, evidence: { ...ev, status: 'pass' } },
     ]))
     expect([t.status, t.decisionId, t.fastPath, t.harness.n, t.reason]).toEqual(['fail', 'd_new', false, '2/2', 'Formal Check out of sync (1 of 2 stale)'])
   })
@@ -113,22 +113,22 @@ describe('resolveUnitPhase3a', () => {
 
 describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
   const allPass = counts({ harness_passed: 19, harness_total: 19, scripts_passed: 2, scripts_run: 2 })
-  const failing = gate({ pr_number: 1, status: 'fail', ok: false, local_layer_a: 'fail', local_layer_a_failed: ['cqs'], counts: allPass })
-  const { local_layer_a_failed: _dropped, ...legacy } = failing
+  const failing = gate({ pr_number: 1, status: 'fail', ok: false, mechanical_checks: 'fail', mechanical_checks_failed: ['cqs'], counts: allPass })
+  const { mechanical_checks_failed: _dropped, ...legacy } = failing
   const local = { status: 'fail', ran: true, ok: false, harness_valid: true, doctor_ok: false, hooks_ok: true, cqs_ok: true, formal_specs_in_sync: true }
-  const raw = { id: 'd_raw000000001', decision: 'deterministic_verify', ts: TS, evidence: {
-    target_mode: 'pr', pr_number: 1, head_sha: SHA, status: 'fail', harness_present: true, local_layer_a: local,
+  const raw = { id: 'd_raw000000001', decision: 'mechanical_verify', ts: TS, evidence: {
+    target_mode: 'pr', pr_number: 1, head_sha: SHA, status: 'fail', harness_present: true, mechanical_checks: local,
     formal_spec: { status: 'pass', in_sync: true, hook_count: 1, stale_count: 0 }, ci_gate: { policy: 'auto', status: 'skipped' },
     gate_loosening: { checked: true, loosened: false, findings: [] }, hook_results: Array.from({ length: 19 }, () => ({ ok: true })) } }
   const views = {
     cards: view(failing),
     legacy: view(legacy),
-    trail: must(resolveUnitPhase3a(unit(1) as never, null, [raw]), 'trail fallback view'),
+    trail: must(resolveUnitMechanicalVerification(unit(1) as never, null, [raw]), 'trail fallback view'),
   }
 
   test('never reads as a contradictory N/N pass in any wire form', () => {
     for (const v of Object.values(views)) {
-      const row = must(checkPillarRows(v)[0], 'Harness row')
+      const row = must(checkGroupRows(v)[0], 'Harness row')
       expect([v.harness.state, v.harness.n, checkValues(v).harness, row.value]).toEqual(['fail', null, 'Failed', 'Failed'])
       expect(String(v.reason)).not.toContain('19/19')
       expect(row.detail).not.toContain('19 of 19 hooks passed')
@@ -142,27 +142,27 @@ describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
   })
 
   // Verbatim port of tests/test_harness_non_hook_failure_display.py: a card-less acme/sample#42 Unit and the
-  // full schema-v1 raw trail `local_layer_a` (scripts / repo_clean flags present and passing).
+  // full schema-v1 raw trail `mechanical_checks` (scripts / repo_clean flags present and passing).
   test('card-less PR Unit with full receipts: fromCards, fromLegacy and fromTrail', () => {
     const prUnit = { kind: 'pr', number: 42, repo: 'acme/sample', cards: [] }
     const gateSummary = gate({
-      repo: 'acme/sample', repo_slug: 'acme-sample', pr_number: 42, status: 'fail', ok: false, local_layer_a: 'fail',
-      local_layer_a_failed: ['cqs'], counts: allPass,
+      repo: 'acme/sample', repo_slug: 'acme-sample', pr_number: 42, status: 'fail', ok: false, mechanical_checks: 'fail',
+      mechanical_checks_failed: ['cqs'], counts: allPass,
     })
-    const { local_layer_a_failed: _gone, ...legacySummary } = gateSummary
-    const rawTrailRow = { id: 'd_raw000000001', decision: 'deterministic_verify', ts: TS, repo_slug: 'acme-sample', evidence: {
+    const { mechanical_checks_failed: _gone, ...legacySummary } = gateSummary
+    const rawTrailRow = { id: 'd_raw000000001', decision: 'mechanical_verify', ts: TS, repo_slug: 'acme-sample', evidence: {
       target_mode: 'pr', pr_number: 42, head_sha: SHA, status: 'fail', harness_present: true,
-      local_layer_a: { ...local, scripts_ok: true, repo_clean: true, scripts_run: 0, scripts_passed: 0 },
+      mechanical_checks: { ...local, scripts_ok: true, repo_clean: true, scripts_run: 0, scripts_passed: 0 },
       formal_spec: { status: 'pass', in_sync: true, hook_count: 1, stale_count: 0 }, ci_gate: { policy: 'auto', status: 'skipped' },
       gate_loosening: { checked: true, loosened: false, findings: [] },
       hook_results: Array.from({ length: 19 }, (_, i) => ({ name: `h${i}`, ok: true })) } }
     const rendered = {
-      fromCards: must(resolveUnitPhase3a(prUnit as never, [gateSummary]), 'fromCards'),
-      fromLegacy: must(resolveUnitPhase3a(prUnit as never, [legacySummary]), 'fromLegacy'),
-      fromTrail: must(resolveUnitPhase3a(prUnit as never, null, [rawTrailRow]), 'fromTrail'),
+      fromCards: must(resolveUnitMechanicalVerification(prUnit as never, [gateSummary]), 'fromCards'),
+      fromLegacy: must(resolveUnitMechanicalVerification(prUnit as never, [legacySummary]), 'fromLegacy'),
+      fromTrail: must(resolveUnitMechanicalVerification(prUnit as never, null, [rawTrailRow]), 'fromTrail'),
     }
     for (const [label, checks] of Object.entries(rendered)) {
-      const harnessRow = must(checkPillarRows(checks)[0], `${label} Harness row`)
+      const harnessRow = must(checkGroupRows(checks)[0], `${label} Harness row`)
       expect([label, checks.harness.state]).toEqual([label, 'fail'])
       expect([label, checks.harness.n]).toEqual([label, null])
       expect([label, checkValues(checks).harness]).toEqual([label, 'Failed'])
@@ -181,7 +181,7 @@ describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workst
   const partition = (meta: unknown, trail: unknown[] = []) => Object.fromEntries(partitionWorkstreamUnits(cards as never, cards as never, meta, trail as never, []).units.map(u => [u.key, {
     state: u.state, badge: u.badge, checks: u.checks ? u.checks.status : null, fast: u.checks ? u.checks.fastPath : null, diff: u.flow.diff, bb: u.flow.bb,
   }]))
-  const meta = (gates: Rec[]) => ({ max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates })
+  const meta = (gates: Rec[]) => ({ max_fix_rounds: 3, merged_prs: [], mechanical_verifications: gates })
   const api = { repo: 'acme-api', repo_slug: 'acme-api', pr_number: 7 }
   const API = 'pr:acme/api#7'
   const WEB = 'pr:acme/web#7'
@@ -189,9 +189,9 @@ describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workst
   const clean = { state: 'queued', badge: 'Queued', checks: null, fast: null, diff: 'pending', bb: 'pending' }
 
   test('receipts attach only to the repository they name', () => {
-    const fail = partition(meta([gate({ ...api, status: 'fail', local_layer_a: 'fail' })]))
+    const fail = partition(meta([gate({ ...api, status: 'fail', mechanical_checks: 'fail' })]))
     const pending = partition(meta([gate({ ...api, status: 'pending', ci_gate: { policy: 'always', required: true, status: 'pending' } })]))
-    const fast = partition(meta([gate({ ...api, blackbox_mode: 'layer_a_deterministic' })]))
+    const fast = partition(meta([gate({ ...api, blackbox_mode: 'mechanical_only' })]))
     const slash = partition(meta([gate({ repo: 'Acme/API', pr_number: 7, status: 'fail' })]))
     const repoLess = partition(meta([gate({ repo: null, pr_number: 7, status: 'fail' })]))
     for (const x of [fail, pending, fast, slash, repoLess]) expect(x[WEB]).toEqual(clean)
@@ -207,8 +207,8 @@ describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workst
 
   test('trail fallback rows match by repo_slug or evidence repo', () => {
     const trail = partition({}, [
-      { id: 'd_x1', decision: 'deterministic_verify', ts: TS, repo_slug: 'acme-api', evidence: { target_mode: 'pr', pr_number: 7, head_sha: SHA, status: 'fail', harness_present: true, local_layer_a: { status: 'fail' } } },
-      { id: 'd_x2', decision: 'deterministic_verify', ts: TS, evidence: { target_mode: 'pr', repo: 'acme/web', pr_number: 7, head_sha: SHA, status: 'pending', harness_present: true, ci_gate: { status: 'pending' } } },
+      { id: 'd_x1', decision: 'mechanical_verify', ts: TS, repo_slug: 'acme-api', evidence: { target_mode: 'pr', pr_number: 7, head_sha: SHA, status: 'fail', harness_present: true, mechanical_checks: { status: 'fail' } } },
+      { id: 'd_x2', decision: 'mechanical_verify', ts: TS, evidence: { target_mode: 'pr', repo: 'acme/web', pr_number: 7, head_sha: SHA, status: 'pending', harness_present: true, ci_gate: { status: 'pending' } } },
     ])
     expect([trail[API]?.checks, trail[WEB]?.checks]).toEqual(['fail', 'pending'])
   })
@@ -216,15 +216,15 @@ describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workst
 
 describe('computeUnitFlow with Mechanical Verification', () => {
   const cards = [c({ id: 'fi', phase: 'implement', pr: pr(3), at: 1 })]
-  const checks = (g: Rec) => resolveUnitPhase3a({ kind: 'pr', number: 3, cards } as never, [g])
+  const checks = (g: Rec) => resolveUnitMechanicalVerification({ kind: 'pr', number: 3, cards } as never, [g])
   const flow = (g: Rec, merged = false) => computeUnitFlow({ cards } as never, [], merged, 3, checks(g))
 
   test('holds lane-less checks, fast-paths Behavior, never holds a merged unit', () => {
-    const h = flow(gate({ pr_number: 3, status: 'fail', local_layer_a: 'fail' }))
+    const h = flow(gate({ pr_number: 3, status: 'fail', mechanical_checks: 'fail' }))
     expect([h.checks, h.diff, h.bb, h.gate]).toEqual(['fail', 'held', 'held', { label: 'Merge Gate', state: 'pending' }])
     const w = flow(gate({ pr_number: 3, status: 'pending', ci_gate: { status: 'pending' } }))
     expect([w.diff, w.checks]).toEqual(['held', 'pending'])
-    const f = flow(gate({ pr_number: 3, blackbox_mode: 'layer_a_deterministic' }))
+    const f = flow(gate({ pr_number: 3, blackbox_mode: 'mechanical_only' }))
     expect([f.diff, f.bb]).toEqual(['pending', 'fast'])
     const m = flow(gate({ pr_number: 3, status: 'fail' }), true)
     expect([m.diff, m.gate.state]).toEqual(['pending', 'merged'])
@@ -268,10 +268,10 @@ describe('CI pre-gate policy', () => {
 })
 
 describe('Decision Trail pills', () => {
-  const row = (result: string, ev: Rec) => ({ id: 'd_1', decision: 'deterministic_verify', phase: 'verify', result, evidence: ev })
+  const row = (result: string, ev: Rec) => ({ id: 'd_1', decision: 'mechanical_verify', phase: 'verify', result, evidence: ev })
   const ev = {
-    pr_number: 88, head_sha: '3e2f1a0b9c8d77', local_layer_a: { status: 'pass', scripts_run: 3 }, formal_spec: { status: 'skipped' },
-    ci_gate: { status: 'pending', policy: 'auto' }, blackbox_mode: 'layer_a_deterministic', target_mode: 'pr', repo: 'acme/api',
+    pr_number: 88, head_sha: '3e2f1a0b9c8d77', mechanical_checks: { status: 'pass', scripts_run: 3 }, formal_spec: { status: 'skipped' },
+    ci_gate: { status: 'pending', policy: 'auto' }, blackbox_mode: 'mechanical_only', target_mode: 'pr', repo: 'acme/api',
     schema_version: 1, harness_present: true, public_errors: ['holdout/x.py exploded'], changed_files: ['a.py'],
   }
 
@@ -283,13 +283,13 @@ describe('Decision Trail pills', () => {
     ])
     expect(pills[3]?.title).toBe('GitHub CI pending · CI pre-gate auto')
     expect(pills[4]?.title).toBe('Behavior Check covered by Harness')
-    const local = trailEvidencePills(row('pass', { branch: 'feat/x', base_branch: 'main', head_sha: 'b7c8d9e0f1a2', local_layer_a: { status: 'pass' } }) as never, null)
+    const local = trailEvidencePills(row('pass', { branch: 'feat/x', base_branch: 'main', head_sha: 'b7c8d9e0f1a2', mechanical_checks: { status: 'pass' } }) as never, null)
     expect(local.map(p => p.text)).toEqual(['feat/x → main', 'pass', 'b7c8d9e'])
     expect(trailScanEvidence(row('pending', ev) as never, null, 3).top.map(p => p.key)).toEqual(['pr_number', 'harness', 'formal', 'ci'])
     const json = JSON.stringify(pills)
     for (const leaked of ['holdout', 'exploded', 'a.py', 'schema_version', 'acme/api"', 'scripts_run']) expect([leaked, json.includes(leaked)]).toEqual([leaked, false])
-    expect(['pass', 'fail', 'pending'].map(r => [trailTier(row(r, ev) as never, null), isAttentionDecision(row(r, ev) as never, null)]))
-      .toEqual([[2, false], [1, true], [2, false]])
+    expect(['pass', 'fail', 'pending'].map(r => [trailImportance(row(r, ev) as never, null), isAttentionDecision(row(r, ev) as never, null)]))
+      .toEqual([['key', false], ['attention', true], ['key', false]])
   })
 })
 
@@ -315,7 +315,7 @@ function strings(node: unknown, out: string[] = []): string[] {
 function checksOf(u: HostNode, f: HostNode) {
   const checks = find(f, n => classes(n).includes('fc-vf-checks'))?.node
   if (checks === undefined) return null
-  // The blocking pillar's inline `Held` callout, else the calm lead note.
+  // The blocking check group's inline `Held` callout, else the calm lead note.
   const why = find(u, n => classes(n).includes('fc-vf-ck-held')) ?? find(u, byCls('fc-vf-why'))
   const sha = find(u, byCls('fc-sb-detail-sha'))
   return {
@@ -325,7 +325,7 @@ function checksOf(u: HostNode, f: HostNode) {
     word: normText(get(checks, byCls('fc-vf-ck-pill'))),
     breakdown: findAll(u, byCls('fc-vf-ck-row')).map(x => [
       x.node.props['data-check'], x.node.props['data-state'],
-      get(x.node, byAttr('data-action', 'toggle-check-pillar')).props['aria-expanded'], normText(get(x.node, byCls('fc-vf-ck-row-btn'))),
+      get(x.node, byAttr('data-action', 'toggle-check-group')).props['aria-expanded'], normText(get(x.node, byCls('fc-vf-ck-row-btn'))),
     ]),
     sha: sha === null ? null : normText(sha.node),
   }
@@ -351,13 +351,15 @@ describe('rendered sidebar pipeline', () => {
     c({ id: 'f2', phase: 'verify-diff', status: 'running', title: '[verify-diff] fast', pr: pr(84), parents: ['f1'], at: 4 }),
   ]
   const gates = [
-    gate({ pr_number: 85, status: 'fail', local_layer_a: 'fail', counts: counts({ harness_passed: 2 }) }),
+    gate({ pr_number: 85, status: 'fail', mechanical_checks: 'fail', counts: counts({ harness_passed: 2 }) }),
     gate({ pr_number: 88, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }),
-    gate({ pr_number: 84, blackbox_mode: 'layer_a_deterministic' }),
+    gate({ pr_number: 84, blackbox_mode: 'mechanical_only' }),
   ]
-  const render = () => {
+  // A pre-rename backend: `deterministic_gates` entries with `local_layer_a` and `layer_a_deterministic`.
+  const legacyGates = gates.map(({ mechanical_checks, blackbox_mode, ...g }) => ({ ...g, local_layer_a: mechanical_checks, blackbox_mode: blackbox_mode === 'mechanical_only' ? 'layer_a_deterministic' : blackbox_mode }))
+  const render = (meta: Rec = { mechanical_verifications: gates }) => {
     env.queryData = {
-      cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: gates } } }, isLoading: false, isError: false },
+      cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], ...meta } } }, isLoading: false, isError: false },
       trail: { data: { decisions: [] }, isLoading: false, isError: false },
     }
     const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -375,7 +377,7 @@ describe('rendered sidebar pipeline', () => {
     // The A2 spine puts the Mechanical Verification stage (status in `data-status`) between Build and the split.
     expect(b.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'held'], ['behavior', 'held'], ['gate', 'pending']])
     expect(bc.rows).toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed'], ['ci', 'skipped', 'CI Skipped : skipped']])
-    // The inline breakdown: the blocking pillar starts expanded and carries the `Held` callout.
+    // The inline breakdown: the blocking check group starts expanded and carries the `Held` callout.
     expect(bc.breakdown).toEqual([['harness', 'fail', 'true', 'Harness 2/3'], ['formal', 'pass', 'false', 'Formal Check Passed'], ['ci', 'skipped', 'false', 'GitHub CI Skipped']])
     expect(bc.why).toEqual(['Held AI checks held · Harness failed (2/3 checks passed)', 'status'])
     expect([bc.word, bc.sha]).toEqual(['Blocked', 'Head aaaaaaa'])
@@ -399,6 +401,32 @@ describe('rendered sidebar pipeline', () => {
     expect(f.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'running'], ['behavior', 'fast'], ['gate', 'pending']])
     expect(fc.why).toEqual(['Behavior Check covered by Harness', null])
     expect([f.spinners, f.sweeps]).toEqual([0, 1])
+  })
+
+  test('a null / invalid Harness status inside a passing mechanical-only receipt fails closed', () => {
+    for (const mechanical_checks of [null, 'bogus', { status: 7 }]) {
+      const bad = gates.map(g => (g['pr_number'] === 84 ? { ...g, mechanical_checks, local_layer_a: 'pass', ci_gate: { policy: 'auto', required: false, status: 'pass' } } : g))
+      const f = must(render({ mechanical_verifications: bad }).units['pr:acme/api#84'])
+      const fc = must(f.checks)
+      expect([f.held, fc.fast, fc.word]).toEqual(['pending', null, 'Running'])
+      expect(f.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'running'], ['behavior', 'held'], ['gate', 'pending']])
+      expect(fc.rows[0]).toEqual(['harness', 'pending', 'Harness Waiting : waiting'])
+      expect(fc.breakdown[0]).toEqual(['harness', 'pending', 'true', 'Harness Waiting'])
+      expect(fc.why).toEqual(['Held Waiting for the Harness', 'status'])
+      const node = must(findAll(render({ mechanical_verifications: bad }).tree, byCls('fc-sb-unit')).find(h => h.node.props['data-unit'] === 'pr:acme/api#84')).node
+      const text = strings(node).join('\n')
+      expect(text).not.toContain('3/3')
+      expect(text).not.toContain('Fast-path')
+      expect(text).not.toContain('Covered by Harness')
+      expect(text).not.toContain('covered by Harness')
+    }
+  })
+
+  test('a historical deterministic_gates payload renders exactly like the canonical one', () => {
+    const want = render().units
+    expect(Object.keys(want)).toHaveLength(3)
+    expect(render({ deterministic_gates: legacyGates }).units).toEqual(want)
+    expect(render({ mechanical_verifications: [], deterministic_gates: legacyGates }).units).not.toEqual(want)
   })
 
   test('rendered copy has no internal jargon or raw ids', () => {

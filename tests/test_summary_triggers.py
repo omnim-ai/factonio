@@ -395,7 +395,7 @@ class TestArenaEvaluateTriggers(unittest.TestCase):
 
 def _gate(**kw: Any) -> dict[str, Any]:
     return {"ok": True, "repo": "Acme/Svc", "pr_number": 12, "title": "Add limiter", "ready_to_merge": False,
-            "blockers": ["Failed checks: ci"], "blocker_tier": 3, "head_sha": "a" * 40, **kw}
+            "blockers": ["Failed checks: ci"], "blocker_category": "ci_failed", "head_sha": "a" * 40, **kw}
 
 
 class TestGateTriggers(unittest.TestCase):

@@ -231,21 +231,23 @@ class TestValueModels(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             GRAPHQL_RETRY.max_attempts = 9
 
-    def test_stack_tiers_keep_tier_major_order(self):
-        from factonio.repos.pr_gate import _STACK_TIERS  # same-module private table under test
+    def test_stack_blocker_categories_keep_priority_order(self):
+        # same-module tables under test
+        from factonio.repos.pr_gate import _STACK_BLOCKER_CATEGORIES, BLOCKER_CATEGORIES
 
         self.assertEqual(
-            [(t.key, t.number, t.next_action) for t in _STACK_TIERS],
+            [(c.key, c.priority, c.next_action) for c in _STACK_BLOCKER_CATEGORIES],
             [
-                ("tier_1", 1, "resolve_conflicts_or_rebase"),
-                ("tier_2", 2, "triage_review_threads"),
-                ("tier_3_failed", 3, "fix_or_rerun_failed_ci"),
-                ("tier_4", 4, "human_gate"),
-                ("tier_3_pending", 3, "wait_for_pending_checks"),
+                ("conflicts", 1, "resolve_conflicts_or_rebase"),
+                ("review_threads", 2, "triage_review_threads"),
+                ("ci_failed", 3, "fix_or_rerun_failed_ci"),
+                ("human_approval", 4, "human_gate"),
+                ("ci_pending", 5, "wait_for_pending_checks"),
             ],
         )
+        self.assertEqual(BLOCKER_CATEGORIES, tuple(c.key for c in _STACK_BLOCKER_CATEGORIES))
         with self.assertRaises(dataclasses.FrozenInstanceError):
-            _STACK_TIERS[0].number = 9
+            _STACK_BLOCKER_CATEGORIES[0].priority = 9
 
 
 if __name__ == "__main__":

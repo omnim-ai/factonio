@@ -168,7 +168,7 @@ export function clipLine(v: unknown, max: number): string | null {
 }
 
 // Ready headline (Watchdog > card > panel > gate summaries), else the first raw block reason / error /
-// caller fallback (panel dissent lead, Automated Checks lead), else null.
+// caller fallback (panel dissent lead, Mechanical Verification lead), else null.
 function attentionHeadline(cards: readonly Card[], summaries: readonly unknown[], fallbacks: readonly unknown[]): string | null {
   const ready = [...cards.map(c => c.watchdog_alert), ...cards.map(c => c.attention_summary), ...summaries].map(attentionSummaryOf).find(Boolean)
   if (ready) return ready.headline
@@ -227,7 +227,7 @@ function currentWorkstreamSummaries(p: WorkstreamSubtitleInput): (AttentionLine 
 }
 
 // The deterministic leads of those same Units (Summary Off / pending): each active governing panel's
-// dissent lead while it still disagrees / rejects, then their failing Automated Checks lead.
+// dissent lead while it still disagrees / rejects, then their failing Mechanical Verification lead.
 function currentWorkstreamFallbacks(p: WorkstreamSubtitleInput): unknown[] {
   const open = attentionUnits(p)
   const dissent = open.flatMap(u => unitActivePanels(p.panels, u).filter(panelIsOpen).map(x => x.dissent?.lead))

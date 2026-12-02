@@ -570,9 +570,9 @@ def _print_stack_gate(stack: dict) -> None:
         print(f"Error: {stack.get('error')}")
         return
     verdict = "READY" if stack.get("ready_to_merge") else "BLOCKED"
-    tier = stack.get("highest_blocker_tier")
-    if tier and not stack.get("ready_to_merge"):
-        verdict = f"BLOCKED (tier {tier})"
+    category = stack.get("highest_blocker_category")
+    if category and not stack.get("ready_to_merge"):
+        verdict = f"BLOCKED ({category})"
     order = " -> ".join(f"#{n}" for n in stack.get("order") or [])
     print(f"{verdict}: {stack.get('repo')} stack {order}")
     run = ", ".join(f"#{n}" for n in stack.get("contiguous_ready_run") or []) or "none"
@@ -582,7 +582,7 @@ def _print_stack_gate(stack: dict) -> None:
           f"{f'#{frontier}' if frontier else 'none'}")
     for warning in stack.get("warnings") or []:
         print(f"  Warning: {warning}")
-    for key, entries in (stack.get("tiers_summary") or {}).items():
+    for key, entries in (stack.get("categories_summary") or {}).items():
         for entry in entries:
             print(f"  {key} #{entry['pr_number']}: {'; '.join(entry['blockers'])}")
     action = stack.get("next_action") or {}
@@ -1284,7 +1284,7 @@ def _parser_pr_gate(sub: Any) -> Any:
     p.add_argument(
         "--stack",
         default=None,
-        help="Comma-separated stacked PR numbers (e.g. 12,13,14) gated bottom-to-top in tier-major order.",
+        help="Comma-separated stacked PR numbers (e.g. 12,13,14) gated bottom-to-top in blocker-category order.",
     )
     p.add_argument("--verified-sha", default=None, help="HEAD the verdicts were given on (patch continuity).")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
@@ -1307,8 +1307,8 @@ def _handle_stack_gate(args: Any, as_json: bool) -> None:
 def _pr_gate_verdict(res: dict[str, Any]) -> str:
     if res["ready_to_merge"]:
         return "READY"
-    tier = res.get("blocker_tier")
-    return f"BLOCKED (tier {tier})" if tier else "BLOCKED"
+    category = res.get("blocker_category")
+    return f"BLOCKED ({category})" if category else "BLOCKED"
 
 
 def _overlap_waived_suffix(drift: dict[str, Any]) -> str:

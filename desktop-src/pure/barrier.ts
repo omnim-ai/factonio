@@ -14,6 +14,22 @@ export const recordOr = (v: unknown): Record<string, unknown> => (v && typeof v 
 /** Exactly `v?.[k]`: a property read on any non-nullish value (primitives read their prototype). */
 export const fieldOf = (v: unknown, k: string): unknown => (v == null ? undefined : (v as Record<string, unknown>)[k])
 
+/** Presence-checked dual read of a renamed wire key: the own canonical `key` whenever present (even
+ *  null or malformed: fail closed), else the historical `legacy` key. Never `key || legacy`. */
+export const canonicalField = (v: unknown, key: string, legacy: string): unknown => {
+  const r = recordOr(v)
+  return Object.hasOwn(r, key) ? r[key] : Object.hasOwn(r, legacy) ? r[legacy] : undefined
+}
+
+/** `r` with the renamed wire key selected by `canonicalField` and stored under `key`, `legacy` dropped.
+ *  Select before redaction: scrubbing a present canonical value must never resurrect the legacy one. */
+export function withCanonicalKey<T>(r: Readonly<Record<string, T>>, key: string, legacy: string): Record<string, T> {
+  const out: Record<string, T> = { ...r }
+  delete out[legacy]
+  if (Object.hasOwn(r, key) || Object.hasOwn(r, legacy)) out[key] = canonicalField(r, key, legacy) as T
+  return out
+}
+
 /** `Array.isArray(v) ? v : []`. */
 export const arrayOr = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : [])
 

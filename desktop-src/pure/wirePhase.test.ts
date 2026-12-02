@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { Card, LocalTarget, PublishPanel, TrailDecision, TrailFilters } from '../types/domain'
 import { formatReplyPrompt } from './barrier'
-import { resolveUnitPhase3a } from './checks'
+import { resolveUnitMechanicalVerification } from './checks'
 import { PHASE_LABEL, WIRE_PHASE_ALIASES } from './constants'
 import { logDecisionDraft } from './decisions'
 import { normalizeWirePhase, phaseDisplayLabel } from './formatters'
@@ -119,7 +119,7 @@ describe('Build / Code Check / Behavior Check cards: mixed-era parity', () => {
   ]
   const panels: PublishPanel[] = []
   // A passing receipt recorded after the first Build (created_at 2s) but before the Retry (5s).
-  const GATE = { target_mode: 'pr', pr_number: 7, status: 'pass', harness_present: true, local_layer_a: 'pass', gate_loosening: false, ts: '1970-01-01T00:00:03Z' }
+  const GATE = { target_mode: 'pr', pr_number: 7, status: 'pass', harness_present: true, mechanical_checks: 'pass', gate_loosening: false, ts: '1970-01-01T00:00:03Z' }
   const byTenant = new Map([['ws', ws]])
   const snapshot = (cards: Card[], lcards: Card[]) => folded({
     rounds: computeUnitRounds(cards.slice(1)),
@@ -130,15 +130,15 @@ describe('Build / Code Check / Behavior Check cards: mixed-era parity', () => {
     titles: cards.map(c => [cardTitle({ ...c, title: '' }), spotlightCardTitle({ ...c, title: PR.repo + '#7' }, null, cards)]),
     verification: localVerification(TARGET, lcards, panels),
     eligibility: lcards.map(c => publishEligibility(c, lcards, panels)),
-    checks: [cards, cards.slice(0, 3)].map(cs => resolveUnitPhase3a({ kind: 'pr', number: 7, cards: cs }, [GATE]))
+    checks: [cards, cards.slice(0, 3)].map(cs => resolveUnitMechanicalVerification({ kind: 'pr', number: 7, cards: cs }, [GATE]))
   })
   test('fixtures exercise every legacy phase', () => {
     expect(new Set([...ws, ...local].map(c => c.phase))).toEqual(new Set(['define', 'implement', 'verify-diff', 'verify-blackbox']))
     expect(byTenant.get('ws')).toHaveLength(6)
     expect(publishEligibility(local[0], local, panels).eligible).toBe(true)
     expect(publishEligibility(canonical(local[1]!), local, panels)).toEqual({ eligible: false, reason: 'verify-card' })
-    expect(resolveUnitPhase3a({ kind: 'pr', number: 7, cards: ws }, [GATE])).toBeNull()
-    expect(resolveUnitPhase3a({ kind: 'pr', number: 7, cards: ws.slice(0, 4) }, [GATE])?.status).toBe('pass')
+    expect(resolveUnitMechanicalVerification({ kind: 'pr', number: 7, cards: ws }, [GATE])).toBeNull()
+    expect(resolveUnitMechanicalVerification({ kind: 'pr', number: 7, cards: ws.slice(0, 4) }, [GATE])?.status).toBe('pass')
   })
   test('property: any canonical / legacy mix projects identically', () => {
     const base = snapshot(ws, local)

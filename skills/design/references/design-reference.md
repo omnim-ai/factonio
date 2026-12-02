@@ -6,7 +6,7 @@ Long-form companion to `skills/design/SKILL.md`. The skill holds the binding rul
 
 Design reads only the target Repository, `spec.md`, and the Design Brief on the Card. Never search for, open, or reference any `holdout/` directory, and never paste hidden-scenario content into `DESIGN.md`, `.design-brief.md`, previews, or completion metadata.
 
-## `claude-design` PTY Procedure (Mode A)
+## `claude-design` Provider PTY Procedure
 
 Headless `claude -p` only manages `/design` access and never designs, so drive an interactive Claude Code Session inside a PTY.
 

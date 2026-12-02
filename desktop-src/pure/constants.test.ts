@@ -125,7 +125,7 @@ describe('decision trail', () => {
     expect([...C.ROUTINE_DECISIONS]).toEqual(['pr_gate', 'bootstrap_verify'])
     expect([...C.ROUTINE_KEEP_RESULTS]).toEqual(['proof_failed', 'product_regression', 'error', 'refused', 'escalated'])
     expect([...C.ATTENTION_RESULTS]).toEqual(['fail', 'reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete'])
-    expect([...C.TIER1_RESULTS]).toEqual(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
+    expect([...C.ATTENTION_IMPORTANCE_RESULTS]).toEqual(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
     expect(C.ROUTINE_DECISIONS.has('')).toBe(false)
   })
   test('audit kinds, presets and ranges', () => {

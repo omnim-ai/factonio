@@ -29,6 +29,7 @@ from ..verification import (
     classify_phase,
     evaluate_workstream_closure,
     parse_arena_tag,
+    parse_json_dict,
     parse_panel_tag,
     parse_unit_slug,
     parse_workstream_mode,
@@ -512,6 +513,20 @@ def _tenant_card_mode(snapshot: TenantSnapshot, page_mode: Optional[Mapping[str,
     return next(iter(_stamp_card_modes(live_newest_first, runs).values()), {})
 
 
+def _define_planned_units(snapshot: TenantSnapshot, kind: Optional[str]) -> Optional[int]:
+    """``planned_units`` from the latest done canonical (non-Arena-candidate) ``define`` card's latest run;
+    ``None`` fails closed (unreadable snapshot, ``investigate``, or an absent / non-positive-int value)."""
+    if snapshot is None or kind == "investigate":
+        return None
+    rows, runs_by_task = snapshot
+    row = next((r for r in reversed(rows) if r.get("status") == "done" and classify_phase(r) == "define"
+                and (parse_arena_tag(r.get("body")) or {}).get("role") != "candidate"), None)
+    runs = runs_by_task.get(row["id"], []) if row is not None else []
+    if not runs:
+        return None
+    return _positive_int(parse_json_dict(runs[-1].get("metadata")).get("planned_units"))
+
+
 def _resolve_workstreams(
     tenants: list[str],
     card_modes: Mapping[str, dict[str, Any]],
@@ -522,7 +537,7 @@ def _resolve_workstreams(
     assignee: str = WORKER_PROFILE,
 ) -> dict[str, dict[str, Any]]:
     """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, max_retries, merged_prs,
-    mechanical_verifications, closed, closed_reason, units}}``; ``mechanical_verifications`` merges completed receipts with
+    mechanical_verifications, closed, closed_reason, units, planned_units}}``; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`).
 
     Strictly read-only (never mkdir, never creates `kanban.db` / `trail.db` / `repos.json` / `config.yaml`).
@@ -563,6 +578,7 @@ def _resolve_workstreams(
             snapshots[tenant], kind=kind, report_exists=entry["report_exists"],
             max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
         ))
+        entry["planned_units"] = _define_planned_units(snapshots[tenant], kind)
         out[tenant] = entry
     return out
 
@@ -807,15 +823,14 @@ def _thread_card_rows(
     limit: int,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]]]:
     """``({cards, counts}, {tenant: card-stamped mode}, {card id: latest run start})`` from a read-only
-    `kanban.db` connection."""
+    `kanban.db` connection; empty when the database is missing or unreadable (fail closed)."""
     empty: tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]]] = (
         {"cards": [], "counts": _empty_counts()}, {}, {}
     )
-    conn = _facade()._open_ro(db_path)
-    if conn is None:
-        return empty
-
     try:
+        conn = _facade()._open_ro(db_path)
+        if conn is None:
+            return empty
         with closing(conn):
             rows = _query_thread_task_rows(conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
             task_ids = [r["id"] for r in rows]
@@ -826,5 +841,5 @@ def _thread_card_rows(
                 parents_by_child = _card_parents(conn, task_ids)
             card_modes = _stamp_card_modes(rows, runs_by_task)
             return _build_thread_cards(rows, runs_by_task, parents_by_child), card_modes, latest_run_starts(runs_by_task)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return empty

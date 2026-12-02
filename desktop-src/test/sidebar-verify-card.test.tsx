@@ -15,7 +15,7 @@ const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, tenant: 
 const counts = (o: Record<string, number> = {}) => ({ harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o })
 const gate = (o: Record<string, unknown>) => ({
   decision_id: 'd_aaaaaaaaaaaa', ts: TS, repo: 'acme-api', target_mode: 'pr', branch: null, base_branch: 'main',
-  head_sha: 'ABCDEF0123456789', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass',
+  head_sha: 'ABCDEF0123456789', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'pass',
   ci_gate: { policy: 'auto', required: false, status: 'skipped' }, gate_loosening: false, formal_in_sync: true,
   counts: counts(), blackbox_mode: null, ...o,
 })
@@ -36,14 +36,14 @@ const CARDS = [
   impl(8, 15), vd(8, 16, { verdict: 'pass' }), vb(8, 17, { verdict: 'inconclusive' }),
 ]
 const GATES = [
-  gate({ pr_number: 5, blackbox_mode: 'layer_a_deterministic' }),
-  gate({ pr_number: 6, status: 'fail', local_layer_a: 'fail', counts: counts({ harness_passed: 2 }) }),
+  gate({ pr_number: 5, blackbox_mode: 'mechanical_only' }),
+  gate({ pr_number: 6, status: 'fail', mechanical_checks: 'fail', counts: counts({ harness_passed: 2 }) }),
   gate({ pr_number: 7, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }),
 ]
 
 function mount(): Mounted {
   env.queryData = {
-    cards: { data: { cards: CARDS, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: GATES } } }, isLoading: false, isError: false },
+    cards: { data: { cards: CARDS, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: GATES } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
