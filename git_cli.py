@@ -19,6 +19,49 @@ PathLike = Union[str, Path]
 
 _RUNNER_OVERRIDE: Optional[Runner] = None
 
+# The only parent variables (plus ``LC_*``) a target-repository command inherits. Allowlist, never denylist:
+# provider keys, tokens, cloud credentials, proxies (may embed credentials), `SSH_AUTH_SOCK`, `GH_TOKEN`,
+# `GITHUB_TOKEN` and every `HERMES_*` variable (`HERMES_HOME`, `HERMES_KANBAN_DB`, ...) stay behind.
+SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    # Core POSIX OS
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ", "TMPDIR", "TMP", "TEMP",
+    "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+    # Windows OS equivalents (``os.environ`` keys are upper-cased on Windows)
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "USERNAME", "HOMEDRIVE",
+    "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+    "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    # Toolchains and caches
+    "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH", "PYTHONHOME", "PYTHONIOENCODING", "PYTHONUTF8",
+    "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONHASHSEED", "PIP_CACHE_DIR", "UV_CACHE_DIR",
+    "UV_PYTHON", "UV_TOOL_DIR", "UV_PYTHON_INSTALL_DIR", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR", "NODE_PATH",
+    "NPM_CONFIG_CACHE", "BUN_INSTALL", "DENO_DIR", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOROOT", "GOCACHE",
+    "GOMODCACHE", "GOTOOLCHAIN", "JAVA_HOME", "GRADLE_USER_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+    "CI", "NO_COLOR",
+    # CA bundles
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "GIT_SSL_CAINFO",
+    # Non-secret Factonio hook control variables
+    "FACTONIO_BASE_REF", "FACTONIO_CHANGED_ONLY", "FACTONIO_COVERAGE_JSON", "FACTONIO_FORMAL_TRACE_CONFIG",
+    "FACTONIO_FORMAL_TRACE_JSONL", "FACTONIO_FAST_PATH_TRACE_JSONL", "FACTONIO_MAX_CLONE_PERCENT",
+    "FACTONIO_MAX_CRAP", "FACTONIO_MAX_DIFF", "FACTONIO_MAX_MUTANTS", "FACTONIO_MIN_KILL_RATE",
+    "FACTONIO_MUTATION_MANIFEST", "FACTONIO_PARALLEL_HOOKS",
+})
+
+
+def minimal_subprocess_env(
+    extra: Optional[Mapping[str, str]] = None, *, base: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """``base`` (default ``os.environ``) filtered to `SUBPROCESS_ENV_ALLOWLIST` and ``LC_*``, then ``extra`` on top.
+
+    The environment for target-repository commands (hooks, Doctor, CQS, proofs, setup, generated rebuilds);
+    operator `git` / `gh` calls keep their own environment.
+    """
+    source = os.environ if base is None else base
+    env = {k: v for k, v in source.items() if k in SUBPROCESS_ENV_ALLOWLIST or k.startswith("LC_")}
+    if extra:
+        env.update(extra)
+    return env
+
 
 @contextlib.contextmanager
 def use_runner(runner: Optional[Runner]) -> Iterator[None]:

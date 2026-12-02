@@ -480,8 +480,10 @@ class TestPrGateSignalsGenerated(unittest.TestCase):
 # --- Unit 2: generated-conflict classification and guarded rebuild recovery in `restack_pr` -------------------
 
 _BUILD_SCRIPT = """\
-import pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 mode, log, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
+if "env" in extra:
+    pathlib.Path(log + ".env").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
 with open(log, "a", encoding="utf-8") as fh:
     fh.write(pathlib.Path.cwd().name + "\\n")
 a = pathlib.Path("src/a.txt").read_text(encoding="utf-8").strip()
@@ -734,6 +736,22 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
             head = res["new_head_sha"]
             self.assertEqual(repo.show(head, "dist/bundle.js"), "A1\n.\n.\n.\n.\nB2\n// rebuilt")
             self.assertEqual(_git(repo.origin, "rev-list", "--count", f"{repo.main_head}..{head}"), "1")
+
+    def test_rebuild_command_runs_with_the_minimal_env(self):
+        secrets = {"OPENAI_API_KEY": "sk-fake", "ANTHROPIC_API_KEY": "sk-ant-fake", "OPENROUTER_API_KEY": "or-fake",
+                   "GH_TOKEN": "ghp_fake", "GITHUB_TOKEN": "ghs_fake", "AWS_SECRET_ACCESS_KEY": "aws-fake",
+                   "HERMES_DELEGATED_CHILD_CONTEXT": "1"}
+        allowed = {"LC_ALL": "C.UTF-8", "FACTONIO_BASE_REF": "origin/main", "TZ": "UTC"}
+        with isolated_hermes_home() as home, _git_env(), mock.patch.dict(os.environ, {**secrets, **allowed}):
+            repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"})
+            repo.register(repo.command(None, "env"))
+            res, _ = repo.restack()
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["generated_rebuilt"])
+            env = json.loads(Path(f"{repo.log}.env").read_text(encoding="utf-8"))
+        self.assertEqual(set(env) & {*secrets, "HERMES_HOME", "HERMES_KANBAN_DB"}, set())
+        self.assertLessEqual(allowed.items(), env.items())
+        self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
 
     def test_non_utf8_rebuild_output_is_captured_as_bytes(self):
         from tests.test_stacked_prs import _restack_dirs, _worktree_count
