@@ -99,12 +99,14 @@ Write a concise, concrete Markdown file at the exact `spec.md` path named in the
 - Runnable target (CLI/server/preview): `<command or URL>`
 
 ## Task DAG
-1. `<unit-slug>`: <scoped deliverable> (depends on: none)
-2. `<unit-slug>`: <scoped deliverable> (depends on: none)
-3. `<unit-slug>`: <integration deliverable> (depends on: 1, 2)
+1. `<unit-slug>`: <scoped deliverable> (target existing test files: `<owning domain suite>`) (depends on: none)
+2. `<unit-slug>`: <scoped deliverable> (target existing test files: `<owning domain suite>`) (depends on: none)
+3. `<unit-slug>`: <integration deliverable> (target existing test files: `<owning domain suite>`) (depends on: 1, 2)
 ```
 
 Keep independent Units parallel (`depends on: none`).
+
+**Target test files per Unit:** every Task DAG line names the existing test file(s) the Unit extends. Prefer the owning domain suite (the file that already tests that subsystem) and its shared fixtures over a new per-PR test file. Plan a new test file only when the Unit introduces a new subsystem with no owning suite, or when a `mode: bug` `repro/` destination requires one; say which case applies. Unnamed targets push Build toward one throwaway test file per PR, which fragments coverage and duplicates fixtures.
 
 ### Throughput Checkpoint questions (long form)
 

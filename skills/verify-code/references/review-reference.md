@@ -58,7 +58,10 @@ A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) car
 - **Specification fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
 - **Correctness and edge cases:** trace boundary values, error paths, concurrency/race conditions, resource cleanup, and backwards compatibility.
 - **Security and hygiene:** check for secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, or bypassed validation.
-- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths.
+- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also flag test bloat:
+  - a gratuitous per-PR test file when an owning domain suite already covers the subsystem (unless `spec.md` names a new file for a new subsystem or a `repro/` destination);
+  - duplicated fixtures or setup copied instead of reusing the Repository's shared fixtures;
+  - cross-layer re-testing: the same pure-core rule asserted again through a thin shell (CLI, HTTP, UI) when the core already pins it; shell tests should prove wiring only.
 - **Simplicity:** flag unnecessary abstractions, dead code introduced by the PR, or over-engineered indirection.
 
 ### Blast-radius proof
@@ -105,6 +108,8 @@ Anything that makes a gate easier to pass:
 - a removed/downgraded `.factonio/` required hook (`optional: false` -> `true`, dropped Doctor command).
 
 Each one is a blocking `reject` unless `spec.md` explicitly authorizes it and a countersign row exists via `factonio_log_decision` (check `hermes factonio trail --card <card> --json`). Record the audit outcome even when clean (`"gate_integrity": "clean"` or the list of loosened gates).
+
+Not Gate Loosening: behavior-preserving test consolidation or fixture deduplication, such as folding a per-PR test file into its owning domain suite or replacing copied setup with a shared fixture, provided every assertion is preserved (same inputs, same expected outcomes). Confirm by mapping each removed assertion to its new location; any assertion that disappears or weakens is still a `reject`.
 
 ### `.factonio/formal/` Gate-Integrity Audit
 
