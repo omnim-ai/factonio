@@ -9,6 +9,7 @@ seam, and archives cards through Hermes's ``kanban_db.archive_task``, refusing i
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -31,6 +32,7 @@ TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]
 
 _TASK_COLUMNS = ("id", "title", "assignee", "status", "tenant", "skills", "body", "result", "created_at")
 _DB_ERRORS = (sqlite3.Error, OSError, RuntimeError)
+_log = logging.getLogger(__name__)
 
 
 # --- pure core ---------------------------------------------------------------------------------------------
@@ -282,21 +284,35 @@ def _recheck_status(conn: sqlite3.Connection, card_id: str, tenant: str) -> Opti
     return str(row["status"])
 
 
-def _restore_assignee(kanban_db: ModuleType, conn: sqlite3.Connection, card_ids: Sequence[str]) -> None:
-    """Best-effort: hand fenced cards back to ``WORKER_PROFILE`` (a card claimed meanwhile keeps its claim)."""
+def _restore_fences(kanban_db: ModuleType, conn: sqlite3.Connection, card_ids: Sequence[str]) -> Optional[Exception]:
+    """Hand every still-fenced (``assignee`` NULL) card back to ``WORKER_PROFILE``; never stops at a failure.
+
+    Every fenced card came from a ``WORKER_PROFILE``-only scope, so that is its original assignee. A card
+    reassigned meanwhile keeps its new assignee and a claimed (``running``) one keeps its claim. Returns the
+    first ``sqlite3.Error`` / ``OSError`` after trying them all (each one is logged).
+    """
+    first: Optional[Exception] = None
     for card_id in card_ids:
         try:
-            kanban_db.assign_task(conn, card_id, WORKER_PROFILE)
+            row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (card_id,)).fetchone()
+            if row is not None and row["assignee"] is None:
+                kanban_db.assign_task(conn, card_id, WORKER_PROFILE)
         except RuntimeError:
             continue
+        except (sqlite3.Error, OSError) as exc:
+            _log.warning("could not restore assignee of fenced card %s: %s", card_id, exc)
+            first = first or exc
+    return first
 
 
-def _fence_card(kanban_db: ModuleType, conn: sqlite3.Connection, card_id: str, owner: str) -> Optional[str]:
+def _fence_card(
+    kanban_db: ModuleType, conn: sqlite3.Connection, card_id: str, owner: str, fences: list[str],
+) -> Optional[str]:
     """Unassign ``card_id`` via ``assign_task(None)`` so no dispatcher (``expect_assignee``) can claim it.
 
     ``"fenced"`` when it is now unclaimable and still ``owner``'s, ``"running"`` when it was (or got)
-    claimed, ``None`` to skip it (missing, archived, reassigned or moved to another tenant). Only a
-    ``"fenced"`` card is left unassigned.
+    claimed, ``None`` to skip it (missing, archived, reassigned or moved to another tenant). Every
+    committed unassignment is appended to ``fences`` before anything else can raise.
     """
     status = _recheck_status(conn, card_id, owner)
     if status in (None, "archived", "running"):
@@ -306,17 +322,45 @@ def _fence_card(kanban_db: ModuleType, conn: sqlite3.Connection, card_id: str, o
             return None
     except RuntimeError:
         return "running"
+    fences.append(card_id)
     row = conn.execute("SELECT status, tenant FROM tasks WHERE id = ?", (card_id,)).fetchone()
     if row is not None and row["status"] not in ("running", "archived") and _card_tenant(dict(row)) == owner:
         return "fenced"
-    _restore_assignee(kanban_db, conn, [card_id])
     return "running" if row is not None and row["status"] == "running" else None
 
 
-def _archive_fenced(kanban_db: ModuleType, conn: sqlite3.Connection, card_id: str) -> bool:
-    archived = bool(kanban_db.archive_task(conn, card_id))
-    _restore_assignee(kanban_db, conn, [card_id])
-    return archived
+def _fence_scope(
+    kanban_db: ModuleType, conn: sqlite3.Connection, owners: Mapping[str, str], fences: list[str],
+) -> tuple[list[str], list[str]]:
+    """Phase 1: ``(running, fenced)``; the first card found ``running`` stops fencing and refuses the scope."""
+    fenced: list[str] = []
+    for card_id, owner in owners.items():
+        state = _fence_card(kanban_db, conn, card_id, owner, fences)
+        if state == "running":
+            return [card_id], []
+        if state == "fenced":
+            fenced.append(card_id)
+    return [], fenced
+
+
+def _archive_fenced(
+    kanban_db: ModuleType, conn: sqlite3.Connection, fenced: Sequence[str], owners: Mapping[str, str],
+) -> tuple[list[str], list[str]]:
+    """Phase 2: ``(archived, running)``, rechecking each card live right before its ``archive_task``.
+
+    A card claimed meanwhile (``running``) stops archiving and refuses the rest; a card that vanished, was
+    reassigned, archived or moved to another tenant is skipped untouched.
+    """
+    archived: list[str] = []
+    for card_id in fenced:
+        row = conn.execute("SELECT status, assignee, tenant FROM tasks WHERE id = ?", (card_id,)).fetchone()
+        if row is not None and row["status"] == "running":
+            return archived, [card_id]
+        if row is None or row["assignee"] is not None or row["status"] == "archived":
+            continue
+        if _card_tenant(dict(row)) == owners[card_id] and kanban_db.archive_task(conn, card_id):
+            archived.append(card_id)
+    return archived, []
 
 
 def _archive_cards(
@@ -328,11 +372,12 @@ def _archive_cards(
     ``None``, every card of ``tenant``. It is re-selected live (dropping cards whose tenant drifted) and any
     ``running`` card refuses with zero writes. Phase 1 fences every archivable card with
     ``assign_task(conn, tid, None)`` before any is archived: a card a dispatcher claimed first refuses the
-    whole scope (fenced cards get ``WORKER_PROFILE`` back), so no worker is killed and nothing is partially
-    archived. Phase 2 calls ``archive_task`` (status flip, ``archived`` event, ready promotion, workspace
-    cleanup; outside any outer transaction) and hands each card back to ``WORKER_PROFILE`` so archived
-    cards keep their Factonio identity. The caller records reason / actor in ``trail.db``. Never creates
-    an absent ``kanban.db``.
+    whole scope, so no worker is killed and nothing is partially archived. Phase 2 rechecks each fenced card
+    live and calls ``archive_task`` (status flip, ``archived`` event, ready promotion, workspace cleanup;
+    outside any outer transaction) only while it is still fenced, non-running and in its tenant. Whatever
+    happens (refusal, ``sqlite3.Error`` / ``OSError`` in either phase), every card still fenced gets
+    ``WORKER_PROFILE`` back, so archived cards keep their Factonio identity and a failed run can simply be
+    retried. The caller records reason / actor in ``trail.db``. Never creates an absent ``kanban.db``.
     """
     out: dict[str, Any] = {"archived_card_ids": [], "running_card_ids": [], "refused": False, "error": ""}
     if not db_path.is_file():
@@ -343,17 +388,18 @@ def _archive_cards(
     with connect_closing(db_path=db_path) as conn:
         rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, tenant, card_tenants)]
         running, archivable = _partition(rows)
-        fenced: list[str] = []
-        for card_id in [] if running else archivable:
-            owner = card_tenants[card_id] if card_tenants is not None else str(tenant or "")
-            state = _fence_card(kanban_db, conn, card_id, owner)
-            if state == "running":
-                _restore_assignee(kanban_db, conn, fenced)
-                running, fenced = [card_id], []
-                break
-            if state == "fenced":
-                fenced.append(card_id)
-        archived = [card_id for card_id in fenced if _archive_fenced(kanban_db, conn, card_id)]
+        owners = {c: card_tenants[c] if card_tenants is not None else str(tenant or "") for c in archivable}
+        fences: list[str] = []
+        archived: list[str] = []
+        try:
+            if not running:
+                running, fenced = _fence_scope(kanban_db, conn, owners, fences)
+                if not running:
+                    archived, running = _archive_fenced(kanban_db, conn, fenced, owners)
+        finally:
+            restore_error = _restore_fences(kanban_db, conn, fences)
+        if restore_error is not None:
+            raise restore_error
     if running:
         return {**out, "archived_card_ids": archived, "running_card_ids": running, "refused": True,
                 "error": f"running card(s) in scope: {', '.join(running)}"}

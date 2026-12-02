@@ -69,6 +69,11 @@ def _statuses() -> dict[str, str]:
         return {r[0]: r[1] for r in conn.execute("SELECT id, status FROM tasks")}
 
 
+def _owners() -> dict[str, Optional[str]]:
+    with contextlib.closing(sqlite3.connect(_board())) as conn:
+        return {r[0]: r[1] for r in conn.execute("SELECT id, assignee FROM tasks")}
+
+
 def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -426,6 +431,91 @@ class TestArchiveWorkstream(_Base):
             kills = conn.execute("SELECT COUNT(*) FROM task_events WHERE kind = 'archive_worker_termination'").fetchone()
         self.assertEqual(owners, {"t_a": "factonio", "t_b": "factonio"}, "archived cards keep Factonio identity")
         self.assertEqual(kills, (0,))
+
+    def _fault_then_retry(self, trigger_sql: str) -> None:
+        from factonio.repos import archive_workstream
+
+        _seed([("t_a", "[implement] a", WS, "ready", _pr(21)), ("t_b", "[implement] b", WS, "done", _pr(22))])
+        with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+            conn.execute(f"CREATE TRIGGER fault BEFORE UPDATE OF {trigger_sql} BEGIN SELECT RAISE(ABORT, 'fault'); END")
+        res = archive_workstream(WS)
+        self.assertEqual((res["ok"], res["db_error"], res["archived_count"]), (False, True, 0), res)
+        self.assertEqual(_owners(), {"t_a": "factonio", "t_b": "factonio"}, "no fenced card stranded at NULL")
+        self.assertEqual(_statuses(), {"t_a": "ready", "t_b": "done"})
+        with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+            conn.execute("DROP TRIGGER fault")
+        again = archive_workstream(WS)
+        self.assertEqual((again["ok"], again["archived_count"]), (True, 2), again)
+        self.assertEqual(_statuses(), {"t_a": "archived", "t_b": "archived"})
+        self.assertEqual(_owners(), {"t_a": "factonio", "t_b": "factonio"})
+
+    def test_archive_phase_db_error_restores_every_fence_and_retry_archives_all(self):
+        self._fault_then_retry("status ON tasks WHEN NEW.id = 't_a' AND NEW.status = 'archived'")
+
+    def test_fence_phase_db_error_unwinds_earlier_fences_and_retry_archives_all(self):
+        self._fault_then_retry("assignee ON tasks WHEN NEW.id = 't_b' AND NEW.assignee IS NULL")
+
+    def _race_t_b_during_t_a_archive(self, race: Any) -> dict[str, Any]:
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.repos import archive_workstream
+
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[implement] b", WS, "ready", _pr(22)),
+               ("t_c", "[implement] c", WS, "ready", None)])
+        real_archive = kanban_db.archive_task
+
+        def racing_archive(conn: sqlite3.Connection, tid: str, **kw: Any) -> bool:
+            if tid == "t_a":
+                with connect_closing(db_path=_board()) as other:
+                    race(kanban_db, other)
+            return real_archive(conn, tid, **kw)
+
+        with mock.patch.object(kanban_db, "archive_task", side_effect=racing_archive):
+            return archive_workstream(WS)
+
+    def test_card_claimed_during_phase_2_refuses_and_keeps_its_claim(self):
+        for claimer in ("other-agent", None):
+            with self.subTest(claimer=claimer), isolated_hermes_home():
+                def claim(kdb: Any, other: sqlite3.Connection, claimer: Optional[str] = claimer) -> None:
+                    if claimer is not None:
+                        kdb.assign_task(other, "t_b", claimer)
+                    self.assertIsNotNone(kdb.claim_task(other, "t_b", expect_assignee=claimer))
+
+                res = self._race_t_b_during_t_a_archive(claim)
+                self.assertEqual((res["ok"], res["refused"], res["running_card_ids"], res["archived_card_ids"]),
+                                 (False, True, ["t_b"], ["t_a"]))
+                self.assertEqual(_statuses(), {"t_a": "archived", "t_b": "running", "t_c": "ready"})
+                self.assertEqual(_owners(), {"t_a": "factonio", "t_b": claimer, "t_c": "factonio"})
+
+    def test_card_reassigned_during_phase_2_is_skipped_untouched(self):
+        res = self._race_t_b_during_t_a_archive(lambda kdb, other: kdb.assign_task(other, "t_b", "other-agent"))
+        self.assertEqual((res["ok"], res["refused"], res["archived_card_ids"]), (True, False, ["t_a", "t_c"]))
+        self.assertEqual(_statuses(), {"t_a": "archived", "t_b": "ready", "t_c": "archived"})
+        self.assertEqual(_owners(), {"t_a": "factonio", "t_b": "other-agent", "t_c": "factonio"})
+
+    def test_restore_fences_tries_every_card_and_reports_the_first_failure(self):
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.repos.close_archive import _restore_fences
+
+        _seed([("t_a", "[implement] a", WS, "done", None), ("t_b", "[implement] b", WS, "done", None),
+               ("t_c", "[implement] c", WS, "done", None)])
+        real_assign, boom = kanban_db.assign_task, sqlite3.OperationalError("disk I/O error")
+
+        def flaky(conn: sqlite3.Connection, tid: str, profile: Optional[str]) -> bool:
+            if tid == "t_a" and profile is not None:
+                raise boom
+            return real_assign(conn, tid, profile)
+
+        with connect_closing(db_path=_board()) as conn:
+            for tid in ("t_a", "t_b"):
+                kanban_db.assign_task(conn, tid, None)
+            kanban_db.assign_task(conn, "t_c", "other-agent")
+            with mock.patch.object(kanban_db, "assign_task", side_effect=flaky), self.assertLogs(level="WARNING"):
+                self.assertIs(_restore_fences(kanban_db, conn, ["t_a", "t_b", "t_c", "t_gone"]), boom)
+        self.assertEqual(_owners(), {"t_a": None, "t_b": "factonio", "t_c": "other-agent"})
 
     def test_archive_helper_never_creates_db_and_clears_claim_columns(self):
         from factonio.repos.close_archive import _archive_cards
