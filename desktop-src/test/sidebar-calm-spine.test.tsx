@@ -319,6 +319,19 @@ describe('collapsed Two-Line Signal Header', () => {
     expect(header(m.render()).open).toBe('true')
   })
 
+  test('Summary Off: a rejected Code Check with only a worker summary or a partial headline still leads a clickable attention line', () => {
+    const line = 'Code Check rejected #171: missing glossary alias guard'
+    for (const extra of [{ summary: line }, { attention_summary: { headline: line } }]) {
+      const m = mountWith('refactor', [rejected[0], c({ ...rejected[1], last_error: null, ...extra }), rejected[2]], [], { planned_units: 3 })
+      const tree = toggle(m)
+      const h = header(tree)
+      expect([h.open, h.badge, h.sweep, h.attn]).toEqual(['false', ['Rejected', 'bad', false], [], line])
+      expect(find(tree, byCls('fc-sb-attn-sub'))?.node.props['data-tone']).toBe('bad')
+      fire(find(tree, byCls('fc-sb-attn-sub')))
+      expect(header(m.render()).open).toBe('true')
+    }
+  })
+
   test('a running workstream breathes in its badge and sweeps; expanding folds Row 2, badge and sweep away', () => {
     const m = mountWith('refactor', [rejected[2]], [], { planned_units: null })
     const tree = toggle(m)

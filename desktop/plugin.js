@@ -7419,11 +7419,13 @@ function clipLine(v, max) {
   const cps = [...s];
   return cps.length > max ? `${cps.slice(0, max - 1).join("").trimEnd()}…` : s || null;
 }
+var VERDICT_FALLBACK = new Set(["reject", "warn"]);
 function attentionHeadline(cards, summaries, fallbacks) {
   const ready = [...cards.map((c) => c.watchdog_alert), ...cards.map((c) => c.attention_summary), ...summaries].map(attentionSummaryOf).find(Boolean);
   if (ready)
     return ready.headline;
-  const raw = [...cards.map((c) => c.block_reason), ...cards.map((c) => c.last_error), ...fallbacks];
+  const verdicts = cards.filter((c) => VERDICT_FALLBACK.has(verdictTone(c.verdict)));
+  const raw = [...cards.map((c) => c.block_reason), ...cards.map((c) => c.last_error), ...fallbacks, ...verdicts.map((c) => fieldOf(c.attention_summary, "headline")), ...verdicts.map((c) => c.summary)];
   return raw.map((r) => clipLine(r, MAX_HEADLINE_CHARS)).find(Boolean) ?? null;
 }
 function collapsedUnitAttentionSubtitle(p) {

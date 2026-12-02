@@ -5,7 +5,7 @@
 import type { Card, CardCallout, LooseCard, PhaseModel, TrailDecision, TrailFilters, WorkstreamMeta } from '../types/domain'
 import { fieldOf, isPlainRecord, mentionsHoldout } from './barrier'
 import { posInt } from './cards'
-import { formatPhaseModelLabel, normalizeWirePhase } from './formatters'
+import { formatPhaseModelLabel, normalizeWirePhase, verdictTone } from './formatters'
 import { matchesTrailQuery, renderedMentionsHoldout } from './labels'
 import { cardAttn, isAttention, isUnresolvedReject } from './workstreams'
 
@@ -167,12 +167,16 @@ export function clipLine(v: unknown, max: number): string | null {
   return cps.length > max ? `${cps.slice(0, max - 1).join('').trimEnd()}…` : s || null
 }
 
+const VERDICT_FALLBACK: ReadonlySet<unknown> = new Set(['reject', 'warn'])
+
 // Ready headline (Watchdog > card > panel > gate summaries), else the first raw block reason / error /
-// caller fallback (panel dissent lead, Mechanical Verification lead), else null.
+// caller fallback (panel dissent lead, Mechanical Verification lead), else a rejected / inconclusive
+// Verify card's partial summary headline or worker summary (a `done` verdict carries no block reason), else null.
 function attentionHeadline(cards: readonly Card[], summaries: readonly unknown[], fallbacks: readonly unknown[]): string | null {
   const ready = [...cards.map(c => c.watchdog_alert), ...cards.map(c => c.attention_summary), ...summaries].map(attentionSummaryOf).find(Boolean)
   if (ready) return ready.headline
-  const raw = [...cards.map(c => c.block_reason), ...cards.map(c => c.last_error), ...fallbacks]
+  const verdicts = cards.filter(c => VERDICT_FALLBACK.has(verdictTone(c.verdict)))
+  const raw = [...cards.map(c => c.block_reason), ...cards.map(c => c.last_error), ...fallbacks, ...verdicts.map(c => fieldOf(c.attention_summary, 'headline')), ...verdicts.map(c => c.summary)]
   return raw.map(r => clipLine(r, MAX_HEADLINE_CHARS)).find(Boolean) ?? null
 }
 
