@@ -215,6 +215,19 @@ class TestProbe(unittest.TestCase):
             self.assertFalse(p3a._lfs_pointer_at(os.path.realpath(repo), "fifo.bin"))
             self.assertFalse(p3a._lfs_pointer_at(os.path.realpath(repo), "nope.bin"))
 
+    def test_carriage_return_and_newline_filenames_keep_exact_bytes(self):
+        p3a = _p3a()
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            _write(repo, "asset\r.bin", POINTER)
+            _write(repo, "line\nfeed.bin", POINTER)
+            _write(repo, "crlf\r\n.bin", POINTER)
+            _commit_all(repo, "control-character names")
+            adv = p3a._detect_git_advisories(repo)
+            self.assertEqual((adv["checked"], adv["lfs_pointers_detected"], adv["lfs_pointer_count"]), (True, True, 3))
+            self.assertEqual(adv["lfs_pointer_paths"], ["asset\r.bin", "crlf\r\n.bin", "line\nfeed.bin"])
+            self.assertFalse(any("asset\n.bin" in h for h in adv["hints"]))
+
     def test_git_failure_or_undecodable_listing_is_unchecked(self):
         p3a = _p3a()
         with isolated_hermes_home() as home:
@@ -263,6 +276,20 @@ class TestPhase3aGitEdges(_CloneCase):
         self.assertTrue(res["public_errors"][:-2], "the hook failure itself is still reported first")
         for hint in hints:
             self.assertEqual(res["public_errors"].count(hint), 1)
+
+    def test_carriage_return_pointer_path_gets_failure_hint(self):
+        hook = {"name": "needs-assets", "kind": "static_check", "command": _py("import sys; sys.exit(3)")}
+        home = self.home / "cr"
+        repo, _ = _setup_repo(home, hooks=[hook])
+        head = _add_edges(repo, home, lfs_path="assets/asset\r.bin")
+        res = self._phase(repo, head)
+        adv = res["git_advisories"]
+        self.assertEqual(res["local_layer_a"]["status"], "fail")
+        public_path = _p3a().public_error("assets/asset\r.bin", ())  # public text redaction still applies
+        self.assertEqual((adv["lfs_pointers_detected"], adv["lfs_pointer_count"], adv["lfs_pointer_paths"]),
+                         (True, 1, [public_path]))
+        self.assertIn(public_path, adv["hints"][-1])
+        self.assertEqual(res["public_errors"][-2:], adv["hints"])
 
     def test_failing_setup_command_appends_hints(self):
         repo, head = self._edge_repo("setup", setup_command=_py("import sys; sys.exit(4)"))

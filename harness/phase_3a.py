@@ -275,13 +275,15 @@ def _detect_git_advisories(wt: Path) -> dict[str, Any]:
     """Bounded, offline, strictly read-only submodule / Git LFS inspection of the freshly checked-out throwaway
     clone ``wt`` (never `git submodule update` or `git lfs pull`); unchecked when git cannot list the index."""
     try:
-        proc = facade()._git_ro(wt, ["ls-files", "--stage", "-z"], timeout=60)
-    except (ValueError, OSError):  # a non-UTF-8 path fails text decoding
+        # raw bytes: text mode's universal newlines would turn a filename's "\r" into "\n"
+        proc = facade()._git_ro(wt, ["ls-files", "--stage", "-z"], timeout=60, text=False)
+        listing = proc.stdout.decode("utf-8") if proc.returncode == 0 else None
+    except (ValueError, OSError):  # a non-UTF-8 path fails strict decoding
         return _unchecked_advisories()
-    if proc.returncode != 0:
+    if listing is None:
         return _unchecked_advisories()
-    gitlinks = parse_gitlink_paths(proc.stdout)
-    files = sorted({path for mode, path in _stage_entries(proc.stdout) if mode in _REGULAR_MODES})
+    gitlinks = parse_gitlink_paths(listing)
+    files = sorted({path for mode, path in _stage_entries(listing) if mode in _REGULAR_MODES})
     wt_real = os.path.realpath(wt)
     pointers = [rel for rel in files[:MAX_LFS_SCAN_FILES] if _lfs_pointer_at(wt_real, rel)]
     return build_git_advisories(
