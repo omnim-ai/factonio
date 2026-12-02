@@ -8,7 +8,7 @@ import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ..validators import validate_full_sha
 from .layer_a import (
@@ -62,6 +62,16 @@ _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
 _FAILED_CLOSED = "Phase 3a failed closed before Doctor, hooks and CQS"
 _NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 PathSpellings = tuple[str, ...]
+MAX_SUBMODULE_SCAN = 50
+MAX_LFS_SCAN_FILES = 4000
+MAX_LFS_POINTER_PATHS = 20
+_GITLINK_MODE = "160000"
+_REGULAR_MODES = frozenset({"100644", "100755"})
+_LFS_MIN_BYTES, _LFS_MAX_BYTES = 40, 1024
+_LFS_VERSION_LINE = "version https://git-lfs.github.com/spec/v1"
+_LFS_OID_PREFIX = "oid sha256:"
+_LOWER_HEX = frozenset("0123456789abcdef")
+_ADVISORY_LISTS = ("submodule_paths", "uninitialized_submodules", "lfs_pointer_paths", "hints")
 
 
 def _git_toplevel(root: Path) -> bool:
@@ -135,7 +145,153 @@ def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, An
         "pure_core_globs": [],
         "public_errors": [],
         "setup": normalize_setup_receipt(None),
+        "git_advisories": _unchecked_advisories(),
     }
+
+
+def _stage_entries(stage_z_stdout: str) -> list[tuple[str, str]]:
+    """``(mode, path)`` of every ``git ls-files --stage -z`` entry (``<mode> <oid> <stage>\\t<path>``)."""
+    entries: list[tuple[str, str]] = []
+    for entry in stage_z_stdout.split("\0"):
+        meta, sep, path = entry.partition("\t")
+        if sep and path:
+            entries.append((meta.split(" ", 1)[0], path))
+    return entries
+
+
+def parse_gitlink_paths(stage_z_stdout: str) -> list[str]:
+    """Sorted, deduplicated repo-relative paths whose ``git ls-files --stage -z`` mode is a gitlink (``160000``)."""
+    return sorted({path for mode, path in _stage_entries(stage_z_stdout) if mode == _GITLINK_MODE})
+
+
+def _is_lfs_oid_line(line: str) -> bool:
+    digest = line[len(_LFS_OID_PREFIX):]
+    return line.startswith(_LFS_OID_PREFIX) and len(digest) == 64 and set(digest) <= _LOWER_HEX
+
+
+def is_lfs_pointer_bytes(data: bytes) -> bool:
+    """True iff ``data`` is an unsmudged Git LFS pointer: 40..1024 bytes of strict UTF-8 whose first line is the
+    LFS spec version line and a later line is ``oid sha256:<64 lowercase hex>``."""
+    if not isinstance(data, (bytes, bytearray)) or not _LFS_MIN_BYTES <= len(data) <= _LFS_MAX_BYTES:
+        return False
+    try:
+        lines = bytes(data).decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        return False
+    return lines[0] == _LFS_VERSION_LINE and any(_is_lfs_oid_line(line) for line in lines[1:])
+
+
+def _sorted_strs(values: Any) -> list[str]:
+    return sorted({v for v in values or () if isinstance(v, str) and v})
+
+
+def _pointer_count(count: Any, paths: list[str]) -> int:
+    """``count`` when it is a plain ``int`` above ``len(paths)`` (pointers beyond the kept paths), else ``len(paths)``."""
+    return count if type(count) is int and count > len(paths) else len(paths)
+
+
+def _preview(paths: list[str], limit: int = 5) -> str:
+    more = f", +{len(paths) - limit} more" if len(paths) > limit else ""
+    return ", ".join(paths[:limit]) + more
+
+
+def format_git_advisory_hints(advisories: Mapping[str, Any]) -> list[str]:
+    """Actionable remediation hints for uninitialized submodules and unsmudged Git LFS pointers (``[]`` when the
+    clone was not inspected or neither edge was found)."""
+    if advisories.get("checked") is not True:
+        return []
+    hints: list[str] = []
+    uninit = _sorted_strs(advisories.get("uninitialized_submodules"))
+    if uninit:
+        hints.append(f"Git submodules are not initialized in the offline Phase 3a clone ({_preview(uninit)}): "
+                     "Phase 3a never fetches submodules, so vendor what the failing check needs or make the check "
+                     "and setup_command tolerate empty submodule directories.")
+    lfs = _sorted_strs(advisories.get("lfs_pointer_paths"))
+    if lfs:
+        count = _pointer_count(advisories.get("lfs_pointer_count"), lfs)
+        at_least = "at least " if advisories.get("lfs_scan_truncated") is True else ""
+        hints.append(f"{at_least}{count} tracked file(s) are unsmudged Git LFS pointers in the offline Phase 3a clone "
+                     f"({_preview(lfs)}): Phase 3a never runs git lfs pull, so keep files the failing check reads "
+                     "out of LFS or make the check and setup_command skip LFS assets.")
+    return hints
+
+
+def build_git_advisories(*, checked: bool, has_gitmodules: bool, submodule_paths: Sequence[str],
+                         uninitialized_submodules: Sequence[str], lfs_pointer_paths: Sequence[str],
+                         lfs_pointer_count: int, lfs_scan_truncated: bool) -> dict[str, Any]:
+    """The fixed-key ``git_advisories`` summary (deterministic: sorted, deduplicated, at most
+    `MAX_LFS_POINTER_PATHS` pointer paths) with its remediation ``hints``."""
+    subs = _sorted_strs(submodule_paths)
+    lfs = _sorted_strs(lfs_pointer_paths)
+    count = _pointer_count(lfs_pointer_count, lfs)
+    advisories: dict[str, Any] = {
+        "checked": checked is True,
+        "submodules_present": has_gitmodules is True or bool(subs),
+        "submodule_paths": subs,
+        "uninitialized_submodules": _sorted_strs(uninitialized_submodules),
+        "lfs_pointers_detected": count > 0,
+        "lfs_pointer_paths": lfs[:MAX_LFS_POINTER_PATHS],
+        "lfs_pointer_count": count,
+        "lfs_scan_truncated": lfs_scan_truncated is True,
+    }
+    advisories["hints"] = format_git_advisory_hints(advisories)
+    return advisories
+
+
+def _unchecked_advisories() -> dict[str, Any]:
+    return build_git_advisories(checked=False, has_gitmodules=False, submodule_paths=(), uninitialized_submodules=(),
+                                lfs_pointer_paths=(), lfs_pointer_count=0, lfs_scan_truncated=False)
+
+
+def _submodule_uninitialized(path: str) -> bool:
+    """True unless ``path`` is a real (non-symlink) directory with at least one entry; never follows a symlink."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return True
+        with os.scandir(path) as it:
+            return next(it, None) is None
+    except OSError:
+        return True
+
+
+def _lfs_pointer_at(wt_real: str, rel: str) -> bool:
+    """True when the tracked regular file ``rel`` (inside ``wt_real``, no symlink anywhere on its path) is an LFS
+    pointer; only files of 40..1024 bytes are opened, and at most 1025 bytes are read."""
+    full = os.path.join(wt_real, rel)
+    try:
+        st = os.lstat(full)
+        if not stat.S_ISREG(st.st_mode) or not _LFS_MIN_BYTES <= st.st_size <= _LFS_MAX_BYTES:
+            return False
+        if os.path.realpath(full) != os.path.normpath(full):
+            return False
+        fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            return stat.S_ISREG(os.fstat(fh.fileno()).st_mode) and is_lfs_pointer_bytes(fh.read(_LFS_MAX_BYTES + 1))
+    except OSError:
+        return False
+
+
+def _detect_git_advisories(wt: Path) -> dict[str, Any]:
+    """Bounded, offline, strictly read-only submodule / Git LFS inspection of the freshly checked-out throwaway
+    clone ``wt`` (never `git submodule update` or `git lfs pull`); unchecked when git cannot list the index."""
+    try:
+        # raw bytes: text mode's universal newlines would turn a filename's "\r" into "\n"
+        proc = facade()._git_ro(wt, ["ls-files", "--stage", "-z"], timeout=60, text=False)
+        listing = proc.stdout.decode("utf-8") if proc.returncode == 0 else None
+    except (ValueError, OSError):  # a non-UTF-8 path fails strict decoding
+        return _unchecked_advisories()
+    if listing is None:
+        return _unchecked_advisories()
+    gitlinks = parse_gitlink_paths(listing)
+    files = sorted({path for mode, path in _stage_entries(listing) if mode in _REGULAR_MODES})
+    wt_real = os.path.realpath(wt)
+    pointers = [rel for rel in files[:MAX_LFS_SCAN_FILES] if _lfs_pointer_at(wt_real, rel)]
+    return build_git_advisories(
+        checked=True, has_gitmodules=path_is_file(wt / ".gitmodules"), submodule_paths=gitlinks,
+        uninitialized_submodules=[p for p in gitlinks[:MAX_SUBMODULE_SCAN]
+                                  if _submodule_uninitialized(os.path.join(wt_real, p))],
+        lfs_pointer_paths=pointers, lfs_pointer_count=len(pointers),
+        lfs_scan_truncated=len(files) > MAX_LFS_SCAN_FILES)
 
 
 def _symbolic_full_name(root: Path, ref: str) -> str:
@@ -427,6 +583,19 @@ def _base_moved(work: Path, base_ref: str, base_sha: str, who: str) -> Optional[
 def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
                      scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
                      worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
+    """`_run_checks` plus the ``git_advisories`` of the pristine checkout (inspected before any repository command
+    runs); their remediation hints are appended to ``public_errors`` only when Phase 3a already failed."""
+    advisories = _detect_git_advisories(work)
+    result = _run_checks(root, work, sha, refs, scenario_info, worktree_paths, progress_cb)
+    result["git_advisories"] = advisories
+    if result["local_layer_a"]["ok"] is not True and result["public_errors"]:
+        result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *advisories["hints"]]))
+    return result
+
+
+def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
+                scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
+                worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None) -> dict[str, Any]:
     """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone, base_sha)``."""
     scenarios, hidden = scenario_info
     root_base, base_ref, base_sha = refs
@@ -536,9 +705,10 @@ def _worktree_paths(tmp: Path, wt: Path) -> PathSpellings:
 
 
 def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: tuple[str, ...]) -> dict[str, Any]:
-    """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings`` or
-    ``formal_spec.errors``."""
+    """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings``,
+    ``formal_spec.errors`` or the ``git_advisories`` path lists and hints."""
+    advisories = result["git_advisories"]
     for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"),
-                        (result["formal_spec"], "errors")):
+                        (result["formal_spec"], "errors"), *((advisories, k) for k in _ADVISORY_LISTS)):
         holder[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in holder.get(key) or []]
     return result

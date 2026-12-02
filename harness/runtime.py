@@ -74,9 +74,11 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    """Read-only git probe: never refreshes/rewrites the index or takes optional locks; never raises."""
-    return run_git_ro(args, cwd=repo_path, timeout=timeout, capture_errors=True)
+def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30,
+                   text: bool = True) -> subprocess.CompletedProcess[Any]:
+    """Read-only git probe: never refreshes/rewrites the index or takes optional locks; never raises. ``text=False``
+    returns raw ``bytes`` (no universal-newline ``\\r`` translation) for ``-z`` listings of arbitrary paths."""
+    return run_git_ro(args, cwd=repo_path, timeout=timeout, text=text, capture_errors=True)
 
 
 def is_git_repo_path(repo_path: Path) -> bool:
