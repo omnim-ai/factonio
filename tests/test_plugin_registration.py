@@ -964,6 +964,26 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(gate, ("Not Gate Loosening: behavior-preserving test consolidation or fixture deduplication",
                                    "every assertion is preserved", "still a `reject`"), "verify-code reference item 10")
 
+    def test_define_skill_documents_planned_units_within_budget(self):
+        from factonio.eval_skills import measure_skill_bloat
+
+        define = self._read("skills/define/SKILL.md")
+        complete = define.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
+        self._assert_all_in(complete, ('"planned_units"', "integer `>= 1`", "`spec.md`", "omit or `0` for `investigate`"),
+                            "define 4")
+        ref = self._read("skills/define/references/spec-and-modes-reference.md")
+        payload = ref.split("## Full completion payload", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(json.loads(payload.split("```json", 1)[1].split("```", 1)[0])["planned_units"], 1)
+        self.assertIn("omit `planned_units` (or set it to `0`)", payload)
+        retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
+        prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN
+        for text in (define, ref):
+            self.assertEqual(retired.findall(prose.sub("", text)), [])
+            self.assertNotIn("skill_view(", text.replace('skill_view(name="factonio:define"', ""))
+        res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "define" / "SKILL.md")
+        self.assertLessEqual(res["estimated_tokens"], 2850)
+        self.assertLessEqual(res["chars"], 11400)
+
     def test_build_skill_ponytail_prose_follows_glossary_and_stays_out_of_other_skills(self):
         retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
         prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN

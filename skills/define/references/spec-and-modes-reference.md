@@ -177,6 +177,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
   "acceptance_path": "<absolute path to acceptance.md, when written>",
   "has_ui": false,
   "holdout_count": 3,
+  "planned_units": 1,
   "units": [
     {"slug": "unit-1", "title": "...", "depends_on": []}
   ],
@@ -184,7 +185,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
 }
 ```
 
-`holdout_count` is an integer only: never put scenario paths or names in metadata. For `mode: bug`, add:
+`holdout_count` is an integer only: never put scenario paths or names in metadata. `planned_units` is an integer `>= 1` equal to the number of Units planned in `spec.md` (the length of `units`); the Dashboard shows it as the Workstream's total Unit count before every Build Card is spawned, and fails closed to unknown on any other value. For `mode: bug`, add:
 
 ```json
 {
@@ -194,7 +195,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
 }
 ```
 
-Set `"has_ui": true` whenever the change introduces or visibly alters user-facing UI, layouts, styling, or interactive views so the Orchestrator can dispatch Design before UI Build. For `mode: investigate`, complete with `report_path` and `root_cause` instead.
+Set `"has_ui": true` whenever the change introduces or visibly alters user-facing UI, layouts, styling, or interactive views so the Orchestrator can dispatch Design before UI Build. For `mode: investigate`, complete with `report_path` and `root_cause` instead, and omit `planned_units` (or set it to `0`).
 
 ## Error handling (long form)
 

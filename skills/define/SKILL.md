@@ -114,7 +114,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`).
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a 2-sentence `summary` and `metadata` (full example in the reference): `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Set `"has_ui": true` when the change introduces or visibly alters UI, layouts, styling, or interactive views so the Orchestrator can dispatch Design.
+Call `kanban_complete` with a 2-sentence `summary` and `metadata` (full example in reference): `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Set `"has_ui": true` when UI is added or visibly altered (Orchestrator dispatches Design).
 
 ## Error Handling
 
