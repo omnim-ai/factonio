@@ -311,7 +311,7 @@ def _verify_drive(files: dict[str, str], ci_script: str = "") -> tuple[list[str]
     with isolated_hermes_home() as home:
         repo = _repo(home, "scoped", files, git=False)
         drive = [c for c in phases_for(_profile(repo))["drive"] if "tools/verify.py" in c]
-        outputs = [subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+        outputs = [subprocess.run(["sh", "-c", cmd], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
                    for cmd in drive]
         ci = subprocess.run(["sh", "-ec", ci_script], cwd=repo, capture_output=True, text=True, check=True).stdout
     return drive, outputs, ci.strip()

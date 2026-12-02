@@ -1,0 +1,510 @@
+"""Zero-I/O mutation-hardening tests for the Wave 5 polyglot `harness_profiles` / `harness/schema` surface
+(Tier-2 stacks, split-folder subprojects, multiline CI / GitLab / justfile parsing, route and CLI discovery).
+
+Split from `tests/test_mutation_hardening_core.py` (whose LOC is ratcheted) and listed next to it for
+`harness_profiles.py` in `.factonio/mutation_manifest.json`: the `mutation-core` hook reruns this module once per
+injected mutant, so it stays pure in-memory (stdlib `unittest` + `factonio` pure modules only).
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(ROOT.parent))
+
+from factonio import harness_profiles as hp
+from factonio.harness import schema as hs
+from tests.test_mutation_hardening_core import _empty_caps, _which_none
+
+
+class TestHarnessProfilesStackOrderHardening(unittest.TestCase):
+    def test_stack_profile_order_and_generic_fallback(self) -> None:
+        self.assertEqual([p.id for p in hp.STACK_PROFILES],
+                         ["python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic"])
+        self.assertEqual(hp.detect_stack_profiles(["make"], {"README.md"}), ["generic"])
+
+
+class TestHarnessProfilesTier2Hardening(unittest.TestCase):
+    def test_vendor_dirs_mirror_non_hidden_skip_dirs(self) -> None:
+        self.assertEqual(hp._VENDOR_DIRS, {d for d in hs.SKIP_DIRS if not d.startswith(".")})
+        self.assertEqual(hp.TIER2_STACKS, ("jvm", "dotnet", "ruby", "php", "elixir", "cpp"))
+        self.assertEqual(hp.LOCKFILES, {"pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json",
+                                        "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum",
+                                        "Gemfile.lock", "composer.lock", "mix.lock", "packages.lock.json"})
+
+    def test_manifest_names(self) -> None:
+        files = {"pom.xml", "a/pom.xml", "a/b/c.txt", ".hidden/x", "tests/pom.xml", "spec/a", "node_modules/p.json",
+                 "-x/y", "vendor/z", "b/Cargo.toml", "b/.env"}
+        self.assertEqual(hp.manifest_names(files),
+                         {"": {"pom.xml"}, "a": {"pom.xml"}, "b": {"Cargo.toml", ".env"}})
+        self.assertEqual(hp.manifest_names(set()), {"": set()})
+        self.assertFalse(hp._is_project_dir(""))
+        for name in (".git", "-r", "tests", "__tests__", "build", "target"):
+            self.assertFalse(hp._is_project_dir(name), name)
+        self.assertTrue(hp._is_project_dir("api"))
+
+    def test_matched_manifests(self) -> None:
+        dotnet = next(p for p in hp.STACK_PROFILES if p.id == "dotnet")
+        ruby = next(p for p in hp.STACK_PROFILES if p.id == "ruby")
+        self.assertEqual(hp.matched_manifests(dotnet, {"b.csproj", "a.sln", ".sln", "x.fsproj", "x.cs", "sln"}),
+                         ["a.sln", "b.csproj", "x.fsproj"])
+        self.assertEqual(hp.matched_manifests(ruby, {"Gemfile", "g.gemspec", "Gemfile.bak"}), ["Gemfile", "g.gemspec"])
+        python = hp.STACK_PROFILES[0]
+        self.assertEqual(hp.matched_manifests(python, {"uv.lock", "x.toml"}), ["uv.lock"])
+        self.assertEqual(hp.matched_manifests(hp.STACK_PROFILES[-1], {"a"}), [])
+
+    def test_detect_stack_profiles_tier2_and_subdirs(self) -> None:
+        cases: list[tuple[set[str], list[str]]] = [
+            ({"pom.xml"}, ["jvm"]), ({"gradlew"}, ["jvm"]), ({"build.gradle.kts"}, ["jvm"]),
+            ({"App.sln"}, ["dotnet"]), ({"src/App.csproj"}, ["dotnet"]), ({"a/b/App.csproj"}, ["generic"]),
+            ({"x.gemspec"}, ["ruby"]), ({"composer.lock"}, ["php"]), ({"mix.exs"}, ["elixir"]),
+            ({"CMakeLists.txt", "meson.build"}, ["cpp"]), ({"backend/uv.lock", "frontend/pnpm-lock.yaml"},
+                                                            ["python", "js_ts"]),
+            ({"tests/package.json", ".tools/go.mod", "vendor/Cargo.toml"}, ["generic"]),
+        ]
+        for files, expected in cases:
+            with self.subTest(files=files):
+                self.assertEqual(hp.detect_stack_profiles([], files), expected)
+        self.assertEqual(hp.detect_stack_profiles(["jvm", "cpp", "elixir", "php", "dotnet"], set()),
+                         ["jvm", "dotnet", "php", "elixir", "cpp"])
+
+    def test_tier2_capabilities(self) -> None:
+        manifests = {"pom_xml": "<artifactId>SpotBugs-maven</artifactId> checkstyle jqwik PITEST ktlint",
+                     "dotnet_proj": '<PackageReference Include="FsCheck" />',
+                     "dotnet_tools": '{"tools": {"dotnet-stryker": {}}}', "gemfile": "gem 'rubocop'",
+                     "composer_json": {"require-dev": {"phpstan/phpstan": "^1", "vimeo/psalm": "5"},
+                                       "require": {"infection/infection": "1"}},
+                     "mix_exs": "{:credo, \"~> 1.7\"}, {:dialyxir, \"~> 1.4\"}"}
+        out = hp.detect_capabilities(set(), manifests=manifests, stack_profiles=list(hp.TIER2_STACKS),
+                                     which=_which_none)
+        names = {c: [e["name"] for e in entries] for c, entries in out.items()}
+        self.assertEqual(names["code_health_tools"], ["checkstyle", "credo", "ktlint", "rubocop", "spotbugs"])
+        self.assertEqual(names["typecheckers"], ["dialyzer", "phpstan", "psalm"])
+        self.assertEqual(names["property_frameworks"], ["fscheck", "jqwik"])
+        self.assertEqual(names["mutation_tools"], ["infection", "pitest", "stryker-net"])
+        self.assertTrue(all(not e["installed"] for entries in out.values() for e in entries))
+        none = hp.detect_capabilities(set(), manifests={"pom_xml": "x", "mix_exs": "credo"},
+                                      stack_profiles=list(hp.TIER2_STACKS), which=_which_none)
+        self.assertEqual(none, _empty_caps())
+        files = {".clang-tidy", "cppcheck.cfg", ".editorconfig", "phpstan.neon", ".rubocop.yml", ".credo.exs"}
+        local = hp.detect_capabilities(files, manifests={}, stack_profiles=list(hp.TIER2_STACKS), which=_which_none,
+                                       local_installs=["vendor/bin/infection"])
+        self.assertEqual([e["name"] for e in local["code_health_tools"]],
+                         ["clang-tidy", "cppcheck", "credo", "dotnet-format", "rubocop"])
+        self.assertEqual([(e["name"], e["configured"], e["installed"]) for e in local["mutation_tools"]],
+                         [("infection", False, True)])
+        self.assertIn("vendor/bin/phpstan", hp.LOCAL_INSTALL_PATHS)
+        self.assertFalse(hp._mentions(("a",), "x")({}))
+        self.assertTrue(hp._mentions(("a", "b"), "x")({"b": "aXa"}))
+
+    def test_dependency_names_composer(self) -> None:
+        self.assertEqual(hp._dependency_names({"composer_json": {"require": {"PHP": "^8"},
+                                                                 "require-dev": {"Vimeo/Psalm": "5"}}}),
+                         {"php", "vimeo/psalm"})
+        self.assertEqual(hp._dependency_names({"composer_json": {"require": ["x"]}}), {"x"})
+
+
+class TestHarnessProfilesStackCommandsHardening(unittest.TestCase):
+    def test_tier2_commands(self) -> None:
+        cases: list[tuple[str, set[str], dict[str, list[str]]]] = [
+            ("jvm", {"pom.xml"}, {"setup": [], "build": ["mvn -B -DskipTests package"], "test": ["mvn -B test"],
+                                  "lint": []}),
+            ("jvm", {"pom.xml", "mvnw"}, {"setup": [], "build": ["./mvnw -B -DskipTests package"],
+                                          "test": ["./mvnw -B test"], "lint": []}),
+            ("jvm", {"build.gradle", "gradlew"}, {"setup": [], "build": ["./gradlew assemble"],
+                                                  "test": ["./gradlew test"], "lint": []}),
+            ("jvm", {"build.gradle.kts"}, {"setup": [], "build": ["gradle assemble"], "test": ["gradle test"],
+                                           "lint": []}),
+            ("dotnet", {"a.sln"}, {"setup": ["dotnet restore"], "build": ["dotnet build"], "test": ["dotnet test"],
+                                   "lint": ["dotnet format --verify-no-changes"]}),
+            ("ruby", {"Gemfile"}, {"setup": ["bundle install"], "build": [], "test": ["bundle exec rake test"],
+                                   "lint": []}),
+            ("ruby", {"x.gemspec", ".rspec", ".rubocop.yml"},
+             {"setup": [], "build": [], "test": ["bundle exec rspec"], "lint": ["bundle exec rubocop"]}),
+            ("php", {"composer.json"}, {"setup": ["composer install"], "build": [], "test": [], "lint": []}),
+            ("php", {"composer.json", "phpunit.xml.dist"},
+             {"setup": ["composer install"], "build": [], "test": ["vendor/bin/phpunit"], "lint": []}),
+            ("elixir", {"mix.exs"}, {"setup": ["mix deps.get"], "build": ["mix compile"], "test": ["mix test"],
+                                     "lint": ["mix format --check-formatted"]}),
+            ("cpp", {"CMakeLists.txt", "meson.build"},
+             {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build --output-on-failure"], "lint": []}),
+            ("cpp", {"meson.build"}, {"setup": ["meson setup build"], "build": ["meson compile -C build"],
+                                      "test": ["meson test -C build"], "lint": []}),
+            ("go", {"go.mod"}, {"setup": [], "build": ["go build ./..."], "test": ["go test ./..."], "lint": []}),
+            ("rust", {"Cargo.toml"}, {"setup": [], "build": ["cargo build"], "test": ["cargo test"], "lint": []}),
+        ]
+        for stack, names, expected in cases:
+            with self.subTest(stack=stack, names=names):
+                self.assertEqual(hp.stack_commands(stack, names), expected)
+        for stack, names in (("jvm", {"Gemfile"}), ("generic", {"x"}), ("nope", {"pom.xml"}), ("ruby", set())):
+            with self.subTest(stack=stack):
+                self.assertEqual(hp.stack_commands(stack, names), {})
+
+    def test_python_and_node_commands(self) -> None:
+        self.assertEqual(hp.stack_commands("python", {"uv.lock"}),
+                         {"setup": ["uv sync"], "build": ["python3 -W error -m compileall -q ."], "test": [],
+                          "lint": []})
+        self.assertEqual(hp.stack_commands("python", {"requirements.txt", "conftest.py"})["test"], ["python3 -m pytest -q"])
+        self.assertEqual(hp.stack_commands("python", {"setup.cfg", "pytest.ini"})["setup"], [])
+        pyproject = {"project": {"dependencies": ["pytest>=8"]}}
+        self.assertEqual(hp.stack_commands("python", {"pyproject.toml"}, {"pyproject.toml": pyproject})["test"],
+                         ["python3 -m pytest -q"])
+        self.assertEqual(hp.stack_commands("js_ts", {"yarn.lock"}),
+                         {"setup": ["yarn install --frozen-lockfile"], "build": [], "test": [], "lint": []})
+        pkg = {"scripts": {"test": "vitest", "lint": "eslint"}, "packageManager": "pnpm@9"}
+        self.assertEqual(hp.stack_commands("js_ts", {"package.json"}, {"package.json": pkg}),
+                         {"setup": ["pnpm install"], "build": [], "test": ["pnpm test"], "lint": ["pnpm run lint"]})
+        self.assertEqual(hp.stack_commands("js_ts", {"package.json"}, {"package.json": {"scripts": ["build"]}})["build"],
+                         [])
+
+    def test_declared_tier2_tools_and_test_dirs(self) -> None:
+        self.assertEqual(hp.TEST_DIR_MARKERS, ("tests/", "spec/"))
+        self.assertEqual(hp.STACK_DOC_NAMES, ("package.json", "pyproject.toml", "Gemfile", "composer.json", "mix.exs"))
+        files = {"tests/a.py", "spec/x", "a/tests/b", "atests/x", "a/spec", "b/spec/c/d"}
+        self.assertEqual(hp.dir_markers(files, ""), {"tests/", "spec/"})
+        self.assertEqual(hp.dir_markers(files, "a"), {"tests/"})
+        self.assertEqual(hp.dir_markers(files, "b"), {"spec/"})
+        self.assertEqual(hp.dir_markers(files, "c"), set())
+        self.assertEqual(hp._doc_text({"a": "x", "b": 3}, "a"), "x")
+        self.assertEqual(hp._doc_text({"a": "x", "b": 3}, "b"), "")
+        ruby = [
+            ({"Gemfile"}, "gem 'rspec-rails'\n  gem \"RuboCop\", require: false\n", "bundle exec rspec",
+             ["bundle exec rubocop"]),
+            ({"Gemfile"}, "gem('rspec')\n", "bundle exec rspec", []),
+            ({"Gemfile", "spec/"}, None, "bundle exec rspec", []),
+            ({"Gemfile"}, "gem 'rake'\n# gem 'rspec'\nx gem 'rspec'\ngem 'rspecx'\ngem 'rubocops'\n",
+             "bundle exec rake test", []),
+            ({"Gemfile"}, 7, "bundle exec rake test", []),
+        ]
+        for names, gemfile, test, lint in ruby:
+            with self.subTest(gemfile=gemfile):
+                out = hp.stack_commands("ruby", names, {"Gemfile": gemfile})
+                self.assertEqual((out["test"], out["lint"]), ([test], lint))
+        php = [
+            ({}, {"require-dev": {"phpstan/phpstan": "^1", "phpunit/phpunit": "^10"}}, ["vendor/bin/phpunit"],
+             ["vendor/bin/phpstan analyse"]),
+            ({}, {"require": {"PHPUnit/PHPUnit": "^10"}}, ["vendor/bin/phpunit"], []),
+            ({"phpstan.neon"}, None, [], ["vendor/bin/phpstan analyse"]),
+            ({"phpstan.neon.dist"}, ["x"], [], ["vendor/bin/phpstan analyse"]),
+            ({"phpstan.dist.neon"}, {}, [], ["vendor/bin/phpstan analyse"]),
+            ({"phpstan.yml"}, {"require": {"phpstan/extension": "1"}}, [], []),
+        ]
+        for extra, composer, test, lint in php:
+            with self.subTest(composer=composer, extra=extra):
+                out = hp.stack_commands("php", {"composer.json", *extra}, {"composer.json": composer})
+                self.assertEqual((out["test"], out["lint"]), (test, lint))
+        mix = "defp deps, do: [{:credo, \"~> 1.7\"}]"
+        for names, text, lint in (({"mix.exs"}, mix, ["mix format --check-formatted", "mix credo"]),
+                                  ({"mix.exs", ".credo.exs"}, None, ["mix format --check-formatted", "mix credo"]),
+                                  ({"mix.exs"}, "credo", ["mix format --check-formatted"])):
+            with self.subTest(mix=text):
+                self.assertEqual(hp.stack_commands("elixir", names, {"mix.exs": text})["lint"], lint)
+        self.assertEqual(hp.stack_commands("python", {"pyproject.toml", "tests/"})["test"],
+                         ["python3 -m unittest discover -s tests -q"])
+        self.assertEqual(hp.stack_commands("python", {"requirements.txt", "conftest.py", "tests/"})["test"], ["python3 -m pytest -q"])
+        self.assertEqual(hp.stack_commands("python", {"pyproject.toml", "spec/"})["test"], [])
+
+    def test_posix_quote_and_safe_subdir(self) -> None:
+        self.assertEqual(hp.posix_quote("apps/web-1.2_x@y+z"), "apps/web-1.2_x@y+z")
+        self.assertEqual(hp.posix_quote("my app"), "'my app'")
+        self.assertEqual(hp.posix_quote("it's"), "'it'\"'\"'s'")
+        self.assertEqual(hp.posix_quote("$(rm -rf /)"), "'$(rm -rf /)'")
+        self.assertEqual(hp.posix_quote(""), "''")
+        for ok in ("backend", "apps/web", "my app"):
+            self.assertEqual(hp._safe_subdir(ok), ok)
+        for bad in ("", " a", "a/", "./a", "../a", "a/../b", "/abs", "a\\b", "a\nb", "a*", ".hidden", "a/.git", "-rf",
+                    "a/-x", "tests", "tests/x", "x/node_modules", "vendor", None, 3):
+            self.assertIsNone(hp._safe_subdir(bad), bad)
+        self.assertEqual(hp._safe_subdir("pkgs/tests"), "pkgs/tests")
+
+    def test_dir_names(self) -> None:
+        files = {"a/b/x", "a/b/y/z", "a/bc/q", "a/b"}
+        self.assertEqual(hp._dir_names(files, "a/b"), {"x"})
+        self.assertEqual(hp._dir_names(files, "zz"), set())
+
+
+class TestHarnessProfilesSubdirPolyglotHardening(unittest.TestCase):
+    def test_split_folder_repository(self) -> None:
+        files = {"README.md", "backend/uv.lock", "backend/pyproject.toml", "backend/app.py", "frontend/pnpm-lock.yaml",
+                 "frontend/package.json", "api/go.mod", "docs/index.md", "tests/package.json", ".github/go.mod"}
+        docs = {"frontend/package.json": {"scripts": {"build": "vite", "test": "vitest"}},
+                "backend/pyproject.toml": {"dependency-groups": {"dev": ["pytest"]}}}
+        out = hp.detect_subdir_polyglot(files, (), docs)
+        self.assertEqual([e["dir"] for e in out], ["api", "backend", "frontend"])
+        self.assertEqual(out[0], {"dir": "api", "stack_profiles": ["go"], "manifests": ["api/go.mod"],
+                                  "commands": {"setup": [], "build": ["cd api && go build ./..."],
+                                               "test": ["cd api && go test ./..."], "lint": []}})
+        self.assertEqual(out[1]["commands"], {"setup": ["cd backend && uv sync"],
+                                              "build": ["cd backend && python3 -W error -m compileall -q ."],
+                                              "test": ["cd backend && python3 -m pytest -q"], "lint": []})
+        self.assertEqual(out[1]["manifests"], ["backend/pyproject.toml", "backend/uv.lock"])
+        self.assertEqual(out[2]["commands"]["setup"], ["cd frontend && pnpm install --frozen-lockfile"])
+        self.assertEqual(out[2]["commands"]["build"], ["cd frontend && pnpm run build"])
+
+    def test_subproject_test_dir_and_stack_docs(self) -> None:
+        files = {"pyproject.toml", "api/pyproject.toml", "api/tests/test_a.py", "rb/Gemfile", "rb/Gemfile.lock"}
+        out = hp.detect_subdir_polyglot(files, (), {"rb/Gemfile": "gem 'rspec'\n"})
+        self.assertEqual([e["dir"] for e in out], ["rb"])
+        self.assertEqual(out[0]["commands"]["test"], ["cd rb && bundle exec rspec"])
+        out = hp.detect_subdir_polyglot(files | {"api/uv.lock"})
+        self.assertEqual(out[0]["commands"]["test"], ["cd api && python3 -m unittest discover -s tests -q"])
+        self.assertEqual(out[0]["manifests"], ["api/pyproject.toml", "api/uv.lock"])
+
+    def test_root_stack_needs_own_lockfile(self) -> None:
+        root = {"package.json", "pnpm-lock.yaml"}
+        self.assertEqual(hp.detect_subdir_polyglot(root | {"web/package.json"}), [])
+        out = hp.detect_subdir_polyglot(root | {"web/package.json", "web/yarn.lock"})
+        self.assertEqual([(e["dir"], e["commands"]["setup"]) for e in out],
+                         [("web", ["cd web && yarn install --frozen-lockfile"])])
+        self.assertEqual(hp.detect_subdir_polyglot({"docs/notes.md", "pyproject.toml"}), [])
+        self.assertEqual([e["dir"] for e in hp.detect_subdir_polyglot({"pyproject.toml", "ui/package.json"})], ["ui"])
+
+    def test_workspaces_and_unsafe_names(self) -> None:
+        files = {"package.json", "services/api/go.mod", "services/api/main.go", "my app/mix.exs", "x\ny/go.mod"}
+        out = hp.detect_subdir_polyglot(files, ["services/api", "../escape", "services/api", "-x", None])
+        self.assertEqual([e["dir"] for e in out], ["my app", "services/api"])
+        self.assertEqual(out[0]["commands"]["test"], ["cd 'my app' && mix test"])
+        self.assertEqual(out[1]["commands"]["build"], ["cd services/api && go build ./..."])
+        self.assertEqual(hp.detect_subdir_polyglot(files, ["services"]), out[:1])
+
+    def test_cap(self) -> None:
+        files = {f"d{i:02d}/go.mod" for i in range(hp.MAX_POLYGLOT_DIRS + 3)}
+        out = hp.detect_subdir_polyglot(files)
+        self.assertEqual(len(out), hp.MAX_POLYGLOT_DIRS)
+        self.assertEqual(out[-1]["dir"], f"d{hp.MAX_POLYGLOT_DIRS - 1:02d}")
+
+
+class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
+    def test_helpers(self) -> None:
+        self.assertEqual(hp._ci_lines(None), [])
+        self.assertEqual(len(hp._ci_lines("x\n" * (hp.MAX_CI_LINES + 5))), hp.MAX_CI_LINES)
+        self.assertEqual(hp._indent("   a "), 3)
+        self.assertEqual(hp._indent("\ta"), 0)
+        for raw, expected in (('"a b"', "a b"), ("'x'", "x"), ('"', '"'), ("'a\"", "'a\""), (" plain ", "plain"),
+                              ('" s "', "s"), ("''", "")):
+            self.assertEqual(hp._unquote(raw), expected, raw)
+        self.assertEqual(hp._fold(["a", "b", "", "  keep", "c", ""]), ["a b", "  keep", "c"])
+        self.assertEqual(hp._fold([]), [])
+        self.assertEqual(hp._shell_commands(["a \\", "  b", "", "# c", "set -e", "echo x", "x ${{ y }}", "z \\"]),
+                         ["a b", "z"])
+        self.assertEqual(hp._shell_commands(["setup.sh", "true", "make"]), ["setup.sh", "make"])
+        self.assertEqual(hp._joined_lines(["a \\", " b ", "c"]), ["a b", "c", ""])
+
+    def test_shell_working_directory(self) -> None:
+        sc = hp._shell_commands
+        self.assertEqual(sc(["cd backend", "make verify", "cd api/", "pytest", "# c", "echo x"]),
+                         ["cd backend && make verify", "cd backend/api && pytest"])
+        self.assertEqual(sc(["make"], "x y"), ["cd 'x y' && make"])
+        self.assertEqual(sc(["iffy", "cdk deploy", "abcd x", "format-cd x", "x${{ y }}", "fix"]),
+                         ["iffy", "cdk deploy", "abcd x", "format-cd x", "fix"])
+        stops = ["cd ..", "cd", "cd -", "cd ~/x", "cd /abs", "cd $DIR", "cd 'my dir'", "cd .git",
+                 "cd backend # c", "cd backend && make", "pushd x", "popd", "(cd x; make)", "{ make; }", "if x; then",
+                 "for x in a; do", "while true; do", "until x; do", "case x in", "select x in a", "function f",
+                 "make && cd x", "echo `cd x`", "x;cd y", "a|cd b", "$(cd x)", "x\tcd",
+                 "cat <<EOF", "cat > f <<-'E'", "x <<< y", "echo $((1<<2))", "echo \"a", "echo 'a"]
+        for stop in stops:
+            with self.subTest(stop=stop):
+                self.assertEqual(sc(["make a", stop, "make b"]), ["make a"])
+                self.assertEqual(sc(["cd backend", stop, "make b"]), [])
+        self.assertEqual(sc(["cd backend", "cd ../x", "make"]), [])
+        self.assertEqual(sc(["cd tests", "make"]), [])
+        self.assertEqual(sc(["cd backend", "cd tests", "make"]), ["cd backend/tests && make"])
+        self.assertEqual(sc(["cd backend", "make"], "web"), ["cd web/backend && make"])
+
+    def test_scoped_directory_and_command_body(self) -> None:
+        for cwd, target, expected in (("", "backend", "backend"), ("backend", "api", "backend/api"),
+                                      ("", "backend/", "backend"), ("", "/", None), ("", "..", None), ("a", "..", None),
+                                      ("", "$X", None), ("", "-", None), ("", "node_modules", None), ("", ".git", None),
+                                      ("", "a*", None), ("", "a b", None), ("", "", None), ("a", "-x", None)):
+            with self.subTest(cwd=cwd, target=target):
+                self.assertEqual(hp.scoped_directory(cwd, target), expected)
+        for command, expected in (("make", "make"), ("cd backend && make test", "make test"),
+                                  ("cd backend\t&&\tmake test", "make test"), ("cd ../x && make", None),
+                                  ("cd $X && make", None), ("cd a &&make", "cd a &&make"), ("cd a && ", "cd a && "),
+                                  ("cd a && b\nc", "b\nc"), (" cd a && b", " cd a && b")):
+            with self.subTest(command=command):
+                self.assertEqual(hp.scoped_command_body(command), expected)
+
+    def test_step_range_and_workdir(self) -> None:
+        lines = ["steps:", "  - name: a", "    # c", "", "    working-directory: backend", "    run: |",
+                 "      make", "  - run: x", "    working-directory: ../up", "  - working-directory: web",
+                 "    with:", "      - item", "    run: y", "  - run: z", "other: 1"]
+        self.assertEqual(hp._step_range(lines, 5, 4), range(1, 7))
+        self.assertEqual(hp._step_range(lines, 7, 4), range(7, 9))
+        self.assertEqual(hp._step_range(lines, 12, 4), range(9, 13))
+        self.assertEqual(hp._step_range(lines, 13, 4), range(13, 14))
+        self.assertEqual(hp._step_range(["run: a"], 0, 0), range(0, 1))
+        self.assertEqual(hp._step_workdir(lines, 5, 4), (4, "backend"))
+        self.assertEqual(hp._step_workdir(lines, 7, 4), (8, ""))
+        self.assertEqual(hp._step_workdir(lines, 12, 4), (9, "web"))
+        self.assertEqual(hp._step_workdir(lines, 13, 4), (None, ""))
+        self.assertEqual(hp._step_workdir(["- run: a", "    working-directory: b"], 0, 2), (None, ""))
+        self.assertTrue(hp._step_item("  - a", 4))
+        self.assertFalse(hp._step_item("    - a", 4))
+        self.assertFalse(hp._step_item("  a", 4))
+        self.assertTrue(hp._outside_step("  a", 4))
+        self.assertFalse(hp._outside_step("  # a", 4))
+        self.assertFalse(hp._outside_step("    a", 4))
+        self.assertFalse(hp._outside_step("   ", 4))
+        self.assertEqual(hp._key_col("    - - run: x"), 8)
+
+    def test_workflow_working_directory(self) -> None:
+        text = (
+            "jobs:\n  t:\n    steps:\n      - name: a\n        working-directory: backend\n        run: |\n"
+            "          make verify\n      - run: make lint\n        working-directory: \"web\"\n"
+            "      - working-directory: ${{ matrix.dir }}\n        run: make bad\n      - run: make root\n"
+            "      - run: |\n          cd backend\n          make verify\n          cd ..\n          make after\n"
+            "steps:\n- run: x\n  working-directory: a\n- run: y\n"
+        )
+        self.assertEqual(hp.extract_workflow_run_commands(text),
+                         ["cd backend && make verify", "cd web && make lint", "make root", "cd a && x", "y"])
+        for wrapper in ("defaults:\n  run:\n    working-directory: backend\n",
+                        "defaults: {run: {working-directory: backend}}\n",
+                        "      - uses: a/b@v1\n        with:\n          working-directory: x\n"):
+            with self.subTest(wrapper=wrapper):
+                self.assertEqual(hp.extract_workflow_run_commands(wrapper + "      - run: make test\n"), [])
+        out = ["a"]
+        hp._extend_unique(out, ["b", "a", "b", "c"])
+        self.assertEqual(out, ["a", "b", "c"])
+
+    def test_block_scalar(self) -> None:
+        lines = ["    a", "", "      b", "  c", "    d"]
+        self.assertEqual(hp._block_scalar(lines, 0, 2, False), (["a", "", "  b"], 3))
+        self.assertEqual(hp._block_scalar(lines, 0, 1, False), (["a", "", "  b"], 3))
+        self.assertEqual(hp._block_scalar(lines, 4, 3, False), (["d"], 5))
+        self.assertEqual(hp._block_scalar(lines, 4, 4, False), ([], 4))
+        self.assertEqual(hp._block_scalar(["  x", "  y", "", "  z"], 0, 0, True), (["x y", "z"], 4))
+        self.assertEqual(hp._scalar_or_block(["  q"], 0, "'v'", 0), (["v"], 0))
+        self.assertEqual(hp._scalar_or_block(["  q"], 0, "|-", 0), (["q"], 1))
+        for header in ("|", "|-", "|+", ">", ">-", ">+", "|2", "|2-", "|-2", "> # c"):
+            self.assertIsNotNone(hp._BLOCK_HEADER_RE.fullmatch(header), header)
+        for header in ("|x", "||", "| x", "|0", ">--"):
+            self.assertIsNone(hp._BLOCK_HEADER_RE.fullmatch(header), header)
+
+    def test_workflow_run_commands(self) -> None:
+        text = (
+            "jobs:\n  t:\n    steps:\n      - run: echo hi\n      - run: \"pytest -q\"\n"
+            "      - name: m\n        run: |\n          set -e\n          npm run lint \\\n            --fix\n\n"
+            "          python3 -m unittest\n      - run: >-\n          cargo\n          test\n\n          go vet ./...\n"
+            "      - run: ${{ x }}\n      - run: |+ # c\n          tsc --noEmit\n    prerun: no\n"
+            "      - run: pytest -q\n"
+        )
+        self.assertEqual(hp.extract_workflow_run_commands(text),
+                         ["pytest -q", "npm run lint --fix", "python3 -m unittest", "cargo test", "go vet ./...",
+                          "tsc --noEmit"])
+        self.assertEqual(hp.extract_workflow_run_commands(None), [])
+        self.assertEqual(hp.extract_workflow_run_commands("run:\nrun:x\n  run: |\n"), [])
+        capped = "x\n" * (hp.MAX_CI_LINES - 1) + "- run: make test\n"
+        self.assertEqual(hp.extract_workflow_run_commands(capped), ["make test"])
+        self.assertEqual(hp.extract_workflow_run_commands("x\n" + capped), [])
+
+    def test_gitlab_ci_commands(self) -> None:
+        text = (
+            "before_script:\n  - bundle install\ntest:\n  script:\n    - bundle exec rspec\n    # note\n"
+            "    - \"mix test\"\n    - |\n      cmake --build build\n      ctest\n    -\n  after_script:\n"
+            "    - curl x\nlint:\n  script: vendor/bin/phpstan analyse\nflow:\n  script: [make lint, \"go test\"]\n"
+            "blk:\n  script: >\n    dotnet\n    test\nodd:\n  script:\n  - cargo clippy\n  variables: {}\n"
+            "c:\n  script: # comment\n    - ruff check .\nend:\n  script:\n    - a\nz: 1\n"
+        )
+        self.assertEqual(hp.extract_gitlab_ci_commands(text),
+                         ["bundle exec rspec", "mix test", "cmake --build build", "ctest", "vendor/bin/phpstan analyse",
+                          "make lint", "go test", "dotnet test", "cargo clippy", "ruff check .", "a"])
+        self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nafter_script: make\n"), [])
+        self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nt:\n  script: make test\n"),
+                         ["make test"])
+        for before in ("before_script:\n  - cd backend\n", "d:\n  before_script: pushd x\n",
+                       "d:\n  before_script:\n    - |\n      make\n      cd x\n"):
+            with self.subTest(before=before):
+                self.assertEqual(hp.extract_gitlab_ci_commands(before + "t:\n  script: make test\n"), [])
+                self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script: make test\n" + before), [])
+        self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script:\n    - cd backend\n    - make verify\n"),
+                         ["cd backend && make verify"])
+        self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script: [unclosed\n"), [])
+        self.assertEqual(hp._gitlab_sequence(["  - a", "  - b", " x", "  - c"], 0, 2), (["a", "b"], 2))
+        self.assertEqual(hp._gitlab_sequence(["    - a", "  k: v"], 0, 2), (["a"], 1))
+        self.assertEqual(hp._gitlab_sequence(["    - a", "      more", "    - b"], 0, 2), (["a", "b"], 3))
+
+    def test_justfile_targets(self) -> None:
+        text = ("set shell := [\"bash\", \"-c\"]\nalias t := test\nexport FOO := \"1\"\nv := \"1\"\nx:=\"y\"\n# c\n"
+                "build:\n    cargo build\ntest filter=\"\": build\n    cargo test\n_helper:\n    echo\n[private]\n\n"
+                "secret:\n  echo\n@lint:\n    clippy\n[group('ci')]\ncheck: lint\nbuild:\n  again\n  indented:\n")
+        self.assertEqual(hp.extract_justfile_targets(text), ["build", "test", "lint", "check"])
+        self.assertEqual(hp.extract_justfile_targets(None), [])
+        self.assertEqual(hp.extract_justfile_targets("a:\n"), ["a"])
+        self.assertEqual(hp._just_recipe("mod foo:"), None)
+        self.assertEqual(hp._just_recipe("import: x"), None)
+        self.assertEqual(hp._just_recipe("9x:"), None)
+        self.assertEqual(hp._just_recipe("a-b_c arg:"), "a-b_c")
+
+    def test_file_routes(self) -> None:
+        files = ["app/api/users/[id]/route.ts", "src/app/(marketing)/about/route.js", "apps/web/app/@modal/x/route.mjs",
+                 "pages/api/index.ts", "pages/api/v1/users/[id].ts", "pages/api/_util.ts", "pages/index.tsx",
+                 "src/routes/(app)/items/[id]/+server.js", "src/routes/x/+page.svelte", "tests/app/a/route.ts",
+                 "app/_private/route.ts", "app/x/route.py", "README", "src/routes/a/+server.py", "pages/api/x.cjs",
+                 "web/src/routes/+server.ts", "app/b/route.test.ts", "spec/pages/api/s.ts", "app/c/route.cjs",
+                 "pages/api/readme.md", "src/lib/+server.ts", "lib/routes/+server.ts", "pages/x/api/y.ts"]
+        self.assertEqual(hp.discover_file_routes(files), {
+            "ANY /api/users/[id]": "app/api/users/[id]/route.ts", "ANY /c": "app/c/route.cjs",
+            "ANY /x": "apps/web/app/@modal/x/route.mjs", "ANY /api": "pages/api/index.ts",
+            "ANY /api/v1/users/[id]": "pages/api/v1/users/[id].ts", "ANY /api/x": "pages/api/x.cjs",
+            "ANY /about": "src/app/(marketing)/about/route.js", "ANY /items/[id]": "src/routes/(app)/items/[id]/+server.js",
+            "ANY /": "web/src/routes/+server.ts"})
+        self.assertEqual(hp.discover_file_routes(["app/route.ts", "src/routes/+server.ts"]), {"ANY /": "app/route.ts"})
+        self.assertEqual(hp._url(["(g)", "@s", "a", "(b"]), "/a/(b")
+        self.assertIsNone(hp._next_pages_route(["pages", "api"], "api", "ts"))
+        self.assertIsNone(hp._svelte_route(["src", "routes"], "+server", "ts"))
+
+
+class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
+    def test_tier2_hooks(self) -> None:
+        self.assertEqual(hp._tier2_hooks({}, ["python", "generic"]), [])
+        hooks = hp._tier2_hooks({}, list(hp.TIER2_STACKS))
+        self.assertEqual([h["name"] for h in hooks],
+                         ["lint-jvm", "property-tests-jvm", "format-dotnet", "property-tests-dotnet", "lint-ruby",
+                          "typecheck-php", "lint-elixir", "typecheck-elixir", "lint-cpp"])
+        self.assertTrue(all(h["optional"] for h in hooks))
+        self.assertEqual(hooks[0]["command"], "mvn -B checkstyle:check")
+        caps = {"code_health_tools": [{"name": "checkstyle", "configured": True, "installed": True, "command": "c1"},
+                                      {"name": "rubocop", "configured": False, "installed": True, "command": "r1"},
+                                      {"name": "cppcheck", "configured": True, "installed": False, "command": None}]}
+        hooks = {h["name"]: h for h in hp._tier2_hooks({"capabilities": caps}, ["jvm", "ruby", "cpp"])}
+        self.assertEqual(hooks["lint-jvm"]["command"], "c1")
+        self.assertIn("make it required", hooks["lint-jvm"]["description"])
+        self.assertEqual(hooks["lint-ruby"]["command"], "bundle exec rubocop")
+        self.assertNotIn("make it required", hooks["lint-ruby"]["description"])
+        self.assertEqual(hooks["lint-cpp"]["command"], "cppcheck --error-exitcode=1 --quiet .")
+
+    def test_scaffold_tier2(self) -> None:
+        hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": ["php"]})
+        self.assertEqual([h["name"] for h in hooks],
+                         ["architecture", "property-tests", "typecheck-php", "code-health", "mutation"])
+        self.assertEqual(planned, {})
+        self.assertTrue(all(h["optional"] for h in hooks))
+        self.assertEqual(hooks[-1]["command"], "vendor/bin/infection")
+        go = hp.scaffold_hooks_for_profile({"stack_profiles": ["go", "elixir"]})[0]
+        self.assertEqual([h["name"] for h in go][:5],
+                         ["go-vet", "architecture-go", "property-tests-go", "lint-elixir", "typecheck-elixir"])
+        for stack, command in (("jvm", "mvn -B org.pitest:pitest-maven:mutationCoverage"),
+                               ("dotnet", "dotnet stryker"), ("ruby", hp._placeholder("mutation"))):
+            self.assertEqual(hp.scaffold_hooks_for_profile({"stack_profiles": [stack]})[0][-1]["command"], command)
+
+
+class TestHarnessSchemaTier2LanguagesHardening(unittest.TestCase):
+    def test_lang_by_ext_and_scan_exts(self) -> None:
+        expected = {".java": "jvm", ".kt": "jvm", ".kts": "jvm", ".cs": "dotnet", ".fs": "dotnet", ".php": "php",
+                    ".ex": "elixir", ".exs": "elixir", ".c": "cpp", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp",
+                    ".h": "cpp", ".hpp": "cpp", ".rb": "ruby", ".py": "python"}
+        for ext, lang in expected.items():
+            self.assertEqual(hs.LANG_BY_EXT[ext], lang, ext)
+        self.assertTrue({".java", ".kt", ".kts"} <= hs.SCAN_EXTS)
+        self.assertFalse({".cs", ".php", ".c"} & hs.SCAN_EXTS)
+        self.assertTrue(hs.SCAN_EXTS <= hs.SOURCE_EXTS)
+        self.assertTrue(set(hs.LANG_BY_EXT) <= hs.SOURCE_EXTS)
+
+
+if __name__ == "__main__":
+    unittest.main()
