@@ -215,7 +215,7 @@ def public_error(text: str, hidden: tuple[str, ...]) -> str:
 
 def _inventory(holdout_dir: Optional[str | Path], unit: Optional[str]
                ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
-    """``(holdout_scenarios, hidden)``: the read-only prose inventory, or ``None`` (unclassified, so Exploratory Checks is
+    """``(holdout_scenarios, hidden)``: the read-only prose inventory, or ``None`` (unclassified, so Exploratory Checks are
     required) without a directory or when the unit scope or the walk fails. ``ValueError`` on an invalid directory."""
     if holdout_dir is None:
         return None, ()

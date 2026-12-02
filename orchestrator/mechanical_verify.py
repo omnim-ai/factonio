@@ -304,7 +304,7 @@ def run_mechanical_verify(
     pr_gate_fn: Any = None,
     unit: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Mechanical Verification: the synchronous, zero-LLM, fail-closed Mechanical Verification before any AI Verification card.
+    """Mechanical Verification: the synchronous, zero-LLM, fail-closed gate before any AI Verification card.
 
     Resolves the target (``pr_number`` XOR ``branch`` + full ``head_sha``), the effective ``rigor`` and the
     ``gate_verify_on_ci`` CI pre-gate policy. A PR target's actual base branch always comes from live PR metadata
