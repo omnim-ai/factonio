@@ -536,7 +536,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests"),
-    **_domain("repos", "close_archive", "generated_drift_restack", "merge_method_and_ask_defaults",
+    **_domain("repos", "close_archive", "generated_drift_restack", "local_and_ghes_repos", "merge_method_and_ask_defaults",
               "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "repos_facade", "stacked_prs", "worktree_audit"),
     **_domain("setup", "profile_and_models"),
