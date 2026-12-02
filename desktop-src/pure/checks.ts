@@ -179,11 +179,17 @@ function rawMechanicalCheckTokens(la: Wire, harnessPresent: boolean): Mechanical
   return ordered(found)
 }
 
+// A raw Mechanical Checks object listing failed sub-checks (or a malformed list) fails closed whatever its status.
+const mechanicalChecksStatus = (v: unknown) => {
+  const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, 'failed_sub_checks') ? v.failed_sub_checks : []
+  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 ? statusOf(v) : 'fail'
+}
+
 /** The failing non-hook Harness sub-checks of a failing receipt: GET /cards `mechanical_checks_failed`, else the raw
  *  /trail `mechanical_checks` object; an older backend's bare status yields none. Malformed input reads `other`. */
 export function mechanicalCheckFailedTokens(wire: Wire): MechanicalCheckFailureToken[] {
   const g = canonicalWire(wire)
-  if (statusOf(g.mechanical_checks) !== 'fail') return []
+  if (mechanicalChecksStatus(g.mechanical_checks) !== 'fail') return []
   const failed = g.mechanical_checks_failed
   if (failed != null) return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ['other']
   return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : []
@@ -252,7 +258,7 @@ function normalizeGate(wire: Wire, decisionId: unknown) {
     ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
-    harness: statusOf(g.mechanical_checks),
+    harness: mechanicalChecksStatus(g.mechanical_checks),
     ...harnessCounts(g, counts),
     ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
@@ -321,10 +327,11 @@ function gateReason(n: NormalizedGate, status: string, harness: CheckGroupState,
   return [null, null]
 }
 
-// Without a Harness only the Harness check group is skipped: a failing or pending receipt (or GitHub CI)
-// still holds the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
-function noHarnessStatus(status: string, ciState: string) {
+// Without a Harness only the Harness check group is skipped: a failing or pending receipt, failing Mechanical
+// Checks (or GitHub CI) still hold the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
+function noHarnessStatus(status: string, ciState: string, harness: unknown) {
   if (status !== 'pass' && status !== 'skipped') return status
+  if (harness === 'fail') return 'fail'
   return ciState === 'fail' || ciState === 'pending' ? ciState : 'skipped'
 }
 
@@ -338,7 +345,7 @@ function harnessBoundStatus(status: string, harness: unknown) {
 function unitCheckStatus(n: NormalizedGate, ciState: string) {
   if (n.live) return 'running'
   const status = checkStatus(n.status, 'pending')
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness)
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState, n.harness) : harnessBoundStatus(status, n.harness)
 }
 
 // A failing Harness whose hooks all passed (a non-hook sub-check failed) carries no ratio: never a red `N/N`.

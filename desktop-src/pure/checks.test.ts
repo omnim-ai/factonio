@@ -290,6 +290,23 @@ describe('non-hook Harness failures', () => {
     expect(fail({ mechanical_checks_failed: ['cqs'] }).reason).toBe('Read-only probe failed')
     expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail', mechanical_checks_failed: ['cqs_ok', 'toString'] })).toEqual(['other'])
   })
+  test('failed_sub_checks fail closed beside contradictory passing flags (raw /trail rows)', () => {
+    const { read_only_probes_ok: _, ...legacy } = ALL_OK
+    const pass = (extra: unknown, present: unknown = true, probe: G = { read_only_probes_ok: true }, key = 'mechanical_checks'): G =>
+      ({ [key]: { ...legacy, ...probe, status: 'pass', ok: true, failed_sub_checks: extra }, harness_present: present })
+    expect(mechanicalCheckFailedTokens(pass(['cqs']))).toEqual(['read_only_probes'])
+    expect(mechanicalCheckFailedTokens(pass(['read_only_probes']))).toEqual(['read_only_probes'])
+    expect(mechanicalCheckFailedTokens(pass(['cqs'], true, { cqs_ok: true }, 'local_layer_a'))).toEqual(['read_only_probes'])
+    expect(mechanicalCheckFailedTokens(pass(['cqs'], false))).toEqual(['other'])
+    expect(mechanicalCheckFailedTokens(pass(null))).toEqual(['other'])
+    expect(mechanicalCheckFailedTokens(pass([]))).toEqual([])
+    expect(mechanicalCheckFailedTokens({ mechanical_checks: Object.assign(Object.create({ failed_sub_checks: ['cqs'] }), { status: 'pass' }), harness_present: true })).toEqual([])
+    const { mechanical_checks: _m, ...bare } = gate()
+    const resolve = (ev: G) => ok(resolveUnitMechanicalVerification(PR, null, [trailRow({ ...bare, ...ev, status: 'pass', ok: true })]))
+    expect(resolve(pass(['cqs'], true, { cqs_ok: true }, 'local_layer_a'))).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'fail' }, reason: 'Read-only probe failed' })
+    expect(resolve(pass(['cqs'], false))).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'skipped' }, reason: 'Non-hook Harness check failed' })
+    expect(resolve(pass([]))).toMatchObject({ status: 'pass', blocked: false, harness: { state: 'pass' } })
+  })
   test('all hooks passed: Failed with the non-hook cause, never N/N', () => {
     const r = fail({ mechanical_checks_failed: ['read_only_probes'] })
     expect(r).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'fail', n: null }, lead: 'AI checks held', reason: 'Read-only probe failed' })

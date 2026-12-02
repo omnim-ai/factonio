@@ -461,6 +461,38 @@ class TestHistoricalTrailRows(unittest.TestCase):
                     self.assertEqual((got["status"], got["mechanical_checks_failed"]), (status, tokens), pr)
             self.assertNotIn("cqs", json.dumps(gates))
 
+    def test_failed_sub_checks_fail_closed_beside_contradictory_passing_flags(self):
+        from factonio import formal_verification as fv
+        from factonio import trail
+
+        def receipt(pr: int, present: bool, extra: Any, probe_key: str = "read_only_probes_ok") -> dict[str, Any]:
+            row = _receipt(pr_number=pr)
+            checks = {k: v for k, v in row["mechanical_checks"].items() if k != "read_only_probes_ok"}
+            return {**row, "status": "pass", "ok": True, "harness_present": present,
+                    "mechanical_checks": {**checks, "status": "pass", "ok": True, probe_key: True, "failed_sub_checks": extra}}
+
+        cases = {1: (receipt(1, True, ["cqs"], "cqs_ok"), ["read_only_probes"]),
+                 2: (receipt(2, True, ["cqs"]), ["read_only_probes"]),
+                 3: (receipt(3, True, ["read_only_probes"]), ["read_only_probes"]),
+                 4: (receipt(4, False, ["cqs"]), ["other"]), 5: (receipt(5, True, None), ["other"])}
+        with isolated_hermes_home():
+            for pr, (row, _) in cases.items():
+                self.assertFalse(fv.validate_mechanical_verify_receipt(
+                    row, target_mode="pr", head_sha=SHA, pr_number=pr, base_branch="main")[0], pr)
+                _log_receipt(trail, row)
+                _log_legacy(trail, {**row, "pr_number": pr + 10})
+            _log_receipt(trail, receipt(6, True, []))
+            client = _client(_load_plugin_api("factonio_test_mv_cards_failed_sub_checks"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+        for pr, (_, tokens) in cases.items():
+            for got in (gates[pr], gates[pr + 10]):
+                self.assertEqual((got["status"], got["ok"], got["mechanical_checks"], got["mechanical_checks_failed"]),
+                                 ("fail", False, "fail", tokens), pr)
+        clean = gates[6]
+        self.assertEqual((clean["status"], clean["ok"], clean["mechanical_checks"], clean["mechanical_checks_failed"]),
+                         ("pass", True, "pass", []))
+
     def test_canonical_key_presence_wins_over_a_legacy_block(self):
         from factonio import trail
 

@@ -746,6 +746,14 @@ def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
     return canonical_or_legacy(ev, "mechanical_checks", "local_layer_a")
 
 
+def _mechanical_checks_status(local: Mapping[str, Any]) -> Optional[str]:
+    """The block's status, failed closed when it carries a non-empty or malformed ``failed_sub_checks`` (as the
+    receipt validator rejects it) even beside a contradictory ``pass``."""
+    if local.get("failed_sub_checks", []) != []:
+        return "fail"
+    return _status_of(local)
+
+
 # Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
 # ``cqs_ok`` / ``cqs`` are historical `trail.db` names of the read-only probes flag, read only.
 _MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
@@ -787,7 +795,7 @@ def _mechanical_checks_failed(ev: Mapping[str, Any]) -> list[str]:
 
     Unknown or malformed sub-checks fail closed to ``"other"``; raw keys never reach the public summary."""
     local = _as_mapping(_mechanical_checks(ev))
-    if _status_of(local) != "fail":
+    if _mechanical_checks_status(local) != "fail":
         return []
     failed = set(mechanical_check_failed_flags(local))
     if "ran" in failed:
@@ -891,7 +899,7 @@ def _consistent_status(status: Any, mechanical_checks: Optional[str], harness_pr
 
 
 def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
-    mechanical_checks = _status_of(_mechanical_checks(ev))
+    mechanical_checks = _mechanical_checks_status(_as_mapping(_mechanical_checks(ev)))
     status = _consistent_status(ev["status"], mechanical_checks, ev.get("harness_present"))
     raw_ci = ev.get("ci_gate")
     ci: Mapping[str, Any] = raw_ci if isinstance(raw_ci, Mapping) else {}

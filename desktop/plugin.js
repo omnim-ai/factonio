@@ -2006,9 +2006,13 @@ function rawMechanicalCheckTokens(la, harnessPresent) {
       found.add("other");
   return ordered(found);
 }
+var mechanicalChecksStatus = (v) => {
+  const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, "failed_sub_checks") ? v.failed_sub_checks : [];
+  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 ? statusOf(v) : "fail";
+};
 function mechanicalCheckFailedTokens(wire) {
   const g = canonicalWire(wire);
-  if (statusOf(g.mechanical_checks) !== "fail")
+  if (mechanicalChecksStatus(g.mechanical_checks) !== "fail")
     return [];
   const failed = g.mechanical_checks_failed;
   if (failed != null)
@@ -2070,7 +2074,7 @@ function normalizeGate(wire, decisionId) {
     ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
-    harness: statusOf(g.mechanical_checks),
+    harness: mechanicalChecksStatus(g.mechanical_checks),
     ...harnessCounts(g, counts),
     ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
@@ -2130,9 +2134,11 @@ function gateReason(n, status, harness, formal, ci) {
     return ["No Harness in this repository", "AI checks run directly"];
   return [null, null];
 }
-function noHarnessStatus(status, ciState) {
+function noHarnessStatus(status, ciState, harness) {
   if (status !== "pass" && status !== "skipped")
     return status;
+  if (harness === "fail")
+    return "fail";
   return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
 }
 function harnessBoundStatus(status, harness) {
@@ -2145,7 +2151,7 @@ function unitCheckStatus(n, ciState) {
   if (n.live)
     return "running";
   const status = checkStatus(n.status, "pending");
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness);
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState, n.harness) : harnessBoundStatus(status, n.harness);
 }
 var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "pending" && !n.live || state === "fail" && n.harnessPassed >= n.harnessTotal;
 function harnessCheckGroup(n, fastPath) {
