@@ -300,7 +300,7 @@ class TestArchiveWorkstream(_Base):
         with contextlib.closing(sqlite3.connect(_board())) as conn:
             events = conn.execute("SELECT task_id, payload FROM task_events WHERE kind = 'archived' ORDER BY task_id").fetchall()
         self.assertEqual([e[0] for e in events], ["t_def", "t_imp", "t_rdy", "t_vd"])
-        self.assertEqual(json.loads(events[0][1]), {"reason": "archive_workstream", "actor": "cli"})
+        self.assertEqual({e[1] for e in events}, {None}, "Hermes archive_task: reason/actor live in trail.db")
         rows = _rows("archive_workstream")
         self.assertEqual(len(rows), 1)
         row = rows[0]
@@ -338,7 +338,7 @@ class TestArchiveWorkstream(_Base):
         row = _rows("archive_workstream")[-1]
         self.assertEqual((row["result"], row["evidence"]["running_card_ids"]), ("refused", ["t_r"]))
 
-    def test_card_turning_running_mid_flight_refuses_inside_the_write_transaction(self):
+    def test_card_turning_running_after_preflight_refuses_before_any_archive(self):
         from factonio.repos import archive_workstream, close_archive
 
         _seed([("t_a", "[implement] a", WS, "ready", _pr(21)), ("t_b", "[implement] b", WS, "done", _pr(22))])
@@ -373,17 +373,40 @@ class TestArchiveWorkstream(_Base):
         self.assertEqual(_digest(board), before)
         self.assertEqual(_rows("archive_workstream"), [])
 
-    def test_atomic_helper_never_creates_db_and_clears_claim_columns(self):
-        from factonio.repos.close_archive import _archive_cards_atomic
+    def test_card_turning_running_between_archive_task_calls_is_never_archived(self):
+        from hermes_cli import kanban_db
+
+        from factonio.repos import archive_workstream
+
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[implement] b", WS, "ready", _pr(22))])
+        real, calls = kanban_db.archive_task, []
+
+        def claim_sibling_then_archive(conn: sqlite3.Connection, tid: str, **kw: Any) -> bool:
+            calls.append(tid)
+            with contextlib.closing(sqlite3.connect(_board())) as other, other:
+                other.execute("UPDATE tasks SET status = 'running', claim_lock = 'l', worker_pid = 4242 WHERE id = 't_b'")
+            return real(conn, tid, **kw)
+
+        with mock.patch.object(kanban_db, "archive_task", side_effect=claim_sibling_then_archive):
+            res = archive_workstream(WS)
+        self.assertEqual(calls, ["t_a"], "archive_task is never called for the concurrently claimed card")
+        self.assertEqual((res["ok"], res["refused"], res["running_card_ids"]), (False, True, ["t_b"]))
+        self.assertEqual((res["archived_card_ids"], res["archived_count"]), (["t_a"], 1))
+        self.assertEqual(_statuses(), {"t_a": "archived", "t_b": "running"})
+        with contextlib.closing(sqlite3.connect(_board())) as conn:
+            self.assertEqual(conn.execute("SELECT worker_pid FROM tasks WHERE id = 't_b'").fetchone(), (4242,))
+
+    def test_archive_helper_never_creates_db_and_clears_claim_columns(self):
+        from factonio.repos.close_archive import _archive_cards
 
         board = _board()
-        out = _archive_cards_atomic(board, tenant=WS, card_tenants=None, reason="r", actor="a")
+        out = _archive_cards(board, tenant=WS, card_tenants=None)
         self.assertEqual((out["archived_card_ids"], out["refused"]), ([], False))
         self.assertFalse(board.exists())
         _seed([("t_a", "[implement] a", WS, "blocked", None)])
         with contextlib.closing(sqlite3.connect(board)) as conn, conn:
             conn.execute("UPDATE tasks SET claim_lock = 'x', claim_expires = 5, worker_pid = 9 WHERE id = 't_a'")
-        out = _archive_cards_atomic(board, tenant=None, card_tenants={"t_a": WS, "t_missing": WS}, reason="r", actor="a")
+        out = _archive_cards(board, tenant=None, card_tenants={"t_a": WS, "t_missing": WS})
         self.assertEqual(out["archived_card_ids"], ["t_a"])
         with contextlib.closing(sqlite3.connect(board)) as conn:
             row = conn.execute("SELECT status, claim_lock, claim_expires, worker_pid FROM tasks WHERE id = 't_a'").fetchone()
