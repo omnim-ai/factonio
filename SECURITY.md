@@ -22,7 +22,7 @@ Fixes are applied to `main` and the latest release. Older versions do not receiv
 
 In scope:
 
-- Plugin runtime and orchestration (`__init__.py`, `agent_tools.py`, `commands.py`, `config.py`, `orchestrator.py`, `profile_setup.py`, `repos/`, `watchdog.py`, `metrics.py`)
+- Plugin runtime and orchestration (`__init__.py`, `agent_tools.py`, `commands.py`, `config.py`, `orchestrator/`, `profile_setup.py`, `repos/`, `watchdog.py`, `metrics.py`)
 - Bundled phase skills (`skills/*/SKILL.md`)
 - Dashboard FastAPI router (`dashboard/plugin_api.py`)
 - Hermes Desktop UI module (`desktop/plugin.js`)

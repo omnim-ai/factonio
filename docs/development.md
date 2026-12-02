@@ -15,7 +15,17 @@ git_cli.py                   Layer 0 `git` / `gh` subprocess seam (`run_git`, `r
 store_kanban.py              Layer 0 read-only `kanban.db` access: path resolution, `mode=ro` opener, chunked `IN (...)` queries, card/run loaders
 verification.py              Layer 2 pure core (zero I/O imports): phase classification, panel/arena/mode stamps, card targets, panel consensus, local-branch verification
 config.py                    Layer 1 settings (atomic, locked `save_settings`), durable repos.json store (atomic writes + flock), phase model & design resolution
-orchestrator.py              Workstream lifecycle, Kanban DAG creation, holdout/ isolation, session notify+wake subscriptions
+orchestrator/                Workstream lifecycle, Kanban DAG creation, holdout/ isolation, session notify+wake subscriptions; `__init__.py` is the facade and seam home
+  common.py                  `facade()` call-time seam resolver, mode / delivery / gap contracts, Unit stamp helpers
+  contracts.py               Build Card verification-contract and bug-repro discovery, validation and rendering
+  guards.py                  Read-only Workstream closure projection and Unit Retry budget guards
+  start.py                   Phase 1 Workstream start: Define / Investigate / direct Build Cards, recall, start summaries
+  design.py                  Phase 1b Design Card spawning
+  build.py                   Phase 2 Build Card spawning (including stacked Units)
+  verify_cards.py            Verify target validation, Code Check / Behavior Check card bodies, verification mode sections
+  phase3a.py                 Phase 3a Deterministic Verification Gate (local Layer A + CI pre-gate, receipts)
+  verify.py                  Phase 3b Verify orchestration: standard Verify pairs and high-rigor panels
+  panel.py                   High-rigor panel consensus evaluation and Workstream status
 arena.py                     Opt-in Arena: cross-vendor Define/Design candidate fan-out, dependent judge, read-only progress
 profile_setup.py             Dedicated headless `factonio` profile initializer and `doctor` diagnostics
 harness/                     Repository-local `.factonio/` Harness (facade `__init__.py` re-exports the public API and owns every patch seam)
@@ -85,6 +95,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_glossary_read_compat.py  Canonical + legacy glossary read-compat, Unit / Retry / Workstream closure, `max_retries` alias and GLOSSARY.md copy on every surface
   test_declarative_adapters.py  `CommandSpec` (20 CLI subcommands) and `ToolSpec` (17 agent tools) registries, `--json` parity, patch seams
   test_repos_facade.py       `repos/` facade re-exports and patch seams
+  test_orchestrator_facade.py  `orchestrator/` facade re-exports, legacy aliases, line bounds, call-time seams, alternate package roots
   test_trail_package.py      `trail/` facade re-exports, seams, standalone `-S` import
   test_unified_trail_recording.py  Domain-owned `pr_gate` / `merge_pr` / `harness_audit` rows: CLI / tool / API parity, zero duplicates
   test_dashboard_identity_and_settings.py  Canonical Dashboard package identity, `_kanban_db()`, atomic `save_settings`
@@ -214,7 +225,7 @@ Verify runs in two stages (see [docs/architecture.md](architecture.md)): the zer
 `pyproject.toml` is the only lint and type-check configuration; CI, the `.factonio/` hooks and local runs all invoke the tools without extra arguments:
 
 - **Ruff:** `select = ["E9", "F", "B", "C901"]` with `[tool.ruff.lint.mccabe] max-complexity = 10`. The only per-file ignore is `B008` in `dashboard/plugin_api.py` (FastAPI `Query(...)` / `Depends(...)` defaults). Split a function that exceeds the threshold into private helpers instead of adding `# noqa`.
-- **mypy:** `[tool.mypy] files` covers 100% of the production plugin (all 17 top-level modules, including `__init__.py`, `agent_tools.py`, `arena.py`, `eval_skills.py` and `issues.py`, and the `dashboard/`, `harness/`, `metrics/`, `repos/` and `trail/` subpackages) plus every script under `tools/` (the `"tools"` directory entry, including `tools/capture_readme_media.py`): 23 entries, 52 source files, with `check_untyped_defs`, `warn_unused_ignores`, `warn_redundant_casts` and `explicit_package_bases`. `follow_imports = "silent"` applies only to the remaining unlisted files (`tests/`, `templates/`). `TestQualityFloor` fails when a new production module or subpackage is not listed or `"tools"` is dropped; fix type errors with narrowing or annotations, never with `# type: ignore`.
+- **mypy:** `[tool.mypy] files` covers 100% of the production plugin (all 17 top-level modules, including `__init__.py`, `agent_tools.py`, `arena.py`, `eval_skills.py` and `issues.py`, and the `dashboard/`, `harness/`, `metrics/`, `orchestrator/`, `repos/`, `summaries/` and `trail/` subpackages) plus every script under `tools/` (the `"tools"` directory entry, including `tools/capture_readme_media.py`): 25 entries, 73 source files, with `check_untyped_defs`, `warn_unused_ignores`, `warn_redundant_casts` and `explicit_package_bases`. `follow_imports = "silent"` applies only to the remaining unlisted files (`tests/`, `templates/`). `TestQualityFloor` fails when a new production module or subpackage is not listed or `"tools"` is dropped; fix type errors with narrowing or annotations, never with `# type: ignore`.
 - **Enforcement:** the `Lint & manifest` CI job, the required `ruff-static` and `mypy-core` hooks in `.factonio/harness.json`, and `tests/test_architecture_invariants.py` (`TestQualityFloor`), which fails if the selected rules, the complexity threshold, the per-file ignores or the CI/hook commands are loosened.
 
 ### Running tests against the pinned Hermes Agent commit
