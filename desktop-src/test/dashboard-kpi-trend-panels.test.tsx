@@ -886,7 +886,7 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
 
   test('pipeline flows: rejected Code Check and a short panel reads inconclusive', () => {
     const flows = sidebar().flows
-    expect(flows[WS_DIS]).toBe('Pipeline: Build Done; Deterministic Gate Queued; Code Check Rejected; Behavior Check Queued; Merge Gate Waiting')
+    expect(flows[WS_DIS]).toBe('Pipeline: Build Done; Mechanical Verification Queued; Code Check Rejected; Behavior Check Queued; Merge Gate Waiting')
     // A panel short of expected lanes reads inconclusive (amber), never a silent pass.
     expect(String(flows[WS_MISS])).toContain('Code Check Inconclusive')
   })

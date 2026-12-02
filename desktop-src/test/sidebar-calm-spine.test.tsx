@@ -1,5 +1,5 @@
 // Rendered sidebar Calm Signal Spine v2: stage details open inline beneath their stage, running
-// stages wear a wrapped sweep, the Deterministic Gate stage is a 3-pillar grid with a structured
+// stages wear a wrapped sweep, the Mechanical Verification stage is a 3-pillar grid with a structured
 // breakdown (the blocking pillar holds, validated head SHA), and popover card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted } from './harness'
@@ -81,7 +81,7 @@ function held(unit: HostNode) {
   }))
 }
 
-describe('blocked and pending Deterministic Gate', () => {
+describe('blocked and pending Mechanical Verification', () => {
   const cards = [
     c({ id: 'a1', phase: 'implement', title: '[implement] blocked', pr: pr(85), at: 1 }),
     c({ id: 'b1', phase: 'implement', title: '[implement] waiting', pr: pr(88), at: 2 }),

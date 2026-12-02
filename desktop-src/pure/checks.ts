@@ -275,7 +275,7 @@ function failReason(n: NormalizedGate, harness: PillarState, formal: PillarState
   if (harness.state === 'fail') return harnessFailText(n, harness)
   if (formal.state === 'fail') return formalFailText(n)
   if (ci.state === 'fail') return failedText('GitHub CI', ci.n)
-  return n.harnessFailed.length > 0 ? layerAReason(n) : 'Deterministic Gate failed'
+  return n.harnessFailed.length > 0 ? layerAReason(n) : 'Mechanical Verification failed'
 }
 
 function gateReason(n: NormalizedGate, status: string, harness: PillarState, formal: PillarState, ci: PillarState): [string | null, string | null] {

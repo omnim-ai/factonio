@@ -191,7 +191,7 @@ describe('resolveUnitPhase3a fail reasons', () => {
     expect(fail({ gate_loosening: { loosened: true, findings: [1, 2] } }).reason).toBe('Gate Loosening detected (2 findings)')
     expect(fail({ gate_loosening: { loosened: true, findings: 'abc' } }).reason).toBe('Gate Loosening detected (1 finding)')
     expect(fail({ gate_loosening: { loosened: true, findings: [1] }, counts: { gate_loosening_findings: 4 } }).reason).toBe('Gate Loosening detected (4 findings)')
-    expect(fail({ gate_loosening: { loosened: false, findings: [1] } }).reason).toBe('Deterministic Gate failed')
+    expect(fail({ gate_loosening: { loosened: false, findings: [1] } }).reason).toBe('Mechanical Verification failed')
     expect(fail({ gate_loosening: [] }).reason).toBe('Gate Loosening detected (1 finding)')
     // loosened makes harness fail even on a passing receipt status
     expect(R({ gate_loosening: true }).harness).toEqual({ state: 'fail', n: null, ...T0 })
@@ -208,7 +208,7 @@ describe('resolveUnitPhase3a fail reasons', () => {
     expect(fail({ formal_spec: 'fail', formal_in_sync: 'true' }).reason).toBe('Formal Check out of sync (1 of 1 stale)')
     expect(fail({ ci_gate: { status: 'fail', checks_passed: 2, checks_failed: 1 } }).reason).toBe('GitHub CI failed (2/3 checks passed)')
     expect(fail({ ci_gate: { status: 'fail' } }).reason).toBe('GitHub CI failed')
-    expect(fail({}).reason).toBe('Deterministic Gate failed')
+    expect(fail({}).reason).toBe('Mechanical Verification failed')
   })
 })
 
@@ -305,7 +305,7 @@ describe('non-hook Harness failures', () => {
     expect(nh({})).toMatchObject({ harness: { state: 'skipped', n: null }, reason: 'Verification scripts failed (1/2 passed)' })
     expect(nh({ formal_spec: 'fail', formal_in_sync: true }).reason).toBe('Formal Check failed')
     expect(nh({ ci_gate: { status: 'fail' } }).reason).toBe('GitHub CI failed')
-    expect(nh({ local_layer_a_failed: [] }).reason).toBe('Deterministic Gate failed')
+    expect(nh({ local_layer_a_failed: [] }).reason).toBe('Mechanical Verification failed')
   })
   test('direct callers with an all-passed ratio degrade safely', () => {
     const c = (n: string | null, reason: string | null = null) => checkPillarRows(C({ status: 'fail', blocked: true, harness: H('fail', n), reason }))[0]
