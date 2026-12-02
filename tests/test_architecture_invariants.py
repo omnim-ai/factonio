@@ -288,6 +288,108 @@ class TestSingleSources(unittest.TestCase):
         self.assertEqual(offenders, [], "git/gh argv must be built by git_cli")
 
 
+# Hermes core hygiene: production code uses only public Hermes APIs (`ctx.llm`, public `hermes_cli` functions) and
+# never writes `kanban.db` with raw DML (Hermes's `kanban_db` owns every Kanban state transition).
+HERMES_CORE_PACKAGES = frozenset({"hermes_cli", "hermes_constants", "hermes_yaml", "agent", "tools", "gateway"})
+FORBIDDEN_HERMES_MODULES = frozenset({"agent.auxiliary_client"})
+KANBAN_TABLES = ("tasks", "task_events", "task_runs", "task_comments", "task_links", "kanban_notify_subs")
+_KANBAN_DML = re.compile(
+    r"\b(?:UPDATE(?:\s+OR\s+\w+)?|(?:INSERT|REPLACE)(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM)\s+"
+    rf"(?:{'|'.join(KANBAN_TABLES)})\b", re.IGNORECASE,
+)
+
+
+def _hermes_module_violations(module: str, line: int) -> list[str]:
+    if module.split(".")[0] not in HERMES_CORE_PACKAGES:
+        return []
+    found = [f"{line}: private Hermes module {module}"] if any(_is_private(p) for p in module.split(".")) else []
+    return found + ([f"{line}: forbidden import {module}"] if module in FORBIDDEN_HERMES_MODULES else [])
+
+
+def _hermes_imports(tree: ast.AST) -> tuple[dict[str, str], list[str]]:
+    """``(local alias -> Hermes module or symbol, violations)`` over every absolute import in ``tree``."""
+    aliases: dict[str, str] = {}
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                found += _hermes_module_violations(a.name, node.lineno)
+                aliases[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            found += _hermes_module_violations(node.module, node.lineno)
+            for a in node.names:
+                full = f"{node.module}.{a.name}"
+                found += _hermes_module_violations(full, node.lineno) if not _is_private(a.name) else []
+                if _is_private(a.name) and node.module.split(".")[0] in HERMES_CORE_PACKAGES:
+                    found.append(f"{node.lineno}: private Hermes symbol {full}")
+                aliases[a.asname or a.name] = full
+    return {k: v for k, v in aliases.items() if v.split(".")[0] in HERMES_CORE_PACKAGES}, found
+
+
+def _root_name(node: ast.AST) -> str | None:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _scan_hermes_core_hygiene(source: str) -> list[str]:
+    """Underscore-prefixed Hermes core imports / attribute reads, ``agent.auxiliary_client`` and raw Kanban DML."""
+    tree = ast.parse(source)
+    aliases, found = _hermes_imports(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and _is_private(node.attr) and _root_name(node) in aliases:
+            found.append(f"{node.lineno}: private Hermes attribute {aliases[str(_root_name(node))]}...{node.attr}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in FORBIDDEN_HERMES_MODULES:
+                found.append(f"{node.lineno}: forbidden module string {node.value}")
+            if _KANBAN_DML.search(node.value):
+                found.append(f"{node.lineno}: raw kanban.db DML {node.value.strip()[:60]!r}")
+    return found
+
+
+_HERMES_HYGIENE_VIOLATIONS = (
+    "from agent.auxiliary_task_config import _get_auxiliary_task_config",
+    "def f():\n    from tools.kanban_tools import _maybe_auto_subscribe as sub",
+    "import hermes_cli.kanban_db as kb\nkb._append_event(c, 't', 'x', None)",
+    "from hermes_cli import kanban_db\nkanban_db._end_run(c, 't')",
+    "import hermes_cli.kanban_db\nhermes_cli.kanban_db._write_txn",
+    "from hermes_cli._internal import thing",
+    "from agent.auxiliary_client import call_llm",
+    "import agent.auxiliary_client",
+    "from agent import auxiliary_client",
+    "importlib.import_module('agent.auxiliary_client')",
+    "conn.execute(\"UPDATE tasks SET status = 'archived'\")",
+    "conn.execute('INSERT INTO task_events (task_id) VALUES (?)')",
+    "conn.execute(f'DELETE FROM kanban_notify_subs WHERE task_id = {x}')",
+    "conn.execute('insert or replace into task_runs values (?)')",
+    "conn.execute('UPDATE OR IGNORE task_links SET parent_id = ?')",
+)
+_HERMES_HYGIENE_CLEAN = (
+    "from hermes_cli.config import load_config_readonly",
+    "from hermes_cli import kanban_db\nkanban_db.archive_task(conn, tid)",
+    "from agent.plugin_llm import PluginLlmTrustError",
+    "from .config import _read_aux_slot\nimport os\nos._exit(0)",
+    "obj = helper()\nobj._private\nx = kanban_db.__name__",
+    "conn.execute('SELECT id FROM tasks WHERE status = ?')",
+    "conn.execute('UPDATE summaries SET status = ?')\nconn.execute('INSERT INTO decisions (id) VALUES (?)')",
+    "conn.execute('UPDATE tasks_archive SET x = 1')\ndoc = 'agent.auxiliary_client is retired'",
+)
+
+
+class TestHermesCoreHygiene(unittest.TestCase):
+    def test_production_modules_use_only_public_hermes_apis_and_no_raw_kanban_dml(self):
+        found = {m or "__init__": v for m in MODULES if (v := _scan_hermes_core_hygiene(_source(m)))}
+        self.assertEqual(found, {})
+
+    def test_scanner_flags_every_forbidden_pattern(self):
+        for snippet in _HERMES_HYGIENE_VIOLATIONS:
+            self.assertTrue(_scan_hermes_core_hygiene(snippet), snippet)
+
+    def test_scanner_passes_public_apis_internal_privates_and_other_tables(self):
+        for snippet in _HERMES_HYGIENE_CLEAN:
+            self.assertEqual(_scan_hermes_core_hygiene(snippet), [], snippet)
+
+
 # Strict 5-layer DAG (spec "Shape A"): a module may import only from its own layer or below.
 LAYERS: dict[str, int] = {
     "vocabulary": 0, "validators": 0, "git_cli": 0, "store_kanban": 0,
