@@ -13,6 +13,7 @@ and no verification-tool runs against the live checkout.
 from __future__ import annotations
 
 import ast
+import itertools
 import json
 import re
 import subprocess
@@ -526,7 +527,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core"),
     **_domain("harness", "blackbox_layer_a", "code_health_and_profiles", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mutation_and_sensitivity",
-              "phase3a_setup_command", "verify_harness"),
+              "phase3a_git_edges", "phase3a_setup_command", "verify_harness"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "merged_pr_unit_settlement", "metrics_history", "pre_pr_sequential_unit_folding",
               "recall_and_principles", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness",
@@ -611,15 +612,15 @@ def _check_single_pr_ratchet(counts: dict[str, int], ratchet: dict[str, int], re
     return sorted(found)
 
 
+_SHELL_CALLS = frozenset({"os.system", "os.popen"})
 _PROCESS_CALLS = frozenset({"subprocess.run", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call",
-                            "subprocess.call", "os.system", "os.popen"})
+                            "subprocess.call", *_SHELL_CALLS})
 _FILE_CALLS = frozenset({"Path", "pathlib.Path", "open", "io.open", "os.path.join"})
 LIVE_ROOT_NAMES = frozenset({"PLUGIN_ROOT", "ROOT", "REPO_ROOT"})
 _LIVE_ROOT_STRINGS = frozenset({".", "./"})
 _DOGFOOD_TOOLS = ("mutation_check.py", "formal_trace_check.py")
 _DOGFOOD_MAIN_RECEIVERS = frozenset({"mutation_check", "formal_trace_check", "tool"})
 _ARGV_KEYWORDS = frozenset({"args", "command", "cmd"})
-_SHELL_SEPARATORS = re.compile(r"&&|\|\||[;&|\n]")
 
 
 def _dotted(node: ast.AST) -> str:
@@ -649,12 +650,6 @@ def _argv_nodes(call: ast.Call) -> list[ast.AST]:
     return [*call.args, *(k.value for k in call.keywords if k.arg in _ARGV_KEYWORDS)]
 
 
-def _shell_runs_node(command: str) -> bool:
-    """Some shell segment (split on ``;``, ``&&``, ``||``, ``|``, ``&``, newline) executes ``node``."""
-    heads = (seg.split()[0] for seg in _SHELL_SEPARATORS.split(command) if seg.split())
-    return any(head == "node" or head.endswith("/node") for head in heads)
-
-
 def _is_bundle(text: str) -> bool:
     return text == "plugin.js" or text.endswith("/plugin.js")
 
@@ -674,11 +669,20 @@ def _bundle_path(node: ast.AST) -> bool:
 
 
 def _spawns_node(call: ast.Call) -> bool:
-    """A process call whose argv[0] is ``node`` (or ``.../node``), or a shell string running ``node``."""
+    """An explicit argv whose program, after a leading ``env`` and its ``K=V`` args, is ``node`` / ``.../node``."""
     argv = _arg(call, _ARGV_KEYWORDS)
-    if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts:
-        argv = argv.elts[0]
-    return isinstance(argv, ast.Constant) and isinstance(argv.value, str) and _shell_runs_node(argv.value)
+    elts = argv.elts if isinstance(argv, (ast.List, ast.Tuple)) else [argv]
+    words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None for e in elts]
+    if words[:1] == ["env"]:
+        words = list(itertools.dropwhile(lambda w: w is not None and "=" in w, words[1:]))
+    return bool(words) and isinstance(words[0], str) and (words[0] == "node" or words[0].endswith("/node"))
+
+
+def _shell_process(call: ast.Call) -> bool:
+    """``os.system`` / ``os.popen`` or a ``shell=`` keyword that is not a literal falsy value (fail closed)."""
+    shell = next((k.value for k in call.keywords if k.arg == "shell"), None)
+    return _dotted(call.func) in _SHELL_CALLS or (shell is not None and not (
+        isinstance(shell, ast.Constant) and not shell.value))
 
 
 def _bundle_process(call: ast.Call) -> bool:
@@ -690,11 +694,18 @@ def _bundle_process(call: ast.Call) -> bool:
     return _spawns_node(call) or "PLUGIN_JS" in names or any(_is_bundle(s) for s in _call_strings(call))
 
 
+def _process_violation(call: ast.Call) -> str | None:
+    if _dotted(call.func) in _PROCESS_CALLS and _shell_process(call):
+        return "shell process (pass an explicit argv list, never shell=True / os.system / os.popen)"
+    return "node / plugin.js process" if _bundle_process(call) else None
+
+
 def _scan_desktop_bundle_refs(source: str) -> list[str]:
-    """Lines building a `desktop/plugin.js` path or spawning ``node`` (AST only: plain string data is ignored)."""
+    """Lines building a `desktop/plugin.js` path, spawning ``node`` or running a shell string (AST only: plain
+    string data is ignored)."""
     tree = ast.parse(source)
     found = {f"line {getattr(n, 'lineno', 0)}: desktop/plugin.js path" for n in ast.walk(tree) if _bundle_path(n)}
-    found |= {f"line {c.lineno}: node / plugin.js process" for c in _calls(source) if _bundle_process(c)}
+    found |= {f"line {c.lineno}: {v}" for c in _calls(source) if (v := _process_violation(c))}
     return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
 
 
@@ -849,11 +860,18 @@ _BUNDLE_VIOLATIONS = (
     'subprocess.run(args=["node", "--check", str(js)])',
     'f = open(file="desktop/plugin.js")',
     'subprocess.run("node; echo done", shell=True)',
-    'subprocess.run("echo hi&&node x.js", shell=True)',
-    'subprocess.run(args="true || node -v", shell=True)',
-    'subprocess.run("ls | node -", shell=True)',
-    'subprocess.run("sleep 1 & /usr/local/bin/node x.js", shell=True)',
-    'os.system(command="echo a\\nnode x.js")',
+    'subprocess.run(\'"node" --version\', shell=True)',
+    'subprocess.run("\'node\' --version", shell=True)',
+    'subprocess.run("env node --version", shell=True)',
+    'subprocess.run("echo hi", shell=True)',
+    'subprocess.check_output(["ls"], shell=use_shell)',
+    'subprocess.run("ls", shell=1)',
+    'os.system("node --version")',
+    'os.popen("node --version")',
+    'os.system(command="echo a")',
+    'subprocess.run(["env", "node", "--version"])',
+    'subprocess.run(["env", "FOO=1", "/usr/bin/node", "x.js"])',
+    'subprocess.run(args=("env", "node"))',
 )
 _DOGFOOD_VIOLATIONS = (
     'subprocess.run([sys.executable, "tools/mutation_check.py"])',
@@ -899,8 +917,10 @@ manifest = json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text())
 cfg = PLUGIN_ROOT / ".factonio" / "formal" / "panel_consensus_trace.json"
 shutil.which("npx")
 subprocess.run(["npx", "quint", "--version"])
-subprocess.run("echo node", shell=True)
-subprocess.run(args="echo node; nodemon --version | grep node", shell=True)
+subprocess.run(["echo", "node"])
+subprocess.run(["env", "FOO=1", "echo", "node"], shell=False)
+subprocess.run(["nodemon", "--version"], shell=None)
+self.assertIn("os.system('git show HEAD')", text)
 subprocess.run(args=["git", "log", "node"])
 f = open(file="desktop/README.md")
 unrelated.main([str(ROOT)])
