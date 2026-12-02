@@ -477,7 +477,7 @@ def is_public_hook_name(value: Any) -> bool:
     """A display-safe hook name: non-empty, unpadded, printable UTF-8 text that never looks like a filesystem path.
 
     Fail closed: control and format characters, unpaired surrogates, ``/``, ``\\`` and ``..`` are rejected, so a
-    path such as ``/etc/passwd`` or ``C:\\Windows`` never reaches the Decision Trail or `GET /cards`."""
+    POSIX or Windows filesystem path never reaches the Decision Trail or `GET /cards`."""
     return (is_utf8_text(value) and value != "" and value == value.strip() and value.isprintable()
             and not any(marker in value for marker in ("/", "\\", "..")))
 

@@ -214,7 +214,7 @@ class TestHarnessProfilesStackCommandsHardening(unittest.TestCase):
         self.assertEqual(hp.posix_quote("apps/web-1.2_x@y+z"), "apps/web-1.2_x@y+z")
         self.assertEqual(hp.posix_quote("my app"), "'my app'")
         self.assertEqual(hp.posix_quote("it's"), "'it'\"'\"'s'")
-        self.assertEqual(hp.posix_quote("$(rm -rf /)"), "'$(rm -rf /)'")
+        self.assertEqual(hp.posix_quote("$(echo ok)"), "'$(echo ok)'")
         self.assertEqual(hp.posix_quote(""), "''")
         for ok in ("backend", "apps/web", "my app"):
             self.assertEqual(hp._safe_subdir(ok), ok)

@@ -909,7 +909,7 @@ def _optional_hook_errors(receipt: Mapping[str, Any]) -> list[str]:
 
 def _hook_entry_errors(receipt: Mapping[str, Any]) -> list[str]:
     """``required_hooks`` / ``hook_results`` must be lists of well-formed entries: a public, path-free ``name``
-    (never e.g. ``/etc/passwd``) and a known ``kind``."""
+    (never a filesystem path) and a known ``kind``."""
     errors = []
     for key, valid in (("required_hooks", _valid_required_hook), ("hook_results", _valid_hook_result)):
         raw = receipt.get(key)
