@@ -783,21 +783,23 @@ _GITLAB_RESERVED = frozenset({"stages", "variables", "default", "workflow", "inc
 # Allowlist of CI `run:` commands suitable for black-box Drive verification.
 # A positive allowlist prevents provisioning, package-manager, privileged, and
 # shell-boilerplate steps from leaking into generated verification plans.
+# Each executable name must end at a blank or the end of the text (`(?![^ \t])`, never `\b`): `pytest=1`,
+# `pytest-x` or `pytest:y` is a different word to the shell.
 CI_VERIFY_RE = re.compile(
     r"\A(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)|(?:env(?:\s+-u\s+\S+)*\s+))*"
-    r"(?:pytest\b|"
-    r"python3?(?:\s+-W\s+\S+)*(?:\s+-m\s+(?:pytest|unittest|compileall|mypy|flake8|ruff|black|isort|pylint|doctest)\b|\s+(?:tools|scripts|tests)/)|"
-    r"uv\s+run\b|uvx\b|ruff\b|mypy\b|pyright\b|flake8\b|pylint\b|black\b|isort\b|"
-    r"npm\s+(?:test|run)\b|npx\b|pnpm\s+(?:test|run|exec)\b|yarn\s+(?:test|run)\b|bun\s+(?:test|run|x)\b|"
-    r"node\s+(?:--check|--test)\b|vitest\b|jest\b|playwright\b|eslint\b|tsc\b|prettier\b|"
-    r"cargo\s+(?:test|check|clippy|fmt|build)\b|go\s+(?:test|vet|build)\b|"
-    r"make(?:\s+(?:test|check|lint|verify|build))?\b|just\b|ctest\b|"
-    r"mvn\b|\./mvnw\b|\./gradlew\b|gradle\b|ktlint\b|dotnet\s+(?:test|build|format|stryker)\b|"
-    r"bundle\s+exec\b|rspec\b|rubocop\b|rake\s+(?:test|spec)\b|"
-    r"composer\s+(?:test|validate|run-script|run)\b|vendor/bin/(?:phpunit|phpstan|psalm|infection|pest)\b|"
-    r"phpunit\b|phpstan\b|psalm\b|mix\s+(?:test|format|credo|compile|dialyzer)\b|"
-    r"cmake\s+--build\b|meson\s+(?:test|compile)\b|clang-tidy\b|run-clang-tidy\b|cppcheck\b|shellcheck\b|"
-    r"\./(?:scripts|tools|bin)/)",
+    r"(?:(?:pytest|"
+    r"python3?(?:\s+-W\s+\S+)*\s+-m\s+(?:pytest|unittest|compileall|mypy|flake8|ruff|black|isort|pylint|doctest)|"
+    r"uv\s+run|uvx|ruff|mypy|pyright|flake8|pylint|black|isort|"
+    r"npm\s+(?:test|run)|npx|pnpm\s+(?:test|run|exec)|yarn\s+(?:test|run)|bun\s+(?:test|run|x)|"
+    r"node\s+(?:--check|--test)|vitest|jest|playwright|eslint|tsc|prettier|"
+    r"cargo\s+(?:test|check|clippy|fmt|build)|go\s+(?:test|vet|build)|"
+    r"make(?:\s+(?:test|check|lint|verify|build))?|just|ctest|"
+    r"mvn|\./mvnw|\./gradlew|gradle|ktlint|dotnet\s+(?:test|build|format|stryker)|"
+    r"bundle\s+exec|rspec|rubocop|rake\s+(?:test|spec)|"
+    r"composer\s+(?:test|validate|run-script|run)|vendor/bin/(?:phpunit|phpstan|psalm|infection|pest)|"
+    r"phpunit|phpstan|psalm|mix\s+(?:test|format|credo|compile|dialyzer)|"
+    r"cmake\s+--build|meson\s+(?:test|compile)|clang-tidy|run-clang-tidy|cppcheck|shellcheck)(?![^ \t])|"
+    r"python3?(?:\s+-W\s+\S+)*\s+(?:tools|scripts|tests)/|\./(?:scripts|tools|bin)/)",
     re.IGNORECASE,
 )
 # Strict positive allowlist of the flat lines a multiline CI block may carry besides `CI_VERIFY_RE` commands and
@@ -814,6 +816,7 @@ _SCOPED_RE = re.compile(r"cd[ \t]+(\S+)[ \t]+&&[ \t]+(\S.*)", re.DOTALL)
 # Multiline CI text is read only as flat one-command lines: any grouping / function / redirection / pipeline / list /
 # expansion metacharacter, or a control / definition / exit first word, ends the block (fail closed, no shell parser).
 _SHELL_METACHARS = frozenset("{}()<>;&|`$")
+_UNLITERAL_HEAD_CHARS = frozenset("='\"\\")
 _SHELL_STOP_WORDS = frozenset({
     "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function",
     "trap", "eval", "exec", "alias", "source", ".", "exit", "return", "env"})
@@ -874,15 +877,17 @@ def scoped_command_body(command: str) -> Optional[str]:
 
 
 def _flat_command(command: str) -> bool:
-    """``command`` is one flat simple command: closed quotes, no `_SHELL_METACHARS` and no `_SHELL_STOP_WORDS`
-    first word."""
+    """``command`` is one flat simple command: closed quotes, no `_SHELL_METACHARS`, and a literal first word (no
+    ``=`` assignment prefix, quote or ``\\`` escape, so the regex sees the word the shell runs) outside
+    `_SHELL_STOP_WORDS`."""
     if _SHELL_METACHARS.intersection(command):
         return False
     try:
         words = shlex.split(command)
     except ValueError:
         return False
-    return words[0] not in _SHELL_STOP_WORDS
+    head = command.split()[0]
+    return not _UNLITERAL_HEAD_CHARS.intersection(head) and words[0] not in _SHELL_STOP_WORDS
 
 
 def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:

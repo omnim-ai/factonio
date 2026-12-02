@@ -293,14 +293,15 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
                 "python3 -m pip install -U pip", "npm ci", "npm install", "pnpm install --frozen-lockfile",
                 "yarn install", "bundle install", "composer install", "go mod download", "cargo fetch",
                 "dotnet restore", "mix deps.get", "poetry install", "mvn dependency:resolve", "gradle dependencies",
-                "pytest -q", "go test ./...", "A=1 pytest", "ruff check .", "rubocop"]
+                "pytest -q", "go test ./...", "ruff check .", "rubocop"]
         self.assertEqual(hp._shell_commands([*kept, "make"]), [*kept, "make"])
         stops = ["set -n", "set -v", "set --", "set", "set -e -n", "set -en", "set -o noexec", "set -o pipefailx",
                  "set -eo", "set -o", "set -ef", "set +e", "sets -e", "set -e x", "echoes x", "false", "true", ":",
                  "printf x", "export A=1", "shopt -s globstar", "ulimit -n 1", "unknown_guard_cmd", "setup.sh",
                  "uv syncx", "uv", "pip", "pip installer", "npm cix", "pnpm installx", "python -m pipx install",
                  "go mod downloads", "cargo fetchx", "mix deps.getx", "mix depsxget", "yarn installx",
-                 "composer installx", "dotnet restored", "makes", "xpytest"]
+                 "composer installx", "dotnet restored", "makes", "xpytest", "A=1 pytest", "pytest=1 cd x",
+                 "pytest=1", "pytest-x", "pytest:y", "pytest/y", 'py""test -q', "'pytest' -q", "\\cd x"]
         for stop in stops:
             with self.subTest(stop=stop):
                 self.assertEqual(hp._shell_commands(["make a", stop, "make b"]), ["make a"])

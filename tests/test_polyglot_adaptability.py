@@ -497,6 +497,22 @@ class TestCiMultilineShellText(unittest.TestCase):
                     self.assertEqual((ci_code, ci_stdout), (ci_exit, ""))
                     self.assertEqual((drive, outputs), ([], []))
 
+    def test_assignment_or_quoted_first_word_ends_the_block(self) -> None:
+        """``pytest=1 cd backend`` is an assignment before the ``cd`` / ``.`` / ``set`` / ``exit`` builtin the shell
+        really runs, and ``py""test`` is an obfuscated name: none may count as a verification command that lets the
+        next line reach Drive from the wrong directory or from dead code."""
+        suites = {"tools/verify.py": "print('ROOT_SUITE')\n", "backend/tools/verify.py": "raise SystemExit('BACKEND_FAIL')\n",
+                  "ci/enter.sh": "cd backend\n"}
+        for first, ci_exit in (("pytest=1 cd backend", 1), ("pytest=1 . ci/enter.sh", 1), ("pytest=1 set -n", 0),
+                               ("pytest=1 exit 0", 0), ('py""test -q', None)):
+            script = f"{first}\npython3 tools/verify.py\n"
+            for ci, files in _ci_files(script).items():
+                with self.subTest(first=first, ci=ci):
+                    drive, outputs, ci_stdout, ci_code = _verify_drive({**suites, **files}, script)
+                    if ci_exit is not None:
+                        self.assertEqual((ci_code, ci_stdout), (ci_exit, ""))
+                    self.assertEqual((drive, outputs), ([], []))
+
 
 class TestCiCommandExtraction(unittest.TestCase):
     def test_multiline_github_gitlab_and_justfile(self) -> None:
