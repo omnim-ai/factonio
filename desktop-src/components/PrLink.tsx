@@ -29,10 +29,12 @@ export interface ModeBadge {
   reportExists?: boolean | null
 }
 
-export function ModePill({ mode }: { mode: ModeBadge | null | undefined }) {
+// `quiet` renders the borderless muted label of the sidebar Workstream header, so the status badge
+// owns the badge channel there; the Card drawer keeps the default pill.
+export function ModePill({ mode, quiet }: { mode: ModeBadge | null | undefined; quiet?: boolean }) {
   const kind = mode?.kind
   if (!kind || !BADGED_MODES.has(kind)) return null
-  return <span className="fc-sb-mode" data-mode={kind} title={MODE_TITLE[kind]}>
+  return <span className={quiet ? 'fc-sb-mode fc-sb-mode--quiet' : 'fc-sb-mode'} data-mode={kind} title={MODE_TITLE[kind]}>
     <Icon key="i" name={MODE_GLYPH[kind]} size={10} />
     {kind}
   </span>

@@ -3,9 +3,8 @@ import { useEffect, useRef } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { Icon } from '../../components/Icons'
 import { ModePill } from '../../components/PrLink'
-import { BADGED_MODES } from '../../pure/constants'
 import type { workstreamMode } from '../../pure/panels'
-import type { initiativeBadge } from '../../pure/sidebar'
+import type { CollapsedProgress, CollapsedStatus, CollapsedWorkstreamView } from '../../pure/sidebar'
 import type { AttentionSubtitle } from '../../pure/summaries'
 import { archiveErrorText } from '../../pure/workstreams'
 import type { ApiError } from '../../types/domain'
@@ -89,7 +88,7 @@ export function AttentionSubtitleLine({ id, sub, onToggle }: { id: string; sub: 
     }}>{sub.text}</p>
 }
 
-type HeaderProps = { ws: HeaderWorkstream; open: boolean; bodyId: string; badge: ReturnType<typeof initiativeBadge>; mode: HeaderMode; unitCount: number; onToggle: () => void; archive: ArchiveTrigger | null; displayName?: string | null; subtitle?: AttentionSubtitle | null }
+type HeaderProps = { ws: HeaderWorkstream; open: boolean; bodyId: string; view: CollapsedWorkstreamView; mode: HeaderMode; onToggle: () => void; archive: ArchiveTrigger | null; displayName?: string | null; subtitle?: AttentionSubtitle | null }
 
 // The raw tenant slug (and repository) stays in the tooltip after a human-readable name.
 function headerTitle(ws: HeaderWorkstream, displayName: string | null | undefined) {
@@ -97,29 +96,64 @@ function headerTitle(ws: HeaderWorkstream, displayName: string | null | undefine
   return displayName ? `${displayName} · ${raw}` : raw
 }
 
-function headerTags({ open, badge, mode, unitCount }: HeaderProps) {
-  const badged = !!mode.kind && BADGED_MODES.has(mode.kind)
-  return [
-    badged ? <ModePill key="m" mode={mode} /> : null,
-    badge && !open ? <span key="b" className="fc-sb-badge" data-tone={badge.tone}>{badge.text}</span> : null,
-    unitCount ? <span key="n" className="fc-sb-ws-count" title={`${unitCount} ${unitCount === 1 ? 'unit' : 'units'}`}>{`${unitCount}u`}</span> : null
-  ]
+function statusBadge({ text, tone }: CollapsedStatus) {
+  return <span key="b" className="fc-sb-badge" data-tone={tone}>
+    {[tone === 'run' ? <span key="d" className="fc-sb-sdot" aria-hidden="true" /> : null, text]}
+  </span>
 }
 
+function progressBar(p: CollapsedProgress) {
+  return p.barMode === 'segments'
+    ? <span key="bar" className="fc-sb-ws-segs" aria-hidden="true">{p.segments.map((s, i) => <span key={i} className="fc-sb-ws-seg" data-tone={s.tone} title={s.label} />)}</span>
+    : <span key="bar" className="fc-sb-ws-bar-cont" aria-hidden="true"><span className="fc-sb-ws-bar-fill" style={{ width: `${p.pct}%` }} /></span>
+}
+
+function progressGroup(p: CollapsedProgress) {
+  return <span key="l" className="fc-sb-ws-prog">
+    {[
+      progressBar(p),
+      <span key="f" className="fc-sb-ws-frac" data-all-done={p.allDone ? 'true' : 'false'} title={`${p.doneUnits} of ${p.totalUnits} ${p.totalUnits === 1 ? 'unit' : 'units'} done`}>
+        {[<b key="d">{String(p.doneUnits)}</b>, `/${p.totalUnits}`, <span key="w" className="fc-sb-ws-unit-word">{` ${p.totalUnits === 1 ? 'unit' : 'units'}`}</span>]}
+      </span>
+    ]}
+  </span>
+}
+
+// Row 2 (collapsed only): unit progress or framing copy, then the live breakdown and the quiet mode label.
+function signalRow({ progress, note }: CollapsedWorkstreamView, mode: HeaderMode) {
+  return <span key="r2" className="fc-sb-ws-r2">
+    {[
+      progress.totalUnits > 0 ? progressGroup(progress) : <span key="l" className="fc-sb-ws-phase-note">{note}</span>,
+      <span key="r" className="fc-sb-ws-r2-right">
+        {[progress.breakdown ? <span key="k" className="fc-sb-ws-breakdown">{progress.breakdown}</span> : null, <ModePill key="m" mode={mode} quiet />]}
+      </span>
+    ]}
+  </span>
+}
+
+// One Home Per Fact: expanded, Row 1 keeps chevron, title and the quiet mode label; collapsed, it adds
+// the status badge and Row 2 carries progress and mode.
 function headerToggle(p: HeaderProps, subId: string) {
   const { ws, open, displayName } = p
   return <button key="tg" type="button" className="fc-sb-ws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} aria-controls={p.bodyId} aria-describedby={p.subtitle ? subId : undefined} title={headerTitle(ws, displayName)} onClick={p.onToggle}>
     {[
-      <Icon key="c" name="chev" className="fc-sb-chev" />,
-      <span key="l" className="fc-sb-ws-label" data-human-name={displayName ? 'true' : undefined}>{displayName || ws.name.slug}</span>,
-      ...headerTags(p)
+      <span key="r1" className="fc-sb-ws-r1">
+        {[
+          <Icon key="c" name="chev" className="fc-sb-chev" />,
+          <span key="l" className="fc-sb-ws-label" data-human-name={displayName ? 'true' : undefined}>{displayName || ws.name.slug}</span>,
+          open ? <ModePill key="m" mode={p.mode} quiet /> : statusBadge(p.view.status)
+        ]}
+      </span>,
+      open ? null : signalRow(p.view, p.mode)
     ]}
   </button>
 }
 
-// Chevron, title (the human-readable name when ready; raw slug in the tooltip), a mode tag for
-// non-feature workstreams, the unit count (`Nu`), the folded attention badge and the Archive
-// trigger (non-running workstreams only); a collapsed workstream needing attention adds one subtitle line.
+const runningSweep = () => <span key="sweep" className="fc-sb-ws-sweep-wrap" aria-hidden="true"><span className="fc-sb-ws-sweep" /></span>
+
+// Two-Line Signal Header: Row 1 chevron, title (the human-readable name when ready; raw slug in the
+// tooltip) and the collapsed status badge; collapsed Row 2 and the running sweep fold away on expand.
+// The Archive trigger (non-running workstreams only) and the collapsed attention subtitle stay.
 export function InitiativeHeader(p: HeaderProps) {
   const subId = `${p.bodyId}-attn`
   return [
@@ -127,6 +161,7 @@ export function InitiativeHeader(p: HeaderProps) {
       {headerToggle(p, subId)}
       {archiveToggleButton(p.archive)}
     </div>,
+    ...(!p.open && p.view.status.tone === 'run' ? [runningSweep()] : []),
     ...(p.subtitle ? [<AttentionSubtitleLine key="attn" id={subId} sub={p.subtitle} onToggle={p.onToggle} />] : [])
   ]
 }
