@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 from ..config import (
     DESIGN_APPROVAL_POLICIES,
@@ -30,6 +31,7 @@ from ..validators import (
     LOCAL_REPO_OWNER,
     derive_local_repo_name,
     DEFAULT_GITHUB_HOST,
+    has_local_owner,
     is_local_repo_name,
     is_network_remote_url,
     normalize_repo,
@@ -349,30 +351,60 @@ def _resolve_design_updates(design_provider: Any, design_approval: Any) -> dict[
     return design_updates
 
 
-_GITHUB_ORIGIN_PREFIXES = ("https://github.com/", "http://github.com/", "git@github.com:", "ssh://git@github.com/")
+# Origin URL schemes git reaches a forge through -> ``user[:password]@`` userinfo before the host: allowed (None),
+# required (True: GitHub's SSH transport needs a user) or refused (False: ``git://`` has no userinfo).
+_ORIGIN_USERINFO: dict[str, Optional[bool]] = {"https": None, "http": None, "ssh": True, "git": False}
 
 
-def _origin_prefixes(host: Optional[str]) -> tuple[str, ...]:
-    if host is None:
-        return _GITHUB_ORIGIN_PREFIXES
-    return (f"https://{host}/", f"http://{host}/", f"git@{host}:", f"ssh://git@{host}/")
+def _split_url_origin(raw: str) -> Optional[tuple[str, str]]:
+    """``(host, path)`` of an ``http(s)://`` / ``ssh://`` / ``git://`` URL; userinfo and port dropped."""
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port  # raises ValueError on a malformed port
+    except ValueError:
+        return None
+    if parts.scheme not in _ORIGIN_USERINFO or parts.query or parts.fragment:
+        return None
+    return parts.netloc.rpartition("@")[2].partition(":")[0], parts.path.removeprefix("/")
+
+
+def _userinfo_fits_scheme(raw: str) -> bool:
+    """Whether a URL origin's userinfo presence matches :data:`_ORIGIN_USERINFO` (SCP-like origins always fit)."""
+    scheme, sep, rest = raw.partition("://")
+    policy = _ORIGIN_USERINFO.get(scheme.lower()) if sep else None
+    return policy is None or policy == ("@" in rest.partition("/")[0])
+
+
+def _split_origin(raw: str) -> Optional[tuple[str, str]]:
+    """``(host, path)`` of a URL or SCP-like ``[user@]host:path`` origin, else ``None`` (never coerced)."""
+    if not raw.isprintable() or any(ch.isspace() for ch in raw):
+        return None
+    if "://" in raw:
+        return _split_url_origin(raw)
+    head, colon, path = raw.partition(":")
+    return (head.rpartition("@")[2], path) if colon and "/" not in head else None
+
+
+def _origin_host(url: str) -> Optional[str]:
+    """The lowercased ASCII host of a network origin URL (never its userinfo, path or query), else ``None``."""
+    split = _split_origin(url.strip())
+    return split[0].lower() if split is not None and split[0].isascii() else None
 
 
 def _parse_github_origin(url: str, *, host: Optional[str] = None) -> Optional[str]:
-    """``owner/repo`` for a standard HTTPS / SCP-SSH / ``ssh://`` remote URL on exactly ``host``, else ``None``.
+    """``owner/repo`` for an HTTPS / ``git://`` / SCP-SSH / ``ssh://`` remote URL on exactly ``host``, else ``None``.
 
-    ``host`` defaults to ``github.com``; a GitHub Enterprise host must match the URL host exactly.
+    ``host`` defaults to ``github.com``; the URL host is compared ASCII-only and case-insensitively (a non-ASCII
+    host such as ``\u212a.example.com`` never folds onto ``k.example.com``). Userinfo and ports are ignored.
     """
-    if not isinstance(url, str):
-        return None
-    raw = url.strip()
-    prefix = next((p for p in _origin_prefixes(host) if raw.lower().startswith(p)), None)
-    if prefix is None:
+    raw = url.strip() if isinstance(url, str) else ""
+    split = _split_origin(raw)
+    if split is None or _origin_host(raw) != (host or DEFAULT_GITHUB_HOST) or not _userinfo_fits_scheme(raw):
         return None
     try:
         if host is None:
-            return normalize_repo("https://github.com/" + raw[len(prefix):])[0]
-        return parse_repo_spec(f"https://{host}/{raw[len(prefix):]}", host=host)[0]
+            return normalize_repo("https://github.com/" + split[1])[0]
+        return parse_repo_spec(f"https://{host}/{split[1]}", host=host)[0]
     except ValueError:
         return None
 
@@ -397,14 +429,17 @@ def _assert_origin_on_host(checkout: Path, host: Optional[str]) -> None:
     """A checkout's network ``origin`` must live on exactly ``host`` (github.com when ``None``).
 
     A GitHub Enterprise checkout's ``origin`` (when it has one) must always parse on ``host``; on github.com a
-    filesystem-path origin (e.g. a local bare mirror) stays allowed, but any foreign or lookalike forge is refused.
+    filesystem-path origin (e.g. a local bare mirror) or any URL whose host is exactly github.com stays allowed, but
+    any foreign or lookalike forge is refused.
     """
     url = _git_origin_url(checkout)
     if url is None or (host is None and not is_network_remote_url(url)):
         return
-    if _parse_github_origin(url, host=host) is None:
+    on_default_host = host is None and _origin_host(url) == DEFAULT_GITHUB_HOST
+    if not on_default_host and _parse_github_origin(url, host=host) is None:
+        # Never echo ``url``: its userinfo may carry a password or token.
         raise ValueError(
-            f"Checkout path {checkout} has origin {url!r}, which is not a repository on {host or DEFAULT_GITHUB_HOST}"
+            f"Checkout path {checkout} has an origin remote that is not a repository on {host or DEFAULT_GITHUB_HOST}"
         )
 
 
@@ -623,11 +658,13 @@ def _resolve_local_identity(spec: str, local_path: Optional[str], host: Optional
         raise ValueError("host applies only to GitHub / GitHub Enterprise repositories, not to a local-only repository")
     if not local_path:
         raise ValueError("a local-only repository needs local_path (an existing Git checkout)")
-    if not spec:
-        return derive_local_repo_name(_canonical_path(local_path).name)
-    if not is_local_repo_name(spec):
-        raise ValueError(f"a local-only repository is named '{LOCAL_REPO_OWNER}/<name>'; got {spec!r}")
-    return normalize_repo(f"{LOCAL_REPO_OWNER}/{spec.split('/', 1)[1]}")
+    name = spec or derive_local_repo_name(_canonical_path(local_path).name)[0]
+    if not is_local_repo_name(name):
+        raise ValueError(
+            f"a local-only repository is named '{LOCAL_REPO_OWNER}/<name>' with a letter or digit in <name>; "
+            f"got {name!r}"
+        )
+    return normalize_repo(f"{LOCAL_REPO_OWNER}/{name.split('/', 1)[1]}")
 
 
 def resolve_add_identity(
@@ -647,7 +684,7 @@ def resolve_add_identity(
         full_repo, slug = _resolve_local_identity(spec, local_path, host)
         return full_repo, slug, None, True
     full_repo, slug, resolved_host = parse_repo_spec(spec, host=host)
-    if is_local_repo_name(full_repo):
+    if has_local_owner(full_repo):
         raise ValueError(
             f"the '{LOCAL_REPO_OWNER}/' owner is reserved for local-only repositories; refusing remote {spec!r}"
         )

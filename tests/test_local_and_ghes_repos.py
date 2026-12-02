@@ -153,7 +153,8 @@ class TestLocalRepoNames(unittest.TestCase):
 
         for name in ("local/app", "LOCAL/app", "Local/my.app_1"):
             self.assertTrue(is_local_repo_name(name), name)
-        for name in ("acme/app", "local", "local/", "localx/app", "local/a/b", "local/a b", None, 3, "xlocal/app"):
+        for name in ("acme/app", "local", "local/", "localx/app", "local/a/b", "local/a b", None, 3, "xlocal/app",
+                     "local/..", "local/.", "local/---"):
             self.assertFalse(is_local_repo_name(name), name)
 
     def test_derive_local_repo_name(self):
@@ -162,7 +163,7 @@ class TestLocalRepoNames(unittest.TestCase):
         self.assertEqual(derive_local_repo_name("app"), ("local/app", "local-app"))
         self.assertEqual(derive_local_repo_name("My App!"), ("local/My-App", "local-my-app"))
         self.assertEqual(derive_local_repo_name("..proj.."), ("local/proj", "local-proj"))
-        for bad in ("", "...", "---", "!!", None, "holdout"):
+        for bad in ("", "...", "---", "!!", "__", None, "holdout"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 derive_local_repo_name(bad)
 
@@ -296,6 +297,12 @@ class TestLocalRegistration(unittest.TestCase):
                 dict(repo_spec=None, local_path=str(repo), local_only="yes"),
                 dict(repo_spec=7, local_path=str(repo)),
                 dict(repo_spec=None),
+                dict(repo_spec="local/..", local_path=str(repo)),
+                dict(repo_spec="local/.", local_path=str(repo)),
+                dict(repo_spec="local/---", local_path=str(repo)),
+                dict(repo_spec="local/..", local_path=str(repo), local_only=True),
+                dict(repo_spec="LOCAL/---", local_path=str(repo), local_only=True),
+                dict(repo_spec="local/---"),
             )
             gh = _NoGh()
             with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos.inspect_github_repo", gh):
@@ -428,6 +435,13 @@ class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
                 for spec in ("local-app", "local/unregistered"):
                     with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "local-only"):
                         triage_repo_issues(spec, record_trail=False)
+                unreg = (inspect_pr_gate("local/unreg", 1), close_pr("local/unreg", 1),
+                         restack_stack("local/unreg", from_branch="feat"))
+                for res in unreg:
+                    with self.subTest(res=res):
+                        self.assertFalse(res["ok"])
+                        self.assertIn("local/unreg", res["error"])
+                        self.assertIn("local-only", res["error"])
                 with self.assertRaisesRegex(ValueError, "branch \\+ head_sha"):
                     spawn_verification_pair("local-app", "t-local", 3, head_sha=sha)
             self.assertEqual(gh.calls, [])
@@ -613,6 +627,52 @@ class TestGhesRegistration(unittest.TestCase):
             self.assertEqual(entry["path"], str(mirror.resolve()))  # filesystem-path origins stay adoptable
             self.assertNotEqual(code, 0)
             self.assertEqual(_store(home)["acme-app"]["path"], str(good.resolve()))
+
+    def test_default_host_accepts_userinfo_and_git_origins(self):
+        from factonio.repos import add_repo
+        from factonio.repos.registry import _parse_github_origin
+
+        ok = ("https://alice@github.com/acme/app.git", "https://alice:tok@GitHub.com/acme/app.git",
+              "git://github.com/acme/app.git", "ssh://alice@github.com:22/acme/app", "ssh://github.com/acme/app",
+              "github.com:acme/app.git")
+        with isolated_hermes_home() as home:
+            repos = [_local_git(home, f"ok{i}", origin=url) for i, url in enumerate(ok)]
+            with mock.patch("factonio.repos._run_gh", _NoGh()):
+                for i, repo in enumerate(repos):
+                    with self.subTest(origin=ok[i]):
+                        entry = add_repo("acme/app", local_path=str(repo), clone=False, inspect_remote=False)["repo"]
+                        self.assertEqual(entry["path"], str(repo.resolve()))
+        self.assertEqual(_parse_github_origin("https://u:p@ghe.example.com/acme/app.git", host=GHE), "acme/app")
+        for url, host in (("https://\u212a.example.com/acme/app.git", "k.example.com"),
+                          ("git://u@github.com/acme/app", None), ("https://github.com/acme/app?x=1", None),
+                          ("https://git hub.com/acme/app", None), ("https://github.com:x/acme/app", None),
+                          ("https://github.com/acme/app\x00", None)):
+            with self.subTest(url=url):
+                self.assertIsNone(_parse_github_origin(url, host=host))
+
+    def test_refusals_never_echo_origin_credentials(self):
+        from factonio.repos import add_repo
+
+        secret = "SENTINEL_CRED"
+        cases = ((f"https://user:{secret}@gitlab.com/acme/app.git", None),
+                 (f"https://user:{secret}@github.com/acme/other.git", None),
+                 (f"https://user:{secret}@github.com.evil/acme/app.git", None),
+                 (f"https://user:{secret}@{GHE}/acme/other.git", GHE),
+                 (f"https://user:{secret}@other.example.com/acme/app.git", GHE))
+        with isolated_hermes_home() as home:
+            repos = [_local_git(home, f"leak{i}", origin=url) for i, (url, _) in enumerate(cases)]
+            run = _cli()
+            with mock.patch("factonio.repos._run_gh", _NoGh()):
+                for repo, (url, host) in zip(repos, cases, strict=True):
+                    with self.subTest(origin=url):
+                        with self.assertRaises(ValueError) as ctx:
+                            add_repo("acme/app", host=host, local_path=str(repo), clone=False, inspect_remote=False)
+                        self.assertNotIn(secret, str(ctx.exception))
+                        argv = ["add", "acme/app", "--path", str(repo), "--no-clone", "--json"]
+                        code, out, err = run(*argv, *(["--host", host] if host else []))
+                        self.assertNotEqual(code, 0)
+                        self.assertNotIn(secret, out + err)
+            self.assertEqual(_store(home), {})
 
     def test_cli_host_flag(self):
         with isolated_hermes_home() as home:

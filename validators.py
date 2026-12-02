@@ -101,15 +101,29 @@ def parse_repo_spec(repo_spec: str, *, host: Optional[str] = None) -> tuple[str,
     return full, slug, None if resolved == DEFAULT_GITHUB_HOST else resolved
 
 
+def has_local_owner(full_repo: Any) -> bool:
+    """Whether ``full_repo`` is ``<owner>/...`` with the reserved ``local`` owner (case-insensitive), valid or not."""
+    owner, slash, _ = full_repo.strip().partition("/") if isinstance(full_repo, str) else ("", "", "")
+    return bool(slash) and owner.lower() == LOCAL_REPO_OWNER
+
+
 def is_local_repo_name(full_repo: Any) -> bool:
-    """True for a valid ``local/<name>`` registry identity (owner compared case-insensitively)."""
+    """True for a valid ``local/<name>`` registry identity: owner compared case-insensitively, and a name that is
+    neither ``.`` nor ``..`` and has at least one letter or digit (so its slug never collapses to ``local``)."""
     match = OWNER_REPO_RE.match(full_repo) if isinstance(full_repo, str) else None
-    return match is not None and match.group(1).lower() == LOCAL_REPO_OWNER
+    return (
+        match is not None
+        and match.group(1).lower() == LOCAL_REPO_OWNER
+        and any(ch.isalnum() for ch in match.group(2))
+    )
 
 
 def is_local_only_entry(entry: Any) -> bool:
-    """A registry entry flagged ``local_only`` or named ``local/<name>`` (never reachable through ``gh``)."""
-    return isinstance(entry, Mapping) and (entry.get("local_only") is True or is_local_repo_name(entry.get("repo")))
+    """A registry entry flagged ``local_only`` or owned by ``local/`` (never reachable through ``gh``).
+
+    Any ``local/`` owner counts, even an invalid name such as ``local/..``: the remote path fails closed.
+    """
+    return isinstance(entry, Mapping) and (entry.get("local_only") is True or has_local_owner(entry.get("repo")))
 
 
 def is_network_remote_url(url: Any) -> bool:
@@ -126,7 +140,7 @@ def is_network_remote_url(url: Any) -> bool:
 def derive_local_repo_name(path_name: Any) -> tuple[str, str]:
     """``("local/<name>", "local-<name>")`` from a checkout directory leaf; ``ValueError`` when nothing safe remains."""
     name = _LOCAL_NAME_JUNK_RE.sub("-", path_name if isinstance(path_name, str) else "").strip("-.")
-    if not name or contains_holdout_reference(name):
+    if not any(ch.isalnum() for ch in name) or contains_holdout_reference(name):
         raise ValueError(f"cannot derive a local repository name from {path_name!r}; pass repo='local/<name>'")
     return f"{LOCAL_REPO_OWNER}/{name}", _slug_for(LOCAL_REPO_OWNER, name)
 

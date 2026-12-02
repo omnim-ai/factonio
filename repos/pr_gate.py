@@ -903,9 +903,10 @@ def _inspect_pr_gate(
     remote = validate_remote(remote)
     repo_entry = get_repo(repo_spec)
     full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
-    if is_local_only_repo(repo_entry):
+    identity = repo_entry or {"repo": full_repo}
+    if is_local_only_repo(identity):
         return {"ok": False, "repo": full_repo, "pr_number": int(pr_number), "local_only": True,
-                "error": local_only_error(repo_entry or {}, "the PR gate")}
+                "error": local_only_error(identity, "the PR gate")}
     host = repo_host(repo_entry)
     queried = _query_gate(full_repo, int(pr_number), host)
     if isinstance(queried, str):

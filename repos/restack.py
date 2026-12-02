@@ -623,8 +623,9 @@ def restack_stack(
         "ok": False, "repo": full_repo, "parent_pr": parent_pr, "from_branch": from_branch,
         "new_base": new_base, "results": [],
     }
-    if is_local_only_repo(entry):
-        return {**out, "local_only": True, "error": local_only_error(entry or {}, "restack")}
+    identity = entry or {"repo": full_repo}
+    if is_local_only_repo(identity):
+        return {**out, "local_only": True, "error": local_only_error(identity, "restack")}
     host = repo_host(entry)
     if parent_pr is not None:
         parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host)

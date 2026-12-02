@@ -580,11 +580,14 @@ def _apply_live(res: dict[str, Any], live: Mapping[str, Any]) -> str:
     return res["state"] or ""
 
 
-def _forge_host(run: _CloseRun, repo_spec: str) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+def _forge_host(
+    run: _CloseRun, repo_spec: str, full_repo: str,
+) -> tuple[Optional[str], Optional[dict[str, Any]]]:
     """``(host, None)`` for a GitHub / GitHub Enterprise repository, or ``(None, refusal)`` with zero ``gh`` calls."""
     entry = get_repo(repo_spec)
-    if is_local_only_repo(entry):
-        return None, run.finish("refused", "local_only", local_only_error(entry or {}, "close-pr"))
+    identity = entry or {"repo": full_repo}
+    if is_local_only_repo(identity):
+        return None, run.finish("refused", "local_only", local_only_error(identity, "close-pr"))
     try:
         return repo_host(entry), None
     except ValueError as exc:
@@ -696,7 +699,7 @@ def close_pr(
     if full_repo is None:
         return run.finish("refused", "invalid_input", f"repo must be a registered slug or 'owner/repo'; got {res['repo']!r}")
     res["repo"] = full_repo
-    host, stop = _forge_host(run, clean["repo_spec"])
+    host, stop = _forge_host(run, clean["repo_spec"], full_repo)
     if stop is not None:
         return stop
     path = _db_path(db_path, board)

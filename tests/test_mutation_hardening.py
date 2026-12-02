@@ -236,9 +236,14 @@ class TestForgeIdentityHardening(unittest.TestCase):
         self.assertFalse(is_local_repo_name("other/x"))
         self.assertFalse(is_local_repo_name("local"))
         self.assertFalse(is_local_repo_name(None))
+        for bad in ("local/..", "local/.", "local/---", "local/_.-"):
+            with self.subTest(bad=bad):
+                self.assertFalse(is_local_repo_name(bad))
+        self.assertTrue(is_local_repo_name("local/-a-"))
+        self.assertTrue(is_local_repo_name("local/.9"))
         self.assertEqual(derive_local_repo_name("x"), ("local/x", "local-x"))
         self.assertEqual(derive_local_repo_name("-a b-"), ("local/a-b", "local-a-b"))
-        for bad in ("", "-", "my-holdout"):
+        for bad in ("", "-", "_", "my-holdout"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cannot derive a local repository name"):
                 derive_local_repo_name(bad)
 
@@ -247,7 +252,11 @@ class TestForgeIdentityHardening(unittest.TestCase):
 
         self.assertTrue(is_local_only_entry({"local_only": True}))
         self.assertTrue(is_local_only_entry({"repo": "LOCAL/x", "local_only": False}))
-        for entry in (None, ["local/x"], {}, {"local_only": 1, "repo": "a/x"}, {"repo": "a/local"}):
+        for repo in ("local/..", "local/.", " Local/--- "):  # invalid names still never reach gh
+            with self.subTest(repo=repo):
+                self.assertTrue(is_local_only_entry({"repo": repo}))
+        for entry in (None, ["local/x"], {}, {"local_only": 1, "repo": "a/x"}, {"repo": "a/local"}, {"repo": "local"},
+                      {"repo": "localx/a"}, {"repo": "xlocal/a"}, {"repo": 7}):
             with self.subTest(entry=entry):
                 self.assertFalse(is_local_only_entry(entry))
 
