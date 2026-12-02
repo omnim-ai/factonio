@@ -3387,5 +3387,92 @@ class TestPhase3aPublicHookNameHardening(unittest.TestCase):
         self.assertFalse(fv.validate_deterministic_verify_receipt({**r, "base_branch": "\ud800"}, **self.KW)[0])
 
 
+class TestPhase3aPublicDiagnosticsHardening(unittest.TestCase):
+    """`harness.schema` temp-path scrubbing, excerpt-only barrier redaction and per-path mutation sanitizing."""
+
+    PREFIX = "setup_command exited with code 4; Phase 3a failed fast before Doctor, hooks and CQS"
+
+    def test_constants(self):
+        self.assertEqual((hs.WORKTREE_PLACEHOLDER, hs.SCENARIO_DIR_PLACEHOLDER), ("[worktree]", "[scenario-dir]"))
+        self.assertEqual((hs.MAX_SHOWN_MUTATION_PATHS, hs.PUBLIC_EXCERPT_CHARS), (5, 200))
+
+    def test_scrub_worktree_paths(self):
+        s = hs.scrub_worktree_paths
+        self.assertEqual(s("cd /t/a/wt; ls /t/a", ["/t/a", "/t/a/wt"]), "cd [worktree]; ls [worktree]")
+        self.assertEqual(s("x /t/ab y", ["/t/a", "/t/ab"]), "x [worktree] y")
+        self.assertEqual(s("x", ["", "y"]), "x")
+        self.assertEqual(s("p p", ["p"]), "[worktree] [worktree]")
+        self.assertEqual(s("ab", ["b", "a"]), "[worktree][worktree]")
+        self.assertEqual(s("abc", ["ab", "bc"]), "[worktree]c")
+        self.assertEqual(s("abc", ["bc", "ab"]), "[worktree]c")
+        self.assertEqual(s("abc", ["bc", "a"]), "[worktree][worktree]")
+        self.assertEqual(s("abc", ["bc", "x"]), "a[worktree]")
+        self.assertEqual(s("a1", [None, 3, "a"]), "[worktree]1")  # type: ignore[list-item]  # non-str entries skipped
+
+    def test_sanitize_public_excerpt(self):
+        e = hs.sanitize_public_excerpt
+        self.assertEqual(e("plain"), "plain")
+        self.assertEqual(e("x" * 250), "x" * 200)
+        self.assertEqual(e("abcdef", limit=3), "abc")
+        self.assertEqual(e("abcdef", limit=0), "")
+        self.assertEqual(e("abcdef", limit=-1), "")
+        self.assertEqual(e("abc", limit=3), "abc")
+        self.assertEqual(e("in /h/dir/x and /h/dir", hidden=["/h/dir", "/h/dir/x"]),
+                         "in [scenario-dir] and [scenario-dir]")
+        self.assertEqual(e("cd /t/w", worktree_paths=["/t/w"]), "cd [worktree]")
+        self.assertEqual(e("cd /t/w", worktree_paths=["/t/w"], hidden=["/t/w"]), "cd [scenario-dir]")
+        self.assertEqual(e("missing holdout/s1.md"), "[redacted]")
+        self.assertEqual(e("x" * 199 + "holdout", limit=200), "[redacted]")
+        self.assertEqual(e("x" * 300 + "holdout", limit=5), "[redacted]")
+        self.assertEqual(e("a\x1b[31mb"), "ab")
+        self.assertEqual(e("a\ud800b"), "ab")
+        self.assertEqual(e("hold" + "x" * 5, limit=4), "hold")
+        self.assertEqual(e("x\nholdout"), "[redacted]")
+        self.assertEqual(e(7), "7")  # type: ignore[arg-type]  # str() coerced
+
+    def test_format_setup_failure_error(self):
+        f = hs.format_setup_failure_error
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300), self.PREFIX)
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="  \t "), self.PREFIX)
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line=" boom "),
+                         f"{self.PREFIX} (first output line: boom)")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="see holdout/x"),
+                         f"{self.PREFIX} (first output line: [redacted])")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="/t/w/wt",
+                           worktree_paths=["/t/w", "/t/w/wt"]), f"{self.PREFIX} (first output line: [worktree])")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="/h/s", hidden=["/h/s"]),
+                         f"{self.PREFIX} (first output line: [scenario-dir])")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="abcdef", limit=2),
+                         f"{self.PREFIX} (first output line: ab)")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="y" * 300),
+                         f"{self.PREFIX} (first output line: {'y' * 200})")
+        self.assertEqual(f(exit_code=None, timed_out=True, timeout=1.5),
+                         "setup_command timed out after 1.5s; Phase 3a failed fast before Doctor, hooks and CQS")
+        self.assertEqual(f(exit_code=9, timed_out=True, timeout=300, first_output_line="z"),
+                         "setup_command timed out after 300s; Phase 3a failed fast before Doctor, hooks and CQS "
+                         "(first output line: z)")
+        self.assertEqual(f(exit_code=None, timed_out=False, timeout=300),
+                         "setup_command exited with code None; Phase 3a failed fast before Doctor, hooks and CQS")
+
+    def test_sanitize_mutation_paths(self):
+        m = hs.sanitize_mutation_paths
+        self.assertEqual(m([]), "")
+        self.assertEqual(m(["b", "a", "b"]), "a, b")
+        self.assertEqual(m([f"p{i}" for i in range(5)]), "p0, p1, p2, p3, p4")
+        self.assertEqual(m([f"p{i}" for i in range(6)]), "p0, p1, p2, p3, p4 (+1 more)")
+        self.assertEqual(m([f"p{i}" for i in range(7)]), "p0, p1, p2, p3, p4 (+2 more)")
+        self.assertEqual(m(["a", "b", "c"], max_items=2), "a, b (+1 more)")
+        self.assertEqual(m(["a", "b"], max_items=0), " (+2 more)")
+        self.assertEqual(m(["a", "b"], max_items=-1), " (+2 more)")
+        self.assertEqual(m([".factonio/holdout-notes.md", ".factonio/x.json"]), "[redacted], .factonio/x.json")
+        self.assertEqual(m(["a\nb", "c"]), "[redacted], c")
+        self.assertEqual(m(["a\x7f", "c"]), "[redacted], c")
+        self.assertEqual(m(["a\udcffb", "c"]), "[redacted], c")
+        self.assertEqual(m(["/t/w/x"], worktree_paths=["/t/w"]), "[worktree]/x")
+        self.assertEqual(m(["/h/x"], hidden=["/h"]), "[scenario-dir]/x")
+        self.assertEqual(m(["q" * 250]), "q" * 200)
+        self.assertEqual(hs._public_mutation_path(3, (), ()), "[redacted]")
+
+
 if __name__ == "__main__":
     unittest.main()

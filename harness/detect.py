@@ -21,7 +21,7 @@ from ..harness_profiles import (
     parse_package_json_workspaces,
     parse_pnpm_workspace_yaml,
 )
-from .runtime import facade, list_repo_files, load_json, load_toml, read_text
+from .runtime import facade, list_repo_files, load_json, load_toml, path_is_file, read_text
 from .schema import LANG_BY_EXT, SCAN_EXTS, SOURCE_EXTS, TEST_DIRS, as_dict, slug_id, unique_id
 
 
@@ -336,7 +336,7 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
     stack_profiles = detect_stack_profiles(stack, file_set)
     capabilities = detect_capabilities(file_set, manifests=capability_manifests(root, file_set, pyproject),
                                        stack_profiles=stack_profiles, which=facade().shutil.which,
-                                       local_installs=[p for p in LOCAL_INSTALL_PATHS if (root / p).is_file()])
+                                       local_installs=[p for p in LOCAL_INSTALL_PATHS if path_is_file(root / p)])
 
     return {
         "repo_path": str(root),

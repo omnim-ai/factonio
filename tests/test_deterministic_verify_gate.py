@@ -1277,20 +1277,45 @@ class TestRunPhase3aLocal(unittest.TestCase):
             unpinned = run_phase_3a_local(str(repo), head_sha=None)
             self.assertEqual(unpinned["local_layer_a"]["status"], "fail")
 
-    def test_worktree_add_failure_fails_closed_with_or_without_a_harness(self):
+    def test_clone_or_checkout_failure_fails_closed_with_or_without_a_harness(self):
+        import tempfile
+
         from factonio.harness import run_phase_3a_local
 
-        for harness in (False, True):
-            with self.subTest(harness=harness), isolated_hermes_home() as home:
-                repo, _, head = _feature_repo(home, harness=harness)
-                fault = _GitFault(("worktree", "add"))
-                with fault.patch():
-                    res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-                self.assertEqual(fault.failed, [("worktree", "add")])
-                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
-                self.assertIn("could not check out", res["public_errors"][0])
+        for step in (("-c", "core.hooksPath=/dev/null", "init"), ("-c", "core.hooksPath=/dev/null", "checkout"),
+                     ("update-ref",)):
+            for harness in (False, True):
+                with self.subTest(step=step[-1], harness=harness), isolated_hermes_home() as home:
+                    repo, _, head = _feature_repo(home, harness=harness)
+                    scratch = home / "phase3a-tmp"
+                    scratch.mkdir()
+                    fault = _GitFault(step)
+                    with fault.patch(), mock.patch.object(tempfile, "tempdir", str(scratch)):
+                        res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+                    self.assertEqual(len(fault.failed), 1)
+                    self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
+                    self.assertEqual(res["public_errors"],
+                                     [f"could not check out {head[:12]} in a private throwaway clone"])
+                    self.assertEqual(list(scratch.iterdir()), [], "partial clone rolled back")
 
-    def test_failing_post_checkout_hook_rolls_back_the_partial_worktree(self):
+    def test_unborrowable_object_store_fails_closed_and_rolls_back(self):
+        import tempfile
+        from pathlib import Path
+
+        from factonio.harness import run_phase_3a_local
+
+        with isolated_hermes_home() as home:
+            repo, _, head = _feature_repo(home, harness=True)
+            scratch = home / "phase3a-tmp"
+            scratch.mkdir()
+            with mock.patch.object(Path, "write_text", side_effect=OSError(28, "No space left on device")), \
+                    mock.patch.object(tempfile, "tempdir", str(scratch)):
+                res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+            self.assertEqual((res["local_layer_a"]["status"], res["public_errors"]),
+                             ("fail", [f"could not check out {head[:12]} in a private throwaway clone"]))
+            self.assertEqual(list(scratch.iterdir()), [], "partial clone rolled back")
+
+    def test_registered_hooks_never_run_and_a_failed_checkout_rolls_back_the_partial_clone(self):
         import os
         import tempfile
 
@@ -1301,41 +1326,56 @@ class TestRunPhase3aLocal(unittest.TestCase):
             with self.subTest(harness=harness), isolated_hermes_home() as home:
                 repo, _, head = _feature_repo(home, harness=harness)
                 _register_repo(repo)
-                hook = repo / _git(repo, "rev-parse", "--git-path", "hooks/post-checkout").strip()
-                hook.parent.mkdir(parents=True, exist_ok=True)
-                hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-                os.chmod(hook, 0o755)
+                marker = home / "hook_ran"
+                hook_body = f"#!/bin/sh\ntouch {str(marker)!r}\nexit 1\n"
+                for rel in ("hooks/post-checkout", "custom-hooks/post-checkout"):
+                    hook = repo / ".git" / rel
+                    hook.parent.mkdir(parents=True, exist_ok=True)
+                    hook.write_text(hook_body, encoding="utf-8")
+                    os.chmod(hook, 0o755)
+                _git(repo, "config", "core.hooksPath", str(repo / ".git" / "custom-hooks"))
                 before = _git(repo, "worktree", "list", "--porcelain")
                 scratch = home / "phase3a-tmp"
                 scratch.mkdir()
                 with mock.patch.object(tempfile, "tempdir", str(scratch)):
                     res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
                     self.assertEqual(list(scratch.iterdir()), [], "temp dir left behind")
-                    spawned = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
-                    self.assertEqual(list(scratch.iterdir()), [], "temp dir left behind")
-                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
-                self.assertIn("could not check out", res["public_errors"][0])
-                self.assertNotIn("cleanup failed", res["public_errors"][0])
+                    self.assertEqual(res["local_layer_a"]["ok"], True, res["public_errors"])
+                    fault = _GitFault(("-c", "core.hooksPath=/dev/null", "checkout"))
+                    with fault.patch():
+                        failed = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+                        spawned = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+                    self.assertEqual(list(scratch.iterdir()), [], "partial clone left behind")
+                self.assertFalse(marker.exists(), "registered post-checkout / core.hooksPath hooks never run")
+                self.assertEqual((failed["local_layer_a"]["status"], failed["local_layer_a"]["ok"]), ("fail", False))
+                self.assertIn("could not check out", failed["public_errors"][0])
+                self.assertNotIn("cleanup failed", failed["public_errors"][0])
                 self.assertEqual((spawned["ok"], spawned["phase_3a_status"]), (False, "fail"))
                 self.assertEqual((spawned["spawned_cards"], _task_count()), ([], 0))
                 self.assertEqual(_git(repo, "worktree", "list", "--porcelain"), before)
 
-    def test_failed_worktree_teardown_fails_closed(self):
+    def test_failed_teardown_fails_closed(self):
+        import shutil
+        import tempfile
+
         from factonio.harness import run_phase_3a_local
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, harness=False)
-            fault = _GitFault(("worktree", "remove"), ("worktree", "prune"))
-            with fault.patch():
-                res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-            self.assertEqual(fault.failed, [("worktree", "remove"), ("worktree", "prune")])
-            self.assertIn("prunable", _git(repo, "worktree", "list", "--porcelain"), "registration was left behind")
-            layer_a = res["local_layer_a"]
-            self.assertEqual((layer_a["status"], layer_a["ok"]), ("fail", False))
-            self.assertEqual(res["public_errors"], ["Phase 3a worktree cleanup failed."])
-            _git(repo, "worktree", "prune")
-            clean = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-            self.assertEqual((clean["local_layer_a"]["status"], clean["local_layer_a"]["ok"]), ("skipped", True))
+            scratch = home / "phase3a-tmp"
+            scratch.mkdir()
+            with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                with mock.patch("factonio.harness.shutil.rmtree") as rmtree:
+                    res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+                self.assertEqual(rmtree.call_count, 1)
+                layer_a = res["local_layer_a"]
+                self.assertEqual((layer_a["status"], layer_a["ok"]), ("fail", False))
+                self.assertEqual(res["public_errors"], ["Phase 3a worktree cleanup failed."])
+                for left in scratch.iterdir():
+                    shutil.rmtree(left)
+                clean = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+                self.assertEqual((clean["local_layer_a"]["status"], clean["local_layer_a"]["ok"]), ("skipped", True))
+                self.assertEqual(list(scratch.iterdir()), [])
             self.assertNotIn("prunable", _git(repo, "worktree", "list", "--porcelain"))
 
     def test_non_git_directory_skips_only_without_a_harness(self):

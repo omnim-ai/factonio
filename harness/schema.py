@@ -9,7 +9,14 @@ import re
 from typing import Any, Iterable, Mapping, Optional, Sequence, TypeGuard
 
 from ..validators import validate_full_sha, validate_unit_slug
-from ..vocabulary import DEPRECATED_HOOK_KINDS, HOOK_KINDS as HOOK_KINDS
+from ..vocabulary import (
+    DEPRECATED_HOOK_KINDS,
+    HOLDOUT_REDACTED,
+    HOOK_KINDS as HOOK_KINDS,
+    is_utf8_text,
+    redact_holdout_text,
+    scrub_public,
+)
 
 
 HARNESS_DIR_NAME = ".factonio"
@@ -865,3 +872,66 @@ def resolve_unit_scenario_scope(
         return _scope(clean, "flat")
     return _scope(clean, "missing", error=(f"unit_scenarios_missing: no scenario directory for unit '{clean}' in the "
                                            f"unit-partitioned scenario directory"))
+
+
+# --- Phase 3a public diagnostics: temp-path scrubbing and excerpt-only barrier redaction ----------------------------
+
+WORKTREE_PLACEHOLDER = "[worktree]"
+SCENARIO_DIR_PLACEHOLDER = "[scenario-dir]"
+MAX_SHOWN_MUTATION_PATHS = 5
+PUBLIC_EXCERPT_CHARS = 200
+
+
+def _replace_longest_first(text: str, needles: Sequence[str], placeholder: str) -> str:
+    """``text`` with every non-empty string of ``needles`` (deduplicated, longest first) replaced by ``placeholder``."""
+    for needle in sorted({n for n in needles if isinstance(n, str) and n}, key=lambda n: (-len(n), n)):
+        text = text.replace(needle, placeholder)
+    return text
+
+
+def scrub_worktree_paths(text: str, worktree_paths: Sequence[str]) -> str:
+    """``text`` with every non-empty path in ``worktree_paths`` (longest first) replaced by ``[worktree]``."""
+    return _replace_longest_first(text, worktree_paths, WORKTREE_PLACEHOLDER)
+
+
+def sanitize_public_excerpt(text: str, *, worktree_paths: Sequence[str] = (), hidden: Sequence[str] = (),
+                            limit: int = PUBLIC_EXCERPT_CHARS) -> str:
+    """A barrier-safe excerpt of ``text`` of at most ``limit`` chars: hidden scenario paths become ``[scenario-dir]``
+    and temp checkout paths ``[worktree]``, and the WHOLE excerpt is redacted (``[redacted]``) when it references a
+    holdout. Redaction runs on the full text before truncation, so clipping can never split a sensitive token into
+    an undetected partial leak."""
+    text = scrub_worktree_paths(_replace_longest_first(str(text), hidden, SCENARIO_DIR_PLACEHOLDER), worktree_paths)
+    folded = redact_holdout_text(text)
+    if folded == HOLDOUT_REDACTED:
+        return HOLDOUT_REDACTED
+    return str(scrub_public(redact_holdout_text(folded[:max(0, limit)])))
+
+
+def format_setup_failure_error(*, exit_code: Optional[int], timed_out: bool, timeout: int | float,
+                               first_output_line: str = "", worktree_paths: Sequence[str] = (),
+                               hidden: Sequence[str] = (), limit: int = PUBLIC_EXCERPT_CHARS) -> str:
+    """The public error of a ``setup_command`` that exited nonzero or timed out; only the first-output-line excerpt
+    is ever redacted, so the exit-code / timeout diagnostic always survives."""
+    why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {exit_code}"
+    text = f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
+    if not str(first_output_line).strip():
+        return text
+    excerpt = sanitize_public_excerpt(str(first_output_line).strip(), worktree_paths=worktree_paths, hidden=hidden,
+                                      limit=limit)
+    return f"{text} (first output line: {excerpt})"
+
+
+def _public_mutation_path(path: Any, worktree_paths: Sequence[str], hidden: Sequence[str]) -> str:
+    if not is_utf8_text(path) or not path.isprintable():
+        return HOLDOUT_REDACTED
+    return sanitize_public_excerpt(path, worktree_paths=worktree_paths, hidden=hidden)
+
+
+def sanitize_mutation_paths(paths: Sequence[str], *, worktree_paths: Sequence[str] = (), hidden: Sequence[str] = (),
+                            max_items: int = MAX_SHOWN_MUTATION_PATHS) -> str:
+    """Up to ``max_items`` sorted unique ``paths`` (then ``(+N more)``), each sanitized on its own: an unprintable,
+    non-UTF-8 or holdout-referencing path becomes ``[redacted]`` without erasing the others or the enclosing error."""
+    unique = sorted({str(p) for p in paths})
+    shown = ", ".join(_public_mutation_path(p, worktree_paths, hidden) for p in unique[:max(0, max_items)])
+    more = len(unique) - max(0, max_items)
+    return shown + (f" (+{more} more)" if more > 0 else "")

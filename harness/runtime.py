@@ -7,6 +7,7 @@ reaches every module of the package.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -175,7 +176,7 @@ def list_repo_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> t
                     continue
                 if any(part in skip_dirs for part in rel.split("/")[:-1]):
                     continue
-                if not (repo_path / rel).exists():
+                if not path_exists(repo_path / rel):
                     continue
                 seen.add(rel)
                 files.append(rel)
@@ -204,7 +205,7 @@ def verify_unmatched_globs_git(
         if not rel or any(part in skip_dirs for part in rel.split("/")[:-1]):
             continue
         hits = [p for p, rx in pending.items() if rx.fullmatch(rel)]
-        if hits and (repo_path / rel).exists():
+        if hits and path_exists(repo_path / rel):
             matched.update(hits)
             for p in hits:
                 del pending[p]
@@ -232,7 +233,7 @@ def invariant_files(root: Path) -> list[str]:
 
 
 def load_toml(path: Path) -> dict[str, Any]:
-    if tomllib is None or not path.is_file():
+    if tomllib is None or not path_is_file(path):
         return {}
     try:
         return tomllib.loads(read_text(path))
@@ -241,7 +242,7 @@ def load_toml(path: Path) -> dict[str, Any]:
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    if not path_is_file(path):
         return {}
     try:
         data = json.loads(read_text(path))
@@ -387,26 +388,116 @@ def _restore_dir_modes(top: Path, snap: dict[str, tuple[Any, ...]]) -> None:
             os.chmod(top / rel, want[1])
 
 
+def git_common_dir(root: Path) -> Optional[Path]:
+    """The registered checkout's shared git common dir (`git rev-parse --git-common-dir`), or None when git fails or
+    it is not a real directory."""
+    proc = facade()._git_ro(root, ["rev-parse", "--git-common-dir"])
+    raw = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not raw:
+        return None
+    try:
+        path = (root / raw).resolve()
+        return path if stat.S_ISDIR(os.stat(path).st_mode) else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def path_exists(path: Path) -> bool:
+    """`os.stat` existence that never raises: an unreadable path or ancestor (``EACCES`` on Python 3.11, where
+    `Path.exists` raises) is treated as absent, like Python 3.12+."""
+    try:
+        os.stat(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def path_is_file(path: Path) -> bool:
+    """`Path.is_file` that never raises (see `path_exists`)."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+UNREADABLE_HARNESS_ERROR = f"{HARNESS_DIR_NAME}/ harness files are unreadable (permission or I/O error)"
+UNREADABLE_MANIFEST_ERROR = f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME} is unreadable (permission or I/O error)"
+
+
+def _stat_regular(path: Path) -> tuple[bool, bool]:
+    """``(is_regular_file, unreadable)`` via `os.stat` (follows symlinks like `Path.is_file`), identically on Python
+    3.11-3.14: a missing path or ancestor is absent, any other `OSError` (e.g. ``EACCES``) is unreadable."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode), False
+    except OSError as exc:
+        return False, exc.errno not in _ABSENT_ERRNOS
+
+
+def _read_harness_file(path: Path) -> Optional[str]:
+    """Up to `MAX_FILE_BYTES` of ``path`` decoded as UTF-8, or None when reading it raises `OSError`."""
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(MAX_FILE_BYTES)
+    except OSError:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def _load_manifest(text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    try:
+        loaded = json.loads(text)
+    except ValueError as exc:
+        return None, f"harness.json is not valid JSON: {exc}"
+    if isinstance(loaded, dict):
+        return loaded, None
+    return None, "harness.json must contain a JSON object"
+
+
+def _harness_tree_unreadable(hdir: Path) -> bool:
+    """True when ``hdir`` (a real `.factonio/` directory) or any real directory below it cannot be listed or searched
+    (e.g. ``chmod 000`` / ``chmod 400`` on ``.factonio/formal``, even when empty). Symlinks are never followed; a
+    missing ``hdir`` is not unreadable."""
+    try:
+        if not stat.S_ISDIR(os.lstat(hdir).st_mode):
+            return False
+    except OSError as exc:
+        return exc.errno not in _ABSENT_ERRNOS
+    errors: list[OSError] = []
+    for dirpath, _, _ in os.walk(hdir, onerror=errors.append, followlinks=False):
+        try:
+            os.stat(os.path.join(dirpath, "."))
+        except OSError as exc:
+            errors.append(exc)
+    return any(exc.errno not in _ABSENT_ERRNOS for exc in errors)
+
+
+def _read_harness_files(hdir: Path, verify_md: Path, harness_json: Path) -> dict[str, Any]:
+    """Permission-safe stat and read of both harness files: ``has_md`` / ``has_json`` / ``md_text`` / ``manifest`` /
+    ``manifest_error`` / ``unreadable`` (any stat or read `OSError`, or an unlistable / unsearchable directory under
+    ``hdir``, reported with a relative, path-free error)."""
+    has_md, md_bad = _stat_regular(verify_md)
+    has_json, json_bad = _stat_regular(harness_json)
+    md_text = _read_harness_file(verify_md) if has_md else ""
+    json_text = _read_harness_file(harness_json) if has_json else None
+    md_bad = md_bad or md_text is None or _harness_tree_unreadable(hdir)
+    json_bad = json_bad or (has_json and json_text is None)
+    manifest, manifest_error = _load_manifest(json_text) if json_text is not None else (None, None)
+    if md_bad or json_bad:
+        manifest = None
+        manifest_error = UNREADABLE_MANIFEST_ERROR if not md_bad else UNREADABLE_HARNESS_ERROR
+    return {"has_md": has_md, "has_json": has_json, "md_text": md_text or "", "manifest": manifest,
+            "manifest_error": manifest_error, "unreadable": md_bad or json_bad}
+
+
 def discover_harness(repo_path: str | Path) -> dict[str, Any]:
-    """Read-only discovery of `<repo>/.factonio/` (full harness or a hand-authored `verify.md` only)."""
+    """Read-only discovery of `<repo>/.factonio/` (full harness or a hand-authored `verify.md` only). Never raises on
+    an unreadable `.factonio/` (``unreadable: True`` with a relative, path-free ``manifest_error``)."""
     root = Path(repo_path).expanduser()
     hdir, verify_md, harness_json = harness_paths(root)
-    has_md = verify_md.is_file()
-    has_json = harness_json.is_file()
-    md_text = read_text(verify_md) if has_md else ""
-    sections_map = split_sections(md_text) if has_md else {}
-    sections = list(sections_map)
-    manifest: Optional[dict[str, Any]] = None
-    manifest_error: Optional[str] = None
-    if has_json:
-        try:
-            loaded = json.loads(read_text(harness_json))
-            if isinstance(loaded, dict):
-                manifest = loaded
-            else:
-                manifest_error = "harness.json must contain a JSON object"
-        except ValueError as exc:
-            manifest_error = f"harness.json is not valid JSON: {exc}"
+    files = _read_harness_files(hdir, verify_md, harness_json)
+    has_md, has_json, manifest = files["has_md"], files["has_json"], files["manifest"]
+    sections_map = split_sections(files["md_text"]) if has_md else {}
     hooks, phases = effective_hooks_and_phases(manifest, sections_map if has_md else None)
     return {
         "present": has_md,
@@ -415,10 +506,11 @@ def discover_harness(repo_path: str | Path) -> dict[str, Any]:
         "harness_dir": str(hdir),
         "verify_md": str(verify_md) if has_md else None,
         "harness_json": str(harness_json) if has_json else None,
-        "sections": sections,
+        "sections": list(sections_map),
         "missing_sections": [s for s in REQUIRED_SECTIONS if s not in sections_map] if has_md else list(REQUIRED_SECTIONS),
         "manifest": manifest,
-        "manifest_error": manifest_error,
+        "manifest_error": files["manifest_error"],
+        "unreadable": files["unreadable"],
         "phases": phases,
         "hooks": hooks,
         "sensitivity_probes": discovered_probes(manifest),

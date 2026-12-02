@@ -1372,5 +1372,79 @@ class TestPhase3aTimingProperties(unittest.TestCase):
             self.assertEqual(g["live"], g["pr_number"] in live_prs and expect_live)
 
 
+WT_PATH = st.builds(lambda a, b: f"/tmp/{a}/factonio-phase3a-wt-{b}", SEGMENT, SEGMENT)
+EXCERPT_TEXT = st.one_of(SAFE_TEXT, st.text(max_size=300), HOLDOUT_SPELLINGS,
+                         st.builds(lambda a, h, b: f"{a}{h}{b}", st.text(max_size=250), HOLDOUT_SPELLINGS,
+                                   st.text(max_size=20)))
+
+
+class TestPhase3aPublicDiagnosticsProperties(unittest.TestCase):
+    """`harness.schema` temp-path scrubbing and excerpt-only barrier redaction of Phase 3a public errors."""
+
+    schema = _load("harness.schema")
+
+    def _assert_public(self, out: str) -> None:
+        self.assertTrue(vocabulary.is_utf8_text(out), repr(out))
+        self.assertFalse(vocabulary.contains_holdout_reference(out), repr(out))
+        self.assertNotIn("factonio-phase3a-wt-", out)
+
+    @BOUNDED
+    @given(paths=st.lists(WT_PATH, min_size=1, max_size=4), parts=st.lists(SAFE_TEXT, min_size=1, max_size=4))
+    def test_scrub_removes_every_worktree_path(self, paths: list[str], parts: list[str]) -> None:
+        nested = [*paths, *(f"{p}/wt" for p in paths)]
+        text = "".join(f"{part}{nested[i % len(nested)]}" for i, part in enumerate(parts))
+        out = self.schema.scrub_worktree_paths(text, nested)
+        self.assertNotIn("factonio-phase3a-wt-", out)
+        self.assertEqual(self.schema.scrub_worktree_paths(out, nested), out)
+
+    @BOUNDED
+    @given(text=SAFE_TEXT)
+    def test_scrub_without_paths_is_identity(self, text: str) -> None:
+        self.assertEqual(self.schema.scrub_worktree_paths(text, []), text)
+        self.assertEqual(self.schema.scrub_worktree_paths(text, [""]), text)
+
+    @BOUNDED
+    @given(text=EXCERPT_TEXT, paths=st.lists(WT_PATH, max_size=3), limit=st.integers(min_value=0, max_value=250))
+    def test_excerpt_is_barrier_safe_and_bounded(self, text: str, paths: list[str], limit: int) -> None:
+        out = self.schema.sanitize_public_excerpt(f"{text}{''.join(paths)}", worktree_paths=paths, limit=limit)
+        self._assert_public(out)
+        self.assertTrue(out == "[redacted]" or len(out) <= limit, (out, limit))
+
+    @BOUNDED
+    @given(prefix=st.text(alphabet="abc ", max_size=250), token=HOLDOUT_SPELLINGS,
+           limit=st.integers(min_value=1, max_value=260))
+    def test_truncation_never_hides_a_barrier_token(self, prefix: str, token: str, limit: int) -> None:
+        self.assertEqual(self.schema.sanitize_public_excerpt(prefix + token, limit=limit), "[redacted]")
+
+    @BOUNDED
+    @given(code=st.integers(min_value=-255, max_value=255), timed_out=st.booleans(),
+           timeout=st.one_of(st.integers(min_value=1, max_value=1800),
+                             st.floats(min_value=0.5, max_value=1800, allow_nan=False)),
+           line=EXCERPT_TEXT, paths=st.lists(WT_PATH, max_size=2))
+    def test_setup_failure_error_keeps_its_diagnostic(self, code: int, timed_out: bool, timeout: float, line: str,
+                                                      paths: list[str]) -> None:
+        out = self.schema.format_setup_failure_error(exit_code=code, timed_out=timed_out, timeout=timeout,
+                                                     first_output_line=line + "".join(paths), worktree_paths=paths)
+        why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {code}"
+        self.assertTrue(out.startswith(f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"))
+        self._assert_public(out)
+        self.assertEqual(" (first output line: " in out, bool((line + "".join(paths)).strip()))
+
+    @BOUNDED
+    @given(paths=st.lists(st.one_of(REL_PATH, st.text(max_size=12), HOLDOUT_SPELLINGS), max_size=9),
+           max_items=st.integers(min_value=0, max_value=7))
+    def test_mutation_paths_are_sanitized_one_by_one(self, paths: list[str], max_items: int) -> None:
+        out = self.schema.sanitize_mutation_paths(paths, max_items=max_items)
+        self._assert_public(out)
+        unique = sorted(set(paths))
+        more = len(unique) - max_items
+        self.assertEqual(out.endswith(f" (+{more} more)"), more > 0)
+        safe = [p for p in unique[:max_items] if p.isprintable() and vocabulary.is_utf8_text(p)
+                and not vocabulary.contains_holdout_reference(p) and p == vocabulary.redact_holdout_text(p)
+                and len(p) <= 200 and ", " not in p]
+        for path in safe:
+            self.assertIn(path, out)
+
+
 if __name__ == "__main__":
     unittest.main()

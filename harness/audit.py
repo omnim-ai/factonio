@@ -132,7 +132,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         "gate_loosening": unchecked_gate(base_ref),
     }
     if not info["present"]:
-        return audit_missing_harness(result, root, base_ref, target["repo"])
+        return audit_missing_harness(result, root, base_ref, target["repo"], info.get("manifest_error"))
 
     manifest = info["manifest"] if not info["manifest_error"] else None
     result["manifest_errors"] = _collect_manifest_errors(info, manifest)
@@ -230,7 +230,13 @@ def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, A
     return result
 
 
-def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional[str], repo: str) -> dict[str, Any]:
+def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional[str], repo: str,
+                          manifest_error: Optional[str] = None) -> dict[str, Any]:
+    """No readable `verify.md`; an unreadable `.factonio/` (``manifest_error``, relative and path-free) is also
+    reported as a manifest error."""
+    if manifest_error:
+        result["manifest_errors"].append(manifest_error)
+        result["warnings"].append(manifest_error)
     gate = detect_harness_gate_loosening(root, base_ref) if is_git_repo_path(root) else unchecked_gate(base_ref)
     recs = [
         f"No {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}: run `hermes factonio harness init {repo}` "
