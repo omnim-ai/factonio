@@ -345,6 +345,22 @@ class TestCiWorkingDirectoryScope(unittest.TestCase):
                    "      - run: python3 tools/verify.py\n")
         self.assertEqual(self._drive_outputs({".github/workflows/ci.yml": dynamic}), ([], []))
 
+    def test_non_string_shell_or_working_directory_skips_steps(self) -> None:
+        """A list / mapping ``shell:`` or ``working-directory:`` at step, job or workflow level never raises: only the
+        affected steps are skipped (fail closed)."""
+        from factonio.harness_profiles import extract_workflow_run_commands
+
+        for key, value in (("shell", "[bash]"), ("shell", "{name: bash}"), ("working-directory", "[backend]")):
+            step = (f"jobs:\n  t:\n    steps:\n      - {key}: {value}\n        run: python3 tools/verify.py\n"
+                    "      - run: make test\n")
+            job = f"jobs:\n  t:\n    defaults:\n      run:\n        {key}: {value}\n    steps:\n      - run: VERIFY\n"
+            workflow = f"defaults:\n  run:\n    {key}: {value}\njobs:\n  t:\n    steps:\n      - run: VERIFY\n"
+            for level, text, kept in (("step", step, ["make test"]), ("job", job, []), ("workflow", workflow, [])):
+                text = text.replace("VERIFY", "python3 tools/verify.py")
+                with self.subTest(key=key, value=value, level=level):
+                    self.assertEqual(extract_workflow_run_commands(text), kept)
+                    self.assertEqual(self._drive_outputs({".github/workflows/ci.yml": text}), ([], []))
+
 
 MULTILINE_TEXT_SCRIPTS = {
     "heredoc": "cat > generated.sh <<EOF\npython3 tools/verify.py\nEOF\necho GENERATED_ONLY\n",
@@ -426,6 +442,26 @@ class TestCiMultilineShellText(unittest.TestCase):
         for ci, files in malformed.items():
             with self.subTest(ci=ci, malformed=True):
                 self.assertEqual(_verify_drive({**suites, **files})[:2], ([], []))
+
+    def test_non_posix_line_separators_never_split_commands(self) -> None:
+        """Negative control: an escaped CR, NEL or U+2028 inside a decoded YAML string is ordinary word text to POSIX
+        ``sh`` (it only echoes ``DATA...``), so it is never a command boundary and Drive stays empty."""
+        from ruamel.yaml import YAML
+
+        decoded = {"github": lambda doc: doc["jobs"]["t"]["steps"][0]["run"], "gitlab": lambda doc: doc["test"]["script"][0]}
+        for escape in ("\\r", "\\N", "\\L", "\\u0085", "\\u2028"):
+            scalar = f'"echo DATA{escape}python3 tools/verify.py"'
+            files = {"github": {".github/workflows/ci.yml": f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"},
+                     "gitlab": {".gitlab-ci.yml": f"test:\n  script:\n    - {scalar}\n"}}
+            for ci, ci_files in files.items():
+                with self.subTest(escape=escape, ci=ci):
+                    ci_script = decoded[ci](YAML(typ="safe", pure=True).load(next(iter(ci_files.values()))))
+                    self.assertNotIn("\n", ci_script)
+                    drive, outputs, ci_stdout, ci_code = _verify_drive({**self.SUITES, **ci_files}, ci_script)
+                    self.assertEqual(ci_code, 0)
+                    self.assertTrue(ci_stdout.startswith("DATA"))
+                    self.assertNotIn("VERIFY_SUITE_RAN", ci_stdout)
+                    self.assertEqual((drive, outputs), ([], []))
 
     def test_shell_controls_and_unknown_commands_end_the_block(self) -> None:
         """``set -n`` (noexec), ``false`` under errexit and an unknown command keep CI from running the suite, so

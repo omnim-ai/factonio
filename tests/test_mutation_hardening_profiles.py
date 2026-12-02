@@ -306,7 +306,8 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
                 self.assertEqual(hp._shell_commands(["make a", stop, "make b"]), ["make a"])
         jl = hp._joined_lines
         self.assertEqual(jl(["a \\", " b ", "c"]), ["a b", "c"])
-        self.assertEqual(jl(["  a\t\\\r", "\tb \\", "c", "# d \\", "e"]), ["a\tb c", "# d \\", "e"])
+        self.assertEqual(jl(["  a\t\\", "\tb \\", "c", "# d \\", "e"]), ["a\tb c", "# d \\", "e"])
+        self.assertEqual(jl(["\u00a0a \t", " \tb\u00a0"]), ["\u00a0a", "b\u00a0"])
         for unsafe in ("a\\", "a \\\\", "a\\ \\", "\\", " \\", "a # c \\", "'a \\", "\"a \\", "a 'b \\"):
             with self.subTest(unsafe=unsafe):
                 self.assertEqual(jl(["x", unsafe, "b", "c"]), ["x"])
@@ -401,7 +402,9 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
                 ({}, None, None), ("x", "", None), (None, "", None), ({"working-directory": "web/"}, "a", "web"),
                 ({"working-directory": "../x"}, "", None), ({"working-directory": 1}, "", None),
                 ({"working-directory": "${{ matrix.d }}"}, "", None), ({"working-directory": "web"}, None, None),
-                ({"working-directory": "web", "shell": "cmd"}, "", None)):
+                ({"working-directory": "web", "shell": "cmd"}, "", None), ({"shell": ["bash"]}, "", None),
+                ({"shell": {"name": "bash"}}, "", None), ({"working-directory": ["web"]}, "", None),
+                ({"working-directory": {"d": "web"}}, "", None)):
             with self.subTest(settings=settings, cwd=cwd):
                 self.assertEqual(hp._gha_scope(settings, cwd), expected)
         for node, expected in (({}, {}), ({"defaults": None}, None), ({"defaults": {}}, {}),
@@ -409,6 +412,13 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
             self.assertEqual(hp._defaults_run(node), expected)
         self.assertEqual(hp._ci_commands([("", "make a"), (None, "make b"), ("x", 1), ("x", "make c\nmake a"),
                                           ("", "make a")]), ["make a", "cd x && make c", "cd x && make a"])
+        self.assertEqual(hp._script_lines(" a \n\tb\n"), [" a ", "\tb"])
+        self.assertEqual(hp._script_lines("a\n\n"), ["a", ""])
+        for sep in ("\r", "\x00", "\x0b", "\x0c", "\x1f", "\x7f", "\x85", "\u2028", "\u2029"):
+            with self.subTest(sep=sep):
+                self.assertEqual(hp._script_lines(f"make a\nmake b{sep}c"), [])
+                self.assertEqual(hp._ci_commands([("", f"make a\nmake b{sep}c")]), [])
+        self.assertEqual(hp._script_lines("a\u00a0b\x20c"), ["a\u00a0b c"])
         out = ["a"]
         hp._extend_unique(out, ["b", "a", "b", "c"])
         self.assertEqual(out, ["a", "b", "c"])

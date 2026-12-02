@@ -846,9 +846,9 @@ def _joined_lines(lines: Iterable[str]) -> list[str]:
     joined: list[str] = []
     pending = ""
     for raw in lines:
-        text = pending + raw.rstrip("\r").lstrip()
+        text = pending + raw.lstrip(" \t")
         if text.startswith("#") or not text.endswith("\\"):
-            joined.append(text.strip())
+            joined.append(text.strip(" \t"))
             pending = ""
             continue
         pending = text[:-1]
@@ -960,20 +960,34 @@ def _load_yaml_mapping(text: Any) -> Optional[dict[Any, Any]]:
     return doc if isinstance(doc, dict) and _expanded_size_ok(doc) else None
 
 
+# Characters POSIX ``sh`` never reads as a line break, but ``str.splitlines()`` / Unicode ``strip()`` would: escaped
+# CR, other C0 controls, DEL, NEL and the Unicode line / paragraph separators.
+_NON_POSIX_LINE_CHARS = frozenset(chr(c) for c in range(32) if chr(c) not in "\n\t") | frozenset("\x7f\x85\u2028\u2029")
+
+
+def _script_lines(script: str) -> list[str]:
+    """``script``'s lines split strictly at POSIX ``\\n`` line breaks (one final ``\\n`` ends the last line), or
+    ``[]`` (fail closed) when it holds any `_NON_POSIX_LINE_CHARS` (YAML already normalised real CRLF line ends)."""
+    return [] if _NON_POSIX_LINE_CHARS.intersection(script) else script.removesuffix("\n").split("\n")
+
+
 def _ci_commands(scripts: Iterable[tuple[Optional[str], Any]]) -> list[str]:
     """Unique `_shell_commands` of each ``(cwd, script)`` string; a None ``cwd`` (unsafe scope) skips its script."""
     out: list[str] = []
     for cwd, script in scripts:
         if cwd is not None and isinstance(script, str):
-            _extend_unique(out, _shell_commands(script.splitlines(), cwd))
+            _extend_unique(out, _shell_commands(_script_lines(script), cwd))
     return out
 
 
 def _gha_scope(settings: Any, cwd: Optional[str]) -> Optional[str]:
     """The directory a GitHub Actions ``defaults.run`` / step mapping ``settings`` runs in on top of ``cwd``, or None
     when ``cwd`` is, ``settings`` is not a mapping, its ``shell`` is not POSIX ``bash`` / ``sh`` or its
-    ``working-directory`` is not a literal `scoped_directory`."""
-    if cwd is None or not isinstance(settings, dict) or settings.get("shell", "sh") not in _POSIX_SHELLS:
+    ``working-directory`` is not a literal `scoped_directory` (a non-string ``shell`` / ``working-directory`` too)."""
+    if cwd is None or not isinstance(settings, dict):
+        return None
+    shell = settings.get("shell", "sh")
+    if not isinstance(shell, str) or shell not in _POSIX_SHELLS:
         return None
     if "working-directory" not in settings:
         return cwd
