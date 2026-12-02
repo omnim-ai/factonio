@@ -878,7 +878,7 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
 _UNENRICHED = {
     "max_fix_rounds": None, "max_retries": None, "merged_prs": [], "deterministic_gates": [],
-    "closed": False, "closed_reason": None, "units": {},
+    "closed": False, "closed_reason": None, "units": {}, "planned_units": None,
     # Opt-in `summaries.db` fields: empty while no summary row exists.
     "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
 }

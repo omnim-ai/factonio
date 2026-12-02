@@ -222,7 +222,7 @@ def query_tenant_cards(
         raise ValueError(f"tenant must be a string; got {type(tenant).__name__}")
     try:
         conn = open_ro(db_path) if open_ro is not None else open_kanban_ro(Path(db_path), strict=True)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return "unreadable", [], {}
     if conn is None:
         return "missing", [], {}

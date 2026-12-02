@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -392,6 +393,120 @@ class TestModeSkillProse(unittest.TestCase):
         import factonio
 
         self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
+
+
+_CANDIDATE = "- Arena: `ar_abcdef` (role=`candidate`, target=`spec`, slot=`a`, vendor=`v`, model=`m`)"
+
+
+def _define(task_id: str, meta: Any, *, status: str = "done", body: str = "", runs: int = 1) -> tuple[dict, list]:
+    row = {"id": task_id, "title": f"[define] {task_id}", "status": status, "skills": '["factonio:define"]',
+           "body": body}
+    return row, [{"metadata": {"planned_units": 99}}] * (runs - 1) + [{"metadata": meta}] * (runs > 0)
+
+
+def _snapshot(*cards: tuple[dict, list]) -> tuple[list, dict]:
+    return [row for row, _ in cards], {row["id"]: runs for row, runs in cards}
+
+
+class TestDefinePlannedUnits(unittest.TestCase):
+    """`workstreams[tenant].planned_units`: latest done canonical Define run, fail closed to ``None``."""
+
+    def _planned(self, *cards: tuple[dict, list], kind: Any = "feature") -> Any:
+        from factonio.metrics.cards import _define_planned_units
+
+        return _define_planned_units(_snapshot(*cards), kind)
+
+    def test_positive_int_from_latest_run_metadata(self):
+        self.assertEqual(self._planned(_define("t_d", {"planned_units": 3}, runs=2)), 3)
+        self.assertEqual(self._planned(_define("t_d", json.dumps({"planned_units": 2}))), 2)
+
+    def test_fails_closed_on_invalid_values(self):
+        for value in (None, 0, -1, True, False, 2.0, float("nan"), "2", {"n": 2}, [2]):
+            with self.subTest(value=value):
+                self.assertIsNone(self._planned(_define("t_d", {"planned_units": value})))
+        for meta in ({}, "{not json", "[2]", None):
+            with self.subTest(meta=meta):
+                self.assertIsNone(self._planned(_define("t_d", meta)))
+        self.assertIsNone(self._planned(_define("t_d", {"planned_units": 2}, runs=0)))
+
+    def test_investigate_unreadable_and_no_define_return_none(self):
+        from factonio.metrics.cards import _define_planned_units
+
+        good = _define("t_d", {"planned_units": 2})
+        self.assertIsNone(self._planned(good, kind="investigate"))
+        self.assertIsNone(_define_planned_units(None, "feature"))
+        build = ({"id": "t_b", "title": "[build] x", "status": "done", "skills": '["factonio:build"]'},
+                 [{"metadata": {"planned_units": 4}}])
+        self.assertIsNone(self._planned(build))
+
+    def test_newest_completed_canonical_define_wins_without_stale_leak(self):
+        old = _define("t_old", {"planned_units": 2})
+        self.assertEqual(self._planned(old, _define("t_new", {"planned_units": 5})), 5)
+        self.assertIsNone(self._planned(old, _define("t_new", {"planned_units": "5"})))
+        for skipped in (_define("t_run", {"planned_units": 7}, status="running"),
+                        _define("t_arch", {"planned_units": 7}, status="archived"),
+                        _define("t_cand", {"planned_units": 7}, body=_CANDIDATE)):
+            with self.subTest(skipped=skipped[0]["id"]):
+                self.assertEqual(self._planned(old, skipped), 2)
+
+    def test_get_cards_projects_planned_units_read_only(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import metrics
+        from tests.test_merged_pr_unit_settlement import _client, _load_plugin_api
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            with connect_closing(db_path=db) as conn:
+                for i, (tid, tenant, meta) in enumerate((("t_a", "ws-a", {"planned_units": 3}),
+                                                         ("t_b", "ws-b", {"planned_units": True}))):
+                    conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at)"
+                                 " VALUES (?, ?, 'factonio', 'done', ?, '[\"factonio:define\"]', ?)",
+                                 (tid, f"[define] {tid}", tenant, 1000 + i))
+                    conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, outcome, metadata)"
+                                 " VALUES (?, 'factonio', 'completed', ?, 'completed', ?)",
+                                 (tid, 1000 + i, json.dumps(meta)))
+                conn.commit()
+            before = db.read_bytes()
+            first = metrics.thread_cards(db, tenant="ws-a")["workstreams"]["ws-a"]["planned_units"]
+            self.assertEqual(first, 3)
+            client = _client(_load_plugin_api("factonio_planned_units_api"))
+            for tenant, want in (("ws-a", 3), ("ws-b", None), ("ws-missing", None)):
+                body = client.get(f"/api/plugins/factonio/cards?tenant={tenant}").json()
+                self.assertIs(type(body["workstreams"][tenant]["planned_units"]), type(want), tenant)
+                self.assertEqual(body["workstreams"][tenant]["planned_units"], want, tenant)
+            self.assertEqual(db.read_bytes(), before)
+            self.assertIsNone(metrics.thread_cards(home / "absent.db", tenant="ws-a")["workstreams"]["ws-a"]
+                              ["planned_units"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
+    def test_get_cards_fails_closed_on_unreadable_kanban_db(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import metrics
+        from tests.test_merged_pr_unit_settlement import _client, _load_plugin_api
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            with connect_closing(db_path=db) as conn:
+                conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at)"
+                             " VALUES ('t_a', '[define] a', 'factonio', 'done', 'ws-a', '[\"factonio:define\"]', 1)")
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, outcome, metadata)"
+                             " VALUES ('t_a', 'factonio', 'completed', 1, 'completed', '{\"planned_units\": 3}')")
+                conn.commit()
+            client = _client(_load_plugin_api("factonio_planned_units_unreadable_api"))
+            listing = sorted(p.name for p in home.iterdir())
+            db.chmod(0)
+            self.addCleanup(lambda: db.exists() and db.chmod(0o600))
+            with self.assertRaises(PermissionError):
+                db.read_bytes()
+            result = metrics.thread_cards(db, tenant="ws-a")
+            self.assertEqual((result["cards"], result["workstreams"]["ws-a"]["planned_units"]), ([], None))
+            response = client.get("/api/plugins/factonio/cards?tenant=ws-a")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["cards"], [])
+            self.assertIsNone(response.json()["workstreams"]["ws-a"]["planned_units"])
+            self.assertEqual(sorted(p.name for p in home.iterdir()), listing)
 
 
 if __name__ == "__main__":
