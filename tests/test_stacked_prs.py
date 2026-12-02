@@ -524,7 +524,7 @@ class TestRestack(unittest.TestCase):
         from factonio.repos import git_ops
 
         bad = ("+refs/heads/main:refs/heads/x", "abc:def", "HEAD", "main", "a" * 39, "a" * 40 + ":x", "-" + "a" * 40,
-               "g" * 40, "")
+               "g" * 40, "", "a" * 40 + "\n", " " + "a" * 40, "a" * 40 + "\r", "\n" + "b" * 64)
         with isolated_hermes_home(), mock.patch("factonio.repos._run_gh") as gh, \
                 mock.patch("factonio.repos._run_git") as git:
             for value in bad:

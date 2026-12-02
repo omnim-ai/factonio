@@ -90,7 +90,10 @@ class TestValidators(unittest.TestCase):
             self.assertTrue(is_full_sha(good))
         for bad in ("a" * 39, "a" * 41, "a" * 63, "a" * 65, "g" * 40, "", " " + SHA40, 40):
             self.assertFalse(is_full_sha(bad), repr(bad))
-        self.assertEqual(validate_full_sha(f"  {SHA40.upper()} "), SHA40)
+        self.assertEqual(validate_full_sha(SHA40.upper()), SHA40)
+        for padded in (f"{SHA40}\n", f" {SHA40}", f"{SHA40}\r", f"\n{SHA64}", f"{SHA40}\x00", f"  {SHA40} "):
+            with self.assertRaises(ValueError, msg=repr(padded)):
+                validate_full_sha(padded)
         with self.assertRaisesRegex(ValueError, "head_sha must be a full 40- or 64-character"):
             validate_full_sha("abc1234", "head_sha")
 
@@ -158,6 +161,48 @@ class TestValidators(unittest.TestCase):
         for bad in ("@", "HEAD"):
             with self.assertRaisesRegex(ValueError, "is not a valid branch name"):
                 validate_git_ref_name(Path("."), bad, "branch", run_git=lambda a, *, cwd: subprocess.CompletedProcess(a, 0))
+
+
+class TestHarnessGlobs(unittest.TestCase):
+    def test_glob_matches_linear_nfa_agrees_with_regex(self):
+        from factonio.harness import schema as hs
+
+        cases = [
+            ("**/a/**/b/*.py", "a/b/x.py", True), ("**/a/**/b/*.py", "p/a/q/r/b/x.py", True),
+            ("**/a/**/b/*.py", "a/b/c/x.py", False), ("**/a/**/b/*.py", "xa/b/x.py", False),
+            ("*/*/*", "a/b/c", True), ("*/*/*", "a/b", False), ("*/*/*", "a/b/c/d", False),
+            ("a*b*c*d", "axbyczd", True), ("a*b*c*d", "ab/cd", False), ("a?*?*?", "abcde", True),
+            ("a?*?*?", "a/cde", False), ("**/*.md*", "x/y/z.md", True), ("x/**/*/*.py", "x/a/b.py", True),
+            ("*/*/*", "a\nb/c/d\ne", True), ("**/n/*/*", "q\n/n/a/b", True), ("lit*/x*/y*", "lit/x/z", False),
+            ("**/**/*/*", "a/b", True), ("*" * 3 + "/a/*/*", "z/a/b/c", True), ("*a" * 50 + "b", "a" * 500, False),
+        ]
+        for pattern, path, expected in cases:
+            self.assertIs(hs.glob_matches(pattern, path), expected, (pattern, path))
+            tokens = hs.glob_tokens(pattern)
+            if hs._star_count(tokens) <= hs.MAX_GLOB_WILDCARDS:
+                self.assertIs(hs._nfa_glob_match(tokens, path), hs.glob_to_regex(pattern).fullmatch(path) is not None)
+
+    def test_manifest_rejects_over_wildcard_globs_everywhere(self):
+        from factonio.harness import schema as hs
+
+        bad = "*a" * 12 + "b"
+        self.assertEqual(hs.validate_glob_pattern("*/*.py"), hs.glob_tokens("*/*.py"))
+        with self.assertRaisesRegex(ValueError, "more than 8 wildcards"):
+            hs.validate_glob_pattern(bad)
+        from tests._harness_fixtures import _formal
+
+        base: dict[str, Any] = {"schema_version": 2, "hooks": []}
+        visual = {"name": "vd", "kind": "visual_diff", "command": "true", "baseline_paths": [bad]}
+        manifests = {
+            "feature_map": {**base, "feature_map": [{"id": "f", "paths": ["src/*.py", bad]}]},
+            "covers": {**base, "hooks": [_formal("fs", [bad], SHA40)]},
+            "baseline_paths": {**base, "hooks": [visual]},
+        }
+        for where, manifest in manifests.items():
+            errors = hs.validate_manifest(manifest)
+            self.assertTrue(any("more than 8 wildcards" in e for e in errors), (where, errors))
+        ok = {**base, "feature_map": [{"id": "f", "paths": ["src/**/*.py"]}]}
+        self.assertFalse([e for e in hs.validate_manifest(ok) if "wildcards" in e])
 
 
 class TestGitCli(unittest.TestCase):

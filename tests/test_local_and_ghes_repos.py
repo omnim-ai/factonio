@@ -122,7 +122,9 @@ class TestParseRepoSpec(unittest.TestCase):
                      f"git@{GHE}:acme/app.git", f"ssh://git@{GHE}/acme/app", "https://GHE.Example.COM/acme/app"):
             with self.subTest(spec=spec):
                 self.assertEqual(parse_repo_spec(spec), ("acme/app", "acme-app", GHE))
-        self.assertEqual(parse_repo_spec(" acme/app ", host=GHE), ("acme/app", "acme-app", GHE))
+        self.assertEqual(parse_repo_spec("acme/app", host=GHE), ("acme/app", "acme-app", GHE))
+        with self.assertRaises(ValueError):
+            parse_repo_spec(" acme/app ", host=GHE)
         self.assertEqual(parse_repo_spec(f"https://{GHE}/acme/app", host=GHE)[2], GHE)
 
     def test_fails_closed(self):
@@ -355,6 +357,27 @@ class TestLocalRegistration(unittest.TestCase):
 
 
 class TestForgeIdentitySeparation(unittest.TestCase):
+    def test_padded_repo_specs_fail_closed_on_every_registration_entrypoint(self):
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            repo = _local_git(home)
+            gh, git = _NoGh(), mock.MagicMock(side_effect=AssertionError("unexpected git call"))
+            run, handler = _cli(), _tools()["factonio_add_repo"]["handler"]
+            specs = ("org/repo\n", "\norg/repo", "https://github.com/org/repo\n", "local/demo\n", " org/repo",
+                     "org/repo ", "org/repo\r", "\tlocal/demo")
+            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos.inspect_github_repo", gh), \
+                    mock.patch("factonio.repos._run_git_ro", git):
+                for spec in specs:
+                    with self.subTest(spec=spec):
+                        with self.assertRaises(ValueError):
+                            add_repo(spec, local_path=str(repo), clone=False, inspect_remote=False)
+                        code, _, _ = run("add", spec, "--path", str(repo), "--no-clone", "--json")
+                        self.assertNotEqual(code, 0)
+                        res = json.loads(handler({"repo": spec, "local_path": str(repo), "clone": False}))
+                        self.assertIn("error", res)
+            self.assertEqual((gh.calls, git.call_count, _store(home)), ([], 0, {}))
+
     def test_remote_local_owner_never_overwrites_or_registers(self):
         from factonio.repos import add_repo
 

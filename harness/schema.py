@@ -147,13 +147,19 @@ def _tokens_regex(tokens: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile(r"\A" + "".join(_GLOB_REGEX.get(tok) or re.escape(tok) for tok in tokens) + r"\Z", re.DOTALL)
 
 
+def validate_glob_pattern(pattern: str, label: str = "glob") -> tuple[str, ...]:
+    """The tokens of ``pattern``; more than `MAX_GLOB_WILDCARDS` star runs raise ``ValueError`` (a manifest glob that
+    pathological is a schema error, never a silent zero-match)."""
+    tokens = glob_tokens(pattern)
+    if _star_count(tokens) > MAX_GLOB_WILDCARDS:
+        raise ValueError(f"{label} {pattern!r} has more than {MAX_GLOB_WILDCARDS} wildcards")
+    return tokens
+
+
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
     """`*` (one segment), `?`, `**` / `**/` (any depth) and a trailing `/` (everything below) as an anchored regex that
     matches newlines like any other character; more than `MAX_GLOB_WILDCARDS` star runs raise ``ValueError``."""
-    tokens = glob_tokens(pattern)
-    if _star_count(tokens) > MAX_GLOB_WILDCARDS:
-        raise ValueError(f"glob {pattern!r} has more than {MAX_GLOB_WILDCARDS} wildcards")
-    return _tokens_regex(tokens)
+    return _tokens_regex(validate_glob_pattern(pattern))
 
 
 def _glob_closure(tokens: Sequence[str], states: set[int]) -> set[int]:
@@ -351,6 +357,8 @@ MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_
 def glob_list(value: Any, label: str) -> list[str]:
     if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
         raise ValueError(f"{label} must be a non-empty list of non-empty glob strings; got {value!r}")
+    for v in value:
+        validate_glob_pattern(v, label)
     return [v.strip() for v in value]
 
 
@@ -724,12 +732,24 @@ def feature_map_errors(fmap: list[Any]) -> list[str]:
         ids.add(fid)
         if not is_str_list(feat.get("paths"), non_empty_items=True) or not feat.get("paths"):
             errors.append(f"feature_map[{idx}] ({fid}) `paths` must be a non-empty list of glob strings")
+        else:
+            errors.extend(_glob_errors(feat["paths"], f"feature_map[{idx}] ({fid}) `paths`"))
         for key in ("commands", "scenarios"):
             if key in feat and not is_str_list(feat[key]):
                 errors.append(f"feature_map[{idx}] ({fid}) `{key}` must be a list of strings")
         if "surface" in feat and not isinstance(feat["surface"], str):
             errors.append(f"feature_map[{idx}] ({fid}) `surface` must be a string")
         errors.extend(feature_cqs_errors(f"feature_map[{idx}] ({fid})", feat))
+    return errors
+
+
+def _glob_errors(globs: list[str], label: str) -> list[str]:
+    errors: list[str] = []
+    for glob in globs:
+        try:
+            validate_glob_pattern(glob, label)
+        except ValueError as exc:
+            errors.append(str(exc))
     return errors
 
 

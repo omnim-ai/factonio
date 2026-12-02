@@ -184,13 +184,23 @@ def _require_confirmed(payload: dict[str, Any]) -> None:
         raise _unprocessable("confirmed must be the JSON boolean true for this action.")
 
 
+_REGISTRY_UNAVAILABLE = "repository registry (repos.json) is unreadable or corrupt"
+
+
 def _registered_repos() -> dict[str, dict[str, Any]]:
     """`config.list_repos`, or HTTP 503 when ``repos.json`` is corrupt (never shown as an empty registry)."""
     try:
         return _config.list_repos()
     except ValueError as exc:
-        raise HTTPException(status_code=503, detail="repository registry (repos.json) is unreadable or corrupt") \
-            from exc
+        raise HTTPException(status_code=503, detail=_REGISTRY_UNAVAILABLE) from exc
+
+
+def _registered_repo(slug: str) -> Optional[dict[str, Any]]:
+    """`config.get_repo`, or HTTP 503 when ``repos.json`` is corrupt (never a 500 or a false 404)."""
+    try:
+        return _config.get_repo(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=_REGISTRY_UNAVAILABLE) from exc
 
 
 @router.get("/status")
@@ -349,7 +359,7 @@ def repos(profile: Optional[str] = Query(None)):
 @router.get("/repos/{slug}")
 def repo_detail(slug: str, profile: Optional[str] = Query(None)):
     """One registered repository with explicit/effective settings (same shape as a `GET /repos` item)."""
-    entry = _config.get_repo(slug)
+    entry = _registered_repo(slug)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Repository not registered: {slug}")
     settings = _config.load_settings(use_root=True)
@@ -781,7 +791,7 @@ def archive_workstream_route(tenant: str, payload: Any = Body(None), profile: Op
 
 def _registered_checkout(slug: str) -> tuple[str, str]:
     """``(registered slug, checkout path)`` of ``slug`` (404 unregistered, 409 missing local checkout)."""
-    entry = _config.get_repo(slug)
+    entry = _registered_repo(slug)
     if not isinstance(entry, dict) or not entry.get("slug"):
         raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {slug!r} is not registered."))
     repo_slug = str(entry["slug"])
@@ -872,7 +882,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
     card_id = _require_clean_str(body, "card_id")
 
-    entry = _config.get_repo(str(repo))
+    entry = _registered_repo(str(repo))
     if not isinstance(entry, dict) or not entry.get("repo"):
         raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
     full_repo, repo_slug = str(entry["repo"]), str(entry.get("slug") or "")
@@ -936,7 +946,7 @@ def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(Non
     pr_number = _require_strict_pos_int(body, "pr_number")
     if pr_number is None:
         raise _unprocessable("pr_number is required.")
-    entry = _config.get_repo(str(repo))
+    entry = _registered_repo(str(repo))
     if not isinstance(entry, dict) or not entry.get("slug"):
         raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
     sha_raw = _require_clean_str(body, "expected_head_sha", required=True)

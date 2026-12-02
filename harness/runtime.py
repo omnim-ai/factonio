@@ -331,18 +331,46 @@ def remove_path(path: Path) -> None:
         path.unlink()
 
 
-def fchmod_nofollow(path: str | Path, mode: int, *, directory: bool, add: bool = False) -> None:
-    """``chmod`` the real directory / regular file at ``path`` through an ``O_NOFOLLOW`` descriptor checked with
-    `os.fstat`, so a symlink swapped in after an `lstat` (TOCTOU) is never followed and a type mismatch (symlink,
-    special file) is left untouched. ``add`` ORs ``mode`` into the current permission bits. On Linux the descriptor
-    is ``O_PATH`` (works on a ``chmod 000`` entry) and is changed through its ``/proc/self/fd`` link, which names
-    exactly the opened inode; elsewhere it is a read-only descriptor changed with `os.fchmod`."""
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIR_FLAGS = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+
+
+def _open_dir_chain(anchor: str | Path, parts: list[str]) -> int:
+    """Descriptor of ``anchor/parts...`` opened one component at a time relative to its parent's descriptor with
+    ``O_DIRECTORY | O_NOFOLLOW``: a symlink or non-directory ancestor raises `OSError`, never leads outside."""
+    fd = os.open(anchor, _DIR_FLAGS)
+    try:
+        for comp in parts:
+            child = os.open(comp, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _chmod_leaf_at(parent_fd: int, name: str, mode: int, directory: bool, add: bool) -> None:
+    """Change the real directory / regular file ``name`` in the pinned ``parent_fd`` (symlinks and type mismatches
+    are left untouched). Without ``O_PATH`` (macOS/BSD) a ``chmod 000`` entry cannot be opened: fall back to a
+    ``dir_fd``-relative `os.lstat` type check plus ``follow_symlinks=False`` `os.chmod`."""
     o_path = getattr(os, "O_PATH", 0)
-    flags = (o_path or os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+    want = stat.S_ISDIR if directory else stat.S_ISREG
+    try:
+        fd = os.open(name, (o_path or os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) | _NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return
+        if o_path or exc.errno not in (errno.EACCES, errno.EPERM):
+            raise
+        st = os.lstat(name, dir_fd=parent_fd)
+        if want(st.st_mode):
+            new = (stat.S_IMODE(st.st_mode) | mode) if add else mode
+            os.chmod(name, new, dir_fd=parent_fd, follow_symlinks=False)
+        return
     try:
         st = os.fstat(fd)
-        if not (stat.S_ISDIR if directory else stat.S_ISREG)(st.st_mode):
+        if not want(st.st_mode):
             return
         new = (stat.S_IMODE(st.st_mode) | mode) if add else mode
         if o_path:
@@ -353,17 +381,33 @@ def fchmod_nofollow(path: str | Path, mode: int, *, directory: bool, add: bool =
         os.close(fd)
 
 
+def fchmod_nofollow(top: str | Path, rel: str, mode: int, *, directory: bool, add: bool = False) -> None:
+    """``chmod`` the real directory / regular file ``top/rel`` (``rel == ""`` is ``top`` itself). The parent of
+    ``top`` is pinned and every ancestor below it is opened relative to its validated parent descriptor with
+    ``O_DIRECTORY | O_NOFOLLOW``, so a directory swapped for a symlink after an `lstat` (TOCTOU) raises instead of
+    redirecting the change outside ``top``; a leaf symlink or type mismatch is left untouched. ``add`` ORs
+    ``mode`` into the current permission bits."""
+    top_abs = os.path.abspath(top)
+    parts = [os.path.basename(top_abs), *(rel.split("/") if rel else [])]
+    parent_fd = _open_dir_chain(os.path.dirname(top_abs), parts[:-1])
+    try:
+        _chmod_leaf_at(parent_fd, parts[-1], mode, directory, add)
+    finally:
+        os.close(parent_fd)
+
+
 def make_tree_writable(top: Path) -> None:
     """``chmod u+rwx`` ``top`` and every real directory below it (symlinks are never followed or chmodded)."""
-    fchmod_nofollow(top, 0o700, directory=True, add=True)
+    fchmod_nofollow(top, "", 0o700, directory=True, add=True)
     for dirpath, dirnames, _ in os.walk(top, followlinks=False):
         for name in dirnames:
             path = os.path.join(dirpath, name)
             if stat.S_ISDIR(os.lstat(path).st_mode):
-                fchmod_nofollow(path, 0o700, directory=True, add=True)
+                fchmod_nofollow(top, Path(path).relative_to(top).as_posix(), 0o700, directory=True, add=True)
 
 
-def restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any, ...]]) -> None:
+def restore_entry(top: Path, rel: str, want: tuple[Any, ...], current: Optional[tuple[Any, ...]]) -> None:
+    path = top / rel if rel else top
     if want[0] == "dir":
         path.mkdir(exist_ok=True)
     elif want[0] == "link" and not os.path.lexists(path):
@@ -371,7 +415,7 @@ def restore_entry(path: Path, want: tuple[Any, ...], current: Optional[tuple[Any
     elif want[0] == "file":
         if current != want:
             atomic_write(path, want[1])
-        fchmod_nofollow(path, want[2], directory=False)
+        fchmod_nofollow(top, rel, want[2], directory=False)
 
 
 def restore_tree(top: Path, snap: TreeSnapshot) -> None:
@@ -382,13 +426,13 @@ def restore_tree(top: Path, snap: TreeSnapshot) -> None:
         if os.path.lexists(top):
             facade().shutil.rmtree(top)
         if snap is not None:
-            restore_entry(top, snap[""], None)
+            restore_entry(top, "", snap[""], None)
         return
     current = snapshot_tree(top, strict=False) or {}
     _prune_unexpected_entries(top, current, snap)
     top.mkdir(exist_ok=True)
     for rel in sorted((r for r in snap if r), key=lambda r: r.count("/")):
-        restore_entry(top / rel, snap[rel], current.get(rel))
+        restore_entry(top, rel, snap[rel], current.get(rel))
     _restore_dir_modes(top, snap)
 
 
@@ -413,7 +457,7 @@ def _restore_dir_modes(top: Path, snap: dict[str, tuple[Any, ...]]) -> None:
     """Restore directory modes last and deepest first, so a read-only directory never blocks its children."""
     for rel, want in sorted(snap.items(), key=lambda kv: kv[0].count("/") + bool(kv[0]), reverse=True):
         if want[0] == "dir":
-            fchmod_nofollow(top / rel, want[1], directory=True)
+            fchmod_nofollow(top, rel, want[1], directory=True)
 
 
 def git_common_dir(root: Path) -> Optional[Path]:
@@ -475,23 +519,14 @@ def _harness_dir_bad(hdir: Path) -> bool:
         return exc.errno not in _ABSENT_ERRNOS
 
 
-def _read_harness_file(path: Path) -> Optional[str]:
-    """Up to `MAX_FILE_BYTES` of the regular file ``path`` decoded as UTF-8, or None when it is a symlink or not a
-    regular file (``O_NOFOLLOW`` + `os.fstat` on the opened descriptor, so a swap after `lstat` is caught) or reading
-    it raises `OSError`."""
+def _read_harness_file(root: Path, name: str) -> Optional[str]:
+    """Up to `MAX_FILE_BYTES` of the regular file `.factonio/<name>` below ``root`` decoded as UTF-8 (read through
+    `read_confined_file`'s pinned ``O_DIRECTORY | O_NOFOLLOW`` descriptor walk, so neither ``.factonio`` nor the leaf
+    can be swapped for a symlink between check and read), or None when that read raises `OSError`."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        data = read_confined_file(root, f"{HARNESS_DIR_NAME}/{name}", MAX_FILE_BYTES)
     except OSError:
         return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as fh:
-            data = fh.read(MAX_FILE_BYTES)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
     return data.decode("utf-8", errors="replace")
 
 
@@ -523,15 +558,15 @@ def _harness_tree_unreadable(hdir: Path) -> bool:
     return any(exc.errno not in _ABSENT_ERRNOS for exc in errors)
 
 
-def _read_harness_files(hdir: Path, verify_md: Path, harness_json: Path) -> dict[str, Any]:
+def _read_harness_files(root: Path, hdir: Path, verify_md: Path, harness_json: Path) -> dict[str, Any]:
     """Permission-safe stat and read of both harness files: ``has_md`` / ``has_json`` / ``md_text`` / ``manifest`` /
     ``manifest_error`` / ``unreadable`` (any stat or read `OSError`, or an unlistable / unsearchable directory under
     ``hdir``, reported with a relative, path-free error)."""
     dir_bad = _harness_dir_bad(hdir)
     has_md, md_bad = (False, True) if dir_bad else _stat_regular(verify_md)
     has_json, json_bad = (False, dir_bad) if dir_bad else _stat_regular(harness_json)
-    md_text = _read_harness_file(verify_md) if has_md else ""
-    json_text = _read_harness_file(harness_json) if has_json else None
+    md_text = _read_harness_file(root, VERIFY_MD_NAME) if has_md else ""
+    json_text = _read_harness_file(root, HARNESS_JSON_NAME) if has_json else None
     md_bad = md_bad or md_text is None or _harness_tree_unreadable(hdir)
     json_bad = json_bad or (has_json and json_text is None)
     manifest, manifest_error = _load_manifest(json_text) if json_text is not None else (None, None)
@@ -547,7 +582,7 @@ def discover_harness(repo_path: str | Path) -> dict[str, Any]:
     an unreadable `.factonio/` (``unreadable: True`` with a relative, path-free ``manifest_error``)."""
     root = Path(repo_path).expanduser()
     hdir, verify_md, harness_json = harness_paths(root)
-    files = _read_harness_files(hdir, verify_md, harness_json)
+    files = _read_harness_files(root, hdir, verify_md, harness_json)
     has_md, has_json, manifest = files["has_md"], files["has_json"], files["manifest"]
     sections_map = split_sections(files["md_text"]) if has_md else {}
     hooks, phases = effective_hooks_and_phases(manifest, sections_map if has_md else None)
@@ -643,7 +678,7 @@ def show_harness(repo_spec: str) -> dict[str, Any]:
     """Return discovered harness metadata, parsed `harness.json`, and `verify.md` content."""
     target = resolve_repo(repo_spec)
     info = discover_harness(target["path"])
-    content = _read_harness_file(Path(info["verify_md"])) if info["verify_md"] else None
+    content = _read_harness_file(Path(target["path"]), VERIFY_MD_NAME) if info["verify_md"] else None
     return {
         "ok": bool(info["present"]),
         "repo": target["repo"],
@@ -935,16 +970,10 @@ def read_confined_file(root: Path, rel: str, limit: Optional[int] = None) -> byt
     opened one component at a time with ``O_NOFOLLOW`` relative to its parent's descriptor: every ancestor must be a
     real directory and the leaf a regular file (`os.fstat`), so a symlink anywhere below ``root`` or a swap after a
     check never leads outside it. ``OSError`` otherwise; callers validate ``rel`` (`validate_repo_file_path`)."""
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    dir_flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | nofollow
     *parents, leaf = rel.split("/")
-    fd = os.open(os.path.realpath(root), dir_flags)
+    fd = _open_dir_chain(os.path.realpath(root), parents)
     try:
-        for comp in parents:
-            child = os.open(comp, dir_flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        file_fd = os.open(leaf, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+        file_fd = os.open(leaf, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
     finally:
         os.close(fd)
     with os.fdopen(file_fd, "rb") as fh:

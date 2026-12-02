@@ -1940,7 +1940,7 @@ class TestFormalSpecHookMetadata(unittest.TestCase):
         from factonio.harness import validate_hooks
 
         hooks = validate_hooks([
-            {**_formal("model", [" api/** ", "svc/*.py"], " " + "AB" * 20 + " "), "bounds": "  one router  ",
+            {**_formal("model", [" api/** ", "svc/*.py"], "AB" * 20), "bounds": "  one router  ",
              "mutation_proof": {"command": " exit 3 ", "verified_commit": "cd" * 20, "verified_at": "2026-11-28T00:00:00Z",
                                 "exit_code": 3}},
             {"name": "pixels", "kind": "visual_diff", "command": "true", "baseline_paths": ["snapshots/**"]},
@@ -1970,7 +1970,7 @@ class TestFormalSpecHookMetadata(unittest.TestCase):
             {**good, "covers": ["/abs/**"]},
             {**good, "covers": ["a/../b"]},
             {**good, "covers": ["./a"]},
-            {**good, "sync_commit": "HEAD"},
+            {**good, "sync_commit": "HEAD"}, {**good, "sync_commit": " " + "ab" * 20 + "\n"},
             {**good, "sync_commit": "main"},
             {**good, "sync_commit": "abc123"},
             {**good, "sync_commit": "ab" * 20 + "a"},

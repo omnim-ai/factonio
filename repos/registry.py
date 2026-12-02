@@ -705,7 +705,7 @@ def resolve_add_identity(
         raise ValueError(f"repo must be a string; got {type(repo_spec).__name__}")
     if not isinstance(local_only, bool):
         raise ValueError(f"local_only must be a boolean; got {local_only!r}")
-    spec = (repo_spec or "").strip()
+    spec = repo_spec or ""
     if local_only or is_local_repo_name(spec) or (not spec and local_path):
         full_repo, slug = _resolve_local_identity(spec, local_path, host)
         return full_repo, slug, None, True

@@ -30,9 +30,9 @@ class TestValidatorsHardening(unittest.TestCase):
         from factonio.validators import normalize_repo
 
         self.assertEqual(normalize_repo("Acme/Svc"), ("Acme/Svc", "acme-svc"))
-        self.assertEqual(normalize_repo("  https://github.com/a/b.git  "), ("a/b", "a-b"))
+        self.assertEqual(normalize_repo("https://github.com/a/b.git"), ("a/b", "a-b"))
         self.assertEqual(normalize_repo("git@github.com:o/r"), ("o/r", "o-r"))
-        for bad in (None, "", "nope", "a/b/c"):
+        for bad in (None, "", "nope", "a/b/c", "  https://github.com/a/b.git  ", " a/b", "a/b "):
             with self.assertRaises(ValueError):
                 normalize_repo(bad)  # type: ignore[arg-type]
 
@@ -81,7 +81,9 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertTrue(is_full_sha("b" * 64))
         for bad in ("a" * 39, "a" * 41, " " + "a" * 40, "g" * 40, None, 40):
             self.assertFalse(is_full_sha(bad), bad)
-        self.assertEqual(validate_full_sha(" " + "A" * 40 + "\n"), "a" * 40)
+        self.assertEqual(validate_full_sha("A" * 40), "a" * 40)
+        with self.assertRaises(ValueError):
+            validate_full_sha(" " + "A" * 40 + "\n")
         with self.assertRaisesRegex(ValueError, "^sha must be a full"):
             validate_full_sha("abc", "sha")
         with self.assertRaises(ValueError):
@@ -137,7 +139,7 @@ class TestValidatorsHardening(unittest.TestCase):
     def test_normalize_repo_refuses_dot_dash_and_empty_segments(self):
         from factonio.validators import normalize_repo, parse_repo_spec
 
-        self.assertEqual(normalize_repo(" https://github.com/a-b/c.d.git "), ("a-b/c.d", "a-b-c-d"))
+        self.assertEqual(normalize_repo("https://github.com/a-b/c.d.git"), ("a-b/c.d", "a-b-c-d"))
         self.assertEqual(normalize_repo("a/b-"), ("a/b-", "a-b"))
         for bad in ("../b", "a/..", "./b", "a/.", "-a/b", "a/-b", "https://github.com/-a/b", "git@github.com:a/-b",
                     "_/_", "a/b\n", "a/b/c", "", "a"):

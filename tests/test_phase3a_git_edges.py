@@ -386,6 +386,38 @@ class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
                     self.assertNotIn("cat /etc/secret", json.dumps(info))
                     self.assertNotIn("/etc/secret", json.dumps(show_harness(str(repo))))
 
+    def test_harness_dir_swapped_for_symlink_after_check_is_never_read(self):
+        from factonio.harness import runtime
+
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            outside.mkdir()
+            (outside / "verify.md").write_text("## Doctor\n- `echo OUTSIDE_COMMAND`\n", encoding="utf-8")
+            (outside / "harness.json").write_text('{"schema_version": 2}', encoding="utf-8")
+            repo = home / "repo"
+            (repo / ".factonio").mkdir(parents=True)
+            (repo / ".factonio" / "verify.md").write_text("## Launch\n", encoding="utf-8")
+            (repo / ".factonio" / "harness.json").write_text('{"schema_version": 2}', encoding="utf-8")
+
+            def swap() -> None:
+                os.rename(repo / ".factonio", home / "parked")
+                (repo / ".factonio").symlink_to(outside, target_is_directory=True)
+
+            real_bad = runtime._harness_dir_bad
+            with mock.patch.object(runtime, "_harness_dir_bad", side_effect=lambda h: (real_bad(h), swap())[0]):
+                info = runtime.discover_harness(repo)
+            self.assertTrue(info["unreadable"], info)
+            self.assertIsNone(info["manifest"])
+            self.assertNotIn("OUTSIDE_COMMAND", json.dumps(info))
+            (repo / ".factonio").unlink()
+            os.rename(home / "parked", repo / ".factonio")
+            real_discover = runtime.discover_harness
+            with mock.patch.object(runtime, "discover_harness", side_effect=lambda p: (real_discover(p), swap())[0]):
+                shown = runtime.show_harness(str(repo))
+            self.assertTrue(shown["present"])
+            self.assertIsNone(shown["verify_md_content"])
+            self.assertNotIn("OUTSIDE_COMMAND", json.dumps(shown))
+
     def test_fchmod_nofollow_changes_only_real_entries(self):
         from factonio.harness.runtime import fchmod_nofollow, make_tree_writable, read_confined_file
 
@@ -400,10 +432,10 @@ class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
             os.chmod(tree / "locked", 0)
             make_tree_writable(tree)
             self.assertEqual((tree / "locked").stat().st_mode & 0o700, 0o700)
-            fchmod_nofollow(tree / "link", 0o600, directory=False)
-            fchmod_nofollow(tree / "file", 0o600, directory=True)  # type mismatch: left untouched
+            fchmod_nofollow(tree, "link", 0o600, directory=False)
+            fchmod_nofollow(tree, "file", 0o600, directory=True)  # type mismatch: left untouched
             self.assertEqual(((target.stat().st_mode & 0o777), (tree / "file").stat().st_mode & 0o777), (0o644, 0o644))
-            fchmod_nofollow(tree / "file", 0o600, directory=False)
+            fchmod_nofollow(tree, "file", 0o600, directory=False)
             self.assertEqual((tree / "file").stat().st_mode & 0o777, 0o600)
             self.assertEqual(read_confined_file(tree, "file"), b"y")
             for rel in ("link", "locked", "missing"):
@@ -412,6 +444,55 @@ class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
             (home / "alias").symlink_to(tree, target_is_directory=True)
             with self.assertRaises(OSError):
                 read_confined_file(home, "alias/file")
+
+    def test_fchmod_nofollow_never_follows_a_swapped_ancestor(self):
+        from factonio.harness.runtime import fchmod_nofollow, restore_tree, snapshot_tree
+
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            (outside / "inner").mkdir(parents=True)
+            (outside / "secret").write_text("s", encoding="utf-8")
+            os.chmod(outside / "secret", 0o600)
+            os.chmod(outside / "inner", 0o700)
+            tree = home / "tree"
+            (tree / "sub" / "inner").mkdir(parents=True)
+            (tree / "sub" / "secret").write_text("t", encoding="utf-8")
+            snap = snapshot_tree(tree)
+            os.rename(tree / "sub", home / "parked")
+            (tree / "sub").symlink_to(outside, target_is_directory=True)
+            for rel, directory in (("sub/secret", False), ("sub/inner", True)):
+                with self.assertRaises(OSError, msg=rel):
+                    fchmod_nofollow(tree, rel, 0o777, directory=directory)
+            self.assertEqual(((outside / "secret").stat().st_mode & 0o777, (outside / "inner").stat().st_mode & 0o777),
+                             (0o600, 0o700))
+            restore_tree(tree, snap)
+            self.assertEqual(snapshot_tree(tree), snap)
+            self.assertEqual((outside / "secret").read_text(encoding="utf-8"), "s")
+
+    def test_fchmod_nofollow_without_o_path_restores_000_dirs_and_skips_symlinks(self):
+        from factonio.harness.runtime import fchmod_nofollow, make_tree_writable
+
+        with isolated_hermes_home() as home, mock.patch.object(os, "O_PATH", 0, create=True):
+            target = home / "target.txt"
+            target.write_text("x", encoding="utf-8")
+            target.chmod(0o644)
+            tree = home / "tree"
+            (tree / "a" / "b").mkdir(parents=True)
+            (tree / "file").write_text("y", encoding="utf-8")
+            (tree / "link").symlink_to(target)
+            os.chmod(tree / "a" / "b", 0)
+            os.chmod(tree / "a", 0)
+            os.chmod(tree / "file", 0)
+            make_tree_writable(tree)
+            self.assertEqual([(tree / p).stat().st_mode & 0o700 for p in ("a", "a/b")], [0o700, 0o700])
+            fchmod_nofollow(tree, "link", 0o600, directory=False)
+            fchmod_nofollow(tree, "file", 0o600, directory=True)  # type mismatch: left untouched
+            self.assertEqual(((target.stat().st_mode & 0o777), (tree / "file").stat().st_mode & 0o777), (0o644, 0))
+            fchmod_nofollow(tree, "file", 0o640, directory=False)
+            self.assertEqual((tree / "file").stat().st_mode & 0o777, 0o640)
+            with self.assertRaises(FileNotFoundError):
+                fchmod_nofollow(tree, "missing", 0o600, directory=False)
+
 
 if __name__ == "__main__":
     unittest.main()

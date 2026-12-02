@@ -346,6 +346,13 @@ class TestEnforcement(unittest.TestCase):
             res = check_harness(str(repo), run_hooks=True)
             self.assertIn("changed since the owner approved", " ".join(res["errors"]))
             self.assertEqual(_markers(marks), [])
+            manifest["hooks"].pop()
+            for padded in (SHA + "\n", " " + SHA, SHA + "\r"):
+                _write(repo, ".factonio/harness.json", json.dumps({**manifest, "base_commit": padded}))
+                res = check_harness(str(repo), run_hooks=True)
+                self.assertEqual((res["ok"], res["valid"], res["hook_results"]), (False, False, None), padded)
+                self.assertTrue(any("base_commit" in e for e in res["manifest_errors"]), res["manifest_errors"])
+            self.assertEqual(_markers(marks), [])
 
     def test_init_prove_needs_approval_rolls_back_and_never_writes_the_store(self):
         from factonio.harness import HarnessApprovalError, approve_harness, bootstrap_verify_harness

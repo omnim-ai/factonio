@@ -384,7 +384,7 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
                         add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False,
                                  inspect_remote=False)
                     self.assertEqual(store.read_bytes(), corrupt.encode("latin-1"))
-                    for route in ("/status", "/repos"):
+                    for route in ("/status", "/repos", "/repos/acme-app"):
                         res = client.get(f"/api/plugins/factonio{route}")
                         self.assertEqual(res.status_code, 503, (route, res.text))
                         self.assertNotIn(str(home), res.text)

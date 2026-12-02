@@ -34,7 +34,7 @@ RunGit = Callable[..., Any]  # (args, *, cwd) -> CompletedProcess
 
 def normalize_repo(repo_spec: str) -> tuple[str, str]:
     """Normalize `owner/repo` or GitHub URL into (`owner/repo`, `slug`)."""
-    raw = (repo_spec or "").strip()
+    raw = repo_spec or ""
     m = _GITHUB_URL_RE.fullmatch(raw) or OWNER_REPO_RE.fullmatch(raw)
     if not m or _CONTROL_CHARS_RE.search(repo_spec):
         raise ValueError(
@@ -92,7 +92,7 @@ def parse_repo_spec(repo_spec: str, *, host: Optional[str] = None) -> tuple[str,
     explicit host must agree with a URL's host (fail closed on a mismatch); a URL host is compared lowercased.
     """
     explicit = None if host is None else validate_github_host(host)
-    raw = repo_spec.strip() if isinstance(repo_spec, str) and not _CONTROL_CHARS_RE.search(repo_spec) else ""
+    raw = repo_spec if isinstance(repo_spec, str) and not _CONTROL_CHARS_RE.search(repo_spec) else ""
     url = _REPO_URL_RE.fullmatch(raw)
     if url is None:
         full, slug = normalize_repo(raw)
@@ -199,8 +199,9 @@ def is_full_sha(value: Any) -> bool:
 
 
 def validate_full_sha(value: Any, field: str = "expected_head_sha") -> str:
-    """Accept only a full 40/64-hex commit id (lowercased); abbreviations and refs are refused."""
-    sha = value.strip().lower() if isinstance(value, str) else ""
+    """Accept only a full 40/64-hex commit id (lowercased); abbreviations, refs and any surrounding whitespace or
+    control character are refused (strip raw ``git`` stdout at the subprocess boundary, never here)."""
+    sha = value.lower() if isinstance(value, str) else ""
     if not FULL_SHA_RE.fullmatch(sha):
         raise ValueError(f"{field} must be a full 40- or 64-character hex commit SHA; got {value!r}")
     return sha
