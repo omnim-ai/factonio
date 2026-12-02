@@ -387,6 +387,19 @@ class TestCiMultilineShellText(unittest.TestCase):
                 self.assertEqual((ci_code, ci_stdout), (0, "start\nVERIFY_SUITE_RAN"))
                 self.assertEqual((drive, outputs), (["python3 tools/verify.py --quiet"], ["VERIFY_SUITE_RAN"]))
 
+    def test_unsafe_backslash_continuations_fail_closed(self) -> None:
+        """POSIX ``sh`` drops a backslash-newline without inserting a blank, so only a ``<blank>\\`` continuation
+        followed by another line is joined; adjacent-token, escaped and dangling ``\\`` end the block."""
+        for script, ci_result in (
+                ("python3 tools/verify.py\\\n--quiet\n", (2, "")),
+                ("echo ok \\\\\npython3 tools/verify.py\n", (0, "ok \\\nVERIFY_SUITE_RAN")),
+                ("python3 tools/verify.py \\\n", (0, "VERIFY_SUITE_RAN"))):
+            for ci, files in _ci_files(script).items():
+                with self.subTest(script=script, ci=ci):
+                    drive, outputs, ci_stdout, ci_code = _verify_drive({**self.SUITES, **files}, script)
+                    self.assertEqual((ci_code, ci_stdout), ci_result)
+                    self.assertEqual((drive, outputs), ([], []))
+
     def test_shell_controls_and_unknown_commands_end_the_block(self) -> None:
         """``set -n`` (noexec), ``false`` under errexit and an unknown command keep CI from running the suite, so
         the strict allowlist stops extraction there and Drive stays empty."""

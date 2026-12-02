@@ -871,17 +871,33 @@ def _fold(body: list[str]) -> list[str]:
     return out + ([" ".join(paragraph)] if paragraph else [])
 
 
+def _safe_continuation(text: str) -> bool:
+    """``text`` (a line minus its trailing ``\\``) ends in an unescaped blank outside any quote or comment, so POSIX
+    ``sh`` removing the backslash-newline keeps the same word break as joining the lines."""
+    if text[-1:] not in (" ", "\t") or text.rstrip().endswith("\\") or "#" in text:
+        return False
+    try:
+        shlex.split(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _joined_lines(lines: Iterable[str]) -> list[str]:
+    """The stripped lines with each `_safe_continuation` ``\\`` joined to the next line (whole-line comments never
+    continue). Any other trailing ``\\`` (adjacent-token ``a\\``, escaped ``\\\\``, quoted, commented or dangling at
+    the end) is never repaired into another command: the block ends there."""
     joined: list[str] = []
     pending = ""
     for raw in lines:
-        line = raw.strip()
-        if line.endswith("\\"):
-            pending += line[:-1].strip() + " "
+        text = pending + raw.rstrip("\r").lstrip()
+        if text.startswith("#") or not text.endswith("\\"):
+            joined.append(text.strip())
+            pending = ""
             continue
-        joined.append((pending + line).strip())
-        pending = ""
-    joined.append(pending.strip())
+        pending = text[:-1]
+        if not _safe_continuation(pending):
+            return joined
     return joined
 
 

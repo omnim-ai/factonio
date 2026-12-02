@@ -290,7 +290,7 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         self.assertEqual(hp._fold(["a", "b", "", "  keep", "c", ""]), ["a b", "  keep", "c"])
         self.assertEqual(hp._fold([]), [])
         self.assertEqual(hp._shell_commands(["make \\", "  a", "", "# c", "set -e", "echo x", "pytest \\"]),
-                         ["make a", "pytest"])
+                         ["make a"])
         skipped = ["set -e", "set -u", "set -x", "set -eu", "set -eux", "set -o pipefail", "set -euo pipefail",
                    "set -euxo pipefail", "set -e -o pipefail", "set\t-x", "echo", "echo x 'y z'", "echo\tx"]
         self.assertEqual(hp._shell_commands(["make a", *skipped, "make b"]), ["make a", "make b"])
@@ -309,7 +309,16 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         for stop in stops:
             with self.subTest(stop=stop):
                 self.assertEqual(hp._shell_commands(["make a", stop, "make b"]), ["make a"])
-        self.assertEqual(hp._joined_lines(["a \\", " b ", "c"]), ["a b", "c", ""])
+        jl = hp._joined_lines
+        self.assertEqual(jl(["a \\", " b ", "c"]), ["a b", "c"])
+        self.assertEqual(jl(["  a\t\\\r", "\tb \\", "c", "# d \\", "e"]), ["a\tb c", "# d \\", "e"])
+        for unsafe in ("a\\", "a \\\\", "a\\ \\", "\\", " \\", "a # c \\", "'a \\", "\"a \\", "a 'b \\"):
+            with self.subTest(unsafe=unsafe):
+                self.assertEqual(jl(["x", unsafe, "b", "c"]), ["x"])
+        self.assertEqual(jl(["x", "a \\"]), ["x"])
+        self.assertEqual(jl(["a \\", "b\\", "c"]), [])
+        self.assertTrue(hp._safe_continuation("a 'b c' "))
+        self.assertFalse(hp._safe_continuation(""))
 
     def test_shell_working_directory(self) -> None:
         sc = hp._shell_commands
